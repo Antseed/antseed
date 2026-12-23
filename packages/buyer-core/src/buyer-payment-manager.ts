@@ -986,15 +986,7 @@ export class BuyerPaymentManager {
   private async _commitLive(channel: StoredChannel, metadata: SpendingAuthMetadata): Promise<CommitOutcome> {
     if (!this._isLive(channel)) return 'retired';
     if (BigInt(channel.authMax) < this.getHighestSignedAmount(channel)) return 'superseded';
-    // The reserve fields are the reserve writers': a top-up stored while this was signed stays.
-    const {
-      deadline, reserveSalt, initialReserveAmount, reserveMaxAmount, latestReserveAuthSig,
-      latestReserveDeadline, reserveAuthPending, confirmedReserveAmount,
-    } = this._channelStore.getChannel(channel.sessionId) ?? channel;
-    await this._commitAuthorization({
-      ...channel, deadline, reserveSalt, initialReserveAmount, reserveMaxAmount, latestReserveAuthSig,
-      latestReserveDeadline, reserveAuthPending, confirmedReserveAmount,
-    }, metadata);
+    await this._commitAuthorization(channel, metadata);
     return this._isLive(channel) ? 'committed' : 'retired';
   }
 
@@ -1507,13 +1499,8 @@ export class BuyerPaymentManager {
   ): Promise<void> {
     const sanitized = this._sanitizeMetadata(metadata);
     const services = sanitized.services;
-    // A read may have confirmed a higher deposit since the writer read `channel`.
-    // 0 marks an unacknowledged opening reserve, and stays.
-    const confirmed = BigInt(channel.confirmedReserveAmount ?? '0');
-    const stored = BigInt(this._channelStore.getChannel(channel.sessionId)?.confirmedReserveAmount ?? '0');
     const snapshot: StoredChannel = {
       ...channel,
-      ...(confirmed > 0n && stored > confirmed ? { confirmedReserveAmount: stored.toString() } : {}),
       tokensDelivered: sanitized.cumulativeInputTokens.toString(),
       previousConsumption: sanitized.cumulativeOutputTokens.toString(),
       requestCount: Number(sanitized.cumulativeRequestCount),

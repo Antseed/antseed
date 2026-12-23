@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyer payments (`@antseed/buyer-core`; CLI, gateway, desktop and web SDK buyers): when a seller asks for an amount the buyer has already signed, the buyer resends an authorization its reserve covers also when a chain read lags a top-up or the connection was replaced, treats parallel catch-up `402`s as one by when they arrived, and sends a seller one close request at a time. Before, such requests could ask the seller to close a working channel.
+- Buyer payments (`@antseed/buyer-core`; CLI, gateway, desktop and web SDK buyers): when a seller asks for an amount the buyer has already signed, the buyer resends its authorization also while a top-up is confirming, when several requests are asked at once, or after the connection dropped, and sends a seller one close request at a time. Before, such requests could ask the seller to close a working channel.
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
 
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118

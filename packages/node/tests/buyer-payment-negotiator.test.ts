@@ -88,7 +88,6 @@ function createMockChannelStore(): ChannelStore {
   return {
     upsertChannel: vi.fn(),
     getActiveChannelByPeer: vi.fn().mockReturnValue(null),
-    getActiveChannelsByBuyer: vi.fn().mockReturnValue([]),
   } as unknown as ChannelStore;
 }
 
@@ -743,7 +742,7 @@ describe('BuyerPaymentNegotiator', () => {
 
       it('waits for a negotiation already running instead of recovering', async () => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (negotiator as any)._negotiationLocks.set(peer.peerId, { conn, result: Promise.resolve(true) });
+        (negotiator as any)._negotiationLocks.set(peer.peerId, Promise.resolve());
 
         const result = await negotiator.handle402(make402Response(oldChannelCatchUp), peer, conn, makeRequest());
 
@@ -919,9 +918,8 @@ describe('BuyerPaymentNegotiator', () => {
 
     it('retires every stored session whose channel is closed on-chain before renegotiating', async () => {
       const newer = { ...makeActiveSession(peer.peerId), sessionId: '0x' + 'a1'.repeat(32) };
-      const older = { ...newer, sessionId: '0x' + 'a2'.repeat(32) };
+      const older = { ...makeActiveSession(peer.peerId), sessionId: '0x' + 'a2'.repeat(32) };
       const stored = [newer, older];
-      (channelStore.getActiveChannelsByBuyer as ReturnType<typeof vi.fn>).mockReturnValue([newer, older]);
       (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockImplementation(() => stored[0] ?? null);
       (bpm.retireSession as ReturnType<typeof vi.fn>).mockImplementation(() => { stored.shift(); });
       const onChain = (status: number): ChannelInfo => ({
@@ -955,10 +953,10 @@ describe('BuyerPaymentNegotiator', () => {
 
     it('retires a stored session when no channels client is configured', async () => {
       const activeSession = makeActiveSession(peer.peerId);
-      (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(activeSession);
-      (bpm.retireSession as ReturnType<typeof vi.fn>).mockImplementation(() => {
-        (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(null);
-      });
+      (bpm.getActiveSession as ReturnType<typeof vi.fn>)
+        .mockReturnValueOnce(activeSession)
+        .mockReturnValueOnce(activeSession)
+        .mockReturnValueOnce(null);
       negotiator = new BuyerPaymentNegotiator(identity, bpm as unknown as BuyerPaymentManager, depositsClient, null, channelStore, config, emitter);
       bufferPaymentRequired(negotiator, peer.peerId, conn);
       (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockImplementation(async () => {

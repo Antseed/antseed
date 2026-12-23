@@ -808,11 +808,12 @@ describe('BuyerPaymentManager', () => {
 
   it('credits a worker at the same amount when headroom at the reserve ceiling covers its answer, and on close', async () => {
     const sellerPeerId = fakePeerId('seller-colony-pool-ceiling');
-    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, 10_000n, TEST_PRICING);
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
     await manager.handleAuthAck(sellerPeerId, { channelId });
     const worker = '0x1000000000000000000000000000000000000001';
     // A reserve of 10000, and a seller prompt that signs all of it before any answer (its top-up
     // is still pending, so 10000 is all the pool can settle).
+    (manager as unknown as { _currentReserveCeiling: Map<string, bigint> })._currentReserveCeiling.set(sellerPeerId, 10_000n);
     await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0', deposit: '10000' }, mux);
     const ceilingAuth = manager.latestSpendingAuth(sellerPeerId)!;
     expect(ceilingAuth.cumulativeAmount).toBe('10000');
@@ -854,10 +855,11 @@ describe('BuyerPaymentManager', () => {
 
   it('keeps a worker credit committed while a close is signed at the same amount', async () => {
     const sellerPeerId = fakePeerId('seller-colony-pool-close-race');
-    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, 10_000n, TEST_PRICING);
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
     await manager.handleAuthAck(sellerPeerId, { channelId });
     const worker = '0x1000000000000000000000000000000000000001';
     // At the reserve ceiling: a worker's credit is signed at the same amount as the close.
+    (manager as unknown as { _currentReserveCeiling: Map<string, bigint> })._currentReserveCeiling.set(sellerPeerId, 10_000n);
     await manager.handleNeedAuth(sellerPeerId, { channelId, requiredCumulativeAmount: '10000', currentAcceptedCumulative: '0', deposit: '10000' }, mux);
     manager.recordWorkerAttribution(sellerPeerId, 'req-c', worker);
     manager.recordDeliveredResponse(sellerPeerId, 'req-c', { costUsdc: 100n });

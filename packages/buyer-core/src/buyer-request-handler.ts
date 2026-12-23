@@ -977,7 +977,7 @@ export class BuyerRequestHandler {
           finalResponse = retriedResponse;
           break;
         }
-        const progressing = result.mayClose || current.gap < previous.gap || current.accepted > previous.accepted;
+        const progressing = current.gap < previous.gap || current.accepted > previous.accepted;
         if (!progressing || retry >= MAX_CATCH_UP_RETRIES) {
           return adaptPeerResponse(catchUpIncompleteResponse(retriedResponse));
         }
