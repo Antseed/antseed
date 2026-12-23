@@ -45,4 +45,4 @@ TEE attestation as one plugin: the default export is the buyer verifier and `pro
 
 **Prove it:** `pnpm --filter @antseed/antseed-verifier test` and `typecheck`. Unit tests stub DCAP and NRAS, so a quote change also needs a real TDX VM run (`docs/e2e-report-data-schemes.md`).
 
-**Maintainers:** a version bump also runs `pnpm --filter @antseed/cli test` (`loader.test.ts` asserts the pin) and usually updates `apps/website/docs/provide/tee.md`, `deploy/tee-seller/README.md`, with a `changelog.d/` file.
+**Maintainers:** a version bump also runs `pnpm --filter @antseed/cli test` (`loader.test.ts` asserts the pin) and usually updates `apps/website/docs/provide/tee.md` and `deploy/tee-seller/README.md`. The PR that changes the verifier adds the `changelog.d/` file, not the bump PR.
