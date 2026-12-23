@@ -749,7 +749,7 @@ openclaw gateway restart`,
     modelHints: {
       suggested: ['kimi-k2.6', 'deepseek-v4-flash', 'minimax-m2.7', 'gpt-oss-120b'],
       note:
-        'Every `id` under `models[]` must be a model id from `GET /v1/models` or a gateway preset (`@preset/<slug>`). `kimi-k2.6` has no free seller, so it needs a funded gateway. Don\'t pin a seller with `<peerId>@<service-id>`: OpenClaw drops everything from the `@`, so the gateway gets a bare peer id and answers `502 model_not_found`. Pin with a preset instead: `antseed gateway preset create --slug openclaw-pinned --name "OpenClaw pinned" --model deepseek-v4-flash --allow-peer <peerId>`, then use `@preset/openclaw-pinned`. With the local buyer proxy and the desktop app, the special id `antseed` follows the model picked in the app; it does not work through a gateway.',
+        'Every `id` under `models[]` must be a model id from `GET /v1/models` or a gateway preset (`@preset/<slug>`). `kimi-k2.6` has no free seller, so it needs a funded gateway. Don\'t pin a seller with `<peerId>@<service-id>`: OpenClaw drops everything from the `@`, so the gateway gets a bare peer id and answers `model_not_found`. Pin with a preset instead: `antseed gateway preset create --slug openclaw-pinned --name "OpenClaw pinned" --model deepseek-v4-flash --allow-peer <peerId>`, then use `@preset/openclaw-pinned`. With the local buyer proxy and the desktop app, the special id `antseed` follows the model picked in the app; it does not work through a gateway.',
     },
     test: [
       {
@@ -790,7 +790,7 @@ openclaw gateway restart`,
         fix: 'The gateway on this computer isn\'t running. `antseed gateway service status` shows whether the service is installed and answering; `antseed gateway service install` starts it again.',
       },
       {
-        problem: 'OpenClaw lists `antseed/<id>` but every call returns `502 model_not_found`',
+        problem: 'OpenClaw lists `antseed/<id>` but every call returns `model_not_found`',
         fix:
           'No seller your routing policy allows currently advertises that model. Check `GET $ANTSEED_BASE_URL/models` with the bearer key and update `models[]`, or pick another model. If the error names a 40-character peer id instead of a model, the id was `<peerId>@<service-id>`, which OpenClaw cuts at the `@`; pin with a preset instead (see **Pick a model**).',
       },
@@ -827,7 +827,7 @@ openclaw gateway restart`,
       { label: 'Antseed tunnels', href: '/docs/tunnels' },
     ],
     agentSummary:
-      'Gateway (recommended): set ANTSEED_BASE_URL=<gateway URL ending in /v1> and ANTSEED_API_KEY=<gateway key>. No gateway: `skills/openclaw-antseed/scripts/setup.sh --service <model-id>` installs one on this computer as a background service (`antseed gateway service install`), saves a key to ~/.antseed/openclaw/api-key and writes the provider; never run `antseed gateway start` from an agent session, it stops when the session ends. Same computer as a buyer, no gateway: http://127.0.0.1:8377/v1 with a placeholder key. In models.providers.antseed use baseUrl/apiKey from those variables, api="openai-completions" and authHeader=true (Bearer, required by the gateway), list model ids from GET /v1/models, run `openclaw models set "antseed/<model-id>"`, then `openclaw gateway restart` (only needed for a running OpenClaw gateway). On an unfunded gateway, create a preset with `antseed gateway preset create --slug openclaw --name OpenClaw --model deepseek-v4-flash --prefer-free` and use model id `@preset/openclaw`. Presets work only through a gateway, never the local buyer proxy (funded or not): there, use a concrete model id. Unfunded, pick one with a free seller (the buyer retries a free seller after a 402; CLI 0.1.234 and earlier do not, so on those fund the buyer or run `antseed gateway service install` on the same computer and use the preset); a model with no free seller, such as kimi-k2.6, needs a funded buyer. Note: a 402 makes OpenClaw disable the antseed key for about 10 minutes, free models included. Never use `<peerId>@<model>` in OpenClaw (it strips everything from the @, giving 502 model_not_found); pin with a preset made with `--allow-peer <peerId>`.',
+      'Gateway (recommended): set ANTSEED_BASE_URL=<gateway URL ending in /v1> and ANTSEED_API_KEY=<gateway key>. No gateway: `skills/openclaw-antseed/scripts/setup.sh --service <model-id>` installs one on this computer as a background service (`antseed gateway service install`), saves a key to ~/.antseed/openclaw/api-key and writes the provider; never run `antseed gateway start` from an agent session, it stops when the session ends. Same computer as a buyer, no gateway: http://127.0.0.1:8377/v1 with a placeholder key. In models.providers.antseed use baseUrl/apiKey from those variables, api="openai-completions" and authHeader=true (Bearer, required by the gateway), list model ids from GET /v1/models, run `openclaw models set "antseed/<model-id>"`, then `openclaw gateway restart` (only needed for a running OpenClaw gateway). On an unfunded gateway, create a preset with `antseed gateway preset create --slug openclaw --name OpenClaw --model deepseek-v4-flash --prefer-free` and use model id `@preset/openclaw`. Presets work only through a gateway, never the local buyer proxy (funded or not): there, use a concrete model id. Unfunded, pick one with a free seller (the buyer retries a free seller after a 402; CLI 0.1.234 and earlier do not, so on those fund the buyer or run `antseed gateway service install` on the same computer and use the preset); a model with no free seller, such as kimi-k2.6, needs a funded buyer. Note: a 402 makes OpenClaw disable the antseed key for about 10 minutes, free models included. Never use `<peerId>@<model>` in OpenClaw (it strips everything from the @, giving model_not_found); pin with a preset made with `--allow-peer <peerId>`.',
   },
   {
     slug: 'hermes',
@@ -1160,7 +1160,7 @@ ANTSEED_API_KEY=${GATEWAY_KEY}`,
           '`ANTSEED_API_KEY` in `.env` must hold a gateway key from the console. Restart with `genlayer up --reset` after changing it.',
       },
       {
-        problem: '`502 model_not_found` from a validator using e.g. `kimi-k2.6`',
+        problem: '`model_not_found` from a validator using e.g. `kimi-k2.6`',
         fix:
           'No seller your routing policy allows currently advertises that model. Check `GET /v1/models` on your gateway. Either pick a model from that list or remove that `antseed_<model>.json` file.',
       },
@@ -1282,7 +1282,7 @@ console.log(output);`,
 
 tokens: 1698 in, 215 out`,
         note:
-          'If you see `502 model_not_found`, no seller your routing policy allows currently advertises the id you passed - check `GET /v1/models`. A `401` means `ANTSEED_API_KEY` is missing or not a valid gateway key.',
+          'If you see `model_not_found`, no seller your routing policy allows currently advertises the id you passed - check `GET /v1/models`. A `401` means `ANTSEED_API_KEY` is missing or not a valid gateway key.',
       },
       {
         label: 'Check structured output',
