@@ -1271,6 +1271,9 @@ export class SellerRequestHandler {
           responseBody = response.body ?? new Uint8Array(0);
           responseForAuth = response;
           if (downloadHash) responseForAuth = { ...response, streamedBody: downloadHash.finish() };
+          // The buyer has the status and headers that opened the stream. A provider that makes several
+          // upstream calls may return those of the last one, which stay in `response` for health and billing.
+          else if (streamAuthHeaders !== null) responseForAuth = { ...response, statusCode: streamAuthStatusCode, headers: streamAuthHeaders };
           if (statusCode >= 400) {
             const errBody = new TextDecoder().decode(responseBody).slice(0, 200);
             debugWarn(`[SellerHandler] Provider error response: status=${statusCode} provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) body=${errBody}`);

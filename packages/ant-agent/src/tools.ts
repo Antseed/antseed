@@ -140,9 +140,9 @@ interface ToolCall {
 
 function listToolCalls(body: Record<string, unknown>, format: RequestFormat): ToolCall[] {
   if (format === 'openai') {
-    const choices = body.choices as { message?: { tool_calls?: unknown } }[] | undefined;
-    const calls = choices?.[0]?.message?.tool_calls;
-    if (!Array.isArray(calls)) return [];
+    if (!Array.isArray(body.choices)) return [];
+    const calls = (body.choices as ({ message?: { tool_calls?: unknown } } | null)[])
+      .flatMap(choice => (Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls as unknown[] : []));
     return (calls as ({ id?: string; function?: { name?: unknown; arguments?: unknown } } | null)[])
       .map(call => ({ id: call?.id, name: call?.function?.name, arguments: call?.function?.arguments }));
   }
@@ -196,7 +196,8 @@ export function parseToolArguments(args: unknown): Record<string, unknown> | und
  * false for a stream that broke off or left a call open, whose calls may look whole but are not.
  *
  * The loop goes on only if it can answer every call of the round: a call for the buyer,
- * or one whose arguments are malformed, would be sent back without a result.
+ * or one whose arguments are malformed, would be sent back without a result. It also ends
+ * at a round with several Chat Completions choices, as only one of them could go on.
  */
 export function inspectResponse(
   responseBody: Record<string, unknown>,
@@ -204,6 +205,7 @@ export function inspectResponse(
   isComplete = true,
 ): LoopAction {
   const calls = listToolCalls(responseBody, format);
+  if (format === 'openai' && Array.isArray(responseBody.choices) && responseBody.choices.length > 1) return { type: 'done' };
   if (!isComplete || calls.length === 0 || UNFINISHED_REASONS.has(stopReason(responseBody, format))) return { type: 'done' };
 
   const internalCalls: InternalToolCall[] = [];
@@ -261,8 +263,7 @@ export function appendToolLoop(
       : Array.isArray(body.input) ? [...body.input] : [];
     // Append the whole turn, so the model still knows what it told the buyer
     if (Array.isArray(assistantResponse.output)) {
-      const isStored = isStoredResponse(assistantResponse, body.store === true);
-      input.push(...replayableOutputItems(assistantResponse.output, isStored));
+      input.push(...replayableOutputItems(assistantResponse.output, readStoreSetting(assistantResponse, body) === true));
     }
     // Append function_call_output items for each result
     for (const result of results) {
@@ -303,9 +304,12 @@ export function appendToolLoop(
   return { ...body, messages };
 }
 
-/** Whether upstream keeps a Responses API response. Its own report wins over the request. */
-export function isStoredResponse(response: Record<string, unknown>, storeRequested: boolean): boolean {
-  return typeof response.store === 'boolean' ? response.store : storeRequested;
+/**
+ * Whether upstream keeps a Responses API response. Its own report wins over the request. When
+ * neither says so it is undefined, as upstreams have different defaults.
+ */
+export function readStoreSetting(response: Record<string, unknown>, request: Record<string, unknown>): boolean | undefined {
+  return [response.store, request.store].find(store => typeof store === 'boolean');
 }
 
 /**

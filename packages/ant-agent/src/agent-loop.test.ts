@@ -610,10 +610,10 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
           { type: 'response.completed', response: { id, store, output } },
         ].map((event, sequence_number) => ({ ...event, sequence_number })));
 
-      const runResponses = async (streams: string[], options: { maxIterations?: number; body?: Record<string, unknown> } = {}) => {
+      const runResponses = async (streams: string[], { maxIterations, body = { store: false } }: { maxIterations?: number; body?: Record<string, unknown> } = {}) => {
         const { requests, onRequest } = captureRequests();
         const provider = streamFake(streams, streams.map(() => []), onRequest);
-        const { text, doneCount } = await runLoop(provider, { path: '/v1/responses', ...options });
+        const { text, doneCount } = await runLoop(provider, { path: '/v1/responses', maxIterations, body });
         const { payloads } = expectWellFormedSse<ResponsesEvent>(text);
         expectAnnouncedItems(payloads);
         return { text, payloads, final: payloads.at(-1)!, doneCount, requests };
@@ -719,16 +719,32 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
         expect(payloads.slice(1, -1)).toEqual(itemEvents(items[1], 0));
       });
 
-      it('keeps an item that takes the place of a streamed one missing from the whole response', async () => {
+      it.each([
+        { name: 'an item of another type', item: reasoning },
+        { name: 'another message', item: message('msg_1b', 'One moment.') },
+      ])('keeps $name that takes the place of a streamed one missing from the whole response', async ({ item }) => {
         const { payloads, final } = await runResponses([events([
           { type: 'response.created', response: { id: 'resp_1', output: [] } },
           ...itemEvents(first, 0),
           ...itemEvents(call, 1),
-          { type: 'response.completed', response: { id: 'resp_1', output: [reasoning, call] } },
+          { type: 'response.completed', response: { id: 'resp_1', output: [item, call] } },
         ]), round('resp_2', [second])]);
 
-        expect(payloads.filter(event => event.type === 'response.output_item.done').map(event => event.item)).toEqual([first, reasoning, second]);
-        expect(final.response.output).toEqual([first, reasoning, second]);
+        expect(payloads.filter(event => event.type === 'response.output_item.done').map(event => event.item)).toEqual([first, item, second]);
+        expect(final.response.output).toEqual([first, item, second]);
+      });
+
+      it.each([
+        { name: 'only the end of its content part', kept: ['output_item.added', 'content_part.added', 'content_part.done', 'output_item.done'] },
+        { name: 'only the end of its text', kept: ['output_item.added', 'output_text.done', 'output_item.done'] },
+      ])('sends the text of a message in order when upstream sent it in $name', async ({ kept }) => {
+        const { payloads } = await runResponses([events([
+          { type: 'response.created', response: { id: 'resp_1', output: [] } },
+          ...itemEvents(first, 0).filter(({ type }) => kept.includes(type.replace('response.', ''))),
+          { type: 'response.completed', response: { id: 'resp_1', output: [first] } },
+        ])]);
+
+        expect(payloads.slice(1, -1)).toEqual(itemEvents(first, 0));
       });
 
       it('streams a message that only the whole response of the last round holds', async () => {
@@ -747,6 +763,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
         { name: 'ends a stored response with the ID that holds the answer', store: true, echoed: undefined, finalId: 'resp_2' },
         { name: 'goes by the store setting that upstream reports', store: undefined, echoed: true, finalId: 'resp_2' },
         { name: 'keeps one ID when upstream reports that nothing is stored', store: true, echoed: false, finalId: 'resp_1' },
+        { name: 'ends with the ID that holds the answer when nobody says whether it is stored', store: undefined, echoed: undefined, finalId: 'resp_2' },
         { name: 'keeps one ID when nothing is stored', store: false, echoed: undefined, finalId: 'resp_1' },
       ])('$name', async ({ store, echoed, finalId }) => {
         const { payloads, requests } = await runResponses(
@@ -958,6 +975,32 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       expect(requests).toHaveLength(2);
       expect(requests[1].messages.at(-1)).toEqual({ role: 'tool', tool_call_id: 'internal_1', content: result });
       expect(text).toBe(answer);
+      expect(doneCount).toBe(1);
+    });
+
+    it('filters each choice of an answer with several and runs no tool', async () => {
+      const chunk = (...choices: object[]) => `data: ${JSON.stringify({ id: 'c1', choices })}\n\n`;
+      const choice = (index: number, delta: object, finish_reason: string | null = null) => ({ index, delta, finish_reason });
+      const internalCall = start('internal_1', 'antseed_load_knowledge', 0);
+      const buyerCall = start('buyer_1', 'get_time', 1);
+      const stream = [
+        chunk(choice(0, { tool_calls: [internalCall] }), choice(1, { content: 'It is ' })),
+        chunk(choice(0, { content: 'Hello' }), choice(1, { tool_calls: [{ ...internalCall, id: 'internal_2' }, buyerCall] })),
+        chunk(choice(0, {}, 'tool_calls'), choice(1, {}, 'tool_calls')),
+        CHAT_DONE,
+      ].join('');
+      const { requests, onRequest } = captureRequests();
+
+      const { text, returned, doneCount } = await runLoop(streamFake([stream, answer], [[], []], onRequest), { path, body: { n: 2 } });
+
+      expect(requests).toHaveLength(1);
+      expect(text).toBe([
+        chunk(choice(1, { content: 'It is ' })),
+        chunk(choice(0, { content: 'Hello' }), choice(1, { tool_calls: [{ ...buyerCall, index: 0 }] })),
+        chunk(choice(0, {}, 'stop'), choice(1, {}, 'tool_calls')),
+        CHAT_DONE,
+      ].join(''));
+      expect(returned).toBe(text);
       expect(doneCount).toBe(1);
     });
 
@@ -1271,6 +1314,11 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       stream: responsesRound(JSON.stringify(KNOWLEDGE_INPUT), 'completed').replaceAll('output_item.done', 'output_item.added').split('event: response.completed')[0]
         + sse({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [] } }),
     }, {
+      path: '/v1/responses', why: 'finishes without a buyer call that it announced',
+      stream: responsesRound(JSON.stringify(KNOWLEDGE_INPUT), 'completed').replace('event: response.completed', () => sse({
+        type: 'response.output_item.added', output_index: 2, item: { type: 'function_call', call_id: 'buyer_1', name: 'get_weather', arguments: '' },
+      }) + 'event: response.completed'),
+    }, {
       path: '/v1/messages', why: 'finishes but leaves the call open',
       stream: anthropicRound(JSON.stringify(KNOWLEDGE_INPUT), 'tool_use').replace(sse({ type: 'content_block_stop', index: 1 }), ''),
     }))('does not run a whole call when the $path stream $why', async ({ path, stream }) => {
@@ -1382,6 +1430,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
   it.each([
     { place: 'before the known fields of the first event', stream: `x-trace: 1\n${ITER2_SSE}` },
     { place: 'and looks like markup, before the known fields of the first event', stream: `<trace>: 1\n${ITER2_SSE}` },
+    { place: 'and looks like markup, in a first event of its own', stream: `<trace>: 1\n\n${ITER2_SSE}` },
     { place: 'in a first event of its own', stream: `x-trace: 1\n\n${ITER2_SSE}` },
     { place: 'at the start of an only event that breaks off', stream: 'x-trace: 1\nevent: message_start\ndata: {"type"' },
   ])('forwards the whole stream when an unknown field comes $place', async ({ stream }) => {

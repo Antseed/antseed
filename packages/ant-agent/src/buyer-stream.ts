@@ -3,6 +3,7 @@
  * tool calls.
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import type { ProviderStreamCallbacks } from '@antseed/node';
 import {
   RESPONSES_END_STATUS,
@@ -17,7 +18,7 @@ import {
 } from './sse-parser.js';
 import {
   isInternalToolName,
-  isStoredResponse,
+  readStoreSetting,
   reasonWithoutCalls,
   restoreBuyerRequest,
   stripInternalToolCalls,
@@ -77,7 +78,8 @@ const START_TYPES = new Set(['message_start', 'response.created', 'response.queu
 /** A line that says something: neither blank nor a comment. */
 const CONTENT_LINE = /^[ \t]*[^:\s]/m;
 const SSE_FIELD = /^(?:data|event|id|retry)(?=:|$)/m;
-const JSON_OR_HTML_START = /^\s*[{[<]/;
+/** Not the name of an unknown field, such as `<trace>: 1`. */
+const JSON_OR_HTML_START = /^\s*[{[<](?![^\s"]*[>}\]]:)/;
 
 /**
  * Whether an answer is a plain body rather than an SSE stream, or undefined while its events
@@ -100,6 +102,11 @@ const PART_TEXT_FIELD = new Map<unknown, 'text' | 'refusal'>([
 /** An item of a Responses API output, of which any field may be missing. */
 interface OutputItem extends Record<string, unknown> {
   content?: unknown;
+}
+
+/** Whether two finished items with different IDs hold the same. Some providers give an item a new ID at the end. */
+function haveSameContent(a: OutputItem, b: OutputItem): boolean {
+  return isDeepStrictEqual({ ...a, id: undefined, status: undefined }, { ...b, id: undefined, status: undefined });
 }
 
 /** The type of the content part that a Responses event is about, if it is about one. */
@@ -138,8 +145,8 @@ export interface BuyerStreamRound {
  *
  * Upstream counts blocks, calls and output items from zero in each round, so the buyer gets
  * indexes of its own. A Responses stream also keeps the first response ID, goes on counting
- * its events, and ends with the output of all rounds. A stored response ends with its own
- * ID instead, because upstream keeps the answer only under the ID of the last round.
+ * its events, and ends with the output of all rounds. A response that is stored, or may be,
+ * ends with its own ID instead: upstream keeps the answer only under the ID of the last round.
  *
  * Clients of a Responses stream can only add text to an item and a content part that were
  * announced, so the buyer gets those announcements even if upstream left them out.
@@ -149,7 +156,8 @@ export function createBuyerStreamForwarder(
   onResponseChunk: ProviderStreamCallbacks['onResponseChunk'],
 ): () => BuyerStreamRound {
   const startsSent = new Set<string>();
-  let nextIndex = 0;
+  /** The next buyer-facing index, by Chat Completions choice. The other formats have no choices and use 0. */
+  const nextIndexes = new Map<number, number>();
   let roundCount = 0;
   let firstResponseId: string | undefined;
   let lastSequence = -1;
@@ -159,11 +167,11 @@ export function createBuyerStreamForwarder(
   return () => {
     const isFirstRound = roundCount++ === 0;
     const eventBuffer = createSseEventBuffer();
-    /** Buyer-facing index by upstream index; undefined for an internal call. */
+    /** Buyer-facing index by upstream index, or by `callKey`; undefined for an internal call. */
     const indexes = new Map<unknown, number | undefined>();
     const upstreamIndexById = new Map<unknown, unknown>();
-    /** The types of the streamed Responses items, by upstream index. */
-    const itemTypes = new Map<unknown, unknown>();
+    /** The last that was streamed of each Responses item, by upstream index. */
+    const streamedItems = new Map<unknown, { item: OutputItem; isDone: boolean }>();
     /** The upstream indexes of the Responses items that the buyer was told of. */
     const announced = new Set<unknown>();
     /** The types of the events that the buyer got about each content part of a Responses item. */
@@ -172,32 +180,42 @@ export function createBuyerStreamForwarder(
     const heldEvents: DecodedSseEvent[] = [];
     let hasData = false;
     let isPlainBody: boolean | undefined;
-    let hasInternalCall = false;
-    let hasBuyerCall = false;
+    /** The Chat Completions choices, or 0 in other formats, that made an internal call and one of the buyer's. */
+    const internalCallers = new Set<number>();
+    const buyerCallers = new Set<number>();
     let hasAgentRequest = false;
     /** Whether upstream sent events about a Responses item before it announced the item. */
     let hasUnannouncedItem = false;
 
-    const buyerIndex = (index: unknown): number | undefined => {
-      if (!indexes.has(index)) indexes.set(index, nextIndex++);
+    const buyerIndex = (index: unknown, choice = 0): number | undefined => {
+      if (!indexes.has(index)) {
+        const next = nextIndexes.get(choice) ?? 0;
+        indexes.set(index, next);
+        nextIndexes.set(choice, next + 1);
+      }
       return indexes.get(index);
     };
 
+    /** Each choice of a Chat Completions chunk numbers its calls from zero. */
+    const callKey = (choice: number, call: number): string => `${choice}/${call}`;
+
     /** The upstream index of the item that a Responses event is about, or its ID if it has none. */
-    const upstreamItemIndex = ({ output_index: index, item_id: itemId, item }: Record<string, unknown>): unknown => {
+    const upstreamItemIndex = (
+      { type, output_index: index, item_id: itemId, item }: Record<string, unknown>,
+    ): unknown => {
       const id = (item as OutputItem | undefined)?.id ?? itemId;
       const known = index ?? upstreamIndexById.get(id) ?? id;
       if (id) upstreamIndexById.set(id, known);
-      if (item) itemTypes.set(known, (item as OutputItem).type);
+      if (item) streamedItems.set(known, { item: item as OutputItem, isDone: type === 'response.output_item.done' });
       return known;
     };
 
-    const noteCall = (name: unknown, index: unknown): void => {
+    const noteCall = (name: unknown, index: unknown, choice = 0): void => {
       if (isInternalToolName(name)) {
-        hasInternalCall = true;
+        internalCallers.add(choice);
         indexes.set(index, undefined);
       } else if (name) {
-        hasBuyerCall = true;
+        buyerCallers.add(choice);
       }
     };
 
@@ -215,17 +233,20 @@ export function createBuyerStreamForwarder(
         if (!item) return [];
         const streamedIndex = upstreamIndexById.get(item.id);
         if (streamedIndex !== undefined) return [[streamedIndex, item]];
-        const isOtherItem = streamedIndexes.has(position)
-          || (itemTypes.has(position) && itemTypes.get(position) !== item.type);
+        const streamed = streamedItems.get(position);
+        const isOtherItem = streamedIndexes.has(position) || (streamed !== undefined && (streamed.item.type !== item.type
+          || (streamed.isDone && !!item.id && !!streamed.item.id && !haveSameContent(streamed.item, item))));
         return [[isOtherItem ? item : position, item]];
       });
     };
 
     /** Note the tool calls that an event starts, or holds in a whole response. */
-    const noteCalls = ({ type, payload, chat }: DecodedSseEvent): void => {
+    const noteCalls = ({ type, payload, choices }: DecodedSseEvent): void => {
       if (!payload) return;
-      if (chat) {
-        for (const call of chat.toolCalls) noteCall(call.function?.name, call.index);
+      if (choices) {
+        for (const { index, toolCalls } of choices) {
+          for (const call of toolCalls) noteCall(call.function?.name, callKey(index, call.index), index);
+        }
       } else if (format === 'anthropic') {
         const block = payload.content_block as { type?: string; name?: unknown } | undefined;
         if (type === 'content_block_start' && block?.type === 'tool_use') noteCall(block.name, payload.index);
@@ -239,35 +260,35 @@ export function createBuyerStreamForwarder(
     };
 
     /** The reason to stop, which must not speak of tool calls that the buyer cannot see. */
-    const visibleReason = <T>(reason: T): T | string =>
-      (hasInternalCall && !hasBuyerCall ? reasonWithoutCalls(reason) : reason);
+    const visibleReason = <T>(reason: T, choice = 0): T | string =>
+      (internalCallers.has(choice) && !buyerCallers.has(choice) ? reasonWithoutCalls(reason) : reason);
 
     /** Whether the buyer's last event lists other items than upstream's, so each must have been streamed. */
-    const rewritesOutput = (): boolean => hasInternalCall || !isFirstRound || !!isPlainBody;
+    const rewritesOutput = (): boolean => internalCallers.size > 0 || !isFirstRound || !!isPlainBody;
 
     // Each of these gives what the buyer may see of an event, or undefined when nothing is left.
 
-    const toBuyerChatEvent = (
-      { raw, payload, chat }: DecodedSseEvent, finishReason = visibleReason(chat?.choice?.finish_reason),
-    ): string | undefined => {
-      if (!payload || !chat?.choice) return raw;
-      const { choice, toolCalls } = chat;
-      let changed = finishReason !== choice.finish_reason;
-      const visibleCalls: typeof toolCalls = [];
-      for (const call of toolCalls) {
-        const index = buyerIndex(call.index);
-        if (index !== call.index) changed = true;
-        if (index !== undefined) visibleCalls.push({ ...call, index });
-      }
-      if (!changed) return raw;
+    /** Without `keepsEnd` the event does not say that the answer ends. */
+    const toBuyerChatEvent = ({ raw, payload, choices = [] }: DecodedSseEvent, keepsEnd = true): string | undefined => {
+      let changed = false;
+      const visibleChoices = choices.flatMap(({ index: choiceIndex, choice, toolCalls }) => {
+        const finishReason = keepsEnd ? visibleReason(choice.finish_reason, choiceIndex) : null;
+        const visibleCalls = toolCalls.flatMap((call) => {
+          const index = buyerIndex(callKey(choiceIndex, call.index), choiceIndex);
+          return index === undefined ? [] : [{ ...call, index }];
+        });
+        const keepsCalls = visibleCalls.length === toolCalls.length
+          && visibleCalls.every(({ index }, position) => index === toolCalls[position]!.index);
+        if (keepsCalls && finishReason === choice.finish_reason) return [choice];
 
-      const { tool_calls: _toolCalls, ...delta } = choice.delta ?? {};
-      if (visibleCalls.length > 0) delta.tool_calls = visibleCalls;
-      else if (Object.keys(delta).length === 0 && !finishReason) return undefined;
-      const [, ...otherChoices] = payload.choices as unknown[];
-      return rewriteSseData(raw, {
-        ...payload, choices: [{ ...choice, delta, finish_reason: finishReason }, ...otherChoices],
+        changed = true;
+        const { tool_calls: _toolCalls, ...delta } = choice.delta ?? {};
+        if (visibleCalls.length > 0) delta.tool_calls = visibleCalls;
+        else if (Object.keys(delta).length === 0 && !finishReason) return [];
+        return [{ ...choice, delta, finish_reason: finishReason }];
       });
+      if (!changed) return raw;
+      return visibleChoices.length > 0 ? rewriteSseData(raw, { ...payload, choices: visibleChoices }) : undefined;
     };
 
     const toBuyerAnthropicEvent = (raw: string, type: string, payload: Record<string, unknown>): string | undefined => {
@@ -317,7 +338,7 @@ export function createBuyerStreamForwarder(
         }
         if (typeof upstream.id === 'string') {
           firstResponseId ??= upstream.id;
-          const keepsOwnId = isEnd && isStoredResponse(upstream, buyerBody.store === true);
+          const keepsOwnId = isEnd && readStoreSetting(upstream, buyerBody) !== false;
           if (upstream.id !== firstResponseId && !keepsOwnId) response = { ...response, id: firstResponseId };
         }
         const restored = restoreBuyerRequest(response, buyerBody);
@@ -375,15 +396,30 @@ export function createBuyerStreamForwarder(
         const item = { id: payload.item_id, ...kind, status: 'in_progress', content: [] };
         sendNew({ type: 'response.output_item.added', output_index: index, item });
       }
+      if (event.type === 'response.content_part.added') return !partEvents.has(partKey(buyerIndex(index), payload));
       const field = PART_TEXT_FIELD.get(partType);
-      const isOpen = partEvents.has(partKey(buyerIndex(index), payload));
-      if (event.type === 'response.content_part.added') return !isOpen;
-      if (field && !isOpen) {
-        const { item_id, content_index = 0 } = payload;
-        const part = { type: partType, [field]: '' };
-        sendNew({ type: 'response.content_part.added', item_id, output_index: index, content_index, part });
+      if (field) {
+        const { item_id, content_index = 0, part = { type: partType, [field]: payload[field] ?? '' } } = payload;
+        sendPartEvents({ item_id, output_index: index, content_index }, part as Record<string, unknown>, event.type);
       }
       return true;
+    };
+
+    /** Send the events of a Responses content part that the buyer did not get, or only those that come before `end`. */
+    const sendPartEvents = (place: Record<string, unknown>, part: Record<string, unknown>, end?: string): void => {
+      const field = PART_TEXT_FIELD.get(part.type);
+      const sent = partEvents.get(partKey(buyerIndex(place.output_index), place));
+      if (!field || sent?.has('response.content_part.done')) return;
+      const text = part[field];
+      for (const event of [
+        { type: 'response.content_part.added', ...place, part: { ...part, [field]: '' } },
+        { type: `response.${part.type as string}.delta`, ...place, delta: text },
+        { type: `response.${part.type as string}.done`, ...place, [field]: text },
+        { type: 'response.content_part.done', ...place, part },
+      ]) {
+        if (event.type === end) return;
+        if (!sent?.has(event.type) && (text || !('delta' in event))) sendNew(event);
+      }
     };
 
     /**
@@ -399,17 +435,7 @@ export function createBuyerStreamForwarder(
         sendNew({ type: 'response.output_item.added', output_index: index, item: { ...item, status: 'in_progress', ...content } });
       }
       for (const [content_index, part] of parts.entries()) {
-        const field = PART_TEXT_FIELD.get(part?.type);
-        const text = field && part?.[field];
-        if (!text) continue;
-        const place = { item_id: item?.id, output_index: index, content_index };
-        const sent = partEvents.get(partKey(buyerIndex(index), place));
-        for (const event of [
-          { type: 'response.content_part.added', ...place, part: { ...part, [field]: '' } },
-          { type: `response.${part.type as string}.delta`, ...place, delta: text },
-          { type: `response.${part.type as string}.done`, ...place, [field]: text },
-          { type: 'response.content_part.done', ...place, part },
-        ]) if (!sent?.has(event.type)) sendNew(event);
+        if (part) sendPartEvents({ item_id: item?.id, output_index: index, content_index }, part);
       }
     };
 
@@ -427,7 +453,7 @@ export function createBuyerStreamForwarder(
     const forwardEvent = (raw: string): void => {
       const event = decodeSseEvent(raw, format);
       noteCalls(event);
-      if (heldEvents.length > 0 || (hasInternalCall && readEnding(event, format) === 'finished')) heldEvents.push(event);
+      if (heldEvents.length > 0 || (internalCallers.size > 0 && readEnding(event, format) === 'finished')) heldEvents.push(event);
       else sendEvent(event);
     };
 
@@ -446,14 +472,14 @@ export function createBuyerStreamForwarder(
         eventBuffer.push(data).forEach(forward);
       },
       hasData: () => hasData,
-      hidesData: () => hasInternalCall || hasAgentRequest,
+      hidesData: () => internalCallers.size > 0 || hasAgentRequest,
       join: () => {
         eventBuffer.flush().forEach(forward);
         const [end] = heldEvents;
         if (!end?.payload) return;
         if (format === 'openai-responses') sendMissingItems(end.payload);
         // The chunk that ends the round may also hold text. Send it without the end.
-        else if (end.chat?.choice?.delta?.content) send(toBuyerChatEvent(end, null));
+        else if (end.choices?.[0]?.choice.delta?.content) send(toBuyerChatEvent(end, false));
       },
       finish: () => {
         eventBuffer.flush().forEach(forward);

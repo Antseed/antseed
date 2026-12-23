@@ -24,8 +24,8 @@ export interface DecodedSseEvent {
   type: string;
   /** The JSON object in the event's data, if it holds one. */
   payload: Record<string, unknown> | undefined;
-  /** What a Chat Completions payload says of its first choice. */
-  chat?: ChatDelta;
+  /** The choices of a Chat Completions payload. */
+  choices?: ChatChoiceDelta[];
 }
 
 /**
@@ -57,7 +57,7 @@ export function decodeSseEvent(raw: string, format: RequestFormat): DecodedSseEv
   } catch { /* not JSON */ }
 
   if (!type && typeof payload?.type === 'string') type = payload.type;
-  return { raw, type, payload, chat: format === 'openai' && payload ? readChatDelta(payload) : undefined };
+  return { raw, type, payload, choices: format === 'openai' && payload ? readChatChoices(payload) : undefined };
 }
 
 /** Write one SSE event that is named after its payload's type. */
@@ -83,23 +83,22 @@ interface ChatToolDelta {
   function?: { name?: string; arguments?: string };
 }
 
-interface ChatDelta {
-  choice: { delta?: Record<string, unknown>; finish_reason?: string | null } | undefined;
+interface ChatChoiceDelta {
+  index: number;
+  choice: { delta?: Record<string, unknown>; finish_reason?: string | null };
   toolCalls: ChatToolDelta[];
 }
 
 /**
- * Read the first choice of a Chat Completions chunk and the tool calls in its delta. A call
- * that comes without an index, as some providers send them, gets its place in the list.
+ * Read the choices of a Chat Completions chunk and the tool calls in their deltas. A choice or
+ * call that comes without an index, as some providers send them, gets its place in the list.
  */
-function readChatDelta(payload: Record<string, unknown>): ChatDelta {
-  const choice = (Array.isArray(payload.choices) ? payload.choices[0] : undefined) as ChatDelta['choice'];
-  const calls = choice?.delta?.tool_calls;
-  if (!Array.isArray(calls)) return { choice, toolCalls: [] };
-  const toolCalls = (calls as (Partial<ChatToolDelta> | null)[]).map((call, position) => ({
-    ...call, index: typeof call?.index === 'number' ? call.index : position,
-  }));
-  return { choice, toolCalls };
+function readChatChoices(payload: Record<string, unknown>): ChatChoiceDelta[] {
+  const withIndex = <T extends object>(list: unknown): (T & { index: number })[] =>
+    (Array.isArray(list) ? list as (Partial<T & { index: number }> | null)[] : []).map((entry, position) =>
+      ({ ...entry, index: typeof entry?.index === 'number' ? entry.index : position }) as T & { index: number });
+  return withIndex<ChatChoiceDelta['choice']>(payload.choices)
+    .map(choice => ({ index: choice.index, choice, toolCalls: withIndex<ChatToolDelta>(choice.delta?.tool_calls) }));
 }
 
 /** The events that end a Responses stream with the whole response, and the status each stands for. */
@@ -122,12 +121,12 @@ export function unwrapResponsesEnvelope(payload: Record<string, unknown>): Recor
  * stream may stop at its stop reason, so either of the two events ends those formats. A
  * Responses stream ends only with the event that carries the whole response.
  */
-export function readEnding({ raw, type, payload, chat }: DecodedSseEvent, format: RequestFormat): 'finished' | 'failed' | undefined {
+export function readEnding({ raw, type, payload, choices }: DecodedSseEvent, format: RequestFormat): 'finished' | 'failed' | undefined {
   if (format === 'openai-responses' && payload && RESPONSES_END_STATUS.has(type)) return 'finished';
   if (type === 'error' || payload?.type === 'error' || payload?.error) return 'failed';
   let isFinished = false;
   if (format === 'openai') {
-    isFinished = payload ? !!chat?.choice?.finish_reason : /^data: ?\[DONE\]$/m.test(raw);
+    isFinished = payload ? !!choices?.some(({ choice }) => choice.finish_reason) : /^data: ?\[DONE\]$/m.test(raw);
   } else if (format === 'anthropic' && payload) {
     isFinished = type === 'message_stop'
       || (type === 'message_delta' && !!(payload.delta as { stop_reason?: unknown } | undefined)?.stop_reason);
@@ -145,59 +144,48 @@ export function readEnding({ raw, type, payload, chat }: DecodedSseEvent, format
 function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unknown> {
   let id = '';
   let model = '';
-  let content = '';
-  let finishReason = '';
-  const toolCalls: {
-    id: string;
-    type: string;
-    function: { name: string; arguments: string };
-  }[] = [];
+  interface ToolCall { id: string; type: string; function: { name: string; arguments: string } }
+  const emptyChoice = () => ({ content: '', finishReason: '', toolCalls: [] as ToolCall[] });
+  const parsed = [emptyChoice()];
 
-  for (const { payload: chunk, chat } of events) {
+  for (const { payload: chunk, choices = [] } of events) {
     if (!chunk) continue;
 
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
 
-    const choice = chat?.choice;
-    if (!choice) continue;
+    for (const { index, choice, toolCalls: deltas } of choices) {
+      const target = parsed[index] ??= emptyChoice();
+      if (choice.finish_reason) target.finishReason = choice.finish_reason;
+      if (typeof choice.delta?.content === 'string') target.content += choice.delta.content;
 
-    if (choice.finish_reason) finishReason = choice.finish_reason;
-    const delta = choice.delta;
-    if (!delta) continue;
-
-    if (typeof delta.content === 'string') content += delta.content;
-
-    for (const tc of chat.toolCalls) {
-      // Some providers repeat the ID in every piece of a call.
-      if (tc.id && tc.id !== toolCalls[tc.index]?.id) {
-        toolCalls[tc.index] = {
-          id: tc.id,
-          type: tc.type ?? 'function',
-          function: {
-            name: tc.function?.name ?? '',
-            arguments: tc.function?.arguments ?? '',
-          },
-        };
-      } else if (tc.function?.arguments && toolCalls[tc.index] != null) {
-        toolCalls[tc.index]!.function.arguments += tc.function.arguments;
+      const { toolCalls } = target;
+      for (const tc of deltas) {
+        // Some providers repeat the ID in every piece of a call.
+        if (tc.id && tc.id !== toolCalls[tc.index]?.id) {
+          toolCalls[tc.index] = {
+            id: tc.id,
+            type: tc.type ?? 'function',
+            function: {
+              name: tc.function?.name ?? '',
+              arguments: tc.function?.arguments ?? '',
+            },
+          };
+        } else if (tc.function?.arguments && toolCalls[tc.index] != null) {
+          toolCalls[tc.index]!.function.arguments += tc.function.arguments;
+        }
       }
     }
   }
 
-  const message: Record<string, unknown> = { role: 'assistant' };
-  if (toolCalls.length > 0) {
-    message.content = content || null;
-    message.tool_calls = toolCalls.filter(Boolean);
-  } else {
-    message.content = content;
-  }
-
-  return {
-    id,
-    model,
-    choices: [{ index: 0, message, finish_reason: finishReason }],
-  };
+  const choices = parsed.map(({ content, finishReason, toolCalls }, index) => ({
+    index,
+    message: toolCalls.length > 0
+      ? { role: 'assistant', content: content || null, tool_calls: toolCalls.filter(Boolean) }
+      : { role: 'assistant', content },
+    finish_reason: finishReason,
+  }));
+  return { id, model, choices: choices.filter(Boolean) };
 }
 
 /** Append a streamed string fragment to a block field, ignoring non-string values. */
@@ -336,6 +324,10 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: Stre
       // If the end event has output, use it directly. Some providers leave
       // it empty after sending the items one by one.
       if (endStatus && Array.isArray(response.output) && response.output.length > 0) {
+        const items = response.output as (Record<string, unknown> | null)[];
+        const isListed = (call: Record<string, unknown>): boolean => items.some(item =>
+          (!!item?.id && item.id === call.id) || (!!item?.call_id && item.call_id === call.call_id));
+        stream.hasOpenCall = [...builders.values()].some(item => isResponsesCall(item) && !isListed(item));
         return { ...response, status };
       }
     } else if (event === 'response.output_item.added') {
@@ -404,13 +396,12 @@ export interface ParsedResponse {
  * Parse raw SSE bytes into a structured response object.
  */
 export function parseSSEResponse(sseBytes: Uint8Array, format: RequestFormat): ParsedResponse {
-  // SSE lines may end in CRLF, LF or CR; normalize so a blank line is always two LFs.
-  const text = decoder.decode(sseBytes).replace(/\r\n?/g, '\n');
+  const text = decoder.decode(sseBytes);
 
   // If the body looks like plain JSON (no SSE markers), parse it directly.
   // This handles cases where the provider returns a non-streaming response
   // from a streaming endpoint (e.g. error responses, or testing mocks).
-  if (!/(?:^|\n)(?:data|event):/.test(text)) {
+  if (!/(?:^|[\r\n])(?:data|event):/.test(text)) {
     try {
       return { response: JSON.parse(text) as Record<string, unknown>, isComplete: true };
     } catch {
