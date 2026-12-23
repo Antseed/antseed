@@ -129,7 +129,9 @@ export class TeeVerification {
         const verdict = settledEntry(other.state.data as Entry | undefined)
         return verdict !== undefined && isPass(verdict) !== isPass(settled) && verdict.checkedAt > settled.checkedAt
       })
-    const reusable = !overtaken || rejection?.rechecked === true
+    // A display check does not reuse a pass while the seller has no verdict to show: it is there to bring one.
+    const nothingShown = requireSellerNode && !rejection && !this.records.get(peer.peerId)?.verdict
+    const reusable = (!overtaken || rejection?.rechecked === true) && !nothingShown
     if (!pending && !force && reusable && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
     if (!pending && this.activeChecks >= 8) {
       return { ok: !policy.require, verified: false, transient: true, code: 'busy', reason: 'Verification busy; retry shortly' }

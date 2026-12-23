@@ -658,22 +658,48 @@ test('a dropped pass brings back no older verdict: not a pass, not a rejection, 
     others.forEach((other) => other.finish(pass));
     await Promise.all(running);
 
-    // The default identity's own pass still counts for its own checks, without showing again.
+    // The default identity's own pass still counts for its own requests, without showing again.
     if (force) assert.equal((await service.verify(peer, strict, mustNotRun)).ok, true);
-    assert.equal((await service.verifyForDisplay(peer, mustNotRun)).ok, true);
     assertNothing('after the default identity reused its pass');
 
+    // A display check runs although that pass is in date, and replaces it.
     now += 1_000;
-    if (name === 'pending') {
-      recheck.finish(await passWith('C')());
-      await dropped;
-    } else await team(passWith('C'));
+    let runs = 0;
+    const timeOutAgain = () => { runs += 1; return timeOut(); };
+    assert.equal((await service.verifyForDisplay(peer, timeOutAgain)).ok, false);
+    assert.equal(runs, 1, `${name}: the display check runs`);
+    assertNothing('after a display check that timed out');
+    assert.equal((await service.verify(peer, strict, timeOutAgain)).ok, false);
+    assert.equal(runs, 2, `${name}: the next request of the default identity checks again`);
+    assertNothing('after that request');
+
+    now += 1_000;
+    await service.verifyForDisplay(peer, passWith('C'));
     assert.equal(shown(service), 'C', `${name}: a new pass shows`);
+    assert.equal((await service.verifyForDisplay(peer, mustNotRun)).ok, true, 'and is reused');
+    if (name === 'pending') {
+      recheck.finish(await passWith('B')());
+      await dropped;
+      assert.equal(shown(service), 'C', 'the recheck started before it');
+    }
     now += 1_000;
     await service.verify(peer, strict, async () => ({ ok: false, verified: false, reason: 'new build' }), false, 'fourth');
     assert.deepEqual([shown(service), service.teeFailure(peer)], ['rejected: new build', 'new build'], `${name}: a rejection after it still blocks`);
     service.close();
   }
+});
+
+test('a display check with nothing to show still keeps the backoff of the default identity\'s own rejection', async () => {
+  let now = 1_000;
+  const service = new TeeVerification(strict, () => now);
+  await service.verifyForDisplay(peer, failAttestation);
+  now += 1_000;
+  await service.verify(peer, strict, passWith('B'), false, 'team');
+  await service.verify(peer, strict, timeOut, true, 'team');
+  assert.equal(shown(service), 'nothing');
+  assert.equal((await service.verifyForDisplay(peer, mustNotRun)).ok, false);
+  assert.equal(shown(service), 'nothing');
+  service.close();
 });
 
 test('a check of the default identity never hides a newer verdict of another one', async () => {
