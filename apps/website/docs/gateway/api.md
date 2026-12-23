@@ -352,13 +352,14 @@ The flow is standard x402 v2:
 
 If a paid request fails, the client sends it again with the same `PAYMENT-SIGNATURE`. A `400`, `413` or `422` usually says what to change in it first. One payment buys up to five tries, also after a restart of the gateway, until you change the price. x402 client libraries sign a new payment for every call, so the client has to keep the header itself.
 
-After the last try, or once a payment has bought a complete answer, even an empty one, the client gets a `402` with `duplicate_settlement`.
+After the last try, or once a payment has bought a complete answer, even an empty one, the client gets a `402` with `duplicate_settlement`. The gateway keeps no answers: one that is lost on its way to the client can't be sent again.
 
 The gateway can't refund a payment: a client left without an answer has to ask you. It names the `transaction` from its `PAYMENT-RESPONSE` header or, if it never got one, its party ID and the time. Before you refund it:
 
 1. Check that the transfer is in your wallet.
 2. Look for the transaction in the gateway's log. Each paid try has a `gateway sold a request` line with the payer and the request's tag. It was answered only if the request log shows status `200` for that tag and the gateway's log has no `gateway did not answer a sold request` line for it.
-3. If no try was answered, have the client send its request again with the same `PAYMENT-SIGNATURE`. It may still get an answer, even without a line in the log, because the facilitator's reply can get lost. If it doesn't, refund the payment: after a `402` it can't buy an answer any more, after another error it still might.
+3. If no try was answered, fix what the log says is wrong, and have the client send the same request again with the same `PAYMENT-SIGNATURE`. It may get its answer even if the log has no line for the payment, because the facilitator's reply can get lost.
+4. Refund the payment once that request gets a `402` with `duplicate_settlement` or `invalid_exact_canton_payment_already_settled`, or the log says `a payment sent before is refused now`. Until then, the payment can still buy an answer.
 
 ## Advanced: buyer identities {#buyer-identities}
 
