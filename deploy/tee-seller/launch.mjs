@@ -132,7 +132,9 @@ if (process.env.ANTSEED_IDENTITY_HEX && !process.env.ANTSEED_VERIFIER_SIGNING_KE
 
 if (keeper && !keeper.valid()) fail('the state lease lapsed before the seller started')
 // The seller runs as a child so its state can be saved once more after it has shut down cleanly.
-seller = spawn(process.execPath, [CLI, '--config', configPath, '--data-dir', DATA_DIR, ...process.argv.slice(2)], { stdio: 'inherit' })
+// It stops without a drain: one that lost its lease must not serve on, and any other needs the time for that last save.
+// Last, so no argument before it overrides it.
+seller = spawn(process.execPath, [CLI, '--config', configPath, '--data-dir', DATA_DIR, ...process.argv.slice(2), '--shutdown-drain-timeout-ms', '0'], { stdio: 'inherit' })
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => seller.kill(signal))
 
 /** Stop serving without saving: another instance owns the state now. */
