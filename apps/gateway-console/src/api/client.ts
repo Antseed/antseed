@@ -162,6 +162,8 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       update: (memberId: string, input: Partial<MemberInput>, options?: SaveOptions) => patch<Member>(`/members/${id(memberId)}`, withConfirm(input, options)),
       disable: (memberId: string) => post<Member>(`/members/${id(memberId)}/disable`),
       enable: (memberId: string) => post<Member>(`/members/${id(memberId)}/enable`),
+      resendInvite: (memberId: string) => post<Invite>(`/members/${id(memberId)}/invite`),
+      remove: (memberId: string) => del(`/members/${id(memberId)}`),
       removeCredential: (memberId: string, credentialId: string) => del(`/members/${id(memberId)}/credentials/${id(credentialId)}`),
     },
     invites: {
