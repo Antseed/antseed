@@ -1,14 +1,15 @@
 import {
-  DEFAULT_INVITE_HOURS,
-  MAX_INVITE_HOURS,
   ORG_ROLES,
   WORKSPACE_ROLES,
   cancelInvite,
   disableMember,
   enableMember,
   inviteMember,
+  parseInviteHours,
+  removeUnjoinedMember,
   requireMemberRecord,
   requireOpenInvite,
+  resendInvite,
   updateMember,
 } from '../../services/members.js'
 import type { MemberRecord } from '../../store.js'
@@ -94,8 +95,7 @@ export function registerOrgRoutes(router: ConsoleRouter, deps: ConsoleDeps): voi
       if (!store.getWorkspace(workspaceId)) throw notFound(`Workspace ${workspaceId}`)
       return { workspaceId, role }
     })
-    const hours = input['expiresInHours'] ?? DEFAULT_INVITE_HOURS
-    if (typeof hours !== 'number' || !(hours > 0) || hours > MAX_INVITE_HOURS) throw badRequest(`expiresInHours must be between 1 and ${MAX_INVITE_HOURS}`)
+    const hours = parseInviteHours(input['expiresInHours'])
 
     if (isOrgAdmin(store, principal)) {
       if (orgRole === 'owner' && !callerIsOwner(deps, principal)) throw new ConsoleError(403, 'forbidden', 'Only an owner can invite an owner')
@@ -167,11 +167,32 @@ export function registerOrgRoutes(router: ConsoleRouter, deps: ConsoleDeps): voi
     return memberDto(deps, updated)
   })
 
+  router.add('POST', '/members/:id/invite', async (request) => {
+    const { principal, params, body, headers } = request
+    const target = requireMemberRecord(deps, params['id']!)
+    assertMayManage(deps, principal, target)
+    const input = asObject(body)
+    const { invite, token } = resendInvite(deps, requestActor(deps, request), target.id, {
+      expiresInHours: parseInviteHours(input['expiresInHours']),
+      createdBy: principal?.kind === 'member' ? principal.memberId : null,
+    }, deps.memberCredentials)
+    return respond(201, inviteDto(invite, consoleUrl(deps, headers.host, `/invite#${token}`)))
+  })
+
+  router.add('DELETE', '/members/:id', async (request) => {
+    const { principal, params } = request
+    const target = requireMemberRecord(deps, params['id']!)
+    assertMayManage(deps, principal, target)
+    if (principal?.kind === 'member' && principal.memberId === target.id) throw new ConsoleError(409, 'cannot_remove_self', 'You cannot remove yourself')
+    removeUnjoinedMember(deps, requestActor(deps, request), target.id, deps.memberCredentials)
+    return respond(204)
+  })
+
   router.add('POST', '/members/:id/enable', async (request) => {
     const { principal, params } = request
     const target = requireMemberRecord(deps, params['id']!)
     assertMayManage(deps, principal, target)
-    const updated = enableMember(deps, requestActor(deps, request), target.id)
+    const updated = enableMember(deps, requestActor(deps, request), target.id, deps.memberCredentials)
     return memberDto(deps, updated)
   })
 }

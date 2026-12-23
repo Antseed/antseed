@@ -13,16 +13,22 @@
  * - `POST /graphql` — the indexer's tables (networkSnapshot, epochMetrics, …); the REST routes above cover what the site shows.
  *
  * Elsewhere, for what Antscan does not carry:
+ * - AntSeedStats `GET /api/v1/models?limit=1`: `data.total`, the models on sale now, each counted once however many sellers offer it
+ *   (Antscan's `uniqueServices` counts every spelling of an id). About 2 KB, so the first screen can read it; `limit` only trims the
+ *   list that comes with the total.
  * - OpenRouter `GET /api/v1/models` — makers' list prices (`pricing.prompt`, USD per token), for the text savings.
  * - Base `eth_call` balanceOf(0x…dEaD) on the ANTS token — burned ANTS; Antscan indexes no burns.
  */
 
 export const ANTSCAN = 'https://antscan.co';
 
+const ANTSEEDSTATS = 'https://antseedstats.com';
+
 export const ENDPOINTS = {
   totals: `${ANTSCAN}/api/totals`,
   marketplace: `${ANTSCAN}/api/marketplace?limit=5000`,
   emissions: `${ANTSCAN}/api/emissions`,
+  modelCount: `${ANTSEEDSTATS}/api/v1/models?limit=1`,
   listPrices: 'https://openrouter.ai/api/v1/models',
   baseRpc: 'https://mainnet.base.org',
 } as const;
@@ -65,6 +71,10 @@ export type EmissionsResponse = {
   mintedSupply: string;
   maxSupply: string;
   epochProgress: {startedAt: string; endsAt: string};
+};
+
+export type ModelCountResponse = {
+  data: {total: number};
 };
 
 export type ListPricesResponse = {

@@ -9,7 +9,7 @@ import type { PeerInfo, SerializedHttpRequest, UnitBillingComponentV1 } from '@a
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
-import { resolvePeerRoutePlan } from './routing.js'
+import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection } from './route-selection.js'
 import {
@@ -629,7 +629,7 @@ test('no policy, or one that changes nothing, routes like main; unknown models g
   const expected = { type: 'model_not_found', code: 'model_not_found', message: 'No policy-allowed peer currently serves model "qwen3-coder".', param: 'model' }
   for (const headers of [{}, { [GATEWAY_CONTROL_HEADER]: SECRET }, withPolicy({}), withPolicy({ sort: 'balanced', preferFreePeers: false, requireVerified: false, requireTee: false })]) {
     const res = await chat(h, headers, 'qwen3-coder')
-    assert.equal(res.status, 502)
+    assert.equal(res.status, 404)
     assert.deepEqual(((await res.json()) as any).error, expected)
   }
   for (const headers of [{}, withPolicy({ sort: 'balanced', preferFreePeers: false })]) {
@@ -705,11 +705,49 @@ test('once the first discovery ends, or after two minutes, unknown models get mo
   const h = await startHarness(t, [cheap])
   startDiscovery(h)
   ;(h.proxy as any)._initialDiscoveryPending = false
-  assert.equal((await chat(h, {}, 'qwen3-coder')).status, 502)
+  assert.equal((await chat(h, {}, 'qwen3-coder')).status, 404)
   startDiscovery(h, { startedAgoMs: 121_000 })
   const res = await chat(h, {}, 'qwen3-coder')
-  assert.equal(res.status, 502)
+  assert.equal(res.status, 404)
   assert.equal(((await res.json()) as any).error.code, 'model_not_found')
+})
+
+test('a model no known seller lists gets 404 at once; a refresh already running is waited for', async (t) => {
+  const h = await startHarness(t, [cheap])
+  delete (h.proxy as any)._getPeers
+  let finishRefresh = (_peers: PeerInfo[]) => {}
+  ;(h.proxy as any)._refreshPeersNow = () =>
+    (h.proxy as any)._peerRefreshPromise ??= new Promise<PeerInfo[]>((resolve) => { finishRefresh = resolve })
+  assert.equal((await chat(h, {}, 'qwen3-coder')).status, 404)
+  assert.ok((h.proxy as any)._peerRefreshPromise)
+  const joined = chat(h, {}, 'qwen3-coder')
+  setTimeout(() => finishRefresh([{ ...cheap, providerServiceApiProtocols: { openai: { services: { 'qwen3-coder': ['openai-chat-completions'] } } } }]), 50)
+  assert.equal((await joined).status, 200)
+})
+
+test('a stale peer cache, a listed model no route fits, or required parameters still wait for a refresh', async (t) => {
+  const services = { openai: { services: { 'qwen3-coder': ['openai-chat-completions' as const] } } }
+  const seller = { ...makePeer('e', { input: 1, output: 1, trust: 90 }), providerServiceApiProtocols: services }
+  const failing = { ...seller, providerServiceHealth: { openai: { services: { 'qwen3-coder': { status: 'failing' as const } } } } }
+  const noProtocol = { ...cheap, providers: ['custom'], providerPricing: { custom: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'qwen3-coder': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } }, providerServiceApiProtocols: undefined }
+  for (const [cached, updatedAtMs, headers, status] of [
+    [cheap, 1, {}, 200],
+    [failing, Date.now(), {}, 200],
+    [noProtocol, Date.now(), {}, 200],
+    [cheap, Date.now(), { [REQUIRED_PARAMETERS_HEADER]: 'tools' }, 422],
+  ] as const) {
+    const h = await startHarness(t, [cached])
+    delete (h.proxy as any)._getPeers
+    ;(h.proxy as any)._cacheLastUpdatedAtMs = updatedAtMs
+    let refreshed = false
+    ;(h.proxy as any)._refreshPeersNow = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      refreshed = true
+      return [seller]
+    }
+    const { status: answered } = await chat(h, headers, 'qwen3-coder')
+    assert.deepEqual([answered, refreshed], [status, true])
+  }
 })
 
 test('while the first discovery runs, a request starts no lookup and keeps to the wait budget with an empty cache', async (t) => {
