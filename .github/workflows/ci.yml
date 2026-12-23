@@ -312,7 +312,7 @@ jobs:
       - *build-tier1
       - *build-tier2
 
-      # The only job that builds the web pages of payments and ants and the gateway console.
+      # The test jobs skip the web pages of payments and ants and the gateway console, so build them here.
       - name: Build tier 3 (payments, ants, gateway console)
         run: pnpm run build:tier3
 
