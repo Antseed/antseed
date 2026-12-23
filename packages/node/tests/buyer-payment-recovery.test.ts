@@ -1191,12 +1191,12 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
     });
 
     it.each([
-      { opener: 'another connection', acknowledged: false, available: 0n, outcome: 'return 402' },
-      { opener: 'another connection', acknowledged: false, available: RESERVE, outcome: 'return existing_channel_still_active' },
-      { opener: 'another connection', acknowledged: true, available: 0n, outcome: 'return 402' },
-      { opener: 'another connection', acknowledged: true, available: RESERVE, outcome: 'return existing_channel_still_active' },
-      { opener: 'its own connection', acknowledged: false, available: 0n, outcome: 'return 402' },
-    ])('leaves a channel that $opener opened during its balance read to the next request, once that connection dropped (acknowledged: $acknowledged, available: $available)', async ({ opener, acknowledged, available, outcome }) => {
+      { opener: 'another connection', acknowledged: false, available: 0n },
+      { opener: 'another connection', acknowledged: false, available: RESERVE },
+      { opener: 'another connection', acknowledged: true, available: 0n },
+      { opener: 'another connection', acknowledged: true, available: RESERVE },
+      { opener: 'its own connection', acknowledged: false, available: 0n },
+    ])('leaves a channel that $opener opened during its balance read to the next request, once that connection dropped (acknowledged: $acknowledged, available: $available)', async ({ opener, acknowledged, available }) => {
       const [before, after] = [sellerConnection(), sellerConnection()];
       before.idle = acknowledged;
       channels.getSession.mockResolvedValue({ ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 });
@@ -1216,7 +1216,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       release();
 
       const active = () => store.getActiveChannelsByBuyer(CHANNEL_ROLE.BUYER, identity.wallet.address).map((channel) => channel.sessionId);
-      expect({ late: await late, active: active(), sent: [...after.reserveAuths(), ...after.spendingAuths()] }).toEqual({ late: outcome, active: [opened], sent: [] });
+      expect({ late: await late, active: active(), sent: [...after.reserveAuths(), ...after.spendingAuths()] }).toEqual({ late: 'return existing_channel_still_active', active: [opened], sent: [] });
 
       // Once the reads catch up, the next request goes on with that channel.
       deposit = RESERVE;
@@ -1374,7 +1374,7 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       });
     });
 
-    it('answers insufficient deposits when the opening it waited for is given up', async () => {
+    it('answers insufficient deposits to the next request when the reserve of the opening it waited for never landed', async () => {
       const [before, after] = [sellerConnection(), sellerConnection()];
       channels.getSession.mockResolvedValue({ ...chainInfo(0n), buyer: ZeroAddress, seller: ZeroAddress, status: 0 });
       let release!: () => void;
@@ -1389,7 +1389,8 @@ describe('buyer recovery of a channel the seller asks to catch up on', () => {
       before.drop(false);
       await opener;
 
-      expect({ waiting: await waiting, sent: after.reserveAuths() }).toEqual({ waiting: 'return 402', sent: [] });
+      expect({ waiting: await waiting, sent: after.reserveAuths() }).toEqual({ waiting: 'return existing_channel_still_active', sent: [] });
+      expect({ next: await outcomeOf(negotiator.handle402(missingSession402(), PEER, after.conn, REQUEST)), sent: after.reserveAuths(), live: manager.getActiveSession(SELLER) }).toEqual({ next: 'return 402', sent: [], live: null });
     });
 
     it('opens nothing over a third connection when its own drops while it waits for an opening', async () => {

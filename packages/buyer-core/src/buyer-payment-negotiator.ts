@@ -1196,7 +1196,7 @@ export class BuyerPaymentNegotiator {
 
     // There was no channel before that read. One that is there now may be what the balance misses.
     await this._openOnce(peer.peerId, conn, true);
-    if (isReplaced() && this._lockedPeers.has(peer.peerId)) return { action: 'retry' };
+    if (isReplaced()) return this._lockedPeers.has(peer.peerId) ? { action: 'retry' } : returnStillActive();
     if (available != null && available <= 0n) {
       return returnPaymentRequired('insufficient_deposits', 'buyer deposits balance is zero');
     }
@@ -1206,7 +1206,6 @@ export class BuyerPaymentNegotiator {
         `buyer available deposits ${available} are below requested reserve ${requestedReserveAmount}`,
       );
     }
-    if (isReplaced()) return returnStillActive();
 
     this._ownPaymentMux(peer.peerId, conn, req.requestId);
     debugLog(`[BuyerNegotiator] Got 402 from ${peer.peerId.slice(0, 12)}... — auto-negotiating payment`);
