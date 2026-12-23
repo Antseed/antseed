@@ -297,7 +297,8 @@ test('route-preview for one API judges a seller by the provider that a request o
     const headers = withPolicy({ maxInputUsdPerMillion: 5 })
     assert.equal((await chat(h, headers)).status, status)
     const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5&protocol=openai-chat-completions`, { headers })
-    const { candidates } = await preview.json() as { candidates: Array<{ eligible: boolean }> }
+    const { protocol, candidates } = await preview.json() as { protocol: string; candidates: Array<{ eligible: boolean }> }
+    assert.equal(protocol, 'openai-chat-completions')
     assert.deepEqual(candidates.map(({ eligible }) => eligible), [status === 200])
     assert.equal((await fetch(`${h.url}/_antseed/route-preview?model=gpt-5&protocol=smtp`, { headers })).status, 400)
   }

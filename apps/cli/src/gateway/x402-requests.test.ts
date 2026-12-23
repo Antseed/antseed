@@ -45,7 +45,7 @@ async function sell(t: TestContext, daily: number | null = null) {
   const capabilities = ['free-only-routing']
   const answers: Record<'preview' | 'buyer' | 'supported' | 'verify' | 'settle', Answer> = {
     // The sellers that the buyer could ask.
-    preview: (res) => json(res, 200, { candidates: [{ eligible: false }, { eligible: true }] }),
+    preview: (res) => json(res, 200, { protocol: 'openai-chat-completions', candidates: [{ eligible: false }, { eligible: true }] }),
     buyer: (res) => json(res, 200, { choices: [{ message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }] }),
     supported: (res) => json(res, 200, { kinds: [{ x402Version: 2, scheme: 'exact', network: 'canton:mainnet', extra: { ...FEE, carriages: ['inline'] } }] }),
     // Everyone pays once, unless a test says who pays.
@@ -300,7 +300,7 @@ test('a payment buys five tries at most, also across restarts', async (t) => {
   for (let tries = 0; tries < 4; tries += 1) {
     assert.equal((await ask('tx-1')).error.code, 'request_failed')
     // One that is refused before the buyer gets it does not count.
-    answers.preview = (res) => json(res, 200, { candidates: [] })
+    answers.preview = (res) => json(res, 200, { protocol: 'openai-chat-completions', candidates: [] })
     assert.equal((await ask('tx-1')).error.code, 'sold_out')
     answers.preview = preview
     await restart()
@@ -864,13 +864,19 @@ test('nobody pays while requests cannot be served, and only the operator learns 
   let asked: unknown
   answers.preview = (res, req) => {
     asked = [req.url, decodePolicyHeader(String(req.headers['x-antseed-routing-policy']))]
-    json(res, 200, { candidates: [{ eligible: false }] })
+    json(res, 200, { protocol: 'openai-chat-completions', candidates: [{ eligible: false }] })
   }
   await refused(/no seller/)
   assert.deepEqual(asked, ['/_antseed/route-preview?model=deepseek-v4-flash&protocol=openai-chat-completions', { allowedPeerIds }])
-  answers.preview = (res) => json(res, 404, {})
-  assert.equal((await ask('tx-1')).error.code, 'payment_unavailable')
-  assert.match(logged.at(-1)!, /route preview.*404/)
+  // An older buyer has no preview, or one that ignores the protocol.
+  for (const [status, preview, reason] of [
+    [404, {}, /route preview.*404/],
+    [200, { candidates: [{ eligible: true }] }, /too old.*update it$/],
+  ] as const) {
+    answers.preview = (res) => json(res, status, preview)
+    assert.equal((await ask('tx-1')).error.code, 'payment_unavailable')
+    assert.match(logged.at(-1)!, reason)
+  }
   answers.preview = preview
   store.updateKey(key.id, { routingPolicy: { allowedModels: ['glm-5'] } })
   await refused(/not allowed/)

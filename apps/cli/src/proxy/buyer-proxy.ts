@@ -2686,8 +2686,9 @@ export class BuyerProxy {
     }
     // `buyer`: the top level of the chain (hard limits plus routing
     // preferences), so the console can show it (max pricing lives in the
-    // router plugin's config).
-    sendJson(res, 200, { model, candidates: await this._routePreview(model, policy, protocol), buyer: this._buyerPolicy() })
+    // router plugin's config). `protocol`: tells a gateway that it was taken
+    // into account, which an older buyer does not do.
+    sendJson(res, 200, { model, protocol, candidates: await this._routePreview(model, policy, protocol), buyer: this._buyerPolicy() })
   }
 
   /** `GET /_antseed/balances?identity=<name>`: on-chain balances of a buyer identity. */

@@ -823,7 +823,9 @@ export class GatewayServer {
     const query = new URLSearchParams({ model, protocol: 'openai-chat-completions' })
     const response = await buyerFetch({ buyerPort, secret: controlSecret ?? '' }, `/_antseed/route-preview?${query}`, { policy })
     if (!response.ok) throw new Error(`the buyer answered a route preview with ${response.status}`)
-    const { candidates } = await response.json() as { candidates: Array<{ eligible: boolean }> }
+    const { protocol, candidates } = await response.json() as { protocol?: string | null; candidates: Array<{ eligible: boolean }> }
+    // An older buyer ignores the protocol: its candidates may only answer requests of other APIs.
+    if (protocol !== query.get('protocol')) throw new Error('the buyer is too old to say who answers chat completions: update it')
     return candidates.some(({ eligible }) => eligible)
   }
 
