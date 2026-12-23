@@ -392,30 +392,31 @@ function approvedBuild(
  */
 function returnedConfigJson(configJson: string): string | undefined {
   if (configJson.length > MAX_ATTESTED_CONFIG_JSON_LENGTH) return undefined
-  // An undefined field is not written.
+  // An undefined field or map item is not written.
   const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : undefined)
   const origin = (url: unknown) => (typeof url === 'string' ? new URL(url).origin : undefined)
-  const each = (map: unknown, copy: (item: Obj) => Obj) => (isObj(map)
-    ? Object.fromEntries(Object.entries(map).flatMap(([name, item]) => (isObj(item) ? [[name, copy(item)]] : [])))
+  const each = (map: unknown, copy: (item: unknown) => Obj | undefined) => (isObj(map)
+    ? Object.fromEntries(Object.entries(map).map(([name, item]) => [name, copy(item)]))
     : undefined)
   try {
     const { seller } = JSON.parse(configJson) as { seller: Obj }
-    const providers = each(seller['providers'], (provider) => ({
+    const providers = each(seller['providers'], (provider) => (isObj(provider) ? {
       plugin: provider['plugin'],
       baseUrl: origin(provider['baseUrl']),
       fallbackUpstreams: (provider['fallbackUpstreams'] as Obj[] | undefined)?.map((fallback) => ({
         baseUrl: origin(fallback['baseUrl']),
-        services: each(fallback['services'], (service) => ({ upstreamModel: text(service['upstreamModel']) })),
+        // The seller serves every service named here, whatever its value.
+        services: each(fallback['services'], (service) => ({ upstreamModel: isObj(service) ? text(service['upstreamModel']) : undefined })),
       })),
-      services: each(provider['services'], (service) => ({
+      services: each(provider['services'], (service) => (isObj(service) ? {
         upstreamModel: text(service['upstreamModel']),
         imageEditModel: text(service['imageEditModel']),
         extraProtocols: Array.isArray(service['extraProtocols'])
           ? service['extraProtocols'].filter((protocol) => protocol === 'openai-responses' || protocol === 'anthropic-messages')
           : undefined,
         enabled: typeof service['enabled'] === 'boolean' ? service['enabled'] : undefined,
-      })),
-    }))
+      } : undefined)),
+    } : undefined))
     const copy = JSON.stringify({ seller: { providers } })
     return copy.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH ? copy : undefined
   } catch {

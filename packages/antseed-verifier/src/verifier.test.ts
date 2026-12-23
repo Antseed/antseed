@@ -536,7 +536,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
                 baseUrl: 'https://fallback.example.com:8443/example-secret?key=example-secret',
                 apiKeyEnv: 'OPENAI_API_KEY',
                 pathRewrite: { '/v1/chat/completions': '/example-secret' },
-                services: { 'model-a': { upstreamModel: 'fallback/model-a', ...hidden }, 'model-b': {} },
+                services: { 'model-a': { upstreamModel: 'fallback/model-a', ...hidden }, 'model-b': {}, 'model-d': null, 'model-e': 'example-secret' },
               },
               { baseUrl: 'https://all.example.com' },
             ],
@@ -563,7 +563,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
         plugin: '@antseed/provider-openai',
         baseUrl: 'https://api.example.com',
         fallbackUpstreams: [
-          { baseUrl: 'https://fallback.example.com:8443', services: { 'model-a': { upstreamModel: 'fallback/model-a' }, 'model-b': {} } },
+          { baseUrl: 'https://fallback.example.com:8443', services: { 'model-a': { upstreamModel: 'fallback/model-a' }, 'model-b': {}, 'model-d': {}, 'model-e': {} } },
           { baseUrl: 'https://all.example.com' },
         ],
         services: {
