@@ -460,6 +460,11 @@ export class SseStreamTracker {
     return this.hasError
   }
 
+  /** Whether an event that ends the answer has been read by now. */
+  get ending(): boolean {
+    return this.ended || this.finishReason !== null
+  }
+
   /** Ends the stream and says what it amounted to; later calls return the same summary. */
   finish(): SseStreamSummary {
     if (this.summary) return this.summary

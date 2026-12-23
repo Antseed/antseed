@@ -317,8 +317,10 @@ test('a payment buys five tries at most, also across restarts', async (t) => {
 })
 
 test('an answer that breaks off, or is an error, never looks whole, and does not use its payment', async (t) => {
-  const { store, answers, settled, open, ask, triesLeft } = await sell(t)
+  const { store, answers, logged, settled, open, ask, triesLeft } = await sell(t)
+  const { buyer } = answers
   let payments = 0
+  /** `left`: the tries that the payment had left when its client got the last part. */
   const stream = async (start: string, finish: (res: http.ServerResponse) => unknown, headers: http.OutgoingHttpHeaders = { trailer: STREAM_ERROR_TRAILER_HEADER }) => {
     answers.buyer = (res) => {
       res.writeHead(200, { 'content-type': 'text/event-stream', ...headers }).write(start)
@@ -327,13 +329,18 @@ test('an answer that breaks off, or is an error, never looks whole, and does not
     const [res] = await once(open(`tx-${payments}`, { stream: true }), 'response') as [http.IncomingMessage]
     assert.equal(res.statusCode, 200)
     let text = ''
-    await new Promise((resolve) => res.setEncoding('utf8').on('data', (chunk) => { text += chunk }).on('error', () => {}).on('close', resolve))
-    return { complete: res.complete, text }
+    let left: unknown
+    res.setEncoding('utf8').on('data', (chunk) => {
+      text += chunk
+      left = triesLeft(`tx-${payments}`)
+    })
+    await new Promise((resolve) => res.on('error', () => {}).on('close', resolve))
+    return { complete: res.complete, text, left }
   }
   const hel = event({ content: 'Hel' })
   const lo = event({ content: 'lo' }) + event({}, 'stop')
   const sendAgain = async () => {
-    assert.deepEqual(await stream(hel, (res) => res.end(lo)), { complete: true, text: hel + lo })
+    assert.deepEqual(await stream(hel, (res) => res.end(lo)), { complete: true, text: hel + lo, left: 0 })
     assert.equal((await ask(`tx-${payments}`)).status, 402)
   }
   for (const [start, fail, headers] of [
@@ -355,6 +362,8 @@ test('an answer that breaks off, or is an error, never looks whole, and does not
     [hel, (res) => res.end('data: {"type":"error","message":"overloaded"}\n\ndata: [DONE]\n\n')],
     ['data: {"detail":"overloaded"}\n\n', (res) => res.end('data: [DONE]\n\n')],
     [': waiting\n\n', (res) => res.end()],
+    // More than the gateway holds back.
+    [hel, (res) => res.end(lo + ': waiting\n\n'.repeat(500_000))],
   ] as Array<[string, (res: http.ServerResponse) => unknown, http.OutgoingHttpHeaders?]>) {
     payments += 1
     const { complete, text } = await stream(start, fail, headers)
@@ -373,22 +382,55 @@ test('an answer that breaks off, or is an error, never looks whole, and does not
     assert.deepEqual([status, error.code], [502, 'request_failed'])
     await sendAgain()
   }
-  // The payment is used before the client can have the whole answer.
-  const { end } = http.ServerResponse.prototype
-  const left: unknown[] = []
-  t.mock.method(http.ServerResponse.prototype, 'end', function (this: http.ServerResponse, ...args: Parameters<typeof end>) {
-    if (this.hasHeader('payment-response')) left.push(triesLeft(`tx-${payments}`))
-    return end.apply(this, args)
-  })
+  // Nor does a client get a whole answer when the gateway cannot record that its payment is used.
+  for (const streamed of [true, false]) {
+    payments += 1
+    store.database.exec("CREATE TRIGGER full BEFORE UPDATE ON request_payments WHEN NEW.tries_left = 0 BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    if (streamed) {
+      const { complete, text } = await stream(hel, (res) => res.end(lo))
+      assert.equal(complete, false)
+      assert.ok(!text.includes('stop') && text.includes('request_failed'))
+    } else {
+      answers.buyer = buyer
+      assert.equal((await ask(`tx-${payments}`)).error.code, 'request_failed')
+    }
+    assert.match(logged.at(-1)!, /could not record the payment: disk full/)
+    store.database.exec('DROP TRIGGER full')
+    await sendAgain()
+  }
   // An answer that is whole can be empty, end without a reason, or have no blank lines between its events.
   for (const whole of [event({}, 'stop'), hel + 'data: [DONE]\n\n', `${(hel + lo).replaceAll('\n\n', '\n')}\n`]) {
     payments += 1
-    assert.deepEqual(await stream(whole, (res) => res.end()), { complete: true, text: whole })
+    assert.deepEqual(await stream(whole, (res) => res.end()), { complete: true, text: whole, left: 0 })
     assert.equal((await ask(`tx-${payments}`)).status, 402)
   }
-  assert.deepEqual(left, [0, 0, 0])
   assert.equal(settled.length, payments)
   assert.equal(store.listRequests({ status: 'ok' }).length, payments)
+})
+
+test('a seller waits for a client that reads a long stream slowly', async (t) => {
+  const { answers, open } = await sell(t)
+  // More than the connections on its way can hold.
+  const events = [...Array(64).fill(event({ content: 'x'.repeat(1024 * 1024) })), event({}, 'stop')]
+  let sent = 0
+  answers.buyer = async (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    for (const next of events) {
+      sent += 1
+      if (!res.write(next)) await once(res, 'drain')
+    }
+    res.end()
+  }
+  const [res] = await once(open('tx-1', { stream: true }), 'response') as [http.IncomingMessage]
+  let before: number
+  do {
+    before = sent
+    await new Promise((resolve) => setTimeout(resolve, 300))
+  } while (sent > before)
+  assert.ok(sent < events.length / 2, `${sent} of ${events.length} were sent`)
+  let bytes = 0
+  for await (const chunk of res) bytes += (chunk as Buffer).length
+  assert.equal(bytes, events.join('').length)
 })
 
 test('a client that leaves before its request is sent keeps its payment, one that leaves later has used it', async (t) => {

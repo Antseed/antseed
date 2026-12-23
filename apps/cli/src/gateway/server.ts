@@ -1415,37 +1415,40 @@ export class GatewayServer {
       }
     }
     const contentType = firstHeader(response.headers['content-type']).toLowerCase()
-    if (contentType.startsWith('text/event-stream')) {
-      const events = new SseStreamTracker(contentType, isFailedAnswer)
-      response.on('data', (chunk: Buffer) => {
-        events.feed(chunk)
-        // A client can leave as soon as it has read the error.
-        if (events.failed) payment.owed = true
-      })
+    const events = contentType.startsWith('text/event-stream') ? new SseStreamTracker(contentType, isFailedAnswer) : null
+    if (events) {
       delete headers['content-length']
       res.writeHead(status, headers)
-      response.pipe(res, { end: false })
-      return () => {
-        const error = soldAnswerError(response, isWholeStream(events))
-        finish(error)
-        if (error) {
-          // An SDK reads the event. To others, the transfer has failed.
-          res.write(`\n\ndata: ${JSON.stringify(REQUEST_FAILED)}\n\n`, () => res.destroy())
-          return
-        }
-        this._finishSale(payment, true)
-        res.end()
-      }
     }
-    const chunks = collectPrefix(response, MAX_SOLD_ANSWER_BYTES)
+    // The answer, or the end of a streamed one, waits here until its payment is recorded as used.
+    const rest: Buffer[] = []
+    let bytes = 0
+    response.on('data', (chunk: Buffer) => {
+      events?.feed(chunk)
+      // A client can leave as soon as it has read the error.
+      if (events?.failed) payment.owed = true
+      if (!events || events.ending) {
+        bytes += chunk.length
+        if (bytes <= MAX_SOLD_ANSWER_BYTES) rest.push(chunk)
+      } else if (!res.write(chunk)) {
+        response.pause()
+        res.once('drain', () => response.resume())
+      }
+    })
     return () => {
-      const body = Buffer.concat(chunks)
-      const error = soldAnswerError(response, isWholeAnswer(body))
+      const body = Buffer.concat(rest)
+      const whole = bytes <= MAX_SOLD_ANSWER_BYTES && (events ? isWholeStream(events) : isWholeAnswer(body))
+      const error = soldAnswerError(response, whole) ?? this._finishSale(payment, true)
       finish(error)
-      if (error) return sendJson(res, 502, REQUEST_FAILED)
-      this._finishSale(payment, true)
-      res.writeHead(status, { ...headers, 'content-length': String(body.length) })
-      res.end(body)
+      if (!error) {
+        if (!events) res.writeHead(status, { ...headers, 'content-length': String(body.length) })
+        res.end(body)
+      } else if (events) {
+        // An SDK reads the event. To others, the transfer has failed.
+        res.write(`\n\ndata: ${JSON.stringify(REQUEST_FAILED)}\n\n`, () => res.destroy())
+      } else {
+        sendJson(res, 502, REQUEST_FAILED)
+      }
     }
   }
 
@@ -1527,12 +1530,18 @@ export class GatewayServer {
     }
   }
 
-  /** Records whether a payment is used: before its answer ends, or else when its client is gone. Until then no other request can use it. */
-  private _finishSale(payment: RequestPayment, answered: boolean): void {
+  /**
+   * Records whether a payment is used: before its client gets the end of an answer, or else when the client is gone.
+   * Until then no other request can use it. Returns what went wrong, if anything.
+   */
+  private _finishSale(payment: RequestPayment, answered: boolean): RequestError | null {
     try {
       this._options.x402Requests!.finish(payment, answered)
+      return null
     } catch (error) {
-      this._log(`gateway could not record the payment of ${payment.tag}: ${errorMessage(error)}`)
+      const message = `could not record the payment: ${errorMessage(error)}`
+      this._log(`gateway ${message}: tag=${payment.tag}`)
+      return { code: 'payment_not_recorded', message }
     }
   }
 
