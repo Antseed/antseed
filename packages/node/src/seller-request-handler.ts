@@ -1272,6 +1272,8 @@ export class SellerRequestHandler {
             return;
           }
         }
+        // A video create still ends as usual after the deadline: its job is recorded, or its channel closed at zero.
+        const cutOff = (): boolean => this._aborted && videoRoute?.action !== 'create';
         // The last moment to refuse: the provider has seen nothing yet.
         if (this._draining) {
           this._closeOneOffBestEffort(oneOffChannelId, 'seller shutting down');
@@ -1319,7 +1321,7 @@ export class SellerRequestHandler {
             },
           }, isDownload);
           providerAnswered = true;
-          if (this._aborted) return;
+          if (cutOff()) return;
           // Before the answer's end reaches the buyer, which may then credit its worker.
           if (colonyPoolRoute && billedChannelId && response.statusCode < 400) {
             const worker = sealedResponseWorker(response.body);
@@ -1407,7 +1409,7 @@ export class SellerRequestHandler {
             }));
           }
         } catch (err) {
-          if (this._aborted) return;
+          if (cutOff()) return;
           const message = err instanceof Error ? err.message : "Internal error";
           // An exception can quote the upstream's answer; content-free mode keeps only that it failed.
           failureMessage = isContentFreeLogging() ? 'provider call failed' : message;

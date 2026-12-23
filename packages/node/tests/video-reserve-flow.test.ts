@@ -280,6 +280,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
         if (request.path.endsWith('/video/queue')) {
           providerCreates.push(request);
           if (options.holdCreates) await new Promise<void>((resolve) => { heldCreates.push(resolve); });
+          if (request.path === '/fails') throw new Error('upstream unavailable');
           if (options.createResponse === 'rejected') {
             return { requestId: request.requestId, statusCode: 400, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ error: 'content policy' })) };
           }
@@ -750,6 +751,37 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(await draining).toBe(true);
     expect(h.close).not.toHaveBeenCalled();
     expect(h.seller.isOneOffChannel(channelId)).toBe(true);
+  });
+
+  it.each(['accepts', 'fails'])('handles a video create the provider %s after the wait is over, while the connection is still open, as an answer on time', async (outcome) => {
+    const h = setup({ holdCreates: true });
+    await openChannelWithChat(h);
+    const create = h.send(h.videoRequest('video-1'));
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    const { channelId } = onlyOneOff(h);
+    // The stop is past its wait and records the last usage; the connection closes only after that.
+    let recorded!: () => void;
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 0 });
+    const flushAllPendingRecords = vi.fn(() => new Promise<void>((resolve) => { recorded = resolve; }));
+    Object.assign(node, {
+      _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller,
+      _sellerFreeUsageManager: { flushAllPendingRecords, drainPendingUsage: async () => {}, beginDrain() {} },
+    });
+    const stopping = node.stop();
+    await vi.waitFor(() => expect(flushAllPendingRecords).toHaveBeenCalled());
+    if (outcome === 'fails') h.providerCreates[0]!.path = '/fails';
+    h.releaseCreate();
+    const answer = await Promise.race([create, new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000))]);
+
+    expect(answer?.statusCode).toBe(outcome === 'accepts' ? 200 : 500);
+    if (outcome === 'accepts') {
+      expect(Buffer.from(answer!.body).toString()).toContain('job-1');
+      expect(h.close).not.toHaveBeenCalled();
+    } else {
+      await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 }));
+    }
+    recorded();
+    await stopping;
   });
 
   it.each([
