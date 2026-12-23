@@ -461,6 +461,28 @@ test('deposit watcher warns once, before any USDC is sent, that the wallet refus
   assert.equal(events.at(-1)!.phase, 'credited')
 })
 
+test('deposit watcher keeps the arrival for a gateway console that was away past its hold', async (t) => {
+  const chain: FakeChain = {
+    walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false,
+    refusesPlainSignature: true,
+  }
+  const { watcher, events, cleanup } = await makeWatcher(chain)
+  t.after(async () => { watcher.stop(); await cleanup() })
+
+  watcher.promote(20)
+  await waitFor(() => watcher.mode === 'background' && events.length === 1)
+  chain.walletBalance = 5_000_000n
+  watcher.applyBalance(5_000_000n)
+  await waitFor(() => events.at(-1)?.phase === 'error')
+
+  // The console closes its checkout on this event, so coming back must neither clear nor replace it.
+  const arrival = watcher.status().lastEvent
+  watcher.promote(60_000)
+  assert.equal(watcher.status().lastEvent, arrival)
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(watcher.status().lastEvent, arrival)
+})
+
 test('deposit watcher tells a reopened deposit flow again, but not every heartbeat', async (t) => {
   const chain: FakeChain = {
     walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false,

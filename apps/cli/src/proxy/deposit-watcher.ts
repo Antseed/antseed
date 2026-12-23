@@ -232,7 +232,7 @@ export class DepositWatcher {
   promote(ttlMs: number | null = null): void {
     if (this._stopped) return
     // Someone is about to pay: say so before any USDC is sent. Not on every heartbeat.
-    if (ttlMs === null || this._mode !== 'active') void this._warnIfUnsupported()
+    if (ttlMs === null || this._mode !== 'active') void this._warnIfUnsupported(ttlMs === null)
     this._setMode('active', DEPOSIT_WATCH_ACTIVE_INTERVAL_MS, { pollNow: true })
     if (ttlMs === null) {
       this._heldUntilDemoted = true
@@ -499,24 +499,26 @@ export class DepositWatcher {
     }
   }
 
-  private async _warnIfUnsupported(): Promise<void> {
-    // Forget an earlier warning, so a new deposit flow is told again, or no longer.
-    if (this._lastEvent?.reason === 'unsupported-wallet') this._lastEvent = null
+  /** `repeat`: tell a new deposit flow again. The gateway console shows the last event, so it needs no repeat. */
+  private async _warnIfUnsupported(repeat: boolean): Promise<void> {
     const { relayClient, wallet, usdcAddress } = this._deps
-    if (await relayClient.refusesPlainSignature(wallet, usdcAddress) && !this._stopped) this._emitUnsupported()
+    const refuses = await relayClient.refusesPlainSignature(wallet, usdcAddress)
+    if (this._stopped) return
+    if (refuses) this._emitUnsupported(repeat)
+    else if (this._lastEvent?.reason === 'unsupported-wallet') this._lastEvent = null
   }
 
   /**
    * Emit once per state: the 60s retry (the wallet's code can be removed) would otherwise repeat it forever.
    * 'error' only right after USDC arrived: the desktop and the console close an open checkout on it.
    */
-  private _emitUnsupported(): void {
+  private _emitUnsupported(repeat = false): void {
     const balance = this._lastBalance
     const event = balance > 0n
       ? { amountBaseUnits: balance.toString(), error: `${UNSUPPORTED_WALLET_MESSAGE} Your USDC is safe in the wallet. To add it, connect this same wallet on the payment page, with a little ETH on Base for gas.` }
       : { error: `${UNSUPPORTED_WALLET_MESSAGE} USDC arrives in the wallet first. You then add it from there, with a little ETH on Base for gas.` }
     const last = this._lastEvent
-    if (last?.reason === 'unsupported-wallet' && last.amountBaseUnits === event.amountBaseUnits) return
+    if (!repeat && last?.reason === 'unsupported-wallet' && last.amountBaseUnits === event.amountBaseUnits) return
     this._emit({ phase: balance > 0n && last?.phase === 'received' ? 'error' : 'deferred', reason: 'unsupported-wallet', ...event })
   }
 

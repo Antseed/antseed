@@ -13,7 +13,7 @@ import {
   formatUsdc,
   parseUsdcToBaseUnits,
 } from '../../payment-utils.js'
-import { AntseedNode, peerRelaysSweeps } from '@antseed/node'
+import { AntseedNode, peerRelaysSweeps, type DepositRelayClient } from '@antseed/node'
 import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
 import {
   DepositWatcher,
@@ -258,6 +258,7 @@ async function watchStandalone(
   ctx: WatchContext,
   dataDir: string,
   crypto: ReturnType<typeof requireCryptoConfig> & { depositRelayAddress: string },
+  relayClient: DepositRelayClient,
 ): Promise<void> {
   // discardStdin: see watchViaDaemon — raw-mode stdin would swallow Ctrl+C.
   const spinner = ora({ text: 'Waiting for USDC to arrive (Ctrl+C to stop watching)...', discardStdin: false }).start()
@@ -282,7 +283,7 @@ async function watchStandalone(
     wallet: (await loadCryptoContext(dataDir)).wallet,
     address,
     depositsClient: createDepositsClient(config),
-    relayClient: createDepositRelayClient(config),
+    relayClient,
     usdcAddress: crypto.usdcContractAddress,
     sessionReserveBaseUnits: reserveBaseUnits(config.payments?.maxReserveAmountUsdc),
     evmChainId: crypto.evmChainId,
@@ -369,8 +370,9 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
 
     const crypto = requireCryptoConfig(config)
     const { wallet, address } = await loadCryptoContext(globalOpts.dataDir)
-    const unsupported = crypto.depositRelayAddress !== undefined
-      && await createDepositRelayClient(config).refusesPlainSignature(wallet, crypto.usdcContractAddress)
+    // One client for the whole command: it remembers a refusal when a later check fails.
+    const relayClient = crypto.depositRelayAddress ? createDepositRelayClient(config) : null
+    const unsupported = await relayClient?.refusesPlainSignature(wallet, crypto.usdcContractAddress) ?? false
     const amountBaseUnits = options.amount ? parseUsdcToBaseUnits(options.amount) : null
     const uri = buildPaymentUri(crypto.usdcContractAddress, crypto.evmChainId, address, amountBaseUnits)
 
@@ -387,7 +389,7 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
       : chalk.dim('  Incoming USDC is swept into your deposits balance by the relayer network (fixed ~$0.05 fee, no ETH needed).'))
     console.log('')
 
-    if (!crypto.depositRelayAddress) {
+    if (!crypto.depositRelayAddress || !relayClient) {
       console.log(chalk.yellow('Automatic deposit is not available on this chain (no deposit relay).'))
       console.log(chalk.dim('After funding, run `antseed buyer deposit --onchain <amount>` (requires ETH for gas).'))
       return
@@ -414,7 +416,7 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
       console.log(chalk.yellow('The running buyer connection cannot watch deposits (payments disabled or older version).'))
       console.log(chalk.dim(`Once the funds arrive, run \`antseed buyer ${unsupported ? 'deposit --onchain <usdc>' : 'sweep'}\` to deposit them.`))
     } else {
-      await watchStandalone(ctx, globalOpts.dataDir, { ...crypto, depositRelayAddress: crypto.depositRelayAddress })
+      await watchStandalone(ctx, globalOpts.dataDir, { ...crypto, depositRelayAddress: crypto.depositRelayAddress }, relayClient)
     }
   } catch (err) {
     console.error(chalk.red(`Deposit failed: ${(err as Error).message}`))

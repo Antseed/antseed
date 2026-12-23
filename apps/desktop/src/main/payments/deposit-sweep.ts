@@ -142,8 +142,8 @@ async function pollDaemonWatch(): Promise<void> {
   const event = status?.lastEvent;
   if (!event || event.seq <= lastForwardedSeq) return;
   lastForwardedSeq = event.seq;
-  invalidateCreditsCache();
   if (event.phase === 'credited') {
+    invalidateCreditsCache();
     // Anonymous funnel telemetry: only coarse buckets leave the device —
     // never the exact amount, wallet address, or tx hash.
     void getTelemetryService()?.recordDepositCredited(event.amountBaseUnits ?? '0');

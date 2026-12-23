@@ -87,6 +87,7 @@ const owner = memberPrincipal('m_owner', {}, 'owner')
 
 let buyer: FakeBuyer
 let closeResult: Record<string, unknown> = { version: 1, channelId: '0xchannel', status: 'closed' }
+let lastDepositEvent: Record<string, unknown> = { seq: 1, phase: 'credited', txHash: '0xfeed', at: 1 }
 
 before(async () => {
   buyer = await startFakeBuyer({
@@ -100,7 +101,7 @@ before(async () => {
         ok: true,
         watcher: true,
         reason: null,
-        status: { mode: 'idle', address: DEFAULT_WALLET.address, usdcBalance: '0', sweepInFlight: false, lastEvent: { seq: 1, phase: 'credited', txHash: '0xfeed', at: 1 } },
+        status: { mode: 'idle', address: DEFAULT_WALLET.address, usdcBalance: '0', sweepInFlight: false, lastEvent: lastDepositEvent },
       },
     }),
     'POST /_antseed/deposits/watch': (req) => ({
@@ -243,6 +244,14 @@ test('GET wallet merges balances and the deposit watcher', async () => {
   assert.equal(team.address, TEAM_WALLET.address)
   assert.deepEqual(team.deposit, { mode: 'off', status: 'not-watched', lastTxHash: null, event: null })
   assert.ok(buyer.requests.some((req) => req.url === '/_antseed/balances?identity=team-a'))
+})
+
+test('GET wallet takes the wallet amount from the event of a wallet that refuses automatic deposits', async (t) => {
+  const credited = lastDepositEvent
+  t.after(() => { lastDepositEvent = credited })
+  lastDepositEvent = { seq: 2, phase: 'error', reason: 'unsupported-wallet', amountBaseUnits: '25000000', at: 2 }
+  const wallet = await call(setup(), 'GET', '/workspaces/ws_default/wallet', member) as ConsoleWallet
+  assert.equal(wallet.walletUsdc, '25.000000') // the balance read still says 0
 })
 
 test('GET wallet checks workspace access and existence', async () => {
