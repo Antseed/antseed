@@ -1,4 +1,4 @@
-import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { isKnownServiceApiProtocol, nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -2546,9 +2546,9 @@ export class BuyerProxy {
   }
 
   /** `GET /_antseed/route-preview`: what routing would do for a model-only request, ineligible sellers included. */
-  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null): Promise<RoutePreviewCandidate[]> {
+  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null): Promise<RoutePreviewCandidate[]> {
     const peers = await this._getPeers()
-    const plan = this._planChatModelRoutes(peers, model, requestPolicy)
+    const plan = this._planChatModelRoutes(peers, model, requestPolicy, requestProtocol)
     const effective = plan.effectivePolicy
     const modelAllowed = policyAllowsModel(effective, model)
     // Routing never considers a service its seller announces as failing, so
@@ -2660,11 +2660,16 @@ export class BuyerProxy {
     return true
   }
 
-  /** `GET /_antseed/route-preview?model=<id>`, optionally under a policy header. */
+  /** `GET /_antseed/route-preview?model=<id>`, optionally for requests of one `protocol`, and under a policy header. */
   private async _handleRoutePreview(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const model = url.searchParams.get('model')?.trim() ?? ''
     if (!model) {
       sendJson(res, 400, { ok: false, error: 'model is required' })
+      return
+    }
+    const protocol = url.searchParams.get('protocol')
+    if (protocol !== null && !isKnownServiceApiProtocol(protocol)) {
+      sendJson(res, 400, { ok: false, error: 'unknown protocol' })
       return
     }
     const encoded = req.headers[ROUTING_POLICY_HEADER]
@@ -2681,7 +2686,7 @@ export class BuyerProxy {
     // `buyer`: the top level of the chain (hard limits plus routing
     // preferences), so the console can show it (max pricing lives in the
     // router plugin's config).
-    sendJson(res, 200, { model, candidates: await this._routePreview(model, policy), buyer: this._buyerPolicy() })
+    sendJson(res, 200, { model, candidates: await this._routePreview(model, policy, protocol), buyer: this._buyerPolicy() })
   }
 
   /** `GET /_antseed/balances?identity=<name>`: on-chain balances of a buyer identity. */

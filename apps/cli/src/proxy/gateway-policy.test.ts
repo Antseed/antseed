@@ -282,6 +282,27 @@ test('route-preview shares routing logic and explains ineligible sellers', async
   assert.equal(bad.status, 400)
 })
 
+test('route-preview for one API judges a seller by the provider that a request of that API uses', async (t) => {
+  const twoProviders = (first: number, second: number, protocol: string): PeerInfo => ({
+    ...makePeer('d', { input: first, output: first, trust: 90 }),
+    providers: ['openai', 'other'],
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: first, outputUsdPerMillion: first } }, other: { defaults: { inputUsdPerMillion: second, outputUsdPerMillion: second } } },
+    providerServiceApiProtocols: { openai: { services: { 'gpt-5': [protocol] } }, other: { services: { 'gpt-5': ['openai-chat-completions'] } } } as PeerInfo['providerServiceApiProtocols'],
+  })
+  for (const [peer, status] of [
+    [twoProviders(9, 1, 'openai-chat-completions'), 200],
+    [twoProviders(1, 9, 'openai-images'), 502],
+  ] as const) {
+    const h = await startHarness(t, [peer])
+    const headers = withPolicy({ maxInputUsdPerMillion: 5 })
+    assert.equal((await chat(h, headers)).status, status)
+    const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5&protocol=openai-chat-completions`, { headers })
+    const { candidates } = await preview.json() as { candidates: Array<{ eligible: boolean }> }
+    assert.deepEqual(candidates.map(({ eligible }) => eligible), [status === 200])
+    assert.equal((await fetch(`${h.url}/_antseed/route-preview?model=gpt-5&protocol=smtp`, { headers })).status, 400)
+  }
+})
+
 test('route-preview carries each seller\'s last announced self health check, failing ones included', async (t) => {
   const healthy = makePeer('e', { input: 1, output: 1, trust: 80 })
   healthy.providerServiceHealth = { openai: { services: { 'gpt-5': { status: 'healthy', checkedAt: 1_793_328_100_000, source: 'traffic' } } } }

@@ -11,6 +11,7 @@ import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-u
 import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
 import { probeBuyerCapability } from './buyer-capability-probe.js'
+import { buyerFetch } from './buyer-control.js'
 import { withDeadlineFallback } from './deadline.js'
 import { errorMessage } from './errors.js'
 import { isClientCredentialHeader } from '../proxy/credential-headers.js'
@@ -93,6 +94,8 @@ const MAX_SOLD_HEADER_BYTES = 32 * 1024
 const MAX_SOLD_ANSWER_BYTES = 4 * 1024 * 1024
 /** Requests of one payer that can hold room without an answer. With more, one payment could keep everybody else out. */
 const MAX_UNANSWERED_PER_PAYER = 4
+/** How long a model is not sold after the buyer had no credits for the first seller of a request that was paid. */
+const OUT_OF_CREDITS_PAUSE_MS = 60_000
 /** Told to a client without an API key when its request cannot be served: the reason is not its business. */
 const SOLD_OUT = { error: { message: 'Sold out for now. Send the request again later, with the same PAYMENT-SIGNATURE.', type: 'api_error', code: 'sold_out' } }
 /** Told to it when its request failed or has no whole answer, also at the end of a stream. */
@@ -312,6 +315,8 @@ export class GatewayServer {
   private _retentionTimer: ReturnType<typeof setInterval> | null = null
   private _backfilling: Promise<void> | null = null
   private _pruning: Promise<number> | null = null
+  /** By model. */
+  private readonly _outOfCreditsUntil = new Map<string, number>()
   private readonly _exporter: OtlpExporter
 
   constructor(private readonly _options: GatewayServerOptions) {
@@ -812,6 +817,16 @@ export class GatewayServer {
     return this._options.buyerHasCapability(capability)
   }
 
+  /** Whether the buyer knows a seller now that it could send a chat completion for `model` to. */
+  private async _buyerHasSeller(model: string, policy: RoutingPolicy): Promise<boolean> {
+    const { buyerPort, controlSecret } = this._options
+    const query = new URLSearchParams({ model, protocol: 'openai-chat-completions' })
+    const response = await buyerFetch({ buyerPort, secret: controlSecret ?? '' }, `/_antseed/route-preview?${query}`, { policy })
+    if (!response.ok) throw new Error(`the buyer answered a route preview with ${response.status}`)
+    const { candidates } = await response.json() as { candidates: Array<{ eligible: boolean }> }
+    return candidates.some(({ eligible }) => eligible)
+  }
+
   /** Binds one live keep-alive connection to a buyer advertising `capability`, tied to `res`'s lifecycle. */
   private async _bindCapableBuyerForResponse(res: http.ServerResponse, capability: string): Promise<http.Agent | null | 'client-closed'> {
     if (res.destroyed || res.writableEnded) return 'client-closed'
@@ -1180,10 +1195,15 @@ export class GatewayServer {
             return
           }
           if (request.payment && status >= 400) {
+            const { model } = request.payment
             upstreamRes.once('end', () => {
               if (upstreamInterrupted) return
               const error = Buffer.concat(errorChunks)
-              if (parseBuyerOutOfCredits(error)) this._options.alerts?.outOfCredits(key)
+              if (parseBuyerOutOfCredits(error)) {
+                this._options.alerts?.outOfCredits(key)
+                // A client can make the first seller refuse its request, and the next request may still be served by that one.
+                if (routeSelection?.attempt === 0) this._outOfCreditsUntil.set(model, Date.now() + OUT_OF_CREDITS_PAUSE_MS)
+              }
               finish!(status, buyerRequestId)
               sendJson(res, status, soldRequestError(upstreamRes, error))
             })
@@ -1410,7 +1430,7 @@ export class GatewayServer {
     if (!policy.allowed) return
     let payment: RequestPayment | null = null
     try {
-      payment = await this._takePayment(req, res, sales, quote, key, context, isFreeOnlyPolicy(policy.policy))
+      payment = await this._takePayment(req, res, sales, quote, key, context, policy.policy)
       // Settling can take minutes, so the key, its owner and its workspace are read again.
       if (payment) await this._serve(req, res, route, this._options.store.getKey(keyId), payment)
     } finally {
@@ -1423,7 +1443,8 @@ export class GatewayServer {
    * The settled x402 payment of a sold request. Null when the client was answered instead: 402 asks for
    * another payment, 503 means that this one cannot be taken now, or that its outcome is not known.
    */
-  private async _takePayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, quote: Quote, key: ApiKeyRecord, context: KeyContext, freeOnly: boolean): Promise<RequestPayment | null> {
+  private async _takePayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, quote: Quote, key: ApiKeyRecord, context: KeyContext, policy: RoutingPolicy): Promise<RequestPayment | null> {
+    const freeOnly = isFreeOnlyPolicy(policy)
     const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
     // An SDK that tries again by itself would pay again: x402 libraries sign a new payment for every call.
     if (signature) res.setHeader('x-should-retry', 'false')
@@ -1442,10 +1463,12 @@ export class GatewayServer {
         this._sendFreeOnlyUpgradeRequired(res, true)
         return null
       }
+      if (Date.now() < (this._outOfCreditsUntil.get(quote.model) ?? 0)) return this._soldOut(res, 'the buyer is out of credits')
       // Held before it is paid, or another request could take its room meanwhile, and its client would pay for nothing.
       // It takes a checked payment to get here, and one payer can hold the room of four requests.
       if (!await this._admit(res, !freeOnly, key, context, { payment })) return null
       if (this._options.accounting.unansweredBefore(payment) >= MAX_UNANSWERED_PER_PAYER) return this._soldOut(res, `${payment.payer} has ${MAX_UNANSWERED_PER_PAYER} other requests without an answer`)
+      if (!await this._buyerHasSeller(quote.model, policy)) return this._soldOut(res, `the buyer knows no seller for ${quote.model} that the key allows`)
       // A client that has left by now does not pay.
       if (res.destroyed) return null
       const settlement = await sales.settle(payment)

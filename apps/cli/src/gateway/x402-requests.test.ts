@@ -6,6 +6,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { STREAM_ERROR_CODE_TRAILER, STREAM_ERROR_TRAILER_HEADER } from '../http/stream-interruption.js'
+import { GATEWAY_CONTROL_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir, waitFor } from './console-api/test-support.js'
 import { GatewayServer } from './server.js'
@@ -42,9 +43,10 @@ async function sell(t: TestContext, daily: number | null = null) {
   const { key, secret } = store.createKey({ label: 'Sold requests', buyerIdentity: 'team-a', limits: { daily, monthly: null, total: null }, expiresAt: null })
   const paid = new Set<string>()
   const capabilities = ['free-only-routing']
-  const answers: Record<'buyer' | 'supported' | 'verify' | 'settle', Answer> = {
-    // The gateway also asks its buyer what it can do.
-    buyer: (res) => json(res, 200, { capabilities, choices: [{ message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }] }),
+  const answers: Record<'preview' | 'buyer' | 'supported' | 'verify' | 'settle', Answer> = {
+    // The sellers that the buyer could ask.
+    preview: (res) => json(res, 200, { candidates: [{ eligible: false }, { eligible: true }] }),
+    buyer: (res) => json(res, 200, { choices: [{ message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }] }),
     supported: (res) => json(res, 200, { kinds: [{ x402Version: 2, scheme: 'exact', network: 'canton:mainnet', extra: { ...FEE, carriages: ['inline'] } }] }),
     verify: (res) => json(res, 200, { isValid: true }),
     // Like the Canton ledger, it settles a payment once.
@@ -70,8 +72,12 @@ async function sell(t: TestContext, daily: number | null = null) {
   }
   const portOf = (server: http.Server): number => (server.address() as net.AddressInfo).port
   const buyer = await listen((res, req, body) => {
-    if (req.method === 'POST') served.push({ path: req.url!, headers: req.headers, body })
-    answers.buyer(res, req, body)
+    if (req.method === 'POST') {
+      served.push({ path: req.url!, headers: req.headers, body })
+      answers.buyer(res, req, body)
+    } else if (req.headers[GATEWAY_CONTROL_HEADER] !== 'secret') json(res, 401, {})
+    else if (req.url!.startsWith('/_antseed/route-preview')) answers.preview(res, req, body)
+    else json(res, 200, { capabilities })
   })
   const facilitator = await listen((res, req, body) => {
     if (req.url === '/settle') settled.push(JSON.parse(body))
@@ -246,19 +252,20 @@ test('a client learns what to change in a request that failed, and only the oper
 test('a payment whose request failed buys one more try at the same price, also after a restart', async (t) => {
   const { store, key, answers, alerted, settled, restart, ask, holdBack } = await sell(t)
   const { buyer } = answers
-  // The gateway is out of credits: the operator is told, and the client is not asked to pay again.
-  answers.buyer = (res) => json(res, 402, { error: { code: 'antseed_buyer_fault', param: 'insufficient_deposits', message: 'You are out of Antseed credits' } })
+  // A seller wants more than the gateway pays: that is not for the client to pay.
+  answers.buyer = (res) => json(res, 402, { error: 'payment_required', peerId: 'a'.repeat(40) })
   const failed = await ask('tx-1')
   assert.equal(failed.status, 503)
   assert.equal(failed.error.code, 'sold_out')
-  // Nor when a seller wants more than the gateway pays.
-  answers.buyer = (res) => json(res, 402, { error: 'payment_required', peerId: 'a'.repeat(40) })
-  assert.equal((await ask('tx-1')).error.code, 'sold_out')
-  assert.deepEqual(alerted, [key.id])
   // An SDK that tried again by itself would sign another payment.
   assert.equal(failed.headers['x-should-retry'], 'false')
   assert.equal((await ask('tx-1', { model: 'glm-5' })).status, 402)
   assert.equal(settled.length, 2)
+  // Nor when the gateway is out of credits, and the operator is told.
+  assert.deepEqual(alerted, [])
+  answers.buyer = (res) => json(res, 402, { error: { code: 'antseed_buyer_fault', param: 'insufficient_deposits', message: 'You are out of Antseed credits' } })
+  assert.equal((await ask('tx-1')).error.code, 'sold_out')
+  assert.deepEqual(alerted, [key.id])
 
   // The payment outlives the request log, and a restart.
   assert.equal(await store.pruneRequests(Date.now() + 1), 2)
@@ -374,13 +381,16 @@ test('a client that leaves before its request is sent keeps its payment, one tha
   await leave(unsent)
   spendFeed.state = 'reporting'
   const { port } = buyerServer.address() as net.AddressInfo
+  const settling = holdBack('settle')
+  const refused = open('tx-7')
+  const settleNow = await settling
   await new Promise((resolve) => buyerServer.close(resolve))
-  const refused = open('tx-1')
+  settleNow()
   await waitFor(() => logged.some((message) => message.includes('until the buyer is back')))
   await leave(refused)
   await once(buyerServer.listen(port, '127.0.0.1'), 'listening')
   assert.equal(served.length, 0)
-  for (const payment of ['tx-1', 'tx-2']) assert.equal((await ask(payment)).status, 200)
+  for (const payment of ['tx-1', 'tx-2', 'tx-7']) assert.equal((await ask(payment)).status, 200)
 
   const stream = async (payment: string, last = '') => {
     const streaming = new Promise<http.IncomingMessage>((resolve) => {
@@ -421,7 +431,7 @@ test('a client that leaves before its request is sent keeps its payment, one tha
   await stream('tx-5')
   await restart()
   assert.equal((await ask('tx-5', { stream: true })).status, 200)
-  assert.deepEqual(settled.map(({ paymentPayload }) => paymentPayload.payload.hash), ['tx-1', 'tx-2', 'tx-3', 'tx-4', 'tx-6', 'tx-5'])
+  assert.deepEqual(settled.map(({ paymentPayload }) => paymentPayload.payload.hash), ['tx-1', 'tx-2', 'tx-7', 'tx-3', 'tx-4', 'tx-6', 'tx-5'])
 })
 
 test('a request behind another one on its connection is not paid before it can be answered', async (t) => {
@@ -720,8 +730,25 @@ test('a failed request holds its room for a while too, and a payer can only have
   assert.equal((await ask('tx-4')).error.code, 'sold_out')
 })
 
+test('the buyer looks for a seller only for a payment that can buy an answer', async (t) => {
+  const { answers, ask } = await sell(t)
+  const { preview } = answers
+  let previews = 0
+  answers.preview = (...args) => {
+    previews += 1
+    return preview(...args)
+  }
+  assert.equal((await ask('tx-1')).status, 200)
+  assert.equal((await ask('tx-1')).required!.error, 'duplicate_settlement')
+  assert.equal(previews, 1)
+  answers.buyer = (res) => json(res, 502, {})
+  for (const code of [...Array(4).fill('request_failed'), 'sold_out']) assert.equal((await ask('tx-2')).error.code, code)
+  assert.equal(previews, 5)
+})
+
 test('nobody pays while requests cannot be served, and only the operator learns why', async (t) => {
-  const { store, key, logged, settled, spendFeed, ask } = await sell(t)
+  const { store, key, answers, logged, settled, spendFeed, ask } = await sell(t)
+  const { preview } = answers
   const refused = async (reason: RegExp) => {
     const { status, error, receipt } = await ask('tx-1')
     assert.deepEqual([status, error.code, receipt], [503, 'sold_out', null])
@@ -730,6 +757,20 @@ test('nobody pays while requests cannot be served, and only the operator learns 
   spendFeed.state = 'unauthorized'
   await refused(/control secret/)
   spendFeed.state = 'reporting'
+  // The only seller that the key allows is away.
+  const allowedPeerIds = ['a'.repeat(40)]
+  store.updateKey(key.id, { routingPolicy: { allowedPeerIds } })
+  let asked: unknown
+  answers.preview = (res, req) => {
+    asked = [req.url, decodePolicyHeader(String(req.headers['x-antseed-routing-policy']))]
+    json(res, 200, { candidates: [{ eligible: false }] })
+  }
+  await refused(/no seller/)
+  assert.deepEqual(asked, ['/_antseed/route-preview?model=deepseek-v4-flash&protocol=openai-chat-completions', { allowedPeerIds }])
+  answers.preview = (res) => json(res, 404, {})
+  assert.equal((await ask('tx-1')).error.code, 'payment_unavailable')
+  assert.match(logged.at(-1)!, /route preview.*404/)
+  answers.preview = preview
   store.updateKey(key.id, { routingPolicy: { allowedModels: ['glm-5'] } })
   await refused(/not allowed/)
   store.updateKey(key.id, { routingPolicy: null })
@@ -738,6 +779,37 @@ test('nobody pays while requests cannot be served, and only the operator learns 
   store.revokeKey(key.id)
   await refused(/revoked/)
   assert.equal(settled.length, 0)
+})
+
+test('nobody else pays for a model for a minute once the buyer has no credits for its first seller', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { answers, logged, settled, ask } = await sell(t)
+  const { buyer } = answers
+  const outOfCredits = { code: 'antseed_buyer_fault', param: 'insufficient_deposits', message: 'You are out of Antseed credits' }
+  /** Fails the next request, which `attempt` sellers have failed before. */
+  const failNext = (attempt: number, status: number, error: object): void => {
+    answers.buyer = (res) => {
+      answers.buyer = buyer
+      const selection = { attempt, rank: attempt + 1, of: 2, pick: 'order', ordering: 'trust', record: 'none', expectedCostUsd: 0, expectedSeconds: 0, successRate: 1, observations: 0, poolSize: 0, inFlight: 0 }
+      res.setHeader('x-antseed-route-selection', Buffer.from(JSON.stringify(selection)).toString('base64url'))
+      json(res, status, { error })
+    }
+  }
+  // A client can make sellers refuse its request, and must not end the sale for the others.
+  failNext(0, 400, { message: 'Unknown role: developer' })
+  assert.equal((await ask('tx-1')).status, 400)
+  failNext(1, 402, outOfCredits)
+  assert.equal((await ask('tx-1')).error.code, 'sold_out')
+  assert.equal((await ask('tx-1')).status, 200)
+  failNext(0, 402, outOfCredits)
+  assert.equal((await ask('tx-2')).error.code, 'sold_out')
+  assert.equal((await ask('tx-3', { model: 'glm-5' })).status, 200)
+  t.mock.timers.tick(59_000)
+  assert.equal((await ask('tx-4')).error.code, 'sold_out')
+  assert.match(logged.at(-1)!, /out of credits/)
+  assert.equal(settled.length, 3)
+  t.mock.timers.tick(1_000)
+  for (const payment of ['tx-2', 'tx-4']) assert.equal((await ask(payment)).status, 200)
 })
 
 test('what the operator changes while a payment settles applies to its request, which can be sent again', async (t) => {
