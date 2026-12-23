@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type http from 'node:http'
 import { readFileSync } from 'node:fs'
 import { z } from 'zod'
+import { newRequestTag } from './accounting.js'
 import { errorMessage } from './errors.js'
 import { parseUsdToUsdc } from './money.js'
 import type { GatewayStore } from './store.js'
@@ -56,6 +57,8 @@ function soldRequest({ prices, maxOutputTokens }: X402RequestsConfig) {
 
 /** What a request costs, and its body as a seller gets it. */
 export interface Quote {
+  /** What the request holds its room and is logged under. */
+  tag: string
   model: string
   priceUsdc: number
   body: Buffer
@@ -74,6 +77,8 @@ type CantonExtra = FacilitatorExtra & {
 /** The payment a request came with, if any, and what it has to pay. */
 export interface RequestPayment extends Quote {
   id: string
+  /** Who signed it, once it is checked; its own id when the facilitator does not say. */
+  payer: string
   signature: string
   requirements: PaymentRequirements<CantonExtra>
   /** Whether the client is still owed an answer: the buyer does not have its request yet, or it failed. */
@@ -112,7 +117,7 @@ export class X402Requests {
     const sold = Buffer.from(JSON.stringify(data))
     // Bytes that are not UTF-8 have become longer.
     if (sold.length > this.config.maxInputBytes) return { refused: `The request is longer than ${this.config.maxInputBytes} bytes in UTF-8` }
-    return { model: data.model, priceUsdc: this.config.prices[data.model]!, body: sold }
+    return { tag: newRequestTag(), model: data.model, priceUsdc: this.config.prices[data.model]!, body: sold }
   }
 
   async payment(quote: Quote, signature: string): Promise<RequestPayment> {
@@ -128,31 +133,37 @@ export class X402Requests {
       maxTimeoutSeconds: 60,
       extra: { assetTransferMethod: 'transfer-factory', paymentFlow: 'upfront', feePayer, synchronizerId, instrumentId: token, executeBeforeSeconds: 120 },
     }
-    return { ...quote, id: createHash('sha256').update(`${requirements.amount} ${signature}`).digest('hex'), signature, requirements, owed: true }
+    const id = createHash('sha256').update(`${requirements.amount} ${signature}`).digest('hex')
+    return { ...quote, id, payer: id, signature, requirements, owed: true }
   }
 
-  /** Who signed a payment (its own id when that is not known), or what is wrong with it. It is not settled yet. */
-  async check({ id, signature, requirements }: RequestPayment): Promise<{ payer: string } | { refused: string }> {
-    if (!signature) return { refused: 'PAYMENT-SIGNATURE header is required' }
+  /** What is wrong with a payment, or null when it can be settled; its payer is known then. */
+  async check(payment: RequestPayment): Promise<string | null> {
+    if (!payment.signature) return 'PAYMENT-SIGNATURE header is required'
     // It passed before it was sent to be settled, and by now it may have settled or expired.
-    const known = this._store.requestPayment(id)
-    if (known) return { payer: known.payer }
-    const payload = decodeHeaderJson<PaymentPayload<unknown>>(signature)
-    if (!payload) return { refused: 'invalid_payload' }
-    const { isValid, invalidReason, payer } = await this._limited('check', () => this._facilitator.verifyOrThrow(payload, requirements))
-    return isValid ? { payer: payer ?? id } : { refused: invalidReason ?? 'invalid_payload' }
+    const known = this._store.requestPayment(payment.id)
+    if (known) {
+      payment.payer = known.payer
+      return null
+    }
+    const payload = decodeHeaderJson<PaymentPayload<unknown>>(payment.signature)
+    if (!payload) return 'invalid_payload'
+    const { isValid, invalidReason, payer } = await this._limited('check', () => this._facilitator.verifyOrThrow(payload, payment.requirements))
+    if (!isValid) return invalidReason ?? 'invalid_payload'
+    if (payer) payment.payer = payer
+    return null
   }
 
   /**
-   * Settles a payment of `payer` that passed the check, and keeps it for one request, until `finish`.
+   * Settles a payment that passed the check, and keeps it for one request, until `finish`.
    * Throws when its outcome is not known: the client may have paid.
    */
-  async settle(payment: RequestPayment, payer: string): Promise<SettlementResponse> {
+  async settle(payment: RequestPayment): Promise<SettlementResponse> {
     if (this._inUse.has(payment.id)) throw new Error('the payment is in use')
     this._inUse.add(payment.id)
     let settled = false
     try {
-      const settlement = await this._settle(payment, payer)
+      const settlement = await this._settle(payment)
       settled = settlement.success
       return settlement
     } finally {
@@ -166,7 +177,7 @@ export class X402Requests {
     this._inUse.delete(id)
   }
 
-  private async _settle({ id, signature, requirements }: RequestPayment, payer: string): Promise<SettlementResponse> {
+  private async _settle({ id, payer, signature, requirements }: RequestPayment): Promise<SettlementResponse> {
     const known = this._store.requestPayment(id)
     if (known?.state === 'settled') return known.receipt
     if (known?.state === 'used') return { ...known.receipt, ...DUPLICATE }

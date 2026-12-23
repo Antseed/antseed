@@ -5,6 +5,7 @@ import { parseBaseUnits } from './money.js'
 import { isVideoReservationKey, videoReservationKey } from './video-jobs.js'
 export { videoJobKey } from './video-jobs.js'
 import type { ApiKeyRecord, BudgetScope, GatewayStore, MemberRecord, VideoCommitmentRecord, WorkspaceRecord } from './store.js'
+import type { RequestPayment } from './x402-requests.js'
 
 /**
  * The member and workspace a key's request is accounted to, when the caller
@@ -131,6 +132,8 @@ type Hold = {
   videoCreate?: boolean
   /** A committed job's own poll or download, which may still deliver (and so charge) the job. */
   videoJob?: string
+  /** What buys a request without an API key (see `unansweredBefore`). */
+  payment?: RequestPayment | null
 }
 
 /** The price of an accepted video job, owed once its file is delivered. Stored, so it survives a restart. */
@@ -146,8 +149,8 @@ export interface AdmitOptions {
   videoCreate?: boolean
   /** A video job's own poll or download, admitted without that job's commitment. */
   videoJob?: string
-  /** Checks that there is room without holding it, for a request that is not paid yet. */
-  checkOnly?: boolean
+  /** What buys a request without an API key: it is admitted before it is paid, and again once it is, in the room that it holds. */
+  payment?: RequestPayment | null
 }
 
 export type Admission =
@@ -452,9 +455,14 @@ export class GatewayAccounting {
   }
 
 
-  /** What each request holds against its key's caps while in flight. */
-  get holdUsdc(): number {
-    return this._options.holdUsdc
+  /** How many older requests of the same payer hold room without an answer: they are being paid for, or failed a moment ago. */
+  unansweredBefore({ tag, payer }: RequestPayment): number {
+    let count = 0
+    for (const [other, { payment }] of this._holds) {
+      if (other === tag) break
+      if (payment?.owed && payment.payer === payer) count += 1
+    }
+    return count
   }
 
   /** Whether any level above or at the key caps spend (so admission depends on the spend feed). */
@@ -494,8 +502,10 @@ export class GatewayAccounting {
    * admitted without its own commitment (`videoJob`), which they would
    * otherwise count twice.
    */
-  admit(key: ApiKeyRecord, context: KeyContext = this._context(key), { videoCreate = false, videoJob, checkOnly = false }: AdmitOptions = {}): Admission {
+  admit(key: ApiKeyRecord, context: KeyContext = this._context(key), { videoCreate = false, videoJob, payment }: AdmitOptions = {}): Admission {
     const now = this._now()
+    // Nobody gets its room in between: this is one step.
+    if (payment) this.release(payment.tag)
     // A job that still holds its price already covers its delivery's charge, and one that holds nothing (free,
     // or already charged: the buyer charges a job once) has none to come: its own polls and download are
     // admitted even when other spend has filled the caps since, so the job can always finish (or be retired).
@@ -527,8 +537,7 @@ export class GatewayAccounting {
     // holds all of that until the buyer reports the price: two creates in flight
     // at once cannot both be told the same room.
     if (videoCreate && remainingUsdc !== null) remainingUsdc = Math.min(remainingUsdc, this._maxVideoRequestUsdc)
-    const tag = newRequestTag()
-    if (checkOnly) return { ok: true, tag, remainingUsdc }
+    const tag = payment?.tag ?? newRequestTag()
     const hold: Hold = {
       keyId: key.id,
       memberId: key.ownerMemberId,
@@ -536,6 +545,7 @@ export class GatewayAccounting {
       amountUsdc: videoCreate && remainingUsdc !== null ? remainingUsdc : this._options.holdUsdc,
       finished: false,
       timer: null,
+      payment,
     }
     if (videoCreate && remainingUsdc !== null) {
       // Stored before the create is sent, so a job the buyer accepts is never lost from the caps, even when
