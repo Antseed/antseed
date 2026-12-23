@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { Wallet, keccak256, verifyTypedData } from 'ethers';
+import { Wallet, getBytes, keccak256, verifyTypedData } from 'ethers';
 import { WebSocket } from 'ws';
 import { RTCPeerConnection } from 'node-datachannel/polyfill';
 import {
@@ -65,16 +65,21 @@ const sellerState: SellerState = {
 
 let manager: ConnectionManager;
 let relay: RelayServer;
+let client: AntseedWebClient;
 let session: SellerSession;
 
 /** A real seller of one service with a cache-write price, which counts every payment step it takes. */
 const tieredSeller = { paymentSteps: 0, served: 0 };
 const countPayment = () => { tieredSeller.paymentSteps += 1; };
 const tieredHandler = new SellerRequestHandler({
-  identity: { peerId: toPeerId(sellerPeerId), wallet: sellerWallet },
+  identity: { peerId: toPeerId(sellerPeerId), wallet: sellerWallet, privateKey: getBytes(sellerWallet.privateKey) },
   providers: [{
     name: 'test', services: ['tiered'], maxConcurrency: 1, getCapacity: () => ({ current: 0, max: 1 }),
     pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { tiered: { inputUsdPerMillion: 1, outputUsdPerMillion: 1, cacheWriteUsdPerMillion: 2 } } },
+    handleRequest: async () => { tieredSeller.served += 1; throw new Error('must not be served'); },
+  }, {
+    name: 'flat', services: ['tiered'], maxConcurrency: 1, getCapacity: () => ({ current: 0, max: 1 }),
+    pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
     handleRequest: async () => { tieredSeller.served += 1; throw new Error('must not be served'); },
   }],
   sellerPaymentManager: { hasSession: () => { countPayment(); return false; } },
@@ -231,7 +236,7 @@ beforeAll(async () => {
   });
   await relay.start();
 
-  const client = AntseedWebClient.ephemeral({
+  client = AntseedWebClient.ephemeral({
     relayUrl: `http://127.0.0.1:${relay.address().port}`,
     privateKey: buyerWallet.privateKey,
     payment: { chainId: CHAIN_ID, channelsContractAddress: CHANNELS_ADDRESS, rpcUrl: '' },
@@ -302,7 +307,10 @@ describe('web-sdk ↔ unmodified seller stack', () => {
 
   it('is refused a service with cache-write or long-context prices, before any work or payment', async () => {
     const signed = sellerState.reserveAuths.length + sellerState.spendingAuths.length;
-    const response = await session.request({ path: '/v1/messages', body: JSON.stringify({ model: 'tiered', messages: [] }) });
+    // As discovery shows the seller to it: "test" without the service, which "flat" has too at a price it can read.
+    const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    const seen = await client.connect({ peerId: toPeerId(sellerPeerId), providers: ['test', 'flat'], providerPricing: { test: { defaults: pricing, services: { other: pricing } }, flat: { defaults: pricing, services: { tiered: pricing } } } } as any);
+    const response = await seen.request({ path: '/v1/messages', headers: { 'x-antseed-provider': 'test' }, body: JSON.stringify({ model: 'tiered', messages: [] }) });
     expect(response.statusCode).toBe(400);
     expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('pricing_upgrade_required');
     expect(tieredSeller).toEqual({ paymentSteps: 0, served: 0 });

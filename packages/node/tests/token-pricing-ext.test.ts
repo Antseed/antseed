@@ -20,6 +20,8 @@ import { billedTokenPricing, selectBillingRoute } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
+import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
+import { ConnectionState } from '../src/types/connection.js';
 import { SellerRequestHandler, assertColonyPoolsPricedFlat } from '../src/seller-request-handler.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
@@ -131,6 +133,25 @@ async function serve(p: Provider | Provider[], capabilities: string[], channelId
     needAuth: sendNeedAuth.mock.calls[0] && decodeNeedAuth(encodeNeedAuth(sendNeedAuth.mock.calls[0][0] as NeedAuthPayload)),
     paymentSteps: paymentSteps.mock.calls.length,
   };
+}
+
+/** The headers a request goes out with, through the real buyer handler. */
+async function headersSent(peer: PeerInfo, request: SerializedHttpRequest): Promise<Record<string, string>> {
+  let headers: Record<string, string> = {};
+  const handler = new BuyerRequestHandler({}, {
+    localPeerId: '22'.repeat(20) as never, negotiator: null, verificationStorage: null, verificationSampler: null, registerPaymentMux: () => {},
+    getConnection: async () => ({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn(), channelBinding: null }) as never,
+    getVerificationMux: () => ({ waitForResponseAuth: () => new Promise(() => {}) }) as never,
+    getMux: () => ({
+      cancelProxyRequest: vi.fn(), activeRequestCount: () => 1,
+      sendProxyRequest: (sent: SerializedHttpRequest, onResponse: (response: object, metadata: object) => void) => {
+        headers = sent.headers;
+        onResponse({ requestId: sent.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) }, { streamingStart: false });
+      },
+    }) as never,
+  });
+  await handler.sendRequest(peer, request);
+  return headers;
 }
 
 async function getModels(p: Provider, path: string, capabilities: string[], announcer: PeerAnnouncer | null = null) {
@@ -296,24 +317,30 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     expect(await settle(checked, served)).toEqual({ owed: 18_900n, verified: 18_900n, signed: 18_900n });
   });
 
-  for (const [name, dearer] of [['flat', { inputUsdPerMillion: 2, outputUsdPerMillion: 2 }], ['with a context tier', TIERED]] as Array<[string, ServiceTokenPricing]>) {
-    it(`checks the price of the upstream the seller falls back to when another provider's upstreams surround it: ${name}`, async () => {
-      const events = anthropicStream({ input_tokens: 250_000 }, 100);
-      const upstream = (id: string, service: string): Provider => ({
-        ...provider(FLAT, events), name: id, services: [service],
-        pricing: { defaults: FLAT, services: id === 'c' ? { [SERVICE]: dearer } : { other: FLAT, [SERVICE]: FLAT } },
-      });
-      // Buyers read "b" as one provider, listed before "c"; the seller comes to "c" first for this model.
-      const providers = [upstream('a', 'other'), upstream('b', 'other'), upstream('c', SERVICE), upstream('b', SERVICE)];
-      const peer = await readByBuyers(providers, 21);
-      const headers = { 'content-type': 'application/json', 'x-antseed-provider': 'a' };
-      const checked = billedTokenPricing(peer, { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers, body: REQUEST_BODY })!;
-      expect(checked).toEqual(dearer);
+  const other = { other: FLAT };
+  const dearTier: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
+  // The seller's upstreams in its order, as [name, prices]; the buyer names "a" and checks "b".
+  const placements: Array<[string, number, Array<[string, Record<string, ServiceTokenPricing>]>]> = [
+    ['another provider recovers after discovery', 21, [['a', other], ['c', { [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
+    ['the buyer still has the list of an older release, without that provider\'s own offer', 20, [['a', { ...other, [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
+    ['another provider stands between two upstreams of one name', 21, [['a', other], ['b', other], ['c', { [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
+  ];
+  for (const [name, version, upstreams] of placements) {
+    it(`bills a request that names a provider without the model by the provider whose price was checked: ${name}`, async () => {
+      const events = anthropicStream({ input_tokens: 2_000 }, 100);
+      const providers = upstreams.map(([id, services]): Provider => ({ ...provider(FLAT, events), name: id, services: Object.keys(services), pricing: { defaults: FLAT, services } }));
+      const peer = await readByBuyers(providers, version);
+      // "c" was failing when the buyer discovered the seller, and serves again when the request comes in.
+      const failing = { [SERVICE]: { status: 'failing' as const, checkedAt: Date.now() } };
+      peer.providerServiceHealth = { c: { services: failing } } as PeerInfo['providerServiceHealth'];
+      for (const upstream of peer.metadata!.providers) if (upstream.provider === 'c') upstream.serviceHealth = failing as typeof upstream.serviceHealth;
+      const request: SerializedHttpRequest = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'x-antseed-provider': 'a' }, body: REQUEST_BODY };
+      const checked = billedTokenPricing(peer, request)!;
+      expect(checked).toEqual(FLAT);
       await openChannel(checked);
-      const served = await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId, headers);
-      const cost = computeUsageCostUsdc({ inputTokens: 250_000, cachedInputTokens: 0, outputTokens: 100 }, dearer);
-      expect(served.spent).toBe(cost);
-      expect(await settle(checked, served)).toEqual({ owed: cost, verified: cost, signed: cost });
+      const served = await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId, await headersSent(peer, request));
+      expect(served.spent).toBe(2_100n);
+      expect(await settle(checked, served)).toEqual({ owed: 2_100n, verified: 2_100n, signed: 2_100n });
     });
   }
 

@@ -19,7 +19,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Buyer proxy: responses show the price and cost of a seller whose provider name isn't all lowercase.
 - Routing: a seller without a cached-input price is marked down only when another seller this request may go to has one, not because of one that a price cap, the block list, a gateway policy, a strict model route or the routing service refuses.
-- Buyer: a request pinned to a seller that names a provider without the model is priced and checked against `buyer.maxPricing` as the provider that serves it, instead of at another provider's price.
+- Buyer: a request pinned to a seller that names a provider without the model is priced, checked against the buyer's and the gateway's limits, and sent as a provider that has the model, instead of at another provider's price.
 - Local router plugin: sellers are scored at the context tier a request reaches, and by a cache-write price above the input price. An image counts as an image, not by the size of its base64 or of its link.
 - Buyer proxy: when one seller offers a model at several prices, an offer over the price caps, or over a routing service's price limit, no longer hides one within them, and a routing service's pick is sent under exactly the provider and name it picked.
 - Buyer proxy: an answer translated to another API, and an Anthropic stream rebuilt from a whole answer, keep their cache-read and cache-write token counts, also when an Anthropic stream reports them in parts.

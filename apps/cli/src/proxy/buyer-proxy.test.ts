@@ -10672,3 +10672,16 @@ test('a router\'s pick is not sent to a seller over the router\'s own price limi
     }
   }
 })
+
+test('a router\'s pick is not sent to a seller whose free chat stands beside paid speech', async () => {
+  const { proxy, peers, calls } = makeRankedRoutingFixture([], [{ serviceId: 'model-a' }])
+  const mixed = peers[0]!
+  mixed.reputationScore = 100
+  mixed.providerPricing = { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } }
+  mixed.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-audio-speech', 'openai-chat-completions'] } } }
+  mixed.providerServiceUnitBillingModels = { openai: { services: { 'model-a': { 'openai-audio-speech': { version: 1, components: [{ unit: 'input_characters', priceUsd: 0.05 }] } } } } }
+  // Of no known protocol, so it is billed by the first one the seller lists: speech.
+  const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/models/custom-operation', body: { model: 'antseed', input: 'Hi' } }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.notEqual(calls.requests[0]!.peer.peerId, mixed.peerId)
+})

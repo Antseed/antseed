@@ -193,7 +193,7 @@ function findAdvertisedServiceOffers(
   provider: string,
   requestedService: string,
   includeFailing = false,
-  routerTakes?: RouterTakes,
+  { routerTakes, preferFreeRoutes }: RoutePlanOptions = {},
 ): NetworkServiceOffer[] {
   const requestedKey = canonicalModelKey(requestedService)
   if (!requestedKey) return []
@@ -208,8 +208,8 @@ function findAdvertisedServiceOffers(
   })
   if (!routerTakes) return offers
   return offers.filter((offer) => {
-    // One listed by its paid speech or video shows no token prices: as in the ranking, only its free protocols count.
-    const priced = hasTokenPrices(offer) ? offer : narrowOfferToFreeProtocols(peer, offer)
+    // One listed by its paid speech or video shows no token prices: as in the ranking, only its free protocols count for a free-only buyer.
+    const priced = hasTokenPrices(offer) || !preferFreeRoutes ? offer : narrowOfferToFreeProtocols(peer, offer)
     return priced !== null && hasTokenPrices(priced) && routerTakes(offer.serviceId, comparedPricing(highestTokenPrices(priced)))
   })
 }
@@ -463,7 +463,7 @@ function selectAdvertisedServiceByProtocol(
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
-    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, routerTakes)
+    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, { routerTakes, preferFreeRoutes })
     for (const offer of offers) {
       let supportedProtocols: ServiceApiProtocol[] = []
       if (offer.protocols.length > 0) {
@@ -556,7 +556,7 @@ export function resolvePeerRoutePlan(
     if (requestedService) {
       for (const includeFailing of healthPasses) {
         let pool = candidates.flatMap((provider) =>
-          findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, options.routerTakes).map((offer) => ({ provider, offer })))
+          findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing, options).map((offer) => ({ provider, offer })))
         const prefer = (keep: (candidate: (typeof pool)[number]) => boolean): void => {
           const kept = pool.filter(keep)
           if (kept.length > 0) pool = kept

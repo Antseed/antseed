@@ -185,6 +185,8 @@ export interface BuyerRequestHandlerDeps {
   freeTierDelegationsHeader?: () => string | null;
   /** Encrypts requests routed to a colony-pool provider to the pool's workers (see peerServiceUsesWorkerE2E). */
   workerE2E?: WorkerE2EClient | null;
+  /** False for a buyer that can't read cache-write and context-tier prices, so sellers hide services with them from it. */
+  readsExtendedPricing?: boolean;
 }
 
 export const FREE_TIER_DELEGATIONS_HEADER = 'x-antseed-free-tier-delegations';
@@ -293,9 +295,10 @@ export class BuyerRequestHandler {
     const explicitProvider = extractRequestedProvider(req);
     // Name the provider the request is billed under, so the seller serves it
     // through the same upstream instead of choosing one by itself. This also
-    // replaces a provider the peer does not announce (see selectProviderForService).
-    // One it announces without the service stays: the seller may hide that offer from this buyer, and then refuses it.
-    if (billingRoute && !peer.providers?.some((provider) => provider.toLowerCase() === explicitProvider)) {
+    // replaces a provider the peer does not announce (see selectProviderForService),
+    // or one it announces without the service. That one stays for a buyer the seller may hide its offer from, to be refused.
+    const keepsProvider = this._deps.readsExtendedPricing === false && peer.providers?.some((provider) => provider.toLowerCase() === explicitProvider);
+    if (billingRoute && !keepsProvider && explicitProvider !== billingRoute.provider.toLowerCase()) {
       const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => name.toLowerCase() !== "x-antseed-provider"));
       req = { ...req, headers: { ...headers, "x-antseed-provider": billingRoute.provider } };
     }
@@ -1209,7 +1212,7 @@ function selectProviderForService(
     return offers(named) ? named : null;
   }
   if (named) {
-    // Without the service: the name is sent as it is, and the seller serves the first of its upstreams with it.
+    // Without the service: where the name is sent as it is, the seller serves the first of its upstreams with it.
     // `providers` can't say which, as several upstreams can share a name.
     const serving = peer.metadata?.providers?.filter((upstream) => upstream.services.includes(service)) ?? [];
     const upstream = preferHealthyUpstream(serving, service);

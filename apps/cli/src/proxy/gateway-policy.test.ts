@@ -2180,3 +2180,31 @@ test('a gateway price cap judges the service that is sent and billed, not anothe
   assert.deepEqual(await send({ 'Model-X': { inputUsdPerMillion: 20, outputUsdPerMillion: 2 }, 'model-x': base }), { statuses: [200, 200], sent: ['model-x', 'model-x'] })
   assert.deepEqual(await send({ 'Model-X': { inputUsdPerMillion: 20, outputUsdPerMillion: 2 }, 'model-x': tiered }), { statuses: [502, 403], sent: [] })
 })
+
+test('a pin that names a provider without the model is judged by the policy at the offer of the provider that serves it', async (t) => {
+  const prices = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const chatProtocol = ['openai-chat-completions' as const]
+  const seller: PeerInfo = {
+    ...makePeer('a', { input: 1, output: 1, trust: 70 }),
+    providers: ['alpha', 'beta'],
+    providerPricing: {
+      alpha: { defaults: prices, services: { other: prices } },
+      beta: { defaults: prices, services: { 'gpt-5': { ...prices, cachedInputUsdPerMillion: 0.5, contextTiers: [{ aboveInputTokens: 200_000, ...prices, cachedInputUsdPerMillion: 2 }] } } },
+    },
+    providerServiceApiProtocols: { alpha: { services: { other: chatProtocol } }, beta: { services: { 'gpt-5': chatProtocol } } },
+  }
+  const h = await startHarness(t, [seller])
+  const pin = { 'x-antseed-pin-peer': seller.peerId, 'x-antseed-provider': 'alpha' }
+  for (const [policy, refusal] of [
+    [{ maxCachedInputUsdPerMillion: 1 }, /cached input price \$2(\.00)? /],
+    [{ maxInputUsdPerMillion: 1 }, /cached input price \$2(\.00)? /],
+    [{ maxCachedInputUsdPerMillion: 2 }, null],
+    [{ maxInputUsdPerMillion: 2 }, null],
+  ] as const) {
+    const response = await chat(h, { ...withPolicy(policy), ...pin })
+    const body = await response.text()
+    assert.equal(response.status, refusal ? 403 : 200, body)
+    if (refusal) assert.match(body, refusal)
+  }
+  assert.deepEqual(h.dispatched.map(({ headers }) => headers['x-antseed-provider']), ['alpha', 'alpha'])
+})

@@ -63,7 +63,7 @@ const ACCEPTED = response(200, { queue_id: 'new-job' });
 
 type ProxyAnswer = Parameters<ProxyMux['sendProxyRequest']>[1];
 
-function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHeader?: () => string | null, channelBinding: string | null = null) {
+function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHeader?: () => string | null, channelBinding: string | null = null, readsExtendedPricing?: boolean) {
   const queue = [...responses];
   const sendProxyRequest = vi.fn((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
     onResponse(queue.shift() ?? responses.at(-1)!, { streamingStart: false });
@@ -90,6 +90,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
     registerPaymentMux: vi.fn(),
     ...(freeTierDelegationsHeader ? { freeTierDelegationsHeader } : {}),
+    readsExtendedPricing,
   });
   return { handler, handle402, sendProxyRequest, negotiator, connection };
 }
@@ -223,30 +224,30 @@ describe('BuyerRequestHandler payment negotiation', () => {
     expect(recordDeliveredResponse.mock.calls[0]![2]).toEqual({ costUsdc: BigInt(estimateTokensFromBytesSampled(body)), cutOff: true });
   });
 
-  it('sends a request under the provider it names when the seller announces that one, even without the model', async () => {
+  it('sends a request under the provider whose price it checks, and a buyer that offers are hidden from under the one it names', async () => {
     const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
-    // The seller may keep its own offer of the model under "a" from this buyer: it must see that "a" was asked for.
     const peer = { ...makePeer(), providers: ['A', 'b'], providerPricing: { A: { defaults: pricing, services: { other: pricing } }, b: { defaults: pricing, services: { k3: pricing } } } } as BuyerPeerView;
-    for (const [named, sent] of [['a', 'a'], [undefined, 'b'], ['gone', 'b']]) {
-      const { handler, sendProxyRequest } = makeHandler([ACCEPTED]);
+    // "a" has no k3, as far as the buyer knows. One that can't read extended prices must let the seller see that it asked for "a", to be refused.
+    for (const [readsExtendedPricing, named, sent] of [[undefined, 'a', 'b'], [false, 'a', 'a'], [false, undefined, 'b'], [false, 'gone', 'b']] as const) {
+      const { handler, sendProxyRequest, negotiator } = makeHandler([ACCEPTED], undefined, null, readsExtendedPricing);
       const request = chatRequest();
       await handler.sendRequest(peer, named ? { ...request, headers: { ...request.headers, 'x-antseed-provider': named } } : request);
       expect((sendProxyRequest.mock.calls[0] as unknown as [SerializedHttpRequest])[0].headers['x-antseed-provider']).toBe(sent);
+      expect(negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'k3', expect.objectContaining({ provider: 'b' }), undefined);
     }
-    // A seller restored after a proxy restart has only part of its metadata until discovery finds it again.
-    const restored = makeHandler([ACCEPTED]);
-    await restored.handler.sendRequest({ ...peer, metadata: { capabilities: ['response-auth-v1'] } } as unknown as BuyerPeerView, { ...chatRequest(), headers: { 'x-antseed-provider': 'a' } });
-    expect(restored.negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'k3', expect.objectContaining({ provider: 'b' }), undefined);
-    // It is priced by the first of the seller's upstreams with the model, which the seller falls back to: here c, not b.
+    // For a name that stays, the price is that of the first of the seller's upstreams with the model, which it falls back to: here c, not b.
     const upstreams = [['A', 'other'], ['b', 'other'], ['c', 'k3'], ['b', 'k3']].map(([provider, service]) => ({ provider, services: [service] }));
     const interleaved = {
       ...peer, providers: ['A', 'b', 'c'], metadata: { providers: upstreams },
       providerPricing: { ...peer.providerPricing, c: { defaults: pricing, services: { k3: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } } } },
     } as unknown as BuyerPeerView;
-    const { handler, negotiator, sendProxyRequest } = makeHandler([ACCEPTED]);
+    const { handler, negotiator } = makeHandler([ACCEPTED], undefined, null, false);
     await handler.sendRequest(interleaved, { ...chatRequest(), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'a' } });
-    expect((sendProxyRequest.mock.calls[0] as unknown as [SerializedHttpRequest])[0].headers['x-antseed-provider']).toBe('a');
-    expect(negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'k3', expect.objectContaining({ provider: 'c', tokenPricing: { inputUsdPerMillion: 2, outputUsdPerMillion: 2 } }), undefined);
+    expect(negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'k3', expect.objectContaining({ provider: 'c' }), undefined);
+    // A seller restored after a proxy restart has only part of its metadata until discovery finds it again.
+    const restored = makeHandler([ACCEPTED]);
+    await restored.handler.sendRequest({ ...peer, metadata: { capabilities: ['response-auth-v1'] } } as unknown as BuyerPeerView, { ...chatRequest(), headers: { 'x-antseed-provider': 'a' } });
+    expect(restored.negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'k3', expect.objectContaining({ provider: 'b' }), undefined);
   });
 
   it('bounds nothing for an attempt the caller gave up before it was sent', async () => {
