@@ -197,6 +197,8 @@ export interface FacilitatorOptions {
   fetchImpl?: typeof fetch
 }
 
+type FacilitatorCall = [path: 'supported'] | [path: 'verify' | 'settle', payment: PaymentPayload<unknown>, requirements: PaymentRequirements]
+
 /** Client for the standard facilitator `/verify`, `/settle` and `/supported` endpoints. */
 export class X402Facilitator {
   constructor(private readonly _options: FacilitatorOptions) {}
@@ -239,7 +241,7 @@ export class X402Facilitator {
     return kind.extra ?? {}
   }
 
-  private async _call(path: 'supported' | 'verify' | 'settle', payment?: PaymentPayload<unknown>, requirements?: PaymentRequirements): Promise<{ status: number; body: object }> {
+  private async _call(...[path, payment, requirements]: FacilitatorCall): Promise<{ status: number; body: object }> {
     const fetchImpl = this._options.fetchImpl ?? fetch
     const endpointUrl = `${this._options.url.replace(/\/+$/, '')}/${path}`
     const response = await fetchImpl(endpointUrl, {
