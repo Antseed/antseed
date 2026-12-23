@@ -1051,11 +1051,12 @@ export class GatewayServer {
       // Without an API key a client is told less than the log, which has it under this tag.
       if (request.payment) res.setHeader('x-antseed-gateway-tag', tag)
       // Of a sold request only the body is checked, so its client's headers stay here.
-      const headers: http.OutgoingHttpHeaders = { ...(request.payment ? { 'content-type': 'application/json' } : forwardedHeaders(req.headers)), ...request.policyHeaders }
+      const clientHeaders = request.payment ? { 'content-type': 'application/json' } : req.headers
+      const headers: http.OutgoingHttpHeaders = { ...forwardedHeaders(clientHeaders), ...request.policyHeaders }
       headers.host = `127.0.0.1:${buyerPort}`
       headers.connection = 'close'
       headers['content-length'] = String(body.length)
-      headers['x-antseed-system-proxy-source'] = tunnelRequestSource(req.headers)
+      headers['x-antseed-system-proxy-source'] = tunnelRequestSource(clientHeaders)
       headers[SPEND_ATTRIBUTION_HEADER] = tag
       // The buyer prices the video and refuses one that costs more than the key has left.
       if (request.video?.action === 'create' && request.remainingUsdc !== null) {

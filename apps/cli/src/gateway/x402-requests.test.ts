@@ -193,13 +193,14 @@ test('a seller gets only what was checked, and the client nothing about the sell
     buyer(res, ...rest)
   }
   const twice = '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"Hello"}],"max_tokens":100000,"max_tokens":5}'
-  const { status, headers } = await ask('tx-1', twice, { 'content-type': 'text/json', 'content-encoding': 'gzip', accept: 'text/event-stream' })
+  const { status, headers } = await ask('tx-1', twice, { 'content-type': 'text/json', 'content-encoding': 'gzip', accept: 'text/event-stream', originator: 'codex' })
   assert.equal(status, 200)
   assert.deepEqual(Object.keys(headers).filter((name) => name.startsWith('x-antseed-')), ['x-antseed-gateway-tag'])
   assert.equal(served[0]!.path, '/v1/chat/completions')
   assert.equal(served[0]!.body, twice.replace('"max_tokens":100000,', ''))
   assert.equal(served[0]!.headers['content-type'], 'application/json')
-  for (const name of ['content-encoding', 'accept', 'payment-signature']) assert.equal(served[0]!.headers[name], undefined)
+  assert.equal(served[0]!.headers['x-antseed-system-proxy-source'], 'public-tunnel')
+  for (const name of ['content-encoding', 'accept', 'originator', 'payment-signature']) assert.equal(served[0]!.headers[name], undefined)
 })
 
 test('a client learns what to change in a request that failed, and only the operator the rest', async (t) => {
