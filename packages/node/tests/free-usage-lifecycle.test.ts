@@ -20,6 +20,8 @@ import {
   decodeNeedFreeUsageAuth,
 } from '../src/p2p/payment-codec.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
+import { AntseedNode } from '../src/node.js';
+import { ConnectionState } from '../src/types/connection.js';
 import { MessageType, type FreeUsageAuthPayload, type FreeUsageOpenPayload } from '../src/types/protocol.js';
 import { peerIdToAddress, type PeerInfo } from '../src/types/peer.js';
 import {
@@ -987,5 +989,89 @@ describe('FreeUsage P2P lifecycle', () => {
     expect((buyerManager as any)._sessions.size).toBe(0);
     expect((sellerManager as any)._sessions.size).toBe(0);
     expect((sellerManager as any)._buyerLocks.size).toBe(0);
+  });
+});
+
+describe('free usage while the seller stops', () => {
+  /** A seller whose buyer signs `signAfterMs` after it is asked (null: never), and whose last free answers end during the drain. */
+  async function stoppingSeller(options: { signAfterMs: number | null; answers?: number; recordBatchSize?: number; connected?: () => boolean }) {
+    const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
+    const sellerManager = new SellerFreeUsageManager(seller, sellerConfig({ recordBatchSize: options.recordBatchSize ?? 16 }));
+    const client = installMockClient(sellerManager);
+    const buyerMux = new PaymentMux({ send: (frame: Uint8Array) => {
+      const auth = decodeFreeUsageAuth(decodeSentFrame(frame).payload);
+      setTimeout(() => sellerManager.handleAuth(buyer.peerId, auth, sellerMux), options.signAfterMs!);
+    } } as any);
+    const sellerMux = new PaymentMux({ send: (frame: Uint8Array) => {
+      const message = decodeSentFrame(frame);
+      if (message.type !== MessageType.NeedFreeUsageAuth || options.signAfterMs === null) return;
+      void buyerManager.handleNeedAuth(seller.peerId, decodeNeedFreeUsageAuth(message.payload), buyerMux);
+    } } as any);
+    const open = await prepareOpen(buyerManager);
+    await openSellerSession(sellerManager, open, sellerMux);
+    buyerManager.handleAck(seller.peerId, { channelId: open.channelId, acceptedSequence: '0' });
+
+    const node = new AntseedNode({ role: 'seller' });
+    const connected = options.connected ?? (() => true);
+    Object.assign(node, {
+      _started: true,
+      _sellerFreeUsageManager: sellerManager,
+      _sellerHandler: {
+        drain: async () => {
+          for (let i = 0; i < (options.answers ?? 1); i += 1) sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
+          return true;
+        },
+        clearMetadataRefreshTimer: () => {},
+      },
+      _connectionManager: {
+        connections: new Map(),
+        getConnection: () => ({ state: connected() ? ConnectionState.Open : ConnectionState.Closed }),
+        closeAll: () => {},
+      },
+    });
+    const recorded = () => client.record.mock.calls.map((call) => (call as unknown[])[2]);
+    return { node, client, recorded };
+  }
+
+  it('records a free answer that ended during the stop, once its signature is back', async () => {
+    const { node, recorded } = await stoppingSeller({ signAfterMs: 50 });
+    await node.stop();
+    expect(recorded()).toEqual([1n]);
+  });
+
+  it('records a signature that arrives while an earlier one is still being recorded', async () => {
+    const { node, client, recorded } = await stoppingSeller({ signAfterMs: 20, answers: 2, recordBatchSize: 1 });
+    client.record.mockImplementation(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); return '0xrecord'; });
+    await node.stop();
+    expect(recorded()).toEqual([1n, 2n]);
+  });
+
+  it('waits at most 5 s for a buyer that never signs, in the same time as the final paid signatures', async () => {
+    const { node, recorded } = await stoppingSeller({ signAfterMs: null });
+    Object.assign(node, { _sellerPaymentManager: {
+      beginDrain() {}, markConnectionsClosed() {}, waitForRunningTopUps: async () => true, waitForUnusedOneOffCloses: async () => true, stopChannelEndedCalls: async () => {},
+      drainPendingPayments: () => new Promise((resolve) => setTimeout(resolve, 5_000)),
+    } });
+    vi.useFakeTimers();
+    try {
+      let stopped = false;
+      const stopping = node.stop().then(() => { stopped = true; });
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(stopped).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(stopped).toBe(true);
+      await stopping;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(recorded()).toEqual([]);
+  });
+
+  it.each(['before the wait', 'during the wait'])('does not wait for a buyer that left %s', async (when) => {
+    const leavesAt = Date.now() + (when === 'before the wait' ? 0 : 100);
+    const { node } = await stoppingSeller({ signAfterMs: null, connected: () => Date.now() < leavesAt });
+    const startedAt = Date.now();
+    await node.stop();
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
 });

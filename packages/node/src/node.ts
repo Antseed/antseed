@@ -1021,10 +1021,15 @@ export class AntseedNode extends EventEmitter {
         debugWarn(`[Node] Seller drain timed out after ${timeoutMs}ms; closing remaining requests`);
       } else {
         const drainedAt = Date.now();
-        await this._sellerPaymentManager?.drainPendingPayments(Math.max(0, deadline - Date.now()), (peerId) => {
+        const signaturesMs = Math.max(0, deadline - drainedAt);
+        const isBuyerConnected = (peerId: string): boolean => {
           const state = this._connectionManager?.getConnection(peerId as PeerId)?.state;
           return state === ConnectionState.Open || state === ConnectionState.Authenticated;
-        });
+        };
+        await Promise.all([
+          this._sellerPaymentManager?.drainPendingPayments(signaturesMs, isBuyerConnected),
+          this._sellerFreeUsageManager?.drainPendingUsage(signaturesMs, isBuyerConnected),
+        ]);
         // The payments behind a running top-up were waited for just now: not the same time again below.
         topUpWaitMs = Math.max(0, topUpWaitMs - (Date.now() - drainedAt));
         const outgoing = deadline > Date.now() ? [...this._connectionManager?.connections.values() ?? []] : [];

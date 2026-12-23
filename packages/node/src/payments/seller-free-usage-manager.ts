@@ -11,6 +11,7 @@ import { debugLog, debugWarn } from '../utils/debug.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
 import { FreeUsageClient } from './evm/free-usage-client.js';
 import type { SellerFreeTierLimiter } from './seller-free-tier-limiter.js';
+import { CLOSE_CATCH_UP_WAIT_MS } from './seller-payment-manager.js';
 import {
   computeFreeUsageChannelId,
   FREE_USAGE_AUTH_TYPES,
@@ -153,9 +154,18 @@ export class SellerFreeUsageManager {
     this._buyerLocks.delete(buyerPeerId);
   }
 
+  /** Shutdown drain: gives connected buyers the usual catch-up time (at most `timeoutMs`) to sign for the free usage they were asked about. */
+  async drainPendingUsage(timeoutMs: number, isBuyerConnected: (peerId: string) => boolean): Promise<void> {
+    const deadline = Date.now() + Math.min(CLOSE_CATCH_UP_WAIT_MS, timeoutMs);
+    const unsigned = (): boolean => [...this._sessions].some(([peerId, session]) => session.expectedUsageBySequence.size > 0 && isBuyerConnected(peerId));
+    while (Date.now() < deadline && unsigned()) await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
   async flushAllPendingRecords(): Promise<void> {
     await Promise.all(
-      [...this._sessions.entries()].map(([buyerPeerId, session]) => {
+      [...this._sessions.entries()].map(async ([buyerPeerId, session]) => {
+        // One already running can predate the latest signature.
+        await session.flushPromise;
         this._clearFlushTimer(session);
         return this._flushPendingRecord(buyerPeerId, session);
       }),

@@ -155,7 +155,7 @@ const DEFAULT_MIN_SETTLE_DELTA = BigInt(DEFAULT_MIN_SETTLE_DELTA_STR);
  * path's catch-up wait: the buyer's auth for the last response may still be on
  * the wire when the close request arrives.
  */
-const CLOSE_CATCH_UP_WAIT_MS = 5_000;
+export const CLOSE_CATCH_UP_WAIT_MS = 5_000;
 /** How long an auth only a mining top-up covers waits for it (outside the buyer lock). */
 const OVER_CEILING_AUTH_WAIT_MS = 30_000;
 /** How long an auth or request above the ceiling waits for a covering pending top-up to start. */
