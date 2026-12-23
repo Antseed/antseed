@@ -601,55 +601,171 @@ test('a forced recheck replaces a pending check, keeps the rejection, and is sha
   service.close();
 });
 
-test('an older pass of another identity does not show again while a reconnect recheck has no verdict', async () => {
-  const config = (name: string): AttestedSellerConfig => ({ platform: 'dstack', configJson: JSON.stringify({ name }) });
-  const noVerdict: Record<string, () => Promise<VerifyOutcome>> = {
-    pending: () => new Promise(() => {}),
-    busy: async () => { assert.fail('a busy check does not run'); },
-    'timed out': async () => ({ ok: false, verified: false, transient: true, reason: 'verification timed out' }),
-    throwing: async () => { throw new Error('connection closed'); },
-  };
-  for (const [name, recheck] of Object.entries(noVerdict)) {
+const config = (name: string): AttestedSellerConfig => ({ platform: 'dstack', configJson: JSON.stringify({ name }) });
+const passWith = (name: string) => async (): Promise<VerifyOutcome> => ({ ...pass, sellerConfig: config(name) });
+const timeOut = async (): Promise<VerifyOutcome> => ({ ok: false, verified: false, transient: true, reason: 'verification timed out' });
+const mustNotRun = async (): Promise<VerifyOutcome> => { assert.fail('this check must not run'); };
+/** A check that finishes when told to. */
+const held = () => {
+  let finish!: (outcome: VerifyOutcome) => void;
+  const outcome = new Promise<VerifyOutcome>((resolve) => { finish = resolve; });
+  return { run: () => outcome, finish };
+};
+/** What a tool sees of the seller: the shown verdict's config name or reason, or that there is none. */
+const shown = (service: TeeVerification, seller = peer): string => {
+  const [entry] = service.snapshot([seller], { peerId: seller.peerId }).evidence;
+  const verdict = entry && !entry.checking && !entry.unavailable;
+  const text = !verdict ? 'nothing' : entry.sellerNodeVerified ? JSON.parse(entry.sellerConfig!.configJson).name : `rejected: ${entry.reason}`;
+  assert.equal(entry?.sellerNodeVerified === true, service.teeProvenScope(seller) !== null, 'the badge and the status agree');
+  assert.equal(service.snapshot([seller]).evidence[0]?.sellerNodeVerified === true, entry?.sellerNodeVerified === true, 'the list and the status agree');
+  if (!verdict) assert.equal(entry?.sellerConfig, undefined);
+  return text;
+};
+
+test('a dropped pass brings back no older verdict: not a pass, not a rejection, not a block', async () => {
+  for (const name of ['pending', 'busy', 'timed out', 'throwing', 'ordinary refresh timed out']) {
     let now = 1_000;
-    const service = new TeeVerification(strict, () => now);
-    const read = () => service.snapshot([peer], { peerId: peer.peerId }).evidence[0];
-    const assertHidden = (when: string): void => {
-      assert.notEqual(read()?.sellerNodeVerified, true, `${name}: status ${when}`);
-      assert.equal(read()?.sellerConfig, undefined, `${name}: config ${when}`);
-      assert.equal(service.snapshot([peer]).evidence.some((entry) => entry.sellerNodeVerified), false, `${name}: list ${when}`);
-      assert.equal(service.teeProvenScope(peer), null, `${name}: scope ${when}`);
-      assert.equal(service.teeFailure(peer), null, `${name}: no verdict blocks nothing`);
+    const service = new TeeVerification(strict, () => now, () => 0.5);
+    const team = (run: () => Promise<VerifyOutcome>, force = false) => service.verify(peer, strict, run, force, 'team');
+    const assertNothing = (when: string): void => {
+      assert.equal(shown(service), 'nothing', `${name}: status ${when}`);
+      assert.equal(service.teeFailure(peer), null, `${name}: the superseded rejection does not block ${when}`);
     };
-    await service.verifyForDisplay(peer, async () => ({ ...pass, sellerConfig: config('A') }));
-    now = 2_000;
-    await service.verify(peer, strict, async () => ({ ...pass, sellerConfig: config('B') }), false, 'team-a');
-    assert.deepEqual(read()?.sellerConfig, config('B'));
+    // Rejected twice, so that this rejection is still in date when the team's pass is refreshed.
+    await service.verify(peer, strict, failAttestation, false, 'other');
+    now += TEE_MAX_AGE_MS;
+    await service.verify(peer, strict, failAttestation, false, 'other');
+    assert.equal(service.teeFailure(peer), 'Display failure');
+    now += 1_000;
+    await service.verifyForDisplay(peer, passWith('A'));
+    now += 1_000;
+    await team(passWith('B'));
+    assert.equal(shown(service), 'B');
 
-    now = 3_000;
-    const finishers: Array<(outcome: VerifyOutcome) => void> = [];
-    const others = name !== 'busy' ? [] : Array.from({ length: 8 }, (_, index) => service.verify({ ...peer, peerId: String(index) }, strict,
-      () => new Promise<VerifyOutcome>((resolve) => finishers.push(resolve))));
+    const force = name !== 'ordinary refresh timed out';
+    now += force ? 1_000 : TEE_MAX_AGE_MS;
+    const others = Array.from({ length: name === 'busy' ? 8 : 0 }, held);
+    const running = others.map((other, index) => service.verify({ ...peer, peerId: String(index) }, strict, other.run));
     await Promise.resolve();
-    const forced = service.verify(peer, strict, recheck, true, 'team-a');
-    assertHidden('during the recheck');
+    const recheck = held();
+    const dropped = team(name === 'busy' ? mustNotRun : name === 'throwing' ? async () => { throw new Error('closed'); } : name === 'pending' ? recheck.run : timeOut, force);
+    if (force) assertNothing('during the recheck');
+    else assert.equal(shown(service), 'B', 'an ordinary refresh keeps its pass until it ends');
     if (name !== 'pending') {
-      const outcome = await forced;
-      assert.deepEqual([outcome.ok, outcome.code], [false, name === 'busy' ? 'busy' : undefined]);
-      assertHidden('after the recheck');
+      assert.equal((await dropped).ok, false);
+      assertNothing('after the recheck');
     }
-    finishers.forEach((finish) => finish(pass));
-    await Promise.all(others);
+    others.forEach((other) => other.finish(pass));
+    await Promise.all(running);
 
-    // The default identity's own proof still serves its own requests, without showing again.
-    assert.equal((await service.verify(peer, strict, async () => { assert.fail('its proof is in date'); })).ok, true);
-    assertHidden('after a request of the default identity');
+    // The default identity's own pass still counts for its own checks, without showing again.
+    if (force) assert.equal((await service.verify(peer, strict, mustNotRun)).ok, true);
+    assert.equal((await service.verifyForDisplay(peer, mustNotRun)).ok, true);
+    assertNothing('after the default identity reused its pass');
 
-    now = 4_000;
-    await service.verifyForDisplay(peer, async () => ({ ...pass, sellerConfig: config('C') }));
-    assert.deepEqual([read()?.sellerNodeVerified, read()?.checkedAt, read()?.sellerConfig], [true, 4_000, config('C')], `${name}: a new pass shows`);
-    assert.equal(service.teeProvenScope(peer), 'seller-node');
+    now += 1_000;
+    if (name === 'pending') {
+      recheck.finish(await passWith('C')());
+      await dropped;
+    } else await team(passWith('C'));
+    assert.equal(shown(service), 'C', `${name}: a new pass shows`);
+    now += 1_000;
+    await service.verify(peer, strict, async () => ({ ok: false, verified: false, reason: 'new build' }), false, 'fourth');
+    assert.deepEqual([shown(service), service.teeFailure(peer)], ['rejected: new build', 'new build'], `${name}: a rejection after it still blocks`);
     service.close();
   }
+});
+
+test('a check of the default identity never hides a newer verdict of another one', async () => {
+  let now = 1_000;
+  const service = new TeeVerification(strict, () => now);
+  await service.verifyForDisplay(peer, passWith('A'));
+  now += 1_000;
+  await service.verify(peer, strict, passWith('B'), false, 'team');
+  for (const [name, end] of [['times out', timeOut], ['throws', async () => { throw new Error('closed'); }]] as const) {
+    now += 1_000;
+    const recheck = held();
+    const pending = service.verify(peer, strict, async () => { await recheck.run(); return end(); }, true);
+    assert.equal(shown(service), 'B', `${name}: while it runs`);
+    await Promise.resolve();
+    now += 1_000;
+    await service.verify(peer, strict, failAttestation, false, `rejected while it ${name}`);
+    assert.equal(shown(service), 'rejected: Display failure', `${name}: a rejection meanwhile shows at once`);
+    now += 1_000;
+    await service.verify(peer, strict, passWith('B'), false, `passed while it ${name}`);
+    assert.equal(shown(service), 'B', `${name}: and so does a pass`);
+    recheck.finish(pass);
+    await pending;
+    assert.equal(shown(service), 'B', `${name}: after it`);
+  }
+  service.close();
+});
+
+test('its own retry of the rejection shown for a seller shows as checking, then as unavailable', async () => {
+  let now = 1_000;
+  const service = new TeeVerification(strict, () => now);
+  const read = () => service.snapshot([peer]).evidence.map(({ checking, unavailable, sellerNodeVerified }) => [checking, unavailable, sellerNodeVerified])[0];
+  await service.verifyForDisplay(peer, failAttestation);
+  assert.deepEqual(read(), [false, false, false]);
+  now += TEE_MAX_AGE_MS;
+  const retry = service.verifyForDisplay(peer, timeOut);
+  assert.deepEqual(read(), [true, false, false]);
+  await retry;
+  assert.deepEqual(read(), [false, true, false]);
+  service.close();
+});
+
+test('the check started last decides what is shown, also within one millisecond', async () => {
+  const reject = async (): Promise<VerifyOutcome> => ({ ok: false, verified: false, reason: 'R' });
+  const orders = [[passWith('A'), passWith('B'), 'B'], [passWith('B'), passWith('A'), 'A'], [passWith('A'), reject, 'rejected: R'], [reject, passWith('A'), 'A']] as const;
+  for (const [first, second, expected] of orders) {
+    for (const [one, two] of [[undefined, 'team'], ['team', undefined]]) {
+      const after = new TeeVerification(strict, () => 1_000);
+      await after.verify(peer, strict, first, false, one);
+      await after.verify(peer, strict, second, false, two);
+      assert.equal(shown(after), expected);
+      assert.equal(after.teeFailure(peer), expected === 'rejected: R' ? 'R' : null);
+
+      // The first check to start is the last to finish.
+      const overlapping = new TeeVerification(strict, () => 1_000);
+      const slow = held();
+      const started = overlapping.verify(peer, strict, slow.run, false, one);
+      await overlapping.verify(peer, strict, second, false, two);
+      slow.finish(await first());
+      await started;
+      assert.equal(shown(overlapping), expected);
+      assert.equal(overlapping.teeFailure(peer), expected === 'rejected: R' ? 'R' : null);
+    }
+  }
+
+  // Dropping one of two passes of the same millisecond, and passing again in it.
+  const service = new TeeVerification(strict, () => 1_000);
+  await service.verifyForDisplay(peer, passWith('A'));
+  await service.verify(peer, strict, passWith('B'), false, 'team');
+  await service.verify(peer, strict, timeOut, true);
+  assert.equal(shown(service), 'B', 'only the older pass was dropped');
+  await service.verify(peer, strict, timeOut, true, 'team');
+  assert.equal(shown(service), 'nothing');
+  await service.verify(peer, strict, passWith('C'), false, 'team');
+  assert.equal(shown(service), 'C');
+});
+
+test('the result of a check from before the seller changed its capabilities changes nothing', async () => {
+  let now = 1_000;
+  const service = new TeeVerification(strict, () => now);
+  await service.verify(peer, strict, passWith('A'), false, 'team');
+  now += TEE_MAX_AGE_MS;
+  const refresh = held();
+  const pending = service.verify(peer, strict, refresh.run, false, 'team');
+  await Promise.resolve();
+  const changed = { ...peer, capabilities: [...peer.capabilities, 'verifier.other'] };
+  await service.verify(changed, strict, passWith('B'), false, 'team');
+  refresh.finish(await timeOut());
+  assert.equal((await pending).ok, false);
+  assert.equal(shown(service, changed), 'B');
+  await service.verify(peer, strict, timeOut, false, 'team');
+  assert.equal(service.teeProvenScope(peer), null, 'the verdict from before both changes is gone');
+  service.close();
 });
 
 test('a rejection outlives retries that could not finish, until a check passes', async () => {
