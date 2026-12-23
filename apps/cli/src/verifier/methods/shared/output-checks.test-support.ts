@@ -88,7 +88,7 @@ export const runCapOn = async (seller: ReturnType<typeof fakeCapSeller>, ask: To
 }
 
 /** Sellers that echo each text and sign `billed(text)` output tokens; every request is captured per peer. */
-export function fakeEchoNetwork(billing: Record<string, (text: string) => number>) {
+export function fakeEchoNetwork(billing: Record<string, (text: string) => number>, outputPrice = 1) {
   const signed = new Map<string, { request: Uint8Array; response: Uint8Array }>()
   const asked = new Map<string, number>()
   const fetchFn: typeof fetch = async (_url, init) => {
@@ -108,7 +108,17 @@ export function fakeEchoNetwork(billing: Record<string, (text: string) => number
       request: encodeHttpRequest({ requestId, method: 'POST', path: '/v1/chat/completions', headers: {}, body: raw }),
       response: encodeHttpResponse({ requestId, statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify(reply)) }),
     })
-    return Response.json(reply, { headers: { 'x-antseed-request-id': requestId } })
+    return Response.json(reply, {
+      headers: {
+        'x-antseed-request-id': requestId,
+        'x-antseed-input-tokens': '40',
+        'x-antseed-output-tokens': '60',
+        'x-antseed-total-tokens': '100',
+        'x-antseed-input-usd-per-million': '1',
+        'x-antseed-output-usd-per-million': String(outputPrice),
+        'x-antseed-estimated-cost-usd': '0.0001',
+      },
+    })
   }
   const responseAuthReader = {
     async waitForVerified(input: { requestId: string; sellerPeerId: string; advertisedService: string }) {

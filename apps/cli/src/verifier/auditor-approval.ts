@@ -53,7 +53,7 @@ export function createAuditorApprovalGate(input: {
 
 /** Why a run stops at its start for an auditor that was in the epoch's rotation and has been removed since. */
 export function auditorRemovedMessage(auditor: string, epoch: string): string {
-  return `${auditor} was removed as an approved auditor during epoch ${epoch}. The contract refuses everything it submits, `
+  return `${auditor} was removed as an approved auditor during epoch ${epoch}, or the one audit contract it reports to was taken out. The contract refuses everything it submits, `
     + 'so this run stops before building questions or paying a seller, and results not submitted yet this epoch cannot be sent. '
     + '`verifier watch` can stay up: it audits nothing while the address is not approved.'
 }

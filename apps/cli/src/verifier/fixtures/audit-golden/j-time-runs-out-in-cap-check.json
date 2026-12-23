@@ -57,7 +57,9 @@
   "outputCap": {"rule":"output-cap-v1","outcome":"inconclusive","reason":"the answer could not be read","asks":[{"cap":24,"billed":null,"measured":null,"class":"unread"}]},
   "inactive": [
    {"check":"output-cap","cause":"rule","reason":"the cap check is recorded only for now: the audit rules do not count it toward the verdict"},
-   {"check":"flips","cause":"rule","reason":"the randomness check is recorded only for now: the audit rules do not count it toward the verdict"}
+   {"check":"flips","cause":"rule","reason":"the randomness check is recorded only for now: the audit rules do not count it toward the verdict"},
+   {"check":"input-overhead","cause":"run","reason":"the input overhead check does not run for this model in this run"},
+   {"check":"billing","cause":"run","reason":"the billing check does not run for this model in this run"}
   ]
  },
  "evidence": {
@@ -66,6 +68,10 @@
   "evidenceLevel": "proxy-observation-with-verified-response-auth-no-payment-evidence",
   "exchanges": [{"record":"exchange-226f0dfcbaa561da"},{"record":"exchange-ace38a84b86af79b"},{"record":"exchange-2a6d6880d2cc5494"}],
   "kind": "antseed-buyer-proxy-kbf-audit",
+  "noRecord": [
+   {"reason":"the input overhead check does not run for this model in this run","slot":"inputOverhead"},
+   {"reason":"the billing check does not run for this model in this run","slot":"billing"}
+  ],
   "outputCap": {"record":"outputCap-768266b3bc01b1dc"},
   "reference": {"record":"reference-723f83ee13c8a30f"},
   "result": {

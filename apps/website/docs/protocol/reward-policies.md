@@ -134,8 +134,8 @@ neither staging a proof nor backfilling its hashes makes it finalized.
 ## Verification policy
 
 `AntseedVerificationRegistry` scales points by the seller's verification results. Each
-verification method is a module in one of its slots, and KBF model audits
-(`AntseedKbfAuditsV2`) are the first. The registry asks every enabled module for its current
+verification method is a module in one of its slots: KBF model audits (`AntseedKbfAuditsV2`) and
+billing audits (`AntseedBillingAudits`). The registry asks every enabled module for its current
 effect on the seller and works out two multipliers, one for the seller's points and one for
 the buyer's:
 
@@ -148,7 +148,7 @@ The buyer multiplier is never above the seller's. Each slot limits what its modu
 far it can cut the seller and the buyer, how much bonus it can give each of them, and whether a
 fault it reports turns off the bonuses of every module.
 
-With KBF as the only module, the result depends on the seller's distinct models with a live SAME and its services with a live DIFF:
+With no live billing FAULT, the result depends on the seller's distinct models with a live SAME and its services with a live DIFF:
 
 - **SAME:** +2% per distinct model with a live SAME, at most +50% in total. Several services of one seller that
   sell the same model count once.
@@ -169,10 +169,17 @@ sellers and less on sellers serving a different model. KBF's slot is deployed wi
 revoke bonuses; if the owner grants it, a DIFF turns off every module's bonus instead, and the same
 seller gets 96%.
 
+Billing audits can only lower points. Each service with a live billing FAULT cuts the seller's and
+the buyers' points by the highest penalty among its confirmed checks: 10% for input overbilling, and
+50% for output overbilling, impossible cache use or a tokenizer mismatch. The cuts of several
+services add up, to at most 100%, and any live FAULT turns the SAME bonus off. For example, a seller
+with a live SAME on 6 models and one input overbilling FAULT gets 90% of its points instead of 112%. With a
+DIFF as well, the two cuts multiply: 96% × 90% = 86.4%.
+
 - **It counts the whole seller.** The multiplier applies to every settlement with that seller,
   whichever model the request used.
-- **Only recorded, live verdicts count.** A DIFF reported by one auditor and still waiting for
-  a second one counts for nothing, and verdicts stop counting when they expire. UNDETERMINED and
+- **Only recorded, live verdicts count.** A DIFF or a billing FAULT reported by one auditor and
+  still waiting for a second one counts for nothing, and verdicts stop counting when they expire. UNDETERMINED and
   missing results count as neither SAME nor DIFF. See
   [Model verification](/docs/model-verification#what-goes-on-chain) for how verdicts are recorded.
 - **It applies from the next settlement.** A new verdict or setting does not change points

@@ -18,6 +18,7 @@ import {
   preparedFromEvidence,
   readModelAuditEvidence,
   readModelAuditLedger,
+  resultTimeKey,
   validateAuditMatchesSummary,
   writeModelAuditEvidence,
   writeModelAuditLedger,
@@ -29,6 +30,7 @@ import {
   peerIdOf,
   freshReferenceFixture,
   referenceFixture,
+  signedBilling,
   writeCalibratedEpochSet,
   writeSignedAuditRun,
   type FixtureAudit,
@@ -63,6 +65,7 @@ async function withRun(
     auditWindow?: Parameters<typeof prepareModelAudits>[0]['auditWindow']
     sameCheck?: Parameters<typeof prepareModelAudits>[0]['sameCheck']
     projectCandidate?: Parameters<typeof prepareModelAudits>[0]['projectCandidate']
+    evidenceSuffix?: string
   } = {},
 ): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-model-audit-'))
@@ -85,6 +88,7 @@ async function withRun(
       ...(options.auditWindow ? { auditWindow: options.auditWindow } : {}),
       ...(options.sameCheck ? { sameCheck: options.sameCheck } : {}),
       ...(options.projectCandidate ? { projectCandidate: options.projectCandidate } : {}),
+      ...(options.evidenceSuffix ? { evidenceSuffix: options.evidenceSuffix } : {}),
     })
     await body({ evidenceDir, prepared })
   } finally {
@@ -644,6 +648,23 @@ test('submits every result of a seller\'s services: the contract counts one SAME
     assert.equal(entry.results.filter((result) => result.agentId === 2n).length, 1)
     assert.deepEqual(prepared.excluded, [])
   })
+})
+
+test('for the billing audits every service of a seller keeps its row, with what the billing check found, in a file of its own', async () => {
+  const seller = sellers[0]!
+  const overbilled: FixtureAudit = { ...audit('1', seller, 'model-a', 'DIFF'), questionsVerdict: 'SAME' }
+  overbilled.billing = await signedBilling({
+    audit: overbilled, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', inflateInput: 1_500, inflateFrom: 2 },
+  })
+  const rows: FixtureAudit[] = [overbilled, { ...audit('1', sellers[2]!, 'model-a'), service: 'model-a-fast' }, { ...audit('1', sellers[1]!, 'model-a'), service: 'model-a-alias' }]
+  await withRun(rows, async ({ prepared }) => {
+    const [entry] = prepared.audits as [PreparedModelAudit]
+    assert.deepEqual([entry.results.length, prepared.excluded], [3, []])
+    assert.match(entry.evidencePath, /_billing\.evidence\.json$/)
+    const billingOf = (service: string) => entry.readings![resultTimeKey(1n, serviceHash(service))]!.billing
+    assert.ok(billingOf('model-a')!.diffFindings.includes('INFLATED_INPUT'))
+    assert.equal(billingOf('model-a-fast'), null, 'no billing check ran')
+  }, { evidenceSuffix: ' billing' })
 })
 
 test('kbf-extension-v2 close calls get a second extra set and are re-verified from all three evidence files', async () => {

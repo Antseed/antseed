@@ -2,13 +2,13 @@ import chalk from 'chalk'
 import Table from 'cli-table3'
 import type { Command } from 'commander'
 import { loadConfig } from '../../../config/loader.js'
-import { assignAuditModelsRoundRobin, auditModelListHash, confirmationAssignments } from '../../../verifier/audit-assignment.js'
+import { assignFirstLooks, auditModelListHash, confirmationAssignments } from '../../../verifier/audit-assignment.js'
 import { resolveAuditEpochWindow, type AuditEpochWindow } from '../../../verifier/audit-epoch.js'
 import { configuredVerifierModels } from '../../../verifier/model-config.js'
 import { getGlobalOptions } from '../types.js'
 import { requireVerificationSuite } from '../../payment-utils.js'
 import { auditEpochReader } from './run.js'
-import { v2ReportSource, v2Roster } from '../../../verifier/run-chain.js'
+import { v2ReportSources, v2Rosters } from '../../../verifier/run-chain.js'
 import { auditHandovers, loadEpochModelAudits, type AuditHandover } from '../../../verifier/audit-handover.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
 
@@ -46,45 +46,47 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
       const first = options.epoch === undefined ? BigInt(resolved.window.epoch) : BigInt(options.epoch.trim())
       const availableModels = configuredVerifierModels(config.verifier)
       // The auditor registry keeps no past epochs: every epoch shown rotates over the auditors approved now, as `verifier run` does.
-      const client = v2ReportSource(suite, BigInt(resolved.window.epoch), { dataDir: globalOptions.dataDir })
-      const auditors = await v2Roster(suite, first)
+      const sources = await v2ReportSources(suite, BigInt(resolved.window.epoch), { dataDir: globalOptions.dataDir })
+      const rosters = await v2Rosters(suite, first)
+      const noAuditors = rosters.flat().length === 0
       // Stand-ins exist only in the current epoch: they follow this epoch's audits and how far it has come.
       const [now, audits] = await Promise.all([
-        chainNow(client.provider),
-        loadEpochModelAudits({
-          reader: client,
+        chainNow(suite.provider),
+        Promise.all(sources.map((source) => loadEpochModelAudits({
+          reader: source,
           epoch: resolved.window.epoch,
           epochStartedAt: resolved.window.startedAt,
-          deploymentBlock: client.deploymentBlock,
-        }),
+          deploymentBlock: source.deploymentBlock,
+        }))),
       ])
       const epochs = Array.from({ length: count }, (_, index) => {
         const window = shiftEpochWindow(resolved.window, first + BigInt(index))
         const preview = window.epoch !== resolved.window.epoch
-        const handovers: AuditHandover[] = auditors.length === 0 || window.epoch !== resolved.window.epoch
+        // Per contract, over the auditors that can report to it, as `verifier run` does; one model and stand-in listed once.
+        const handovers: AuditHandover[] = window.epoch !== resolved.window.epoch
           ? []
-          : auditHandovers({
+          : [...new Map(rosters.flatMap((auditors, index) => auditHandovers({
             auditors,
             epoch: window.epoch,
             availableModels,
-            audits,
+            audits: audits[index] ?? [],
             epochStartedAt: window.startedAt,
             epochEndsAt: window.endsAt,
             now,
-          })
+          })).map((entry) => [`${entry.model}:${entry.standIn}`, entry] as const)).values()]
         return {
           epoch: window.epoch,
           startedAt: new Date(window.startedAt * 1_000).toISOString(),
           preview,
-          auditors: auditors.length === 0
+          auditors: noAuditors
             ? []
             : (() => {
-              const confirms = confirmationAssignments({ auditors, epoch: window.epoch, availableModels })
-              return assignAuditModelsRoundRobin({ auditors, epoch: window.epoch, availableModels })
+              const confirms = rosters.map((auditors) => confirmationAssignments({ auditors, epoch: window.epoch, availableModels }))
+              return assignFirstLooks({ rosters, epoch: window.epoch, availableModels })
                 .map((entry) => ({
                   auditor: entry.auditor,
                   models: entry.models,
-                  confirms: confirms.get(entry.auditor) ?? [],
+                  confirms: [...new Set(confirms.flatMap((byAuditor) => byAuditor.get(entry.auditor) ?? []))],
                   standsInFor: handovers.filter((handover) => handover.standIn === entry.auditor),
                 }))
             })(),

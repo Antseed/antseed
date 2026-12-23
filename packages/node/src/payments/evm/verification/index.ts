@@ -28,6 +28,29 @@ export { VerificationRewardsClient, VERIFICATION_REWARDS_ABI } from './verificat
 export type { PendingAuditorReward } from './verification-rewards-client.js';
 export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_CHECK, KBF_V2_CHECK_COUNT, kbfV2CheckFlag } from './kbf-audits-v2-client.js';
 export type { AuditorRegistrySetEvent, KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, KbfV2SubmitInput } from './kbf-audits-v2-client.js';
+export { EpochBoundariesClient, EPOCH_BOUNDARIES_ABI, encodeBlockHeader, fetchBlockHeader, sendRawRpc } from './epoch-boundaries-client.js';
+export type { EpochBoundaryProof, RpcBlockHeader } from './epoch-boundaries-client.js';
+export {
+  BillingAuditsClient,
+  BILLING_AUDITS_ABI,
+  BILLING_CHECK,
+  BILLING_CHECK_BITS,
+  BILLING_MAX_RESULTS,
+  BILLING_VERDICT,
+  billingCheckLabel,
+  billingCheckMode,
+  billingFlag,
+} from './billing-audits-client.js';
+export type {
+  BillingCheckBit,
+  BillingCheckConfig,
+  BillingCheckMode,
+  BillingServiceResult,
+  BillingServiceStatus,
+  BillingSubmitInput,
+  BillingVerdict,
+  ServiceBillingAuditedEvent,
+} from './billing-audits-client.js';
 export { VerificationV2Suite, VerificationV2WiringError } from './suite.js';
 export type { VerificationV2SuiteConfig } from './suite.js';
 export { buildLivePolicyPlan, resolveLivePolicyState, readLiveVerificationPolicyState } from './live-policy.js';

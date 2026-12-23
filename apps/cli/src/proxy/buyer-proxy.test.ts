@@ -36,6 +36,9 @@ import {
   type SellerSuccessSample,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
+import { METADATA_VERSION, encodeMetadataForSigning, type PeerMetadata } from '@antseed/node/discovery'
+import { bytesToHex, hexToBytes, identityFromPrivateKeyHex, signData, verifySignature } from '@antseed/node'
+import { signedMetadataHex } from './signed-metadata.js'
 import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
 
 import { BuyerTelemetry } from '../telemetry/buyer.js'
@@ -54,6 +57,7 @@ import {
   makeVerifierReach,
   mergeJsonStateFile,
   parsePeerPinnedService,
+  buildPersistedPeers,
   parsePersistedPeers,
   rewritePeerPinnedServiceInBody,
   sanitizePeerBuyerFaultMarker,
@@ -6090,6 +6094,99 @@ test('parsePersistedPeers leaves metadata undefined when sellerContract is absen
   assert.equal(peer!.metadata, undefined)
 })
 
+/** Whether the metadata's signature is its peer's over the very fields it has now. */
+function signatureHolds(metadata: PeerMetadata): boolean {
+  return verifySignature(metadata.peerId, hexToBytes(metadata.signature), encodeMetadataForSigning(metadata))
+}
+
+/** A peer as discovery hands it over: metadata signed with a test key, not a real seller's. */
+function signedPeer(displayName?: string): PeerInfo {
+  const identity = identityFromPrivateKeyHex('11'.repeat(32))
+  const pricing = { inputUsdPerMillion: 2, outputUsdPerMillion: 20 }
+  const unsigned: PeerMetadata = {
+    peerId: identity.peerId,
+    version: METADATA_VERSION,
+    providers: [{ provider: 'example', services: ['Example-Model'], defaultPricing: { ...pricing }, maxConcurrency: 4, currentLoad: 0 }],
+    region: 'test',
+    timestamp: NOW - 5_000,
+    signature: '',
+    sellerContract: 'cd'.repeat(20),
+    ...(displayName ? { displayName } : {}),
+  }
+  const metadata: PeerMetadata = { ...unsigned, signature: bytesToHex(signData(identity.wallet, encodeMetadataForSigning(unsigned))) }
+  return {
+    peerId: identity.peerId,
+    lastSeen: NOW - 1_000,
+    providers: ['example'],
+    capabilities: ['example-capability'],
+    providerPricing: { example: { defaults: { ...pricing }, services: { 'Example-Model': { ...pricing } } } },
+    metadata,
+  }
+}
+
+test("a peer's signed metadata survives buyer.state.json, so a verifier run reads the signed bytes", () => {
+  const live = signedPeer()
+  const file = JSON.parse(JSON.stringify({ discoveredPeers: buildPersistedPeers([live]) })) as unknown
+  const [restored] = parsePersistedPeers(file, NOW)
+  assert.ok(restored)
+  assert.deepEqual(restored.metadata, live.metadata)
+  // The fields the partial rebuild used to add are the signed document's own.
+  assert.equal(restored.metadata?.sellerContract, live.metadata?.sellerContract)
+  assert.ok(signedMetadataHex(restored.metadata), 'a restored peer has its signed bytes')
+  assert.equal(signedMetadataHex(restored.metadata), signedMetadataHex(live.metadata))
+  assert.ok(signatureHolds(restored.metadata!))
+})
+
+test('a peer signed in the other accepted service order is saved with the bytes its signature covers', () => {
+  const identity = identityFromPrivateKeyHex('11'.repeat(32))
+  const pricing = { inputUsdPerMillion: 2, outputUsdPerMillion: 20 }
+  const live = signedPeer()
+  const unsigned: PeerMetadata = {
+    ...live.metadata!,
+    // `a` sorts before `B` in a locale and after it by code unit.
+    providers: [{ ...live.metadata!.providers[0]!, services: ['a-model', 'B-model'], servicePricing: { 'a-model': pricing, 'B-model': pricing } }],
+    signature: '',
+  }
+  const body = encodeMetadataForSigning(unsigned, { serviceOrder: 'code-unit' })
+  assert.notEqual(bytesToHex(body), bytesToHex(encodeMetadataForSigning(unsigned)))
+  const signature = bytesToHex(signData(identity.wallet, body))
+  assert.equal(signedMetadataHex({ ...unsigned, signature }), bytesToHex(body) + signature)
+  const own = bytesToHex(signData(identity.wallet, encodeMetadataForSigning(unsigned)))
+  assert.equal(signedMetadataHex({ ...unsigned, signature: own }), bytesToHex(encodeMetadataForSigning(unsigned)) + own)
+})
+
+test('parsePersistedPeers falls back to partial metadata when the signed metadata is absent, junk or another peer\'s', () => {
+  const [row] = buildPersistedPeers([signedPeer()])
+  for (const entry of [
+    { ...row, signedMetadata: null },
+    { ...row, signedMetadata: 'zz' },
+    { ...row, signedMetadata: '0x' + '00'.repeat(8) },
+    // Another peer's genuine bytes on this row.
+    { ...row, peerId: validPeerId },
+  ]) {
+    const [peer] = parsePersistedPeers({ discoveredPeers: [entry] }, NOW)
+    assert.ok(peer)
+    assert.equal(peer.metadata?.signature, undefined)
+    assert.equal(peer.metadata?.sellerContract, 'cd'.repeat(20))
+    assert.equal(signedMetadataHex(peer.metadata), null)
+  }
+  // An unsigned peer is saved without bytes.
+  const unsigned = signedPeer()
+  unsigned.metadata = { ...unsigned.metadata!, signature: '' }
+  assert.equal(buildPersistedPeers([unsigned])[0]!.signedMetadata, null)
+})
+
+test('a newly signed metadata document replaces the cached one whole', () => {
+  const proxy = makeBuyerProxyWithPeers([])
+  ;(proxy as any)._replacePeers([signedPeer('Example Seller')])
+  const renamed = signedPeer()
+  ;(proxy as any)._replacePeers([renamed])
+  const [cached] = (proxy as any)._cachedPeers as PeerInfo[]
+  // The dropped display name does not carry onto bytes the new signature does not cover.
+  assert.equal(cached!.metadata?.displayName, undefined)
+  assert.ok(signatureHolds(cached!.metadata!))
+})
+
 test('parsePersistedPeers filters non-string entries out of providers', () => {
   const result = parsePersistedPeers(
     {
@@ -8321,6 +8418,46 @@ test('a buffered Chat reply with empty choices translated to Messages fails over
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
 })
 
+test('an unpinned Messages request is served by a Chat seller through translation and records no failure', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId)
+    return jsonResponse(request.requestId, 200, answer('translated'))
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01' },
+    body: { model: 'gpt-5', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(res.statusCode, 200)
+  assert.equal(JSON.parse(res.body).content?.[0]?.text, 'translated')
+  assert.deepEqual(attempts, [cheap.peerId])
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy, pricier, clock.now())?.failures ?? 0, 0)
+})
+
+test('a routing service can name a seller that must translate an unpinned Messages request', async () => {
+  const { proxy, peers, calls } = makeRankedRoutingFixture([], [{ serviceId: 'model-a', peerId: 'a'.repeat(40) }])
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    calls.requests.push({ peer, request })
+    return jsonResponse(request.requestId, 200, answer('translated'))
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01' },
+    body: { model: 'antseed', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(JSON.parse(res.body).content?.[0]?.text, 'translated')
+  assert.equal(calls.routing, 1)
+  assert.deepEqual(calls.requests.map(entry => entry.peer.peerId), [peers[0]!.peerId])
+})
+
 test('a keepalive-only Chat stream translated to Messages is scored as an unfinished seller failure, not a success', async () => {
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
@@ -10074,6 +10211,211 @@ test('chat cache_control: an Anthropic request to an Anthropic seller passes as 
   // The spacing is not what a re-serialized body would have, so equal bytes mean no translation ran.
   const raw = JSON.stringify(cachedMessagesBody(), null, 1)
   assert.equal(await bytesSentToPeer(peer, raw, '/v1/messages'), raw)
+})
+
+test('paid billing fallback through BuyerProxy reports active session tariff when discovery changes and omits rates when session pricing is unavailable', async () => {
+  // Case-twin peer where first provider ("Mock") omits the service while "mock" advertises refreshed discovery rates ($9/$30/$0.9).
+  const peer = makePeer('a', ['Mock', 'mock'])
+  peer.providerPricing = {
+    Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    mock: { defaults: { inputUsdPerMillion: 9, outputUsdPerMillion: 30 }, services: { 'claude-sonnet-5': { inputUsdPerMillion: 9, outputUsdPerMillion: 30, cachedInputUsdPerMillion: 0.9 } } },
+  }
+  peer.providerServiceApiProtocols = {
+    mock: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+  }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const usageBody = Buffer.from(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1_000_000, output_tokens: 1_000_000 } }))
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => ({
+    requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: usageBody,
+  })
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub([`data: ${JSON.stringify({ type: 'message_stop' })}\n\n`])
+
+  // 1. Active session tariff available on buyerPaymentManager ($1/$2/$0.1) -> both buffered and streamed responses report session rates, not refreshed discovery ($9/$30/$0.9).
+  ;(proxy as any)._node.buyerPaymentManager = {
+    getSessionPricing: (sellerPeerId: string, service?: string) => (
+      sellerPeerId === peer.peerId && service === 'claude-sonnet-5'
+        ? { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.1 }
+        : null
+    ),
+  }
+  const bufferedWithSession = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'x-antseed-pin-peer': peer.peerId, 'x-antseed-provider': 'mock', 'anthropic-version': '2023-06-01' },
+    body: { model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(bufferedWithSession.statusCode, 200, bufferedWithSession.body)
+  assert.equal(bufferedWithSession.headers['x-antseed-input-usd-per-million'], '1')
+  assert.equal(bufferedWithSession.headers['x-antseed-output-usd-per-million'], '2')
+  assert.equal(bufferedWithSession.headers['x-antseed-cached-input-usd-per-million'], '0.1')
+
+  const streamedWithSession = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'x-antseed-pin-peer': peer.peerId, 'x-antseed-provider': 'mock', 'anthropic-version': '2023-06-01' },
+    body: { model: 'claude-sonnet-5', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(streamedWithSession.statusCode, 200, streamedWithSession.body)
+  assert.equal(streamedWithSession.headers['x-antseed-input-usd-per-million'], '1')
+  assert.equal(streamedWithSession.headers['x-antseed-output-usd-per-million'], '2')
+  assert.equal(streamedWithSession.headers['x-antseed-cached-input-usd-per-million'], '0.1')
+
+  // 2. No active session tariff available -> rate headers are omitted instead of reconstructing refreshed discovery prices ($9/$30/$0.9).
+  ;(proxy as any)._node.buyerPaymentManager = null
+  const bufferedUnknown = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'x-antseed-pin-peer': peer.peerId, 'x-antseed-provider': 'mock', 'anthropic-version': '2023-06-01' },
+    body: { model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(bufferedUnknown.statusCode, 200, bufferedUnknown.body)
+  assert.equal(bufferedUnknown.headers['x-antseed-input-usd-per-million'], undefined)
+  assert.equal(bufferedUnknown.headers['x-antseed-output-usd-per-million'], undefined)
+  assert.equal(bufferedUnknown.headers['x-antseed-cached-input-usd-per-million'], undefined)
+})
+
+test('BuyerProxy telemetry and active session fallback resolve model tariff on a header-pinned request with valid JSON body and non-JSON content-type', async () => {
+  // 1. Direct route pricing: provider has distinct model tariff ($7/$21) vs default ($1/$2).
+  const routePeer = makePeer('b', ['anthropic'])
+  routePeer.providerPricing = {
+    anthropic: {
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      services: { 'claude-sonnet-5': { inputUsdPerMillion: 7, outputUsdPerMillion: 21, cachedInputUsdPerMillion: 0.7 } },
+    },
+  }
+  routePeer.providerServiceApiProtocols = {
+    anthropic: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+  }
+  const routeProxy = makeBuyerProxyWithPeers([routePeer], [routePeer], permissiveRouter())
+  const usageBody = Buffer.from(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1_000_000, output_tokens: 1_000_000 } }))
+  ;(routeProxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => ({
+    requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: usageBody,
+  })
+  const routeRes = await invokeProxy(routeProxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': routePeer.peerId, 'x-antseed-provider': 'anthropic', 'anthropic-version': '2023-06-01' },
+    body: { model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(routeRes.statusCode, 200, routeRes.body)
+  assert.equal(routeRes.headers['x-antseed-service'], 'claude-sonnet-5')
+  assert.equal(routeRes.headers['x-antseed-input-usd-per-million'], '7')
+  assert.equal(routeRes.headers['x-antseed-output-usd-per-million'], '21')
+
+  // 2. Session-fallback path (no route token pricing on pinned provider): getSessionPricing must receive service='claude-sonnet-5' ($3/$6), not undefined (session default $1/$2).
+  const fallbackPeer = makePeer('c', ['Mock', 'mock'])
+  fallbackPeer.providerPricing = {
+    Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    mock: { defaults: { inputUsdPerMillion: 9, outputUsdPerMillion: 30 }, services: { 'claude-sonnet-5': { inputUsdPerMillion: 9, outputUsdPerMillion: 30 } } },
+  }
+  fallbackPeer.providerServiceApiProtocols = {
+    mock: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+  }
+  const fallbackProxy = makeBuyerProxyWithPeers([fallbackPeer], [fallbackPeer], permissiveRouter())
+  ;(fallbackProxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => ({
+    requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: usageBody,
+  })
+  ;(fallbackProxy as any)._node.buyerPaymentManager = {
+    getSessionPricing: (sellerPeerId: string, service?: string) => {
+      if (sellerPeerId !== fallbackPeer.peerId) return null
+      if (service === 'claude-sonnet-5') return { inputUsdPerMillion: 3, outputUsdPerMillion: 6, cachedInputUsdPerMillion: 0.3 }
+      return { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+    },
+  }
+  const fallbackRes = await invokeProxy(fallbackProxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'content-type': 'text/plain', 'x-antseed-pin-peer': fallbackPeer.peerId, 'x-antseed-provider': 'mock', 'anthropic-version': '2023-06-01' },
+    body: { model: 'claude-sonnet-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(fallbackRes.statusCode, 200, fallbackRes.body)
+  assert.equal(fallbackRes.headers['x-antseed-service'], 'claude-sonnet-5')
+  assert.equal(fallbackRes.headers['x-antseed-input-usd-per-million'], '3')
+  assert.equal(fallbackRes.headers['x-antseed-output-usd-per-million'], '6')
+  assert.equal(fallbackRes.headers['x-antseed-cached-input-usd-per-million'], '0.3')
+})
+
+test('BuyerProxy telemetry and session fallback emit model tariff and normalized service name for space-padded model names (buffered and streamed)', async () => {
+  const usageBody = Buffer.from(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1_000_000, output_tokens: 1_000_000 } }))
+  const sseChunk = Buffer.from('event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n')
+  const streamStub = async (_peer: PeerInfo, req: SerializedHttpRequest, callbacks: { onResponseStart?: (res: SerializedHttpResponse, meta: { streaming: boolean }) => void; onResponseChunk?: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void }) => {
+    const startRes: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) }
+    callbacks.onResponseStart?.(startRes, { streaming: true })
+    callbacks.onResponseChunk?.({ requestId: req.requestId, data: sseChunk, done: true })
+    return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: sseChunk }
+  }
+
+  // 1. Direct route pricing: space-padded model name must hit the model tariff ($7/$21/$0.7), not session defaults ($1/$2).
+  const routePeer = makePeer('d', ['anthropic'])
+  routePeer.providerPricing = {
+    anthropic: {
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+      services: { 'claude-sonnet-5': { inputUsdPerMillion: 7, outputUsdPerMillion: 21, cachedInputUsdPerMillion: 0.7 } },
+    },
+  }
+  routePeer.providerServiceApiProtocols = {
+    anthropic: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+  }
+  const routeProxy = makeBuyerProxyWithPeers([routePeer], [routePeer], permissiveRouter())
+  ;(routeProxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => ({
+    requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: usageBody,
+  })
+  ;(routeProxy as any)._node.sendRequestStream = streamStub
+  ;(routeProxy as any)._node.buyerPaymentManager = {
+    getSessionPricing: () => ({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 }),
+  }
+
+  const routeBuffered = await invokeProxy(routeProxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'x-antseed-pin-peer': routePeer.peerId, 'x-antseed-provider': 'anthropic', 'anthropic-version': '2023-06-01' },
+    body: { model: ' claude-sonnet-5 ', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(routeBuffered.statusCode, 200, routeBuffered.body)
+  assert.equal(routeBuffered.headers['x-antseed-service'], 'claude-sonnet-5')
+  assert.equal(routeBuffered.headers['x-antseed-input-usd-per-million'], '7')
+  assert.equal(routeBuffered.headers['x-antseed-output-usd-per-million'], '21')
+  assert.equal(routeBuffered.headers['x-antseed-cached-input-usd-per-million'], '0.7')
+
+  const routeStreamed = await invokeProxy(routeProxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'x-antseed-pin-peer': routePeer.peerId, 'x-antseed-provider': 'anthropic', 'anthropic-version': '2023-06-01' },
+    body: { model: ' claude-sonnet-5 ', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(routeStreamed.statusCode, 200, routeStreamed.body)
+  assert.equal(routeStreamed.headers['x-antseed-service'], 'claude-sonnet-5')
+  assert.equal(routeStreamed.headers['x-antseed-input-usd-per-million'], '7')
+  assert.equal(routeStreamed.headers['x-antseed-output-usd-per-million'], '21')
+  assert.equal(routeStreamed.headers['x-antseed-cached-input-usd-per-million'], '0.7')
+
+  // 2. Session-fallback path: getSessionPricing must receive normalized 'claude-sonnet-5' ($3/$6/$0.3), not ' claude-sonnet-5 ' (session default $1/$2).
+  const fallbackPeer = makePeer('e', ['Mock', 'mock'])
+  fallbackPeer.providerPricing = {
+    Mock: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    mock: { defaults: { inputUsdPerMillion: 9, outputUsdPerMillion: 30 }, services: { 'claude-sonnet-5': { inputUsdPerMillion: 9, outputUsdPerMillion: 30 } } },
+  }
+  fallbackPeer.providerServiceApiProtocols = {
+    mock: { services: { 'claude-sonnet-5': ['anthropic-messages'] } },
+  }
+  const fallbackProxy = makeBuyerProxyWithPeers([fallbackPeer], [fallbackPeer], permissiveRouter())
+  ;(fallbackProxy as any)._node.sendRequest = async (_peer: PeerInfo, req: SerializedHttpRequest) => ({
+    requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: usageBody,
+  })
+  ;(fallbackProxy as any)._node.sendRequestStream = streamStub
+  ;(fallbackProxy as any)._node.buyerPaymentManager = {
+    getSessionPricing: (sellerPeerId: string, service?: string) => {
+      if (sellerPeerId !== fallbackPeer.peerId) return null
+      if (service === 'claude-sonnet-5') return { inputUsdPerMillion: 3, outputUsdPerMillion: 6, cachedInputUsdPerMillion: 0.3 }
+      return { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+    },
+  }
+
+  for (const stream of [false, true]) {
+    const res = await invokeProxy(fallbackProxy, makeProxyRequest({
+      path: '/v1/messages',
+      headers: { 'x-antseed-pin-peer': fallbackPeer.peerId, 'x-antseed-provider': 'mock', 'anthropic-version': '2023-06-01' },
+      body: { model: ' claude-sonnet-5 ', max_tokens: 16, ...(stream ? { stream: true } : {}), messages: [{ role: 'user', content: 'hi' }] },
+    }))
+    assert.equal(res.statusCode, 200, `stream=${stream}: ${res.body}`)
+    assert.equal(res.headers['x-antseed-service'], 'claude-sonnet-5', `stream=${stream}`)
+    assert.equal(res.headers['x-antseed-input-usd-per-million'], '3', `stream=${stream}`)
+    assert.equal(res.headers['x-antseed-output-usd-per-million'], '6', `stream=${stream}`)
+    assert.equal(res.headers['x-antseed-cached-input-usd-per-million'], '0.3', `stream=${stream}`)
+  }
 })
 
 function streamLimitFault(requestId: string): never {

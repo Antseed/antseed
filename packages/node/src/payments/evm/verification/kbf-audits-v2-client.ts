@@ -1,5 +1,6 @@
-import { getAddress, type AbstractSigner, type EventLog } from 'ethers';
+import { getAddress, type AbstractSigner } from 'ethers';
 import {
+  positionOf,
   sortServiceResults,
   type EventPosition,
   type ModelAuditedEvent,
@@ -117,10 +118,6 @@ export interface KbfV2ServiceStatus {
   updatedAt: bigint;
   /** The checks that confirmed a DIFF; 0 for any other verdict. */
   diffChecks: number;
-}
-
-function positionOf(log: EventLog): EventPosition {
-  return { blockNumber: log.blockNumber, logIndex: log.index, transactionHash: log.transactionHash };
 }
 
 export class KbfAuditsV2Client extends VerificationContractClient {

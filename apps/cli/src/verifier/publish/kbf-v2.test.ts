@@ -76,7 +76,7 @@ function auditOf(rows: Row[]): PreparedModelAudit {
     references: referenceIds.map((referenceId) => ({ path: `/evidence/run/references/${referenceId}.json`, reference: { referenceId } })) as unknown as PreparedModelAudit['references'],
     auditEvidencePaths: sets.map((set) => `/evidence/sellers/${set.audit.evidencePath.split('/').at(-1)}`), referenceEvidence: [],
     auditedAt: Object.fromEntries(keys.map((key) => [key, 100])),
-    readings: Object.fromEntries(rows.map((row, index) => [keys[index]!, { readings: row.readings, questions: row.questions, confirming: null }])),
+    readings: Object.fromEntries(rows.map((row, index) => [keys[index]!, { readings: row.readings, questions: row.questions, confirming: null, billing: null }])),
   }
 }
 

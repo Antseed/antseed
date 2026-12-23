@@ -66,6 +66,11 @@ import {
   migration as m006, parseOptionalWiring as parseM006OptionalWiring,
   OPTIONAL_ENV as M006_OPTIONAL_ENV, RELEASE as M006_RELEASE, V2_MINTER_ID, wired as m006Wired,
 } from './deployments/m006.mjs';
+import {
+  activationRecords as m008ActivationRecords, collectReceipts as m008CollectReceipts, DEPLOYMENTS as M008_DEPLOYMENTS, expectedConstructorArguments as m008ConstructorArguments,
+  migration as m008, parseWiring as parseM008Wiring, OPTIONAL_ENV as M008_OPTIONAL_ENV, RELEASE as M008_RELEASE, resolveBlockhashStore,
+  wired as m008Wired,
+} from './deployments/m008.mjs';
 import { assertDotEnvMatches } from './deployments/runtime/env.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
 
@@ -504,7 +509,7 @@ test('reports incomplete network baselines before deployment', () => {
 
 test('registers migrations explicitly', () => {
   assert.equal(getDeploymentMigration('M001').id, 'M001');
-  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004', 'M005', 'M006']);
+  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004', 'M005', 'M006', 'M008']);
   assert.equal(getDeploymentMigration('M002').id, 'M002');
 });
 
@@ -3860,4 +3865,689 @@ test('M006 rejects resuming an interrupted deployment when sourceCommit or an un
     m006.observe(context),
     /M006 resume sourceCommit mismatch/,
   );
+});
+
+// ---------------------------------------------------------------------------
+// M008
+// ---------------------------------------------------------------------------
+
+const M008_ADDRESSES = {
+  epochBoundariesAddress: '0x0000000000000000000000000000000000000700',
+  billingAuditsAddress: '0x0000000000000000000000000000000000000701',
+};
+const M008_STORE = '0x0000000000000000000000000000000000000b10';
+const M008_CORE = {
+  identityRegistry: ADDRESS.channels, sellerPools: ADDRESS.sellerRewardsPool, emissionsGate: M003.gate,
+  auditorRegistry: M006_ADDRESSES.auditorRegistryAddress, verificationRegistry: M006_ADDRESSES.verificationRegistryAddress,
+  verificationRewards: M006_ADDRESSES.verificationRewardsAddress,
+};
+const M008_ENV = [
+  'VERIFICATION_OWNER', 'BILLING_AUDITORS',
+  'EPOCH_BOUNDARIES_BLOCKHASH_STORE', 'EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE',
+];
+const M008_AUDITORS = ['0x0000000000000000000000000000000000000a01', '0x0000000000000000000000000000000000000a02'];
+
+function m008Canonical(chainId = 8453) {
+  const contracts = { ...M008_CORE, kbfAuditsV2: M006_ADDRESSES.kbfAuditsV2Address };
+  return { chainId, contracts: Object.fromEntries(Object.entries(contracts).map(([key, address]) => [key, { address }])) };
+}
+
+function m008Checkpoint(overrides = {}) {
+  const config = {
+    ...M008_CORE, owner: ADDRESS.ants, deploymentNonce: 60, ...M008_ADDRESSES,
+    blockhashStore: M008_STORE, allowNoBlockhashStore: false, bootstrapRevocationNonce: 0, ...overrides,
+  };
+  const constructorArguments = m008ConstructorArguments(config);
+  const contracts = Object.fromEntries(M008_DEPLOYMENTS.map(([key, field], index) => [key, {
+    address: config[field], owner: key === 'epochBoundaries' ? null : config.owner, deployedInRelease: true,
+    deploymentBlock: 200 + index, runtimeCodeHash: `0x${'cd'.repeat(32)}`,
+    constructorArguments: constructorArguments[key], transactionHash: `0x${String(index + 1).repeat(64)}`,
+  }]));
+  const transactions = Object.entries(contracts).map(([key, contract]) => ({
+    action: `deploy ${key}`, hash: contract.transactionHash, blockNumber: contract.deploymentBlock, from: config.owner, to: null,
+  }));
+  return { ...config, sourceCommit: 'b'.repeat(40), contracts, transactions };
+}
+
+test('M008 registers one deploy phase and rehearses on top of M006', () => {
+  assert.equal(getDeploymentMigration('M008'), m008);
+  assert.deepEqual(m008.phases.map((phase) => phase.id), ['deploy']);
+  assert.deepEqual(m008.phases[0].signers(), ['verificationOwner']);
+  assert.equal(buildReleaseOwners().get(M008_RELEASE), m008);
+  assert.equal(parseDeployArgs(['M008', '--network', 'base-mainnet', '--dry-run']).migration, 'M008');
+  assert.throws(() => parseDeployArgs(['M008', '--network', 'base-sepolia', '--dry-run']), /M008 supports base-mainnet only/);
+  const rehearsal = resolveRehearsal(m008, { ...REHEARSAL_OPTIONS, migration: 'M008' }, deploymentMigrations);
+  assert.deepEqual(rehearsal.migrations.map((entry) => entry.id), ['M006', 'M008']);
+  assert.throws(() => m008.validateBaseline({ contracts: {} }), /M008 missing identityRegistry/);
+  const withoutCore = m008Canonical();
+  delete withoutCore.contracts.verificationRewards;
+  assert.throws(() => m008.validateBaseline(withoutCore), /M008 missing verificationRewards; it deploys on top of M006/);
+});
+
+test('M008 activation records both contracts beside M006\'s and renders them into chain config', () => {
+  const core = m006Checkpoint();
+  const baseline = m006ActivationRecords(
+    { network: 'base-mainnet', canonical: { chainId: 8453, network: 'base-mainnet', release: '004', contracts: {} } }, core,
+  ).current;
+  const before = renderNetwork(baseline);
+  assert.equal(Object.hasOwn(before, 'epochBoundariesAddress'), false, 'optional: absent before M008');
+  assert.equal(Object.hasOwn(before, 'billingAuditsAddress'), false);
+
+  const { record, current } = m008ActivationRecords({ network: 'base-mainnet', canonical: baseline }, m008Checkpoint());
+  assert.deepEqual(m008.recordErrors(record), []);
+  assert.deepEqual(recordErrors(record), []);
+  assert.equal(current.release, M008_RELEASE);
+  assert.deepEqual(current.verificationConfiguration.verificationV2, baseline.verificationConfiguration.verificationV2, 'M006 configuration kept');
+  const rendered = renderNetwork(current);
+  for (const [field, address] of Object.entries({ ...M006_ADDRESSES, ...M008_ADDRESSES })) assert.equal(rendered[field], address);
+  assert.equal(rendered.verificationV2DeployBlock, 100, 'still the auditor registry\'s block');
+
+  const changed = (change) => {
+    const copy = structuredClone(record);
+    change(copy);
+    return m008.recordErrors(copy);
+  };
+  assert.ok(changed((r) => { r.contracts.billingAudits.constructorArguments[0] = ADDRESS.ants; }).includes('M008 billingAudits constructor mismatch'));
+  assert.ok(changed((r) => { r.contracts.billingAudits.owner = ADDRESS.channels; }).includes('M008 billingAudits owner mismatch'));
+  assert.ok(changed((r) => { r.contracts.epochBoundaries.owner = ADDRESS.ants; }).includes('M008 epochBoundaries owner mismatch'));
+  assert.ok(changed((r) => { r.contracts.epochBoundaries.address = ADDRESS.ants; }).includes('M008 epochBoundaries address mismatch'));
+  const noStore = (r) => {
+    r.verificationConfiguration.verificationBilling.blockhashStore = M004_ZERO;
+    r.contracts.epochBoundaries.constructorArguments[1] = M004_ZERO;
+  };
+  assert.deepEqual(changed(noStore), ['M008 Base mainnet needs a block hash store']);
+  assert.deepEqual(changed((r) => { noStore(r); r.verificationConfiguration.verificationBilling.allowNoBlockhashStore = true; }), []);
+  assert.deepEqual(changed((r) => { delete r.verificationConfiguration.verificationBilling.bootstrapRevocationNonce; }),
+    ['M008 invalid bootstrap revocation nonce']);
+  assert.ok(m008.recordErrors({ ...record, contracts: {} }).length);
+});
+
+test('M008 takes nonzero auditors and nothing else', () => {
+  assert.deepEqual(parseM008Wiring({}), {});
+  assert.deepEqual(parseM008Wiring({ BILLING_AUDITORS: ` ${M008_AUDITORS.join(' , ')} ` }), { auditors: M008_AUDITORS });
+  for (const value of [M004_ZERO, 'nope', `${M008_AUDITORS[0]},`]) {
+    assert.throws(() => parseM008Wiring({ BILLING_AUDITORS: value }), /nonzero addresses/);
+  }
+});
+
+test('M008 refuses zero block hash stores on Base mainnet unless allowed', () => {
+  const context = (chainId, contracts = {}) => ({ rpcUrl: 'http://127.0.0.1:0', canonical: { chainId, contracts } });
+  const washTrading = { washTradingRegistry: { address: ADDRESS.registry } };
+  const read = (_rpcUrl, address, signature) => {
+    assert.deepEqual([address, signature], [ADDRESS.registry, 'blockhashStore()(address)']);
+    return M008_STORE;
+  };
+  const noRead = () => assert.fail('nothing to read');
+  const explicit = { EPOCH_BOUNDARIES_BLOCKHASH_STORE: M008_STORE };
+  const zero = { EPOCH_BOUNDARIES_BLOCKHASH_STORE: M004_ZERO };
+  const allowed = { EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: 'true' };
+  assert.equal(resolveBlockhashStore(context(8453), explicit, noRead), M008_STORE);
+  assert.equal(resolveBlockhashStore(context(8453), { ...explicit, ...allowed }, noRead), M008_STORE);
+  assert.equal(resolveBlockhashStore(context(8453, washTrading), {}, read), M008_STORE, 'M001\'s store by default');
+  assert.equal(resolveBlockhashStore(context(8453, washTrading), allowed, noRead), M004_ZERO);
+  assert.equal(resolveBlockhashStore(context(8453), { ...zero, ...allowed }, noRead), M004_ZERO);
+  for (const env of [{}, zero, { ...zero, EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: 'false' }]) {
+    assert.throws(() => resolveBlockhashStore(context(8453), env, noRead), /needs EPOCH_BOUNDARIES_BLOCKHASH_STORE/);
+  }
+  assert.throws(() => resolveBlockhashStore(context(8453, washTrading), {}, () => M004_ZERO), /needs EPOCH_BOUNDARIES_BLOCKHASH_STORE/);
+  assert.equal(resolveBlockhashStore(context(84532), {}, noRead), M004_ZERO);
+  assert.equal(resolveBlockhashStore(context(84532), zero, noRead), M004_ZERO);
+  assert.throws(() => resolveBlockhashStore(context(8453), { EPOCH_BOUNDARIES_BLOCKHASH_STORE: 'nope' }, noRead), /must be an address/);
+  assert.throws(() => resolveBlockhashStore(context(84532), { EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: '1' }, noRead), /true or false/);
+});
+
+test('M008 binds the deploy environment to the first run\'s settings', () => {
+  const context = { forkTest: true, receiptDirectory: '/tmp/m008-test-receipts', canonical: { chainId: 8453 } };
+  const signers = { verificationOwner: ADDRESS.ants };
+  const shell = {
+    BILLING_DEPLOYMENT_NONCE: '99', VERIFICATION_REWARDS: ADDRESS.ants, AUDITOR_REGISTRY: ADDRESS.ants,
+    BILLING_AUDITORS: ADDRESS.registry, EPOCH_BOUNDARIES_BLOCKHASH_STORE: ADDRESS.ants, EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE: 'true',
+    BILLING_BOOTSTRAP_REVOCATION_NONCE: '9',
+  };
+  const observation = { state: 'ready', deployment: { checkpoint: m008Checkpoint() } };
+  const plain = m008.environment(context, observation, signers, shell);
+  assert.equal(plain.BILLING_DEPLOYMENT_NONCE, '60');
+  assert.equal(plain.AUDITOR_REGISTRY, M008_CORE.auditorRegistry);
+  assert.equal(plain.VERIFICATION_REGISTRY, M008_CORE.verificationRegistry);
+  assert.equal(plain.VERIFICATION_REWARDS, M008_CORE.verificationRewards);
+  assert.equal(plain.SELLER_POOLS, M008_CORE.sellerPools);
+  assert.equal(plain.EXPECTED_IDENTITY_REGISTRY, M008_CORE.identityRegistry);
+  assert.equal(plain.EPOCH_BOUNDARIES_BLOCKHASH_STORE, M008_STORE);
+  assert.equal(plain.EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE, 'false');
+  assert.equal(Object.hasOwn(plain, 'BILLING_AUDITORS'), false, 'never from the shell');
+
+  const checkpoint = m008Checkpoint({ auditors: M008_AUDITORS });
+  const full = m008.environment(context, { state: 'ready', deployment: { checkpoint } }, signers, shell);
+  assert.equal(full.BILLING_AUDITORS, M008_AUDITORS.join(','));
+  assert.equal(plain.BILLING_BOOTSTRAP_REVOCATION_NONCE, '0');
+  const pinned = { state: 'ready', deployment: { checkpoint: m008Checkpoint({ bootstrapRevocationNonce: 3 }) } };
+  assert.equal(m008.environment(context, pinned, signers, shell).BILLING_BOOTSTRAP_REVOCATION_NONCE, '3');
+
+  assert.doesNotThrow(() => m008.verifyRoles(context, observation, plain));
+  assert.throws(() => m008.verifyRoles(context, observation, { ...plain, VERIFICATION_OWNER: ADDRESS.channels }), /wrong verificationOwner/);
+  assert.equal(m008.phases[0].guard(observation), true);
+  assert.equal(m008.phases[0].guard({ state: 'active' }), false);
+  const plan = m008.phases[0].plan({ ...context, canonical: { chainId: 8453, contracts: {} } }, observation);
+  assert.deepEqual(Object.keys(plan.pointerChanges).filter((key) => key.startsWith('current.')),
+    ['current.contracts.epochBoundaries', 'current.contracts.billingAudits']);
+  const planned = (deployment) => m008.phases[0].plan({ ...context, canonical: { chainId: 8453, contracts: {} } }, { state: 'ready', deployment })
+    .pointerChanges['auditorRegistry.roles'].after;
+  assert.equal(planned({ checkpoint: m008Checkpoint(), grantsSkipped: false }), 'unchanged');
+  assert.match(planned({ checkpoint, grantsSkipped: false }), /^ROLE_BILLING added to each of .* that lacks it$/);
+  assert.match(planned({ checkpoint, grantsSkipped: true }), /^unchanged: a role was revoked since the first run/);
+});
+
+test('M008 is active only once billing holds slot 2 and the asked auditors hold the billing role', () => {
+  const billing = M008_ADDRESSES.billingAuditsAddress;
+  const complete = { module: billing, revocationNonce: 0, roles: [5, 4] };
+  const reader = (state) => (_rpcUrl, address, signature, args = []) => {
+    const { verificationRegistry, auditorRegistry } = M008_CORE;
+    if (address === auditorRegistry && signature === 'revocationNonce()(uint256)') return String(state.revocationNonce);
+    if (address === auditorRegistry && signature === 'roles(address)(uint32)') return String(state.roles[M008_AUDITORS.indexOf(args[0])]);
+    if (address === verificationRegistry && signature === 'moduleSlot(uint8)((address,bool,uint16,uint16,uint16,uint16,bool))') {
+      assert.deepEqual(args, ['2']);
+      return `(${state.module}, true, 0, 0, 0, 0, true)`;
+    }
+    assert.fail(`unexpected read ${address} ${signature}`);
+  };
+  const isWired = (settings, state) => m008Wired('http://127.0.0.1:0', m008Checkpoint(settings), reader({ ...complete, ...state }));
+
+  // By default: the slot alone, which the script sets last.
+  assert.equal(isWired({}, {}), true);
+  assert.equal(isWired({}, { module: M004_ZERO }), false, 'stopped before the slot');
+  assert.equal(isWired({}, { module: ADDRESS.ants }), false, 'another module in slot 2');
+  assert.equal(isWired({}, { module: 'garbage' }), false, 'an unreadable slot');
+
+  const asked = { auditors: M008_AUDITORS };
+  assert.equal(isWired(asked, {}), true);
+  assert.equal(isWired(asked, { module: M004_ZERO }), false);
+  assert.equal(isWired(asked, { roles: [5, 1] }), false, 'a KBF auditor without the billing role');
+  assert.equal(isWired(asked, { revocationNonce: 1, roles: [1, 0] }), true, 'a revocation ends the grants');
+  // An auditor registry that had revoked roles before the first run still owes the grants.
+  const pinned = { ...asked, bootstrapRevocationNonce: 3 };
+  assert.equal(isWired(pinned, { revocationNonce: 3, roles: [5, 1] }), false, 'a grant is missing');
+  assert.equal(isWired(pinned, { revocationNonce: 3 }), true);
+  assert.equal(isWired(pinned, { revocationNonce: 4, roles: [1, 0] }), true, 'revoked since the first run');
+});
+
+/** A mocked chain for `m008.observe`: the test sets what it reads back through `state`. Any command but git and cast fails. */
+async function m008ObserveFixture(t) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'antseed-m008-observe-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const key of M008_ENV) {
+    const original = process.env[key];
+    delete process.env[key];
+    t.after(() => {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    });
+  }
+  const names = ['AntseedEpochBoundaries', 'AntseedBillingAudits'];
+  const artifactsRoot = path.join(CONTRACTS_ROOT, 'out');
+  const artifactFiles = new Map(names.map((name) => [
+    path.join(artifactsRoot, `${name}.sol`), path.join(artifactsRoot, `${name}.sol`, `${name}.json`),
+  ]));
+  const realReadFile = fsPromises.readFile;
+  const realReaddir = fsPromises.readdir;
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => {
+    if ([...artifactFiles.values()].includes(file)) {
+      return JSON.stringify({ deployedBytecode: { object: '0x01', immutableReferences: {} } });
+    }
+    // packages/contracts/.env is this folder's, so a developer's own file never reaches these tests.
+    if (file === path.join(CONTRACTS_ROOT, '.env')) return realReadFile(path.join(directory, '.env'), ...args);
+    return realReadFile(file, ...args);
+  });
+  t.mock.method(fsPromises, 'readdir', async (dir, ...args) => {
+    if (dir === artifactsRoot) return names.map((name) => ({ name: `${name}.sol`, isDirectory: () => true }));
+    if (artifactFiles.has(dir)) return [path.basename(artifactFiles.get(dir))];
+    return realReaddir(dir, ...args);
+  });
+
+  const makeContext = (name, chainId = 8453) => {
+    const canonical = m008Canonical(chainId);
+    return {
+      network: chainId === 8453 ? 'base-mainnet' : 'base-sepolia', rpcUrl: 'http://127.0.0.1:0', canonical,
+      expected: m008.expectedState(canonical), outputRoot: directory, checkpointFile: path.join(directory, `${name}.json`),
+      receiptDirectory: path.join(directory, `receipts-${name}`), forkTest: true,
+    };
+  };
+  const state = {
+    chainId: 8453, deployed: 0, slotModule: M008_ADDRESSES.billingAuditsAddress, revocationNonce: 0, role: 1,
+    /** Replies that replace the defaults, by `<address> <signature>`. */
+    replies: {},
+  };
+  const order = Object.values(M008_ADDRESSES);
+  t.mock.method(childProcess, 'spawnSync', (command, args) => {
+    const reply = (stdout) => ({ status: 0, stdout: String(stdout), stderr: '' });
+    if (command === 'git') return reply('b'.repeat(40));
+    assert.equal(command, 'cast');
+    if (args[0] === 'chain-id') return reply(state.chainId);
+    if (args[0] === 'nonce') return reply(60 + state.deployed);
+    if (args[0] === 'compute-address') return reply(order[Number(args[args.indexOf('--nonce') + 1]) - 60]);
+    if (args[0] === 'code') return reply(order.indexOf(args[1]) < state.deployed ? '0x01' : '0x');
+    if (args[0] === 'codehash') return reply(`0x${'cd'.repeat(32)}`);
+    if (args[0] === 'receipt') return reply(JSON.stringify({ status: '0x1' }));
+    assert.equal(args[0], 'call');
+    const [, address, signature] = args;
+    // The epoch boundaries have no `owner()`.
+    if (address === M008_ADDRESSES.epochBoundariesAddress && signature === 'owner()(address)') return { status: 1, stdout: '', stderr: 'reverted' };
+    const replies = {
+      'emissionsGate()(address)': M008_CORE.emissionsGate, 'sellerPools()(address)': M008_CORE.sellerPools,
+      'auditorRegistry()(address)': M008_CORE.auditorRegistry,
+      'rewards()(address)': M008_CORE.verificationRewards, 'identityRegistry()(address)': M008_CORE.identityRegistry,
+      'blockhashStore()(address)': M008_STORE, 'owner()(address)': ADDRESS.ants, 'pendingOwner()(address)': M004_ZERO,
+      'moduleSlot(uint8)((address,bool,uint16,uint16,uint16,uint16,bool))': `(${state.slotModule}, true, 0, 0, 0, 0, true)`,
+      'revocationNonce()(uint256)': state.revocationNonce, 'roles(address)(uint32)': state.role,
+      ...(state.replies[`${address} ${signature}`] === undefined ? {} : { [signature]: state.replies[`${address} ${signature}`] }),
+    };
+    if (!Object.hasOwn(replies, signature)) assert.fail(`unexpected call ${address} ${signature}`);
+    return reply(replies[signature]);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  return { directory, makeContext, state };
+}
+
+test('M008 never shows an earlier simulation in a dry run', async (t) => {
+  const { directory, makeContext } = await m008ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = M008_STORE;
+  let simulates = true;
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command === 'cast' && args[0] === 'to-check-sum-address') return { status: 0, stdout: args[1], stderr: '' };
+    if (command !== 'forge') return baseSpawn(command, args, options);
+    assert.equal(args.includes('--broadcast'), false);
+    if (simulates) {
+      const file = path.join(options.env.FOUNDRY_BROADCAST, 'DeployBillingAudits.s.sol', '8453', 'dry-run', 'run-latest.json');
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ transactions: [{ transactionType: 'CREATE', contractName: 'AntseedEpochBoundaries' }] }));
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+  const planOf = async () => JSON.parse(await readFile(path.join(directory, 'base-mainnet', 'pending', `${M008_RELEASE}.plan.json`), 'utf8'));
+
+  await executePhases(m008, { mode: 'dry-run', signers: {} }, {}, makeContext('dry-run'));
+  const plan = await planOf();
+  assert.equal(plan.transactions.length, 1);
+
+  // Without a simulation of its own there is nothing to review, so the reviewed plan stays as it was.
+  simulates = false;
+  await assert.rejects(executePhases(m008, { mode: 'dry-run', signers: {} }, {}, makeContext('dry-run')), /wrote no simulation/);
+  assert.deepEqual(await planOf(), plan);
+});
+
+test('M008 checks every setting its deploy script reads with a default', async () => {
+  const script = await readFile(path.join(CONTRACTS_ROOT, 'script/migrations/M008BillingAudits/DeployBillingAudits.s.sol'), 'utf8');
+  const read = [...script.matchAll(/envOr\(\s*"([A-Z0-9_]+)"/g)].map(([, name]) => name);
+  assert.equal(read.length, script.match(/envOr\(/g).length, 'every name is a plain string');
+  assert.deepEqual(read.sort(), [...M008_OPTIONAL_ENV].sort());
+});
+
+test('M008 starts no Forge while packages/contracts/.env gives an optional setting another value than the plan', async (t) => {
+  const { directory, makeContext } = await m008ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = M008_STORE;
+  // Exported empty: the plan grants no role, and Forge would fill the list from the file.
+  process.env.BILLING_AUDITORS = '';
+  const context = makeContext('dotenv');
+  const forgeCalls = [];
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command === 'cast' && args[0] === 'to-check-sum-address') return { status: 0, stdout: args[1], stderr: '' };
+    if (command !== 'forge') return baseSpawn(command, args, options);
+    const broadcasting = args.includes('--broadcast');
+    forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
+    if (args[0] === 'script' && !broadcasting) {
+      const file = path.join(options.env.FOUNDRY_BROADCAST, 'DeployBillingAudits.s.sol', '8453', 'dry-run', 'run-latest.json');
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ transactions: [] }));
+    }
+    return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+  const run = async (mode) => {
+    forgeCalls.length = 0;
+    const observation = await m008.observe(context);
+    const environment = m008.environment(context, observation, { verificationOwner: ADDRESS.ants });
+    await m008.phases[0].run(context, mode, environment, observation, { forgeArgs: [] });
+  };
+  const refusal = /packages\/contracts\/\.env .*BILLING_AUDITORS/;
+
+  writeFileSync(path.join(directory, '.env'), `BILLING_AUDITORS=${M008_AUDITORS.join(',')}\n`);
+  for (const mode of ['dry-run', 'broadcast']) {
+    await assert.rejects(run(mode), refusal);
+    assert.deepEqual(forgeCalls, [], `the ${mode} never started Forge`);
+  }
+  await assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+
+  // Without the conflict both go on to Forge (which this test stops at the broadcast).
+  writeFileSync(path.join(directory, '.env'), `EPOCH_BOUNDARIES_BLOCKHASH_STORE=${M008_STORE}\n`);
+  await run('dry-run');
+  assert.deepEqual(forgeCalls, ['script']);
+  await assert.rejects(run('broadcast'), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast']);
+
+  // The resume keeps the first run's settings, whatever the file says since.
+  const saved = await readFile(context.checkpointFile, 'utf8');
+  writeFileSync(path.join(directory, '.env'), `BILLING_AUDITORS=${M008_AUDITORS[0]}\n`);
+  await assert.rejects(run('broadcast'), refusal);
+  assert.deepEqual(forgeCalls, [], 'the resume sent nothing');
+  assert.equal(await readFile(context.checkpointFile, 'utf8'), saved);
+});
+
+test('M008 broadcasts only what the reviewed dry-run plan holds, and resumes only from the commit and build it started with', async (t) => {
+  const { makeContext, state } = await m008ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = M008_STORE;
+  process.env.BILLING_AUDITORS = M008_AUDITORS.join(',');
+  const context = makeContext('reviewed');
+  context.forkTest = false;
+  const [phase] = m008.phases;
+  let commit = 'c'.repeat(40);
+  /** Creation code by contract: what `out` holds, and what `forge build` compiles. */
+  const original = { AntseedEpochBoundaries: '0x01', AntseedBillingAudits: '0x02' };
+  let onDisk = { AntseedEpochBoundaries: '0xdead', AntseedBillingAudits: '0xdead' };
+  let builds = { ...original, AntseedBillingAudits: '0x03' };
+  let simulates = true;
+  const forgeCalls = [];
+  const fixtureReadFile = fsPromises.readFile;
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => {
+    const name = Object.keys(original).find((contract) => file === path.join(CONTRACTS_ROOT, 'out', `${contract}.sol`, `${contract}.json`));
+    return name
+      ? JSON.stringify({ bytecode: { object: onDisk[name] }, deployedBytecode: { object: '0x01', immutableReferences: {} } })
+      : fixtureReadFile(file, ...args);
+  });
+  // A live dry run's simulation belongs in the repo's own broadcast directory, which stays untouched.
+  const simulation = receiptPath(context, 'DeployBillingAudits.s.sol', true);
+  let simulated = false;
+  const realStat = fsPromises.stat;
+  t.mock.method(fsPromises, 'stat', async (file, ...args) => (file === simulation && simulated ? {} : realStat(file, ...args)));
+  const realRm = fsPromises.rm;
+  t.mock.method(fsPromises, 'rm', async (file, ...args) => {
+    if (file !== simulation) return realRm(file, ...args);
+    simulated = false;
+  });
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command === 'git') return { status: 0, stdout: commit, stderr: '' };
+    if (command !== 'forge') return baseSpawn(command, args, options);
+    if (args.includes('--help')) return { status: 0, stdout: '', stderr: '' };
+    assert.equal(options.env.FOUNDRY_OUT, 'out');
+    assert.equal(options.env.FOUNDRY_BROADCAST, path.join(CONTRACTS_ROOT, 'broadcast'));
+    const broadcasting = args.includes('--broadcast');
+    forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
+    if (args[0] === 'build') onDisk = builds;
+    else if (!broadcasting) {
+      onDisk = original;
+      simulated ||= simulates;
+    }
+    return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+  const run = async (mode) => {
+    forgeCalls.length = 0;
+    const observation = await m008.observe(context);
+    await phase.preflight(context, observation, mode);
+    const environment = { ...m008.environment(context, observation, { verificationOwner: ADDRESS.ants }), BASESCAN_API_KEY: 'key' };
+    await phase.run(context, mode, environment, observation, { forgeArgs: [] });
+    return phase.plan(context, observation).inputs;
+  };
+
+  await assert.rejects(run('broadcast'), /requires a reviewed --dry-run plan/);
+  await run('dry-run');
+  // A dry run that writes no simulation never passes the earlier one's file off as its own.
+  simulates = false;
+  await assert.rejects(run('dry-run'), /wrote no simulation/);
+  simulates = true;
+  const inputs = await run('dry-run');
+  assert.deepEqual(Object.keys(inputs.artifactHashes), ['epochBoundaries', 'billingAudits']);
+  await writeJsonAtomic(path.join(context.outputRoot, context.network, 'pending', `${M008_RELEASE}.plan.json`), {
+    migration: 'M008', release: M008_RELEASE, phase: 'deploy', sourceCommit: commit, inputs,
+  });
+
+  // Anything the plan names that changed since the review.
+  commit = 'd'.repeat(40);
+  await assert.rejects(run('broadcast'), /reviewed dry-run plan \(sourceCommit\)/);
+  commit = 'c'.repeat(40);
+  process.env.BILLING_AUDITORS = M008_AUDITORS[0];
+  await assert.rejects(run('broadcast'), /reviewed dry-run plan \(auditors\)/);
+  process.env.BILLING_AUDITORS = M008_AUDITORS.join(',');
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = ADDRESS.registry;
+  await assert.rejects(run('broadcast'), /reviewed dry-run plan \(blockhashStore\)/);
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = M008_STORE;
+  state.revocationNonce = 1;
+  await assert.rejects(run('broadcast'), /reviewed dry-run plan \(bootstrapRevocationNonce\)/);
+  state.revocationNonce = 0;
+  assert.deepEqual(forgeCalls, []);
+
+  // The same commit, one contract compiled to other bytecode on the broadcasting machine.
+  await assert.rejects(run('broadcast'), /billingAudits bytecode differs from the reviewed dry-run build/);
+  assert.deepEqual(forgeCalls, ['build'], 'nothing was sent');
+  await assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+  builds = original;
+  await assert.rejects(run('broadcast'), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast']);
+  const saved = await readFile(context.checkpointFile, 'utf8');
+  assert.deepEqual(JSON.parse(saved).artifactHashes, inputs.artifactHashes);
+
+  // The interrupted broadcast resumes from its checkpoint, with the same commit and build only.
+  commit = 'd'.repeat(40);
+  await assert.rejects(run('broadcast'), /started at commit c{40}, not d{40}/);
+  commit = 'c'.repeat(40);
+  builds = { ...original, AntseedEpochBoundaries: '0x03' };
+  await assert.rejects(run('broadcast'), /epochBoundaries bytecode differs from the build this deployment started with/);
+  assert.deepEqual(forgeCalls, ['build'], 'the resume sent nothing');
+  assert.equal(await readFile(context.checkpointFile, 'utf8'), saved);
+  builds = original;
+  await assert.rejects(run('broadcast'), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast'], 'the original build resumes');
+
+  // The history record keeps the deployment, not the local build.
+  const record = m008ActivationRecords(context, m008Checkpoint({ artifactHashes: inputs.artifactHashes })).record;
+  assert.equal(Object.hasOwn(record.verificationConfiguration.verificationBilling, 'artifactHashes'), false);
+});
+
+test('M008 pins its settings at the first run, resumes from them and refuses others', async (t) => {
+  const { makeContext, state } = await m008ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  await assert.rejects(m008.observe(makeContext('no-store')), /needs EPOCH_BOUNDARIES_BLOCKHASH_STORE/);
+  state.chainId = 84532;
+  const sepolia = (await m008.observe(makeContext('sepolia', 84532))).deployment.checkpoint;
+  assert.equal(sepolia.blockhashStore, M004_ZERO);
+  assert.equal(Object.hasOwn(sepolia, 'auditors'), false);
+  state.chainId = 8453;
+
+  const asked = {
+    EPOCH_BOUNDARIES_BLOCKHASH_STORE: M008_STORE, BILLING_AUDITORS: M008_AUDITORS[0],
+  };
+  Object.assign(process.env, asked);
+  state.revocationNonce = 3;
+  const context = makeContext('asked');
+  const first = await m008.observe(context);
+  assert.equal(first.state, 'ready');
+  const { deploymentNonce, auditors, blockhashStore, ...rest } = first.deployment.checkpoint;
+  assert.deepEqual({ deploymentNonce, auditors, blockhashStore }, { deploymentNonce: 60, auditors: [M008_AUDITORS[0]], blockhashStore: M008_STORE });
+  for (const gone of ['billingShareBps', 'rewardsStartEpoch']) assert.equal(Object.hasOwn(rest, gone), false, gone);
+  assert.equal(rest.billingAuditsAddress, M008_ADDRESSES.billingAuditsAddress);
+  assert.equal(rest.bootstrapRevocationNonce, 3, 'the auditor registry revoked roles before the first run');
+  assert.equal(first.deployment.grantsSkipped, false);
+
+  // The broadcast stopped after the creates; every later run needs nothing from the shell.
+  await writeJsonAtomic(context.checkpointFile, m008Checkpoint({ auditors, bootstrapRevocationNonce: rest.bootstrapRevocationNonce }));
+  state.deployed = 2;
+  for (const key of M008_ENV) delete process.env[key];
+  state.slotModule = M004_ZERO;
+  assert.equal((await m008.observe(context)).state, 'ready', 'nothing wired');
+  state.revocationNonce = 4;
+  assert.equal((await m008.observe(context)).deployment.grantsSkipped, true, 'revoked since: the script grants none');
+  state.revocationNonce = 3;
+  state.slotModule = M008_ADDRESSES.billingAuditsAddress;
+  assert.equal((await m008.observe(context)).state, 'ready', 'the auditor has only the KBF role');
+  state.role = 5;
+  assert.equal((await m008.observe(context)).state, 'active');
+
+  // The same settings again are fine; each other one is refused.
+  Object.assign(process.env, asked);
+  assert.equal((await m008.observe(context)).state, 'active');
+  for (const [name, value, message] of [
+    ['BILLING_AUDITORS', M008_AUDITORS[1], /differ from the original deployment/],
+    ['EPOCH_BOUNDARIES_BLOCKHASH_STORE', ADDRESS.ants, /block hash store differs/],
+    ['EPOCH_BOUNDARIES_ALLOW_NO_BLOCKHASH_STORE', 'true', /ALLOW_NO_BLOCKHASH_STORE differs/],
+    ['VERIFICATION_OWNER', ADDRESS.channels, /VERIFICATION_OWNER differs/],
+  ]) {
+    process.env[name] = value;
+    await assert.rejects(m008.observe(context), message, name);
+    if (asked[name] === undefined) delete process.env[name];
+    else process.env[name] = asked[name];
+  }
+  context.expected.verificationRewards = ADDRESS.ants;
+  await assert.rejects(m008.observe(context), /checkpoint baseline mismatch/);
+});
+
+/** Writes `transactions` as M008's broadcast file, each with a confirmed receipt. */
+async function writeM008Broadcast(context, transactions) {
+  const file = path.join(context.receiptDirectory, 'broadcast', 'DeployBillingAudits.s.sol', '8453', 'run-latest.json');
+  await writeJsonAtomic(file, {
+    transactions,
+    receipts: transactions.map(({ hash, contractAddress, transaction }) => ({
+      transactionHash: hash, status: '0x1', blockNumber: '0x10', from: transaction.from, to: transaction.to ?? null, contractAddress,
+    })),
+  });
+}
+
+test('M008 keeps its wiring receipts beside its creates, and none once it is recorded', async (t) => {
+  const { makeContext, state } = await m008ObserveFixture(t);
+  const context = makeContext('receipts');
+  const checkpoint = { ...m008Checkpoint({ auditors: [M008_AUDITORS[0]] }), contracts: {}, transactions: [] };
+  const hash = (byte) => `0x${byte.repeat(32)}`;
+  const create = (byte, contractName, contractAddress, nonce) => ({
+    hash: hash(byte), transactionType: 'CREATE', contractName, contractAddress, arguments: [], transaction: { from: ADDRESS.ants, nonce },
+  });
+  const grant = {
+    hash: hash('a9'), transactionType: 'CALL',
+    transaction: { from: ADDRESS.ants, to: M008_CORE.auditorRegistry, nonce: '0x50', input: `0x12345678${M008_AUDITORS[0].slice(2).padStart(64, '0')}` },
+  };
+  const own = [
+    create('a1', 'AntseedEpochBoundaries', M008_ADDRESSES.epochBoundariesAddress, '0x3c'),
+    create('a2', 'AntseedBillingAudits', M008_ADDRESSES.billingAuditsAddress, '0x3d'),
+  ];
+  await writeM008Broadcast(context, [...own, grant]);
+  const collected = await m008CollectReceipts(context, checkpoint);
+  assert.deepEqual(collected.transactions.map((entry) => entry.hash), [hash('a1'), hash('a2'), hash('a9')]);
+  assert.deepEqual(Object.entries(collected.contracts).map(([key, { owner }]) => [key, owner]), [['epochBoundaries', null], ['billingAudits', ADDRESS.ants]]);
+
+  // Recorded, a later owner call in that file never reaches the checkpoint.
+  await rm(context.receiptDirectory, { recursive: true, force: true });
+  await writeJsonAtomic(context.checkpointFile, m008Checkpoint({ auditors: [M008_AUDITORS[0]] }));
+  Object.assign(state, { deployed: 2, role: 5 });
+  assert.equal(await m008.finalize(context, await m008.observe(context), 'broadcast'), true);
+  await writeM008Broadcast(context, [grant]);
+  const recorded = await m008.observe(context);
+  assert.equal(recorded.state, 'active');
+  assert.equal(recorded.deployment.checkpoint.transactions.length, 2);
+});
+
+test('M008 refuses a half-known deployment', async (t) => {
+  const { makeContext, state } = await m008ObserveFixture(t);
+  const context = makeContext('partial');
+  const checkpoint = m008Checkpoint();
+  await writeJsonAtomic(context.checkpointFile, checkpoint);
+  await assert.rejects(m008.observe(context), /M008 deployment is missing or its nonce is in use/, 'receipts without code');
+
+  state.deployed = 1;
+  const { billingAudits, ...boundariesOnly } = checkpoint.contracts;
+  assert.ok(billingAudits);
+  await writeJsonAtomic(context.checkpointFile, { ...checkpoint, contracts: boundariesOnly });
+  assert.equal((await m008.observe(context)).state, 'ready', 'resumes after the first create');
+  await writeJsonAtomic(context.checkpointFile, { ...checkpoint, contracts: {} });
+  await assert.rejects(m008.observe(context), /restore confirmed epochBoundaries deployment receipts/);
+
+  const unrecorded = makeContext('unrecorded');
+  unrecorded.canonical.contracts.billingAudits = { address: M008_ADDRESSES.billingAuditsAddress };
+  await assert.rejects(m008.observe(unrecorded), /exist without their history record/);
+  state.replies = { [`${M008_CORE.verificationRewards} emissionsGate()(address)`]: ADDRESS.ants };
+  await assert.rejects(m008.observe(context), /V2 verification core mismatch/);
+});
+
+test('M008 sends nothing while KBF V2 uses another auditor registry than the planned one', async (t) => {
+  const { makeContext, state } = await m008ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.EPOCH_BOUNDARIES_BLOCKHASH_STORE = M008_STORE;
+  process.env.BILLING_AUDITORS = M008_AUDITORS.join(',');
+  // The fixture answers for both registries alike (same gate, same owner) and fails on any forge command.
+  const moved = { [`${M006_ADDRESSES.kbfAuditsV2Address} auditorRegistry()(address)`]: ADDRESS.registry };
+  const refusal = /kbfAuditsV2 uses another auditor registry than the planned one/;
+  const first = makeContext('two-registries');
+  assert.equal((await m008.observe(first)).state, 'ready');
+  state.replies = moved;
+  for (const mode of ['dry-run', 'broadcast']) {
+    await assert.rejects(executePhases(m008, { mode, signers: {} }, {}, first), refusal, mode);
+  }
+  await assert.rejects(readFile(first.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+
+  // KBF V2 is moved between the first create and the resume, and again once both contracts stand but the wiring is open.
+  const resumed = makeContext('swapped');
+  const checkpoint = m008Checkpoint({ auditors: M008_AUDITORS });
+  const { billingAudits: _second, ...boundariesOnly } = checkpoint.contracts;
+  for (const [deployed, contracts] of [[1, boundariesOnly], [2, checkpoint.contracts]]) {
+    Object.assign(state, { deployed, replies: {} });
+    await writeJsonAtomic(resumed.checkpointFile, { ...checkpoint, contracts });
+    assert.equal((await m008.observe(resumed)).state, 'ready');
+    state.replies = moved;
+    await assert.rejects(executePhases(m008, { mode: 'broadcast', signers: {} }, {}, resumed), refusal);
+  }
+
+  // Recorded, the owner may move KBF V2 freely.
+  Object.assign(state, { role: 5, replies: {} });
+  assert.equal(await m008.finalize(resumed, await m008.observe(resumed), 'broadcast'), true);
+  state.replies = moved;
+  assert.equal((await m008.observe(resumed)).state, 'active');
+});
+
+test('M008 once recorded leaves every owner change alone and still checks what cannot change', async (t) => {
+  const { directory, makeContext, state } = await m008ObserveFixture(t);
+  const billing = M008_ADDRESSES.billingAuditsAddress;
+  const changes = Object.fromEntries([
+    'owner()(address)', 'pendingOwner()(address)', 'auditorRegistry()(address)', 'sellerPools()(address)',
+  ].map((signature) => [`${billing} ${signature}`, ADDRESS.registry]));
+  const context = makeContext('recorded');
+  const checkpoint = m008Checkpoint();
+  await writeJsonAtomic(context.checkpointFile, checkpoint);
+  state.deployed = 2;
+  for (const [read, value] of Object.entries(changes)) {
+    state.replies = { [read]: value };
+    await assert.rejects(m008.observe(context), /wiring or ownership mismatch/, read);
+  }
+  state.replies = {};
+  assert.equal(await m008.finalize(context, await m008.observe(context), 'broadcast'), true);
+  assert.equal(await historyRecordExists(context, M008_RELEASE), true);
+
+  // Handed over, moved to other registries and its slot emptied: nothing is redone. Nothing is sent either, from a
+  // checkout without the checkpoint: the fixture fails on any forge command.
+  Object.assign(state, { replies: changes, slotModule: M004_ZERO });
+  process.env.VERIFICATION_OWNER = ADDRESS.registry;
+  const rerun = makeContext('rerun');
+  rerun.canonical = JSON.parse(await readFile(path.join(directory, 'base-mainnet', 'current.json'), 'utf8'));
+  const result = await executePhases(m008, { mode: 'broadcast', signers: {} }, {}, rerun);
+  assert.equal(result.state, 'active');
+  assert.deepEqual(result.deployment.checkpoint.transactions, checkpoint.transactions);
+  assert.deepEqual(Object.keys(result.deployment.checkpoint.contracts), ['epochBoundaries', 'billingAudits']);
+
+  // Usage accounting moved to other seller pools, so the ledger names those.
+  context.expected.sellerPools = ADDRESS.registry;
+  assert.equal((await m008.observe(context)).state, 'active');
+
+  for (const read of [
+    `${M008_ADDRESSES.epochBoundariesAddress} emissionsGate()(address)`, `${M008_ADDRESSES.epochBoundariesAddress} blockhashStore()(address)`,
+    `${billing} emissionsGate()(address)`, `${billing} rewards()(address)`, `${billing} identityRegistry()(address)`,
+  ]) {
+    state.replies = { [read]: ADDRESS.ants };
+    await assert.rejects(m008.observe(context), /wiring or ownership mismatch/, read);
+  }
+  state.replies = {};
+  const other = m008Checkpoint({ billingAuditsAddress: ADDRESS.channels });
+  await writeJsonAtomic(path.join(directory, 'base-mainnet', 'history', `${M008_RELEASE}.json`), m008ActivationRecords(context, other).record);
+  await assert.rejects(m008.observe(context), /M008 history address mismatch/);
 });

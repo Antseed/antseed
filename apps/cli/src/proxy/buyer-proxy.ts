@@ -52,12 +52,14 @@ import {
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
   sanitizePeerDisplayName,
+  hexToBytes,
   speechOfferUsdPerCharacter,
   speechVoiceProblem,
   type AntseedNode,
   type FaultAttribution,
   type BuyerSpendEvent,
   type ServiceHealth,
+  type ServicePricing,
   type ResponseAuthEvent,
   type AdaptiveRouteScore,
   type SellerSuccessSample,
@@ -82,6 +84,8 @@ import {
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
+import { decodeMetadata } from '@antseed/node/discovery'
+import { signedMetadataHex } from './signed-metadata.js'
 import {
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
@@ -146,6 +150,7 @@ import {
 } from './routing.js'
 import {
   computeResponseTelemetry,
+  resolveTelemetryService,
   type ResponseTelemetry,
   attachAntseedTelemetryHeaders,
   ROUTER_PEER_ID_HEADER,
@@ -1216,6 +1221,101 @@ const PROTOCOL_TRANSFORMS: Record<string, ProtocolTransformStrategy> = {
 }
 
 /**
+ * The `discoveredPeers` rows of buyer.state.json: what the dashboard, the hosts and verifier runs read without their
+ * own DHT node. parsePersistedPeers reads them back. Exported for unit testing.
+ */
+export function buildPersistedPeers(peers: readonly PeerInfo[]): Array<Record<string, unknown>> {
+  return peers.map((p) => {
+    // Extract service names from providerPricing entries.
+    const services: string[] = []
+    if (p.providerPricing) {
+      for (const entry of Object.values(p.providerPricing)) {
+        if (entry.services) {
+          services.push(...Object.keys(entry.services))
+        }
+      }
+    }
+    return {
+      peerId: p.peerId,
+      displayName: p.displayName ?? null,
+      publicAddress: p.publicAddress ?? null,
+      discoveryAddress: p.discoveryAddress ?? null,
+      providers: p.providers,
+      capabilities: p.capabilities ?? p.metadata?.capabilities ?? [],
+      services,
+      providerPricing: p.providerPricing ?? null,
+      providerServiceCategories: p.providerServiceCategories ?? null,
+      providerServiceApiProtocols: p.providerServiceApiProtocols ?? null,
+      providerServiceUnitBillingModels: p.providerServiceUnitBillingModels ?? null,
+      providerServiceCapabilities: p.providerServiceCapabilities ?? null,
+      providerServiceHealth: p.providerServiceHealth ?? null,
+      providerServicePerformance: p.providerServicePerformance ?? null,
+      defaultInputUsdPerMillion: p.defaultInputUsdPerMillion ?? 0,
+      defaultOutputUsdPerMillion: p.defaultOutputUsdPerMillion ?? 0,
+      defaultCachedInputUsdPerMillion: p.defaultCachedInputUsdPerMillion ?? null,
+      maxConcurrency: p.maxConcurrency ?? 0,
+      currentLoad: p.currentLoad ?? null,
+      // On-chain stats read authoritatively by the buyer from AntseedChannels,
+      // the seller pools, usage accounting and the wash-trading registry.
+      // Persisted so CLI/desktop surfaces can render richer UI without their
+      // own duplicate RPC and trust-score implementations. The node already
+      // scored the peer; `onChainReputationScore` is the trust score and
+      // `trust` its breakdown.
+      onChainAgentId: p.onChainAgentId ?? null,
+      onChainChannelCount: p.onChainChannelCount ?? null,
+      onChainGhostCount: p.onChainGhostCount ?? null,
+      onChainTotalVolumeUsdcMicros: p.onChainTotalVolumeUsdcMicros ?? null,
+      onChainLastSettledAtSec: p.onChainLastSettledAtSec ?? null,
+      onChainStakedAtSec: p.onChainStakedAtSec ?? null,
+      onChainUsageEpoch: p.onChainUsageEpoch ?? null,
+      onChainUsageShareBps: p.onChainUsageShareBps ?? null,
+      onChainUsageLastEpochUsdcMicros: p.onChainUsageLastEpochUsdcMicros ?? null,
+      onChainPoolStakeAnts: p.onChainPoolStakeAnts ?? null,
+      onChainPoolPowerShareBps: p.onChainPoolPowerShareBps ?? null,
+      onChainWashFlagged: p.onChainWashFlagged ?? null,
+      onChainWashShareBps: p.onChainWashShareBps ?? null,
+      onChainReputationScore: p.onChainReputationScore ?? null,
+      trust: p.trust ?? null,
+      onChainSybilRisk: p.onChainSybilRisk ?? null,
+      onChainSybilFlags: p.onChainSybilFlags ?? null,
+      onChainStatsFetchedAt: p.onChainStatsFetchedAt ?? null,
+      // Services with a live DIFF verdict on AntseedKbfAuditsV2; their
+      // effective reputation keeps 10%.
+      onChainDiffServices: p.onChainDiffServices ?? null,
+      onChainSameServices: p.onChainSameServices ?? null,
+      onChainVerificationStatus: p.onChainVerificationStatus ?? null,
+      onChainVerificationAgentFetchedAt: p.onChainVerificationAgentFetchedAt ?? null,
+      onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
+      // Persisted so cold-started buyers can still resolve the facade address
+      // for channelId derivation. See parsePersistedPeers for the round-trip.
+      sellerContract: p.metadata?.sellerContract ?? null,
+      // External ownership claims and buyer-computed proof results. Claim
+      // verification runs asynchronously after discovery, so this may be
+      // null on first sighting and filled by a later peers:discovered update.
+      verifications: p.metadata?.verifications ?? null,
+      verificationResults: p.verificationResults ?? null,
+      // The seller's signed metadata, body and signature, as hex. A verifier run
+      // reads its peers from this file; parsePersistedPeers restores `metadata`
+      // from these exact bytes, so its signature still holds.
+      signedMetadata: signedMetadataHex(p.metadata),
+      lastSeen: p.lastSeen,
+      lastReachedAt: p.lastReachedAt ?? null,
+    }
+  })
+}
+
+/** Persisted signed metadata hex decoded, or null when absent, malformed or another peer's. */
+function parseSignedMetadata(value: unknown, peerId: string): PeerMetadata | null {
+  if (typeof value !== 'string' || !/^(0x)?(?:[0-9a-fA-F]{2})+$/.test(value)) return null
+  try {
+    const metadata = decodeMetadata(hexToBytes(value.replace(/^0x/, '')))
+    return metadata.peerId.toLowerCase().replace(/^0x/, '') === peerId && metadata.signature ? metadata : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * Parses a buyer.state.json blob into PeerInfo[], dropping entries with
  * missing/invalid peerIds, non-array providers, or lastSeen timestamps older
  * than the carry-forward window. Exported for unit testing.
@@ -1366,19 +1466,26 @@ export function parsePersistedPeers(
     if (typeof entry.onChainVerificationFetchedAt === 'number' && Number.isFinite(entry.onChainVerificationFetchedAt)) {
       peer.onChainVerificationFetchedAt = entry.onChainVerificationFetchedAt
     }
+    // The seller's signed metadata, whole: its sellerContract, capabilities and
+    // verifications are signed fields of it, so nothing is added on top, which
+    // would change the bytes its signature covers. A row without it (an older
+    // file) or whose bytes do not decode to this peer gets the partial
+    // metadata below.
+    const signed = parseSignedMetadata(entry.signedMetadata, peerId)
+    if (signed) peer.metadata = signed
     // Carry sellerContract through the persistence layer so the buyer's
     // SellerAddressResolver can return the facade address for facade-fronted
     // peers (e.g. DiemStakingProxy). Without this, the resolver falls back to
     // peerIdToAddress(peerId), the buyer signs channelId derived from the peer
     // wallet, and `reserve()` reverts on-chain with InvalidSignature() because
     // the contract derives channelId from msg.sender (the facade).
-    if (typeof entry.sellerContract === 'string' && entry.sellerContract.length > 0) {
+    if (!signed && typeof entry.sellerContract === 'string' && entry.sellerContract.length > 0) {
       peer.metadata = { ...(peer.metadata ?? {}), sellerContract: entry.sellerContract } as PeerMetadata
     }
-    if (peer.capabilities && peer.capabilities.length > 0) {
+    if (!signed && peer.capabilities && peer.capabilities.length > 0) {
       peer.metadata = { ...(peer.metadata ?? {}), capabilities: [...peer.capabilities] } as PeerMetadata
     }
-    if (entry.verifications && typeof entry.verifications === 'object') {
+    if (!signed && entry.verifications && typeof entry.verifications === 'object') {
       peer.metadata = { ...(peer.metadata ?? {}), verifications: entry.verifications as PeerMetadata['verifications'] } as PeerMetadata
     }
     if (entry.verificationResults && typeof entry.verificationResults === 'object') {
@@ -3243,9 +3350,13 @@ export class BuyerProxy {
         delete cleaned.onChainVerificationPolicyInactive
         return cleaned
       }
-      const metadata = peer.metadata || prev.metadata
-        ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
-        : undefined
+      // A newly signed document replaces the cached one whole: a field the seller
+      // dropped must not carry over onto bytes its new signature does not cover.
+      const metadata = peer.metadata?.signature
+        ? peer.metadata
+        : peer.metadata || prev.metadata
+          ? { ...(prev.metadata ?? {}), ...(peer.metadata ?? {}) } as PeerMetadata
+          : undefined
       const mergedPeer: PeerInfo = {
         ...prev,
         ...peer,
@@ -3308,79 +3419,7 @@ export class BuyerProxy {
   private _peersStatePatch(): Record<string, unknown> {
     // Write discovered peers to buyer.state.json so the dashboard can read them
     // without running its own DHT node.
-    const peers = this._cachedPeers.map((p) => {
-      // Extract service names from providerPricing entries.
-      const services: string[] = []
-      if (p.providerPricing) {
-        for (const entry of Object.values(p.providerPricing)) {
-          if (entry.services) {
-            services.push(...Object.keys(entry.services))
-          }
-        }
-      }
-      return {
-        peerId: p.peerId,
-        displayName: p.displayName ?? null,
-        publicAddress: p.publicAddress ?? null,
-        discoveryAddress: p.discoveryAddress ?? null,
-        providers: p.providers,
-        capabilities: p.capabilities ?? p.metadata?.capabilities ?? [],
-        services,
-        providerPricing: p.providerPricing ?? null,
-        providerServiceCategories: p.providerServiceCategories ?? null,
-        providerServiceApiProtocols: p.providerServiceApiProtocols ?? null,
-        providerServiceUnitBillingModels: p.providerServiceUnitBillingModels ?? null,
-        providerServiceCapabilities: p.providerServiceCapabilities ?? null,
-        providerServiceHealth: p.providerServiceHealth ?? null,
-        providerServicePerformance: p.providerServicePerformance ?? null,
-        defaultInputUsdPerMillion: p.defaultInputUsdPerMillion ?? 0,
-        defaultOutputUsdPerMillion: p.defaultOutputUsdPerMillion ?? 0,
-        defaultCachedInputUsdPerMillion: p.defaultCachedInputUsdPerMillion ?? null,
-        maxConcurrency: p.maxConcurrency ?? 0,
-        currentLoad: p.currentLoad ?? null,
-        // On-chain stats read authoritatively by the buyer from AntseedChannels,
-        // the seller pools, usage accounting and the wash-trading registry.
-        // Persisted so CLI/desktop surfaces can render richer UI without their
-        // own duplicate RPC and trust-score implementations. The node already
-        // scored the peer; `onChainReputationScore` is the trust score and
-        // `trust` its breakdown.
-        onChainAgentId: p.onChainAgentId ?? null,
-        onChainChannelCount: p.onChainChannelCount ?? null,
-        onChainGhostCount: p.onChainGhostCount ?? null,
-        onChainTotalVolumeUsdcMicros: p.onChainTotalVolumeUsdcMicros ?? null,
-        onChainLastSettledAtSec: p.onChainLastSettledAtSec ?? null,
-        onChainStakedAtSec: p.onChainStakedAtSec ?? null,
-        onChainUsageEpoch: p.onChainUsageEpoch ?? null,
-        onChainUsageShareBps: p.onChainUsageShareBps ?? null,
-        onChainUsageLastEpochUsdcMicros: p.onChainUsageLastEpochUsdcMicros ?? null,
-        onChainPoolStakeAnts: p.onChainPoolStakeAnts ?? null,
-        onChainPoolPowerShareBps: p.onChainPoolPowerShareBps ?? null,
-        onChainWashFlagged: p.onChainWashFlagged ?? null,
-        onChainWashShareBps: p.onChainWashShareBps ?? null,
-        onChainReputationScore: p.onChainReputationScore ?? null,
-        trust: p.trust ?? null,
-        onChainSybilRisk: p.onChainSybilRisk ?? null,
-        onChainSybilFlags: p.onChainSybilFlags ?? null,
-        onChainStatsFetchedAt: p.onChainStatsFetchedAt ?? null,
-        // Services with a live DIFF verdict on AntseedKbfAuditsV2; their
-        // effective reputation keeps 10%.
-        onChainDiffServices: p.onChainDiffServices ?? null,
-        onChainSameServices: p.onChainSameServices ?? null,
-        onChainVerificationStatus: p.onChainVerificationStatus ?? null,
-        onChainVerificationAgentFetchedAt: p.onChainVerificationAgentFetchedAt ?? null,
-        onChainVerificationFetchedAt: p.onChainVerificationFetchedAt ?? null,
-        // Persisted so cold-started buyers can still resolve the facade address
-        // for channelId derivation. See parsePersistedPeers for the round-trip.
-        sellerContract: p.metadata?.sellerContract ?? null,
-        // External ownership claims and buyer-computed proof results. Claim
-        // verification runs asynchronously after discovery, so this may be
-        // null on first sighting and filled by a later peers:discovered update.
-        verifications: p.metadata?.verifications ?? null,
-        verificationResults: p.verificationResults ?? null,
-        lastSeen: p.lastSeen,
-        lastReachedAt: p.lastReachedAt ?? null,
-      }
-    })
+    const peers = buildPersistedPeers(this._cachedPeers)
     const onChainRefreshedAt = this._cachedPeers
       .map((p) => p.onChainStatsFetchedAt ?? 0)
       .reduce((max, v) => (v > max ? v : max), 0)
@@ -3742,6 +3781,20 @@ export class BuyerProxy {
 
     // No cached peers yet — block on initial discovery.
     return this._refreshPeersNow()
+  }
+
+  private _activeSessionPricing(
+    selectedPeer: PeerInfo,
+    request: SerializedHttpRequest,
+    buyerIdentity?: string,
+  ): ServicePricing | null {
+    // Only the default buyer identity's payment manager is exposed on AntseedNode; non-default
+    // identities leave paid fallback pricing unknown rather than reconstructing discovery rates.
+    if (buyerIdentity !== undefined && buyerIdentity !== DEFAULT_BUYER_IDENTITY) return null
+    const paymentManager = this._node.buyerPaymentManager
+    if (!paymentManager || typeof paymentManager.getSessionPricing !== 'function') return null
+    const service = resolveTelemetryService(selectedPeer, request)
+    return paymentManager.getSessionPricing(selectedPeer.peerId, service) ?? null
   }
 
   private _formatPeerSelectionDiagnostics(peers: PeerInfo[]): string {
@@ -5860,12 +5913,14 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    // One set of options for choosing the pinned peer's route and for planning it again below, so the two never drift.
+    const pinnedRouteOptions = { serviceFilterMode: 'lenient' as const, voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      pinnedRouteOptions,
     )
 
     let hasForcedRefresh = false
@@ -5961,12 +6016,9 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
-        serviceFilterMode: 'lenient',
-        voice: requestedVoice,
-        preferFreeRoutes: pinnedFreeOnly,
-        requiredParameters,
-      })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, pinnedRouteOptions)
+    // Dispatch takes the plan the policy checks below judged, never a route chosen again from the provider list.
+    if (selectedPlan && !routingPlans.has(selectedPeer.peerId)) routingPlans.set(selectedPeer.peerId, selectedPlan)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
@@ -5982,6 +6034,9 @@ export class BuyerProxy {
       }))
     }
     const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
+    // The request as the planned provider receives it: the policy checks judge that provider's offer, which is the one
+    // dispatched and billed, not the one the router would pick for the model by itself.
+    const pinnedPolicyRequest = selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
     // A hard pin cannot escape the gateway's policy: an excluded seller is
     // refused rather than silently swapped for another. Only the gateway
     // policy and the buyer's hard limits judge a pin, never the buyer's
@@ -5999,7 +6054,6 @@ export class BuyerProxy {
       })
       const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
       if (freeOnly && selectedPlan) {
-        const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
         const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
         if (nativeBillingReason) reasons.push(nativeBillingReason)
       }
@@ -6015,7 +6069,7 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+    if (!peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
@@ -6547,6 +6601,7 @@ export class BuyerProxy {
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
+    const activeSessionPricing = () => this._activeSessionPricing(selectedPeer, requestForPeer, buyerIdentity)
     try {
       if (wantsStreaming) {
         // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
@@ -6570,6 +6625,7 @@ export class BuyerProxy {
               selectedPeer,
               requestForPeer,
               at - startTime,
+              activeSessionPricing(),
             )
             // Ensure content-type is set for SSE — some upstream APIs (e.g. Codex)
             // omit it, which can cause the client's fetch body reader to not
@@ -6636,7 +6692,8 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
+        const sessionPricing = activeSessionPricing()
+        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer, sessionPricing)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
         const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
@@ -6656,7 +6713,7 @@ export class BuyerProxy {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
           const fullTelemetry = started && started.body.length > 0
-            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer, sessionPricing)
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
@@ -6785,7 +6842,7 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(response)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer)
+        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer, activeSessionPricing())
         const answerTrace = response.statusCode < 400 ? traceFor(res) : undefined
         if (answerTrace) {
           answerTrace.noteUsage(telemetry.usage)

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { BuyerRequestHandler, extractRequestedService, isRequestFreeByPrice, isRouteFreeByPrice, normalizeRoutedService, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
@@ -524,6 +524,35 @@ describe('selectBillingRoute', () => {
     expect(route?.unitModel).toEqual(VIDEO_MODEL);
   });
 
+  it('bills a pinned provider, in any case, only when it offers the service', () => {
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('5'.repeat(40)),
+      providers: ['one', 'Two'],
+      defaultOutputUsdPerMillion: 9,
+      providerPricing: {
+        one: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, services: { 'video-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } } },
+        Two: { defaults: { inputUsdPerMillion: 6, outputUsdPerMillion: 24 }, services: { 'video-model': { inputUsdPerMillion: 2, outputUsdPerMillion: 8 }, other: {} } },
+      },
+    };
+    const pinned = (provider: string) => ({ ...chatRequest(), headers: { 'X-Antseed-Provider': provider } });
+    expect(selectBillingRoute(peer, pinned('TWO'), 'video-model')).toMatchObject({ provider: 'Two', tokenPricing: { inputUsdPerMillion: 2 } });
+    expect(selectBillingRoute(peer, pinned('one'), 'other')).toBeNull();
+    expect(selectBillingRoute(peer, pinned('three'), 'video-model')?.provider).toBe('one');
+    expect(selectBillingRoute({ ...peer, providers: [] }, chatRequest(), 'video-model')).toBeNull();
+  });
+});
+
+describe('extractRequestedService', () => {
+  const request = (body: unknown): SerializedHttpRequest => ({
+    requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body)),
+  });
+
+  it('reads service, else model, as the body has it', () => {
+    expect(extractRequestedService(makePeer(), request({ model: 'model-a' }))).toBe('model-a');
+    expect(extractRequestedService(makePeer(), request({ service: 'model-b', model: 'model-a' }))).toBe('model-b');
+    expect(extractRequestedService(makePeer(), request({ model: ' model-a ' }))).toBe(' model-a ');
+    expect(extractRequestedService(makePeer(), request({ messages: [] }))).toBeUndefined();
+  });
 });
 
 describe('isRouteFreeByPrice and isRequestFreeByPrice', () => {
@@ -803,6 +832,16 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function));
     expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
+  });
+});
+
+describe('normalizeRoutedService', () => {
+  it('trims a padded service and leaves a blank or missing one as it is', () => {
+    expect(normalizeRoutedService('  example-model ')).toBe('example-model');
+    expect(normalizeRoutedService('example-model')).toBe('example-model');
+    expect(normalizeRoutedService('   ')).toBe('   ');
+    expect(normalizeRoutedService('')).toBe('');
+    expect(normalizeRoutedService(undefined)).toBeUndefined();
   });
 });
 

@@ -6,12 +6,12 @@ import type {
 } from './audit-method.js'
 import type { TestThinking } from './audit-thinking.js'
 import { METHODS } from './methods/index.js'
+import { isAuditedModelService } from './methods/shared/audited-model.js'
 import type { ProxyAuditEvidenceV1 } from './proxy-evidence.js'
 import { matchesEnrolledService } from './response-auth-reader.js'
-import { AUDIT_TEST_COUNTS, notCountedReason, testBlocksSame, testCounts } from './audit-test-counts.js'
+import { AUDIT_TEST_COUNTS, notCountedReason, testBlocksSame, testClearsOnlyByOwnPass, testCounts } from './audit-test-counts.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import { sellerSignatureProblem } from './seller-signature.js'
-import { sameModelService } from './service-discovery.js'
 
 /**
  * The checks of a seller audit, behind one description each, so that every rule that reads them (which flagged, which
@@ -57,6 +57,11 @@ export interface CheckReading {
    * blocks a SAME, also while it is active.
    */
   flagOnly?: true
+  /**
+   * Set when the buyer paid nothing for the answers of this test: its pass never clears another auditor's billing
+   * finding (`projectBilling`). The audit's own verdict is the same.
+   */
+  unpaid?: true
 }
 
 /** A test that is not active for a model in a run, with why: as the seller's summary and the published result give it. */
@@ -374,6 +379,9 @@ export function checkLabel(check: AuditCheckId): string {
  * - `tokens`: the tokenizer pre-check found a mismatch.
  * - `output-cap`: the cap check flagged (`output-cap.ts`).
  * - `output-echo`, `output-offset`: the echo check flagged a growth or a fixed amount (`output-echo.ts`).
+ * - `input-overhead`: the input overhead check found inflated input (`input-overhead.ts`).
+ * - `billing`: the billing check flagged a multi-turn conversation billed beyond what was sent and delivered, or
+ *   cache usage no cache can produce (`billing.ts`). Its cache recognition and its payment report never flag.
  * - `kbf`: questions were asked and the questions' verdict (after any close-call extra sets, which is
  *   what `kbfVerdict` must be) is DIFF.
  *
@@ -437,6 +445,12 @@ export function localConfirmationDecision(
   return decidedChecks(result)
 }
 
+/** Whether a test judges the seller's model or its billing. */
+function subjectOfCheck(check: AuditCheckId): 'model' | 'billing' {
+  const findings = METHODS.flatMap((entry) => entry.findings as readonly CheckFinding<CheckSlot>[])
+  return findings.find((finding) => finding.id === check)?.subject ?? QUESTIONS_CHECK.subject
+}
+
 /** A plain name for people, as in a verdict reason. */
 export function describeAuditCheck(check: AuditCheckId): string {
   return checkLabel(check)
@@ -493,7 +507,9 @@ export function validateStoredChecks(
   for (const { check, record } of recordsOf(evidence)) {
     if (record == null || !countsTowardVerdict(check, record)) continue
     check.validate(record, context)
-    assertBoundToSeller(check.requests(record), seller, check.texts.name)
+    assertBoundToSeller(check.requests(record), seller, check.texts.name, {
+      requireAuditedModel: check.slot === 'inputOverhead' || check.slot === 'billing',
+    })
   }
 }
 
@@ -533,6 +549,39 @@ export function sameConfirmation(left: ConfirmationIdentity, right: Confirmation
   return left.reportedAt !== undefined && left.reportedAt === right.reportedAt && key(left.checks) === key(right.checks)
 }
 
+/** A confirmation's identity as one audit contract reads it (`scopeConfirmation`). */
+export interface ScopedConfirmation extends ConfirmationIdentity {
+  /** The audit also answers the other contract's report: `reportedAt` is the later of the two reports' times. */
+  shared?: true
+}
+
+/**
+ * The part of a confirmation that answers one contract's report: the tests that contract has a check bit for
+ * (`checkFlags`). Undefined when none is left: for that contract the audit is a first look. One audit can answer a KBF V2
+ * and a billing report of the same seller at once (`mergeConfirmationTargets`), and each contract reads only its own part.
+ */
+export function scopeConfirmation(confirming: ConfirmationIdentity | null | undefined, checkFlags: (check: AuditCheckId) => number): ScopedConfirmation | undefined {
+  if (!confirming) return undefined
+  const checks = confirming.checks.filter((check) => checkFlags(check) !== 0)
+  if (checks.length === 0) return undefined
+  return {
+    checks,
+    ...(confirming.reportedAt !== undefined ? { reportedAt: confirming.reportedAt } : {}),
+    ...(checks.length < confirming.checks.length ? { shared: true as const } : {}),
+  }
+}
+
+/**
+ * Whether an audit made as `confirming` answers the report waiting now (`live`): the same tests and the same report time
+ * (`sameConfirmation`). A shared confirmation carries the later time of its two reports, so this contract's report is the
+ * one it was made for when it is not newer than that.
+ */
+export function confirmationAnswers(confirming: ScopedConfirmation, live: ConfirmationIdentity): boolean {
+  if (!confirming.shared) return sameConfirmation(confirming, live)
+  if (confirming.reportedAt === undefined || live.reportedAt === undefined || live.reportedAt > confirming.reportedAt) return false
+  return sameConfirmation({ ...confirming, reportedAt: live.reportedAt }, live)
+}
+
 /** An auditor time in milliseconds (batch `timing.startedAt`, `receivedAt`) as the seconds the cutoffs are in. */
 export function auditorSeconds(milliseconds: number): number {
   return Math.floor(milliseconds / 1_000)
@@ -566,7 +615,7 @@ export interface ReportOfAudit {
 
 function storedAuditContext(evidence: StoredCheckRecords & StoredAuditTarget, reader: StoredAuditContext['reader'], report: ReportOfAudit): StoredAuditContext {
   return {
-    auditedPeerId: evidence.target.peerId, records: evidence, reader,
+    auditedPeerId: evidence.target.peerId, auditedService: evidence.target.service, records: evidence, reader,
     audit: {
       ...(evidence.confirming ? { confirming: evidence.confirming.checks } : {}),
       referenceModel: evidence.reference.referenceModel,
@@ -611,22 +660,25 @@ export function sellerBindingOf(evidence: StoredAuditTarget): SellerBinding {
   }
 }
 
-/** A signed service that is the audited model: its own name or a built-in name of it, by `sameModelService`. */
-function serviceOfModel(signed: string, seller: SellerBinding): boolean {
-  if (!seller.model) return false
-  return [seller.model, ...seller.serviceAliases].some((name) => sameModelService(signed, name))
-}
-
 const peerKey = peerComparisonKey
 
 /**
  * Every verified reply a check stored is the one asked of the seller it is stored for: signed by that seller (the
  * audited one, or the backer or crowd seller named beside it), for a request this record sent (the signed request ID
  * is the one beside it and among the record's tries), and for the service it was asked as (the audited service, or
- * the one stored with a backer; the model's other names count as the same). A reply that is not verified is left to
- * the check, which does not count it.
+ * the one stored with a backer; the model's other names count as the same). When `requireAuditedModel` is set
+ * (`input-overhead` and `billing`, whose live witness selection enforces `isReplayWitnessService`) and the audited
+ * model is known, every reply must also match the audited model or a built-in alias of it, whatever service is stored
+ * beside it. Tokenizer pre-check backers keep exact-asked-service binding so configured aliases remain valid at replay.
+ * A reply that is not verified is left to the check, which does not count it.
  */
-export function assertBoundToSeller(requests: readonly StoredRequest[], seller: SellerBinding, what: string): void {
+export function assertBoundToSeller(
+  requests: readonly StoredRequest[],
+  seller: SellerBinding,
+  what: string,
+  options: { requireAuditedModel?: boolean } = {},
+): void {
+  const requireAuditedModel = options.requireAuditedModel === true
   for (const request of requests) {
     const auth = request.responseAuth
     if (auth?.status !== 'verified') continue
@@ -639,12 +691,14 @@ export function assertBoundToSeller(requests: readonly StoredRequest[], seller: 
     if (record.requestId !== auth.requestId || !request.requestIds.includes(record.requestId)) {
       throw new Error(`${what}: a signed reply answers another request than the one stored with it`)
     }
-    // One rule for the audited seller, a backer and a crowd vote alike: the service asked, or any spelling of the
-    // audited model by the rule sellers are admitted with (`sameModelService`), so a voter asked under its own spelling
-    // binds although the evidence stores no service for it.
+    // The service asked (preserving configured aliases stored on tokenizer backers), or any built-in name of the
+    // audited model. For `input-overhead` and `billing` (`requireAuditedModel`), every witness must also match the
+    // audited model or its built-in names (`isReplayWitnessService`).
     const service = request.signer === 'audited' ? seller.service : request.signer.service ?? seller.service
     const signed = record.advertisedService
-    if (typeof signed !== 'string' || !(matchesEnrolledService(service, signed, seller.serviceAliases) || serviceOfModel(signed, seller))) {
+    const ofModel = seller.model ? isAuditedModelService(signed, { model: seller.model, service: seller.service, serviceAliases: seller.serviceAliases }) : false
+    const signedAs = (asked: string): boolean => typeof signed === 'string' && (matchesEnrolledService(asked, signed, seller.serviceAliases) || ofModel)
+    if (!signedAs(service) || (requireAuditedModel && seller.model && !signedAs(seller.service))) {
       throw new Error(`${what}: a reply is signed for another service than the one asked`)
     }
   }
@@ -680,7 +734,9 @@ export function validateCheckRecordsAgainstSummary(
     }
     if (record != null) {
       check.validate(record, context)
-      assertBoundToSeller(check.requests(record), seller, check.texts.name)
+      assertBoundToSeller(check.requests(record), seller, check.texts.name, {
+        requireAuditedModel: check.slot === 'inputOverhead' || check.slot === 'billing',
+      })
     }
     const stored = record == null ? null : check.summarize(record)
     if (canonicalJsonStringify(stored) !== canonicalJsonStringify(result[check.slot] ?? null)) throw new Error(check.texts.summaryMismatch)
@@ -768,12 +824,19 @@ export interface AuditVerdict {
  * 2. every repeated test passed (or, for FLIPS, scored between its bars where that clears): SAME, which clears the
  *    waiting DIFF, whatever another test found here (its flag is asked again at the seller's next audit, where it goes
  *    the usual two-auditor way);
- * 3. the questions say SAME and no counting test flagged: SAME too;
+ * 3. the questions say SAME and no counting test flagged (except when an `input-overhead` or `billing` confirmation is
+ *    still open, which clears only on that test's own pass);
  * 4. otherwise (another counting test flagged while the repeat did not pass, or nothing decided): UNDETERMINED. It is
  *    an undecided confirmation (`undecidedConfirmation`): asked again within its attempts, and its last attempt is
  *    sent, so the waiting DIFF is answered. Another test's flag is never sent as a DIFF that answers this report: the
  *    contract counts any two DIFF reports, and only the same test confirms a DIFF.
  * A confirmation of the questions whose close call still waits for its extra set waits with it.
+ *
+ * One that answers a KBF V2 and a billing report at once is judged for each contract by itself, by its own repeated tests:
+ * while one part is undecided the whole audit is, so it is asked again (what decided is carried, `decidedRecords`) and
+ * held until both parts decided or its attempts are used up. One whose KBF V2 part decided after an extra set is final at
+ * once (`epochCellAction`): its questions could not be carried. Each contract is then sent its own part (`projectModel`,
+ * `projectBilling`).
  *
  * `readings` hold the questions' own finding (`readingsOfEvidence`, `readingsOfSummary`), so `kbf` flags only on the
  * questions' own DIFF. `questions` is their verdict after any close call.
@@ -796,17 +859,28 @@ export function verdictOf(
   // A confirmation's FLIPS scored between its bars under a rule whose such score clears like a pass (`between`).
   const clearsBetween = readings.filter((reading) => reading.between === true).map((reading) => reading.check)
   if (confirming && confirming.length > 0) {
-    // 1. The same test flags again.
-    if (confirming.some((check) => flaggedBy.includes(check))) return { verdict: 'DIFF', flaggedBy, passedBy, undecidedConfirmation: null }
-    // The questions still waiting for an extra set are not undecided yet: the confirmation waits with them.
-    if (options.questionsPending === true && confirming.includes('kbf') && !passedBy.includes('kbf')) {
-      return { verdict: 'UNDETERMINED', flaggedBy, passedBy, undecidedConfirmation: null }
+    const isBilling = (check: AuditCheckId): boolean => (
+      (readings.find((reading) => reading.check === check)?.subject ?? subjectOfCheck(check)) === 'billing'
+    )
+    // The verdict on one contract's report, by the tests of it this audit repeats; the open tests when they did not decide.
+    const partOf = (billing: boolean): 'SAME' | 'DIFF' | 'waits' | AuditCheckId[] => {
+      const repeated = confirming.filter((check) => isBilling(check) === billing)
+      // 1. The same test flags again.
+      if (repeated.some((check) => flaggedBy.includes(check))) return 'DIFF'
+      // The questions still waiting for an extra set are not undecided yet: the confirmation waits with them.
+      if (options.questionsPending === true && repeated.includes('kbf') && !passedBy.includes('kbf')) return 'waits'
+      const open = repeated.filter((check) => !passedBy.includes(check) && !clearsBetween.includes(check))
+      // 2. Every repeated test passed; 3. the questions say SAME and nothing that counts flagged (except any open
+      // confirmation whose table rule requires its own passing repeat to clear).
+      if (open.length === 0 || (questions === 'SAME' && flaggedBy.length === 0 && !open.some(testClearsOnlyByOwnPass))) return 'SAME'
+      // 4. Nothing decided, or another test flagged while the repeat did not pass.
+      return open
     }
-    const open = confirming.filter((check) => !passedBy.includes(check) && !clearsBetween.includes(check))
-    // 2. Every repeated test passed; 3. the questions say SAME and nothing that counts flagged.
-    if (open.length === 0 || (questions === 'SAME' && flaggedBy.length === 0)) return { verdict: 'SAME', flaggedBy, passedBy, undecidedConfirmation: null }
-    // 4. Nothing decided, or another test flagged while the repeat did not pass.
-    return { verdict: 'UNDETERMINED', flaggedBy, passedBy, undecidedConfirmation: open }
+    const parts = [false, true].filter((billing) => confirming.some((check) => isBilling(check) === billing)).map(partOf)
+    if (parts.includes('waits')) return { verdict: 'UNDETERMINED', flaggedBy, passedBy, undecidedConfirmation: null }
+    const open = parts.flatMap((part) => (Array.isArray(part) ? part : []))
+    if (open.length > 0) return { verdict: 'UNDETERMINED', flaggedBy, passedBy, undecidedConfirmation: open }
+    return { verdict: parts.includes('DIFF') ? 'DIFF' : 'SAME', flaggedBy, passedBy, undecidedConfirmation: null }
   }
   if (flaggedBy.length > 0) return { verdict: 'DIFF', flaggedBy, passedBy, undecidedConfirmation: null }
   // A SAME needs passed every active test the table says blocks it: one with no result, or not run for this seller,

@@ -21,6 +21,7 @@ import {
   filterResumeCandidatesByPeer,
   loadResumeCandidates,
   normalizeVerifierPeerId,
+  loadOthersOpinions,
   resolveAssignedAuditModels,
   resolveRunModels,
   selectVerifierPeer,
@@ -45,12 +46,12 @@ function command(): Command {
   return program
 }
 
-test('verifier exposes run, assignment, logs, models, overview, status, submit, watch, rewards, v2-status, and check workflows', () => {
+test('verifier exposes run, assignment, logs, models, overview, status, submit, watch, rewards, epoch, v2-status, and check workflows', () => {
   const verifier = command().commands.find((entry) => entry.name() === 'verifier')
   assert.ok(verifier)
   assert.deepEqual(
     verifier.commands.map((entry) => entry.name()).sort(),
-    ['assignment', 'check', 'logs', 'models', 'overview', 'profile', 'rewards', 'run', 'status', 'submit', 'v2-status', 'watch'],
+    ['assignment', 'check', 'epoch', 'logs', 'models', 'overview', 'profile', 'rewards', 'run', 'status', 'submit', 'v2-status', 'watch'],
   )
 })
 
@@ -328,6 +329,26 @@ test('automatic resume ignores candidates whose archived bank reservation no lon
   }
 })
 
+test('other auditors\' opinions are read on the contracts this auditor can report to', async () => {
+  const source = (label: string, holders: string[], broken = false) => ({
+    label, deploymentBlock: 1,
+    firstBlockAtOrAfter: async () => 5,
+    queryServiceAudits: async () => { if (broken) throw new Error(`${label} rpc down`); return [] },
+    revokedAuditors: async (auditors: readonly string[]) => new Set(auditors.filter((auditor) => !holders.includes(auditor))),
+  }) as unknown as Parameters<typeof loadOthersOpinions>[0][number]
+  const count = async (auditor: string, ...sources: Array<ReturnType<typeof source>>) => (await loadOthersOpinions(sources, auditor, 9n, 0)).length
+  const [a, b, c, d] = ['1', '2', '3', '4'].map((digit) => '0x' + digit.repeat(40)) as [string, string, string, string]
+  const [kbf, billing] = [source('KBF V2', [a, b]), source('billing', [a, c])]
+  assert.deepEqual([await count(a, kbf, billing), await count(b, kbf, billing), await count(c, kbf, billing), await count(d, kbf, billing)], [2, 1, 1, 1])
+  // Billing reports that cannot be read leave KBF V2's to judge by; without any, the round stops.
+  assert.equal(await count(a, kbf, source('billing', [a], true)), 1)
+  await assert.rejects(count(a, source('KBF V2', [a], true), billing), /KBF V2 rpc down/)
+  await assert.rejects(count(c, kbf, source('billing', [c], true)), /billing rpc down/)
+  // A role that cannot be read never stops the run, and one contract alone asks for none.
+  const unread = { revokedAuditors: async (auditors: readonly string[]) => { if (auditors.length > 0) throw new Error('rpc down'); return new Set<string>() } }
+  assert.deepEqual([await count(a, { ...kbf, ...unread }, { ...billing, ...unread }), await count(d, { ...kbf, ...unread })], [1, 1])
+})
+
 test('assigned mode gives the auditor its round-robin share of the models for the on-chain epoch', () => {
   const config = {
     verifier: {
@@ -341,7 +362,7 @@ test('assigned mode gives the auditor its round-robin share of the models for th
   } as unknown as Parameters<typeof resolveAssignedAuditModels>[0]
   const auditors = ['0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc', '0x70997970c51812dc3a010c7d01b50e0d17dc79c8']
   const at = (epoch: string) => resolveAssignedAuditModels(
-    config, '0x70997970c51812dc3a010c7d01b50e0d17dc79c8', { epoch, startedAt: 220, endsAt: 230, source: 'onchain' }, auditors,
+    config, '0x70997970c51812dc3a010c7d01b50e0d17dc79c8', { epoch, startedAt: 220, endsAt: 230, source: 'onchain' }, [auditors],
   )
   // 0x3C44… sorts first, so 0x7099… is auditor 1 of 2 over model-a..c.
   assert.deepEqual(at('12'), {
@@ -352,11 +373,11 @@ test('assigned mode gives the auditor its round-robin share of the models for th
   })
   assert.deepEqual(['12', '13', '14'].map((epoch) => at(epoch).models), [['model-b'], ['model-a', 'model-c'], ['model-b']])
   assert.throws(
-    () => resolveAssignedAuditModels(config, '0x90f79bf6eb2c4f870365e785982e1f101e93b906', { epoch: '12', startedAt: 220, endsAt: 230, source: 'onchain' }, auditors),
-    /is not an approved auditor \(it does not hold the KBF role on the auditor registry\)/,
+    () => resolveAssignedAuditModels(config, '0x90f79bf6eb2c4f870365e785982e1f101e93b906', { epoch: '12', startedAt: 220, endsAt: 230, source: 'onchain' }, [auditors]),
+    /is not an approved auditor \(it holds no KBF or billing role on the auditor registry\)/,
   )
   assert.throws(
-    () => resolveAssignedAuditModels(config, auditors[1]!, { epoch: '2026-10-28', startedAt: 0, endsAt: 1, source: 'utc-day' }, auditors),
+    () => resolveAssignedAuditModels(config, auditors[1]!, { epoch: '2026-10-28', startedAt: 0, endsAt: 1, source: 'utc-day' }, [auditors]),
     (error: Error) => {
       // A short RPC outage: watch retries it. Auditing a model by hand would not help, its evidence could not be submitted.
       assert.match(error.message, /on-chain epoch unavailable/)

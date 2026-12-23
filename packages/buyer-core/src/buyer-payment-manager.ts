@@ -3694,12 +3694,16 @@ export class BuyerPaymentManager {
     return this._responseTokenTotals.get(sellerPeerId) ?? null;
   }
 
-  /** Get the session pricing for a seller+service. Resolves service-specific pricing first, then defaults. */
+  /**
+   * Get the session pricing for a seller+service. Resolves service-specific pricing first, then defaults. The seller
+   * trims a request's model name, so it is trimmed here too: a padded name must not be priced at the defaults.
+   */
   getSessionPricing(sellerPeerId: string, service?: string): ServicePricing | null {
     const map = this._sessionPricing.get(sellerPeerId);
     if (!map) return null;
-    if (service) {
-      const servicePricing = map.services[service];
+    const name = service?.trim();
+    if (name) {
+      const servicePricing = map.services[name];
       if (servicePricing) return servicePricing;
     }
     return map.defaults;

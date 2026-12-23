@@ -1,3 +1,4 @@
+import { createVerificationSuite } from '../../payment-utils.js'
 import type { Command } from 'commander'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
@@ -29,11 +30,15 @@ interface WatchOptions extends Pick<RunOptions,
 
 export const DEFAULT_WATCH_INTERVAL_MINUTES = 10
 
-export type WatchStep = 'run' | 'submit'
+export type WatchStep = 'epoch record' | 'run' | 'submit'
 
-/** The steps of every tick: `run`, then `submit`, or only `run` with `--no-submit`. */
-export function watchSteps(options: Pick<WatchOptions, 'submit'>): readonly WatchStep[] {
-  return options.submit === false ? ['run'] : ['run', 'submit']
+/**
+ * The steps of every tick: `run`, then `submit`, or only `run` with `--no-submit`. With the epoch boundaries contract
+ * configured, a submitting tick starts with `epoch record`: a boundary is provable for only minutes.
+ */
+export function watchSteps(options: Pick<WatchOptions, 'submit'>, boundaries = false): readonly WatchStep[] {
+  if (options.submit === false) return ['run']
+  return boundaries ? ['epoch record', 'run', 'submit'] : ['run', 'submit']
 }
 
 /**
@@ -42,7 +47,12 @@ export function watchSteps(options: Pick<WatchOptions, 'submit'>): readonly Watc
  * epoch's runs produced that is not on-chain yet.
  */
 export function watchStepArgs(step: WatchStep, globals: Pick<GlobalOptions, 'config' | 'dataDir' | 'verbose'>, options: WatchOptions): string[] {
-  const args = ['--data-dir', globals.dataDir, '--config', globals.config, ...(globals.verbose ? ['--verbose'] : []), 'verifier', step]
+  const args = ['--data-dir', globals.dataDir, '--config', globals.config, ...(globals.verbose ? ['--verbose'] : []), 'verifier', ...step.split(' ')]
+  if (step === 'epoch record') {
+    if (options.keystore) args.push('--keystore', options.keystore)
+    if (options.rpcUrl) args.push('--rpc-url', options.rpcUrl)
+    return args
+  }
   if (options.skipVersionCheck) args.push('--skip-version-check')
   if (step === 'run') {
     // Run's own defaults (rounds, enrollment budget) apply to whatever watch was not given.
@@ -253,7 +263,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
         const { failed } = await runWatchLoop({
           intervalMs,
           once: options.once === true,
-          steps: watchSteps(options),
+          steps: watchSteps(options, boundariesConfigured(config, options.rpcUrl)),
           signal: controller.signal,
           log: (line) => console.log(line),
           sleep: abortableSleep,
@@ -306,4 +316,14 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
     }
     signal.addEventListener('abort', done, { once: true })
   })
+}
+
+/** Whether this chain has the epoch boundaries contract; a partial configuration is reported, not fatal. */
+function boundariesConfigured(config: Parameters<typeof createVerificationSuite>[0], rpcUrl?: string): boolean {
+  try {
+    return Boolean(config.payments?.crypto && createVerificationSuite(config, rpcUrl ? { rpcUrl } : {})?.boundaries)
+  } catch (error) {
+    console.warn(chalk.yellow(`recording epoch boundaries is off: ${(error as Error).message}`))
+    return false
+  }
 }

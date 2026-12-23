@@ -205,6 +205,9 @@ export const contractFields = {
   verificationRegistry: 'verificationRegistryAddress',
   verificationRewards: 'verificationRewardsAddress',
   kbfAuditsV2: 'kbfAuditsV2Address',
+  // Billing audits (M008), on top of M006.
+  epochBoundaries: 'epochBoundariesAddress',
+  billingAudits: 'billingAuditsAddress',
 };
 
 async function readDeployment(network, root = deploymentsRoot) {

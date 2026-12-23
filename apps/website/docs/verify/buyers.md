@@ -23,6 +23,7 @@ Buyers earn ANTS for paid usage. How much depends on the points each settlement 
 
 - On a seller with SAME results, you get 2% more points for each verified model, up to 50% more.
 - On a seller with DIFF results, you get fewer points, after any SAME bonus: 4% fewer with one DIFF service, 16% with two, 36% with three, 64% with four, and none from five on.
+- On a seller with a billing FAULT, you get no bonus and fewer points: 10% or 50% fewer for each faulted service, depending on the check.
 
 So the same spend earns more on sellers with a clean record. These are the contracts' default rates. They apply once the points adjustment is switched on, and they can change. See [Recognized usage](/docs/recognized-usage) for how points turn into ANTS.
 

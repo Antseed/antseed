@@ -1,8 +1,10 @@
-import { getAddress, type AbstractProvider } from 'ethers';
-import { VERIFICATION_V2_ADDRESS_KEYS, type VerificationV2Addresses } from '../../chain-config.js';
+import { getAddress, isError, type AbstractProvider } from 'ethers';
+import { VERIFICATION_V2_ADDRESS_KEYS, VERIFICATION_V2_MODULE_KEYS, type VerificationV2Addresses } from '../../chain-config.js';
 import { IdentityClient } from '../identity-client.js';
-import { AuditorRegistryClient } from './auditor-registry-client.js';
+import { AUDITOR_ROLE, AuditorRegistryClient } from './auditor-registry-client.js';
+import { BillingAuditsClient } from './billing-audits-client.js';
 import type { VerificationContractClientConfig } from './contract-client.js';
+import { EpochBoundariesClient } from './epoch-boundaries-client.js';
 import { KbfAuditsV2Client } from './kbf-audits-v2-client.js';
 import { VerificationRegistryClient } from './verification-registry-client.js';
 import { VerificationRewardsClient } from './verification-rewards-client.js';
@@ -19,6 +21,16 @@ export class VerificationV2WiringError extends Error {
   }
 }
 
+/** A view's answer; null when the contract at that address has no such view. Any other failure is thrown. */
+async function answerOf<T>(read: Promise<T>): Promise<T | null> {
+  try {
+    return await read;
+  } catch (error) {
+    if (isError(error, 'CALL_EXCEPTION') || isError(error, 'BAD_DATA')) return null;
+    throw error;
+  }
+}
+
 /**
  * Every V2 verification client on one provider, and the one place that knows how they connect.
  * `assertWiring()` checks, once, that the configured addresses are one deployment.
@@ -29,6 +41,10 @@ export class VerificationV2Suite {
   readonly registry: VerificationRegistryClient;
   readonly rewards: VerificationRewardsClient;
   readonly kbf: KbfAuditsV2Client;
+  /** Epoch boundaries; null on a deployment without them (M008). */
+  readonly boundaries: EpochBoundariesClient | null;
+  /** Billing audits; null on a deployment without the module (M008). */
+  readonly billing: BillingAuditsClient | null;
   private readonly _shared: Omit<VerificationContractClientConfig, 'contractAddress'>;
   private readonly _wired = new Map<boolean, Promise<void>>();
   private _gate: string | null = null;
@@ -36,17 +52,28 @@ export class VerificationV2Suite {
   constructor(config: VerificationV2SuiteConfig) {
     const { addresses, ...shared } = config;
     this._shared = shared;
-    this.addresses = Object.fromEntries(
-      VERIFICATION_V2_ADDRESS_KEYS.map((key) => {
+    this.addresses = Object.fromEntries([
+      ...VERIFICATION_V2_ADDRESS_KEYS.map((key) => {
         const address = addresses[key];
         if (!address) throw new Error(`V2 verification address ${key} is missing`);
         return [key, getAddress(address)];
       }),
-    ) as VerificationV2Addresses;
+      ...VERIFICATION_V2_MODULE_KEYS.flatMap((key) => {
+        const address = addresses[key];
+        return address ? [[key, getAddress(address)]] : [];
+      }),
+    ]) as VerificationV2Addresses;
     this._auditorRegistry = new AuditorRegistryClient({ ...shared, contractAddress: this.addresses.auditorRegistry });
     this.registry = new VerificationRegistryClient({ ...shared, contractAddress: this.addresses.verificationRegistry }).withProvider(this.provider);
     this.rewards = new VerificationRewardsClient({ ...shared, contractAddress: this.addresses.verificationRewards }).withProvider(this.provider);
     this.kbf = new KbfAuditsV2Client({ ...shared, contractAddress: this.addresses.kbfAuditsV2 }).withProvider(this.provider);
+    const { epochBoundaries, billingAudits } = this.addresses;
+    this.boundaries = epochBoundaries
+      ? new EpochBoundariesClient({ ...shared, contractAddress: epochBoundaries }).withProvider(this.provider)
+      : null;
+    this.billing = billingAudits
+      ? new BillingAuditsClient({ ...shared, contractAddress: billingAudits }).withProvider(this.provider)
+      : null;
   }
 
   /**
@@ -99,6 +126,12 @@ export class VerificationV2Suite {
    * stop it, and what it granted stays claimable. Immutable checks are read once; a failure is not
    * cached. Call `refreshAuditorRegistry()` before long-lived authorization checks or submissions to
    * pick up a live `kbf.setAuditorRegistry(...)` swap.
+   *
+   * Configured epoch boundaries must be on the same gate, and an attached billing module (`billingAttached`) must name
+   * the same auditor registry, rewards and identity registry as KBF. Other seller pools are no mismatch: the owner moves
+   * each module on its own. A billing module in no registry slot is not checked at all: the owner may take it out, and KBF
+   * goes on without it, also when KBF's links move on afterwards. KBF and billing hold the same links, so
+   * each module is first asked what only it answers: addresses given for one another are refused.
    */
   assertWiring(): Promise<void> {
     return this._wire(true);
@@ -138,6 +171,45 @@ export class VerificationV2Suite {
     return this._auditorRegistry;
   }
 
+  /** Whether the billing module is configured and in a verification registry slot now; its verdicts have no effect without one. */
+  async billingAttached(): Promise<boolean> {
+    const { billingAudits } = this.addresses;
+    return billingAudits !== undefined && await this.registry.moduleSlotPlusOne(billingAudits) !== 0;
+  }
+
+  /** Checks that KBF, the boundaries and an attached billing module are each the contract they are configured as. */
+  private async _assertModuleIdentities(billingAttached: boolean): Promise<void> {
+    const [kbfRole, billingRole, blockhashStore] = await Promise.all([
+      answerOf(this.kbf.requiredRole()),
+      this.billing && billingAttached ? answerOf(this.billing.requiredRole()) : AUDITOR_ROLE.BILLING,
+      this.boundaries ? answerOf(this.boundaries.blockhashStore()) : '',
+    ]);
+    const mismatches: string[] = [];
+    if (kbfRole !== AUDITOR_ROLE.KBF) mismatches.push(`kbf.requiredRole() is ${kbfRole}, expected ${AUDITOR_ROLE.KBF}`);
+    if (billingRole !== AUDITOR_ROLE.BILLING) mismatches.push(`billing.requiredRole() is ${billingRole}, expected ${AUDITOR_ROLE.BILLING}`);
+    if (blockhashStore === null) mismatches.push('boundaries.blockhashStore() has no answer, so epochBoundaries names another contract');
+    if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
+  }
+
+  /** The links of the optional modules: both on `gate`, and an attached billing module on the auditor registry, rewards and identity registry KBF uses. */
+  private async _moduleMismatches(gate: string, billingAttached: boolean): Promise<string[]> {
+    const { boundaries, billing, kbf } = this;
+    const links: Array<Promise<[label: string, actual: string, expected: string]>> = [];
+    const link = (label: string, actual: Promise<string>, expected: string | Promise<string>): void => {
+      links.push(Promise.all([label, actual, expected]));
+    };
+    if (boundaries) link('boundaries.emissionsGate()', boundaries.emissionsGate(), gate);
+    if (billing && billingAttached) {
+      link('billing.emissionsGate()', billing.emissionsGate(), gate);
+      link('billing.auditorRegistry()', billing.auditorRegistry(), this._auditorRegistry.contractAddress);
+      link('billing.rewards()', billing.rewards(), this.addresses.verificationRewards);
+      link('billing.identityRegistry()', billing.identityRegistry(), kbf.identityRegistry());
+    }
+    return (await Promise.all(links)).flatMap(([label, actual, expected]) => (
+      actual.toLowerCase() === expected.toLowerCase() ? [] : [`${label} is ${actual}, expected ${expected}`]
+    ));
+  }
+
   private _wire(requireLiveKbf: boolean): Promise<void> {
     let wired = this._wired.get(requireLiveKbf);
     if (!wired) {
@@ -150,6 +222,8 @@ export class VerificationV2Suite {
 
   private async _assertWiring(requireLiveKbf: boolean): Promise<void> {
     const { auditorRegistry, verificationRewards, kbfAuditsV2 } = this.addresses;
+    const billingAttached = requireLiveKbf && await this.billingAttached();
+    if (requireLiveKbf) await this._assertModuleIdentities(billingAttached);
     const gate = await this.registry.emissionsGate();
     const mismatches: string[] = [];
     const [auditorGate, rewardsGate] = await Promise.all([
@@ -180,6 +254,7 @@ export class VerificationV2Suite {
       if (!await this._acceptLiveAuditorRegistry(liveAuditorRegistry, gate)) {
         mismatches.push(`kbf.auditorRegistry() is ${liveAuditorRegistry}, expected ${auditorRegistry}`);
       }
+      mismatches.push(...await this._moduleMismatches(gate, billingAttached));
     } else {
       // Rewards-only wiring still follows a valid `kbf.setAuditorRegistry(newRegistry)` swap on the
       // same emissions gate so default payout resolution finds credits earned after a registry swap,

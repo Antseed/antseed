@@ -1,7 +1,11 @@
 import { dirname, resolve } from 'node:path'
 import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerprints'
-import { VERIFIER_VERDICT, type ServiceAuditedEvent, type VerifierVerdict } from '@antseed/node/payments'
+import {
+  BILLING_VERDICT, VERIFIER_VERDICT,
+  type ServiceAuditedEvent, type ServiceBillingAuditedEvent, type VerifierVerdict,
+} from '@antseed/node/payments'
 import type { SameCheckCandidate, SameCheckConfirmationV1, SameCheckDecision } from '../same-check.js'
+import { scopeConfirmation, type AuditCheckId } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { VERDICT_NAMES, type ReportEvent } from '../pending-confirmations.js'
 import type { AlreadyOnChain, DeltaCandidate, SubmissionCandidate } from '../submission-delta.js'
@@ -27,18 +31,39 @@ export function asServiceAudited(event: ServiceAuditedEvent): ReportEvent {
   return { ...rest, round: Number(round), checkFlags: event.verdict === VERIFIER_VERDICT.DIFF ? checks : 0 }
 }
 
-/** The same-check's candidate for one row, with the model's verdict and checks alone. */
-export function sameCheckCandidate(row: ModelAuditSellerResultV1, verdict: VerifierVerdict, flaggedBy: SameCheckCandidate['flaggedBy'], passedBy: SameCheckCandidate['passedBy']): SameCheckCandidate {
+/** A billing service event as the event cache keeps it: every bit it flags, whatever the owner has them do now. */
+export function asServiceBillingAudited(event: ServiceBillingAuditedEvent): ReportEvent {
+  const { round, faultFlags, ...rest } = event
+  return { ...rest, round: Number(round), checkFlags: faultFlags }
+}
+
+/**
+ * That event as the report readers take it. A FAULT (2) is a DIFF (2) that names the bits with a penalty; observe-only
+ * bits (`observeMask`) ride on any verdict and ask for no confirmation, so they are kept apart.
+ */
+export function billingReportEvent(event: ReportEvent, observeMask: number): ReportEvent {
+  const flags = event.checkFlags ?? 0
+  return { ...event, checkFlags: event.verdict === BILLING_VERDICT.FAULT ? flags & ~observeMask : 0, observedFlags: flags & observeMask }
+}
+
+/**
+ * The same-check's candidate for one row, with one contract's verdict and checks alone (`checkFlags`): a row made to
+ * confirm another contract's report is a first look here.
+ */
+export function sameCheckCandidate(
+  row: ModelAuditSellerResultV1, verdict: VerifierVerdict, tests: Pick<SameCheckCandidate, 'flaggedBy' | 'passedBy'>, checkFlags: (check: AuditCheckId) => number,
+): SameCheckCandidate {
+  const confirming = scopeConfirmation(row.confirming, checkFlags)
   return {
     agentId: BigInt(row.agentId),
     serviceHash: row.serviceHash,
     verdict,
     auditedAt: row.auditedAt ?? 0,
     peerId: row.peerId,
-    flaggedBy,
-    passedBy,
+    flaggedBy: tests.flaggedBy,
+    passedBy: tests.passedBy,
     ...(row.betweenBy ? { betweenBy: row.betweenBy } : {}),
-    ...(row.confirming ? { confirming: row.confirming, confirmsDiff: true } : {}),
+    ...(confirming ? { confirming, confirmsDiff: true } : {}),
   }
 }
 
@@ -49,8 +74,8 @@ export function sameCheckCandidate(row: ModelAuditSellerResultV1, verdict: Verif
 export interface ModuleGuards {
   /** What this auditor, or the service's record, already has on chain (`submission-delta.ts`). */
   alreadyOnChain(modelHash: string, candidates: readonly DeltaCandidate[]): Promise<AlreadyOnChain[]>
-  /** A recent DIFF that must stand (`diff-hold.ts`). */
-  diffHold(modelHash: string, candidates: readonly SubmissionCandidate[]): Promise<Array<string | null>>
+  /** A recent DIFF that must stand (`diff-hold.ts`): KBF V2 only. */
+  diffHold?(modelHash: string, candidates: readonly SubmissionCandidate[]): Promise<Array<string | null>>
   /** Never a third opinion (`third-opinion.ts`). */
   thirdOpinion(modelHash: string, candidates: readonly SubmissionCandidate[]): Promise<Array<string | null>>
   /** A DIFF is confirmed only by the same check (`same-check.ts`). */
@@ -152,9 +177,9 @@ export function withEvidenceVariant(audit: PreparedModelAudit, evidence: Prepare
  * a row left out keeps nothing in the evidence, its references, its audit files or its audit time, so
  * nothing of it is published, its questions are not retired for it, and the evidence lists exactly the
  * results and verdicts the transaction records. The evidence is hashed again: two submits that send
- * different rows or projected verdicts of one model are two audits.
+ * different rows or projected verdicts of one model are two audits. `tag` names the contract in the file.
  */
-export function pruneAuditToKept(audit: PreparedModelAudit, kept: readonly GuardedRow[]): PreparedModelAudit {
+export function pruneAuditToKept(audit: PreparedModelAudit, kept: readonly GuardedRow[], tag = 'kbf'): PreparedModelAudit {
   const keptRows = new Map(kept.map((row) => [resultTimeKey(row.agentId, row.serviceHash), row]))
   const results = audit.evidence.results.flatMap(({ confirmation: _confirmation, ...row }): ModelAuditSellerResultV1[] => {
     const keptRow = keptRows.get(resultTimeKey(row.agentId, row.serviceHash))
@@ -188,7 +213,7 @@ export function pruneAuditToKept(audit: PreparedModelAudit, kept: readonly Guard
     references: audit.references.filter((entry) => referenceIds.has(entry.reference.referenceId)),
     auditEvidencePaths: audit.auditEvidencePaths.filter((path) => files.has(resolve(path))),
     ...(audit.auditedAt ? { auditedAt: Object.fromEntries(Object.entries(audit.auditedAt).filter(([key]) => keptRows.has(key))) } : {}),
-  }, evidence, 'kbf')
+  }, evidence, tag)
 }
 
 /** The rows of an audit about to be sent, as they were prepared, and the audit they were prepared from. */

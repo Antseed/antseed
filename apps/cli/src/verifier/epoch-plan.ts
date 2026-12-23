@@ -7,9 +7,11 @@ import {
   type ModelAuditSummaryV1,
   type VerifierRunManifestV1,
 } from './audit-artifacts.js'
-import { confirmationCannotDecideOnRetry, type CheckSlot } from './audit-checks.js'
+import {
+  confirmationAnswers, confirmationCannotDecideOnRetry, scopeConfirmation, type AuditCheckId, type CheckSlot, type ConfirmationIdentity,
+} from './audit-checks.js'
 import { epochRunManifests } from './epoch-overview.js'
-import { latestExtension } from './close-call.js'
+import { auditDecision, latestExtension } from './close-call.js'
 import { finalAuditVerdict, retiredRecheckResult } from './model-audit.js'
 import type {
   ModelVerificationFailure,
@@ -17,6 +19,7 @@ import type {
   ModelVerificationTargetResult,
 } from './model-run.js'
 import { addAuditCostSummaries, emptyAuditCostSummary } from './proxy-evidence.js'
+import { billingCheckFlags, modelCheckFlag } from './publish/projection.js'
 import { safeServiceSlug } from './slug.js'
 import { normalized } from './utils.js'
 
@@ -114,6 +117,35 @@ export interface EpochState {
 /** The key of one seller's cell for one report (`confirmationReportKey`). */
 export function reportCellKey(model: string, peerId: string, report: string): string {
   return `${epochCellKey(model, peerId)}\u0000${report}`
+}
+
+/** The report a summary row confirms, as its row names it (`confirming`, `confirmingReportedAt`). */
+export function summaryConfirming(result: { confirming?: ConfirmationIdentity['checks']; confirmingReportedAt?: number }): ConfirmationIdentity | undefined {
+  return result.confirming ? { checks: result.confirming, ...(result.confirmingReportedAt !== undefined ? { reportedAt: result.confirmingReportedAt } : {}) } : undefined
+}
+
+/**
+ * The finished cell of a confirmation that answered two contracts' reports at once (`mergeConfirmationTargets`), one of
+ * which is the report waiting now: once the other contract recorded its part, this contract's alone still waits, and the
+ * result already made answers it. Submit reads it the same way (`confirmationAnswers`).
+ */
+export function sharedConfirmationCell(
+  state: Pick<EpochState, 'reportCells'>, model: string, peerId: string,
+  live: { service: string; firstChecks?: readonly AuditCheckId[]; firstReportedAt?: number },
+): EpochCell | undefined {
+  if (!live.firstChecks) return undefined
+  const report = { checks: live.firstChecks, ...(live.firstReportedAt !== undefined ? { reportedAt: live.firstReportedAt } : {}) }
+  const seller = `${epochCellKey(model, peerId)}\u0000`
+  for (const [key, cell] of state.reportCells ?? []) {
+    if (!key.startsWith(seller) || cell.action !== 'done' || !cell.result || normalized(cell.result.service) !== normalized(live.service)) continue
+    const confirming = summaryConfirming(cell.result)
+    const answers = [modelCheckFlag, billingCheckFlags].some((checkFlags) => {
+      const scoped = scopeConfirmation(confirming, checkFlags)
+      return scoped?.shared === true && confirmationAnswers(scoped, report)
+    })
+    if (answers) return cell
+  }
+  return undefined
 }
 
 /**
@@ -443,6 +475,25 @@ export function heldForConfirmationRecheck(cell: Pick<EpochCell, 'state' | 'acti
     && cell.attempts < CONFIRMATION_ATTEMPTS
 }
 
+/**
+ * Whether an undecided confirmation that answers both contracts' reports decided one of them (`verdictOf`). That part is
+ * a result of its own: the submission offers it whatever becomes of the open one (`openPartHeld`), so it is not lost
+ * when the epoch ends or the auditor's own failures stop the attempts. While the confirmation is still to be asked
+ * again, the whole model waits (`confirmationsHoldingSubmit`).
+ */
+export function partlyDecidedConfirmation(
+  result: ModelVerificationTargetResult,
+  /** The contracts asked about, by their check bits: whether one of them is decided. */
+  contracts: ReadonlyArray<(check: AuditCheckId) => number> = [modelCheckFlag, billingCheckFlags],
+): boolean {
+  const open = auditDecision(result).audit.undecidedConfirmation
+  if (!open) return false
+  return contracts.some((checkFlags) => {
+    const part = scopeConfirmation(summaryConfirming(result), checkFlags)
+    return part !== undefined && !part.checks.some((check) => open.includes(check))
+  })
+}
+
 /** The reason a result's attempt is blamed by: an undecided confirmation's own cause when it kept one, else its outcome. */
 function blameReasonOf(result: ModelVerificationTargetResult): ModelVerificationTargetResult['outcomeReason'] {
   return result.undecidedCause ?? result.outcomeReason ?? null
@@ -469,7 +520,9 @@ export function epochCellAction(cell: Omit<EpochCell, 'action'>): EpochCellActio
       if (!cell.result || !failedUndetermined(cell.result)) return 'done'
       // A close call whose extra questions failed is final too, unless a waiting DIFF depends on it:
       // a confirmation's failure is retried like one in its first set.
-      if (cell.result.extension && !cell.result.confirmsDiff) return 'done'
+      // So is a confirmation for both contracts whose KBF V2 part decided after an extra set: a retry asks other questions
+      // again (such an audit is not resumed), so it would pay twice and could replace the decided part.
+      if (cell.result.extension && (!cell.result.confirmsDiff || partlyDecidedConfirmation(cell.result, [modelCheckFlag]))) return 'done'
       // A confirmation that a retry cannot decide (its open tests are carried as they are) is finished now.
       if ((cell.result.confirmsDiff || cell.confirmationReport !== undefined) && cell.result.outcomeReason?.code === 'confirmation_undecided'
         && confirmationCannotDecideOnRetry(cell.result)) return 'done'
@@ -803,6 +856,8 @@ export async function writeEpochSubmissionManifest(
       if (cell.state === 'pending_extension') {
         const pending = latestBy(runSummaries, (summary) => summary.results, peer, (result) => finalAuditVerdict(result) === null)
         if (pending) results.push(pending)
+      } else if (cell.result && (heldForConfirmationRecheck(cell) || cell.blame === 'auditor') && partlyDecidedConfirmation(cell.result)) {
+        results.push({ ...cell.result, openPartHeld: true })
       } else if (heldForConfirmationRecheck(cell)) {
         // Not submitted yet: it would replace the DIFF waiting for this auditor's confirmation.
         const result = cell.result!
@@ -849,9 +904,10 @@ export async function writeEpochSubmissionManifest(
     // not the one the latest result was made for, submit sends the one made for it (`model-audit.ts`), not nothing.
     for (const cell of state.reportCells?.values() ?? []) {
       if (normalized(cell.model) !== normalized(model) || !cell.result || finalAuditVerdict(cell.result) === null) continue
-      if (cell.state !== 'same' && cell.state !== 'diff') continue
+      const partly = cell.state === 'undetermined' && partlyDecidedConfirmation(cell.result)
+      if (cell.state !== 'same' && cell.state !== 'diff' && !partly) continue
       if (results.some((result) => result.auditId === cell.result!.auditId)) continue
-      results.push({ ...cell.result, offeredAsAlternate: true })
+      results.push({ ...cell.result, offeredAsAlternate: true, ...(partly ? { openPartHeld: true as const } : {}) })
     }
     for (const failure of runSummaries.flatMap((summary) => summary.failures)) {
       if (failure.peerId.startsWith('model:') && results.length === 0) failures.push(failure)

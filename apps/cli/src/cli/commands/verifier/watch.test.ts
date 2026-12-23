@@ -9,7 +9,7 @@ test('watch runs then submits every tick, keeps going after a failed step, and s
   const controller = new AbortController()
   const steps: string[] = []
   const sleeps: number[] = []
-  const codes: Record<WatchStep, number[]> = { run: [1, 0, 0], submit: [0, 1, 0] }
+  const codes: Record<WatchStep, number[]> = { 'epoch record': [], run: [1, 0, 0], submit: [0, 1, 0] }
   const logs: string[] = []
   const { ticks } = await runWatchLoop({
     intervalMs: 600_000,
@@ -63,7 +63,7 @@ test('watch --once reports a failed submit, so the command exits non-zero', asyn
 
 test('a continuous watch reports only the last tick\'s failures', async () => {
   const controller = new AbortController()
-  const codes: Record<WatchStep, number[]> = { run: [0, 0], submit: [1, 0] }
+  const codes: Record<WatchStep, number[]> = { 'epoch record': [], run: [0, 0], submit: [1, 0] }
   const { ticks, failed } = await runWatchLoop({
     intervalMs: 60_000,
     once: false,
@@ -116,6 +116,14 @@ test('each step forwards the global options and only its own flags', () => {
   assert.deepEqual(watchStepArgs('submit', GLOBALS, { interval: '10' }), [
     '--data-dir', '/data', '--config', '/cfg/config.json', 'verifier', 'submit', '--yes',
   ])
+  assert.deepEqual(watchStepArgs('epoch record', GLOBALS, options), [
+    '--data-dir', '/data', '--config', '/cfg/config.json', 'verifier', 'epoch', 'record', '--keystore', '~/ks', '--rpc-url', 'http://rpc',
+  ])
+})
+
+test('with the epoch boundaries configured, a tick that submits records the boundary first, and one that signs nothing never does', () => {
+  assert.deepEqual(watchSteps({}, true), ['epoch record', 'run', 'submit'])
+  assert.deepEqual(watchSteps({ submit: false }, true), ['run'])
 })
 
 test('watch unlocks the keystore at start: a wrong password or another auditor stops it at once', async () => {

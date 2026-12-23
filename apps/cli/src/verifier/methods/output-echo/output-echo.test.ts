@@ -3,8 +3,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Wallet } from 'ethers'
-import { prepareModelAudits } from '../../model-audit.js'
+import { prepareModelAudits, resultTimeKey } from '../../model-audit.js'
 import { FIXTURE_CONFIG, peerIdOf, writeSignedAuditRun, type FixtureAudit } from '../../model-audit-fixtures.test-support.js'
+import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import { echoReference, echoScreenFor as screenFor, fakeEchoNetwork as fakeNetwork } from '../shared/output-checks.test-support.js'
 import test from 'node:test'
 import { assertBoundToSeller, sellerBindingOf } from '../../audit-checks.js'
@@ -27,6 +28,7 @@ import {
   outputEchoCost,
   outputEchoRequestCount,
   validateOutputEcho,
+  createOutputEchoScreen,
   type EchoReferenceAsk,
   judgeEchoRound,
   judgeOutputEcho,
@@ -343,9 +345,9 @@ test('an echo record of every outcome, written to its evidence file, passes the 
   const crowdPeers = PEERS.slice(1)
   const honest = Object.fromEntries(crowdPeers.map((peer) => [peer, honestBilling]))
   let next = 0
-  const run = async (billing: (text: string) => number, precheckMatch = true) => {
+  const run = async (billing: (text: string) => number, precheckMatch = true, outputPrice = 1) => {
     const peer = peerIdOf(wallets[next++]!)
-    return (await screenFor(fakeNetwork({ ...honest, [peer]: billing }), echoReference, [peer, ...crowdPeers])
+    return (await screenFor(fakeNetwork({ ...honest, [peer]: billing }, outputPrice), echoReference, [peer, ...crowdPeers])
       .check({ peerId: peer, service: SERVICE }, null, { thinking: null, crowdThinking: null, precheckMatch }))!
   }
   const records = {
@@ -356,7 +358,7 @@ test('an echo record of every outcome, written to its evidence file, passes the 
   }
   // A check stopped before it decided is stored inconclusive in every finding, and rechecks as such.
   // A check whose audit stopped after its growth was decided: the growth stands, the rest is stored as stopped.
-  const base = await run(honestBilling)
+  const base = await run(honestBilling, true, 0)
   const stopped = { ...base, ...stoppedEcho(base, base, 'plain') }
   assert.deepEqual([stopped.outcome, stopped.growth.outcome, stopped.reason], ['pass', 'pass', 'the seller bills the model\'s growth; the rest was stopped with the audit'])
   assert.deepEqual(Object.values(records).map((record) => [record.outcome, record.flag]), [['pass', null], ['flag', 'growth'], ['flag', 'offset'], ['inconclusive', null]])
@@ -379,6 +381,10 @@ test('an echo record of every outcome, written to its evidence file, passes the 
     })
     assert.deepEqual(prepared.excluded, [])
     assert.deepEqual(prepared.audits[0]?.evidence.results.map((result) => result.flaggedBy), [[], ['output-echo'], ['output-offset'], [], []])
+    // The last seller's price was 0: its passes stand, marked as ones the buyer paid nothing for.
+    const unpaid = prepared.audits[0]!.evidence.results.map((result) => (
+      prepared.audits[0]!.readings![resultTimeKey(BigInt(result.agentId), result.serviceHash)]!.readings.filter((reading) => reading.unpaid && reading.check !== 'input-overhead').map((reading) => reading.check)))
+    assert.deepEqual(unpaid, [[], [], [], [], ['output-echo', 'output-offset']])
     assert.ok(records.offset.rounds.every((round) => round.repeats !== undefined), 'the fixed-amount record with its repeats went through the file')
     assert.deepEqual(prepared.audits[0]?.evidence.results.map((result) => result.passedBy?.filter((check) => check.startsWith('output'))), [['output-echo', 'output-offset'], [], ['output-echo'], [], ['output-echo', 'output-offset']])
   } finally {
@@ -695,4 +701,41 @@ test('the recheck holds an ask asked again to the rule: only after a failure tha
   vote.short.askedAgain = { requestIds: ['x'], statusCode: 503, failureReason: 'the seller answered HTTP 503' }
   vote.short.request.requestIds = ['x', ...vote.short.request.requestIds]
   assert.throws(() => validateOutputEcho(flagged, PEERS[0]), /asked again, which its rule does not allow here/)
+})
+
+test('an echo re-ask aborted while waiting for a limiter slot omits askedAgain and passes evidence validation', async () => {
+  const network = fakeNetwork(Object.fromEntries(PEERS.map((peer) => [peer, honestBilling])))
+  const audit = new AbortController()
+  // The audited seller's first two tries (both tries of the first round's short text) answer 503.
+  let sellerCalls = 0
+  const fetchFn: typeof fetch = async (url, init) => {
+    if (new Headers(init?.headers).get('x-antseed-pin-peer') === PEERS[0]) {
+      sellerCalls += 1
+      if (sellerCalls <= 2) return new Response('{"error":{"message":"upstream busy"}}', { status: 503 })
+    }
+    return network.fetchFn(url, init)
+  }
+  // The third slot taken is the ask asked again: the audit stops while it waits for that slot.
+  let runs = 0
+  const limiter: AuditTaskLimiter = {
+    async run(execute) {
+      runs += 1
+      if (runs === 3) audit.abort()
+      return execute()
+    },
+  }
+  const screen = createOutputEchoScreen<null>({
+    sellers: PEERS.map((peerId) => ({ peerId, service: SERVICE })),
+    proxyBaseUrl: 'http://127.0.0.1:1', responseAuthReader: network.responseAuthReader, limiter,
+    fetchFn, ask: () => echoReference, wait: async () => {},
+  })
+  const record = (await screen.check({ peerId: PEERS[0]!, service: SERVICE }, null, {
+    thinking: null, crowdThinking: null, precheckMatch: true,
+    clock: { signal: audit.signal, start: () => audit.signal, finish: () => {} },
+  }))!
+  assert.equal(audit.signal.aborted, true)
+  const asked = record.rounds[0]!.short[0]!
+  assert.equal(asked.askedAgain, undefined)
+  assert.equal(asked.request.requestIds.length, 2)
+  assert.doesNotThrow(() => validateOutputEcho(record, PEERS[0]))
 })

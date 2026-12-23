@@ -92,6 +92,44 @@ describe('recognized-usage deployment configuration', () => {
     }
   });
 
+  const MODULE_FIELDS = {
+    epochBoundariesAddress: '0x0000000000000000000000000000000000000a05',
+    billingAuditsAddress: '0x0000000000000000000000000000000000000a06',
+  };
+
+  it('adds the optional V2 modules that are set to the four core addresses', () => {
+    const core = Object.keys(verificationV2Addresses(resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS }))!);
+    expect(core).toEqual(['auditorRegistry', 'verificationRegistry', 'verificationRewards', 'kbfAuditsV2']);
+    const both = verificationV2Addresses(resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS, ...MODULE_FIELDS }))!;
+    expect(both.epochBoundaries).toBe(MODULE_FIELDS.epochBoundariesAddress);
+    expect(both.billingAudits).toBe(MODULE_FIELDS.billingAuditsAddress);
+    const boundariesOnly = verificationV2Addresses(resolveChainConfig({
+      chainId: 'base-local', ...V2_FIELDS, epochBoundariesAddress: MODULE_FIELDS.epochBoundariesAddress,
+    }))!;
+    expect(Object.keys(boundariesOnly)).toEqual([...core, 'epochBoundaries']);
+  });
+
+  it('refuses a V2 module without the core', () => {
+    const config = resolveChainConfig({ chainId: 'base-local', billingAuditsAddress: MODULE_FIELDS.billingAuditsAddress });
+    expect(() => verificationV2Addresses(config)).toThrow(/partly configured; missing auditorRegistryAddress/);
+  });
+
+  it('a module alone overrides the default deployment, and another core drops its modules', () => {
+    const local = CHAIN_CONFIGS['base-local'];
+    CHAIN_CONFIGS['base-local'] = { ...local, ...V2_FIELDS, ...MODULE_FIELDS, verificationV2DeployBlock: 7 };
+    try {
+      const other = '0x0000000000000000000000000000000000000b06';
+      expect(resolveChainConfig({ chainId: 'base-local', billingAuditsAddress: other })).toMatchObject({
+        ...V2_FIELDS, ...MODULE_FIELDS, billingAuditsAddress: other, verificationV2DeployBlock: 7,
+      });
+      const moved = resolveChainConfig({ chainId: 'base-local', ...V2_FIELDS, epochBoundariesAddress: other });
+      expect(moved.epochBoundariesAddress).toBe(other);
+      expect(moved.billingAuditsAddress).toBeUndefined();
+    } finally {
+      CHAIN_CONFIGS['base-local'] = local;
+    }
+  });
+
   it('keeps the live V1 contracts beside V2 addresses set for the same stack, and drops them for a separate deployment', () => {
     const v1 = {
       verificationContractAddress: DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'].verificationContractAddress,

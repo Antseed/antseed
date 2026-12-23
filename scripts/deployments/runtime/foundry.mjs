@@ -113,9 +113,9 @@ export function mergeBroadcast(previous, parsed) {
 /**
  * Reconciles confirmed Foundry broadcast receipts for a multi-contract deployment into `checkpoint`,
  * checking every deployed address against the checkpoint, confirming every matching transaction succeeded
- * on chain, and persisting the merged checkpoint.
+ * on chain, and persisting the merged checkpoint. `ownerless` names the contracts that have no `owner()`.
  */
-export async function collectDeploymentReceipts({ context, checkpoint, receiptFile, contractNames, deployments, label }) {
+export async function collectDeploymentReceipts({ context, checkpoint, receiptFile, contractNames, deployments, ownerless = [], label }) {
   if (!(await fileExists(receiptFile))) return checkpoint;
   const parsed = await parseBroadcast(receiptFile, context.rpcUrl, contractNames);
   for (const [key, field] of deployments) {
@@ -129,7 +129,7 @@ export async function collectDeploymentReceipts({ context, checkpoint, receiptFi
     throw new Error(`${label} receipts are not confirmed on this chain`);
   }
   // A resumed run may replace this receipt file, so an owner missing from the checkpoint would stay missing.
-  const unread = deployments.find(([key]) => parsed.contracts[key] && !parsed.contracts[key].owner)?.[0];
+  const unread = deployments.find(([key]) => parsed.contracts[key] && !parsed.contracts[key].owner && !ownerless.includes(key))?.[0];
   if (unread) {
     throw new Error(`${label} could not read the owner of ${unread} at ${parsed.contracts[unread].address}; nothing was saved, run the same command again`);
   }

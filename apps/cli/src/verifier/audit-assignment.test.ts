@@ -4,6 +4,7 @@ import { getAddress } from 'ethers'
 import {
   assignAuditModels,
   assignAuditModelsRoundRobin,
+  assignFirstLooks,
   auditModelListHash,
   roundRobinAssignmentFor,
 } from './audit-assignment.js'
@@ -223,6 +224,26 @@ test('round robin: one auditor audits every model every epoch', () => {
   for (const epoch of [0, 1, 99]) {
     assert.deepEqual(modelsByAuditor({ auditors: [only!], epoch, availableModels: MODELS }).get(only!), MODELS)
   }
+})
+
+test('first looks rotate over each contract\'s own auditors, so a KBF-only auditor never holds a model\'s only billing look', () => {
+  const [kbfOnly, both, billingOnly] = randomAddresses(prng(9), 3) as [string, string, string]
+  const availableModels = ['model-a', 'model-b', 'model-c', 'model-d']
+  const rosters = [[kbfOnly, both], [both, billingOnly]]
+  for (let epoch = 0; epoch < 6; epoch++) {
+    const looks = assignFirstLooks({ rosters, epoch: String(epoch), availableModels })
+    for (const roster of rosters) {
+      const covered = looks.filter((entry) => roster.includes(entry.auditor)).flatMap((entry) => entry.models)
+      assert.deepEqual([...new Set(covered)].sort(), availableModels)
+      for (const auditor of roster) {
+        const own = roundRobinAssignmentFor(auditor, { auditors: roster, epoch: String(epoch), availableModels }).models
+        assert.ok(own.every((model) => looks.find((entry) => entry.auditor === auditor)!.models.includes(model)))
+      }
+    }
+  }
+  const same = { epoch: '3', availableModels }
+  assert.deepEqual(assignFirstLooks({ ...same, rosters: [[kbfOnly, both], [both, kbfOnly]] }), assignAuditModelsRoundRobin({ ...same, auditors: [kbfOnly, both] }))
+  assert.throws(() => assignFirstLooks({ ...same, rosters: [[], []] }), /at least one approved auditor/)
 })
 
 test('round robin: roundRobinAssignmentFor matches the full split and rejects outsiders', () => {

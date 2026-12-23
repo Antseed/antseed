@@ -29,6 +29,10 @@ import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
 import { failureBlame } from './failure-blame.js'
 import { EXTRA_QUESTIONS_PUBLISHED, isExtraQuestionsPublished, sanitizeOutcomeSummary, type VerificationOutcomeReasonV1 } from './outcome-reason.js'
 import type { ReferenceUpstreamProvenanceV1 } from './model-reference.js'
+import { billingCacheUnjudged, billingInputUnjudged, billingOutputUnjudged } from './methods/billing/billing.js'
+import { inputOverheadPaid } from './methods/input-overhead/input-overhead.js'
+import { outputEchoPaid } from './methods/output-echo/output-echo.js'
+import { tokenizerPrecheckPaid } from './methods/tokens/tokenizer-precheck.js'
 import { windowIncludesSeller, type AuditWindowV1 } from './audit-window.js'
 import {
   EPOCH_QUESTION_SET_METHOD,
@@ -49,8 +53,8 @@ import type { AlreadyOnChain, SubmissionCandidate } from './submission-delta.js'
 import { confirmationReportKey } from './epoch-plan.js'
 import {
   ALL_TESTS_FORMAT, AUDIT_CHECK_IDS, NO_RECORD_REASON_LENGTH, auditVerdictReason, checksWith, earliestAuditorTime, inactiveChecks, readingsOfEvidence,
-  readingsOfSummary, validateCheckRecordsAgainstSummary, validateNoRecord, verdictOf,
-  type AuditCheckId, type AuditVerdictValue, type CheckReading, type InactiveTest, type ReportOfAudit,
+  readingsOfSummary, scopeConfirmation, validateCheckRecordsAgainstSummary, validateNoRecord, verdictOf,
+  type AuditCheckId, type AuditVerdictValue, type CheckReading, type InactiveTest, type ReportOfAudit, type ScopedConfirmation,
 } from './audit-checks.js'
 import { METHODS } from './methods/index.js'
 import { asError, normalized } from './utils.js'
@@ -270,6 +274,39 @@ export interface ResultReadings {
   questions: AuditVerdictValue
   /** The tests a confirmation repeats; null on a first look. */
   confirming: AuditCheckId[] | null
+  /**
+   * The billing check's accusations (`judgement.diffFindings`) and every finding code it recorded; null when it judged
+   * nothing. `inputUnjudged`: no input was paid for that it could judge (`billingInputUnjudged`); `outputUnjudged`: it
+   * could not judge the output it was billed for (`billingOutputUnjudged`); `cacheUnjudged`: nor its cache reads
+   * (`billingCacheUnjudged`).
+   * `loneInputClean`: the input overhead check came out clean with no other seller of the model to back it, which a
+   * first look takes as passed and a confirmation does not.
+   */
+  billing: { diffFindings: string[]; findings: string[]; inputUnjudged?: true; outputUnjudged?: true; cacheUnjudged?: true; loneInputClean?: true } | null
+}
+
+/** The tests of one result, read from its evidence. */
+function resultReadingsOf(evidence: ProxyAuditEvidenceV1, questions: AuditVerdictValue): ResultReadings {
+  const judgement = evidence.billing?.judgement ?? null
+  const { tokenizerPrecheck, inputOverhead, outputEcho } = evidence
+  const unpaid = new Set<AuditCheckId>([
+    ...(inputOverhead && !inputOverheadPaid(inputOverhead) ? ['input-overhead' as const] : []),
+    ...(outputEcho && !outputEchoPaid(outputEcho) ? ['output-echo' as const, 'output-offset' as const] : []),
+    ...(tokenizerPrecheck && !tokenizerPrecheckPaid(tokenizerPrecheck) ? ['tokens' as const] : []),
+  ])
+  return {
+    readings: readingsOfEvidence(evidence, questions).map((reading) => (unpaid.has(reading.check) ? { ...reading, unpaid: true } : reading)),
+    questions,
+    confirming: evidence.confirming ? [...evidence.confirming.checks] : null,
+    billing: judgement ? {
+      diffFindings: [...judgement.diffFindings],
+      findings: judgement.findings.map((finding) => finding.code),
+      ...(billingInputUnjudged(evidence.billing!) ? { inputUnjudged: true as const } : {}),
+      ...(billingOutputUnjudged(evidence.billing!) ? { outputUnjudged: true as const } : {}),
+      ...(billingCacheUnjudged(evidence.billing!) ? { cacheUnjudged: true as const } : {}),
+      ...(evidence.inputOverhead?.outcome === 'clean' && !evidence.inputOverhead.crowd ? { loneInputClean: true as const } : {}),
+    } : null,
+  }
 }
 
 export interface PreparedModelAudit {
@@ -413,10 +450,16 @@ export async function prepareModelAudits(input: {
   sameCheck?: (modelHash: string, candidates: readonly SameCheckCandidate[]) => Promise<Array<SameCheckDecision | null>>
   /**
    * The verdict the contract this is prepared for takes from a result's tests, when it takes only some of them
-   * (`projectModel`). `sameCheck` goes by it so each seller/service keeps its best row, while the publisher runs
-   * its on-chain guards and chooses the single winning SAME per seller only after eligibility is checked.
+   * (`projectModel`). `sameCheck` goes by it so each seller/service keeps its best row, while the publisher runs its
+   * on-chain guards on the rows chosen. Null when none of the contract's tests ran for the result: it stands for
+   * nothing there and never takes a seller's row.
    */
-  projectCandidate?: (input: ResultReadings) => { verdict: VerifierVerdict; flaggedBy: AuditCheckId[]; passedBy: AuditCheckId[] }
+  projectCandidate?: (input: ResultReadings) =>
+    Pick<SameCheckCandidate, 'faultFlags' | 'unjudgedFlags'> & { verdict: VerifierVerdict; flaggedBy: AuditCheckId[]; passedBy: AuditCheckId[] } | null
+  /** With `projectCandidate`, the tests that contract has a check bit for: a result confirms its reports by those alone. */
+  checkFlags?: (check: AuditCheckId) => number
+  /** Added to each evidence file's name, so two contracts' audits of one run never share a file. */
+  evidenceSuffix?: string
   /** Set when the evidence is not published: every DIFF is left out with this reason, since no confirmer could read it. */
   unpublishedDiffs?: string
 }): Promise<{
@@ -510,6 +553,12 @@ export async function prepareModelAudits(input: {
     }> = []
     let referenceModel: string | null = null
     for (let result of summary.results) {
+      // Whether a confirmation decided the report of the contract prepared for, whatever it left open for the other one.
+      const decidedHere = (of: typeof result, stored: ProxyAuditEvidenceV1): boolean => {
+        if (!input.projectCandidate || !input.checkFlags || !scopeConfirmation(stored.confirming, input.checkFlags)) return false
+        const part = input.projectCandidate(resultReadingsOf(stored, questionsVerdictOf(of)))
+        return part !== null && part.verdict !== verifierVerdict('UNDETERMINED')
+      }
       const exclude = (reason: string, code: string): void => {
         excluded.push({ peerId: result.peerId, agentId: result.agentId, service: result.service, auditId: result.auditId, reason })
         decide(model, result, 'excluded', code)
@@ -624,10 +673,17 @@ export async function prepareModelAudits(input: {
           : 'close call without its extra questions, so it is not submitted', result.extensionPending ? 'close-call-waiting' : 'close-call-unfinished')
         continue
       }
+      if (result.openPartHeld && !decidedHere(result, evidence)) {
+        exclude('this confirmation decided the other contract\'s report and left this one open: it is audited again within its '
+          + 'attempts, and only the decided part is sent', 'confirmation-reaudit')
+        continue
+      }
       // A confirmation always sends its result, an undecided one its last attempt's UNDETERMINED (the epoch plan asks it
       // again within its attempts and holds the model's submit meanwhile, `confirmationsHoldingSubmit`). Only one this
-      // auditor's own failure left undecided is not sent: it says nothing about the seller.
-      if (result.outcomeReason?.code === 'confirmation_undecided' && failureBlame(result.undecidedCause ?? null) === 'auditor') {
+      // auditor's own failure left undecided is not sent: it says nothing about the seller. A contract whose own report it
+      // decided still gets that part.
+      if (result.outcomeReason?.code === 'confirmation_undecided' && failureBlame(result.undecidedCause ?? null) === 'auditor'
+        && !decidedHere(result, evidence)) {
         exclude(`a confirmation left undecided by this auditor's own failure (${result.undecidedCause?.summary ?? 'audit failed'}), so it is not submitted`, 'auditor-caused-undetermined')
         continue
       }
@@ -664,12 +720,16 @@ export async function prepareModelAudits(input: {
 
     allExcluded.push(...excluded.map((entry) => ({ ...entry, model })))
     if (accepted.length === 0 || referenceModel === null) continue
+    // The report a row confirms, as the contract prepared for reads it: none of it when the row confirms only another's.
+    const confirmingOf = ({ evidence }: (typeof accepted)[number]): ScopedConfirmation | undefined => (
+      input.checkFlags ? scopeConfirmation(evidence.confirming, input.checkFlags) : evidence.confirming
+    )
     const candidatesOf = (): SubmissionCandidate[] => accepted.map((entry) => ({
       agentId: entry.agentId,
       serviceHash: serviceHash(entry.result.service),
       verdict: verifierVerdict(entry.result.status),
       auditedAt: auditedAt(entry),
-      confirmsDiff: entry.result.confirmsDiff === true,
+      confirmsDiff: entry.result.confirmsDiff === true && (!input.checkFlags || confirmingOf(entry) !== undefined),
     }))
     const drop = (index: number, reason: string, code: string): void => {
       const { result } = accepted[index]!
@@ -678,11 +738,7 @@ export async function prepareModelAudits(input: {
       accepted.splice(index, 1)
     }
     const projections = new Map(!input.projectCandidate ? [] : accepted.map((entry) => {
-      const questions = questionsVerdictOf(entry.result)
-      return [entry, input.projectCandidate!({
-        readings: readingsOfEvidence(entry.evidence, questions), questions,
-        confirming: entry.evidence.confirming ? [...entry.evidence.confirming.checks] : null,
-      })] as const
+      return [entry, input.projectCandidate!(resultReadingsOf(entry.evidence, questionsVerdictOf(entry.result)))] as const
     }))
     // Re-apply the auditor-failure guard after projection: a non-model flag (such as a tokenizer DIFF)
     // can let a failed question run past the pre-projection check and project to UNDETERMINED on KBF.
@@ -700,9 +756,13 @@ export async function prepareModelAudits(input: {
       if (accepted.length === 0) continue
     }
     // The confirmation decision of every row first: the choice of one row per seller depends on it.
-    if (input.sameCheck) {
-      const decisions = await input.sameCheck(modelHash(referenceModel), candidatesOf().map((candidate, index) => {
-        const entry = accepted[index]!
+    // A row the contract's tests say nothing about is asked nothing and never takes a seller's row.
+    const judged = accepted.filter((entry) => projections.get(entry) !== null)
+    if (input.sameCheck && judged.length > 0) {
+      const candidates = candidatesOf()
+      const decisions = await input.sameCheck(modelHash(referenceModel), judged.map((entry) => {
+        const candidate = candidates[accepted.indexOf(entry)]!
+        const confirming = confirmingOf(entry)
         // The tests' readings of this evidence once: the three lists come from them.
         const readings = readingsOfEvidence(entry.evidence, questionsVerdictOf(entry.result))
         return {
@@ -713,11 +773,11 @@ export async function prepareModelAudits(input: {
           betweenBy: readings.filter((reading) => reading.between === true).map((reading) => reading.check),
           // Freshness is the earliest request used, on the auditor's clock, over the first set and its extra sets (0: none).
           auditedAt: earliestAuditorTime([entry.evidence, entry.extensionEvidence, entry.extension2Evidence]) ?? 0,
-          ...(entry.evidence.confirming ? { confirming: entry.evidence.confirming } : {}),
+          ...(confirming ? { confirming } : {}),
           ...projections.get(entry),
         }
       }))
-      for (const [index, entry] of accepted.entries()) {
+      for (const [index, entry] of judged.entries()) {
         const decision = decisions[index]
         if (decision) entry.decision = decision
       }
@@ -730,7 +790,7 @@ export async function prepareModelAudits(input: {
     {
       const sends = (entry: (typeof accepted)[number]) => entry.decision?.kind === 'send'
       const rank = (entry: (typeof accepted)[number]): number => (
-        sends(entry) && entry.evidence.confirming ? 3 : sends(entry) ? 2 : entry.alternate ? 0 : 1
+        projections.get(entry) === null ? 0 : sends(entry) && confirmingOf(entry) ? 3 : sends(entry) ? 2 : entry.alternate ? 0 : 1
       )
       const kept = new Map<string, number>()
       for (const [index, entry] of accepted.entries()) {
@@ -742,6 +802,10 @@ export async function prepareModelAudits(input: {
       for (let index = accepted.length - 1; index >= 0; index -= 1) {
         const entry = accepted[index]!
         if (kept.get(`${entry.agentId}:${serviceHash(entry.result.service)}`) === index) continue
+        if (projections.get(entry) === null) {
+          drop(index, 'no test of this contract ran for this seller', 'no-billing-test')
+          continue
+        }
         const winner = accepted[kept.get(`${entry.agentId}:${serviceHash(entry.result.service)}`) ?? -1]
         drop(index, entry.alternate
           ? 'another report\'s result of this seller, not sent for the report waiting now'
@@ -821,7 +885,7 @@ export async function prepareModelAudits(input: {
     for (let part = 1; part <= partCount; part += 1) {
       const slice = accepted.slice((part - 1) * maxResults, part * maxResults)
       const key = partCount === 1 ? model : `${model}#${part}`
-      const evidencePath = modelAuditEvidencePath(input.evidenceDir, input.manifest.runId, key)
+      const evidencePath = modelAuditEvidencePath(input.evidenceDir, input.manifest.runId, `${key}${input.evidenceSuffix ?? ''}`)
       const evidenceDirectory = dirname(evidencePath)
       const references: PreparedModelAudit['references'] = []
       const referenceEntries: ModelAuditEvidenceV1['references'] = []
@@ -886,11 +950,10 @@ export async function prepareModelAudits(input: {
       const results: ModelAuditSellerResultV1[] = slice.map(({ agentId, result, evidence, extensionEvidence, extension2Evidence, confirmation }, index) => {
         // The tests' readings of this evidence once: the audit's verdict, and each list of the row, come from them.
         const questions = questionsVerdictOf(result)
-        const readings = readingsOfEvidence(evidence, questions)
+        const read = resultReadingsOf(evidence, questions)
+        const { readings } = read
         const audit = verdictOf(readings, questions, evidence.confirming?.checks)
-        resultReadings[resultTimeKey(agentId, serviceHash(result.service))] = {
-          readings, questions, confirming: evidence.confirming ? [...evidence.confirming.checks] : null,
-        }
+        resultReadings[resultTimeKey(agentId, serviceHash(result.service))] = read
         const betweenBy = readings.filter((reading) => reading.between === true).map((reading) => reading.check)
         return {
         agentId: agentId.toString(),

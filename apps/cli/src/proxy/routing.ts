@@ -219,7 +219,10 @@ export function findAdvertisedServiceOffer(
 
 /**
  * Look up the offer for one exact `(provider, serviceId)` already chosen by
- * route planning, without expanding to other canonical aliases.
+ * route planning, without expanding to other canonical aliases. A seller can
+ * advertise ids that differ only in case, at different prices: the id in the
+ * planned case wins (a healthy offer of it first), and another case is used
+ * only when the seller has no offer in the planned one.
  */
 export function findExactAdvertisedServiceOffer(
   peer: PeerInfo,
@@ -228,7 +231,8 @@ export function findExactAdvertisedServiceOffer(
   includeFailing = false,
 ): NetworkServiceOffer | null {
   const wantedProvider = provider.toLowerCase()
-  const wantedService = serviceId.trim().toLowerCase()
+  const plannedService = serviceId.trim()
+  const wantedService = plannedService.toLowerCase()
   const modelKey = canonicalModelKey(serviceId)
   if (!wantedService || !modelKey) return null
   const offers = buildNetworkServiceOffers([peer], {
@@ -237,7 +241,8 @@ export function findExactAdvertisedServiceOffer(
     only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
       && advertisedService.trim().toLowerCase() === wantedService,
   })
-  return offers[0] ?? null
+  const sameCase = offers.filter((offer) => offer.serviceId.trim() === plannedService)
+  return sameCase.find((offer) => !isServiceHealthFailing(offer.health)) ?? sameCase[0] ?? offers[0] ?? null
 }
 
 /**
