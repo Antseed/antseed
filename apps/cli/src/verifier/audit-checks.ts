@@ -57,6 +57,11 @@ export interface CheckReading {
    * blocks a SAME, also while it is active.
    */
   flagOnly?: true
+  /**
+   * Set when the buyer paid nothing for the answers of this test: its pass never clears another auditor's billing
+   * finding (`projectBilling`). The audit's own verdict is the same.
+   */
+  unpaid?: true
 }
 
 /** A test that is not active for a model in a run, with why: as the seller's summary and the published result give it. */

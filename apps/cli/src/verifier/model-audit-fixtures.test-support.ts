@@ -727,7 +727,8 @@ async function signedTokenizerMatch(input: {
  * input tokens on top of the model's count of the long text, such as a prompt of its own it adds to every call. The
  * model's other seller signs the model's count and backs the reference (`backer: false`: the model has none). Over the
  * line on every ask with a backer it is `inflated`; within it, `clean`. With `offReference`, one more seller of the
- * model signs the model's count plus that many tokens: a vote off the reference, stored with its signed request.
+ * model signs the model's count plus that many tokens: a vote off the reference, stored with its signed request. Every
+ * reply is billed at `inputPrice` per million input tokens (default 1).
  */
 export async function signedInputOverhead(input: {
   audit: FixtureAudit
@@ -735,6 +736,7 @@ export async function signedInputOverhead(input: {
   overhead: number
   backer?: boolean
   offReference?: number
+  inputPrice?: number
 }): Promise<InputOverheadV1> {
   const { audit } = input
   const modelTokens = (text: string): number => 5 + Math.ceil(text.length / 4)
@@ -835,6 +837,7 @@ function signedTokenizerSeller(input: {
   peerId: string
   signer: Wallet
   count: (text: string) => number
+  inputPrice?: number
 }): Pick<Parameters<typeof runTokenizerPrecheck>[0], 'proxyBaseUrl' | 'peerId' | 'service' | 'limiter' | 'fetchFn' | 'responseAuthReader'> & { peerId: string } {
   const { audit, peerId } = input
   const sent = new Map<string, Uint8Array>()
@@ -853,7 +856,7 @@ function signedTokenizerSeller(input: {
           'x-antseed-input-tokens': '100',
           'x-antseed-output-tokens': '20',
           'x-antseed-total-tokens': '120',
-          'x-antseed-input-usd-per-million': '1',
+          'x-antseed-input-usd-per-million': String(input.inputPrice ?? 1),
           'x-antseed-output-usd-per-million': '2',
           'x-antseed-estimated-cost-usd': '0.00014',
           'x-antseed-token-source': 'usage',

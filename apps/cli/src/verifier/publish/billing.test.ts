@@ -242,6 +242,7 @@ test('a repeat of the billing test answers a waiting FAULT only on the bit it na
   const free = { diffFindings: [], findings: ['INFLATED_INPUT'], inputUnjudged: true as const }
   assert.deepEqual(codes(await repeat('pass', free, INPUT, [])), [[7n, 'repeated-test-open']])
   assert.deepEqual(sent((await repeat('pass', free, INPUT)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
+  assert.deepEqual(codes(await repeat('pass', free, INPUT, [{ ...billed('input-overhead', 'pass'), unpaid: true }])), [[7n, 'repeated-test-open']])
   // Nor a cache fault, when the calls that could show one were answered only on a retry.
   const CACHE = billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
   assert.deepEqual(codes(await repeat('pass', { diffFindings: [], findings: [], cacheUnjudged: true }, CACHE)), [[7n, 'repeated-test-open']])
@@ -266,6 +267,9 @@ test('a CLEAN never counts against a live FAULT on a check this audit could not 
     billing: { diffFindings: [], findings: ['INFLATED_INPUT'], inputUnjudged: true },
   }
   assert.deepEqual(await left(free, live(INPUT)), LEFT_OUT)
+  const beside = (overhead: CheckReading): Row => ({ ...free, readings: [...free.readings, overhead] })
+  assert.deepEqual(await left(beside({ ...billed('input-overhead', 'pass'), unpaid: true }), live(INPUT)), LEFT_OUT)
+  assert.deepEqual(await left(beside(billed('input-overhead', 'pass')), live(INPUT)), SENT)
   assert.deepEqual(await left(free, live(CACHE)), SENT)
   assert.match((await prepare([hidden], live(OUTPUT))).dropped[0]!.reason, /could not judge what the live FAULT is about \(OUTPUT_OVERBILL\)/)
   // What it did judge, it helps to clear; an expired fault and a seller without one hold nothing.

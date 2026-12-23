@@ -30,6 +30,7 @@ import { failureBlame } from './failure-blame.js'
 import { EXTRA_QUESTIONS_PUBLISHED, isExtraQuestionsPublished, sanitizeOutcomeSummary, type VerificationOutcomeReasonV1 } from './outcome-reason.js'
 import type { ReferenceUpstreamProvenanceV1 } from './model-reference.js'
 import { billingCacheUnjudged, billingInputUnjudged, billingOutputUnjudged } from './methods/billing/billing.js'
+import { inputOverheadPaid } from './methods/input-overhead/input-overhead.js'
 import { windowIncludesSeller, type AuditWindowV1 } from './audit-window.js'
 import {
   EPOCH_QUESTION_SET_METHOD,
@@ -285,8 +286,9 @@ export interface ResultReadings {
 /** The tests of one result, read from its evidence. */
 function resultReadingsOf(evidence: ProxyAuditEvidenceV1, questions: AuditVerdictValue): ResultReadings {
   const judgement = evidence.billing?.judgement ?? null
+  const unpaid = new Set<AuditCheckId>(evidence.inputOverhead && !inputOverheadPaid(evidence.inputOverhead) ? ['input-overhead'] : [])
   return {
-    readings: readingsOfEvidence(evidence, questions),
+    readings: readingsOfEvidence(evidence, questions).map((reading) => (unpaid.has(reading.check) ? { ...reading, unpaid: true } : reading)),
     questions,
     confirming: evidence.confirming ? [...evidence.confirming.checks] : null,
     billing: judgement ? {

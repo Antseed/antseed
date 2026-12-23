@@ -13,7 +13,7 @@ import {
   type ReplayAuditedModel,
 } from '../shared/audited-model.js'
 import { createCrowdDeadline, createCrowdVoteCache, resolveReplayWitnessVote, witnessVoteKey } from '../shared/crowd-votes.js'
-import { signedFreeAllowance } from '../shared/signed-free-allowance.js'
+import { paidRequest, signedFreeAllowance } from '../shared/signed-free-allowance.js'
 import { runOffClock, type SellerClock } from '../shared/seller-clock.js'
 import { sellerAskInput, type SignedSellerRequestInput } from '../shared/signed-seller-request.js'
 import { crowdCouldBeOutvoted, overTokenLine, tallyCrowdVotes, withinTokenLine } from '../shared/token-tolerance.js'
@@ -408,6 +408,12 @@ export function inputOverheadCrowdObjection(
     return `${missing} of ${crowd.counts.length} asked sellers could not be read and could outvote the ${crowd.agree} backing the reference`
   }
   return crowd.agree >= rule.corroboratingSellers ? null : 'the stored crowd does not back the reference'
+}
+
+/** Whether the buyer paid for the input of the ask that cleared the seller: the last one, which ends the seller's asks. */
+export function inputOverheadPaid(record: Pick<InputOverheadV1, 'seller'>): boolean {
+  const ask = record.seller.at(-1)
+  return ask !== undefined && paidRequest(ask, 'inputUsdPerMillion')
 }
 
 /**

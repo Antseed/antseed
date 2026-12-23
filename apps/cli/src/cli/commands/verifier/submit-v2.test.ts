@@ -1018,15 +1018,24 @@ test('a billing confirmation offered beside the seller\'s latest result answers 
 
 test('a billing confirmation whose every reply was free never clears the input FAULT waiting', async (t) => {
   const { base, confirming, submit } = await waitingBillingFault(t)
-  const confirmedBy = async (runId: string, behaviour: Partial<Parameters<typeof signedBilling>[0]['behaviour']>) => {
+  const auditor = new Wallet(Wallet.createRandom().privateKey)
+  const confirmedBy = async (runId: string, behaviour: Partial<Parameters<typeof signedBilling>[0]['behaviour']>, inputPrice?: number) => {
     const audit: FixtureAudit = { ...base, ...confirming }
     audit.billing = await signedBilling({ audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', ...behaviour } })
     assert.equal(audit.billing.outcome, 'clean')
+    if (inputPrice !== undefined) {
+      audit.inputOverhead = await signedInputOverhead({ audit, auditor, overhead: 0, inputPrice })
+      assert.equal(audit.inputOverhead.outcome, 'clean')
+    }
     const { mock, dropped } = await submit([audit], undefined, { runId, completedAt: '01:30:00' })
     return [billingRows(mock.billingCalls), dropped.filter((row) => row.audit === 'billing').map((row) => row.code)]
   }
   // It bills the same extra input, under this buyer's free allowance: clean, for there was nothing to overbill.
-  assert.deepEqual(await confirmedBy('run-1', { inflateInput: 1_500, inflateFrom: 2, freeAllowance: true }), [[], ['repeated-test-open']])
+  const free = { inflateInput: 1_500, inflateFrom: 2, freeAllowance: true }
+  assert.deepEqual(await confirmedBy('run-1', free), [[], ['repeated-test-open']])
+  // Nor does an input overhead pass of a seller whose price was 0, with no allowance named.
+  assert.deepEqual(await confirmedBy('run-1b', free, 0), [[], ['repeated-test-open']])
+  assert.deepEqual(await confirmedBy('run-1c', free, 1), [[[7n, [[2n, BILLING_VERDICT.CLEAN, 0]]]], []], 'a paid one does')
   assert.deepEqual(await confirmedBy('run-2', {}), [[[7n, [[2n, BILLING_VERDICT.CLEAN, 0]]]], []], 'an honest one the buyer paid clears it')
 })
 

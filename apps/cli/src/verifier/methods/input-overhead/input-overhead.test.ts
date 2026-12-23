@@ -43,6 +43,7 @@ import {
   withinLine,
   type InputOverheadReferenceV1,
   type InputOverheadV1,
+  inputOverheadPaid,
 } from './input-overhead.js'
 import { INPUT_OVERHEAD_CHECK, boundedProbeClock } from './method.js'
 
@@ -1968,6 +1969,22 @@ test('input-overhead witness whose configured alias appears before its built-in 
   const evidence = { target: { peerId: peerA, service: canonical }, reference: { referenceModel: canonical }, inputOverhead: JSON.parse(JSON.stringify(record)) as InputOverheadV1 }
   assert.doesNotThrow(() => validateStoredChecks(evidence, 'submit'))
   assert.doesNotThrow(() => validateStoredChecks(evidence, 'confirmer'))
+})
+
+test('inputOverheadPaid: only an ask billed at a price above 0 and outside the free allowance was paid for', () => {
+  type Ask = InputOverheadV1['seller'][number]
+  const ask = (inputUsdPerMillion: number | null, headers: Record<string, string> = {}): Ask => ({
+    attemptCosts: inputUsdPerMillion === null ? [] : [{ inputUsdPerMillion }],
+    responseAuth: {
+      status: 'verified',
+      signedPreimages: { responseBase64: Buffer.from(encodeHttpResponse({ requestId: 'r', statusCode: 200, headers, body: new Uint8Array() })).toString('base64') },
+    },
+  }) as unknown as Ask
+  const covered = ask(1, { 'x-antseed-free-tier': 'covered' })
+  const paid = (...seller: Ask[]) => inputOverheadPaid({ seller })
+  assert.deepEqual([paid(ask(1)), paid(ask(0)), paid(ask(null)), paid(covered), paid()], [true, false, false, false, false])
+  // The last ask is the one that cleared the seller.
+  assert.deepEqual([paid(covered, ask(1)), paid(ask(1), ask(0))], [true, false])
 })
 
 test('input-overhead excludes signed free-allowance responses from paid verdicts in live judging and replay while keeping covered counts for witness comparisons', async () => {
