@@ -17,7 +17,6 @@ import { AntseedNode, peerRelaysSweeps, type DepositRelayClient } from '@antseed
 import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
 import {
   DepositWatcher,
-  MIN_FIRST_DEPOSIT_BASE_UNITS,
   UNSUPPORTED_WALLET_MESSAGE,
   reserveBaseUnits,
   supersedesSweepReceipt,
@@ -101,13 +100,13 @@ async function startWebCheckout(config: AntseedConfig, paths: DepositPaths, amou
 // ─── Watch rendering ───
 
 /** Render a watcher event onto the spinner; returns true when the flow is done. */
-export function renderEvent(spinner: Ora, event: DepositWatchEvent, ctx: Pick<WatchContext, 'unsupported' | 'initialTotal'>): boolean {
+export function renderEvent(spinner: Ora, event: DepositWatchEvent, ctx: Pick<WatchContext, 'unsupported' | 'initialTotal' | 'minFirstDeposit'>): boolean {
   if (event.reason === 'unsupported-wallet') {
     // Printed for good: the spinner line is too short for what the user has to do.
     if (event.amountBaseUnits) {
       const amount = BigInt(event.amountBaseUnits)
-      const minimum = ctx.initialTotal === 0n && amount < MIN_FIRST_DEPOSIT_BASE_UNITS
-        ? ` A first deposit is at least ${formatUsdc(MIN_FIRST_DEPOSIT_BASE_UNITS)} USDC, so send more first.` : ''
+      const minimum = ctx.initialTotal === 0n && ctx.minFirstDeposit !== null && amount < ctx.minFirstDeposit
+        ? ` A first deposit is at least ${formatUsdc(ctx.minFirstDeposit)} USDC, so send more first.` : ''
       spinner.warn(chalk.yellow(`The wallet holds ${formatUsdc(amount)} USDC.${minimum} ${event.error} Or run \`antseed buyer deposit --onchain <usdc>\`.`))
     } else if (!ctx.unsupported) {
       spinner.warn(chalk.yellow(event.error))
@@ -173,6 +172,8 @@ interface WatchContext {
   web: WebCheckout | null
   depositsTotal: () => Promise<bigint | null>
   initialTotal: bigint | null
+  /** The contract's minimum for a buyer without credits. */
+  minFirstDeposit: bigint | null
 }
 
 async function makeWatchContext(config: AntseedConfig, paths: DepositPaths, address: string, amountUsdc: string | null, unsupported: boolean): Promise<WatchContext> {
@@ -186,7 +187,8 @@ async function makeWatchContext(config: AntseedConfig, paths: DepositPaths, addr
     }
   }
   const web = await startWebCheckout(config, paths, amountUsdc)
-  return { config, unsupported, address, web, depositsTotal, initialTotal: await depositsTotal() }
+  const [initialTotal, minFirstDeposit] = await Promise.all([depositsTotal(), depositsClient.getMinBuyerDeposit().catch(() => null)])
+  return { config, unsupported, address, web, depositsTotal, initialTotal, minFirstDeposit }
 }
 
 function printWebCheckoutHint(web: WebCheckout | null): void {

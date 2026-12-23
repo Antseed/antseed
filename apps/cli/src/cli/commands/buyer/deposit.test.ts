@@ -31,7 +31,7 @@ test('the pay page deposits into the contract of the selected config, not the da
 test('a refusal the watcher finds is said once before USDC arrives, and small amounts name the first-deposit minimum', () => {
   const said: string[] = []
   const spinner = { text: '', warn: (text: string) => { said.push(text) }, start: (text: string) => { spinner.text = text } }
-  const ctx = { unsupported: false, initialTotal: 0n }
+  const ctx = { unsupported: false, initialTotal: 0n, minFirstDeposit: 2_000_000n }
   const render = (event: Partial<DepositWatchEvent>) => renderEvent(spinner as unknown as Ora, { seq: 1, at: 1, phase: 'deferred', ...event }, ctx)
   const refusal = { reason: 'unsupported-wallet', error: 'Add it yourself.' } as const
 
@@ -41,9 +41,9 @@ test('a refusal the watcher finds is said once before USDC arrives, and small am
   assert.match(said[0]!, /Add it yourself\./)
   assert.equal(ctx.unsupported, true)
 
-  render({ ...refusal, amountBaseUnits: '500000' })
-  assert.match(said[1]!, /holds 0\.5 USDC\. A first deposit is at least 1\.0 USDC/)
-  render({ ...refusal, amountBaseUnits: '1000000' })
+  render({ ...refusal, amountBaseUnits: '1500000' })
+  assert.match(said[1]!, /holds 1\.5 USDC\. A first deposit is at least 2\.0 USDC/)
+  render({ ...refusal, amountBaseUnits: '2000000' })
   ctx.initialTotal = 1n
   render({ ...refusal, amountBaseUnits: '500000' })
   assert.doesNotMatch(said.slice(2).join(), /at least/)

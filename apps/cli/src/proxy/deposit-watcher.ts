@@ -137,7 +137,7 @@ const SWEEP_POLL_INTERVAL_MS = 1_000
 const SWEEP_RETRY_COOLDOWN_MS = 60_000
 // AntseedDeposits enforces a minimum first deposit (net of the fee). Read
 // from the contract; this is the fallback when the read fails.
-export const MIN_FIRST_DEPOSIT_BASE_UNITS = 1_000_000n
+const MIN_FIRST_DEPOSIT_BASE_UNITS = 1_000_000n
 // Minimum top-up when the sweep is clamped by the credit-limit headroom:
 // at least this much, and at least TOPUP_LIMIT_DIVISOR-th of the credit
 // limit. Without it, a wallet holding more than the remaining headroom
