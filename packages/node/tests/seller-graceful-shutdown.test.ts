@@ -6,6 +6,8 @@ import { encodeHttpRequest, decodeHttpResponse } from '../src/proxy/request-code
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { MessageType } from '../src/types/protocol.js';
 import { PeerConnection } from '../src/p2p/connection-manager.js';
+import { MeteringStorage } from '../src/metering/storage.js';
+import { METERING_RETENTION_STARTUP_DELAY_MS, MeteringRetention } from '../src/metering/retention.js';
 
 function harness(paymentOverrides: Record<string, unknown> = {}, sessionTracker: unknown = null) {
   let finish!: () => void;
@@ -166,6 +168,56 @@ describe('seller graceful shutdown', () => {
     expect(events.indexOf('close')).toBeLessThan(events.indexOf('connections-closed'));
     expect(events.indexOf('connections-closed')).toBeLessThan(events.indexOf('top-ups'));
     expect(events).toContain('unused-closes');
+  });
+
+  it('stops a metering prune in progress, and still finishes and bills the request being served', async () => {
+    const metering = new MeteringStorage(':memory:');
+    // More than two batches of finished sessions, all old enough to delete.
+    for (let i = 0; i < 250; i++) {
+      metering.upsertSession({
+        sessionId: `old-${i}`, sellerPeerId: 'seller', buyerPeerId: 'buyer', provider: 'openai', startedAt: 1, endedAt: 2,
+        totalRequests: 1, totalTokens: 10, totalCostCents: 1, avgLatencyMs: 100, peerSwitches: 0, disputedReceipts: 0,
+      });
+    }
+    const sessionsLeft = () => metering.countSessions(0, 10);
+    const retention = new MeteringRetention({
+      metering, retentionDays: 30, openChannelBuyers: () => [], liveSessionIds: () => [], channelHistoryStart: () => 0, onWarning: () => {},
+    });
+    const state = harness({
+      beginDrain: () => {}, drainPendingPayments: async () => {}, markConnectionsClosed: () => {},
+      waitForRunningTopUps: async () => true, waitForUnusedOneOffCloses: async () => true, stopChannelEndedCalls: async () => {},
+    });
+    state.send('running');
+    await vi.waitFor(() => expect(state.started()).toBe(true));
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 5_000 });
+    Object.assign(node, {
+      _started: true, _sellerHandler: state.handler, _sellerPaymentManager: state.payments, _metering: metering, _meteringRetention: retention,
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      retention.start();
+      vi.advanceTimersByTime(METERING_RETENTION_STARTUP_DELAY_MS);
+    } finally {
+      vi.useRealTimers();
+    }
+    // The first batch is gone and the pass is still running.
+    expect(sessionsLeft()).toBe(150);
+    let leftAtClose: number | undefined;
+    const close = metering.close.bind(metering);
+    vi.spyOn(metering, 'close').mockImplementation(() => { leftAtClose = sessionsLeft(); close(); });
+
+    const drain = vi.spyOn(state.handler, 'drain');
+    let stopped = false;
+    const stopping = node.stop().then(() => { stopped = true; });
+    await vi.waitFor(() => expect(drain).toHaveBeenCalledOnce());
+    expect(stopped).toBe(false);
+    expect(state.recordSpend).not.toHaveBeenCalled();
+    state.finish();
+    await stopping;
+    expect(state.recordSpend).toHaveBeenCalledOnce();
+    expect(state.recordSpend).toHaveBeenCalledWith('channel', 8n);
+    expect(state.provider.onResponseDelivered).toHaveBeenCalledWith(expect.anything(), true);
+    expect(leftAtClose).toBe(150);
   });
 
   it('waits for a running top-up and unused closes only as long as the payment drain has not already', async () => {
