@@ -1016,6 +1016,20 @@ test('a billing confirmation offered beside the seller\'s latest result answers 
   assert.deepEqual(results.map((row) => [row.agentId, row.confirmation?.auditor, row.confirmation?.sameCheck]), [['2', first.address, 'billing']])
 })
 
+test('a billing confirmation whose every reply was free never clears the input FAULT waiting', async (t) => {
+  const { base, confirming, submit } = await waitingBillingFault(t)
+  const confirmedBy = async (runId: string, behaviour: Partial<Parameters<typeof signedBilling>[0]['behaviour']>) => {
+    const audit: FixtureAudit = { ...base, ...confirming }
+    audit.billing = await signedBilling({ audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', ...behaviour } })
+    assert.equal(audit.billing.outcome, 'clean')
+    const { mock, dropped } = await submit([audit], undefined, { runId, completedAt: '01:30:00' })
+    return [billingRows(mock.billingCalls), dropped.filter((row) => row.audit === 'billing').map((row) => row.code)]
+  }
+  // It bills the same extra input, under this buyer's free allowance: clean, for there was nothing to overbill.
+  assert.deepEqual(await confirmedBy('run-1', { inflateInput: 1_500, inflateFrom: 2, freeAllowance: true }), [[], ['repeated-test-open']])
+  assert.deepEqual(await confirmedBy('run-2', {}), [[[7n, [[2n, BILLING_VERDICT.CLEAN, 0]]]], []], 'an honest one the buyer paid clears it')
+})
+
 test('a billing confirmation that raised another bit than the waiting FAULT never takes the place of a result that confirms it', async (t) => {
   const { base, overbilled, confirming, submit } = await waitingBillingFault(t)
   // The confirmation found impossible cache use, which is not what the FAULT names; the latest result found the input overbilled too.

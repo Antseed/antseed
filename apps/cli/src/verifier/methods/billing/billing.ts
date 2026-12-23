@@ -1755,11 +1755,22 @@ const rounded = (value: number | null): number | null => (value === null ? null 
  */
 export function billingOutputUnjudged(record: Pick<BillingV1, 'judgement' | 'rule' | 'sessions'>): boolean {
   if (!record.judgement) return true
-  const paid = record.judgement.output.calls.filter((call) => callById(record, call.id)?.freeAllowance !== true)
+  const paid = record.judgement.output.calls.filter((call) => paidFor(callById(record, call.id), 'outputUsdPerMillion'))
   const open = paid.filter((call) => call.flagged || (call.eligible
     ? call.suspect && call.refAnswer === null
     : skippedOutputSuspect(callById(record, call.id)?.usage ?? null, record.rule)))
   return paid.filter((call) => call.eligible).length < record.rule.outputMinFlagCalls || open.length >= record.rule.outputMinFlagCalls
+}
+
+/** Whether the buyer paid for a call's input or output: one under the seller's free allowance, or priced at 0, can't show overbilling. */
+const paidFor = (call: BillingCallV1 | undefined, price: 'inputUsdPerMillion' | 'outputUsdPerMillion'): boolean =>
+  call?.freeAllowance !== true && (call?.prices?.[price] ?? 0) > 0
+
+/** Whether no reply the buyer paid input for could be compared with the reference, so the check never clears an input finding. */
+export function billingInputUnjudged(record: Pick<BillingV1, 'judgement' | 'sessions'>): boolean {
+  return !record.judgement || !record.sessions.some((session) => session.calls.some((call) => (
+    call?.usage && (call.refPrompt ?? 0) > 0 && paidFor(call, 'inputUsdPerMillion')
+  )))
 }
 
 /** Whether the check could not judge the seller's cache reads (`cacheJudged`), so it never clears another auditor's cache finding. */

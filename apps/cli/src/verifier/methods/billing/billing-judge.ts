@@ -906,14 +906,34 @@ export function skippedOutputSuspect(usage: BillingCallUsage | null, rule: Billi
 }
 
 /**
+ * The reads held against the prompt of the call right before them, with what that call sent: as billed, or as the
+ * reference counts it. A seller whose totals leave input out bounds nothing (its cold call without its cache write is
+ * COLD_UNDERCOUNT, never a read above it), nor does a call that got no answer. A retried call may read its own prompt,
+ * cached by its earlier try: no accusation rests on its read.
+ */
+function readsAfterPrompt(input: Pick<BillingCanaryInput, 'sessions'>, rule: BillingRule): Array<{ id: string; read: number; sent: number }> {
+  if (leavesInputOut(input.sessions, rule)) return []
+  return input.sessions.flatMap((session) => {
+    let previous: { call: number; sent: number } | null = null
+    return ordered(session).flatMap(({ call, usage }) => {
+      const before = previous?.call === call.call - 1 ? previous : null
+      previous = usage ? { call: call.call, sent: sentBefore(call, usage) } : null
+      return usage && before && (call.kind === 'warm' || call.kind === 'resume') && call.retried !== true
+        ? [{ id: callId(session, call.call), read: usage.cachedRead, sent: before.sent }] : []
+    })
+  })
+}
+
+/**
  * Whether enough calls could have shown each impossible read for a clean check to speak against one: for a first call, a
- * warm call and an edit, at least the `impossibleMinCalls` a finding needs. A retried call accuses nobody, nor does an edit
- * whose bound is not exact (no reference count, or a seller whose totals leave input out).
+ * read after an earlier prompt (`readsAfterPrompt`) and an edit, at least the `impossibleMinCalls` a finding needs. A
+ * retried call accuses nobody, nor does an edit whose bound is not exact (no reference count, or a seller whose totals
+ * leave input out).
  */
 export function cacheJudged(input: BillingCanaryInput, rule: BillingRule = BILLING_RULE): boolean {
   const fresh = answeredCalls(input).filter((entry) => entry.call.retried !== true)
   const edits = judgePrefixEdits(input, 0, rule).bounds.filter((bound) => bound.exact && bound.kept < 1 && fresh.some((entry) => entry.id === bound.id))
-  return [fresh.filter((entry) => entry.call.call === 1), fresh.filter((entry) => entry.call.kind === 'warm'), edits]
+  return [fresh.filter((entry) => entry.call.call === 1), readsAfterPrompt(input, rule), edits]
     .every((calls) => calls.length >= rule.impossibleMinCalls)
 }
 
@@ -1349,20 +1369,7 @@ export function judgeBillingCanary(input: BillingCanaryInput, rule: BillingRule 
     return entry.usage.cachedRead > sent + slack(sent, rule.readSlack)
   }).map((entry) => entry.id)
   if (aboveInput.length) add('CACHED_ABOVE_INPUT', aboveInput, 'more tokens read from cache than everything sent on the call')
-  const abovePrefix: string[] = []
-  const inputLeftOut = leavesInputOut(input.sessions, rule)
-  for (const session of input.sessions) {
-    let previous: { call: number; sent: number } | null = null
-    for (const { call, usage } of ordered(session)) {
-      // What was sent before: the earlier prompt as billed, or as the reference counts it. A seller whose totals
-      // leave input out bounds nothing (its cold call without its cache write is COLD_UNDERCOUNT, never a read above it).
-      // A retried call may read its own prompt, cached by its earlier try: no accusation rests on its read.
-      if (usage && (call.kind === 'warm' || call.kind === 'resume') && call.retried !== true && previous && previous.call === call.call - 1) {
-        if (usage.cachedRead > previous.sent + slack(previous.sent, rule.readSlack)) abovePrefix.push(callId(session, call.call))
-      }
-      previous = usage && !inputLeftOut ? { call: call.call, sent: sentBefore(call, usage) } : null
-    }
-  }
+  const abovePrefix = readsAfterPrompt(input, rule).filter(({ read, sent }) => read > sent + slack(sent, rule.readSlack)).map(({ id }) => id)
   const edits = judgePrefixEdits(input, fixedPrefix.honestFixedPrefix, rule)
   abovePrefix.push(...edits.aboveBranch)
   if (abovePrefix.length) add('READ_ABOVE_PREFIX', abovePrefix, 'a read larger than the whole earlier prompt, the most any cache could hold')

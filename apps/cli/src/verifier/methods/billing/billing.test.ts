@@ -15,7 +15,7 @@ import type { ResponseAuthReader } from '../../response-auth-reader.js'
 import type { RequestSpendReader } from '../../spend-reader.js'
 import type { SellerClock } from '../shared/seller-clock.js'
 import { totalClock } from '../shared/seller-clock.test-support.js'
-import { BILLING_RULE, fairUsageMicroUsd, judgeBillingCanary, maxAcceptableClaimMicroUsd } from './billing-judge.js'
+import { BILLING_RULE, cacheJudged, fairUsageMicroUsd, judgeBillingCanary, maxAcceptableClaimMicroUsd } from './billing-judge.js'
 import { NONCE_PREFIX_MAX_CHARS, WORKSPACE_SHAPE_COUNT, systemPrompt } from './billing-prompts.js'
 import { readBillingExchange, readSignedBillingUsage } from './billing-usage.js'
 import {
@@ -39,6 +39,7 @@ import {
   measureBillingReference,
   runBilling,
   billingCacheUnjudged,
+  billingInputUnjudged,
   billingOutputUnjudged,
   STOPPED_BEFORE_BILLING,
   STOPPED_DURING_BILLING,
@@ -683,6 +684,44 @@ test('billingCacheUnjudged: a clean check says so when too few calls could have 
   under.judgement = judgeBillingCanary(billingCanaryInput(under), under.rule)
   assert.deepEqual([under.judgement.outcome, billingCacheUnjudged(under)], ['clean', true])
   assert.equal(billingCacheUnjudged({ ...record, judgement: null }), true)
+})
+
+test('cacheJudged counts only the warm reads the judge compared: one after a missing turn has no earlier prompt to be held against', async () => {
+  const { record } = await audit({ behaviour: MESSAGES })
+  /** `g1` answered on `turns` alone, `g2` on its first call; the edit session's warm calls answered on a retry, its edits at once. */
+  const judged = (turns: readonly number[]): boolean => {
+    const input = billingCanaryInput(record)
+    for (const session of input.sessions) {
+      for (const call of session.calls) {
+        if (session.id === 'x1' ? call.kind === 'warm' : !(session.id === 'g1' ? turns : [1]).includes(call.call)) {
+          if (session.id === 'x1') call.retried = true
+          else call.usage = null
+        }
+      }
+    }
+    assert.equal(judgeBillingCanary(input).outcome, 'clean')
+    return cacheJudged(input)
+  }
+  assert.equal(judged([1, 3, 4]), false, 'only turn 4 was compared')
+  assert.equal(judged([1, 3, 4, 5]), true, 'turns 4 and 5 were')
+})
+
+test('billingInputUnjudged and billingOutputUnjudged: replies the buyer paid nothing for could show no overbilling', async () => {
+  const { record } = await audit({ behaviour: CHAT_CLAUDE }, { thinking: SUPPRESSED })
+  const judged = (record: BillingV1) => [billingInputUnjudged(record), billingOutputUnjudged(record)]
+  assert.deepEqual([record.outcome, ...judged(record)], ['clean', false, false])
+  /** Each reply's prices changed by its place in the audit. */
+  const priced = (change: (index: number) => Partial<NonNullable<BillingCallV1['prices']>>): BillingV1 => {
+    const changed = stored(record)
+    changed.sessions.flatMap((session) => session.calls).forEach((call, index) => { call.prices = { ...call.prices!, ...change(index) } })
+    changed.judgement = judgeBillingCanary(billingCanaryInput(changed), changed.rule)
+    assert.equal(changed.judgement.outcome, 'clean', changed.judgement.reason ?? '')
+    return changed
+  }
+  assert.deepEqual(judged(priced(() => ({ inputUsdPerMillion: 0 }))), [true, false])
+  assert.deepEqual(judged(priced(() => ({ outputUsdPerMillion: 0 }))), [false, true])
+  assert.deepEqual(judged(priced((index) => (index === 3 ? {} : { inputUsdPerMillion: 0 }))), [false, false], 'one paid reply is enough for an input finding')
+  assert.equal(billingInputUnjudged({ ...record, judgement: null }), true)
 })
 
 test('validateBilling refuses a signed request that carries tools, another reply limit or a reasoning setting the record does not name, in each API', async () => {
@@ -2857,6 +2896,7 @@ test('free-allowance calls with inflated token counts never produce a monetary D
   assert.equal(coveredInput.record.judgement!.bill.fairInputMicroUsd, 0)
   assert.equal(coveredInput.record.judgement!.bill.inputOverbilled, false)
   assert.ok(coveredInput.record.judgement!.findings.some((f) => f.code === 'INFLATED_INPUT'), 'inflated input must remain visible in token-count diagnostics')
+  assert.equal(billingInputUnjudged(coveredInput.record), true, 'its clean outcome says nothing about paid input')
   const replayedInput = stored(coveredInput.record)
   validateAudited(replayedInput, { auditedPeerId: coveredInput.peerId })
   assert.deepEqual(judgeBillingCanary(billingCanaryInput(replayedInput)), replayedInput.judgement)

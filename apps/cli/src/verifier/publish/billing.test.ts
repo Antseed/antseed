@@ -226,8 +226,8 @@ test('a repeat of the billing test answers a waiting FAULT only on the bit it na
   const guard = (checkFlags: number): ModuleGuards['sameCheck'] => async (_model, rows) => rows.map((row) => decide(row, [{
     auditor: PAYOUT, peerId: '0x' + '2'.repeat(40), evidenceUri: 'ipfs://example', evidenceHash: '0x00', reportedAt: REPORTED_AT, checks: ['billing'], checkFlags,
   }]))
-  const repeat = (outcome: CheckReading['outcome'], billing: Row['billing'], waiting: number) => prepare(
-    [{ agentId: '7', readings: [billed('billing', outcome), billed('input-overhead', 'pass')], billing, confirming, extra }], {}, { sameCheck: guard(waiting) },
+  const repeat = (outcome: CheckReading['outcome'], billing: Row['billing'], waiting: number, beside = [billed('input-overhead', 'pass')]) => prepare(
+    [{ agentId: '7', readings: [billed('billing', outcome), ...beside], billing, confirming, extra }], {}, { sameCheck: guard(waiting) },
   )
   const inflatedOutput = { diffFindings: ['OUTPUT_INFLATED'], findings: ['OUTPUT_INFLATED'] }
   assert.deepEqual(sent((await repeat('flag', inflatedOutput, OUTPUT)).results), [[7n, BILLING_VERDICT.FAULT, OUTPUT]])
@@ -238,6 +238,10 @@ test('a repeat of the billing test answers a waiting FAULT only on the bit it na
   assert.deepEqual(sent((await repeat('pass', hidden, INPUT)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
   assert.deepEqual(codes(await repeat('pass', hidden, OUTPUT)), [[7n, 'repeated-test-open']])
   assert.deepEqual(sent((await repeat('pass', { diffFindings: [], findings: [] }, OUTPUT)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
+  // An input fault stays when every reply was free, unless the paid input overhead check passed.
+  const free = { diffFindings: [], findings: ['INFLATED_INPUT'], inputUnjudged: true as const }
+  assert.deepEqual(codes(await repeat('pass', free, INPUT, [])), [[7n, 'repeated-test-open']])
+  assert.deepEqual(sent((await repeat('pass', free, INPUT)).results), [[7n, BILLING_VERDICT.CLEAN, 0]])
   // Nor a cache fault, when the calls that could show one were answered only on a retry.
   const CACHE = billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE)
   assert.deepEqual(codes(await repeat('pass', { diffFindings: [], findings: [], cacheUnjudged: true }, CACHE)), [[7n, 'repeated-test-open']])
@@ -256,6 +260,13 @@ test('a CLEAN never counts against a live FAULT on a check this audit could not 
   assert.deepEqual(await left(hidden, live(INPUT | OUTPUT)), LEFT_OUT, 'clearing takes every check of the fault')
   assert.deepEqual(await left(retried, live(CACHE)), LEFT_OUT)
   assert.deepEqual(await left(clean('7'), live(TOKENIZER)), LEFT_OUT, 'the token count did not pass here')
+  // A confirmation of the billing test alone, every reply free.
+  const free: Row = {
+    agentId: '7', readings: [billed('billing', 'pass')], confirming: { checks: ['billing'], reportedAt: 1 },
+    billing: { diffFindings: [], findings: ['INFLATED_INPUT'], inputUnjudged: true },
+  }
+  assert.deepEqual(await left(free, live(INPUT)), LEFT_OUT)
+  assert.deepEqual(await left(free, live(CACHE)), SENT)
   assert.match((await prepare([hidden], live(OUTPUT))).dropped[0]!.reason, /could not judge what the live FAULT is about \(OUTPUT_OVERBILL\)/)
   // What it did judge, it helps to clear; an expired fault and a seller without one hold nothing.
   assert.deepEqual(await left(hidden, live(INPUT)), SENT)

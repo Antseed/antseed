@@ -159,9 +159,10 @@ export function projectBilling(
     else if (mode !== 'disabled') fault |= flag
   })
   const disabled = raised & ~(fault | observe)
-  // Only the billing test's own pass can hide that its output or cache was never judged; the echo tests judge output themselves.
+  // Only the billing test's own pass can hide that its input, output or cache was never judged: the input overhead check
+  // never passes on free replies alone, and the echo and token tests compare counts whatever was paid.
   const passed = (check: AuditCheckId) => ran.some((reading) => reading.check === check && reading.outcome === 'pass')
-  const judged = (passed('billing') || passed('input-overhead') ? billingFlag(BILLING_CHECK.INPUT_OVERBILL) : 0)
+  const judged = ((passed('billing') && !input.billing?.inputUnjudged) || passed('input-overhead') ? billingFlag(BILLING_CHECK.INPUT_OVERBILL) : 0)
     | ((passed('billing') && !input.billing?.outputUnjudged) || OUTPUT_TESTS.some((check) => passedBy.includes(check)) ? billingFlag(BILLING_CHECK.OUTPUT_OVERBILL) : 0)
     | (passed('billing') && !input.billing?.cacheUnjudged ? billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE) : 0)
     | (passed('tokens') ? billingFlag(BILLING_CHECK.TOKENIZER) : 0)
