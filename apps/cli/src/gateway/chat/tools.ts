@@ -355,5 +355,8 @@ function runCommand(root: string, command: string): Promise<{ exitCode: number |
 }
 
 function truncate(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}\n… [truncated ${text.length - max} characters]` : text
+  if (text.length <= max) return text
+  // Step back when the cut would fall between the two halves of an emoji.
+  const end = /^[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(max - 1, max + 1)) ? max - 1 : max
+  return `${text.slice(0, end)}\n… [truncated ${text.length - end} characters]`
 }
