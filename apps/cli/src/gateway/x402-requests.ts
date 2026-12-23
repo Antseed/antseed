@@ -85,10 +85,10 @@ export interface RequestPayment extends Quote {
   signature: string
   /** How often it can still send its request to the buyer, this time included. */
   triesLeft: number
-  /** Whether this time counts as a try: a seller may be paid for it. */
-  tried: boolean
+  /** `untried`: no seller can be paid for this time. `sent`: the buyer has its request. `failed`: it had it, and gave no whole answer. */
+  state: 'untried' | 'sent' | 'failed'
   /** Whether the client is still owed an answer: the buyer does not have its request yet, or it failed. */
-  owed: boolean
+  readonly owed: boolean
 }
 
 /**
@@ -125,7 +125,7 @@ export class X402Requests {
 
   payment(quote: Quote, signature: string): RequestPayment {
     const id = createHash('sha256').update(`${quote.priceUsdc} ${signature}`).digest('hex')
-    return { ...quote, id, payer: '', signature, triesLeft: MAX_TRIES, tried: false, owed: true }
+    return { ...quote, id, payer: '', signature, triesLeft: MAX_TRIES, state: 'untried', get owed() { return this.state !== 'sent' } }
   }
 
   /** What has to be paid for a request. */
@@ -186,9 +186,9 @@ export class X402Requests {
   }
 
   /** Ends the use of a settled payment, once. One whose request was not answered can buy the tries that are left, also after a restart. */
-  finish({ id, triesLeft, tried }: RequestPayment, answered: boolean): void {
+  finish({ id, triesLeft, state }: RequestPayment, answered: boolean): void {
     if (!this._inUse.has(id)) return
-    this._store.setRequestPaymentTries(id, answered ? 0 : tried ? triesLeft - 1 : triesLeft)
+    this._store.setRequestPaymentTries(id, answered ? 0 : state === 'untried' ? triesLeft : triesLeft - 1)
     this._inUse.delete(id)
   }
 

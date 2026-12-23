@@ -1012,7 +1012,7 @@ export class GatewayServer {
         if (finished) return
         finished = true
         // A client that left (499) has used its payment if the buyer has its request.
-        if (request.payment && status >= 400 && status !== 499) request.payment.owed = true
+        if (request.payment?.state === 'sent' && status >= 400 && status !== 499) request.payment.state = 'failed'
         const finishedAt = Date.now()
         const latencyMs = reportedLatency ?? finishedAt - startedAt
         const responseContent = observability.logContent ? truncateContent(Buffer.concat(responseChunks)) : null
@@ -1095,7 +1095,7 @@ export class GatewayServer {
       const send = (): void => {
         retryTimer = null
         onUpstreamResponseError = null
-        if (request.payment) Object.assign(request.payment, { tried: true, owed: false })
+        if (request.payment) request.payment.state = 'sent'
         upstream = http.request({
           hostname: '127.0.0.1',
           port: buyerPort,
@@ -1108,7 +1108,7 @@ export class GatewayServer {
           // A sold request is paid for: a 402 here is about the gateway's credits, not its client's.
           const status = request.payment && upstreamStatus === 402 ? 503 : upstreamStatus
           // A client can leave as soon as it has read the error.
-          if (request.payment && status >= 400) request.payment.owed = true
+          if (request.payment && status >= 400) request.payment.state = 'failed'
           const buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
           sellerPeerId = firstHeader(upstreamRes.headers['x-antseed-peer-id']).slice(0, 200) || null
           servedModel = firstHeader(upstreamRes.headers['x-antseed-service']).slice(0, 200) || null
@@ -1307,7 +1307,7 @@ export class GatewayServer {
           // Refused: the buyer never saw the request and is restarting, so it is safe to send again.
           const refused = (error as NodeJS.ErrnoException).code === 'ECONNREFUSED'
           if (refused) {
-            if (request.payment) Object.assign(request.payment, { tried: false, owed: true })
+            if (request.payment) request.payment.state = 'untried'
             if (refusedSince === null) {
               refusedSince = Date.now()
               this._log(`gateway holding request until the buyer is back: key=${key.id}`)
@@ -1407,7 +1407,7 @@ export class GatewayServer {
           // A client can make the first seller refuse its request, and the next request may still be served by that one.
           if (decodeServedSelection(response.headers[ROUTE_SELECTION_HEADER])?.attempt === 0) {
             this._outOfCreditsUntil.set(payment.model, Date.now() + OUT_OF_CREDITS_PAUSE_MS)
-            payment.tried = false
+            payment.state = 'untried'
           }
         }
         finish(null)
@@ -1426,7 +1426,7 @@ export class GatewayServer {
     response.on('data', (chunk: Buffer) => {
       events?.feed(chunk)
       // A client can leave as soon as it has read the error.
-      if (events?.failed) payment.owed = true
+      if (events?.failed) payment.state = 'failed'
       if (!events || events.ending) {
         bytes += chunk.length
         if (bytes <= MAX_SOLD_ANSWER_BYTES) rest.push(chunk)
@@ -1473,7 +1473,7 @@ export class GatewayServer {
       if (payment) await this._serve(req, res, route, this._options.store.getKey(keyId), payment)
     } finally {
       // Nothing can be charged for a request that the buyer did not get.
-      if (!payment?.tried) this._options.accounting.release(quote.tag)
+      if (!payment || payment.state === 'untried') this._options.accounting.release(quote.tag)
     }
   }
 
@@ -1520,7 +1520,7 @@ export class GatewayServer {
       res.once('close', () => {
         // A client that leaves once the buyer has its request has used its payment: a seller may have been paid.
         // When the request failed or this gateway stopped first, the payment buys another try, if it has one left.
-        this._finishSale(payment, !payment.owed && this._server !== null)
+        this._finishSale(payment, payment.state === 'sent' && this._server !== null)
       })
       return payment
     } catch (error) {
