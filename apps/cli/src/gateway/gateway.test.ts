@@ -17,7 +17,7 @@ import { GatewayStore } from './store.js'
 import { liveBuyerIdentityAddress } from './runtime.js'
 import { Wallet, recoverAddress } from 'ethers'
 import { randomBytes } from 'node:crypto'
-import { tempDataDir } from './console-api/test-support.js'
+import { tempDataDir, waitFor } from './console-api/test-support.js'
 import {
   X402Facilitator,
   decodeHeaderJson,
@@ -34,15 +34,6 @@ const NO_LIMITS = { daily: null, monthly: null, total: null }
 async function listen(server: http.Server): Promise<number> {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   return (server.address() as { port: number }).port
-}
-
-/** Resolves once `check` holds; fails after `timeoutMs`. */
-async function waitFor(check: () => boolean, timeoutMs = 1_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error('condition not met in time')
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
 }
 
 async function request(port: number, path: string, options: { method?: string; key?: string; body?: string; headers?: http.OutgoingHttpHeaders } = {}) {

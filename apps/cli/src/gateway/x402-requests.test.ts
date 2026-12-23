@@ -6,6 +6,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { STREAM_ERROR_CODE_TRAILER, STREAM_ERROR_TRAILER_HEADER } from '../http/stream-interruption.js'
+import { ROUTE_SELECTION_HEADER, encodeServedSelection, type ServedSelection } from '../proxy/route-selection.js'
 import { GATEWAY_CONTROL_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir, waitFor } from './console-api/test-support.js'
@@ -939,8 +940,13 @@ test('nobody else pays for a model for a minute once the buyer has no credits fo
   const failNext = (attempt: number, status: number, error: object): void => {
     answers.buyer = (res) => {
       answers.buyer = buyer
-      const selection = { attempt, rank: attempt + 1, of: 2, pick: 'order', ordering: 'trust', record: 'none', expectedCostUsd: 0, expectedSeconds: 0, successRate: 1, observations: 0, poolSize: 0, inFlight: 0 }
-      res.setHeader('x-antseed-route-selection', Buffer.from(JSON.stringify(selection)).toString('base64url'))
+      const selection: ServedSelection = {
+        attempt, rank: attempt + 1, of: 2, pick: 'order', ordering: 'trust', routeChainPosition: null,
+        expectedCostUsd: 0, expectedPriceUsd: null, expectedSeconds: 0, successRate: 1, observations: 0, record: 'none',
+        firstTokenMs: null, tokensPerSecond: null, lastSuccessAt: null, lastFailureAt: null, lastFailureReason: null, failing: false, coolingDown: false, stale: true,
+        sharesTraffic: false, trafficShare: null, poolSize: 0, channel: null, inFlight: 0, maxConcurrency: null,
+      }
+      res.setHeader(ROUTE_SELECTION_HEADER, encodeServedSelection(selection))
       json(res, status, { error })
     }
   }
