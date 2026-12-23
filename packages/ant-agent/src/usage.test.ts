@@ -431,7 +431,7 @@ describe('agent loop usage of a complete answer', () => {
     ['chat', (name, id) => ({ id, type: 'function', function: { name, arguments: '{}' } }), (tool_calls) => ({ choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls }, finish_reason: 'tool_calls' }], usage: CHAT })],
     ['responses', (name, id) => ({ type: 'function_call', call_id: id, name, arguments: '{}' }), (output) => ({ object: 'response', status: 'completed', output, usage: USAGE })],
     ['anthropic', (name, id) => ({ type: 'tool_use', id, name, input: {} }), (content) => ({ type: 'message', role: 'assistant', content, stop_reason: 'tool_use', usage: USAGE })],
-  ])('a JSON answer (%s) that mixes a buyer tool with an agent tool costs every call; one that still calls the agent\'s tool, or has nothing, costs its own', async (format, call, answer) => {
+  ])('a JSON answer (%s) that mixes a buyer tool with an agent tool costs every call; one that still calls the agent\'s tool costs its own', async (format, call, answer) => {
     const [round, mixed] = [['antseed_load_knowledge'], ['buyer_tool', 'antseed_load_knowledge']].map((names) => JSON.stringify(answer(names.map((name, i) => call(name, `call_${i}`)))));
     for (const maxIterations of [5, 1]) {
       const { body } = await new AntAgentProvider(scriptedProvider([round!, mixed!]), agent, { maxIterations }).handleRequest(makeReq(format));
@@ -441,23 +441,36 @@ describe('agent loop usage of a complete answer', () => {
     }
     const withText = round!.replace('"content":null', '"content":"Let me check."').replace('"output":[', '$&{"type":"message","content":[{"type":"output_text","text":"Let me check."}]},').replace('"content":[{"type":"tool_use"', '"content":[{"type":"text","text":"Let me check."},{"type":"tool_use"');
     expect(withText).toContain('Let me check.');
-    for (const last of [round!, withText, round!.replace('"{}"', '"{"'), JSON.stringify(answer([]))]) {
+    for (const last of [round!, withText, round!.replace('"{}"', '"{"')]) {
       const { body } = await new AntAgentProvider(scriptedProvider([round!, last]), agent, { maxIterations: 1 }).handleRequest(makeReq(format));
       for (const each of [body, (await stream(scriptedProvider([round!, last]), format, 1)).returned]) expect(cost(each, format)).toBe(CHAT_COST / 2);
     }
   });
 
-  it.each(['anthropic', 'chat', 'responses'] as const)('a stream (%s) whose last call still calls the agent\'s tool, or has nothing, costs what it did before', async (format) => {
+  it.each(['anthropic', 'chat', 'responses'] as const)('a stream (%s) whose last call still calls the agent\'s tool costs what it did before', async (format) => {
     const [first, second, answer] = STREAMS[format] as [string, string, string];
-    const blank = answer.replaceAll(ANSWER, ' ');
-    const cut = blank.replace('"end_turn"', '"max_tokens"').replace('"finish_reason":"stop"', '"finish_reason":"length"').replaceAll('response.completed', 'response.incomplete').replace('"completed"', '"incomplete"');
     const [start, ...tool] = (format === 'chat' ? second : second.replace(/("(?:output_)?index"):0/g, '$1:1')).split(/(?<=\n\n)/);
     const text = answer.split(/(?<=\n\n)/).slice(1, { anthropic: 4, chat: 2, responses: 3 }[format]);
-    for (const last of [second, [start, ...text, ...tool].join(''), second.replaceAll('{\\"name\\":\\"facts\\"}', '{\\"name\\":'), blank, cut]) {
+    for (const last of [second, [start, ...text, ...tool].join(''), second.replaceAll('{\\"name\\":\\"facts\\"}', '{\\"name\\":')]) {
       const { text: received, ends } = await stream(scriptedProvider([first, last]), format, 1);
       expect(received).toBe(untotalled([first]) + last.split(/(?<=\n\n)/).filter((event) => !/message_start|response\.created/.test(event)).join(''));
       expect(ends).toBe(1);
     }
+  });
+
+  // As a request without an agent, which pays for whatever the model wrote.
+  it.each(['anthropic', 'chat', 'responses'] as const)('a complete answer (%s) without text costs every call', async (format) => {
+    const empty = STREAMS[format].map((body) => body.replaceAll(ANSWER, ''));
+    const cut = empty.map((body) => body.replace('"end_turn"', '"max_tokens"').replace('"finish_reason":"stop"', '"finish_reason":"length"').replace(/response\.completed(.*)response\.completed(.*)"completed"/s, 'response.incomplete$1response.incomplete$2"incomplete"'));
+    for (const bodies of [empty, [...empty.slice(0, 2), cut[2]!]]) {
+      for (const maxIterations of [5, 2]) expect(cost((await stream(scriptedProvider(bodies), format, maxIterations)).received, format)).toBe(TOTAL_COST);
+    }
+  });
+
+  it('a chat stream that ends in a refusal arrives and costs every call', async () => {
+    const refusal = 'I will not help with that.';
+    const { received } = await stream(scriptedProvider([chatSse(false, CHAT), chatSse(true, CHAT).replace(`"content":"${ANSWER}"`, `"refusal":"${refusal}"`)]), 'chat');
+    expectPaid(received, 'chat', CHAT_COST, refusal);
   });
 
   it('a Messages answer that reports its usage only at its start costs every call', async () => {

@@ -136,12 +136,6 @@ export function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiPr
   return [code, type, message].some(isNonEmptyString);
 }
 
-/** Whether an answer in the protocol `from` holds a tool call or text other than whitespace. */
-export function holdsAnswer(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
-  const { output } = RESPONSE_NORMALIZERS[from]?.(parsed, { id: '', model: '', requestedModel: null }) ?? { output: [] };
-  return output.some((item) => item.type === 'function_call' || item.text.trim().length > 0);
-}
-
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
   if (canonical.incomplete) return false;
   const hasText = canonical.output.some((item) => item.type === 'text' && item.text.trim().length > 0);

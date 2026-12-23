@@ -14,7 +14,6 @@ export {
 
 export {
   errorEventStreamAsJson,
-  holdsAnswer,
   saysItFailed,
   transformResponse,
   transformResponseWithOutcome,

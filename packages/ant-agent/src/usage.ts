@@ -1,7 +1,7 @@
-import { extractUsage, holdsAnswer, parseJsonObject, saysItFailed, type ServiceApiProtocol } from '@antseed/api-adapter';
+import { extractUsage, parseJsonObject, saysItFailed, type ServiceApiProtocol } from '@antseed/api-adapter';
 import { usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
 import { parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
-import { inspectResponse, stripInternalToolCalls, type RequestFormat } from './tools.js';
+import { inspectResponse, type RequestFormat } from './tools.js';
 
 type Json = Record<string, unknown>;
 
@@ -96,11 +96,11 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
   return ended && isMetered && fields(events.at(-1)!, 'data').length === 0 ? payloads : undefined;
 }
 
-/** Whether the buyer can use an answer: it doesn't ask for another tool round and, without the agent's tool calls, holds text or a tool call. One that can't be read does not. */
-function isUsable(body: Uint8Array, format: RequestFormat): boolean {
+/** Whether a call's answer ends the loop: it doesn't only call the agent's tools, also with arguments that are cut off. One that can't be read does not. */
+function isAnswer(body: Uint8Array, format: RequestFormat): boolean {
   try {
-    const parsed = parseSSEResponse(body, format);
-    return inspectResponse(parsed, format).type === 'done' && holdsAnswer(stripInternalToolCalls(parsed, format), PROTOCOLS[format]);
+    const parsed = JSON.stringify(parseSSEResponse(body, format), (key, value: unknown) => (key === 'arguments' ? '{}' : value));
+    return inspectResponse(JSON.parse(parsed) as Json, format).type === 'done';
   } catch {
     return false;
   }
@@ -123,7 +123,7 @@ function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: 
 /**
  * Token usage of a whole agent loop. A request is priced from its answer alone, so the answer reports the sum of
  * the calls, each read with the function buyer and seller bill by. One call that did not complete or reported no
- * usage switches the sum off, and so does an answer the buyer does not receive: the bytes then stay as the upstream sent them.
+ * usage switches the sum off, and so does an answer the loop hides: the bytes then stay as the upstream sent them.
  */
 export class LoopUsage {
   private _sum: Tokens | undefined = { fresh: 0, written: 0, cached: 0, output: 0, reasoning: 0 };
@@ -151,9 +151,9 @@ export class LoopUsage {
     return payloads.filter(usageHolder).pop();
   }
 
-  /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, `cleaned` if given. There is no sum if the answer `isHidden` or not usable. A stream returns what was forwarded. */
+  /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, `cleaned` if given. There is no sum if the answer `isHidden` or still calls the agent's tools. A stream returns what was forwarded. */
   finish(requestBody: Uint8Array, response: SerializedHttpResponse, end?: AnswerEnd, cleaned?: Json, isHidden = false): SerializedHttpResponse {
-    const report = this.calls > 0 && !isHidden && isUsable(response.body, this._format) ? this.add(requestBody, response) : (this._sum = undefined);
+    const report = this.calls > 0 && !isHidden && isAnswer(response.body, this._format) ? this.add(requestBody, response) : (this._sum = undefined);
     const json = cleaned ?? parseObject(response.body);
     end?.release(json ? undefined : this._sum, report);
     if (!json) return end?.sent.length ? { ...response, body: Buffer.concat(end.sent) } : response;
