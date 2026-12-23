@@ -1017,6 +1017,7 @@ export class AntseedNode extends EventEmitter {
       const timeoutMs = this._config.shutdownDrainTimeoutMs ?? 60_000;
       const deadline = Date.now() + timeoutMs;
       this._sellerPaymentManager?.beginDrain();
+      this._sellerFreeUsageManager?.beginDrain();
       const draining = this._sellerHandler.drain(timeoutMs);
       void this.pauseAdvertising('shutting-down').catch((err: unknown) => {
         debugWarn(`[Node] Could not refresh shutdown metadata: ${String(err)}`);

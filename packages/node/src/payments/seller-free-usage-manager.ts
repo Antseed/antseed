@@ -89,6 +89,7 @@ export class SellerFreeUsageManager {
   private readonly _buyerLocks = new Map<string, Promise<void>>();
   /** Set by the shutdown flush: no record or close starts from then on. One already handed to the wallet can still go out. */
   private _flushDeadline = Infinity;
+  private _draining = false;
 
   constructor(
     identity: Identity,
@@ -155,6 +156,11 @@ export class SellerFreeUsageManager {
       this._sessions.delete(buyerPeerId);
     }
     this._buyerLocks.delete(buyerPeerId);
+  }
+
+  /** Shutdown has begun: no channel is opened from here on. Open ones go on. */
+  beginDrain(): void {
+    this._draining = true;
   }
 
   /** Shutdown drain: gives connected buyers the usual catch-up time (at most `timeoutMs`) to sign for the free usage they were asked about. */
@@ -241,6 +247,8 @@ export class SellerFreeUsageManager {
     paymentMux: PaymentMux,
     remoteIp: string | null,
   ): Promise<void> {
+    const refuseIfDraining = (): void => { if (this._draining) throw new Error('the seller is shutting down'); };
+    refuseIfDraining();
     const buyerEvmAddr = peerIdToAddress(buyerPeerId);
     const expectedChannelId = computeFreeUsageChannelId(buyerEvmAddr, this._sellerEvmAddr, payload.salt);
     if (expectedChannelId.toLowerCase() !== payload.channelId.toLowerCase()) {
@@ -275,6 +283,8 @@ export class SellerFreeUsageManager {
       );
     }
 
+    // Again: the stop can have begun during the lookup above.
+    refuseIfDraining();
     const openPromise = this._openOnChain(buyerEvmAddr, payload);
     const session: SellerFreeUsageSession = {
       channelId: payload.channelId,

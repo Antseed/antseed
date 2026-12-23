@@ -3,6 +3,7 @@ import { Wallet } from 'ethers';
 import { MeteringStorage } from '../src/metering/storage.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { PaymentMux } from '../src/p2p/payment-mux.js';
+import { AntseedNode } from '../src/node.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
 import { SellerFreeUsageManager } from '../src/payments/seller-free-usage-manager.js';
 import type { FreeTierStakeResolver } from '../src/payments/free-tier-stake-resolver.js';
@@ -144,6 +145,36 @@ it('checks quota when a queued open executes, not when it arrives', async () => 
   await drainOpenQueue();
   expect(open).toHaveBeenCalledOnce();
   expect(send).toHaveBeenCalledOnce();
+});
+
+it.each(['arrives', 'waits for its stake lookup'])('opens no channel for an open that %s once the seller is stopping', async (moment) => {
+  const limit = new SellerFreeTierLimiter({ maxRequestsPerIp: 2 });
+  let release!: () => void;
+  const lookup = vi.spyOn(limit, 'resolveStanding').mockImplementation(() => new Promise((resolve) => { release = () => resolve(null); }));
+  const { manager, open, send, mux } = harness(limit);
+  let finishRequests!: (completed: boolean) => void;
+  const node = new AntseedNode({ role: 'seller' });
+  Object.assign(node, {
+    _started: true, _sellerFreeUsageManager: manager,
+    _sellerHandler: { drain: () => new Promise((resolve) => { finishRequests = resolve; }), clearMetadataRefreshTimer() {} },
+  });
+  const payload = await signedOpen();
+  const askToOpen = () => manager.handleOpen(buyer.peerId, payload, mux, remoteIp);
+  if (moment !== 'arrives') {
+    askToOpen();
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalled());
+  }
+  const stopping = node.stop();
+  await vi.waitFor(() => expect(finishRequests).toBeDefined());
+  if (moment === 'arrives') askToOpen();
+  await drainOpenQueue();
+  release?.();
+  await drainOpenQueue();
+  expect(open).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+  expect(manager.hasSession(buyer.peerId)).toBe(false);
+  finishRequests(true);
+  await stopping;
 });
 
 it('preserves unlimited opening when no limiter is configured', async () => {
