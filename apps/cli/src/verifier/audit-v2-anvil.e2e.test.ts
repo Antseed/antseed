@@ -403,6 +403,23 @@ async function sharedPayoutScenario(world: World): Promise<void> {
 
   assert.deepEqual(await Promise.all([cold, first.wallet.address, sibling.wallet.address, other.wallet.address]
     .map((recipient) => suite.rewards.recipientCredits(epoch, recipient))), [1n, 0n, 0n, 1n], 'one credit per payout address')
+
+  // A seller whose owner is paid at the same address is the operator's own: the CLI sends no result on it, and one
+  // sent past the CLI is left out by the contract. Another operator audits it.
+  const own = sellers[0]!
+  await owned(world, 'auditorRegistry', 'setAuditorPayout', own.wallet.address, cold)
+  const sent = (await eventsOf(world, MODEL_AUDITED)).length
+  await writeRun(world, sibling, 'own', { SAME: [own] }, epoch)
+  const skipped = submit(world, sibling)
+  assert.match(skipped.output, /owned by this auditor, its payout address or another key with that payout address/)
+  assert.equal((await eventsOf(world, MODEL_AUDITED)).length, sent, skipped.output)
+  await send((contracts.kbf.connect(siblingWallet) as Contract).getFunction('submitModelAudit')(
+    epoch, modelHash(MODEL), keccak256(toUtf8Bytes('own seller')), 'ipfs://bafyownseller',
+    [[own.agentId, serviceHash(MODEL), VERIFIER_VERDICT.SAME, 0]]), provider)
+  assert.equal(await verdictOf(world, own), VERIFIER_VERDICT.NONE, 'the contract records nothing')
+  await writeRun(world, other, 'independent', { SAME: [own] }, epoch)
+  submit(world, other)
+  assert.equal(await verdictOf(world, own), VERIFIER_VERDICT.SAME, 'another operator audits it')
 }
 
 const IMAGE_DIGEST = `0x${'ab'.repeat(32)}`

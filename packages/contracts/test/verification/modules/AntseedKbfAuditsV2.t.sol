@@ -238,6 +238,65 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(_credits(auditorA), 1, "honest staked agent in batch still credited");
     }
 
+    function test_selfAudit_anotherKeyWithTheSamePayout() public {
+        address cold = address(0xC01D);
+        address[2] memory keys = [address(0xE1), address(0xE2)];
+        uint256[2] memory own;
+        for (uint256 i; i < 2; ++i) {
+            // The payouts first, then the roles: both apply in this epoch.
+            registry.setAuditorPayout(keys[i], cold);
+            _addAuditor(keys[i], roleKbf);
+            vm.prank(keys[i]);
+            own[i] = identity.register();
+            pools.setPower(own[i], EPOCH, 1e18);
+        }
+        for (uint256 i; i < 2; ++i) {
+            uint256 ofOther = own[1 - i];
+            vm.expectEmit(true, true, false, false, address(kbf));
+            emit AntseedVerificationModuleBase.SelfAuditSkipped(ofOther, MODEL_A);
+            _submit(keys[i], MODEL_A, _one(ofOther, SERVICE_A, SAME));
+            _submit(keys[i], MODEL_A, _one(ofOther, SERVICE_B, DIFF));
+            assertEq(uint8(kbf.liveModelVerdict(ofOther, SERVICE_A)), uint8(NONE), "no verdict");
+            bytes32 key = kbf.reportKey(EPOCH, ofOther, SERVICE_B, MODEL_A, kbf.reportRound(ofOther, SERVICE_B));
+            assertEq(kbf.reportCount(key, DIFF), 0, "no vote");
+        }
+        assertEq(rewards.recipientCredits(EPOCH, cold), 0, "no credit");
+
+        // An owner that never was an auditor is audited as before, also in a batch with the operator's own agents.
+        AntseedKbfAuditsV2.ServiceResult[] memory batch = new AntseedKbfAuditsV2.ServiceResult[](3);
+        batch[0] = _row(agentId, SERVICE_A, SAME);
+        batch[1] = _row(own[0], SERVICE_A, SAME);
+        batch[2] = _row(own[1], SERVICE_A, SAME);
+        _submit(keys[1], MODEL_A, batch);
+        assertEq(uint8(_verdict()), uint8(SAME), "unrelated agent audited");
+        assertEq(uint8(kbf.liveModelVerdict(own[0], SERVICE_A)), uint8(NONE));
+        assertEq(uint8(kbf.liveModelVerdict(own[1], SERVICE_A)), uint8(NONE));
+        assertEq(rewards.recipientCredits(EPOCH, cold), 1, "unrelated agent credited");
+
+        // Losing the role does not make the operator's agent another's.
+        registry.setAuditorRoles(keys[0], 0);
+        _submit(keys[1], MODEL_A, _one(own[0], SERVICE_A, SAME));
+        assertEq(uint8(kbf.liveModelVerdict(own[0], SERVICE_A)), uint8(NONE), "a removed key's agent");
+
+        // Another operator audits both.
+        _submit(auditorA, MODEL_A, _one(own[0], SERVICE_A, SAME));
+        assertEq(uint8(kbf.liveModelVerdict(own[0], SERVICE_A)), uint8(SAME));
+    }
+
+    function test_selfAudit_payoutChangeCountsFromTheNextEpoch() public {
+        vm.prank(auditorA);
+        uint256 ofA = identity.register();
+        registry.setAuditorPayout(auditorA, address(0xC01D));
+        registry.setAuditorPayout(auditorB, address(0xC01D));
+
+        _submit(auditorB, MODEL_A, _one(ofA, SERVICE_A, SAME));
+        assertEq(uint8(kbf.liveModelVerdict(ofA, SERVICE_A)), uint8(SAME), "two operators in this epoch");
+
+        _enterEpoch(EPOCH + 1, 1_000);
+        _submit(auditorB, MODEL_A, _one(ofA, SERVICE_B, SAME));
+        assertEq(uint8(kbf.liveModelVerdict(ofA, SERVICE_B)), uint8(NONE), "one operator from the next epoch");
+    }
+
     // ── validation ───────────────────────────────────────────────────
 
     function test_validation() public {

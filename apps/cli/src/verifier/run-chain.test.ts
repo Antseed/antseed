@@ -3,6 +3,7 @@ import test from 'node:test'
 import { getAddress } from 'ethers'
 import { AUDITOR_ROLE, VERIFIER_VERDICT, modelHash, serviceHash, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
 import { readModuleReports } from './module-reports.js'
+import { UNKNOWN_AGENT } from './own-agents.test-support.js'
 import { v2CanAct, v2Payouts, v2ReportSource, v2RevokedAuditors, v2Roster } from './run-chain.js'
 
 const A = getAddress('0x' + '3'.repeat(40))
@@ -30,6 +31,7 @@ function fakeSuite(input: {
     addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20) },
     firstBlockAtOrAfter: async () => (input.firstBlock === undefined ? 5n : input.firstBlock),
     registry: { latestBlockNumber: async () => input.head ?? 20n },
+    agentOwners: async (ids: readonly bigint[]) => ids.map(() => UNKNOWN_AGENT),
     auditorRegistry: {
       contractAddress: '0x' + '0b'.repeat(20),
       auditorsAt: async (_epoch: bigint, role: number) => { assert.equal(role, AUDITOR_ROLE.KBF); return roster },

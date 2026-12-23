@@ -22,8 +22,9 @@ library ModelCheckCodes {
 ///
 ///         Verdicts and submission rules follow `AntseedKbfAudits`: any auditor holding `ROLE_KBF`
 ///         may submit one model's sorted (agent, service) results for the current epoch. Unknown
-///         agents and agents owned by the auditor or its payout recipient (`payoutOfAt`) are
-///         skipped without reverting the batch.
+///         agents and the auditor's own are skipped without reverting the batch. Its own are those
+///         owned by the auditor, by its payout recipient (`payoutOfAt`) or by another address with
+///         the same payout recipient in that epoch.
 ///
 ///         Reporters: reports, quorums and credit caps count payout addresses, not auditor keys, so
 ///         auditors that share a payout are one reporter and a later report of any of them replaces the

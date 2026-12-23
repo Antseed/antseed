@@ -8,6 +8,7 @@ import {
   type VerifierVerdictName,
 } from '@antseed/node/payments'
 import { auditorRotationForModel } from './audit-assignment.js'
+import { isOwnAgent, type AgentOperator } from './own-agents.js'
 import { normalized } from './utils.js'
 import { mapConcurrently } from './audit-concurrency.js'
 import type { AuditCheckId } from './audit-checks.js'
@@ -300,6 +301,11 @@ function waitingSinceBlock(report: EpochReport): number {
   return Math.min(...blocks)
 }
 
+/** The agents whose operators `pendingConfirmations` needs. */
+export function waitingReportAgents(reports: ReadonlyMap<string, EpochReport>): bigint[] {
+  return [...new Set([...reports.values()].filter(isWaiting).map((report) => report.agentId))]
+}
+
 /** The blocks whose timestamps `pendingConfirmations` needs. */
 export function waitingReportBlocks(reports: ReadonlyMap<string, EpochReport>): number[] {
   const blocks = new Set<number>()
@@ -345,7 +351,7 @@ export interface PendingConfirmation {
   reporters: string[]
   /** Two auditors gave opposite opinions this epoch, so nobody else is asked. */
   disputed: boolean
-  /** The auditor whose turn it is; null when the report is disputed or every approved auditor has reported. */
+  /** The auditor whose turn it is; null when the report is disputed or every other approved auditor has reported or owns the seller. */
   confirmer: string | null
   /** True when `auditor` is to audit this seller now. */
   mine: boolean
@@ -359,6 +365,8 @@ export interface PendingConfirmation {
  * With `payoutByAuditor` (each auditor's payout address at the epoch), an auditor whose payout already reported is never
  * asked: the contract counts payouts, so its report would replace that one instead of confirming it. Auditors with one
  * payout share one slot per cycle; if its first key misses a turn, later cycles rotate to its next active sibling key.
+ * With `agentOperators`, an auditor is never asked about its own operator's seller (`isOwnAgent`): the contract would
+ * leave its result out.
  */
 export function pendingConfirmations(input: {
   reports: ReadonlyMap<string, EpochReport>
@@ -373,6 +381,8 @@ export function pendingConfirmations(input: {
   auditors: readonly string[]
   /** Checksummed auditor address to its payout address at the epoch; an auditor not in it is its own. */
   payoutByAuditor?: ReadonlyMap<string, string>
+  /** Who runs the agents of the waiting reports (`waitingReportAgents`); an agent not in it is nobody's own. */
+  agentOperators?: ReadonlyMap<bigint, AgentOperator>
   auditedModels: readonly string[]
   /** Models whose reports are considered; default `auditedModels`. */
   models?: readonly string[]
@@ -409,7 +419,10 @@ export function pendingConfirmations(input: {
       rotations.set(model, rotation)
     }
     const confirmer = disputed || twoOpinions ? null : confirmerOnTurn(
-      keysByPayout(rotation.filter((auditor) => !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor)), payoutOf),
+      keysByPayout(rotation.filter((auditor) => (
+        !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor)
+        && !isOwnAgent(input.agentOperators?.get(report.agentId), auditor, payoutOf(auditor))
+      )), payoutOf),
       input.blockTimestamps?.get(waitingSinceBlock(report)),
       input.now,
       input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS,

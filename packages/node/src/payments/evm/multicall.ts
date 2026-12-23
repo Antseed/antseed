@@ -19,7 +19,8 @@ function batchCapacityError(error: unknown): boolean {
   return /out of gas|gas required exceeds allowance|exceeds (?:the )?(?:block )?gas limit|(?:request|response|payload|batch)(?: size)? (?:is )?too large|(?:request|response|payload|batch) size (?:limit|exceeded)/i.test(message);
 }
 
-function contractRevert(error: unknown): boolean {
+/** Whether a call failed because the contract reverted. ethers gives a node's own error the same code, but no revert data. */
+export function contractRevert(error: unknown): boolean {
   return isError(error, 'CALL_EXCEPTION') && error.data !== null && error.data !== undefined;
 }
 

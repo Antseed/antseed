@@ -8,6 +8,7 @@ import { Command } from 'commander'
 import { computeKbfVerdict, createReferenceQueryProfile, queryProfileHash } from '@antseed/fingerprints'
 import type { PeerInfo } from '@antseed/node'
 import type { AuditEpochWindow } from '../../../verifier/audit-epoch.js'
+import { NODE_ERROR, UNKNOWN_AGENT } from '../../../verifier/own-agents.test-support.js'
 import type { RunOptions, VerifierRoundOutcome } from './run.js'
 
 /**
@@ -145,6 +146,10 @@ interface Scenario {
   kbfDetached?: boolean
   /** Seller agents whose service has a recorded DIFF, with the epoch it was recorded in (`serviceStatusByHash`). */
   recordedDiffs: Map<number, bigint>
+  /** Owner of each seller agent, or why its read failed; any other agent is unknown. */
+  agentOwners: Map<number, string | Error>
+  /** Payout address of an address, when it is not the address itself. */
+  payouts: Map<string, string>
   /** Whether the auditor registry lets the auditor act now (`canActAt`); counted in `approvalReads`. */
   approved: () => Promise<boolean>
   approvalReads: number
@@ -171,6 +176,8 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     assigned: false,
     clientAvailable: false,
     recordedDiffs: new Map(),
+    agentOwners: new Map(),
+    payouts: new Map(),
     approved: async () => true,
     approvalReads: 0,
     serviceAuditReads: 0,
@@ -215,8 +222,9 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
           scenario.approvalReads += 1
           return scenario.approved()
         },
-        payoutOfAt: async (auditor: string) => auditor,
+        payoutOfAt: async (auditor: string) => scenario.payouts.get(auditor) ?? auditor,
       },
+      agentOwners: async (ids: readonly bigint[]) => ids.map((id) => scenario.agentOwners.get(Number(id)) ?? UNKNOWN_AGENT),
       kbf: {
         requiredReports: async () => 2,
         deploymentBlock: 0,
@@ -1300,6 +1308,76 @@ test('a held seller is still audited to confirm another auditor\'s repeat DIFF; 
   await scenario.run({ confirm: true })
   assert.ok(scenario.log.includes('audited model-a aa'), scenario.log.join('\n'))
   assert.ok(!scenario.log.some((line) => line.endsWith('model-a bb')), scenario.log.join('\n'))
+}))
+
+/** Sellers aa to dd: agents 5 and 6 are this auditor's (its key's, its sibling key's), 7 another operator's, 8 has no known owner. */
+function withOwnSellers(scenario: Scenario): void {
+  const [payout, sibling, other] = ['8', '4', '9'].map((digit) => '0x' + digit.repeat(40)) as [string, string, string]
+  scenario.clientAvailable = true
+  scenario.payouts = new Map([[AUDITOR, payout], [sibling, payout]])
+  scenario.agentOwners = new Map([[5, AUDITOR], [6, sibling], [7, other]])
+  scenario.snapshots = [snapshot(['aa', 'bb', 'cc', 'dd'].map((byte, index) => (
+    { ...seller(byte.repeat(20), ['model-a']), onChainAgentId: 5 + index } as PeerInfo
+  )))]
+}
+
+test('a seller of this auditor\'s own operator is not audited or paid: the contract would leave its result out', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  withOwnSellers(scenario)
+  await scenario.run()
+  assert.deepEqual(scenario.log.filter((line) => line.startsWith('audited')).sort(), ['audited model-a cc', 'audited model-a dd'])
+  const window = await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a')
+  assert.deepEqual([...window!.sellers].sort(), ['cc'.repeat(20), 'dd'.repeat(20)], 'the window does not wait for them')
+}))
+
+test('a run whose only seller is the operator\'s own builds no questions, pays nobody and is no failure', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  withOwnSellers(scenario)
+  const outcome = await scenario.run({ peer: 'bb'.repeat(20) })
+  assert.deepEqual([scenario.log, outcome.left, outcome.failed ?? false], [[], 0, false])
+}))
+
+test('a confirmation on the operator\'s own seller is not audited either', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  withOwnSellers(scenario)
+  scenario.confirmations = [{ model: 'model-a', agentId: '6' }]
+  scenario.confirmationsWaitOnDiff = true
+  await scenario.run({ confirm: true })
+  assert.ok(!scenario.log.some((line) => line.endsWith('model-a bb')), scenario.log.join('\n'))
+}))
+
+test('one owner read that fails stops its model alone: nobody of it is paid, and the next try reads again', LANE_TIMEOUT, async () => {
+  for (const failure of [new Error('request timeout'), NODE_ERROR]) {
+    await withScenario(async (scenario) => {
+      withOwnSellers(scenario)
+      const sibling = scenario.agentOwners.get(6)!
+      scenario.agentOwners.set(6, failure)
+      scenario.snapshots = [{ ...scenario.snapshots[0]!, peers: [
+        ...scenario.snapshots[0]!.peers, { ...seller('ee'.repeat(20), ['model-b']), onChainAgentId: 7 } as PeerInfo,
+      ] }]
+      const outcome = await scenario.run()
+      assert.deepEqual(scenario.log.filter((line) => line.startsWith('audited')), ['audited model-b ee'], scenario.log.join('\n'))
+      assert.deepEqual([outcome.left, [...outcome.enrollmentFailures!.keys()], outcome.failed], [1, ['model-a'], false])
+      assert.match(outcome.enrollmentFailures!.get('model-a')!, /could not read whether model-a's sellers are this auditor's own \(could not read who owns agent 6: /)
+      // model-b is finished now, and that is not reported as nothing left.
+      const again = await scenario.run()
+      assert.deepEqual([again.left, [...again.enrollmentFailures!.keys()]], [1, ['model-a']])
+      scenario.log.length = 0
+      scenario.agentOwners.set(6, sibling)
+      await scenario.run()
+      assert.deepEqual(scenario.log.filter((line) => line.startsWith('audited')).sort(), ['audited model-a cc', 'audited model-a dd'])
+    })
+  }
+})
+
+test('when the payouts cannot be read, no seller is audited', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  withOwnSellers(scenario)
+  scenario.payouts.get = () => { throw new Error('rpc down') }
+  const unread = /could not read whether model-a's sellers are this auditor's own \(rpc down\), so they were not audited/
+  const outcome = await scenario.run()
+  assert.match(outcome.enrollmentFailures?.get('model-a') ?? '', unread)
+  assert.ok(!scenario.log.some((line) => line.includes('model-a')), scenario.log.join('\n'))
+  // With no other model there is nothing to run at all.
+  scenario.log.length = 0
+  await assert.rejects(scenario.run({ peer: 'aa'.repeat(20) }), unread)
+  assert.deepEqual(scenario.log, [])
 }))
 
 test('a seller is audited again two epochs after its DIFF, once the hold is over', LANE_TIMEOUT, () => withScenario(async (scenario) => {
