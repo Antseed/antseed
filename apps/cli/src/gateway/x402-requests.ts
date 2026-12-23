@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type http from 'node:http'
 import { readFileSync } from 'node:fs'
 import { z } from 'zod'
+import { ChainReadCache } from '../proxy/chain-read-cache.js'
 import { newRequestTag } from './accounting.js'
 import { errorMessage } from './errors.js'
 import { parseUsdToUsdc } from './money.js'
@@ -101,10 +102,7 @@ export class X402Requests {
   private readonly _pending = { check: 0, settle: 0 }
   private readonly _facilitator: X402Facilitator
   private readonly _request: ReturnType<typeof soldRequest>
-  private _extra?: Promise<FacilitatorExtra>
-  private _extraUntil = 0
-  /** The facilitator's last good answer. */
-  private _lastExtra?: FacilitatorExtra
+  private readonly _extras = new ChainReadCache({ now: () => Date.now() })
 
   constructor(readonly config: X402RequestsConfig, private readonly _store: GatewayStore) {
     this._facilitator = new X402Facilitator({ url: config.facilitator })
@@ -133,8 +131,7 @@ export class X402Requests {
   /** What has to be paid for a request. */
   async requirements({ priceUsdc }: Quote): Promise<PaymentRequirements<CantonExtra>> {
     const { network, payTo, token } = this.config
-    if (!this._extra || Date.now() >= this._extraUntil) this._extra = this._lookUpExtra()
-    const { feePayer, synchronizerId } = await this._extra
+    const { value: extra } = await this._extras.read(network, { ttlMs: 600_000, errorRetryMs: 1_000 }, () => this._lookUpExtra())
     return {
       scheme: 'exact',
       network,
@@ -142,7 +139,7 @@ export class X402Requests {
       asset: token.id,
       payTo,
       maxTimeoutSeconds: 60,
-      extra: { assetTransferMethod: 'transfer-factory', paymentFlow: 'upfront', feePayer, synchronizerId, instrumentId: token, executeBeforeSeconds: 120 },
+      extra: { assetTransferMethod: 'transfer-factory', paymentFlow: 'upfront', ...extra, instrumentId: token, executeBeforeSeconds: 120 },
     }
   }
 
@@ -219,21 +216,10 @@ export class X402Requests {
     return answer.success ? { ...answer, ...DUPLICATE } : answer
   }
 
-  /** One lookup for all requests, repeated after ten minutes, or a second after it failed. */
   private async _lookUpExtra(): Promise<FacilitatorExtra> {
-    this._extraUntil = Infinity
-    let keepMs = 1_000
-    try {
-      const { feePayer, synchronizerId } = await this._facilitator.supportedExtra(this.config.network)
-      if (typeof feePayer !== 'string' || typeof synchronizerId !== 'string') throw new Error('Facilitator /supported names no feePayer or synchronizerId')
-      keepMs = 600_000
-      return (this._lastExtra = { feePayer, synchronizerId })
-    } catch (error) {
-      if (this._lastExtra) return this._lastExtra
-      throw error
-    } finally {
-      this._extraUntil = Date.now() + keepMs
-    }
+    const { feePayer, synchronizerId } = await this._facilitator.supportedExtra(this.config.network)
+    if (typeof feePayer !== 'string' || typeof synchronizerId !== 'string') throw new Error('Facilitator /supported names no feePayer or synchronizerId')
+    return { feePayer, synchronizerId }
   }
 
   private async _limited<T>(step: 'check' | 'settle', call: () => Promise<T>): Promise<T> {
