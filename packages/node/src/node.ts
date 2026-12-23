@@ -498,7 +498,8 @@ export interface NodeConfig {
    * their age: a session it is serving, those of a buyer whose payment channel
    * is not known to have ended, and those from before the local payment
    * channel store. Needs that store (opened for this even when payments are
-   * off). `meteringRetention` tells how it is doing. Unset keeps everything.
+   * off). `meteringRetention` tells how it is doing. An integer of at least 1,
+   * or the constructor throws. Unset keeps everything.
    */
   meteringRetentionDays?: number;
   /** Optional per-buyer token limits per provider, tighter for buyers new to this seller. */
@@ -776,6 +777,10 @@ export class AntseedNode extends EventEmitter {
 
   constructor(config: NodeConfig) {
     super();
+    const retentionDays = config.meteringRetentionDays;
+    if (retentionDays !== undefined && !(Number.isInteger(retentionDays) && retentionDays >= 1)) {
+      throw new Error(`meteringRetentionDays must be an integer >= 1, got ${retentionDays}`);
+    }
     this._config = config;
     this.setBlockedBuyers(config.blockedBuyers ?? []);
   }
@@ -1253,7 +1258,7 @@ export class AntseedNode extends EventEmitter {
    */
   private _startMeteringRetention(dataDir: string): void {
     const retentionDays = this._config.meteringRetentionDays;
-    if (retentionDays === undefined || !(retentionDays > 0)) return;
+    if (retentionDays === undefined) return;
     if (!this._metering) {
       this._reportMeteringRetention({ reason: 'metering-store', error: 'metering.db could not be opened' });
       return;
@@ -1274,7 +1279,7 @@ export class AntseedNode extends EventEmitter {
       metering: this._metering,
       retentionDays,
       openChannelBuyers: () => channels.getUnresolvedPeerIds(CHANNEL_ROLE.SELLER),
-      liveSessionIds: () => this.getActiveSellerSessions().map((session) => session.sessionId),
+      liveSessionIds: () => this._sessionTracker?.getActiveSessionIds() ?? [],
       channelHistoryStart: () => channels.getHistoryStart(),
       onPass: (failure) => this._reportMeteringRetention(failure),
     });

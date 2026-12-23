@@ -443,6 +443,11 @@ export class MeteringStorage {
     return rows.map(rowToSession);
   }
 
+  /** Number of sessions started in a time range. */
+  countSessions(startMs: number, endMs: number): number {
+    return this.db.prepare('SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND started_at < ?').pluck().get(startMs, endMs) as number;
+  }
+
   /** Get session count and total cost for a time range. */
   getSessionSummary(startMs: number, endMs: number): {
     channelCount: number;
@@ -889,7 +894,10 @@ export class MeteringStorage {
       AND lower(s.buyer_peer_id) NOT IN (SELECT value FROM json_each(@keep))
       AND s.session_id NOT IN (SELECT value FROM json_each(@live))
       AND NOT EXISTS (SELECT 1 FROM metering_events e WHERE e.session_id = s.session_id AND e.timestamp >= @cutoff)
-      AND NOT EXISTS (SELECT 1 FROM usage_receipts r WHERE r.session_id = s.session_id AND r.timestamp >= @cutoff)`;
+      AND NOT EXISTS (
+        SELECT 1 FROM usage_receipts r LEFT JOIN receipt_verifications v ON v.receipt_id = r.receipt_id
+        WHERE r.session_id = s.session_id AND (r.timestamp >= @cutoff OR v.verified_at >= @cutoff)
+      )`;
     const deleteSessions = this._sessionDeleter(result);
     const deleteExpired = (sessions: string) => {
       const find = this.db.prepare(`SELECT s.session_id AS id, s.started_at AS startedAt FROM (${sessions}) s WHERE ${expired}`);
@@ -906,46 +914,36 @@ export class MeteringStorage {
       };
     };
 
-    const savedPage = this.db.prepare('SELECT rowid AS cursor, session_id AS id FROM sessions WHERE rowid > ? ORDER BY rowid LIMIT ?');
-    const sweeps = [{
-      start: 0 as number | string,
-      page: (after: number | string) => savedPage.all(after, limit) as Array<{ cursor: number | string; id: string }>,
-      deleteExpired: deleteExpired('SELECT * FROM sessions WHERE session_id IN (SELECT value FROM json_each(@ids))'),
-    }, ...['metering_events', 'usage_receipts'].map((table) => {
+    const savedSessions = 'SELECT * FROM sessions WHERE session_id IN (SELECT value FROM json_each(@ids))';
+    const unsavedSessions = (table: string) => `
+      SELECT session_id, buyer_peer_id, MIN(timestamp) AS started_at, NULL AS ended_at FROM ${table}
+      WHERE session_id IN (SELECT value FROM json_each(@ids) WHERE value NOT IN (SELECT session_id FROM sessions WHERE session_id = value))
+      GROUP BY session_id
+    `;
+    const sweeps = [
+      { table: 'sessions', prune: deleteExpired(savedSessions) },
+      { table: 'metering_events', prune: deleteExpired(unsavedSessions('metering_events')) },
+      { table: 'usage_receipts', prune: deleteExpired(unsavedSessions('usage_receipts')) },
+    ];
+    for (const { table, prune } of sweeps) {
       // Steps through the session index from one id to the next, whatever the number of records in each.
-      const nextId = this.db.prepare(`SELECT MIN(session_id) AS id FROM ${table} WHERE session_id > ?`);
-      return {
-        start: '' as number | string,
-        page: (after: number | string) => {
-          const ids: Array<{ cursor: string; id: string }> = [];
-          for (let last = after; ids.length < limit;) {
-            const { id } = nextId.get(last) as { id: string | null };
-            if (id === null) break;
-            ids.push({ cursor: id, id });
-            last = id;
-          }
-          return ids;
-        },
-        deleteExpired: deleteExpired(`
-          SELECT session_id, buyer_peer_id, MIN(timestamp) AS started_at, NULL AS ended_at FROM ${table}
-          WHERE session_id IN (SELECT value FROM json_each(@ids) WHERE value NOT IN (SELECT session_id FROM sessions WHERE session_id = value))
-          GROUP BY session_id
-        `),
-      };
-    })];
-    for (const sweep of sweeps) {
-      let after = sweep.start;
-      for (;;) {
-        const page = this.db.transaction(() => {
-          const rows = sweep.page(after);
-          if (rows.length > 0) sweep.deleteExpired(rows.map((row) => row.id));
-          return rows;
-        })();
+      const nextId = this.db.prepare(`SELECT MIN(session_id) FROM ${table} WHERE session_id > ?`).pluck();
+      const pruneBatch = this.db.transaction((after: string): string | null => {
+        const ids: string[] = [];
+        let id = nextId.get(after) as string | null;
+        while (id !== null) {
+          ids.push(id);
+          if (ids.length === limit) break;
+          id = nextId.get(id) as string | null;
+        }
+        if (ids.length > 0) prune(ids);
+        return id;
+      });
+      for (let last: string | null = ''; last !== null;) {
+        last = pruneBatch(last);
         await new Promise((resolve) => setImmediate(resolve));
         // The store may be closed from here on.
         if (options.signal?.aborted) return result;
-        if (page.length < limit) break;
-        after = page.at(-1)!.cursor;
       }
     }
     return result;

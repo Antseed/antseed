@@ -354,15 +354,15 @@ async function addSellerMetrics(samples: MetricSample[], baseLabels: Record<stri
       // One snapshot, so records pruned meanwhile are counted once: as records or as pruned totals.
       const { totals, sessionsLeft } = metering.readSnapshot(() => ({
         totals: advanceMeteringTotals(meteringPath, metering),
-        sessionsLeft: metering.getSessionSummary(0, Date.now() + DAY_MS).channelCount,
+        sessionsLeft: metering.countSessions(0, Date.now() + DAY_MS),
       }));
       const today = Math.floor(Date.now() / DAY_MS);
       const todayEvents = totals.eventDays.get(today);
-      const todaySessions = metering.getSessionSummary(dayStart, Date.now() + DAY_MS);
+      const todaySessions = metering.countSessions(dayStart, Date.now() + DAY_MS);
 
       addSample(samples, sellerLabels, { name: 'antseed_seller_metering_backfill_complete', help: 'Whether the exporter has read the whole metering ledger; metering totals are only reported once it has.', type: 'gauge', value: totals.caughtUp ? 1 : 0 });
       addSample(samples, sellerLabels, { name: 'antseed_seller_sessions_total', help: 'Seller metering session count.', type: 'counter', value: totals.pruned.sessions + sessionsLeft });
-      addSample(samples, sellerLabels, { name: 'antseed_seller_sessions_today', help: 'Seller metering session count since UTC day start.', type: 'gauge', value: todaySessions.channelCount });
+      addSample(samples, sellerLabels, { name: 'antseed_seller_sessions_today', help: 'Seller metering session count since UTC day start.', type: 'gauge', value: todaySessions });
       if (totals.caughtUp) {
         addSample(samples, sellerLabels, { name: 'antseed_seller_metering_requests_total', help: 'Seller metering event request count.', type: 'counter', value: totals.events.requests });
         addSample(samples, sellerLabels, { name: 'antseed_seller_metering_requests_today', help: 'Seller metering event request count since UTC day start.', type: 'gauge', value: todayEvents?.requests ?? 0 });

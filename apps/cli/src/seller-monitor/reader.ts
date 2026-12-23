@@ -163,12 +163,12 @@ const yieldToLoop = () => new Promise<void>((resolve) => setImmediate(resolve))
 /**
  * Per-UTC-day usage from metering.db. A busy seller's metering DB runs to
  * gigabytes, so only bounded day ranges are queried (indexed on timestamp),
- * finished days are kept for good, and today is re-read at most every
+ * finished days are kept until retention prunes the DB, and today is re-read at most every
  * `todayTtlMs`. The loop yields between queries so a host serving other
  * requests (the gateway) keeps answering.
  */
 export class SellerUsageReader {
-  private readonly _days = new Map<string, { entry: SellerUsageDay; readAt: number }>()
+  private readonly _days = new Map<string, { entry: SellerUsageDay; readAt: number; prunes: number }>()
   private readonly _channels = new Map<string, { at: number; value: Pick<SellerUsage, 'channels' | 'deliveredUsdc' | 'settledUsdc'> }>()
   private readonly _inFlight = new Map<string, Promise<SellerUsage>>()
 
@@ -191,15 +191,17 @@ export class SellerUsageReader {
     const meteringPath = join(dataDir, 'metering.db')
     const metering = existsSync(meteringPath) ? new MeteringStorage(meteringPath, { readonly: true }) : null
     try {
+      // Moves on whenever retention deletes records, which may be of any finished day.
+      const prunes = metering?.getPrunedTotals().revision ?? 0
       for (let index = days - 1; index >= 0; index -= 1) {
         const day = todayStart - index * DAY_MS
         const key = `${dataDir}:${day}`
         const cached = this._days.get(key)
         const today = day === todayStart
-        // A day read after it ended never changes; anything read earlier (today,
+        // A day read after it ended changes only when pruned; anything read earlier (today,
         // or yesterday last read before midnight) is re-read after the TTL.
         const final = cached && cached.readAt >= day + DAY_MS
-        if (cached && (final || (today && now - cached.readAt < this._todayTtlMs))) {
+        if (cached && cached.prunes === prunes && (final || (today && now - cached.readAt < this._todayTtlMs))) {
           series.push(cached.entry)
           continue
         }
@@ -214,7 +216,7 @@ export class SellerUsageReader {
           entry.revenueUsd = metering.getRevenueCents(day, end) / 100
           await yieldToLoop()
         }
-        this._days.set(key, { entry, readAt: now })
+        this._days.set(key, { entry, readAt: now, prunes })
         series.push(entry)
       }
     } finally {

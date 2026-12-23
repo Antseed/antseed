@@ -66,7 +66,7 @@ describe('MeteringStorage.pruneFinishedSessions', () => {
       keepBuyerPeerIds: () => options.keep ?? [],
       liveSessionIds: () => options.live ?? [],
       channelHistoryStartMs: options.channelHistoryStartMs ?? 0,
-      ...(options.batchSize ? { batchSize: options.batchSize } : {}),
+      ...(options.batchSize !== undefined ? { batchSize: options.batchSize } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     });
 
@@ -121,6 +121,17 @@ describe('MeteringStorage.pruneFinishedSessions', () => {
     expect(left(storage, 'unsaved-receipt-only').receipts).toBe(0);
     expect(left(storage, 'unsaved-live').events).toBe(1);
     expect(left(storage, 'unsaved-kept').events).toBe(1);
+  });
+
+  it('keeps an old session whose receipt was verified recently', async () => {
+    storage.upsertSession(session('disputed-session', 'buyer-disputed', OLD, OLD + 1_000));
+    storage.insertReceipt(receipt('disputed-receipt', 'disputed-session', 'buyer-disputed', OLD));
+    storage.insertVerification({
+      receiptId: 'disputed-receipt', signatureValid: true, buyerTokenEstimate: tokens, sellerTokenEstimate: tokens,
+      tokenDifference: 0, percentageDifference: 0, disputed: true, verifiedAt: RECENT,
+    });
+    expect(await prune()).toMatchObject({ sessionsDeleted: 0, receiptsDeleted: 0, verificationsDeleted: 0 });
+    expect(await prune({ olderThanMs: NOW })).toMatchObject({ sessionsDeleted: 1, receiptsDeleted: 1, verificationsDeleted: 1 });
   });
 
   it('keeps every session from before the known channel history, and says so', async () => {
@@ -259,6 +270,12 @@ describe('AntseedNode metering retention', () => {
     stop?.();
     storage.close();
     rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('takes whole days only, as the CLI does', () => {
+    for (const meteringRetentionDays of [0, 0.25, 1.5, -1, NaN]) {
+      expect(() => new AntseedNode({ role: 'seller', meteringRetentionDays })).toThrow('meteringRetentionDays must be an integer >= 1');
+    }
   });
 
   /** Start retention on a node with `storage`, and wait for its first pass. */

@@ -3,6 +3,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { MeteringStorage } from '@antseed/node/metering'
 import { writeSellerFixture } from './fixture.js'
 import { readSellerEventViews, readSellerStatus, resolveSellerDataDir, runningSellerTeeMode, SELLER_STALE_MS, SellerUsageReader } from './reader.js'
 
@@ -88,6 +89,22 @@ test('a day last read before midnight is read once more, then kept', async () =>
   assert.equal(next.days[0]!.requests, 2, 'the completed day gets its final totals')
   writeSellerFixture(dir, { requests: [{ at: today + 7_200_000, sessionId: 's3', tokens: 10, costCents: 1 }] })
   assert.equal((await reader.usage(dir, 2, today + DAY + 120_000)).days[0]!.requests, 2, 'read after it ended, it is final')
+})
+
+test('a finished day is read again once retention has pruned it', async () => {
+  const dir = tempDir()
+  const today = 20_000 * DAY
+  writeSellerFixture(dir, { state: { updatedAt: today }, requests: [
+    { at: today - 2 * DAY + 10, sessionId: 's1', tokens: 100, costCents: 5 },
+    { at: today - DAY + 10, sessionId: 's2', tokens: 10, costCents: 1 },
+  ] })
+  const reader = new SellerUsageReader(60_000)
+  const requests = async (at: number) => (await reader.usage(dir, 3, at)).days.map((day) => day.requests)
+  assert.deepEqual(await requests(today + 5_000), [1, 1, 0])
+  const seller = new MeteringStorage(join(dir, 'metering.db'))
+  await seller.pruneFinishedSessions({ olderThanMs: today - DAY, keepBuyerPeerIds: () => [], liveSessionIds: () => [], channelHistoryStartMs: 0 })
+  seller.close()
+  assert.deepEqual(await requests(today + 6_000), [0, 1, 0])
 })
 
 test('cached days older than the longest series are dropped', async () => {

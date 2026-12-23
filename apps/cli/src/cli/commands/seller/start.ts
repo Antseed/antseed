@@ -1239,7 +1239,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         }
         if (meteringRetentionDays !== undefined) {
           let working = false
-          // A pass ends once a day, so a warning repeats at most daily; success is said once.
+          // Warn on each failed pass (daily at most); say the first success and any recovery, not the ones after.
           const report = (status: MeteringRetentionStatus | null) => {
             if (!status || status.state === 'pending' || (status.state === 'ok' && working)) return
             working = status.state === 'ok'
