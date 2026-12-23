@@ -33,7 +33,7 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { root, readPackage, readDesktopVersion, publishablePackages } from './publishable-packages.mjs';
+import { DESKTOP_MANIFEST, root, readPackage, readDesktopVersion, publishablePackages } from './publishable-packages.mjs';
 import { waitForNpm } from './npm-registry.mjs';
 
 const args = process.argv.slice(2);
@@ -96,7 +96,7 @@ function closing(lines, pulls, thanks) {
 if (desktop) {
   const version = readDesktopVersion();
   const cliVersion = readPackage('apps/cli').version;
-  const pulls = mergedPulls(previousBump('apps/desktop/package.json'));
+  const pulls = mergedPulls(previousBump(DESKTOP_MANIFEST));
   // Only pull requests that changed the desktop app: the CLI release thanked the rest.
   const touchedDesktop = (pull) => git('diff', '--name-only', `${pull.commit}^1`, pull.commit, '--', 'apps/desktop') !== '';
   const lines = [

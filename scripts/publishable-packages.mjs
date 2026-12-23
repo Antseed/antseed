@@ -21,9 +21,11 @@ export function readPackage(dir) {
   return { dir, name: manifest.name, version: manifest.version, dependencies: manifest.dependencies ?? {} };
 }
 
+export const DESKTOP_MANIFEST = 'apps/desktop/package.json';
+
 /** The desktop app's version. The app is private, so readPackage skips it. */
 export function readDesktopVersion() {
-  return JSON.parse(readFileSync(join(root, 'apps/desktop/package.json'), 'utf8')).version;
+  return JSON.parse(readFileSync(join(root, DESKTOP_MANIFEST), 'utf8')).version;
 }
 
 /** Every publishable package: { dir, name, version, dependencies }. */
