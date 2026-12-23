@@ -63,6 +63,7 @@ function paymentManager(reserveMax: bigint) {
     getAcceptedCumulative: () => spent,
     getCumulativeSpend: () => spent,
     getEffectiveReserveMax: () => reserveMax,
+    getReserveMax: () => reserveMax,
     isChannelBlocked: () => false,
     beginBillableRequest: () => {},
     endBillableRequest: () => {},

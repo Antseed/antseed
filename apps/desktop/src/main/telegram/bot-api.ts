@@ -3,6 +3,8 @@
 // bridge needs. No SDK dependency: every call is POST
 // https://api.telegram.org/bot<token>/<method> with a JSON body.
 
+import { parseFenceHeader } from './markdown.js';
+
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
 
 /** Long-poll wait passed to getUpdates (seconds). */
@@ -210,7 +212,26 @@ export function createTelegramBotClient(token: string): TelegramBotClient {
   };
 }
 
-/** Telegram messages cap at 4096 chars; split on line boundaries when possible. */
+/** The code fence still open at the end of `text`, or null when every fence in it is closed. */
+function openCodeFence(text: string): { index: number; lang: string; hasCode: boolean } | null {
+  const pieces = text.split('```');
+  if (pieces.length % 2 === 1) return null;
+  const block = pieces.at(-1)!;
+  const { newline, lang } = parseFenceHeader(block);
+  return {
+    index: text.length - block.length - 3,
+    // The tag is repeated in every message the block spans, so a very long one is left out.
+    lang: lang.length <= 32 ? lang : '',
+    hasCode: newline >= 0 && block.slice(newline).trim().length > 0,
+  };
+}
+
+/**
+ * Telegram messages cap at 4096 chars; split on line boundaries when possible.
+ * A code block that spans a split is opened again in the next message, so each
+ * message formats on its own. Whitespace inside the block is kept, except the
+ * newline the split replaces.
+ */
 export function splitTelegramMessage(text: string, limit = 4096): string[] {
   const trimmed = text.trim();
   if (trimmed.length === 0) return [];
@@ -220,9 +241,28 @@ export function splitTelegramMessage(text: string, limit = 4096): string[] {
   while (rest.length > limit) {
     let cut = rest.lastIndexOf('\n', limit);
     if (cut < limit / 2) cut = rest.lastIndexOf(' ', limit);
-    if (cut < limit / 2) cut = limit;
-    parts.push(rest.slice(0, cut).trimEnd());
-    rest = rest.slice(cut).trimStart();
+    if (cut < limit / 2) {
+      cut = limit;
+      // Never cut between the two halves of a surrogate pair (an emoji).
+      if (/^[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(rest.slice(cut - 1, cut + 1))) cut -= 1;
+    }
+    let fence = openCodeFence(rest.slice(0, cut));
+    if (fence && !fence.hasCode && fence.index > 0) {
+      // The block would only just open here: move all of it to the next message.
+      cut = fence.index;
+      fence = null;
+    }
+    const part = rest.slice(0, cut);
+    rest = rest.slice(cut);
+    if (!fence) {
+      parts.push(part.trimEnd());
+      rest = rest.trimStart();
+      continue;
+    }
+    parts.push(part);
+    const closing = /^\s*```/.exec(rest);
+    // With only the closing fence left, the block ends here.
+    rest = closing ? rest.slice(closing[0].length).trimStart() : `\`\`\`${fence.lang}\n${rest.replace(/^\n/, '')}`;
   }
   if (rest.length > 0) parts.push(rest);
   return parts;

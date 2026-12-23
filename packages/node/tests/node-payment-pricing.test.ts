@@ -60,6 +60,11 @@ describe('completed-request seller payments', () => {
     expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n);
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '1000', inputTokens: '0', outputTokens: '0', billingUsage: { version: 1, units: { completed_requests: '1' } } }));
   });
+  it('sends the reserve ceiling, not the stored accepted amount, as the NeedAuth deposit', async () => {
+    const harness = setup({ getReserveMax: () => 5_000_000n });
+    expect((await harness.send()).statusCode).toBe(200);
+    expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ deposit: '5000000' }));
+  });
   it('serves the routing model list for free through the provider, under the authenticated buyer id', async () => {
     const harness = setup();
     const headers = { ...routingHeaders, 'X-Antseed-Buyer-Peer-Id': 'f'.repeat(40), 'X-Antseed-Free-Tier-Delegations': 'delegations' };
