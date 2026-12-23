@@ -7,6 +7,7 @@ import {
   CORRELATION_WINDOW_MS,
   HEARTBEAT_MS,
   SUSPEND_JUMP_MS,
+  type AttributionInput,
 } from './peer-attribution.js'
 
 const A = 'a'.repeat(40)
@@ -14,8 +15,13 @@ const B = 'b'.repeat(40)
 const C = 'c'.repeat(40)
 const D = 'd'.repeat(40)
 
-function fail(tracker: PeerAttributionTracker, peerId: string, now: number) {
-  return tracker.classify({ peerId, reasonEscalates: true, fault: 'unknown', now })
+function fail(
+  tracker: PeerAttributionTracker,
+  peerId: string,
+  now: number,
+  fault: AttributionInput['fault'] = 'unknown',
+) {
+  return tracker.classify({ peerId, reasonEscalates: true, fault, now })
 }
 
 test('a failure never escalates without a prior success anywhere', () => {
@@ -62,7 +68,7 @@ test('sellers that answer with an error are not read as a buyer-side outage', ()
   tracker.recordSuccess('peer-z', 1_000)
   for (const [index, peerId] of ['peer-a', 'peer-b', 'peer-c'].entries()) {
     assert.deepEqual(
-      tracker.classify({ peerId, reasonEscalates: true, fault: 'peer', now: 2_000 + index }),
+      fail(tracker, peerId, 2_000 + index, 'peer'),
       { verdict: { escalate: true }, rollbackPeerIds: [] },
     )
   }
@@ -79,12 +85,15 @@ test('a seller answering with an error does not renew a buyer-side outage', () =
   assert.equal(suppressedUntil, start + 2_000 + CORRELATION_SUPPRESSION_MS)
 
   tracker.recordSuccess('peer-z', start + 30_000)
-  const answered = tracker.classify({ peerId: D, reasonEscalates: true, fault: 'peer', now: start + 55_000 })
-  assert.deepEqual(answered.rollbackPeerIds, [])
+  const answered = fail(tracker, D, start + 55_000, 'peer')
+  assert.deepEqual(answered, {
+    verdict: { escalate: false, suppressedBy: 'correlated-failure' },
+    rollbackPeerIds: [],
+  })
   assert.equal(tracker.snapshot(start + 55_000).suppressedUntil, suppressedUntil)
   assert.equal(tracker.isBuyerHealthy(start + 65_000), true)
   assert.deepEqual(
-    tracker.classify({ peerId: D, reasonEscalates: true, fault: 'peer', now: start + 65_000 }).verdict,
+    fail(tracker, D, start + 65_000, 'peer').verdict,
     { escalate: true },
   )
 })
@@ -92,8 +101,8 @@ test('a seller answering with an error does not renew a buyer-side outage', () =
 test('two sellers answering with an error and one timing out are not a buyer-side outage', () => {
   const tracker = new PeerAttributionTracker()
   tracker.recordSuccess(D, 1_000_000)
-  tracker.classify({ peerId: A, reasonEscalates: true, fault: 'peer', now: 1_001_000 })
-  tracker.classify({ peerId: B, reasonEscalates: true, fault: 'peer', now: 1_002_000 })
+  fail(tracker, A, 1_001_000, 'peer')
+  fail(tracker, B, 1_002_000, 'peer')
   assert.deepEqual(
     tracker.classify({ peerId: C, reasonEscalates: true, now: 1_003_000 }),
     { verdict: { escalate: true }, rollbackPeerIds: [] },
@@ -181,7 +190,7 @@ test('a seller error caused by the sleep is rolled back too', () => {
   // The machine sleeps halfway through an upload. The seller answers 408 after
   // two minutes, and that answer is read on wake, before the next heartbeat.
   const wake = 1_000_000 + 10 * 60_000
-  tracker.classify({ peerId: A, reasonEscalates: true, fault: 'peer', now: wake })
+  fail(tracker, A, wake, 'peer')
   assert.deepEqual(tracker.onHeartbeat(wake + 1_000), { rollbackPeerIds: [A] })
 })
 
