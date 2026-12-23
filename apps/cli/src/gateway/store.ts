@@ -749,12 +749,6 @@ export class GatewayStore {
     return row ? { ...row, receipt: row.receipt && JSON.parse(row.receipt) } : null
   }
 
-  /** The same without the receipt. */
-  requestPaymentState(id: string): Omit<RequestPaymentRecord, 'receipt'> | null {
-    const row = this._stmt('SELECT payer, tries_left AS triesLeft FROM request_payments WHERE id = ?').get(id)
-    return (row as { payer: string; triesLeft: number } | undefined) ?? null
-  }
-
   addRequestPayment(id: string, payer: string, triesLeft: number): void {
     this._stmt('INSERT INTO request_payments (id, payer, tries_left) VALUES (?, ?, ?)').run(id, payer, triesLeft)
   }

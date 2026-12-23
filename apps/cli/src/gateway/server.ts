@@ -1,9 +1,8 @@
 import { timingSafeEqual } from 'node:crypto'
-import { once } from 'node:events'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { isStreamError, nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
-import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_FAULT_ATTRIBUTION_HEADER, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
+import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
+import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
@@ -11,7 +10,6 @@ import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-u
 import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
 import { probeBuyerCapability } from './buyer-capability-probe.js'
-import { buyerFetch } from './buyer-control.js'
 import { withDeadlineFallback } from './deadline.js'
 import { errorMessage } from './errors.js'
 import { isClientCredentialHeader } from '../proxy/credential-headers.js'
@@ -41,11 +39,10 @@ import {
   type X402Asset,
   type X402Facilitator,
 } from './x402.js'
-import { MAX_TRIES, type Quote, type RequestPayment, type X402Requests } from './x402-requests.js'
+import type { X402Requests } from './x402-requests.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
-import { SseStreamTracker } from '../proxy/response-quality.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
@@ -63,6 +60,8 @@ const VIDEO_JOBS_HELD_MESSAGE = 'This seller is not starting new videos for this
  * loopback only. Stripped from everything forwarded to the buyer.
  */
 export const GATEWAY_INTERNAL_KEY_HEADER = 'x-antseed-gateway-key'
+/** Sent with it by `X402Requests`: the tag of the request that it sells. */
+export const GATEWAY_SALE_HEADER = 'x-antseed-gateway-sale'
 
 /** How long an out-of-credits 402 waits for the buyer's live wallet address before leaving it out. */
 const OUT_OF_CREDITS_ADDRESS_TIMEOUT_MS = 1_000
@@ -86,20 +85,8 @@ const HOP_BY_HOP = new Set([
  * accounting, so the two must never disagree about it.
  */
 const MAX_BODY_BYTES = 64 * 1024 * 1024
-/** The path sold to clients without an API key (see x402-requests.ts). */
-const CHAT_COMPLETIONS_PATH = '/v1/chat/completions'
 /** A payment on Canton is a header of up to 16 KiB, which is Node's default limit for all headers together. */
 const MAX_SOLD_HEADER_BYTES = 32 * 1024
-/** A longer response is no answer to a sold request, whose output is limited. */
-const MAX_SOLD_ANSWER_BYTES = 4 * 1024 * 1024
-/** Requests of one payer that can hold room without an answer. With more, one payment could keep everybody else out. */
-const MAX_UNANSWERED_PER_PAYER = 4
-/** How long a model is not sold after the buyer had no credits for the first seller of a request that was paid. */
-const OUT_OF_CREDITS_PAUSE_MS = 60_000
-/** Told to a client without an API key when its request cannot be served: the reason is not its business. */
-const SOLD_OUT = { error: { message: 'Sold out for now. Send the request again later, with the same PAYMENT-SIGNATURE.', type: 'api_error', code: 'sold_out' } }
-/** Told to it when its request failed or has no whole answer, also at the end of a stream. */
-const REQUEST_FAILED = { error: { message: `The request failed. Send it again, with the same PAYMENT-SIGNATURE, which buys up to ${MAX_TRIES} tries.`, type: 'api_error', code: 'request_failed' } }
 /** How much of a failed response is read for its error code and message. */
 const MAX_ERROR_BODY_BYTES = 16 * 1024
 const MAX_ERROR_MESSAGE_CHARS = 500
@@ -130,6 +117,8 @@ const TOPUP_PATH = '/v1/key/topup'
 const KEY_REWARDS_PATH = '/v1/key/rewards'
 const KEY_SAVINGS_PATH = '/v1/key/savings'
 const MODELS_PATH = '/v1/models'
+/** Sold to clients without an API key, too (see x402-requests.ts). */
+export const CHAT_COMPLETIONS_PATH = '/v1/chat/completions'
 /** `GET /v1/models/<id>`: one model of the catalog, logged and policed as `/v1/models`. */
 const MODEL_DETAIL_PREFIX = `${MODELS_PATH}/`
 
@@ -201,8 +190,6 @@ interface ForwardedRequest {
   buyerAgent?: http.Agent
   /** Identifies a retry of this request (`streamFingerprint`); null when its stream is not kept for one. */
   resumeKey: string | null
-  /** What a client without an API key bought it with; null for a request with a key. */
-  payment: RequestPayment | null
 }
 
 /** A buyer wallet's deposits, as decimal USDC strings. */
@@ -315,8 +302,6 @@ export class GatewayServer {
   private _retentionTimer: ReturnType<typeof setInterval> | null = null
   private _backfilling: Promise<void> | null = null
   private _pruning: Promise<number> | null = null
-  /** By model. */
-  private readonly _outOfCreditsUntil = new Map<string, number>()
   private readonly _exporter: OtlpExporter
 
   constructor(private readonly _options: GatewayServerOptions) {
@@ -469,19 +454,13 @@ export class GatewayServer {
       sendError(res, 404, 'invalid_request_error', 'not_found', 'Not found')
       return
     }
-    const requestKey = this._requestKey(req)
+    const sales = this._options.x402Requests
     // A request that names no API key can be bought; one with a wrong key is still refused.
-    const sales = !req.headers.authorization && !requestKey && route.prefix === CHAT_COMPLETIONS_PATH ? this._options.x402Requests : null
-    if (sales) await this._sell(req, res, route, sales)
-    else await this._serve(req, res, route, requestKey)
-  }
-
-  /** Serves a request under `apiKey`, if its settings allow that. `payment`: what a client without an API key bought it with. */
-  private async _serve(req: http.IncomingMessage, res: http.ServerResponse, route: CanonicalRoute, apiKey: ApiKeyRecord | null, payment: RequestPayment | null = null): Promise<void> {
-    const method = req.method ?? 'GET'
-    const path = req.url ?? '/'
-    const sold = payment !== null
-    const authenticated = this._authenticate(res, `${method} ${path}`, apiKey, sold)
+    if (sales && route.prefix === CHAT_COMPLETIONS_PATH && !req.headers.authorization && !req.headers[GATEWAY_INTERNAL_KEY_HEADER]) {
+      await sales.sell(req, res, { ...this._options, port: this._port })
+      return
+    }
+    const authenticated = this._authenticate(req, res, `${method} ${path}`)
     if (!authenticated) return
     const { key, context } = authenticated
 
@@ -498,13 +477,13 @@ export class GatewayServer {
       return
     }
 
-    let body = payment ? payment.body : await readBody(req)
+    let body = await readBody(req)
     if (!body) return sendBodyTooLarge(res)
     const contentType = req.headers['content-type']
-    let parsed = payment ? null : parseJsonBody(body, contentType)
+    let parsed = parseJsonBody(body, contentType)
     // What the buyer routes by (`service ?? model`), so the allow list and
     // the request log see the model that is actually bought.
-    let model = payment ? payment.model : effectiveRequestModel(parsed, body, contentType)
+    let model = effectiveRequestModel(parsed, body, contentType)
 
     // `model: "@preset/<slug>"` runs the workspace's (or org's) preset.
     const slug = presetSlug(model)
@@ -531,8 +510,7 @@ export class GatewayServer {
       this._options.accounting.videoCommitmentsReady()
     }
     const committedVideoRetrieve = video?.action === 'retrieve' && videoJob !== undefined && this._options.accounting.hasCommittedVideo(key.id, videoJob)
-    const requested = requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined)
-    const policy = this._routingPolicy(res, route, key, context, preset, model, { requested, committedVideoRetrieve, sold })
+    const policy = this._routingPolicy(res, route, key, context, preset, model, requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined), committedVideoRetrieve)
     if (!policy.allowed) return
     // Only the key that created a video job may retrieve it: its delivery is charged to the key that downloads it.
     if (video?.action === 'retrieve' && !this._ownsVideoJob(key, videoJob, video.resourceId)) {
@@ -542,7 +520,7 @@ export class GatewayServer {
     // A client that lost its connection mid-stream sends the same request again: replay the
     // retained answer before probing the buyer or running admission, since replay starts no new work.
     const streamResume = this._options.streamResume ?? null
-    const resumeKey = streamResume && route.paid && !video && !sold && method === 'POST'
+    const resumeKey = streamResume && route.paid && !video && method === 'POST'
       ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers), body)
       : null
     const resumed = resumeKey ? streamResume!.claim(resumeKey) : null
@@ -564,31 +542,38 @@ export class GatewayServer {
       if (bound === 'client-closed') return
       buyerAgent = bound
       if (!buyerAgent && (policy.explicitFreeOnly || !route.paid)) {
-        this._sendFreeOnlyUpgradeRequired(res, sold)
+        this._sendFreeOnlyUpgradeRequired(res)
         return
       }
     }
     let handedOff = false
     try {
+      // Set by `sales.sell`, which sends each request here twice.
+      const saleTag = this._internalCaller(req) ? firstHeader(req.headers[GATEWAY_SALE_HEADER]) : ''
+      const sale = sales && saleTag ? sales.get(saleTag) : null
       const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
       const needsBudgetAdmission = route.paid && !skipBudgetAdmission
-      const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}), payment })
+      const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}), ...(sale ? { saleTag } : {}) })
       if (!admission) return
       if (needsFreeOnlyBuyer && !buyerAgent) {
         // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
         // forwarding stale free-only headers to a buyer that has not proven it enforces them.
         this._options.accounting.cancelAdmission(admission.tag)
-        this._sendFreeOnlyUpgradeRequired(res, sold)
+        this._sendFreeOnlyUpgradeRequired(res)
         return
       }
-      const { tag } = admission
+      const tag = sale?.tag ?? admission.tag
+      if (sales && sale && !sale.reserved) {
+        await sales.reserve(res, sale, policy.policy, this._options)
+        return
+      }
 
       const request: ForwardedRequest = {
         tag,
         key,
         method,
         path,
-        buyerPath: payment ? route.prefix : route.path,
+        buyerPath: route.path,
         requestPath: route.prefix,
         model: model ? model.slice(0, 200) : null,
         endUser: extractEndUser(parsed, firstHeader(req.headers[END_USER_HEADER]) || undefined),
@@ -601,9 +586,9 @@ export class GatewayServer {
         remainingUsdc: admission.remainingUsdc,
         ...(buyerAgent ? { buyerAgent } : {}),
         resumeKey,
-        payment,
       }
       try {
+        if (sales && sale) sales.countTry(sale)
         this._options.store.startRequest({
           tag,
           keyId: key.id,
@@ -630,36 +615,27 @@ export class GatewayServer {
     }
   }
 
-  /** `key` when it is active, and who it is accounted to; answers 401 itself otherwise, or 503 when it is the key of sold requests. */
-  private _authenticate(res: http.ServerResponse, requestLine: string, key: ApiKeyRecord | null, sold: boolean): { key: ApiKeyRecord; context: KeyContext } | null {
+  /** The request's active API key and who it is accounted to; answers 401 itself otherwise. */
+  private _authenticate(req: http.IncomingMessage, res: http.ServerResponse, requestLine: string): { key: ApiKeyRecord; context: KeyContext } | null {
     const store = this._options.store
-    const refuse = (code: string, message: string): null => {
-      if (sold) return this._soldOut(res, message)
-      sendUnauthorized(res, code, message)
-      return null
-    }
+    const key = this._requestKey(req)
     if (!key || key.status !== 'active') {
       this._log(`gateway rejected authentication: ${requestLine}`)
-      return key ? refuse('key_revoked', 'API key has been revoked') : refuse('invalid_api_key', 'Invalid API key')
+      if (key) sendUnauthorized(res, 'key_revoked', 'API key has been revoked')
+      else sendUnauthorized(res, 'invalid_api_key', 'Invalid API key')
+      return null
     }
-    if (key.expiresAt !== null && key.expiresAt <= Date.now()) return refuse('key_expired', 'API key has expired')
+    if (key.expiresAt !== null && key.expiresAt <= Date.now()) {
+      sendUnauthorized(res, 'key_expired', 'API key has expired')
+      return null
+    }
     // Loaded once and shared by policy resolution and budget admission.
     const member = key.ownerMemberId ? store.getMember(key.ownerMemberId) : null
-    if (member?.status === 'disabled') return refuse('key_revoked', 'API key has been revoked')
+    if (member?.status === 'disabled') {
+      sendUnauthorized(res, 'key_revoked', 'API key has been revoked')
+      return null
+    }
     return { key, context: { member, workspace: store.getWorkspace(key.workspaceId) } }
-  }
-
-  /** Answers with an error, or with `sold_out` to a client without an API key. */
-  private _refuse(res: http.ServerResponse, sold: boolean, status: number, type: string, code: string, message: string): void {
-    if (sold) this._soldOut(res, message)
-    else sendError(res, status, type, code, message)
-  }
-
-  /** Why requests cannot be sold now is for the operator to know, not for a client without an API key. */
-  private _soldOut(res: http.ServerResponse, reason: string): null {
-    this._log(`gateway cannot sell a request: ${reason}`)
-    sendJson(res, 503, SOLD_OUT)
-    return null
   }
 
   /**
@@ -686,7 +662,7 @@ export class GatewayServer {
   }
 
   /** Whether the buyer reports spend, refreshing the feed once; answers 503 itself when it does not. */
-  private async _spendFeedReporting(res: http.ServerResponse, sold: boolean): Promise<boolean> {
+  private async _spendFeedReporting(res: http.ServerResponse): Promise<boolean> {
     if (this._options.spendFeedState() === 'reporting') return true
     await this._options.refreshSpendFeed()
     let state = this._options.spendFeedState()
@@ -699,7 +675,7 @@ export class GatewayServer {
     }
     if (res.destroyed) return false
     if (state === 'reporting') return true
-    this._refuse(res, sold, 503, 'api_error', 'spend_tracking_unavailable', SPEND_FEED_UNAVAILABLE_MESSAGES[state])
+    sendError(res, 503, 'api_error', 'spend_tracking_unavailable', SPEND_FEED_UNAVAILABLE_MESSAGES[state])
     return false
   }
 
@@ -717,7 +693,8 @@ export class GatewayServer {
     context: KeyContext,
     preset: PresetRecord | null,
     model: string | null,
-    { requested = null, committedVideoRetrieve = false, sold = false }: { requested?: RoutingPolicy | null; committedVideoRetrieve?: boolean; sold?: boolean } = {},
+    requested: RoutingPolicy | null = null,
+    committedVideoRetrieve = false,
   ): { allowed: false } | { allowed: true; headers: Record<string, string>; policy: RoutingPolicy; explicitFreeOnly: boolean; hasZeroBudget: boolean } {
     const resolved = resolvePolicy(this._options.store, { key, preset, member: context.member, workspace: context.workspace }).policy
     // The request's own requirements only narrow its key's.
@@ -735,7 +712,7 @@ export class GatewayServer {
       policy = narrowPolicy(policy, FREE_ONLY_PRICE_CAPS)
     }
     if ((route.paid || model) && !policyAllowsModel(policy, model)) {
-      this._refuse(res, sold, 403, 'permission_error', 'model_not_allowed', model
+      sendError(res, 403, 'permission_error', 'model_not_allowed', model
         ? `Model "${model}" is not allowed for this API key`
         : 'This API key may only use specific models; name one in the request')
       return { allowed: false }
@@ -745,11 +722,11 @@ export class GatewayServer {
     const controlSecret = this._options.controlSecret ?? null
     const sellersRestricted = restrictsSellers(routed)
     if (!controlSecret && sellersRestricted) {
-      this._refuse(res, sold, 503, 'api_error', 'routing_policy_unavailable', 'This API key has a routing policy the gateway cannot pass to the buyer')
+      sendError(res, 503, 'api_error', 'routing_policy_unavailable', 'This API key has a routing policy the gateway cannot pass to the buyer')
       return { allowed: false }
     }
     if (route.paid && sellersRestricted && this._options.buyerPolicyUnsupported?.()) {
-      this._refuse(res, sold, 503, 'api_error', 'buyer_policy_unsupported', "The buyer does not apply this API key's routing policy; upgrade it or check the gateway control secret")
+      sendError(res, 503, 'api_error', 'buyer_policy_unsupported', "The buyer does not apply this API key's routing policy; upgrade it or check the gateway control secret")
       return { allowed: false }
     }
     if (!controlSecret) return { allowed: true, headers: {}, policy, explicitFreeOnly, hasZeroBudget }
@@ -766,42 +743,38 @@ export class GatewayServer {
     }
   }
 
-  /** The request's tag; a request needing budget admission runs preflight and checks its caps first (when one is spent, 402 is answered here, or 503 to a client that pays per request). */
-  private async _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, options: AdmitOptions): Promise<{ tag: string; remainingUsdc: number | null } | null> {
-    const sold = Boolean(options.payment)
-    // A sold request always holds something: that is how the requests of its payer are counted.
-    if (!needsBudgetAdmission && !sold) return { tag: newRequestTag(), remainingUsdc: null }
-    const capped = needsBudgetAdmission && this._options.accounting.hasBudgets(key, context)
+  /** The request's tag; a request needing budget admission runs preflight and checks its caps first (402 answered here when one is spent). */
+  private async _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, video: AdmitOptions): Promise<{ tag: string; remainingUsdc: number | null } | null> {
+    if (!needsBudgetAdmission) return { tag: newRequestTag(), remainingUsdc: null }
+    const capped = this._options.accounting.hasBudgets(key, context)
     // Caps are only as good as the spend that reaches the ledger, so a key
     // with caps fails closed while its buyer is not reporting spend.
     if (capped) {
-      if (!await this._spendFeedReporting(res, sold)) return null
+      if (!await this._spendFeedReporting(res)) return null
       // Caps count accepted video jobs; refuse rather than admit against commitments that could be lost.
       if (!this._options.accounting.videoCommitmentsReady()) {
-        this._refuse(res, sold, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
+        sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
         return null
       }
       // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
-      if (options.videoCreate && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
+      if (video.videoCreate && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
         sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
         return null
       }
     }
-    const admission = this._options.accounting.admit(key, context, { ...options, free: !needsBudgetAdmission })
+    const admission = this._options.accounting.admit(key, context, video)
     if (admission.ok) return { tag: admission.tag, remainingUsdc: admission.remainingUsdc }
     if (admission.breach === null) {
       if (admission.reason === 'video_pricing') {
         res.setHeader('retry-after', '5')
-        this._refuse(res, sold, 429, 'rate_limit_error', 'video_pricing_in_progress', 'A video started on this spend limit is still being priced and holds the room it may cost. Retry in a few seconds.')
+        sendError(res, 429, 'rate_limit_error', 'video_pricing_in_progress', 'A video started on this spend limit is still being priced and holds the room it may cost. Retry in a few seconds.')
       } else {
         sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
       }
       return null
     }
     this._log(`gateway spend limit reached: key=${key.id} level=${admission.breach.level ?? 'key'} period=${admission.breach.period}`)
-    // To a client without an API key a 402 means to pay.
-    if (sold) this._soldOut(res, 'a spend limit has too little left')
-    else sendJson(res, 402, { error: spendLimitError(admission.breach) })
+    sendJson(res, 402, { error: spendLimitError(admission.breach) })
     this._options.alerts?.limitRefused(key, admission.breach)
     return null
   }
@@ -815,18 +788,6 @@ export class GatewayServer {
       return false
     }
     return this._options.buyerHasCapability(capability)
-  }
-
-  /** Whether the buyer knows a seller now that it could send a chat completion for `model` to. */
-  private async _buyerHasSeller(model: string, policy: RoutingPolicy): Promise<boolean> {
-    const { buyerPort, controlSecret } = this._options
-    const query = new URLSearchParams({ model, protocol: 'openai-chat-completions' })
-    const response = await buyerFetch({ buyerPort, secret: controlSecret ?? '' }, `/_antseed/route-preview?${query}`, { policy })
-    if (!response.ok) throw new Error(`the buyer answered a route preview with ${response.status}`)
-    const { protocol, candidates } = await response.json() as { protocol?: string | null; candidates: Array<{ eligible: boolean }> }
-    // An older buyer ignores the protocol: its candidates may only answer requests of other APIs.
-    if (protocol !== query.get('protocol')) throw new Error('the buyer is too old to say who answers chat completions: update it')
-    return candidates.some(({ eligible }) => eligible)
   }
 
   /** Binds one live keep-alive connection to a buyer advertising `capability`, tied to `res`'s lifecycle. */
@@ -856,8 +817,8 @@ export class GatewayServer {
     return agent
   }
 
-  private _sendFreeOnlyUpgradeRequired(res: http.ServerResponse, sold: boolean): void {
-    this._refuse(res, sold, 503, 'api_error', 'buyer_upgrade_required',
+  private _sendFreeOnlyUpgradeRequired(res: http.ServerResponse): void {
+    sendError(res, 503, 'api_error', 'buyer_upgrade_required',
       'Free-only routing policies require an updated Antseed buyer that enforces free-only routing.')
   }
 
@@ -1011,8 +972,6 @@ export class GatewayServer {
       finish = (status: number, buyerRequestId: string | null, acceptanceStatus: number = status): void => {
         if (finished) return
         finished = true
-        // A client that left (499) has used its payment if the buyer has its request.
-        if (request.payment?.state === 'sent' && status >= 400 && status !== 499) request.payment.state = 'failed'
         const finishedAt = Date.now()
         const latencyMs = reportedLatency ?? finishedAt - startedAt
         const responseContent = observability.logContent ? truncateContent(Buffer.concat(responseChunks)) : null
@@ -1066,15 +1025,11 @@ export class GatewayServer {
         })
       }
 
-      // Without an API key a client is told less than the log, which has it under this tag.
-      if (request.payment) res.setHeader('x-antseed-gateway-tag', tag)
-      // Of a sold request only the body is checked, so its client's headers stay here.
-      const clientHeaders = request.payment ? { 'content-type': 'application/json' } : req.headers
-      const headers: http.OutgoingHttpHeaders = { ...forwardedHeaders(clientHeaders), ...request.policyHeaders }
+      const headers: http.OutgoingHttpHeaders = { ...forwardedHeaders(req.headers), ...request.policyHeaders }
       headers.host = `127.0.0.1:${buyerPort}`
       headers.connection = 'close'
       headers['content-length'] = String(body.length)
-      headers['x-antseed-system-proxy-source'] = tunnelRequestSource(clientHeaders)
+      headers['x-antseed-system-proxy-source'] = tunnelRequestSource(req.headers)
       headers[SPEND_ATTRIBUTION_HEADER] = tag
       // The buyer prices the video and refuses one that costs more than the key has left.
       if (request.video?.action === 'create' && request.remainingUsdc !== null) {
@@ -1095,7 +1050,6 @@ export class GatewayServer {
       const send = (): void => {
         retryTimer = null
         onUpstreamResponseError = null
-        if (request.payment) request.payment.state = 'sent'
         upstream = http.request({
           hostname: '127.0.0.1',
           port: buyerPort,
@@ -1104,11 +1058,7 @@ export class GatewayServer {
           headers,
           ...(request.buyerAgent ? { agent: request.buyerAgent } : {}),
         }, (upstreamRes) => {
-          const upstreamStatus = upstreamRes.statusCode ?? 502
-          // A sold request is paid for: a 402 here is about the gateway's credits, not its client's.
-          const status = request.payment && upstreamStatus === 402 ? 503 : upstreamStatus
-          // A client can leave as soon as it has read the error.
-          if (request.payment && status >= 400) request.payment.state = 'failed'
+          const status = upstreamRes.statusCode ?? 502
           const buyerRequestId = firstHeader(upstreamRes.headers['x-antseed-request-id']) || null
           sellerPeerId = firstHeader(upstreamRes.headers['x-antseed-peer-id']).slice(0, 200) || null
           servedModel = firstHeader(upstreamRes.headers['x-antseed-service']).slice(0, 200) || null
@@ -1139,8 +1089,6 @@ export class GatewayServer {
           else if (request.model !== null && !contentType.startsWith('video/') && !contentType.startsWith('audio/')) usageReader = readUsage(upstreamRes, (message) => this._log(message))
           const responseHeaders: http.OutgoingHttpHeaders = {}
           for (const [name, value] of Object.entries(upstreamRes.headers)) {
-            // Which seller answered, and at what cost, is not the business of a client without an API key.
-            if (request.payment && name.startsWith('x-antseed-')) continue
             if (!HOP_BY_HOP.has(name.toLowerCase()) && value !== undefined) responseHeaders[name] = value
           }
           responseHeaders.connection = 'close'
@@ -1171,8 +1119,7 @@ export class GatewayServer {
             if (resumable) resumable.fail()
             else if (!res.headersSent) {
               if (!res.destroyed && !res.writableEnded) {
-                if (request.payment) sendJson(res, 502, REQUEST_FAILED)
-                else sendError(res, 502, 'api_error', 'upstream_stream_interrupted', message)
+                sendError(res, 502, 'api_error', 'upstream_stream_interrupted', message)
               }
             } else if (!res.destroyed && !res.writableEnded) {
               upstreamRes.unpipe(res)
@@ -1194,15 +1141,6 @@ export class GatewayServer {
               res.end(answer.body)
               finish!(answer.status, buyerRequestId)
             })
-            return
-          }
-          if (request.payment) {
-            const finishSold = (error: RequestError | null): void => {
-              gatewayError = error
-              finish!(error ? 502 : status, buyerRequestId, status)
-            }
-            const end = this._forwardSoldResponse(upstreamRes, res, { key, payment: request.payment, status, headers: responseHeaders, errorChunks, routeSelection, finish: finishSold })
-            upstreamRes.once('end', () => { if (!upstreamInterrupted) end() })
             return
           }
           // The buyer's out-of-credits answer names the desktop app and the CLI; here the funds are the workspace's.
@@ -1308,7 +1246,6 @@ export class GatewayServer {
           // Refused: the buyer never saw the request and is restarting, so it is safe to send again.
           const refused = (error as NodeJS.ErrnoException).code === 'ECONNREFUSED'
           if (refused) {
-            if (request.payment) request.payment.state = 'untried'
             if (refusedSince === null) {
               refusedSince = Date.now()
               this._log(`gateway holding request until the buyer is back: key=${key.id}`)
@@ -1326,8 +1263,7 @@ export class GatewayServer {
           // Never accepted, so never signed for: no spend can follow.
           if (refused) this._options.accounting.release(tag)
           if (!res.headersSent) {
-            if (request.payment) sendJson(res, 502, REQUEST_FAILED)
-            else sendError(res, 502, 'api_error', 'buyer_unavailable', 'Antseed buyer proxy is unavailable')
+            sendError(res, 502, 'api_error', 'buyer_unavailable', 'Antseed buyer proxy is unavailable')
           } else {
             res.destroy()
           }
@@ -1364,7 +1300,6 @@ export class GatewayServer {
           upstream.destroy()
         }
       })
-      if (request.payment) this._options.x402Requests!.countTry(request.payment)
       sentToBuyer = true
       send()
     } catch (error) {
@@ -1382,168 +1317,6 @@ export class GatewayServer {
       if (!sentToBuyer) this._options.accounting.release(tag)
       if (!res.headersSent) sendError(res, 500, 'api_error', 'internal_error', 'Gateway error')
       else res.destroy()
-    }
-  }
-
-  /**
-   * Answers a sold request with the buyer's response. Its client must not take a part of an answer, or an error with
-   * status 200, for what it paid for. So the gateway ends the answer itself, with the function that this returns, once
-   * the response has ended.
-   */
-  private _forwardSoldResponse(response: http.IncomingMessage, res: http.ServerResponse, { key, payment, status, headers, errorChunks, routeSelection, finish }: {
-    key: ApiKeyRecord
-    payment: RequestPayment
-    status: number
-    headers: http.OutgoingHttpHeaders
-    /** The body of an error, once the response has ended. */
-    errorChunks: Buffer[]
-    routeSelection: ServedSelection | null
-    /** Records the outcome. */
-    finish: (error: RequestError | null) => void
-  }): () => void {
-    if (status >= 400) {
-      return () => {
-        const body = Buffer.concat(errorChunks)
-        if (parseBuyerOutOfCredits(body)) {
-          this._options.alerts?.outOfCredits(key)
-          // A client can make the first seller refuse its request, and the next request may still be served by that one.
-          if (routeSelection?.attempt === 0) {
-            this._outOfCreditsUntil.set(payment.model, Date.now() + OUT_OF_CREDITS_PAUSE_MS)
-            payment.state = 'untried'
-          }
-        }
-        finish(null)
-        sendJson(res, status, soldRequestError(response, body))
-      }
-    }
-    const contentType = firstHeader(response.headers['content-type']).toLowerCase()
-    const events = contentType.startsWith('text/event-stream') ? new SseStreamTracker(contentType, isFailedAnswer) : null
-    if (events) {
-      delete headers['content-length']
-      res.writeHead(status, headers)
-    }
-    // The answer, or the end of a streamed one, waits here until its payment is recorded as used.
-    const rest: Buffer[] = []
-    let bytes = 0
-    response.on('data', (chunk: Buffer) => {
-      events?.feed(chunk)
-      // A client can leave as soon as it has read the error.
-      if (events?.failed) payment.state = 'failed'
-      if (!events || events.ending) {
-        bytes += chunk.length
-        if (bytes <= MAX_SOLD_ANSWER_BYTES) rest.push(chunk)
-      } else if (!res.write(chunk)) {
-        response.pause()
-        res.once('drain', () => response.resume())
-      }
-    })
-    return () => {
-      const body = Buffer.concat(rest)
-      const whole = bytes <= MAX_SOLD_ANSWER_BYTES && (events ? isWholeStream(events) : isWholeAnswer(body))
-      const error = soldAnswerError(response, whole) ?? this._finishSale(payment, true)
-      finish(error)
-      if (!error) {
-        if (!events) res.writeHead(status, { ...headers, 'content-length': String(body.length) })
-        res.end(body)
-      } else if (events) {
-        // An SDK reads the event. To others, the transfer has failed.
-        res.write(`\n\ndata: ${JSON.stringify(REQUEST_FAILED)}\n\n`, () => res.destroy())
-      } else {
-        sendJson(res, 502, REQUEST_FAILED)
-      }
-    }
-  }
-
-  /** Sells a chat completion to a client without an API key: once it is paid, it is served under the key of the sales. */
-  private async _sell(req: http.IncomingMessage, res: http.ServerResponse, route: CanonicalRoute, sales: X402Requests): Promise<void> {
-    const { keyId, maxInputBytes } = sales.config
-    // Its connection can close after the answer to a request before it, and nobody pays for what cannot be answered.
-    if (!res.socket) await once(res, 'socket')
-    const authenticated = this._authenticate(res, `${req.method} ${req.url}`, this._options.store.getKey(keyId), true)
-    if (!authenticated) return
-    const { key, context } = authenticated
-    const body = await readBody(req, maxInputBytes)
-    if (!body) return sendBodyTooLarge(res, maxInputBytes)
-    const quote = sales.quote(req.headers, parseJsonBody(body, req.headers['content-type']))
-    if ('refused' in quote) return sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
-    const policy = this._routingPolicy(res, route, key, context, null, quote.model, { sold: true })
-    if (!policy.allowed) return
-    let payment: RequestPayment | null = null
-    try {
-      payment = await this._takePayment(req, res, sales, quote, key, context, policy.policy)
-      // Settling can take minutes, so the key, its owner and its workspace are read again.
-      if (payment) await this._serve(req, res, route, this._options.store.getKey(keyId), payment)
-    } finally {
-      // Nothing can be charged for a request that the buyer did not get.
-      if (!payment || payment.state === 'untried') this._options.accounting.release(quote.tag)
-    }
-  }
-
-  /**
-   * The settled x402 payment of a sold request. Null when the client was answered instead: 402 asks for
-   * another payment, 503 means that this one cannot be taken now, or that its outcome is not known.
-   */
-  private async _takePayment(req: http.IncomingMessage, res: http.ServerResponse, sales: X402Requests, quote: Quote, key: ApiKeyRecord, context: KeyContext, policy: RoutingPolicy): Promise<RequestPayment | null> {
-    const freeOnly = isFreeOnlyPolicy(policy)
-    const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
-    // An SDK that tries again by itself would pay again: x402 libraries sign a new payment for every call.
-    if (signature) res.setHeader('x-should-retry', 'false')
-    try {
-      const payment = sales.payment(quote, signature)
-      const refuse = async (reason: string): Promise<null> => {
-        if (signature) this._log(`gateway refused an x402 payment: model=${quote.model} reason=${reason}`)
-        sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, await sales.requirements(quote), reason)
-        return null
-      }
-      const refusal = await sales.check(payment)
-      if (refusal !== null) return await refuse(refusal)
-      // Nobody pays while the buyer is away, or cannot serve the request.
-      if (!await this._spendFeedReporting(res, true)) return null
-      if (freeOnly && !await this._buyerSupports(FREE_ONLY_ROUTING_CAPABILITY)) {
-        this._sendFreeOnlyUpgradeRequired(res, true)
-        return null
-      }
-      if (Date.now() < (this._outOfCreditsUntil.get(quote.model) ?? 0)) return this._soldOut(res, 'the buyer is out of credits')
-      // Held before it is paid, or another request could take its room meanwhile, and its client would pay for nothing.
-      // It takes a checked payment to get here, and one payer can hold the room of four requests.
-      if (!await this._admit(res, !freeOnly, key, context, { payment })) return null
-      if (this._options.accounting.unansweredBefore(payment) >= MAX_UNANSWERED_PER_PAYER) return this._soldOut(res, `${payment.payer} has ${MAX_UNANSWERED_PER_PAYER} other requests without an answer`)
-      if (!await this._buyerHasSeller(quote.model, policy)) return this._soldOut(res, `the buyer knows no seller for ${quote.model} that the key allows`)
-      // A client that has left by now does not pay.
-      if (res.destroyed) return null
-      const settlement = await sales.settle(payment)
-      res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
-      if (!settlement.success) return await refuse(settlement.errorReason ?? 'unexpected_settle_error')
-      this._log(`gateway sold a request: tag=${payment.tag} model=${payment.model} payer=${payment.payer} tx=${settlement.transaction}`)
-      if (res.destroyed) {
-        this._finishSale(payment, false)
-        return null
-      }
-      res.once('close', () => {
-        // A client that leaves once the buyer has its request has used its payment: a seller may have been paid.
-        // When the request failed or this gateway stopped first, the payment buys another try, if it has one left.
-        this._finishSale(payment, payment.state === 'sent' && this._server !== null)
-      })
-      return payment
-    } catch (error) {
-      this._log(`gateway x402 payment: ${errorMessage(error)}`)
-      sendError(res, 503, 'api_error', 'payment_unavailable', 'The payment could not be settled now, or its outcome is not known. Send the request again, with the same PAYMENT-SIGNATURE if you sent one. Sign another payment only if this one has not left your wallet.')
-      return null
-    }
-  }
-
-  /**
-   * Records whether a payment is used: before its client gets the end of an answer, or else when the client is gone.
-   * Until then no other request can use it. Returns what went wrong, if anything.
-   */
-  private _finishSale(payment: RequestPayment, answered: boolean): RequestError | null {
-    try {
-      this._options.x402Requests!.finish(payment, answered)
-      return null
-    } catch (error) {
-      const message = `could not record the payment: ${errorMessage(error)}`
-      this._log(`gateway ${message}: tag=${payment.tag}`)
-      return { code: 'payment_not_recorded', message }
     }
   }
 
@@ -1817,12 +1590,12 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
   res.end(JSON.stringify(payload))
 }
 
-function sendError(res: http.ServerResponse, status: number, type: string, code: string, message: string): void {
+export function sendError(res: http.ServerResponse, status: number, type: string, code: string, message: string): void {
   sendJson(res, status, { error: { message, type, code } })
 }
 
 /** Asks for an x402 payment for `path`. */
-function sendPaymentRequired(req: http.IncomingMessage, res: http.ServerResponse, path: string, description: string, requirements: PaymentRequirements, error: string): void {
+export function sendPaymentRequired(req: http.IncomingMessage, res: http.ServerResponse, path: string, description: string, requirements: PaymentRequirements, error: string): void {
   const proto = firstHeader(req.headers['x-forwarded-proto']) || 'http'
   const resource = { url: `${proto}://${req.headers.host ?? 'localhost'}${path}`, description, mimeType: 'application/json' }
   const body: PaymentRequired = { x402Version: X402_VERSION, error, resource, accepts: [requirements] }
@@ -1835,8 +1608,8 @@ function sendUnauthorized(res: http.ServerResponse, code: string, message: strin
   sendError(res, 401, 'authentication_error', code, message)
 }
 
-/** The request body, or null once it exceeds `maxBytes` (the rest is drained, not kept). */
-async function readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Buffer | null> {
+/** A whole body, or null once it exceeds `maxBytes` (the rest is drained, not kept). */
+export async function readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Buffer | null> {
   if (Number(req.headers['content-length']) > maxBytes) {
     req.resume()
     return null
@@ -1850,13 +1623,12 @@ async function readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): P
   return size > maxBytes ? null : Buffer.concat(chunks)
 }
 
-function sendBodyTooLarge(res: http.ServerResponse, maxBytes?: number): void {
-  const limit = maxBytes ? `${maxBytes} bytes without an API key` : `${MAX_BODY_BYTES / 1024 / 1024} MiB`
-  sendError(res, 413, 'invalid_request_error', 'request_too_large', `Request bodies are limited to ${limit}`)
+function sendBodyTooLarge(res: http.ServerResponse): void {
+  sendError(res, 413, 'invalid_request_error', 'request_too_large', `Request bodies are limited to ${MAX_BODY_BYTES / 1024 / 1024} MiB`)
 }
 
 /** A JSON object body, or null (empty, not JSON, not an object). */
-function parseJsonBody(body: Buffer, contentType: string | undefined): Record<string, unknown> | null {
+export function parseJsonBody(body: Buffer, contentType: string | undefined): Record<string, unknown> | null {
   if (body.length === 0) return null
   if (contentType && !contentType.includes('json')) return null
   try {
@@ -1950,49 +1722,6 @@ function collectPrefix(stream: http.IncomingMessage, maxBytes: number): Buffer[]
   return chunks
 }
 
-/**
- * What the client of a failed sold request is told. It can change what a seller says is wrong with the request. Which
- * seller failed, or what the gateway pays at most, is for the log.
- */
-function soldRequestError(response: http.IncomingMessage, body: Buffer): object {
-  const status = response.statusCode ?? 502
-  if (status === 402) return SOLD_OUT
-  if (![400, 413, 422].includes(status) || response.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER] !== 'peer') return REQUEST_FAILED
-  const { code, message } = parseErrorBody(body, status)
-  // The buyer words some errors anew, for whoever picks its sellers.
-  const original = jsonObject(parseJsonBody(body, undefined)?.['error'])?.['peer_message']
-  const reason = typeof original === 'string' ? original.slice(0, MAX_ERROR_MESSAGE_CHARS) : message
-  return reason ? { error: { message: reason, type: 'invalid_request_error', code } } : REQUEST_FAILED
-}
-
-/** What is wrong with the answer to a sold request, if anything: a stream that the buyer did not translate has no error trailer. */
-function soldAnswerError(response: http.IncomingMessage, whole: boolean): RequestError | null {
-  return readStreamErrorTrailer(response) ?? (whole ? null : { code: 'upstream_stream_interrupted', message: 'The seller sent no whole answer' })
-}
-
-/** An empty answer is whole, here and below: a seller was paid for it, and any prompt can ask for one. */
-function isWholeStream(events: SseStreamTracker): boolean {
-  const { hasError, streamState, hasAnswer, finishReason } = events.finish()
-  // If it does not say why it ended, it has to hold an answer: it could be an error in a format that is not known.
-  return !hasError && (finishReason === 'unknown' ? streamState === 'answered' && hasAnswer : streamState !== 'unfinished')
-}
-
-/** A provider can fail with status 200. */
-function isWholeAnswer(body: Buffer): boolean {
-  const answer = parseJsonBody(body, undefined)
-  return answer !== null && choicesOf(answer).length > 0 && !isFailedAnswer(answer)
-}
-
-function choicesOf(answer: Record<string, unknown>): Array<Record<string, unknown>> {
-  return Array.isArray(answer['choices']) ? answer['choices'].map(jsonObject).filter((choice) => choice !== null) : []
-}
-
-/** Whether a chat answer, or an event of a streamed one, reports a failure, in any of the ways that providers have for it. */
-function isFailedAnswer(answer: Record<string, unknown>): boolean {
-  return isStreamError(answer) || Boolean(answer['error']) || answer['object'] === 'error'
-    || choicesOf(answer).some((choice) => choice['error'] || choice['finish_reason'] === 'error')
-}
-
 /** Feeds a successful model response to a usage reader as it streams; a reader error only stops reading. */
 function readUsage(stream: http.IncomingMessage, log: (message: string) => void): ResponseUsageReader {
   const reader = new ResponseUsageReader(firstHeader(stream.headers['content-type']))
@@ -2063,10 +1792,10 @@ const STRIPPED_HEADERS = new Set([
   EXCLUDE_VIDEO_MODELS_HEADER,
   GATEWAY_CONTROL_HEADER,
   GATEWAY_INTERNAL_KEY_HEADER,
+  GATEWAY_SALE_HEADER,
   END_USER_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
-  PAYMENT_SIGNATURE_HEADER,
   // Proxy-internal hooks for the local verifier; a key holder must not choose them.
   'x-antseed-request-id',
   'x-antseed-capture-response-auth-preimages',
@@ -2135,7 +1864,7 @@ function isLoopback(address: string | undefined): boolean {
   return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
 }
 
-function firstHeader(value: string | string[] | undefined): string {
+export function firstHeader(value: string | string[] | undefined): string {
   return Array.isArray(value) ? value[0] ?? '' : value ?? ''
 }
 

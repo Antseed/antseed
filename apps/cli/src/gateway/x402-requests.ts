@@ -1,24 +1,36 @@
 import { createHash } from 'node:crypto'
-import type http from 'node:http'
 import { readFileSync } from 'node:fs'
+import * as http from 'node:http'
+import { ANTSEED_FAULT_ATTRIBUTION_HEADER } from '@antseed/node'
 import { z } from 'zod'
+import type { RoutePreviewCandidate } from '../proxy/buyer-proxy.js'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
+import { GATEWAY_CONTROL_HEADER, type RoutingPolicy } from '../routing-policy/policy.js'
 import { newRequestTag } from './accounting.js'
+import { buyerJson, defaultBuyerClient, type BuyerClient } from './console-api/handlers/network-buyer.js'
 import { errorMessage } from './errors.js'
 import { parseUsdToUsdc } from './money.js'
-import type { GatewayStore } from './store.js'
-import { X402Facilitator, decodeHeaderJson, type PaymentPayload, type PaymentRequirements, type SettlementResponse } from './x402.js'
+import { END_USER_HEADER } from './request-shaping.js'
+import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, GATEWAY_SALE_HEADER, firstHeader, parseErrorBody, parseJsonBody, readBody, sendError, sendPaymentRequired, type GatewayServerOptions } from './server.js'
+import type { GatewayStore, RequestPaymentRecord } from './store.js'
+import { PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER, X402Facilitator, decodeHeaderJson, encodeHeaderJson, type PaymentPayload, type PaymentRequirements, type SettlementResponse } from './x402.js'
 
 /** Canton tokens have 10 decimals, USD amounts here 6. */
 const CANTON_UNITS_PER_USDC_UNIT = 10_000
-/** Payments checked at once, and settled at once: requests that are not paid yet must not pile up, nor keep out one that passed the check. */
-const MAX_PENDING = 32
+/** Requests with a payment at once: clients without an API key must not pile up. */
+const MAX_SALES = 100
+/** How many of them can be one payer's: each holds room under the spend limits before its payment has settled. */
+const MAX_SALES_PER_PAYER = 4
 /** How often one payment can send a request to the buyer: a seller may be paid each time, even if the client gets no answer. */
-export const MAX_TRIES = 5
+const MAX_TRIES = 5
+/** A longer response is no answer to a sold request, whose output is limited. */
+const MAX_ANSWER_BYTES = 4 * 1024 * 1024
+/** Told to a client that gets no answer; the log says why. */
+const REQUEST_FAILED = `The request can't be answered now. Send it again, with the same PAYMENT-SIGNATURE if it had one: a payment buys up to ${MAX_TRIES} tries. Sign a new one only if your wallet was not charged.`
 /** The answer of a facilitator that remembers settling the payment before. */
 const ALREADY_SETTLED = 'invalid_exact_canton_payment_already_settled'
 /** The refusal of a payment whose ledger transaction has bought an answer, or all its tries. */
-const DUPLICATE = { success: false, errorReason: 'duplicate_settlement' }
+const DUPLICATE = 'duplicate_settlement'
 
 const party = z.string().regex(/^\S+::\S+$/, 'Not a Canton party ID')
 const ConfigSchema = z.strictObject({
@@ -54,14 +66,12 @@ function soldRequest({ prices, maxOutputTokens }: X402RequestsConfig) {
     max_tokens: z.int().positive().max(maxOutputTokens),
     temperature: z.number().min(0).max(2).optional(),
     top_p: z.number().min(0).max(1).optional(),
-    stream: z.boolean().optional(),
+    stream: z.literal(false).optional(),
   })
 }
 
 /** What a request costs, and its body as a seller gets it. */
-export interface Quote {
-  /** What the request holds its room and is logged under. */
-  tag: string
+interface Quote {
   model: string
   priceUsdc: number
   body: Buffer
@@ -77,41 +87,126 @@ type CantonExtra = FacilitatorExtra & {
   executeBeforeSeconds: number
 }
 
-/** The payment a request came with, if any, and what it has to pay. */
-export interface RequestPayment extends Quote {
-  id: string
-  /** Who signed it, once it is checked. */
+/** A request that came with a payment, while the gateway works on it. */
+interface Sale extends Quote {
+  /** What the request holds its room under the spend limits and is logged under. */
+  tag: string
+  payment: PaymentPayload<unknown>
+  paymentId: string
+  /** Who signed the payment, once it is checked. */
   payer: string
-  signature: string
-  /** How often it can still send its request to the buyer, this time included. */
-  triesLeft: number
-  /** `untried`: no seller can be paid for this time. `sent`: the buyer has its request. `failed`: it had it, and gave no whole answer. */
-  state: 'untried' | 'sent' | 'failed'
-  /** Whether the client is still owed an answer: the buyer does not have its request yet, or it failed. */
-  readonly owed: boolean
+  /** What the store knew of the payment when the request came; null for a new one. */
+  stored: RequestPaymentRecord | null
+  /** Whether the gateway would serve the request: it has its room, and the buyer knows a seller for it. */
+  reserved: boolean
+  /** Whether the request goes to the buyer: a seller can be paid for it from then on. */
+  sent: boolean
 }
+
+/** The gateway that sells: its options, and the port that it listens on. */
+type Gateway = GatewayServerOptions & { port: number }
+
+/** The gateway's own answer to a sold request. */
+interface GatewayAnswer { status: number; headers: http.IncomingHttpHeaders; body: Buffer }
 
 /**
  * Chat completions sold to clients without an API key, paid with x402 on Canton: the `exact`
  * scheme in its `upfront` flow, settled before the request goes to a seller.
  * See https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_canton.md
+ *
+ * `sell` sends each request to the gateway's own API as the key of the sales (see GATEWAY_INTERNAL_KEY_HEADER), so it
+ * is checked, routed, accounted and logged like any other of that key. It does so twice: before the payment settles, to
+ * learn whether the request would be served and to hold its room (`reserve` answers that), and then for the answer.
  */
 export class X402Requests {
-  /** Payments being settled, or whose request is being answered: two requests never share one. */
-  private readonly _inUse = new Set<string>()
-  private readonly _pending = { check: 0, settle: 0 }
+  /** By tag. */
+  private readonly _sales = new Map<string, Sale>()
   private readonly _facilitator: X402Facilitator
   private readonly _request: ReturnType<typeof soldRequest>
-  private readonly _extras = new ChainReadCache({ now: () => Date.now() })
+  private readonly _extras = new ChainReadCache()
 
-  constructor(readonly config: X402RequestsConfig, private readonly _store: GatewayStore) {
-    this._facilitator = new X402Facilitator({ url: config.facilitator })
-    this._request = soldRequest(config)
+  constructor(private readonly _config: X402RequestsConfig, private readonly _store: GatewayStore) {
+    this._facilitator = new X402Facilitator({ url: _config.facilitator })
+    this._request = soldRequest(_config)
+  }
+
+  /** Answers a chat completion request of a client without an API key. */
+  async sell(req: http.IncomingMessage, res: http.ServerResponse, gateway: Gateway): Promise<void> {
+    const { maxInputBytes } = this._config
+    const body = await readBody(req, maxInputBytes)
+    if (!body) return sendError(res, 413, 'invalid_request_error', 'request_too_large', `Requests without an API key are limited to ${maxInputBytes} bytes`)
+    const quote = this._quote(req.headers, parseJsonBody(body, req.headers['content-type']))
+    if ('refused' in quote) return sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
+    const askToPay = async (reason: string): Promise<void> => {
+      sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, await this._requirements(quote), reason)
+    }
+    const left = new AbortController()
+    res.once('close', () => left.abort())
+    let sale: Sale | null = null
+    try {
+      const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
+      const payment = decodeHeaderJson<PaymentPayload<unknown>>(signature)
+      if (!payment) return await askToPay(signature ? 'invalid_payload' : 'PAYMENT-SIGNATURE header is required')
+      // An SDK that tries again by itself would pay again: x402 libraries sign a new payment for every call.
+      res.setHeader('x-should-retry', 'false')
+      sale = this._start(quote, payment)
+      const refusal = await this._check(sale)
+      if (refusal) return await askToPay(refusal)
+      // Not aborted when the client leaves: room taken for it after `_end` would stay held.
+      const reservation = await this._askGateway(sale, gateway)
+      if (reservation.status !== 204) throw failureOf(reservation)
+      // A client that has left does not pay.
+      if (left.signal.aborted) return
+      const settlement = await this._settle(sale)
+      res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
+      if (!settlement.success) return await askToPay(settlement.errorReason ?? 'unexpected_settle_error')
+      gateway.onLog?.(`gateway sold a request: tag=${sale.tag} payer=${sale.payer} tx=${settlement.transaction}`)
+      const answer = await this._askGateway(sale, gateway, left.signal)
+      const { status, headers } = answer
+      // Recorded before it is sent: nobody who has an answer can get another one.
+      if (status === 200) this._store.setRequestPaymentTries(sale.paymentId, 0)
+      // What a seller says is wrong with the request is for its client to change; other failures are the operator's to know.
+      else if (![400, 413, 422].includes(status) || headers[ANTSEED_FAULT_ATTRIBUTION_HEADER] !== 'peer') throw failureOf(answer)
+      res.writeHead(status, { 'content-type': headers['content-type'] ?? 'application/json' }).end(answer.body)
+    } catch (error) {
+      gateway.onLog?.(`gateway did not answer a sold request: ${sale ? `tag=${sale.tag} payer=${sale.payer} ` : ''}${errorMessage(error).replace(/\s+/g, ' ')}`)
+      sendError(res, 503, 'api_error', 'request_failed', REQUEST_FAILED)
+    } finally {
+      if (sale) this._end(sale, gateway)
+    }
+  }
+
+  /** The sale with this tag. Throws once it has ended: nothing is bought for a client that has left. */
+  get(tag: string): Sale {
+    const sale = this._sales.get(tag)
+    if (!sale) throw new Error('the client of a sold request has left')
+    return sale
+  }
+
+  /** Answers `sell` for a request that has its room: 204, or why it can't be served. */
+  async reserve(res: http.ServerResponse, sale: Sale, policy: RoutingPolicy, gateway: GatewayServerOptions): Promise<void> {
+    try {
+      const buyer = defaultBuyerClient({ buyerPort: gateway.buyerPort, controlSecret: gateway.controlSecret ?? '' })
+      const sellers = await this._sellersFor(sale.model, policy, buyer)
+      if (sellers.length === 0) throw new Error(`the buyer knows no seller for ${sale.model} that the key allows`)
+      sale.reserved = true
+      res.writeHead(204).end()
+    } catch (error) {
+      sendError(res, 503, 'api_error', 'request_not_sold', errorMessage(error))
+    }
+  }
+
+  /** Counts a try before the buyer gets the request, so that it counts even if the gateway does not live to see the answer. */
+  countTry(sale: Sale): void {
+    // The client may have left since.
+    this.get(sale.tag)
+    this._store.setRequestPaymentTries(sale.paymentId, (sale.stored?.triesLeft ?? MAX_TRIES) - 1)
+    sale.sent = true
   }
 
   /** The price of a request, or why it is not sold. */
-  quote(headers: http.IncomingHttpHeaders, body: unknown): Quote | { refused: string } {
-    // These can pick the seller, and a client's own seller could charge the gateway more than the price.
+  private _quote(headers: http.IncomingHttpHeaders, body: unknown): Quote | { refused: string } {
+    // These would have no effect: a sold request goes on without its client's headers.
     const header = Object.keys(headers).find((name) => name.startsWith('x-antseed-'))
     if (header) return { refused: `${header} needs an API key` }
     const { data, error } = this._request.safeParse(body)
@@ -119,18 +214,13 @@ export class X402Requests {
     // A seller gets what was checked, not the client's bytes: parsers disagree about a field that is there twice.
     const sold = Buffer.from(JSON.stringify(data))
     // Bytes that are not UTF-8 have become longer.
-    if (sold.length > this.config.maxInputBytes) return { refused: `The request is longer than ${this.config.maxInputBytes} bytes in UTF-8` }
-    return { tag: newRequestTag(), model: data.model, priceUsdc: this.config.prices[data.model]!, body: sold }
-  }
-
-  payment(quote: Quote, signature: string): RequestPayment {
-    const id = createHash('sha256').update(`${quote.priceUsdc} ${signature}`).digest('hex')
-    return { ...quote, id, payer: '', signature, triesLeft: MAX_TRIES, state: 'untried', get owed() { return this.state !== 'sent' } }
+    if (sold.length > this._config.maxInputBytes) return { refused: `The request is longer than ${this._config.maxInputBytes} bytes in UTF-8` }
+    return { model: data.model, priceUsdc: this._config.prices[data.model]!, body: sold }
   }
 
   /** What has to be paid for a request. */
-  async requirements({ priceUsdc }: Quote): Promise<PaymentRequirements<CantonExtra>> {
-    const { network, payTo, token } = this.config
+  private async _requirements({ priceUsdc }: Quote): Promise<PaymentRequirements<CantonExtra>> {
+    const { network, payTo, token } = this._config
     const { value: extra } = await this._extras.read(network, { ttlMs: 600_000, errorRetryMs: 1_000 }, () => this._lookUpExtra())
     return {
       scheme: 'exact',
@@ -143,92 +233,102 @@ export class X402Requests {
     }
   }
 
-  /** What is wrong with a payment, or null when it can be settled; its payer is known then. */
-  async check(payment: RequestPayment): Promise<string | null> {
-    if (!payment.signature) return 'PAYMENT-SIGNATURE header is required'
-    // It passed before it was sent to be settled, and by now it may have settled or expired.
-    const known = this._store.requestPaymentState(payment.id)
-    if (known) {
-      payment.payer = known.payer
-      return known.triesLeft > 0 ? null : DUPLICATE.errorReason
-    }
-    const payload = decodeHeaderJson<PaymentPayload<unknown>>(payment.signature)
-    if (!payload) return 'invalid_payload'
-    const requirements = await this.requirements(payment)
-    const { isValid, invalidReason, payer } = await this._limited('check', () => this._facilitator.verifyOrThrow(payload, requirements))
-    if (!isValid) return invalidReason ?? 'invalid_payload'
-    // Without it, one payer could hold the room of everyone else.
-    if (!payer) throw new Error('Facilitator /verify names no payer')
-    payment.payer = payer
-    return null
-  }
-
-  /**
-   * Settles a payment that passed the check, and keeps it for one request, until `finish`.
-   * Throws when its outcome is not known: the client may have paid.
-   */
-  async settle(payment: RequestPayment): Promise<SettlementResponse> {
-    if (this._inUse.has(payment.id)) throw new Error('the payment is in use')
-    this._inUse.add(payment.id)
-    let settled = false
-    try {
-      const settlement = await this._settle(payment)
-      settled = settlement.success
-      return settlement
-    } finally {
-      if (!settled) this._inUse.delete(payment.id)
-    }
-  }
-
-  /** Counts a try before the buyer gets its request, so that it counts even if the gateway does not live to see the answer. */
-  countTry({ id, triesLeft }: RequestPayment): void {
-    this._store.setRequestPaymentTries(id, triesLeft - 1)
-  }
-
-  /** Ends the use of a settled payment, once. One whose request was not answered can buy the tries that are left, also after a restart. */
-  finish({ id, triesLeft, state }: RequestPayment, answered: boolean): void {
-    if (!this._inUse.has(id)) return
-    this._store.setRequestPaymentTries(id, answered ? 0 : state === 'untried' ? triesLeft : triesLeft - 1)
-    this._inUse.delete(id)
-  }
-
-  private async _settle(payment: RequestPayment): Promise<SettlementResponse> {
-    const { id, payer, signature } = payment
-    const known = this._store.requestPayment(id)
-    if (known?.receipt) {
-      payment.triesLeft = known.triesLeft
-      return known.triesLeft > 0 ? known.receipt : { ...known.receipt, ...DUPLICATE }
-    }
-    const requirements = await this.requirements(payment)
-    const answer = await this._limited('settle', () => {
-      if (!known) this._store.addRequestPayment(id, payer, MAX_TRIES)
-      return this._facilitator.settleOrThrow(decodeHeaderJson<PaymentPayload<unknown>>(signature)!, requirements)
-    })
-    // `known`: this gateway sent the payment before, and the facilitator's answer got lost.
-    if (answer.success || (known && answer.transaction && answer.errorReason === ALREADY_SETTLED)) {
-      const receipt = { ...answer, success: true, errorReason: undefined }
-      if (this._store.settleRequestPayment(id, receipt)) return receipt
-    } else if (known) {
-      // It may have settled then: the ledger refuses a payment that it has executed.
-      throw new Error(`a payment sent before is refused now: ${answer.errorReason}`)
-    }
-    this._store.deleteRequestPayment(id)
-    return answer.success ? { ...answer, ...DUPLICATE } : answer
-  }
-
   private async _lookUpExtra(): Promise<FacilitatorExtra> {
-    const { feePayer, synchronizerId } = await this._facilitator.supportedExtra(this.config.network)
+    const { feePayer, synchronizerId } = await this._facilitator.supportedExtra(this._config.network)
     if (typeof feePayer !== 'string' || typeof synchronizerId !== 'string') throw new Error('Facilitator /supported names no feePayer or synchronizerId')
     return { feePayer, synchronizerId }
   }
 
-  private async _limited<T>(step: 'check' | 'settle', call: () => Promise<T>): Promise<T> {
-    if (this._pending[step] >= MAX_PENDING) throw new Error(`too many payments are pending (${step})`)
-    this._pending[step] += 1
-    try {
-      return await call()
-    } finally {
-      this._pending[step] -= 1
-    }
+  /** Starts to sell a request for a payment. Throws when it has to wait. */
+  private _start(quote: Quote, payment: PaymentPayload<unknown>): Sale {
+    const paymentId = createHash('sha256').update(JSON.stringify([quote.priceUsdc, payment])).digest('hex')
+    if (this._count((sale) => sale.paymentId === paymentId) > 0) throw new Error('another request uses its payment')
+    if (this._sales.size >= MAX_SALES) throw new Error(`there are ${MAX_SALES} other requests`)
+    const sale = { ...quote, tag: newRequestTag(), payment, paymentId, payer: '', stored: null, reserved: false, sent: false }
+    this._sales.set(sale.tag, sale)
+    return sale
   }
+
+  private _count(matches: (sale: Sale) => boolean): number {
+    let count = 0
+    for (const sale of this._sales.values()) if (matches(sale)) count += 1
+    return count
+  }
+
+  private _end({ tag, sent }: Sale, { accounting }: Gateway): void {
+    this._sales.delete(tag)
+    // No seller can be paid for a request that the buyer did not get.
+    if (!sent) accounting.release(tag)
+  }
+
+  /** What is wrong with the payment of a sale, or null when it can be settled; its payer is known then. */
+  private async _check(sale: Sale): Promise<string | null> {
+    sale.stored = this._store.requestPayment(sale.paymentId)
+    if (sale.stored) {
+      // It passed before it was sent to be settled, and by now it may have settled or expired.
+      if (sale.stored.triesLeft === 0) return DUPLICATE
+      sale.payer = sale.stored.payer
+    } else {
+      const { isValid, invalidReason, payer } = await this._facilitator.verifyOrThrow(sale.payment, await this._requirements(sale))
+      if (!isValid) return invalidReason || 'invalid_payload'
+      // Without it, one payer could hold the room of everyone else.
+      if (!payer) throw new Error('Facilitator /verify names no payer')
+      sale.payer = payer
+    }
+    if (this._count(({ payer }) => payer === sale.payer) > MAX_SALES_PER_PAYER) throw new Error(`the payer has ${MAX_SALES_PER_PAYER} other requests`)
+    return null
+  }
+
+  /** Settles a payment that passed the check. Throws when its outcome is not known: the client may have paid. */
+  private async _settle(sale: Sale): Promise<SettlementResponse> {
+    const { paymentId, stored } = sale
+    if (stored?.receipt) return stored.receipt
+    const requirements = await this._requirements(sale)
+    if (!stored) this._store.addRequestPayment(paymentId, sale.payer, MAX_TRIES)
+    const answer = await this._facilitator.settleOrThrow(sale.payment, requirements)
+    // `stored`: this gateway sent the payment before, and the facilitator's answer got lost.
+    if (answer.success || (stored && answer.transaction && answer.errorReason === ALREADY_SETTLED)) {
+      const receipt = { ...answer, success: true, errorReason: undefined }
+      if (this._store.settleRequestPayment(paymentId, receipt)) return receipt
+    } else if (stored) {
+      // It may have settled then: the ledger refuses a payment that it has executed.
+      throw new Error(`a payment sent before is refused now: ${answer.errorReason}`)
+    }
+    this._store.deleteRequestPayment(paymentId)
+    return answer.success ? { ...answer, success: false, errorReason: DUPLICATE } : answer
+  }
+
+  /** Sends a sold request to the gateway itself, as the key of the sales. */
+  private async _askGateway({ tag, payer, body }: Sale, { port, controlSecret }: Gateway, signal?: AbortSignal): Promise<GatewayAnswer> {
+    // Without a port, this would go to port 80, with the control secret.
+    if (!port) throw new Error('the gateway is stopping')
+    const headers = {
+      'content-type': 'application/json',
+      [GATEWAY_INTERNAL_KEY_HEADER]: this._config.keyId,
+      [GATEWAY_CONTROL_HEADER]: controlSecret ?? '',
+      [GATEWAY_SALE_HEADER]: tag,
+      [END_USER_HEADER]: payer,
+    }
+    const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      // A new connection: the gateway could just be closing one that was kept open.
+      http.request({ host: '127.0.0.1', port, agent: false, method: 'POST', path: CHAT_COMPLETIONS_PATH, headers, signal }, resolve).on('error', reject).end(body)
+    })
+    const answer = await readBody(response, MAX_ANSWER_BYTES)
+    if (!answer) throw new Error(`the answer is longer than ${MAX_ANSWER_BYTES} bytes`)
+    return { status: response.statusCode ?? 502, headers: response.headers, body: answer }
+  }
+
+  /** The sellers that the buyer could send a chat completion for `model` to now. */
+  private async _sellersFor(model: string, policy: RoutingPolicy, buyer: BuyerClient): Promise<RoutePreviewCandidate[]> {
+    const query = new URLSearchParams({ model, protocol: 'openai-chat-completions' })
+    const { protocol, candidates } = await buyerJson(buyer, `/_antseed/route-preview?${query}`, { policy }) as { protocol?: string | null; candidates: RoutePreviewCandidate[] }
+    // An older buyer ignores the protocol: its candidates may only answer requests of other APIs.
+    if (protocol !== query.get('protocol')) throw new Error('the buyer is too old to say who answers chat completions: update it')
+    return candidates.filter(({ eligible }) => eligible)
+  }
+}
+
+/** Why a sold request has no answer that its client could use. */
+function failureOf({ status, body }: GatewayAnswer): Error {
+  return new Error(parseErrorBody(body, status).message ?? `the answer is HTTP ${status}`)
 }

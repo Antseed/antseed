@@ -118,9 +118,6 @@ type BudgetCheck = {
   held: (withoutVideoCreates?: boolean) => HeldBreakdown
 }
 
-/** The payment for a request without an API key. The hold sees `owed` change. */
-type PaymentHold = { readonly tag: string; readonly payer: string; readonly owed: boolean }
-
 type Hold = {
   keyId: string
   memberId: string | null
@@ -134,8 +131,6 @@ type Hold = {
   videoCreate?: boolean
   /** A committed job's own poll or download, which may still deliver (and so charge) the job. */
   videoJob?: string
-  /** What buys a request without an API key (see `unansweredBefore`). */
-  payment?: PaymentHold | null
 }
 
 /** The price of an accepted video job, owed once its file is delivered. Stored, so it survives a restart. */
@@ -151,10 +146,8 @@ export interface AdmitOptions {
   videoCreate?: boolean
   /** A video job's own poll or download, admitted without that job's commitment. */
   videoJob?: string
-  /** What buys a request without an API key: it is admitted before it is paid, and again once it is, in the room that it holds. */
-  payment?: PaymentHold | null
-  /** Only free sellers may serve it, so it needs no room. */
-  free?: boolean
+  /** The tag of a sold request, whose whole hold must fit: before it is paid for, and again after that, into the room it has held since. */
+  saleTag?: string
 }
 
 export type Admission =
@@ -459,16 +452,6 @@ export class GatewayAccounting {
   }
 
 
-  /** How many older requests of the same payer hold room without an answer: they are being paid for, or failed a moment ago. */
-  unansweredBefore({ tag, payer }: Pick<PaymentHold, 'tag' | 'payer'>): number {
-    let count = 0
-    for (const [other, { payment }] of this._holds) {
-      if (other === tag) break
-      if (payment?.owed && payment.payer === payer) count += 1
-    }
-    return count
-  }
-
   /** Whether any level above or at the key caps spend (so admission depends on the spend feed). */
   hasBudgets(key: ApiKeyRecord, context: KeyContext = this._context(key)): boolean {
     return this._budgetChecks(key, context).some(({ limits }) => hasSpendLimits(limits))
@@ -506,20 +489,17 @@ export class GatewayAccounting {
    * admitted without its own commitment (`videoJob`), which they would
    * otherwise count twice.
    */
-  admit(key: ApiKeyRecord, context: KeyContext = this._context(key), { videoCreate = false, videoJob, payment, free = false }: AdmitOptions = {}): Admission {
+  admit(key: ApiKeyRecord, context: KeyContext = this._context(key), { videoCreate = false, videoJob, saleTag }: AdmitOptions = {}): Admission {
     const now = this._now()
-    // Nobody pays for a request that may cost more than is left. One that is paid has its room already, and a request
-    // with a key that came after it may have gone over the cap since.
-    const needsUsdc = payment ? this._options.holdUsdc - (this._holds.get(payment.tag)?.amountUsdc ?? 0) : 0
-    // Nobody gets its room in between: this is one step.
-    if (payment) this.release(payment.tag)
+    const needsUsdc = saleTag ? this._options.holdUsdc : 0
+    if (saleTag) this.release(saleTag)
     // A job that still holds its price already covers its delivery's charge, and one that holds nothing (free,
     // or already charged: the buyer charges a job once) has none to come: its own polls and download are
     // admitted even when other spend has filled the caps since, so the job can always finish (or be retired).
     const own = videoJob ? this._videoCommitments.get(videoJob) : undefined
-    if (free || (own && own.keyId === key.id && own.expiresAt > now)) {
-      const tag = payment?.tag ?? newRequestTag()
-      this._holds.set(tag, { keyId: key.id, memberId: key.ownerMemberId, workspaceId: key.workspaceId, amountUsdc: 0, finished: false, timer: null, videoJob, payment })
+    if (own && own.keyId === key.id && own.expiresAt > now) {
+      const tag = newRequestTag()
+      this._holds.set(tag, { keyId: key.id, memberId: key.ownerMemberId, workspaceId: key.workspaceId, amountUsdc: 0, finished: false, timer: null, videoJob })
       return { ok: true, tag, remainingUsdc: null }
     }
     let remainingUsdc: number | null = null
@@ -544,7 +524,7 @@ export class GatewayAccounting {
     // holds all of that until the buyer reports the price: two creates in flight
     // at once cannot both be told the same room.
     if (videoCreate && remainingUsdc !== null) remainingUsdc = Math.min(remainingUsdc, this._maxVideoRequestUsdc)
-    const tag = payment?.tag ?? newRequestTag()
+    const tag = saleTag ?? newRequestTag()
     const hold: Hold = {
       keyId: key.id,
       memberId: key.ownerMemberId,
@@ -552,7 +532,6 @@ export class GatewayAccounting {
       amountUsdc: videoCreate && remainingUsdc !== null ? remainingUsdc : this._options.holdUsdc,
       finished: false,
       timer: null,
-      payment,
     }
     if (videoCreate && remainingUsdc !== null) {
       // Stored before the create is sent, so a job the buyer accepts is never lost from the caps, even when

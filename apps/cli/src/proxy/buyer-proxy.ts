@@ -392,7 +392,7 @@ interface ModelRouteVerdict {
   selection?: RouteSelection
 }
 
-interface RoutePreviewCandidate {
+export interface RoutePreviewCandidate {
   peerId: string
   displayName: string | null
   rank: number | null
