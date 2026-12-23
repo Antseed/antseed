@@ -65,6 +65,7 @@ import {
   type PeerInfo,
   billedTokenPricing,
   EXTENDED_TOKEN_PRICING_METADATA_VERSION,
+  hasExtendedTokenPricing,
   METADATA_VERSION,
   buildNetworkServiceOffers,
   withServiceCatalogMemo,
@@ -6028,8 +6029,10 @@ export class BuyerProxy {
       }
     }
     const pinnedCapRejection = this._maxPricingRejection(pinnedPolicyRequest, selectedPeer)
-    // A router may read another provider's price for the pin, or only the default of the one it is sent through: either view will do.
-    if (pinnedCapRejection || ![pinnedRequest, pinnedPolicyRequest].some((view) => peerAllowedByPolicy(policyRouter, view, selectedPeer))) {
+    // The router may judge the pin by another provider's cache-write or long-context price, which older buyers never see: then ask again for the one it is sent through.
+    const askAgain = pinnedServiceId && Object.values(selectedPeer.providerPricing ?? {}).some(({ services }) => hasExtendedTokenPricing(services?.[pinnedServiceId]))
+    const allowed = peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer) || (askAgain && peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer))
+    if (pinnedCapRejection || !allowed) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy${pinnedCapRejection ? ` (${pinnedCapRejection})` : ''}`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `

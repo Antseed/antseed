@@ -1869,6 +1869,44 @@ test('the local router does not refuse a pin for a default price or a second spe
   assert.equal(await send(text, ['a', 'b'], 2, 'b'), 502)
 })
 
+test('a pin is asked of the router once and without a provider, and again with it only for a seller with cache-write or long-context prices on the model', async () => {
+  const flat = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const local = async (cap: number) => localPlugin.createRouter({ ANTSEED_MAX_PRICING_JSON: JSON.stringify({ defaults: flat(cap) }) })
+  const send = async (router: any, cap: number, prices: Record<string, Record<string, object>>, protocols: Record<string, Record<string, string[]>>, request: object = {}) => {
+    const seller = makePeer('a', Object.keys(prices))
+    seller.reputationScore = 90
+    seller.providerPricing = Object.fromEntries(Object.entries(prices).map(([name, { defaults, ...services }]) => [name, { defaults, services }])) as unknown as PeerInfo['providerPricing']
+    seller.providerServiceApiProtocols = Object.fromEntries(Object.entries(protocols).map(([name, services]) => [name, { services }])) as PeerInfo['providerServiceApiProtocols']
+    const proxy = makeBuyerProxyWithPeers([seller], [seller], router, undefined, undefined, undefined, { maxPricing: flat(cap) })
+    let sent: string | undefined
+    captureProxyRequests(proxy, (forwarded) => { sent = forwarded.headers['x-antseed-provider'] })
+    const { headers, ...rest } = { headers: {}, body: { model: 'm', messages: [] }, ...request }
+    const { statusCode } = await invokeProxy(proxy, makeProxyRequest({ ...rest, headers: { ...headers, 'x-antseed-pin-peer': seller.peerId } }))
+    return [statusCode, sent]
+  }
+  const chat = { m: ['openai-chat-completions'] }
+
+  // The first provider is over the cap, the second one is billed. A flat price is refused as before there were others.
+  for (const [first, expected] of [
+    [flat(9), [502, undefined]],
+    [{ ...flat(2), contextTiers: [{ aboveInputTokens: 1_000, ...flat(9) }] }, [200, 'second']],
+    [{ ...flat(2), cacheWriteUsdPerMillion: 20 }, [200, 'second']],
+  ] as const) {
+    assert.deepEqual(await send(await local(5), 5, { first: { defaults: flat(1), m: first }, second: { defaults: flat(1), m: flat(1) } }, { first: chat, second: chat }), expected)
+  }
+
+  // Without a model the proxy can't show a gateway policy the price per image, so the provider that has it is no way around a refusal.
+  assert.deepEqual(await send(await local(3), 3, { a: { defaults: flat(9), chat: flat(9) }, b: { defaults: flat(0), m: flat(0) } },
+    { a: { chat: chat.m }, b: { m: ['openai-images'] } },
+    { path: '/v1/images/generations', headers: { 'content-type': 'text/plain' }, body: { model: 'm', prompt: 'a tree' } }), [502, undefined])
+
+  // A router may take a named provider for the client's own choice.
+  const asked: Array<string | undefined> = []
+  const other = { allowsPeerForPolicy: (request: SerializedHttpRequest) => { asked.push(request.headers['x-antseed-provider']); return asked.at(-1) !== undefined }, onResult: () => {} }
+  assert.deepEqual(await send(other, 3, { b: { defaults: flat(1), m: flat(1) } }, { b: chat }), [502, undefined])
+  assert.deepEqual(asked, [undefined])
+})
+
 test('a multipart request reaches the seller naming the routed service', async () => {
   const boundary = 'form-boundary'
   const peer = makePeer('a', ['openai'])
