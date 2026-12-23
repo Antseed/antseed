@@ -123,6 +123,13 @@ export interface Provider {
   acquireSlot?(req: SerializedHttpRequest, options?: { signal?: AbortSignal; waitMs?: number }): Promise<ProviderSlotAnswer>;
 
   /**
+   * Optional, with `acquireSlot`: whether the provider is too full now for a
+   * buyer that has no payment channel yet. Queues nothing. The seller asks
+   * before it tells the buyer to open a channel.
+   */
+  refusesNewBuyer?(buyerPeerId: string, service: string): boolean;
+
+  /**
    * Optional streaming request handler. Implementations should call
    * `callbacks.onResponseStart` once, then `callbacks.onResponseChunk`
    * zero or more times (including a final `done=true` chunk).
