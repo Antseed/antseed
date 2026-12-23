@@ -44,7 +44,7 @@ async function authConfig(deps: SettingsContext): Promise<AuthConfig> {
 
 const USDC_UNITS = 1_000_000
 const DEFAULT_MAX_PER_REQUEST_USDC = '300000'
-export const DEFAULT_MAX_RESERVE_USDC = '1000000'
+const DEFAULT_MAX_RESERVE_USDC = '1000000'
 
 function usdcFromBaseUnits(value: string | undefined, fallback: string): number {
   const units = Number(value ?? fallback)

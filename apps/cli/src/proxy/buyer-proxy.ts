@@ -410,6 +410,23 @@ export interface RoutePreviewCandidate {
   health: ServiceHealth | null
 }
 
+/** The answer of `GET /_antseed/route-preview`. */
+export interface RoutePreviewResponse {
+  model: string
+  /** As in the request. An older buyer leaves it out, and has ignored it. */
+  protocol: ServiceApiProtocol | null
+  /** The one seller that gets every request, which the candidates do not show. */
+  pinnedPeerId: string | null
+  /** The most that a new payment channel reserves, as this buyer was started; its config file can say something else by now. */
+  maxReserveAmountUsdc: string | null
+  candidates: RoutePreviewCandidate[]
+  /**
+   * The top level of the chain (hard limits plus routing preferences), so the
+   * console can show it (max pricing lives in the router plugin's config).
+   */
+  buyer: RoutingPolicy
+}
+
 type RequestPolicyResult =
   | { kind: 'none' }
   | { kind: 'policy'; policy: RoutingPolicy }
@@ -2684,12 +2701,14 @@ export class BuyerProxy {
       }
       if (Object.keys(meaningfulPolicy(policy)).length === 0) policy = null
     }
-    // `buyer`: the top level of the chain (hard limits plus routing
-    // preferences), so the console can show it (max pricing lives in the
-    // router plugin's config). `protocol`: tells a gateway that it was taken
-    // into account, which an older buyer does not do. `pinnedPeerId`: the one
-    // seller that gets every request, which the candidates do not show.
-    sendJson(res, 200, { model, protocol, pinnedPeerId: this._pinnedPeer, candidates: await this._routePreview(model, policy, protocol), buyer: this._buyerPolicy() })
+    sendJson(res, 200, {
+      model,
+      protocol,
+      pinnedPeerId: this._pinnedPeer,
+      maxReserveAmountUsdc: this._maxReserveAmountUsdc,
+      candidates: await this._routePreview(model, policy, protocol),
+      buyer: this._buyerPolicy(),
+    } satisfies RoutePreviewResponse)
   }
 
   /** `GET /_antseed/balances?identity=<name>`: on-chain balances of a buyer identity. */

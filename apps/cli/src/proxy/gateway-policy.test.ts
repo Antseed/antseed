@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import type { PeerInfo, SerializedHttpRequest, UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
-import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
+import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig, type RoutePreviewResponse } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
@@ -282,10 +282,11 @@ test('route-preview shares routing logic and explains ineligible sellers', async
   assert.equal(bad.status, 400)
 })
 
-test('route-preview names the pinned seller, which gets every request', async (t) => {
-  const h = await startHarness(t, [cheap, pricey], { pinnedPeerId: pricey.peerId })
+test('route-preview names the pinned seller, which gets every request, and what a channel can reserve', async (t) => {
+  const h = await startHarness(t, [cheap, pricey], { pinnedPeerId: pricey.peerId, maxReserveAmountUsdc: '750000' })
   const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({}) })
-  assert.equal((await preview.json() as { pinnedPeerId: string }).pinnedPeerId, pricey.peerId)
+  const { pinnedPeerId, maxReserveAmountUsdc } = await preview.json() as RoutePreviewResponse
+  assert.deepEqual([pinnedPeerId, maxReserveAmountUsdc], [pricey.peerId, '750000'])
 })
 
 test('route-preview for one API judges a seller by the provider that a request of that API uses', async (t) => {

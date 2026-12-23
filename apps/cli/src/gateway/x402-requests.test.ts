@@ -8,7 +8,7 @@ import { test, type TestContext } from 'node:test'
 import { GATEWAY_CONTROL_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir, waitFor } from './console-api/test-support.js'
-import { GatewayServer, type KeyWalletBalance } from './server.js'
+import { GatewayServer } from './server.js'
 import type { SpendFeedState } from './spend-feed.js'
 import { GatewayStore, type RequestLogRow } from './store.js'
 import { X402Requests, readX402Requests } from './x402-requests.js'
@@ -25,6 +25,9 @@ const FILE = {
   maxOutputTokens: 500,
 }
 const FEE = { feePayer: 'facilitator::1220cc', synchronizerId: 'global-domain::1220dd' }
+/** What a buyer says besides the sellers that it could ask: a new payment channel takes up to $1 of its credits. */
+const PREVIEW = { protocol: 'openai-chat-completions', maxReserveAmountUsdc: '1000000' }
+const FREE_SELLER = { peerId: 'a'.repeat(40), eligible: true, inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
 const receiptOf = (payment: string) => ({ success: true, transaction: `update-of-${payment}`, network: 'canton:mainnet', payer: 'payer::1220ee' })
 
 type Answer = (res: http.ServerResponse, req: http.IncomingMessage, body: string) => unknown
@@ -41,7 +44,7 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
   const capabilities = ['free-only-routing']
   const answers: Record<'preview' | 'buyer' | 'supported' | 'verify' | 'settle', Answer> = {
     // The sellers that the buyer could ask.
-    preview: (res) => json(res, 200, { protocol: 'openai-chat-completions', candidates: [{ eligible: false }, { peerId: 'a'.repeat(40), eligible: true }] }),
+    preview: (res) => json(res, 200, { ...PREVIEW, candidates: [{ eligible: false }, { peerId: 'a'.repeat(40), eligible: true }] }),
     buyer: (res) => json(res, 200, { choices: [{ message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }] }),
     supported: (res) => json(res, 200, { kinds: [
       { scheme: 'exact', network: 'canton:testnet', extra: { feePayer: 'tester::1220ff', synchronizerId: 'test-domain::1220ff' } },
@@ -57,9 +60,8 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
       paid.add(hash)
     },
   }
-  type Credits = Partial<KeyWalletBalance> | null
-  /** What the wallet that pays for the key holds: enough for a hundred channels, by default. */
-  const wallet = { credits: { available: '100.000000' } as Credits | Promise<Credits>, channels: [] as object[] | null, reads: 0 }
+  /** What the buyer says about the wallet that pays for the key: by default, that it has credits for a hundred channels. */
+  const wallet = { loaded: true, balance: { available: '100.000000' } as object | Promise<object>, reads: 0 }
   const logged: string[] = []
   const served: Array<{ path: string; headers: http.IncomingHttpHeaders; body: string }> = []
   const settled: Array<{ paymentPayload: { payload: { hash: string } }; paymentRequirements: object }> = []
@@ -74,14 +76,17 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
     return server
   }
   const portOf = (server: http.Server): number => (server.address() as AddressInfo).port
-  const buyer = await listen((res, req, body) => {
+  const buyer = await listen(async (res, req, body) => {
     if (req.method === 'POST') {
       served.push({ path: req.url!, headers: req.headers, body })
       answers.buyer(res, req, body)
     } else if (req.headers[GATEWAY_CONTROL_HEADER] !== 'secret') json(res, 401, {})
     else if (req.url!.startsWith('/_antseed/route-preview')) answers.preview(res, req, body)
-    else if (req.url === '/_antseed/channels?identity=team-a') wallet.channels ? json(res, 200, { channels: wallet.channels }) : json(res, 404, { ok: false, error: 'Unknown buyer identity' })
-    else json(res, 200, { capabilities })
+    else if (!wallet.loaded && req.url!.endsWith('identity=team-a')) json(res, 404, { ok: false, error: 'Unknown buyer identity' })
+    else if (req.url === '/_antseed/balances?fresh=1&identity=team-a') {
+      wallet.reads += 1
+      json(res, 200, await wallet.balance)
+    } else json(res, 200, { capabilities })
   })
   const facilitator = await listen((res, req, body) => {
     if (req.url === '/settle') settled.push(JSON.parse(body))
@@ -98,15 +103,11 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
       accounting,
       buyerPort: portOf(buyer),
       identityAddress: async () => null,
-      identityBalance: async (identity, options) => {
-        wallet.reads += 1
-        return identity === 'team-a' && options?.fresh ? wallet.credits as Promise<KeyWalletBalance | null> : null
-      },
       controlSecret: 'secret',
       buyerHasCapability: (capability) => capabilities.includes(capability),
       spendFeedState: () => spendFeed.state,
       refreshSpendFeed: () => spendFeed.refresh(),
-      x402Requests: new X402Requests(readX402Requests(file), store, { requestUsdc: 300_000, channelUsdc: 1_000_000 }),
+      x402Requests: new X402Requests(readX402Requests(file), store),
       shutdownDrainMs,
       onLog: (message) => logged.push(message),
     })
@@ -406,7 +407,7 @@ test('a payment buys five tries at most, also across restarts', async (t) => {
   for (let tries = 0; tries < 4; tries += 1) {
     assert.equal((await ask('tx-1')).status, 503)
     // One that is refused before the buyer gets it does not count.
-    answers.preview = (res) => json(res, 200, { protocol: 'openai-chat-completions', candidates: [] })
+    answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [] })
     assert.equal((await ask('tx-1')).status, 503)
     answers.preview = preview
     await restart()
@@ -676,6 +677,7 @@ test('room that is being paid for is not sold again, and one payer can only take
 test('a payer gets no more than four requests at once from free sellers either, and all payers together a hundred', async (t) => {
   const { secret, answers, logged, settled, ask } = await sell(t, 0)
   const { verify, settle } = answers
+  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [FREE_SELLER] })
   answers.verify = (res) => json(res, 200, { isValid: true, payer: 'a' })
   const waiting: Array<() => unknown> = []
   answers.settle = (...args) => waiting.push(() => settle(...args))
@@ -721,16 +723,17 @@ test('nobody pays while requests cannot be served, and only the operator learns 
   let asked: unknown
   answers.preview = (res, req) => {
     asked = [req.url, decodePolicyHeader(String(req.headers['x-antseed-routing-policy']))]
-    json(res, 200, { protocol: 'openai-chat-completions', candidates: [{ eligible: false }] })
+    json(res, 200, { ...PREVIEW, candidates: [{ eligible: false }] })
   }
   await refused(/no seller/)
   assert.deepEqual(asked, ['/_antseed/route-preview?model=deepseek-v4-flash&protocol=openai-chat-completions', { allowedPeerIds }])
-  // The buyer has another seller pinned. An older one has no preview, or one that ignores the protocol.
+  // The buyer has another seller pinned. An older one has no preview, or one that ignores the protocol and says nothing of channels.
   const candidates = [{ peerId: 'a'.repeat(40), eligible: true }]
   for (const [status, preview, reason] of [
-    [200, { protocol: 'openai-chat-completions', pinnedPeerId: 'b'.repeat(40), candidates }, /no seller/],
+    [200, { ...PREVIEW, pinnedPeerId: 'b'.repeat(40), candidates }, /no seller/],
     [404, {}, /HTTP 404/],
-    [200, { candidates }, /too old.*update it$/],
+    [200, { ...PREVIEW, protocol: undefined, candidates }, /too old.*update it$/],
+    [200, { ...PREVIEW, maxReserveAmountUsdc: null, candidates }, /too old.*update it$/],
   ] as const) {
     answers.preview = (res) => json(res, status, preview)
     await refused(reason)
@@ -750,86 +753,70 @@ test('nobody pays while the buyer has too few credits for one of the sellers tha
   const { answers, wallet, logged, settled, ask } = await sell(t)
   const seller = (peerId: string, price: number | null, cached: number | null = null) =>
     ({ peerId: peerId.repeat(40), eligible: true, inputUsdPerMillion: price, outputUsdPerMillion: price, cachedInputUsdPerMillion: cached })
-  const channel = (peerId: string, left: number, more: object = {}) =>
-    ({ peerId: peerId.repeat(40), live: true, reserveCeiling: '1000000', cumulativeSigned: String(1_000_000 - left), ...more })
   const [first, second] = [seller('a', 0.3), seller('b', 0.3)]
   let payments = 0
-  for (const [sold, available, channels, candidates] of [
-    // A channel with a seller takes $1 of its credits.
-    [true, '1.000000', [], [first, second]],
-    [false, '0.999999', [], [first, second]],
-    // One that is open pays for a request while it has $0.30 left.
-    [true, '0.000000', [channel('A', 300_000)], [first]],
-    [false, '0.000000', [channel('a', 299_999)], [first]],
-    [false, '0.000000', [channel('a', 299_999), channel('a', 200_000)], [first]],
-    [false, '0.000000', [channel('a', 300_000, { live: false })], [first]],
-    [false, '0.000000', [channel('a', 300_000, { reserveCeiling: null })], [first]],
-    [false, '0.000000', [channel('a', 300_000)], [first, second]],
-    [true, '0.000000', [channel('a', 300_000)], [first, { ...second, eligible: false }]],
+  for (const [sold, available, candidates, maxReserveAmountUsdc = '1000000'] of [
+    // What a channel takes is up to the running buyer: it can be restarted alone, with another limit.
+    [false, '0.750000', [first, second]],
+    [true, '0.750000', [first, second], '750000'],
     // The buyer asks a free seller when it can't pay the others.
-    [true, '0.000000', [], [first, seller('b', 0)]],
-    [false, '0.000000', [], [first, { ...second, inputUsdPerMillion: 0 }]],
-    [false, '0.000000', [], [first, { ...second, outputUsdPerMillion: 0 }]],
-    [false, '0.000000', [], [first, seller('b', 0, 0.1)]],
-    [false, '0.000000', [], [first, seller('b', null)]],
-    [false, '0.000000', [], [first, { ...seller('b', 0), eligible: false }]],
-  ] as Array<[boolean, string, object[], object[]]>) {
-    Object.assign(wallet, { credits: { available }, channels })
-    answers.preview = (res) => json(res, 200, { protocol: 'openai-chat-completions', candidates })
+    [true, '0.000000', [first, seller('b', 0)]],
+    [false, '0.000000', [first, { ...second, inputUsdPerMillion: 0 }]],
+    [false, '0.000000', [first, { ...second, outputUsdPerMillion: 0 }]],
+    [false, '0.000000', [first, seller('b', 0, 0.1)]],
+    [false, '0.000000', [first, seller('b', null)]],
+    [false, '0.000000', [first, { ...seller('b', 0), eligible: false }]],
+  ] as Array<[boolean, string, object[], string?]>) {
+    wallet.balance = { available }
+    answers.preview = (res) => json(res, 200, { ...PREVIEW, maxReserveAmountUsdc, candidates })
     const { status } = await ask(`tx-${payments}`)
     if (sold) payments += 1
     else assert.match(logged.at(-1)!, /the buyer has too few credits$/)
     assert.deepEqual([status, settled.length], [sold ? 200 : 503, payments])
   }
   // Nor while it can't tell.
-  for (const credits of [{ available: '9.000000', stale: true }, { available: 'unknown' }, null]) {
-    Object.assign(wallet, { credits, channels: [] })
+  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [first] })
+  for (const balance of [{ available: '9.000000', stale: true }, { available: 'unknown' }, { ok: false, error: 'payments_disabled' }]) {
+    wallet.balance = balance
     assert.equal((await ask('tx-new')).status, 503)
   }
   // It answers no request of a wallet that it has not loaded, not even from a free seller.
-  wallet.channels = null
-  answers.preview = (res) => json(res, 200, { protocol: 'openai-chat-completions', candidates: [seller('b', 0)] })
+  wallet.loaded = false
+  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [seller('b', 0)] })
   assert.equal((await ask('tx-new')).status, 503)
   assert.match(logged.at(-1)!, /Unknown buyer identity$/)
   assert.equal(settled.length, payments)
 })
 
 test('no two requests count on the same credits', async (t) => {
-  const { wallet, settled, ask, holdBack } = await sell(t)
+  const { answers, wallet, settled, ask, holdBack } = await sell(t)
+  const { settle } = answers
+  const refused = async () => assert.deepEqual([(await ask('tx-new')).status, settled.length], [503, payments])
+  let payments = 1
   // Two learn at the same moment that there is enough for one of them.
-  let tell!: (credits: Partial<KeyWalletBalance>) => void
-  wallet.credits = new Promise((resolve) => { tell = resolve })
+  let tell!: (balance: object) => void
+  wallet.balance = new Promise((resolve) => { tell = resolve })
   const both = [ask('tx-1'), ask('tx-2')]
   await waitFor(() => wallet.reads === 2)
   tell({ available: '1.000000' })
   assert.deepEqual((await Promise.all(both)).map(({ status }) => status).sort(), [200, 503])
-
-  for (const [credits, channels] of [
-    ['1.000000', []],
-    ['0.000000', [{ peerId: 'a'.repeat(40), live: true, reserveCeiling: '300000', cumulativeSigned: '0' }]],
-  ] as Array<[string, object[]]>) {
-    Object.assign(wallet, { credits: { available: credits }, channels })
-    const settle = holdBack('settle')
-    const first = ask(`tx-3 ${credits}`)
-    const answerSettle = await settle
-    assert.equal((await ask(`tx-4 ${credits}`)).status, 503)
-    // The buyer may still pay a seller for the first.
-    const buyer = holdBack('buyer')
-    answerSettle()
-    const answerBuyer = await buyer
-    assert.equal((await ask(`tx-4 ${credits}`)).status, 503)
-    answerBuyer()
-    assert.deepEqual([(await first).status, (await ask(`tx-4 ${credits}`)).status], [200, 200])
-  }
-  // A channel that has room for one does not keep credits from paying for another.
-  wallet.credits = { available: '2.000000' }
-  const settle = holdBack('settle')
-  const first = ask('tx-5')
-  const answerSettle = await settle
-  assert.equal((await ask('tx-6')).status, 200)
+  // They are also taken while a request is paid for, and while it is answered.
+  const settling = holdBack('settle')
+  const third = ask('tx-3')
+  const answerSettle = await settling
+  payments = 2
+  await refused()
+  const serving = holdBack('buyer')
   answerSettle()
-  assert.equal((await first).status, 200)
-  assert.equal(settled.length, 7)
+  const answerBuyer = await serving
+  await refused()
+  answerBuyer()
+  assert.equal((await third).status, 200)
+  // A request that the buyer does not get takes none.
+  answers.settle = (res) => json(res, 200, { success: false, errorReason: 'invalid_exact_canton_insufficient_funds' })
+  assert.equal((await ask('tx-4')).status, 402)
+  answers.settle = settle
+  assert.equal((await ask('tx-4')).status, 200)
 })
 
 test('what the operator changes while a payment settles applies to its request, which can be sent again', async (t) => {
@@ -866,8 +853,8 @@ test('what the operator changes while a payment settles applies to its request, 
 
 test('a key that may not spend sells the answers of free sellers', async (t) => {
   const { store, capabilities, answers, wallet, logged, served, settled, ask } = await sell(t, 0)
-  wallet.credits = { available: '0.000000' }
-  answers.preview = (res) => json(res, 200, { protocol: 'openai-chat-completions', candidates: [{ peerId: 'a'.repeat(40), eligible: true, inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] })
+  wallet.balance = { available: '0.000000' }
+  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [FREE_SELLER] })
   // An older buyer would pay other sellers too, so nobody pays for its answers.
   const known = capabilities.splice(0)
   assert.equal((await ask('tx-1')).status, 503)
