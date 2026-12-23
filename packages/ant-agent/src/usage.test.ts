@@ -403,9 +403,10 @@ describe('agent loop usage of a complete answer', () => {
     if (format !== 'chat') expect(text).toContain('buyer_tool');
   });
 
-  it.each(['nested', 'flat'])('Responses events that repeat the agent\'s prompt and tools show the buyer neither (%s)', async (shape) => {
+  it.each(['nested', 'nested, no output in the end', 'flat'])('Responses events that repeat the agent\'s prompt and tools show the buyer neither (%s)', async (shape) => {
     const echoed = (last: boolean) => {
       const body = responsesSse(last, USAGE).replaceAll('"object":"response",', `"object":"response",${ECHO}`);
+      if (shape === 'nested, no output in the end') return body.replace(/"output":\[\{.*\}\],"usage"/, '"output":[],"usage"');
       return shape === 'nested' ? body : body.replace(/"response":\{(.*)\}\}/g, '$1}');
     };
     const { received, text, returned } = await stream(scriptedProvider([echoed(false), echoed(true)]), 'responses');
@@ -413,6 +414,7 @@ describe('agent loop usage of a complete answer', () => {
     expect(decoder.decode(returned)).toBe(text);
     expect(text).toContain(ANSWER);
     expect(cost(received, 'responses')).toBe(CHAT_COST);
+    if (shape !== 'flat') expect(translated(received, 'responses', 'anthropic')).toContain(ANSWER);
     // A single call is hidden as before, and so is its returned body.
     expect(decoder.decode((await stream(scriptedProvider([echoed(true)]), 'responses')).returned)).toBe('');
   });
@@ -426,9 +428,9 @@ describe('agent loop usage of a complete answer', () => {
   };
 
   // The usage comes in an earlier event, and the event that ends the answer has none.
-  it.each(['nested', 'flat', 'hidden', 'hidden, agent tool only'])('a Responses answer that ends without usage gets the total in that end, and no second one (%s)', async (shape) => {
+  it.each(['nested', 'flat', 'hidden'])('a Responses answer that ends without usage gets the total in that end, and no second one (%s)', async (shape) => {
     const message = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER }] };
-    const [output, shown] = shape === 'hidden' ? [mixedItems, mixedItems.slice(0, 1)] : shape === 'hidden, agent tool only' ? [mixedItems.slice(1), []] : [[message], [message]];
+    const [output, shown] = shape === 'hidden' ? [mixedItems, mixedItems.slice(0, 1)] : [[message], [message]];
     const response = { id: 'resp_1', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output, usage: null };
     const answer = sse([
       ['response.in_progress', { type: 'response.in_progress', response: { id: 'resp_1', status: 'in_progress', output: [], usage: USAGE } }],
@@ -442,6 +444,17 @@ describe('agent loop usage of a complete answer', () => {
     expect(decoder.decode(returned)).toBe(text);
     // The adapter reads the end of a nested event only.
     if (shape === 'nested') expect(translated(received, 'responses', 'anthropic')).toContain('"stop_reason":"max_tokens"');
+  });
+
+  it.each([['nothing', []], ['only the agent\'s tool call', mixedItems.slice(1)]])('a hidden Responses end that lists %s, in a stream without output, adds no charge', async (_name, output) => {
+    const early = sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'resp_1', status: 'in_progress', output: [], usage: USAGE } }]]);
+    const end = echoing(sse([['response.incomplete', { type: 'response.incomplete', response: { id: 'resp_1', status: 'incomplete', output, usage: USAGE } }]]));
+    for (const [answer, expected] of [[end, 0], [early + end, CHAT_COST / 2]] as const) {
+      const { received, text, ends } = await stream(scriptedProvider([responsesSse(false, USAGE), answer]), 'responses');
+      expect(cost(received, 'responses')).toBe(expected);
+      expect(text.endsWith(answer.slice(0, -end.length))).toBe(true);
+      expect(ends).toBe(1);
+    }
   });
 
   const REASONING = { chat: ['completion_tokens_details', 'reasoning_tokens'], responses: ['output_tokens_details', 'reasoning_tokens'], anthropic: ['output_tokens_details', 'thinking_tokens'] } as const;

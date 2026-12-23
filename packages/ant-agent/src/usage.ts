@@ -107,12 +107,14 @@ function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: 
   };
 }
 
-/** An event with `total` for a call whose last `report` was already sent or hidden. A hidden one can repeat the agent's prompt and tools, so only named fields are taken. */
-function usageEvent(total: Tokens, format: RequestFormat, report: Json): string {
+/** An event with `total` for a call whose last `report` was already sent or hidden. A hidden one can repeat the agent's prompt and tools, so only named fields are taken. A Responses end that lists no output gets what the stream sent, `parsed`; without any output there is no event. */
+function usageEvent(total: Tokens, format: RequestFormat, report: Json, parsed: Json = {}): string | undefined {
   const usage = usageOf(total, format);
-  const { id, object, created, created_at, model, status, incomplete_details } = responseOf(report);
-  const { output } = stripInternalToolCalls(responseOf(report), format);
+  const end = responseOf(report);
+  const { id, object, created, created_at, model, status, incomplete_details } = end;
   if (format === 'openai') return `data: ${JSON.stringify({ id, object, created, model, choices: [], usage })}\n\n`;
+  const { output } = stripInternalToolCalls(Array.isArray(end.output) && end.output.length > 0 ? end : parsed, format);
+  if (format === 'openai-responses' && !(Array.isArray(output) && output.length > 0)) return undefined;
   const [type, rest] = format === 'anthropic'
     ? ['message_delta', { delta: { stop_reason: isObject(report.delta) ? report.delta.stop_reason : null, stop_sequence: null }, usage }]
     : [report.type, { response: { id, object, created_at, model, status, incomplete_details, output, usage } }];
@@ -150,11 +152,11 @@ export class LoopUsage {
     return payloads.filter((payload) => (this._format === 'openai-responses' ? isEnd(payload, this._format) : usageHolder(payload))).pop();
   }
 
-  /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, `cleaned` if given. A stream returns what was forwarded. */
-  finish(requestBody: Uint8Array, response: SerializedHttpResponse, end?: AnswerEnd, cleaned?: Json): SerializedHttpResponse {
+  /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, `cleaned` if given. A stream returns what was forwarded; `parsed` is its answer. */
+  finish(requestBody: Uint8Array, response: SerializedHttpResponse, end?: AnswerEnd, cleaned?: Json, parsed?: Json): SerializedHttpResponse {
     const report = this.calls > 0 ? this.add(requestBody, response) : (this._sum = undefined);
     const json = cleaned ?? parseObject(response.body);
-    end?.release(json ? undefined : this._sum, report);
+    end?.release(json ? undefined : this._sum, report, parsed);
     if (!json) return end?.sent.length ? { ...response, body: Buffer.concat(end.sent) } : response;
     const holder = usageHolder(json);
     if (this._sum && holder) holder.usage = usageOf(this._sum, this._format, holder.usage);
@@ -213,12 +215,13 @@ export class AnswerEnd {
   }
 
   /** Send what is held, with `total` in its last usage report, else in the end of a Responses answer, else in an event of its own, unless held data can't be read. */
-  release(total?: Tokens, report?: Json): void {
+  release(total?: Tokens, report?: Json, parsed?: Json): void {
     const held = this._held.splice(0);
     const adds = total && report && held.every(({ isReadable }) => isReadable);
     const lastOf = (holds: (payload?: Json) => unknown) => (adds ? held.filter(({ payload }) => holds(payload)).pop() : undefined);
     const last = lastOf(usageHolder) ?? lastOf((payload) => this._format === 'openai-responses' && isEnd(payload, this._format));
-    if (adds && !last) this._sendTotal(usageEvent(total, this._format, report));
+    const event = adds && !last ? usageEvent(total, this._format, report, parsed) : undefined;
+    if (event) this._sendTotal(event);
     for (const each of held) {
       if (total && each === last && each.payload) {
         const holder: Json = usageHolder(each.payload) ?? responseOf(each.payload);

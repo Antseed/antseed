@@ -378,7 +378,7 @@ export async function runAgentLoopStream(
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      const response = usage.finish(augReq.body, streamResponse, end);
+      const response = usage.finish(augReq.body, streamResponse, end, undefined, responseBody);
       if (suppressingChunks) {
         // We suppressed chunks (detected internal tool call) but inspectResponse
         // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
