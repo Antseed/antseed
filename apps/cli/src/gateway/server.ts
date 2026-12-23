@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
+import { isStreamError, nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
 import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
@@ -94,6 +94,8 @@ const MAX_SOLD_ANSWER_BYTES = 4 * 1024 * 1024
 const MAX_UNANSWERED_PER_PAYER = 4
 /** Told to a client without an API key when its request cannot be served: the reason is not its business. */
 const SOLD_OUT = { error: { message: 'Sold out for now. Send the request again later, with the same PAYMENT-SIGNATURE.', type: 'api_error', code: 'sold_out' } }
+/** Sent instead of, or after, an answer to a sold request that is not whole. */
+const NO_WHOLE_ANSWER = { error: { message: 'The seller sent no whole answer. Send the request again, with the same PAYMENT-SIGNATURE.', type: 'api_error', code: 'upstream_stream_interrupted' } }
 /** How much of a failed response is read for its error code and message. */
 const MAX_ERROR_BODY_BYTES = 16 * 1024
 const MAX_ERROR_MESSAGE_CHARS = 500
@@ -1232,11 +1234,35 @@ export class GatewayServer {
             })
             return
           }
+          // The gateway ends a sold answer itself, once it is whole: its client must not take a part of one, or an error
+          // with status 200, for what it paid for.
+          if (request.payment && status < 400) {
+            const answer = readSoldAnswer(upstreamRes, request.payment)
+            if (answer.streamed) {
+              delete responseHeaders['content-length']
+              res.writeHead(status, responseHeaders)
+              upstreamRes.pipe(res, { end: false })
+            }
+            upstreamRes.once('end', () => {
+              if (upstreamInterrupted) return
+              const rest = answer.rest()
+              gatewayError = readStreamErrorTrailer(upstreamRes) ?? (rest ? null : NO_WHOLE_ANSWER.error)
+              finish!(gatewayError ? 502 : status, buyerRequestId, status)
+              if (rest && !gatewayError) {
+                if (!answer.streamed) res.writeHead(status, { ...responseHeaders, 'content-length': String(rest.length) })
+                res.end(rest)
+              } else if (answer.streamed) {
+                // An SDK reads the event. To others, the transfer has failed.
+                res.write(`\n\ndata: ${JSON.stringify(NO_WHOLE_ANSWER)}\n\n`, () => res.destroy())
+              } else {
+                sendJson(res, 502, NO_WHOLE_ANSWER)
+              }
+            })
+            return
+          }
           res.writeHead(status, responseHeaders)
-          const isAnswer = request.payment && status < 400 ? readSoldAnswer(upstreamRes, request.payment) : null
           const finishCompleteStream = (): boolean => {
             const streamError = readStreamErrorTrailer(upstreamRes)
-              ?? (isAnswer?.() === false ? { code: 'upstream_stream_interrupted', message: 'The seller sent no whole answer' } : null)
             if (streamError) {
               gatewayError = streamError
               finish!(status >= 400 ? status : 502, buyerRequestId, status)
@@ -1835,30 +1861,44 @@ function collectPrefix(stream: http.IncomingMessage, maxBytes: number): Buffer[]
 }
 
 /**
- * Reads a sold request's response as it passes: the function returned says, once it has ended, whether it is a
- * whole answer. A provider can fail with status 200, and a stream that the buyer did not translate has no error
- * trailer. An empty answer counts: a seller was paid for it, and any prompt can ask for one.
+ * Reads a sold request's response. `rest` gives what is left to send once it has ended (all of it, unless it is
+ * streamed), or null when it is no whole answer: a provider can fail with status 200, and a stream that the buyer did
+ * not translate has no error trailer. An empty answer counts: a seller was paid for it, and any prompt can ask for one.
  */
-function readSoldAnswer(response: http.IncomingMessage, payment: RequestPayment): () => boolean {
+function readSoldAnswer(response: http.IncomingMessage, payment: RequestPayment): { streamed: boolean; rest: () => Buffer | null } {
   const contentType = firstHeader(response.headers['content-type']).toLowerCase()
   if (contentType.startsWith('text/event-stream')) {
-    const events = new SseStreamTracker(contentType)
+    const events = new SseStreamTracker(contentType, isFailedAnswer)
     response.on('data', (chunk: Buffer) => {
       events.feed(chunk)
       // A client can leave as soon as it has read the error.
       if (events.failed) payment.owed = true
     })
-    return () => {
-      const { hasError, streamState } = events.finish()
-      return !hasError && streamState !== 'unfinished' && streamState !== 'no_events'
+    const rest = (): Buffer | null => {
+      const { hasError, streamState, hasAnswer, finishReason } = events.finish()
+      // If it does not say why it ended, it has to hold an answer: it could be an error in a format that is not known.
+      const ended = finishReason === 'unknown' ? streamState === 'answered' && hasAnswer : streamState !== 'unfinished'
+      return ended && !hasError ? Buffer.alloc(0) : null
     }
+    return { streamed: true, rest }
   }
-  const body = collectPrefix(response, MAX_SOLD_ANSWER_BYTES)
-  return () => {
-    const answer = parseJsonBody(Buffer.concat(body), undefined)
-    const choice = Array.isArray(answer?.['choices']) ? jsonObject(answer['choices'][0]) : null
-    return choice !== null && !answer?.['error'] && !choice['error'] && choice['finish_reason'] !== 'error'
+  const chunks = collectPrefix(response, MAX_SOLD_ANSWER_BYTES)
+  const rest = (): Buffer | null => {
+    const body = Buffer.concat(chunks)
+    const answer = parseJsonBody(body, undefined)
+    return answer && choicesOf(answer).length > 0 && !isFailedAnswer(answer) ? body : null
   }
+  return { streamed: false, rest }
+}
+
+function choicesOf(answer: Record<string, unknown>): Array<Record<string, unknown>> {
+  return Array.isArray(answer['choices']) ? answer['choices'].map(jsonObject).filter((choice) => choice !== null) : []
+}
+
+/** Whether a chat answer, or an event of a streamed one, reports a failure, in any of the ways that providers have for it. */
+function isFailedAnswer(answer: Record<string, unknown>): boolean {
+  return isStreamError(answer) || Boolean(answer['error']) || answer['object'] === 'error'
+    || choicesOf(answer).some((choice) => choice['error'] || choice['finish_reason'] === 'error')
 }
 
 /** Feeds a successful model response to a usage reader as it streams; a reader error only stops reading. */

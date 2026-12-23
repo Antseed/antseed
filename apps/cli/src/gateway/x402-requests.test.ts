@@ -244,36 +244,51 @@ test('a payment whose request failed buys one more try at the same price, also a
   assert.equal(settled.length, 2)
 })
 
-test('an answer that breaks off, or is an error, does not use its payment', async (t) => {
+test('an answer that breaks off, or is an error, never looks whole, and does not use its payment', async (t) => {
   const { store, answers, settled, open, ask } = await sell(t)
   let payments = 0
-  const stream = async (start: string, finish: (res: http.ServerResponse) => unknown) => {
+  const stream = async (start: string, finish: (res: http.ServerResponse) => unknown, headers: http.OutgoingHttpHeaders = { trailer: STREAM_ERROR_TRAILER_HEADER }) => {
     answers.buyer = (res) => {
-      res.writeHead(200, { 'content-type': 'text/event-stream', trailer: STREAM_ERROR_TRAILER_HEADER }).write(start)
+      res.writeHead(200, { 'content-type': 'text/event-stream', ...headers }).write(start)
       setTimeout(() => finish(res), 20)
     }
     const [res] = await once(open(`tx-${payments}`, { stream: true }), 'response') as [http.IncomingMessage]
-    await new Promise((resolve) => res.on('error', () => {}).on('close', resolve).resume())
-    return res.statusCode
+    assert.equal(res.statusCode, 200)
+    let text = ''
+    await new Promise((resolve) => res.setEncoding('utf8').on('data', (chunk) => { text += chunk }).on('error', () => {}).on('close', resolve))
+    return { complete: res.complete, text }
   }
   const hel = event({ content: 'Hel' })
+  const lo = event({ content: 'lo' }) + event({}, 'stop')
   const sendAgain = async () => {
-    assert.equal(await stream(hel, (res) => res.end(event({ content: 'lo' }) + event({}, 'stop'))), 200)
+    assert.deepEqual(await stream(hel, (res) => res.end(lo)), { complete: true, text: hel + lo })
     assert.equal((await ask(`tx-${payments}`)).status, 402)
   }
-  for (const [start, fail] of [
+  for (const [start, fail, headers] of [
     [hel, (res) => res.destroy()],
-    [hel, (res) => {
+    [hel + lo, (res) => {
       res.addTrailers({ [STREAM_ERROR_CODE_TRAILER]: 'seller_failed' })
       res.end()
     }],
     // The buyer ends a stream that it did not translate as if it were whole.
     [hel, (res) => res.end()],
+    [hel.slice(0, 20), (res) => res.end()],
+    [hel, (res) => res.end(lo.trimEnd())],
+    [hel, (res) => res.end(), { 'content-length': hel.length }],
     [hel, (res) => res.end('event: error\ndata: {"error":{"message":"The provider failed"}}\n\ndata: [DONE]\n\n')],
+    [hel, (res) => res.end(event({}, 'error') + 'data: [DONE]\n\n')],
+    // Errors in other formats, with and without a part of the answer.
+    [hel + lo, (res) => res.end('data: {"error":"overloaded"}\n\n')],
+    [hel, (res) => res.end('data: {"object":"error","message":"overloaded"}\n\ndata: [DONE]\n\n')],
+    [hel, (res) => res.end('data: {"type":"error","message":"overloaded"}\n\ndata: [DONE]\n\n')],
+    ['data: {"detail":"overloaded"}\n\n', (res) => res.end('data: [DONE]\n\n')],
     [': waiting\n\n', (res) => res.end()],
-  ] as Array<[string, (res: http.ServerResponse) => unknown]>) {
+  ] as Array<[string, (res: http.ServerResponse) => unknown, http.OutgoingHttpHeaders?]>) {
     payments += 1
-    assert.equal(await stream(start, fail), 200)
+    const { complete, text } = await stream(start, fail, headers)
+    assert.equal(complete, false)
+    // Unless the buyer drops it, which is the first one, the client is told why.
+    assert.equal(/\n\ndata: {"error":{.*"code":"upstream_stream_interrupted"}}\n\n$/.test(text), payments > 1)
     await sendAgain()
   }
   // A provider can fail with status 200, also when a part of its answer is there.
@@ -282,8 +297,15 @@ test('an answer that breaks off, or is an error, does not use its payment', asyn
   for (const failure of [{ error }, { choices: [] }, { error, choices: [choice] }, { choices: [{ ...choice, error }] }, { choices: [{ ...choice, finish_reason: 'error' }] }]) {
     answers.buyer = (res) => json(res, 200, failure)
     payments += 1
-    assert.equal((await ask(`tx-${payments}`)).status, 200)
+    const { status, error } = await ask(`tx-${payments}`)
+    assert.deepEqual([status, error.code], [502, 'upstream_stream_interrupted'])
     await sendAgain()
+  }
+  // An answer that is whole can be empty, end without a reason, or have no blank lines between its events.
+  for (const whole of [event({}, 'stop'), hel + 'data: [DONE]\n\n', `${(hel + lo).replaceAll('\n\n', '\n')}\n`]) {
+    payments += 1
+    assert.deepEqual(await stream(whole, (res) => res.end()), { complete: true, text: whole })
+    assert.equal((await ask(`tx-${payments}`)).status, 402)
   }
   assert.equal(settled.length, payments)
   assert.equal(store.listRequests({ status: 'ok' }).length, payments)

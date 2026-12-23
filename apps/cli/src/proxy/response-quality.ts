@@ -444,7 +444,8 @@ export class SseStreamTracker {
   /** Set once the event has a second line. */
   private lines: LineReading | null = null
 
-  constructor(contentType: string | undefined) {
+  /** `isError`: whether an event reports a failure. */
+  constructor(contentType: string | undefined, private readonly isError: (event: Json) => boolean = isStreamError) {
     this.sse = isSseContentType(contentType)
   }
 
@@ -609,7 +610,7 @@ export class SseStreamTracker {
   private consumePendingEvent(name: string, closed: boolean): void {
     const pending = this.readPendingData()
     if (pending?.kind === 'json') {
-      if (isStreamError(pending.event)) this.hasError = true
+      if (this.isError(pending.event)) this.hasError = true
       if (closed) {
         this.feedEvent(pending.event, name)
       } else {
@@ -701,7 +702,7 @@ export class SseStreamTracker {
       return false
     }
     lines.parsedAny = true
-    if (isStreamError(event)) lines.error = true
+    if (this.isError(event)) lines.error = true
     lines.content.feed(event)
     lines.finishReason = finishReasonOfEvent(event) ?? lines.finishReason
     return true
