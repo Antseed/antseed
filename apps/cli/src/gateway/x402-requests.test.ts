@@ -317,7 +317,7 @@ test('a payment buys five tries at most, also across restarts', async (t) => {
 })
 
 test('an answer that breaks off, or is an error, never looks whole, and does not use its payment', async (t) => {
-  const { store, answers, settled, open, ask } = await sell(t)
+  const { store, answers, settled, open, ask, triesLeft } = await sell(t)
   let payments = 0
   const stream = async (start: string, finish: (res: http.ServerResponse) => unknown, headers: http.OutgoingHttpHeaders = { trailer: STREAM_ERROR_TRAILER_HEADER }) => {
     answers.buyer = (res) => {
@@ -373,12 +373,20 @@ test('an answer that breaks off, or is an error, never looks whole, and does not
     assert.deepEqual([status, error.code], [502, 'request_failed'])
     await sendAgain()
   }
+  // The payment is used before the client can have the whole answer.
+  const { end } = http.ServerResponse.prototype
+  const left: unknown[] = []
+  t.mock.method(http.ServerResponse.prototype, 'end', function (this: http.ServerResponse, ...args: Parameters<typeof end>) {
+    if (this.hasHeader('payment-response')) left.push(triesLeft(`tx-${payments}`))
+    return end.apply(this, args)
+  })
   // An answer that is whole can be empty, end without a reason, or have no blank lines between its events.
   for (const whole of [event({}, 'stop'), hel + 'data: [DONE]\n\n', `${(hel + lo).replaceAll('\n\n', '\n')}\n`]) {
     payments += 1
     assert.deepEqual(await stream(whole, (res) => res.end()), { complete: true, text: whole })
     assert.equal((await ask(`tx-${payments}`)).status, 402)
   }
+  assert.deepEqual(left, [0, 0, 0])
   assert.equal(settled.length, payments)
   assert.equal(store.listRequests({ status: 'ok' }).length, payments)
 })
@@ -462,11 +470,16 @@ test('a client that leaves before its request is sent keeps its payment, one tha
   await Promise.all([once(upstream.socket, 'close'), leave(unanswered)])
   assert.equal((await ask('tx-6')).status, 200)
 
-  // When the gateway stops first, the payment still buys the request.
+  // When the gateway stops first, the payment still buys the request, unless the gateway had the whole answer.
   await stream('tx-5')
   await restart()
   assert.equal((await ask('tx-5', { stream: true })).status, 200)
-  assert.deepEqual(settled.map(({ paymentPayload }) => paymentPayload.payload.hash), ['tx-1', 'tx-2', 'tx-7', 'tx-3', 'tx-4', 'tx-6', 'tx-5'])
+  answers.buyer = (res) => json(res, 200, { choices: [{ message: { content: 'x'.repeat(4_000_000) } }] })
+  const slow = open('tx-8')
+  await once(slow.on('error', () => {}), 'response')
+  await restart()
+  assert.equal((await ask('tx-8')).status, 402)
+  assert.deepEqual(settled.map(({ paymentPayload }) => paymentPayload.payload.hash), ['tx-1', 'tx-2', 'tx-7', 'tx-3', 'tx-4', 'tx-6', 'tx-5', 'tx-8'])
 })
 
 test('a request behind another one on its connection is not paid before it can be answered', async (t) => {

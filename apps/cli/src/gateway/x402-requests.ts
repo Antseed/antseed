@@ -188,8 +188,9 @@ export class X402Requests {
     this._store.setRequestPaymentTries(id, triesLeft - 1)
   }
 
-  /** Ends the use of a settled payment. One whose request was not answered can buy the tries that are left, also after a restart. */
+  /** Ends the use of a settled payment, once. One whose request was not answered can buy the tries that are left, also after a restart. */
   finish({ id, triesLeft, tried }: RequestPayment, answered: boolean): void {
+    if (!this._inUse.has(id)) return
     this._store.setRequestPaymentTries(id, answered ? 0 : tried ? triesLeft - 1 : triesLeft)
     this._inUse.delete(id)
   }

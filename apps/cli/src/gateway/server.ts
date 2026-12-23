@@ -1429,6 +1429,7 @@ export class GatewayServer {
           res.write(`\n\ndata: ${JSON.stringify(REQUEST_FAILED)}\n\n`, () => res.destroy())
           return
         }
+        this._finishSale(payment, true)
         res.end()
       }
     }
@@ -1438,6 +1439,7 @@ export class GatewayServer {
       const error = soldAnswerError(response, isWholeAnswer(body))
       finish(error)
       if (error) return sendJson(res, 502, REQUEST_FAILED)
+      this._finishSale(payment, true)
       res.writeHead(status, { ...headers, 'content-length': String(body.length) })
       res.end(body)
     }
@@ -1505,24 +1507,28 @@ export class GatewayServer {
       if (!settlement.success) return await refuse(settlement.errorReason ?? 'unexpected_settle_error')
       this._log(`gateway sold a request: tag=${payment.tag} model=${payment.model} payer=${settlement.payer} tx=${settlement.transaction}`)
       if (res.destroyed) {
-        sales.finish(payment, false)
+        this._finishSale(payment, false)
         return null
       }
       res.once('close', () => {
         // A client that leaves once the buyer has its request has used its payment: a seller may have been paid.
         // When the request failed or this gateway stopped first, the payment buys another try, if it has one left.
-        const answered = !payment.owed && (res.writableFinished || this._server !== null)
-        try {
-          sales.finish(payment, answered)
-        } catch (error) {
-          this._log(`gateway could not record payment ${settlement.transaction}: ${errorMessage(error)}`)
-        }
+        this._finishSale(payment, !payment.owed && this._server !== null)
       })
       return payment
     } catch (error) {
       this._log(`gateway x402 payment: ${errorMessage(error)}`)
       sendError(res, 503, 'api_error', 'payment_unavailable', 'The payment could not be settled now, or its outcome is not known. Send the request again, with the same PAYMENT-SIGNATURE if you sent one. Sign another payment only if this one has not left your wallet.')
       return null
+    }
+  }
+
+  /** Records whether a payment is used: before its answer ends, or else when its client is gone. Until then no other request can use it. */
+  private _finishSale(payment: RequestPayment, answered: boolean): void {
+    try {
+      this._options.x402Requests!.finish(payment, answered)
+    } catch (error) {
+      this._log(`gateway could not record the payment of ${payment.tag}: ${errorMessage(error)}`)
     }
   }
 
