@@ -263,14 +263,22 @@ describe('inspectResponse — arguments', () => {
     { format: 'openai' as const, why: 'not an object', body: chat('null', 'tool_calls') },
     { format: 'openai' as const, why: 'empty at the length limit', body: chat('', 'length') },
     { format: 'openai' as const, why: 'whole in a round at the length limit', body: chat('{}', 'length') },
-    { format: 'openai' as const, why: 'empty in a stream that broke off', body: chat('', '') },
     { format: 'openai-responses' as const, why: 'malformed', body: responses('{"name":', 'completed') },
     { format: 'openai-responses' as const, why: 'empty in an incomplete response', body: responses('', 'incomplete') },
-    { format: 'openai-responses' as const, why: 'empty in a stream that broke off', body: responses('', 'in_progress') },
+    { format: 'openai-responses' as const, why: 'whole in a response still in progress', body: responses('{}', 'in_progress') },
     { format: 'anthropic' as const, why: 'malformed', body: anthropic('{"name":', 'tool_use') },
     { format: 'anthropic' as const, why: 'empty at the token limit', body: anthropic({}, 'max_tokens') },
   ])('does not run a $format call whose arguments are $why', ({ format, body }) => {
     expect(inspectResponse(body, format).type).toBe('done');
+  });
+
+  it.each([
+    { format: 'openai' as const, body: chat('{}', 'tool_calls') },
+    { format: 'openai-responses' as const, body: responses('{}', 'completed') },
+    { format: 'anthropic' as const, body: anthropic({}, 'tool_use') },
+  ])('runs no $format call of a stream that broke off', ({ format, body }) => {
+    expect(inspectResponse(body, format, true).type).toBe('continue');
+    expect(inspectResponse(body, format, false).type).toBe('done');
   });
 
   it('runs no call when one of them cannot be run', () => {

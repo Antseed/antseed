@@ -1,5 +1,4 @@
 import type { KnowledgeModule } from './loader.js';
-import { parseToolArguments } from './sse-parser.js';
 
 export type RequestFormat = 'anthropic' | 'openai' | 'openai-responses';
 
@@ -119,7 +118,7 @@ export function injectTools(
 // ─── Response inspection ────────────────────────────────────────
 
 /** Upstream sends the name, so it may be missing or not a string. */
-export function isInternalToolName(name: unknown): boolean {
+export function isInternalToolName(name: unknown): name is string {
   return typeof name === 'string' && name.startsWith(TOOL_PREFIX);
 }
 
@@ -155,10 +154,6 @@ function listToolCalls(body: Record<string, unknown>, format: RequestFormat): To
     .map(block => ({ id: block.id, name: block.name, arguments: block.input }));
 }
 
-export function hasInternalToolCall(body: Record<string, unknown>, format: RequestFormat): boolean {
-  return listToolCalls(body, format).some(call => isInternalToolName(call.name));
-}
-
 /** Why a response stopped, in the words of its format. */
 function stopReason(body: Record<string, unknown>, format: RequestFormat): unknown {
   if (format === 'anthropic') return body.stop_reason;
@@ -166,33 +161,53 @@ function stopReason(body: Record<string, unknown>, format: RequestFormat): unkno
   return (body.choices as { finish_reason?: unknown }[] | undefined)?.[0]?.finish_reason;
 }
 
-/** The stop reasons, of all formats, that say a response was cut short. */
-const CUT_SHORT_REASONS = new Set<unknown>([
-  'length', 'content_filter',
+/** The stop reasons, of all formats, that say a response is not whole. */
+const UNFINISHED_REASONS = new Set<unknown>([
+  'length', 'content_filter', 'error',
   'max_tokens', 'model_context_window_exceeded', 'refusal',
-  'incomplete', 'failed', 'cancelled',
+  'incomplete', 'failed', 'cancelled', 'in_progress', 'queued',
 ]);
 
 /**
- * Inspect an LLM response body and determine what the agent loop should do.
+ * Read a tool call's arguments, sent as JSON text or as an object. Models send an empty text
+ * for a tool without parameters. Returns undefined when the arguments are malformed.
+ */
+export function parseToolArguments(args: unknown): Record<string, unknown> | undefined {
+  let value: unknown = args ?? '';
+  if (typeof value === 'string') {
+    if (value.trim() === '') return {};
+    try {
+      value = JSON.parse(value) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+/**
+ * Inspect an LLM response body and determine what the agent loop should do. `isComplete` is
+ * false for a stream that broke off, which may hold calls that look whole but are not.
  *
  * The loop goes on only if it can answer every call of the round: a call for the buyer,
- * or one whose arguments did not arrive whole, would be sent back without a result.
+ * or one whose arguments are malformed, would be sent back without a result.
  */
 export function inspectResponse(
   responseBody: Record<string, unknown>,
   format: RequestFormat,
+  isComplete = true,
 ): LoopAction {
   const calls = listToolCalls(responseBody, format);
-  const reason = stopReason(responseBody, format);
-  if (calls.length === 0 || CUT_SHORT_REASONS.has(reason)) return { type: 'done' };
+  if (!isComplete || calls.length === 0 || UNFINISHED_REASONS.has(stopReason(responseBody, format))) return { type: 'done' };
 
-  const isFinished = !!reason && reason !== 'in_progress';
   const internalCalls: InternalToolCall[] = [];
   for (const { id, name, arguments: rawArguments } of calls) {
-    const args = parseToolArguments(rawArguments, isFinished);
-    if (!id || !isInternalToolName(name) || !args) return { type: 'done' };
-    internalCalls.push({ id, name: name as string, arguments: args });
+    if (!id || !isInternalToolName(name)) return { type: 'done' };
+    const args = parseToolArguments(rawArguments);
+    if (!args) return { type: 'done' };
+    internalCalls.push({ id, name, arguments: args });
   }
   return { type: 'continue', internalCalls };
 }

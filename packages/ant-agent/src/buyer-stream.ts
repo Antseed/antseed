@@ -3,17 +3,18 @@
  * tool calls.
  */
 
-import type { ProviderStreamCallbacks, SerializedHttpResponseChunk } from '@antseed/node';
+import type { ProviderStreamCallbacks } from '@antseed/node';
 import {
   RESPONSES_END_STATUS,
   decodeSseEvent,
-  readChatToolDelta,
+  encodeSseEvent,
+  plainBodyToSseEvents,
+  readEnding,
   rewriteSseData,
   unwrapResponsesEnvelope,
   type DecodedSseEvent,
 } from './sse-parser.js';
 import {
-  hasInternalToolCall,
   isInternalToolName,
   isStoredResponse,
   reasonWithoutCalls,
@@ -22,6 +23,7 @@ import {
 } from './tools.js';
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
 /**
  * A blank line ends an SSE event. Lines end in CRLF, LF or CR (SSE spec), so
@@ -77,36 +79,27 @@ function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: 
 /** The events that open a response, each sent to the buyer once however many rounds run. */
 const START_TYPES = new Set(['message_start', 'response.created', 'response.queued', 'response.in_progress']);
 
-/** A provider may answer a streaming request with one plain JSON body instead of SSE events. */
-function isJsonBody(raw: string): boolean {
-  return raw.trimStart().startsWith('{');
-}
+/** The first line of an event that says something: neither blank nor a comment. */
+const FIRST_LINE = /^[ \t]*[^:\s].*/m;
+const SSE_FIELD = /^(?:data|event|id|retry)\b/;
 
-function parseJsonBody(raw: string): Record<string, unknown> | undefined {
-  if (!isJsonBody(raw)) return undefined;
-  try {
-    return JSON.parse(raw) as Record<string, unknown>;
-  } catch {
-    return undefined;
-  }
-}
+/** The events that stream the text of an item's content part. */
+const TEXT_DELTA = /^response\.(?:output_text|refusal|reasoning_text)\.delta$/;
 
-/** Whether an event ends its round. The buyer may see that only for the last one. */
-function endsRound({ raw, type, payload }: DecodedSseEvent, format: RequestFormat): boolean {
-  if (!payload) return raw.includes('[DONE]') || isJsonBody(raw);
-  if (format === 'openai') return !!readChatToolDelta(payload).choice?.finish_reason;
-  if (format === 'anthropic') return type === 'message_delta' || type === 'message_stop';
-  return RESPONSES_END_STATUS.has(type);
+/** An item of a Responses API output, of which any field may be missing. */
+interface OutputItem extends Record<string, unknown> {
+  content?: unknown;
 }
 
 /** One round of the agent loop, as the buyer's stream sees it. Close it with `join` or `finish`. */
 export interface BuyerStreamRound {
-  onResponseChunk: (chunk: SerializedHttpResponseChunk) => void;
+  /** Take the next bytes of the provider's answer: a piece of an SSE stream, or a plain body. */
+  pushData: (data: Uint8Array) => void;
   /** Whether the provider sent any data for this round. */
   hasData: () => boolean;
   hasInternalCall: () => boolean;
-  /** Close a round that another one follows, given its whole response. */
-  join: (response: Record<string, unknown>) => void;
+  /** Close a round that another one follows. */
+  join: () => void;
   /** Close the last round, and the buyer's stream with it. */
   finish: () => void;
 }
@@ -115,6 +108,7 @@ export interface BuyerStreamRound {
  * Forward the streams of all rounds to the buyer as one response. The returned function
  * starts a round. Events of internal calls are left out; everything else goes out as it
  * comes, except that a round with an internal call holds back its end until it is closed.
+ * A round that answers with a plain body goes out as the events of a stream.
  *
  * Upstream counts blocks, calls and output items from zero in each round, so the buyer gets
  * indexes of its own. A Responses stream also keeps the first response ID, goes on counting
@@ -129,26 +123,38 @@ export function createBuyerStreamForwarder(
 ): () => BuyerStreamRound {
   const startsSent = new Set<string>();
   let nextIndex = 0;
+  let roundCount = 0;
   let firstResponseId: string | undefined;
   let lastSequence = -1;
-  /** The visible Responses output of the closed rounds. */
-  const earlierItems: unknown[] = [];
+  /** The finished visible Responses items of all rounds, by buyer-facing index. */
+  const doneItems: unknown[] = [];
 
   return () => {
+    const isFirstRound = roundCount++ === 0;
     const eventBuffer = createSseEventBuffer();
-    /** Buyer-facing index by upstream index, which may be missing; undefined for an internal call. */
+    /** Buyer-facing index by upstream index; undefined for an internal call. */
     const indexes = new Map<unknown, number | undefined>();
-    /** The finished visible Responses items of this round, by buyer-facing index. */
-    const doneItems: unknown[] = [];
+    const upstreamIndexById = new Map<unknown, unknown>();
+    /** The content parts of Responses items that were opened, and whether their text was sent. */
+    const partHasText = new Map<string, boolean>();
     /** The events from the round's end on, if it has an internal call. */
     const heldEvents: DecodedSseEvent[] = [];
     let hasData = false;
+    let isPlainBody: boolean | undefined;
     let hasInternalCall = false;
     let hasBuyerCall = false;
 
     const buyerIndex = (index: unknown): number | undefined => {
       if (!indexes.has(index)) indexes.set(index, nextIndex++);
       return indexes.get(index);
+    };
+
+    /** The upstream index of the item that a Responses event is about, or its ID if it has none. */
+    const upstreamItemIndex = ({ output_index: index, item_id: itemId, item }: Record<string, unknown>): unknown => {
+      const id = (item as OutputItem | undefined)?.id ?? itemId;
+      const known = index ?? upstreamIndexById.get(id) ?? id;
+      if (id) upstreamIndexById.set(id, known);
+      return known;
     };
 
     const noteCall = (name: unknown, index: unknown): void => {
@@ -160,21 +166,28 @@ export function createBuyerStreamForwarder(
       }
     };
 
+    /** The items in the output of a whole response, each with its upstream index. */
+    const listOutput = (payload: Record<string, unknown>): [index: unknown, item: OutputItem][] => {
+      const { output } = unwrapResponsesEnvelope(payload);
+      if (!Array.isArray(output)) return [];
+      return (output as (OutputItem | null)[]).flatMap((item, position) =>
+        (item ? [[upstreamIndexById.get(item.id) ?? position, item]] : []));
+    };
+
     /** Note the tool calls that an event starts, or holds in a whole response. */
-    const noteCalls = ({ raw, type, payload }: DecodedSseEvent): void => {
-      const response = payload ? unwrapResponsesEnvelope(payload) : parseJsonBody(raw);
-      if (response && (!payload || format === 'openai-responses')) {
-        hasInternalCall ||= hasInternalToolCall(response, format);
-      }
+    const noteCalls = ({ type, payload, chat }: DecodedSseEvent): void => {
       if (!payload) return;
-      if (format === 'openai') {
-        for (const call of readChatToolDelta(payload).toolCalls) noteCall(call.function?.name, call.index);
+      if (chat) {
+        for (const call of chat.toolCalls) noteCall(call.function?.name, call.index);
       } else if (format === 'anthropic') {
         const block = payload.content_block as { type?: string; name?: unknown } | undefined;
         if (type === 'content_block_start' && block?.type === 'tool_use') noteCall(block.name, payload.index);
       } else {
-        const item = payload.item as { type?: string; name?: unknown } | undefined;
-        if (item?.type === 'function_call') noteCall(item.name, payload.output_index);
+        const item = payload.item as OutputItem | undefined;
+        const items = item ? [[upstreamItemIndex(payload), item] as const] : listOutput(payload);
+        for (const [index, { type: itemType, name }] of items) {
+          if (itemType === 'function_call') noteCall(name, index);
+        }
       }
     };
 
@@ -182,48 +195,57 @@ export function createBuyerStreamForwarder(
     const visibleReason = <T>(reason: T): T | string =>
       (hasInternalCall && !hasBuyerCall ? reasonWithoutCalls(reason) : reason);
 
-    const toBuyerChatEvent = (event: DecodedSseEvent, payload: Record<string, unknown>): DecodedSseEvent | undefined => {
-      const { choice, toolCalls } = readChatToolDelta(payload);
-      if (!choice) return event;
-      const finishReason = visibleReason(choice.finish_reason);
+    /** Whether the buyer's last event lists other items than upstream's, so each must have been streamed. */
+    const rewritesOutput = (): boolean => hasInternalCall || !isFirstRound || !!isPlainBody;
+
+    // Each of these gives what the buyer may see of an event, or undefined when nothing is left.
+
+    const toBuyerChatEvent = (
+      { raw, payload, chat }: DecodedSseEvent, finishReason = visibleReason(chat?.choice?.finish_reason),
+    ): string | undefined => {
+      if (!payload || !chat?.choice) return raw;
+      const { choice, toolCalls } = chat;
       const calls = toolCalls.map(call => ({ ...call, index: buyerIndex(call.index) }));
-      if (finishReason === choice.finish_reason && calls.every((call, i) => call.index === toolCalls[i]!.index)) return event;
+      if (finishReason === choice.finish_reason && calls.every((call, i) => call.index === toolCalls[i]!.index)) return raw;
 
       const { tool_calls: _toolCalls, ...delta } = choice.delta ?? {};
       const visibleCalls = calls.filter(call => call.index !== undefined);
       if (visibleCalls.length > 0) delta.tool_calls = visibleCalls;
       else if (Object.keys(delta).length === 0 && !finishReason) return undefined;
       const [, ...otherChoices] = payload.choices as unknown[];
-      return rewriteSseData(event, {
+      return rewriteSseData(raw, {
         ...payload, choices: [{ ...choice, delta, finish_reason: finishReason }, ...otherChoices],
       });
     };
 
-    const toBuyerAnthropicEvent = (event: DecodedSseEvent, payload: Record<string, unknown>): DecodedSseEvent | undefined => {
-      if (event.type.startsWith('content_block_')) {
+    const toBuyerAnthropicEvent = (raw: string, type: string, payload: Record<string, unknown>): string | undefined => {
+      if (type.startsWith('content_block_')) {
         const index = buyerIndex(payload.index);
         if (index === undefined) return undefined;
-        return index === payload.index ? event : rewriteSseData(event, { ...payload, index });
+        return index === payload.index ? raw : rewriteSseData(raw, { ...payload, index });
       }
       const delta = payload.delta as { stop_reason?: unknown } | undefined;
       const stopReason = visibleReason(delta?.stop_reason);
-      if (stopReason === delta?.stop_reason) return event;
-      return rewriteSseData(event, { ...payload, delta: { ...delta, stop_reason: stopReason } });
+      if (stopReason === delta?.stop_reason) return raw;
+      return rewriteSseData(raw, { ...payload, delta: { ...delta, stop_reason: stopReason } });
     };
 
-    const toBuyerResponsesEvent = (event: DecodedSseEvent, payload: Record<string, unknown>): DecodedSseEvent | undefined => {
-      const { type } = event;
+    const toBuyerResponsesEvent = (raw: string, type: string, payload: Record<string, unknown>): string | undefined => {
       const { item, sequence_number: sequence } = payload;
       const changes: Record<string, unknown> = {};
 
       if (item || 'item_id' in payload || 'output_index' in payload) {
-        const index = buyerIndex(payload.output_index);
+        const index = buyerIndex(upstreamItemIndex(payload));
         if (index === undefined) return undefined;
         if (index !== payload.output_index) changes.output_index = index;
         if (type === 'response.output_item.done') doneItems[index] = item;
+        const part = `${index}/${(payload.content_index as number | undefined) ?? 0}`;
+        if (TEXT_DELTA.test(type)) partHasText.set(part, true);
+        else if (type === 'response.content_part.added') partHasText.set(part, false);
       }
-      if (typeof sequence === 'number') {
-        lastSequence = Math.max(sequence, lastSequence + 1);
+      // Once upstream numbers its events, those of our own get a number too.
+      if (typeof sequence === 'number' || lastSequence >= 0) {
+        lastSequence = Math.max(typeof sequence === 'number' ? sequence : 0, lastSequence + 1);
         if (lastSequence !== sequence) changes.sequence_number = lastSequence;
       }
 
@@ -231,12 +253,8 @@ export function createBuyerStreamForwarder(
       if (isEnd || START_TYPES.has(type)) {
         const upstream = unwrapResponsesEnvelope(payload);
         let response = upstream;
-        if (isEnd && (hasInternalCall || earlierItems.length > 0)) {
-          response = stripInternalToolCalls(upstream, format);
-          const { output } = response;
-          // Some providers leave the output empty after sending the items one by one.
-          const items = Array.isArray(output) && output.length > 0 ? output : doneItems.filter(Boolean);
-          response = { ...response, output: [...earlierItems, ...items] };
+        if (isEnd && rewritesOutput()) {
+          response = { ...stripInternalToolCalls(upstream, format), output: doneItems.filter(Boolean) };
         }
         if (typeof upstream.id === 'string') {
           firstResponseId ??= upstream.id;
@@ -245,61 +263,106 @@ export function createBuyerStreamForwarder(
         }
         if (response !== upstream) Object.assign(changes, upstream === payload ? response : { response });
       }
-      return Object.keys(changes).length > 0 ? rewriteSseData(event, { ...payload, ...changes }) : event;
+      return Object.keys(changes).length > 0 ? rewriteSseData(raw, { ...payload, ...changes }) : raw;
     };
 
-    /** What the buyer may see of an event, or undefined when nothing is left of it. */
-    const toBuyerEvent = (event: DecodedSseEvent): DecodedSseEvent | undefined => {
+    const toBuyerEvent = (event: DecodedSseEvent): string | undefined => {
       const { raw, type, payload } = event;
-      if (!payload) {
-        const body = hasInternalCall ? parseJsonBody(raw) : undefined;
-        return body ? { ...event, raw: JSON.stringify(stripInternalToolCalls(body, format)) } : event;
-      }
+      if (!payload) return raw;
       if (START_TYPES.has(type)) {
         if (startsSent.has(type)) return undefined;
         startsSent.add(type);
       }
-      if (format === 'openai') return toBuyerChatEvent(event, payload);
-      return format === 'anthropic' ? toBuyerAnthropicEvent(event, payload) : toBuyerResponsesEvent(event, payload);
+      if (format === 'openai') return toBuyerChatEvent(event);
+      return format === 'anthropic' ? toBuyerAnthropicEvent(raw, type, payload) : toBuyerResponsesEvent(raw, type, payload);
+    };
+
+    const send = (raw: string | undefined): void => {
+      if (raw) onResponseChunk({ requestId, data: encoder.encode(raw), done: false });
     };
 
     const sendEvent = (event: DecodedSseEvent): void => {
-      const visible = toBuyerEvent(event);
-      if (visible) onResponseChunk({ requestId, data: encoder.encode(visible.raw), done: false });
+      if (event.type === 'response.output_item.done' && event.payload) sendMissingParts(event.payload);
+      else if (RESPONSES_END_STATUS.has(event.type) && event.payload && rewritesOutput()) sendMissingItems(event.payload);
+      send(toBuyerEvent(event));
+    };
+
+    const sendNew = (payload: { type: string } & Record<string, unknown>): void =>
+      sendEvent({ raw: encodeSseEvent(payload), type: payload.type, payload });
+
+    /**
+     * Stream the text of a finished Responses item that upstream sent only with the whole item.
+     * The buyer's adapter skips such text once any round has streamed some.
+     */
+    const sendMissingParts = (payload: Record<string, unknown>): void => {
+      const item = payload.item as OutputItem | undefined;
+      const index = upstreamItemIndex(payload);
+      const parts = Array.isArray(item?.content) ? item.content as (Record<string, unknown> | null)[] : [];
+      if (!indexes.has(index)) {
+        const content = parts.length > 0 ? { content: [] } : {};
+        sendNew({ type: 'response.output_item.added', output_index: index, item: { ...item, status: 'in_progress', ...content } });
+      }
+      for (const [contentIndex, part] of parts.entries()) {
+        const event = `response.${part?.type as string}`;
+        const field = part?.type === 'refusal' ? 'refusal' : 'text';
+        const hasText = partHasText.get(`${buyerIndex(index)}/${contentIndex}`);
+        if (!part?.[field] || hasText || !TEXT_DELTA.test(`${event}.delta`)) continue;
+        const place = { item_id: item?.id, output_index: index, content_index: contentIndex };
+        if (hasText === undefined) sendNew({ type: 'response.content_part.added', ...place, part: { ...part, [field]: '' } });
+        sendNew({ type: `${event}.delta`, ...place, delta: part[field] });
+        if (hasText === undefined) {
+          sendNew({ type: `${event}.done`, ...place, [field]: part[field] });
+          sendNew({ type: 'response.content_part.done', ...place, part });
+        }
+      }
+    };
+
+    /** Finish the items that upstream sent only in its last event, or never finished before it. */
+    const sendMissingItems = (payload: Record<string, unknown>): void => {
+      // Events that name no item cannot be told apart, so any of these may have been sent.
+      if (indexes.has(undefined)) return;
+      for (const [index, item] of listOutput(payload)) {
+        const sentIndex = indexes.get(index);
+        const isOpen = sentIndex !== undefined && !doneItems[sentIndex];
+        if (isOpen || !indexes.has(index)) sendNew({ type: 'response.output_item.done', output_index: index, item });
+      }
     };
 
     const forwardEvent = (raw: string): void => {
-      const event = decodeSseEvent(raw);
+      const event = decodeSseEvent(raw, format);
       noteCalls(event);
-      if (heldEvents.length > 0 || (hasInternalCall && endsRound(event, format))) heldEvents.push(event);
+      if (heldEvents.length > 0 || (hasInternalCall && readEnding(event, format) === 'finished')) heldEvents.push(event);
       else sendEvent(event);
     };
 
+    /** Forward one event, or the whole of a plain body, which has no blank lines if it is JSON. */
+    const forward = (raw: string): void => {
+      if (isPlainBody) return;
+      const firstLine = FIRST_LINE.exec(raw)?.[0];
+      if (firstLine) isPlainBody ??= !SSE_FIELD.test(firstLine);
+      if (isPlainBody) plainBodyToSseEvents(raw, format).forEach(forwardEvent);
+      else forwardEvent(raw);
+    };
+
     return {
-      // Partial events stay buffered, so the buyer only ever gets whole ones. The done
-      // marker says nothing about the rounds to come, so `finish` sends the buyer's.
-      onResponseChunk: ({ data }) => {
+      // Partial events stay buffered, so the buyer only ever gets whole ones.
+      pushData: (data) => {
         if (data.length > 0) hasData = true;
-        for (const event of eventBuffer.push(data)) forwardEvent(event);
+        eventBuffer.push(data).forEach(forward);
       },
       hasData: () => hasData,
       hasInternalCall: () => hasInternalCall,
-      join: (response) => {
-        for (const event of eventBuffer.flush()) forwardEvent(event);
-        const { choice } = readChatToolDelta(heldEvents[0]?.payload ?? {});
-        if (choice?.delta?.content) {
-          // The chunk that ends the round also holds text. Send it without the end.
-          const event = heldEvents[0]!;
-          sendEvent(rewriteSseData(event, { ...event.payload, choices: [{ ...choice, finish_reason: null }] }));
-        }
-        if (format !== 'openai-responses') return;
-        const { output } = stripInternalToolCalls(response, format);
-        if (Array.isArray(output)) earlierItems.push(...output);
-        nextIndex = Math.max(nextIndex, earlierItems.length);
+      join: () => {
+        eventBuffer.flush().forEach(forward);
+        const [end] = heldEvents;
+        if (!end?.payload) return;
+        if (format === 'openai-responses') sendMissingItems(end.payload);
+        // The chunk that ends the round may also hold text. Send it without the end.
+        else if (end.chat?.choice?.delta?.content) send(toBuyerChatEvent(end, null));
       },
       finish: () => {
-        for (const event of eventBuffer.flush()) forwardEvent(event);
-        for (const event of heldEvents) sendEvent(event);
+        eventBuffer.flush().forEach(forward);
+        heldEvents.forEach(sendEvent);
         onResponseChunk({ requestId, data: new Uint8Array(0), done: true });
       },
     };
@@ -308,9 +371,13 @@ export function createBuyerStreamForwarder(
 
 /** Take the internal tool calls out of the whole body of one response, SSE or JSON. */
 export function removeInternalCalls(body: Uint8Array, format: RequestFormat): Uint8Array {
+  try {
+    const response = JSON.parse(decoder.decode(body)) as Record<string, unknown>;
+    return encoder.encode(JSON.stringify(stripInternalToolCalls(response, format)));
+  } catch { /* not JSON, so an SSE stream */ }
   const parts: Uint8Array[] = [];
   const round = createBuyerStreamForwarder(format, '', false, ({ data }) => { parts.push(data); })();
-  round.onResponseChunk({ requestId: '', data: body, done: true });
+  round.pushData(body);
   round.finish();
   return Buffer.concat(parts);
 }

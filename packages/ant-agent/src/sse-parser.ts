@@ -3,7 +3,7 @@
  * object matching the non-streaming format. Handles both OpenAI and Anthropic SSE.
  */
 
-import type { RequestFormat } from './tools.js';
+import { parseToolArguments, type RequestFormat } from './tools.js';
 
 const decoder = new TextDecoder();
 
@@ -17,6 +17,8 @@ export interface DecodedSseEvent {
   type: string;
   /** The JSON object in the event's data, if it holds one. */
   payload: Record<string, unknown> | undefined;
+  /** What a Chat Completions payload says of its first choice. */
+  chat?: ChatDelta;
 }
 
 /**
@@ -26,7 +28,7 @@ export interface DecodedSseEvent {
  * As the SSE spec says, one space after a field's colon is optional, and the
  * payload is all of the event's `data` lines joined with newlines.
  */
-export function decodeSseEvent(raw: string): DecodedSseEvent {
+export function decodeSseEvent(raw: string, format: RequestFormat): DecodedSseEvent {
   let type = '';
   const dataLines: string[] = [];
   for (const line of raw.split(SSE_LINE_ENDING)) {
@@ -48,7 +50,12 @@ export function decodeSseEvent(raw: string): DecodedSseEvent {
   } catch { /* not JSON */ }
 
   if (!type && typeof payload?.type === 'string') type = payload.type;
-  return { raw, type, payload };
+  return { raw, type, payload, chat: format === 'openai' && payload ? readChatDelta(payload) : undefined };
+}
+
+/** Write one SSE event that is named after its payload's type. */
+export function encodeSseEvent(payload: { type: string } & Record<string, unknown>): string {
+  return `event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`;
 }
 
 /**
@@ -56,10 +63,10 @@ export function decodeSseEvent(raw: string): DecodedSseEvent {
  * with the same line ending. Reusing the received endings could join a CR and an LF from
  * different lines into one CRLF and lose the blank line.
  */
-export function rewriteSseData({ raw, type }: DecodedSseEvent, payload: Record<string, unknown>): DecodedSseEvent {
+export function rewriteSseData(raw: string, payload: Record<string, unknown>): string {
   const ending = SSE_LINE_ENDING.exec(raw)?.[0] ?? '\n';
   const fields = raw.split(SSE_LINE_ENDING).filter(line => line !== '' && !line.startsWith('data:'));
-  return { raw: [...fields, `data: ${JSON.stringify(payload)}`, '', ''].join(ending), type, payload };
+  return [...fields, `data: ${JSON.stringify(payload)}`, '', ''].join(ending);
 }
 
 interface ChatToolDelta {
@@ -69,20 +76,17 @@ interface ChatToolDelta {
   function?: { name?: string; arguments?: string };
 }
 
-interface ChatChoiceDelta {
-  delta?: Record<string, unknown>;
-  finish_reason?: string | null;
+interface ChatDelta {
+  choice: { delta?: Record<string, unknown>; finish_reason?: string | null } | undefined;
+  toolCalls: ChatToolDelta[];
 }
 
 /**
  * Read the first choice of a Chat Completions chunk and the tool calls in its delta. A call
  * that comes without an index, as some providers send them, gets its place in the list.
  */
-export function readChatToolDelta(payload: Record<string, unknown>): {
-  choice: ChatChoiceDelta | undefined;
-  toolCalls: ChatToolDelta[];
-} {
-  const choice = (Array.isArray(payload.choices) ? payload.choices[0] : undefined) as ChatChoiceDelta | undefined;
+function readChatDelta(payload: Record<string, unknown>): ChatDelta {
+  const choice = (Array.isArray(payload.choices) ? payload.choices[0] : undefined) as ChatDelta['choice'];
   const calls = choice?.delta?.tool_calls;
   if (!Array.isArray(calls)) return { choice, toolCalls: [] };
   const toolCalls = (calls as (Partial<ChatToolDelta> | null)[]).map((call, position) => ({
@@ -103,11 +107,25 @@ export function unwrapResponsesEnvelope(payload: Record<string, unknown>): Recor
   return (payload.response ?? payload) as Record<string, unknown>;
 }
 
-/** Decode the events of an LF-normalized SSE stream one at a time, as they are read. */
-function* decodeSseEvents(text: string): IterableIterator<DecodedSseEvent> {
-  for (const event of text.split(/\n{2,}/)) {
-    yield decodeSseEvent(event);
+/**
+ * How an event ends its response, or undefined when more is to come. The first ending of a
+ * stream stands. A stream without one broke off, whatever it held by then.
+ *
+ * Some Chat Completions providers send `[DONE]` without a finish reason, and an Anthropic
+ * stream may stop at its stop reason, so either of the two events ends those formats. A
+ * Responses stream ends only with the event that carries the whole response.
+ */
+export function readEnding({ raw, type, payload, chat }: DecodedSseEvent, format: RequestFormat): 'finished' | 'failed' | undefined {
+  if (format === 'openai-responses' && payload && RESPONSES_END_STATUS.has(type)) return 'finished';
+  if (type === 'error' || payload?.type === 'error' || payload?.error) return 'failed';
+  let isFinished = false;
+  if (format === 'openai') {
+    isFinished = payload ? !!chat?.choice?.finish_reason : /^data: ?\[DONE\]$/m.test(raw);
+  } else if (format === 'anthropic' && payload) {
+    isFinished = type === 'message_stop'
+      || (type === 'message_delta' && !!(payload.delta as { stop_reason?: unknown } | undefined)?.stop_reason);
   }
+  return isFinished ? 'finished' : undefined;
 }
 
 /**
@@ -128,13 +146,13 @@ function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unkno
     function: { name: string; arguments: string };
   }[] = [];
 
-  for (const { payload: chunk } of events) {
+  for (const { payload: chunk, chat } of events) {
     if (!chunk) continue;
 
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
 
-    const { choice, toolCalls: deltaCalls } = readChatToolDelta(chunk);
+    const choice = chat?.choice;
     if (!choice) continue;
 
     if (choice.finish_reason) finishReason = choice.finish_reason;
@@ -143,8 +161,9 @@ function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unkno
 
     if (typeof delta.content === 'string') content += delta.content;
 
-    for (const tc of deltaCalls) {
-      if (tc.id) {
+    for (const tc of chat.toolCalls) {
+      // Some providers repeat the ID in every piece of a call.
+      if (tc.id && tc.id !== toolCalls[tc.index]?.id) {
         toolCalls[tc.index] = {
           id: tc.id,
           type: tc.type ?? 'function',
@@ -174,26 +193,6 @@ function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unkno
   };
 }
 
-/**
- * Read a tool call's arguments, sent as JSON text or as an object. Returns undefined when
- * they are malformed or cut off. Models send an empty text for a tool without parameters,
- * but so does a call that stopped before its arguments, so `isFinished` tells them apart.
- */
-export function parseToolArguments(args: unknown, isFinished: boolean): Record<string, unknown> | undefined {
-  let value: unknown = args ?? '';
-  if (typeof value === 'string') {
-    if (value.trim() === '') return isFinished ? {} : undefined;
-    try {
-      value = JSON.parse(value) as unknown;
-    } catch {
-      return undefined;
-    }
-  }
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
-}
-
 /** Append a streamed string fragment to a block field, ignoring non-string values. */
 function appendFragment(builder: Record<string, unknown>, field: string, fragment: unknown): void {
   if (typeof fragment === 'string') {
@@ -205,10 +204,10 @@ function appendFragment(builder: Record<string, unknown>, field: string, fragmen
  * Give a streamed tool_use block its input. Text that does not parse stays as it came,
  * so that nobody takes the block for a call without arguments.
  */
-function setToolInput(builder: Record<string, unknown>, isFinished: boolean): void {
-  if (builder.type !== 'tool_use') return;
-  const { input_json: json = isFinished ? undefined : '' } = builder;
-  if (json !== undefined) builder.input = parseToolArguments(json, isFinished) ?? json;
+function setToolInput(builder: Record<string, unknown>): void {
+  const { input_json: json } = builder;
+  if (builder.type !== 'tool_use' || json === undefined) return;
+  builder.input = parseToolArguments(json) ?? json;
   delete builder.input_json;
 }
 
@@ -267,7 +266,7 @@ function parseAnthropicSSE(events: Iterable<DecodedSseEvent>): Record<string, un
       const idx = data.index as number;
       const builder = blockBuilders.get(idx);
       if (builder) {
-        setToolInput(builder, true);
+        setToolInput(builder);
         contentBlocks[idx] = builder;
         blockBuilders.delete(idx);
       }
@@ -279,7 +278,7 @@ function parseAnthropicSSE(events: Iterable<DecodedSseEvent>): Record<string, un
 
   // Keep the blocks that never got their stop event: one may be a call for the buyer.
   for (const [idx, builder] of blockBuilders) {
-    setToolInput(builder, stopReason !== '');
+    setToolInput(builder);
     contentBlocks[idx] = builder;
   }
 
@@ -377,13 +376,17 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>): Record<stri
   };
 }
 
+/** A streamed response in its non-streaming form. */
+export interface ParsedResponse {
+  response: Record<string, unknown>;
+  /** Whether the stream said that the response finished. A plain JSON body is always whole. */
+  isComplete: boolean;
+}
+
 /**
  * Parse raw SSE bytes into a structured response object.
  */
-export function parseSSEResponse(
-  sseBytes: Uint8Array,
-  format: RequestFormat,
-): Record<string, unknown> {
+export function parseSSEResponse(sseBytes: Uint8Array, format: RequestFormat): ParsedResponse {
   // SSE lines may end in CRLF, LF or CR; normalize so a blank line is always two LFs.
   const text = decoder.decode(sseBytes).replace(/\r\n?/g, '\n');
 
@@ -392,14 +395,84 @@ export function parseSSEResponse(
   // from a streaming endpoint (e.g. error responses, or testing mocks).
   if (!/(?:^|\n)(?:data|event):/.test(text)) {
     try {
-      return JSON.parse(text) as Record<string, unknown>;
+      return { response: JSON.parse(text) as Record<string, unknown>, isComplete: true };
     } catch {
       // Fall through to SSE parsing
     }
   }
 
-  const events = decodeSseEvents(text);
-  if (format === 'openai-responses') return parseOpenAIResponsesSSE(events);
-  return format === 'openai' ? parseOpenAISSE(events) : parseAnthropicSSE(events);
+  const stream: { ending?: ReturnType<typeof readEnding> } = {};
+  function* readEvents(): IterableIterator<DecodedSseEvent> {
+    for (const raw of text.split(/\n{2,}/)) {
+      const event = decodeSseEvent(raw, format);
+      stream.ending ??= readEnding(event, format);
+      yield event;
+    }
+  }
+  const parse = { openai: parseOpenAISSE, 'openai-responses': parseOpenAIResponsesSSE, anthropic: parseAnthropicSSE }[format];
+  return { response: parse(readEvents()), isComplete: stream.ending === 'finished' };
 }
 
+/** The events that stream one block of a whole Anthropic message. */
+function anthropicBlockEvents(block: Record<string, unknown>, index: number): ({ type: string } & Record<string, unknown>)[] {
+  let empty: Record<string, unknown> = {};
+  let deltas: Record<string, unknown>[] = [];
+  if (block.type === 'text') {
+    empty = { text: '' };
+    deltas = [{ type: 'text_delta', text: block.text }];
+  } else if (block.type === 'thinking') {
+    empty = { thinking: '', signature: '' };
+    deltas = [{ type: 'thinking_delta', thinking: block.thinking }, { type: 'signature_delta', signature: block.signature }];
+  } else if (block.type === 'tool_use') {
+    empty = { input: {} };
+    deltas = [{ type: 'input_json_delta', partial_json: JSON.stringify(block.input ?? {}) }];
+  }
+  return [
+    { type: 'content_block_start', index, content_block: { ...block, ...empty } },
+    ...deltas.map(delta => ({ type: 'content_block_delta', index, delta })),
+    { type: 'content_block_stop', index },
+  ];
+}
+
+/**
+ * Write a plain response body as the SSE events that a stream of its format would have sent.
+ * The items of a Responses API response stay in its last event; the buyer's stream sends them.
+ *
+ * A body that is no response becomes an `error` event, which every format's clients read and
+ * which a relay ends a broken stream with. Like the node's own errors it leaves out what the
+ * upstream wrote, as that may name the seller's account.
+ */
+export function plainBodyToSseEvents(body: string, format: RequestFormat): string[] {
+  let response: Record<string, unknown> = {};
+  try {
+    response = Object(JSON.parse(body)) as Record<string, unknown>;
+  } catch { /* not JSON, so no response */ }
+
+  if (format === 'openai' && Array.isArray(response.choices)) {
+    const choices = (response.choices as { message?: { tool_calls?: unknown } }[]).map(({ message, ...choice }) => {
+      const calls = message?.tool_calls;
+      const toolCalls = Array.isArray(calls) ? calls.map((call: object, index) => ({ index, ...call })) : undefined;
+      return { ...choice, delta: { ...message, tool_calls: toolCalls } };
+    });
+    return [`data: ${JSON.stringify({ ...response, object: 'chat.completion.chunk', choices })}\n\n`, 'data: [DONE]\n\n'];
+  }
+  if (format === 'anthropic' && Array.isArray(response.content)) {
+    const { content, stop_reason = null, stop_sequence = null, usage } = response;
+    return [
+      { type: 'message_start', message: { ...response, content: [], stop_reason: null, stop_sequence: null } },
+      ...(content as Record<string, unknown>[]).flatMap(anthropicBlockEvents),
+      { type: 'message_delta', delta: { stop_reason, stop_sequence }, usage },
+      { type: 'message_stop' },
+    ].map(encodeSseEvent);
+  }
+  if (format === 'openai-responses' && Array.isArray(response.output)) {
+    const endType = `response.${response.status as string}`;
+    return [
+      { type: 'response.created', response: { ...response, status: 'in_progress', output: [] } },
+      { type: RESPONSES_END_STATUS.has(endType) ? endType : 'response.completed', response },
+    ].map(encodeSseEvent);
+  }
+
+  const { type = 'api_error', code } = Object(response.error) as { type?: unknown; code?: unknown };
+  return [encodeSseEvent({ type: 'error', error: { type, code, message: 'Upstream error' } })];
+}

@@ -12,7 +12,8 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/ant-agent`: preserve streamed Anthropic thinking blocks when replaying assistant messages after tool calls.
 - `@antseed/ant-agent`: when a streamed answer calls one of the agent's tools and one of the buyer's in the same round, the buyer now gets their call and the end of the stream. Both were dropped before.
 - `@antseed/ant-agent`: with the Responses API, a streamed answer that takes several tool rounds now reads as one response, a stored one can be continued from the ID it ends with, and a string `input` and what the agent already said are no longer lost after a tool call.
-- `@antseed/ant-agent`: the agent's own tool calls no longer reach the buyer in plain JSON answers or after the round limit, and a tool no longer runs with empty arguments when its call was cut off or malformed.
+- `@antseed/ant-agent`: the agent's own tool calls no longer reach the buyer in plain JSON answers or after the round limit, and a tool no longer runs when its call was malformed or its stream broke off.
+- `@antseed/ant-agent`: when a provider answers a later tool round with plain JSON or an error, the buyer's open stream now goes on with proper events, or ends with an error event, instead of a bare JSON body.
 
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 
