@@ -31,6 +31,8 @@ interface Chain {
   removed: Set<string>
   /** Payout address of a key, when it is not the key itself. */
   payouts: Map<string, string>
+  /** Who owns the seller's agent. */
+  owner: string
   /** The contract's report round of every service now. */
   round: bigint
   /** Optional `AuditorRegistrySet` swap positions emitted by KBF V2. */
@@ -42,7 +44,7 @@ interface Chain {
 }
 
 function chainOf(overrides: Partial<Chain> = {}): { chain: Chain; suite: VerificationV2Suite } {
-  const chain: Chain = { events: [], status: {}, removed: new Set(), payouts: new Map(), round: 0n, reads: 0, fail: false, ...overrides }
+  const chain: Chain = { events: [], status: {}, removed: new Set(), payouts: new Map(), owner: SELLER_OWNER, round: 0n, reads: 0, fail: false, ...overrides }
   const none = { modelHash: ZeroHash, verdict: 0, epoch: 0n, validUntilEpoch: 0n, updatedAt: 0n, diffChecks: 0 }
   const suite = {
     provider: { getBlock: async () => ({ timestamp: NOW }), getNetwork: async () => ({ chainId: 8453n }) },
@@ -55,7 +57,7 @@ function chainOf(overrides: Partial<Chain> = {}): { chain: Chain; suite: Verific
       payoutOfAt: async (auditor: string) => chain.payouts.get(getAddress(auditor)) ?? auditor,
       ...(chain.roleEvents ? { queryAuditorRolesSet: async () => chain.roleEvents! } : {}),
     },
-    agentOwners: async (ids: readonly bigint[]) => ids.map(() => SELLER_OWNER),
+    agentOwners: async (ids: readonly bigint[]) => ids.map(() => chain.owner),
     kbf: {
       requiredReports: async () => 2, reportRound: async () => chain.round, reportKey: async () => ZeroHash,
       reportOf: async () => 0, reportChecksOf: async () => 0, serviceStatus: async () => ({ ...none, ...chain.status }),
@@ -172,6 +174,18 @@ test('two keys with one payout: the sibling never confirms the operator\'s own D
   assert.deepEqual([sibling.audit, sibling.dropped.map((row) => row.code)], [null, ['already-on-chain']])
   const other = await prepareKbfV2({ suite, self: THIRD, audit: audit({ kbf: 'flag' }), ...await guardsOf(suite, THIRD) })
   assert.deepEqual(other.dropped.map((row) => row.code), ['confirmation-hold'], 'the confirmer reaches the same-check')
+})
+
+test('a waiting DIFF on an operator\'s own seller is never given to one of its keys: the contract would leave the result out', async () => {
+  const sibling = getAddress('0x' + '7'.repeat(40))
+  const payouts = new Map([[SECOND, PAYOUT], [sibling, PAYOUT]])
+  const confirmerFor = async (owner: string) => {
+    const { suite } = chainOf({ events: [report(FIRST, VERIFIER_VERDICT.DIFF)], payouts, owner })
+    const { pending } = await readModuleReports(v2ReportSource(suite, EPOCH), { epoch: EPOCH, epochStartedAt: 0, now: NOW, auditor: SECOND, auditedModels: [MODEL] })
+    return pending.map((entry) => [entry.confirmer, entry.mine])
+  }
+  assert.deepEqual(await confirmerFor(SELLER_OWNER), [[SECOND, true]])
+  for (const owner of [SECOND, PAYOUT, sibling]) assert.deepEqual(await confirmerFor(owner), [[THIRD, false]], `owned by ${owner}`)
 })
 
 test('two keys with one payout that both reported a DIFF still leave it waiting at 1 of 2', async () => {

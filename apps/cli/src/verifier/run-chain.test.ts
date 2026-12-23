@@ -30,6 +30,7 @@ function fakeSuite(input: {
     addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20) },
     firstBlockAtOrAfter: async () => (input.firstBlock === undefined ? 5n : input.firstBlock),
     registry: { latestBlockNumber: async () => input.head ?? 20n },
+    agentOwners: async (ids: readonly bigint[]) => ids.map(() => new Error('unknown agent')),
     auditorRegistry: {
       contractAddress: '0x' + '0b'.repeat(20),
       auditorsAt: async (_epoch: bigint, role: number) => { assert.equal(role, AUDITOR_ROLE.KBF); return roster },

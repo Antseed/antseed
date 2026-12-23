@@ -92,6 +92,7 @@ test('readModuleReports seeds partial role scans from revocationNonceAtBlock and
     requiredDiffReports: async () => 2,
     confirmationRoster: async () => ({ auditors: [AUDITOR_A, AUDITOR_B], payoutByAuditor: new Map([[AUDITOR_A, AUDITOR_A], [AUDITOR_B, AUDITOR_B]]) }),
     payoutOf: async (a) => getAddress(a),
+    agentOperators: async () => new Map(),
     revokedAuditors: async () => new Set(),
   })
 

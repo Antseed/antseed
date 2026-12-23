@@ -2,7 +2,7 @@ import { getAddress } from 'ethers'
 import { VERIFIER_VERDICT, type AuditorRolesSetEvent } from '@antseed/node/payments'
 import type { V2ReportSource } from './run-chain.js'
 import {
-  epochReports, loadBlockTimestamps, loadEpochAuditEvents, pendingConfirmations, waitingReportBlocks,
+  epochReports, loadBlockTimestamps, loadEpochAuditEvents, pendingConfirmations, waitingReportAgents, waitingReportBlocks,
   type EpochReport, type PendingConfirmation, type ReportEvent,
 } from './pending-confirmations.js'
 import type { RevocationPoint } from './submission-delta.js'
@@ -221,11 +221,12 @@ export async function readModuleReports(source: V2ReportSource, input: {
     serviceStatusByHash: (agentId, serviceHash) => source.serviceStatusByHash(agentId, serviceHash),
   })
   const reports = epochReports(opinionEvents)
-  const blockTimestamps = await loadBlockTimestamps(
-    { getBlock: (block) => source.provider.getBlock(block) }, waitingReportBlocks(reports),
-  )
+  const [blockTimestamps, agentOperators] = await Promise.all([
+    loadBlockTimestamps({ getBlock: (block) => source.provider.getBlock(block) }, waitingReportBlocks(reports)),
+    source.agentOperators(waitingReportAgents(reports)),
+  ])
   const pending = pendingConfirmations({
-    reports, epoch: input.epoch, blockTimestamps, now: input.now, auditor: input.auditor, auditors, payoutByAuditor,
+    reports, epoch: input.epoch, blockTimestamps, now: input.now, auditor: input.auditor, auditors, payoutByAuditor, agentOperators,
     auditedModels: input.auditedModels, ...(input.models ? { models: input.models } : {}), timing: input.timing,
   })
   return { events, opinionEvents, reports, auditors, payoutByAuditor, revoked, revocations, registrySwaps, required, blockTimestamps, pending }

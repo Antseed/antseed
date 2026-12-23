@@ -1,7 +1,6 @@
 import { dirname, resolve } from 'node:path'
-import { getAddress } from 'ethers'
 import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerprints'
-import { VERIFIER_VERDICT, type ServiceAuditedEvent, type VerificationV2Suite, type VerifierVerdict } from '@antseed/node/payments'
+import { VERIFIER_VERDICT, type ServiceAuditedEvent, type VerifierVerdict } from '@antseed/node/payments'
 import type { SameCheckCandidate, SameCheckConfirmationV1, SameCheckDecision } from '../same-check.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { VERDICT_NAMES, type ReportEvent } from '../pending-confirmations.js'
@@ -21,24 +20,6 @@ export interface DroppedRow {
 
 /** Rows sorted as the contract requires: by agent id, then service hash, strictly ascending. */
 export { sortServiceResults as sortRows } from '@antseed/node/payments'
-
-/**
- * The agents this auditor may not report on: owned by its signing address or by its payout address at the epoch.
- * The contract skips such a row without recording it, so it would only cost gas. An agent whose owner cannot be read is
- * kept: the contract skips unknown agents itself.
- */
-export async function selfOwnedAgents(suite: VerificationV2Suite, agentIds: readonly bigint[], self: string, payout: string): Promise<Set<bigint>> {
-  const own = new Set<bigint>()
-  const mine = new Set([getAddress(self), getAddress(payout)])
-  const ids = [...new Set(agentIds)]
-  // The identity registry is read once for the batch; an owner that cannot be read is an Error here.
-  const owners = await suite.agentOwners(ids)
-  ids.forEach((agentId, index) => {
-    const owner = owners[index]
-    if (typeof owner === 'string' && mine.has(getAddress(owner))) own.add(agentId)
-  })
-  return own
-}
 
 /** A KBF V2 service event as the report readers take it (`ReportEvent`): a DIFF with the checks it names. */
 export function asServiceAudited(event: ServiceAuditedEvent): ReportEvent {

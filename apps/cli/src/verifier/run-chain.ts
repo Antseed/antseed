@@ -9,6 +9,7 @@ import {
   type VerifierVerdict,
 } from '@antseed/node/payments'
 import { eventCachePath, sharedEventCache } from './event-cache.js'
+import { agentOperators, type AgentOperator } from './own-agents.js'
 import type { ReportEvent } from './pending-confirmations.js'
 import { asServiceAudited } from './publish/v2-common.js'
 import type { RecordedStatus } from './submission-delta.js'
@@ -55,6 +56,8 @@ export interface V2ReportSource {
   confirmationRoster(): Promise<{ auditors: string[]; payoutByAuditor: Map<string, string> }>
   /** Who `auditor`'s reports of the epoch count for. */
   payoutOf(auditor: string): Promise<string>
+  /** Who runs each seller agent at the epoch, so no auditor is asked about its own; an agent with no readable owner is left out. */
+  agentOperators(agentIds: readonly bigint[]): Promise<Map<bigint, AgentOperator>>
   /** Those of `auditors` that can no longer act: their reports no longer count. */
   revokedAuditors(auditors: readonly string[]): Promise<Set<string>>
 }
@@ -145,6 +148,7 @@ export function v2ReportSource(suite: VerificationV2Suite, epoch: bigint, option
       return { auditors, payoutByAuditor: await v2Payouts(suite, epoch, auditors) }
     },
     payoutOf: (auditor) => suite.auditorRegistry.payoutOfAt(auditor, epoch),
+    agentOperators: (agentIds) => agentOperators(suite, epoch, agentIds),
     revokedAuditors: (auditors) => v2RevokedAuditors(suite, epoch, auditors),
   }
 }

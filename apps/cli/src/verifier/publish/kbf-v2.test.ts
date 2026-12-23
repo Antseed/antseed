@@ -15,6 +15,8 @@ const SERVICE_HASH = '0x' + 'ab'.repeat(32)
 const QUESTIONS = kbfV2CheckFlag(KBF_V2_CHECK.QUESTIONS)
 const RANDOMNESS = kbfV2CheckFlag(KBF_V2_CHECK.RANDOMNESS)
 const PAYOUT = getAddress('0x' + '5'.repeat(40))
+/** Another key of this auditor's operator: the same payout address in epoch 12, its own in any other. */
+const SIBLING = getAddress('0x' + '4'.repeat(40))
 
 /** `reported`: the report of `reportedBy` (the payout address) this round. `owner`: the seller's agent owner. */
 function fakeSuite(input: {
@@ -29,7 +31,7 @@ function fakeSuite(input: {
   const suite = {
     addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20) },
     registry: { currentEpoch: async () => input.epoch ?? 12n, moduleSlotPlusOne: async () => input.slotPlusOne ?? 1 },
-    auditorRegistry: { canActAt: async () => input.canAct ?? true, payoutOfAt: async () => payout },
+    auditorRegistry: { canActAt: async () => input.canAct ?? true, payoutOfAt: async (address: string, epoch: bigint) => (address === SELF || (address === SIBLING && epoch === 12n) ? payout : address) },
     agentOwners: async (ids: readonly bigint[]) => ids.map(() => input.owner ?? SELLER_OWNER),
     kbf: {
       reportRound: async () => 0n,
@@ -113,11 +115,13 @@ test('two keys with one payout: a report the sibling key sent is already on chai
   assert.equal(other.results.length, 1)
 })
 
-test('a seller owned by this auditor\'s key or payout address is left out', async () => {
-  for (const owner of [SELF, PAYOUT]) {
-    const prepared = await prepareKbfV2({ suite: fakeSuite({ payout: PAYOUT, owner }).suite, self: SELF, audit: audit([reading('kbf', 'pass')], 'SAME') })
-    assert.deepEqual(prepared.dropped.map((row) => row.code), ['self-audit'])
+test('a seller owned by this auditor\'s key, its payout address or another key with that payout is left out', async () => {
+  const prepare = (owner: string) => prepareKbfV2({ suite: fakeSuite({ payout: PAYOUT, owner }).suite, self: SELF, audit: audit([reading('kbf', 'pass')], 'SAME') })
+  for (const owner of [SELF, PAYOUT, SIBLING]) {
+    const prepared = await prepare(owner)
+    assert.deepEqual([prepared.audit, prepared.dropped.map((row) => row.code)], [null, ['self-audit']], owner)
   }
+  assert.equal((await prepare(SELLER_OWNER)).results.length, 1, 'an owner that is no auditor is its own payout')
 })
 
 test('nothing is prepared without the KBF role or for another epoch than the current one', async () => {
