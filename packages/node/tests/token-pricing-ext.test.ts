@@ -286,6 +286,12 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     expect(metered[1]).toEqual(metered[0]);
   });
 
+  let others = 0;
+  /** Requests to another seller, whose billing the buyer tracks too, up to a limit. */
+  function startOthers(count: number): void {
+    for (let i = 0; i < count; i += 1) buyer.trackRequestBillingContext(`other-${others++}`, { sellerPeerId: 'other', provider: 'p', service: 'other', serviceApiProtocol: 'anthropic-messages' } as never);
+  }
+
   /** Sends one paid request through the real buyer handler, answered by `answer`, and lets the buyer judge the seller's bill for it. */
   async function buy(pricing: ServiceTokenPricing, served: Awaited<ReturnType<typeof serve>>, answer: (attempt: number, respond: (response: object, metadata: object) => void, chunk: (chunk: object) => unknown) => unknown, live = false): Promise<bigint[]> {
     const prices = { defaults: FLAT, services: { [SERVICE]: pricing } };
@@ -313,6 +319,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     const request = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' }, body: REQUEST_BODY };
     const response = await handler.sendRequest(peer, request, live ? { onResponseStart: () => {}, onResponseChunk: () => {} } : undefined);
     expect(response.statusCode).toBe(200);
+    startOthers(1);
     await buyer.handleNeedAuth(SELLER.peerId, { ...served.needAuth!, channelId, requestId: 'req-1' }, mux);
     return [served.spent, buyer.getVerifiedCost(SELLER.peerId), BigInt(sent.at(-1)!.cumulativeAmount)];
   }
@@ -323,10 +330,8 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       return attempt === 0;
     }],
     ['the answer took over five minutes', () => { vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000); return false; }],
-    ['many other requests ran meanwhile', () => {
-      for (let i = 0; i < 600; i += 1) buyer.trackRequestBillingContext(`other-${i}`, { sellerPeerId: 'other', provider: 'p', service: 'other', serviceApiProtocol: 'anthropic-messages' } as never);
-      return false;
-    }],
+    ['many other requests ran meanwhile', () => { startOthers(600); return false; }],
+    ['it was the oldest of as many requests as the buyer tracks', () => { startOthers(511); return false; }],
     ['a late bill for an earlier attempt ended its billing', () => { buyer.clearRequestBilling('req-1'); return false; }],
   ];
   for (const [name, lose] of losses) {
@@ -357,6 +362,9 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     expect((await serve(p, capable, undefined, {}, announcer)).response.statusCode).toBe(400);
     expect((await getModels(p, `/v1/models/${SERVICE}`, capable, announcer)).statusCode).toBe(404);
     metadata.mockRestore();
+    expect((await serve(p, capable, undefined, {}, announcer)).response.statusCode).toBe(200);
+    // A later version carries them too.
+    vi.spyOn(announcer, 'getMetadataForVersion').mockReturnValue({ version: 22 } as PeerMetadata);
     expect((await serve(p, capable, undefined, {}, announcer)).response.statusCode).toBe(200);
   });
 

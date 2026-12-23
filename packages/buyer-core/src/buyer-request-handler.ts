@@ -458,7 +458,7 @@ export class BuyerRequestHandler {
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
     // The answer is billed at the route the request was priced on, not at the session's pricing, which may hold
     // another rate: also after its channel was replaced for a retry, and however long it runs.
-    const billing = videoRoute ? undefined : bpm?.getRequestBilling(req.requestId);
+    const billing = billingRoute && !videoRoute ? bpm?.getRequestBilling(req.requestId) : undefined;
     const keepBilling = (): void => { if (billing) bpm?.keepRequestBilling(req.requestId, billing); };
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {

@@ -1958,7 +1958,7 @@ export class SellerRequestHandler {
     if (!hasExtendedTokenPricing(pricing)) return true;
     const { announcer } = this._deps;
     return conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)
-      && (!announcer || announcer.getMetadataForVersion(EXTENDED_TOKEN_PRICING_METADATA_VERSION)?.version === EXTENDED_TOKEN_PRICING_METADATA_VERSION);
+      && (!announcer || (announcer.getMetadataForVersion(EXTENDED_TOKEN_PRICING_METADATA_VERSION)?.version ?? 0) >= EXTENDED_TOKEN_PRICING_METADATA_VERSION);
   }
 
   /** The prices a request is billed at: those the announcer puts in the metadata, by the same helper. */

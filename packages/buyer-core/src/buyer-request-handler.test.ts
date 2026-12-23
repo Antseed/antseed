@@ -471,6 +471,19 @@ describe('BuyerRequestHandler free-tier delegations', () => {
 });
 
 describe('BuyerRequestHandler provider binding', () => {
+  it("keeps a request's billing only where this seller's own route prices it, not what another seller left under its id", async () => {
+    // No route: no model named, or a seller whose providers aren't known yet.
+    const unnamed = { ...chatRequest(), body: Buffer.from('{"messages":[]}') };
+    for (const [peer, request, kept] of [
+      [chatPeer(), chatRequest(), true], [chatPeer(), unnamed, false], [{ ...chatPeer(), providers: [] }, chatRequest(), false],
+    ] as const) {
+      const { handler, negotiator, sendProxyRequest } = makeHandler([response(200, {})]);
+      negotiator.bpm.getRequestBilling.mockReturnValue({ context: { sellerPeerId: 'another seller' } });
+      await handler.sendRequest(peer, request);
+      expect([sendProxyRequest.mock.calls.length, negotiator.bpm.keepRequestBilling.mock.calls.length > 0]).toEqual([1, kept]);
+    }
+  });
+
   it('names the provider it bills the request under', async () => {
     const { handler, sendProxyRequest } = makeHandler([ACCEPTED]);
     await handler.sendRequest(makePeer(), makeRequest());

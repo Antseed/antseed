@@ -3442,6 +3442,8 @@ export class BuyerPaymentManager {
   trackRequestBilling(requestId: string, entry: BuyerRequestBillingEntry): void {
     this._cleanupRequestBillingCache();
     this._requestService.track(requestId, entry.context.service);
+    // Last again if it was tracked before: the oldest is trimmed first.
+    this._requestBillingEntries.delete(requestId);
     this._requestBillingEntries.set(requestId, {
       ...entry,
       createdAtMs: Date.now(),
