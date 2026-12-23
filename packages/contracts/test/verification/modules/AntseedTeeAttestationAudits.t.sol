@@ -421,6 +421,64 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         _attestReverts(auditors[0], FULL, IMAGE, AntseedTeeAttestationAudits.SelfAudit.selector);
     }
 
+    /// @dev The seller's owner is another key with the auditor's payout: one operator, which neither attests
+    ///      nor revokes its own seller.
+    function test_selfAudit_anotherKeyWithTheSamePayout() public {
+        address cold = address(0xC01D);
+        bytes4 selfAudit = AntseedTeeAttestationAudits.SelfAudit.selector;
+        _payoutNow(auditors[0], cold);
+        registry.setAuditorPayout(sellerOwner, cold);
+
+        _attestReverts(auditors[0], FULL, IMAGE, selfAudit);
+        assertEq(tee.reportCount(_key(FULL, IMAGE)), 0, "no vote");
+        _attest(auditors[1], FULL, IMAGE);
+        _attest(auditors[2], FULL, IMAGE);
+        assertEq(_bonus(), 2_500, "two other operators");
+        _attestReverts(auditors[0], NONE, bytes32(0), selfAudit);
+
+        // Moved to a stranger, the attestation is still the operator's; an attestation of the stranger is not.
+        uint256 round = tee.currentRound(agentId);
+        identity.setOwner(agentId, newOwner);
+        _submitFor(auditors[0], EPOCH, round, sellerOwner, NONE, bytes32(0), selfAudit);
+        _attest(auditors[0], FULL, IMAGE);
+
+        identity.setOwner(agentId, sellerOwner);
+        _revoke(auditors[1]);
+        _revoke(auditors[2]);
+        assertEq(_bonus(), 0, "other operators revoke it");
+    }
+
+    /// @dev The other way round: a stranger's attestation, on an agent the operator holds now.
+    function test_selfAudit_revocationOnAnAgentNowOwnedByTheSamePayout() public {
+        _confirm(FULL);
+        uint256 round = tee.currentRound(agentId);
+        registry.setAuditorPayout(newOwner, auditors[0]);
+        identity.setOwner(agentId, newOwner);
+        _submitFor(
+            auditors[0], EPOCH, round, sellerOwner, NONE, bytes32(0), AntseedTeeAttestationAudits.SelfAudit.selector
+        );
+        vm.prank(auditors[1]);
+        tee.submitTeeAttestation(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE);
+    }
+
+    /// @dev Two operators attest a seller that is one operator's own from the next epoch on. Its revocation then
+    ///      lacks a reporter; the owner's clear ends it, or its expiry.
+    function test_selfAudit_payoutChangeCountsFromTheNextEpoch() public {
+        address cold = address(0xC01D);
+        registry.setAuditorPayout(sellerOwner, cold);
+        registry.setAuditorPayout(auditors[0], cold);
+        _confirm(FULL);
+        assertEq(_bonus(), 2_500, "two operators in this epoch");
+
+        _enterEpoch(EPOCH + 1, 0);
+        _attestReverts(auditors[0], FULL, IMAGE, AntseedTeeAttestationAudits.SelfAudit.selector);
+        _attestReverts(auditors[0], NONE, bytes32(0), AntseedTeeAttestationAudits.SelfAudit.selector);
+        _revoke(auditors[1]);
+        assertEq(_bonus(), 2_500, "one operator is below the quorum");
+        tee.clearAttestation(agentId);
+        assertEq(_bonus(), 0);
+    }
+
     // ── ownership ────────────────────────────────────────────────────
 
     function test_ownerTransferDropsPendingReports() public {

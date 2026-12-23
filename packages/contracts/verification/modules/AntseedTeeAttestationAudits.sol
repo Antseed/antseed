@@ -15,10 +15,11 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         turned its TEE off.
 ///
 ///         Any auditor that `auditorRegistry.canActAt(currentEpoch, ROLE_TEE_ATTESTATION)` may report,
-///         never on an agent owned by itself or by its payout address. A report names the epoch, round
-///         and owner it observed and reverts when any of them moved on, so a report prepared for one
-///         owner never lands on the next. Reports are deduplicated by payout
-///         address, so several keys of one operator count as one reporter: per (epoch, agent, owner,
+///         never on its own operator's agent (`_isOwnAgent`): one owned, now or in the attestation a
+///         revocation targets, by the auditor, by its payout address or by another address with the same
+///         payout address in that epoch. A report names the epoch, round and owner it observed and
+///         reverts when any of them moved on, so a report prepared for one owner never lands on the
+///         next. Reports are deduplicated by payout address, so several keys of one operator count as one reporter: per (epoch, agent, owner,
 ///         round) each reporter makes one attestation and one revocation. An attestation is confirmed
 ///         once `quorum` reporters agree on (level, image); a revocation once `quorum` report NONE. A
 ///         confirmed revocation, an owner clear, a quorum change, any role an auditor loses
@@ -190,9 +191,8 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         if (!known) revert VerificationLib.UnknownAgent();
         address targetOwner = revoke ? _revokeTargetOwner(agentId, epoch, owner) : owner;
         if (targetOwner != expectedOwner) revert StaleOwner();
-        if (owner == msg.sender || owner == reporter || targetOwner == msg.sender || targetOwner == reporter) {
-            revert SelfAudit();
-        }
+        if (_isOwnAgent(owner, epoch, reporter)) revert SelfAudit();
+        if (targetOwner != owner && _isOwnAgent(targetOwner, epoch, reporter)) revert SelfAudit();
 
         uint256 round = currentRound(agentId);
         if (expectedRound != round) revert StaleRound();

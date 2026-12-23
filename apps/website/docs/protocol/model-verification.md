@@ -216,8 +216,9 @@ own buyer and reports the level it proves:
   so it has to be confirmed again. It also stops counting when the seller's agent changes owner.
 - **Auditors can take it back.** When two of them report that the seller no longer proves a TEE
   (`NONE`), the attestation ends at once.
-- **No self-reports, no credits.** Auditors can't report on sellers that they or their payout address
-  own, and TEE reports earn no auditor credits.
+- **No self-reports, no credits.** Auditors can't attest or revoke a seller owned by their own address,
+  by their payout address or by another address with the same payout address in that epoch, and TEE
+  reports earn no auditor credits.
 
 The contract has its own migration, `M007`, and needs the other four. A deployment without it works
 the same, without this bonus.

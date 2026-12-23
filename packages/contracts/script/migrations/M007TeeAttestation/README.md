@@ -17,6 +17,11 @@ next epoch ends:
 The module is bonus-only. Its slot has both cap floors at 10,000 and may not revoke bonuses, so a TEE
 report never cuts anybody's points. It earns no auditor credits.
 
+An auditor can't attest or revoke its own operator's seller: one owned by the auditor, by its payout address or by
+another address with that payout. With exactly two operators, a revocation can lack a second reporter when the seller
+later becomes one operator's own; the attestation then ends when the owner calls `clearAttestation`, or when it expires,
+at the latest after two epochs by default.
+
 For now auditors attest only sellers that sell directly with their own wallet, not seller contracts. The rule
 can be lifted once there is a design for attestations per peer.
 
