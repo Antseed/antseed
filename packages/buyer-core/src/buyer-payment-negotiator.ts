@@ -408,8 +408,6 @@ export class BuyerPaymentNegotiator {
       });
       return isVideo ? estimatedCost : undefined;
     } else {
-      // No route of this seller's: what another seller left under this ID is not its price.
-      this._bpm.clearRequestBilling(request.requestId);
       this._bpm.trackRequestService(request.requestId, service);
       return undefined;
     }

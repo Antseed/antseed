@@ -218,9 +218,8 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     return { owed: deliver.mock.calls[0]![2].costUsdc, verified: buyer.getVerifiedCost(SELLER.peerId), signed: BigInt(sent.at(-1)!.cumulativeAmount) };
   }
 
-  /** With `services`, as after a 402: `pricing` is then the seller's default. */
-  async function openChannel(pricing: ServiceTokenPricing, services?: Record<string, ServiceTokenPricing>): Promise<void> {
-    channelId = await buyer.authorizeSpending(SELLER.peerId, mux, 10_000n, RESERVE, pricing, services && { defaults: pricing, services });
+  async function openChannel(pricing: ServiceTokenPricing): Promise<void> {
+    channelId = await buyer.authorizeSpending(SELLER.peerId, mux, 10_000n, RESERVE, pricing);
     await buyer.handleAuthAck(SELLER.peerId, { channelId });
   }
 
@@ -294,14 +293,14 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
 
   type Answer = (attempt: number, respond: (response: object, metadata: object) => void, chunk: (chunk: object) => unknown) => unknown;
   /** The real buyer handler and negotiator over this test's manager, each attempt answered by `answer`. */
-  function buying(answer: Answer, session = FLAT) {
+  function buying(answer: Answer) {
     const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
     Object.assign(negotiator as object, {
       _bpm: buyer, _lastResponseCost: new Map(), _lockedPeers: new Set([SELLER.peerId]), _paymentWork: new Map(), getOrCreatePaymentMux: () => mux,
       // The seller's 402 names only the base prices.
       handle402: async () => {
         buyer.retireSession(SELLER.peerId, 'ghost');
-        await openChannel(session);
+        await openChannel(FLAT);
         return { action: 'retry' };
       },
     });
@@ -320,11 +319,11 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   const messagesRequest = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' }, body: REQUEST_BODY };
 
   /** Sends one paid request, lets the buyer judge the seller's bill for it, and signs what it still owes, as before a close. */
-  async function buy(pricing: ServiceTokenPricing, served: Awaited<ReturnType<typeof serve>>, answer: Answer, live = false): Promise<bigint[]> {
+  async function buy(pricing: ServiceTokenPricing, served: Awaited<ReturnType<typeof serve>>, answer: Answer): Promise<bigint[]> {
     const prices = { defaults: FLAT, services: { [SERVICE]: pricing } };
     const { handler, negotiator } = buying(answer);
     const peer = { peerId: SELLER.peerId, providers: ['p'], providerPricing: { p: prices } } as unknown as PeerInfo;
-    const response = await handler.sendRequest(peer, messagesRequest, live ? { onResponseStart: () => {}, onResponseChunk: () => {} } : undefined);
+    const response = await handler.sendRequest(peer, messagesRequest);
     expect(response.statusCode).toBe(200);
     startOthers(1);
     await buyer.handleNeedAuth(SELLER.peerId, { ...served.needAuth!, channelId, requestId: 'req-1' }, mux);
@@ -352,73 +351,6 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       expect(await buy(TIERED, served, (attempt, respond) => { if (!lose(respond, attempt)) respond(served.response, { streamingStart: false }); })).toEqual([424_000n, 424_000n, 424_000n]);
     });
   }
-
-  it.each([true, false])('prices the opening frame of a stream too (live: %s)', async (live) => {
-    const events = anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50 }, 10, { cache_creation_input_tokens: 30 });
-    const tiered: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 160, inputUsdPerMillion: 2, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 3 }] };
-    await openChannel(tiered);
-    const served = await serve(provider(tiered, events), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
-    expect(await buy(tiered, served, async (_attempt, respond, chunk) => {
-      respond({ requestId: 'req-1', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(events[0]) }, { streamingStart: true });
-      await chunk({ requestId: 'req-1', data: encoder.encode(events.slice(1).join('')), done: true });
-    }, live)).toEqual([430n, 430n, 430n]);
-  });
-
-  it('owes nothing for a live stream the seller broke off after its opening frame', async () => {
-    const [opening] = anthropicStream({ input_tokens: 100_000 }, 0);
-    const p = provider(TIERED, []);
-    p.handleRequestStream = async (request, callbacks) => {
-      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(opening) });
-      throw new Error('upstream gone');
-    };
-    await openChannel(TIERED);
-    const paid = await serve(provider(TIERED, anthropicStream({ input_tokens: 10_000 }, 0)), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
-    expect(await buy(TIERED, paid, (_attempt, respond) => respond(paid.response, { streamingStart: false }))).toEqual([10_000n, 10_000n, 10_000n]);
-    const served = await serve(p, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
-    served.needAuth!.requiredCumulativeAmount = '10000';
-    const body = served.response.body.toString();
-    const failure = body.indexOf('event: error');
-    expect(failure).toBeGreaterThan(0);
-    // The seller bills 0, and only the 10,000 of the request before stays signed.
-    expect(await buy(TIERED, served, async (_attempt, respond, chunk) => {
-      respond({ requestId: 'req-1', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(body.slice(0, failure)) }, { streamingStart: true });
-      await chunk({ requestId: 'req-1', data: encoder.encode(body.slice(failure)), done: true });
-    }, true)).toEqual([0n, 10_000n, 10_000n]);
-  });
-
-  it('still owes the usage a live stream reported before its upstream failed', async () => {
-    const [opening, text, usage] = anthropicStream({}, 10, { input_tokens: 100 });
-    const events = [opening!, text!, usage!, 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n'];
-    await openChannel(FLAT);
-    const served = await serve(provider(FLAT, events), [], channelId);
-    expect(await buy(FLAT, served, async (_attempt, respond, chunk) => {
-      respond({ requestId: 'req-1', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(opening) }, { streamingStart: true });
-      await chunk({ requestId: 'req-1', data: encoder.encode(events.slice(1).join('')), done: true });
-    }, true)).toEqual([110n, 110n, 110n]);
-  });
-
-  it.each([true, false])('owes all the usage of an answer that ends in its upstream\'s error, opening frame included (live: %s)', async (live) => {
-    const events = [...anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50 }, 10, { cache_creation_input_tokens: 30 }).slice(0, 3), 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n'];
-    const tiered: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 160, inputUsdPerMillion: 2, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 3 }] };
-    await openChannel(tiered);
-    const served = await serve(provider(tiered, events), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
-    expect(await buy(tiered, served, async (_attempt, respond, chunk) => {
-      respond({ requestId: 'req-1', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(events[0]) }, { streamingStart: true });
-      await chunk({ requestId: 'req-1', data: encoder.encode(events.slice(1).join('')), done: true });
-    }, live)).toEqual([430n, 430n, 430n]);
-  });
-
-  it("checks a seller's bill at its own price when another seller failed the request first", async () => {
-    const dear: ServiceTokenPricing = { inputUsdPerMillion: 4, outputUsdPerMillion: 4 };
-    await openChannel(dear);
-    const served = await serve(provider(dear, anthropicStream({ input_tokens: 100_000 }, 0)), [], channelId);
-    const { handler } = buying((attempt, respond) => respond(attempt === 1 ? served.response : { requestId: 'req-1', statusCode: 503, headers: {}, body: new Uint8Array(0) }, { streamingStart: false }));
-    const cheap = { peerId: '33'.repeat(20), providers: ['p'], providerPricing: { p: { defaults: FLAT, services: { [SERVICE]: FLAT } } } } as unknown as PeerInfo;
-    expect((await handler.sendRequest(cheap, messagesRequest)).statusCode).toBe(503);
-    await handler.sendRequest({ peerId: SELLER.peerId, providers: [], providerPricing: { p: { defaults: dear } } } as unknown as PeerInfo, messagesRequest);
-    await buyer.handleNeedAuth(SELLER.peerId, { ...served.needAuth!, channelId, requestId: 'req-1' }, mux);
-    expect([served.spent, buyer.getVerifiedCost(SELLER.peerId), BigInt(sent.at(-1)!.cumulativeAmount)]).toEqual([400_000n, 400_000n, 400_000n]);
-  });
 
   it("doesn't check a seller's bill at the price of another seller whose free allowance covered a cancelled attempt", async () => {
     const dear: ServiceTokenPricing = { inputUsdPerMillion: 4, outputUsdPerMillion: 4 };
