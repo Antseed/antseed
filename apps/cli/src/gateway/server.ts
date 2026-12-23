@@ -465,9 +465,17 @@ export class GatewayServer {
     }
     const requestKey = this._requestKey(req)
     // A request that names no API key can be bought; one with a wrong key is still refused.
-    const keyless = !req.headers.authorization && !requestKey
-    const sales = keyless && route.prefix === CHAT_COMPLETIONS_PATH ? this._options.x402Requests ?? null : null
-    const authenticated = this._authenticate(res, `${method} ${path}`, sales ? this._options.store.getKey(sales.config.keyId) : requestKey, sales !== null)
+    const sales = !req.headers.authorization && !requestKey && route.prefix === CHAT_COMPLETIONS_PATH ? this._options.x402Requests : null
+    if (sales) await this._sell(req, res, route, sales)
+    else await this._serve(req, res, route, requestKey)
+  }
+
+  /** Serves a request under `apiKey`, if its settings allow that. `payment`: what a client without an API key bought it with. */
+  private async _serve(req: http.IncomingMessage, res: http.ServerResponse, route: CanonicalRoute, apiKey: ApiKeyRecord | null, payment: RequestPayment | null = null): Promise<void> {
+    const method = req.method ?? 'GET'
+    const path = req.url ?? '/'
+    const sold = payment !== null
+    const authenticated = this._authenticate(res, `${method} ${path}`, apiKey, sold)
     if (!authenticated) return
     const { key, context } = authenticated
 
@@ -484,19 +492,13 @@ export class GatewayServer {
       return
     }
 
-    let body = await readBody(req, sales?.config.maxInputBytes)
-    if (!body) return sendBodyTooLarge(res, sales?.config.maxInputBytes)
+    let body = payment ? payment.body : await readBody(req)
+    if (!body) return sendBodyTooLarge(res)
     const contentType = req.headers['content-type']
     let parsed = parseJsonBody(body, contentType)
-    const quote = sales?.quote(req.headers, parsed)
-    if (quote && 'refused' in quote) {
-      sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
-      return
-    }
-    if (quote) body = quote.body
     // What the buyer routes by (`service ?? model`), so the allow list and
     // the request log see the model that is actually bought.
-    let model = quote?.model ?? effectiveRequestModel(parsed, body, contentType)
+    let model = effectiveRequestModel(parsed, body, contentType)
 
     // `model: "@preset/<slug>"` runs the workspace's (or org's) preset.
     const slug = presetSlug(model)
@@ -523,7 +525,7 @@ export class GatewayServer {
       this._options.accounting.videoCommitmentsReady()
     }
     const committedVideoRetrieve = video?.action === 'retrieve' && videoJob !== undefined && this._options.accounting.hasCommittedVideo(key.id, videoJob)
-    const policy = this._routingPolicy(res, route, key, context, preset, model, requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined), committedVideoRetrieve, sales !== null)
+    const policy = this._routingPolicy(res, route, key, context, preset, model, requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined), committedVideoRetrieve, sold)
     if (!policy.allowed) return
     // Only the key that created a video job may retrieve it: its delivery is charged to the key that downloads it.
     if (video?.action === 'retrieve' && !this._ownsVideoJob(key, videoJob, video.resourceId)) {
@@ -533,7 +535,7 @@ export class GatewayServer {
     // A client that lost its connection mid-stream sends the same request again: replay the
     // retained answer before probing the buyer or running admission, since replay starts no new work.
     const streamResume = this._options.streamResume ?? null
-    const resumeKey = streamResume && route.paid && !video && !sales && method === 'POST'
+    const resumeKey = streamResume && route.paid && !video && !sold && method === 'POST'
       ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers), body)
       : null
     const resumed = resumeKey ? streamResume!.claim(resumeKey) : null
@@ -542,9 +544,6 @@ export class GatewayServer {
       resumed.resume(res)
       return
     }
-    // First, because it can take minutes: until it is paid, a request holds no budget and no buyer connection.
-    const payment = sales && quote ? await this._takePayment(req, res, sales, quote, key, context, isFreeOnlyPolicy(policy.policy)) : null
-    if (sales && !payment) return
     // Any request carrying a free-only policy (inference, video creates, or model discovery)
     // must reach a buyer verified on the forwarding socket to advertise `free-only-routing`.
     // Only non-video paid routes skip budget admission once bound; video stays accounted.
@@ -558,7 +557,7 @@ export class GatewayServer {
       if (bound === 'client-closed') return
       buyerAgent = bound
       if (!buyerAgent && (policy.explicitFreeOnly || !route.paid)) {
-        this._sendFreeOnlyUpgradeRequired(res, sales !== null)
+        this._sendFreeOnlyUpgradeRequired(res, sold)
         return
       }
     }
@@ -566,13 +565,13 @@ export class GatewayServer {
     try {
       const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
       const needsBudgetAdmission = route.paid && !skipBudgetAdmission
-      const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) }, sales !== null)
+      const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) }, sold)
       if (!admission) return
       if (needsFreeOnlyBuyer && !buyerAgent) {
         // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
         // forwarding stale free-only headers to a buyer that has not proven it enforces them.
         this._options.accounting.cancelAdmission(admission.tag)
-        this._sendFreeOnlyUpgradeRequired(res, sales !== null)
+        this._sendFreeOnlyUpgradeRequired(res, sold)
         return
       }
       const { tag } = admission
@@ -1356,6 +1355,23 @@ export class GatewayServer {
       if (!res.headersSent) sendError(res, 500, 'api_error', 'internal_error', 'Gateway error')
       else res.destroy()
     }
+  }
+
+  /** Sells a chat completion to a client without an API key: once it is paid, it is served under the key of the sales. */
+  private async _sell(req: http.IncomingMessage, res: http.ServerResponse, route: CanonicalRoute, sales: X402Requests): Promise<void> {
+    const { keyId, maxInputBytes } = sales.config
+    const authenticated = this._authenticate(res, `${req.method} ${req.url}`, this._options.store.getKey(keyId), true)
+    if (!authenticated) return
+    const { key, context } = authenticated
+    const body = await readBody(req, maxInputBytes)
+    if (!body) return sendBodyTooLarge(res, maxInputBytes)
+    const quote = sales.quote(req.headers, parseJsonBody(body, req.headers['content-type']))
+    if ('refused' in quote) return sendError(res, 400, 'invalid_request_error', 'request_not_sold', `Not sold without an API key: ${quote.refused}`)
+    const policy = this._routingPolicy(res, route, key, context, null, quote.model, null, false, true)
+    if (!policy.allowed) return
+    const payment = await this._takePayment(req, res, sales, quote, key, context, isFreeOnlyPolicy(policy.policy))
+    // Settling can take minutes, so the key, its owner and its workspace are read again.
+    if (payment) await this._serve(req, res, route, this._options.store.getKey(keyId), payment)
   }
 
   /**

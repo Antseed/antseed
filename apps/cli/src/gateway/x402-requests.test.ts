@@ -604,6 +604,34 @@ test('nobody pays while requests cannot be served, and only the operator learns 
   assert.equal(settled.length, 0)
 })
 
+test('what the operator changes while a payment settles applies to its request, which can be sent again', async (t) => {
+  const { store, key, answers, served, settled, ask } = await sell(t)
+  const { settle } = answers
+  const askWhile = (change: () => unknown, payment: string) => {
+    answers.settle = (...args) => {
+      answers.settle = settle
+      change()
+      settle(...args)
+    }
+    return ask(payment)
+  }
+  for (const [payment, change] of [
+    ['tx-1', { routingPolicy: { allowedModels: ['glm-5'] } }],
+    ['tx-2', { expiresAt: Date.now() - 1 }],
+  ] as Array<[string, Parameters<GatewayStore['updateKey']>[1]]>) {
+    const { status, error, receipt } = await askWhile(() => store.updateKey(key.id, change), payment)
+    assert.deepEqual([status, error.code, receipt], [503, 'sold_out', receiptOf(payment)])
+    store.updateKey(key.id, { routingPolicy: null, expiresAt: null })
+    assert.equal((await ask(payment)).status, 200)
+  }
+  // A key that may not spend any more only gets the answers of free sellers.
+  assert.equal((await askWhile(() => store.updateKey(key.id, { limits: { daily: 0, monthly: null, total: null } }), 'tx-3')).status, 200)
+  assert.deepEqual(served.map(({ headers }) => headers['x-antseed-routing-policy'] !== undefined), [false, false, true])
+  assert.equal((await askWhile(() => store.revokeKey(key.id), 'tx-4')).error.code, 'sold_out')
+  assert.equal(served.length, 3)
+  assert.equal(settled.length, 4)
+})
+
 test('a key that may not spend sells the answers of free sellers, however long a payment takes to settle', async (t) => {
   const { capabilities, answers, buyerServer, served, settled, ask } = await sell(t, 0)
   // An older buyer would pay other sellers too, so nobody pays for its answers.

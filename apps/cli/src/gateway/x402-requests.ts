@@ -72,9 +72,8 @@ type CantonExtra = FacilitatorExtra & {
 }
 
 /** The payment a request came with, if any, and what it has to pay. */
-export interface RequestPayment {
+export interface RequestPayment extends Quote {
   id: string
-  model: string
   signature: string
   requirements: PaymentRequirements<CantonExtra>
   /** Whether the client is still owed an answer: the buyer does not have its request yet, or it failed. */
@@ -116,20 +115,20 @@ export class X402Requests {
     return { model: data.model, priceUsdc: this.config.prices[data.model]!, body: sold }
   }
 
-  async payment({ model, priceUsdc }: Quote, signature: string): Promise<RequestPayment> {
+  async payment(quote: Quote, signature: string): Promise<RequestPayment> {
     const { network, payTo, token } = this.config
     if (!this._extra || Date.now() >= this._extraUntil) this._extra = this._lookUpExtra()
     const { feePayer, synchronizerId } = await this._extra
     const requirements: PaymentRequirements<CantonExtra> = {
       scheme: 'exact',
       network,
-      amount: String(priceUsdc * CANTON_UNITS_PER_USDC_UNIT),
+      amount: String(quote.priceUsdc * CANTON_UNITS_PER_USDC_UNIT),
       asset: token.id,
       payTo,
       maxTimeoutSeconds: 60,
       extra: { assetTransferMethod: 'transfer-factory', paymentFlow: 'upfront', feePayer, synchronizerId, instrumentId: token, executeBeforeSeconds: 120 },
     }
-    return { id: createHash('sha256').update(`${requirements.amount} ${signature}`).digest('hex'), model, signature, requirements, owed: true }
+    return { ...quote, id: createHash('sha256').update(`${requirements.amount} ${signature}`).digest('hex'), signature, requirements, owed: true }
   }
 
   /** Who signed a payment (its own id when that is not known), or what is wrong with it. It is not settled yet. */
