@@ -1404,7 +1404,10 @@ export class GatewayServer {
         if (parseBuyerOutOfCredits(body)) {
           this._options.alerts?.outOfCredits(key)
           // A client can make the first seller refuse its request, and the next request may still be served by that one.
-          if (decodeServedSelection(response.headers[ROUTE_SELECTION_HEADER])?.attempt === 0) this._outOfCreditsUntil.set(payment.model, Date.now() + OUT_OF_CREDITS_PAUSE_MS)
+          if (decodeServedSelection(response.headers[ROUTE_SELECTION_HEADER])?.attempt === 0) {
+            this._outOfCreditsUntil.set(payment.model, Date.now() + OUT_OF_CREDITS_PAUSE_MS)
+            payment.tried = false
+          }
         }
         finish(null)
         sendJson(res, status, soldRequestError(response, body))

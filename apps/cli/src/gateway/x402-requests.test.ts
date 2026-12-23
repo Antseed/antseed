@@ -884,7 +884,7 @@ test('nobody pays while requests cannot be served, and only the operator learns 
 
 test('nobody else pays for a model for a minute once the buyer has no credits for its first seller', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
-  const { answers, logged, settled, ask } = await sell(t)
+  const { answers, logged, settled, ask, triesLeft } = await sell(t)
   const { buyer } = answers
   const outOfCredits = { code: 'antseed_buyer_fault', param: 'insufficient_deposits', message: 'You are out of Antseed credits' }
   /** Fails the next request, which `attempt` sellers have failed before. */
@@ -901,9 +901,12 @@ test('nobody else pays for a model for a minute once the buyer has no credits fo
   assert.equal((await ask('tx-1')).status, 400)
   failNext(1, 402, outOfCredits)
   assert.equal((await ask('tx-1')).error.code, 'sold_out')
+  assert.equal(triesLeft('tx-1'), 3)
   assert.equal((await ask('tx-1')).status, 200)
   failNext(0, 402, outOfCredits)
   assert.equal((await ask('tx-2')).error.code, 'sold_out')
+  // No seller could be paid for it.
+  assert.equal(triesLeft('tx-2'), 5)
   assert.equal((await ask('tx-3', { model: 'glm-5' })).status, 200)
   t.mock.timers.tick(59_000)
   assert.equal((await ask('tx-4')).error.code, 'sold_out')
