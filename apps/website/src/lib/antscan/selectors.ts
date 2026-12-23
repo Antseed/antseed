@@ -1,4 +1,4 @@
-import type {EmissionsResponse, TotalsResponse} from './api.ts';
+import type {EmissionsResponse, ModelCountResponse, TotalsResponse} from './api.ts';
 import type {AntsToken, NetworkTotals} from './types.ts';
 
 /** 18-decimal base units (decimal or 0x hex) → whole tokens, through bigint so nothing is lost before the last six decimals. */
@@ -22,6 +22,16 @@ export function selectTotals(res: TotalsResponse): NetworkTotals | null {
   };
   return positive(...Object.values(totals)) ? totals : null;
 }
+
+/** The models on sale. null when the answer is empty or malformed. */
+export function selectModelCount(res: ModelCountResponse): number | null {
+  const total = res.data?.total;
+  return Number.isInteger(total) && total > 0 ? total : null;
+}
+
+/** A count for a title or a sentence: down to its hundred, with a plus ("2,000+"). Below a hundred it stays exact. */
+export const formatRounded = (n: number): string =>
+  n < 100 ? String(n) : `${(Math.floor(n / 100) * 100).toLocaleString('en-US')}+`;
 
 /** Supply, burned and the emission clock. `burnedHex` is the raw balanceOf(0x…dEaD) answer. */
 export function selectAnts(res: EmissionsResponse, burnedHex: string): AntsToken | null {
