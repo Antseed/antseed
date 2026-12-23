@@ -43,6 +43,7 @@ test('an npm cut moves the Unreleased entries and the files into a new section, 
   const entries = [
     entry('feat-a', '### Added\n\n- CLI: a new command.\n\n  A second paragraph.\n\n  ```sh\n  # not a heading\n  ```\n\n### Fixed\n\n- CLI: from a file.\n  - Nested one.\n    - Nested two.\n'),
     entry('fix-b', '### Fixed\r\n- Node: Windows line ends,\r\n  on two lines.\r\n'),
+    entry('fix-c', '### Fixed\r\r- Node: old Mac line ends.\r'),
   ];
   assert.equal(cutAllEntries(before, entries, NPM, '2026-01-02'), changelog(`## 2026-01-02 — CLI 0.1.2, Node 0.2.2
 
@@ -72,6 +73,7 @@ test('an npm cut moves the Unreleased entries and the files into a new section, 
     - Nested two.
 - Node: Windows line ends,
   on two lines.
+- Node: old Mac line ends.
 
 `));
 });
@@ -237,6 +239,7 @@ test('refuses a changelog in which an entry could get lost or go to the wrong re
   refused(changelog('### Fixed\n\n- Desktop: one.\n* CLI: two.\n\n'), /^CHANGELOG\.md:10: not part of a bullet/);
   refused(changelog('### Fixed\n\n- Desktop: one.\n - CLI: one space.\n\n'), /^CHANGELOG\.md:10: not part of a bullet/);
   refused(changelog('### Fixed\n\n- CLI: one.\n\n## Changed\n\n- Desktop: two.\n\n'), 'CHANGELOG.md:11: not a dated release: "## Changed"');
+  refused(changelog('### Fixed\n\n- CLI: one.\n\n### Fixed - Desktop: two.\n\n'), 'CHANGELOG.md:11: no bullet under "### Fixed - Desktop: two."');
   refused(changelog('### Packages\n\n- `@antseed/cli@0.1.2`\n\n'), /^CHANGELOG\.md:7: "### Packages" lists a release's versions/);
   refused(HISTORY, 'CHANGELOG.md: the first section must be "## Unreleased"');
 });
@@ -244,12 +247,13 @@ test('refuses a changelog in which an entry could get lost or go to the wrong re
 test('reads a label as the text before the first colon, in any spelling of the package', () => {
   const relay = { name: '@antseed/relay', version: '0.1.1' };
   const plugin = { name: '@antseed/provider-openai', version: '0.1.1' };
-  const own = ['- relay: short.', '- Relay: capital.', '- @antseed/relay: full.', '- Sellers (\n  `@antseed/provider-openai`): on two lines.'];
-  const others = ['- Fixed provider-openai, without a label.', '- Sellers, on\n  two lines.\n  - provider-openai: nested.', '- Relay docs: a word in a longer label.'];
+  const own = ['- relay: short.', '- Relay: capital.', '- payments and relay: a list.', '- @antseed/relay: full.', '- Sellers (\n  `@antseed/provider-openai`): on two lines.'];
+  const others = ['- Fixed provider-openai, without a label.', '- Sellers, on\n  two lines.\n  - provider-openai: nested.', '- Relay docs: a word in a longer label.', '- An ordered list.\n  1. relay: nested.', '- A code block.\n  ```json\n  {"relay": 1}\n  ```'];
   const entries = [entry('a', `### Fixed\n\n${[...own, ...others].join('\n')}\n`)];
   const result = cutChangelog(changelog(''), entries, { packages: [relay, plugin], skipped: [{ name: '@antseed/cli', version: '0.1.1' }] }, '2026-01-02');
   assert.ok(result.changelog.includes(`### Fixed\n\n${own.join('\n')}\n\n## 2026-01-01`));
   assert.equal(left(entries, result)[0].text, `### Fixed\n\n${others.join('\n')}\n`);
+  assert.equal(result.waiting[0].at, 'changelog.d/a.md:3');
 });
 
 test('names what is wrong with an entry file', () => {

@@ -35,6 +35,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { DESKTOP_MANIFEST, root, readPackage, readDesktopVersion, publishablePackages } from './publishable-packages.mjs';
 import { waitForNpm } from './npm-registry.mjs';
+import { mergedPulls, previousBump } from './release-history.mjs';
 
 const args = process.argv.slice(2);
 const desktop = args[0] === '--desktop';
@@ -45,24 +46,6 @@ if (!notesPath) {
 }
 
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
-/** The commit that set the version before this one in a package.json: what changed after it is what the release ships. */
-const previousBump = (packageJson) => git('log', '-2', '--format=%H', '-G"version": ', '--', packageJson).split('\n')[1];
-const BUMP_TITLE = /^chore(\(desktop\))?: Bump /i;
-
-/** Pull requests merged into main since `since`, newest first, without version bumps. */
-function mergedPulls(since) {
-  const pulls = [];
-  if (!since) return pulls;
-  // A release is built from its bump branch. If main was merged into it, main's history is that merge's second parent.
-  const mainMerge = git('log', '-1', '--first-parent', '-E', "--grep=^Merge (remote-tracking )?branch '(origin/)?main'", '--format=%H', `${since}..HEAD`);
-  const tip = mainMerge ? `${mainMerge}^2` : 'HEAD';
-  for (const line of git('log', '--merges', '--first-parent', '--format=%H%x09%s%x09%b', `${since}..${tip}`).split('\n')) {
-    const [commit, subject, title] = line.split('\t');
-    const match = /^Merge pull request #(\d+) from /.exec(subject ?? '');
-    if (match && title && !BUMP_TITLE.test(title)) pulls.push({ number: Number(match[1]), title: title.trim(), commit });
-  }
-  return pulls;
-}
 
 // Outside contributors, each with their pull requests, oldest first, like the
 // Thanks section of other projects' release notes. The team is everyone who
@@ -99,7 +82,7 @@ function closing(lines, pulls, thanks) {
 if (desktop) {
   const version = readDesktopVersion();
   const cliVersion = readPackage('apps/cli').version;
-  const pulls = mergedPulls(previousBump(DESKTOP_MANIFEST));
+  const pulls = mergedPulls(git, previousBump(git, DESKTOP_MANIFEST));
   // Only pull requests that changed the desktop app: the CLI release thanked the rest.
   const touchedDesktop = (pull) => git('diff', '--name-only', `${pull.commit}^1`, pull.commit, '--', 'apps/desktop') !== '';
   const lines = [
@@ -133,7 +116,7 @@ const onNpm = (name, version) => waitForNpm(name, version, { deadline: packageDe
 // The commit that set the previous CLI version: what changed after it is what
 // this release ships (the CLI is bumped on every release, since it pins the
 // packages it depends on).
-const since = previousBump('apps/cli/package.json');
+const since = previousBump(git, 'apps/cli/package.json');
 
 const released = [];
 for (const pkg of publishablePackages()) {
@@ -141,7 +124,7 @@ for (const pkg of publishablePackages()) {
   if (bumped && (await onNpm(pkg.name, pkg.version))) released.push(pkg);
 }
 
-const pulls = mergedPulls(since);
+const pulls = mergedPulls(git, since);
 const thanks = thanksFor(pulls);
 
 const npmLink = (pkg) => `[\`${pkg.name}@${pkg.version}\`](https://www.npmjs.com/package/${pkg.name}/v/${pkg.version})`;
