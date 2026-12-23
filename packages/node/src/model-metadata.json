@@ -148,18 +148,6 @@
         ]
       }
     },
-    "amazon-ergo-1-0": {
-      "tags": [
-        "Coding",
-        "Reasoning",
-        "Open weights"
-      ],
-      "sources": {
-        "venice": [
-          "amazon-ergo-1-0"
-        ]
-      }
-    },
     "bria-bg-remover": {
       "tags": [],
       "sources": {
@@ -1044,12 +1032,19 @@
     },
     "ergo-1.0": {
       "tags": [
+        "Coding",
         "Reasoning",
         "Open weights"
+      ],
+      "aliases": [
+        "amazon-ergo-1-0"
       ],
       "sources": {
         "openrouter": [
           "amazon/ergo-1.0"
+        ],
+        "venice": [
+          "amazon-ergo-1-0"
         ]
       }
     },
@@ -1625,9 +1620,15 @@
         "Reasoning",
         "Vision"
       ],
+      "aliases": [
+        "nano-banana-3"
+      ],
       "sources": {
         "openrouter": [
           "google/gemini-nano-banana-3"
+        ],
+        "venice": [
+          "nano-banana-3"
         ]
       }
     },
@@ -4753,7 +4754,7 @@
         ]
       }
     },
-    "muse-glimmer-1-5": {
+    "muse-glimmer-1.5": {
       "tags": [
         "Coding",
         "Reasoning",
@@ -4761,21 +4762,15 @@
         "Video input",
         "Open weights"
       ],
-      "sources": {
-        "venice": [
-          "muse-glimmer-1-5"
-        ]
-      }
-    },
-    "muse-glimmer-1.5": {
-      "tags": [
-        "Reasoning",
-        "Vision",
-        "Open weights"
+      "aliases": [
+        "muse-glimmer-1-5"
       ],
       "sources": {
         "openrouter": [
           "meta/muse-glimmer-1.5"
+        ],
+        "venice": [
+          "muse-glimmer-1-5"
         ]
       }
     },
@@ -4958,14 +4953,6 @@
       "sources": {
         "venice": [
           "nano-banana-2-lite-edit"
-        ]
-      }
-    },
-    "nano-banana-3": {
-      "tags": [],
-      "sources": {
-        "venice": [
-          "nano-banana-3"
         ]
       }
     },

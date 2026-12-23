@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { availableModelTags, modelMetadataFor, modelTagsFor } from './model-metadata.js';
+import { availableModelTags, modelMetadataFor, modelTagsFor, registeredModelIdFor } from './model-metadata.js';
 
 test('curated registry labels known models from maintained catalogs', () => {
   assert.deepEqual(modelTagsFor('lustify-v8'), ['Uncensored']);
@@ -13,6 +13,17 @@ test('curated registry labels known models from maintained catalogs', () => {
 test('curated aliases resolve to the same reviewed model metadata', () => {
   assert.deepEqual(modelTagsFor('glm-4.7-flash-heretic'), ['Uncensored', 'Reasoning', 'Fast']);
   assert.deepEqual(modelTagsFor('venice-role-play-uncensored'), ['Uncensored', 'Vision', 'Roleplay']);
+});
+
+test('a model the catalogs name differently has one registry id', () => {
+  for (const [openRouterId, veniceId, id] of [
+    ['meta/muse-glimmer-1.5', 'muse-glimmer-1-5', 'muse-glimmer-1.5'],
+    ['amazon/ergo-1.0', 'amazon-ergo-1-0', 'ergo-1.0'],
+    ['google/gemini-nano-banana-3', 'nano-banana-3', 'gemini-nano-banana-3'],
+  ] as const) {
+    assert.equal(registeredModelIdFor(openRouterId), id);
+    assert.equal(registeredModelIdFor(veniceId), id);
+  }
 });
 
 test('available tags are deduplicated, sorted, and limited to supported UI capabilities', () => {

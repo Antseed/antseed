@@ -85,6 +85,13 @@ function isCanonicalOpenRouterModel(model) {
     && !model.id.includes(':');
 }
 
+/** Venice ids of models OpenRouter lists under a name the canonical key does not match. */
+const OPENROUTER_ID_BY_VENICE_ID = {
+  'amazon-ergo-1-0': 'ergo-1.0',
+  'muse-glimmer-1-5': 'muse-glimmer-1.5',
+  'nano-banana-3': 'gemini-nano-banana-3',
+};
+
 function mergeModel(byCanonicalKey, id, source, sourceId, tags) {
   const key = canonicalModelKey(id);
   if (!key) return;
@@ -110,7 +117,7 @@ async function main() {
     mergeModel(byCanonicalKey, preferredOpenRouterId(model.id), 'openrouter', model.id, tagsFromOpenRouter(model));
   }
   for (const model of venice) {
-    mergeModel(byCanonicalKey, model.id, 'venice', model.id, tagsFromVenice(model));
+    mergeModel(byCanonicalKey, OPENROUTER_ID_BY_VENICE_ID[model.id] ?? model.id, 'venice', model.id, tagsFromVenice(model));
   }
 
   const aliasesByModel = {
@@ -119,6 +126,7 @@ async function main() {
     'olafangensan-glm-4.7-flash-heretic': ['glm-4.7-flash-heretic'],
     'qwen3.6-plus': ['qwen3.6-plus-uncensored'],
     'venice-uncensored-role-play': ['venice-role-play-uncensored'],
+    ...Object.fromEntries(Object.entries(OPENROUTER_ID_BY_VENICE_ID).map(([veniceId, id]) => [id, [veniceId]])),
   };
   for (const [modelId, aliases] of Object.entries(aliasesByModel)) {
     const entry = byCanonicalKey.get(canonicalModelKey(modelId));
