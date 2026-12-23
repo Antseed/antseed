@@ -334,8 +334,8 @@ Describe the sale in a file, and start the gateway with `--x402-requests <file>`
 
 - **Payment:** `token` is taken at one US dollar. `payTo` needs a transfer preapproval for it, and should not be used by another x402 service: a payment doesn't say which service it is for.
 - **Price:** the same for every request, so set it above the most one can cost. Here that is $0.0192: a request that gets an empty answer goes to a second seller, and both are paid. Each costs at most $0.0096: 24,000 input tokens (one per byte) at $0.30 per million, and 2,000 output tokens at $1.20.
-- **Limits:** a request holds the buyer's `payments.maxPerRequestUsdc` ($0.30 by default) from just before its payment settles until a minute after its answer, so a daily limit of $5 allows 17 requests a minute. One payer can hold room for four requests that are being paid for or have failed.
-- **Facilitator:** it has to settle `exact` payments on this network, and to answer a payment that it settled before with `invalid_exact_canton_payment_already_settled` and the `transaction`. The gateway asks again when an answer got lost.
+- **Limits:** a request is sold only while the buyer's `payments.maxPerRequestUsdc` ($0.30 by default) fits under every spend limit of the key, its owner and its workspace. It holds that much from just before its payment settles until a minute after its answer. While nothing is spent, a daily limit of $5 has room for 16 requests at once, and for fewer as the day's spend adds up. One payer can have four requests that are being paid for or failed within the last minute.
+- **Facilitator:** it has to list `exact` for this network in `GET /supported`, with `feePayer` and `synchronizerId` in `extra`, and to name the `payer` when it verifies a payment. It has to answer a payment that it settled before with `invalid_exact_canton_payment_already_settled` and the `transaction`: the gateway asks again when an answer got lost.
 - **Requests:** text only, on `/v1/chat/completions`, with `model`, `messages` and `max_tokens`, and optionally `temperature`, `top_p` and `stream`. Others are refused before any payment.
 - **Your own nginx:** set `large_client_header_buffers 4 32k`. A payment is a header of about 10 KB.
 
@@ -345,7 +345,9 @@ The flow is standard x402 v2:
 2. It sends the request again with a signed `PAYMENT-SIGNATURE` header.
 3. Once the payment settles on Canton, the request goes to a seller. The answer has a `PAYMENT-RESPONSE` header.
 
-If a paid request fails, the client sends it again with the same `PAYMENT-SIGNATURE`. A `400`, `413` or `422` usually says what to change in it first. An answer that is not whole counts as failed: it is a `502`, or a stream that breaks off, usually after a `request_failed` error. Sending again works until the price changes, also after a restart of the gateway. x402 client libraries sign a new payment for every call, so the client has to keep the header itself. A failed try may be charged to the key too, within its limits.
+If a paid request fails, the client sends it again with the same `PAYMENT-SIGNATURE`. A `400`, `413` or `422` usually says what to change in it first. An answer that is not whole counts as failed: it is a `502`, or a stream that breaks off, usually after a `request_failed` error. One payment buys up to five tries, also after a restart of the gateway, until you change the price. x402 client libraries sign a new payment for every call, so the client has to keep the header itself.
+
+A try counts once the buyer has the request, except when the buyer has no credits for the first seller it picks. A seller may be paid for a failed try too, so one payment can cost you up to five requests. After the last try, the client gets a `402` with `duplicate_settlement`. The gateway can't refund a payment: a client left without an answer has to ask you, with the `transaction` from its `PAYMENT-RESPONSE` header.
 
 A complete answer uses the payment, even an empty one. So does a client that disconnects while its request is being answered, because a seller may have been paid.
 
