@@ -17,10 +17,12 @@ import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
 import { connectionPair, wireFrames } from './helpers/framed-connection.js';
 import { fakeChannelChain, type ChainChannel } from './helpers/fake-channel-chain.js';
+import { fakeSocket } from './helpers/fake-socket.js';
 import { ConnectionState } from '../src/types/connection.js';
 import { toPeerId, type PeerInfo } from '../src/types/peer.js';
 import type { Identity } from '../src/p2p/identity.js';
-import type { PeerConnection } from '../src/p2p/connection-manager.js';
+import { PeerConnection } from '../src/p2p/connection-manager.js';
+import { AntseedNode } from '../src/node.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '../src/types/http.js';
 import type { NeedAuthPayload, SpendingAuthPayload } from '../src/types/protocol.js';
@@ -67,6 +69,7 @@ interface Harness {
   buyerHandler: BuyerRequestHandler;
   negotiator: BuyerPaymentNegotiator;
   buyerConn: PeerConnection;
+  sellerConn: PeerConnection;
   chain: Map<string, ChainChannel>;
   sessionChannelId(): string;
   oneOffChannelIds(): string[];
@@ -386,7 +389,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const oneOffChannelIds = () => [...chain.keys()].filter((channelId) => sellerStore.getChannel(channelId)?.channelKind === 'one_off');
 
     return {
-      buyerIdentity, sellerIdentity, peer, buyer, seller, sellerHandler, buyerHandler, negotiator, buyerConn: buyerSide, chain, sessionChannelId, oneOffChannelIds,
+      buyerIdentity, sellerIdentity, peer, buyer, seller, sellerHandler, buyerHandler, negotiator, buyerConn: buyerSide, sellerConn: sellerSide, chain, sessionChannelId, oneOffChannelIds,
       reserve, topUp, close, providerCreates, sentAuths,
       setSellerAvailable: (amount) => { sellerAvailable = amount; },
       releaseCreate: () => { const release = heldCreates.shift(); expect(release).toBeDefined(); release!(); },
@@ -807,6 +810,66 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(await draining).toBe(true);
     expect(h.seller.getCumulativeSpend(channelId)).toBe(VIDEO_PRICE);
     expect((await delivered).statusCode).toBe(200);
+  });
+
+  it('is paid for a video whose end leaves the send buffer shortly before the stop has to be over', async () => {
+    const h = setup();
+    await openChannelWithChat(h);
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    // The seller sends over a real connection, whose socket keeps the video's end until `release`.
+    const deliver = h.sellerConn.send.bind(h.sellerConn);
+    const held: Uint8Array[] = [];
+    let holding = false;
+    const socket = Object.assign(fakeSocket(0), {
+      write(data: Uint8Array) {
+        if (!holding) return deliver(data);
+        held.push(data);
+        socket.writableLength += data.length;
+      },
+    });
+    const release = (): void => {
+      holding = false;
+      socket.writableLength = 0;
+      for (const data of held.splice(0)) deliver(data);
+    };
+    const transport = new PeerConnection({ remotePeerId: h.buyerIdentity.peerId, isInitiator: false });
+    transport.attachRawSocket(socket as never);
+    Object.assign(h.sellerConn, { send: (data: Uint8Array) => transport.send(data), whenFlushed: () => transport.whenFlushed() });
+
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 80 });
+    Object.assign(node, {
+      _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller,
+      _connectionManager: { getConnection: () => transport, connections: new Map(), closeAll() {} },
+    });
+    let stopping: Promise<void> | undefined;
+    const drainDownload = ProxyMux.prototype.drainDownload;
+    vi.spyOn(ProxyMux.prototype, 'drainDownload').mockImplementation(function (this: ProxyMux, requestId) {
+      stopping ??= node.stop();
+      return drainDownload.call(this, requestId);
+    });
+    const sendProxyChunk = ProxyMux.prototype.sendProxyChunk;
+    vi.spyOn(ProxyMux.prototype, 'sendProxyChunk').mockImplementation(function (this: ProxyMux, chunk) {
+      if (chunk.done) holding = true;
+      return sendProxyChunk.call(this, chunk);
+    });
+
+    const realTimeout = setTimeout;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    const work = () => new Promise((resolve) => realTimeout(resolve, 2));
+    const delivered = h.send(h.retrieveRequest('retrieve-1', 'job-1'));
+    for (let round = 0; round < 2_000 && held.length === 0; round += 1) await work();
+    expect(held).toHaveLength(1);
+    for (let ms = 1; ms <= 80; ms += 1) {
+      if (ms === 25) release();
+      await vi.advanceTimersByTimeAsync(1);
+      await work();
+    }
+    await stopping;
+    expect((await delivered).statusCode).toBe(200);
+    expect(h.close.mock.calls.map((call) => call.slice(1, 3))).toEqual([[channelId, VIDEO_PRICE]]);
   });
 
   it('records a delivery whose request billing other requests evicted while it streamed', async () => {

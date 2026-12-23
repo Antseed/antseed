@@ -181,6 +181,8 @@ export const SEND_HIGH_WATER_BYTES = 1024 * 1024;
 /** A peer that reads nothing for this long while more than the high-water mark waits for it is dropped. */
 export const SEND_STALL_TIMEOUT_MS = 60_000;
 const SEND_DRAIN_POLL_MS = 100;
+/** Shorter, since a stopping seller charges a video only once its end has left, and the buyer must still have time to sign. */
+const FLUSH_POLL_MS = 10;
 export const INBOUND_REFUSED_MESSAGE = "This seller does not accept connections from your location.";
 export const INBOUND_AT_CAPACITY_MESSAGE = "This seller is at its connection limit. Try again later.";
 const LOCAL_CONNECTION_CAPABILITIES = [
@@ -522,7 +524,7 @@ export class PeerConnection extends EventEmitter {
           clearInterval(timer);
           resolve(flushed);
         }
-      }, SEND_DRAIN_POLL_MS);
+      }, FLUSH_POLL_MS);
       timer.unref?.();
     });
   }
