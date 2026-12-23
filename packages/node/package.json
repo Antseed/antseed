@@ -61,6 +61,10 @@
       "import": "./dist/gateway-process.js",
       "types": "./dist/gateway-process.d.ts"
     },
+    "./decode-response-text": {
+      "import": "./dist/utils/decode-response-text.js",
+      "types": "./dist/utils/decode-response-text.d.ts"
+    },
     "./model-identity": {
       "import": "./dist/model-identity.js",
       "types": "./dist/model-identity.d.ts"

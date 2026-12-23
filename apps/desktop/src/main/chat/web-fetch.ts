@@ -1,7 +1,7 @@
 import { app, BrowserWindow } from 'electron';
 import { type Static, Type } from '@sinclair/typebox';
 import type { ToolDefinition } from '@mariozechner/pi-coding-agent';
-import { decodeResponseText } from './web-fetch-charset.js';
+import { decodeResponseText } from '@antseed/node/decode-response-text';
 
 const WEB_FETCH_MAX_CHARS_DEFAULT = 20_000;
 const WEB_FETCH_MAX_CHARS_LIMIT = 50_000;
@@ -169,11 +169,12 @@ export const webFetchTool: ToolDefinition = {
     const contentType = response.headers.get('content-type') ?? 'unknown';
     const isHtml = /\btext\/html\b/i.test(contentType);
 
+    const rawText = decodeResponseText(new Uint8Array(await response.arrayBuffer()), contentType);
+
     let normalizedText: string;
     let usedHeadless = false;
 
     if (isHtml) {
-      const rawText = decodeResponseText(new Uint8Array(await response.arrayBuffer()), contentType);
       const stripped = stripHtmlToText(rawText);
       if (looksLikeJsRequired(rawText, stripped)) {
         // Fall back to headless Chromium for JS-rendered pages
@@ -188,7 +189,6 @@ export const webFetchTool: ToolDefinition = {
         normalizedText = stripped;
       }
     } else {
-      const rawText = decodeResponseText(new Uint8Array(await response.arrayBuffer()), contentType);
       // Clip before trim to avoid buffering megabytes unnecessarily
       normalizedText = rawText.slice(0, maxChars * 4).trim();
     }

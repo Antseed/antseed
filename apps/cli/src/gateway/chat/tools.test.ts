@@ -79,26 +79,13 @@ test('web_fetch returns readable text from HTML', async () => {
 })
 
 test('web_fetch decodes a page with the charset it declares', async () => {
-  // "日本語" in Shift_JIS and "café" in ISO-8859-1.
+  // "日本語" in Shift_JIS. @antseed/node tests the other ways to declare a charset.
   const japanese = Buffer.from([0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea])
-  const french = Buffer.from([0x63, 0x61, 0x66, 0xe9])
-  const page = (head: string, text: Buffer) => Buffer.concat([Buffer.from(`<html><head>${head}</head><body><p>`), text, Buffer.from('</p></body></html>')])
-  const cases: Array<[name: string, contentType: string, body: Buffer, expected: string]> = [
-    ['Content-Type charset', 'text/html; charset=Shift_JIS', page('', japanese), '日本語'],
-    ['quoted charset, plain text', 'text/plain; charset="iso-8859-1"', french, 'café'],
-    ['meta charset', 'text/html', page('<meta charset="shift_jis">', japanese), '日本語'],
-    ['meta http-equiv', 'text/html', page('<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">', french), 'café'],
-    ['Content-Type wins over meta', 'text/html; charset=utf-8', page('<meta charset="shift_jis">', Buffer.from('café')), 'café'],
-    ['unknown Content-Type charset, then meta', 'text/html; charset=nope', page('<meta charset="shift_jis">', japanese), '日本語'],
-    ['unknown charsets', 'text/html; charset=nope', page('<meta charset="nope">', Buffer.from('café')), 'café'],
-    ['no charset', 'text/html', page('', Buffer.from('café 日本語')), 'café 日本語'],
-    ['UTF-8 byte order mark', 'text/plain; charset=iso-8859-1', Buffer.from('\ufeffcafé'), 'café'],
-    ['UTF-8 page whose meta says UTF-16', 'text/html', page('<meta charset="utf-16">', Buffer.from('café')), 'café'],
-  ]
-  for (const [name, contentType, body, expected] of cases) {
+  for (const [contentType, head] of [['text/html; charset=Shift_JIS', ''], ['text/html', '<meta charset="shift_jis">']] as const) {
+    const body = Buffer.concat([Buffer.from(`<html><head>${head}</head><body><p>`), japanese, Buffer.from('</p></body></html>')])
     const fetchImpl = (async () => new Response(new Uint8Array(body), { headers: { 'content-type': contentType } })) as typeof fetch
     const tools = chatTools({ sandboxDir: await sandbox(), allowShell: false, fetchImpl, resolveHost: async () => ['93.184.216.34'] })
-    assert.equal((await run(tools, 'web_fetch', { url: 'https://public.example/' })).text, expected, name)
+    assert.equal((await run(tools, 'web_fetch', { url: 'https://public.example/' })).text, '日本語', contentType)
   }
 })
 
