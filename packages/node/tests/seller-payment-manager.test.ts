@@ -3898,6 +3898,22 @@ describe('SellerPaymentManager', () => {
         expect(asked.mgr.askAfterRestart(askedId)).toBe(false);
       });
 
+      it('closes when the check that restores the channel shows a landed top-up and a close request', async () => {
+        const channelId = makeChannelId(180);
+        const { mgr, getSession } = restartOver(channelId, { authMax: deposit.toString() });
+        const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose');
+        getSession.mockRejectedValueOnce(new Error('rpc timeout'))
+          .mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 4_000_000n, settled: 0n, closeRequestedAt: 1n }));
+        await mgr.validateHydratedChannels();
+        vi.useRealTimers();
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+
+        await mgr.checkTimeouts();
+        await vi.advanceTimersByTimeAsync(6_000);
+
+        expect(close.mock.calls.map((call) => call[2])).toEqual([deposit]);
+      });
+
       it.each(['at startup', 'while the buyer is asked'])('closes again after a failed close when the buyer asked to close on chain %s', async (when) => {
         const channelId = makeChannelId(175);
         const { mgr, getSession } = restartOver(channelId, { authMax: deposit.toString() });
@@ -3991,6 +4007,9 @@ describe('SellerPaymentManager', () => {
         ['goes on when the top-up lands', 'lands', []],
         ['closes when the top-up fails for good', 'fails', [1_400_000n]],
         ['closes when the buyer asked to close on chain', 'closing', [1_000_000n]],
+        ['closes when the buyer asks to close on chain after it landed and the first close fails', 'closing later', [1_400_000n, 1_400_000n]],
+        ['closes when the channel is used up again after it landed', 'exhausted later', [1_400_000n]],
+        ['closes when the channel is blocked just as that close stops', 'blocked later', [1_400_000n]],
       ])('a channel whose top-up is over before the close after the ask stops waiting %s', async (_, outcome, closedAt) => {
         const channelId = makeChannelId(179);
         const { mgr, getSession } = restartOver(channelId, { latestReserveDeadline: Math.floor(Date.now() / 1000) + 3_600 });
@@ -4025,9 +4044,21 @@ describe('SellerPaymentManager', () => {
           await sign(1_400_000n);
           await vi.advanceTimersByTimeAsync(0);
           expect(topUp).toHaveBeenCalledOnce();
+          expect(close).not.toHaveBeenCalled();
         }
-        expect(close).not.toHaveBeenCalled();
-        await vi.advanceTimersByTimeAsync(6_000);
+        if (outcome === 'closing later') {
+          close.mockRejectedValueOnce(new Error('rpc down'));
+          await mgr.handleCloseRequested(channelId);
+        }
+        // What a request answered `channel_exhausted` does: it joins the waiting close.
+        if (outcome === 'exhausted later') void mgr.closeSessionWhenIdle(buyerIdentity.peerId);
+        if (outcome === 'blocked later') {
+          vi.spyOn(mgr, 'isTopUpRunning').mockImplementationOnce(() => {
+            queueMicrotask(() => mgr.blockChannelForBuyer(buyerIdentity.peerId, 'test'));
+            return false;
+          });
+        }
+        await vi.advanceTimersByTimeAsync(12_000);
         await closeAfterAsk.mock.results[0]!.value;
 
         expect(close.mock.calls.map((call) => call[2])).toEqual(closedAt);

@@ -413,6 +413,8 @@ export class SellerPaymentManager {
   private readonly _blockedChannels = new Set<string>();
   /** channelId -> close waiting for in-flight requests (closeSessionWhenIdle). */
   private readonly _idleCloses = new Map<string, Promise<void>>();
+  /** Those of them only begun because a restart ask ran out: one stops if the channel goes on after all. */
+  private readonly _restartCloses = new Set<string>();
   /** Channels with an idle settle() in flight. */
   private readonly _idleSettles = new Set<string>();
   /** channelId -> last idle settle attempt: a failing one is retried once per settle timeout. */
@@ -2578,7 +2580,8 @@ export class SellerPaymentManager {
 
   /** The buyer asked to close on chain, so no top-up can land: the channel is due for close until one succeeds. */
   private _endRestartAsk(channelId: string): void {
-    if (this._restartAsks.has(channelId)) this._restartAsks.set(channelId, 0);
+    // A top-up that landed during the close after the ask has removed the mark: that close must not stop now.
+    if (this._restartAsks.has(channelId) || this._restartCloses.has(channelId)) this._restartAsks.set(channelId, 0);
   }
 
   /** Whether topUp() settling `settleAmount` would pass the contract's settled threshold. */
@@ -3137,10 +3140,10 @@ export class SellerPaymentManager {
         if (channel?.sessionId !== listed.sessionId) continue;
         const accepted = this._acceptedCumulative.get(channel.sessionId)
           || (this._restorePersistedSpendingAuth(channel) ?? 0n);
+        if (this._mustStopServingForPendingClose(onChainState.channel)) this._endRestartAsk(channel.sessionId);
         if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
           this._restorePendingTopUp(channel, onChainState.channel.deposit, Number(onChainState.channel.deadline));
         }
-        if (this._mustStopServingForPendingClose(onChainState.channel)) this._endRestartAsk(channel.sessionId);
 
         const buyerDisconnected = !this._activeBuyers.has(channel.peerId);
         const hydratedZeroAuthExpired = accepted === 0n
@@ -3459,8 +3462,12 @@ export class SellerPaymentManager {
     if (!session) return Promise.resolve();
     const channelId = session.sessionId;
     const pending = this._idleCloses.get(channelId);
-    if (pending) return pending;
-    const asked = this._restartAsks.has(channelId);
+    if (pending) {
+      // The channel went on and is to be closed for another reason: the waiting close does not stop.
+      if (!this._restartAsks.has(channelId)) this._restartCloses.delete(channelId);
+      return pending;
+    }
+    if (this._restartAsks.has(channelId)) this._restartCloses.add(channelId);
     const close = (async () => {
       const drainDeadline = Date.now() + IDLE_CLOSE_DRAIN_MS;
       while (this.hasInFlightRequests(buyerPeerId) && Date.now() < drainDeadline) {
@@ -3479,8 +3486,13 @@ export class SellerPaymentManager {
       if (this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId !== channelId) return;
       // The top-up a restart left behind runs or has landed meanwhile: the channel goes on.
       // A top-up that fails for good blocks the channel first, and does close it.
-      if (asked && !this._blockedChannels.has(channelId)
-        && (this.isTopUpRunning(channelId) || !this._restartAsks.has(channelId))) return;
+      if (this._restartCloses.has(channelId) && !this._blockedChannels.has(channelId)
+        && (this.isTopUpRunning(channelId) || !this._restartAsks.has(channelId))) {
+        // Removed here, not once the promise settles: a close asked for right now must start its own.
+        this._idleCloses.delete(channelId);
+        this._restartCloses.delete(channelId);
+        return;
+      }
       if ((this._acceptedCumulative.get(channelId) ?? 0n) > 0n || !this._blockedChannels.has(channelId)) {
         await this.settleSession(buyerPeerId);
         return;
@@ -3494,7 +3506,11 @@ export class SellerPaymentManager {
       if (onChain.status === 'active') {
         await this._closeWithoutAuth(channelId, buyerPeerId, onChain.channel.settled);
       }
-    })().finally(() => this._idleCloses.delete(channelId));
+    })().finally(() => {
+      if (this._idleCloses.get(channelId) !== close) return;
+      this._idleCloses.delete(channelId);
+      this._restartCloses.delete(channelId);
+    });
     this._idleCloses.set(channelId, close);
     return close;
   }
