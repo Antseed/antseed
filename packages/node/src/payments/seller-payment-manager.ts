@@ -3460,6 +3460,7 @@ export class SellerPaymentManager {
     const channelId = session.sessionId;
     const pending = this._idleCloses.get(channelId);
     if (pending) return pending;
+    const asked = this._restartAsks.has(channelId);
     const close = (async () => {
       const drainDeadline = Date.now() + IDLE_CLOSE_DRAIN_MS;
       while (this.hasInFlightRequests(buyerPeerId) && Date.now() < drainDeadline) {
@@ -3476,9 +3477,10 @@ export class SellerPaymentManager {
         await this.waitForPendingAuths(buyerPeerId);
       }
       if (this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId !== channelId) return;
-      // The auth waited for started the top-up a restart left behind: the channel goes on.
+      // The top-up a restart left behind runs or has landed meanwhile: the channel goes on.
       // A top-up that fails for good blocks the channel first, and does close it.
-      if (this._restartAsks.has(channelId) && this.isTopUpRunning(channelId) && !this._blockedChannels.has(channelId)) return;
+      if (asked && !this._blockedChannels.has(channelId)
+        && (this.isTopUpRunning(channelId) || !this._restartAsks.has(channelId))) return;
       if ((this._acceptedCumulative.get(channelId) ?? 0n) > 0n || !this._blockedChannels.has(channelId)) {
         await this.settleSession(buyerPeerId);
         return;
@@ -3650,7 +3652,8 @@ export class SellerPaymentManager {
   /** Set a channel's reserve ceiling and its deadline, which a top-up raises with it, in memory and in the store. */
   private _updateReserveCeiling(channelId: string, reserveMax: bigint, deadline: number): void {
     this._reserveMax.set(channelId, reserveMax);
-    if (this.getCumulativeSpend(channelId) <= reserveMax) this._restartAsks.delete(channelId);
+    // Not once the buyer asked to close on chain (_endRestartAsk): the channel stays due for close.
+    if (this._restartAsks.get(channelId) !== 0 && this.getCumulativeSpend(channelId) <= reserveMax) this._restartAsks.delete(channelId);
     const session = this._channelStore.getChannel(channelId);
     if (!session) return;
     session.previousConsumption = reserveMax.toString(); // repurposed: stores reserveMax

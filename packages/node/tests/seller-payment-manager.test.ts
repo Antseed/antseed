@@ -3987,6 +3987,58 @@ describe('SellerPaymentManager', () => {
         expect(mgr.getReserveMax(channelId)).toBe(lands ? 4_000_000n : 0n);
       });
 
+      it.each([
+        ['goes on when the top-up lands', 'lands', []],
+        ['closes when the top-up fails for good', 'fails', [1_400_000n]],
+        ['closes when the buyer asked to close on chain', 'closing', [1_000_000n]],
+      ])('a channel whose top-up is over before the close after the ask stops waiting %s', async (_, outcome, closedAt) => {
+        const channelId = makeChannelId(179);
+        const { mgr, getSession } = restartOver(channelId, { latestReserveDeadline: Math.floor(Date.now() / 1000) + 3_600 });
+        vi.spyOn(mgr.channelsClient, 'getTopUpSettledThresholdBps').mockResolvedValue(6_500n);
+        const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose');
+        const topUp = vi.spyOn(mgr.channelsClient, 'topUp').mockImplementation(async () => {
+          if (outcome === 'fails') throw new Error('execution reverted: ChannelNotActive');
+          return '0xtopup';
+        });
+        await mgr.validateHydratedChannels();
+        await mgr.waitForTopUp(channelId);
+        expect(mgr.askAfterRestart(channelId)).toBe(true);
+        // The startup check needs real timers; from here the close's wait is stepped through.
+        vi.useRealTimers();
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        vi.setSystemTime(Date.now() + 60_000);
+        const sign = async (cumulativeAmount: bigint) => {
+          const { reserveSalt: _salt, reserveMaxAmount: _max, reserveDeadline: _deadline, ...auth } =
+            await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { cumulativeAmount });
+          expect(await mgr.handleSpendingAuth(buyerIdentity.peerId, auth, mux)).toBe('accepted');
+        };
+        const closeAfterAsk = vi.spyOn(mgr, 'closeSessionWhenIdle');
+        await mgr.checkTimeouts();
+
+        if (outcome === 'closing') {
+          // One read shows a top-up that landed before the restart and the close request.
+          getSession.mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 4_000_000n, settled: 0n, closeRequestedAt: 1n }));
+          await mgr.refreshReserveMaxFromChain(channelId);
+          expect(mgr.getReserveMax(channelId)).toBe(4_000_000n);
+        } else {
+          // Enough for the top-up, but not what the close waits for.
+          await sign(1_400_000n);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(topUp).toHaveBeenCalledOnce();
+        }
+        expect(close).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(6_000);
+        await closeAfterAsk.mock.results[0]!.value;
+
+        expect(close.mock.calls.map((call) => call[2])).toEqual(closedAt);
+        if (outcome !== 'lands') return;
+        // What the buyer signs next is collected in full.
+        expect(mgr.getReserveMax(channelId)).toBe(4_000_000n);
+        await sign(2_100_000n);
+        await mgr.settleSession(buyerIdentity.peerId);
+        expect(close.mock.calls.map((call) => call[2])).toEqual([2_100_000n]);
+      });
+
       it('still releases a reserve nothing was signed for once its deadline passes', async () => {
         const channelId = makeChannelId(174);
         const { mgr } = restartOver(channelId, { authMax: '0', latestBuyerSig: null, latestSpendingAuthSig: null });
