@@ -504,6 +504,9 @@ export class GatewayAccounting {
    */
   admit(key: ApiKeyRecord, context: KeyContext = this._context(key), { videoCreate = false, videoJob, payment }: AdmitOptions = {}): Admission {
     const now = this._now()
+    // Nobody pays for a request that may cost more than is left. One that is paid has its room already, and a request
+    // with a key that came after it may have gone over the cap since.
+    const needsUsdc = payment ? this._options.holdUsdc - (this._holds.get(payment.tag)?.amountUsdc ?? 0) : 0
     // Nobody gets its room in between: this is one step.
     if (payment) this.release(payment.tag)
     // A job that still holds its price already covers its delivery's charge, and one that holds nothing (free,
@@ -522,10 +525,10 @@ export class GatewayAccounting {
       const spent = this._store.spendByPeriod(scope, now, periods)
       const parts = held()
       const heldUsdc = heldTotal(parts)
-      const breach = findLimitBreach(limits, spent, heldUsdc, now)
+      const breach = findLimitBreach(limits, spent, heldUsdc, now, needsUsdc)
       if (breach) {
         // Room a create holds while it is priced comes back in seconds: say so, rather than that the cap is reached.
-        if (findLimitBreach(limits, spent, heldTotal(held(true)), now) === null) return { ok: false, breach: null, reason: 'video_pricing' }
+        if (findLimitBreach(limits, spent, heldTotal(held(true)), now, needsUsdc) === null) return { ok: false, breach: null, reason: 'video_pricing' }
         return { ok: false, breach: { ...breach, level, heldRequestsUsdc: parts.requestsUsdc, heldVideoUsdc: parts.videoUsdc } }
       }
       for (const period of periods) {

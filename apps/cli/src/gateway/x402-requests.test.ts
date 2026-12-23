@@ -664,6 +664,32 @@ test('nobody else gets the room of a request that is being paid for, so whoever 
   await othersRefused()
 })
 
+test('nobody pays for a request that may cost more than a limit has left', async (t) => {
+  const { store, key, secret, logged, settled, ask, holdBack } = await sell(t)
+  // A request may cost $0.30, and $0.10 is spent.
+  store.recordLedgerEntry({ kind: 'spend', keyId: key.id, buyerIdentity: 'team-a', amountUsdc: 100_000, externalRef: 'spend:1', createdAt: Date.now() })
+  for (const [index, limit] of [
+    (daily: number | null) => store.updateKey(key.id, { limits: { daily, monthly: null, total: null } }),
+    (daily: number | null) => store.updateWorkspace(key.workspaceId, { limits: { daily } }),
+  ].entries()) {
+    limit(399_999 + index * 300_000)
+    assert.equal((await ask(`tx-${index}`)).error.code, 'sold_out')
+    assert.match(logged.at(-1)!, /a spend limit has too little left$/)
+    assert.equal(settled.length, index)
+    limit(400_000 + index * 300_000)
+    assert.equal((await ask(`tx-${index}`)).status, 200)
+    limit(null)
+  }
+  // A request with a key can still go over a limit, but does not keep out one that is being paid for.
+  store.updateWorkspace(key.workspaceId, { limits: { daily: 1_100_000 } })
+  const settling = holdBack('settle')
+  const paying = ask('tx-2')
+  const settle = await settling
+  assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
+  settle()
+  assert.equal((await paying).status, 200)
+})
+
 test('room that is being paid for is not sold again, and one payer can only take a part of it', async (t) => {
   // Room for six.
   const { answers, ask } = await sell(t, 1_800_000)

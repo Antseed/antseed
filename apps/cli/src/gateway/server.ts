@@ -800,7 +800,7 @@ export class GatewayServer {
     }
     this._log(`gateway spend limit reached: key=${key.id} level=${admission.breach.level ?? 'key'} period=${admission.breach.period}`)
     // To a client without an API key a 402 means to pay.
-    if (sold) this._soldOut(res, 'a spend limit is reached')
+    if (sold) this._soldOut(res, 'a spend limit has too little left')
     else sendJson(res, 402, { error: spendLimitError(admission.breach) })
     this._options.alerts?.limitRefused(key, admission.breach)
     return null

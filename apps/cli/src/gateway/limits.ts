@@ -87,19 +87,21 @@ export function periodResetsAt(period: BudgetPeriod, now: number): number | null
  * A request is admitted while settled spend plus the holds of requests still
  * in flight stays below every cap. Actual cost is only known after the seller
  * is paid, so a key can overshoot a cap by at most the requests already
- * admitted when it was reached.
+ * admitted when it was reached. A request with `needsUsdc` is only admitted
+ * when that much is left.
  */
 export function findLimitBreach(
   limits: SpendLimits | BudgetLimits,
   spent: PeriodSpend | BudgetSpend,
   heldUsdc: number,
   now: number,
+  needsUsdc = 0,
 ): LimitBreach | null {
   for (const period of BUDGET_PERIODS) {
     const limit = limits[period] ?? null
     if (limit === null) continue
     const periodSpent = spent[period] ?? 0
-    if (periodSpent + heldUsdc >= limit) {
+    if (periodSpent + heldUsdc >= limit || periodSpent + heldUsdc + needsUsdc > limit) {
       return {
         period,
         limitUsdc: limit,
