@@ -6,7 +6,6 @@ import { gatewayConsole, normalizePublicUrl } from '../../../gateway/console.js'
 import { detectExposure, detectHostFacts, unencryptedWalletWarning } from '../../../gateway/exposure.js'
 import { startGatewayRuntime, type GatewayRuntime } from '../../../gateway/runtime.js'
 import { createGatewayUpdates } from '../../../gateway/updates.js'
-import { readX402Requests } from '../../../gateway/x402-requests.js'
 import { requestShutdown, setupShutdownHandler } from '../../shutdown.js'
 import { stopWhenParentExits, stopWhenStdinCloses } from '../../../gateway/stop-on-stdin-close.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
@@ -23,7 +22,7 @@ import { registerGatewayPresetCommands } from './preset.js'
 import { registerGatewayRoutingCommands } from './routing.js'
 import { registerGatewayServiceCommands } from './service.js'
 import { registerGatewayPeersCommand, registerGatewaySettingsCommands } from './settings.js'
-import { DEFAULT_GATEWAY_PORT, startGatewayBuyer, topupConfig } from './shared.js'
+import { DEFAULT_GATEWAY_PORT, startGatewayBuyer, topupConfig, x402RequestsConfig } from './shared.js'
 import { registerGatewayWorkspaceCommands } from './workspace.js'
 
 /**
@@ -70,8 +69,7 @@ export function registerGatewayCommands(program: Command): void {
       x402Requests?: string
     }) => {
       const topup = topupConfig(options)
-      const x402RequestsFile = options.x402Requests ?? process.env['ANTSEED_X402_REQUESTS']
-      const x402Requests = x402RequestsFile ? readX402Requests(x402RequestsFile) : null
+      const x402Requests = x402RequestsConfig(options)
       const globalOptions = getGlobalOptions(gateway)
       const publicUrl = normalizePublicUrl(options.publicUrl ?? process.env['ANTSEED_GATEWAY_PUBLIC_URL'])
       const log = (message: string): void => { process.stderr.write(`[gateway] ${message}\n`) }

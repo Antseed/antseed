@@ -6,6 +6,7 @@ import { BUDGET_PERIODS, type BudgetLimits, type BudgetPeriod } from '../../../g
 import { formatUsdc, optionalUsdcToDecimalString, parseUsdToUsdc } from '../../../gateway/money.js'
 import { GatewayStore, type ApiKeyRecord, type MemberRecord, type WorkspaceRecord } from '../../../gateway/store.js'
 import type { GatewayTopupConfig } from '../../../gateway/runtime.js'
+import { readX402Requests, type X402RequestsConfig } from '../../../gateway/x402-requests.js'
 import { AuthDb } from '../../../gateway/auth/db.js'
 import { loadConfig } from '../../../config/loader.js'
 import { portInUse } from '../../../gateway/bundle.js'
@@ -241,6 +242,12 @@ export function topupConfig(options: { x402Facilitator?: string; topupMinUsd?: s
     ...(options.topupMinUsd ? { minUsd: options.topupMinUsd } : {}),
     ...(options.topupMaxUsd ? { maxUsd: options.topupMaxUsd } : {}),
   }
+}
+
+/** What is sold to clients without an API key: the contents of a file, named by flag or ANTSEED_X402_REQUESTS. */
+export function x402RequestsConfig(options: { x402Requests?: string } = {}): X402RequestsConfig | undefined {
+  const file = options.x402Requests ?? process.env['ANTSEED_X402_REQUESTS']
+  return file ? readX402Requests(file) : undefined
 }
 
 export function slugifyIdentityName(label: string): string {
