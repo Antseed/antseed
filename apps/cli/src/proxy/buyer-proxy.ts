@@ -6363,6 +6363,8 @@ export class BuyerProxy {
         to: strategy.to,
         streamRequested: clientWantsStreaming,
         chatCacheControl: strategy.chatCacheControl,
+        // A text-only seller would reject a tool image now and on every later turn. A cached list can be malformed.
+        toolResultImages: Array.isArray(selectedRoutePlan.inputs) && selectedRoutePlan.inputs.includes('image'),
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })

@@ -10321,6 +10321,58 @@ function chatAnswer(requestId: string) {
   })
 }
 
+const TOOL_IMAGE_BODY = JSON.stringify({
+  model: 'example-model',
+  max_tokens: 256,
+  messages: [
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'snap', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [
+      { type: 'text', text: 'Captured.' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
+    ] }] },
+  ],
+})
+
+test('a translated tool-result image follows the routed service, not one whose id differs only by case', async () => {
+  for (const [routed, other] of [[['text', 'image'], ['text']], [undefined, ['text', 'image']]] as const) {
+    const peer = makePeer('c', ['openai'])
+    peer.providerServiceApiProtocols = {
+      openai: { services: { 'Example-Model': ['openai-images'], 'example-model': ['openai-responses'] } },
+    }
+    peer.providerServiceCapabilities = { openai: { services: {
+      'Example-Model': { inputs: [...other] },
+      ...(routed ? { 'example-model': { inputs: [...routed] } } : {}),
+    } } }
+    const sent = await bytesSentToPeer(peer, TOOL_IMAGE_BODY, '/v1/messages')
+    assert.equal(sent.includes('aW1hZ2U='), routed !== undefined, `routed ${JSON.stringify(routed)}: ${sent}`)
+  }
+})
+
+test('a translated tool-result image follows the routed service under provider names that differ only by case', async () => {
+  const peer = makePeer('c', ['OpenAI', 'openai'])
+  peer.providerServiceApiProtocols = {
+    OpenAI: { services: { 'other-model': ['openai-responses'] } },
+    openai: { services: { 'example-model': ['openai-responses'] } },
+  }
+  peer.providerServiceCapabilities = {
+    OpenAI: { services: { 'other-model': { inputs: ['text'] } } },
+    openai: { services: { 'example-model': { inputs: ['text', 'image'] } } },
+  }
+  assert.ok((await bytesSentToPeer(peer, TOOL_IMAGE_BODY, '/v1/messages')).includes('aW1hZ2U='))
+})
+
+test('a translated tool-result image reaches only a seller that announces image input', async () => {
+  // The last one is what a malformed peer cache can hold.
+  for (const [inputs, imageSent] of [[['text', 'image'], true], [['text'], false], [undefined, false], [{ image: true }, false]] as const) {
+    const peer = makePeer('c', ['openai'])
+    peer.providerServiceApiProtocols = { openai: { services: { 'example-model': ['openai-responses'] } } }
+    if (inputs) peer.providerServiceCapabilities = { openai: { services: { 'example-model': { inputs: inputs as unknown as 'image'[] } } } }
+    const sent = await bytesSentToPeer(peer, TOOL_IMAGE_BODY, '/v1/messages')
+    assert.ok(sent.includes('Captured.'), sent)
+    assert.equal(sent.includes('aW1hZ2U='), imageSent, `inputs ${JSON.stringify(inputs)}: ${sent}`)
+  }
+})
+
 test('chat cache_control: an Anthropic request keeps its breakpoints toward a Chat Completions seller with no metadata or config for them', async () => {
   const peer = chatOnlySeller('c')
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
