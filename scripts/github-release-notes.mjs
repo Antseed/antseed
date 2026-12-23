@@ -30,10 +30,10 @@
  * Prints the CLI version (or the desktop version with --desktop), or nothing
  * when that CLI version is not on npm yet.
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { root, readPackage, publishablePackages } from './publishable-packages.mjs';
+import { root, readPackage, readDesktopVersion, publishablePackages } from './publishable-packages.mjs';
 import { waitForNpm } from './npm-registry.mjs';
 
 const args = process.argv.slice(2);
@@ -94,20 +94,19 @@ function closing(lines, pulls, thanks) {
 }
 
 if (desktop) {
-  // Private, so readPackage skips it.
-  const app = JSON.parse(readFileSync(join(root, 'apps/desktop/package.json'), 'utf8'));
+  const version = readDesktopVersion();
   const cliVersion = readPackage('apps/cli').version;
   const pulls = mergedPulls(previousBump('apps/desktop/package.json'));
   // Only pull requests that changed the desktop app: the CLI release thanked the rest.
   const touchedDesktop = (pull) => git('diff', '--name-only', `${pull.commit}^1`, pull.commit, '--', 'apps/desktop') !== '';
   const lines = [
-    `Download Antseed Desktop ${app.version} for macOS, Windows or Linux from the assets below. Installed apps update themselves.`,
+    `Download Antseed Desktop ${version} for macOS, Windows or Linux from the assets below. Installed apps update themselves.`,
     '',
     `Bundles CLI ${cliVersion}.`,
     '',
   ];
   writeFileSync(notesPath, closing(lines, pulls, thanksFor(pulls.filter(touchedDesktop))).join('\n'));
-  console.log(app.version);
+  console.log(version);
   process.exit(0);
 }
 

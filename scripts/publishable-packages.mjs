@@ -1,6 +1,6 @@
 /**
  * The public packages the npm-publish workflow publishes, shared by
- * npm-publish-plan.mjs and github-release-notes.mjs.
+ * npm-publish-plan.mjs, github-release-notes.mjs and changelog.mjs.
  */
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -19,6 +19,11 @@ export function readPackage(dir) {
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
   if (manifest.private) return null;
   return { dir, name: manifest.name, version: manifest.version, dependencies: manifest.dependencies ?? {} };
+}
+
+/** The desktop app's version. The app is private, so readPackage skips it. */
+export function readDesktopVersion() {
+  return JSON.parse(readFileSync(join(root, 'apps/desktop/package.json'), 'utf8')).version;
 }
 
 /** Every publishable package: { dir, name, version, dependencies }. */

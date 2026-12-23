@@ -25,7 +25,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { onNpm } from './npm-registry.mjs';
-import { publishablePackages, root } from './publishable-packages.mjs';
+import { publishablePackages, readDesktopVersion, root } from './publishable-packages.mjs';
 
 const DIR = 'changelog.d';
 const KINDS = ['Added', 'Changed', 'Removed', 'Fixed'];
@@ -68,8 +68,9 @@ function listedVersions(changelog) {
 
 /** Lines without the blank ones at either end. */
 function trimBlank(lines) {
-  const filled = lines.map((line) => line.trim() !== '');
-  return filled.includes(true) ? lines.slice(filled.indexOf(true), filled.lastIndexOf(true) + 1) : [];
+  const hasText = (line) => line.trim() !== '';
+  const first = lines.findIndex(hasText);
+  return first === -1 ? [] : lines.slice(first, lines.findLastIndex(hasText) + 1);
 }
 
 /** The `### ` blocks of a section body, in order: [{ heading, lines }]. Text before the first one is an error. */
@@ -260,7 +261,7 @@ async function cut({ desktop, date = localDate() }) {
 
   let release;
   if (desktop) {
-    const { version } = JSON.parse(readFileSync(join(root, 'apps/desktop/package.json'), 'utf8'));
+    const version = readDesktopVersion();
     if (listedVersions(changelog).has(versionLine({ name: '@antseed/desktop', version }))) {
       throw new ChangelogError(`CHANGELOG.md already lists desktop ${version}; bump apps/desktop/package.json first`);
     }
@@ -273,9 +274,10 @@ async function cut({ desktop, date = localDate() }) {
 
   const result = cutChangelog(changelog, entries, release, date);
   writeFileSync(join(root, 'CHANGELOG.md'), result.changelog);
-  for (const [index, { name, text }] of result.files.entries()) {
+  const before = new Map(entries.map(({ name, text }) => [name, text]));
+  for (const { name, text } of result.files) {
     if (text === null) rmSync(join(root, name));
-    else if (text !== entries[index].text) writeFileSync(join(root, name), text);
+    else if (text !== before.get(name)) writeFileSync(join(root, name), text);
   }
   const versions = desktop ? `desktop ${release.desktop}` : release.packages.map(({ name, version }) => `${name}@${version}`).join(', ');
   console.log(`Cut ${versions}.`);
