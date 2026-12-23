@@ -261,6 +261,7 @@ export async function runAgentLoop(
   const response = await inner.handleRequest(finalReq);
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
+    if (inspectResponse(responseBody, format).type !== 'done') usage.discard();
     return usage.finish(finalReq.body, response, undefined, stripInternalToolCalls(responseBody, format));
   } catch {
     return response;
@@ -373,12 +374,14 @@ export async function runAgentLoopStream(
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
+      if (suppressingChunks) usage.discard();
       return usage.finish(augReq.body, streamResponse, end);
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      const response = usage.finish(augReq.body, streamResponse, end, undefined, responseBody);
+      if (suppressingChunks) usage.discard();
+      const response = usage.finish(augReq.body, streamResponse, end);
       if (suppressingChunks) {
         // We suppressed chunks (detected internal tool call) but inspectResponse
         // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
@@ -425,5 +428,8 @@ export async function runAgentLoopStream(
     end.release();
     throw err;
   });
+  try {
+    if (inspectResponse(parseSSEResponse(response.body, format), format).type !== 'done') usage.discard();
+  } catch { /* can't parse: treat as an answer */ }
   return usage.finish(finalReq.body, response, end);
 }
