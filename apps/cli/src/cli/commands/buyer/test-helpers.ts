@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { Command } from 'commander';
 import { ChannelsClient, DepositsClient, loadOrCreateIdentity, type ChannelInfo, type StoredChannel } from '@antseed/node';
+import { ChainRpcProvider } from '../../../proxy/chain-rpc.js';
 import { openChannelStore } from '../../payment-utils.js';
 
 const SELLER = '0x' + '44'.repeat(20);
@@ -74,6 +75,11 @@ export const MISSING_ON_CHAIN: ChannelInfo = {
   status: 0,
 };
 
+/** The deposits contract names its registry, and that the channels contract: one address answers for both. */
+export function stubChannelsContract(context: TestContext): void {
+  context.mock.method(ChainRpcProvider.prototype, 'call', async () => `0x${'c1'.repeat(20).padStart(64, '0')}`);
+}
+
 export interface BuyerCommandHarness {
   buyer: string;
   dataDir: string;
@@ -117,6 +123,7 @@ export async function buyerCommandHarness(context: TestContext): Promise<BuyerCo
         if (state instanceof Error) throw state;
         return state;
       });
+      stubChannelsContract(context);
       context.mock.method(DepositsClient.prototype, 'getBuyerBalance', async () => {
         throw new Error('deposits are not stubbed');
       });

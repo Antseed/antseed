@@ -11,14 +11,17 @@ export async function assertBuyerIsAuthorizedWallet(
   client: Pick<DepositsClient, 'getOperator'>,
   buyer: string,
   action: string,
+  identity?: string,
 ): Promise<void> {
   const authorized = await client.getOperator(buyer);
   if (authorized.toLowerCase() === buyer.toLowerCase()) return;
   if (authorized.toLowerCase() === ZeroAddress) {
     throw new Error(
       `No authorized wallet is set for ${buyer}, and only the authorized wallet can ${action}. `
-      + 'Run `antseed buyer set-authorized-wallet --self` to authorize the buyer wallet '
-      + '(it needs a little ETH on Base for the network fee), then try again.',
+      + (identity
+        ? `Authorize a separate wallet in the Gateway Console, under Wallet & Funding, and ${action} there with it.`
+        : 'Run `antseed buyer set-authorized-wallet --self` to authorize the buyer wallet '
+          + '(it needs a little ETH on Base for the network fee), then try again.'),
     );
   }
   throw new Error(

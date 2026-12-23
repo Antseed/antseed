@@ -6,33 +6,29 @@
 import { resolveAntsChain, type AntsChainConfig, type RewardsView } from '@antseed/ants'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
 import type { AbstractSigner } from 'ethers'
-import { createHash } from 'node:crypto'
 import { loadBuyerSigningIdentity } from '../../../buyer-identities/store.js'
 import { ChainReadCache } from '../../../proxy/chain-read-cache.js'
 import { memberWalletCredentials, sessionSignIn } from '../../auth/db.js'
+import { ChannelStateReader } from '../../channel-states.js'
 import { errorMessage } from '../../errors.js'
 import { audit, auditActor, requireOrgAdmin, requireWorkspaceAccess } from '../access.js'
 import type { ConsoleDeps } from '../deps.js'
-import { ConsoleError, type ConsoleRequest, type ConsoleRouter } from '../router.js'
+import { ConsoleError, respond, type ConsoleRequest, type ConsoleRouter } from '../router.js'
 import type { WalletOwner } from '../../services/operator.js'
 import { assertSignerMatchesBuyer, resolveIdentityAddress, syncWalletCache, type BuyerAddressBook } from '../../services/wallet-address.js'
 import type { WorkspaceRecord } from '../../store.js'
-import type { Channel, ChainInfo, DepositConfirmation, DepositWatch, Rewards, Wallet } from '../types.js'
+import type { ChainInfo, DepositConfirmation, DepositWatch, Rewards, Wallet } from '../types.js'
 import type { DepositRecord } from '../../store.js'
 import { usdcToDecimalString } from '../../money.js'
 import { ReceiptUnavailableError, verifyDeposit, type DepositChain, type VerifiedDeposit } from '../../services/deposits.js'
 import { buyerJson, defaultBuyerClient, optionalBuyerJson, withIdentity, type BuyerClient } from './network-buyer.js'
 import { antseedPayBaseUrl, buildCardLink, CARD_PROVIDERS, type CardProvider } from './wallet-card-link.js'
-import { applyChannelChainState, chainInfo, channelChainHints, mapBalances, mapChannels, mapDepositWatch, mapRewards, record, type ChannelChainState } from './wallet-mapping.js'
-import { createRewardsReader, gatewayChainProvider, readChannelStates as readChannelStatesOnChain, REWARDS_TTL_MS } from './wallet-chain.js'
+import { chainInfo, mapBalances, mapChannels, mapDepositWatch, mapRewards, OPEN_STATUSES, record, type ChannelChainState } from './wallet-mapping.js'
+import { createRewardsReader, gatewayChainProvider, readChannelStates, REWARDS_TTL_MS } from './wallet-chain.js'
 import { registerFreeTierRoutes } from './free-tier.js'
 import { registerOperatorRoutes } from './wallet-operator.js'
 import { registerStatementRoutes, type StatementRouteSeams } from './statements.js'
 
-/** Channel states are re-read from the chain at most this often for the same set of channels. */
-const CHANNELS_TTL_MS = 30_000
-/** Rows the buyer still counts as open; the chain may say otherwise. */
-const OPEN_CHANNEL_STATUSES = new Set(['active', 'open', 'closing', 'withdrawable'])
 /** Above the buyer's 60 s wait for a seller's close answer, so its own error comes back. */
 const CHANNEL_CLOSE_TIMEOUT_MS = 70_000
 /** After a failed rewards read, the chain is not asked again for this long (the last value is served, marked stale). */
@@ -113,11 +109,12 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
   const walletAddress = overrides.walletAddress ?? (async (name: string) => (await resolveIdentityAddress(deps.dataDir, addressBook, name)).address)
   const resolveChain = overrides.resolveChain ?? (() => resolveAntsChain(deps.configPath))
   const readRewards = overrides.readRewards ?? sharedRewardsReader
-  const readChannelStates = overrides.readChannelStates ?? readChannelStatesOnChain
+  const channelStates = new ChannelStateReader(overrides.readChannelStates
+    ?? ((chain, ids, sellers, onRead) => readChannelStates(chain, ids, sellers, undefined, onRead)), deps.now)
   const payBaseUrl = overrides.payBaseUrl ?? (() => antseedPayBaseUrl())
   const signInOf = overrides.sessionSignIn ?? ((sessionId: string) => sessionSignIn(deps.store.database, sessionId))
   const memberWallets = overrides.memberWallets ?? ((memberId: string) => memberWalletCredentials(deps.store.database, memberId))
-  // One cache for the chain reads this router makes itself: rewards (`rewards:<address>`), the operator (`operator:<address>`) and channel states (`channels:<ids hash>`).
+  // One cache for the chain reads this router makes itself: rewards (`rewards:<address>`) and the operator (`operator:<address>`).
   const chainCache = new ChainReadCache({ now: deps.now, errorRetryMs: REWARDS_ERROR_RETRY_MS })
   /** When each wallet's last forced rewards read was let through (oldest first, bounded). */
   const lastFreshRewards = new Map<string, number>()
@@ -406,29 +403,18 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     ...overrides.statements,
   })
 
-  router.add('GET', '/workspaces/:id/channels', async (request): Promise<Channel[]> => {
+  router.add('GET', '/workspaces/:id/channels', async (request) => {
     const ws = workspace(request)
-    const all = request.query.get('all') === '1'
-    const body = await buyerJson(buyer, withIdentity(`/_antseed/channels${all ? '?all=1' : ''}`, ws.buyerIdentity))
-    const channels = mapChannels(body)
-    const { deadlines, sellers } = channelChainHints(body)
-    // The buyer's store can call a channel active long after a seller settled
-    // it, and reports its configured maximum as the reserve; the chain decides both.
-    const ids = channels.filter((channel) => OPEN_CHANNEL_STATUSES.has(channel.status)).map((channel) => channel.channelId).sort()
-    let states = new Map<string, ChannelChainState>()
+    // Retired rows too: the store can call a channel ended while the chain
+    // still holds its reserve, or active long after a seller settled it.
+    const body = await buyerJson(buyer, withIdentity('/_antseed/channels?all=1', ws.buyerIdentity))
     // After a close request or withdrawal the browser asks for a re-read rather than wait out the cache.
-    if (request.query.get('fresh') === '1') chainCache.invalidate('channels')
-    if (ids.length > 0) {
-      try {
-        states = (await chainCache.read(`channels:${createHash('sha256').update(ids.join(',')).digest('hex')}`, { ttlMs: CHANNELS_TTL_MS },
-          async () => readChannelStates(await resolveChain(), ids, sellers))).value
-      } catch {
-        // Unreadable chain: show what the buyer knows rather than nothing.
-      }
-    }
-    const nowSeconds = Math.floor(deps.now() / 1000)
-    const reconciled = channels.map((channel) => applyChannelChainState(channel, states.get(channel.channelId), nowSeconds, deadlines.get(channel.channelId) ?? null))
-    return all ? reconciled : reconciled.filter((channel) => OPEN_CHANNEL_STATUSES.has(channel.status))
+    if (request.query.get('fresh') === '1') channelStates.expire()
+    const { states, confirmed, landing } = await channelStates.read(body, resolveChain)
+    const channels = mapChannels(body, states, Math.floor(deps.now() / 1000))
+    return respond(200, request.query.get('all') === '1' ? channels : channels.filter((channel) => OPEN_STATUSES.has(channel.status)),
+      // Said in a header, so the body stays the list: a channel may be missing or out of date.
+      { headers: { ...(confirmed ? {} : { 'x-antseed-channels-unconfirmed': '1' }), ...(landing ? { 'x-antseed-channels-landing': '1' } : {}) } })
   })
 
   router.add('POST', '/workspaces/:id/channels/close', async (request): Promise<{ ok: true }> => {
@@ -452,7 +438,7 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     if (result['status'] === 'rejected') {
       throw new ConsoleError(409, 'close_rejected', `The seller declined to close the channel (${rejectionReason(result)}).`)
     }
-    chainCache.invalidate('channels')
+    channelStates.expire()
     audit(deps, request, 'channel.close', { kind: 'workspace', id: request.params['id'] ?? null, label: null }, { buyerIdentity: ws.buyerIdentity, peerId: peerId.trim() })
     return { ok: true }
   })

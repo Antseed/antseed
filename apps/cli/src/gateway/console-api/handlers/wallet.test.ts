@@ -17,7 +17,7 @@ import {
 } from './network-test-helpers.js'
 import { registerWalletRoutes, type WalletRouteOverrides } from './wallet.js'
 import { buildCardLink, cardAmountString, cardLinkMessage, DEFAULT_ANTSEED_PAY_URL } from './wallet-card-link.js'
-import { applyChannelChainState, baseUnitsToUsdc, chainInfo, decimalUsdc, mapBalances, mapChannel, mapDepositWatch } from './wallet-mapping.js'
+import { applyChannelChainState, baseUnitsToUsdc, chainInfo, decimalUsdc, mapBalances, mapChannel, mapDepositWatch, type ChannelChainState } from './wallet-mapping.js'
 
 // Obvious fakes: fixed test keys and peer ids, never real ones.
 const DEFAULT_WALLET = new Wallet(`0x${'11'.repeat(32)}`)
@@ -111,7 +111,7 @@ before(async () => {
         ok: true,
         channels: [
           { channelId: '0xchannel', peerId: PEER_A, seller: OPERATOR, reserveCeiling: '5000000', cumulativeSigned: '1250000', reservedAt: 1_700_000_000_000, deadline: 1_600_000_000, status: 'active', sellerDisplayName: ' Fake Seller ', cooperativeCloseSupported: true },
-          { channelId: '0xold', peerId: PEER_A, reserveCeiling: null, cumulativeSigned: '42', reservedAt: 0, status: 'settled', sellerDisplayName: null, cooperativeCloseSupported: true },
+          { channelId: '0xold', peerId: PEER_A, reserveCeiling: null, cumulativeSigned: '42', reservedAt: 0, deadline: 1_700_000_900, status: 'settled', sellerDisplayName: null, cooperativeCloseSupported: true },
           { peerId: PEER_A },
         ],
       },
@@ -266,6 +266,10 @@ test('POST wallet/watch drives the default watcher and refuses other wallets', a
   await rejectsWith(call(router, 'POST', '/workspaces/ws_default/wallet/watch', outsider, { mode: 'active' }), 403)
 })
 
+/** The channel list and its headers. */
+const listChannels = async (router: ConsoleRouter, path: string) =>
+  await call(router, 'GET', path, member) as { body: Channel[]; headers?: Record<string, string> }
+
 // ── Channels ─────────────────────────────────────────────────────────────
 
 test('channel mapping', () => {
@@ -279,14 +283,15 @@ test('channel mapping', () => {
 
 test('GET channels passes all=1 and the identity', async () => {
   const router = setup()
-  const channels = await call(router, 'GET', '/workspaces/ws_team/channels?all=1', member) as Channel[]
+  const channels = (await listChannels(router, '/workspaces/ws_team/channels?all=1')).body
   assert.ok(buyer.requests.some((req) => req.url === '/_antseed/channels?all=1&identity=team-a'))
   assert.deepEqual(channels, [
     { channelId: '0xchannel', peerId: PEER_A, sellerName: 'Fake Seller', status: 'active', reserved: '5.000000', spent: '1.250000', openedAt: 1_700_000_000_000, canCooperativeClose: true, closeRequestedAt: null, settled: null },
     { channelId: '0xold', peerId: PEER_A, sellerName: null, status: 'settled', reserved: '0.000000', spent: '0.000042', openedAt: null, canCooperativeClose: false, closeRequestedAt: null, settled: null },
   ])
-  await call(router, 'GET', '/workspaces/ws_default/channels', member)
-  assert.ok(buyer.requests.some((req) => req.url === '/_antseed/channels?identity=default'))
+  await listChannels(router, '/workspaces/ws_default/channels')
+  // Retired rows are asked for too: the chain can still hold their reserve.
+  assert.ok(buyer.requests.some((req) => req.url === '/_antseed/channels?all=1&identity=default'))
   await rejectsWith(call(router, 'GET', '/workspaces/ws_team/channels', outsider), 403)
 })
 
@@ -299,22 +304,115 @@ test('GET channels takes status and reserve from the chain over the buyer store'
     },
   })
   // Settled on-chain: gone from the open view, listed as settled with all=1.
-  assert.deepEqual(await call(router, 'GET', '/workspaces/ws_team/channels', member), [])
-  const all = await call(router, 'GET', '/workspaces/ws_team/channels?all=1', member) as Channel[]
+  assert.deepEqual((await listChannels(router, '/workspaces/ws_team/channels')).body, [])
+  const all = (await listChannels(router, '/workspaces/ws_team/channels?all=1')).body
   assert.deepEqual(all[0], { channelId: '0xchannel', peerId: PEER_A, sellerName: 'Fake Seller', status: 'settled', reserved: '0.000000', spent: '1.250000', openedAt: 1_700_000_000_000, canCooperativeClose: false, closeRequestedAt: null, settled: '1.000000' })
-  // Only rows the buyer calls open are read, and the read is cached.
-  assert.deepEqual(reads, [['0xchannel']])
+  // The retired row is read too, and the read is remembered.
+  assert.deepEqual(reads, [['0xchannel', '0xold']])
 })
 
 test('GET channels shows the on-chain deposit, and keeps the buyer rows when the chain fails', async () => {
   const live = setup({ readChannelStates: async () => new Map([['0xchannel', { status: 1, deposit: 2_000_000n, settled: 0n, closeRequestedAt: 0n }]]) })
-  const [open] = await call(live, 'GET', '/workspaces/ws_team/channels', member) as Channel[]
+  const [open] = (await listChannels(live, '/workspaces/ws_team/channels')).body
   assert.equal(open?.reserved, '2.000000')
   assert.equal(open?.canCooperativeClose, true)
   const down = setup({ readChannelStates: async () => { throw new Error('rpc down') } })
-  const [kept] = await call(down, 'GET', '/workspaces/ws_team/channels', member) as Channel[]
+  const [kept] = (await listChannels(down, '/workspaces/ws_team/channels')).body
   assert.equal(kept?.status, 'active')
   assert.equal(kept?.reserved, '5.000000')
+})
+
+test('GET channels lists a channel the buyer retired while the chain holds it open, closable on chain (#1463)', async () => {
+  let now = 1_700_000_000_000
+  const states = new Map<string, ChannelChainState>([
+    ['0xchannel', { status: 1, deposit: 5_000_000n, settled: 0n, closeRequestedAt: 0n }],
+    ['0xold', { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n, contract: OPERATOR }],
+  ])
+  const router = setup({ readChannelStates: async () => states }, () => now)
+  const open = (await listChannels(router, '/workspaces/ws_team/channels')).body
+  // No cooperative close: the seller already dropped the session. The exit goes to the contract it was read on.
+  assert.deepEqual(open.map((channel) => [channel.channelId, channel.status, channel.reserved, channel.canCooperativeClose, channel.contract]),
+    [['0xchannel', 'active', '5.000000', true, undefined], ['0xold', 'active', '1.000000', false, OPERATOR]])
+  states.set('0xold', { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 1_600_000_000n })
+  now += 1_000
+  const after = (await listChannels(router, '/workspaces/ws_team/channels?fresh=1')).body
+  assert.equal(after[1]?.status, 'withdrawable')
+})
+
+test('GET channels says in a header when a retired channel can still get its reserve, and lists it once it has', async () => {
+  let now = 1_700_000_000_000
+  let status = 0
+  const router = setup({ readChannelStates: async (_chain, ids) => new Map(ids.map((id) => [id, { status, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n }])) }, () => now)
+  const list = async () => {
+    const { body, headers } = await listChannels(router, '/workspaces/ws_team/channels')
+    return [body.some((channel) => channel.channelId === '0xold'), headers]
+  }
+  assert.deepEqual(await list(), [false, { 'x-antseed-channels-landing': '1' }])
+  status = 1
+  now += 30_001
+  assert.deepEqual(await list(), [true, {}])
+})
+
+test('GET channels says in a header when the chain has not answered for all of them, and shows the rest', async () => {
+  const states = new Map<string, ChannelChainState>()
+  let now = 1_700_000_000_000
+  const open = { status: 1, deposit: 1_000_000n, settled: 250_000n, closeRequestedAt: 0n }
+  const router = setup({ readChannelStates: async () => new Map(states) }, () => now)
+  const list = async () => {
+    const response = await listChannels(router, '/workspaces/ws_default/channels')
+    return [response.body.map((channel) => channel.channelId), response.headers?.['x-antseed-channels-unconfirmed']]
+  }
+  // The wallet is read before or after the list: it reads no channels, so it cannot use up the answer.
+  await call(router, 'GET', '/workspaces/ws_default/wallet', member)
+  assert.deepEqual(await list(), [['0xchannel'], '1'])
+  await call(router, 'GET', '/workspaces/ws_default/wallet', member)
+  // One channel keeps failing; the one that recovers is listed all the same.
+  states.set('0xold', open)
+  now += 31_000
+  assert.deepEqual(await list(), [['0xchannel', '0xold'], '1'])
+  states.set('0xchannel', open)
+  now += 31_000
+  assert.deepEqual(await list(), [['0xchannel', '0xold'], undefined])
+  // The chain goes away: the last figures stay, marked again.
+  states.clear()
+  now += 31_000
+  assert.deepEqual(await list(), [['0xchannel', '0xold'], '1'])
+})
+
+test('GET channels shows a channel the buyer saw close as closed though the chain cannot be read just then', async () => {
+  const row: Record<string, unknown> = { channelId: '0xc', peerId: PEER_A, status: 'active', cumulativeSigned: '900000', settledAmount: null }
+  const states = new Map<string, ChannelChainState>([['0xc', { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n }]])
+  const router = setup({ buyer: async () => new Response(JSON.stringify({ channels: [row] })), readChannelStates: async () => new Map(states) })
+  const statuses = async () => (await listChannels(router, '/workspaces/ws_team/channels?all=1')).body.map((channel) => [channel.status, channel.reserved])
+  assert.deepEqual(await statuses(), [['active', '1.000000']])
+  Object.assign(row, { status: 'settled', settledAmount: '900000' })
+  states.clear()
+  assert.deepEqual(await statuses(), [['settled', '0.000000']])
+})
+
+test('GET channels shows no reserve that never landed once its deadline passed, and the channel if it turns up late', async () => {
+  let now = 1_700_000_120_000
+  let state: ChannelChainState = { status: 0, deposit: 0n, settled: 0n, closeRequestedAt: 0n }
+  const row = { channelId: '0xc', peerId: PEER_A, status: 'active', reserveCeiling: '1000000', cumulativeSigned: '0', deadline: 1_700_000_000 }
+  const router = setup({ buyer: async () => new Response(JSON.stringify({ channels: [row] })), readChannelStates: async () => new Map([['0xc', state]]) }, () => now)
+  const list = async () => {
+    const { body, headers } = await listChannels(router, '/workspaces/ws_team/channels')
+    return [body.map((channel) => [channel.status, channel.reserved]), headers]
+  }
+  assert.deepEqual(await list(), [[], { 'x-antseed-channels-landing': '1' }])
+  state = { ...state, status: 1, deposit: 1_000_000n }
+  now += 30_001
+  assert.deepEqual(await list(), [[['active', '1.000000']], {}])
+})
+
+test('applyChannelChainState lists a retired row only while the chain holds something for it', () => {
+  const retired = mapChannel({ channelId: '0xc', peerId: PEER_A, status: 'ghost', cumulativeSigned: '1500000', cooperativeCloseSupported: true })!
+  const state = (status: number, settled: bigint): ChannelChainState => ({ status, deposit: 1_000_000n, settled, closeRequestedAt: 0n })
+  const open = applyChannelChainState(retired, state(1, 250_000n), 0)
+  assert.deepEqual([open.status, open.reserved, open.settled, open.canCooperativeClose], ['active', '1.000000', '0.250000', false])
+  assert.equal(applyChannelChainState(retired, state(1, 1_000_000n), 0).status, 'ghost')
+  assert.equal(applyChannelChainState(retired, { ...state(0, 0n), deposit: 0n }, 1001, 1000).status, 'ghost')
+  assert.equal(applyChannelChainState(retired, state(2, 250_000n), 0).status, 'settled')
 })
 
 test('applyChannelChainState maps close requests and ignores unknown channels', () => {
@@ -327,9 +425,12 @@ test('applyChannelChainState maps close requests and ignores unknown channels', 
   assert.equal(closing.closeRequestedAt, 1_000_000)
   assert.equal(closing.canCooperativeClose, false)
   assert.equal(applyChannelChainState(base, { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 1000n }, 1000 + 900).status, 'withdrawable')
-  // No on-chain record: kept while the reserve can still land, expired after its deadline.
+  // No on-chain record: kept while the reserve can still land, expired after its deadline. No contract holds it.
   const none = { status: 0, deposit: 0n, settled: 0n, closeRequestedAt: 0n }
-  assert.equal(applyChannelChainState(base, none, 500, 1000), base)
+  assert.equal(applyChannelChainState(base, { ...none, contract: OPERATOR }, 1000, 1000), base)
+  // The block it was read at decides, where that is known: this clock can be ahead or behind.
+  assert.equal(applyChannelChainState(base, { ...none, blockTime: 1000 }, 1002, 1000), base)
+  assert.equal(applyChannelChainState(base, { ...none, blockTime: 1001 }, 998, 1000).status, 'expired')
   const expired = applyChannelChainState(base, none, 1001, 1000)
   assert.equal(expired.status, 'expired')
   assert.equal(expired.reserved, '0.000000')
@@ -344,8 +445,8 @@ test('GET channels hides a row the chain never recorded once its deadline passed
       return new Map([['0xchannel', { status: 0, deposit: 0n, settled: 0n, closeRequestedAt: 0n }]])
     },
   })
-  assert.deepEqual(await call(router, 'GET', '/workspaces/ws_team/channels', member), [])
-  const [expired] = await call(router, 'GET', '/workspaces/ws_team/channels?all=1', member) as Channel[]
+  assert.deepEqual((await listChannels(router, '/workspaces/ws_team/channels')).body, [])
+  const [expired] = (await listChannels(router, '/workspaces/ws_team/channels?all=1')).body
   assert.equal(expired?.status, 'expired')
   // The seller address goes along, so a facade seller's channel is looked up behind the facade.
   assert.equal(sellerArgs[0]?.get('0xchannel'), OPERATOR)

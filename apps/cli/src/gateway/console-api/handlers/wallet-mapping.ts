@@ -132,8 +132,14 @@ export interface ChannelChainState {
   deposit: bigint
   settled: bigint
   closeRequestedAt: bigint
+  /** The channels contract it was read on, or null when an exit there does not return the reserve (one only its seller names). */
+  contract?: string | null
+  /** The time of the block it was read at, or a little before; absent when not known. */
+  blockTime?: number
 }
 
+/** A channel with one of these holds funds, and a buyer row with one is still in use. */
+export const OPEN_STATUSES: ReadonlySet<string> = new Set(['active', 'open', 'closing', 'withdrawable'])
 
 /**
  * The buyer's channel store can lag the chain (a seller-side settle or close
@@ -142,22 +148,27 @@ export interface ChannelChainState {
  * started. Where the chain answered, its status and locked deposit win.
  * Status 0 (no record yet, e.g. a reserve still landing) keeps the local row
  * until its reserve deadline passes: the reserve can no longer land then, so
- * the row is 'expired' and holds nothing.
+ * the row is 'expired' and holds nothing. A row the buyer retired is listed as
+ * open while the chain holds its reserve.
  */
 export function applyChannelChainState(channel: Channel, state: ChannelChainState | undefined, nowSeconds: number, deadline: number | null = null): Channel {
   if (!state) return channel
+  const retired = !OPEN_STATUSES.has(channel.status)
   if (state.status === 0) {
-    return deadline !== null && deadline > 0 && nowSeconds > deadline
+    // As ChannelStateReader's `landing`: no reserve can land after a block past the deadline. This clock only where no block time is known.
+    return !retired && deadline !== null && deadline > 0 && (state.blockTime ?? nowSeconds) > deadline
       ? { ...channel, status: 'expired', reserved: '0.000000', canCooperativeClose: false }
       : channel
   }
-  let status = channel.status
+  if (state.status === 1 && retired && state.deposit <= state.settled) return channel
+  let status = retired ? 'active' : channel.status
   if (state.status === 2) status = 'settled'
   else if (state.status === 3) status = 'timedout'
   else if (state.closeRequestedAt > 0n) status = BigInt(nowSeconds) * 1000n < state.closeRequestedAt * 1000n + BigInt(CHANNEL_CLOSE_GRACE_MS) ? 'closing' : 'withdrawable'
   const open = state.status === 1
   return {
     ...channel,
+    ...(state.contract !== undefined ? { contract: state.contract } : {}),
     status,
     reserved: open ? baseUnitsToUsdc(state.deposit) : '0.000000',
     canCooperativeClose: channel.canCooperativeClose && open && state.closeRequestedAt === 0n,
@@ -166,26 +177,13 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   }
 }
 
-/** Each buyer channel row's reserve `deadline` (unix seconds) and seller address, by channel id. */
-export function channelChainHints(body: unknown): { deadlines: Map<string, number>; sellers: Map<string, string> } {
+/** The rows of a `GET /_antseed/channels` body, as the chain has them where `states` says. */
+export function mapChannels(body: unknown, states: ReadonlyMap<string, ChannelChainState> = new Map(), nowSeconds = 0): Channel[] {
   const rows = record(body)['channels']
-  const deadlines = new Map<string, number>()
-  const sellers = new Map<string, string>()
-  for (const row of Array.isArray(rows) ? rows : []) {
-    const raw = record(row)
-    const id = text(raw['channelId']) ?? text(raw['sessionId'])
-    if (!id) continue
-    const deadline = count(raw['deadline'])
-    if (deadline !== null) deadlines.set(id, deadline)
-    const seller = text(raw['seller'])
-    if (seller) sellers.set(id, seller)
-  }
-  return { deadlines, sellers }
-}
-
-export function mapChannels(body: unknown): Channel[] {
-  const rows = record(body)['channels']
-  return Array.isArray(rows) ? rows.map(mapChannel).filter((row): row is Channel => row !== null) : []
+  return (Array.isArray(rows) ? rows : []).flatMap((row) => {
+    const channel = mapChannel(row)
+    return channel ? [applyChannelChainState(channel, states.get(channel.channelId), nowSeconds, count(record(row)['deadline']))] : []
+  })
 }
 
 /** Buyer-side rewards only, like the desktop's VPR summary: usage rewards plus legacy buyer emissions, each claimable on its own. */

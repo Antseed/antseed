@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { buildQuery, ConsoleApiError, createApiClient, CSRF_HEADER, errorMessage, isApiError } from './client'
+import { channelsQuery } from '../lib/queries'
 
 function fakeFetch(response: Response) {
   return vi.fn(async (_input: string, _init?: RequestInit) => response)
@@ -40,6 +41,19 @@ describe('console API client', () => {
     expect((init?.headers as Record<string, string>)[CSRF_HEADER]).toBe('1')
     expect(init?.body).toBeUndefined()
     expect(result).toBeUndefined()
+  })
+
+  it('says with the channel list whether the chain has answered for all of it, and asks again until it has and no reserve can still land', async () => {
+    const answer = json(200, [])
+    answer.headers.set('x-antseed-channels-unconfirmed', '1')
+    const unconfirmed = await createApiClient(fakeFetch(answer)).wallet.channels('ws_1')
+    const confirmed = await createApiClient(fakeFetch(json(200, []))).wallet.channels('ws_1')
+    const waiting = json(200, [])
+    waiting.headers.set('x-antseed-channels-landing', '1')
+    const landing = await createApiClient(fakeFetch(waiting)).wallet.channels('ws_1')
+    expect([unconfirmed, confirmed, landing].map((data) => [data.unconfirmed, data.landing])).toEqual([[true, false], [false, false], [false, true]])
+    const interval = channelsQuery('ws_1', false).refetchInterval as (query: unknown) => number | false
+    expect([unconfirmed, confirmed, landing].map((data) => interval({ state: { data } }))).toEqual([5_000, false, 30_000])
   })
 
   it('calls the authorized-wallet routes through typed wallet methods', async () => {

@@ -93,7 +93,7 @@ The **Balance** panel shows:
 | **Authorized, not yet charged** | Spend signed to providers that they have not settled yet |
 | **Credit limit** | The most the wallet's credits may hold |
 
-**Payment channels** lists the workspace's channels with each provider: reserved, spent, and what returns on close. A channel opens the first time a provider serves the workspace. Organization admins can **Close channel**: the provider closes it and the unspent reserve returns to the balance. When the provider does not respond, **Close on chain** gives it 15 minutes to settle, after which **Withdraw reserve** returns the unused reserve. Both on-chain steps are signed by the authorized wallet, which pays the network fee in ETH on Base. [Payments](/docs/payments) explains how channels work.
+**Payment channels** lists the workspace's channels with each provider: reserved, spent, and what returns on close. A channel opens the first time a provider serves the workspace. Organization admins can **Close channel**: the provider closes it and the unspent reserve returns to the balance. When the provider does not respond, **Close on chain** gives it 15 minutes to settle, after which **Withdraw reserve** returns what it has not settled. A channel the buyer stopped using stays open on-chain until it is closed, so it is listed too. Both on-chain steps are signed by the authorized wallet, which pays the network fee in ETH on Base. [Payments](/docs/payments) explains how channels work.
 
 **Withdraw** sends available credits to the workspace's authorized wallet, which must sign the withdrawal in your browser.
 

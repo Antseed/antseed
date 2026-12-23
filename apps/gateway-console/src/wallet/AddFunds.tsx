@@ -13,7 +13,7 @@ import {
 import { CopyButton } from '../components/ui'
 import { useOpenChannels } from '../lib/attention'
 import { contractAddress, explorerTxUrl } from '../lib/chain'
-import { pendingSpend } from '../lib/channels'
+import { formatFromChannels, pendingSpend } from '../lib/channels'
 import { useDepositWatchHeartbeat } from '../lib/deposit-watch'
 import { useVisiblePolling } from '../lib/chain-polling'
 import { formatUsd, shortId, usdcToNumber } from '../lib/format'
@@ -108,7 +108,7 @@ export function AddFunds({ wallet, chain, workspaceId }: { wallet: WalletInfo; c
   const [opening, setOpening] = useState<CardProvider | null>(null)
   const queryClient = useQueryClient()
   const toast = useToast()
-  const channels = useOpenChannels(workspaceId)
+  const channels = useOpenChannels(workspaceId, true, wallet.reserved)
   useDepositWatchHeartbeat(workspaceId)
   // Only events after the dialog opened count; an old "credited" is not news.
   const baseline = useRef(wallet.deposit.event?.seq ?? 0)
@@ -131,7 +131,7 @@ export function AddFunds({ wallet, chain, workspaceId }: { wallet: WalletInfo; c
   const value = Number(amount)
   const amountOk = Number.isFinite(value) && value >= 1
   const total = usdcToNumber(wallet.available) + usdcToNumber(wallet.reserved)
-  const owned = Math.max(0, total - (channels.data ? pendingSpend(channels.data) : 0)) + usdcToNumber(wallet.walletUsdc)
+  const owned = Math.max(0, total - pendingSpend(channels.data?.channels ?? [])) + usdcToNumber(wallet.walletUsdc)
   const firstDeposit = total === 0
   const usdc = contractAddress(chain, 'usdc')
   const line = statusLine(wallet.deposit, baseline.current)
@@ -165,7 +165,7 @@ export function AddFunds({ wallet, chain, workspaceId }: { wallet: WalletInfo; c
   const summary = (
     <div className="gc-fund-balance">
       <span className="gc-fund-balance__label">Workspace balance</span>
-      <span className="gc-fund-balance__value">{formatUsd(owned)}</span>
+      <span className="gc-fund-balance__value">{formatFromChannels(owned, channels.data)}</span>
       <span className="gc-fineprint">{formatUsd(wallet.available)} available · {formatUsd(wallet.reserved)} reserved{usdcToNumber(wallet.walletUsdc) > 0 ? ` · ${formatUsd(wallet.walletUsdc)} in the wallet` : ''}</span>
     </div>
   )

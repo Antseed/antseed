@@ -15,11 +15,12 @@ import { useOpenChannels } from '../lib/attention'
 import { useConsoleMutation } from '../lib/mutations'
 import { isOrgAdmin, isWorkspaceAdmin } from '../lib/nav'
 import { useLocation } from '../lib/router'
-import { qk, useChain, useWallet } from '../lib/queries'
+import { channelsQuery, qk, useChain, useWallet } from '../lib/queries'
 import { useOperator } from '../lib/operator'
+import { useVisiblePolling } from '../lib/chain-polling'
 import { useNow } from '../lib/use-now'
 import {
-  channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingSpend, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
+  canExitOnChain, channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, formatFromChannels, formatReturns, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingSpend, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
 } from '../lib/channels'
 import { AddFunds } from '../wallet/AddFunds'
 import { DepositConfirmationPage, DepositsPanel } from '../wallet/Deposits'
@@ -45,8 +46,8 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
   const queryClient = useQueryClient()
   const toast = useToast()
   const chain = useChain()
-  const channels = useQuery({ queryKey: qk.channels(workspaceId, all), queryFn: () => api.wallet.channels(workspaceId, all) })
-  const rows = channels.data ?? []
+  const channels = useQuery(channelsQuery(workspaceId, all))
+  const rows = channels.data?.channels ?? []
   const closing = rows.some((channel) => channel.status === 'closing')
   const now = useNow(closing)
 
@@ -73,7 +74,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
       setDialog(null)
       toast('Channel closed by the seller')
     },
-    onError: (_error, channel) => setFailed((prev) => new Set(prev).add(channel.channelId)),
+    onError: (_error, channel) => canExitOnChain(channel) && setFailed((prev) => new Set(prev).add(channel.channelId)),
     invalidate: [['channels', workspaceId], qk.wallet(workspaceId)],
   })
 
@@ -93,19 +94,19 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
       actions={<Switch checked={all} onChange={setAll} label="Include closed" />}>
       {ready.count > 0 && (
         <Alert tone="warning" title={`${ready.count} channel${ready.count === 1 ? '' : 's'} ready to withdraw`}
-          action={<Button size="sm" onClick={() => open(rows.find((channel) => channel.status === 'withdrawable')!)}>Withdraw</Button>}>
-          About {formatUsd(ready.amount)} of unused reserve can return to the balance. The authorized wallet signs the withdrawal.
+          action={<Button size="sm" onClick={() => open(rows.find((channel) => channelAction(channel, true) === 'withdraw')!)}>Withdraw</Button>}>
+          Up to {formatUsd(ready.amount)} of unused reserve can return to the balance. The authorized wallet signs the withdrawal.
         </Alert>
       )}
       <QueryView query={channels}>
-        {(list) => (
+        {({ channels: list }) => (
           <DataTable<Channel> label="Payment channels" rows={list} rowKey={(channel) => channel.channelId}
             rowLabel={(channel) => `channel with ${seller(channel)}`}
             actions={(channel) => {
               const action = channelAction(channel, failed.has(channel.channelId) || !canCooperate)
               return [
                 action === 'cooperative' && { label: 'Close channel', onSelect: () => open(channel) },
-                (action === 'cooperative' || action === 'on-chain') && { label: 'Close on chain', onSelect: () => open(channel, true) },
+                (action === 'cooperative' || action === 'on-chain') && canExitOnChain(channel) && { label: 'Close on chain', onSelect: () => open(channel, true) },
                 action === 'withdraw' && { label: 'Withdraw reserve', onSelect: () => open(channel) },
               ]
             }}
@@ -115,24 +116,25 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
               { key: 'status', header: 'Status', render: (channel) => <Badge tone={channelStatusTone(channel)}>{channelStatusLabel(channel, now)}</Badge> },
               { key: 'reserved', header: 'Reserved', align: 'right', render: (channel) => formatUsd(channel.reserved) },
               { key: 'spent', header: 'Spent', align: 'right', render: (channel) => formatUsd(channel.spent) },
-              { key: 'returns', header: 'Returns on close', align: 'right', secondary: true, optional: true, render: (channel) => (isOpenChannel(channel) ? formatUsd(unspent(channel)) : '—') },
+              { key: 'returns', header: 'Returns on close', align: 'right', secondary: true, optional: true, render: (channel) => (isOpenChannel(channel) ? formatReturns(channel) : '—') },
               { key: 'opened', header: 'Opened', secondary: true, render: (channel) => formatDateTime(channel.openedAt) },
             ]} />
         )}
       </QueryView>
+      {channels.data?.unconfirmed && <p className="gc-fineprint gc-panel-note" role="status">Some channels could not be checked on the chain yet. These are the last known figures.</p>}
       {!canCooperate && rows.some((channel) => channel.canCooperativeClose) && (
         <p className="gc-fineprint gc-panel-note">Asking a seller to close needs an organization admin; you can still close on chain with the authorized wallet.</p>
       )}
 
       <Modal isOpen={dialog?.mode === 'cooperative'} onClose={() => { setDialog(null); close.reset() }} size="md" title="Close this channel?"
-        subtitle={dialog ? `With ${seller(dialog.channel)}. About ${formatUsd(unspent(dialog.channel))} returns to the balance.` : undefined}
+        subtitle={dialog ? `With ${seller(dialog.channel)}.${canExitOnChain(dialog.channel) ? ` About ${formatUsd(unspent(dialog.channel))} returns to the balance.` : ''}` : undefined}
         footer={dialog && (
           <div className="gc-actions">
             <Button variant="ghost" onClick={() => { setDialog(null); close.reset() }}>Cancel</Button>
             {close.error ? (
               <>
                 <Button variant="outline" disabled={close.isPending} onClick={() => close.mutate(dialog.channel)}>Try again</Button>
-                <Button onClick={() => { close.reset(); setDialog({ channel: dialog.channel, mode: 'request' }) }}>Close on chain instead</Button>
+                {canExitOnChain(dialog.channel) && <Button onClick={() => { close.reset(); setDialog({ channel: dialog.channel, mode: 'request' }) }}>Close on chain instead</Button>}
               </>
             ) : (
               <Button disabled={close.isPending} onClick={() => close.mutate(dialog.channel)}>{close.isPending ? 'Asking the seller…' : 'Close channel'}</Button>
@@ -140,10 +142,10 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
           </div>
         )}>
         <div className="gc-stack">
-          <p className="gc-muted">The seller settles what was spent and the rest returns to your available balance at once. A new channel opens if this seller is used again.</p>
+          <p className="gc-muted">{!dialog || canExitOnChain(dialog.channel) ? 'The seller settles what was spent and the rest returns to your available balance at once.' : 'You can ask the seller to close this channel. Its contract cannot return funds to this balance.'} A new channel opens if this seller is used again.</p>
           {close.isPending && <p className="gc-fineprint">Waiting for the seller (up to a minute)…</p>}
           {close.error ? (
-            <Alert tone="danger" title="The seller did not close it">{cooperativeCloseError(errorMessage(close.error))}</Alert>
+            <Alert tone="danger" title="The seller did not close it">{cooperativeCloseError(errorMessage(close.error), !dialog || canExitOnChain(dialog.channel))}</Alert>
           ) : null}
         </div>
       </Modal>
@@ -155,8 +157,9 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
           <ChainGate chain={chain.data} error={chain.error}>
             {(info) => (
               <Suspense fallback={<LoadingRows rows={2} />}>
-                <ChannelClose workspaceId={workspaceId} channel={dialog.channel} chain={info} step={dialog.mode as 'request' | 'withdraw'}
+                <ChannelClose workspaceId={workspaceId} channel={rows.find((row) => row.channelId === dialog.channel.channelId) ?? dialog.channel} chain={info} step={dialog.mode as 'request' | 'withdraw'}
                   onAuthorize={() => { setDialog(null); onAuthorize() }}
+                  onStale={() => void reload().catch(() => undefined)}
                   onDone={(step) => {
                     void reload().catch(() => undefined)
                     if (step === 'request') toast('Close requested. Withdraw in 15 minutes.')
@@ -173,8 +176,9 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
 }
 
 function BalancePanel({ wallet, workspaceId, onWithdraw }: { wallet: WalletInfo; workspaceId: string; onWithdraw: () => void }) {
-  const channels = useOpenChannels(workspaceId)
-  const pending = channels.data ? pendingSpend(channels.data) : null
+  const channels = useOpenChannels(workspaceId, true, wallet.reserved)
+  // Beside the channels, which are read again as often: either can be the older one, also when the two match.
+  useVisiblePolling(qk.wallet(workspaceId))
   // Takes you to the channels and to the action: one open channel opens its menu (Close channel), several focus the first.
   // Scrolling alone looked like nothing happened when the table was already on screen.
   const showChannels = () => {
@@ -210,7 +214,7 @@ function BalancePanel({ wallet, workspaceId, onWithdraw }: { wallet: WalletInfo;
       <div className="gc-grid gc-grid--4 gc-figures">
         <Figure label="Available" value={formatUsd(wallet.available)} strong />
         <Figure label="Reserved in channels" value={formatUsd(wallet.reserved)} />
-        <Figure label="Authorized, not yet charged" value={pending === null ? '…' : formatUsd(pending)} />
+        <Figure label="Authorized, not yet charged" value={channels.data ? formatFromChannels(pendingSpend(channels.data.channels), channels.data) : '…'} />
         <Figure label="Credit limit" value={wallet.creditLimit === null ? 'None' : formatUsd(wallet.creditLimit)} />
       </div>
       {pendingDeposit

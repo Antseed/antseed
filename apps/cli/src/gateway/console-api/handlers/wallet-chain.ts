@@ -5,8 +5,8 @@
  * read here: they come from the buyer's cached `GET /_antseed/balances`.
  */
 import { AntsContext, rewards, type AntsChainConfig, type RewardsView } from '@antseed/ants'
-import { multicallRead } from '@antseed/node/payments'
-import { Interface, ZeroAddress, type AbstractProvider } from 'ethers'
+import { MULTICALL3_ADDRESS, multicallRead } from '@antseed/node/payments'
+import { Contract, Interface, ZeroAddress, type AbstractProvider } from 'ethers'
 import { sharedChainProvider, type ChainRpcProvider } from '../../../proxy/chain-rpc.js'
 import type { ChannelChainState } from './wallet-mapping.js'
 
@@ -69,36 +69,75 @@ const CHANNELS_READ_IFACE = new Interface([
 
 const SELLER_FACADE_IFACE = new Interface(['function channelsAddress() view returns (address)'])
 
-async function readChannelsAt(provider: AbstractProvider, address: string, channelIds: string[], states: Map<string, ChannelChainState>): Promise<void> {
-  const results = await multicallRead(provider, channelIds.map((channelId) => ({
+const BLOCK_TIME = { target: MULTICALL3_ADDRESS, iface: new Interface(['function getCurrentBlockTimestamp() view returns (uint256)']), method: 'getCurrentBlockTimestamp' }
+
+async function readChannelsAt(provider: AbstractProvider, address: string, channelIds: string[], states: Map<string, ChannelChainState>, exits = true): Promise<void> {
+  // Between two reads of its block's time: where an RPC makes the batch split, one of them still shares the channel's
+  // block (while three calls fit in one), so the earlier one is never later than that block.
+  const results = await multicallRead(provider, [BLOCK_TIME, ...channelIds.flatMap((channelId) => [{
     target: address,
     iface: CHANNELS_READ_IFACE,
     method: 'channels',
     args: [channelId],
-  })))
-  results.forEach((result, index) => {
+  }, BLOCK_TIME])], { chunkSize: channelIds.length * 2 + 1 })
+  channelIds.forEach((channelId, index) => {
+    const [before, result, after] = results.slice(index * 2, index * 2 + 3)
     if (!result) return
-    states.set(channelIds[index]!, { deposit: result[2] as bigint, settled: result[3] as bigint, closeRequestedAt: result[7] as bigint, status: Number(result[8]) })
+    states.set(channelId, {
+      contract: exits ? address : null, deposit: result[2] as bigint, settled: result[3] as bigint, closeRequestedAt: result[7] as bigint, status: Number(result[8]),
+      ...(before && after ? { blockTime: Math.min(Number(before[0]), Number(after[0])) } : {}),
+    })
   })
+}
+
+/** Eighty channels at a time, four at once, so a part that is slow or fails holds up only its own. */
+export async function inParts<T>(channels: T[], read: (part: T[]) => Promise<void>): Promise<void> {
+  const parts = Array.from({ length: Math.ceil(channels.length / 80) }, (_, index) => channels.slice(index * 80, (index + 1) * 80))
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    for (let part = parts.shift(); part; part = parts.shift()) await read(part)
+  }))
+}
+
+type ChannelsChain = Pick<AntsChainConfig, 'evmChainId' | 'rpcUrl' | 'fallbackRpcUrls' | 'depositsContractAddress'>
+
+/**
+ * The channels contract the deposits contract accepts: only it can lock and release a wallet's funds, whatever
+ * channels address is configured (a seller's facade, or one the registry replaced). Asked each time,
+ * because the registry can name another. Throws when it cannot be read.
+ */
+export async function channelsContract(chain: ChannelsChain, provider: AbstractProvider = gatewayChainProvider(chain)): Promise<string> {
+  const ask = async (target: string, method: string): Promise<string> => {
+    const address = await new Contract(target, [`function ${method}() view returns (address)`], provider).getFunction(method)() as string
+    if (address === ZeroAddress) throw new Error(`The deposits contract names no channels contract (${method} is not set).`)
+    return address
+  }
+  const deposits = chain.depositsContractAddress ?? ''
+  // The first deposits contracts have no registry and name the channels contract themselves.
+  return ask(deposits, 'registry').then((registry) => ask(registry, 'channels'), () => ask(deposits, 'channelsContract'))
 }
 
 /**
  * On-chain records for `channelIds` in one Multicall3 read; ids it could not
- * read are left out. A channel with no record on the configured contract may
+ * read are left out. A channel with no record on the contract in use may
  * live behind its seller's facade (`sellers`: channel id → seller address),
  * on the contract the facade names, as the desktop resolves it. When that
  * cannot be checked, the id is left out rather than reported as missing.
+ * `contract` is null for one found there: the deposits contract takes no release
+ * from it, so an exit there returns nothing.
+ * `onRead` gets the records found on the contract in use before that lookup.
  */
 export async function readChannelStates(
-  chain: AntsChainConfig,
+  chain: ChannelsChain,
   channelIds: string[],
   sellers: ReadonlyMap<string, string> = new Map(),
   provider: AbstractProvider = gatewayChainProvider(chain),
+  onRead?: (found: Map<string, ChannelChainState>) => void,
 ): Promise<Map<string, ChannelChainState>> {
   const states = new Map<string, ChannelChainState>()
-  const canonical = chain.channelsContractAddress
-  if (!canonical || channelIds.length === 0) return states
+  if (channelIds.length === 0) return states
+  const canonical = await channelsContract(chain, provider)
   await readChannelsAt(provider, canonical, channelIds, states)
+  onRead?.(new Map([...states].filter(([, state]) => state.status !== 0)))
   const bySeller = new Map<string, string[]>()
   for (const channelId of channelIds) {
     const seller = sellers.get(channelId)?.toLowerCase()
@@ -115,8 +154,14 @@ export async function readChannelStates(
       if (typeof underlying !== 'string' || underlying === ZeroAddress || underlying.toLowerCase() === canonical.toLowerCase()) continue
       // The canonical miss says nothing for a facade's channel: only its own contract's answer counts.
       const facadeChannelIds = bySeller.get(seller)!
+      const misses = new Map(states)
       for (const channelId of facadeChannelIds) states.delete(channelId)
-      await readChannelsAt(provider, underlying, facadeChannelIds, states)
+      await readChannelsAt(provider, underlying, facadeChannelIds, states, false).catch(() => undefined) // left out; the other sellers still count
+      for (const channelId of facadeChannelIds) {
+        const [first, second] = [misses.get(channelId)?.blockTime, states.get(channelId)]
+        // On neither contract: known only as of the earlier read, since the reserve could land on the first one after it.
+        if (second?.status === 0) second.blockTime = first && second.blockTime && Math.min(first, second.blockTime)
+      }
     }
   } catch {
     for (const channelIds of bySeller.values()) for (const channelId of channelIds) states.delete(channelId)

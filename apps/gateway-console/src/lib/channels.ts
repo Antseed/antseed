@@ -8,7 +8,7 @@
  * Both transactions must come from the workspace's authorized wallet.
  */
 import type { Channel, Usdc } from '../api/types'
-import { usdcToNumber } from './format'
+import { formatUsd, usdcToNumber } from './format'
 
 /** AntseedChannels' grace period between a close request and the withdrawal (mirrors the gateway's CHANNEL_CLOSE_GRACE_MS). */
 export const CHANNEL_CLOSE_GRACE_MS = 15 * 60_000
@@ -20,6 +20,11 @@ export function isOpenChannel(channel: Pick<Channel, 'status'>): boolean {
   return channel.status === 'active' || channel.status === 'open' || channel.status === 'closing' || channel.status === 'withdrawable'
 }
 
+/** Not on a contract that only its seller names, which cannot return the reserve. Where that is not known, the check before signing decides. */
+export function canExitOnChain(channel: Pick<Channel, 'contract'>): boolean {
+  return channel.contract !== null
+}
+
 /**
  * The close action a row offers. A cooperative close is tried first while the
  * seller supports it and it has not failed for this channel; otherwise the
@@ -27,9 +32,10 @@ export function isOpenChannel(channel: Pick<Channel, 'status'>): boolean {
  * ends, then the withdrawal.
  */
 export function channelAction(channel: Channel, cooperativeFailed: boolean): ChannelAction {
-  if (channel.status === 'withdrawable') return 'withdraw'
+  const onChain = canExitOnChain(channel)
+  if (channel.status === 'withdrawable') return onChain ? 'withdraw' : 'none'
   if (channel.status !== 'active' && channel.status !== 'open') return 'none'
-  return channel.canCooperativeClose && !cooperativeFailed ? 'cooperative' : 'on-chain'
+  return channel.canCooperativeClose && !cooperativeFailed ? 'cooperative' : onChain ? 'on-chain' : 'none'
 }
 
 /** When the unused reserve of a requested close can be withdrawn (ms), or null. */
@@ -44,23 +50,28 @@ export function formatCountdown(at: number, now = Date.now()): string {
   return `${Math.ceil(left / 1000)} s`
 }
 
+/** The command that sends an on-chain step with the workspace wallet, on the gateway host. */
+export function exitCommand(step: 'request' | 'withdraw', channelId: string, buyerIdentity: string): string {
+  return `antseed buyer channels ${step === 'request' ? 'request-close' : 'withdraw'} ${channelId} --identity ${buyerIdentity}`
+}
+
 /** What a row's status badge says, e.g. "closing · 12 min left". */
 export function channelStatusLabel(channel: Channel, now = Date.now()): string {
-  if (channel.status === 'closing') {
-    const at = withdrawableAt(channel)
+  if (channel.status === 'withdrawable' && canExitOnChain(channel)) return 'ready to withdraw'
+  if (channel.status === 'closing' || channel.status === 'withdrawable') {
+    const at = canExitOnChain(channel) ? withdrawableAt(channel) : null
     return at === null ? 'closing' : `closing · ${formatCountdown(at, now)} left`
   }
-  if (channel.status === 'withdrawable') return 'ready to withdraw'
   if (channel.status === 'timedout') return 'withdrawn'
   return channel.status
 }
 
 export type BadgeTone = 'success' | 'warning' | 'info' | 'neutral'
 
-export function channelStatusTone(channel: Pick<Channel, 'status'>): BadgeTone {
+export function channelStatusTone(channel: Pick<Channel, 'status' | 'contract'>): BadgeTone {
   if (channel.status === 'active' || channel.status === 'open') return 'success'
-  if (channel.status === 'withdrawable') return 'warning'
-  if (channel.status === 'closing') return 'info'
+  if (channel.status === 'withdrawable' && canExitOnChain(channel)) return 'warning'
+  if (channel.status === 'closing' || channel.status === 'withdrawable') return 'info'
   return 'neutral'
 }
 
@@ -69,20 +80,54 @@ export function unspent(channel: Pick<Channel, 'reserved' | 'spent'>): number {
   return Math.max(0, usdcToNumber(channel.reserved) - usdcToNumber(channel.spent))
 }
 
-/** Channels whose grace period ended, and what withdrawing them returns. */
-export function withdrawableSummary(channels: Channel[]): { count: number; amount: number } {
-  const ready = channels.filter((channel) => channel.status === 'withdrawable')
-  return { count: ready.length, amount: ready.reduce((sum, channel) => sum + unspent(channel), 0) }
+/** The most a close returns: what the chain still holds, if the seller settles nothing more. */
+export function heldOnChain(channel: Pick<Channel, 'reserved' | 'spent' | 'settled'>): number {
+  return channel.settled === null ? unspent(channel) : Math.max(0, usdcToNumber(channel.reserved) - usdcToNumber(channel.settled))
 }
+
+/** What a close returns: "$0.70", "$0.70–$1.00", or "up to $1.00" when all of it is signed but not settled. "—" on a contract that cannot return it. */
+export function formatReturns(channel: Pick<Channel, 'reserved' | 'spent' | 'settled' | 'contract'>): string {
+  if (!canExitOnChain(channel)) return '—'
+  const most = formatUsd(heldOnChain(channel))
+  // The seller can have settled more than the buyer's row knew of.
+  const least = formatUsd(Math.min(unspent(channel), heldOnChain(channel)))
+  if (least === most) return most
+  return unspent(channel) === 0 ? `up to ${most}` : `${least}–${most}`
+}
+
+/** Channels whose grace period ended, and the most withdrawing them returns. */
+export function withdrawableSummary(channels: Channel[]): { count: number; amount: number } {
+  const ready = channels.filter((channel) => channelAction(channel, true) === 'withdraw')
+  return { count: ready.length, amount: ready.reduce((sum, channel) => sum + heldOnChain(channel), 0) }
+}
+
+/** Open and charged from the wallet's deposits, which a contract only its seller names cannot do. */
+const isInDeposits = (channel: Channel): boolean => isOpenChannel(channel) && channel.contract !== null
 
 /**
  * Spend the buyer authorized but the seller has not settled on chain yet: it
  * is charged from the channel's reserve at the next settlement. A channel the
  * chain was not read for counts as nothing settled, which overstates pending
- * (conservative), as the desktop does.
+ * (conservative), as the desktop does. Once a close is requested the reserve
+ * cannot be raised, so no more than it can be charged.
  */
 export function pendingSpend(channels: Channel[]): number {
-  return channels.filter(isOpenChannel).reduce((sum, channel) => sum + Math.max(0, usdcToNumber(channel.spent) - usdcToNumber(channel.settled ?? '0')), 0)
+  return channels.filter(isInDeposits).reduce((sum, { spent, reserved, settled, closeRequestedAt }) => {
+    const signed = closeRequestedAt === null ? usdcToNumber(spent) : Math.min(usdcToNumber(spent), usdcToNumber(reserved))
+    return sum + Math.max(0, signed - usdcToNumber(settled ?? '0'))
+  }, 0)
+}
+
+/** Whether these are all the channels behind the wallet's reserve, as of the same moment: the deposits contract reserves what they hold. */
+export function addsUpTo(channels: Channel[], reserved: Usdc): boolean {
+  const open = channels.filter(isInDeposits)
+  const held = open.reduce((sum, channel) => sum + heldOnChain(channel), 0)
+  return open.every((channel) => channel.settled !== null) && Math.round(held * 1e6) === Math.round(usdcToNumber(reserved) * 1e6)
+}
+
+/** An amount worked out from the channel list: "About $1.20" while the chain has not confirmed all of the list, or it can still change. */
+export function formatFromChannels(amount: number, list: { unconfirmed: boolean; landing: boolean } | undefined): string {
+  return `${list && !list.unconfirmed && !list.landing ? '' : 'About '}${formatUsd(amount)}`
 }
 
 /** Nothing available and nothing waiting in the wallet, yet funds sit in channels: closing them frees it. */
@@ -116,9 +161,10 @@ export function walletUsdcMessage(wallet: { available: Usdc; reserved: Usdc; wal
 
 /**
  * Copy for a failed cooperative close. Every failure leaves the channel
- * unchanged, and the on-chain close is always the way forward.
+ * unchanged, and the on-chain close is the way forward unless it cannot return the reserve.
  */
-export function cooperativeCloseError(message: string): string {
+export function cooperativeCloseError(message: string, canExit = true): string {
+  if (!canExit) return 'The channel is unchanged; try again shortly. It is on the seller\'s own contract, so an on-chain close cannot return the reserve.'
   const text = message.toLowerCase()
   if (text.includes('already in flight')) return 'A close request to this seller is still waiting for an answer (it gives up after a minute). Close on chain instead, or try again shortly.'
   if (text.includes('busy') || text.includes('still processing')) return 'The seller is still processing a request. Try again shortly, or close on chain.'

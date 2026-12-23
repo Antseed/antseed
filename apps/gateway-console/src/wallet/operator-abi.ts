@@ -38,6 +38,13 @@ export const CHANNELS_CLOSE_ABI = parseAbi([
   'error CloseNotReady()',
 ])
 
+/** How AntseedDeposits names the channels contract it accepts: through its registry, or itself in the first deployments. */
+export const ACCEPTED_CHANNELS_ABI = parseAbi([
+  'function registry() view returns (address)',
+  'function channels() view returns (address)',
+  'function channelsContract() view returns (address)',
+])
+
 /** The legacy emissions program's buyer claim (operator only; claimed or empty epochs are skipped on chain). */
 export const LEGACY_EMISSIONS_BUYER_ABI = parseAbi([
   'function claimBuyerEmissions(address buyer, uint256[] epochs)',

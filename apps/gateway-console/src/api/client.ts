@@ -97,6 +97,7 @@ async function readError(response: Response): Promise<ConsoleApiError> {
 export interface RequestOptions {
   query?: Query
   body?: unknown
+  onResponse?: (response: Response) => void
 }
 
 /** One typed client for every console API route. Mutations carry the CSRF header. */
@@ -117,6 +118,7 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       throw new ConsoleApiError(0, 'network_error', 'Could not reach the gateway.')
     }
     if (!response.ok) throw await readError(response)
+    options.onResponse?.(response)
     if (response.status === 204) return undefined as T
     const type = response.headers.get('content-type') ?? ''
     if (!type.includes('json')) return await response.text() as T
@@ -254,8 +256,15 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       operatorAuth: (workspaceId: string, operator: string) =>
         post<OperatorAuthorization>(`/workspaces/${id(workspaceId)}/wallet/operator-auth`, { operator }),
       /** `fresh` re-reads the channels from the chain now (after a close request or withdrawal). */
-      channels: (workspaceId: string, all = false, fresh = false) =>
-        get<Channel[]>(`/workspaces/${id(workspaceId)}/channels`, { all: all ? 1 : undefined, fresh: fresh ? 1 : undefined }),
+      channels: async (workspaceId: string, all = false, fresh = false) => {
+        let unconfirmed = false
+        let landing = false
+        const channels = await request<Channel[]>('GET', `/workspaces/${id(workspaceId)}/channels`, {
+          query: { all: all ? 1 : undefined, fresh: fresh ? 1 : undefined },
+          onResponse: ({ headers }) => { unconfirmed = headers.has('x-antseed-channels-unconfirmed'); landing = headers.has('x-antseed-channels-landing') },
+        })
+        return { channels, unconfirmed, landing }
+      },
       closeChannel: (workspaceId: string, peerId: string, channelId: string) => post<{ ok: true }>(`/workspaces/${id(workspaceId)}/channels/close`, { peerId, channelId }),
       /** `fresh` re-reads the rewards from the chain now (after a claim). */
       rewards: (workspaceId: string, fresh = false) =>
