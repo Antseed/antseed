@@ -174,7 +174,9 @@ export async function runAgentLoopStream(
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let headersSent = false;
-  const startRound = createBuyerStreamForwarder(format, req.requestId, callbacks.onResponseChunk);
+  const startRound = createBuyerStreamForwarder(
+    format, req.requestId, (chunk) => callbacks.onResponseChunk(chunk),
+  );
 
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
@@ -190,7 +192,7 @@ export async function runAgentLoopStream(
     // message_stop on non-final iterations to maintain one continuous SSE envelope.
     // For all formats: suppress antseed_* tool call events.
     let streamResponse: SerializedHttpResponse;
-    const { onResponseChunk, isSuppressing } = startRound('tool-round');
+    const { onResponseChunk, endStream } = startRound('tool-round');
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
         onResponseStart: (res) => {
@@ -230,17 +232,15 @@ export async function runAgentLoopStream(
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
+      endStream();
       return streamResponse;
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      if (isSuppressing()) {
-        // We suppressed chunks (detected internal tool call) but inspectResponse
-        // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
-        callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
-      }
-      debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
+      // A round that also calls the buyer's own tools ends here, without running ours.
+      endStream();
+      debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls to run)`);
       return streamResponse;
     }
 

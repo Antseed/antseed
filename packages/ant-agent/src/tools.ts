@@ -133,7 +133,7 @@ export function inspectResponse(
   return { type: 'continue', internalCalls };
 }
 
-function extractToolCalls(
+export function extractToolCalls(
   body: Record<string, unknown>,
   format: RequestFormat,
 ): InternalToolCall[] {
@@ -151,7 +151,8 @@ function extractToolCalls(
           const args = JSON.parse(tc.function.arguments) as Record<string, unknown>;
           calls.push({ id: tc.id, name: tc.function.name, arguments: args });
         } catch {
-          // Invalid JSON — skip
+          // Models send '' for a tool without parameters. Skipping the call would lose it.
+          calls.push({ id: tc.id, name: tc.function.name, arguments: {} });
         }
       }
     }

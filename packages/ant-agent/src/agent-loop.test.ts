@@ -104,7 +104,7 @@ function streamFake(
 
 /** Collect the decoded body of every request a fake provider receives. */
 function captureRequests() {
-  const requests: Array<{ messages: Array<{ content: unknown[] }> }> = [];
+  const requests: Array<{ messages: Array<{ content: unknown[] }>; input: unknown[] }> = [];
   const onRequest = (req: SerializedHttpRequest): void => {
     requests.push(JSON.parse(decoder.decode(req.body)));
   };
@@ -454,7 +454,8 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
 
     it.each([
       { name: 'an output item', event: sse({ type: 'response.output_item.added', output_index: 0, item: call }) },
-      { name: 'a whole response', event: sse({ type: 'response.completed', id: 'resp_1', output: [call], tools }) },
+      { name: 'a whole response', event: sse({ type: 'response.completed', response: { id: 'resp_1', output: [call], tools } }) },
+      { name: 'a whole response sent flat', event: sse({ type: 'response.completed', id: 'resp_1', output: [call], tools }) },
     ])('hides an internal tool call that arrives in $name', async ({ event }) => {
       const callStream = [
         sse({ type: 'response.created', response: { id: 'resp_1', output: [], tools } }),
@@ -467,11 +468,201 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       );
 
       expect(requests).toHaveLength(2);
+      expect(requests[1].input).toEqual([
+        call,
+        expect.objectContaining({ type: 'function_call_output', call_id: 'call_1' }),
+      ]);
       expect(text).not.toContain('call_1');
       expect(text).toContain('Final answer');
+      expect(payloads.filter(p => p.startsWith('event: response.completed'))).toHaveLength(1);
       expect(payloads.filter(p => p.startsWith('event: response.created'))).toHaveLength(1);
       expect(doneCount).toBe(1);
     });
+  });
+
+  describe('when a round calls an internal tool and one of the buyer\'s', () => {
+    /** Run one mixed round. The loop must stop there and leave the call to the buyer. */
+    async function runMixedRound(stream: string, path: string) {
+      let calls = 0;
+      const { text, doneCount } = await runLoop(streamFake([stream], [[40, 200]], () => { calls++; }), { path });
+      expect(calls).toBe(1);
+      expect(doneCount).toBe(1);
+      expect(text).not.toContain('antseed_');
+      expect(text).not.toContain('internal_1');
+      return text;
+    }
+    const parse = (text: string) => text.split('\n\n')
+      .map(event => event.split('\n').find(line => line.startsWith('data: '))?.slice(6))
+      .filter((data): data is string => !!data && data !== '[DONE]')
+      .map(data => JSON.parse(data));
+
+    const responsesCall = (id: string, name: string) => ({ type: 'function_call', id: `fc_${id}`, call_id: id, name, arguments: '{}' });
+    const internal = responsesCall('internal_1', 'antseed_load_knowledge');
+    const buyers = responsesCall('buyer_1', 'get_weather');
+    const callEvents = (index: number, item: typeof buyers) => [
+      sse({ type: 'response.output_item.added', output_index: index, item: { ...item, arguments: '' } }),
+      sse({ type: 'response.function_call_arguments.delta', output_index: index, item_id: item.id, delta: '{}' }),
+      sse({ type: 'response.output_item.done', output_index: index, item }),
+    ];
+
+    it.each([
+      { order: 'after', items: [internal, buyers] },
+      { order: 'before', items: [buyers, internal] },
+    ])('sends the buyer\'s Responses call that comes $order it, and the completion', async ({ items }) => {
+      const text = await runMixedRound([
+        sse({ type: 'response.created', response: { id: 'resp_1', output: [] } }),
+        ...items.flatMap((item, index) => callEvents(index, item)),
+        sse({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: items } }),
+      ].join(''), '/v1/responses');
+
+      expect(text).toBe([
+        sse({ type: 'response.created', response: { id: 'resp_1', output: [] } }),
+        ...callEvents(0, buyers),
+        sse({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [buyers] } }),
+      ].join(''));
+    });
+
+    it.each([
+      { shape: 'nested', wrap: (response: object) => ({ type: 'response.completed', response }) },
+      { shape: 'flat', wrap: (response: object) => ({ type: 'response.completed', ...response }) },
+    ])('sends the buyer\'s Responses call that only a $shape completion holds', async ({ wrap }) => {
+      const text = await runMixedRound(sse(wrap({ id: 'resp_1', output: [internal, buyers] })), '/v1/responses');
+
+      expect(text).toBe(sse(wrap({ id: 'resp_1', output: [buyers] })));
+    });
+
+    it('sends the buyer\'s Anthropic call and the end of the message', async () => {
+      const text = await runMixedRound([
+        sse({ type: 'message_start', message: { id: 'msg_1' } }),
+        sse({ type: 'content_block_start', index: 0, content_block: { ...KNOWLEDGE_CALL, id: 'internal_1' } }),
+        sse({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } }),
+        sse({ type: 'content_block_stop', index: 0 }),
+        sse({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'buyer_1', name: 'get_weather' } }),
+        sse({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{}' } }),
+        sse({ type: 'content_block_stop', index: 1 }),
+        sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
+        sse({ type: 'message_stop' }),
+      ].join(''), '/v1/messages');
+
+      const { payloads } = expectWellFormedSse(text);
+      expect(assembleBlocks(payloads)).toEqual([{ type: 'tool_use', id: 'buyer_1', name: 'get_weather' }]);
+      expect(payloads.slice(-2).map(p => p.type)).toEqual(['message_delta', 'message_stop']);
+    });
+
+    it.each([
+      { layout: 'chunks of their own', together: false },
+      { layout: 'one chunk', together: true },
+    ])('sends the buyer\'s Chat Completions call when both arrive in $layout', async ({ together }) => {
+      const chunk = (delta: unknown, finishReason: string | null = null) =>
+        `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
+      const starts = [
+        { index: 0, id: 'internal_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '' } },
+        { index: 1, id: 'buyer_1', type: 'function', function: { name: 'get_weather', arguments: '' } },
+      ];
+      const text = await runMixedRound([
+        chunk({ role: 'assistant', content: null }),
+        ...(together ? [chunk({ tool_calls: starts })] : starts.map(call => chunk({ tool_calls: [call] }))),
+        chunk({ tool_calls: [{ index: 0, function: { arguments: '{"name":"x"}' } }] }),
+        chunk({ tool_calls: [{ index: 1, function: { arguments: '{"city":"Pune"}' } }] }),
+        chunk({}, 'tool_calls'),
+        'data: [DONE]\n\n',
+      ].join(''), '/v1/chat/completions');
+
+      expect(parse(text).map(({ choices: [{ delta, finish_reason }] }) => ({ delta, finish_reason }))).toEqual([
+        { delta: { role: 'assistant', content: null }, finish_reason: null },
+        { delta: { tool_calls: [{ ...starts[1], index: 0 }] }, finish_reason: null },
+        { delta: { tool_calls: [{ index: 0, function: { arguments: '{"city":"Pune"}' } }] }, finish_reason: null },
+        { delta: {}, finish_reason: 'tool_calls' },
+      ]);
+      expect(text.endsWith('data: [DONE]\n\n')).toBe(true);
+    });
+  });
+
+  describe('with a Chat Completions tool call', () => {
+    const chunk = (delta: unknown, finishReason: string | null = null) =>
+      `data: ${JSON.stringify({ id: 'c1', choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
+    const start = (id: string, name: string, index?: number) => ({ index, id, type: 'function', function: { name, arguments: '' } });
+    const answer = [chunk({ content: 'Final answer' }), chunk({}, 'stop'), 'data: [DONE]\n\n'].join('');
+    const path = '/v1/chat/completions';
+
+    it.each([
+      { name: 'has empty arguments', deltas: [start('internal_1', 'antseed_load_knowledge', 0)] },
+      {
+        name: 'comes without an index',
+        deltas: [start('internal_1', 'antseed_load_knowledge'), { function: { arguments: '{"name":"linkedin-posting"}' } }],
+      },
+    ])('runs an internal call that $name', async ({ deltas }) => {
+      const first = [...deltas.map(call => chunk({ tool_calls: [call] })), chunk({}, 'tool_calls'), 'data: [DONE]\n\n'].join('');
+      const { requests, onRequest } = captureRequests();
+
+      const { text, doneCount } = await runLoop(streamFake([first, answer], [[], []], onRequest), { path });
+
+      expect(requests).toHaveLength(2);
+      expect(requests[1].messages.at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'internal_1' });
+      expect(text).toBe(answer);
+      expect(doneCount).toBe(1);
+    });
+
+    it('leaves a buyer call with empty arguments to the buyer', async () => {
+      const buyerCall = start('buyer_1', 'get_time', 1);
+      const stream = [
+        chunk({ tool_calls: [start('internal_1', 'antseed_load_knowledge', 0)] }),
+        chunk({ tool_calls: [buyerCall] }),
+        chunk({}, 'tool_calls'),
+        'data: [DONE]\n\n',
+      ].join('');
+
+      const { text, doneCount } = await runLoop(streamFake([stream, answer], [[], []]), { path });
+
+      expect(text).toBe([chunk({ tool_calls: [{ ...buyerCall, index: 0 }] }), chunk({}, 'tool_calls'), 'data: [DONE]\n\n'].join(''));
+      expect(doneCount).toBe(1);
+    });
+  });
+
+  describe('when the provider answers with one plain JSON body', () => {
+    const internal = { ...KNOWLEDGE_CALL, input: KNOWLEDGE_INPUT };
+    const buyers = { type: 'tool_use', id: 'buyer_1', name: 'get_weather', input: {} };
+
+    it('hides an internal tool call and goes on', async () => {
+      const body = JSON.stringify({ id: 'msg_1', content: [internal], stop_reason: 'tool_use' });
+
+      const { text, doneCount } = await runLoop(streamFake([body, ITER2_SSE], [[20], []]));
+
+      expect(text).toBe(ITER2_SSE);
+      expect(doneCount).toBe(1);
+    });
+
+    it('sends the buyer\'s part of a mixed round', async () => {
+      const body = { id: 'msg_1', content: [internal, buyers], stop_reason: 'tool_use' };
+
+      const { text, doneCount } = await runLoop(streamFake([JSON.stringify(body)], [[]]));
+
+      expect(JSON.parse(text)).toEqual({ ...body, content: [buyers] });
+      expect(doneCount).toBe(1);
+    });
+  });
+
+  it('ends the stream when upstream leaves a gap in the block indexes', async () => {
+    const stream = ITER2_SSE.replaceAll('"index":0', '"index":1');
+
+    const { text, doneCount } = await runLoop(streamFake([stream], [[]]));
+
+    expect(assembleBlocks(expectWellFormedSse(text).payloads)).toEqual([{ type: 'text', text: 'Final answer' }]);
+    expect(doneCount).toBe(1);
+  });
+
+  it('calls the chunk callback on its own object', async () => {
+    const buyer = {
+      received: '',
+      onResponseStart() {},
+      onResponseChunk(chunk: { data: Uint8Array }) { this.received += decoder.decode(chunk.data); },
+    };
+
+    await runAgentLoopStream(
+      streamFake([ITER2_SSE], [[]]), makeReq(), () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }), buyer,
+    );
+
+    expect(buyer.received).toBe(ITER2_SSE);
   });
 
   it('forwards the real message_start after one that carries no data', async () => {

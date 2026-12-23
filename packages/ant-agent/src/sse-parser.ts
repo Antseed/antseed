@@ -17,8 +17,6 @@ export interface DecodedSseEvent {
   type: string;
   /** The JSON object in the event's data, if it holds one. */
   payload: Record<string, unknown> | undefined;
-  /** Every nonempty line that carries no data, as received. */
-  otherLines: string[];
 }
 
 /**
@@ -31,19 +29,17 @@ export interface DecodedSseEvent {
 export function decodeSseEvent(raw: string): DecodedSseEvent {
   let type = '';
   const dataLines: string[] = [];
-  const otherLines: string[] = [];
   for (const line of raw.split(SSE_LINE_ENDING)) {
     if (line === '') continue;
     if (line.startsWith('data:')) {
       dataLines.push(line.slice('data:'.length).replace(/^ /, ''));
       continue;
     }
-    otherLines.push(line);
     if (line.startsWith('event:')) type = line.slice('event:'.length).trim();
   }
 
   const data = dataLines.join('\n');
-  if (data === '' || data === '[DONE]') return { raw, type, payload: undefined, otherLines };
+  if (data === '' || data === '[DONE]') return { raw, type, payload: undefined };
 
   let payload: DecodedSseEvent['payload'];
   try {
@@ -52,17 +48,28 @@ export function decodeSseEvent(raw: string): DecodedSseEvent {
   } catch { /* not JSON */ }
 
   if (!type && typeof payload?.type === 'string') type = payload.type;
-  return { raw, type, payload, otherLines };
+  return { raw, type, payload };
 }
 
 /**
- * Serialize an event anew with another payload: its other fields, one `data` line and
- * a blank line, all with the same line ending. Reusing the received endings could join
- * a CR and an LF from different lines into one CRLF and lose the blank line.
+ * Give an event another payload: its other fields, one `data` line and a blank line, all
+ * with the same line ending. Reusing the received endings could join a CR and an LF from
+ * different lines into one CRLF and lose the blank line.
  */
-export function rewriteSseData({ raw, otherLines }: DecodedSseEvent, payload: Record<string, unknown>): string {
+export function rewriteSseData({ raw, type }: DecodedSseEvent, payload: Record<string, unknown>): DecodedSseEvent {
   const ending = SSE_LINE_ENDING.exec(raw)?.[0] ?? '\n';
-  return [...otherLines, `data: ${JSON.stringify(payload)}`, '', ''].join(ending);
+  const fields = raw.split(SSE_LINE_ENDING).filter(line => line !== '' && !line.startsWith('data:'));
+  return { raw: [...fields, `data: ${JSON.stringify(payload)}`, '', ''].join(ending), type, payload };
+}
+
+/** The position of a streamed Chat Completions tool call. Some providers leave it out for a single call. */
+export function toolCallIndex(call: { index?: unknown } | null | undefined): number {
+  return typeof call?.index === 'number' ? call.index : 0;
+}
+
+/** The response a Responses API event carries. The API nests it; some providers send it flat. */
+export function unwrapResponsesEnvelope(payload: Record<string, unknown>): Record<string, unknown> {
+  return (payload.response ?? payload) as Record<string, unknown>;
 }
 
 /** Decode the events of an LF-normalized SSE stream one at a time, as they are read. */
@@ -107,7 +114,7 @@ function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unkno
     if (typeof delta.content === 'string') content += delta.content;
 
     const deltaCalls = delta.tool_calls as {
-      index: number;
+      index?: number;
       id?: string;
       type?: string;
       function?: { name?: string; arguments?: string };
@@ -115,8 +122,9 @@ function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unkno
 
     if (deltaCalls) {
       for (const tc of deltaCalls) {
+        const index = toolCallIndex(tc);
         if (tc.id) {
-          toolCalls[tc.index] = {
+          toolCalls[index] = {
             id: tc.id,
             type: tc.type ?? 'function',
             function: {
@@ -124,8 +132,8 @@ function parseOpenAISSE(events: Iterable<DecodedSseEvent>): Record<string, unkno
               arguments: tc.function?.arguments ?? '',
             },
           };
-        } else if (tc.function?.arguments && toolCalls[tc.index] != null) {
-          toolCalls[tc.index]!.function.arguments += tc.function.arguments;
+        } else if (tc.function?.arguments && toolCalls[index] != null) {
+          toolCalls[index]!.function.arguments += tc.function.arguments;
         }
       }
     }
@@ -231,7 +239,7 @@ function parseAnthropicSSE(events: Iterable<DecodedSseEvent>): Record<string, un
     model,
     type: 'message',
     role: 'assistant',
-    content: contentBlocks,
+    content: contentBlocks.filter(Boolean),
     stop_reason: stopReason,
   };
 }
@@ -257,12 +265,14 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>): Record<stri
     if (!data) continue;
 
     if (event === 'response.created' || event === 'response.completed') {
-      if (data.id) id = data.id as string;
-      if (data.model) model = data.model as string;
-      if (data.status) status = data.status as string;
-      // If response.completed has output, use it directly
-      if (event === 'response.completed' && Array.isArray(data.output)) {
-        return data;
+      const response = unwrapResponsesEnvelope(data);
+      if (response.id) id = response.id as string;
+      if (response.model) model = response.model as string;
+      if (response.status) status = response.status as string;
+      // If response.completed has output, use it directly. Some providers leave
+      // it empty after sending the items one by one.
+      if (event === 'response.completed' && Array.isArray(response.output) && response.output.length > 0) {
+        return response;
       }
     } else if (event === 'response.output_item.added') {
       const idx = data.output_index as number;

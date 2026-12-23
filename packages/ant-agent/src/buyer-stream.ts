@@ -1,11 +1,17 @@
 /**
- * Forwards the streamed rounds of the agent loop to the buyer as one response,
- * without the internal (antseed_*) tool calls.
+ * Forwards the agent loop's rounds as one buyer response. Tool rounds stop forwarding at
+ * the first internal (antseed_*) tool call; the forced final round does not apply that filter.
  */
 
 import type { ProviderStreamCallbacks, SerializedHttpResponseChunk } from '@antseed/node';
-import { decodeSseEvent, rewriteSseData, type DecodedSseEvent } from './sse-parser.js';
-import { TOOL_PREFIX, type RequestFormat } from './tools.js';
+import {
+  decodeSseEvent,
+  rewriteSseData,
+  toolCallIndex,
+  unwrapResponsesEnvelope,
+  type DecodedSseEvent,
+} from './sse-parser.js';
+import { TOOL_PREFIX, extractToolCalls, stripInternalToolCalls, type RequestFormat } from './tools.js';
 
 const encoder = new TextEncoder();
 
@@ -60,58 +66,25 @@ function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: 
   };
 }
 
-/**
- * Forward one raw network chunk as whole SSE events through an event-level
- * filter. Empty keep-alive chunks pass through untouched; nonempty fragments
- * stay buffered until an event completes so a partial event never reaches the
- * buyer. On the final chunk any buffered partial event is flushed through the
- * filter, then an empty terminal marker is forwarded instead of replaying the
- * payload that was already emitted as events.
- */
-function forwardChunkAsEvents(
-  chunk: SerializedHttpResponseChunk,
-  eventBuffer: { push: (data: Uint8Array) => string[]; flush: () => string[] },
-  forwardEvent: (event: string) => void,
-  forwardRaw: (chunk: SerializedHttpResponseChunk) => void,
-): void {
-  const events = [
-    ...(chunk.data.length > 0 ? eventBuffer.push(chunk.data) : []),
-    ...(chunk.done ? eventBuffer.flush() : []),
-  ];
-  for (const event of events) forwardEvent(event);
-  if (chunk.data.length === 0) {
-    // Empty keep-alive or terminal marker — no new payload to frame, but a
-    // terminal chunk may still flush a nonempty unterminated tail buffered
-    // from an earlier chunk. Forward those events before the marker.
-    forwardRaw(chunk);
-    return;
-  }
-  if (chunk.done) {
-    // Payload was drained through the event filter; forward only the
-    // terminal marker so its bytes are not delivered a second time.
-    forwardRaw({ ...chunk, data: new Uint8Array(0) });
-  }
-}
-
 /** Rewrite a content block event's upstream index to its buyer-facing index. */
 function remapAnthropicBlockIndex(
   event: DecodedSseEvent,
   indexes: Map<number, number>,
   allocateIndex: () => number,
-): string {
-  const { raw, type, payload } = event;
+): DecodedSseEvent {
+  const { type, payload } = event;
   if (type !== 'content_block_start' && type !== 'content_block_delta' && type !== 'content_block_stop') {
-    return raw;
+    return event;
   }
   const index = payload?.index;
-  if (typeof index !== 'number') return raw;
+  if (typeof index !== 'number') return event;
 
   let mapped = indexes.get(index);
   if (mapped === undefined && type === 'content_block_start') {
     mapped = allocateIndex();
     indexes.set(index, mapped);
   }
-  if (mapped === undefined || mapped === index) return raw;
+  if (mapped === undefined || mapped === index) return event;
 
   return rewriteSseData(event, { ...payload, index: mapped });
 }
@@ -134,14 +107,27 @@ const ENVELOPE_START_TYPE: Record<RequestFormat, string | undefined> = {
   openai: undefined,
 };
 
-type StreamToolCall = { function?: { name?: unknown } } | null | undefined;
+type StreamToolCall = { index?: unknown; function?: { name?: unknown } } | null | undefined;
+
+/** A provider may answer a streaming request with one plain JSON body instead of SSE events. */
+function parseJsonBody(raw: string): Record<string, unknown> | undefined {
+  if (!raw.trimStart().startsWith('{')) return undefined;
+  try {
+    return JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Check if an SSE event contains an internal (antseed_*) tool call.
  * Used during streaming to decide whether to forward events to the buyer.
  */
-function eventHasInternalToolCall({ type, payload }: DecodedSseEvent, format: RequestFormat): boolean {
-  if (!payload) return false;
+function eventHasInternalToolCall({ raw, type, payload }: DecodedSseEvent, format: RequestFormat): boolean {
+  if (!payload) {
+    const body = parseJsonBody(raw);
+    return !!body && extractToolCalls(body, format).some(call => isInternalToolName(call.name));
+  }
   if (format === 'openai') {
     const choices = payload.choices as { delta?: { tool_calls?: unknown } }[] | undefined;
     const toolCalls = choices?.[0]?.delta?.tool_calls;
@@ -154,20 +140,87 @@ function eventHasInternalToolCall({ type, payload }: DecodedSseEvent, format: Re
   }
   // Responses API: a call is an output item, sent alone or in a whole response.
   // Tool definitions carry the same names, and a response may echo those too.
-  const { output } = (payload.response ?? payload) as { output?: unknown };
+  const { output } = unwrapResponsesEnvelope(payload);
   return isInternalFunctionCall(payload.item) || (Array.isArray(output) && output.some(isInternalFunctionCall));
 }
 
 /**
+ * Take the internal tool calls out of the events of one round. The returned function gives
+ * back what the buyer may see of an event, or undefined when nothing is left of it. The
+ * Responses and Chat Completions calls that stay move up into the gaps; Anthropic blocks
+ * get their buyer-facing index later.
+ */
+function createInternalCallFilter(format: RequestFormat): (event: DecodedSseEvent) => DecodedSseEvent | undefined {
+  const hidden = new Set<number>();
+  const hide = (index: unknown): void => {
+    if (typeof index === 'number') hidden.add(index);
+  };
+  const isHidden = (index: unknown): boolean => typeof index === 'number' && hidden.has(index);
+  const closeGaps = (index: number): number => index - [...hidden].filter(other => other < index).length;
+
+  return (event) => {
+    const { raw, payload } = event;
+    if (!payload) {
+      const body = parseJsonBody(raw);
+      return body ? { ...event, raw: JSON.stringify(stripInternalToolCalls(body, format)) } : event;
+    }
+
+    if (format === 'anthropic') {
+      if (eventHasInternalToolCall(event, format)) hide(payload.index);
+      return isHidden(payload.index) ? undefined : event;
+    }
+
+    if (format === 'openai') {
+      if (!Array.isArray(payload.choices)) return event;
+      const [choice, ...others] = payload.choices as { delta?: { tool_calls?: unknown }; finish_reason?: unknown }[];
+      const toolCalls = choice?.delta?.tool_calls;
+      if (!Array.isArray(toolCalls)) return event;
+      const calls = (toolCalls as StreamToolCall[]).map(call => ({ ...call, index: toolCallIndex(call) }));
+      for (const call of calls) {
+        if (isInternalToolName(call.function?.name)) hide(call.index);
+      }
+      const { tool_calls: _toolCalls, ...delta } = choice!.delta!;
+      const visible = calls
+        .filter(call => !isHidden(call.index))
+        .map(call => ({ ...call, index: closeGaps(call.index) }));
+      if (visible.length === 0 && Object.keys(delta).length === 0 && !choice!.finish_reason) return undefined;
+      const visibleDelta = visible.length > 0 ? { ...delta, tool_calls: visible } : delta;
+      return rewriteSseData(event, { ...payload, choices: [{ ...choice, delta: visibleDelta }, ...others] });
+    }
+
+    const { item, output_index: index } = payload;
+    if (isInternalFunctionCall(item)) {
+      hide(index);
+      return undefined;
+    }
+    if (typeof index === 'number') {
+      if (isHidden(index)) return undefined;
+      const visibleIndex = closeGaps(index);
+      return visibleIndex === index ? event : rewriteSseData(event, { ...payload, output_index: visibleIndex });
+    }
+    if (!eventHasInternalToolCall(event, format)) return event;
+    const response = stripInternalToolCalls(unwrapResponsesEnvelope(payload), format);
+    return rewriteSseData(event, payload.response ? { ...payload, response } : response);
+  };
+}
+
+/** One round of the agent loop, as the buyer's stream sees it. */
+interface BuyerStreamRound {
+  onResponseChunk: (chunk: SerializedHttpResponseChunk) => void;
+  /** End the buyer's stream with this round. Sends what was held back, without the internal calls. */
+  endStream: () => void;
+}
+
+/**
  * Forward the streams of all rounds to the buyer as one response. The returned function
- * starts a round: a tool round stops at its first internal tool call and drops everything
- * after it, including the provider's done chunk.
+ * starts a round. A tool round holds back everything from its first internal tool call on,
+ * including the provider's done chunk: when the loop goes on, the buyer never sees it.
  */
 export function createBuyerStreamForwarder(
   format: RequestFormat,
   requestId: string,
   onResponseChunk: ProviderStreamCallbacks['onResponseChunk'],
-) {
+): (mode: 'tool-round' | 'final') => BuyerStreamRound {
   let envelopeStartSent = false;
 
   // Upstream starts each round at zero. The buyer sees one message, so
@@ -175,34 +228,55 @@ export function createBuyerStreamForwarder(
   let nextBuyerBlockIndex = 0;
   const allocateIndex = () => nextBuyerBlockIndex++;
 
-  return (mode: 'tool-round' | 'final') => {
+  return (mode) => {
     const eventBuffer = createSseEventBuffer();
     const indexes = new Map<number, number>();
-    let suppressing = false;
+    /** The round's events from its first internal tool call on. */
+    let heldEvents: DecodedSseEvent[] | undefined;
 
-    const forwardEvent = (event: string): void => {
-      if (suppressing) return;
-      const decoded = decodeSseEvent(event);
-      if (mode === 'tool-round' && eventHasInternalToolCall(decoded, format)) {
-        suppressing = true;
-        return;
-      }
+    const sendEvent = (event: DecodedSseEvent): void => {
       // Clients ignore an event without data, so only a start with a payload counts.
-      if (decoded.payload && decoded.type === ENVELOPE_START_TYPE[format]) {
+      if (event.payload && event.type === ENVELOPE_START_TYPE[format]) {
         if (envelopeStartSent) return;
-        if (mode === 'tool-round') envelopeStartSent = true;
+        envelopeStartSent = true;
       }
-      const buyerEvent = format === 'anthropic' ? remapAnthropicBlockIndex(decoded, indexes, allocateIndex) : event;
-      onResponseChunk({ requestId, data: encoder.encode(buyerEvent), done: false });
+      const { raw } = format === 'anthropic' ? remapAnthropicBlockIndex(event, indexes, allocateIndex) : event;
+      onResponseChunk({ requestId, data: encoder.encode(raw), done: false });
+    };
+
+    const forwardEvent = (raw: string): void => {
+      const event = decodeSseEvent(raw);
+      if (!heldEvents && mode === 'tool-round' && eventHasInternalToolCall(event, format)) heldEvents = [];
+      if (heldEvents) heldEvents.push(event);
+      else sendEvent(event);
     };
 
     return {
-      isSuppressing: () => suppressing,
-      onResponseChunk: (chunk: SerializedHttpResponseChunk): void => {
-        if (suppressing) return;
-        forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (raw) => {
-          if (!suppressing) onResponseChunk(raw);
-        });
+      onResponseChunk: (chunk) => {
+        // Partial events stay buffered, so the buyer only ever gets whole ones. A final
+        // chunk also flushes an unterminated tail before its marker goes out.
+        const hasData = chunk.data.length > 0;
+        const events = hasData ? eventBuffer.push(chunk.data) : undefined;
+        const tail = chunk.done ? eventBuffer.flush() : undefined;
+        if (events) for (const event of events) forwardEvent(event);
+        if (tail) for (const event of tail) forwardEvent(event);
+
+        if (heldEvents) return;
+        if (!hasData) {
+          onResponseChunk(chunk);
+        } else if (chunk.done) {
+          // The payload went out as events; send only the marker.
+          onResponseChunk({ ...chunk, data: new Uint8Array(0) });
+        }
+      },
+      endStream: () => {
+        if (!heldEvents) return; // the provider's own done chunk went out
+        const withoutInternalCalls = createInternalCallFilter(format);
+        for (const event of heldEvents) {
+          const visible = withoutInternalCalls(event);
+          if (visible) sendEvent(visible);
+        }
+        onResponseChunk({ requestId, data: new Uint8Array(0), done: true });
       },
     };
   };
