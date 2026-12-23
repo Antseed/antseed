@@ -151,6 +151,16 @@ export function memberHasNotJoined(member: Pick<MemberRecord, 'status' | 'joined
   return member.status !== 'active' && member.joinedAt === null
 }
 
+/**
+ * Invited and never joined: not active, never joined by the store's record
+ * and no sign-in method. A disabled member whose invite was revoked or
+ * expired counts too; a member who joined and later lost every sign-in
+ * method does not. The console's `neverJoined` flag comes from here.
+ */
+export function hasNeverJoined(member: Pick<MemberRecord, 'status' | 'joinedAt'>, credentials: readonly unknown[]): boolean {
+  return memberHasNotJoined(member) && credentials.length === 0
+}
+
 export interface InviteRecord {
   id: string
   memberId: string
@@ -877,17 +887,18 @@ export class GatewayStore {
   createOwner(input: { label: string; email: string | null }): MemberRecord {
     return this._db.transaction(() => {
       if (this.isSetupComplete()) throw new Error('The console already has an owner.')
-      const member = this._insertMember({ label: input.label, email: input.email, orgRole: 'owner', status: 'active', joined: true })
+      const member = this._insertMember({ label: input.label, email: input.email, orgRole: 'owner', status: 'active' })
       this.setWorkspaceMember(DEFAULT_WORKSPACE_ID, member.id, 'admin')
       return member
     })()
   }
 
-  private _insertMember(input: { label: string; email: string | null; orgRole: OrgRole; status: MemberStatus; joined: boolean }): MemberRecord {
+  /** A new member; one created active (the first owner) joins now, an invited one when they use their invite. */
+  private _insertMember(input: { label: string; email: string | null; orgRole: OrgRole; status: MemberStatus }): MemberRecord {
     const id = newId('mem')
     const now = this._now()
     this._stmt('INSERT INTO members (id, label, email, org_role, status, created_at, joined_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(id, input.label, input.email?.trim() || null, input.orgRole, input.status, now, input.joined ? now : null)
+      .run(id, input.label, input.email?.trim() || null, input.orgRole, input.status, now, input.status === 'active' ? now : null)
     return this.getMember(id)!
   }
 
@@ -938,7 +949,7 @@ export class GatewayStore {
     createdBy: string | null
   }): { invite: InviteRecord; token: string } {
     return this._db.transaction(() => {
-      const member = this._insertMember({ label: input.label, email: input.email, orgRole: input.orgRole, status: 'invited', joined: false })
+      const member = this._insertMember({ label: input.label, email: input.email, orgRole: input.orgRole, status: 'invited' })
       for (const entry of input.workspaces) this.setWorkspaceMember(entry.workspaceId, member.id, entry.role)
       return this._insertInvite(member, input.workspaces, input)
     })()

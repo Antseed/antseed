@@ -8,9 +8,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
 - `@antseed/ant-agent`: preserve streamed Anthropic thinking blocks when replaying assistant messages after tool calls. With the Responses API, a streamed answer that takes several rounds now reads as one response, a stored one ends with the ID that a follow-up can continue from, and a string `input` is no longer lost after a tool call.
 
-## 2026-12-23 — CLI 0.1.287, Node 0.2.209
+## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 
 ### Packages
 
@@ -21,6 +22,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/web-sdk@0.1.64`
 - `@antseed/payments@0.1.136`
 - `@antseed/ants@0.1.95`
+
+### Desktop
+
+- `@antseed/desktop@0.2.118`
 
 ### Changed
 
