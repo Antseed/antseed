@@ -99,19 +99,13 @@ export async function inParts<T>(channels: T[], read: (part: T[]) => Promise<voi
 }
 
 type ChannelsChain = Pick<AntsChainConfig, 'evmChainId' | 'rpcUrl' | 'fallbackRpcUrls' | 'depositsContractAddress'>
-/** The registry can name a new contract, so it is asked again after this. */
-const CHANNELS_CONTRACT_TTL_MS = 10 * 60_000
-/** Cleared when the browser asks for a fresh read. */
-export const channelsContracts = new Map<string, { address: string; until: number }>()
 
 /**
  * The channels contract the deposits contract accepts: only it can lock and release a wallet's funds, whatever
- * channels address is configured (a seller's facade, or one the registry replaced). Throws when it cannot be read.
+ * channels address is configured (a seller's facade, or one the registry replaced). Asked each time,
+ * because the registry can name another. Throws when it cannot be read.
  */
 export async function channelsContract(chain: ChannelsChain, provider: AbstractProvider = gatewayChainProvider(chain)): Promise<string> {
-  const key = `${chain.evmChainId}:${chain.depositsContractAddress}`
-  const known = channelsContracts.get(key)
-  if (known && known.until > Date.now()) return known.address
   const ask = async (target: string, method: string): Promise<string> => {
     const address = await new Contract(target, [`function ${method}() view returns (address)`], provider).getFunction(method)() as string
     if (address === ZeroAddress) throw new Error(`The deposits contract names no channels contract (${method} is not set).`)
@@ -119,9 +113,7 @@ export async function channelsContract(chain: ChannelsChain, provider: AbstractP
   }
   const deposits = chain.depositsContractAddress ?? ''
   // The first deposits contracts have no registry and name the channels contract themselves.
-  const address = await ask(deposits, 'registry').then((registry) => ask(registry, 'channels'), () => ask(deposits, 'channelsContract'))
-  channelsContracts.set(key, { address, until: Date.now() + CHANNELS_CONTRACT_TTL_MS })
-  return address
+  return ask(deposits, 'registry').then((registry) => ask(registry, 'channels'), () => ask(deposits, 'channelsContract'))
 }
 
 /**
@@ -162,8 +154,14 @@ export async function readChannelStates(
       if (typeof underlying !== 'string' || underlying === ZeroAddress || underlying.toLowerCase() === canonical.toLowerCase()) continue
       // The canonical miss says nothing for a facade's channel: only its own contract's answer counts.
       const facadeChannelIds = bySeller.get(seller)!
+      const misses = new Map(states)
       for (const channelId of facadeChannelIds) states.delete(channelId)
       await readChannelsAt(provider, underlying, facadeChannelIds, states, false).catch(() => undefined) // left out; the other sellers still count
+      for (const channelId of facadeChannelIds) {
+        const [first, second] = [misses.get(channelId)?.blockTime, states.get(channelId)]
+        // On neither contract: known only as of the earlier read, since the reserve could land on the first one after it.
+        if (second?.status === 0) second.blockTime = first && second.blockTime && Math.min(first, second.blockTime)
+      }
     }
   } catch {
     for (const channelIds of bySeller.values()) for (const channelId of channelIds) states.delete(channelId)

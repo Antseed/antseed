@@ -23,8 +23,10 @@ it('shows spend as exact only while the channels add up to what the wallet has r
   expect(shown([channel({ settled: '1.000000' })], '1.000000')).toEqual(['About $0.00', 30_000])
   // Something is reserved that no listed channel holds.
   expect(shown([], '1.000000')).toEqual(['About $0.00', 30_000])
-  // What a seller's own contract holds is not in these deposits.
-  expect(shown([channel({ spent: '0.000000', contract: null })], '0.000000')).toEqual(['$0.00', 30_000])
+  // What a seller's own contract holds is not in these deposits, and it cannot charge them.
+  expect(shown([channel({ contract: null })], '0.000000')).toEqual(['$0.00', 30_000])
+  // An older gateway that could not read the chain does not say so, but such a channel has no settled amount.
+  expect(shown([channel({ settled: null, contract: undefined })], '0.000000')).toEqual(['About $1.00', 30_000])
   // A closed and an equal new channel leave the same total, so the list is read again beside any wallet. The table compares nothing.
   expect(shown([channel({})])).toEqual(['$1.00', false])
 })

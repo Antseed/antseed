@@ -512,8 +512,10 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
         }
         console.log('')
         console.log(chalk.dim('  Close a channel with `antseed buyer channels close <channelId>` — asks the seller to settle and release the remainder instantly.'))
-        console.log(chalk.dim('  If the seller is unreachable, `antseed buyer channels request-close <channelId>` starts an on-chain close; after the'))
-        console.log(chalk.dim('  15-minute grace period, `antseed buyer channels withdraw <channelId>` reclaims the remaining locked funds.'))
+        if (activeRows.some((row) => onChainStatus.get(row.channelId)?.contract !== null)) {
+          console.log(chalk.dim('  If the seller is unreachable, `antseed buyer channels request-close <channelId>` starts an on-chain close; after the'))
+          console.log(chalk.dim('  15-minute grace period, `antseed buyer channels withdraw <channelId>` reclaims the remaining locked funds.'))
+        }
       }
       console.log('')
 

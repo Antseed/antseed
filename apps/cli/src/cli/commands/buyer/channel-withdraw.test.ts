@@ -390,6 +390,12 @@ test('channels request-close and withdraw --identity exit with that identity\'s 
   // Not the advice to fund the workspace's signing key and hand it the deposits.
   assert.match(printed, /Authorize a separate wallet in the Gateway Console/);
   assert.doesNotMatch(printed, /--self/);
+  // A gateway's Default workspace has an identity too.
+  const printedDefault = await runFailing(context, () => harness.run(
+    registerBuyerChannelsCommand, ['channels', 'request-close', id, '--identity', 'default'], { [id]: onChain(harness.buyer, 1) }, { authorizedWallet: NO_AUTHORIZED_WALLET },
+  ));
+  assert.match(printedDefault, /Authorize a separate wallet in the Gateway Console/);
+  assert.doesNotMatch(printedDefault, /--self/);
 });
 
 test('channels request-close when another wallet is authorized names it and sends nothing', async (context) => {

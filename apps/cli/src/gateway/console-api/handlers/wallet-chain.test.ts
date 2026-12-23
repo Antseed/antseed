@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AbiCoder, Interface, ZeroAddress, type AbstractProvider } from 'ethers'
 import type { AntsChainConfig } from '@antseed/ants'
+import { ChannelStateReader } from '../../channel-states.js'
 import { readChannelStates } from './wallet-chain.js'
 
 const CANONICAL = `0x${'c1'.repeat(20)}`
@@ -75,8 +76,7 @@ test('readChannelStates keeps what other sellers\' own contracts answered when o
   }
 })
 
-test('channels are read on the contract the deposits contract accepts, whatever is configured, and a seller\'s own is no exit', async (context) => {
-  context.mock.timers.enable({ apis: ['Date'], now: 1_700_000_000_000 })
+test('channels are read on the contract the deposits contract accepts, whatever is configured, and a seller\'s own is no exit', async () => {
   const next = `0x${'c5'.repeat(20)}`
   // The configured contract still has the first channel, but the registry has moved on from it.
   const records = { [CANONICAL]: { [id(1)]: { deposit: 9n, status: 1 } }, [next]: { [id(1)]: { deposit: 5n, status: 1 } }, [UNDERLYING]: { [id(2)]: { deposit: 7n, status: 1 } } }
@@ -84,11 +84,6 @@ test('channels are read on the contract the deposits contract accepts, whatever 
     .map(([channelId, state]) => [channelId, state.deposit, state.contract && state.contract.toLowerCase()])
   await assert.rejects(read(ZeroAddress), /names no channels contract/)
   assert.deepEqual(await read(next), [[id(1), 5n, next], [id(2), 7n, null]])
-  // What was found is asked again after ten minutes, a failed lookup at once.
-  context.mock.timers.tick(10 * 60_000 - 1)
-  assert.equal((await read(CANONICAL))[0]![2], next)
-  context.mock.timers.tick(1)
-  await assert.rejects(read(ZeroAddress))
   assert.equal((await read(CANONICAL))[0]![2], CANONICAL)
 })
 
@@ -129,4 +124,53 @@ test('readChannelStates never gives a channel the time of a later block than its
     assert.ok(states.every(({ blockTime, deposit }) => blockTime! > 0 && blockTime! <= Number(deposit)), `${count} channels, ${limit} calls a batch`)
     if (limit === 161) assert.ok(states.every(({ blockTime, deposit }) => blockTime === Number(deposit)))
   }
+})
+
+test('a fresh read uses the contract the registry names now, though an older lookup was still on its way', async () => {
+  const next = `0x${'c5'.repeat(20)}`
+  const opts = { current: CANONICAL }
+  const answer = fakeProvider({ [CANONICAL]: { [id(1)]: { deposit: 9n, status: 1 } }, [next]: { [id(1)]: { deposit: 5n, status: 1 } } }, opts)
+  let release = (): void => {}
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let lookups = 0
+  const provider = {
+    getCode: answer.getCode,
+    call: async (call: { to: string; data: string }) => {
+      const result = await answer.call(call)
+      if (call.data === PROBE.encodeFunctionData('channels') && lookups++ === 0) await held
+      return result
+    },
+  } as unknown as AbstractProvider
+  const reader = new ChannelStateReader((chain, ids, sellers) => readChannelStates(chain, ids, sellers, provider))
+  const read = () => reader.read({ channels: [{ channelId: id(1), status: 'active' }] }, async () => ({ ...CHAIN, depositsContractAddress: `0x${'d3'.repeat(20)}` }))
+  const cold = read()
+  while (lookups === 0) await new Promise((resolve) => setImmediate(resolve))
+  opts.current = next
+  reader.expire()
+  const fresh = read()
+  release()
+  await cold
+  await fresh
+  assert.equal((await read()).states.get(id(1))?.deposit, 5n)
+})
+
+test('a channel on neither contract is known to be missing only as of the earlier read', async () => {
+  const read = async (first: number | null, second: number | null) => {
+    const provider = {
+      getCode: async () => '0x01',
+      call: async ({ data }: { data: string }) => {
+        if (!data.startsWith(MULTICALL.getFunction('aggregate3')!.selector)) return AbiCoder.defaultAbiCoder().encode(['address'], [CANONICAL])
+        const calls = [...MULTICALL.decodeFunctionData('aggregate3', data)[0]] as Array<{ target: string; callData: string }>
+        const time = calls.some(({ target }) => target.toLowerCase() === UNDERLYING) ? second : first
+        return MULTICALL.encodeFunctionResult('aggregate3', [calls.map(({ callData }) => {
+          if (callData === TIME.encodeFunctionData('getCurrentBlockTimestamp')) return time === null ? [false, '0x'] : [true, TIME.encodeFunctionResult('getCurrentBlockTimestamp', [time])]
+          if (callData === PROBE.encodeFunctionData('channelsAddress')) return [true, PROBE.encodeFunctionResult('channelsAddress', [UNDERLYING])]
+          return [true, CHANNELS.encodeFunctionResult('channels', [CANONICAL, CANONICAL, 0n, 0n, id(0), 0n, 0n, 0n, 0])]
+        })])
+      },
+    } as unknown as AbstractProvider
+    const state = (await readChannelStates(CHAIN, [id(1)], new Map([[id(1), FACADE]]), provider)).get(id(1))
+    return [state?.status, state?.blockTime]
+  }
+  assert.deepEqual([await read(998, 1002), await read(1002, 998), await read(null, 1002), await read(1002, null)], [[0, 998], [0, 998], [0, undefined], [0, undefined]])
 })

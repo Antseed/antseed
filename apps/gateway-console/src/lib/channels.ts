@@ -52,7 +52,7 @@ export function formatCountdown(at: number, now = Date.now()): string {
 
 /** The command that sends an on-chain step with the workspace wallet, on the gateway host. */
 export function exitCommand(step: 'request' | 'withdraw', channelId: string, buyerIdentity: string): string {
-  return `antseed buyer channels ${step === 'request' ? 'request-close' : 'withdraw'} ${channelId}${buyerIdentity === 'default' ? '' : ` --identity ${buyerIdentity}`}`
+  return `antseed buyer channels ${step === 'request' ? 'request-close' : 'withdraw'} ${channelId} --identity ${buyerIdentity}`
 }
 
 /** What a row's status badge says, e.g. "closing · 12 min left". */
@@ -100,6 +100,9 @@ export function withdrawableSummary(channels: Channel[]): { count: number; amoun
   return { count: ready.length, amount: ready.reduce((sum, channel) => sum + heldOnChain(channel), 0) }
 }
 
+/** Open and charged from the wallet's deposits, which a contract only its seller names cannot do. */
+const isInDeposits = (channel: Channel): boolean => isOpenChannel(channel) && channel.contract !== null
+
 /**
  * Spend the buyer authorized but the seller has not settled on chain yet: it
  * is charged from the channel's reserve at the next settlement. A channel the
@@ -108,7 +111,7 @@ export function withdrawableSummary(channels: Channel[]): { count: number; amoun
  * cannot be raised, so no more than it can be charged.
  */
 export function pendingSpend(channels: Channel[]): number {
-  return channels.filter(isOpenChannel).reduce((sum, { spent, reserved, settled, closeRequestedAt }) => {
+  return channels.filter(isInDeposits).reduce((sum, { spent, reserved, settled, closeRequestedAt }) => {
     const signed = closeRequestedAt === null ? usdcToNumber(spent) : Math.min(usdcToNumber(spent), usdcToNumber(reserved))
     return sum + Math.max(0, signed - usdcToNumber(settled ?? '0'))
   }, 0)
@@ -116,8 +119,9 @@ export function pendingSpend(channels: Channel[]): number {
 
 /** Whether these are all the channels behind the wallet's reserve, as of the same moment: the deposits contract reserves what they hold. */
 export function addsUpTo(channels: Channel[], reserved: Usdc): boolean {
-  const held = channels.filter((channel) => isOpenChannel(channel) && channel.settled !== null && channel.contract !== null).reduce((sum, channel) => sum + heldOnChain(channel), 0)
-  return Math.round(held * 1e6) === Math.round(usdcToNumber(reserved) * 1e6)
+  const open = channels.filter(isInDeposits)
+  const held = open.reduce((sum, channel) => sum + heldOnChain(channel), 0)
+  return open.every((channel) => channel.settled !== null) && Math.round(held * 1e6) === Math.round(usdcToNumber(reserved) * 1e6)
 }
 
 /** An amount worked out from the channel list: "About $1.20" while the chain has not confirmed all of the list, or it can still change. */

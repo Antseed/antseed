@@ -24,7 +24,7 @@ import { ReceiptUnavailableError, verifyDeposit, type DepositChain, type Verifie
 import { buyerJson, defaultBuyerClient, optionalBuyerJson, withIdentity, type BuyerClient } from './network-buyer.js'
 import { antseedPayBaseUrl, buildCardLink, CARD_PROVIDERS, type CardProvider } from './wallet-card-link.js'
 import { chainInfo, mapBalances, mapChannels, mapDepositWatch, mapRewards, OPEN_STATUSES, record, type ChannelChainState } from './wallet-mapping.js'
-import { channelsContracts, createRewardsReader, gatewayChainProvider, readChannelStates, REWARDS_TTL_MS } from './wallet-chain.js'
+import { createRewardsReader, gatewayChainProvider, readChannelStates, REWARDS_TTL_MS } from './wallet-chain.js'
 import { registerFreeTierRoutes } from './free-tier.js'
 import { registerOperatorRoutes } from './wallet-operator.js'
 import { registerStatementRoutes, type StatementRouteSeams } from './statements.js'
@@ -409,10 +409,7 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     // still holds its reserve, or active long after a seller settled it.
     const body = await buyerJson(buyer, withIdentity('/_antseed/channels?all=1', ws.buyerIdentity))
     // After a close request or withdrawal the browser asks for a re-read rather than wait out the cache.
-    if (request.query.get('fresh') === '1') {
-      channelsContracts.clear()
-      channelStates.expire()
-    }
+    if (request.query.get('fresh') === '1') channelStates.expire()
     const { states, confirmed, landing } = await channelStates.read(body, resolveChain)
     const channels = mapChannels(body, states, Math.floor(deps.now() / 1000))
     return respond(200, request.query.get('all') === '1' ? channels : channels.filter((channel) => OPEN_STATUSES.has(channel.status)),

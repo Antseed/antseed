@@ -48,7 +48,7 @@ describe('status and countdown', () => {
 })
 
 it('names the workspace\'s wallet in the command for the gateway host', () => {
-  expect(exitCommand('request', '0xc1', 'default')).toBe('antseed buyer channels request-close 0xc1')
+  expect(exitCommand('request', '0xc1', 'default')).toBe('antseed buyer channels request-close 0xc1 --identity default')
   expect(exitCommand('withdraw', '0xc1', 'team-a')).toBe('antseed buyer channels withdraw 0xc1 --identity team-a')
 })
 

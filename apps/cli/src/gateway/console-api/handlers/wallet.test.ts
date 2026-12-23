@@ -16,7 +16,6 @@ import {
   type FakeBuyer,
 } from './network-test-helpers.js'
 import { registerWalletRoutes, type WalletRouteOverrides } from './wallet.js'
-import { channelsContracts } from './wallet-chain.js'
 import { buildCardLink, cardAmountString, cardLinkMessage, DEFAULT_ANTSEED_PAY_URL } from './wallet-card-link.js'
 import { applyChannelChainState, baseUnitsToUsdc, chainInfo, decimalUsdc, mapBalances, mapChannel, mapDepositWatch, type ChannelChainState } from './wallet-mapping.js'
 
@@ -336,9 +335,7 @@ test('GET channels lists a channel the buyer retired while the chain holds it op
     [['0xchannel', 'active', '5.000000', true, undefined], ['0xold', 'active', '1.000000', false, OPERATOR]])
   states.set('0xold', { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 1_600_000_000n })
   now += 1_000
-  channelsContracts.set('any', { address: '0x', until: Infinity })
   const after = (await listChannels(router, '/workspaces/ws_team/channels?fresh=1')).body
-  assert.equal(channelsContracts.size, 0, 'a fresh read asks again which contract the deposits contract accepts')
   assert.equal(after[1]?.status, 'withdrawable')
 })
 
@@ -431,6 +428,9 @@ test('applyChannelChainState maps close requests and ignores unknown channels', 
   // No on-chain record: kept while the reserve can still land, expired after its deadline. No contract holds it.
   const none = { status: 0, deposit: 0n, settled: 0n, closeRequestedAt: 0n }
   assert.equal(applyChannelChainState(base, { ...none, contract: OPERATOR }, 1000, 1000), base)
+  // The block it was read at decides, where that is known: this clock can be ahead or behind.
+  assert.equal(applyChannelChainState(base, { ...none, blockTime: 1000 }, 1002, 1000), base)
+  assert.equal(applyChannelChainState(base, { ...none, blockTime: 1001 }, 998, 1000).status, 'expired')
   const expired = applyChannelChainState(base, none, 1001, 1000)
   assert.equal(expired.status, 'expired')
   assert.equal(expired.reserved, '0.000000')

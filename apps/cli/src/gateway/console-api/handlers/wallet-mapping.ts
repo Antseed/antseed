@@ -155,7 +155,8 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   if (!state) return channel
   const retired = !OPEN_STATUSES.has(channel.status)
   if (state.status === 0) {
-    return !retired && deadline !== null && deadline > 0 && nowSeconds > deadline
+    // As ChannelStateReader's `landing`: no reserve can land after a block past the deadline. This clock only where no block time is known.
+    return !retired && deadline !== null && deadline > 0 && (state.blockTime ?? nowSeconds) > deadline
       ? { ...channel, status: 'expired', reserved: '0.000000', canCooperativeClose: false }
       : channel
   }
