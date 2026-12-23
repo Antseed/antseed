@@ -38,7 +38,7 @@ export class AntAgentProvider implements Provider {
   /** The inner provider's, and absent when it has none. Every call of the loop then runs on the one slot, which its copies of the request keep. */
   get acquireSlot(): Provider['acquireSlot'] { return this._inner.acquireSlot?.bind(this._inner); }
   get refusesNewBuyer(): Provider['refusesNewBuyer'] { return this._inner.refusesNewBuyer?.bind(this._inner); }
-  get stop(): Provider['stop'] { return this._inner.stop?.bind(this._inner); }
+  get stop(): Provider['stop'] { return this._inner.acquireSlot && this._inner.stop?.bind(this._inner); }
   async init() { return this._inner.init?.(); }
 
   async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
