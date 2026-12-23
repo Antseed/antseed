@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Website: a docs page answering "How do I avoid LLM vendor lock-in?" at `/docs/no-vendor-lock-in/`: one OpenAI- and Anthropic-compatible API in front of every model, independent providers competing for each request, routing policies, and the setup skill.
+
 ### Fixed
 
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
