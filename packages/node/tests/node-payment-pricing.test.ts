@@ -60,6 +60,11 @@ describe('completed-request seller payments', () => {
     expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n);
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '1000', inputTokens: '0', outputTokens: '0', billingUsage: { version: 1, units: { completed_requests: '1' } } }));
   });
+  it('sends the reserve ceiling, not the stored accepted amount, as the NeedAuth deposit', async () => {
+    const harness = setup({ getReserveMax: () => 5_000_000n });
+    expect((await harness.send()).statusCode).toBe(200);
+    expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ deposit: '5000000' }));
+  });
   it('serves the routing model list for free through the provider, under the authenticated buyer id', async () => {
     const harness = setup();
     const headers = { ...routingHeaders, 'X-Antseed-Buyer-Peer-Id': 'f'.repeat(40), 'X-Antseed-Free-Tier-Delegations': 'delegations' };
@@ -379,6 +384,7 @@ function makeSpmMock(overrides: Record<string, unknown> = {}): any {
     isTopUpRunning: () => false,
     isTopUpPendingFor: () => false,
     waitForTopUp: async () => true,
+    askAfterRestart: () => false,
     // The real one waits for in-flight requests, then settles.
     closeSessionWhenIdle(buyerPeerId: string) {
       return this.settleSession(buyerPeerId);
@@ -3155,6 +3161,16 @@ describe('a channel at its ceiling while top-ups follow each other', () => {
     });
 
     expect({ ...result, waits: waitForTopUp.mock.calls.length }).toEqual({ status: 402, answer: PAYMENT_CODE_CHANNEL_EXHAUSTED, closed: 1, waits: 1 });
+  });
+
+  it('closes a blocked channel even while a restart would have it ask the buyer again', async () => {
+    expect(await requestAtCeiling('restarted-blocked', {
+      getCumulativeSpend: () => 1_500_000n,
+      getAcceptedCumulative: () => 900_000n,
+      getReserveMax: () => 1_000_000n,
+      askAfterRestart: () => true,
+      isChannelBlocked: () => true,
+    })).toEqual({ status: 402, answer: PAYMENT_CODE_CHANNEL_EXHAUSTED, closed: 1 });
   });
 
   it('waits once, not for the whole budget, for a queued top-up that never starts', async () => {

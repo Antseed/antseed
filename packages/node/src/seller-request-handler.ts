@@ -949,7 +949,7 @@ export class SellerRequestHandler {
                 channelId: session.sessionId,
                 requiredCumulativeAmount: spent.toString(),
                 currentAcceptedCumulative: accepted.toString(),
-                deposit: session.authMax ?? '0',
+                deposit: spm.getReserveMax(session.sessionId).toString(),
               }, buyerPeerId, 'catch-up-before-wait');
             }
             // Other requests can finish while this one is parked: re-read the
@@ -1083,9 +1083,12 @@ export class SellerRequestHandler {
             // for work the seller has not delivered. The preflight reserve
             // check also returns target=spent: it is a hard stop before routing
             // work that cannot fit inside the currently locked reserve.
-            const target = spent;
-            const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || target > reserveMax);
-            const isFullyExhausted = isBlocked || estimatedCostExceedsLockedReserve || isAlreadyExhausted;
+            // A restarted seller asks before it closes (askAfterRestart). The target is capped at the
+            // deposit: the buyer treats a higher one as exhausted even without the code.
+            const askAgain = !isBlocked && spm.askAfterRestart(session.sessionId);
+            const target = askAgain ? reserveMax : spent;
+            const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || spent > reserveMax);
+            const isFullyExhausted = !askAgain && (isBlocked || estimatedCostExceedsLockedReserve || isAlreadyExhausted);
             const requirements = {
               ...baseRequirements,
               requiredCumulativeAmount: target.toString(),
@@ -1103,14 +1106,12 @@ export class SellerRequestHandler {
                 reason = 'insufficient locked reserve for estimated request';
               }
               debugLog(`[SellerHandler] Session ${reason} for ${buyerPeerId.slice(0, 12)}... (spent=${spent} accepted=${accepted} target=${target} reserveMax=${reserveMax} remainingLockedReserve=${remainingLockedReserve} reserveEstimateOverdraft=${reserveEstimateOverdraft ?? 'disabled'} effectiveEstimateLimit=${effectiveEstimateLimit ?? 'disabled'} estimatedRequestCost=${estimatedRequestCost} estimatedInputTokens=${requestCostEstimate?.inputTokens ?? 0} estimatedMaxOutputTokens=${requestCostEstimate?.maxOutputTokens ?? 0}) — returning 402`);
-              if (isBlocked || isAlreadyExhausted || estimatedCostExceedsLockedReserve) {
-                // Default settleSession() performs final close(); do not use
-                // settleOnly here because exhausted channels must release the
-                // buyer's unused reserve before the buyer opens a replacement.
-                void spm.closeSessionWhenIdle(buyerPeerId).catch((err) => {
-                  debugWarn(`[SellerHandler] Failed to close exhausted session: ${err instanceof Error ? err.message : err}`);
-                });
-              }
+              // Default settleSession() performs final close(); do not use
+              // settleOnly here because exhausted channels must release the
+              // buyer's unused reserve before the buyer opens a replacement.
+              void spm.closeSessionWhenIdle(buyerPeerId).catch((err) => {
+                debugWarn(`[SellerHandler] Failed to close exhausted session: ${err instanceof Error ? err.message : err}`);
+              });
             } else {
               const comparator = spent > accepted ? '>' : '==';
               debugLog(`[SellerHandler] Budget exhausted for ${buyerPeerId.slice(0, 12)}... (spent=${spent} ${comparator} accepted=${accepted}) — returning 402 with requiredCumulativeAmount=${target}, awaiting higher SpendingAuth`);
@@ -1148,7 +1149,7 @@ export class SellerRequestHandler {
                 channelId: session.sessionId,
                 requiredCumulativeAmount: target.toString(),
                 currentAcceptedCumulative: accepted.toString(),
-                deposit: session.authMax ?? '0',
+                deposit: spm.getReserveMax(session.sessionId).toString(),
                 requestId: request.requestId,
               }, buyerPeerId, 'budget-catch-up');
             }
@@ -1557,7 +1558,7 @@ export class SellerRequestHandler {
               channelId: session.sessionId,
               requiredCumulativeAmount: requiredAmount.toString(),
               currentAcceptedCumulative: accepted.toString(),
-              deposit: session.authMax ?? '0',
+              deposit: spm.getReserveMax(session.sessionId).toString(),
               requestId: request.requestId,
               lastRequestCost: costUsdc.toString(),
               inputTokens: String(usage.inputTokens),
