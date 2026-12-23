@@ -1,7 +1,7 @@
 import type { Command } from 'commander'
 import chalk from 'chalk'
 import ora, { type Ora } from 'ora'
-import { getGlobalOptions } from '../types.js'
+import { getGlobalOptions, samePathsHint } from '../types.js'
 import { loadConfig } from '../../../config/loader.js'
 import {
   loadCryptoContext,
@@ -224,7 +224,7 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
         const headroom = creditLimit > depositsBalance ? creditLimit - depositsBalance : 0n
         if (unsupported) {
           console.error(chalk.red(`Error: ${UNSUPPORTED_WALLET_MESSAGE}`))
-          console.error(chalk.dim('USDC in the wallet is safe. To add it, run `antseed buyer deposit --onchain <usdc>`, with a little ETH on Base for gas.'))
+          console.error(chalk.dim(`USDC in the wallet is safe. To add it, run \`antseed buyer deposit --onchain <usdc>\`, with a little ETH on Base for gas.${samePathsHint(buyerCmd)}`))
           process.exit(1)
         }
         if (headroom === 0n) {

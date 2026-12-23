@@ -483,6 +483,27 @@ test('deposit watcher keeps the arrival for a gateway console that was away past
   assert.equal(watcher.status().lastEvent, arrival)
 })
 
+test('deposit watcher signs nothing when a refusal is found while the sweep is prepared', async (t) => {
+  const chain: FakeChain = { walletBalance: 5_000_000n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false }
+  // The opened flow's check is slow, the sweep's own gets no clear answer.
+  let answer!: (refuses: boolean) => void
+  const checks = [new Promise<boolean>((resolve) => { answer = resolve }), Promise.resolve(false)]
+  const { watcher, events, dispatched, cleanup } = await makeWatcher(chain, {
+    relayClient: {
+      ...makeRelayReader(chain),
+      refusesPlainSignature: async () => checks.shift() ?? true,
+      verifyUsdcDomain: async () => { answer(true); await new Promise((resolve) => setTimeout(resolve, 20)); return true },
+    },
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+
+  watcher.promote()
+  await waitFor(() => events.some((e) => e.phase === 'credited' || e.reason === 'unsupported-wallet'))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(dispatched.length, 0)
+  assert.equal(events.at(-1)!.reason, 'unsupported-wallet')
+})
+
 test('deposit watcher tells a reopened deposit flow again, but not every heartbeat', async (t) => {
   const chain: FakeChain = {
     walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false,

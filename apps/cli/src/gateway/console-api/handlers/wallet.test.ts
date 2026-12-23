@@ -87,23 +87,20 @@ const owner = memberPrincipal('m_owner', {}, 'owner')
 
 let buyer: FakeBuyer
 let closeResult: Record<string, unknown> = { version: 1, channelId: '0xchannel', status: 'closed' }
-let lastDepositEvent: Record<string, unknown> = { seq: 1, phase: 'credited', txHash: '0xfeed', at: 1 }
-let watchMode = 'idle'
-let balances: Record<string, unknown> = { available: '12.5', reserved: '1.25', walletUsdc: '0', creditLimit: '100' }
 
 before(async () => {
   buyer = await startFakeBuyer({
     'GET /_antseed/balances': (req) => {
       const identity = new URL(req.url, 'http://x').searchParams.get('identity')
       const wallet = identity === 'team-a' ? TEAM_WALLET : DEFAULT_WALLET
-      return { body: { address: wallet.address, ...balances, operator: OPERATOR } }
+      return { body: { address: wallet.address, available: '12.5', reserved: '1.25', walletUsdc: '0', creditLimit: '100', operator: OPERATOR } }
     },
     'GET /_antseed/deposits/status': () => ({
       body: {
         ok: true,
         watcher: true,
         reason: null,
-        status: { mode: watchMode, address: DEFAULT_WALLET.address, usdcBalance: '0', sweepInFlight: false, lastEvent: lastDepositEvent },
+        status: { mode: 'idle', address: DEFAULT_WALLET.address, usdcBalance: '0', sweepInFlight: false, lastEvent: { seq: 1, phase: 'credited', txHash: '0xfeed', at: 1 } },
       },
     }),
     'POST /_antseed/deposits/watch': (req) => ({
@@ -246,28 +243,6 @@ test('GET wallet merges balances and the deposit watcher', async () => {
   assert.equal(team.address, TEAM_WALLET.address)
   assert.deepEqual(team.deposit, { mode: 'off', status: 'not-watched', lastTxHash: null, event: null })
   assert.ok(buyer.requests.some((req) => req.url === '/_antseed/balances?identity=team-a'))
-})
-
-test('GET wallet takes the wallet amount from a refusing wallet\'s event only when the balance read has none', async (t) => {
-  const before = { lastDepositEvent, watchMode, balances }
-  t.after(() => { ({ lastDepositEvent, watchMode, balances } = before) })
-  const amounts = async () => {
-    const wallet = await call(setup(), 'GET', '/workspaces/ws_default/wallet', member) as ConsoleWallet
-    return [wallet.available, wallet.walletUsdc]
-  }
-  lastDepositEvent = { seq: 2, phase: 'error', reason: 'unsupported-wallet', amountBaseUnits: '25000000', at: 2 }
-  balances = { ...before.balances, available: '0', walletUsdc: null }
-  assert.deepEqual(await amounts(), ['0.000000', '25.000000'])
-
-  // The user deposited it, and the watcher has not polled since: counted once.
-  balances = { ...before.balances, available: '25', walletUsdc: '0' }
-  assert.deepEqual(await amounts(), ['25.000000', '0.000000'])
-
-  // USDC that arrived after the watcher went off, which keeps its last warning.
-  lastDepositEvent = { seq: 1, phase: 'deferred', reason: 'unsupported-wallet', at: 1 }
-  watchMode = 'off'
-  balances = { ...before.balances, available: '0', walletUsdc: '25' }
-  assert.deepEqual(await amounts(), ['0.000000', '25.000000'])
 })
 
 test('GET wallet checks workspace access and existence', async () => {

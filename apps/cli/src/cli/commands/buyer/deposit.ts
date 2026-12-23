@@ -2,7 +2,7 @@ import type { Command } from 'commander'
 import chalk from 'chalk'
 import ora, { type Ora } from 'ora'
 import QRCode from 'qrcode'
-import { getGlobalOptions } from '../types.js'
+import { getGlobalOptions, samePathsHint } from '../types.js'
 import { loadConfig } from '../../../config/loader.js'
 import type { AntseedConfig } from '../../../config/types.js'
 import {
@@ -59,15 +59,14 @@ interface DepositPaths {
   configPath: string
 }
 
-/** The pay page's server, on the chain and contracts this command uses: `--config` can name a file outside the data directory. */
-export async function createWebCheckoutServer(config: AntseedConfig, { dataDir, configPath }: DepositPaths, onPaymentCompleted: () => void) {
+/** The pay page's server. It reads the config file the command was started with; settings from the environment are not passed. */
+export async function createWebCheckoutServer({ dataDir, configPath }: DepositPaths, onPaymentCompleted: () => void) {
   const { createServer } = await import('@antseed/payments')
   const rawHex = process.env['ANTSEED_IDENTITY_HEX'] || undefined
   return createServer({
     port: PAYMENTS_PORT,
     dataDir,
     configPath,
-    chainOverrides: { ...requireCryptoConfig(config) },
     identityHex: rawHex ? rawHex.replace(/^0x/i, '') : undefined,
     onPaymentCompleted,
   })
@@ -79,10 +78,10 @@ export async function createWebCheckoutServer(config: AntseedConfig, { dataDir, 
  * the hot wallet. Returns null when the port is taken (e.g. the desktop app's
  * portal is running) — the QR/address flow works regardless.
  */
-async function startWebCheckout(config: AntseedConfig, paths: DepositPaths, amountUsdc: string | null): Promise<WebCheckout | null> {
+async function startWebCheckout(paths: DepositPaths, amountUsdc: string | null): Promise<WebCheckout | null> {
   try {
     let done = false
-    const server = await createWebCheckoutServer(config, paths, () => { done = true })
+    const server = await createWebCheckoutServer(paths, () => { done = true })
     await server.listen({ port: PAYMENTS_PORT, host: '127.0.0.1' })
     const token = (server as unknown as { bearerToken?: string }).bearerToken ?? ''
     const params = new URLSearchParams()
@@ -100,14 +99,14 @@ async function startWebCheckout(config: AntseedConfig, paths: DepositPaths, amou
 // ─── Watch rendering ───
 
 /** Render a watcher event onto the spinner; returns true when the flow is done. */
-export function renderEvent(spinner: Ora, event: DepositWatchEvent, ctx: Pick<WatchContext, 'unsupported' | 'initialTotal' | 'minFirstDeposit'>): boolean {
+export function renderEvent(spinner: Ora, event: DepositWatchEvent, ctx: Pick<WatchContext, 'unsupported' | 'initialTotal' | 'minFirstDeposit' | 'pathsHint'>): boolean {
   if (event.reason === 'unsupported-wallet') {
     // Printed for good: the spinner line is too short for what the user has to do.
     if (event.amountBaseUnits) {
       const amount = BigInt(event.amountBaseUnits)
       const minimum = ctx.initialTotal === 0n && ctx.minFirstDeposit !== null && amount < ctx.minFirstDeposit
         ? ` A first deposit is at least ${formatUsdc(ctx.minFirstDeposit)} USDC, so send more first.` : ''
-      spinner.warn(chalk.yellow(`The wallet holds ${formatUsdc(amount)} USDC.${minimum} ${event.error} Or run \`antseed buyer deposit --onchain <usdc>\`.`))
+      spinner.warn(chalk.yellow(`The wallet holds ${formatUsdc(amount)} USDC.${minimum} ${event.error} Or run \`antseed buyer deposit --onchain <usdc>\`.${ctx.pathsHint}`))
     } else if (!ctx.unsupported) {
       spinner.warn(chalk.yellow(event.error))
     }
@@ -174,9 +173,10 @@ interface WatchContext {
   initialTotal: bigint | null
   /** The contract's minimum for a buyer without credits. */
   minFirstDeposit: bigint | null
+  pathsHint: string
 }
 
-async function makeWatchContext(config: AntseedConfig, paths: DepositPaths, address: string, amountUsdc: string | null, unsupported: boolean): Promise<WatchContext> {
+async function makeWatchContext(config: AntseedConfig, paths: DepositPaths, address: string, amountUsdc: string | null, unsupported: boolean, pathsHint: string): Promise<WatchContext> {
   const depositsClient = createDepositsClient(config)
   const depositsTotal = async (): Promise<bigint | null> => {
     try {
@@ -186,9 +186,9 @@ async function makeWatchContext(config: AntseedConfig, paths: DepositPaths, addr
       return null
     }
   }
-  const web = await startWebCheckout(config, paths, amountUsdc)
+  const web = await startWebCheckout(paths, amountUsdc)
   const [initialTotal, minFirstDeposit] = await Promise.all([depositsTotal(), depositsClient.getMinBuyerDeposit().catch(() => null)])
-  return { config, unsupported, address, web, depositsTotal, initialTotal, minFirstDeposit }
+  return { config, unsupported, address, web, depositsTotal, initialTotal, minFirstDeposit, pathsHint }
 }
 
 function printWebCheckoutHint(web: WebCheckout | null): void {
@@ -317,7 +317,7 @@ async function watchStandalone(
 
   process.on('SIGINT', () => {
     watcher.stop()
-    spinner.info(`Stopped watching. Funds already sent stay safe in the hot wallet — run \`antseed buyer ${ctx.unsupported ? 'deposit --onchain <usdc>' : 'sweep'}\` to deposit them.`)
+    spinner.info(`Stopped watching. Funds already sent stay safe in the hot wallet — run \`antseed buyer ${ctx.unsupported ? 'deposit --onchain <usdc>' : 'sweep'}\` to deposit them.${ctx.pathsHint}`)
     // Let the ephemeral node close cleanly, but never hang the exit on it.
     setTimeout(() => process.exit(0), 2_000)
     void (node ? node.stop().catch(() => {}) : Promise.resolve()).then(() => process.exit(0))
@@ -374,6 +374,7 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
   const globalOpts = getGlobalOptions(cmd)
   const config = await loadConfig(globalOpts.config)
   const paths = { dataDir: globalOpts.dataDir, configPath: globalOpts.config }
+  const pathsHint = samePathsHint(cmd)
 
   try {
     if (options.onchain) {
@@ -398,7 +399,7 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
     if (amountBaseUnits) console.log(`  Amount:  ${formatUsdc(amountBaseUnits)} USDC`)
     console.log(chalk.yellow('  Only send USDC on the Base network to this address.'))
     console.log(unsupported
-      ? chalk.yellow(`  ${UNSUPPORTED_WALLET_MESSAGE} USDC arrives in the wallet first. You then add it from there with \`antseed buyer deposit --onchain <usdc>\` or on the payment page, with a little ETH on Base for gas.`)
+      ? chalk.yellow(`  ${UNSUPPORTED_WALLET_MESSAGE} USDC arrives in the wallet first. You then add it from there with \`antseed buyer deposit --onchain <usdc>\` or on the payment page, with a little ETH on Base for gas.${pathsHint}`)
       : chalk.dim('  Incoming USDC is swept into your deposits balance by the relayer network (fixed ~$0.05 fee, no ETH needed).'))
     console.log('')
 
@@ -415,7 +416,7 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
       return
     }
 
-    const ctx = await makeWatchContext(config, paths, address, options.amount ?? null, unsupported)
+    const ctx = await makeWatchContext(config, paths, address, options.amount ?? null, unsupported, pathsHint)
     printWebCheckoutHint(ctx.web)
 
     const proxyPort = config.buyer.proxyPort
@@ -427,7 +428,7 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
       // predates deposit watching). An ephemeral node here would collide
       // with the daemon's peerId, so hand off to the manual command.
       console.log(chalk.yellow('The running buyer connection cannot watch deposits (payments disabled or older version).'))
-      console.log(chalk.dim(`Once the funds arrive, run \`antseed buyer ${unsupported ? 'deposit --onchain <usdc>' : 'sweep'}\` to deposit them.`))
+      console.log(chalk.dim(`Once the funds arrive, run \`antseed buyer ${unsupported ? 'deposit --onchain <usdc>' : 'sweep'}\` to deposit them.${pathsHint}`))
     } else {
       await watchStandalone(ctx, globalOpts.dataDir, { ...crypto, depositRelayAddress: crypto.depositRelayAddress }, relayClient)
     }

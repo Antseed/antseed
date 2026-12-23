@@ -168,11 +168,8 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     const balances = mapBalances(raw)
     if (balances.address) noteLiveAddress(ws, balances.address)
     const address = balances.address || await addressOf(ws) || ''
-    const deposit = await depositStatus(ws, address || null)
     return {
-      buyerIdentity: ws.buyerIdentity, ...balances, address, deposit,
-      // The wallet read failed, and nothing sweeps this wallet: the watcher's amount rather than 0.
-      ...(raw['walletUsdc'] === null && deposit.event?.reason === 'unsupported-wallet' && deposit.event.amount ? { walletUsdc: deposit.event.amount } : {}),
+      buyerIdentity: ws.buyerIdentity, ...balances, address, deposit: await depositStatus(ws, address || null),
       // Last known values: the chain is unreachable or rate limiting right now.
       ...(raw['stale'] === true ? { stale: true } : {}),
     }

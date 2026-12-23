@@ -200,6 +200,8 @@ export class DepositWatcher {
   private _seq = 0
   private _stopped = false
   private _minFirstDeposit: bigint | null = null
+  /** The last answer to `refusesPlainSignature`, whoever asked. */
+  private _refuses = false
 
   constructor(deps: DepositWatcherDeps) {
     this._deps = deps
@@ -376,7 +378,8 @@ export class DepositWatcher {
   private async _sweepOnce(): Promise<void> {
     const { depositsClient, relayClient, address, wallet } = this._deps
 
-    if (await relayClient.refusesPlainSignature(wallet, this._deps.usdcAddress)) {
+    this._refuses = await relayClient.refusesPlainSignature(wallet, this._deps.usdcAddress)
+    if (this._refuses) {
       this._emitUnsupported()
       return
     }
@@ -432,6 +435,12 @@ export class DepositWatcher {
     const domainOk = await relayClient.verifyUsdcDomain(this._deps.usdcAddress, usdcDomain)
     if (!domainOk) {
       throw new Error('USDC EIP-712 domain mismatch — refusing to sign the sweep authorization.')
+    }
+
+    // An opened deposit flow can have found a refusal meanwhile.
+    if (this._refuses) {
+      this._emitUnsupported()
+      return
     }
 
     // The single EIP-3009 signature, addressed to the relay contract, is the
@@ -503,9 +512,9 @@ export class DepositWatcher {
   /** `repeat`: tell a new deposit flow again. The gateway console shows the last event, so it needs no repeat. */
   private async _warnIfUnsupported(repeat: boolean): Promise<void> {
     const { relayClient, wallet, usdcAddress } = this._deps
-    const refuses = await relayClient.refusesPlainSignature(wallet, usdcAddress)
+    this._refuses = await relayClient.refusesPlainSignature(wallet, usdcAddress)
     if (this._stopped) return
-    if (refuses) this._emitUnsupported(repeat)
+    if (this._refuses) this._emitUnsupported(repeat)
     // It works again: an event, so that whoever shows the refusal drops it.
     else if (this._lastEvent?.reason === 'unsupported-wallet') this._emit({ phase: 'deferred' })
   }
