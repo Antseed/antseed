@@ -4713,29 +4713,6 @@ test('GET /v1/models/:id looks up a single model across the network', async () =
   assert.equal(JSON.parse(malformed.body).error.code, 'model_not_found')
 })
 
-test('a buyer-side outage rolls back the cooldowns it caused', async () => {
-  const clock = makeTestClock()
-  const peers = ['a', 'b', 'c', 'd'].map((seed) => makePeer(seed, ['openai']))
-  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
-  ;(proxy as any)._cachedPeers = peers
-  ;(proxy as any)._rememberSuccessfulPeer(peers[3]!.peerId)
-  ;(proxy as any)._node.sendRequest = async () => {
-    throw new Error('Connection to peer failed')
-  }
-
-  // Every peer failing at once is the signature of a dropped network, not of
-  // three sellers dying simultaneously.
-  for (const peer of peers.slice(0, 3)) {
-    await failRepeatedly(proxy, peer!, clock)
-  }
-
-  for (const peer of peers.slice(0, 3)) {
-    const health = healthOf(proxy, peer!)
-    assert.equal(health?.cooldownUntil, 0, `${peer!.peerId.slice(0, 4)} should not be cooling down`)
-    assert.equal(health?.failureStreak, 0, `${peer!.peerId.slice(0, 4)} streak should be rolled back`)
-  }
-})
-
 /** Three sellers, a fourth that vouches for the buyer, and pinned requests that fail on demand. */
 function makeOutageProxy() {
   const clock = makeTestClock()
@@ -4779,6 +4756,20 @@ function makeOutageProxy() {
   return { clock, proxy, a, b, c, d, answer503, answer200, drop, outage, earnCooldown }
 }
 
+test('a buyer-side outage rolls back the cooldowns it caused', async () => {
+  const { proxy, a, b, c, outage } = makeOutageProxy()
+
+  // Every peer failing at once is the signature of a dropped network, not of
+  // three sellers dying simultaneously.
+  for (const peer of [a, b, c]) await outage(peer, peer, peer)
+
+  for (const peer of [a, b, c]) {
+    const health = healthOf(proxy, peer)
+    assert.equal(health?.cooldownUntil, 0, `${peer.peerId.slice(0, 4)} should not be cooling down`)
+    assert.equal(health?.failureStreak, 0, `${peer.peerId.slice(0, 4)} streak should be rolled back`)
+  }
+})
+
 test('a buyer-side outage keeps the cooldown a seller earned with its own errors', async () => {
   for (const sellerFailsLast of [false, true]) {
     const { proxy, a, b, c, outage, earnCooldown } = makeOutageProxy()
@@ -4789,6 +4780,27 @@ test('a buyer-side outage keeps the cooldown a seller earned with its own errors
       assert.equal(healthOf(proxy, peer)?.failureStreak, 0)
       assert.equal(healthOf(proxy, peer)?.cooldownUntil, 0)
     }
+  }
+})
+
+test('a cooldown a seller earned survives a restart followed by a buyer-side outage', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-peer-health-'))
+  try {
+    const before = makeOutageProxy()
+    ;(before.proxy as any)._stateFile = join(directory, 'buyer.state.json')
+    const earned = await before.earnCooldown(before.a)
+    ;(before.proxy as any)._queuePeerStateWrite()
+    await (before.proxy as any)._flushPeerState()
+
+    const after = makeOutageProxy()
+    ;(after.proxy as any)._stateFile = join(directory, 'buyer.state.json')
+    after.clock.advance(15_000)
+    await (after.proxy as any)._hydratePeersFromStateFile()
+    assert.deepEqual(healthOf(after.proxy, after.a), earned)
+    await after.outage(after.a, after.b, after.c)
+    assert.deepEqual(healthOf(after.proxy, after.a), earned)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
   }
 })
 

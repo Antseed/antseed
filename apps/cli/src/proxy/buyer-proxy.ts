@@ -177,6 +177,7 @@ import {
   clearPeerHealthEntry,
   markPeerAnswered,
   resetPeerFailureStreak,
+  forgiveOutageFailures,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -1654,12 +1655,6 @@ export class BuyerProxy {
    * deadlock and pinned conversations keep working.
    */
   private _peerHealth: Map<string, PeerHealthEntry> = new Map()
-  /**
-   * Health built only from failures known to be the seller's, which is what a
-   * buyer-side outage leaves standing. Not persisted: after a restart, only
-   * failures recorded since then are kept.
-   */
-  private readonly _confirmedPeerHealth: Map<string, PeerHealthEntry> = new Map()
   /** Decides whether a failure is the peer's fault at all. */
   private readonly _attribution = new PeerAttributionTracker()
   /**
@@ -3384,17 +3379,11 @@ export class BuyerProxy {
     })
 
     const previous = this._peerHealth.get(peerId)
-    const entry = recordPeerFailureEntry(previous, reason, now, verdict.escalate)
+    const entry = recordPeerFailureEntry(previous, reason, now, verdict.escalate, fault === 'peer')
     this._peerHealth.set(peerId, entry)
-    if (fault === 'peer' && verdict.escalate) {
-      this._confirmedPeerHealth.set(
-        peerId,
-        recordPeerFailureEntry(this._confirmedPeerHealth.get(peerId), reason, now, true),
-      )
-    }
 
     if (rollbackPeerIds.length > 0) {
-      this._forgiveOutageFailures(rollbackPeerIds)
+      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', forgiveOutageFailures)
     }
 
     if (verdict.escalate && isCoolingDown(entry, now)) {
@@ -3467,41 +3456,25 @@ export class BuyerProxy {
   }
 
   /**
-   * Undo the failures a buyer-side outage blamed on sellers.
+   * Undo failures that turned out not to be the sellers' fault.
    *
-   * A seller goes back to the streak and cooldown its own failures earned, or
-   * to none. The failure time goes back with them: a forgiven failure must not
-   * keep an old streak from expiring.
+   * After a suspend or a manual clear, `rollback` winds the streaks back to
+   * zero. After a buyer-side outage, a seller keeps what its own failures earned.
    */
-  private _forgiveOutageFailures(peerIds: readonly string[]): void {
-    const withoutOwnFailures: string[] = []
-    for (const peerId of peerIds) {
-      const entry = this._peerHealth.get(peerId)
-      const confirmed = this._confirmedPeerHealth.get(peerId)
-      if (entry && confirmed) {
-        this._peerHealth.set(peerId, { ...confirmed, lastSuccessAt: entry.lastSuccessAt })
-      } else {
-        withoutOwnFailures.push(peerId)
-      }
-    }
-    this._rollbackPeerHealth(withoutOwnFailures, 'buyer-side outage detected')
-  }
-
-  /**
-   * Wind peers' streaks and cooldowns back to zero: the machine slept, so no
-   * failure around it can be trusted, or the user asked for it.
-   */
-  private _rollbackPeerHealth(peerIds: readonly string[], why: string): void {
+  private _rollbackPeerHealth(
+    peerIds: readonly string[],
+    why: string,
+    rollback: (entry: PeerHealthEntry) => PeerHealthEntry = resetPeerFailureStreak,
+  ): void {
     let changed = false
     for (const peerId of peerIds) {
-      this._confirmedPeerHealth.delete(peerId)
       const entry = this._peerHealth.get(peerId)
       if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
-      this._peerHealth.set(peerId, resetPeerFailureStreak(entry))
+      this._peerHealth.set(peerId, rollback(entry))
       changed = true
     }
     if (changed) {
-      log(`Cleared peer cooldowns for ${peerIds.length} peer(s): ${why}.`)
+      log(`Rolled back failures of ${peerIds.length} peer(s): ${why}.`)
       this._schedulePeerStatePersist()
     }
   }
@@ -3545,7 +3518,6 @@ export class BuyerProxy {
       log(`Peer ${peerId.slice(0, 12)}... recovered; cooldown cleared.`)
     }
     this._peerHealth.set(peerId, clearPeerHealthEntry(previous, now))
-    this._confirmedPeerHealth.delete(peerId)
     // Every answered request lands here: the state file is megabytes, so it
     // is written at most every PEER_STATE_PERSIST_INTERVAL_MS, never once per request.
     this._schedulePeerStatePersist()
@@ -3604,9 +3576,6 @@ export class BuyerProxy {
     this._lastPeerStateQueuedAt = performance.now()
     const now = this._now()
     this._peerHealth = prunePeerHealth(this._peerHealth, now)
-    for (const peerId of this._confirmedPeerHealth.keys()) {
-      if (!this._peerHealth.has(peerId)) this._confirmedPeerHealth.delete(peerId)
-    }
     const withPeers = this._peersPersistPending
     const listsPeers = withPeers && this._cachedPeers.length > 0
     this._peersPersistPending = false
