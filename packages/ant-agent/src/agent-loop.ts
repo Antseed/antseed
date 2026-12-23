@@ -201,6 +201,7 @@ export async function runAgentLoopStream(
             isStreaming = true;
             callbacks.onResponseStart(res);
             for (const chunk of waitingChunks) callbacks.onResponseChunk(chunk);
+            waitingChunks.length = 0;
           }
         },
         onResponseChunk: chunk => round.pushData(chunk.data),

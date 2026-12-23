@@ -10,7 +10,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
 - `@antseed/ant-agent`: preserve streamed Anthropic thinking blocks when replaying assistant messages after tool calls.
-- `@antseed/ant-agent`: when a streamed answer calls one of the agent's tools and one of the buyer's in the same round, the buyer now gets their call and the end of the stream. Both were dropped before.
+- `@antseed/ant-agent`: streamed rounds that mix the agent's internal tool calls with the buyer's now keep the buyer's tool-call events and send the protocol's end-of-stream events. Both were dropped before.
 - `@antseed/ant-agent`: with the Responses API, a streamed answer that takes several tool rounds now reads as one response, a stored one can be continued from the ID it ends with, and a string `input` and what the agent already said are no longer lost after a tool call.
 - `@antseed/ant-agent`: the agent's own tool calls no longer reach the buyer in plain JSON answers or after the round limit, and a tool no longer runs when its call was malformed or its stream broke off.
 - `@antseed/ant-agent`: when a provider answers a later tool round with plain JSON or an error, the buyer's open stream now goes on with proper events, or ends with an error event, instead of a bare JSON body.

@@ -144,23 +144,24 @@ function readThroughAdapter(text: string, path: string) {
 const KNOWLEDGE_CALL = { type: 'tool_use', id: 'toolu_1', name: 'antseed_load_knowledge' };
 const KNOWLEDGE_INPUT = { name: 'linkedin-posting' };
 
-function knowledgeCallSse(index: number): string[] {
+function knowledgeCallSse(index: number, args = JSON.stringify(KNOWLEDGE_INPUT)): string[] {
   return [
-    sse({ type: 'content_block_start', index, content_block: KNOWLEDGE_CALL }),
-    sse({
-      type: 'content_block_delta', index,
-      delta: { type: 'input_json_delta', partial_json: JSON.stringify(KNOWLEDGE_INPUT) },
-    }),
+    sse({ type: 'content_block_start', index, content_block: { ...KNOWLEDGE_CALL, input: {} } }),
+    sse({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: args } }),
     sse({ type: 'content_block_stop', index }),
   ];
 }
 
-// Iteration 1: buyer text block, then an internal antseed_* tool call block.
-const ITER1_SSE = [
+const ITER1_PREFIX = [
   sse({ type: 'message_start', message: { id: 'msg_1', model: 'claude' } }),
   sse({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
   sse({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello buyer' } }),
   sse({ type: 'content_block_stop', index: 0 }),
+];
+
+// Iteration 1: buyer text block, then an internal antseed_* tool call block.
+const ITER1_SSE = [
+  ...ITER1_PREFIX,
   ...knowledgeCallSse(1),
   sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' } }),
   sse({ type: 'message_stop' }),
@@ -567,13 +568,14 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
         return { text, payloads, final: payloads.at(-1)!, doneCount, requests };
       };
 
-      const joined = [
+      const joinItems = (...items: Parameters<typeof itemEvents>[0][]) => [
         { type: 'response.created', response: { id: 'resp_1', output: [] } },
         { type: 'response.in_progress', response: { id: 'resp_1', output: [] } },
-        ...itemEvents(first, 0),
-        ...itemEvents(second, 1),
-        { type: 'response.completed', response: { id: 'resp_1', output: [first, second] } },
+        ...items.flatMap(itemEvents),
+        { type: 'response.completed', response: { id: 'resp_1', output: items } },
       ];
+      const joined = joinItems(first, second);
+      const reasoning = { type: 'reasoning', id: 'rs_1', summary: [] };
 
       it.each([
         { name: 'joins two rounds into one response', maxIterations: 2, output: [second] },
@@ -603,10 +605,12 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
           output: [{ ...call, id: 'fc_1' }, first],
         },
         {
-          name: 'has another place in the whole response', events: itemEvents(first, 0),
-          output: [{ type: 'reasoning', id: 'rs_1', summary: [] }, first, call],
+          name: 'follows an item that only the whole response holds', events: itemEvents(first, 0),
+          output: [reasoning, first, call], visible: [first, reasoning],
         },
-      ])('streams a first-round message once when it $name', async ({ events: streamed, output = [first, call] }) => {
+        { name: 'was only announced and follows an internal call', events: [itemEvents(first, 0)[0]], output: [call, first] },
+        { name: 'has another ID in the whole response', events: itemEvents(first, 0), output: [{ ...first, id: 'msg_1b' }, call] },
+      ])('streams a first-round message once when it $name', async ({ events: streamed, output = [first, call], visible = [first] }) => {
         const firstRound = events([
           { type: 'response.created', response: { id: 'resp_1', output: [] } },
           { type: 'response.in_progress', response: { id: 'resp_1', output: [] } },
@@ -620,7 +624,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
           { type: 'response.completed', response: { id: 'resp_2', output: [second] } },
         ])]);
 
-        expect(payloads).toEqual(joined);
+        expect(payloads).toEqual(joinItems(...visible, second));
         expect(readThroughAdapter(text, '/v1/responses')).toEqual({ answer: 'Let me check.Final answer', outcome: 'completed' });
       });
 
@@ -969,6 +973,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     it.each([
       ...cases.map(format => ({ ...format, body: rateLimit, kind: 'JSON', code: 'rate_limit_exceeded' })),
       { ...cases[0], body: '<html>\n\n<h1>502 org-seller</h1>\n\n</html>', kind: 'HTML', code: 'api_error' },
+      { ...cases[0], body: 'Error: 502 org-seller', kind: 'text', code: 'api_error' },
     ])('ends the stream with an error when a $kind error for $path comes $way', async ({ path, first, body, way, code }) => {
       const { text, doneCount } = await runLoop(plainAfterStream(first, body, way), { path });
 
@@ -1092,10 +1097,8 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       CHAT_DONE,
     ].join('');
     const anthropicRound = (args: string, stopReason: string) => [
-      ITER1_SSE.slice(0, ITER1_SSE.indexOf(knowledgeCallSse(1)[0])),
-      sse({ type: 'content_block_start', index: 1, content_block: { ...KNOWLEDGE_CALL, input: {} } }),
-      sse({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: args } }),
-      sse({ type: 'content_block_stop', index: 1 }),
+      ...ITER1_PREFIX,
+      ...knowledgeCallSse(1, args),
       sse({ type: 'message_delta', delta: { stop_reason: stopReason } }),
       sse({ type: 'message_stop' }),
     ].join('');
@@ -1159,6 +1162,9 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     }).concat({
       path: '/v1/responses', why: 'only announces the call',
       stream: responsesRound(JSON.stringify(KNOWLEDGE_INPUT), 'completed').replaceAll('output_item.done', 'output_item.added').split('event: response.completed')[0],
+    }, {
+      path: '/v1/messages', why: 'finishes but leaves the call open',
+      stream: anthropicRound(JSON.stringify(KNOWLEDGE_INPUT), 'tool_use').replace(sse({ type: 'content_block_stop', index: 1 }), ''),
     }))('does not run a whole call when the $path stream $why', async ({ path, stream }) => {
       const { text, returned, doneCount, toolCalls, requestCount } = await runCounted([stream, stream], path);
 
@@ -1263,6 +1269,16 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     );
 
     expect(buyer.received).toBe(ITER2_SSE);
+  });
+
+  it.each([
+    { place: 'before the known fields of the first event', stream: `x-trace: 1\n${ITER2_SSE}` },
+    { place: 'in a first event of its own', stream: `x-trace: 1\n\n${ITER2_SSE}` },
+    { place: 'at the start of an only event that breaks off', stream: 'x-trace: 1\nevent: message_start\ndata: {"type"' },
+  ])('forwards the whole stream when an unknown field comes $place', async ({ stream }) => {
+    const { text } = await runLoop(streamFake([stream], [[]]));
+
+    expect(text).toBe(stream);
   });
 
   it('forwards the real message_start after one that carries no data', async () => {

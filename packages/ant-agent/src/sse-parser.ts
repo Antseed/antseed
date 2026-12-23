@@ -211,6 +211,13 @@ function setToolInput(builder: Record<string, unknown>): void {
   delete builder.input_json;
 }
 
+/** What a stream says about its own end. */
+interface StreamEnd {
+  ending?: ReturnType<typeof readEnding>;
+  /** Whether an Anthropic tool call never got its stop event, even if the message did. */
+  hasOpenCall?: boolean;
+}
+
 /**
  * Parse Anthropic SSE format into a non-streaming response object.
  *
@@ -218,7 +225,7 @@ function setToolInput(builder: Record<string, unknown>): void {
  *   event: content_block_start / content_block_delta / content_block_stop
  *   event: message_delta / message_stop
  */
-function parseAnthropicSSE(events: Iterable<DecodedSseEvent>): Record<string, unknown> {
+function parseAnthropicSSE(events: Iterable<DecodedSseEvent>, stream: StreamEnd): Record<string, unknown> {
   let id = '';
   let model = '';
   let stopReason = '';
@@ -278,6 +285,7 @@ function parseAnthropicSSE(events: Iterable<DecodedSseEvent>): Record<string, un
 
   // Keep the blocks that never got their stop event: one may be a call for the buyer.
   for (const [idx, builder] of blockBuilders) {
+    if (builder.type === 'tool_use') stream.hasOpenCall = true;
     setToolInput(builder);
     contentBlocks[idx] = builder;
   }
@@ -379,7 +387,7 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>): Record<stri
 /** A streamed response in its non-streaming form. */
 export interface ParsedResponse {
   response: Record<string, unknown>;
-  /** Whether the stream said that the response finished. A plain JSON body is always whole. */
+  /** Whether the stream finished the response, with no tool call left open. A plain JSON body is always whole. */
   isComplete: boolean;
 }
 
@@ -401,7 +409,7 @@ export function parseSSEResponse(sseBytes: Uint8Array, format: RequestFormat): P
     }
   }
 
-  const stream: { ending?: ReturnType<typeof readEnding> } = {};
+  const stream: StreamEnd = {};
   function* readEvents(): IterableIterator<DecodedSseEvent> {
     for (const raw of text.split(/\n{2,}/)) {
       const event = decodeSseEvent(raw, format);
@@ -410,7 +418,8 @@ export function parseSSEResponse(sseBytes: Uint8Array, format: RequestFormat): P
     }
   }
   const parse = { openai: parseOpenAISSE, 'openai-responses': parseOpenAIResponsesSSE, anthropic: parseAnthropicSSE }[format];
-  return { response: parse(readEvents()), isComplete: stream.ending === 'finished' };
+  const response = parse(readEvents(), stream);
+  return { response, isComplete: stream.ending === 'finished' && !stream.hasOpenCall };
 }
 
 /** The events that stream one block of a whole Anthropic message. */

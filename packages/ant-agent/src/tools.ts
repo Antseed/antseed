@@ -189,7 +189,7 @@ export function parseToolArguments(args: unknown): Record<string, unknown> | und
 
 /**
  * Inspect an LLM response body and determine what the agent loop should do. `isComplete` is
- * false for a stream that broke off, which may hold calls that look whole but are not.
+ * false for a stream that broke off or left a call open, whose calls may look whole but are not.
  *
  * The loop goes on only if it can answer every call of the round: a call for the buyer,
  * or one whose arguments are malformed, would be sent back without a result.

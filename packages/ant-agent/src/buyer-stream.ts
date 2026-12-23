@@ -79,9 +79,21 @@ function createSseEventBuffer(): { push: (data: Uint8Array) => string[]; flush: 
 /** The events that open a response, each sent to the buyer once however many rounds run. */
 const START_TYPES = new Set(['message_start', 'response.created', 'response.queued', 'response.in_progress']);
 
-/** The first line of an event that says something: neither blank nor a comment. */
-const FIRST_LINE = /^[ \t]*[^:\s].*/m;
-const SSE_FIELD = /^(?:data|event|id|retry)\b/;
+/** A line that says something: neither blank nor a comment. */
+const CONTENT_LINE = /^[ \t]*[^:\s]/m;
+const SSE_FIELD = /^(?:data|event|id|retry)(?=:|$)/m;
+const JSON_OR_HTML_START = /^\s*[{[<]/;
+
+/**
+ * Whether an answer is a plain body rather than an SSE stream, or undefined while its events
+ * do not tell. An event may hold fields that SSE does not know, which clients skip. So other
+ * text counts as a plain body only if no blank line ends it.
+ */
+function detectPlainBody(raw: string): boolean | undefined {
+  if (JSON_OR_HTML_START.test(raw)) return true;
+  if (SSE_FIELD.test(raw)) return false;
+  return CONTENT_LINE.test(raw) && !SSE_EVENT_DELIMITER.test(raw) ? true : undefined;
+}
 
 /** The events that stream the text of an item's content part. */
 const TEXT_DELTA = /^response\.(?:output_text|refusal|reasoning_text)\.delta$/;
@@ -166,12 +178,18 @@ export function createBuyerStreamForwarder(
       }
     };
 
-    /** The items in the output of a whole response, each with its upstream index. */
+    /**
+     * The items in the output of a whole response, each with its upstream index. The output may
+     * also hold items that were never streamed, which move the others to later places. Such an
+     * item stands for its own index if its place is that of another one in the list.
+     */
     const listOutput = (payload: Record<string, unknown>): [index: unknown, item: OutputItem][] => {
       const { output } = unwrapResponsesEnvelope(payload);
       if (!Array.isArray(output)) return [];
-      return (output as (OutputItem | null)[]).flatMap((item, position) =>
-        (item ? [[upstreamIndexById.get(item.id) ?? position, item]] : []));
+      const items = output as (OutputItem | null)[];
+      const streamedIndexes = new Set(items.map(item => upstreamIndexById.get(item?.id)));
+      return items.flatMap((item, position) =>
+        (item ? [[upstreamIndexById.get(item.id) ?? (streamedIndexes.has(position) ? item : position), item]] : []));
     };
 
     /** Note the tool calls that an event starts, or holds in a whole response. */
@@ -205,11 +223,16 @@ export function createBuyerStreamForwarder(
     ): string | undefined => {
       if (!payload || !chat?.choice) return raw;
       const { choice, toolCalls } = chat;
-      const calls = toolCalls.map(call => ({ ...call, index: buyerIndex(call.index) }));
-      if (finishReason === choice.finish_reason && calls.every((call, i) => call.index === toolCalls[i]!.index)) return raw;
+      let changed = finishReason !== choice.finish_reason;
+      const visibleCalls: typeof toolCalls = [];
+      for (const call of toolCalls) {
+        const index = buyerIndex(call.index);
+        if (index !== call.index) changed = true;
+        if (index !== undefined) visibleCalls.push({ ...call, index });
+      }
+      if (!changed) return raw;
 
       const { tool_calls: _toolCalls, ...delta } = choice.delta ?? {};
-      const visibleCalls = calls.filter(call => call.index !== undefined);
       if (visibleCalls.length > 0) delta.tool_calls = visibleCalls;
       else if (Object.keys(delta).length === 0 && !finishReason) return undefined;
       const [, ...otherChoices] = payload.choices as unknown[];
@@ -338,8 +361,7 @@ export function createBuyerStreamForwarder(
     /** Forward one event, or the whole of a plain body, which has no blank lines if it is JSON. */
     const forward = (raw: string): void => {
       if (isPlainBody) return;
-      const firstLine = FIRST_LINE.exec(raw)?.[0];
-      if (firstLine) isPlainBody ??= !SSE_FIELD.test(firstLine);
+      isPlainBody ??= detectPlainBody(raw);
       if (isPlainBody) plainBodyToSseEvents(raw, format).forEach(forwardEvent);
       else forwardEvent(raw);
     };

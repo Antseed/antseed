@@ -14,7 +14,7 @@
 | The agent's prompt comes first. The buyer's system prompt follows, wrapped as client context. | `src/system-prompt.test.ts` |
 | A response mixing internal and buyer tool calls ends the loop and the internal call is not run, because a re-prompt would leave the buyer's call without a result. | `src/provider.test.ts`, `src/tools.test.ts`, `src/agent-loop.test.ts` |
 | A round that was cut short, or that has a call with malformed arguments, also ends the loop and runs no tool. Empty arguments of a finished response count as `{}`. | `src/tools.test.ts`, `src/agent-loop.test.ts` |
-| A stream runs tools only after it said that it finished, and not after an error event: `finish_reason` or `[DONE]` (some Chat Completions providers send only that), Anthropic's `stop_reason` or `message_stop`, a Responses end event. `packages/api-adapter` reads the same signals. The relay resolves a broken stream like a whole one, so valid arguments prove nothing. | `src/agent-loop.test.ts` |
+| A stream runs tools only after it said that it finished, and not after an error event: `finish_reason` or `[DONE]` (some Chat Completions providers send only that), Anthropic's `stop_reason` or `message_stop`, a Responses end event. `packages/api-adapter` reads the same signals. The relay resolves a broken stream like a whole one, so valid arguments prove nothing. An Anthropic round whose `tool_use` block never got its `content_block_stop` runs none either. | `src/agent-loop.test.ts` |
 | The buyer reads all streamed rounds as one response: indexes go on, a Responses stream keeps one ID and ends with the output of every round, and a stored one ends with the ID of the last round. Responses text that upstream sent only with a finished item or response goes out as text events, as `packages/api-adapter` skips it once any text was streamed. | `src/agent-loop.test.ts` |
 | Once an SSE stream is open, a plain JSON answer goes out as the events of its format, and any other body as an `error` event with the upstream's type and code but not its message. Before that, the whole response is returned. | `src/agent-loop.test.ts` |
 | Discovery metadata is forwarded one field at a time, so a new `Provider` field needs its own line in `provider.ts`. | `src/provider.test.ts` |
@@ -34,7 +34,7 @@
 
 - Discovery fields were dropped twice (`serviceCapabilities`, `serviceUnitBillingModels`), so agent sellers announced no capabilities or unit billing. Forward every new `Provider` field.
 - After `maxIterations` both loops make one more call with the `antseed_*` tools still in the body. Calls in it are hidden and not run, so the answer can be empty.
-- If `handleRequestStream` throws before the round sent any data, the loop falls back to `inner.handleRequest`, whose tool calls are not run. After that the error is rethrown, and the node ends the buyer's stream with it.
+- If `handleRequestStream` throws in an ordinary tool round before that round sent any data, the loop retries once without streaming, through `inner.handleRequest`, and does not run the tool calls of that answer. An error after data, or in the final call after `maxIterations`, is rethrown without a retry, and the node ends the buyer's stream with it.
 - In OpenAI format the system `content` is assumed to be a string; a content-parts array becomes `[object Object]`.
 - Manifest tools run seller-supplied code in the seller process via `import()`.
 
