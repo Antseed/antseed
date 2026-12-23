@@ -2289,6 +2289,43 @@ describe('SellerRequestHandler payment pricing selection', () => {
     });
   });
 
+  it.each([
+    ['free service', 0],
+    ['priced service with a free allowance', 1],
+  ])('uses up no free request on a %s when shutdown begins during the stake lookup', async (_what, price) => {
+    const provider = makeProvider(price, price, { name: 'tier', services: ['k3'] });
+    provider.handleRequest = vi.fn();
+    let release!: (standing: null) => void;
+    const resolveStanding = vi.fn(() => new Promise<null>((resolve) => { release = resolve; }));
+    const screen = vi.fn(serveAll);
+    const consume = vi.fn(() => ({ allowed: true, buyerAddress: '0xb' }));
+    const handler = makeSellerRequestHandler({
+      providers: [provider],
+      sellerPaymentManager: makeSpmMock({ hasSession: () => false, getChannelByPeer: () => undefined }),
+      sellerFreeTierLimiter: { appliesTo: (_service: string, options?: { paid?: boolean }) => (options?.paid === true) === price > 0, screen, consume, resolveStanding } as any,
+      sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false,
+    });
+    const frames: Uint8Array[] = [];
+    const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+    const served = mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+      requestId: 'free-1', method: 'POST', path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'k3' })),
+    }) });
+    await vi.waitFor(() => expect(resolveStanding).toHaveBeenCalledOnce());
+    const draining = handler.drain(1_000);
+    release(null);
+    expect(await draining).toBe(true);
+    await served;
+
+    expect(screen).not.toHaveBeenCalled();
+    expect(consume).not.toHaveBeenCalled();
+    expect(provider.handleRequest).not.toHaveBeenCalled();
+    expect(frames).toHaveLength(1);
+    const response = decodeHttpResponse(decodeFrame(frames[0]!)!.message.payload);
+    expect(response.statusCode).toBe(503);
+    expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('seller_shutting_down');
+  });
+
   it('skips the first-time buyer 402 when the requested service has a free override on a paid provider', async () => {
     const provider = makeProvider(10, 20, {
       name: 'mixed-tier',

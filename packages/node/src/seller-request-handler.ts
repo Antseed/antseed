@@ -18,9 +18,10 @@ import type { BuyerUsageReservation, SellerBuyerLimiter } from './payments/selle
 import { FREE_TIER_SERVED_COVERED, FREE_TIER_SERVED_HEADER, powerToAntsEpochs } from './payments/free-tier-program.js';
 import { FREE_TIER_DELEGATIONS_HEADER } from './payments/free-tier-delegation.js';
 
-/** A free request screening refused, or one the free tier counted. */
+/** A free request screening refused, one shutdown refused before it was counted, or one the free tier counted. */
 type FreeTierOutcome =
   | { kind: 'refused'; refusal: FreeTierScreenRefusal }
+  | { kind: 'shutting-down' }
   | { kind: 'counted'; decision: FreeTierDecision };
 
 function describeFreeTierScreenRefusal(refusal: FreeTierScreenRefusal): string {
@@ -671,6 +672,10 @@ export class SellerRequestHandler {
           const outcome = await this._screenAndConsumeFreeTier(freeTierLimiter, {
             buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, remoteAddress: conn.remoteAddress, paid: true,
           });
+          if (outcome.kind === 'shutting-down') {
+            this._refuseForShutdown(mux, request.requestId);
+            return;
+          }
           if (outcome.kind === 'refused') {
             // A request screening refuses is paid as usual and leaves the allowance untouched.
             debugLog(`[SellerHandler] Free allowance does not cover ${freeTierService} for ${buyerPeerId.slice(0, 12)}...: screened out`);
@@ -709,6 +714,10 @@ export class SellerRequestHandler {
               },
             })),
           });
+          return;
+        }
+        if (outcome.kind === 'shutting-down') {
+          this._refuseForShutdown(mux, request.requestId);
           return;
         }
         if (outcome.kind === 'refused') {
@@ -1204,9 +1213,11 @@ export class SellerRequestHandler {
       // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
       let providerAnswered = false;
       let deliveryReported = false;
+      let answerEndSent = false;
       const reportDelivery = (endSent: boolean): void => {
         if (!providerAnswered || deliveryReported) return;
         deliveryReported = true;
+        answerEndSent = endSent;
         this._reportDelivery(provider, request, mux, endSent);
       };
       // Hold the channel open for the whole billable span — provider call,
@@ -1564,7 +1575,10 @@ export class SellerRequestHandler {
         }
 
         if (isVideoRetrieve && responseForAuth) {
-          this._chargeDeliveredVideo(videoRoute, responseForAuth, buyerPeerId, paymentMux, request.requestId);
+          // A stop may close the connection before the end has left: the charge then stays pending for a later download.
+          if (!this._draining || (answerEndSent && await mux.whenFlushed() && !this._aborted)) {
+            this._chargeDeliveredVideo(videoRoute, responseForAuth, buyerPeerId, paymentMux, request.requestId);
+          }
           this._closeFailedVideoJob(videoRoute, responseForAuth, buyerPeerId);
         }
 
@@ -1597,6 +1611,9 @@ export class SellerRequestHandler {
     };
     mux.onProxyRequest(async (request: SerializedHttpRequest) => {
       if (this._draining) {
+        // The buyer takes this 503 as the end of a channel it opened for the request. One already claimed is a running job's.
+        const oneOff = this._deps.sellerPaymentManager?.getOneOffChannelForRequest(buyerPeerId, request.requestId);
+        if (oneOff?.requestCount === 0) this._closeOneOffBestEffort(oneOff.sessionId, 'seller shutting down');
         this._refuseForShutdown(mux, request.requestId);
         return;
       }
@@ -1869,6 +1886,8 @@ export class SellerRequestHandler {
     const { buyerPeerId, service } = input;
     // No header means the buyer has no codes any more: '' forgets the remembered ones.
     const standing = await limiter.resolveStanding(buyerPeerId, input.delegationsHeader ?? '');
+    // Refused before it is counted: a request that is not served uses up no allowance.
+    if (this._draining) return { kind: 'shutting-down' };
     // Token estimation and parsing happen only when a check needs them.
     const screen = limiter.screen({
       buyerPeerId,

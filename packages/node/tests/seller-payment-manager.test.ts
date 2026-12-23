@@ -3260,6 +3260,27 @@ describe('SellerPaymentManager', () => {
       expect(store.getChannel(channelId)?.authMax).toBe('800000');
     });
 
+    it('gives a stop a bounded wait for the close of an unused channel, but none for a paid one', async () => {
+      const [unused, paid] = [makeChannelId(1), makeChannelId(2)];
+      for (const n of [1, 2]) await openUnusedChannel(buyerIdentity, n);
+      manager.claimOneOffChannel(paid);
+      manager.markOneOffCreateAccepted(paid);
+      manager.recordSpend(paid, 800_000n);
+      const mine = new Map<string, () => void>();
+      vi.mocked(manager.channelsClient.close).mockImplementation((_signer, channelId) => new Promise((resolve) => { mine.set(channelId, () => resolve('0xclose')); }));
+      void manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, paid, { cumulativeAmount: 800_000n }), mux);
+      void manager.closeOneOffChannel(unused, 'seller shutting down');
+      await vi.waitFor(() => expect(mine.size).toBe(2));
+
+      expect(await manager.waitForUnusedOneOffCloses(20)).toBe(false);
+      const waiting = manager.waitForUnusedOneOffCloses(1_000);
+      mine.get(unused)!();
+      expect(await waiting).toBe(true);
+      // Recorded by then: the store may close now.
+      expect(store.getChannel(unused)).toMatchObject({ status: 'settled', settledAmount: '0' });
+      expect(store.getChannel(paid)?.status).toBe('active');
+    });
+
     it('does not count a reserve that fails: nothing was opened or paid for', async () => {
       vi.mocked(manager.channelsClient.reserve).mockRejectedValue(new Error('execution reverted: InsufficientBalance'));
 

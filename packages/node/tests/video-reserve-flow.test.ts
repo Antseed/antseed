@@ -22,7 +22,7 @@ import { toPeerId, type PeerInfo } from '../src/types/peer.js';
 import type { Identity } from '../src/p2p/identity.js';
 import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
-import type { SerializedHttpRequest, SerializedHttpResponseChunk } from '../src/types/http.js';
+import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '../src/types/http.js';
 import type { NeedAuthPayload, SpendingAuthPayload } from '../src/types/protocol.js';
 
 
@@ -690,6 +690,123 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(sendChunk).not.toHaveBeenCalled();
     expect(sendError).not.toHaveBeenCalled();
     expect(h.seller.getCumulativeSpend(channelId)).toBeLessThan(VIDEO_PRICE);
+  });
+
+  it.each(['cheap', 'flat'] as const)('releases the whole reserve of a %s video whose create the shutdown refuses', async (videoPricing) => {
+    // Another request keeps the drain, and so the connection, open.
+    let finishChat!: () => void;
+    const streamChat = vi.fn(heldChat(1_000, new Promise<void>((resolve) => { finishChat = resolve; }), ['chat-2']));
+    const h = setup({ videoPricing, streamChat });
+    await openChannelWithChat(h);
+    const answered = h.send(h.chatRequest('chat-2'), { onResponseStart() {}, onResponseChunk() {} });
+    await vi.waitFor(() => expect(streamChat.mock.calls.at(-1)?.[0].requestId).toBe('chat-2'));
+
+    // 402, then the buyer's reserve is on its way to the chain when the stop begins.
+    const land = h.reserve.getMockImplementation()!;
+    let mine!: () => void;
+    const mined = new Promise<void>((resolve) => { mine = resolve; });
+    h.reserve.mockImplementationOnce(async (...args: unknown[]) => { await mined; return land(...args); });
+    const create = h.send(h.videoRequest('video-1'));
+    await vi.waitFor(() => expect(h.reserve).toHaveBeenCalledTimes(2));
+    h.seller.beginDrain();
+    const draining = h.sellerHandler.drain(10_000);
+    // It lands, the seller's AuthAck reaches the buyer and the buyer sends the create again.
+    mine();
+    const refused = await create;
+    expect(refused.statusCode).toBe(503);
+    expect(Buffer.from(refused.body).toString()).toContain('seller_shutting_down');
+
+    const { channelId } = onlyOneOff(h);
+    await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 }));
+    expect(h.providerCreates).toHaveLength(0);
+    finishChat();
+    expect(await draining).toBe(true);
+    await answered;
+  });
+
+  it('keeps the channel of a running video job when the shutdown refuses the same create sent again', async () => {
+    const h = setup({ holdCreates: true });
+    await openChannelWithChat(h);
+    const create = h.send(h.videoRequest('video-1'));
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    const { channelId } = onlyOneOff(h);
+    h.seller.beginDrain();
+    const draining = h.sellerHandler.drain(10_000);
+
+    const refused: SerializedHttpResponse[] = [];
+    const sendResponse = ProxyMux.prototype.sendProxyResponse;
+    // Kept from the buyer, which would take it for the answer to its running create.
+    const responses = vi.spyOn(ProxyMux.prototype, 'sendProxyResponse').mockImplementationOnce((response) => { refused.push(response); return true; });
+    new ProxyMux(h.buyerConn).sendProxyRequest(h.videoRequest('video-1'), () => {}, () => {});
+    await vi.waitFor(() => expect(refused.map((response) => response.statusCode)).toEqual([503]));
+    responses.mockImplementation(sendResponse);
+    expect(h.close).not.toHaveBeenCalled();
+
+    h.releaseCreate();
+    expect((await create).statusCode).toBe(200);
+    expect(await draining).toBe(true);
+    expect(h.close).not.toHaveBeenCalled();
+    expect(h.seller.isOneOffChannel(channelId)).toBe(true);
+  });
+
+  it.each([
+    ['cannot be sent', false],
+    ['is still in the send buffer at the deadline', true],
+  ])('leaves a video unpaid for a later download when its end %s during a shutdown', async (_what, endSent) => {
+    const h = setup();
+    await openChannelWithChat(h);
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+    const spent = h.seller.getCumulativeSpend(channelId);
+
+    // The last acknowledgement arrives once the drain has begun; the end then never leaves this machine.
+    let acknowledge!: () => void;
+    const acknowledged = new Promise<void>((resolve) => { acknowledge = resolve; });
+    const held = vi.spyOn(ProxyMux.prototype, 'drainDownload').mockImplementation(() => acknowledged);
+    const sendEnd = vi.spyOn(ProxyMux.prototype, 'sendProxyChunk').mockReturnValue(endSent);
+    let connectionClosed!: (flushed: boolean) => void;
+    const flushed = vi.spyOn(ProxyMux.prototype, 'whenFlushed').mockImplementation(() => new Promise((resolve) => { connectionClosed = resolve; }));
+    void h.send(h.retrieveRequest('retrieve-1', 'job-1')).catch(() => {});
+    await vi.waitFor(() => expect(held).toHaveBeenCalled());
+    const draining = h.sellerHandler.drain(100);
+    acknowledge();
+    await vi.waitFor(() => expect(sendEnd).toHaveBeenCalledOnce());
+    expect(await draining).toBe(!endSent);
+    if (endSent) connectionClosed(false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(h.seller.getCumulativeSpend(channelId)).toBe(spent);
+    for (const spy of [held, sendEnd, flushed]) spy.mockRestore();
+
+    // The seller is back: the next full download is charged, once.
+    Object.assign(h.sellerHandler, { _draining: false, _aborted: false });
+    expect((await h.send(h.retrieveRequest('retrieve-2', 'job-1'))).statusCode).toBe(200);
+    await h.settle();
+    expect(h.close).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls[0]!.slice(1, 3)).toEqual([channelId, VIDEO_PRICE]);
+  });
+
+  it('charges a video during a shutdown once its end has left, before the drain is over', async () => {
+    const h = setup();
+    await openChannelWithChat(h);
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+    let left!: (flushed: boolean) => void;
+    const flushed = vi.spyOn(ProxyMux.prototype, 'whenFlushed').mockImplementation(() => new Promise((resolve) => { left = resolve; }));
+    const drainDownload = ProxyMux.prototype.drainDownload;
+    let draining!: Promise<boolean>;
+    vi.spyOn(ProxyMux.prototype, 'drainDownload').mockImplementation(function (this: ProxyMux, requestId) {
+      draining ??= h.sellerHandler.drain(10_000);
+      return drainDownload.call(this, requestId);
+    });
+    const delivered = h.send(h.retrieveRequest('retrieve-1', 'job-1'));
+    await vi.waitFor(() => expect(flushed).toHaveBeenCalled());
+    expect(h.seller.getCumulativeSpend(channelId)).toBeLessThan(VIDEO_PRICE);
+    left(true);
+    expect(await draining).toBe(true);
+    expect(h.seller.getCumulativeSpend(channelId)).toBe(VIDEO_PRICE);
+    expect((await delivered).statusCode).toBe(200);
   });
 
   it('records a delivery whose request billing other requests evicted while it streamed', async () => {

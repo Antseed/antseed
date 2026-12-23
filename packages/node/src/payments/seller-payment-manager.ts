@@ -422,6 +422,8 @@ export class SellerPaymentManager {
    * a duplicate transaction.
    */
   private readonly _closingChannels = new Map<string, Promise<CloseResult>>();
+  /** Running closes of one-off channels that earned nothing, until they are recorded. */
+  private readonly _unusedOneOffCloses = new Set<Promise<boolean>>();
 
   /**
    * buyerPeerId -> number of billable requests currently being served.
@@ -1624,7 +1626,18 @@ export class SellerPaymentManager {
    * reserve to the buyer. Used once the request is paid, and when it failed
    * or was abandoned.
    */
-  async closeOneOffChannel(channelId: string, reason: string): Promise<boolean> {
+  closeOneOffChannel(channelId: string, reason: string): Promise<boolean> {
+    const unused = this.getCumulativeSpend(channelId) === 0n && this.getAcceptedCumulative(channelId) === 0n;
+    const closing = this._closeOneOffChannel(channelId, reason);
+    if (unused) {
+      this._unusedOneOffCloses.add(closing);
+      const done = (): void => { this._unusedOneOffCloses.delete(closing); };
+      closing.then(done, done);
+    }
+    return closing;
+  }
+
+  private async _closeOneOffChannel(channelId: string, reason: string): Promise<boolean> {
     // A topUp() still mining is waited for, so the close never races it.
     const toppingUp = this._heldOneOffTopUps.get(channelId)?.toppingUp;
     if (toppingUp) await toppingUp.catch(() => false);
@@ -2306,6 +2319,16 @@ export class SellerPaymentManager {
       [...this._topUpsRunning.keys()].map((channelId) => this.waitForTopUp(channelId, Math.max(0, deadline - Date.now()))),
     );
     return results.every(Boolean);
+  }
+
+  /**
+   * For shutdown, before the channel store closes: resolves once the one-off
+   * channels being closed at zero are closed, or after `timeoutMs`. The buyer
+   * got nothing for those and counts them as ended. Closes that pay this seller
+   * are not waited for.
+   */
+  async waitForUnusedOneOffCloses(timeoutMs: number): Promise<boolean> {
+    return withTimeout(Promise.allSettled(this._unusedOneOffCloses).then(() => true), timeoutMs, 'not in time').catch(() => false);
   }
 
   private _formatError(err: unknown): string {

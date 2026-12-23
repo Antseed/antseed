@@ -32,7 +32,7 @@ function harness(paymentOverrides: Record<string, unknown> = {}, sessionTracker:
     hasSession: () => true, getChannelByPeer: () => ({ sessionId: 'channel', authMax: '1000000' }),
     getAcceptedCumulative: () => 0n, getCumulativeSpend: () => 0n, getEffectiveReserveMax: () => 1_000_000n,
     waitForPendingAuths: async () => {}, isChannelBlocked: () => false, hasClosingChannel: () => false,
-    beginBillableRequest: vi.fn(), endBillableRequest: vi.fn(), recordSpend,
+    beginBillableRequest: vi.fn(), endBillableRequest: vi.fn(), recordSpend, getOneOffChannelForRequest: () => null,
     ...paymentOverrides,
   };
   const handler = new SellerRequestHandler({
@@ -141,6 +141,7 @@ describe('seller graceful shutdown', () => {
         drainPendingPayments: async () => { events.push('payments'); },
         markConnectionsClosed: () => events.push('connections-closed'),
         waitForRunningTopUps: async () => { events.push('top-ups'); return true; },
+        waitForUnusedOneOffCloses: async () => { events.push('unused-closes'); return true; },
         stopChannelEndedCalls: async () => {},
       },
       _announcer: { stopPeriodicAnnounce: () => events.push('stop-advertising'), refreshMetadata: async () => {} },
@@ -164,24 +165,27 @@ describe('seller graceful shutdown', () => {
     // A top-up being mined still gets its wait once connections are closed.
     expect(events.indexOf('close')).toBeLessThan(events.indexOf('connections-closed'));
     expect(events.indexOf('connections-closed')).toBeLessThan(events.indexOf('top-ups'));
+    expect(events).toContain('unused-closes');
   });
 
-  it('waits for a running top-up only as long as the payment drain has not already', async () => {
+  it('waits for a running top-up and unused closes only as long as the payment drain has not already', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       for (const [drainMs, waitMs] of [[0, 5_000], [2_000, 3_000], [5_000, 0]]) {
         const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 60_000 });
         const waitForRunningTopUps = vi.fn(async () => true);
+        const waitForUnusedOneOffCloses = vi.fn(async () => true);
         Object.assign(node, {
           _started: true,
           _sellerHandler: { drain: async () => true, clearMetadataRefreshTimer: () => {} },
           _sellerPaymentManager: {
-            beginDrain: () => {}, markConnectionsClosed: () => {}, waitForRunningTopUps, stopChannelEndedCalls: async () => {},
+            beginDrain: () => {}, markConnectionsClosed: () => {}, waitForRunningTopUps, waitForUnusedOneOffCloses, stopChannelEndedCalls: async () => {},
             drainPendingPayments: async () => { vi.setSystemTime(Date.now() + drainMs!); },
           },
         });
         await node.stop();
         expect(waitForRunningTopUps).toHaveBeenCalledWith(waitMs);
+        expect(waitForUnusedOneOffCloses).toHaveBeenCalledWith(waitMs);
       }
     } finally {
       vi.useRealTimers();

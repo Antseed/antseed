@@ -1108,10 +1108,14 @@ export class AntseedNode extends EventEmitter {
     }
     this._sellerPaymentManager?.markConnectionsClosed();
 
-    // A top-up being mined lifts the ceiling over work already served: give
-    // it a moment to land now that no new work can arrive.
+    // A top-up being mined lifts the ceiling over work already served, and the
+    // close of an unused one-off channel frees its buyer's money: give both
+    // a moment to land now that no new work can arrive.
     if (this._sellerPaymentManager) {
-      await this._sellerPaymentManager.waitForRunningTopUps(topUpWaitMs);
+      await Promise.all([
+        this._sellerPaymentManager.waitForRunningTopUps(topUpWaitMs),
+        this._sellerPaymentManager.waitForUnusedOneOffCloses(topUpWaitMs),
+      ]);
       // A channel-ended call still running would write to the channel store closed below.
       await this._sellerPaymentManager.stopChannelEndedCalls(SELLER_STOP_CHANNEL_ENDED_WAIT_MS);
     }
