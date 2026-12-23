@@ -29,6 +29,7 @@ import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
+import { streamFailed } from './estimated-usage.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
@@ -459,7 +460,10 @@ export class BuyerRequestHandler {
     // The answer is billed at the route the request was priced on, not at the session's pricing, which may hold
     // another rate: also after its channel was replaced for a retry, and however long it runs.
     const billing = billingRoute && !videoRoute ? bpm?.getRequestBilling(req.requestId) : undefined;
-    const keepBilling = (): void => { if (billing) bpm?.keepRequestBilling(req.requestId, billing); };
+    // An answer that owes nothing leaves no price behind for a retry with another seller.
+    const keepBilling = (answer?: SerializedHttpResponse): void => {
+      if (billing && (!answer || (answer.statusCode < 400 && !isCoveredByFreeAllowance(answer)))) bpm?.keepRequestBilling(req.requestId, billing);
+    };
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       keepBilling();
@@ -507,8 +511,6 @@ export class BuyerRequestHandler {
       const beginSettlement = (): boolean => {
         if (settled) return false;
         settled = true;
-        // Before the seller's bill, which follows the answer's last frame.
-        keepBilling();
         if (activeTimeout) clearTimeout(activeTimeout);
         cleanupAbortListener();
         cleanupConnectionListener();
@@ -540,6 +542,7 @@ export class BuyerRequestHandler {
               ? stream.buffer.takeUint8Array(stream.start.statusCode < 400 && !stream.sealed ? stream.start.body : undefined)
               : new Uint8Array(0),
           };
+          keepBilling(partial);
           if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
         }
         releaseBuffers();
@@ -912,8 +915,10 @@ export class BuyerRequestHandler {
           // for it is the next frame, travels on another mux, and is judged
           // against this. A 402 the buyer retries leaves nothing to charge.
           if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-            // A live stream's answer leaves out its opening frame, which the seller bills too. A worker's is priced as opened.
-            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService);
+            keepBilling(answer);
+            // A live answer lacks its opening frame, billed too unless the stream failed. A worker's is priced as opened.
+            const whole = !session && wireResponse && !streamFailed(wireResponse.body) ? wireResponse : answer;
+            this._estimatePaidCost(negotiator, peer, plainReq, whole, requestedService);
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.

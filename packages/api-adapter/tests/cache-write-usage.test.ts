@@ -149,14 +149,11 @@ describe('cache counts of a translated answer', () => {
     expect(tally.usage).toEqual({ inputTokens: 190, outputTokens: 10, freshInputTokens: 140, cachedInputTokens: 50, cacheWriteInputTokens: 40 });
   });
 
-  it('keeps cache writes only a Responses event in between names, and the output an input-only Chat report leaves out', () => {
+  it('keeps cache writes only a Responses event in between names', () => {
     const [created, ...rest] = responsesStream({}, { input_tokens: 100, output_tokens: 7 }).split('\n\n');
     const between = event('response.in_progress', { response: { usage: { input_tokens: 100, input_tokens_details: { cache_write_tokens: 30 } } } });
     expect(extractUsage({ usage: clientUsage(translateStream(RESPONSES, CHAT, `${created}\n\n${between}${rest.join('\n\n')}`)) }))
       .toMatchObject({ inputTokens: 100, outputTokens: 7, cacheWriteInputTokens: 30 });
-    const chatOnly = chatStream({ completion_tokens: 40, completion_tokens_details: { reasoning_tokens: 30 } }, { prompt_tokens: 100, prompt_tokens_details: { cache_write_tokens: 30 } });
-    expect(clientUsage(translateStream(CHAT, RESPONSES, chatOnly)))
-      .toMatchObject({ input_tokens: 100, output_tokens: 40, input_tokens_details: { cache_write_tokens: 30 }, output_tokens_details: { reasoning_tokens: 30 } });
   });
 
   it('shows a client the cache hits a stream ends with, also when its last prompt count is 0', () => {

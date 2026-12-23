@@ -1217,10 +1217,7 @@ export function createChatStreamParser(
 
         if (p.usage && typeof p.usage === 'object') {
           tally.add(p);
-          const { outputTokens, reasoningTokens } = usage;
-          const last = extractReportedUsage(p, 'openai-chat-completions');
-          // A report of the input alone leaves the output, and its reasoning, as reported before.
-          usage = withBilledInput(last.outputTokens > 0 ? last : { ...last, outputTokens, ...(reasoningTokens !== undefined ? { reasoningTokens } : {}) }, tally);
+          usage = withBilledInput(extractReportedUsage(p, 'openai-chat-completions'), tally);
         }
 
         // Once the first finish reason arrives, only trailing usage and [DONE] still matter.

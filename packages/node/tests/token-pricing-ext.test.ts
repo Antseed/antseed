@@ -292,16 +292,16 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     for (let i = 0; i < count; i += 1) buyer.trackRequestBillingContext(`other-${others++}`, { sellerPeerId: 'other', provider: 'p', service: 'other', serviceApiProtocol: 'anthropic-messages' } as never);
   }
 
-  /** Sends one paid request through the real buyer handler, answered by `answer`, and lets the buyer judge the seller's bill for it. */
-  async function buy(pricing: ServiceTokenPricing, served: Awaited<ReturnType<typeof serve>>, answer: (attempt: number, respond: (response: object, metadata: object) => void, chunk: (chunk: object) => unknown) => unknown, live = false): Promise<bigint[]> {
-    const prices = { defaults: FLAT, services: { [SERVICE]: pricing } };
+  type Answer = (attempt: number, respond: (response: object, metadata: object) => void, chunk: (chunk: object) => unknown) => unknown;
+  /** The real buyer handler and negotiator over this test's manager, each attempt answered by `answer`. */
+  function buying(answer: Answer, services?: Record<string, ServiceTokenPricing>) {
     const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
     Object.assign(negotiator as object, {
-      _bpm: buyer, _lastResponseCost: new Map(), getOrCreatePaymentMux: () => mux,
+      _bpm: buyer, _lastResponseCost: new Map(), _lockedPeers: new Set([SELLER.peerId]), _paymentWork: new Map(), getOrCreatePaymentMux: () => mux,
       // The seller's 402 names only the base prices.
       handle402: async () => {
         buyer.retireSession(SELLER.peerId, 'ghost');
-        await openChannel(FLAT, prices.services);
+        await openChannel(FLAT, services);
         return { action: 'retry' };
       },
     });
@@ -315,12 +315,20 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
         sendProxyRequest: (_sent: object, respond: (response: object, metadata: object) => void, chunk: (chunk: object) => unknown) => { void answer(attempt++, respond, chunk); },
       }) as never,
     });
+    return { handler, negotiator };
+  }
+  const messagesRequest = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' }, body: REQUEST_BODY };
+
+  /** Sends one paid request, lets the buyer judge the seller's bill for it, and signs what it still owes, as before a close. */
+  async function buy(pricing: ServiceTokenPricing, served: Awaited<ReturnType<typeof serve>>, answer: Answer, live = false): Promise<bigint[]> {
+    const prices = { defaults: FLAT, services: { [SERVICE]: pricing } };
+    const { handler, negotiator } = buying(answer, prices.services);
     const peer = { peerId: SELLER.peerId, providers: ['p'], providerPricing: { p: prices } } as unknown as PeerInfo;
-    const request = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' }, body: REQUEST_BODY };
-    const response = await handler.sendRequest(peer, request, live ? { onResponseStart: () => {}, onResponseChunk: () => {} } : undefined);
+    const response = await handler.sendRequest(peer, messagesRequest, live ? { onResponseStart: () => {}, onResponseChunk: () => {} } : undefined);
     expect(response.statusCode).toBe(200);
     startOthers(1);
     await buyer.handleNeedAuth(SELLER.peerId, { ...served.needAuth!, channelId, requestId: 'req-1' }, mux);
+    await negotiator.sendPostResponseAuthTo(SELLER.peerId, {} as never);
     return [served.spent, buyer.getVerifiedCost(SELLER.peerId), BigInt(sent.at(-1)!.cumulativeAmount)];
   }
 
@@ -352,6 +360,57 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       respond({ requestId: 'req-1', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(events[0]) }, { streamingStart: true });
       await chunk({ requestId: 'req-1', data: encoder.encode(events.slice(1).join('')), done: true });
     }, live)).toEqual([430n, 430n, 430n]);
+  });
+
+  it('owes nothing for a live stream the seller broke off after its opening frame', async () => {
+    const [opening] = anthropicStream({ input_tokens: 100_000 }, 0);
+    const p = provider(TIERED, []);
+    p.handleRequestStream = async (request, callbacks) => {
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(opening) });
+      throw new Error('upstream gone');
+    };
+    await openChannel(TIERED);
+    const paid = await serve(provider(TIERED, anthropicStream({ input_tokens: 10_000 }, 0)), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
+    expect(await buy(TIERED, paid, (_attempt, respond) => respond(paid.response, { streamingStart: false }))).toEqual([10_000n, 10_000n, 10_000n]);
+    const served = await serve(p, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
+    served.needAuth!.requiredCumulativeAmount = '10000';
+    const body = served.response.body.toString();
+    const failure = body.indexOf('event: error');
+    expect(failure).toBeGreaterThan(0);
+    // The seller bills 0, and only the 10,000 of the request before stays signed.
+    expect(await buy(TIERED, served, async (_attempt, respond, chunk) => {
+      respond({ requestId: 'req-1', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(body.slice(0, failure)) }, { streamingStart: true });
+      await chunk({ requestId: 'req-1', data: encoder.encode(body.slice(failure)), done: true });
+    }, true)).toEqual([0n, 10_000n, 10_000n]);
+  });
+
+  it('still owes the usage a live stream reported before its upstream failed', async () => {
+    const [opening, text, usage] = anthropicStream({}, 10, { input_tokens: 100 });
+    const events = [opening!, text!, usage!, 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n'];
+    await openChannel(FLAT);
+    const served = await serve(provider(FLAT, events), [], channelId);
+    expect(await buy(FLAT, served, async (_attempt, respond, chunk) => {
+      respond({ requestId: 'req-1', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(opening) }, { streamingStart: true });
+      await chunk({ requestId: 'req-1', data: encoder.encode(events.slice(1).join('')), done: true });
+    }, true)).toEqual([110n, 110n, 110n]);
+  });
+
+  it("doesn't check a seller's bill at the price of another seller whose free allowance covered a cancelled attempt", async () => {
+    const dear: ServiceTokenPricing = { inputUsdPerMillion: 4, outputUsdPerMillion: 4 };
+    await openChannel(dear);
+    const served = await serve(provider(dear, anthropicStream({ input_tokens: 100_000 }, 0)), [], channelId);
+    const abort = new AbortController();
+    const { handler } = buying((attempt, respond) => {
+      if (attempt === 1) return respond(served.response, { streamingStart: false });
+      respond({ requestId: 'req-1', statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-free-tier': 'covered' }, body: new Uint8Array(0) }, { streamingStart: true });
+      return abort.abort();
+    });
+    const cheap = { peerId: '33'.repeat(20), providers: ['p'], providerPricing: { p: { defaults: FLAT, services: { [SERVICE]: FLAT } } } } as unknown as PeerInfo;
+    await expect(handler.sendRequest(cheap, messagesRequest, undefined, { signal: abort.signal })).rejects.toThrow('aborted');
+    // Its providers aren't known yet: the bill is checked at the session's price.
+    await handler.sendRequest({ peerId: SELLER.peerId, providers: [], providerPricing: { p: { defaults: dear } } } as unknown as PeerInfo, messagesRequest);
+    await buyer.handleNeedAuth(SELLER.peerId, { ...served.needAuth!, channelId, requestId: 'req-1' }, mux);
+    expect([served.spent, buyer.getVerifiedCost(SELLER.peerId), BigInt(sent.at(-1)!.cumulativeAmount)]).toEqual([400_000n, 400_000n, 400_000n]);
   });
 
   it('sells an extended service only once its signed metadata carries the prices', async () => {
