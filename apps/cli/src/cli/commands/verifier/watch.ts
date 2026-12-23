@@ -11,6 +11,7 @@ import { RUN_TUNING_OPTIONS, auditEpochReader, chainClock, runTuningArgs, valida
 import { describeTestTiming } from '../../../verifier/test-timing.js'
 import { resolveAuditEpochWindow } from '../../../verifier/audit-epoch.js'
 import { getGlobalOptions, type GlobalOptions } from '../types.js'
+import { createVerificationSuite } from '../../payment-utils.js'
 
 /** Besides its own options, `watch` takes `run`'s tuning options (`RUN_TUNING_OPTIONS`) for every tick's run. */
 interface WatchOptions extends Pick<RunOptions,
@@ -29,20 +30,30 @@ interface WatchOptions extends Pick<RunOptions,
 
 export const DEFAULT_WATCH_INTERVAL_MINUTES = 10
 
-export type WatchStep = 'run' | 'submit'
+export type WatchStep = 'run' | 'submit' | 'tee'
 
-/** The steps of every tick: `run`, then `submit`, or only `run` with `--no-submit`. */
-export function watchSteps(options: Pick<WatchOptions, 'submit'>): readonly WatchStep[] {
-  return options.submit === false ? ['run'] : ['run', 'submit']
+/**
+ * The steps of every tick: `run`, then `submit`, or only `run` with `--no-submit`. With the optional TEE attestation
+ * module configured it ends with `tee`: unreachable sellers never delay the model audits.
+ */
+export function watchSteps(options: Pick<WatchOptions, 'submit'>, tee = false): readonly WatchStep[] {
+  if (options.submit === false) return ['run']
+  return tee ? ['run', 'submit', 'tee'] : ['run', 'submit']
 }
 
 /**
  * One `verifier` subcommand per step, in a child process of this CLI: `run` audits this auditor's
- * assigned models and the reports waiting for its confirmation, and `submit` sends whatever this
- * epoch's runs produced that is not on-chain yet.
+ * assigned models and the reports waiting for its confirmation, `submit` sends whatever this
+ * epoch's runs produced that is not on-chain yet, and `tee` is `tee attest --all`.
  */
 export function watchStepArgs(step: WatchStep, globals: Pick<GlobalOptions, 'config' | 'dataDir' | 'verbose'>, options: WatchOptions): string[] {
   const args = ['--data-dir', globals.dataDir, '--config', globals.config, ...(globals.verbose ? ['--verbose'] : []), 'verifier', step]
+  if (step === 'tee') {
+    args.push('attest', '--all')
+    if (options.keystore) args.push('--keystore', options.keystore)
+    if (options.rpcUrl) args.push('--rpc-url', options.rpcUrl)
+    return args
+  }
   if (options.skipVersionCheck) args.push('--skip-version-check')
   if (step === 'run') {
     // Run's own defaults (rounds, enrollment budget) apply to whatever watch was not given.
@@ -187,9 +198,9 @@ export function parseWatchInterval(value: string): number {
 export function registerVerifierWatchCommand(verifier: Command): void {
   const watch = verifier
     .command('watch')
-    .description('keep auditing: every interval, run this auditor\'s assigned models and the reports from other auditors waiting for its confirmation, then submit the results (unless --no-submit)')
+    .description('keep auditing: every interval, run this auditor\'s assigned models and the reports from other auditors waiting for its confirmation, then submit the results and the TEE attestations of an auditor with the TEE role (unless --no-submit)')
     .option('--interval <minutes>', 'minutes between ticks', String(DEFAULT_WATCH_INTERVAL_MINUTES))
-    .option('--once', 'run one tick (run, then submit) and exit, e.g. from cron')
+    .option('--once', 'run one tick (run, submit, then the TEE attestations) and exit, e.g. from cron')
     .option('--no-submit', 'only audit: every tick runs run and nothing is signed or submitted, so no keystore password is needed; send the results with `antseed verifier submit` before the epoch ends')
     .option('--auditor <address>', 'auditor address to assign models for (default: verifier.auditor, verifier.keystore, or the data-dir identity)')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore; the password is read from ANTSEED_KEYSTORE_PASSWORD or asked once at start')
@@ -253,7 +264,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
         const { failed } = await runWatchLoop({
           intervalMs,
           once: options.once === true,
-          steps: watchSteps(options),
+          steps: configuredWatchSteps(options, config),
           signal: controller.signal,
           log: (line) => console.log(line),
           sleep: abortableSleep,
@@ -306,4 +317,17 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
     }
     signal.addEventListener('abort', done, { once: true })
   })
+}
+
+/** `watchSteps` for the contracts this chain has configured; a partial configuration is reported, not fatal. */
+export function configuredWatchSteps(
+  options: Pick<WatchOptions, 'submit' | 'rpcUrl'>, config: Parameters<typeof createVerificationSuite>[0],
+): readonly WatchStep[] {
+  try {
+    const suite = config.payments?.crypto ? createVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {}) : null
+    return watchSteps(options, Boolean(suite?.tee))
+  } catch (error) {
+    console.warn(chalk.yellow(`verifier tee is off: ${(error as Error).message}`))
+    return watchSteps(options)
+  }
 }

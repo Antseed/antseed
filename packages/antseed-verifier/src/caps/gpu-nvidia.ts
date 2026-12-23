@@ -2,6 +2,7 @@ import type { JWTVerifyGetKey } from 'jose'
 import type { ClaimResult } from '../antseed-node-types.js'
 import type { Capability, CapabilityCollectInput, CapabilityVerifyInput } from '../capability.js'
 import { claimId } from '../shared.js'
+import { GPU_CAP_ID } from '../claim-ids.js'
 import { collectJsonFieldViaHttp } from '../collect/http.js'
 import { decodeTeeTdxEvidence, PROVIDER_TEE_CAP_ID } from './tee-tdx.js'
 import { getReportDataScheme } from '../report-data.js'
@@ -28,7 +29,7 @@ import {
  * through an injectable GpuVerifyFn (see below) so an offline verifier can replace it.
  */
 
-export const GPU_CAP_ID = 'seller-provider-gpu-cc'
+export { GPU_CAP_ID } from '../claim-ids.js'
 
 /** Mode switch: 'nras' (default, verify via NRAS) or 'local' (offline; not implemented). */
 const GPU_MODE_ENV = 'ANTSEED_VERIFIER_GPU_MODE'
@@ -68,7 +69,7 @@ export interface NrasOptions {
 
 /**
  * Build a NRAS-backed GpuVerifyFn. It submits the provider evidence and nonce to NRAS and
- * verifies the EAR. Network or service errors are marked transient (retryable). Anything else
+ * verifies the EAR. Network or service errors and an unreadable answer are marked transient (retryable). Anything else
  * (malformed evidence, bad signature, failed claim, nonce mismatch) fails closed as a real
  * verdict. jose is imported lazily (only here) so the seller half and CPU-only buyers never load it.
  */
@@ -87,8 +88,10 @@ export function makeNrasGpuVerify(opts: NrasOptions = {}): GpuVerifyFn {
     try {
       response = await (opts.submit ?? defaultNrasSubmit)(nrasUrl, request)
     } catch (err) {
-      // NRAS unreachable or 5xx — transient, not an attestation verdict.
-      return { ok: false, transient: true, detail: `NRAS request failed: ${msg(err)}` }
+      const detail = msg(err)
+      // Only a 400 or 422 judges the GPU evidence. Any other status (408, 429, a 401 from a configured endpoint, 5xx) does not.
+      const evidenceRejected = /^NRAS returned HTTP (?:400|422)\b/.test(detail)
+      return { ok: false, ...(evidenceRejected ? {} : { transient: true }), detail: `NRAS request failed: ${detail}` }
     }
 
     let getKey = opts.getKey
@@ -98,8 +101,13 @@ export function makeNrasGpuVerify(opts: NrasOptions = {}): GpuVerifyFn {
       getKey = jose.createRemoteJWKSet(new URL(jwksUrl))
     }
 
-    const r = await verifyEar(response, nonce, getKey)
-    return { ok: r.ok, detail: r.reason }
+    try {
+      const r = await verifyEar(response, nonce, getKey)
+      return { ok: r.ok, detail: r.reason }
+    } catch (err) {
+      // It returns every verdict and throws only for an answer it can't read, which says nothing about the GPUs.
+      return { ok: false, transient: true, detail: `NRAS answer could not be read: ${msg(err)}` }
+    }
   }
 }
 

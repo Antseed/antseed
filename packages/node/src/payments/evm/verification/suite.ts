@@ -1,9 +1,10 @@
 import { getAddress, type AbstractProvider } from 'ethers';
-import { VERIFICATION_V2_ADDRESS_KEYS, type VerificationV2Addresses } from '../../chain-config.js';
+import { VERIFICATION_V2_ADDRESS_KEYS, VERIFICATION_V2_MODULE_KEYS, type VerificationV2Addresses } from '../../chain-config.js';
 import { IdentityClient } from '../identity-client.js';
 import { AuditorRegistryClient } from './auditor-registry-client.js';
 import type { VerificationContractClientConfig } from './contract-client.js';
 import { KbfAuditsV2Client } from './kbf-audits-v2-client.js';
+import { TeeAttestationAuditsClient } from './tee-attestation-audits-client.js';
 import { VerificationRegistryClient } from './verification-registry-client.js';
 import { VerificationRewardsClient } from './verification-rewards-client.js';
 
@@ -29,6 +30,8 @@ export class VerificationV2Suite {
   readonly registry: VerificationRegistryClient;
   readonly rewards: VerificationRewardsClient;
   readonly kbf: KbfAuditsV2Client;
+  /** TEE attestation audits; null on a deployment without the module (M007). */
+  readonly tee: TeeAttestationAuditsClient | null;
   private readonly _shared: Omit<VerificationContractClientConfig, 'contractAddress'>;
   private readonly _wired = new Map<boolean, Promise<void>>();
   private _gate: string | null = null;
@@ -36,17 +39,25 @@ export class VerificationV2Suite {
   constructor(config: VerificationV2SuiteConfig) {
     const { addresses, ...shared } = config;
     this._shared = shared;
-    this.addresses = Object.fromEntries(
-      VERIFICATION_V2_ADDRESS_KEYS.map((key) => {
+    this.addresses = Object.fromEntries([
+      ...VERIFICATION_V2_ADDRESS_KEYS.map((key) => {
         const address = addresses[key];
         if (!address) throw new Error(`V2 verification address ${key} is missing`);
         return [key, getAddress(address)];
       }),
-    ) as VerificationV2Addresses;
+      ...VERIFICATION_V2_MODULE_KEYS.flatMap((key) => {
+        const address = addresses[key];
+        return address ? [[key, getAddress(address)]] : [];
+      }),
+    ]) as VerificationV2Addresses;
     this._auditorRegistry = new AuditorRegistryClient({ ...shared, contractAddress: this.addresses.auditorRegistry });
     this.registry = new VerificationRegistryClient({ ...shared, contractAddress: this.addresses.verificationRegistry }).withProvider(this.provider);
     this.rewards = new VerificationRewardsClient({ ...shared, contractAddress: this.addresses.verificationRewards }).withProvider(this.provider);
     this.kbf = new KbfAuditsV2Client({ ...shared, contractAddress: this.addresses.kbfAuditsV2 }).withProvider(this.provider);
+    const { teeAttestationAudits } = this.addresses;
+    this.tee = teeAttestationAudits
+      ? new TeeAttestationAuditsClient({ ...shared, contractAddress: teeAttestationAudits }).withProvider(this.provider)
+      : null;
   }
 
   /**
@@ -98,7 +109,8 @@ export class VerificationV2Suite {
    * it automatically). Whether the rewards contract still allows KBF is not checked: the owner may
    * stop it, and what it granted stays claimable. Immutable checks are read once; a failure is not
    * cached. Call `refreshAuditorRegistry()` before long-lived authorization checks or submissions to
-   * pick up a live `kbf.setAuditorRegistry(...)` swap.
+   * pick up a live `kbf.setAuditorRegistry(...)` swap. A configured TEE module is not checked here
+   * (`assertTeeWiring`): the owner may detach or replace it, and the other four keep working.
    */
   assertWiring(): Promise<void> {
     return this._wire(true);
@@ -112,6 +124,31 @@ export class VerificationV2Suite {
    */
   assertRewardsWiring(): Promise<void> {
     return this._wire(false);
+  }
+
+  /**
+   * For the commands that use the TEE module: that it sits in a slot of this verification registry and shares the
+   * emissions gate, the live auditor registry (a swap has to reach both modules) and KBF's identity registry. Whether
+   * KBF still holds its slot does not matter to it. Not cached.
+   */
+  async assertTeeWiring(): Promise<void> {
+    if (!this.tee) throw new VerificationV2WiringError(['teeAttestationAudits is not configured']);
+    await this.assertRewardsWiring();
+    await this.refreshAuditorRegistry();
+    const [gate, identity, teeGate, teeAuditorRegistry, teeIdentity, slotPlusOne] = await Promise.all([
+      this.registry.emissionsGate(), this.kbf.identityRegistry(),
+      this.tee.emissionsGate(), this.tee.auditorRegistry(), this.tee.identityRegistry(),
+      this.registry.moduleSlotPlusOne(this.tee.contractAddress),
+    ]);
+    const mismatches = ([
+      ['emissionsGate', teeGate, gate],
+      ['auditorRegistry', teeAuditorRegistry, this._auditorRegistry.contractAddress],
+      ['identityRegistry', teeIdentity, identity],
+    ] as const).flatMap(([name, actual, expected]) => (
+      actual.toLowerCase() === expected.toLowerCase() ? [] : [`tee.${name}() is ${actual}, expected ${expected}`]
+    ));
+    if (slotPlusOne === 0) mismatches.push('teeAttestationAudits is in no verification registry slot');
+    if (mismatches.length > 0) throw new VerificationV2WiringError(mismatches);
   }
 
   /**

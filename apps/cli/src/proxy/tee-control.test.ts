@@ -10,13 +10,13 @@ import { TeeControl } from './tee-control.js';
 test('verification control authenticates, rejects origins/targets, bounds requests and cleans credentials', async (context) => {
   const directory = await mkdtemp(join(tmpdir(), 'tee-control-'));
   const control = new TeeControl('session');
-  const checks: string[] = [];
+  const checks: Array<{ peerId: string; minCheckedAtMs?: number }> = [];
   const seller = 'a'.repeat(40);
   const snapshot = { sessionId: 'session', verificationEnabled: true, evidence: [] };
   const server = createServer((req, res) => {
-    void control.handle(req, res, req.method!, req.url!, () => snapshot, async (peerId) => {
+    void control.handle(req, res, req.method!, req.url!, () => snapshot, async (peerId, options) => {
       if (peerId !== seller) throw new Error('Unknown seller');
-      checks.push(peerId);
+      checks.push({ peerId, ...(options?.minCheckedAtMs !== undefined ? { minCheckedAtMs: options.minCheckedAtMs } : {}) });
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -45,8 +45,13 @@ test('verification control authenticates, rejects origins/targets, bounds reques
   assert.equal((await fetch(`${url}/check`, { method: 'POST', headers, body: JSON.stringify({ peerId: 'b'.repeat(40) }) })).status, 400);
   await new Promise((resolve) => setTimeout(resolve, 1010));
   assert.equal((await fetch(`${url}/check`, { method: 'POST', headers, body: JSON.stringify({ peerId: seller }) })).status, 200);
-  assert.deepEqual(checks, [seller]);
+  assert.deepEqual(checks, [{ peerId: seller }]);
   assert.equal((await fetch(`${url}/check`, { method: 'POST', headers, body: JSON.stringify({ peerId: seller }) })).status, 429);
+  await new Promise((resolve) => setTimeout(resolve, 1010));
+  assert.equal((await fetch(`${url}/check`, { method: 'POST', headers, body: JSON.stringify({ peerId: seller, minCheckedAtMs: -1 }) })).status, 400);
+  await new Promise((resolve) => setTimeout(resolve, 1010));
+  assert.equal((await fetch(`${url}/check`, { method: 'POST', headers, body: JSON.stringify({ peerId: seller, minCheckedAtMs: 1_000_000 }) })).status, 200);
+  assert.deepEqual(checks, [{ peerId: seller }, { peerId: seller, minCheckedAtMs: 1_000_000 }]);
   await new Promise((resolve) => setTimeout(resolve, 1010));
   assert.equal((await fetch(`${url}/check`, { method: 'POST', headers, body: 'x'.repeat(2048) })).status, 413);
   await control.close();

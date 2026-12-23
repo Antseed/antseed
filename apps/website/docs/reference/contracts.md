@@ -50,6 +50,7 @@ These contracts will replace `AntseedVerificationPointsPolicy`, `AntseedVerifica
 | AntseedVerificationRegistry | Verification modules, the epoch clock they share, and the multipliers applied to usage points |
 | AntseedVerificationRewards | Auditor credits from every verification method in one pool per epoch, and the rewards paid from it |
 | AntseedKbfAuditsV2 | Model audits: `SAME`, `DIFF` and `UNDETERMINED` |
+| AntseedTeeAttestationAudits | Confirmed [TEE attestations](/docs/model-verification#tee-attestations) and their level. Optional: migration `M007` adds it to the other four |
 
 ### Legacy contracts
 

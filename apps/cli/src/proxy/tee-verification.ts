@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { QueryClient } from '@tanstack/query-core'
+import { QueryClient, type Query } from '@tanstack/query-core'
 import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, TEE_VERIFIER_ID, teeScope, type TeeEvidence, type TeeScope, type TeeSnapshot } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type VerifyOutcome } from '../plugins/verifier.js'
@@ -8,6 +8,12 @@ type Peer = { peerId: string; capabilities?: string[] }
 type Entry = { outcome?: Omit<VerifyOutcome, 'ok'>; checkedAt: number; failures?: number; expiresAt?: number }
 
 const TEE_FAILURE_MAX_RETRY_DELAY_MS = 60 * 60 * 1_000
+
+/** Resolves once the query's fetch is over and its result is stored; `promise` alone resolves just before that. */
+async function settled(query: Query<Entry>): Promise<void> {
+  await query.promise?.catch(() => {})
+  await new Promise((resolve) => setImmediate(resolve))
+}
 
 export class TeeVerification {
   readonly sessionId = randomUUID()
@@ -24,9 +30,17 @@ export class TeeVerification {
     return this.verifyCached(peer, policy, run, { maxAgeMs: TEE_MAX_AGE_MS, force, ...(buyerIdentity ? { buyerIdentity } : {}) })
   }
 
-  async verifyForDisplay(peer: Peer, run: () => Promise<VerifyOutcome>): Promise<VerifyOutcome> {
+  async verifyForDisplay(
+    peer: Peer,
+    run: () => Promise<VerifyOutcome>,
+    options?: { minCheckedAtMs?: number },
+  ): Promise<VerifyOutcome> {
     return this.verifyCached(peer,
-      { require: true, prefer: [TEE_VERIFIER_ID] }, run, { maxAgeMs: TEE_BADGE_MAX_AGE_MS, requireSellerNode: true })
+      { require: true, prefer: [TEE_VERIFIER_ID] }, run, {
+        maxAgeMs: TEE_BADGE_MAX_AGE_MS,
+        requireSellerNode: true,
+        ...(options?.minCheckedAtMs !== undefined ? { minCheckedAtMs: options.minCheckedAtMs } : {}),
+      })
   }
 
   private cacheExpiry(entry: Entry, maxAgeMs: number): number {
@@ -38,12 +52,14 @@ export class TeeVerification {
     peer: Peer,
     policy: VerifierPolicy,
     run: () => Promise<VerifyOutcome>,
-    { maxAgeMs, force = false, requireSellerNode = false, buyerIdentity }: {
+    { maxAgeMs, force = false, requireSellerNode = false, buyerIdentity, minCheckedAtMs }: {
       maxAgeMs: number
       force?: boolean
       /** Pass only on a seller-node TEE attestation (the display badge), not any verifier's verdict. */
       requireSellerNode?: boolean
       buyerIdentity?: string
+      /** Refresh evidence older than this timestamp (ms), cached or still being checked: a live TEE audit. */
+      minCheckedAtMs?: number
     },
   ): Promise<VerifyOutcome> {
     if (this.closed) return { ok: false, verified: false, reason: 'Buyer stopped', transient: true }
@@ -59,6 +75,11 @@ export class TeeVerification {
     const allow = (outcome: Omit<VerifyOutcome, 'ok'>): VerifyOutcome => ({
       ...outcome, ok: !policy.require || (requireSellerNode ? outcome.sellerNodeVerified === true : outcome.verified),
     })
+    if (pending && minCheckedAtMs !== undefined && Number(previous.meta?.checkedAt) < minCheckedAtMs) {
+      // The check under way began too early for this caller: let it settle, then check again.
+      await settled(previous)
+      return this.verifyCached(peer, policy, run, { maxAgeMs, force, requireSellerNode, minCheckedAtMs, ...(buyerIdentity ? { buyerIdentity } : {}) })
+    }
     const entry = previous?.state.data
     // A pass that a newer failure (another identity's check) has overtaken is
     // not reused: the seller is checked again before it counts.
@@ -67,7 +88,8 @@ export class TeeVerification {
         const verdict = other.state.data as Entry | undefined
         return Boolean(verdict?.outcome && !verdict.outcome.transient && !verdict.outcome.verified && verdict.checkedAt > entry.checkedAt)
       })
-    if (!pending && !force && !overtaken && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
+    const tooOldForCaller = minCheckedAtMs !== undefined && entry !== undefined && entry.checkedAt < minCheckedAtMs
+    if (!pending && !force && !overtaken && !tooOldForCaller && entry?.outcome && !entry.outcome.transient && this.cacheExpiry(entry, maxAgeMs) > this.now()) return allow(entry.outcome)
     if (!pending && this.activeChecks >= 8) {
       return { ok: !policy.require, verified: false, transient: true, code: 'busy', reason: 'Verification busy; retry shortly' }
     }

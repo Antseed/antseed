@@ -4,6 +4,26 @@ import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { teeControlFileName, type TeeSnapshot } from '@antseed/node/tee-status'
 
+/** How long the buyer lets one check of a seller's TEE run. */
+export const TEE_CHECK_LIMIT_MS = 31_000
+
+export interface TeeCheckOptions {
+  minCheckedAtMs?: number
+}
+
+/** The body of a check request, or why it is refused: exactly a `peerId` and an optional `minCheckedAtMs`. */
+function parseCheckRequest(body: unknown): { peerId: string; options?: TeeCheckOptions } | { error: string } {
+  const { peerId, minCheckedAtMs, ...unknownKeys } = (body ?? {}) as Record<string, unknown>
+  if (typeof peerId !== 'string' || !/^(?:0x)?[a-f0-9]{40}$/i.test(peerId) || Object.keys(unknownKeys).length > 0) {
+    return { error: 'A known seller peerId is required' }
+  }
+  if (minCheckedAtMs === undefined) return { peerId }
+  if (typeof minCheckedAtMs !== 'number' || !Number.isSafeInteger(minCheckedAtMs) || minCheckedAtMs < 0) {
+    return { error: 'minCheckedAtMs must be a non-negative integer' }
+  }
+  return { peerId, options: { minCheckedAtMs } }
+}
+
 export class TeeControl {
   private readonly token = randomBytes(32).toString('hex')
   private file: string | undefined
@@ -36,7 +56,7 @@ export class TeeControl {
   }
 
   async handle(req: IncomingMessage, res: ServerResponse, method: string, path: string,
-    snapshot: () => TeeSnapshot, check: (peerId: string) => Promise<void>,
+    snapshot: () => TeeSnapshot, check: (peerId: string, options?: TeeCheckOptions) => Promise<void>,
     /** True when the caller already proved it is the local gateway (control secret). */
     gatewayAuthenticated = false): Promise<void> {
     const reply = (status: number, body: unknown): void => {
@@ -78,14 +98,12 @@ export class TeeControl {
           chunks.push(bytes)
         }
       } finally { clearTimeout(timer) }
-      const body: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      if (!body || typeof body !== 'object' || Array.isArray(body)
-        || Object.keys(body).length !== 1 || !('peerId' in body)
-        || typeof body.peerId !== 'string' || !/^(?:0x)?[a-f0-9]{40}$/i.test(body.peerId)) {
-        reply(400, { error: 'A known seller peerId is required' })
+      const parsed = parseCheckRequest(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      if ('error' in parsed) {
+        reply(400, { error: parsed.error })
         return
       }
-      await check(body.peerId)
+      await check(parsed.peerId, parsed.options)
       reply(200, snapshot())
     } catch (error) {
       reply(400, { error: error instanceof Error ? error.message : 'Verification unavailable' })

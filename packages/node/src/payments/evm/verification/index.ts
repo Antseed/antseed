@@ -28,6 +28,8 @@ export { VerificationRewardsClient, VERIFICATION_REWARDS_ABI } from './verificat
 export type { PendingAuditorReward } from './verification-rewards-client.js';
 export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_CHECK, KBF_V2_CHECK_COUNT, kbfV2CheckFlag } from './kbf-audits-v2-client.js';
 export type { AuditorRegistrySetEvent, KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, KbfV2SubmitInput } from './kbf-audits-v2-client.js';
+export { TeeAttestationAuditsClient, TEE_ATTESTATION_AUDITS_ABI, TEE_LEVEL } from './tee-attestation-audits-client.js';
+export type { TeeAttestationInput, TeeLatestAttestation, TeeLevelValue } from './tee-attestation-audits-client.js';
 export { VerificationV2Suite, VerificationV2WiringError } from './suite.js';
 export type { VerificationV2SuiteConfig } from './suite.js';
 export { buildLivePolicyPlan, resolveLivePolicyState, readLiveVerificationPolicyState } from './live-policy.js';

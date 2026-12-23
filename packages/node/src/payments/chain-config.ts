@@ -96,12 +96,17 @@ export interface ChainConfig extends VerificationV2ConfigFields {
 /** The V2 verification contracts of one deployment. Each one's chain-config field is its key plus `Address`. */
 export const VERIFICATION_V2_ADDRESS_KEYS = ['auditorRegistry', 'verificationRegistry', 'verificationRewards', 'kbfAuditsV2'] as const;
 export type VerificationV2AddressKey = (typeof VERIFICATION_V2_ADDRESS_KEYS)[number];
-export type VerificationV2Addresses = Record<VerificationV2AddressKey, string>;
-export type VerificationV2AddressFields = Partial<Record<`${VerificationV2AddressKey}Address`, string>>;
+/** Modules added to that deployment by later migrations. Each is optional: without its address the module is off. */
+export const VERIFICATION_V2_MODULE_KEYS = ['teeAttestationAudits'] as const;
+export type VerificationV2ModuleKey = (typeof VERIFICATION_V2_MODULE_KEYS)[number];
+export type VerificationV2Addresses = Record<VerificationV2AddressKey, string> & Partial<Record<VerificationV2ModuleKey, string>>;
+export type VerificationV2AddressFields = Partial<Record<`${VerificationV2AddressKey | VerificationV2ModuleKey}Address`, string>>;
 /**
  * V2 verification (M006) deployment fields: `AntseedAuditorRegistry`, `AntseedVerificationRegistry`,
  * `AntseedVerificationRewards`, `AntseedKbfAuditsV2`, and their deployment block floor. All four
  * addresses or none (`verificationV2Addresses`); without them a chain has only V1, if anything.
+ * `teeAttestationAuditsAddress` is `AntseedTeeAttestationAudits` (M007), an optional module on that deployment:
+ * without it the `verifier tee` commands refuse to run, and the model audits are unaffected.
  */
 export type VerificationV2ConfigFields = VerificationV2AddressFields & {
   /** Block the auditor registry, the first V2 contract, was deployed at. Floor for V2 event scans. */
@@ -276,17 +281,22 @@ export function resolveChainConfig(overrides?: {
   const resolvedFallbacks = overrides?.fallbackRpcUrls
     ?? (rpcOverridden ? [] : base.fallbackRpcUrls);
   // The V2 verification addresses are one deployment: overriding any of them replaces the whole set,
-  // deploy block included, so a local deployment never inherits a contract of the default one.
-  // A deploy-block-only override still applies on top of the chain's built-in V2 addresses.
+  // optional modules and deploy block included, so a local deployment never inherits a contract of the default one.
+  // An optional module or a deploy block alone still applies on top of the chain's built-in V2 addresses.
   const v2Overridden = VERIFICATION_V2_ADDRESS_KEYS.some((key) => overrides?.[`${key}Address`]);
   const v2Overrides = v2Overridden
     ? {
         ...Object.fromEntries(VERIFICATION_V2_ADDRESS_KEYS.map((key) => [`${key}Address`, overrides?.[`${key}Address`] || undefined])),
+        ...Object.fromEntries(VERIFICATION_V2_MODULE_KEYS.map((key) => [`${key}Address`, overrides?.[`${key}Address`] || undefined])),
         verificationV2DeployBlock: overrides?.verificationV2DeployBlock,
       }
-    : overrides?.verificationV2DeployBlock !== undefined
-      ? { verificationV2DeployBlock: overrides.verificationV2DeployBlock }
-      : {};
+    : {
+        ...Object.fromEntries(VERIFICATION_V2_MODULE_KEYS.flatMap((key) => {
+          const address = overrides?.[`${key}Address`];
+          return address ? [[`${key}Address`, address]] : [];
+        })),
+        ...(overrides?.verificationV2DeployBlock !== undefined ? { verificationV2DeployBlock: overrides.verificationV2DeployBlock } : {}),
+      };
   // The V1 results address belongs to the KBF deployment it came with. A caller that points at another
   // KBF contract without naming its results contract gets none, so readers discover it through
   // `kbf.results()` instead of reading verdicts from an unrelated default deployment.
@@ -337,16 +347,18 @@ export function resolveChainConfig(overrides?: {
 }
 
 /**
- * The V2 verification addresses of a chain config when all are set, else null. A partial set is an
- * error: it would mix the module of one deployment with the registry of another.
+ * The V2 verification addresses of a chain config when the four core ones are set, else null, with the optional
+ * modules that are set. A partial set, or a module without the core, is an error: it would mix the module of one
+ * deployment with the registry of another.
  */
 export function verificationV2Addresses(config: VerificationV2AddressFields): VerificationV2Addresses | null {
   const missing = VERIFICATION_V2_ADDRESS_KEYS.filter((key) => !config[`${key}Address`]);
-  if (missing.length === VERIFICATION_V2_ADDRESS_KEYS.length) return null;
+  const modules = VERIFICATION_V2_MODULE_KEYS.filter((key) => config[`${key}Address`]);
+  if (missing.length === VERIFICATION_V2_ADDRESS_KEYS.length && modules.length === 0) return null;
   if (missing.length > 0) {
     throw new Error(`V2 verification is partly configured; missing ${missing.map((key) => `${key}Address`).join(', ')}`);
   }
-  return Object.fromEntries(VERIFICATION_V2_ADDRESS_KEYS.map((key) => [key, config[`${key}Address`]])) as VerificationV2Addresses;
+  return Object.fromEntries([...VERIFICATION_V2_ADDRESS_KEYS, ...modules].map((key) => [key, config[`${key}Address`]])) as VerificationV2Addresses;
 }
 
 export { DEFAULT_CHAIN_ID, CHAIN_CONFIGS };

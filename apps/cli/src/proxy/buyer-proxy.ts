@@ -194,7 +194,7 @@ import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
 import { TeeVerification } from './tee-verification.js'
-import { TeeControl } from './tee-control.js'
+import { TEE_CHECK_LIMIT_MS, TeeControl } from './tee-control.js'
 import { ChainReadCache } from './chain-read-cache.js'
 import { isClientCredentialHeader } from './credential-headers.js'
 import { nonLocalRequestReason } from './local-request-guard.js'
@@ -2061,7 +2061,7 @@ export class BuyerProxy {
     for (const peer of peers) {
       if (!parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) continue
       void this._teeVerification.verifyForDisplay(peer,
-        () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, AbortSignal.timeout(31_000)))
+        () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, AbortSignal.timeout(TEE_CHECK_LIMIT_MS)))
         .catch(() => undefined)
     }
   }
@@ -3775,15 +3775,15 @@ export class BuyerProxy {
     if (path.startsWith('/_antseed/verification')) {
       await this._teeControl.handle(req, res, method, path,
         () => this._teeVerification.snapshot(this._cachedPeers),
-        async (peerId) => {
+        async (peerId, options) => {
           const peer = this._cachedPeers.find((candidate) => candidate.peerId === peerId)
           if (!peer || !parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) {
             throw new Error('Seller is unknown or does not advertise TEE support')
           }
           if (!this._verifier) throw new Error('Verification is disabled by the buyer CLI')
-          const signal = AbortSignal.timeout(31_000)
           const outcome = await this._teeVerification.verifyForDisplay(peer,
-            () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, signal))
+            () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, AbortSignal.timeout(TEE_CHECK_LIMIT_MS)),
+            options)
           if (outcome.code === 'busy') throw new Error(outcome.reason)
         }, this._isGatewayAuthenticated(req.headers))
       return

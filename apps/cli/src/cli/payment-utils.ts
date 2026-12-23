@@ -32,6 +32,7 @@ import {
   SellerPoolsRewardsClient,
   SellerRegistryClient,
   VerificationV2Suite,
+  type TeeAttestationAuditsClient,
 } from '@antseed/node/payments';
 import { parseCsv } from '@antseed/provider-core';
 import type { Identity } from '@antseed/node';
@@ -258,6 +259,7 @@ export function requireCryptoConfig(
     verificationRegistryAddress: resolved.verificationRegistryAddress,
     verificationRewardsAddress: resolved.verificationRewardsAddress,
     kbfAuditsV2Address: resolved.kbfAuditsV2Address,
+    teeAttestationAuditsAddress: resolved.teeAttestationAuditsAddress,
     verificationV2DeployBlock: resolved.verificationV2DeployBlock,
     identityRegistryAddress: crypto.identityRegistryAddress || resolved.identityRegistryAddress,
     depositRelayAddress: crypto.depositRelayAddress || resolved.depositRelayAddress,
@@ -439,7 +441,8 @@ export const VERIFIER_LOG_QUERY_CHUNK_BLOCKS = 1_000
 
 /**
  * The V2 verification contracts as one suite, or null when this chain has none configured (built in or in
- * `payments.crypto`). Throws when only some of the four addresses are set.
+ * `payments.crypto`). Throws when only some of the four addresses are set. `suite.tee` is null without
+ * `teeAttestationAuditsAddress`.
  */
 export function createVerificationSuite(config: AntseedConfig, overrides?: CryptoConfigOverrides): VerificationV2Suite | null {
   const crypto = requireCryptoConfig(config, overrides);
@@ -463,6 +466,17 @@ export function requireVerificationSuite(config: AntseedConfig, overrides?: Cryp
     throw new Error(`The verification contracts are not configured for chain \`${config.payments!.crypto!.chainId}\`. Set their four addresses in payments.crypto (${VERIFICATION_V2_ADDRESS_KEYS.map((key) => `${key}Address`).join(', ')}).`);
   }
   return suite;
+}
+
+/** As `requireVerificationSuite`, for a command that also needs the optional TEE attestation audits module. */
+export function requireTeeVerificationSuite(
+  config: AntseedConfig, overrides?: CryptoConfigOverrides,
+): VerificationV2Suite & { tee: TeeAttestationAuditsClient } {
+  const suite = requireVerificationSuite(config, overrides);
+  if (!suite.tee) {
+    throw new Error(`TEE attestation audits are not configured for chain \`${config.payments!.crypto!.chainId}\`. Set payments.crypto.teeAttestationAuditsAddress.`);
+  }
+  return suite as VerificationV2Suite & { tee: TeeAttestationAuditsClient };
 }
 
 /**

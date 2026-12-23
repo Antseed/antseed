@@ -66,6 +66,10 @@ import {
   migration as m006, parseOptionalWiring as parseM006OptionalWiring,
   OPTIONAL_ENV as M006_OPTIONAL_ENV, RELEASE as M006_RELEASE, V2_MINTER_ID, wired as m006Wired,
 } from './deployments/m006.mjs';
+import {
+  activationRecords as m007ActivationRecords, expectedConstructorArguments as m007ConstructorArguments, migration as m007,
+  OPTIONAL_ENV as M007_OPTIONAL_ENV, parseSettings as parseM007Settings, RELEASE as M007_RELEASE, wired as m007Wired,
+} from './deployments/m007.mjs';
 import { assertDotEnvMatches } from './deployments/runtime/env.mjs';
 import { activationRecords, DEPLOYMENTS, migration as m003, parseBonusBps, rejectAuditorList, RELEASE as M003_RELEASE, verificationOwner } from './deployments/m003.mjs';
 
@@ -504,7 +508,7 @@ test('reports incomplete network baselines before deployment', () => {
 
 test('registers migrations explicitly', () => {
   assert.equal(getDeploymentMigration('M001').id, 'M001');
-  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004', 'M005', 'M006']);
+  assert.deepEqual([...deploymentMigrations.keys()], ['M001', 'M002', 'M003', 'M004', 'M005', 'M006', 'M007']);
   assert.equal(getDeploymentMigration('M002').id, 'M002');
 });
 
@@ -3860,4 +3864,633 @@ test('M006 rejects resuming an interrupted deployment when sourceCommit or an un
     m006.observe(context),
     /M006 resume sourceCommit mismatch/,
   );
+});
+
+// ---------------------------------------------------------------------------
+// M007
+// ---------------------------------------------------------------------------
+
+const M007_MODULE = '0x0000000000000000000000000000000000000600';
+const M007_SLOT_READ = 'moduleSlot(uint8)((address,bool,uint16,uint16,uint16,uint16,bool))';
+const M007_AUDITORS = ['0x0000000000000000000000000000000000000a01', '0x0000000000000000000000000000000000000a02'];
+const M007_SETTINGS_ENV = {
+  TEE_SLOT_ENABLED: 'false', TEE_SLOT_MIN_SELLER_CAP_BPS: '10000', TEE_SLOT_MIN_BUYER_CAP_BPS: '10000',
+  TEE_SLOT_MAX_SELLER_BONUS_BPS: '2000', TEE_SLOT_MAX_BUYER_BONUS_BPS: '1500', TEE_SLOT_CAN_REVOKE_BONUSES: 'false',
+  TEE_AUDITORS: M007_AUDITORS.join(','),
+};
+const M007_SETTINGS = {
+  teeSlotEnabled: false, teeSlotMinSellerCapBps: 10000, teeSlotMinBuyerCapBps: 10000,
+  teeSlotMaxSellerBonusBps: 2000, teeSlotMaxBuyerBonusBps: 1500, teeSlotCanRevokeBonuses: false,
+  auditors: M007_AUDITORS,
+};
+
+function m007Canonical() {
+  return {
+    chainId: 8453, network: 'base-mainnet', release: M006_RELEASE,
+    contracts: {
+      registry: { address: ADDRESS.registry }, identityRegistry: { address: ADDRESS.channels }, emissionsGate: { address: M003.gate },
+      auditorRegistry: { address: M006_ADDRESSES.auditorRegistryAddress, deploymentBlock: 100 },
+      verificationRegistry: { address: M006_ADDRESSES.verificationRegistryAddress, deploymentBlock: 101 },
+      verificationRewards: { address: M006_ADDRESSES.verificationRewardsAddress, deploymentBlock: 102 },
+      kbfAuditsV2: { address: M006_ADDRESSES.kbfAuditsV2Address, deploymentBlock: 103 },
+    },
+    verificationConfiguration: { verificationV2: { deploymentNonce: 40 } },
+  };
+}
+
+function m007Checkpoint(overrides = {}) {
+  const config = {
+    ...m007.expectedState(m007Canonical()), owner: ADDRESS.ants, deploymentNonce: 60,
+    teeAttestationAuditsAddress: M007_MODULE, bootstrapRevocationNonce: 0, ...overrides,
+  };
+  const hash = `0x${'6'.repeat(64)}`;
+  return {
+    ...config, sourceCommit: 'c'.repeat(40),
+    contracts: { teeAttestationAudits: {
+      address: config.teeAttestationAuditsAddress, owner: config.owner, deployedInRelease: true, deploymentBlock: 200,
+      runtimeCodeHash: `0x${'cd'.repeat(32)}`, constructorArguments: m007ConstructorArguments(config), transactionHash: hash,
+    } },
+    transactions: [{ action: 'deploy teeAttestationAudits', hash, blockNumber: 200, from: config.owner, to: null }],
+  };
+}
+
+const m007Slot = (module = M007_MODULE, { enabled = true, seller = 10000, buyer = 10000, revoke = false } = {}) =>
+  `(${module}, ${enabled}, ${seller}, ${buyer}, 2500, 2500, ${revoke})`;
+
+test('M007 registers one deploy phase and rehearses after M006', () => {
+  assert.equal(getDeploymentMigration('M007'), m007);
+  assert.deepEqual(m007.phases.map((phase) => phase.id), ['deploy']);
+  assert.deepEqual(m007.phases[0].signers(), ['verificationOwner']);
+  assert.equal(buildReleaseOwners().get(M007_RELEASE), m007);
+  assert.equal(parseDeployArgs(['M007', '--network', 'base-mainnet', '--dry-run']).migration, 'M007');
+  assert.throws(() => parseDeployArgs(['M007', '--network', 'base-sepolia', '--dry-run']), /M007 supports base-mainnet only/);
+  const rehearsal = resolveRehearsal(m007, { ...REHEARSAL_OPTIONS, migration: 'M007' }, deploymentMigrations);
+  assert.deepEqual(rehearsal.migrations.map((entry) => entry.id), ['M006', 'M007']);
+  assert.throws(() => m007.validateBaseline({ contracts: {} }), /M007 missing registry/);
+  const withoutM006 = m007Canonical();
+  delete withoutM006.contracts.auditorRegistry;
+  assert.throws(() => m007.validateBaseline(withoutM006), /M007 missing auditorRegistry; run M006 first/);
+  const withoutKbf = m007Canonical();
+  delete withoutKbf.contracts.kbfAuditsV2;
+  assert.throws(() => m007.validateBaseline(withoutKbf), /M007 missing kbfAuditsV2; run M006 first/);
+});
+
+test('M007 activation adds one contract to the M006 ones and renders its optional chain config address', () => {
+  const baseline = m007Canonical();
+  const before = renderNetwork(baseline);
+  assert.equal(Object.hasOwn(before, 'teeAttestationAuditsAddress'), false, 'absent until M007');
+  const { record, current } = m007ActivationRecords({ network: 'base-mainnet', canonical: baseline }, m007Checkpoint());
+  assert.deepEqual(m007.recordErrors(record), []);
+  assert.deepEqual(recordErrors(record), []);
+  assert.equal(current.release, M007_RELEASE);
+  assert.deepEqual(Object.keys(record.contracts), ['teeAttestationAudits']);
+  assert.deepEqual(current.verificationConfiguration.verificationV2, baseline.verificationConfiguration.verificationV2, 'M006 configuration kept');
+  for (const [key, contract] of Object.entries(baseline.contracts)) assert.equal(current.contracts[key].address, contract.address, `${key} kept`);
+  const rendered = renderNetwork(current);
+  assert.deepEqual(rendered, { ...before, teeAttestationAuditsAddress: M007_MODULE }, 'nothing else changes, the V2 deploy block included');
+
+  const change = (edit) => {
+    const changed = structuredClone(record);
+    edit(changed);
+    return m007.recordErrors(changed);
+  };
+  assert.deepEqual(change((r) => { r.contracts.teeAttestationAudits.constructorArguments[0] = ADDRESS.ants; }), ['M007 teeAttestationAudits constructor mismatch']);
+  assert.deepEqual(change((r) => { r.contracts.teeAttestationAudits.owner = ADDRESS.channels; }), ['M007 teeAttestationAudits owner mismatch']);
+  assert.deepEqual(change((r) => { r.contracts.teeAttestationAudits.address = ADDRESS.channels; }), ['M007 teeAttestationAudits address mismatch']);
+  for (const [field, value] of [['teeSlotMinSellerCapBps', 9999], ['teeSlotMinBuyerCapBps', 0], ['teeSlotCanRevokeBonuses', true]]) {
+    assert.deepEqual(change((r) => { r.verificationConfiguration.teeAttestation[field] = value; }), ['M007 slot is not bonus-only'], field);
+  }
+  assert.ok(m007.recordErrors({ ...record, contracts: {} }).length);
+});
+
+test('M007 takes bonus limits and auditors, and no setting that lets the TEE slot cut points', () => {
+  assert.deepEqual(parseM007Settings({}), {});
+  assert.deepEqual(parseM007Settings({ TEE_SLOT_ENABLED: ' ', TEE_AUDITORS: '' }), {}, 'empty is unset');
+  assert.deepEqual(parseM007Settings(M007_SETTINGS_ENV), M007_SETTINGS);
+  for (const name of ['TEE_SLOT_MIN_SELLER_CAP_BPS', 'TEE_SLOT_MIN_BUYER_CAP_BPS']) {
+    for (const value of ['0', '500', '9999']) {
+      assert.throws(() => parseM007Settings({ [name]: value }), /must be 10000: the TEE slot never cuts points/, `${name}=${value}`);
+    }
+  }
+  assert.throws(() => parseM007Settings({ TEE_SLOT_CAN_REVOKE_BONUSES: 'true' }), /must be false: the TEE slot never revokes bonuses/);
+  for (const name of Object.keys(M007_SETTINGS_ENV).filter((key) => key !== 'TEE_AUDITORS')) {
+    for (const value of name.endsWith('_BPS') ? ['10001', '-1', '1.5', 'true'] : ['1', '0', 'yes', 'TRUE']) {
+      assert.throws(() => parseM007Settings({ [name]: value }), new RegExp(`${name} must be`), `${name}=${value}`);
+    }
+  }
+  for (const value of [M004_ZERO, '0x12', `${M007_AUDITORS[0]},`]) {
+    assert.throws(() => parseM007Settings({ TEE_AUDITORS: value }), /nonzero addresses/, value);
+  }
+});
+
+test('M007 is active only once the module holds slot 1 and its auditors have the TEE role', () => {
+  const reader = ({ slot = m007Slot(), nonce = 0, roles = {} }) => (_rpcUrl, address, signature, args = []) => {
+    if (signature === M007_SLOT_READ) {
+      assert.deepEqual([address, args], [M006_ADDRESSES.verificationRegistryAddress, ['1']]);
+      return slot;
+    }
+    assert.equal(address, M006_ADDRESSES.auditorRegistryAddress);
+    if (signature === 'revocationNonce()(uint256)') return String(nonce);
+    if (signature === 'ROLE_TEE_ATTESTATION()(uint32)') return '2';
+    if (signature === 'roles(address)(uint32)') return String(roles[args[0]] ?? 0);
+    assert.fail(`unexpected read ${address} ${signature}`);
+  };
+  const isWired = (values, overrides) => m007Wired('http://127.0.0.1:0', m007Checkpoint(overrides), reader(values));
+  assert.equal(isWired({}), true);
+  assert.equal(isWired({ slot: m007Slot(M004_ZERO, { seller: 0, buyer: 0 }) }), false, 'stopped before the slot');
+  assert.equal(isWired({ slot: m007Slot(M007_MODULE, { enabled: false }) }), true, 'deployed disabled');
+  assert.throws(() => isWired({ slot: m007Slot(ADDRESS.channels) }), /slot 1 holds another module/);
+  for (const unsafe of [{ seller: 9999 }, { buyer: 0 }, { revoke: true }]) {
+    assert.throws(() => isWired({ slot: m007Slot(M007_MODULE, unsafe) }), /slot 1 is not bonus-only/, JSON.stringify(unsafe));
+  }
+  assert.throws(() => isWired({ slot: 'nonsense' }), /cannot read slot 1/);
+
+  const [a, b] = M007_AUDITORS;
+  const auditors = { auditors: M007_AUDITORS };
+  assert.equal(isWired({ roles: { [a]: 2 } }, auditors), false, 'stopped before the second auditor');
+  assert.equal(isWired({ roles: { [a]: 1, [b]: 2 } }, auditors), false, 'a KBF auditor still needs the TEE bit');
+  assert.equal(isWired({ roles: { [a]: 3, [b]: 2 } }, auditors), true, 'other roles are kept');
+  assert.equal(isWired({ nonce: 1, roles: { [b]: 2 } }, auditors), true, 'a role revoked since the first run is the owner\'s choice');
+  assert.equal(isWired({ nonce: 3, roles: { [b]: 2 } }, { ...auditors, bootstrapRevocationNonce: 3 }), false, 'pinned on an auditor registry with earlier revocations');
+});
+
+/** A mocked chain for `m007.observe`, as `m006ObserveFixture`. Any command but git and cast fails. */
+async function m007ObserveFixture(t) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'antseed-m007-observe-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const envKeys = ['VERIFICATION_OWNER', ...Object.keys(M007_SETTINGS_ENV)];
+  for (const key of envKeys) {
+    const original = process.env[key];
+    delete process.env[key];
+    t.after(() => {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    });
+  }
+  const artifactsRoot = path.join(CONTRACTS_ROOT, 'out');
+  const artifactDirectory = path.join(artifactsRoot, 'AntseedTeeAttestationAudits.sol');
+  const artifactFile = path.join(artifactDirectory, 'AntseedTeeAttestationAudits.json');
+  const realReadFile = fsPromises.readFile;
+  const realReaddir = fsPromises.readdir;
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => {
+    if (file === artifactFile) return JSON.stringify({ bytecode: { object: '0x01' }, deployedBytecode: { object: '0x01', immutableReferences: {} } });
+    // packages/contracts/.env is this folder's, so a developer's own file never reaches these tests.
+    if (file === path.join(CONTRACTS_ROOT, '.env')) return realReadFile(path.join(directory, '.env'), ...args);
+    return realReadFile(file, ...args);
+  });
+  t.mock.method(fsPromises, 'readdir', async (dir, ...args) => {
+    if (dir === artifactsRoot) return [{ name: path.basename(artifactDirectory), isDirectory: () => true }];
+    if (dir === artifactDirectory) return [path.basename(artifactFile)];
+    return realReaddir(dir, ...args);
+  });
+  const makeContext = (name) => {
+    const canonical = m007Canonical();
+    return {
+      network: canonical.network, rpcUrl: 'http://127.0.0.1:0', canonical, expected: m007.expectedState(canonical),
+      outputRoot: directory, checkpointFile: path.join(directory, `${name}.json`),
+      receiptDirectory: path.join(directory, `receipts-${name}`), forkTest: true,
+    };
+  };
+  const state = {
+    chainId: 8453, deployed: false, nonce: undefined, slot: m007Slot(M004_ZERO, { seller: 0, buyer: 0 }), revocationNonce: 0, roles: {}, replies: {},
+  };
+  t.mock.method(childProcess, 'spawnSync', (command, args) => {
+    const reply = (stdout) => ({ status: 0, stdout: String(stdout), stderr: '' });
+    if (command === 'git') return reply('c'.repeat(40));
+    assert.equal(command, 'cast');
+    if (args[0] === 'chain-id') return reply(state.chainId);
+    if (args[0] === 'receipt') return reply(JSON.stringify({ status: '0x1' }));
+    if (args[0] === 'nonce') return reply(state.nonce ?? (state.deployed ? 62 : 60));
+    if (args[0] === 'compute-address') {
+      assert.deepEqual(args.slice(1, 4), [ADDRESS.ants, '--nonce', '60']);
+      return reply(M007_MODULE);
+    }
+    if (args[0] === 'code') return reply(args[1] !== M007_MODULE || state.deployed ? '0x01' : '0x');
+    assert.equal(args[0], 'call', `unexpected command ${command} ${args}`);
+    const [, address, signature, ...callArgs] = args;
+    const changed = state.replies[`${address} ${signature}`];
+    if (changed !== undefined) return reply(changed);
+    const replies = {
+      'identityRegistry()(address)': ADDRESS.channels,
+      'emissionsGate()(address)': M003.gate,
+      'owner()(address)': ADDRESS.ants,
+      'pendingOwner()(address)': M004_ZERO,
+      'auditorRegistry()(address)': M006_ADDRESSES.auditorRegistryAddress,
+      [M007_SLOT_READ]: state.slot,
+      'revocationNonce()(uint256)': state.revocationNonce,
+      'ROLE_TEE_ATTESTATION()(uint32)': 2,
+      'roles(address)(uint32)': state.roles[callArgs[0]] ?? 0,
+    };
+    assert.ok(Object.hasOwn(replies, signature), `unexpected call ${address} ${signature}`);
+    return reply(replies[signature]);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  return { directory, envKeys, makeContext, state };
+}
+
+test('M007 pins the first run and refuses to start on the wrong owner, slot or ledger', async (t) => {
+  const { makeContext, state } = await m007ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+
+  const plain = await m007.observe(makeContext('plain'));
+  assert.equal(plain.state, 'ready');
+  assert.deepEqual(plain.deployment.checkpoint, {
+    ...m007.expectedState(m007Canonical()), owner: ADDRESS.ants, deploymentNonce: 60, teeAttestationAuditsAddress: M007_MODULE,
+    bootstrapRevocationNonce: 0, sourceCommit: 'c'.repeat(40), contracts: {}, transactions: [],
+  });
+
+  Object.assign(process.env, M007_SETTINGS_ENV);
+  state.revocationNonce = 3;
+  const configured = (await m007.observe(makeContext('configured'))).deployment.checkpoint;
+  for (const [field, value] of Object.entries(M007_SETTINGS)) assert.deepEqual(configured[field], value, field);
+  assert.equal(configured.bootstrapRevocationNonce, 3);
+
+  const context = makeContext('refused');
+  const { auditorRegistryAddress: auditorRegistry, verificationRegistryAddress: registry } = M006_ADDRESSES;
+  state.replies = { [`${registry} owner()(address)`]: ADDRESS.channels };
+  await assert.rejects(m007.observe(context), /does not own the verification registry/);
+  state.replies = { [`${auditorRegistry} owner()(address)`]: ADDRESS.channels };
+  await assert.rejects(m007.observe(context), /does not own the auditor registry/);
+  delete process.env.TEE_AUDITORS;
+  assert.equal((await m007.observe(context)).state, 'ready', 'without auditors the auditor registry is not touched');
+  state.replies = { [`${auditorRegistry} emissionsGate()(address)`]: ADDRESS.channels };
+  await assert.rejects(m007.observe(context), /auditorRegistry mismatch/);
+  state.replies = {};
+  state.slot = m007Slot(ADDRESS.channels);
+  await assert.rejects(m007.observe(context), /slot 1 already holds a module/);
+  state.slot = m007Slot(M004_ZERO);
+  context.canonical.contracts.teeAttestationAudits = { address: M007_MODULE };
+  await assert.rejects(m007.observe(context), /exists without its history record/);
+  state.chainId = 1;
+  await assert.rejects(m007.observe(makeContext('chain')), /wrong RPC chain/);
+});
+
+test('M007 resumes an interrupted broadcast with the first run\'s values and refuses others', async (t) => {
+  const { envKeys, makeContext, state } = await m007ObserveFixture(t);
+  const context = makeContext('resumed');
+  await writeJsonAtomic(context.checkpointFile, m007Checkpoint({ ...M007_SETTINGS, bootstrapRevocationNonce: 3 }));
+  Object.assign(state, { deployed: true, revocationNonce: 3 });
+
+  const created = await m007.observe(context);
+  assert.equal(created.state, 'ready', 'stopped before the slot');
+  assert.equal(m007.phases[0].guard(created), true);
+  const bound = m007.environment(context, created, { verificationOwner: ADDRESS.ants }, {
+    TEE_DEPLOYMENT_NONCE: '99', TEE_AUDITORS: ADDRESS.registry, TEE_SLOT_ENABLED: 'true', AUDITOR_REGISTRY: ADDRESS.ants,
+  });
+  for (const [name, value] of Object.entries(M007_SETTINGS_ENV)) assert.equal(bound[name], value, `${name} from the checkpoint`);
+  assert.equal(bound.TEE_DEPLOYMENT_NONCE, '60', 'always the first run\'s N');
+  assert.equal(bound.TEE_BOOTSTRAP_REVOCATION_NONCE, '3');
+  assert.equal(bound.AUDITOR_REGISTRY, M006_ADDRESSES.auditorRegistryAddress);
+  assert.equal(bound.VERIFICATION_REGISTRY, M006_ADDRESSES.verificationRegistryAddress);
+  assert.doesNotThrow(() => m007.verifyRoles(context, created, bound));
+  assert.throws(() => m007.verifyRoles(context, created, { ...bound, VERIFICATION_OWNER: ADDRESS.channels }), /wrong verificationOwner/);
+  const plan = m007.phases[0].plan(context, created);
+  assert.equal(plan.pointerChanges['current.contracts.teeAttestationAudits'].after, M007_MODULE);
+  assert.match(plan.pointerChanges['auditorRegistry.roles'].after, new RegExp(M007_AUDITORS[1]));
+
+  state.slot = m007Slot(M007_MODULE, { enabled: false });
+  state.roles = { [M007_AUDITORS[0]]: 3 };
+  assert.equal((await m007.observe(context)).state, 'ready', 'stopped before the second auditor');
+  state.roles[M007_AUDITORS[1]] = 2;
+  const complete = await m007.observe(context);
+  assert.equal(complete.state, 'active');
+  assert.equal(m007.phases[0].guard(complete), false);
+
+  // The same values again are fine; each changed one is refused.
+  Object.assign(process.env, M007_SETTINGS_ENV, { VERIFICATION_OWNER: ADDRESS.ants });
+  assert.equal((await m007.observe(context)).state, 'active');
+  for (const [name, value] of [
+    ['TEE_SLOT_ENABLED', 'true'], ['TEE_SLOT_MAX_SELLER_BONUS_BPS', '2500'], ['TEE_SLOT_MAX_BUYER_BONUS_BPS', '2500'], ['TEE_AUDITORS', M007_AUDITORS[0]],
+  ]) {
+    process.env[name] = value;
+    await assert.rejects(m007.observe(context), /settings differ from the original deployment/, name);
+    process.env[name] = M007_SETTINGS_ENV[name];
+  }
+  process.env.VERIFICATION_OWNER = ADDRESS.channels;
+  await assert.rejects(m007.observe(context), /VERIFICATION_OWNER differs/);
+  for (const key of envKeys) delete process.env[key];
+  context.expected = { ...context.expected, auditorRegistry: ADDRESS.ants };
+  await assert.rejects(m007.observe(context), /checkpoint baseline mismatch/);
+
+  // A first run without settings records none: a resume cannot add one, and the script keeps its own defaults.
+  const unset = makeContext('unset');
+  await writeJsonAtomic(unset.checkpointFile, m007Checkpoint());
+  const observed = await m007.observe(unset);
+  const defaults = m007.environment(unset, observed, { verificationOwner: ADDRESS.ants }, { TEE_AUDITORS: ADDRESS.registry });
+  for (const name of Object.keys(M007_SETTINGS_ENV)) assert.equal(Object.hasOwn(defaults, name), false, name);
+  process.env.TEE_AUDITORS = M007_AUDITORS[0];
+  await assert.rejects(m007.observe(unset), /settings differ/);
+});
+
+test('M007 refuses a spent nonce, a checkpoint without receipts and a slot taken meanwhile', async (t) => {
+  const { makeContext, state } = await m007ObserveFixture(t);
+  const pending = makeContext('pending');
+  await writeJsonAtomic(pending.checkpointFile, { ...m007Checkpoint(), contracts: {}, transactions: [] });
+  assert.equal((await m007.observe(pending)).state, 'ready', 'nothing sent yet');
+  state.nonce = 61;
+  await assert.rejects(m007.observe(pending), /nonce is in use/);
+  state.nonce = undefined;
+  state.deployed = true;
+  await assert.rejects(m007.observe(pending), /restore confirmed teeAttestationAudits deployment receipts/);
+
+  const taken = makeContext('taken');
+  await writeJsonAtomic(taken.checkpointFile, m007Checkpoint());
+  state.slot = m007Slot(ADDRESS.channels);
+  await assert.rejects(m007.observe(taken), /slot 1 holds another module/);
+  state.slot = m007Slot(M007_MODULE, { seller: 5000 });
+  await assert.rejects(m007.observe(taken), /slot 1 is not bonus-only/);
+});
+
+test('M007 sends nothing while KBF V2 uses another auditor registry than the planned one', async (t) => {
+  const { makeContext, state } = await m007ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  process.env.TEE_AUDITORS = M007_AUDITORS.join(',');
+  // The fixture answers for both registries alike (same gate, same owner) and fails on any forge command.
+  const moved = { [`${M006_ADDRESSES.kbfAuditsV2Address} auditorRegistry()(address)`]: ADDRESS.registry };
+  const refusal = /kbfAuditsV2 uses another auditor registry than the planned one/;
+  const first = makeContext('two-registries');
+  assert.equal((await m007.observe(first)).state, 'ready');
+  state.replies = moved;
+  for (const mode of ['dry-run', 'broadcast']) {
+    await assert.rejects(executePhases(m007, { mode, signers: {} }, {}, first), refusal, mode);
+  }
+  await assert.rejects(readFile(first.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+
+  // KBF V2 is moved before the module's create is sent, and again once the module stands but its wiring is open.
+  const resumed = makeContext('swapped');
+  const checkpoint = m007Checkpoint({ auditors: M007_AUDITORS });
+  for (const [deployed, contracts] of [[false, {}], [true, checkpoint.contracts]]) {
+    Object.assign(state, { deployed, replies: {} });
+    await writeJsonAtomic(resumed.checkpointFile, { ...checkpoint, contracts });
+    assert.equal((await m007.observe(resumed)).state, 'ready');
+    state.replies = moved;
+    await assert.rejects(executePhases(m007, { mode: 'broadcast', signers: {} }, {}, resumed), refusal);
+  }
+
+  // Recorded, the owner may move KBF V2 freely.
+  Object.assign(state, { slot: m007Slot(), roles: Object.fromEntries(M007_AUDITORS.map((auditor) => [auditor, 2])), replies: {} });
+  assert.equal(await m007.finalize(resumed, await m007.observe(resumed), 'broadcast'), true);
+  state.replies = moved;
+  assert.equal((await m007.observe(resumed)).state, 'active');
+});
+
+test('M007 stays active once recorded, sends nothing on a rerun and still checks what cannot change', async (t) => {
+  const { directory, makeContext, state } = await m007ObserveFixture(t);
+  const context = makeContext('recorded');
+  await writeJsonAtomic(context.checkpointFile, m007Checkpoint({ auditors: M007_AUDITORS }));
+  Object.assign(state, { deployed: true, slot: m007Slot(), roles: Object.fromEntries(M007_AUDITORS.map((auditor) => [auditor, 2])) });
+  const changes = {
+    [`${M007_MODULE} owner()(address)`]: ADDRESS.registry,
+    [`${M007_MODULE} pendingOwner()(address)`]: ADDRESS.registry,
+    [`${M007_MODULE} auditorRegistry()(address)`]: ADDRESS.registry,
+  };
+  for (const [read, value] of Object.entries(changes)) {
+    state.replies = { [read]: value };
+    await assert.rejects(m007.observe(context), /wiring or ownership mismatch/, read);
+  }
+  state.replies = {};
+  const completed = await m007.observe(context);
+  assert.equal(await m007.finalize(context, completed, 'dry-run'), false);
+  assert.equal(await m007.finalize(context, completed, 'broadcast'), true);
+  assert.equal(await historyRecordExists(context, M007_RELEASE), true);
+
+  // The owner hands it over, moves it, empties its slot and removes an auditor; a rerun from a checkout
+  // without the checkpoint sends nothing: the fixture fails on any forge command.
+  Object.assign(state, { replies: changes, slot: m007Slot(M004_ZERO), roles: {} });
+  process.env.VERIFICATION_OWNER = ADDRESS.registry;
+  assert.equal((await m007.observe(context)).state, 'active');
+  const rerun = makeContext('rerun');
+  rerun.canonical = JSON.parse(await readFile(path.join(directory, 'base-mainnet', 'current.json'), 'utf8'));
+  const result = await executePhases(m007, { mode: 'broadcast', signers: {} }, {}, rerun);
+  assert.equal(result.state, 'active');
+  assert.deepEqual(result.deployment.checkpoint.transactions, m007Checkpoint().transactions);
+
+  for (const read of ['emissionsGate()(address)', 'identityRegistry()(address)']) {
+    state.replies = { [`${M007_MODULE} ${read}`]: ADDRESS.ants };
+    await assert.rejects(m007.observe(context), /wiring or ownership mismatch/, read);
+  }
+  state.replies = {};
+  state.deployed = false;
+  await assert.rejects(m007.observe(context), /M007 deployment is missing/);
+  state.deployed = true;
+  // A record of another module is never taken for this deployment.
+  const other = m007Checkpoint({ teeAttestationAuditsAddress: ADDRESS.channels });
+  await writeJsonAtomic(path.join(directory, 'base-mainnet', 'history', `${M007_RELEASE}.json`), m007ActivationRecords(context, other).record);
+  await assert.rejects(m007.observe(context), /M007 history address mismatch/);
+});
+
+test('M007 takes only its own create and the owner\'s wiring from its own broadcast file, never M006\'s', async (t) => {
+  const { makeContext, state } = await m007ObserveFixture(t);
+  const context = makeContext('receipts');
+  const checkpoint = { ...m007Checkpoint(), contracts: {}, transactions: [] };
+  await writeJsonAtomic(context.checkpointFile, checkpoint);
+  const broadcastFile = (target, script) => path.join(target.receiptDirectory, 'broadcast', script, '8453', 'run-latest.json');
+  const file = broadcastFile(context, 'DeployTeeAttestation.s.sol');
+  // Another deployment's broadcast: not this one's.
+  await writeJsonAtomic(file, { chain: 8453, commit: 'c'.repeat(40), receipts: [], transactions: [
+    { hash: `0x${'5'.repeat(64)}`, transactionType: 'CREATE', contractName: 'AntseedAuditorRegistry', contractAddress: M006_ADDRESSES.auditorRegistryAddress,
+      arguments: [], transaction: { from: ADDRESS.ants, to: null, input: '0x' } },
+  ] });
+  const observed = await m007.observe(context);
+  assert.equal(observed.state, 'ready');
+  assert.deepEqual(observed.deployment.checkpoint.transactions, []);
+  assert.deepEqual(observed.deployment.checkpoint.contracts, {});
+
+  // A resume whose own create is already recorded: M006's owner calls reach the same auditor registry and verification registry,
+  // but Foundry writes them to M006's own file, with or without a create among them.
+  const word = (digit) => `0x${digit.repeat(64)}`;
+  const owned = (hash, to, name) => ({
+    hash, transactionType: to ? 'CALL' : 'CREATE', contractName: name, function: to ? name : null,
+    contractAddress: to ?? M006_ADDRESSES.auditorRegistryAddress, arguments: [], transaction: { from: ADDRESS.ants, to, input: '0x' },
+  });
+  const m006Calls = [
+    owned(word('5'), null, 'AntseedAuditorRegistry'),
+    owned(word('8'), M006_ADDRESSES.verificationRegistryAddress, 'setModule(uint8,address,(bool,uint16,uint16,uint16,uint16,bool))'),
+    owned(word('9'), M006_ADDRESSES.auditorRegistryAddress, 'setAuditorRoles(address,uint32)'),
+  ];
+  const receiptsOf = (transactions) => transactions.map(({ hash, transaction }) => ({
+    transactionHash: hash, status: '0x1', blockNumber: '0x1', from: transaction.from, to: transaction.to,
+  }));
+  state.deployed = true;
+  const resumed = makeContext('resumed');
+  const resumedFile = broadcastFile(resumed, 'DeployTeeAttestation.s.sol');
+  await writeJsonAtomic(resumed.checkpointFile, m007Checkpoint());
+  for (const calls of [m006Calls, m006Calls.slice(1)]) {
+    await writeJsonAtomic(broadcastFile(resumed, 'DeployVerificationModules.s.sol'), { chain: 8453, commit: 'c'.repeat(40), receipts: receiptsOf(calls), transactions: calls });
+    const untouched = await m007.observe(resumed);
+    assert.deepEqual(untouched.deployment.checkpoint.transactions, m007Checkpoint().transactions);
+  }
+  assert.deepEqual(JSON.parse(await readFile(resumed.checkpointFile, 'utf8')), m007Checkpoint());
+  // Its own resumed broadcast, with the owner's calls and no create, is recorded.
+  const ownCalls = m006Calls.slice(1);
+  await writeJsonAtomic(resumedFile, { chain: 8453, commit: 'c'.repeat(40), receipts: receiptsOf(ownCalls), transactions: ownCalls });
+  const own = await m007.observe(resumed);
+  assert.deepEqual(own.deployment.checkpoint.transactions.map((transaction) => transaction.hash),
+    [...m007Checkpoint().transactions.map((transaction) => transaction.hash), word('8'), word('9')]);
+
+  // A prior M007 broadcast without its checkpoint is never overwritten by a new first run.
+  const broadcast = JSON.parse(await readFile(file, 'utf8'));
+  broadcast.transactions[0].contractName = 'AntseedTeeAttestationAudits';
+  const fresh = makeContext('fresh');
+  await writeJsonAtomic(broadcastFile(fresh, 'DeployTeeAttestation.s.sol'), broadcast);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  state.deployed = false;
+  await assert.rejects(m007.observe(fresh), /M007 prior broadcast exists/);
+});
+
+test('M007 checks every setting its deploy script reads with a default', async () => {
+  const script = await readFile(path.join(CONTRACTS_ROOT, 'script/migrations/M007TeeAttestation/DeployTeeAttestation.s.sol'), 'utf8');
+  const read = [...script.matchAll(/(?:envOr|_envBps)\(\s*"([A-Z0-9_]+)"/g)].map(([, name]) => name);
+  assert.deepEqual(read.sort(), [...M007_OPTIONAL_ENV].sort());
+});
+
+test('M007 starts no Forge while packages/contracts/.env gives an optional setting another value than the plan', async (t) => {
+  const { directory, makeContext } = await m007ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  // Exported empty: the plan takes the default, and Forge would fill the setting from the file.
+  Object.assign(process.env, { TEE_SLOT_ENABLED: '', TEE_AUDITORS: '' });
+  const context = makeContext('dotenv');
+  const dotEnv = path.join(directory, '.env');
+  const forgeCalls = [];
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command !== 'forge') return baseSpawn(command, args, options);
+    const broadcasting = args.includes('--broadcast');
+    forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
+    if (args[0] === 'script' && !broadcasting) {
+      const file = path.join(options.env.FOUNDRY_BROADCAST, 'DeployTeeAttestation.s.sol', '8453', 'dry-run', 'run-latest.json');
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ transactions: [] }));
+    }
+    return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+  const run = async (mode) => {
+    forgeCalls.length = 0;
+    const observation = await m007.observe(context);
+    const environment = m007.environment(context, observation, { verificationOwner: ADDRESS.ants });
+    await m007.phases[0].run(context, mode, environment, observation, { forgeArgs: [] });
+  };
+
+  for (const [name, value] of [['TEE_SLOT_ENABLED', 'false'], ['TEE_AUDITORS', M007_AUDITORS[0]]]) {
+    writeFileSync(dotEnv, `${name}=${value}\n`);
+    for (const mode of ['dry-run', 'broadcast']) {
+      await assert.rejects(run(mode), new RegExp(`packages/contracts/\\.env .*${name}`));
+      assert.deepEqual(forgeCalls, [], mode);
+    }
+  }
+  await assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+
+  // Without the conflict both go on to Forge (which this test stops at the broadcast).
+  writeFileSync(dotEnv, '');
+  await run('dry-run');
+  assert.deepEqual(forgeCalls, ['script']);
+  await assert.rejects(run('broadcast'), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast']);
+
+  // The resume keeps the first run's settings, whatever the file says since.
+  const saved = await readFile(context.checkpointFile, 'utf8');
+  writeFileSync(dotEnv, 'TEE_SLOT_ENABLED=false\n');
+  await assert.rejects(run('broadcast'), /packages\/contracts\/\.env .*TEE_SLOT_ENABLED/);
+  assert.deepEqual(forgeCalls, [], 'the resume sent nothing');
+  assert.equal(await readFile(context.checkpointFile, 'utf8'), saved);
+});
+
+test('M007 broadcasts only what the reviewed dry-run plan holds, and resumes only from the commit and build it started with', async (t) => {
+  const { makeContext, state } = await m007ObserveFixture(t);
+  process.env.VERIFICATION_OWNER = ADDRESS.ants;
+  Object.assign(process.env, M007_SETTINGS_ENV, { TEE_SLOT_MAX_SELLER_BONUS_BPS: ' ' });
+  const context = makeContext('reviewed');
+  context.forkTest = false;
+  const [phase] = m007.phases;
+  let commit = 'c'.repeat(40);
+  let onDisk = '0xdead';
+  let builds = '0x02';
+  let simulates = true;
+  const forgeCalls = [];
+  const fixtureReadFile = fsPromises.readFile;
+  t.mock.method(fsPromises, 'readFile', async (file, ...args) => (String(file).endsWith('AntseedTeeAttestationAudits.json')
+    ? JSON.stringify({ bytecode: { object: onDisk }, deployedBytecode: { object: '0x01', immutableReferences: {} } })
+    : fixtureReadFile(file, ...args)));
+  // A live dry run's simulation belongs in the repo's own broadcast directory, which stays untouched.
+  const simulation = receiptPath(context, 'DeployTeeAttestation.s.sol', true);
+  let simulated = false;
+  const realStat = fsPromises.stat;
+  t.mock.method(fsPromises, 'stat', async (file, ...args) => (file === simulation && simulated ? {} : realStat(file, ...args)));
+  const realRm = fsPromises.rm;
+  t.mock.method(fsPromises, 'rm', async (file, ...args) => {
+    if (file !== simulation) return realRm(file, ...args);
+    simulated = false;
+  });
+  const baseSpawn = childProcess.spawnSync;
+  t.mock.method(childProcess, 'spawnSync', (command, args, options) => {
+    if (command === 'git') return { status: 0, stdout: commit, stderr: '' };
+    if (command !== 'forge') return baseSpawn(command, args, options);
+    if (args.includes('--help')) return { status: 0, stdout: '', stderr: '' };
+    assert.equal(options.env.FOUNDRY_OUT, 'out');
+    assert.equal(options.env.FOUNDRY_BROADCAST, path.join(CONTRACTS_ROOT, 'broadcast'));
+    assert.equal(options.env.TEE_AUDITORS, M007_SETTINGS_ENV.TEE_AUDITORS);
+    assert.equal(Object.hasOwn(options.env, 'TEE_SLOT_MAX_SELLER_BONUS_BPS'), false, 'a blank setting never reaches forge');
+    const broadcasting = args.includes('--broadcast');
+    forgeCalls.push(broadcasting ? 'broadcast' : args[0]);
+    if (args[0] === 'build') onDisk = builds;
+    else if (!broadcasting) {
+      onDisk = '0x01';
+      simulated ||= simulates;
+    }
+    return { status: broadcasting ? 1 : 0, stdout: '', stderr: '' };
+  });
+  syncBuiltinESMExports();
+  const run = async (mode) => {
+    forgeCalls.length = 0;
+    const observation = await m007.observe(context);
+    await phase.preflight(context, observation, mode);
+    const environment = { ...m007.environment(context, observation, { verificationOwner: ADDRESS.ants }), BASESCAN_API_KEY: 'key' };
+    await phase.run(context, mode, environment, observation, { forgeArgs: [] });
+    return phase.plan(context, observation).inputs;
+  };
+  const unsaved = () => assert.rejects(readFile(context.checkpointFile, 'utf8'), { code: 'ENOENT' }, 'no checkpoint was saved');
+
+  await assert.rejects(run('broadcast'), /requires a reviewed --dry-run plan/);
+  await run('dry-run');
+  // A dry run that writes no simulation never passes the earlier one's file off as its own.
+  simulates = false;
+  await assert.rejects(run('dry-run'), /wrote no simulation/);
+  simulates = true;
+  const inputs = await run('dry-run');
+  await writeJsonAtomic(path.join(context.outputRoot, context.network, 'pending', `${M007_RELEASE}.plan.json`), {
+    migration: 'M007', release: M007_RELEASE, phase: 'deploy', sourceCommit: commit, inputs,
+  });
+
+  // Anything the plan names that changed since the review.
+  commit = 'd'.repeat(40);
+  await assert.rejects(run('broadcast'), /reviewed dry-run plan \(sourceCommit\)/);
+  commit = 'c'.repeat(40);
+  process.env.TEE_AUDITORS = M007_AUDITORS[0];
+  await assert.rejects(run('broadcast'), /reviewed dry-run plan \(auditors\)/);
+  process.env.TEE_AUDITORS = M007_SETTINGS_ENV.TEE_AUDITORS;
+  state.revocationNonce = 1;
+  await assert.rejects(run('broadcast'), /reviewed dry-run plan \(bootstrapRevocationNonce\)/);
+  state.revocationNonce = 0;
+  assert.deepEqual(forgeCalls, []);
+
+  // The same commit, compiled to other bytecode on the broadcasting machine.
+  await assert.rejects(run('broadcast'), /bytecode differs from the reviewed dry-run build/);
+  assert.deepEqual(forgeCalls, ['build'], 'nothing was sent');
+  await unsaved();
+  builds = '0x01';
+  await assert.rejects(run('broadcast'), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast']);
+
+  // The interrupted broadcast resumes from its checkpoint, with the same commit and build only.
+  commit = 'd'.repeat(40);
+  await assert.rejects(run('broadcast'), /started at commit c{40}, not d{40}/);
+  commit = 'c'.repeat(40);
+  builds = '0x02';
+  await assert.rejects(run('broadcast'), /bytecode differs from the build this deployment started with/);
+  assert.deepEqual(forgeCalls, ['build'], 'the resume sent nothing');
+  builds = '0x01';
+  await assert.rejects(run('broadcast'), /forge exited with status 1/);
+  assert.deepEqual(forgeCalls, ['build', 'broadcast'], 'the original build resumes');
 });
