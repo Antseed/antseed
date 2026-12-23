@@ -141,6 +141,9 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
   ];
   const translate = (from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, streamRequested = false) =>
     transformResponseWithOutcome(response(200, STALE_HEADERS, JSON.stringify(body)), { from, to, streamRequested })!;
+  const SELLER_FAILED = 'The seller could not complete this request';
+  /** What Pi, the agent in the desktop chat, asks again for by itself: it reads the text of the SDK's error (`_isRetryableError`). */
+  const PI_RETRIES = /overloaded|provider.?returned.?error|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server.?error|internal.?error|network.?error|connection.?error|connection.?refused|other side closed|fetch failed|upstream.?connect|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay/i;
 
   for (const to of ['openai-chat-completions', 'anthropic-messages'] as const) {
     for (const streamRequested of [false, true]) {
@@ -149,11 +152,11 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
           const error = { code: 'server_error', message: 'backend failed' };
           const result = translate('openai-responses', to, { id: 'resp_1', status: 'failed', error, output }, streamRequested);
           expect(result.noAnswer).toBe(output.length === 0);
-          expect(result.response.statusCode).toBe(502);
+          expect(result.response.statusCode).toBe(424);
           expect(result.response.headers).toEqual({ 'x-request-id': 'upstream-1', 'content-type': 'application/json' });
           expect(jsonOf(result.response)).toEqual(to === 'anthropic-messages'
-            ? { type: 'error', error: { type: 'api_error', message: 'backend failed' } }
-            : { error: { ...error, type: 'api_error' } });
+            ? { type: 'error', error: { type: 'api_error', message: SELLER_FAILED } }
+            : { error: { type: 'api_error', message: SELLER_FAILED } });
         }
       });
     }
@@ -161,114 +164,68 @@ describe('transformResponse with a 2xx answer that says it failed', () => {
 
   it.each(['failed', 'cancelled'])('answers a %s Responses body that names no error as an error', (status) => {
     const { response: result } = translate('openai-responses', 'openai-chat-completions', { id: 'resp_1', status, error: null, output: OUTPUT });
-    expect(result.statusCode).toBe(502);
-    expect(jsonOf(result)).toEqual({ error: { type: 'api_error', message: 'Upstream error' } });
+    expect(result.statusCode).toBe(424);
+    expect(jsonOf(result)).toEqual({ error: { type: 'api_error', message: SELLER_FAILED } });
   });
 
   for (const { from, to } of TRANSLATED_PAIRS) {
     it(`answers a 200 error body from ${from} as a ${to} error`, () => {
       const { response: result, noAnswer } = translate(from, to, { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } });
       expect(noAnswer).toBe(true);
-      expect(result.statusCode).toBe(502);
+      expect(result.statusCode).toBe(424);
       expect(jsonOf(result)).toEqual(to === 'anthropic-messages'
-        ? { type: 'error', error: { type: 'api_error', message: 'Overloaded' } }
-        : { error: { type: 'overloaded_error', message: 'Overloaded' } });
+        ? { type: 'error', error: { type: 'api_error', message: SELLER_FAILED } }
+        : { error: { type: 'api_error', message: SELLER_FAILED } });
     });
   }
 
-  it.each([
-    [{ type: 'request_too_large' }, 400],
-    [{ code: 'invalid_prompt' }, 400],
-    [{ code: 'image_too_large' }, 400],
-    [{ code: 'unsupported_parameter', type: 'invalid_request_error' }, 400],
-    // The seller's own fault, though OpenAI types it as a request error: another seller can answer.
-    [{ code: 'model_not_found', type: 'invalid_request_error' }, 502],
-    [{ code: 'some_new_code' }, 502],
-    // Words an error about the request may use too.
-    [{ type: 'invalid_request_error', message: 'Tool "lookup" made an unauthorized call: invalid api_key argument.' }, 400],
-  ])('gives the error %j the status %i', (error, status) => {
-    const { response: result, errorCode } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { message: 'No.', ...error }, output: [] });
-    expect(result.statusCode).toBe(status);
-    expect(jsonOf(result).error).toMatchObject({ message: 'No.', ...error });
-    expect(errorCode).toBe((error as { code?: string }).code);
-  });
-
-  it.each([
+  // Spelled like a standard name, so that no rule about its form can let it pass.
+  const MARKER = 'org_example_marker';
+  it.each<{ code?: string; type?: string }>([
+    {},
+    { code: 'invalid_prompt' },
+    { code: 'context_length_exceeded', type: 'invalid_request_error' },
+    { type: 'request_too_large' },
+    { code: 'model_not_found' },
     { code: 'rate_limit_exceeded' },
-    { code: 'rate_limit_exceeded', type: 'tokens' },
-    // The type alone would make it the request's fault.
-    { code: 'rate_limit_exceeded', type: 'invalid_request_error' },
     { type: 'rate_limit_error' },
-  ])('gives a rate limit the status 502 and no word of the seller\'s account: %j', (error) => {
-    // Not a 429, which the buyer sends to the same seller again: a seller charges for each 200.
-    const message = 'Rate limit reached for example-model in organization example-org. Limit: 20 / min. Current: 24 / min. Send your API key owner a note.';
-    const failed = { status: 'failed', error: { ...error, message }, output: [] };
-    const chat = translate('openai-responses', 'openai-chat-completions', failed);
-    expect([chat.response.statusCode, jsonOf(chat.response), chat.errorCode]).toEqual([502, { error: { type: 'api_error', ...error, message: 'Rate limit reached' } }, error.code]);
-    const messages = translate('openai-responses', 'anthropic-messages', failed).response;
-    expect([messages.statusCode, jsonOf(messages)]).toEqual([502, { type: 'error', error: { type: 'api_error', message: 'Rate limit reached' } }]);
-  });
-
-  it('does not pass on an error code or type that is no text', () => {
-    const malformed = { toString: null, valueOf: null };
-    const { response: result, errorCode } = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { code: malformed, type: malformed, message: 'No.' }, output: [] });
-    expect([result.statusCode, jsonOf(result), errorCode]).toEqual([502, { error: { code: null, type: 'api_error', message: 'No.' } }, undefined]);
+  ])('passes on only the standard names %j of a failure, and nothing else the seller wrote', (standard) => {
+    for (const other of [MARKER, { [MARKER]: MARKER, toString: null }, [MARKER]]) {
+      const error = { code: other, type: other, message: MARKER, param: other, [MARKER]: other, ...standard };
+      for (const from of ['openai-responses', 'openai-chat-completions', 'anthropic-messages'] as const) {
+        for (const to of ['openai-chat-completions', 'anthropic-messages'] as const) {
+          if (from === to) continue;
+          for (const body of [
+            { error, message: MARKER, [MARKER]: MARKER },
+            { type: 'error', error, request_id: MARKER },
+            ...(from === 'openai-responses' ? [{ ...error, id: MARKER, status: 'failed', error: null, output: OUTPUT, metadata: { [MARKER]: MARKER } }] : []),
+          ]) {
+            const { response: result } = translate(from, to, body);
+            expect([result.statusCode, jsonOf(result)]).toEqual([424, to === 'anthropic-messages'
+              ? { type: 'error', error: { type: 'api_error', message: SELLER_FAILED } }
+              : { error: { type: 'api_error', ...standard, message: SELLER_FAILED } }]);
+            expect(JSON.stringify(jsonOf(result))).not.toContain(MARKER);
+            // The OpenAI SDK's error text holds the message, Anthropic's the whole body.
+            expect(`${result.statusCode} ${to === 'anthropic-messages' ? JSON.stringify(jsonOf(result)) : SELLER_FAILED}`).not.toMatch(PI_RETRIES);
+          }
+        }
+      }
+    }
   });
 
   it.each([
-    [{ status: 'failed', error: null, code: 'rate_limit_exceeded', message: 'Slow down.', output: OUTPUT }, 502],
-    [{ type: 'error', code: 'rate_limit_exceeded', message: 'Slow down.', param: null, sequence_number: 0 }, 502],
-    [{ code: 'rate_limit_exceeded', message: 'Slow down.' }, 502],
-    [{ error: 'rate_limit_exceeded', message: 'Slow down.' }, 502],
-    [{ code: 'invalid_prompt', message: 'Slow down.' }, 400],
-  ])('reads the code of the flat error %j', (body, status) => {
-    const code = body.code ?? body.error;
-    const message = code === 'rate_limit_exceeded' ? 'Rate limit reached' : 'Slow down.';
-    const chat = translate('openai-responses', 'openai-chat-completions', body);
-    expect([chat.response.statusCode, jsonOf(chat.response), chat.errorCode]).toEqual([status, { error: { type: 'api_error', code, message, ...('param' in body ? { param: null } : {}) } }, code]);
-    // A Messages error has no code of its own, so the outcome says it.
-    expect(translate('openai-responses', 'anthropic-messages', body).errorCode).toBe(code);
+    { status: 'failed', error: null, code: 'rate_limit_exceeded', message: 'Slow down.', output: OUTPUT },
+    { type: 'error', code: 'rate_limit_exceeded', message: 'Slow down.', param: null, sequence_number: 0 },
+    { code: 'rate_limit_exceeded', message: 'Slow down.' },
+    { error: 'rate_limit_exceeded', message: 'Slow down.' },
+  ])('reads the code of the flat error %j', (body) => {
+    const { response: result } = translate('openai-responses', 'openai-chat-completions', body);
+    expect([result.statusCode, jsonOf(result)]).toEqual([424, { error: { type: 'api_error', code: 'rate_limit_exceeded', message: SELLER_FAILED } }]);
   });
 
   it('leaves an answer that also has a top-level code and message as it was', () => {
-    const { response: result, errorCode } = translate('openai-responses', 'anthropic-messages', { status: 'completed', code: 'ok', message: 'success', output: OUTPUT });
-    expect([result.statusCode, jsonOf(result).stop_reason, errorCode]).toEqual([200, 'tool_use', undefined]);
-  });
-
-  it.each([
-    { code: 'invalid_api_key', type: 'invalid_request_error', message: 'Incorrect API key provided: example-key' },
-    { code: 'credit_balance_exhausted', type: 'insufficient_quota', message: 'Organization example-org is out of funds.' },
-    { code: 'project_spend_limit_exceeded', message: 'Project example-project reached its limit.' },
-    { type: 'authentication_error', message: 'Bad key example-key' },
-    { type: 'permission_error', message: 'example-org may not use this model.' },
-    { type: 'billing_error', message: 'example-org has not paid.' },
-    { type: 'invalid_request_error', message: 'Your credit balance is too low to access the API.' },
-    { message: 'Incorrect API key provided: example-key.' },
-    { message: 'invalid x-api-key example-key' },
-    { type: 'invalid_request_error', message: 'Invalid Authentication for example-key' },
-    { type: 'invalid_request_error', message: 'The API key example-key was rejected.' },
-    { message: 'Unauthorized: example-key was refused' },
-    { message: 'The API key example-key was rejected for account example-org' },
-    { code: 'some_new_code', type: 'some_new_type', message: 'OPENAI_API_KEY example-key has expired' },
-    { code: 'Invalid API key example-key', message: 'Request failed.' },
-  ])('hides an error about the seller\'s own account: %j', (error) => {
-    const message = 'The service is unavailable on this seller right now';
-    const chat = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error: { ...error, param: 'example-param' }, output: [] }).response;
-    expect([chat.statusCode, jsonOf(chat)]).toEqual([502, { error: { type: 'upstream_unavailable', code: 'upstream_unavailable', message } }]);
-    const messages = translate('openai-chat-completions', 'anthropic-messages', { error }).response;
-    expect([messages.statusCode, jsonOf(messages)]).toEqual([502, { type: 'error', error: { type: 'api_error', message } }]);
-  });
-
-  it.each([
-    { code: 'invalid_prompt', message: 'The prompt quotes "extra usage" of example-org.' },
-    { code: 'invalid_prompt', message: 'The API key example-key has expired.' },
-    { code: 'invalid_image', type: 'invalid_request_error', message: 'OPENAI_API_KEY example-key has expired.' },
-  ])('keeps an error with a request code a 400, without its message, when that has the words of an account error: %j', (error) => {
-    const message = 'The request was not accepted';
-    const chat = translate('openai-responses', 'openai-chat-completions', { status: 'failed', error, output: [] });
-    expect([chat.response.statusCode, jsonOf(chat.response), chat.errorCode]).toEqual([400, { error: { type: 'api_error', ...error, message } }, error.code]);
-    const messages = translate('openai-chat-completions', 'anthropic-messages', { error }).response;
-    expect([messages.statusCode, jsonOf(messages)]).toEqual([400, { type: 'error', error: { type: 'invalid_request_error', message } }]);
+    const { response: result } = translate('openai-responses', 'anthropic-messages', { status: 'completed', code: 'ok', message: 'success', output: OUTPUT });
+    expect([result.statusCode, jsonOf(result).stop_reason]).toEqual([200, 'tool_use']);
   });
 
   it('leaves incomplete, empty and complete answers as they were, also with an error that says nothing', () => {

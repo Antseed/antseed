@@ -1637,7 +1637,8 @@ async function discoverSellerThinking(
         })
         const cost = parseProxyAuditExchangeCost(Object.fromEntries(response.headers.entries()))
         if (cost) record.attemptCosts.push(cost)
-        if (response.ok) {
+        // The buyer proxy's 424 is a seller's 2xx that said it failed: an answer with nothing in it, not a refused setting.
+        if (response.ok || response.status === 424) {
           outages = 0
           const billed = billedOutputTokensOf(responseText(responseBody))
           // The reasoning count from the reply the seller signed (its own API's usage, before the proxy translates it

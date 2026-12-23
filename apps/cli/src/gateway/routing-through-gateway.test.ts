@@ -89,7 +89,7 @@ async function setup(t: TestContext) {
         amountUsdc: String(peer.peerId === router.peerId ? RANKING_USDC : INFERENCE_USDC),
         inputTokens: '10', cachedInputTokens: '0', outputTokens: '5', outputImages: '0',
       })
-      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', ...sellerHeaders }, body: Buffer.from(failed200Peers.has(peer.peerId) ? '{"error":{"message":"backend failed"}}' : '{"choices":[]}') }
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', ...sellerHeaders }, body: Buffer.from(failed200Peers.has(peer.peerId) ? '{"error":{"code":"invalid_prompt","message":"backend failed"}}' : '{"choices":[]}') }
     },
   }
   // The routing service: ranks the candidates it is sent, best trust first, and is paid through the buyer.
@@ -300,9 +300,12 @@ test('the request log never pairs a failed seller\'s error with the extra seller
   // Translated for the Chat sellers: the one asked first says it failed, and the extra one answers empty.
   ctx.failed200Peers.add(second.peerId)
   const res = await ctx.call(secret, '/v1/responses', { model: 'gpt-5', input: 'Hello' })
-  assert.equal(res.status, 502, res.text)
+  assert.equal(res.status, 424, res.text)
   assert.deepEqual(ctx.sent.map((entry) => entry.peerId), [second.peerId, first.peerId])
   const [row] = ctx.store.listRequests({ keyId: key.id })
+  assert.equal(row!.status, 424)
+  // The seller may charge for its 200, whatever its error's code.
+  assert.equal(row!.costPending, true)
   assert.equal(row!.sellerPeerId, second.peerId)
   assert.equal(ctx.store.getRequest(row!.tag)!.routeSelection, null)
 })

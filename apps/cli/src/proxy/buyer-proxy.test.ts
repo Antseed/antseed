@@ -1134,9 +1134,8 @@ for (const recommended of ['seller', 'model'] as const) {
       }
     }
     const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', body: { model: 'antseed', input: 'Hello' } }))
-    assert.equal(response.statusCode, 502, response.body)
-    assert.match(response.body, /backend failed/)
-    assert.equal(response.headers['x-should-retry'], 'false')
+    assert.equal(response.statusCode, 424, response.body)
+    assert.match(response.body, /could not complete this request/)
     assert.equal(calls.requests.length, 1)
   })
 }
@@ -8259,7 +8258,6 @@ test('a buffered Responses reply that failed asks one more seller when it was em
     const clock = makeTestClock()
     const sellers = Object.values(makeModelSellers('openai-responses'))
     const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const missingModel = recordModelNotFound(proxy)
     let attempts = 0
     ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
       attempts += 1
@@ -8269,10 +8267,8 @@ test('a buffered Responses reply that failed asks one more seller when it was em
     }
     const res = await invokeProxy(proxy, modelRequest())
     const failures = sellers.map((seller) => sellerHealthOf(proxy, seller, clock.now())?.failures ?? 0)
-    const cooling = sellers.some((seller) => healthOf(proxy, seller)?.lastReason === 'seller-5xx')
-    // An SDK repeats a 5xx by itself, and the seller may have charged for this one: only an error says not to.
-    assert.equal(res.headers['x-should-retry'], res.statusCode === 200 ? undefined : 'false', code)
-    return { status: res.statusCode, body: res.body, attempts, failures, cooling, missingModel: missingModel.length }
+    const cooling = sellers.some((seller) => healthOf(proxy, seller)?.failureStreak > 0)
+    return { status: res.statusCode, body: res.body, attempts, failures, cooling }
   }
   const output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Hello.' }] }]
 
@@ -8283,21 +8279,16 @@ test('a buffered Responses reply that failed asks one more seller when it was em
   assert.deepEqual(served.failures, [1, 0, 0])
 
   // The seller may have charged for each of these 200s: never more attempts than for an empty answer, and no cooldown.
-  for (const [code, status] of [['server_error', 502], ['rate_limit_exceeded', 502], ['model_not_found', 502], ['invalid_prompt', 400]] as const) {
+  for (const code of ['server_error', 'rate_limit_exceeded', 'model_not_found', 'invalid_prompt']) {
     const refused = await ask(code, 3)
-    assert.equal(refused.status, status, code)
-    assert.equal(JSON.parse(refused.body).error.code, code)
-    // An error of the request's own goes straight back.
-    assert.equal(refused.attempts, status === 400 ? 1 : 2, code)
+    assert.equal(refused.status, 424, code)
+    assert.equal(JSON.parse(refused.body).error.code, code === 'server_error' ? undefined : code)
+    assert.equal(refused.attempts, 2, code)
     assert.deepEqual(refused.failures, [0, 0, 0], code)
     assert.equal(refused.cooling, false, code)
-    // Each seller that lacks the model has its stale catalog refreshed, but that asks no further seller.
-    assert.equal(refused.missingModel, code === 'model_not_found' ? 2 : 0, code)
-  }
 
-  for (const [code, status] of [['server_error', 502], ['invalid_prompt', 400]] as const) {
     const partial = await ask(code, 3, output)
-    assert.equal(partial.status, status, code)
+    assert.equal(partial.status, 424, code)
     assert.equal(partial.attempts, 1, code)
     assert.doesNotMatch(partial.body, /Hello\./)
   }
@@ -8330,8 +8321,8 @@ for (const second of ['empty', 'bodiless', 'untranslatable', 'after an empty rep
     if (second === 'after an empty reply that did not fail') {
       assert.equal(res.statusCode, 200)
     } else {
-      assert.equal(res.statusCode, 502)
-      assert.deepEqual(jsonErrorOf(res), { code: 'server_error', type: 'api_error', message: 'backend failed' })
+      assert.equal(res.statusCode, 424)
+      assert.deepEqual(jsonErrorOf(res), { type: 'api_error', message: 'The seller could not complete this request' })
     }
   })
 }
@@ -8400,8 +8391,8 @@ test('a seller\'s 200 with an error cannot pass as the buyer\'s own fault once t
     jsonResponse(request.requestId, 200, { status: 'failed', error: { code: ANTSEED_BUYER_FAULT_ERROR_CODE, type: ANTSEED_BUYER_FAULT_ERROR_CODE, message: 'No.' }, output: [] })
 
   const res = await invokeProxy(proxy, modelRequest())
-  assert.equal(res.statusCode, 502)
-  assert.deepEqual(JSON.parse(res.body), { error: { code: 'upstream_error', type: 'upstream_error', message: 'No.' } })
+  assert.equal(res.statusCode, 424)
+  assert.deepEqual(JSON.parse(res.body), { error: { type: 'api_error', message: 'The seller could not complete this request' } })
 })
 
 function makeTelemetry() {
@@ -8430,8 +8421,8 @@ for (const extraSeller of [false, true]) {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     try {
       const res = await postStreamingChat((server.address() as AddressInfo).port, { model: 'gpt-5' })
-      assert.equal(res.statusCode, 502)
-      assert.match(res.body, /backend failed/)
+      assert.equal(res.statusCode, 424)
+      assert.match(res.body, /could not complete this request/)
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()))
       await telemetry.close()
@@ -8443,8 +8434,9 @@ for (const extraSeller of [false, true]) {
     for (const attempt of attempts) assert.equal(attempt['empty_answer'], true)
     if (extraSeller) assert.equal(attempts[1]!['failure_reason'], 'empty_answer')
     const [request] = sent('buyer_request_finished')
-    assert.equal(request!['http_status'], 502)
+    assert.equal(request!['http_status'], 424)
     for (const event of [...attempts, request!]) {
+      assert.notEqual(event['failure_reason'], 'local_error')
       assert.equal(event['outcome'], 'failed')
       assert.deepEqual(Object.keys(event).filter((key) => key.includes('ttft')), [])
     }

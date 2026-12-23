@@ -15,7 +15,6 @@ import {
   extractErrorMessage,
   headerValue,
   isNonEmptyString,
-  mentionsUpstreamCreditExhaustion,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -43,8 +42,6 @@ export interface ServiceApiResponseTransformResult {
    * says this of the 2xx the seller sent, which it may have charged for.
    */
   noAnswer?: boolean;
-  /** The error code of a 2xx that said it failed: a Messages error, for one, has no field for it. */
-  errorCode?: string;
 }
 
 type ResponseNormalizer = (
@@ -103,11 +100,7 @@ export function transformResponseWithOutcome(
     : undefined;
   const failure = noAnswer !== undefined ? failedAnswerError(parsed, options.from) : null;
   if (failure) {
-    return {
-      response: transformErrorResponse({ ...response, statusCode: failedAnswerStatus(failure) }, { error: failure }, options),
-      noAnswer,
-      ...(isNonEmptyString(failure.code) ? { errorCode: failure.code } : {}),
-    };
+    return { response: transformErrorResponse({ ...response, statusCode: 424 }, failure, options), noAnswer };
   }
 
   const body = render(canonical);
@@ -127,9 +120,9 @@ export function transformResponseWithOutcome(
   };
 }
 
-/** Error codes and types that say the request itself is at fault. */
-const REQUEST_ERRORS = new Set<unknown>([
-  'invalid_request_error', 'request_too_large', 'context_length_exceeded',
+/** The error codes and types a client is told: any other could hold the seller's key or name its account. */
+const STANDARD_ERRORS = new Set<unknown>([
+  'invalid_request_error', 'request_too_large', 'context_length_exceeded', 'model_not_found', 'rate_limit_exceeded', 'rate_limit_error',
   // The codes of a failed Responses answer that are about its prompt or images.
   'invalid_prompt', 'bio_policy', 'misalignment_policy_violation', 'invalid_image', 'invalid_image_format',
   'invalid_base64_image', 'invalid_image_url', 'image_too_large', 'image_too_small', 'image_parse_error',
@@ -137,53 +130,25 @@ const REQUEST_ERRORS = new Set<unknown>([
   'empty_image_file', 'failed_to_download_image', 'image_file_not_found',
 ]);
 
-const isRateLimit = (value: unknown): boolean => value === 'rate_limit_exceeded' || value === 'rate_limit_error';
-
 /**
- * The HTTP status of a failure sent with a 2xx: 400 when the request is at fault, so that the client
- * does not retry it, else 502. A rate limit is a 502 too: the buyer asks a 429's seller again up to
- * twice, and a seller charges for each 2xx it sends.
+ * The error of a body that says it failed, or null. Nothing in it is the seller's own text.
+ * Its status is always 424, "a seller's 2xx failed": the seller may charge for each 2xx, and clients send a
+ * 5xx, 408, 409 or 429 again by themselves. Some also do so on words such as "rate limit".
  */
-function failedAnswerStatus({ code, type }: Record<string, unknown>): number {
-  // Upstreams type these as request errors too, but they are the seller's.
-  if (code === 'model_not_found' || isRateLimit(code) || isRateLimit(type)) return 502;
-  return REQUEST_ERRORS.has(code) || REQUEST_ERRORS.has(type) ? 400 : 502;
-}
-
-/**
- * An error about the seller's own account, beside the words for its credit: its code or type, or what
- * upstreams say of a rejected key. "Unauthorized" counts only as a code, a type or a message's first word.
- */
-const SELLER_ACCOUNT_ERROR = /\b(?:invalid_api_key|authentication_error|permission_error|billing_error|credit_balance_exhausted|\w+_(?:spend|usage)_limit_exceeded|(?:incorrect|invalid) (?:x-)?api[- ]key|invalid authentication)\b|^unauthorized\b/i;
-
-function isAboutSellerAccount(text: unknown): boolean {
-  return isNonEmptyString(text) && (SELLER_ACCOUNT_ERROR.test(text) || mentionsUpstreamCreditExhaustion(text));
-}
-
-/**
- * The error of a body that says it failed, or null. Only the standard fields of an error: never the
- * body's output, nor anything of the seller's account.
- */
-function failedAnswerError(parsed: Record<string, unknown>, from: ServiceApiProtocol): Record<string, unknown> | null {
+function failedAnswerError(parsed: Record<string, unknown>, from: ServiceApiProtocol): { error: Record<string, unknown> } | null {
   const failed = from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled');
   // A bare `{"code":...,"message":...}` sent in place of an answer.
   const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
     && !['choices', 'output', 'content'].some((field) => field in parsed);
-  const { code, type, param, message: rawMessage } = frameErrorOf(parsed, null) ?? (failed || flat ? parsed : {});
-  if (!failed && ![code, type, rawMessage].some(isNonEmptyString)) return null;
-  // A rate limit's own message can name the seller's organization, limits and usage.
-  const message = isRateLimit(code) || isRateLimit(type) ? 'Rate limit reached'
-    : isNonEmptyString(rawMessage) ? rawMessage : extractErrorMessage(parsed);
-  const accountError = isAboutSellerAccount(code) || isAboutSellerAccount(type);
-  // Upstreams also give a bare `invalid_request_error` for the seller's own credit or key: it proves nothing by itself.
-  const requestCode = [code, type].some((value) => value !== 'invalid_request_error' && REQUEST_ERRORS.has(value));
-  // Any mention of an API key is taken to be of the seller's, but `api_key` in a bare `invalid_request_error` is an argument.
-  const accountWords = isAboutSellerAccount(message)
-    || (type === 'invalid_request_error' && !requestCode ? /api[- ]key/i : /api[-_ ]key/i).test(message);
-  if (accountError || accountWords && !requestCode) {
-    return { type: 'upstream_unavailable', code: 'upstream_unavailable', message: 'The service is unavailable on this seller right now' };
-  }
-  return { message: accountWords ? 'The request was not accepted' : message, type, param, code: typeof code === 'object' ? null : code };
+  const { code, type, message } = frameErrorOf(parsed, null) ?? (failed || flat ? parsed : {});
+  if (!failed && ![code, type, message].some(isNonEmptyString)) return null;
+  return {
+    error: {
+      message: 'The seller could not complete this request',
+      type: STANDARD_ERRORS.has(type) ? type : undefined,
+      code: STANDARD_ERRORS.has(code) ? code : undefined,
+    },
+  };
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
@@ -226,6 +191,7 @@ function anthropicErrorType(statusCode: number): string {
     case 404: return 'not_found_error';
     case 409: return 'conflict_error';
     case 413: return 'request_too_large';
+    case 424: return 'api_error';
     case 429: return 'rate_limit_error';
     case 504: return 'timeout_error';
     case 529: return 'overloaded_error';
