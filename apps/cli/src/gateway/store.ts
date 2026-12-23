@@ -263,8 +263,8 @@ export interface LedgerEntryInput {
   routingFee?: boolean
 }
 
-/** An x402 payment for a sold request: sent to the facilitator, settled, or used once the request was answered. */
-export type RequestPaymentRecord = { state: 'sent'; receipt: null } | { state: 'settled' | 'used'; receipt: SettlementResponse }
+/** An x402 payment for a sold request. It has no receipt while its outcome is not known, and no tries left once it is used. */
+export type RequestPaymentRecord = { payer: string; triesLeft: number; receipt: SettlementResponse | null }
 
 export interface VideoCommitmentRecord {
   job: string
@@ -745,28 +745,28 @@ export class GatewayStore {
   // ── Payments for sold requests ──────────────────────────────────────────
 
   requestPayment(id: string): RequestPaymentRecord | null {
-    const row = this._stmt('SELECT state, receipt FROM request_payments WHERE id = ?').get(id) as { state: string; receipt: string | null } | undefined
-    return row ? { ...row, receipt: row.receipt && JSON.parse(row.receipt) } as RequestPaymentRecord : null
+    const row = this._stmt('SELECT payer, tries_left AS triesLeft, receipt FROM request_payments WHERE id = ?').get(id) as { payer: string; triesLeft: number; receipt: string | null } | undefined
+    return row ? { ...row, receipt: row.receipt && JSON.parse(row.receipt) } : null
   }
 
-  /** Its payer and state, without the receipt. */
-  requestPaymentState(id: string): { payer: string; state: RequestPaymentRecord['state'] } | null {
-    const row = this._stmt('SELECT payer, state FROM request_payments WHERE id = ?').get(id)
-    return (row as { payer: string; state: RequestPaymentRecord['state'] } | undefined) ?? null
+  /** The same without the receipt. */
+  requestPaymentState(id: string): Omit<RequestPaymentRecord, 'receipt'> | null {
+    const row = this._stmt('SELECT payer, tries_left AS triesLeft FROM request_payments WHERE id = ?').get(id)
+    return (row as { payer: string; triesLeft: number } | undefined) ?? null
   }
 
-  addRequestPayment(id: string, payer: string): void {
-    this._stmt("INSERT INTO request_payments (id, state, payer) VALUES (?, 'sent', ?)").run(id, payer)
+  addRequestPayment(id: string, payer: string, triesLeft: number): void {
+    this._stmt('INSERT INTO request_payments (id, payer, tries_left) VALUES (?, ?, ?)').run(id, payer, triesLeft)
   }
 
   /** False when another payment already has this ledger transaction. */
   settleRequestPayment(id: string, receipt: SettlementResponse): boolean {
-    return this._stmt("UPDATE OR IGNORE request_payments SET state = 'settled', transaction_id = ?, receipt = ? WHERE id = ?")
+    return this._stmt('UPDATE OR IGNORE request_payments SET transaction_id = ?, receipt = ? WHERE id = ?')
       .run(receipt.transaction, JSON.stringify(receipt), id).changes > 0
   }
 
-  useRequestPayment(id: string): void {
-    this._stmt("UPDATE request_payments SET state = 'used' WHERE id = ?").run(id)
+  setRequestPaymentTries(id: string, triesLeft: number): void {
+    this._stmt('UPDATE request_payments SET tries_left = ? WHERE id = ?').run(triesLeft, id)
   }
 
   deleteRequestPayment(id: string): void {

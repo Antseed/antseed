@@ -529,13 +529,14 @@ export const MIGRATIONS: readonly string[] = [
     AND EXISTS (SELECT 1 FROM audit_log a WHERE a.action = 'member.enable' AND a.target_kind = 'member' AND a.target_id = members.id);
   `,
   // x402 payments for requests sold without an API key. `transaction_id` is unique because one ledger
-  // transaction buys one request, whatever header the payment comes in. No row is pruned with the
+  // transaction buys one request, whatever header the payment comes in. One without a receipt was sent to
+  // the facilitator, and its outcome is not known; one with no tries left is used. No row is pruned with the
   // request log: a settled payment is still owed a request, and a used one must not buy another.
   `
   CREATE TABLE request_payments (
     id TEXT PRIMARY KEY,
-    state TEXT NOT NULL,
     payer TEXT NOT NULL,
+    tries_left INTEGER NOT NULL,
     transaction_id TEXT UNIQUE,
     receipt TEXT
   );

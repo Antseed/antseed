@@ -12,9 +12,11 @@ import { X402Facilitator, decodeHeaderJson, type PaymentPayload, type PaymentReq
 const CANTON_UNITS_PER_USDC_UNIT = 10_000
 /** Payments checked at once, and settled at once: requests that are not paid yet must not pile up, nor keep out one that passed the check. */
 const MAX_PENDING = 32
+/** How often one payment can send a request to the buyer: a seller may be paid each time, even if the client gets no answer. */
+export const MAX_TRIES = 5
 /** The answer of a facilitator that remembers settling the payment before. */
 const ALREADY_SETTLED = 'invalid_exact_canton_payment_already_settled'
-/** The refusal of a payment whose ledger transaction has bought a request. */
+/** The refusal of a payment whose ledger transaction has bought an answer, or all its tries. */
 const DUPLICATE = { success: false, errorReason: 'duplicate_settlement' }
 
 const party = z.string().regex(/^\S+::\S+$/, 'Not a Canton party ID')
@@ -80,6 +82,10 @@ export interface RequestPayment extends Quote {
   /** Who signed it, once it is checked. */
   payer: string
   signature: string
+  /** How often it can still send its request to the buyer, this time included. */
+  triesLeft: number
+  /** Whether this time counts as a try: a seller may be paid for it. */
+  tried: boolean
   /** Whether the client is still owed an answer: the buyer does not have its request yet, or it failed. */
   owed: boolean
 }
@@ -121,7 +127,7 @@ export class X402Requests {
 
   payment(quote: Quote, signature: string): RequestPayment {
     const id = createHash('sha256').update(`${quote.priceUsdc} ${signature}`).digest('hex')
-    return { ...quote, id, payer: '', signature, owed: true }
+    return { ...quote, id, payer: '', signature, triesLeft: MAX_TRIES, tried: false, owed: true }
   }
 
   /** What has to be paid for a request. */
@@ -147,7 +153,7 @@ export class X402Requests {
     const known = this._store.requestPaymentState(payment.id)
     if (known) {
       payment.payer = known.payer
-      return known.state === 'used' ? DUPLICATE.errorReason : null
+      return known.triesLeft > 0 ? null : DUPLICATE.errorReason
     }
     const payload = decodeHeaderJson<PaymentPayload<unknown>>(payment.signature)
     if (!payload) return 'invalid_payload'
@@ -177,20 +183,27 @@ export class X402Requests {
     }
   }
 
-  /** Ends the use of a settled payment. One whose request was not answered buys another try, also after a restart. */
-  finish({ id }: RequestPayment, answered: boolean): void {
-    if (answered) this._store.useRequestPayment(id)
+  /** Counts a try before the buyer gets its request, so that it counts even if the gateway does not live to see the answer. */
+  countTry({ id, triesLeft }: RequestPayment): void {
+    this._store.setRequestPaymentTries(id, triesLeft - 1)
+  }
+
+  /** Ends the use of a settled payment. One whose request was not answered can buy the tries that are left, also after a restart. */
+  finish({ id, triesLeft, tried }: RequestPayment, answered: boolean): void {
+    this._store.setRequestPaymentTries(id, answered ? 0 : tried ? triesLeft - 1 : triesLeft)
     this._inUse.delete(id)
   }
 
   private async _settle(payment: RequestPayment): Promise<SettlementResponse> {
     const { id, payer, signature } = payment
     const known = this._store.requestPayment(id)
-    if (known?.state === 'settled') return known.receipt
-    if (known?.state === 'used') return { ...known.receipt, ...DUPLICATE }
+    if (known?.receipt) {
+      payment.triesLeft = known.triesLeft
+      return known.triesLeft > 0 ? known.receipt : { ...known.receipt, ...DUPLICATE }
+    }
     const requirements = await this.requirements(payment)
     const answer = await this._limited('settle', () => {
-      if (!known) this._store.addRequestPayment(id, payer)
+      if (!known) this._store.addRequestPayment(id, payer, MAX_TRIES)
       return this._facilitator.settleOrThrow(decodeHeaderJson<PaymentPayload<unknown>>(signature)!, requirements)
     })
     // `known`: this gateway sent the payment before, and the facilitator's answer got lost.

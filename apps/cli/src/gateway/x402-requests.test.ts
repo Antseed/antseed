@@ -148,7 +148,8 @@ async function sell(t: TestContext, daily: number | null = null) {
     }
   })
   const connect = () => net.connect(port, '127.0.0.1')
-  return { store, key, secret, paid, capabilities, answers, buyerServer: buyer, alerted, logged, served, settled, spendFeed, restart, connect, open, ask, holdBack }
+  const triesLeft = (payment: string) => store.database.prepare('SELECT tries_left FROM request_payments WHERE transaction_id = ?').pluck().get(`update-of-${payment}`)
+  return { store, key, secret, paid, capabilities, answers, buyerServer: buyer, alerted, logged, served, settled, spendFeed, restart, connect, open, ask, holdBack, triesLeft }
 }
 
 test('a request without an API key is answered once its payment on Canton settles', async (t) => {
@@ -182,6 +183,7 @@ test('a request without an API key is answered once its payment on Canton settle
   const paid = await ask('tx-1')
   assert.equal(paid.status, 200)
   assert.deepEqual(paid.receipt, receiptOf('tx-1'))
+  assert.ok(logged.some((message) => message.startsWith(`gateway sold a request: tag=${paid.headers['x-antseed-gateway-tag']} `) && message.endsWith(' tx=update-of-tx-1')))
   assert.deepEqual(settled[0]!.paymentRequirements, asked.required!.accepts[0])
   assert.equal((await ask('tx-1')).status, 402)
   assert.equal(served.length, 1)
@@ -222,7 +224,7 @@ test('a client learns what to change in a request that failed, and only the oper
     const { errorCode, errorMessage } = store.getRequest(String(headers['x-antseed-gateway-tag']))!
     return { status, error, logged: { code: errorCode, message: errorMessage ?? '' } }
   }
-  const requestFailed = { code: 'request_failed', message: 'The request failed. Send it again, with the same PAYMENT-SIGNATURE.', type: 'api_error' }
+  const requestFailed = { code: 'request_failed', message: 'The request failed. Send it again, with the same PAYMENT-SIGNATURE, which buys up to 5 tries.', type: 'api_error' }
   for (const [status, fault, sent, told] of [
     [400, 'peer', { code: 'context_length_exceeded', message: 'Send at most 8192 tokens' }, { code: 'context_length_exceeded', message: 'Send at most 8192 tokens' }],
     // The buyer words what it does not know anew, for whoever picks its sellers.
@@ -250,7 +252,7 @@ test('a client learns what to change in a request that failed, and only the oper
   }
 })
 
-test('a payment whose request failed buys one more try at the same price, also after a restart', async (t) => {
+test('a payment whose request failed buys another try at the same price, also after a restart', async (t) => {
   const { store, key, answers, alerted, settled, restart, ask, holdBack } = await sell(t)
   const { buyer, supported } = answers
   // A seller wants more than the gateway pays: that is not for the client to pay.
@@ -285,6 +287,33 @@ test('a payment whose request failed buys one more try at the same price, also a
   await restart()
   assert.equal((await ask('tx-1')).status, 402)
   assert.equal(settled.length, 2)
+})
+
+test('a payment buys five tries at most, also across restarts', async (t) => {
+  const { answers, served, settled, restart, open, ask, holdBack, triesLeft } = await sell(t)
+  const { preview } = answers
+  const left: unknown[] = []
+  answers.buyer = (res) => {
+    left.push(triesLeft('tx-1'))
+    json(res, 502, {})
+  }
+  for (let tries = 0; tries < 4; tries += 1) {
+    assert.equal((await ask('tx-1')).error.code, 'request_failed')
+    // One that is refused before the buyer gets it does not count.
+    answers.preview = (res) => json(res, 200, { candidates: [] })
+    assert.equal((await ask('tx-1')).error.code, 'sold_out')
+    answers.preview = preview
+    await restart()
+  }
+  // The others count before the buyer gets them: a seller may be paid for one that the gateway does not live to see answered.
+  assert.deepEqual(left, [4, 3, 2, 1])
+  const reached = holdBack('buyer')
+  open('tx-1').on('error', () => {})
+  await reached
+  await restart()
+  assert.equal((await ask('tx-1')).required!.error, 'duplicate_settlement')
+  assert.equal(served.length, 5)
+  assert.equal(settled.length, 1)
 })
 
 test('an answer that breaks off, or is an error, never looks whole, and does not use its payment', async (t) => {
@@ -355,7 +384,7 @@ test('an answer that breaks off, or is an error, never looks whole, and does not
 })
 
 test('a client that leaves before its request is sent keeps its payment, one that leaves later has used it', async (t) => {
-  const { answers, buyerServer, logged, served, settled, spendFeed, restart, open, ask, holdBack } = await sell(t, 100_000_000)
+  const { answers, buyerServer, logged, served, settled, spendFeed, restart, open, ask, holdBack, triesLeft } = await sell(t, 100_000_000)
   const { buyer, settle } = answers
   const leave = async (req: http.ClientRequest) => {
     req.on('error', () => {})
@@ -393,7 +422,10 @@ test('a client that leaves before its request is sent keeps its payment, one tha
   await leave(refused)
   await once(buyerServer.listen(port, '127.0.0.1'), 'listening')
   assert.equal(served.length, 0)
-  for (const payment of ['tx-1', 'tx-2', 'tx-7']) assert.equal((await ask(payment)).status, 200)
+  for (const payment of ['tx-1', 'tx-2', 'tx-7']) {
+    assert.equal(triesLeft(payment), 5)
+    assert.equal((await ask(payment)).status, 200)
+  }
 
   const stream = async (payment: string, last = '') => {
     const streaming = new Promise<http.IncomingMessage>((resolve) => {

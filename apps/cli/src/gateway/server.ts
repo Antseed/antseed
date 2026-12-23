@@ -41,7 +41,7 @@ import {
   type X402Asset,
   type X402Facilitator,
 } from './x402.js'
-import type { Quote, RequestPayment, X402Requests } from './x402-requests.js'
+import { MAX_TRIES, type Quote, type RequestPayment, type X402Requests } from './x402-requests.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
@@ -99,7 +99,7 @@ const OUT_OF_CREDITS_PAUSE_MS = 60_000
 /** Told to a client without an API key when its request cannot be served: the reason is not its business. */
 const SOLD_OUT = { error: { message: 'Sold out for now. Send the request again later, with the same PAYMENT-SIGNATURE.', type: 'api_error', code: 'sold_out' } }
 /** Told to it when its request failed or has no whole answer, also at the end of a stream. */
-const REQUEST_FAILED = { error: { message: 'The request failed. Send it again, with the same PAYMENT-SIGNATURE.', type: 'api_error', code: 'request_failed' } }
+const REQUEST_FAILED = { error: { message: `The request failed. Send it again, with the same PAYMENT-SIGNATURE, which buys up to ${MAX_TRIES} tries.`, type: 'api_error', code: 'request_failed' } }
 /** How much of a failed response is read for its error code and message. */
 const MAX_ERROR_BODY_BYTES = 16 * 1024
 const MAX_ERROR_MESSAGE_CHARS = 500
@@ -1094,7 +1094,7 @@ export class GatewayServer {
       const send = (): void => {
         retryTimer = null
         onUpstreamResponseError = null
-        if (request.payment) request.payment.owed = false
+        if (request.payment) Object.assign(request.payment, { tried: true, owed: false })
         upstream = http.request({
           hostname: '127.0.0.1',
           port: buyerPort,
@@ -1339,6 +1339,7 @@ export class GatewayServer {
           // Refused: the buyer never saw the request and is restarting, so it is safe to send again.
           const refused = (error as NodeJS.ErrnoException).code === 'ECONNREFUSED'
           if (refused) {
+            if (request.payment) Object.assign(request.payment, { tried: false, owed: true })
             if (refusedSince === null) {
               refusedSince = Date.now()
               this._log(`gateway holding request until the buyer is back: key=${key.id}`)
@@ -1346,7 +1347,6 @@ export class GatewayServer {
             // A capped video create or a request bound to a verified buyer socket is not held across a
             // buyer restart: the replacement buyer may predate the required price-enforcement capability.
             if (!request.buyerAgent && !(request.video?.action === 'create' && request.remainingUsdc !== null) && this._holdForBuyer(refusedSince)) {
-              if (request.payment) request.payment.owed = true
               retryTimer = setTimeout(send, BUYER_RETRY_INTERVAL_MS)
               return
             }
@@ -1395,6 +1395,7 @@ export class GatewayServer {
           upstream.destroy()
         }
       })
+      if (request.payment) this._options.x402Requests!.countTry(request.payment)
       sentToBuyer = true
       send()
     } catch (error) {
@@ -1435,8 +1436,8 @@ export class GatewayServer {
       // Settling can take minutes, so the key, its owner and its workspace are read again.
       if (payment) await this._serve(req, res, route, this._options.store.getKey(keyId), payment)
     } finally {
-      // The buyer did not get it, so nothing can be charged for it.
-      if (!payment || payment.owed) this._options.accounting.release(quote.tag)
+      // Nothing can be charged for a request that the buyer did not get.
+      if (!payment?.tried) this._options.accounting.release(quote.tag)
     }
   }
 
@@ -1475,14 +1476,14 @@ export class GatewayServer {
       const settlement = await sales.settle(payment)
       res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
       if (!settlement.success) return await refuse(settlement.errorReason ?? 'unexpected_settle_error')
-      this._log(`gateway sold a request: model=${payment.model} payer=${settlement.payer} tx=${settlement.transaction}`)
+      this._log(`gateway sold a request: tag=${payment.tag} model=${payment.model} payer=${settlement.payer} tx=${settlement.transaction}`)
       if (res.destroyed) {
         sales.finish(payment, false)
         return null
       }
       res.once('close', () => {
         // A client that leaves once the buyer has its request has used its payment: a seller may have been paid.
-        // When the request failed or this gateway stopped first, the payment buys another try.
+        // When the request failed or this gateway stopped first, the payment buys another try, if it has one left.
         const answered = !payment.owed && (res.writableFinished || this._server !== null)
         try {
           sales.finish(payment, answered)
