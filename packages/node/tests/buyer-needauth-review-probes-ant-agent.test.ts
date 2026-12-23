@@ -1,16 +1,20 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AntAgentProvider } from '../../ant-agent/src/provider.js';
 import { parseResponseUsage } from '../src/utils/response-usage.js';
 import { computeCostUsdc } from '../src/payments/pricing.js';
+import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
+import { setupBuyerSellerStack } from './helpers/buyer-seller-stack.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 
 /**
  * Review probe: what an ant-agent seller bills for a streamed Anthropic
  * request with an internal tool turn, against what the buyer can price from
- * the stream it receives. The seller prices the body its provider returns
- * (seller-request-handler: parseResponseUsage(response.body)); the buyer
- * prices the chunks it was sent (buyer-payment-negotiator.estimateCostFromResponse).
+ * the stream it receives. The first two tests call the provider directly: the
+ * body it returns is not what is billed. The seller's request handler replaces
+ * it with the bytes it sent (_executeRequest), and the buyer prices the same
+ * bytes (buyer-payment-negotiator.estimateCostFromResponse). The last test
+ * runs that whole path.
  */
 
 const PRICING = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
@@ -44,7 +48,7 @@ function streamingUpstream(turns: Uint8Array[][]): Provider {
   const run = async (request: SerializedHttpRequest, callbacks?: ProviderStreamCallbacks): Promise<SerializedHttpResponse> => {
     const chunks = turns[call] ?? turns[turns.length - 1]!;
     call += 1;
-    const start: SerializedHttpResponse = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) };
+    const start: SerializedHttpResponse = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: new Uint8Array(0) };
     callbacks?.onResponseStart(start);
     for (const data of chunks) callbacks?.onResponseChunk({ requestId: request.requestId, data, done: false });
     callbacks?.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
@@ -67,7 +71,7 @@ const cost = (body: Uint8Array): bigint => {
 };
 
 describe('review probe: ant-agent seller billing against what the buyer can price', () => {
-  it('FINDING: a streamed Anthropic request with an internal tool turn is billed above the cost tolerance of what the buyer receives', async () => {
+  it('FINDING: a streamed Anthropic request with an internal tool turn prices above what the buyer receives', async () => {
     // Turn 1: 2,000 input tokens, the model loads a knowledge module. Turn 2: the
     // same prompt plus the 7,000-token module, then a 300-token answer.
     const upstream = streamingUpstream([
@@ -94,17 +98,14 @@ describe('review probe: ant-agent seller billing against what the buyer can pric
     const buyerUsage = parseResponseUsage(Buffer.concat(received));
     const sellerCost = cost(response.body);
     const buyerCost = cost(Buffer.concat(received));
-    const verifiable = BigInt(Math.ceil(Number(buyerCost) * 1.4));
     console.log(
-      `[probe] ant-agent Anthropic stream: seller bills in=${sellerUsage.inputTokens} out=${sellerUsage.outputTokens} cost=${sellerCost}; ` +
-      `buyer prices in=${buyerUsage.inputTokens} out=${buyerUsage.outputTokens} cost=${buyerCost}; ` +
-      `verifiable (1.4x)=${verifiable}; unverified per request=${sellerCost - verifiable}; ` +
-      `requests until a 300,000 window is used up=${300_000n / (sellerCost - verifiable)}`,
+      `[probe] ant-agent Anthropic stream: the provider returns in=${sellerUsage.inputTokens} out=${sellerUsage.outputTokens} cost=${sellerCost}; ` +
+      `buyer prices in=${buyerUsage.inputTokens} out=${buyerUsage.outputTokens} cost=${buyerCost}`,
     );
     // The buyer only sees turn 1's message_start (2,000 input tokens): turn 2's is suppressed.
     expect(buyerUsage.inputTokens).toBe(2_000);
     expect(sellerUsage.inputTokens).toBe(9_000);
-    expect(sellerCost > verifiable, 'the honest claim is above what counts as verified').toBe(true);
+    expect(sellerCost > buyerCost, 'the provider\'s body prices above what it streamed').toBe(true);
   });
 
   it('an OpenAI chat stream with an internal tool turn prices the same on both sides', async () => {
@@ -137,5 +138,58 @@ describe('review probe: ant-agent seller billing against what the buyer can pric
     });
     expect(cost(Buffer.concat(received))).toBe(cost(response.body));
     expect(cost(response.body)).toBe(31_500n);
+  });
+});
+
+describe('paid ant-agent answers over the real buyer and seller stacks', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('a channel stays current over repeated streamed Anthropic answers with an internal tool turn, without a 402', async () => {
+    const WINDOW = 20_000n;
+    const ANSWERS = 10;
+    const upstream = streamingUpstream(Array.from({ length: ANSWERS }, () => [
+      anthropicTurn({ inputTokens: 2_000, outputTokens: 40, toolUse: { id: 'tool_1', name: 'antseed_load_knowledge', input: { name: 'playbook' } } }),
+      // A seller billing this turn's own usage would charge 14,400 for a stream that shows 10,500:
+      // inside 1.4x, but 3,900 over on every answer, which uses up the window in six.
+      anthropicTurn({ inputTokens: 3_300, outputTokens: 300, text: 'The answer.' }),
+    ]).flat());
+    upstream.services = ['chat-model'];
+    const payment402 = vi.spyOn(BuyerPaymentNegotiator.prototype, 'handle402');
+    const stack = setupBuyerSellerStack({
+      provider: new AntAgentProvider(upstream, {
+        name: 'advisor', persona: 'You are an advisor.', guardrails: [],
+        knowledge: [{ name: 'playbook', description: 'The playbook', content: 'Facts.' }],
+      }),
+      sellerPricing: { defaults: PRICING },
+      announced: {
+        providerPricing: { venice: { defaults: PRICING } },
+        providerServiceApiProtocols: { venice: { services: { 'chat-model': ['anthropic-messages'] } } },
+      },
+      usage: { promptTokens: 0, cachedTokens: 0, completionTokens: 300 },
+      maxPerRequestUsdc: WINDOW,
+      maxReserveAmountUsdc: 1_000_000n,
+    });
+    try {
+      let received = 0n;
+      for (let i = 1; i <= ANSWERS; i += 1) {
+        const chunks: Uint8Array[] = [];
+        const response = await stack.send(
+          { ...stack.chat(`agent-${i}`), path: '/v1/messages' },
+          undefined,
+          { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); } },
+        );
+        await stack.settle();
+        expect(response.statusCode, `answer ${i}`).toBe(200);
+        // The seller charged, and was signed, exactly what the buyer's own stream prices to.
+        received += cost(Buffer.concat(chunks));
+        expect(received).toBeGreaterThanOrEqual(10_500n * BigInt(i));
+        expect(stack.totalSigned(), `signed after answer ${i}`).toBe(received);
+      }
+      // One 402 opened the channel; none came after it.
+      expect(payment402).toHaveBeenCalledOnce();
+      expect(stack.reserve).toHaveBeenCalledOnce();
+    } finally {
+      stack.cleanup();
+    }
   });
 });

@@ -323,7 +323,8 @@ describe('BuyerPaymentManager', () => {
     const sellerPeerId = fakePeerId('seller-cap');
     await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
 
-    // Seller claims way more than buyer estimate * 1.4
+    // Seller claims way more than buyer estimate * 1.4. With no token counts passed,
+    // the buyer counts raw bytes: the 1.4x fallback tolerance.
     const outrageousClaim = SAMPLE_ESTIMATE.cost * 10n;
     const maxAcceptable = BigInt(Math.ceil(Number(SAMPLE_ESTIMATE.cost) * 1.4));
 
@@ -491,6 +492,127 @@ describe('BuyerPaymentManager', () => {
     const cumulative = BigInt(payload.cumulativeAmount);
     expect(cumulative).toBe(sellerClaim);
     expect(cumulative).toBeGreaterThan(SAMPLE_ESTIMATE.cost);
+  });
+
+  describe('signPerRequestAuth with reported usage', () => {
+    // 1000 input and 1133 output tokens at $3/$15 per million: 19_995 base units.
+    const REPORTED = { reportedInputTokens: 1000n, reportedOutputTokens: 1133n };
+    const REPORTED_COST = 19_995n;
+    const signReported = (sellerPeerId: string, sellerClaimedCost: bigint) => manager.signPerRequestAuth(
+      sellerPeerId,
+      { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost, ...REPORTED },
+    );
+
+    it('caps a claim 1.3x the buyer\'s cost at that cost plus rounding', async () => {
+      const sellerPeerId = fakePeerId('seller-reported-cap');
+      await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+      const { payload } = await signReported(sellerPeerId, BigInt(Math.ceil(Number(REPORTED_COST) * 1.3)));
+      expect(BigInt(payload.cumulativeAmount)).toBe(REPORTED_COST + 1n);
+    });
+
+    it('accepts a claim one base unit above the buyer\'s cost (rounding) in full', async () => {
+      const sellerPeerId = fakePeerId('seller-reported-rounding');
+      await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+      const { payload } = await signReported(sellerPeerId, REPORTED_COST + 1n);
+      expect(BigInt(payload.cumulativeAmount)).toBe(REPORTED_COST + 1n);
+    });
+
+    it('accepts a claim 1.3x the buyer\'s cost when costToleranceMultiplier is set to 1.4', async () => {
+      store.close();
+      store = new ChannelStore(tempDir);
+      manager = new BuyerPaymentManager(identity, makeConfig(tempDir, { costToleranceMultiplier: 1.4 }), store);
+      manager.setSigner(identity.wallet);
+      const sellerPeerId = fakePeerId('seller-reported-configured');
+      await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+      const claim = BigInt(Math.ceil(Number(REPORTED_COST) * 1.3));
+      const { payload } = await signReported(sellerPeerId, claim);
+      expect(BigInt(payload.cumulativeAmount)).toBe(claim);
+    });
+  });
+
+  it('signPerRequestAuth counts nothing of a claim for a response the buyer prices at zero', async () => {
+    // Every input token is cached, at a cached rate of zero, and there is no request ID.
+    const sellerPeerId = fakePeerId('seller-known-zero');
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, { ...TEST_PRICING, cachedInputUsdPerMillion: 0 });
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+      inputBytes: SAMPLE_INPUT,
+      outputBytes: SAMPLE_OUTPUT,
+      sellerClaimedCost: 5_000n,
+      reportedInputTokens: 1000n,
+      reportedCachedInputTokens: 1000n,
+    });
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    expect(BigInt(payload.cumulativeAmount)).toBe(0n);
+  });
+
+  it('signPerRequestAuth counts nothing of a claim when the byte estimate prices at zero', async () => {
+    const sellerPeerId = fakePeerId('seller-free-bytes');
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, { inputUsdPerMillion: 0, outputUsdPerMillion: 0 });
+    const { payload } = await manager.signPerRequestAuth(
+      sellerPeerId,
+      { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 5_000n },
+    );
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    expect(BigInt(payload.cumulativeAmount)).toBe(0n);
+  });
+
+  it('signPerRequestAuth counts nothing of a claim when both token counts are passed as zero', async () => {
+    const sellerPeerId = fakePeerId('seller-zero-counts');
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+      inputBytes: SAMPLE_INPUT,
+      outputBytes: SAMPLE_OUTPUT,
+      sellerClaimedCost: 5_000n,
+      reportedInputTokens: 0n,
+      reportedOutputTokens: 0n,
+    });
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    expect(BigInt(payload.cumulativeAmount)).toBe(0n);
+  });
+
+  it('signPerRequestAuth counts nothing of a claim for zero tokens when it has no price either', async () => {
+    const sellerPeerId = fakePeerId('seller-zero-counts-no-price');
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n);
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+      inputBytes: SAMPLE_INPUT,
+      outputBytes: SAMPLE_OUTPUT,
+      sellerClaimedCost: 5_000n,
+      reportedInputTokens: 0n,
+      reportedOutputTokens: 0n,
+    });
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+    expect(BigInt(payload.cumulativeAmount)).toBe(0n);
+  });
+
+  it.each([
+    { name: 'reported counts', counts: { reportedInputTokens: 100n, reportedOutputTokens: 50n } },
+    { name: 'no counts', counts: {} },
+  ])('signPerRequestAuth counts a claim in full without a price, whatever the multiplier: $name', async ({ counts }) => {
+    manager = new BuyerPaymentManager(identity, makeConfig(tempDir, { costToleranceMultiplier: 0.5 }), store);
+    manager.setSigner(identity.wallet);
+    const sellerPeerId = fakePeerId('seller-no-price-low-multiplier');
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n);
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+      inputBytes: SAMPLE_INPUT,
+      outputBytes: SAMPLE_OUTPUT,
+      sellerClaimedCost: 5_000n,
+      ...counts,
+    });
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(5_000n);
+    expect(BigInt(payload.cumulativeAmount)).toBe(5_000n);
+  });
+
+  it.each([
+    { name: 'reported counts', counts: { reportedInputTokens: 100n, reportedOutputTokens: 50n } },
+    { name: 'no counts', counts: {} },
+  ])('signPerRequestAuth counts a negative claim as nothing without a price: $name', async ({ counts }) => {
+    const sellerPeerId = fakePeerId('seller-no-price-negative-claim');
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n);
+    const stats = { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, ...counts };
+    await manager.signPerRequestAuth(sellerPeerId, { ...stats, sellerClaimedCost: 5_000n });
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, { ...stats, sellerClaimedCost: -1_000n });
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(5_000n);
+    expect(BigInt(payload.cumulativeAmount)).toBe(5_000n);
   });
 
   it('signPerRequestAuth trusts seller claimed cost of zero (no byte fallback)', async () => {
@@ -2450,7 +2572,7 @@ describe('BuyerPaymentManager', () => {
       billingUsage: { version: 1 as const, units: { video_seconds: '8' } },
     });
 
-    // $1.00 is within the 1.4x tolerance of $0.80, but a video's price is exact.
+    // $1.00 would be within a configured 1.4x tolerance of $0.80, but a video's price is exact.
     await manager.handleNeedAuth(sellerPeerId, needAuth(1_000_000n), mux);
     expect(mux.sentSpendingAuths.length).toBe(0);
     await manager.handleNeedAuth(sellerPeerId, needAuth(800_000n), mux);

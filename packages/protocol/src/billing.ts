@@ -209,6 +209,28 @@ export function unitUsageFromReport(report: UnitBillingUsageReportV1): UnitBilli
   return { units };
 }
 
+/** A configured price and the one read back from its float32 are less than 1 part in 2^23 apart. */
+const FLOAT32_PRICE_STEPS = 1n << 23n;
+
+/**
+ * The most a seller may claim for work the buyer prices at `buyerCost` itself:
+ * that cost times `multiplier`, plus room for rounding. A seller prices with
+ * the values it configured and the buyer with the float32 it announced, so
+ * each part of an honest claim rounded on its own (`roundedParts`: 2 for tokens
+ * and units together) can end one base unit above the buyer's, and the prices
+ * themselves differ by less than 1 part in 2^23. Nothing is acceptable for work
+ * the buyer prices at zero.
+ */
+export function maxAcceptableClaim(buyerCost: bigint, multiplier: number, roundedParts = 1n): bigint {
+  if (buyerCost <= 0n || !Number.isFinite(multiplier) || multiplier <= 0) return 0n;
+  const rounding = roundedParts + buyerCost / FLOAT32_PRICE_STEPS;
+  if (multiplier === 1) return buyerCost + rounding;
+  const scaled = Math.ceil(Number(buyerCost) * multiplier);
+  // A finite but absurd multiplier can still overflow the product: fail closed.
+  if (!Number.isFinite(scaled)) return 0n;
+  return BigInt(scaled) + rounding;
+}
+
 export function validateUnitBillingUsage(
   model: UnitBillingModelV1,
   context: UnitBillingContext,
@@ -234,8 +256,7 @@ export function validateUnitBillingUsage(
     throw new Error('Positive unit billing cost recomputed to zero');
   }
 
-  const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * costToleranceMultiplier));
-  if (sellerCost > maxAcceptable) {
+  if (sellerCost > maxAcceptableClaim(buyerEstimate, costToleranceMultiplier)) {
     throw new Error(`Seller unit billing cost ${sellerCost} exceeds buyer estimate ${buyerEstimate}`);
   }
   return buyerEstimate;
