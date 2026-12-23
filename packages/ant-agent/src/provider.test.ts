@@ -997,3 +997,21 @@ describe('AntAgentProvider — Provider interface delegation', () => {
     expect(agent.getCapacity()).toEqual({ current: 0, max: 10 });
   });
 });
+
+describe('AntAgentProvider — a provider slot', () => {
+  it('offers the inner provider\'s slot, and none when it has none', async () => {
+    const plain = new AntAgentProvider(mockProvider({ responses: [] }), personaOnlyAgent());
+    expect([plain.acquireSlot, plain.refusesNewBuyer, plain.stop]).toEqual([undefined, undefined, undefined]);
+    const inner: Provider = mockProvider({ responses: [] });
+    const calls: unknown[] = [];
+    inner.acquireSlot = async function (this: unknown, ...args) { calls.push([this === inner, ...args]); return { refused: 'cold_full' }; };
+    inner.refusesNewBuyer = () => true;
+    inner.stop = async () => { calls.push('stop'); };
+    const wrapped = new AntAgentProvider(inner, personaOnlyAgent());
+    const req = makeReq({ model: 'm', messages: [] });
+    expect(await wrapped.acquireSlot!(req, { waitMs: 5 })).toEqual({ refused: 'cold_full' });
+    expect(wrapped.refusesNewBuyer!('b', 'm')).toBe(true);
+    await wrapped.stop!();
+    expect(calls).toEqual([[true, req, { waitMs: 5 }], 'stop']);
+  });
+});

@@ -3,6 +3,7 @@ import type { ProviderSlot, SerializedHttpRequest, SerializedHttpResponse } from
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { PROVIDER_BUSY_HEADER } from '../../node/src/interfaces/seller-provider.js';
+import { AntAgentProvider } from '../../ant-agent/src/provider.js';
 import { BaseProvider } from './base-provider.js';
 import { SLOT_IDLE_MS } from './lane-slot.js';
 import type { HttpRelay, RelayConfig } from './http-relay.js';
@@ -364,5 +365,56 @@ describe('a provider without lanes', () => {
   it('runs the lanes once the setting is on', () => {
     vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
     expect(seller({ lanes: undefined }).provider.acquireSlot).toBeTypeOf('function');
+  });
+});
+
+describe('an agent on a slot', () => {
+  const toolCall = () => new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null, tool_calls: [
+    { id: 't1', type: 'function', function: { name: 'antseed_lookup', arguments: '{}' } },
+  ] }, finish_reason: 'tool_calls' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  const done = () => new Response(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+  const agentOver = (inner: BaseProvider, execute: () => Promise<string>) => new AntAgentProvider(
+    inner,
+    { name: 'agent', guardrails: [], knowledge: [], tools: [{ name: 'lookup', description: 'Looks it up', parameters: { type: 'object', properties: {} }, execute }] } as never,
+  );
+
+  it('keeps it through its tool calls while another buyer waits and a health probe asks', async () => {
+    const { provider, lanes, take } = seller();
+    fetchMock.mockResolvedValueOnce(toolCall()).mockResolvedValueOnce(done());
+    let finishTool!: (result: string) => void;
+    const agent = agentOver(provider, () => new Promise((resolve) => { finishTool = resolve; }));
+    const request = chat('r1', 'a');
+    const slot = await take(request);
+    const running = agent.handleRequest(request);
+    await vi.waitFor(() => expect(finishTool).toBeDefined());
+    // Between its calls the seller is still full, so the health checker leaves it alone.
+    expect(agent.getCapacity()).toEqual({ current: 1, max: 1 });
+    const other = lanes.acquire({ buyer: 'b', warm: true, matchedTokens: 3000 });
+    finishTool('42');
+    expect((await running).statusCode).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(lanes.queued).toBe(1);
+    slot.release();
+    expect(await other).toMatchObject({ admitted: true });
+  });
+
+  it('loses it to a tool that stalls, and its late call sends nothing on it', async () => {
+    const { provider, lanes, take } = seller();
+    fetchMock.mockResolvedValueOnce(toolCall());
+    let finishTool!: (result: string) => void;
+    const agent = agentOver(provider, () => new Promise((resolve) => { finishTool = resolve; }));
+    const request = chat('r1', 'a');
+    const slot = await take(request);
+    const running = agent.handleRequest(request);
+    await vi.waitFor(() => expect(finishTool).toBeDefined());
+    await vi.advanceTimersByTimeAsync(SLOT_IDLE_MS);
+    const other = await take(chat('r2', 'b'));
+    await provider.stop!();
+    finishTool('late');
+    expect((await running).statusCode).toBe(429);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    slot.release();
+    expect(lanes.active).toBe(1);
+    other.release();
   });
 });

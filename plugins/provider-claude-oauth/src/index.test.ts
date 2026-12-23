@@ -263,3 +263,29 @@ describe('reasoning efforts from the Models API', () => {
     expect(provider.fillCapabilities).toBeUndefined();
   });
 });
+
+it('serves a request on the slot taken for it, and has no slots without lanes', async () => {
+  const config = { CLAUDE_ACCESS_TOKEN: 'oauth-token', ANTSEED_ALLOWED_SERVICES: 'claude-x', ANTSEED_MAX_CONCURRENCY: '1' };
+  expect(plugin.createProvider(config).acquireSlot).toBeUndefined();
+  vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })));
+  try {
+    const provider = plugin.createProvider(config);
+    const request = {
+      requestId: 'r1', method: 'POST', path: '/v1/messages',
+      headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': 'a', 'x-antseed-service': 'claude-x' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'claude-x', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] })),
+    };
+    const answer = await provider.acquireSlot!(request);
+    if (!('slot' in answer)) throw new Error('no slot');
+    answer.slot.bind(request);
+    // The only slot is taken: a rewrite of the request that lost it would get a 429.
+    expect((await provider.handleRequest(request)).statusCode).toBe(200);
+    expect(provider.getCapacity().current).toBe(1);
+    answer.slot.release();
+    expect(provider.getCapacity().current).toBe(0);
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});

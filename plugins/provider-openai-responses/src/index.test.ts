@@ -1660,3 +1660,58 @@ describe('reasoning efforts from the Codex model list', () => {
   });
 });
 
+describe('seller lanes', () => {
+  /** A one-slot provider with lanes, and one request served on its slot: whether it was warm. */
+  const withLanes = async (run: (serve: (turns: number, session: { header?: string; key?: string }) => Promise<boolean>, provider: Provider) => Promise<void>) => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    const sse = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n';
+    globalThis.fetch = vi.fn(async () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch;
+    vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      const provider = plugin.createProvider({ OPENAI_RESPONSES_AUTH_FILE: authFile, ANTSEED_ALLOWED_SERVICES: 'gpt-5.5', ANTSEED_MAX_CONCURRENCY: '1' }) as Provider;
+      let id = 0;
+      await run(async (turns, { header, key }) => {
+        const request = {
+          requestId: `r${id += 1}`, method: 'POST', path: '/v1/responses',
+          headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': 'a', 'x-antseed-service': 'gpt-5.5', ...(header ? { 'session-id': header } : {}) },
+          body: new TextEncoder().encode(JSON.stringify({
+            model: 'gpt-5.5', instructions: 'Be brief.', ...(key ? { prompt_cache_key: key } : {}),
+            input: Array.from({ length: turns }, (_, i) => ({ role: 'user', content: `${i} ${'u'.repeat(12_000)}` })),
+          })),
+        };
+        const answer = await provider.acquireSlot!(request);
+        if (!('slot' in answer)) throw new Error('no slot');
+        answer.slot.bind(request);
+        expect((await provider.handleRequest(request)).statusCode).toBe(200);
+        answer.slot.release();
+        // A warm request may wait up to 5 s, a cold one up to 3.
+        return answer.slot.waitLeftMs === 5000;
+      }, provider);
+    } finally {
+      log.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    }
+  };
+
+  it('serve a request on the slot taken for it', async () => {
+    await withLanes(async (serve, provider) => {
+      await serve(1, {});
+      expect(provider.getCapacity().current).toBe(0);
+    });
+  });
+
+  it('keep a prompt warm in its own cache session, named by a header or the body\'s prompt_cache_key', async () => {
+    await withLanes(async (serve) => {
+      expect(await serve(1, { key: 'conv-1' })).toBe(false);
+      expect(await serve(2, { key: 'conv-2' })).toBe(false);
+      expect(await serve(2, { key: 'conv-1' })).toBe(true);
+      // The header wins over the key, as at the backend, and either names the same session.
+      expect(await serve(3, { header: 'conv-1', key: 'conv-9' })).toBe(true);
+      // Without a session the backend caches nothing.
+      expect(await serve(1, {})).toBe(false);
+      expect(await serve(2, {})).toBe(false);
+    });
+  });
+});

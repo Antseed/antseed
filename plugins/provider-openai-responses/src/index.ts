@@ -43,6 +43,23 @@ const SESSION_ID_HEADER = 'session_id';
 // Codex itself now sends the hyphenated form.
 const CLIENT_SESSION_ID_HEADER = 'session-id';
 
+/** The session a client named in a header, or ''. */
+function clientSessionOf(headers: Record<string, string>): string {
+  return getHeader(headers, SESSION_ID_HEADER).trim() || getHeader(headers, CLIENT_SESSION_ID_HEADER).trim();
+}
+
+/** The prompt-cache session a client's request gets at the backend: its header's, else its `prompt_cache_key`; null for none. */
+function cacheSessionOf(headers: Record<string, string>, readBody: () => unknown): string | null {
+  const session = clientSessionOf(headers);
+  if (session) return session;
+  try {
+    const key = (readBody() as { prompt_cache_key?: unknown } | null)?.prompt_cache_key;
+    return (typeof key === 'string' && key.trim()) || null;
+  } catch {
+    return null;
+  }
+}
+
 function expandHome(path: string): string {
   if (path === '~') return homedir();
   if (path.startsWith('~/')) return resolve(homedir(), path.slice(2));
@@ -337,8 +354,7 @@ function prepareRequestBody(
     // key or a header the request goes out with none, as it would to the backend
     // directly.
     const promptCacheKey = typeof parsed.prompt_cache_key === 'string' ? parsed.prompt_cache_key.trim() : '';
-    const clientSessionId = getHeader(request.headers, SESSION_ID_HEADER).trim()
-      || getHeader(request.headers, CLIENT_SESSION_ID_HEADER).trim();
+    const clientSessionId = clientSessionOf(request.headers);
     const sessionFromCacheKey = promptCacheKey.length > 0 && clientSessionId.length === 0;
     const movedInstructions = normalizeInput(parsed, clientSessionId.length > 0 || promptCacheKey.length > 0);
     // A blank session header the key replaces goes too.
@@ -731,6 +747,8 @@ class OpenAIResponsesProvider implements Provider {
         retryStatusCodes: [429],
         // The login is the Codex CLI's: a Codex buyer's own agent (`codex_cli_rs/...`) goes on as before.
         forwardClientUserAgent: /^codex/i,
+        // The backend caches prompts per session, and nothing for a request that names none.
+        laneWarmScope: (request, readBody) => cacheSessionOf(request.headers, readBody),
       },
     });
 
@@ -759,6 +777,10 @@ class OpenAIResponsesProvider implements Provider {
   getCapacity(): { current: number; max: number } {
     return this.inner.getCapacity();
   }
+
+  get acquireSlot(): Provider['acquireSlot'] { return this.inner.acquireSlot; }
+  get refusesNewBuyer(): Provider['refusesNewBuyer'] { return this.inner.refusesNewBuyer; }
+  get stop(): Provider['stop'] { return this.inner.stop; }
 
   async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
     const prepared = this.prepareRequest(req);
