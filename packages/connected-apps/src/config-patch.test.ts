@@ -169,6 +169,44 @@ test('applyConfigPatch rejects routes without a routable peer ID', async () => {
   });
 });
 
+// Each starts with what a byte order mark gets in the way of: the opening
+// brace, a table header, a key the patch replaces.
+const BOM_CONFIGS: Array<{ tool: string; makePatch: (configPath: string) => ConfigPatchDef; config: string }> = [
+  { tool: 'opencode', makePatch, config: '{ "theme": "dark" } // mine\n' },
+  { tool: 'claude-code', makePatch: makeClaudeCodePatch, config: '{ "model": "opus" }\n' },
+  { tool: 'codex', makePatch: makeCodexPatch, config: '[tui]\nnotifications = true\n' },
+  { tool: 'goose', makePatch: makeGoosePatch, config: 'GOOSE_PROVIDER: anthropic\nGOOSE_MODEL: claude-sonnet-5\n' },
+];
+const BOM_TARGETS: Array<{ name: string; target: ConfigPatchTarget | number }> = [
+  { name: 'buyer proxy', target: 8377 },
+  { name: 'gateway', target: { origin: 'http://localhost:8379', apiKey: 'test-key', models: [{ id: 'model-a' }] } },
+];
+
+for (const { tool, makePatch: patchFor, config } of BOM_CONFIGS) {
+  for (const { name, target } of BOM_TARGETS) {
+    test(`a byte order mark before a config changes nothing for connect and disconnect (${tool}, ${name})`, async () => {
+      const connectAndDisconnect = async (mark: string) => {
+        const seen: string[] = [];
+        await withTempConfig(async (_dir, configPath) => {
+          const patch = patchFor(configPath);
+          await writeFile(configPath, `${mark}${config}`, 'utf8');
+          writeConfigPatch(patch, target);
+          const connected = await readFile(configPath, 'utf8');
+          // As if an editor that adds the mark saved it while connected.
+          await writeFile(configPath, `${mark}${connected}`, 'utf8');
+          assert.equal(isConfigPatchConnected(patch), true);
+          assert.equal(removeConfigPatch(patch), true);
+          seen.push(connected, await readFile(configPath, 'utf8'));
+          assert.equal(await readFile(`${configPath}.antseed.bak`, 'utf8'), `${mark}${config}`);
+        });
+        return seen;
+      };
+
+      assert.deepEqual(await connectAndDisconnect('\uFEFF'), await connectAndDisconnect(''));
+    });
+  }
+}
+
 test('applyConfigPatch leaves malformed existing configs unchanged', async () => {
   await withTempConfig(async (_dir, configPath) => {
     const original = '{ "provider": { "broken": } }\n';

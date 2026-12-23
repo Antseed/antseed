@@ -12,6 +12,7 @@ import {
   backupConfigFile,
   forgetSelection,
   pickModel,
+  readConfigText,
   readSelection,
   rememberSelection,
   sha256Hex,
@@ -201,7 +202,7 @@ export function hasLegacyGooseSignature(apiKey: string | undefined, model: strin
 
 export function applyGooseCustomProviderToFile(filePath: string, patch: GooseConfigPatchDef, baseURL: string, t: ResolvedTarget): void {
   backupConfigFile(filePath);
-  const previous = existsSync(filePath) ? readFileSync(filePath, 'utf8').split('\n') : [];
+  const previous = existsSync(filePath) ? readConfigText(filePath).split('\n') : [];
   const provider = readYamlTopLevelString(previous, 'GOOSE_PROVIDER');
   // A pick from an earlier patch (which pointed goose's openai provider at the
   // gateway) is still the user's. A legacy buyer-proxy patch is ours too, though
@@ -295,7 +296,7 @@ export function applyGooseProviderToFile(filePath: string, patch: GooseConfigPat
     return;
   }
   backupConfigFile(filePath);
-  const raw = existsSync(filePath) ? readFileSync(filePath, 'utf8') : '';
+  const raw = existsSync(filePath) ? readConfigText(filePath) : '';
   let lines = raw.length > 0 ? raw.split('\n') : [];
   while (lines.length > 0 && lines[lines.length - 1]!.trim() === '') lines.pop();
   const provider = readYamlTopLevelString(lines, 'GOOSE_PROVIDER');
@@ -335,7 +336,7 @@ export function removeGooseProviderFromFile(
     forgetSelection(filePath);
     return removed || restored || state !== null;
   }
-  const plan = planGooseCleanup(filePath, readFileSync(filePath, 'utf8').split('\n'), patch, extraHosts, keepSelection);
+  const plan = planGooseCleanup(filePath, readConfigText(filePath).split('\n'), patch, extraHosts, keepSelection);
   if (plan.changed) {
     backupConfigFile(filePath);
     const lines = [...plan.lines];
