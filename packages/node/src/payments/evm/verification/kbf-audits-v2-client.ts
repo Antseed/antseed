@@ -16,8 +16,8 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
  * `requiredReports(DIFF)` distinct reporters flag the same check in the same report round.
  *
  * A reporter is an auditor's payout address in the epoch, not its key: reports, quorums and credit caps count
- * payouts, so auditors that share one are one reporter. A result for an agent owned by the auditor or by its
- * payout is skipped (`SelfAuditSkipped`) without reverting the batch.
+ * payouts, so auditors that share one are one reporter. A result for an agent owned by the auditor, by its payout
+ * or by another address with the same payout is skipped (`SelfAuditSkipped`) without reverting the batch.
  */
 export const KBF_AUDITS_V2_ABI = [
   'function auditorRegistry() view returns (address)',

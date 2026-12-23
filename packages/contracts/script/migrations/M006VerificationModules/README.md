@@ -13,7 +13,8 @@ emissions gate, the points policy registry, the M003 contracts, staking or the p
 - **Auditor registry:** who may audit, in which role, and where their rewards go. A module moves to another
   auditor registry with `setAuditorRegistry`, which also drops the reports still waiting for a quorum. Only
   the owner sets a payout address, with `setAuditorPayout`, from the next epoch on; on a fresh auditor
-  registry, set the payouts before the roles and they apply at once.
+  registry, set the payouts before the roles and they apply at once. Keys that share a payout are one
+  auditor: they count as one vote, and cannot audit a seller owned by any of them.
 - **Registry:** the module slots, the epoch clock modules share, and the points modifier itself. It starts in shadow
   mode (`policyActive` is false): points pass unchanged.
 - **Rewards:** one shared credit pool per epoch that every approved audit feeds, the claims and the

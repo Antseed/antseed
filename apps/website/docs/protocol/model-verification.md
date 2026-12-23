@@ -185,8 +185,10 @@ this page are the defaults the new contracts are deployed with. See [Contract ad
 - **For reputation, a DIFF only affects that one service.** A seller's other services keep
   their reputation. Rewards work per seller instead: see
   [How results affect rewards](#how-results-affect-rewards).
-- **No self-audits.** An audit skips sellers owned by the auditor's own address or its payout
-  address.
+- **No self-audits.** An audit skips sellers owned by the auditor's own address, by its payout
+  address, or by any other address with the same payout address in that epoch. So several keys of
+  one operator can't audit each other's sellers, and `antseed verifier run` doesn't pay for such an
+  audit.
 
 The owner can clear a wrong result. Reports made before the clear stop counting.
 

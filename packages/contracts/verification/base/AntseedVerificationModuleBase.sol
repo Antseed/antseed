@@ -162,8 +162,15 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
         if (reporter == address(0)) reporter = msg.sender;
     }
 
+    /// @dev Whether an agent of `owner` is the auditor's own: `owner` is `msg.sender`, `reporter`, or another address
+    ///      whose payout in `epoch` is `reporter`, so keys that share a payout cannot audit each other's agents.
+    ///      Every module that takes reports on an agent must ask this.
+    function _isOwnAgent(address owner, uint256 epoch, address reporter) internal view returns (bool) {
+        return owner == msg.sender || owner == reporter || auditorRegistry.payoutOfAt(owner, epoch) == reporter;
+    }
+
     /// @dev Validates one agent in an audit batch: reverts on `agentId == 0`, skips unknown agents and
-    ///      self-audits (owned by `msg.sender` or `reporter`), and checks whether the agent has active stake.
+    ///      self-audits (`_isOwnAgent`), and checks whether the agent has active stake.
     function _checkBatchAgent(uint256 agentId, uint256 epoch, bytes32 modelHash, address reporter)
         internal
         returns (bool skip, bool staked)
@@ -174,7 +181,7 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
             emit UnknownAgentSkipped(agentId, modelHash);
             return (true, false);
         }
-        if (owner == msg.sender || owner == reporter) {
+        if (_isOwnAgent(owner, epoch, reporter)) {
             emit SelfAuditSkipped(agentId, modelHash);
             return (true, false);
         }
