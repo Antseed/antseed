@@ -93,7 +93,7 @@ A desktop release does the same in its bump PR, after bumping `apps/desktop/pack
 node scripts/changelog.mjs cut --desktop
 ```
 
-It adds `### Desktop` and the entries to that day's section (and `, Desktop <version>` to its heading), or opens a `## <YYYY-MM-DD> — Desktop <version>` section when the newest one is from another day or already has a desktop version. When a change that only the npm packages ship merged after the day's npm release, leave its file for the next one with `--keep changelog.d/<file>.md`.
+It adds `### Desktop` to that day's section (and `, Desktop <version>` to its heading), or opens a `## <YYYY-MM-DD> — Desktop <version>` section when the newest one is from another day or already has a desktop version. It moves only the entries about the desktop alone (`- Desktop: ...`). An entry that names anything else (`- Desktop and CLI: ...`) also ships on npm, so it waits for the next npm release.
 
 A PR that merges while the bump PR is open belongs to the next release: after merging main into the bump branch, don't cut again. Its file stays in `changelog.d/`. If it still used `## Unreleased`, check that its bullet is there: git can put it into the new section, so move it back.
 

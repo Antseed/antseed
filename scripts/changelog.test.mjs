@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { cutChangelog, entryProblems, readEntries, releasedPackages } from './changelog.mjs';
+import { cutChangelog as cut, entryProblems, readEntries, releasedPackages } from './changelog.mjs';
 
 const HISTORY = `## 2026-01-01 — CLI 0.1.1
 
@@ -16,6 +16,12 @@ const HISTORY = `## 2026-01-01 — CLI 0.1.1
 - CLI: an old fix.
 `;
 const changelog = (unreleased, history = HISTORY) => `# Changelog\n\nIntro.\n\n## Unreleased\n\n${unreleased}${history}`;
+/** The new changelog of a cut that leaves nothing in the entry files. */
+const cutChangelog = (...args) => {
+  const { changelog: text, files } = cut(...args);
+  assert.ok(files.every((file) => file.text === null));
+  return text;
+};
 const entry = (name, text) => ({ name: `changelog.d/${name}.md`, text });
 const NPM = { packages: [{ name: '@antseed/ants', version: '0.1.5' }, { name: '@antseed/node', version: '0.2.2' }, { name: '@antseed/cli', version: '0.1.2' }] };
 
@@ -73,8 +79,8 @@ test('a second npm release the same day gets its own section above the first', (
 });
 
 test('a release without the CLI and Node is named after its packages', () => {
-  const cut = cutChangelog(changelog(''), [], { packages: [{ name: '@antseed/provider-example', version: '0.1.1' }] }, '2026-01-02');
-  assert.match(cut, /^## 2026-01-02 — provider-example 0\.1\.1\n\n### Packages\n\n- `@antseed\/provider-example@0\.1\.1`\n\n## 2026-01-01/m);
+  const text = cutChangelog(changelog(''), [], { packages: [{ name: '@antseed/provider-example', version: '0.1.1' }] }, '2026-01-02');
+  assert.match(text, /^## 2026-01-02 — provider-example 0\.1\.1\n\n### Packages\n\n- `@antseed\/provider-example@0\.1\.1`\n\n## 2026-01-01/m);
 });
 
 test("a desktop cut joins the day's section, and leaves the older ones alone", () => {
@@ -100,6 +106,47 @@ test("a desktop cut joins the day's section, and leaves the older ones alone", (
 `, ''));
 });
 
+test('a desktop cut leaves what also ships on npm for the next npm release', () => {
+  const before = changelog('### Fixed\n\n- Gateway console: a fix.\n  - Nested.\n- Desktop: from Unreleased.\n\n');
+  const entries = [
+    entry('mixed', '### Added\n\n- Desktop chat: new.\n  - Nested.\n\n### Fixed\n\n- Desktop and CLI: both.\n- `@antseed/desktop`: a fix.\n- CLI: desktop is only mentioned.\n'),
+    entry('npm', '### Fixed\n- Node/CLI/Desktop: all three.\n'),
+    entry('desktop', '### Changed\n\n- Desktop on Windows: a change.\n'),
+  ];
+  const { changelog: text, files } = cut(before, entries, { desktop: '0.3.1' }, '2026-01-02');
+  assert.equal(text, changelog(`### Fixed
+
+- Gateway console: a fix.
+  - Nested.
+
+## 2026-01-02 — Desktop 0.3.1
+
+### Desktop
+
+- \`@antseed/desktop@0.3.1\`
+
+### Added
+
+- Desktop chat: new.
+  - Nested.
+
+### Changed
+
+- Desktop on Windows: a change.
+
+### Fixed
+
+- Desktop: from Unreleased.
+- \`@antseed/desktop\`: a fix.
+
+`));
+  assert.deepEqual(files, [
+    { name: 'changelog.d/mixed.md', text: '### Fixed\n\n- Desktop and CLI: both.\n- CLI: desktop is only mentioned.\n' },
+    { name: 'changelog.d/npm.md', text: entries[1].text },
+    { name: 'changelog.d/desktop.md', text: null },
+  ]);
+});
+
 test('a desktop cut opens its own section on another day, or when the newest one has a desktop version', () => {
   const first = cutChangelog(changelog(''), [], { desktop: '0.3.1' }, '2026-01-02');
   const second = cutChangelog(first, [], { desktop: '0.3.2' }, '2026-01-02');
@@ -107,8 +154,8 @@ test('a desktop cut opens its own section on another day, or when the newest one
 });
 
 test('keeps an Unreleased subsection the entry files may not use, after the known ones', () => {
-  const cut = cutChangelog(changelog('### Security\n\n- Node: hardened.\n\n### Fixed\n\n- Node: fixed.\n\n'), [], NPM, '2026-01-02');
-  assert.match(cut, /### Fixed\n\n- Node: fixed\.\n\n### Security\n\n- Node: hardened\.\n\n## 2026-01-01/);
+  const text = cutChangelog(changelog('### Security\n\n- Node: hardened.\n\n### Fixed\n\n- Node: fixed.\n\n'), [], NPM, '2026-01-02');
+  assert.match(text, /### Fixed\n\n- Node: fixed\.\n\n### Security\n\n- Node: hardened\.\n\n## 2026-01-01/);
 });
 
 test('refuses Unreleased text without a subsection, and a changelog without Unreleased', () => {
@@ -140,6 +187,6 @@ test('a release publishes the versions neither the changelog nor npm has', async
   const packages = [{ name: '@antseed/cli', version: '0.1.1' }, { name: '@antseed/telemetry', version: '0.1.3' }, { name: '@antseed/node', version: '0.2.2' }];
   const asked = [];
   const isOnNpm = async (name) => { asked.push(name); return name === '@antseed/telemetry'; };
-  assert.deepEqual(await releasedPackages(changelog('### Fixed\n\n- CLI: needs `@antseed/node@0.2.2`.\n\n'), packages, isOnNpm), [{ name: '@antseed/node', version: '0.2.2' }]);
+  assert.deepEqual(await releasedPackages(changelog('### Fixed\n\n- `@antseed/node@0.2.2`\n\n'), packages, isOnNpm), [{ name: '@antseed/node', version: '0.2.2' }]);
   assert.deepEqual(asked, ['@antseed/telemetry', '@antseed/node']);
 });

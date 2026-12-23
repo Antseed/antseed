@@ -7,20 +7,20 @@
  * Usage:
  *   node scripts/changelog.mjs check
  *     Fails when a file in changelog.d/ is not in the format. CI runs it.
- *   node scripts/changelog.mjs cut [--desktop] [--date YYYY-MM-DD] [--keep <file>]...
- *     Run in the bump PR, after the version bumps. Moves everything under
- *     `## Unreleased` and every file in changelog.d/ into the release's
- *     section, then deletes the files.
- *     npm: always a new section, naming the packages whose version is neither
- *     in the changelog nor on npm.
- *     --desktop: the newest section when it is from the same day and has no
- *     desktop version yet, otherwise a new one.
- *     --keep leaves a file for the next release.
+ *   node scripts/changelog.mjs cut [--desktop] [--date YYYY-MM-DD]
+ *     Run in the bump PR, after the version bumps.
+ *     npm: moves everything under `## Unreleased` and every file in
+ *     changelog.d/ into a new section, naming the packages whose version is
+ *     neither listed in the changelog nor on npm, and deletes the files.
+ *     --desktop: moves only the entries about the desktop alone
+ *     (`- Desktop: ...`). The others also ship on npm, so they wait for the npm
+ *     release that has them. They go into the newest section when it is from
+ *     the same day and has no desktop version yet, otherwise into a new one.
  *
  * A cut that finds a problem changes nothing.
  */
 import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { onNpm } from './npm-registry.mjs';
@@ -31,6 +31,10 @@ const KINDS = ['Added', 'Changed', 'Removed', 'Fixed'];
 /** The order of subsections in a release. A heading not listed here goes last. */
 const ORDER = ['Packages', 'Desktop', ...KINDS];
 const rank = (heading) => (ORDER.includes(heading) ? ORDER.indexOf(heading) : ORDER.length);
+/** The subsections that list a release's versions. Old releases used "Published". */
+const VERSION_LISTS = ['### Packages', '### Desktop', '### Published'];
+/** An entry whose label, the text before the first colon, names the desktop and nothing else. */
+const DESKTOP_ONLY = /^- (?:Desktop|`@antseed\/desktop`)(?![^:]*(?: and |[,/]))[^:]*:/;
 /** The packages that name a release, as its title spells them. */
 const LEAD = { '@antseed/cli': 'CLI', '@antseed/node': 'Node' };
 
@@ -38,8 +42,16 @@ export class ChangelogError extends Error {}
 
 const linesOf = (text) => text.split(/\r?\n/);
 const versionLine = ({ name, version }) => `- \`${name}@${version}\``;
-/** Whether a release lists this version. An entry that only mentions it does not count. */
-const isListed = (changelog, pkg) => linesOf(changelog).includes(versionLine(pkg));
+/** The version lines of all releases. The same line among a release's changes does not count. */
+function listedVersions(changelog) {
+  const listed = new Set();
+  let heading = '';
+  for (const line of linesOf(changelog)) {
+    if (/^###? /.test(line)) heading = line;
+    else if (VERSION_LISTS.includes(heading)) listed.add(line);
+  }
+  return listed;
+}
 
 /** Lines without the blank ones at either end. */
 function trimBlank(lines) {
@@ -124,14 +136,32 @@ function addBlocks(target, added) {
   }
 }
 
-const renderSection = (title, blocks) => [title, '', ...blocks.flatMap(({ heading, lines }) => [`### ${heading}`, '', ...lines, ''])];
+/** Split blocks into the entries about the desktop alone and all the others. */
+function splitDesktop(blocks) {
+  const desktop = [];
+  const others = [];
+  for (const { heading, lines } of blocks) {
+    const parts = { desktop: [], others: [] };
+    let part = parts.others;
+    for (const line of lines) {
+      if (line.startsWith('- ')) part = DESKTOP_ONLY.test(line) ? parts.desktop : parts.others;
+      part.push(line);
+    }
+    if (parts.desktop.length > 0) desktop.push({ heading, lines: trimBlank(parts.desktop) });
+    if (parts.others.length > 0) others.push({ heading, lines: trimBlank(parts.others) });
+  }
+  return { desktop, others };
+}
+
+const renderBlocks = (blocks) => blocks.flatMap(({ heading, lines }) => [`### ${heading}`, '', ...lines, '']);
 
 /** Every line with text, sorted, to compare what went into a cut with what came out. */
 const contentLines = (lines) => lines.filter((line) => line.trim() && !/^###? /.test(line)).sort();
 
 /**
- * The changelog with a release cut. `release` is { packages: [{ name, version }] } for npm or { desktop: version }.
- * `entries` is what readEntries returned.
+ * Cut a release. `release` is { packages: [{ name, version }] } for npm or { desktop: version }, `entries` what
+ * readEntries returned. Returns { changelog, files }: the new changelog, and each entry file with the text that stays
+ * in it for a later release (null when all of it moved).
  */
 export function cutChangelog(changelog, entries, release, date) {
   const lines = linesOf(changelog);
@@ -143,15 +173,22 @@ export function cutChangelog(changelog, entries, release, date) {
   };
   const end = nextSection(start + 1);
 
-  const moved = parseBlocks(lines.slice(start + 1, end), 'CHANGELOG.md, "## Unreleased"');
-  for (const { name, text } of entries) moved.push(...parseBlocks(linesOf(text), name));
+  const split = (blocks) => (release.desktop ? splitDesktop(blocks) : { desktop: blocks, others: [] });
+  const unreleased = split(parseBlocks(lines.slice(start + 1, end), 'CHANGELOG.md, "## Unreleased"'));
+  const moved = [...unreleased.desktop];
+  const files = entries.map(({ name, text }) => {
+    const { desktop, others } = split(parseBlocks(linesOf(text), name));
+    moved.push(...desktop);
+    if (desktop.length === 0) return { name, text };
+    return { name, text: others.length > 0 ? renderBlocks(others).join('\n') : null };
+  });
 
   let title;
   let blocks = [];
   let rest = end;
-  let listed;
+  let versions;
   if (release.desktop) {
-    listed = [versionLine({ name: '@antseed/desktop', version: release.desktop })];
+    versions = { heading: 'Desktop', lines: [versionLine({ name: '@antseed/desktop', version: release.desktop })] };
     const newest = lines[end] ?? '';
     const newestEnd = nextSection(end + 1);
     const newestBlocks = newest.startsWith(`## ${date} — `) ? parseBlocks(lines.slice(end + 1, newestEnd), `CHANGELOG.md, "${newest}"`) : null;
@@ -162,34 +199,33 @@ export function cutChangelog(changelog, entries, release, date) {
     } else {
       title = `## ${date} — Desktop ${release.desktop}`;
     }
-    addBlocks(blocks, [{ heading: 'Desktop', lines: listed }]);
   } else {
     // The CLI and Node come first and name the release. One without them is named after all its packages.
     const lead = release.packages.filter(({ name }) => name in LEAD).sort((a, b) => (a.name < b.name ? -1 : 1));
     const others = release.packages.filter(({ name }) => !(name in LEAD));
     const named = lead.length > 0 ? lead : others;
     title = `## ${date} — ${named.map(({ name, version }) => `${LEAD[name] ?? name.replace('@antseed/', '')} ${version}`).join(', ')}`;
-    listed = [...lead, ...others].map(versionLine);
-    addBlocks(blocks, [{ heading: 'Packages', lines: listed }]);
+    versions = { heading: 'Packages', lines: [...lead, ...others].map(versionLine) };
   }
-  addBlocks(blocks, moved);
+  addBlocks(blocks, [versions, ...moved]);
 
-  const result = [...lines.slice(0, start), '## Unreleased', '', ...renderSection(title, blocks), ...lines.slice(rest)];
+  const result = [...lines.slice(0, start), '## Unreleased', '', ...renderBlocks(unreleased.others), title, '', ...renderBlocks(blocks), ...lines.slice(rest)];
 
   // The promise of a cut: nothing lost, nothing changed, nothing added but the version lines.
-  const before = contentLines([...lines, ...entries.flatMap(({ text }) => linesOf(text)), ...listed]);
-  const after = contentLines(result);
+  const before = contentLines([...lines, ...entries.flatMap(({ text }) => linesOf(text)), ...versions.lines]);
+  const after = contentLines([...result, ...files.flatMap(({ text }) => linesOf(text ?? ''))]);
   if (before.length !== after.length || before.some((line, i) => line !== after[i])) {
     throw new ChangelogError('the cut would lose or change an entry; this is a bug in scripts/changelog.mjs');
   }
-  return result.join('\n');
+  return { changelog: result.join('\n'), files };
 }
 
 /** The packages this release publishes: their version is not in the changelog yet, nor on npm. */
 export async function releasedPackages(changelog, packages, isOnNpm = onNpm) {
+  const listed = listedVersions(changelog);
   const released = [];
   for (const { name, version } of packages) {
-    if (isListed(changelog, { name, version }) || (await isOnNpm(name, version))) continue;
+    if (listed.has(versionLine({ name, version })) || (await isOnNpm(name, version))) continue;
     released.push({ name, version });
   }
   return released;
@@ -198,19 +234,16 @@ export async function releasedPackages(changelog, packages, isOnNpm = onNpm) {
 const localDate = (now = new Date()) =>
   [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((part) => String(part).padStart(2, '0')).join('-');
 
-async function cut({ desktop, date = localDate(), keep }) {
+async function cut({ desktop, date = localDate() }) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new ChangelogError(`--date must be YYYY-MM-DD, got "${date}"`);
   const path = join(root, 'CHANGELOG.md');
   const changelog = readFileSync(path, 'utf8');
-  const all = readEntries();
-  const kept = new Set(keep.map((file) => `${DIR}/${basename(file)}`));
-  for (const name of kept) if (!all.some((entry) => entry.name === name)) throw new ChangelogError(`--keep: no entry file ${name}`);
-  const entries = all.filter(({ name }) => !kept.has(name));
+  const entries = readEntries();
 
   let release;
   if (desktop) {
     const { version } = JSON.parse(readFileSync(join(root, 'apps/desktop/package.json'), 'utf8'));
-    if (isListed(changelog, { name: '@antseed/desktop', version })) {
+    if (listedVersions(changelog).has(versionLine({ name: '@antseed/desktop', version }))) {
       throw new ChangelogError(`CHANGELOG.md already lists desktop ${version}; bump apps/desktop/package.json first`);
     }
     release = { desktop: version };
@@ -220,23 +253,29 @@ async function cut({ desktop, date = localDate(), keep }) {
     release = { packages };
   }
 
-  writeFileSync(path, cutChangelog(changelog, entries, release, date));
-  for (const { name } of entries) rmSync(join(root, name));
+  const result = cutChangelog(changelog, entries, release, date);
+  writeFileSync(path, result.changelog);
+  for (const { name, text } of result.files) {
+    if (text === null) rmSync(join(root, name));
+    else writeFileSync(join(root, name), text);
+  }
   const versions = desktop ? `desktop ${release.desktop}` : release.packages.map(({ name, version }) => `${name}@${version}`).join(', ');
-  console.log(`Cut ${versions}: moved "## Unreleased" and ${entries.length} file(s) from ${DIR}/.`);
+  console.log(`Cut ${versions}.`);
+  const left = result.files.filter(({ text }) => text !== null).map(({ name }) => name);
+  if (left.length > 0) console.log(`Entries that wait for the next npm release:\n${left.join('\n')}`);
 }
 
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: { desktop: { type: 'boolean' }, date: { type: 'string' }, keep: { type: 'string', multiple: true, default: [] } },
+    options: { desktop: { type: 'boolean' }, date: { type: 'string' } },
   });
   if (positionals.length === 1 && positionals[0] === 'check') {
     console.log(`${DIR}/: ${readEntries().length} entry file(s), all in the format.`);
   } else if (positionals.length === 1 && positionals[0] === 'cut') {
     await cut(values);
   } else {
-    throw new ChangelogError('usage: changelog.mjs check | cut [--desktop] [--date YYYY-MM-DD] [--keep <file>]...');
+    throw new ChangelogError('usage: changelog.mjs check | cut [--desktop] [--date YYYY-MM-DD]');
   }
 }
 
