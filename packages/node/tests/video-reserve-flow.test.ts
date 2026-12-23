@@ -784,6 +784,54 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     await stopping;
   });
 
+  it('takes no fee for a video create the provider accepts only after its connection was closed, while the stop waits for another close', async () => {
+    const h = setup({ holdCreates: true });
+    await openChannelWithChat(h);
+    // One create fails: its channel is being closed at zero, which the stop waits for.
+    const close = h.close.getMockImplementation()!;
+    let mine!: () => void;
+    const mined = new Promise<void>((resolve) => { mine = resolve; });
+    h.close.mockImplementationOnce(async (...args: unknown[]) => { await mined; return close(...args); });
+    const failing = h.send(h.videoRequest('video-1'));
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    h.providerCreates[0]!.path = '/fails';
+    h.releaseCreate();
+    expect((await failing).statusCode).toBe(500);
+    expect(h.close).toHaveBeenCalledOnce();
+    // Another is still at the provider when the stop closes its connection, a real one.
+    void h.send(h.videoRequest('video-2')).catch(() => {});
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(2));
+    const channelId = h.oneOffChannelIds().find((id) => id !== h.close.mock.calls[0]![1])!;
+    const deliver = h.sellerConn.send.bind(h.sellerConn);
+    const transport = new PeerConnection({ remotePeerId: h.buyerIdentity.peerId, isInitiator: false });
+    transport.attachRawSocket(Object.assign(fakeSocket(0), { write: deliver }) as never);
+    Object.defineProperty(h.sellerConn, 'state', { get: () => transport.state });
+    h.sellerConn.send = (data: Uint8Array) => transport.send(data);
+    expect(transport.state).toBe(ConnectionState.Open);
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 0 });
+    Object.assign(node, {
+      _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller,
+      _connectionManager: { getConnection: () => transport, connections: new Map(), closeAll: () => transport.close() },
+    });
+    let stopped = false;
+    const stopping = node.stop().then(() => { stopped = true; });
+    await vi.waitFor(() => expect(transport.state).toBe(ConnectionState.Closed));
+    const recordJob = vi.spyOn(ResourceOwnershipStore.prototype, 'recordAcceptedCreate');
+    h.releaseCreate();
+    await h.settle();
+
+    expect(stopped).toBe(false);
+    expect(recordJob).not.toHaveBeenCalled();
+    expect(h.topUp).not.toHaveBeenCalled();
+    expect(h.seller.getChannel(channelId)?.latestSpendingAuthSig ?? null).toBeNull();
+    mine();
+    await stopping;
+
+    await h.restartSeller().validateHydratedChannels();
+    expect(h.topUp).not.toHaveBeenCalled();
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: 0n, status: 2 });
+  });
+
   it.each([
     ['cannot be sent', false],
     ['is still in the send buffer at the deadline', true],

@@ -1272,8 +1272,9 @@ export class SellerRequestHandler {
             return;
           }
         }
-        // A video create still ends as usual after the deadline: its job is recorded, or its channel closed at zero.
-        const cutOff = (): boolean => this._aborted && videoRoute?.action !== 'create';
+        // A video create still ends as usual after the deadline, its job recorded or its channel closed at zero, but only
+        // while its connection is open: a buyer that can't get the job's id must not pay for it.
+        const cutOff = (): boolean => this._aborted && (videoRoute?.action !== 'create' || isEnded(conn.state));
         // The last moment to refuse: the provider has seen nothing yet.
         if (this._draining) {
           this._closeOneOffBestEffort(oneOffChannelId, 'seller shutting down');
