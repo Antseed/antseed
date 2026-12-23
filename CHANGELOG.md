@@ -9,9 +9,10 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - Sellers (`@antseed/provider-core`, `@antseed/node`, `@antseed/buyer-core`, `@antseed/ant-agent`, `@antseed/provider-openai`, `@antseed/provider-openai-responses`, `@antseed/provider-venice-video`): optional priority lanes, off by default; set `ANTSEED_SELLER_LANES=on` to run them. When a seller with lanes is at its concurrency limit, requests that continue a prompt it recently answered for the same buyer ("warm") no longer lose their slot to a burst of new ("cold") ones. A request starts at once while the seller and its service have a free slot. At the limit a warm request waits up to 5 seconds, and a cold one up to 3 seconds, or gets a 429 at once when its expected wait is too long. Freed slots alternate between the two while both have requests that can run, and are shared fairly across buyers.
-  - Payment is settled before a request queues and checked again when it gets its slot. A free request counts against the free tier only when it runs. An agent keeps one slot for its whole answer, tool calls included, and gives it up after 30 seconds without an upstream call.
+  - Payment is settled before a request queues and checked again when it gets its slot. A free request counts against the free tier only when it runs. An agent keeps one slot for its whole answer, tool calls included. After 30 seconds without an upstream call others may use the slot; the agent's next call still runs at once, over the limit if need be.
   - An upstream 429 or 503 lowers the seller's working limit for a while, only for that service when the seller serves several, and refuses its waiting cold requests.
-  - A refusal is a 429 with error code `seller_busy`, and with an `x-antseed-lane-refusal` header (`warm_full` or `cold_full`) when a queue was full. A full seller answers a buyer without a payment channel this way before it asks for one.
+  - A refusal is a 429 with error code `seller_busy`, and with an `x-antseed-lane-refusal` header (`warm_full` or `cold_full`) when a queue was full. A full seller answers a buyer without a payment channel this way before it asks for one; that check holds no place for the buyer's paid retry.
+  - Requests queue only when the node, `@antseed/provider-core`, the provider plugin and, for an agent, `@antseed/ant-agent` all have the lanes. A call that comes without a slot, such as a health probe or one through an older node, takes a free slot at once or is refused.
 
 ### Fixed
 
