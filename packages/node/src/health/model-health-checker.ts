@@ -1,3 +1,4 @@
+import { chatResponseFailure } from '@antseed/api-adapter';
 import type { ServiceHealth, ServiceHealthReason, ServiceHealthSource, ServiceHealthState } from '../discovery/peer-metadata.js';
 import { serviceHealthOf } from '../discovery/peer-metadata.js';
 import { PROVIDER_BUSY_HEADER, type Provider, type ServiceHealthStatus, type UpstreamAccountStatus } from '../interfaces/seller-provider.js';
@@ -489,11 +490,21 @@ export class ModelHealthChecker {
       // Too busy to run it (every slot for the service taken): says nothing about the model.
       outcome = isBusyAnswer(response) ? 'inconclusive' : classifyProbeStatus(response.statusCode);
       reason = reasonForStatus(response.statusCode);
-      // Classified on the body itself, not the 200-byte summary: a billing code can follow a long message.
-      if (outcome !== 'healthy') errorText = decodeBody(response.body, 16_384);
-      state.lastDetail = outcome === 'healthy'
-        ? `HTTP ${response.statusCode}`
-        : `HTTP ${response.statusCode}: ${summarizeBody(response.body)}`;
+      const chatFailure = outcome === 'healthy' && response.statusCode < 300 && protocol === 'openai-chat-completions'
+        ? chatResponseFailure(response.body) : null;
+      if (chatFailure) {
+        outcome = 'unhealthy';
+        // Partial completion text can mention billing without the account being out of credit.
+        errorText = [chatFailure.code, chatFailure.type, chatFailure.message].filter(Boolean).join(' ');
+        // Providers can echo credentials in errors, even with content-free logging disabled.
+        state.lastDetail = `HTTP ${response.statusCode}: chat probe failed`;
+      } else if (outcome !== 'healthy') {
+        // A billing code can follow a long message, beyond the 200-byte summary.
+        errorText = decodeBody(response.body, 16_384);
+        state.lastDetail = `HTTP ${response.statusCode}: ${summarizeBody(response.body)}`;
+      } else {
+        state.lastDetail = `HTTP ${response.statusCode}`;
+      }
     } catch (err) {
       state.lastStatusCode = null;
       state.lastDetail = err instanceof Error ? err.message : String(err);

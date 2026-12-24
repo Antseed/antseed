@@ -187,6 +187,90 @@ describe('ModelHealthChecker', () => {
     ]);
   });
 
+  it.each([
+    { error: { message: 'model unavailable' } },
+    { choices: [{ error: { message: 'generation failed' } }] },
+    { choices: [{ finish_reason: 'error' }] },
+  ])('does not recover a failing service on an HTTP 200 probe reporting %j', async (error) => {
+    const replies = [
+      jsonResponse('1', 503),
+      jsonResponse('2', 200, error),
+      jsonResponse('3', 200, { error: null, choices: [{ message: { content: null }, finish_reason: 'length' }] }),
+    ];
+    const provider = makeProvider({ services: ['model-a'], onRequest: async () => replies.shift()! });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1, intervalMs: 1 });
+
+    await checker.runSweep();
+    expect(statusOf(provider, 'model-a')).toBe('failing');
+    await checker.runSweep();
+    expect(checker.getSnapshot()[0]).toMatchObject({ status: 'failing', consecutiveFailures: 2 });
+    await checker.runSweep();
+    expect(statusOf(provider, 'model-a')).toBe('healthy');
+  });
+
+  it.each(['0', '1'])('keeps 200 probe errors out of health and account diagnostics with content-free logging %s', async (flag) => {
+    vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', flag);
+    try {
+      const provider = makeProvider({
+        services: ['model-a'],
+        onRequest: async (req) => jsonResponse(req.requestId, 200, {
+          error: { code: 'insufficient_quota', message: 'Invalid API key: sk-test-example' },
+        }),
+      });
+      const onChange = vi.fn();
+      const onUpstreamAccount = vi.fn();
+      const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1, onChange, onUpstreamAccount });
+      await checker.runSweep();
+
+      const detail = 'HTTP 200: chat probe failed';
+      expect(checker.getSnapshot()[0]).toMatchObject({ lastDetail: detail, reason: 'out_of_credit' });
+      expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ status: 'failing', detail }));
+      expect(onUpstreamAccount).toHaveBeenCalledWith(expect.objectContaining({ status: 'out_of_credit', detail }));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    { finish_reason: 'error' },
+    { error: { message: 'generation failed' } },
+  ])('ignores billing phrases in partial output on a 200 chat failure %j', async (failure) => {
+    const provider = makeProvider({
+      services: ['model-a'],
+      onRequest: async (req) => jsonResponse(req.requestId, 200, {
+        choices: [{ ...failure, message: { content: 'extra usage' } }],
+      }),
+    });
+    const onUpstreamAccount = vi.fn();
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1, onUpstreamAccount });
+    await checker.runSweep();
+    expect(checker.getSnapshot()[0]).toMatchObject({ status: 'failing', reason: 'upstream_error' });
+    expect(onUpstreamAccount).not.toHaveBeenCalled();
+  });
+
+  it('recognizes a 200 chat quota error identified only by type', async () => {
+    const provider = makeProvider({
+      services: ['model-a'],
+      onRequest: async (req) => jsonResponse(req.requestId, 200, { error: { type: 'insufficient_quota' } }),
+    });
+    const onUpstreamAccount = vi.fn();
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1, onUpstreamAccount });
+    await checker.runSweep();
+    expect(onUpstreamAccount).toHaveBeenCalledWith(expect.objectContaining({ status: 'out_of_credit' }));
+  });
+
+  it('recognizes a credit error in the first choice of a 200 chat probe', async () => {
+    const provider = makeProvider({
+      services: ['model-a'],
+      onRequest: async (req) => jsonResponse(req.requestId, 200, {
+        choices: [{ error: { message: 'Insufficient credits' }, finish_reason: 'error' }],
+      }),
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+    await checker.runSweep();
+    expect(checker.getSnapshot()[0]).toMatchObject({ status: 'failing', reason: 'out_of_credit' });
+  });
+
   it('keeps probing a failing service and recovers it', async () => {
     const provider = makeProvider({
       onRequest: statusSequence({ 'model-a': [502, 502, 200] }),
