@@ -103,6 +103,12 @@ function isOtherValue(a: unknown, b: unknown): boolean {
   return a !== undefined && b !== undefined && a !== b;
 }
 
+/** Whether a Chat Completions delta says something, such as text or reasoning. */
+function hasContent(delta: Record<string, unknown>): boolean {
+  return Object.entries(delta).some(([field, value]) =>
+    field !== 'role' && value != null && value !== '' && !(Array.isArray(value) && value.length === 0));
+}
+
 /** The type of the content part that a Responses event is about, if it is about one. */
 function readPartType({ type, payload }: DecodedSseEvent): string | undefined {
   const [, kind, step] = type.split('.');
@@ -283,7 +289,7 @@ export function createBuyerStreamForwarder(
         changed = true;
         const { tool_calls: _toolCalls, ...delta } = choice.delta ?? {};
         if (visibleCalls.length > 0) delta.tool_calls = visibleCalls;
-        else if (Object.keys(delta).length === 0 && !finishReason) return [];
+        else if (!finishReason && !(keepsEnd ? Object.keys(delta).length > 0 : hasContent(delta))) return [];
         return [{ ...choice, delta, finish_reason: finishReason }];
       });
       if (!changed) return raw;
@@ -479,10 +485,11 @@ export function createBuyerStreamForwarder(
       join: () => {
         eventBuffer.flush().forEach(forward);
         const [end] = heldEvents;
-        if (!end?.payload) return;
-        if (format === 'openai-responses') sendMissingItems(end.payload);
-        // The chunk that ends the round may also hold text. Send it without the end.
-        else if (end.choices?.[0]?.choice.delta?.content) send(toBuyerChatEvent(end, false));
+        if (format === 'openai-responses' && end?.payload) sendMissingItems(end.payload);
+        // The chunk that ends a choice may also hold text or reasoning, and other choices may go on after it.
+        for (const event of heldEvents) {
+          if (event.choices?.length) send(toBuyerChatEvent(event, false));
+        }
       },
       finish: () => {
         eventBuffer.flush().forEach(forward);

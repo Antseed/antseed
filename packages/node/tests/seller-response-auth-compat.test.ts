@@ -211,7 +211,12 @@ describe('Seller response auth compatibility', () => {
     expect(readResponseAuth(messages).responseHash).toBe(hashResponse(received));
   });
 
-  it.each([200, 503])('signs what the buyer checks of a stream that opens with %i and breaks off', async (statusCode) => {
+  it.each([
+    { statusCode: 200, end: 'breaks off' },
+    { statusCode: 503, end: 'breaks off' },
+    { statusCode: 200, end: 'ends' },
+    { statusCode: 503, end: 'ends' },
+  ])('signs what the buyer checks of a stream that opens with $statusCode and $end', async ({ statusCode, end }) => {
     const conn = {
       send: vi.fn(),
       hasRemoteCapability: vi.fn((capability: string) => capability === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1),
@@ -222,7 +227,9 @@ describe('Seller response auth compatibility', () => {
       async handleRequestStream({ requestId }, callbacks) {
         callbacks.onResponseStart({ requestId, statusCode, headers, body: new TextEncoder().encode(': open\n\n') });
         callbacks.onResponseChunk({ requestId, data: new TextEncoder().encode('event: ping\ndata: {"type":"ping"}\n\n'), done: false });
-        throw new Error('connection reset');
+        if (end === 'breaks off') throw new Error('connection reset');
+        callbacks.onResponseChunk({ requestId, data: new TextEncoder().encode('event: error\ndata: {"type":"error"}\n\n'), done: true });
+        return { requestId, statusCode, headers, body: new Uint8Array(0) };
       },
     };
 

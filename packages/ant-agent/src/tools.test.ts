@@ -292,6 +292,21 @@ describe('inspectResponse — arguments', () => {
     const output = [...body.output, { type: 'custom_tool_call', call_id: 'tc2', name: 'run_code', input: 'x' }];
     expect(inspectResponse({ ...body, output }, 'openai-responses').type).toBe('done');
   });
+
+  it("leaves the buyer's custom tool to them when its name looks internal (Responses)", () => {
+    const output = [{ type: 'custom_tool_call', call_id: 'tc1', name, input: 'x' }];
+    expect(inspectResponse({ output, status: 'completed' }, 'openai-responses').type).toBe('done');
+  });
+
+  it.each([
+    { other: 'calls an internal tool too', message: { tool_calls: [{ id: 'tc2', function: { name, arguments: '{"name":"other"}' } }] }, type: 'continue' },
+    { other: 'answers', message: { content: 'Hello' }, type: 'done' },
+    { other: "calls the buyer's tool", message: { tool_calls: [{ id: 'tc2', function: { name: 'get_time', arguments: '{}' } }] }, type: 'done' },
+  ])('gives $type for an internal call when the second choice $other', ({ message, type }) => {
+    const [first] = chat('{"name":"faq"}', 'tool_calls').choices;
+    expect(inspectResponse({ choices: [first, { message }] }, 'openai')).toEqual(
+      type === 'continue' ? { type, internalCalls: [{ id: 'tc1', name, arguments: { name: 'faq' } }] } : { type });
+  });
 });
 
 describe('executeTools', () => {

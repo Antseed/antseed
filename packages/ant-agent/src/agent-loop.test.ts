@@ -1094,6 +1094,52 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       expect(doneCount).toBe(1);
     });
 
+    it('goes on from the first choice when every choice holds only internal calls', async () => {
+      const chunk = (...choices: object[]) => `data: ${JSON.stringify({ id: 'c1', choices })}\n\n`;
+      const choice = (index: number, delta: object, finish_reason: string | null = null) => ({ index, delta, finish_reason });
+      const call = (id: string) => ({ tool_calls: [start(id, 'antseed_load_knowledge', 0)] });
+      const first = [
+        chunk(choice(0, call('internal_1'))),
+        chunk(choice(0, {}, 'tool_calls')),
+        // Upstream may finish one choice before it goes on with the next.
+        chunk(choice(1, { reasoning_content: 'Second thoughts' })),
+        chunk(choice(1, call('internal_2'))),
+        chunk(choice(1, {}, 'tool_calls')),
+        CHAT_DONE,
+      ].join('');
+      const second = [chunk(choice(0, { content: 'One' }, 'stop')), chunk(choice(1, { content: 'Two' }, 'stop')), CHAT_DONE].join('');
+      const { requests, onRequest } = captureRequests();
+
+      const { text, doneCount } = await runLoop(streamFake([first, second], [[], []], onRequest), { path, body: { n: 2 } });
+
+      expect(requests).toHaveLength(2);
+      expect(requests[1].messages.slice(-2)).toMatchObject([
+        { role: 'assistant', tool_calls: [{ id: 'internal_1' }] },
+        { role: 'tool', tool_call_id: 'internal_1' },
+      ]);
+      expect(text).toBe(chunk(choice(1, { reasoning_content: 'Second thoughts' })) + second);
+      expect(doneCount).toBe(1);
+    });
+
+    it.each(['a stream', 'a plain body'])('keeps the reasoning that comes with the end of a tool round in %s', async (kind) => {
+      const message = {
+        role: 'assistant', content: null, refusal: null, reasoning_content: 'I should look that up',
+        tool_calls: [start('internal_1', 'antseed_load_knowledge', 0)],
+      };
+      const first = kind === 'a stream'
+        ? chatCompletionChunk(message, 'tool_calls') + CHAT_DONE
+        : JSON.stringify({ id: 'c1', choices: [{ index: 0, message, finish_reason: 'tool_calls' }] });
+
+      const { text } = await runLoop(streamFake([first, answer], [[], []]), { path });
+
+      const { payloads } = expectWellFormedSse<ChatChunk>(text);
+      expect(payloads.map(({ choices: [{ delta, finish_reason }] }) => ({ delta, finish_reason }))).toEqual([
+        { delta: { role: 'assistant', content: null, refusal: null, reasoning_content: 'I should look that up' }, finish_reason: null },
+        { delta: { content: 'Final answer' }, finish_reason: null },
+        { delta: {}, finish_reason: 'stop' },
+      ]);
+    });
+
     it('leaves a buyer call with empty arguments to the buyer', async () => {
       const buyerCall = start('buyer_1', 'get_time', 1);
       const stream = [

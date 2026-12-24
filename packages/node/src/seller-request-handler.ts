@@ -1277,7 +1277,12 @@ export class SellerRequestHandler {
           if (downloadHash) responseForAuth = { ...response, streamedBody: downloadHash.finish() };
           // The buyer has the status and headers that opened the stream. A provider that makes several
           // upstream calls may return those of the last one, which stay in `response` for health and billing.
-          else if (streamAuthStart !== null) responseForAuth = { ...response, ...streamAuthStart };
+          else if (streamAuthStart !== null) {
+            responseForAuth = { ...response, ...streamAuthStart };
+            if (keepsStreamedBytes && streamAuthStart.statusCode >= 400) {
+              responseForAuth.body = concatBytes([...streamedBytes, heldDoneChunkData ?? new Uint8Array(0)]);
+            }
+          }
           if (statusCode >= 400) {
             const errBody = new TextDecoder().decode(responseBody).slice(0, 200);
             debugWarn(`[SellerHandler] Provider error response: status=${statusCode} provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) body=${errBody}`);
@@ -1365,6 +1370,8 @@ export class SellerRequestHandler {
             mux.sendProxyResponse(responseForAuth);
           }
         }
+        // The receipt has its body now, so the pieces need not stay in memory with it.
+        streamedBytes.length = 0;
 
           if (requestBilling && unitBillingModel && responseForAuth && billingUsageReport === null && videoRoute?.action !== 'create') {
             const finalBilling = computeFinalUnitBilling(

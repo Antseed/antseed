@@ -152,24 +152,27 @@ interface ToolCall {
   arguments?: unknown;
 }
 
-function listToolCalls(body: Record<string, unknown>, format: RequestFormat): ToolCall[] {
+/** The tool calls of each Chat Completions choice. The other formats have one answer, so one list. */
+function listToolCalls(body: Record<string, unknown>, format: RequestFormat): ToolCall[][] {
   if (format === 'openai') {
     if (!Array.isArray(body.choices)) return [];
-    const calls = (body.choices as ({ message?: { tool_calls?: unknown } } | null)[])
-      .flatMap(choice => (Array.isArray(choice?.message?.tool_calls) ? choice.message.tool_calls as unknown[] : []));
-    return (calls as ({ id?: string; function?: { name?: unknown; arguments?: unknown } } | null)[])
-      .map(call => ({ id: call?.id, name: call?.function?.name, arguments: call?.function?.arguments }));
+    return (body.choices as ({ message?: { tool_calls?: unknown } } | null)[]).map((choice) => {
+      const calls = choice?.message?.tool_calls;
+      return (Array.isArray(calls) ? calls as ({ id?: string; function?: { name?: unknown; arguments?: unknown } } | null)[] : [])
+        .map(call => ({ id: call?.id, name: call?.function?.name, arguments: call?.function?.arguments }));
+    });
   }
   if (format === 'openai-responses') {
     if (!Array.isArray(body.output)) return [];
-    return (body.output as { type: string; call_id?: string; name?: unknown; arguments?: unknown }[])
+    return [(body.output as { type: string; call_id?: string; name?: unknown; arguments?: unknown }[])
       .filter(isResponsesCall)
-      .map(item => ({ id: item.call_id, name: item.name, arguments: item.arguments }));
+      // The agent's tools are all functions, so a call of another type is the buyer's whatever its name.
+      .map(item => ({ id: item.call_id, name: item.type === 'function_call' ? item.name : undefined, arguments: item.arguments }))];
   }
   if (!Array.isArray(body.content)) return [];
-  return (body.content as { type: string; id?: string; name?: unknown; input?: unknown }[])
+  return [(body.content as { type: string; id?: string; name?: unknown; input?: unknown }[])
     .filter(block => block?.type === 'tool_use')
-    .map(block => ({ id: block.id, name: block.name, arguments: block.input }));
+    .map(block => ({ id: block.id, name: block.name, arguments: block.input }))];
 }
 
 /** Why a response stopped, in the words of its format. */
@@ -210,18 +213,19 @@ export function parseToolArguments(args: unknown): Record<string, unknown> | und
  * false for a stream that broke off or left a call open, whose calls may look whole but are not.
  *
  * The loop goes on only if it can answer every call of the round: a call for the buyer,
- * or one whose arguments are malformed, would be sent back without a result. It also ends
- * at a round with several Chat Completions choices, as only one of them could go on.
+ * or one whose arguments are malformed, would be sent back without a result. Of several Chat
+ * Completions choices only the first can go on, and the next round answers for all of them. So
+ * the loop ends if another choice has an answer or a call for the buyer.
  */
 export function inspectResponse(
   responseBody: Record<string, unknown>,
   format: RequestFormat,
   isComplete = true,
 ): LoopAction {
-  if (format === 'openai' && Array.isArray(responseBody.choices) && responseBody.choices.length > 1) return { type: 'done' };
   if (!isComplete || UNFINISHED_REASONS.has(stopReason(responseBody, format))) return { type: 'done' };
-  const calls = listToolCalls(responseBody, format);
+  const [calls = [], ...otherChoices] = listToolCalls(responseBody, format);
   if (calls.length === 0) return { type: 'done' };
+  if (otherChoices.some(other => other.length === 0 || !other.every(({ name }) => isInternalToolName(name)))) return { type: 'done' };
 
   const internalCalls: InternalToolCall[] = [];
   for (const { id, name, arguments: rawArguments } of calls) {

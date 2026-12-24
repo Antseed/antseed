@@ -267,6 +267,10 @@ function parseAnthropicSSE(events: Iterable<DecodedSseEvent>, stream: StreamEnd)
 
   // Track in-progress blocks by index
   const blockBuilders: Map<number, Record<string, unknown>> = new Map();
+  const storeBlock = (idx: number, block: Record<string, unknown>): void => {
+    setToolInput(block);
+    contentBlocks[idx] = block;
+  };
 
   for (const { type: event, payload: data } of events) {
     if (!data) continue;
@@ -307,8 +311,7 @@ function parseAnthropicSSE(events: Iterable<DecodedSseEvent>, stream: StreamEnd)
       const idx = data.index as number;
       const builder = blockBuilders.get(idx);
       if (builder) {
-        setToolInput(builder);
-        contentBlocks[idx] = builder;
+        storeBlock(idx, builder);
         blockBuilders.delete(idx);
       }
     } else if (event === 'message_delta') {
@@ -320,8 +323,7 @@ function parseAnthropicSSE(events: Iterable<DecodedSseEvent>, stream: StreamEnd)
   // Keep the blocks that never got their stop event: one may be a call for the buyer.
   for (const [idx, builder] of blockBuilders) {
     if (builder.type === 'tool_use') stream.hasOpenCall = true;
-    setToolInput(builder);
-    contentBlocks[idx] = builder;
+    storeBlock(idx, builder);
   }
 
   return {
