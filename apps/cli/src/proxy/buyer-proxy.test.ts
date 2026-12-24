@@ -8466,6 +8466,33 @@ test('a buffered Responses reply that failed asks one more seller when it was em
   }
 })
 
+for (const stream of [false, true]) {
+  test(`the router counts a 200 that says it failed as a failure, with or without output, pinned or not (${stream ? 'streaming' : 'buffered'} client)`, async () => {
+    const heardByRouter = async (reply: object, pinned: boolean) => {
+      const { cheap } = makeModelSellers('openai-responses')
+      const routerResults: boolean[] = []
+      const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) } }
+      const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, undefined, priceAndTrustPreferences)
+      ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => jsonResponse(request.requestId, 200, reply)
+      ;(proxy as any)._node.sendRequestStream = wholeResponseSellers([], (_peer, requestId) => jsonResponse(requestId, 200, reply))
+      const res = await invokeProxy(proxy, makeProxyRequest({
+        headers: pinned ? { 'x-antseed-pin-peer': cheap.peerId } : {},
+        body: { model: 'gpt-5', stream, messages: [{ role: 'user', content: 'hi' }] },
+      }))
+      return { status: res.statusCode, routerResults }
+    }
+    const output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'partial' }] }]
+    const failed = { status: 'failed', error: { code: 'server_error', message: 'backend failed' } }
+    for (const pinned of [false, true]) {
+      assert.deepEqual(await heardByRouter({ ...failed, output }, pinned), { status: 424, routerResults: [false] }, `partial, pinned: ${pinned}`)
+      assert.deepEqual(await heardByRouter({ ...failed, output: [] }, pinned), { status: 424, routerResults: [false] }, `empty, pinned: ${pinned}`)
+      assert.deepEqual(await heardByRouter({ status: 'completed', error: null, output }, pinned), { status: 200, routerResults: [true] }, `answered, pinned: ${pinned}`)
+    }
+    // A pinned seller's empty answer that does not say it failed is still not counted against it.
+    assert.deepEqual(await heardByRouter({ status: 'completed', error: null, output: [] }, true), { status: 200, routerResults: [true] })
+  })
+}
+
 for (const second of ['empty', 'bodiless', 'untranslatable', 'after an empty reply that did not fail'] as const) {
   test(`an extra seller's empty 200 does not replace the error of a seller that said it failed: ${second}`, async () => {
     const clock = makeTestClock()
