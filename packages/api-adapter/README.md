@@ -168,10 +168,12 @@ selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProto
 ### Requests
 
 ```ts
-transformRequest(request, { from, to, streamRequested, chatCacheControl, toolResultImages }): ServiceApiRequestTransformResult | null
+transformRequest(request, { from, to, streamRequested, chatCacheControl, structuredOutput, toolResultImages }): ServiceApiRequestTransformResult | null
 ```
 
 `from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`.
+
+The choice of one tool call at a time is always kept. A JSON output format and `strict` on tools are kept only with `structuredOutput: true`, for a target known to take them: a model without structured outputs refuses both. A Responses function tool that omits `strict` counts as strict when its schema fits strict mode; set `strict: false` to opt out. Between Messages and the OpenAI protocols the schema must also be one both sides enforce: every object closed, with all its properties in `required` (`[]` for none), only basic keywords, and at most 15,000 characters and about 1,000 enum values in all. Otherwise the tool is sent without `strict`, a Messages format is sent to OpenAI as not strict, and an OpenAI format (`json_object` too, or one with `strict: false`) is left out for Messages. `json_object` is also left out when no translated message contains the word JSON, which OpenAI requires.
 
 `toolResultImages` is off by default: a translated request keeps only the text of tool results. Set it to `true` for an `openai-responses` or `anthropic-messages` seller known to take images. A Chat Completions `tool` message takes text only, so toward `openai-chat-completions` these images are always left out. A same-protocol request always keeps its images.
 

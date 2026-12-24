@@ -8,11 +8,37 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Node and CLI seller: `seller.meteringRetentionDays` keeps metering records (requests, receipts and sessions in `metering.db`, each naming the buyer) only this many days. Finished sessions older than that are deleted whole, in the background shortly after start and once a day. A session the seller is serving, those of a buyer whose payment channel is not known to have ended (a channel whose close attempts ran out counts until a settlement is recorded), and those from before the local payment channel store are kept whatever their age. `antseed seller start` warns when records are left for a reason the seller should know: that store cannot be opened or is newer than they are, or a run failed. The all-time totals of `antseed metrics serve` keep counting deleted records; the seller dashboard's daily usage does not. Unset, nothing changes: records are kept as before. Set it with `antseed config seller set meteringRetentionDays 30`.
 - Sellers (`@antseed/node`, CLI): stopping a seller, or restarting it from the seller dashboard, now lets the requests it is serving finish instead of cutting them off. It stops advertising, answers new requests, and ones still waiting on a payment, with 503 `seller_shutting_down`, opens no new payment channel, tries to give back what a refused video create had reserved, and collects the final SpendingAuths, including ones waiting for a top-up that is mined within 5 seconds, and the final free-usage signatures, before it closes connections. A buyer retries a refused request with another seller when it has one, but never a video request. The wait is at most 60 seconds by default: set it with `antseed seller start --shutdown-drain-timeout-ms`, `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS` or the SDK's `shutdownDrainTimeoutMs`; `0` skips it. In a terminal, pressing Ctrl-C again, at least a second after the first, stops the seller at once. Give a service manager a longer stop timeout than the wait, with time left for cleanup. Sellers in the TEE image stop as before, without this wait.
+
+## 2026-12-24 — CLI 0.1.288, Node 0.2.210
+
+### Packages
+
+- `@antseed/cli@0.1.288`
+- `@antseed/node@0.2.210`
+- `@antseed/protocol@0.1.28`
+- `@antseed/api-adapter@0.1.80`
+- `@antseed/buyer-core@0.1.71`
+- `@antseed/connected-apps@0.1.22`
+- `@antseed/web-sdk@0.1.65`
+- `@antseed/payments@0.1.137`
+- `@antseed/ants@0.1.96`
+- `@antseed/gateway-console@0.1.46`
+- `@antseed/provider-alibaba-video@0.1.29`
+- `@antseed/provider-colony-pool@0.1.7`
+- `@antseed/provider-fal-image@0.1.25`
+- `@antseed/provider-fal-video@0.1.41`
+- `@antseed/provider-runware-image@0.1.11`
+- `@antseed/provider-runware-video@0.1.10`
+- `@antseed/provider-venice-video@0.1.42`
+
+### Added
+
+- Node and CLI seller: `seller.meteringRetentionDays` keeps metering records (requests, receipts and sessions in `metering.db`, each naming the buyer) only this many days. Finished sessions older than that are deleted whole, in the background shortly after start and once a day. A session the seller is serving, those of a buyer whose payment channel is not known to have ended (a channel whose close attempts ran out counts until a settlement is recorded), and those from before the local payment channel store are kept whatever their age. `antseed seller start` warns when records are left for a reason the seller should know: that store cannot be opened or is newer than they are, or a run failed. The all-time totals of `antseed metrics serve` keep counting deleted records; the seller dashboard's daily usage does not. Unset, nothing changes: records are kept as before. Set it with `antseed config seller set meteringRetentionDays 30`.
 
 ### Fixed
 
+- Node seller: the seller no longer sends an on-chain transaction when a buyer asks to open a free usage channel. Instead, it opens the channel on-chain just before writing the first buyer-signed usage record on-chain. Opening a channel uses no free-tier quota, so a stream of open requests from new keys made the seller pay gas for each, with or without free services. Signed usage left unrecorded when a buyer disconnects keeps retrying until the channel expires.
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
 - Node: the `deposit` field of a seller's NeedAuth now always carries the channel's reserve ceiling, as its name says. Five of the six places that send a NeedAuth put the buyer's accepted amount there, which `currentAcceptedCumulative` already carries. Antseed buyers do not read the field.
 - Desktop: a Telegram reply whose code block runs past one message keeps its formatting. The rest of the block was sent as plain text without its first line's indentation, and the text after it as code; each message now shows its part of the block as code. A split also no longer cuts an emoji in half.
@@ -23,6 +49,7 @@ This project uses selective package publishing. Each release entry lists the pub
 - Buyer proxy (CLI, desktop, gateway): three sellers answering with a server error within a minute are no longer read as the buyer being offline, which cleared their cooldowns and stopped counting seller failures for a minute. When the buyer really is offline, a seller keeps the cooldown its own errors earned before that.
 - API adapter and buyer proxy: when a translated, non-streamed reply says it failed (a Responses `failed` or `cancelled` status, or a 200 whose body is an error with a message, code or type), the client now gets an error (424, which clients do not repeat by themselves) instead of an empty or partial successful answer. The error is always the same and holds nothing the seller wrote.
 - API adapter (`@antseed/api-adapter`) and buyer proxy (`@antseed/cli`): a translated request keeps image-only Responses turns, the image `detail` setting (toward Chat Completions only `auto`, `low` and `high`), and the text inside tool results. Toward Responses and Messages it also keeps the images inside tool results with the adapter's new `toolResultImages: true`, which the buyer proxy sets only for a seller that announces `image` among the service's inputs.
+- Buyer proxy (`@antseed/cli`, `@antseed/api-adapter`): a request translated for a seller of another API keeps the choice of one tool call at a time, and keeps its JSON output format and strict tools when the seller announces `structuredOutput: true` for the service. Between Anthropic Messages and the OpenAI APIs those two also need a simple schema: every object closed, every property required and only basic keywords. Otherwise the setting is left out or sent as not strict, and the request still goes through.
 
 ## 2026-12-23 — CLI 0.1.287, Node 0.2.209, Desktop 0.2.118
 

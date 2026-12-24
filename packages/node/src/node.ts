@@ -619,8 +619,9 @@ const BUYER_CHANNEL_RECONCILE_INTERVAL_MS = 5 * 60_000;
  */
 const SELLER_STOP_TOP_UP_WAIT_MS = 5_000;
 /**
- * How long a stop waits for the last free usage records. They are sent one
- * after another, about two a second, so this covers some 60 buyers.
+ * How long a stop waits for the last free usage records. Transactions are sent
+ * one after another, about two a second: this covers some 60 buyers whose
+ * channel is open on-chain, or half as many when it must be opened first.
  */
 const SELLER_STOP_FREE_USAGE_WAIT_MS = 30_000;
 /**
@@ -1040,7 +1041,6 @@ export class AntseedNode extends EventEmitter {
       const timeoutMs = this._config.shutdownDrainTimeoutMs ?? 60_000;
       const deadline = Date.now() + timeoutMs;
       this._sellerPaymentManager?.beginDrain();
-      this._sellerFreeUsageManager?.beginDrain();
       const draining = this._sellerHandler.drain(timeoutMs);
       void this.pauseAdvertising('shutting-down').catch((err: unknown) => {
         debugWarn(`[Node] Could not refresh shutdown metadata: ${String(err)}`);
@@ -1095,7 +1095,7 @@ export class AntseedNode extends EventEmitter {
       this._rpcHealth = null;
     }
     if (this._sellerFreeUsageManager) {
-      await this._sellerFreeUsageManager.flushAllPendingRecords(SELLER_STOP_FREE_USAGE_WAIT_MS);
+      await this._sellerFreeUsageManager.stop(SELLER_STOP_FREE_USAGE_WAIT_MS);
     }
 
     if (this._sessionTracker) {

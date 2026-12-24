@@ -3,7 +3,6 @@ import { Wallet } from 'ethers';
 import { MeteringStorage } from '../src/metering/storage.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { PaymentMux } from '../src/p2p/payment-mux.js';
-import { AntseedNode } from '../src/node.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
 import { SellerFreeUsageManager } from '../src/payments/seller-free-usage-manager.js';
 import type { FreeTierStakeResolver } from '../src/payments/free-tier-stake-resolver.js';
@@ -102,7 +101,8 @@ for (const persistent of [false, true]) {
         manager.handleOpen(buyer.peerId, await signedOpen(salt), mux, remoteIp);
         await drainOpenQueue();
       }
-      expect(open).toHaveBeenCalledTimes(3);
+      // Accepted opens are acknowledged; none is sent on-chain before usage is recorded.
+      expect(open).not.toHaveBeenCalled();
       expect(send).toHaveBeenCalledTimes(3);
       expect(limit.consume({ ...input, service: 'free-model' }).allowed).toBe(true);
       expect(limit.consume({ ...input, service: 'free-model' }).allowed).toBe(true);
@@ -134,54 +134,28 @@ it('fails closed on an admission accounting error', async () => {
 it('checks quota when a queued open executes, not when it arrives', async () => {
   const limit = new SellerFreeTierLimiter({ maxRequestsPerIp: 1 });
   const { manager, open, send, mux } = harness(limit);
-  let release!: (tx: string) => void;
-  open.mockImplementationOnce(() => new Promise<string>((resolve) => { release = resolve; }));
+  let release!: () => void;
+  const resolveStanding = limit.resolveStanding.bind(limit);
+  vi.spyOn(limit, 'resolveStanding').mockImplementationOnce(async (...args) => {
+    await new Promise<void>((resolve) => { release = resolve; });
+    return resolveStanding(...args);
+  });
   manager.handleOpen(buyer.peerId, await signedOpen(), mux, remoteIp);
   await drainOpenQueue();
-  expect(open).toHaveBeenCalledOnce();
   manager.handleOpen(buyer.peerId, await signedOpen('55'), mux, remoteIp);
+  // Both opens arrived with quota left; it runs out before either is checked.
   limit.consume({ buyerPeerId: otherBuyer.peerId, remoteIp, service: 'free-model' });
-  release('0xopen');
-  await drainOpenQueue();
-  expect(open).toHaveBeenCalledOnce();
-  expect(send).toHaveBeenCalledOnce();
-});
-
-it.each(['arrives', 'waits for its stake lookup'])('opens no channel for an open that %s once the seller is stopping', async (moment) => {
-  const limit = new SellerFreeTierLimiter({ maxRequestsPerIp: 2 });
-  let release!: () => void;
-  const lookup = vi.spyOn(limit, 'resolveStanding').mockImplementation(() => new Promise((resolve) => { release = () => resolve(null); }));
-  const { manager, open, send, mux } = harness(limit);
-  let finishRequests!: (completed: boolean) => void;
-  const node = new AntseedNode({ role: 'seller' });
-  Object.assign(node, {
-    _started: true, _sellerFreeUsageManager: manager,
-    _sellerHandler: { drain: () => new Promise((resolve) => { finishRequests = resolve; }), clearMetadataRefreshTimer() {} },
-  });
-  const payload = await signedOpen();
-  const askToOpen = () => manager.handleOpen(buyer.peerId, payload, mux, remoteIp);
-  if (moment !== 'arrives') {
-    askToOpen();
-    await vi.waitFor(() => expect(lookup).toHaveBeenCalled());
-  }
-  const stopping = node.stop();
-  await vi.waitFor(() => expect(finishRequests).toBeDefined());
-  if (moment === 'arrives') askToOpen();
-  await drainOpenQueue();
-  release?.();
+  release();
   await drainOpenQueue();
   expect(open).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
-  expect(manager.hasSession(buyer.peerId)).toBe(false);
-  finishRequests(true);
-  await stopping;
 });
 
 it('preserves unlimited opening when no limiter is configured', async () => {
   const { manager, open, send, mux } = harness(null);
   manager.handleOpen(buyer.peerId, await signedOpen(), mux);
   await drainOpenQueue();
-  expect(open).toHaveBeenCalledOnce();
+  expect(open).not.toHaveBeenCalled();
   expect(send).toHaveBeenCalledOnce();
 });
 
@@ -202,13 +176,13 @@ it('counts the stake a buyer delegates in its open, before any request carries i
   const { manager, open, send, mux } = harness(limit);
   manager.handleOpen(buyer.peerId, await signedOpen(), mux, remoteIp);
   await drainOpenQueue();
-  expect(open).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
 
   manager.handleOpen(buyer.peerId, {
     ...(await signedOpen('55')),
     freeTierDelegations: encodeFreeTierDelegationsHeader([{ ...delegation, signature }]),
   }, mux, remoteIp);
   await drainOpenQueue();
-  expect(open).toHaveBeenCalledOnce();
+  expect(open).not.toHaveBeenCalled();
   expect(send).toHaveBeenCalledOnce();
 });
