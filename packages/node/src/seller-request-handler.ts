@@ -1124,6 +1124,9 @@ export class SellerRequestHandler {
       let heldDoneChunkData: Uint8Array | null = null;
       /** The last two bytes streamed to the buyer (LF is 10): whether a cut stream left a line or an event open. */
       let streamTail: number[] = [10, 10];
+      const keepStreamTail = (data: Uint8Array | undefined): void => {
+        if (data?.length) streamTail = [...streamTail, ...data.subarray(-2)].slice(-2);
+      };
       let responseStartedAt = startTime;
       // First generated token and in-stream failures of a streamed answer, for the performance this seller announces.
       const streamOutcome = new StreamOutcome();
@@ -1202,6 +1205,7 @@ export class SellerRequestHandler {
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
+              keepStreamTail(streamResponseStart.body);
               streamedResponseStarted = true;
               responseStartedAt = Date.now();
               statusCode = streamResponseStart.statusCode;
@@ -1223,7 +1227,7 @@ export class SellerRequestHandler {
                 // A download's end waits until the buyer acknowledged every chunk it was sent.
                 return isDownload ? mux.drainDownload(request.requestId) : undefined;
               }
-              if (chunk.data.byteLength > 0) streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
+              keepStreamTail(chunk.data);
               if (keepsStreamedBytes) streamedBytes.push(chunk.data);
               mux.sendProxyChunk(chunk);
               // A provider that awaits this stops reading its upstream while the buyer is behind.
