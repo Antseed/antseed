@@ -268,7 +268,7 @@ export async function runAgentLoopStream(
     // Parse the buffered SSE response to check for tool calls
     let parsed: ParsedResponse;
     try {
-      parsed = parseSSEResponse(streamResponse.body, format);
+      parsed = parseSSEResponse(streamResponse.body, format, body.n);
     } catch {
       // Can't parse — treat as done
       return finish(round, streamResponse);

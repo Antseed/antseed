@@ -1504,13 +1504,13 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     ];
 
     /** Run the loop with a tool that counts its calls. */
-    async function runCounted(streams: string[], path: string, maxIterations?: number) {
+    async function runCounted(streams: string[], path: string, maxIterations?: number, body?: Record<string, unknown>) {
       let toolCalls = 0;
       const tool: AntAgentTool = {
         name: 'load_knowledge', description: '', parameters: {}, execute: () => { toolCalls++; return 'tips'; },
       };
       const { requests, onRequest } = captureRequests();
-      const result = await runLoop(streamFake(streams, streams.map(() => []), onRequest), { path, maxIterations, tools: [tool] });
+      const result = await runLoop(streamFake(streams, streams.map(() => []), onRequest), { path, maxIterations, body, tools: [tool] });
       return { ...result, toolCalls, requestCount: requests.length };
     }
 
@@ -1570,6 +1570,33 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       }
       expect(text.includes(relayError)).toBe(stream.includes(relayError));
       expect(doneCount).toBe(1);
+    });
+
+    describe('with several Chat Completions choices', () => {
+      const path = '/v1/chat/completions';
+      const call = { index: 0, id: 'internal_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{}' } };
+      const internal = chatCompletionChunk({ tool_calls: [call] }) + chatCompletionChunk({}, 'tool_calls');
+      const other = internal.replaceAll('"index":0,"delta"', '"index":1,"delta"');
+      const cut = other.slice(0, other.indexOf('\n\n') + 2);
+
+      it.each([
+        { when: 'before the second one starts', stream: internal + relayError },
+        { when: 'before the second one finishes', stream: internal + cut + relayError },
+      ])('passes on an error that comes $when', async ({ stream }) => {
+        const { text, toolCalls, requestCount } = await runCounted([stream, ''], path, undefined, { n: 2 });
+
+        expect([toolCalls, requestCount]).toEqual([0, 1]);
+        expect(text).toContain(relayError);
+      });
+
+      it.each([
+        { when: 'all of them finished', stream: internal + other + relayError },
+        { when: 'upstream sent only one', stream: internal },
+      ])('runs the call when $when', async ({ stream }) => {
+        const { toolCalls, requestCount } = await runCounted([stream, ''], path, undefined, { n: 2 });
+
+        expect([toolCalls, requestCount]).toEqual([1, 2]);
+      });
     });
 
     it.each([

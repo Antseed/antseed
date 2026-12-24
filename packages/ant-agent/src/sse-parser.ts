@@ -154,7 +154,8 @@ function mergeOutput(streamed: OutputItem[], output: OutputItem[]): OutputItem[]
 
 /**
  * How an event ends its response, or undefined when more is to come. The first ending of a
- * stream stands. A stream without one broke off, whatever it held by then.
+ * stream stands. A stream without one broke off, whatever it held by then. Of several Chat
+ * Completions choices each has a finish reason of its own, which ends only that choice.
  *
  * Some Chat Completions providers send `[DONE]` without a finish reason, and an Anthropic
  * stream may stop at its stop reason, so either of the two events ends those formats. A
@@ -436,9 +437,10 @@ export interface ParsedResponse {
 }
 
 /**
- * Parse raw SSE bytes into a structured response object.
+ * Parse raw SSE bytes into a structured response object. `choiceCount` is the number of Chat
+ * Completions choices that the request asked for.
  */
-export function parseSSEResponse(sseBytes: Uint8Array, format: RequestFormat): ParsedResponse {
+export function parseSSEResponse(sseBytes: Uint8Array, format: RequestFormat, choiceCount: unknown = 1): ParsedResponse {
   const text = decoder.decode(sseBytes);
 
   // If the body looks like plain JSON (no SSE markers), parse it directly.
@@ -453,12 +455,23 @@ export function parseSSEResponse(sseBytes: Uint8Array, format: RequestFormat): P
   }
 
   const stream: StreamEnd = {};
+  /** Whether each Chat Completions choice has finished, by index. */
+  const choicesDone = new Map<number, boolean>();
+  const hasOpenChoice = (): boolean => [...choicesDone.values()].includes(false);
   function* readEvents(): IterableIterator<DecodedSseEvent> {
     for (const raw of text.split(SSE_EVENT_DELIMITER)) {
       const event = decodeSseEvent(raw, format);
-      stream.ending ??= readEnding(event, format);
+      for (const { index, choice } of event.choices ?? []) {
+        choicesDone.set(index, !!choice.finish_reason || !!choicesDone.get(index));
+      }
+      const ending = readEnding(event, format);
+      const endsOneChoice = ending === 'finished' && !!event.choices
+        && (choicesDone.size < Number(choiceCount) || hasOpenChoice());
+      if (!endsOneChoice) stream.ending ??= ending;
       yield event;
     }
+    // Upstream may send fewer choices than asked for.
+    if (choicesDone.size > 0 && !hasOpenChoice()) stream.ending ??= 'finished';
   }
   const parse = { openai: parseOpenAISSE, 'openai-responses': parseOpenAIResponsesSSE, anthropic: parseAnthropicSSE }[format];
   const response = parse(readEvents(), stream);
