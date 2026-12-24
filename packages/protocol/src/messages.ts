@@ -313,6 +313,7 @@ export interface NeedAuthPayload {
   channelId: string;
   requiredCumulativeAmount: string;
   currentAcceptedCumulative: string;
+  /** The channel's reserve ceiling as the seller knows it (USDC base units), not the accepted amount. */
   deposit: string;
   /** requestId of the request whose cost is reported below. */
   requestId?: string;

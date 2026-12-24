@@ -3,9 +3,11 @@ import test from 'node:test'
 import {
   PeerAttributionTracker,
   CORROBORATION_WINDOW_MS,
+  CORRELATION_SUPPRESSION_MS,
   CORRELATION_WINDOW_MS,
   HEARTBEAT_MS,
   SUSPEND_JUMP_MS,
+  type AttributionInput,
 } from './peer-attribution.js'
 
 const A = 'a'.repeat(40)
@@ -13,8 +15,13 @@ const B = 'b'.repeat(40)
 const C = 'c'.repeat(40)
 const D = 'd'.repeat(40)
 
-function fail(tracker: PeerAttributionTracker, peerId: string, now: number) {
-  return tracker.classify({ peerId, reasonEscalates: true, fault: 'unknown', now })
+function fail(
+  tracker: PeerAttributionTracker,
+  peerId: string,
+  now: number,
+  fault: AttributionInput['fault'] = 'unknown',
+) {
+  return tracker.classify({ peerId, reasonEscalates: true, fault, now })
 }
 
 test('a failure never escalates without a prior success anywhere', () => {
@@ -54,6 +61,56 @@ test('three distinct peers failing together blames the buyer and rolls them back
   const third = fail(tracker, C, 1_000_300)
   assert.deepEqual(third.verdict, { escalate: false, suppressedBy: 'correlated-failure' })
   assert.deepEqual([...third.rollbackPeerIds].sort(), [A, B, C].sort())
+})
+
+test('sellers that answer with an error are not read as a buyer-side outage', () => {
+  const tracker = new PeerAttributionTracker()
+  tracker.recordSuccess('peer-z', 1_000)
+  for (const [index, peerId] of ['peer-a', 'peer-b', 'peer-c'].entries()) {
+    assert.deepEqual(
+      fail(tracker, peerId, 2_000 + index, 'peer'),
+      { verdict: { escalate: true }, rollbackPeerIds: [] },
+    )
+  }
+  assert.equal(tracker.isBuyerHealthy(3_000), true)
+})
+
+test('a seller answering with an error does not renew a buyer-side outage', () => {
+  const tracker = new PeerAttributionTracker()
+  const start = 1_000_000
+  for (const [index, peerId] of [A, B, C].entries()) {
+    tracker.classify({ peerId, reasonEscalates: true, now: start + index * 1_000 })
+  }
+  const { suppressedUntil } = tracker.snapshot(start + 2_000)
+  assert.equal(suppressedUntil, start + 2_000 + CORRELATION_SUPPRESSION_MS)
+
+  tracker.recordSuccess('peer-z', start + 30_000)
+  const answered = fail(tracker, D, start + 55_000, 'peer')
+  assert.deepEqual(answered, {
+    verdict: { escalate: false, suppressedBy: 'correlated-failure' },
+    rollbackPeerIds: [],
+  })
+  assert.equal(tracker.snapshot(start + 55_000).suppressedUntil, suppressedUntil)
+  assert.equal(tracker.isBuyerHealthy(start + 65_000), true)
+  assert.deepEqual(
+    fail(tracker, D, start + 65_000, 'peer').verdict,
+    { escalate: true },
+  )
+})
+
+test('two sellers answering with an error and one timing out are not a buyer-side outage', () => {
+  const tracker = new PeerAttributionTracker()
+  tracker.recordSuccess(D, 1_000_000)
+  fail(tracker, A, 1_001_000, 'peer')
+  fail(tracker, B, 1_002_000, 'peer')
+  assert.deepEqual(
+    tracker.classify({ peerId: C, reasonEscalates: true, now: 1_003_000 }),
+    { verdict: { escalate: true }, rollbackPeerIds: [] },
+  )
+
+  // Two more timeouts make it an outage, which leaves the sellers that answered alone.
+  fail(tracker, 'peer-x', 1_004_000)
+  assert.deepEqual(fail(tracker, 'peer-y', 1_005_000).rollbackPeerIds, [C, 'peer-x', 'peer-y'])
 })
 
 test('repeated failures on a single peer do not trip correlation suppression', () => {
@@ -123,6 +180,18 @@ test('a wall-clock jump reads as suspend, quarantines, and rolls back the storm'
 
   const afterWake = fail(tracker, C, wake + 100)
   assert.deepEqual(afterWake.verdict, { escalate: false, suppressedBy: 'suspend-detected' })
+})
+
+test('a seller error caused by the sleep is rolled back too', () => {
+  const tracker = new PeerAttributionTracker()
+  tracker.recordSuccess(D, 1_000_000)
+  tracker.onHeartbeat(1_000_000)
+
+  // The machine sleeps halfway through an upload. The seller answers 408 after
+  // two minutes, and that answer is read on wake, before the next heartbeat.
+  const wake = 1_000_000 + 10 * 60_000
+  fail(tracker, A, wake, 'peer')
+  assert.deepEqual(tracker.onHeartbeat(wake + 1_000), { rollbackPeerIds: [A] })
 })
 
 test('a normal heartbeat cadence is not mistaken for suspend', () => {

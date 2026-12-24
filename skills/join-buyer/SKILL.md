@@ -351,7 +351,7 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 - **`402` from a paid top-up with `credit_limit_exceeded`**: the wallet's credit limit caps its credits; the error names the most it takes now. Top up that much, or less. **`settlement_unavailable`**: no seller that settles top-ups is reachable yet; nothing was charged, try again later.
 - **`501 topup_unavailable`** on `/v1/key/topup`: the gateway runs with `--x402-facilitator off` or a CLI older than default top-ups; update it (`npm install -g @antseed/cli`) and restart it. **`403 topup_not_allowed`**: the key was made without `--allow-topup`; run `antseed gateway key topup <keyId> on`.
 - **`429 free_tier_exhausted`**: a free seller's rate limit, or a model that is free only to stakers (`…-free-for-stakers`). Wait, or use another free model.
-- **`502 model_not_found`** ("No policy-allowed peer currently serves model …"): no seller your routing policy allows serves the model. Right after `antseed gateway start` the buyer is still discovering sellers; wait a minute and retry.
+- **`model_not_found`** ("No policy-allowed peer currently serves model …"): no seller your routing policy allows serves the model. Right after `antseed gateway start` the buyer is still discovering sellers; wait a minute and retry.
 - **`503` with `Retry-After`**: the buyer has not found that model yet. Retry after the given seconds.
 - **`402 spend_limit_reached`**: a key, member or workspace budget ran out; `error.limit` says which and `resets_at`. Wait, or raise it.
 - **`403 model_not_allowed`**: a routing policy allows only certain models. Use an allowed model; `antseed gateway routing show` shows the policy.

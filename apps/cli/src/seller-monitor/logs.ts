@@ -92,7 +92,8 @@ const usd = (micro: string | null | undefined): number => {
 export function readSellerLogDetail(dataDir: string, id: string): SellerLogDetail | null {
   const path = join(dataDir, 'metering.db')
   if (!existsSync(path)) return null
-  const row = readMetering(path, (metering) => metering.getEventDetail(id))
+  // One snapshot, so a prune cannot land between the request and its session.
+  const row = readMetering(path, (metering) => metering.readSnapshot(() => metering.getEventDetail(id)))
   if (!row) return null
   return {
     ...toEntry(row),
