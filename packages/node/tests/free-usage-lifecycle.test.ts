@@ -1247,7 +1247,7 @@ describe('free usage while the seller stops', () => {
     expect(recorded()).toEqual([1n]);
   });
 
-  it('records a good part of the usage when more new buyers are waiting than fit in the stop', async () => {
+  it.each(['stay', 'leave after 1 s'])('records a good part of the usage when more new buyers are waiting than fit in the stop, and they %s', async (buyers) => {
     const { node, client, sellerManager, sellerMux } = await stoppingSeller({ signAfterMs: 0, answers: 0 });
     sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
     const sessions = (sellerManager as any)._sessions as Map<string, any>;
@@ -1260,9 +1260,9 @@ describe('free usage while the seller stops', () => {
     vi.useFakeTimers();
     try {
       // As the real client: one wallet sends a transaction every 500 ms, and each is mined 2 s later.
-      const sent = { open: 0, record: 0 };
+      const sent = { open: 0, record: 0, close: 0 };
       let wallet = Promise.resolve();
-      const write = (kind: 'open' | 'record') => async () => {
+      const write = (kind: keyof typeof sent) => async () => {
         wallet = wallet.then(() => new Promise<void>((resolve) => { setTimeout(resolve, 500); })).then(() => { sent[kind] += 1; });
         await wallet;
         await new Promise((resolve) => setTimeout(resolve, 2_000));
@@ -1270,17 +1270,45 @@ describe('free usage while the seller stops', () => {
       };
       client.open.mockImplementation(write('open'));
       client.record.mockImplementation(write('record'));
+      client.close.mockImplementation(write('close'));
+      const asked = () => client.open.mock.calls.length + client.record.mock.calls.length + client.close.mock.calls.length;
       const stopping = node.stop();
-      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      if (buyers !== 'stay') for (const peerId of [...sessions.keys()]) sellerManager.onPeerDisconnect(peerId);
+      await vi.advanceTimersByTimeAsync(29_000);
       await stopping;
-      expect(sent.record).toBeGreaterThanOrEqual(20);
-      const asked = client.open.mock.calls.length + client.record.mock.calls.length;
-      expect(asked - sent.open - sent.record).toBeLessThanOrEqual(12);
+      expect(sent.record + sent.close).toBeGreaterThanOrEqual(20);
+      const askedInTime = asked();
+      expect(askedInTime - sent.open - sent.record - sent.close).toBeLessThanOrEqual(12);
       await vi.advanceTimersByTimeAsync(20 * 60_000);
-      expect(client.open.mock.calls.length + client.record.mock.calls.length).toBe(asked);
+      expect(asked()).toBe(askedInTime);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('still sends a signature that came after its turn in the last flush, when its buyer then leaves', async () => {
+    const { node, client, sellerManager, sellerMux, closed } = await stoppingSeller({ signAfterMs: 0, answers: 0 });
+    const answer = () => sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
+    const sessions = (sellerManager as any)._sessions as Map<string, any>;
+    const session = sessions.get(buyer.peerId);
+    answer();
+    await vi.waitFor(() => expect(session.pendingRecord).not.toBeNull());
+    // Another buyer's record keeps the stop going.
+    let mined!: () => void;
+    const other = `0x${'ab'.repeat(32)}`;
+    sessions.set('other', { ...session, channelId: other, flushTimer: null });
+    client.record.mockImplementation(((...args: unknown[]) => args[1] === other ? new Promise<string>((resolve) => { mined = () => resolve('0x'); }) : Promise.resolve('0x')) as any);
+
+    const stopping = node.stop();
+    await vi.waitFor(() => expect(session.openedOnChain && session.pendingRecord === null && mined !== undefined).toBe(true));
+    answer();
+    await vi.waitFor(() => expect(session.acceptedSequence).toBe(2n));
+    sellerManager.onPeerDisconnect(buyer.peerId);
+    await flushAsync();
+    expect(closed()).toEqual([2n]);
+    mined();
+    await stopping;
   });
 
   it('starts no record when the open before it is mined only after the stop is over', async () => {

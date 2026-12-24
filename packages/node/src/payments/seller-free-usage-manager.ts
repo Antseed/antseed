@@ -107,6 +107,8 @@ export class SellerFreeUsageManager {
    * reconnect cannot replace them. They retry until the usage is closed on-chain or expires.
    */
   private readonly _closingSessions = new Map<string, { buyerPeerId: string; session: SellerFreeUsageSession }>();
+  /** Sessions a flush of all has not come to yet. */
+  private readonly _flushQueue = new Set<SellerFreeUsageSession>();
   /** Set when the node stops: no flush is scheduled after the final one. */
   private _stopped = false;
   private readonly _buyerLocks = new Map<string, Promise<void>>();
@@ -170,7 +172,8 @@ export class SellerFreeUsageManager {
     if (session.pendingRecord || session.flushPromise) {
       // Keep the signed usage past the connection: a failed close retries until it expires.
       this._closingSessions.set(session.channelId.toLowerCase(), { buyerPeerId, session });
-      void this._flushPendingRecord(buyerPeerId, session);
+      // One still waiting for its turn in a flush of all is closed there: at once, its open would go out before the records of others.
+      if (!this._flushQueue.has(session)) void this._flushPendingRecord(buyerPeerId, session);
     }
   }
 
@@ -205,11 +208,15 @@ export class SellerFreeUsageManager {
       ...[...this._sessions.entries()].map(([buyerPeerId, session]) => ({ buyerPeerId, session })),
       ...this._closingSessions.values(),
     ];
-    for (const { session } of sessions) this._clearFlushTimer(session);
+    for (const { session } of sessions) {
+      this._clearFlushTimer(session);
+      this._flushQueue.add(session);
+    }
     // The workers share one iterator, so each session is flushed once.
     const queue = sessions.values();
     await Promise.all(Array.from({ length: FLUSH_ALL_CONCURRENCY }, async () => {
       for (const { buyerPeerId, session } of queue) {
+        this._flushQueue.delete(session);
         // One already running can predate the latest signature.
         await session.flushPromise;
         await this._flushPendingRecord(buyerPeerId, session);
