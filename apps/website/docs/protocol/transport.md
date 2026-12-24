@@ -122,6 +122,7 @@ Peers announce capability strings in the handshake and in signed discovery metad
 | `transport.signed-sdp.v1` | Signs WebRTC SDP |
 | `payments.cooperative-close.v1` | Seller honours CloseChannelRequest (0x59/0x5A) |
 | `payments.relays-sweeps.v1` | Peer relays SweepRequest (0xA0) on-chain |
+| `payments.relays-funded-sweeps.v1` | Peer also relays a SweepRequest's `funding` transfer (x402 top-ups) |
 | `verification.response-auth.v1` | Seller sends VerificationResponseAuth (0x80) |
 | `seller.model-health.v1` | Seller self-checks its models and stops advertising ones that fail |
 

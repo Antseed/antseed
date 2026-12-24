@@ -3,9 +3,11 @@ import { AntseedNode } from '../src/node.js';
 import { ConnectionState } from '../src/types/connection.js';
 import {
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
+  CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1,
   type SweepRequestPayload,
 } from '../src/types/protocol.js';
 import { toPeerId } from '../src/types/peer.js';
+import { builtinPeerCapabilities } from '../src/discovery/announcer.js';
 
 function makePayload(): SweepRequestPayload {
   return {
@@ -55,6 +57,40 @@ describe('AntseedNode sweep broadcast capabilities', () => {
 
     expect(node.broadcastSweepRequest(makePayload())).toBe(1);
     expect(sendSweepRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('a relaying seller advertises funded sweeps too; a non-relaying one advertises neither', () => {
+    expect(builtinPeerCapabilities(true)).toEqual(expect.arrayContaining([CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1, CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1]));
+    expect(builtinPeerCapabilities(false)).not.toContain(CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1);
+  });
+
+  it('offers a funded sweep only to peers that relay funded sweeps', async () => {
+    const oldRelayer = toPeerId('a'.repeat(40));
+    const fundedRelayer = toPeerId('c'.repeat(40));
+    const node = new AntseedNode({ role: 'buyer' });
+    const offered: string[] = [];
+    const internals = node as unknown as NodeInternals;
+    internals._connectionManager = { getConnection: () => ({ state: ConnectionState.Open }) };
+    internals._muxes = new Map([[oldRelayer, {}], [fundedRelayer, {}]]);
+    internals._peerCapabilities = new Map([
+      [oldRelayer, new Set([CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1])],
+      [fundedRelayer, new Set([CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1, CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1])],
+    ]);
+    internals._getOrCreateSweepMux = (peerId) => ({
+      sendSweepRequest: (payload) => {
+        offered.push(peerId);
+        setTimeout(() => node.emit('sweep:receipt', { peerId, payload: { version: 1, authNonce: payload.nonce, status: 'confirmed' } }), 0);
+      },
+    });
+    const funded: SweepRequestPayload = {
+      ...makePayload(),
+      funding: { from: '0x' + '33'.repeat(20), value: '5000000', validAfter: 0, validBefore: 2_000_000_000, nonce: '0x' + '44'.repeat(32), signature: '0x' + '55'.repeat(65) },
+    };
+
+    expect(await node.dispatchSweepRequest(funded, { perPeerTimeoutMs: 50 })).toEqual({ offered: 1, accepted: true });
+    expect(offered).toEqual([fundedRelayer]);
+    expect(node.broadcastSweepRequest(funded)).toBe(1);
+    expect(offered).toEqual([fundedRelayer, fundedRelayer]);
   });
 });
 

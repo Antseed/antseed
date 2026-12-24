@@ -35,10 +35,9 @@ import {
   type ContractSignatureCheck,
   type PaymentPayload,
   type PaymentRequired,
-  type PaymentRequirements,
   type X402Asset,
-  type X402Facilitator,
 } from './x402.js'
+import type { TopupSettler } from './topup-settlement.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
@@ -275,7 +274,8 @@ export interface GatewayRequestAlerts {
 
 export interface GatewayTopupOptions {
   asset: () => Promise<X402Asset>
-  facilitator: X402Facilitator
+  /** Lands a checked payment in the key's wallet: through the network by default, or a facilitator. */
+  settle: TopupSettler
   /** Accepts smart-account (ERC-1271) payers; without it only ECDSA signatures are accepted. */
   checkContractSignature?: ContractSignatureCheck
   minUsdc: number
@@ -1298,18 +1298,15 @@ export class GatewayServer {
   }
 
   /**
-   * x402 top-up: the key holder pays USDC straight to the key's buyer wallet.
-   * The buyer's deposit watcher then sweeps it into that identity's credits.
+   * x402 top-up: the key holder pays USDC straight to the key's buyer wallet,
+   * the operator's `default` wallet included, once an admin allows it.
+   * `topup.settle` lands it there and in that identity's credits (see topup-settlement.ts).
    * Without a PAYMENT-SIGNATURE the answer is the 402 an x402 client pays.
    */
   private async _topup(req: http.IncomingMessage, res: http.ServerResponse, key: ApiKeyRecord): Promise<void> {
     const topup = this._options.topup
     if (!topup) {
       sendError(res, 501, 'invalid_request_error', 'topup_unavailable', 'This gateway does not accept top-ups')
-      return
-    }
-    if (key.buyerIdentity === DEFAULT_BUYER_IDENTITY) {
-      sendError(res, 403, 'invalid_request_error', 'topup_not_available', 'This key is paid from the operator\'s wallet and cannot be topped up')
       return
     }
     if (!key.topupEnabled) {
@@ -1373,7 +1370,7 @@ export class GatewayServer {
       paymentRequired(localError)
       return
     }
-    const settled = await this._settleTopup(topup, payment, requirements)
+    const { response: settled, creditsAvailable } = await topup.settle(payment, requirements, key.buyerIdentity)
     if (!settled.success) {
       this._log(`gateway top-up failed: key=${key.id} reason=${settled.errorReason ?? 'unknown'}`)
       res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settled))
@@ -1406,24 +1403,9 @@ export class GatewayServer {
         transaction: settled.transaction,
         network: settled.network,
         payer: settled.payer || authorization.from,
-        // The buyer sweeps the wallet into its deposits on its next check.
-        credits_available: 'within about a minute',
+        credits_available: creditsAvailable,
       },
     })
-  }
-
-  private async _settleTopup(topup: GatewayTopupOptions, payment: PaymentPayload, requirements: PaymentRequirements) {
-    const failure = (errorReason: string) => ({
-      success: false, errorReason, transaction: '', network: requirements.network, payer: payment.payload.authorization.from,
-    })
-    try {
-      const verified = await topup.facilitator.verify(payment, requirements)
-      if (!verified.isValid) return failure(verified.invalidReason ?? 'unexpected_verify_error')
-      return await topup.facilitator.settle(payment, requirements)
-    } catch (error) {
-      this._log(`gateway facilitator error: ${errorMessage(error)}`)
-      return failure('unexpected_settle_error')
-    }
   }
 
   /** `GET /v1/key/rewards`: the paying wallet's buyer rewards; null when they can't be read. */
@@ -1476,7 +1458,7 @@ export class GatewayServer {
       created_at: new Date(key.createdAt).toISOString(),
       expires_at: key.expiresAt === null ? null : new Date(key.expiresAt).toISOString(),
       // Whether POST /v1/key/topup accepts payments for this key.
-      topup_enabled: key.topupEnabled && key.buyerIdentity !== DEFAULT_BUYER_IDENTITY && Boolean(this._options.topup),
+      topup_enabled: key.topupEnabled && Boolean(this._options.topup),
       // The wallet that pays sellers for this key's requests.
       buyer_address: buyerAddress,
       // Its deposits (public on-chain for that address), so an app on this key

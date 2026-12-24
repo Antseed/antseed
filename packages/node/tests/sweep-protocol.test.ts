@@ -114,6 +114,34 @@ describe('sweep codec', () => {
     expect(() => decodeSweepRequest(encodeSweepRequest(bloated as SweepRequestPayload))).toThrow(/too large/);
   });
 
+  it('roundtrips a funded SweepRequest and a funded receipt', () => {
+    const funded: SweepRequestPayload = {
+      ...validRequest,
+      funding: {
+        from: '0x' + '33'.repeat(20),
+        value: '5000000',
+        validAfter: 0,
+        validBefore: 2_000_000_000,
+        nonce: '0x' + '44'.repeat(32),
+        // A smart account's ERC-1271 signature is longer than 65 bytes.
+        signature: '0x' + '55'.repeat(300),
+      },
+    };
+    expect(decodeSweepRequest(encodeSweepRequest(funded))).toEqual(funded);
+    const receipt: SweepReceiptPayload = { version: 1, authNonce: '0x' + '11'.repeat(32), status: 'funded', fundingTxHash: '0x' + '22'.repeat(32) };
+    expect(decodeSweepReceipt(encodeSweepReceipt(receipt))).toEqual(receipt);
+  });
+
+  it('rejects malformed funding', () => {
+    const funding = { from: '0x' + '33'.repeat(20), value: '5000000', validAfter: 0, validBefore: 1, nonce: '0x' + '44'.repeat(32), signature: '0x' + '55'.repeat(65) };
+    const decode = (value: unknown) => decodeSweepRequest(encodeSweepRequest({ ...validRequest, funding: value } as SweepRequestPayload));
+    expect(() => decode('x')).toThrow(/funding/);
+    expect(() => decode({ ...funding, from: 'nope' })).toThrow(/from/);
+    expect(() => decode({ ...funding, signature: '0x' + '55'.repeat(64) })).toThrow(/signature/);
+    expect(() => decode({ ...funding, signature: '0x' + '5'.repeat(131) })).toThrow(/signature/);
+    expect(() => decode({ ...funding, value: '1.5' })).toThrow(/value/);
+  });
+
   it('rejects invalid receipt statuses', () => {
     const bad = { version: 1, authNonce: '0x' + '11'.repeat(32), status: 'maybe' };
     expect(() => decodeSweepReceipt(new TextEncoder().encode(JSON.stringify(bad)))).toThrow(/status/);

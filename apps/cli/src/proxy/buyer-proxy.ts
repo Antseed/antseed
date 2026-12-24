@@ -169,7 +169,7 @@ import { ConversationStore, conversationId, removeLegacyConversationFiles, type 
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
-import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher } from './deposit-watcher.js'
+import { DEPOSIT_WATCH_ACTIVE_TTL_MS, FundedTopupError, parseFundedTopup, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher, type FundedTopup } from './deposit-watcher.js'
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
   recordPeerFailureEntry,
@@ -1582,6 +1582,21 @@ function buyerIdentityName(value: string | undefined): string {
 
 function sendUnknownBuyerIdentity(res: ServerResponse): void {
   sendJson(res, 404, { ok: false, error: 'Unknown buyer identity' })
+}
+
+/** A funded top-up's body: the payer's authorization, its signature up to 2 KiB, and an identity. */
+const FUNDED_TOPUP_MAX_BODY_BYTES = 8 * 1024
+
+/** The request body, or null once it passes `maxBytes`. */
+async function readLimitedBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const chunk of req) {
+    total += (chunk as Buffer).length
+    if (total > maxBytes) return null
+    chunks.push(chunk as Buffer)
+  }
+  return Buffer.concat(chunks)
 }
 
 export class BuyerProxy {
@@ -4376,6 +4391,54 @@ export class BuyerProxy {
       }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, status: watcher.status() }))
+      return
+    }
+
+    // An x402 top-up the gateway accepted: land the payer's transfer and its sweep together.
+    if (controlPathname === '/_antseed/deposits/funded' && method === 'POST') {
+      // Only the gateway (or, before it made a control secret, a local caller) hands in payments.
+      if (!isLoopbackAddress(req.socket?.remoteAddress)
+        || (this._readControlSecret() !== null && !this._isGatewayAuthenticated(req.headers))) {
+        sendJson(res, 401, { ok: false, error: 'gateway_auth_required' })
+        return
+      }
+      const raw = await readLimitedBody(req, FUNDED_TOPUP_MAX_BODY_BYTES)
+      if (raw === null) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
+      }
+      let funding: FundedTopup
+      let bodyIdentity: string | undefined
+      try {
+        const body = JSON.parse(raw.toString('utf8') || '{}') as { identity?: unknown; funding?: unknown }
+        funding = parseFundedTopup(body.funding)
+        if (typeof body.identity === 'string') bodyIdentity = body.identity
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON body' })
+        return
+      }
+      const identity = await this._controlPlaneIdentity(path, bodyIdentity)
+      if (identity === undefined) return sendUnknownBuyerIdentity(res)
+      const { watcher, reason } = this._depositWatcherFor(identity)
+      if (!watcher) {
+        sendJson(res, 503, { ok: false, reason, error: (reason && WATCHER_ABSENCE_ERRORS[reason]) ?? 'Deposit watcher unavailable.' })
+        return
+      }
+      try {
+        const { fundingTxHash } = await watcher.fundedSweep(funding)
+        sendJson(res, 200, { ok: true, address: watcher.address, fundingTxHash })
+      } catch (err) {
+        if (err instanceof FundedTopupError) {
+          sendJson(res, 409, {
+            ok: false,
+            code: err.code,
+            error: err.message,
+            ...(err.maxBaseUnits !== undefined ? { maxBaseUnits: err.maxBaseUnits.toString() } : {}),
+          })
+          return
+        }
+        sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) })
+      }
       return
     }
 

@@ -15,6 +15,7 @@ import { GatewayStore, gatewayDir } from './store.js'
 import { StreamResumeStore } from './stream-resume.js'
 import { join } from 'node:path'
 import { X402Facilitator, erc1271SignatureCheck, type X402Asset } from './x402.js'
+import { facilitatorSettler, networkSettler } from './topup-settlement.js'
 import { GatewayTelemetry } from '../telemetry/gateway.js'
 import { createAlertTransport } from './alerts/channels.js'
 import { GatewayAlerts } from './alerts/engine.js'
@@ -27,8 +28,11 @@ const DEFAULT_TOPUP_MIN_USD = '2'
 const DEFAULT_TOPUP_MAX_USD = '500'
 
 export interface GatewayTopupConfig {
-  /** x402 facilitator base URL (serves POST /verify and /settle). */
-  facilitatorUrl: string
+  /**
+   * x402 facilitator base URL (serves POST /verify and /settle). Without one,
+   * top-ups settle through the Antseed network (see topup-settlement.ts).
+   */
+  facilitatorUrl?: string
   /** Fixed Authorization header value, for facilitators that use a static token. */
   facilitatorAuthorization?: string
   /** Coinbase CDP API key; each facilitator call is signed with it. */
@@ -187,7 +191,9 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     ? {
       asset: usdcAsset(chain),
       checkContractSignature: erc1271SignatureCheck(sharedChainProvider(chain)),
-      facilitator: new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }),
+      settle: options.topup.facilitatorUrl
+        ? facilitatorSettler(new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }), (message) => options.onLog?.(message))
+        : networkSettler({ buyerPort, secret: controlSecret }),
       minUsdc: parseUsdToUsdc(options.topup.minUsd ?? DEFAULT_TOPUP_MIN_USD),
       maxUsdc: parseUsdToUsdc(options.topup.maxUsd ?? DEFAULT_TOPUP_MAX_USD),
     }

@@ -52,6 +52,8 @@ import type { UnitBillingUsageReportV1 } from "./billing.js";
 
 export const CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 = 'verification.response-auth.v1' as const;
 export const CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1 = 'payments.relays-sweeps.v1' as const;
+/** Relayer also submits a sweep's `funding` transfer first (see {@link SweepFundingPayload}). */
+export const CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1 = 'payments.relays-funded-sweeps.v1' as const;
 /** Seller honours buyer-initiated cooperative channel close (0x59 / 0x5A). */
 export const CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1 = 'payments.cooperative-close.v1' as const;
 /**
@@ -69,6 +71,11 @@ export const CONNECTION_CAPABILITY_WEBRTC_V1 = 'transport.webrtc.v1' as const;
 export function peerRelaysSweeps(peer: { capabilities?: string[]; metadata?: { capabilities?: string[] } }): boolean {
   return peer.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1) === true
     || peer.metadata?.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1) === true;
+}
+
+export function peerRelaysFundedSweeps(peer: { capabilities?: string[]; metadata?: { capabilities?: string[] } }): boolean {
+  return peer.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1) === true
+    || peer.metadata?.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1) === true;
 }
 
 export function peerSupportsCooperativeClose(
@@ -427,9 +434,38 @@ export interface SweepRequestPayload {
   nonce: string;
   /** Buyer signature over the USDC ReceiveWithAuthorization typed data. */
   sig3009: string;
+  /**
+   * A third party's USDC transfer into the buyer's wallet that the relayer
+   * submits before the sweep, so a payment (an x402 top-up) and its deposit
+   * land together. Only relayers advertising
+   * {@link CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1} are offered one.
+   */
+  funding?: SweepFundingPayload;
 }
 
-export type SweepReceiptStatus = 'submitted' | 'confirmed' | 'rejected';
+/**
+ * A signed USDC `transferWithAuthorization` (EIP-3009) from `from` to the
+ * sweep's buyer (`SweepRequestPayload.from`), of exactly the sweep's amount.
+ * The recipient is fixed by the signature, so whoever submits it can only
+ * move the USDC into the buyer's wallet.
+ */
+export interface SweepFundingPayload {
+  from: string;
+  /** USDC base units (uint256 decimal string); equals the sweep's amount. */
+  value: string;
+  validAfter: number;
+  validBefore: number;
+  /** EIP-3009 authorization nonce of the payer (bytes32 hex). */
+  nonce: string;
+  /** The payer's signature: 65-byte ECDSA, or bytes its contract approves (ERC-1271). */
+  signature: string;
+}
+
+/**
+ * 'funded' (funded sweeps only): the funding transfer mined; `fundingTxHash`
+ * names it. The sweep follows.
+ */
+export type SweepReceiptStatus = 'submitted' | 'funded' | 'confirmed' | 'rejected';
 
 /**
  * Optional relayer progress report for a SweepRequest, correlated by the
@@ -441,6 +477,8 @@ export interface SweepReceiptPayload {
   authNonce: string;
   status: SweepReceiptStatus;
   txHash?: string;
+  /** Funded sweeps: the funding transfer's transaction, on every receipt after it mined. */
+  fundingTxHash?: string;
   reason?: string;
 }
 

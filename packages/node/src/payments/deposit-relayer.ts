@@ -3,7 +3,8 @@ import type { Identity } from '../p2p/identity.js';
 import type { PeerId } from '../types/peer.js';
 import type { SweepRequestPayload, SweepReceiptPayload } from '../types/protocol.js';
 import type { SweepMux } from '../p2p/sweep-mux.js';
-import { DepositRelayClient } from './evm/deposit-relay-client.js';
+import { DepositRelayClient, type SweepProfitEstimate } from './evm/deposit-relay-client.js';
+import { UsdcAuthorizationClient, type TransferAuthorizationParams } from './evm/usdc-authorization-client.js';
 import { RECEIVE_WITH_AUTHORIZATION_TYPES, makeUsdcDomain } from './evm/signatures.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
@@ -63,11 +64,15 @@ const MIN_REMAINING_VALIDITY_SECS = 30;
  * profit, then submit sweepDeposit with the seller's funded wallet and report
  * progress via SweepReceipt. Losing a submission race to another relayer
  * (EIP-3009 nonce already used) is normal — logged and dropped.
+ *
+ * A request with `funding` (an x402 top-up) first submits the payer's transfer
+ * into the buyer's wallet, then the sweep; see `_relayFunded`.
  */
 export class DepositRelayer {
   private readonly _identity: Identity;
   private readonly _config: DepositRelayerConfig;
   private readonly _client: DepositRelayClient;
+  private readonly _usdc: UsdcAuthorizationClient;
   private readonly _seenNonces = new Set<string>();
   private readonly _requestTimes = new Map<PeerId, number[]>();
   private _inFlight = 0;
@@ -82,9 +87,16 @@ export class DepositRelayer {
       evmChainId: config.evmChainId,
       ...(config.ethUsdPriceFeedAddress ? { ethUsdPriceFeedAddress: config.ethUsdPriceFeedAddress } : {}),
     });
+    this._usdc = new UsdcAuthorizationClient({
+      rpcUrl: config.rpcUrl,
+      ...(config.fallbackRpcUrls ? { fallbackRpcUrls: config.fallbackRpcUrls } : {}),
+      usdcAddress: config.usdcAddress,
+      evmChainId: config.evmChainId,
+    });
   }
 
   get client(): DepositRelayClient { return this._client; }
+  get usdcClient(): UsdcAuthorizationClient { return this._usdc; }
 
   async handleSweepRequest(
     peerId: PeerId,
@@ -134,7 +146,14 @@ export class DepositRelayer {
       return 'rejected';
     }
 
+    const funding = payload.funding ? fundingParams(payload, nowSecs) : null;
+    if (funding && 'error' in funding) {
+      this._sendReceipt(mux, payload, 'rejected', undefined, funding.error);
+      return 'rejected';
+    }
+
     this._rememberNonce(nonceKey);
+    if (funding) return this._relayFunded(peerId, payload, amount, funding, mux);
 
     const params = {
       from: payload.from,
@@ -190,6 +209,82 @@ export class DepositRelayer {
       const detail = formatRpcErrorForLog(err);
       debugLog(`[Relayer] Sweep submission failed for nonce ${payload.nonce.slice(0, 10)}...: ${detail}`);
       this._sendReceipt(mux, payload, 'rejected', undefined, 'submission failed');
+      this._reportFailure(peerId, payload, 'submission-failed', detail);
+      return 'rejected';
+    } finally {
+      this._inFlight--;
+    }
+  }
+
+  /**
+   * A funded sweep: submit the payer's transfer into the buyer's wallet, report 'funded', then
+   * sweep it. The sweep cannot be simulated before the funding lands, so the request is checked
+   * up front instead: the transfer simulates, the relay's own deposit guards pass for the net
+   * amount, and the one FEE covers both transactions. A sweep that fails after the funding
+   * landed leaves the USDC in the buyer's wallet, where the buyer's own sweeps pick it up.
+   */
+  private async _relayFunded(
+    peerId: PeerId,
+    payload: SweepRequestPayload,
+    amount: bigint,
+    funding: TransferAuthorizationParams,
+    mux: SweepMux,
+  ): Promise<SweepHandleResult> {
+    const nonceKey = payload.nonce.toLowerCase();
+    const reject = (reason: string): SweepHandleResult => {
+      this._seenNonces.delete(nonceKey);
+      this._sendReceipt(mux, payload, 'rejected', undefined, reason);
+      return 'rejected';
+    };
+    this._inFlight++;
+    let fundingTxHash: string | undefined;
+    try {
+      let estimate: SweepProfitEstimate;
+      try {
+        const fundingGas = await this._usdc.estimateTransfer(this._identity.wallet, funding);
+        estimate = await this._client.estimateFundedSweepProfit(this._identity.wallet, fundingGas, {
+          minProfitUsdc: this._config.minProfitBaseUnits ?? DEFAULT_MIN_PROFIT,
+        });
+      } catch (err) {
+        debugLog(`[Relayer] Funding simulation failed for nonce ${payload.nonce.slice(0, 10)}...: ${formatRpcErrorForLog(err)}`);
+        return reject('funding simulation failed');
+      }
+      if (estimate.fee >= amount) return reject('amount does not cover the fee');
+      const guard = await this._client.sweepGuardFailure(payload.from, amount - estimate.fee).catch(() => 'unreadable' as const);
+      if (guard) return reject(guard === 'unreadable' ? 'deposit guards unreadable' : guard);
+
+      const minProfit = this._config.minProfitBaseUnits ?? DEFAULT_MIN_PROFIT;
+      if (estimate.profitUsdc < minProfit) {
+        debugLog(`[Relayer] Unprofitable funded sweep for nonce ${payload.nonce.slice(0, 10)}...: fee=${estimate.fee} gasEst=${estimate.estGasCostUsdc} min=${minProfit}`);
+        return reject('unprofitable for relayer');
+      }
+      if (estimate.balanceWei < estimate.upfrontGasCostWei) {
+        this._reportFailure(peerId, payload, 'insufficient-gas',
+          `the relayer wallet holds ${formatEther(estimate.balanceWei)} ETH and a funded sweep needs ${formatEther(estimate.upfrontGasCostWei)} ETH`);
+        return reject('insufficient gas balance');
+      }
+
+      this._sendReceipt(mux, payload, 'submitted');
+      // Both transactions share the one FEE: the funding may spend up to the same cap per gas.
+      fundingTxHash = await this._usdc.transfer(this._identity.wallet, funding, { maxFeePerGasWei: estimate.maxFeePerGasWei });
+      this._sendReceipt(mux, payload, 'funded', undefined, undefined, fundingTxHash);
+
+      const params = {
+        from: payload.from,
+        amount,
+        validAfter: BigInt(payload.validAfter),
+        validBefore: BigInt(payload.validBefore),
+        nonce: payload.nonce,
+        sig3009: payload.sig3009,
+      };
+      const txHash = await this._client.sweep(this._identity.wallet, params, { maxFeePerGasWei: estimate.maxFeePerGasWei });
+      debugLog(`[Relayer] Funded sweep confirmed for ${payload.from.slice(0, 10)}...: funding=${fundingTxHash} tx=${txHash} fee=${estimate.fee}`);
+      this._sendReceipt(mux, payload, 'confirmed', txHash, undefined, fundingTxHash);
+      return 'submitted';
+    } catch (err) {
+      const detail = formatRpcErrorForLog(err);
+      debugLog(`[Relayer] Funded sweep failed for nonce ${payload.nonce.slice(0, 10)}...: ${detail}`);
+      this._sendReceipt(mux, payload, 'rejected', undefined, fundingTxHash ? 'sweep failed after funding' : 'submission failed', fundingTxHash);
       this._reportFailure(peerId, payload, 'submission-failed', detail);
       return 'rejected';
     } finally {
@@ -255,6 +350,7 @@ export class DepositRelayer {
     status: SweepReceiptPayload['status'],
     txHash?: string,
     reason?: string,
+    fundingTxHash?: string,
   ): void {
     try {
       mux.sendSweepReceipt({
@@ -262,10 +358,32 @@ export class DepositRelayer {
         authNonce: payload.nonce,
         status,
         ...(txHash ? { txHash } : {}),
+        ...(fundingTxHash ? { fundingTxHash } : {}),
         ...(reason ? { reason } : {}),
       });
     } catch (err) {
       debugLog(`[Relayer] Failed to send receipt: ${err instanceof Error ? err.message : err}`);
     }
   }
+}
+
+/**
+ * A funded sweep's transfer as USDC takes it: into the sweep's buyer, of exactly the swept amount,
+ * inside a window that leaves time to land both transactions. An `error` when it is not.
+ */
+function fundingParams(payload: SweepRequestPayload, nowSecs: number): TransferAuthorizationParams | { error: string } {
+  const funding = payload.funding!;
+  if (funding.value !== payload.amount) return { error: 'funding does not match the sweep amount' };
+  if (nowSecs <= funding.validAfter || nowSecs >= funding.validBefore - MIN_REMAINING_VALIDITY_SECS) {
+    return { error: 'funding window invalid or expiring' };
+  }
+  return {
+    from: funding.from,
+    to: payload.from,
+    value: BigInt(funding.value),
+    validAfter: BigInt(funding.validAfter),
+    validBefore: BigInt(funding.validBefore),
+    nonce: funding.nonce,
+    signature: funding.signature,
+  };
 }

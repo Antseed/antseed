@@ -6,6 +6,21 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Funded deposit sweeps: a sweep request can carry a third party's signed USDC transfer into the buyer's wallet, which a relaying seller submits before the sweep, for the same relay fee. Sellers that relay them announce `payments.relays-funded-sweeps.v1`.
+
+### Changed
+
+- The gateway accepts x402 top-ups by default and settles them through the Antseed network, with no facilitator or account: a seller lands the payment and its deposit together, so the credits can be spent within seconds. `--x402-facilitator cdp|payai|<url>` picks a facilitator instead, and `off` turns top-ups off. Top-ups still need **Allow top-ups** on the key, and a top-up past the wallet's credit limit is refused before anything moves.
+- Keys paid from the `default` wallet can now allow x402 top-ups, which fund that wallet. The setup skill creates its first key with top-ups allowed, so an agent with an x402 wallet (such as Coinbase AgentKit) can add funds when its user asks.
+- The setup skill's funding step: after the free answer it tells the user more models are available at discounted prices once they add funds. An agent with its own x402 wallet tops up the key itself; otherwise the user picks USDC on Base (the agent shows the deposit QR code in the chat) or a card (the console link).
+
+### Fixed
+
+- `antseed buyer deposit` prints its QR code as plain Unicode blocks, without terminal color codes, when its output is not a terminal, so an agent can paste it into a chat and a phone wallet still scans it.
+- The setup skill's network summary (Step 5) read the model list wrongly and failed, and its free-model check skipped free sellers that have no trust score yet.
+
 ## 2026-12-22 — CLI 0.1.286, Node 0.2.208, Desktop 0.2.117
 
 ### Packages

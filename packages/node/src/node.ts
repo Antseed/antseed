@@ -62,6 +62,7 @@ import { VerificationMux } from "./verification/verification-mux.js";
 import { DepositRelayer } from "./payments/deposit-relayer.js";
 import {
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
+  CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_WEBRTC_V1,
   peerSupportsCooperativeClose,
@@ -3222,6 +3223,7 @@ export class AntseedNode extends EventEmitter {
    * the round. A relayer that accepted a sweep and then reported its submission
    * failed loses its turn and is offered sweeps last for a while. Progress still arrives as 'sweep:receipt'
    * events, and the wire protocol is unchanged — relayers need no upgrade.
+   * A sweep with `funding` goes only to relayers that advertise funded sweeps.
    */
   async dispatchSweepRequest(
     payload: SweepRequestPayload,
@@ -3235,9 +3237,10 @@ export class AntseedNode extends EventEmitter {
     const candidates: Array<{ peerId: PeerId; conn: PeerConnection }> = [];
     const skipped: Array<{ peerId: PeerId; conn: PeerConnection }> = [];
     const now = Date.now();
+    const capability = payload.funding ? CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1 : CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1;
     for (const peerId of this._muxes.keys()) {
       const capabilities = this._peerCapabilities.get(peerId);
-      if (!capabilities?.has(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1)) continue;
+      if (!capabilities?.has(capability)) continue;
       const conn = this._connectionManager.getConnection(peerId);
       if (!conn) continue;
       if (conn.state !== ConnectionState.Open && conn.state !== ConnectionState.Authenticated) continue;
@@ -3350,9 +3353,10 @@ export class AntseedNode extends EventEmitter {
       throw new Error('Node not started');
     }
     let sent = 0;
+    const capability = payload.funding ? CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1 : CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1;
     for (const peerId of this._muxes.keys()) {
       const capabilities = this._peerCapabilities.get(peerId);
-      if (!capabilities?.has(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1)) continue;
+      if (!capabilities?.has(capability)) continue;
       const conn = this._connectionManager.getConnection(peerId);
       if (!conn) continue;
       if (conn.state !== ConnectionState.Open && conn.state !== ConnectionState.Authenticated) continue;

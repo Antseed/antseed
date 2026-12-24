@@ -538,14 +538,27 @@ function rpcStats() {
  * link makes the buyer's reads lag too, as on a load-balanced public endpoint.
  */
 const chainClock = { lastTxAt: 0 };
-async function chainLink(who) {
-  if (plan.topology.chain?.rpc !== 'base') return state.anvil.rpcUrl;
+/**
+ * Base's usual priority fee (0.001 gwei). Anvil suggests 1 gwei, a thousand times more, at which a seller prices every
+ * deposit sweep it would relay as a loss; a seller that relays sweeps reads this tip instead.
+ */
+const BASE_PRIORITY_FEE_WEI = 1_000_000n;
+/** A link that only rewrites the tip: no latency, rate limit or lag. */
+const PASS_THROUGH_LINK = Object.freeze({ latencyMinMs: 0, latencyMaxMs: 0, slowTailRate: 0, ratePerSec: 1e9, burst: 1e9, staleReadRate: 0, receiptMissRate: 0 });
+
+async function chainLink(who, { baseTip = false } = {}) {
+  const baseLike = plan.topology.chain?.rpc === 'base';
+  if (!baseLike && !baseTip) return state.anvil.rpcUrl;
   const existing = state.rpcLinks.get(who);
   if (existing) return existing.url;
-  const link = await startRpcProxy({ upstream: state.anvil.rpcUrl, seed: derive(plan.seed, `rpc:${who}`), chain: chainClock });
+  const link = await startRpcProxy({
+    upstream: state.anvil.rpcUrl, seed: derive(plan.seed, `rpc:${who}`), chain: chainClock,
+    ...(baseLike ? {} : PASS_THROUGH_LINK),
+    ...(baseTip ? { priorityFeeWei: BASE_PRIORITY_FEE_WEI } : {}),
+  });
   assertLocalUrl(link.url, `${who} RPC link`);
   state.rpcLinks.set(who, link);
-  log(`Base-like RPC link for ${who} on ${link.url}`);
+  log(`${baseLike ? 'Base-like RPC link' : 'RPC link with Base\'s tip'} for ${who} on ${link.url}`);
   return link.url;
 }
 
@@ -746,10 +759,10 @@ async function main() {
     }
     const { providers, sellerEnv } = bindUpstream({ seller: { providers: seller.providers } }, { mode: plan.upstream, mockUrl, env: liveEnv });
     const configPath = join(paths.seller(seller.id), 'config.json');
-    const sellerRpc = await chainLink(`seller:${seller.id}`);
+    const sellerRpc = await chainLink(`seller:${seller.id}`, { baseTip: seller.relaySweeps === true });
     const spec = { id: seller.id, dataDir: paths.seller(seller.id), configPath, bootstrapNodes, payments: { ...paymentsConfig(chainState.chain, sellerRpc, paymentOptions), ...(plan.topology.payments?.minBudgetPerRequestMicros ? { minBudgetPerRequest: plan.topology.payments.minBudgetPerRequestMicros } : {}) }, env: { ...seller.env, ...sellerEnv } };
     if (cliMode) {
-      await saveJson(configPath, assertCliConfig(cliSellerConfig({ id: seller.id, providers, chain: chainState.chain, bootstrapNodes, payments: spec.payments, freeTier: seller.freeTier }), 'seller'));
+      await saveJson(configPath, assertCliConfig(cliSellerConfig({ id: seller.id, providers, chain: chainState.chain, bootstrapNodes, payments: spec.payments, freeTier: seller.freeTier, relaySweeps: seller.relaySweeps === true }), 'seller'));
       // The CLI reads the idle-settle timer from this variable only.
       if (paymentOptions.settlementIdleMs) spec.env = { ...spec.env, ANTSEED_SETTLEMENT_IDLE_MS: String(paymentOptions.settlementIdleMs) };
     } else {

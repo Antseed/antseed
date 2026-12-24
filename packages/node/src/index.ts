@@ -298,6 +298,11 @@ export {
   type SweepProfitEstimate,
   type SweepEventConfirmation,
 } from './payments/evm/deposit-relay-client.js';
+export {
+  UsdcAuthorizationClient,
+  type UsdcAuthorizationClientConfig,
+  type TransferAuthorizationParams,
+} from './payments/evm/usdc-authorization-client.js';
 export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult, type SweepRelayFailure } from './payments/deposit-relayer.js';
 export { ChannelsClient, type ChannelsClientConfig, type ChannelInfo, type AgentStats } from './payments/evm/channels-client.js';
 export {

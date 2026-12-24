@@ -36,6 +36,7 @@ When the user has opted in: add a testbench scenario only when a unit test can't
 | the desktop chat UI: `apps/desktop/**` | `pnpm --filter @antseed/desktop run build:main && pnpm --filter @antseed/desktop run build:renderer`, then `pnpm testbench run desktop-chat --chain local`. On a headless Linux server or VPS: `xvfb-run -a pnpm testbench run desktop-chat --chain local` | It prints `PASSED`. Open `screenshots/` and `video/desktop.webm` in the report and say what they show. |
 | the buyer CLI commands: `apps/cli/src/cli/commands/buyer/**` | `pnpm --filter @antseed/cli test` for the command's test file, then `pnpm testbench run cli-buyer-commands --chain local`; for `withdraw` or `channels request-close`/`withdraw` also `pnpm testbench run buyer-withdraw-and-exit --chain local` | Each prints `PASSED`: the commands exit 0 and match the proxy and the chain. |
 | the free tier: `packages/node/src/payments/seller-free-tier-limiter.ts`, `free-tier-*.ts`, `apps/cli/src/cli/commands/buyer/free-tier.ts` | `pnpm --filter @antseed/node test` for the limiter and delegation tests, then `pnpm testbench run free-tier --chain local` | It prints `PASSED`. |
+| x402 top-ups and funded deposit sweeps: `apps/cli/src/gateway/topup-settlement.ts`, the top-up in `apps/cli/src/gateway/server.ts`, `fundedSweep` in `apps/cli/src/proxy/deposit-watcher.ts`, `packages/node/src/payments/deposit-relayer.ts` | `pnpm --filter @antseed/cli test` and `pnpm --filter @antseed/node test tests/deposit-relayer.test.ts tests/sweep-protocol.test.ts`, then `pnpm testbench run gateway-x402-topup --chain local` | All pass and the scenario prints `PASSED`: the agent paid exactly the amount, the credits grew by it less the relay fee and the seller earned the fee. |
 | keys, signing or spend caps: `packages/node/src/p2p/identity.ts`, `packages/protocol/src/signatures.ts`, `apps/desktop/src/main/identity.ts`, `maxPerRequestUsdc`, `maxReserveAmountUsdc` | `pnpm --filter @antseed/node test tests/identity.test.ts tests/evm-keypair.test.ts tests/eip712-contract-compat.test.ts tests/buyer-payment-manager.test.ts` and `pnpm --filter @antseed/protocol test src/signatures.test.ts` | All pass. No testbench scenario covers keys or caps, and `apps/desktop/src/main/identity.ts` has no test. |
 
 When a scenario, a test file or a command named here changes, update its row.
@@ -208,7 +209,7 @@ When a change touches a feature no scenario covers, say so in the PR: the unit t
 - `topology.payments.minBudgetPerRequestUsdc` applies to every seller at once, not to one.
 - There is no dedicated always-run suite for keys, signing and spend caps.
 - No scenario drives card checkout, deposits or withdrawals in the desktop.
-- No scenario covers the gateway and its console, or the seller, network and `ants` CLI commands. Capture those transcripts by hand (see [Drive](#drive)).
+- Only `gateway-x402-topup` covers the gateway (its x402 top-up); nothing covers its console, or the seller, network and `ants` CLI commands. Capture those transcripts by hand (see [Drive](#drive)).
 - Routing services and other routing beyond the buyer's own are not covered.
 - `pnpm testbench share` has run on a Linux server, but not through a real Tailscale route.
 - Network simulation and failpoints are not part of the testbench yet.

@@ -85,6 +85,22 @@ const DEPOSIT_RELAY_ABI = [
 
 const DEPOSIT_RELAY_INTERFACE = new Interface(DEPOSIT_RELAY_ABI);
 
+/** The AntseedDeposits views the relay checks before crediting a sweep. */
+const DEPOSITS_GUARD_ABI = [
+  'function getBuyerBalance(address buyer) external view returns (uint256 available, uint256 reserved, uint256 lastActivityAt)',
+  'function getBuyerCreditLimit(address buyer) external view returns (uint256)',
+  'function MIN_BUYER_DEPOSIT() external view returns (uint256)',
+] as const;
+
+/**
+ * Gas a funded sweep's `sweepDeposit` is priced at before its funding lands (it cannot be
+ * simulated until the buyer holds the USDC). Above what a sweep uses, so the estimate is cautious.
+ */
+export const FUNDED_SWEEP_GAS_BOUND = 250_000n;
+
+/** Why the relay would revert a sweep of `net` for a buyer, mirroring its own guards. */
+export type SweepGuardFailure = 'below-min-deposit' | 'credit-limit';
+
 export class DepositRelayClient extends BaseEvmClient {
   private readonly _ethUsdPriceFeedAddress: string | null;
 
@@ -138,9 +154,45 @@ export class DepositRelayClient extends BaseEvmClient {
       params.nonce,
       params.sig3009,
     );
+    return this._priceGas(connected, await connected.estimateGas(populated), opts);
+  }
+
+  /**
+   * The same estimate for a funded sweep, whose `sweepDeposit` cannot be simulated before the
+   * funding transfer lands: `fundingGas` (the transfer's own estimate) plus
+   * {@link FUNDED_SWEEP_GAS_BOUND}, against the one FEE the sweep pays.
+   */
+  async estimateFundedSweepProfit(
+    signer: AbstractSigner,
+    fundingGas: bigint,
+    opts?: { ethPriceUsd?: bigint; minProfitUsdc?: bigint },
+  ): Promise<SweepProfitEstimate> {
+    return this._priceGas(this._ensureConnected(signer), fundingGas + FUNDED_SWEEP_GAS_BOUND, opts);
+  }
+
+  /** The relay's own checks on crediting `net` to `buyer`; null when the sweep would pass them. */
+  async sweepGuardFailure(buyer: string, net: bigint): Promise<SweepGuardFailure | null> {
+    const relay = new Contract(this._contractAddress, DEPOSIT_RELAY_ABI, this._provider);
+    const depositsAddress = await relay.getFunction('deposits')() as string;
+    const deposits = new Contract(depositsAddress, DEPOSITS_GUARD_ABI, this._provider);
+    const [balance, limit, minDeposit] = await Promise.all([
+      deposits.getFunction('getBuyerBalance')(buyer) as Promise<[bigint, bigint, bigint]>,
+      deposits.getFunction('getBuyerCreditLimit')(buyer) as Promise<bigint>,
+      deposits.getFunction('MIN_BUYER_DEPOSIT')() as Promise<bigint>,
+    ]);
+    const total = balance[0] + balance[1];
+    if (total === 0n && net < minDeposit) return 'below-min-deposit';
+    if (total + net > limit) return 'credit-limit';
+    return null;
+  }
+
+  private async _priceGas(
+    connected: AbstractSigner,
+    gasEstimate: bigint,
+    opts?: { ethPriceUsd?: bigint; minProfitUsdc?: bigint },
+  ): Promise<SweepProfitEstimate> {
     const signerAddress = await connected.getAddress();
-    const [gasEstimate, block, feeFields, fee, balanceWei] = await Promise.all([
-      connected.estimateGas(populated),
+    const [block, feeFields, fee, balanceWei] = await Promise.all([
       this._provider.getBlock('latest'),
       // The tip the sweep itself would send (see BaseEvmClient._feeFields).
       this._feeFields(),

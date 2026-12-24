@@ -70,6 +70,7 @@ length, version) — payloads are untrusted peer input.
 | validBefore  | number | EIP-3009 window end, unix seconds (exclusive) |
 | nonce        | string | EIP-3009 nonce (bytes32 hex); correlation key |
 | sig3009      | string | 65-byte buyer signature over `ReceiveWithAuthorization` |
+| funding      | object | Optional. A third party's transfer into `from` to submit first (see Funded sweeps) |
 
 ### SweepReceipt (0xA1)
 
@@ -77,8 +78,9 @@ length, version) — payloads are untrusted peer input.
 |-----------|--------|-------------|
 | version   | number | Always `1` |
 | authNonce | string | The SweepRequest's 3009 nonce |
-| status    | string | `submitted` \| `confirmed` \| `rejected` |
+| status    | string | `submitted` \| `funded` \| `confirmed` \| `rejected` |
 | txHash    | string | Optional transaction hash (bytes32 hex) |
+| fundingTxHash | string | Funded sweeps: the funding transfer's transaction hash, on every receipt after it mined |
 | reason    | string | Optional human-readable rejection reason (≤256 chars) |
 
 Receipts are informational only. The buyer's source of truth is its on-chain
@@ -123,6 +125,45 @@ On `SweepRequest`, in order:
 Losing the submission race (3009 nonce already consumed by another relayer) is
 normal: log and move on. The relayer is enabled by default for sellers and
 disabled with `relayer.enabled: false`.
+
+## Funded sweeps
+
+A funded sweep lands a third party's payment and its sweep together. The gateway uses it to settle
+x402 top-ups of an API key without a facilitator: the payer signs a standard x402 `exact` payment
+(an EIP-3009 `transferWithAuthorization` to the buyer's wallet), and the buyer adds a sweep of the
+same amount.
+
+`funding` carries the payer's authorization:
+
+| Field       | Type   | Description |
+|-------------|--------|-------------|
+| from        | string | The payer |
+| value       | string | USDC base units; MUST equal the sweep's `amount` |
+| validAfter  | number | EIP-3009 window start, unix seconds (exclusive) |
+| validBefore | number | EIP-3009 window end, unix seconds (exclusive) |
+| nonce       | string | The payer's EIP-3009 nonce (bytes32 hex) |
+| signature   | string | 65-byte ECDSA, or up to 2 KiB a smart account approves (ERC-1271) |
+
+The transfer's recipient is the sweep's `from`; it is not sent, because the signature fixes it.
+Whoever submits the transfer, a front-runner included, can only move the payer's USDC into the
+buyer's wallet.
+
+Sellers that relay funded sweeps MUST also announce `payments.relays-funded-sweeps.v1`, and buyers
+MUST offer a sweep with `funding` only to peers that announce it. On a funded sweep the relayer,
+after steps 1–3 above:
+
+1. Rejects funding whose `value` differs from `amount`, or whose window has not opened or closes
+   within 30 seconds.
+2. Simulates the transfer (USDC's `transferWithAuthorization` with a `bytes` signature). The sweep
+   itself cannot be simulated before the buyer holds the USDC, so the relayer checks the relay's
+   deposit guards for `amount - FEE` with view calls, and prices the transfer's gas plus a fixed
+   bound for the sweep against the one `FEE`.
+3. Reports `submitted`, sends the transfer and waits for it to mine, reports `funded` with
+   `fundingTxHash`, then sends the sweep and reports `confirmed`.
+
+A sweep that fails after the transfer mined is reported `rejected` with `fundingTxHash`. The USDC
+then waits in the buyer's wallet, where the buyer's next ordinary sweep moves it. The buyer treats
+the payer's consumed EIP-3009 nonce on-chain, not a receipt, as proof the payment landed.
 
 ## Buyer dispatch strategy (sequential offers)
 

@@ -333,6 +333,15 @@ async function depositOnchain(config: AntseedConfig, dataDir: string, amount: st
   }
 }
 
+/**
+ * The deposit QR code. A terminal gets ANSI colors; anything else (a pipe, an agent's tool output it pastes into a
+ * chat) gets plain Unicode blocks with no escape codes, which still scan.
+ */
+export async function depositQr(uri: string, tty: boolean): Promise<string> {
+  if (tty) return QRCode.toString(uri, { type: 'terminal', small: true })
+  return (await QRCode.toString(uri, { type: 'utf8' })).replace(/\s+$/, '')
+}
+
 // ─── Command ───
 
 export async function runDepositAction(cmd: Command, options: DepositCommandOptions): Promise<void> {
@@ -354,7 +363,7 @@ export async function runDepositAction(cmd: Command, options: DepositCommandOpti
     console.log(chalk.bold('Deposit USDC on Base'))
     console.log(chalk.dim('Scan with a mobile wallet, or send USDC to the address below.'))
     console.log('')
-    console.log(await QRCode.toString(uri, { type: 'terminal', small: true }))
+    console.log(await depositQr(uri, process.stdout.isTTY === true))
     console.log(`  Address: ${chalk.bold(address)}`)
     if (amountBaseUnits) console.log(`  Amount:  ${formatUsdc(amountBaseUnits)} USDC`)
     console.log(chalk.yellow('  Only send USDC on the Base network to this address.'))
