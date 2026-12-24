@@ -128,8 +128,10 @@ async function openSellerSession(
 ) {
   sellerManager.handleOpen(buyer.peerId, openPayload, sellerMux);
   await vi.waitFor(() => {
-    expect(sellerManager.client.open).toHaveBeenCalledOnce();
+    expect(sellerManager.hasSession(buyer.peerId)).toBe(true);
   });
+  // The channel goes on-chain only with the first record.
+  expect(sellerManager.client.open).not.toHaveBeenCalled();
 }
 
 describe('FreeUsage P2P lifecycle', () => {
@@ -531,13 +533,6 @@ describe('FreeUsage P2P lifecycle', () => {
 
     await openSellerSession(sellerManager, openPayload, sellerMux);
 
-    expect(client.open).toHaveBeenCalledWith(
-      seller.wallet,
-      peerIdToAddress(buyer.peerId),
-      openPayload.salt,
-      BigInt(openPayload.deadline),
-      openPayload.openSig,
-    );
     const openAckFrame = decodeSentFrame(sellerConn.frames[0]!);
     expect(openAckFrame.type).toBe(MessageType.FreeUsageAck);
     expect(decodeFreeUsageAck(openAckFrame.payload)).toEqual({
@@ -583,6 +578,15 @@ describe('FreeUsage P2P lifecycle', () => {
       expect(client.record).toHaveBeenCalledOnce();
     });
 
+    expect(client.open).toHaveBeenCalledOnce();
+    expect(client.open).toHaveBeenCalledWith(
+      seller.wallet,
+      peerIdToAddress(buyer.peerId),
+      openPayload.salt,
+      BigInt(openPayload.deadline),
+      openPayload.openSig,
+    );
+    expect(client.open.mock.invocationCallOrder[0]).toBeLessThan(client.record.mock.invocationCallOrder[0]!);
     expect(client.record).toHaveBeenCalledWith(
       seller.wallet,
       openPayload.channelId,
@@ -945,27 +949,83 @@ describe('FreeUsage P2P lifecycle', () => {
     expect(sellerConn.frames).toHaveLength(0);
   });
 
-  it('seller clears provisional free usage sessions when open fails on-chain, logging no RPC URL', async () => {
-    const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
-    const sellerManager = new SellerFreeUsageManager(seller, sellerConfig());
+  it('seller sends no transaction for free usage opens that are never followed by usage', async () => {
+    // Opens consume no quota, so a stream of fresh keys must cost the seller no gas.
+    const sellerManager = new SellerFreeUsageManager(seller, sellerConfig({ recordBatchSize: 1 }));
     const client = installMockClient(sellerManager);
-    client.open.mockRejectedValueOnce(new Error('server response 500 (requestUrl="https://private-fallback.example.test/v2/example-key")'));
     const sellerConn = makeConn();
     const sellerMux = new PaymentMux(sellerConn.conn as any);
-    const openPayload = await prepareOpen(buyerManager);
-    debug.warn.mockClear();
+    const freshBuyers = Array.from({ length: 20 }, (_, i) =>
+      identityFromPrivateKeyHex((i + 1).toString(16).padStart(2, '0').repeat(32)),
+    ).filter((identity) => identity.peerId !== seller.peerId);
 
-    sellerManager.handleOpen(buyer.peerId, openPayload, sellerMux);
-
+    for (const freshBuyer of freshBuyers) {
+      const buyerConn = makeConn();
+      const buyerMux = new PaymentMux(buyerConn.conn as any);
+      await new BuyerFreeUsageManager(freshBuyer, freeUsageConfig()).prepareOpen(sellerPeer(), buyerMux);
+      const openPayload = decodeFreeUsageOpen(decodeSentFrame(buyerConn.frames[0]!).payload);
+      sellerManager.handleOpen(freshBuyer.peerId, openPayload, sellerMux);
+    }
     await vi.waitFor(() => {
-      expect(client.open).toHaveBeenCalledOnce();
-      expect((sellerManager as any)._sessions.size).toBe(0);
-      expect(debug.warn).toHaveBeenCalledWith(expect.stringContaining('Open failed'));
+      expect(sellerConn.frames).toHaveLength(freshBuyers.length);
     });
-    expect(sellerConn.frames).toHaveLength(0);
-    const logged = debug.warn.mock.calls.map(([line]) => String(line)).join('\n');
-    expect(logged).not.toContain('private-fallback');
-    expect(logged).not.toContain('example-key');
+    for (const freshBuyer of freshBuyers) sellerManager.onPeerDisconnect(freshBuyer.peerId);
+    await flushAsync();
+
+    expect(client.open).not.toHaveBeenCalled();
+    expect(client.record).not.toHaveBeenCalled();
+    expect(client.close).not.toHaveBeenCalled();
+  });
+
+  it('seller retries a failed on-chain open with the next record flush, logging no RPC URL', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
+      const sellerManager = new SellerFreeUsageManager(seller, sellerConfig({ recordBatchSize: 1 }));
+      const client = installMockClient(sellerManager);
+      client.open.mockRejectedValueOnce(new Error('server response 500 (requestUrl="https://private-fallback.example.test/v2/example-key")'));
+      const sellerConn = makeConn();
+      const sellerMux = new PaymentMux(sellerConn.conn as any);
+      const buyerConn = makeConn();
+      const buyerMux = new PaymentMux(buyerConn.conn as any);
+      const openPayload = await prepareOpen(buyerManager);
+      debug.warn.mockClear();
+
+      await openSellerSession(sellerManager, openPayload, sellerMux);
+      buyerManager.handleAck(seller.peerId, { channelId: openPayload.channelId, acceptedSequence: '0' });
+      sellerConn.frames.length = 0;
+      sellerManager.reportUsageRequest(buyer.peerId, sellerMux, {
+        requestId: 'req-free-retry-1',
+        inputTokens: 12,
+        outputTokens: 7,
+        service: 'gpt-free',
+      });
+      buyerManager.trackRequestService('req-free-retry-1', 'gpt-free');
+      await buyerManager.handleNeedAuth(
+        seller.peerId,
+        decodeNeedFreeUsageAuth(decodeSentFrame(sellerConn.frames[0]!).payload),
+        buyerMux,
+      );
+      sellerManager.handleAuth(buyer.peerId, decodeFreeUsageAuth(decodeSentFrame(buyerConn.frames[0]!).payload), sellerMux);
+
+      await vi.waitFor(() => {
+        expect(client.open).toHaveBeenCalledOnce();
+        expect(debug.warn).toHaveBeenCalledWith(expect.stringContaining('Deferred record failed'));
+      });
+      expect(client.record).not.toHaveBeenCalled();
+      expect(sellerManager.hasSession(buyer.peerId)).toBe(true);
+      const logged = debug.warn.mock.calls.map(([line]) => String(line)).join('\n');
+      expect(logged).not.toContain('private-fallback');
+      expect(logged).not.toContain('example-key');
+
+      await vi.advanceTimersByTimeAsync(16 * 60_000);
+      await vi.waitFor(() => {
+        expect(client.open).toHaveBeenCalledTimes(2);
+        expect(client.record).toHaveBeenCalledOnce();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('cleans up free usage sessions on peer disconnect', async () => {

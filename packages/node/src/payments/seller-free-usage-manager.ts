@@ -39,7 +39,10 @@ interface SellerFreeUsageSession {
   requestedOutputTokens: bigint;
   requestedRequestCount: bigint;
   expectedUsageBySequence: Map<string, ExpectedFreeUsage>;
-  openPromise: Promise<void>;
+  /** The buyer's signed open, sent on-chain only with the first record. */
+  openSig: string;
+  /** Set once the on-chain open has started; null until usage is first recorded. */
+  openPromise: Promise<void> | null;
   pendingRecord: PendingFreeUsageRecord | null;
   recordsSinceFlush: number;
   flushTimer: ReturnType<typeof setTimeout> | null;
@@ -233,8 +236,8 @@ export class SellerFreeUsageManager {
       throw new Error(`invalid FreeUsageOpen signer recovered=${recovered} expected=${buyerEvmAddr}`);
     }
 
-    // Check inside the buyer lock, immediately before spending gas. Opening
-    // does not consume quota; the inference handler accounts for requests.
+    // Check inside the buyer lock. Opening does not consume quota; the
+    // inference handler accounts for requests.
     // Storage errors propagate so admission fails closed without an open/ack.
     // The open carries the buyer's delegations, so delegated stake counts
     // before the first request; an older buyer's open falls back to those
@@ -248,7 +251,10 @@ export class SellerFreeUsageManager {
       );
     }
 
-    const openPromise = this._openOnChain(buyerEvmAddr, payload);
+    // The channel is opened on-chain only when the first signed usage is
+    // recorded, so an open that is never followed by served usage costs the
+    // seller no gas. Opening on arrival let anyone drain a seller's gas with
+    // fresh keys, since an open consumes no quota.
     const session: SellerFreeUsageSession = {
       channelId: payload.channelId,
       buyerEvmAddr,
@@ -260,7 +266,8 @@ export class SellerFreeUsageManager {
       requestedOutputTokens: 0n,
       requestedRequestCount: 0n,
       expectedUsageBySequence: new Map(),
-      openPromise,
+      openSig: payload.openSig,
+      openPromise: null,
       pendingRecord: null,
       recordsSinceFlush: 0,
       flushTimer: null,
@@ -269,27 +276,31 @@ export class SellerFreeUsageManager {
     };
     this._sessions.set(buyerPeerId, session);
 
-    try {
-      await openPromise;
-    } catch (err) {
-      if (this._sessions.get(buyerPeerId) === session) {
-        this._sessions.delete(buyerPeerId);
-      }
-      throw err;
-    }
     paymentMux.sendFreeUsageAck({ channelId: payload.channelId, acceptedSequence: '0' });
-    debugLog(`[SellerFreeUsage] Open reported on-chain channel=${payload.channelId.slice(0, 18)}...`);
+    debugLog(`[SellerFreeUsage] Open accepted channel=${payload.channelId.slice(0, 18)}... (on-chain with the first record)`);
   }
 
-  private async _openOnChain(buyerEvmAddr: string, payload: FreeUsageOpenPayload): Promise<void> {
+  /** Opens the session's channel on-chain once; a failed open is retried with the next flush. */
+  private _ensureOpenedOnChain(session: SellerFreeUsageSession): Promise<void> {
+    if (session.openPromise) return session.openPromise;
+    const promise = this._openOnChain(session);
+    session.openPromise = promise;
+    promise.catch(() => {
+      if (session.openPromise === promise) session.openPromise = null;
+    });
+    return promise;
+  }
+
+  private async _openOnChain(session: SellerFreeUsageSession): Promise<void> {
     try {
-      await this._client.open(this._signer, buyerEvmAddr, payload.salt, BigInt(payload.deadline), payload.openSig);
+      await this._client.open(this._signer, session.buyerEvmAddr, session.salt, BigInt(session.deadline), session.openSig);
+      debugLog(`[SellerFreeUsage] Open reported on-chain channel=${session.channelId.slice(0, 18)}...`);
     } catch (err) {
-      const existing = await this._tryGetExistingSession(payload.channelId);
+      const existing = await this._tryGetExistingSession(session.channelId);
       if (
         existing
         && existing.status === 1
-        && existing.buyer.toLowerCase() === buyerEvmAddr.toLowerCase()
+        && existing.buyer.toLowerCase() === session.buyerEvmAddr.toLowerCase()
         && existing.seller.toLowerCase() === this._sellerEvmAddr.toLowerCase()
       ) {
         return;
@@ -446,7 +457,7 @@ export class SellerFreeUsageManager {
 
     this._clearFlushTimer(session);
     try {
-      await session.openPromise;
+      await this._ensureOpenedOnChain(session);
       const closeRequested = session.closeRequested;
       if (closeRequested) {
         await this._client.close(
