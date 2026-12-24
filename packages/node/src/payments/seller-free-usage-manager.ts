@@ -41,8 +41,8 @@ interface SellerFreeUsageSession {
   expectedUsageBySequence: Map<string, ExpectedFreeUsage>;
   /** The buyer's signed open, sent on-chain only with the first record. */
   openSig: string;
-  /** Set once the on-chain open has started; null until usage is first recorded. */
-  openPromise: Promise<void> | null;
+  /** Whether the channel is open on-chain; it is opened just before the first record. */
+  openedOnChain: boolean;
   pendingRecord: PendingFreeUsageRecord | null;
   recordsSinceFlush: number;
   flushTimer: ReturnType<typeof setTimeout> | null;
@@ -73,6 +73,12 @@ const FREE_USAGE_METADATA_ABI = [
 
 const DEFAULT_RECORD_BATCH_SIZE = 16;
 const DEFAULT_RECORD_FLUSH_INTERVAL_MS = 15 * 60_000;
+/** Margin before the channel deadline for a flush that only records or closes. */
+const RECORD_DEADLINE_MARGIN_MS = 60_000;
+/** Margin for the first flush, which must also confirm the open before the deadline. */
+const OPEN_AND_RECORD_DEADLINE_MARGIN_MS = 5 * 60_000;
+/** Too little time left to confirm both the open and the record: opening would only waste gas. */
+const MIN_TIME_TO_OPEN_AND_RECORD_MS = 2 * 60_000;
 
 function normalizeTokenCount(value: number): bigint {
   if (!Number.isFinite(value) || value <= 0) return 0n;
@@ -87,6 +93,11 @@ export class SellerFreeUsageManager {
   private readonly _recordBatchSize: number;
   private readonly _recordFlushIntervalMs: number;
   private readonly _sessions = new Map<string, SellerFreeUsageSession>();
+  /**
+   * Sessions whose buyer disconnected with signed usage still unrecorded, by channel id, so a
+   * reconnect cannot replace them. They retry until the usage is closed on-chain or expires.
+   */
+  private readonly _closingSessions = new Map<string, { buyerPeerId: string; session: SellerFreeUsageSession }>();
   private readonly _buyerLocks = new Map<string, Promise<void>>();
 
   constructor(
@@ -138,27 +149,25 @@ export class SellerFreeUsageManager {
 
   onPeerDisconnect(buyerPeerId: string): void {
     const session = this._sessions.get(buyerPeerId);
-    if (session) {
-      this._clearFlushTimer(session);
-      session.closeRequested = true;
-      if (session.pendingRecord || session.flushPromise) {
-        void this._flushPendingRecord(buyerPeerId, session).finally(() => {
-          if (this._sessions.get(buyerPeerId) === session) {
-            this._sessions.delete(buyerPeerId);
-          }
-        });
-      } else {
-        this._sessions.delete(buyerPeerId);
-      }
-    } else {
-      this._sessions.delete(buyerPeerId);
-    }
+    this._sessions.delete(buyerPeerId);
     this._buyerLocks.delete(buyerPeerId);
+    if (!session) return;
+    this._clearFlushTimer(session);
+    session.closeRequested = true;
+    if (session.pendingRecord || session.flushPromise) {
+      // Keep the signed usage past the connection: a failed close retries until it expires.
+      this._closingSessions.set(session.channelId.toLowerCase(), { buyerPeerId, session });
+      void this._flushPendingRecord(buyerPeerId, session);
+    }
   }
 
   async flushAllPendingRecords(): Promise<void> {
+    const sessions = [
+      ...[...this._sessions.entries()].map(([buyerPeerId, session]) => ({ buyerPeerId, session })),
+      ...this._closingSessions.values(),
+    ];
     await Promise.all(
-      [...this._sessions.entries()].map(([buyerPeerId, session]) => {
+      sessions.map(({ buyerPeerId, session }) => {
         this._clearFlushTimer(session);
         return this._flushPendingRecord(buyerPeerId, session);
       }),
@@ -267,7 +276,7 @@ export class SellerFreeUsageManager {
       requestedRequestCount: 0n,
       expectedUsageBySequence: new Map(),
       openSig: payload.openSig,
-      openPromise: null,
+      openedOnChain: false,
       pendingRecord: null,
       recordsSinceFlush: 0,
       flushTimer: null,
@@ -280,15 +289,14 @@ export class SellerFreeUsageManager {
     debugLog(`[SellerFreeUsage] Open accepted channel=${payload.channelId.slice(0, 18)}... (on-chain with the first record)`);
   }
 
-  /** Opens the session's channel on-chain once; a failed open is retried with the next flush. */
-  private _ensureOpenedOnChain(session: SellerFreeUsageSession): Promise<void> {
-    if (session.openPromise) return session.openPromise;
-    const promise = this._openOnChain(session);
-    session.openPromise = promise;
-    promise.catch(() => {
-      if (session.openPromise === promise) session.openPromise = null;
-    });
-    return promise;
+  /**
+   * Opens the session's channel on-chain once. Only the flush calls it, and `flushPromise`
+   * serializes flushes; a failed open leaves the flag unset, so the next flush retries it.
+   */
+  private async _ensureOpenedOnChain(session: SellerFreeUsageSession): Promise<void> {
+    if (session.openedOnChain) return;
+    await this._openOnChain(session);
+    session.openedOnChain = true;
   }
 
   private async _openOnChain(session: SellerFreeUsageSession): Promise<void> {
@@ -406,6 +414,7 @@ export class SellerFreeUsageManager {
       );
       session.pendingRecord = null;
       session.recordsSinceFlush = 0;
+      this._releaseClosingSession(session);
       return;
     }
     if (!opts.retry && session.recordsSinceFlush >= this._recordBatchSize) {
@@ -414,8 +423,10 @@ export class SellerFreeUsageManager {
       return;
     }
     if (session.flushTimer) return;
-    // Records revert on-chain after the channel deadline, so never wait past it.
-    const untilDeadlineMs = session.deadline * 1000 - Date.now() - 60_000;
+    // Records revert on-chain after the channel deadline, so never wait past it. The first
+    // flush also has to confirm the open, so it starts earlier.
+    const marginMs = session.openedOnChain ? RECORD_DEADLINE_MARGIN_MS : OPEN_AND_RECORD_DEADLINE_MARGIN_MS;
+    const untilDeadlineMs = session.deadline * 1000 - Date.now() - marginMs;
     const delayMs = Math.min(this._recordFlushIntervalMs, Math.max(1_000, untilDeadlineMs));
     session.flushTimer = setTimeout(() => {
       session.flushTimer = null;
@@ -440,7 +451,10 @@ export class SellerFreeUsageManager {
       if (session.flushPromise === promise) {
         session.flushPromise = null;
       }
-      if (session.pendingRecord && !session.closeRequested) {
+      if (!session.pendingRecord) {
+        this._releaseClosingSession(session);
+      } else if (!session.closeRequested || !flushed) {
+        // A disconnected buyer's usage that failed to close keeps retrying until it expires.
         this._scheduleRecordFlush(buyerPeerId, session, flushed ? {} : { retry: true });
       }
     })();
@@ -456,6 +470,16 @@ export class SellerFreeUsageManager {
     if (!record) return true;
 
     this._clearFlushTimer(session);
+    if (!session.openedOnChain && session.deadline * 1000 - Date.now() < MIN_TIME_TO_OPEN_AND_RECORD_MS) {
+      debugWarn(
+        `[SellerFreeUsage] Dropping unrecorded usage for ${buyerPeerId.slice(0, 12)}... ` +
+        `channel=${session.channelId.slice(0, 18)}... sequence=${record.sequence}: ` +
+        'too close to the channel deadline to open it and record',
+      );
+      session.pendingRecord = null;
+      session.recordsSinceFlush = 0;
+      return true;
+    }
     try {
       await this._ensureOpenedOnChain(session);
       const closeRequested = session.closeRequested;
@@ -509,6 +533,11 @@ export class SellerFreeUsageManager {
       );
       return false;
     }
+  }
+
+  private _releaseClosingSession(session: SellerFreeUsageSession): void {
+    const key = session.channelId.toLowerCase();
+    if (this._closingSessions.get(key)?.session === session) this._closingSessions.delete(key);
   }
 
   private async _tryGetExistingSession(channelId: string) {

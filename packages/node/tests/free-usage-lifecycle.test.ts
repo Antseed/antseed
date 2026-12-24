@@ -689,6 +689,9 @@ describe('FreeUsage P2P lifecycle', () => {
       const openPayload = await prepareOpen(buyerManager);
 
       await openSellerSession(sellerManager, openPayload, sellerMux);
+      // As if an earlier record had opened the channel, so only the record is retried here;
+      // an unopened channel this close to its deadline is not opened at all.
+      (sellerManager as any)._sessions.get(buyer.peerId).openedOnChain = true;
       buyerManager.handleAck(seller.peerId, {
         channelId: openPayload.channelId,
         acceptedSequence: '0',
@@ -960,10 +963,7 @@ describe('FreeUsage P2P lifecycle', () => {
     ).filter((identity) => identity.peerId !== seller.peerId);
 
     for (const freshBuyer of freshBuyers) {
-      const buyerConn = makeConn();
-      const buyerMux = new PaymentMux(buyerConn.conn as any);
-      await new BuyerFreeUsageManager(freshBuyer, freeUsageConfig()).prepareOpen(sellerPeer(), buyerMux);
-      const openPayload = decodeFreeUsageOpen(decodeSentFrame(buyerConn.frames[0]!).payload);
+      const openPayload = await prepareOpen(new BuyerFreeUsageManager(freshBuyer, freeUsageConfig()));
       sellerManager.handleOpen(freshBuyer.peerId, openPayload, sellerMux);
     }
     await vi.waitFor(() => {
@@ -1026,6 +1026,103 @@ describe('FreeUsage P2P lifecycle', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('seller retries the first open and close after a disconnect until the usage is recorded', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
+      const sellerManager = new SellerFreeUsageManager(seller, sellerConfig({ recordBatchSize: 16 }));
+      const client = installMockClient(sellerManager);
+      client.open.mockRejectedValueOnce(new Error('temporary RPC failure'));
+      const sellerConn = makeConn();
+      const sellerMux = new PaymentMux(sellerConn.conn as any);
+      const buyerConn = makeConn();
+      const buyerMux = new PaymentMux(buyerConn.conn as any);
+      const openPayload = await prepareOpen(buyerManager);
+
+      await openSellerSession(sellerManager, openPayload, sellerMux);
+      buyerManager.handleAck(seller.peerId, { channelId: openPayload.channelId, acceptedSequence: '0' });
+      sellerConn.frames.length = 0;
+      sellerManager.reportUsageRequest(buyer.peerId, sellerMux, {
+        requestId: 'req-free-disconnect-1',
+        inputTokens: 12,
+        outputTokens: 7,
+        service: 'gpt-free',
+      });
+      buyerManager.trackRequestService('req-free-disconnect-1', 'gpt-free');
+      await buyerManager.handleNeedAuth(
+        seller.peerId,
+        decodeNeedFreeUsageAuth(decodeSentFrame(sellerConn.frames[0]!).payload),
+        buyerMux,
+      );
+      const authPayload = decodeFreeUsageAuth(decodeSentFrame(buyerConn.frames[0]!).payload);
+      sellerManager.handleAuth(buyer.peerId, authPayload, sellerMux);
+      await flushAsync();
+      expect(client.open).not.toHaveBeenCalled();
+
+      // The buyer leaves before the batch flushes, and the first open fails.
+      sellerManager.onPeerDisconnect(buyer.peerId);
+      await vi.waitFor(() => {
+        expect(client.open).toHaveBeenCalledOnce();
+      });
+      await flushAsync();
+      expect(client.close).not.toHaveBeenCalled();
+      expect(sellerManager.hasSession(buyer.peerId)).toBe(false);
+      expect((sellerManager as any)._closingSessions.size).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(16 * 60_000);
+      await vi.waitFor(() => {
+        expect(client.open).toHaveBeenCalledTimes(2);
+        expect(client.close).toHaveBeenCalledOnce();
+      });
+      expect(client.close).toHaveBeenCalledWith(
+        seller.wallet,
+        openPayload.channelId,
+        1n,
+        authPayload.metadata,
+        BigInt(authPayload.deadline),
+        authPayload.usageSig,
+      );
+      expect((sellerManager as any)._closingSessions.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('seller does not open a channel too close to its deadline to also record', async () => {
+    const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig({ defaultAuthDurationSecs: 90 }));
+    const sellerManager = new SellerFreeUsageManager(seller, sellerConfig({ recordBatchSize: 1 }));
+    const client = installMockClient(sellerManager);
+    const sellerConn = makeConn();
+    const sellerMux = new PaymentMux(sellerConn.conn as any);
+    const buyerConn = makeConn();
+    const buyerMux = new PaymentMux(buyerConn.conn as any);
+    const openPayload = await prepareOpen(buyerManager);
+    debug.warn.mockClear();
+
+    await openSellerSession(sellerManager, openPayload, sellerMux);
+    buyerManager.handleAck(seller.peerId, { channelId: openPayload.channelId, acceptedSequence: '0' });
+    sellerConn.frames.length = 0;
+    sellerManager.reportUsageRequest(buyer.peerId, sellerMux, {
+      requestId: 'req-free-late-1',
+      inputTokens: 12,
+      outputTokens: 7,
+      service: 'gpt-free',
+    });
+    buyerManager.trackRequestService('req-free-late-1', 'gpt-free');
+    await buyerManager.handleNeedAuth(
+      seller.peerId,
+      decodeNeedFreeUsageAuth(decodeSentFrame(sellerConn.frames[0]!).payload),
+      buyerMux,
+    );
+    sellerManager.handleAuth(buyer.peerId, decodeFreeUsageAuth(decodeSentFrame(buyerConn.frames[0]!).payload), sellerMux);
+
+    await vi.waitFor(() => {
+      expect(debug.warn).toHaveBeenCalledWith(expect.stringContaining('too close to the channel deadline'));
+    });
+    expect(client.open).not.toHaveBeenCalled();
+    expect(client.record).not.toHaveBeenCalled();
   });
 
   it('cleans up free usage sessions on peer disconnect', async () => {
