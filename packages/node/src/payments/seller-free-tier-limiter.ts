@@ -373,6 +373,15 @@ export class SellerFreeTierLimiter {
   }
 
   /**
+   * Whether the seller offers at least one free service. Returns `true` when
+   * `setFreeServices` has not been called yet (e.g. standalone tests), and
+   * `false` once explicitly told the seller has zero free services.
+   */
+  get hasFreeServices(): boolean {
+    return this._freeServices === null || this._freeServices.length > 0;
+  }
+
+  /**
    * Whether a program applies to `service`: its own, or for a zero-priced
    * service the seller-wide one. A priced service has one only when configured.
    */

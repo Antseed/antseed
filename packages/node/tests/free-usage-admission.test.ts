@@ -181,3 +181,80 @@ it('counts the stake a buyer delegates in its open, before any request carries i
   expect(open).toHaveBeenCalledOnce();
   expect(send).toHaveBeenCalledOnce();
 });
+
+it('rejects FreeUsageOpen without spending gas when the seller offers no free services', async () => {
+  const limit = new SellerFreeTierLimiter({ maxRequestsPerAddress: 20, maxRequestsPerIp: 30 });
+  limit.setFreeServices([]);
+  const { manager, open, send, mux } = harness(limit);
+  manager.handleOpen(buyer.peerId, await signedOpen(), mux, remoteIp);
+  await drainOpenQueue();
+  expect(open).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('rejects FreeUsageOpen when hasFreeServices callback returns false even without a limiter', async () => {
+  const manager = new SellerFreeUsageManager(seller, { ...config, hasFreeServices: () => false }, null);
+  const open = vi.spyOn(manager.client, 'open').mockResolvedValue('0xopen');
+  const send = vi.fn();
+  const mux = new PaymentMux({ send } as unknown as ConstructorParameters<typeof PaymentMux>[0]);
+  manager.handleOpen(buyer.peerId, await signedOpen(), mux, remoteIp);
+  await drainOpenQueue();
+  expect(open).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('rate-limits repeated FreeUsageOpen calls per buyer, per IP, and globally before spending gas', async () => {
+  const manager = new SellerFreeUsageManager(
+    seller,
+    {
+      ...config,
+      openRateWindowMs: 60_000,
+      maxOpensPerBuyerPerWindow: 2,
+      maxOpensPerIpPerWindow: 3,
+      maxGlobalOpensPerWindow: 4,
+    },
+    null,
+  );
+  const open = vi.spyOn(manager.client, 'open').mockResolvedValue('0xopen');
+  const send = vi.fn();
+  const mux = new PaymentMux({ send } as unknown as ConstructorParameters<typeof PaymentMux>[0]);
+
+  // Same buyer hits per-buyer cap (2)
+  for (const salt of ['11', '22', '33']) {
+    manager.handleOpen(buyer.peerId, await signedOpen(salt), mux, remoteIp);
+    await drainOpenQueue();
+  }
+  expect(open).toHaveBeenCalledTimes(2);
+
+  // Different buyer on same IP allowed once (IP hits cap 3), then blocked
+  const signFor = async (id: typeof buyer, saltByte: string) => {
+    const salt = '0x' + saltByte.repeat(32);
+    const channelId = computeFreeUsageChannelId(id.wallet.address, seller.wallet.address, salt);
+    const deadline = Math.floor(Date.now() / 1000) + 3600;
+    const openSig = await id.wallet.signTypedData(
+      makeFreeUsageDomain(config.chainId, config.freeUsageContractAddress),
+      FREE_USAGE_OPEN_TYPES,
+      { channelId, deadline: BigInt(deadline) },
+    );
+    return { channelId, salt, deadline, openSig };
+  };
+
+  manager.handleOpen(otherBuyer.peerId, await signFor(otherBuyer, '44'), mux, remoteIp);
+  await drainOpenQueue();
+  expect(open).toHaveBeenCalledTimes(3);
+
+  const thirdBuyer = identityFromPrivateKeyHex('44'.repeat(32));
+  manager.handleOpen(thirdBuyer.peerId, await signFor(thirdBuyer, '55'), mux, remoteIp);
+  await drainOpenQueue();
+  expect(open).toHaveBeenCalledTimes(3); // blocked by per-IP cap (3)
+
+  // Different IP allowed once (hits global cap 4), then blocked
+  manager.handleOpen(thirdBuyer.peerId, await signFor(thirdBuyer, '66'), mux, '198.51.100.20');
+  await drainOpenQueue();
+  expect(open).toHaveBeenCalledTimes(4);
+
+  const fourthBuyer = identityFromPrivateKeyHex('55'.repeat(32));
+  manager.handleOpen(fourthBuyer.peerId, await signFor(fourthBuyer, '77'), mux, '198.51.100.21');
+  await drainOpenQueue();
+  expect(open).toHaveBeenCalledTimes(4); // blocked by global cap (4)
+});

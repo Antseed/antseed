@@ -3051,7 +3051,14 @@ export class AntseedNode extends EventEmitter {
           this._channelStore ?? undefined,
         );
         if (this._config.role === 'seller') {
-          this._sellerFreeUsageManager = new SellerFreeUsageManager(this._identity, freeUsageConfig, this._sellerFreeTierLimiter);
+          this._sellerFreeUsageManager = new SellerFreeUsageManager(
+            this._identity,
+            {
+              ...freeUsageConfig,
+              hasFreeServices: () => this._offeredServicesByPrice().free.length > 0,
+            },
+            this._sellerFreeTierLimiter,
+          );
         }
       }
     }
