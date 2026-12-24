@@ -762,13 +762,13 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     // The stop is past its wait and records the last usage; the connection closes only after that.
     let recorded!: () => void;
     const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 0 });
-    const flushAllPendingRecords = vi.fn(() => new Promise<void>((resolve) => { recorded = resolve; }));
+    const stopFreeUsage = vi.fn(() => new Promise<void>((resolve) => { recorded = resolve; }));
     Object.assign(node, {
       _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller,
-      _sellerFreeUsageManager: { flushAllPendingRecords, drainPendingUsage: async () => {}, beginDrain() {} },
+      _sellerFreeUsageManager: { stop: stopFreeUsage, drainPendingUsage: async () => {} },
     });
     const stopping = node.stop();
-    await vi.waitFor(() => expect(flushAllPendingRecords).toHaveBeenCalled());
+    await vi.waitFor(() => expect(stopFreeUsage).toHaveBeenCalled());
     if (outcome === 'fails') h.providerCreates[0]!.path = '/fails';
     h.releaseCreate();
     const answer = await Promise.race([create, new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000))]);
