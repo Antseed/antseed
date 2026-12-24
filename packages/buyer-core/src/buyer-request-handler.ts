@@ -699,7 +699,8 @@ export class BuyerRequestHandler {
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
             if (acceptedStream) {
-              callbacks?.onResponseStart?.(start, { streaming: true });
+              // Its own copy of the bytes: receipts and metering read these when the stream ends.
+              callbacks?.onResponseStart?.({ ...start, body: new Uint8Array(start.body) }, { streaming: true });
             }
             return;
           }

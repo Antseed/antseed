@@ -1179,8 +1179,10 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     const chunkBody = encoder.encode(
       'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":20}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
     );
+    const wholeStream = Buffer.concat([startBody, chunkBody]).toString('utf8');
     const req = chatRequest('live-paid-metering');
-    const pending = handler.sendRequest(chatPeer(), req, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    // The caller may reuse or transfer the opening bytes it got: metering must not read its copy.
+    const pending = handler.sendRequest(chatPeer(), req, { onResponseStart: (start) => { start.body.fill(0); }, onResponseChunk: () => {} });
     await waitUntilRegistered();
     emitStart(req.requestId, 200, { 'content-type': 'text/event-stream' }, startBody);
     await emitChunk({ requestId: req.requestId, data: chunkBody, done: true });
@@ -1189,7 +1191,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     expect(res.body).toEqual(chunkBody);
     expect(negotiator.estimateCostFromResponse).toHaveBeenCalledOnce();
     const metered = negotiator.estimateCostFromResponse.mock.calls[0]![1] as SerializedHttpResponse;
-    expect(Buffer.from(metered.body).toString('utf8')).toBe(Buffer.from(startBody).toString('utf8') + Buffer.from(chunkBody).toString('utf8'));
+    expect(Buffer.from(metered.body).toString('utf8')).toBe(wholeStream);
   });
 
   const makeSealedWorkerPeer = (): BuyerPeerView => {
