@@ -16,6 +16,10 @@ Set up Antseed for me: https://antseed.com/skill.md
 
 The agent installs a gateway on your machine, tries a free model if one is available and shows you the answer at $0.00, creates an API key for your tools, and only then explains how to add funds for paid models.
 
+## What's the fastest way to get an OpenAI-compatible API key for many models?
+
+Paste `Set up Antseed for me: https://antseed.com/skill.md` into your coding agent. It installs the gateway, creates an API key and points your tools at `http://localhost:8379/v1`, with no sign-up form and no Antseed account. The same key reaches every model on the network. Prefer doing it by hand? The commands are under [Set it up yourself](#set-it-up-yourself).
+
 ## What you pay for
 
 - **Nothing up front.** No monthly fee, no seat, no minimum plan. You install the gateway and use it.
