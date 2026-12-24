@@ -977,41 +977,14 @@ export class ConnectionManager extends EventEmitter {
     endpoint: PeerEndpoint,
   ): void {
     const socket = this._connectOutboundSocket(endpoint);
-
-    // The socket joins the connection only after the connect (and handshake),
-    // so close() and fail() can't tear it down before then. Destroy it here if
-    // the connection ends first, e.g. when its dial is superseded: a socket that
-    // connected later would still send the intro, and the seller would take it
-    // as a reconnect and close the replacement connection.
-    let attached = false;
-    const destroyIfAbandoned = (state: ConnectionState): void => {
-      if (attached) return;
-      if (state === ConnectionState.Closing || state === ConnectionState.Closed || state === ConnectionState.Failed) {
-        conn.off("stateChange", destroyIfAbandoned);
-        socket.destroy();
-      }
-    };
-    conn.on("stateChange", destroyIfAbandoned);
-    const attach = (initialData?: Uint8Array, crypto?: TransportCrypto): boolean => {
-      if (conn.state !== ConnectionState.Connecting) {
-        socket.destroy();
-        return false;
-      }
-      attached = true;
-      conn.off("stateChange", destroyIfAbandoned);
-      conn.attachRawSocket(socket, initialData, crypto);
-      return true;
-    };
+    // Lets close() and fail() destroy the socket before attachRawSocket takes over.
+    conn.attachSignalingSocket(socket);
 
     // Once offered, the handshake fails closed on timeout — never a plaintext downgrade.
     const useEncryption =
       this._requireSecureTransport || conn.hasRemoteCapability(CONNECTION_CAPABILITY_TCP_ENC_V1);
 
     socket.once("connect", () => {
-      if (conn.state !== ConnectionState.Connecting) {
-        socket.destroy();
-        return;
-      }
       const capabilities = this._localCapabilities();
 
       if (!useEncryption) {
@@ -1021,7 +994,7 @@ export class ConnectionManager extends EventEmitter {
           auth: buildConnectionAuthEnvelope("intro", this._localPeerId!, this._localWallet!),
           capabilities,
         });
-        attach();
+        conn.attachRawSocket(socket);
         return;
       }
 
@@ -1089,7 +1062,8 @@ export class ConnectionManager extends EventEmitter {
           },
           true,
         );
-        attach(
+        conn.attachRawSocket(
+          socket,
           remaining.length > 0 ? new Uint8Array(remaining) : undefined,
           createTransportCrypto(keys),
         );
