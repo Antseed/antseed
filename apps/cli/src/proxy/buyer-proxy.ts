@@ -3677,11 +3677,6 @@ export class BuyerProxy {
     return this._cachedPeers
   }
 
-  /** Discovery found no one but dropped validly signed seller metadata only for its timestamp. */
-  private _discoveryClockSkewSuspected(): boolean {
-    return this._node.discoveryClockSkewSuspected === true
-  }
-
   private _discoveryInProgressFailure(requestedService: string | null): DispatchFailure {
     const seconds = Math.max(1, Math.round((Date.now() - this._startedAtMs) / 1000))
     const what = requestedService ? `no usable seller of "${requestedService}" found yet` : 'no sellers found yet'
@@ -3793,7 +3788,6 @@ export class BuyerProxy {
         startedAt: this._startedAtMs,
         uptimeMs: this._startedAtMs > 0 ? Date.now() - this._startedAtMs : 0,
         discovering: this._initialDiscoveryRunning(),
-        clockSkewSuspected: this._discoveryClockSkewSuspected(),
       }))
       return
     }
@@ -5461,7 +5455,7 @@ export class BuyerProxy {
         return this._discoveryInProgressFailure(null)
       }
       log('No sellers available')
-      const clockHint = this._discoveryClockSkewSuspected() ? ` ${DISCOVERY_CLOCK_HINT}` : ''
+      const clockHint = this._node.discoveryClockSkewSuspected ? ` ${DISCOVERY_CLOCK_HINT}` : ''
       return dispatchFailure(502, { 'content-type': 'text/plain' }, `No sellers available on the network. Is a seeder running?${clockHint}`)
     }
 

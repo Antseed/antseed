@@ -865,9 +865,9 @@ test('start() reports discovery until the node\'s first sweep ends', async (t) =
   assert.equal((await readStatus()).discovering, false)
 })
 
-test('with no seller found and signed metadata dropped for its timestamp, the no-seller error and status hint at the clock', async (t) => {
+test('with no seller found and signed metadata dropped for its timestamp, the no-seller error hints at the clock', async (t) => {
   const node = { peerDiscoverySweep: null, discoveryClockSkewSuspected: true, discoverPeers: async () => [] }
-  const { url, readStatus } = await startDiscoveryHarness(t, node)
+  const { url } = await startDiscoveryHarness(t, node)
   const ask = () => fetch(`${url}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -877,13 +877,11 @@ test('with no seller found and signed metadata dropped for its timestamp, the no
   const res = await ask()
   assert.equal(res.status, 502)
   assert.match(await res.text(), /No sellers available on the network\. Is a seeder running\? .*check that system time is synchronized\./)
-  assert.equal((await readStatus()).clockSkewSuspected, true)
 
   node.discoveryClockSkewSuspected = false
   const plain = await ask()
   assert.equal(plain.status, 502)
   assert.equal(await plain.text(), 'No sellers available on the network. Is a seeder running?')
-  assert.equal((await readStatus()).clockSkewSuspected, false)
 })
 
 test('the buyer\'s own limits are judged once, by its router, not again by a gateway policy', async (t) => {

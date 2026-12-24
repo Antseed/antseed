@@ -88,11 +88,7 @@ type ResolveLookupResultsOptions = {
    * are skipped, and the endpoints fetched now are added to the set.
    */
   attemptedEndpoints?: Set<string>;
-  /** Counts, for the sweep, validly signed metadata dropped only for its timestamp. */
-  sweepStats?: SweepStats;
 };
-
-type SweepStats = { timestampRejected: number };
 
 /**
  * One result per peerId, keeping the newest signed announcement: a seller
@@ -113,11 +109,8 @@ export function preferFreshestResultPerPeer(results: LookupResult[]): LookupResu
 export class PeerLookup {
   private readonly config: LookupConfig;
   private nextSubnetStart = 0;
-  /**
-   * When a sweep last found no one but dropped validly signed metadata only for its timestamp.
-   * On the monotonic clock: the wall clock is the one in doubt, and correcting it must not stretch the hint.
-   */
-  private _clockSkewSeenAt: number | null = null;
+  /** The last validly signed announcement checked was dropped only for its timestamp: a clock may be off. */
+  clockSkewSuspected = false;
 
   constructor(config: LookupConfig) {
     this.config = config;
@@ -168,23 +161,6 @@ export class PeerLookup {
     return this.findAllWithDhtBudget(undefined, "background", onPartial);
   }
 
-  /**
-   * A recent sweep found no one but dropped validly signed metadata only for
-   * its timestamp, which points at a clock that is off, on this machine or the
-   * sellers'. A sweep that accepts a seller clears it; one that sees nothing
-   * (a budgeted sweep that stops before the shard it came from) does not. The
-   * evidence lapses after `maxAnnouncementAgeMs`, the age at which any
-   * announcement it was drawn from would be stale anyway.
-   */
-  get clockSkewSuspected(): boolean {
-    return this._clockSkewSeenAt !== null && performance.now() - this._clockSkewSeenAt <= this._maxAnnouncementAgeMs;
-  }
-
-  private get _maxAnnouncementAgeMs(): number {
-    const age = this.config.maxAnnouncementAgeMs;
-    return Number.isFinite(age) ? Math.max(0, age) : DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs;
-  }
-
   private async findAllWithDhtBudget(
     maxDhtDurationMs: number | undefined,
     mode: "foreground" | "background",
@@ -200,7 +176,6 @@ export class PeerLookup {
     // endpoint.
     const attemptedEndpoints = new Set<string>();
     const pendingPartials: Promise<unknown>[] = [];
-    const sweepStats: SweepStats = { timestampRejected: 0 };
 
     // Stage 1: wildcard, on its own. Warm the routing table.
     const wildcardStartedAt = Date.now();
@@ -221,7 +196,6 @@ export class PeerLookup {
       };
       pendingPartials.push(this.resolveLookupResults(shuffle(wildcardEndpoints), {
         attemptedEndpoints,
-        sweepStats,
         onResult: async (result) => {
           partialResults.push(result);
           await onPartial([result], context);
@@ -266,7 +240,6 @@ export class PeerLookup {
         };
         pendingPartials.push(this.resolveLookupResults(shuffle(subnetEndpoints), {
           attemptedEndpoints,
-          sweepStats,
           onResult: async (result) => {
             resolvedCount += 1;
             partialResults.push(result);
@@ -286,7 +259,6 @@ export class PeerLookup {
     if (onPartial) {
       await Promise.all(pendingPartials);
       const deduped = this.deduplicateResultsByPeerId(partialResults);
-      this._recordSweep(deduped.length, sweepStats);
       debugLog(
         `[PeerLookup] ${mode}: emitted ${deduped.length} incremental metadata result(s) from `
         + `${merged.length} DHT endpoint(s) (total ${Date.now() - sweepStartedAt}ms)`,
@@ -295,28 +267,13 @@ export class PeerLookup {
     }
 
     const metadataStartedAt = Date.now();
-    const resolved = await this.resolveLookupResults(shuffle(merged), { sweepStats });
-    this._recordSweep(resolved.length, sweepStats);
+    const resolved = await this.resolveLookupResults(shuffle(merged));
     debugLog(
       `[PeerLookup] ${mode}: resolved ${resolved.length} metadata result(s) from `
       + `${merged.length} DHT endpoint(s) in ${Date.now() - metadataStartedAt}ms `
       + `(total ${Date.now() - sweepStartedAt}ms)`,
     );
     return resolved;
-  }
-
-  private _recordSweep(accepted: number, stats: SweepStats): void {
-    if (accepted > 0) {
-      this._clockSkewSeenAt = null;
-      return;
-    }
-    if (stats.timestampRejected > 0) {
-      this._clockSkewSeenAt = performance.now();
-      debugWarn(
-        `[PeerLookup] Sweep found no usable sellers and dropped ${stats.timestampRejected} validly signed `
-        + `announcement(s) only for their timestamp: check that this machine's clock is synchronized`,
-      );
-    }
   }
 
   private deduplicateResultsByPeerId(results: LookupResult[]): LookupResult[] {
@@ -380,7 +337,7 @@ export class PeerLookup {
     // endpoint settles instead of waiting for every slow endpoint to timeout.
     const settled = await Promise.allSettled(
       uniquePeers.map(async (peer) => {
-        const result = await this._resolveSinglePeer(peer, options?.sweepStats);
+        const result = await this._resolveSinglePeer(peer);
         if (result === null) return null;
         if (metadataPeerId && result.metadata.peerId.toLowerCase() !== metadataPeerId) {
           return null;
@@ -402,19 +359,18 @@ export class PeerLookup {
     return results;
   }
 
-  private async _resolveSinglePeer(peer: PeerEndpoint, sweepStats?: SweepStats): Promise<LookupResult | null> {
+  private async _resolveSinglePeer(peer: PeerEndpoint): Promise<LookupResult | null> {
     const metadata = await this.config.metadataResolver.resolve(peer);
     if (metadata === null) {
       return null;
     }
 
-    return this._validateResolvedMetadata(peer, metadata, sweepStats);
+    return this._validateResolvedMetadata(peer, metadata);
   }
 
   private async _validateResolvedMetadata(
     peer: PeerEndpoint,
     metadata: PeerMetadata,
-    sweepStats?: SweepStats,
   ): Promise<LookupResult | null> {
     const endpoint = `${peer.host}:${peer.port}`;
     const version = metadata.version;
@@ -457,7 +413,7 @@ export class PeerLookup {
           + `clientServerSkewMs=${freshness.clientServerSkewMs ?? 'unknown'} `
           + `peerId=${metadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
         );
-        if (sweepStats && this.config.requireValidSignature) sweepStats.timestampRejected += 1;
+        this.clockSkewSuspected = this.config.requireValidSignature;
         return null;
       }
       if (freshness.clockSkewSuspected) {
@@ -477,6 +433,7 @@ export class PeerLookup {
       + `displayName=${JSON.stringify(metadata.displayName ?? null)} `
       + `providers=${metadata.providers.length}`,
     );
+    this.clockSkewSuspected = false;
     return { metadata, host: peer.host, port: peer.port };
   }
 
@@ -510,7 +467,9 @@ export class PeerLookup {
         ? clientNowMs - metadata.timestamp
         : Number.NaN
     );
-    const maxAgeMs = this._maxAnnouncementAgeMs;
+    const maxAgeMs = Number.isFinite(this.config.maxAnnouncementAgeMs)
+      ? Math.max(0, this.config.maxAnnouncementAgeMs)
+      : DEFAULT_LOOKUP_CONFIG.maxAnnouncementAgeMs;
     const maxClockSkewMs = Number.isFinite(this.config.maxClientServerClockSkewMs)
       ? Math.max(0, this.config.maxClientServerClockSkewMs)
       : DEFAULT_LOOKUP_CONFIG.maxClientServerClockSkewMs;
