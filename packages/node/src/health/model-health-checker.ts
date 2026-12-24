@@ -1,3 +1,4 @@
+import { parseJsonObject, responseSaysItFailed } from '@antseed/api-adapter';
 import type { ServiceHealth, ServiceHealthReason, ServiceHealthSource, ServiceHealthState } from '../discovery/peer-metadata.js';
 import { serviceHealthOf } from '../discovery/peer-metadata.js';
 import { PROVIDER_BUSY_HEADER, type Provider, type ServiceHealthStatus, type UpstreamAccountStatus } from '../interfaces/seller-provider.js';
@@ -488,6 +489,16 @@ export class ModelHealthChecker {
       state.lastStatusCode = response.statusCode;
       // Too busy to run it (every slot for the service taken): says nothing about the model.
       outcome = isBusyAnswer(response) ? 'inconclusive' : classifyProbeStatus(response.statusCode);
+      // A one-token chat probe can legitimately stop at length without visible text.
+      // Only an explicit failure overrides an otherwise successful response.
+      if (outcome === 'healthy' && response.statusCode < 300 && protocol === 'openai-chat-completions') {
+        const body = parseJsonObject(response.body);
+        const choice = Array.isArray(body?.choices) ? body.choices[0] : undefined;
+        if ((body && responseSaysItFailed(body, protocol)) || choice?.finish_reason === 'error'
+          || (choice?.error && responseSaysItFailed(choice, protocol))) {
+          outcome = 'unhealthy';
+        }
+      }
       reason = reasonForStatus(response.statusCode);
       // Classified on the body itself, not the 200-byte summary: a billing code can follow a long message.
       if (outcome !== 'healthy') errorText = decodeBody(response.body, 16_384);

@@ -187,6 +187,27 @@ describe('ModelHealthChecker', () => {
     ]);
   });
 
+  it.each([
+    { error: { message: 'model unavailable' } },
+    { choices: [{ error: { message: 'generation failed' } }] },
+    { choices: [{ finish_reason: 'error' }] },
+  ])('does not recover a failing service on an HTTP 200 probe reporting %j', async (error) => {
+    const replies = [
+      jsonResponse('1', 503),
+      jsonResponse('2', 200, error),
+      jsonResponse('3', 200, { error: null, choices: [{ message: { content: null }, finish_reason: 'length' }] }),
+    ];
+    const provider = makeProvider({ services: ['model-a'], onRequest: async () => replies.shift()! });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1, intervalMs: 1 });
+
+    await checker.runSweep();
+    expect(statusOf(provider, 'model-a')).toBe('failing');
+    await checker.runSweep();
+    expect(checker.getSnapshot()[0]).toMatchObject({ status: 'failing', consecutiveFailures: 2 });
+    await checker.runSweep();
+    expect(statusOf(provider, 'model-a')).toBe('healthy');
+  });
+
   it('keeps probing a failing service and recovers it', async () => {
     const provider = makeProvider({
       onRequest: statusSequence({ 'model-a': [502, 502, 200] }),
