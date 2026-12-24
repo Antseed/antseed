@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Node and CLI seller health: a service marked failing because its upstream account ran out of credit recovers once the account check shows credit again, even when the model check can only say `unknown` for it (for example a private Runware model missing from the public model list). That includes a service buyer requests failed with out-of-credit answers, once the account check reads a balance. A model failure the checks confirmed (also when the account ran out of credit afterwards), or one a buyer request caused for another reason, still needs its own success to clear. A short account outage below the failure threshold is forgiven the same way, so separate outages no longer add up to a failing status, alone or together with a model failure.
+
 ## 2026-12-24 — CLI 0.1.288, Node 0.2.210
 
 ### Packages
