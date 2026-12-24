@@ -6,10 +6,10 @@ import {
   findUnannouncedRequestParameters,
   hasToolResultImage,
   parseRequiredParametersHeader,
-  requestHasToolResultImage,
   resolvePeerRoutePlan,
   routeSupportsToolResultImages,
 } from './routing.js'
+import { extractRequestBodyFields } from './service-api-adapter.js'
 
 const encode = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value))
 
@@ -178,43 +178,33 @@ test('skips unparseable bodies and requests without a resolved service or protoc
 })
 
 test('detects images in tool results for Anthropic Messages and OpenAI Responses only', () => {
-  const mk = (path: string, body: unknown) => ({
-    requestId: 'req-img',
-    method: 'POST',
-    path,
-    headers: { 'content-type': 'application/json' },
-    body: encode(body),
-  })
-  assert.equal(requestHasToolResultImage(mk('/v1/messages', {
+  assert.equal(hasToolResultImage({
     model: 'example-model',
     messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [
       { type: 'text', text: 'ok' },
       { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
     ] }] }],
-  })), true)
-  assert.equal(requestHasToolResultImage(mk('/v1/messages', {
+  }), true)
+  assert.equal(hasToolResultImage({
     model: 'example-model',
     messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'text only' }] }],
-  })), false)
-  assert.equal(requestHasToolResultImage(mk('/v1/responses', {
+  }), false)
+  assert.equal(hasToolResultImage({
     model: 'example-model',
     input: [{ type: 'function_call_output', call_id: 'c1', output: [
       { type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' },
     ] }],
-  })), true)
+  }), true)
   // Chat Completions tool messages are normalized to text-only by the adapter and must not trigger image preference.
-  assert.equal(requestHasToolResultImage(mk('/v1/chat/completions', {
+  assert.equal(hasToolResultImage({
     model: 'example-model',
     messages: [{ role: 'tool', tool_call_id: 'c1', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }],
-  })), false)
-  assert.equal(hasToolResultImage(null), false)
-  assert.equal(requestHasToolResultImage({
-    requestId: 'req-bad',
-    method: 'POST',
-    path: '/v1/messages',
-    headers: { 'content-type': 'application/json' },
-    body: new TextEncoder().encode('{not-json'),
   }), false)
+  assert.equal(hasToolResultImage(null), false)
+  assert.equal(hasToolResultImage(extractRequestBodyFields(
+    { 'content-type': 'application/json' },
+    new TextEncoder().encode('{not-json'),
+  )), false)
 })
 
 test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers and protocols without dropping fallbacks', () => {
@@ -291,5 +281,31 @@ test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers and p
     preferToolResultImages: true,
   })
   assert.equal(fallback?.provider, 'cheap-text')
+
+  // Multiple image offers with an eligibility predicate: skips an over-cap cheapest image offer
+  // and picks the next eligible image offer rather than falling back to text-only.
+  const tieredVisionPeer = makePeer({
+    providers: ['overcap-vision', 'eligible-vision', 'cheap-text'],
+    providerPricing: {
+      'overcap-vision': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 6 }, services: { 'example-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 6 } } },
+      'eligible-vision': { defaults: { inputUsdPerMillion: 4, outputUsdPerMillion: 4 }, services: { 'example-model': { inputUsdPerMillion: 4, outputUsdPerMillion: 4 } } },
+      'cheap-text': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'example-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } },
+    },
+    providerServiceApiProtocols: {
+      'overcap-vision': { services: { 'example-model': ['openai-responses'] } },
+      'eligible-vision': { services: { 'example-model': ['openai-responses'] } },
+      'cheap-text': { services: { 'example-model': ['openai-responses'] } },
+    },
+    providerServiceCapabilities: {
+      'overcap-vision': { services: { 'example-model': { inputs: ['text', 'image'] } } },
+      'eligible-vision': { services: { 'example-model': { inputs: ['text', 'image'] } } },
+      'cheap-text': { services: { 'example-model': { inputs: ['text'] } } },
+    },
+  })
+  const eligibleVision = resolvePeerRoutePlan(tieredVisionPeer, 'anthropic-messages', 'example-model', null, {
+    preferToolResultImages: true,
+    isOfferEligible: (_plan, offer) => (offer.outputUsdPerMillion ?? Infinity) <= 5,
+  })
+  assert.equal(eligibleVision?.provider, 'eligible-vision')
 })
 

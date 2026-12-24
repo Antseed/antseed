@@ -13,6 +13,7 @@ import {
   type ServiceHealth,
 } from '@antseed/node'
 import { canonicalModelKey } from '@antseed/node/model-identity'
+import { asJsonObject } from '@antseed/provider-core'
 import {
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
@@ -100,6 +101,20 @@ export interface RoutePlanOptions {
   requiredParameters?: readonly string[]
   /** Soft preference for routes that can carry an image inside a tool result (Responses or Messages with `image` input). */
   preferToolResultImages?: boolean
+  /** Optional hard-eligibility predicate checked before free-first, image preference, and price tie-breaking. */
+  isOfferEligible?: (plan: PeerProtocolRoutePlan, offer: NetworkServiceOffer) => boolean
+}
+
+/** Whether an offer's announced `capabilities.inputs` includes `image`. */
+export function announcesImageInput(inputs: unknown): boolean {
+  return Array.isArray(inputs) && inputs.some(
+    (input: unknown) => typeof input === 'string' && input.trim().toLowerCase() === 'image',
+  )
+}
+
+/** Whether a target API protocol carries images inside tool results. */
+export function protocolCarriesToolResultImages(protocol: ServiceApiProtocol | null | undefined): boolean {
+  return protocol === 'openai-responses' || protocol === 'anthropic-messages'
 }
 
 /**
@@ -111,39 +126,33 @@ export function routeSupportsToolResultImages(
   inputs: unknown,
   targetProtocol: ServiceApiProtocol | null | undefined,
 ): boolean {
-  if (targetProtocol && targetProtocol !== 'openai-responses' && targetProtocol !== 'anthropic-messages') {
+  if (targetProtocol && !protocolCarriesToolResultImages(targetProtocol)) {
     return false
   }
-  return Array.isArray(inputs) && inputs.some(
-    (input: unknown) => typeof input === 'string' && input.trim().toLowerCase() === 'image',
-  )
+  return announcesImageInput(inputs)
 }
 
 function isAnthropicImageBlock(part: unknown): boolean {
-  if (!part || typeof part !== 'object' || Array.isArray(part)) return false
-  const block = part as Record<string, unknown>
-  if (block['type'] !== 'image') return false
-  const source = block['source']
-  if (!source || typeof source !== 'object' || Array.isArray(source)) return false
-  const src = source as Record<string, unknown>
+  const block = asJsonObject(part)
+  if (block?.['type'] !== 'image') return false
+  const src = asJsonObject(block['source'])
+  if (!src) return false
   if (src['type'] === 'base64') return typeof src['media_type'] === 'string' && typeof src['data'] === 'string' && src['data'].length > 0
   if (src['type'] === 'url') return typeof src['url'] === 'string' && src['url'].length > 0
   return false
 }
 
 function isOpenAIImagePart(part: unknown): boolean {
-  if (!part || typeof part !== 'object' || Array.isArray(part)) return false
-  const block = part as Record<string, unknown>
+  const block = asJsonObject(part)
+  if (!block) return false
   if (block['type'] === 'input_image') {
     return typeof block['image_url'] === 'string' && block['image_url'].length > 0
   }
   if (block['type'] === 'image_url') {
     const img = block['image_url']
     if (typeof img === 'string') return img.length > 0
-    if (img && typeof img === 'object' && !Array.isArray(img)) {
-      const url = (img as Record<string, unknown>)['url']
-      return typeof url === 'string' && url.length > 0
-    }
+    const imgObj = asJsonObject(img)
+    return typeof imgObj?.['url'] === 'string' && imgObj['url'].length > 0
   }
   return isAnthropicImageBlock(part)
 }
@@ -164,13 +173,11 @@ export function hasToolResultImage(fields: Record<string, unknown> | null): bool
   const messages = fields['messages']
   if (Array.isArray(messages)) {
     for (const rawMsg of messages) {
-      if (!rawMsg || typeof rawMsg !== 'object' || Array.isArray(rawMsg)) continue
-      const msg = rawMsg as Record<string, unknown>
-      if (msg['role'] === 'user' && Array.isArray(msg['content'])) {
+      const msg = asJsonObject(rawMsg)
+      if (msg?.['role'] === 'user' && Array.isArray(msg['content'])) {
         for (const rawBlock of msg['content']) {
-          if (!rawBlock || typeof rawBlock !== 'object' || Array.isArray(rawBlock)) continue
-          const block = rawBlock as Record<string, unknown>
-          if (block['type'] === 'tool_result' && hasImagePart(block['content'], isAnthropicImageBlock)) {
+          const block = asJsonObject(rawBlock)
+          if (block?.['type'] === 'tool_result' && hasImagePart(block['content'], isAnthropicImageBlock)) {
             return true
           }
         }
@@ -181,19 +188,14 @@ export function hasToolResultImage(fields: Record<string, unknown> | null): bool
   const input = fields['input']
   if (Array.isArray(input)) {
     for (const rawItem of input) {
-      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue
-      const item = rawItem as Record<string, unknown>
-      if (item['type'] === 'function_call_output' && hasImagePart(item['output'], isOpenAIImagePart)) {
+      const item = asJsonObject(rawItem)
+      if (item?.['type'] === 'function_call_output' && hasImagePart(item['output'], isOpenAIImagePart)) {
         return true
       }
     }
   }
 
   return false
-}
-
-export function requestHasToolResultImage(request: SerializedHttpRequest): boolean {
-  return hasToolResultImage(extractRequestBodyFields(request.headers, request.body))
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -534,6 +536,7 @@ function selectAdvertisedServiceByProtocol(
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
   preferToolResultImages: boolean,
+  isOfferEligible?: (plan: PeerProtocolRoutePlan, offer: NetworkServiceOffer) => boolean,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -566,12 +569,10 @@ function selectAdvertisedServiceByProtocol(
       if (
         preferToolResultImages
         && selection.requiresTransform
-        && !routeSupportsToolResultImages(offer.capabilities?.inputs, selection.targetProtocol)
-        && routeSupportsToolResultImages(offer.capabilities?.inputs, null)
+        && announcesImageInput(offer.capabilities?.inputs)
+        && !protocolCarriesToolResultImages(selection.targetProtocol)
       ) {
-        const imagePreservingProtocols = supportedProtocols.filter(
-          (protocol) => protocol === 'openai-responses' || protocol === 'anthropic-messages',
-        )
+        const imagePreservingProtocols = supportedProtocols.filter(protocolCarriesToolResultImages)
         const imageSelection = selectTargetProtocolForRequest(requestProtocol, imagePreservingProtocols)
         if (imageSelection && imageSelection.targetProtocol !== selection.targetProtocol) {
           compatible.push({
@@ -596,6 +597,13 @@ function selectAdvertisedServiceByProtocol(
       (candidate) => findMissingRouteParameters(peer, candidate.plan, candidate.offer.serviceId, requiredParameters).length === 0,
     )
     if (capable.length > 0) pool = capable
+  }
+  if (isOfferEligible) {
+    // Filter through hard buyer/gateway eligibility before free-first, image
+    // preference, and price tie-breaking so an over-cap offer never hides an
+    // eligible image or text-only offer on the same seller.
+    const eligible = pool.filter((candidate) => isOfferEligible(candidate.plan, candidate.offer))
+    if (eligible.length > 0) pool = eligible
   }
   if (preferFreeRoutes) {
     // Filter out paid offers before ranking so a paid provider or alias on the
@@ -628,7 +636,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], preferToolResultImages = false } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], preferToolResultImages = false, isOfferEligible } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -663,8 +671,12 @@ export function resolvePeerRoutePlan(
           const capable = requiredParameters.length > 0
             ? offers.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length === 0)
             : offers
-          const activePool = capable.length > 0 ? capable : offers
-          const isCapable = capable.length > 0
+          const basePool = capable.length > 0 ? capable : offers
+          const eligibleOffers = isOfferEligible
+            ? basePool.filter((offer) => isOfferEligible({ provider, selection: null, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs }, offer))
+            : basePool
+          const activePool = eligibleOffers.length > 0 ? eligibleOffers : basePool
+          const isCapable = capable.length > 0 && eligibleOffers.length > 0
           const freeOffers = preferFreeRoutes ? activePool.filter((offer) => isOfferFreeByPrice(peer, offer)) : []
           const pricePool = freeOffers.length > 0 ? freeOffers : activePool
           const inputMatches = preferToolResultImages
@@ -699,6 +711,7 @@ export function resolvePeerRoutePlan(
         preferFreeRoutes,
         requiredParameters,
         preferToolResultImages,
+        isOfferEligible,
       )
       if (exactPlan) return exactPlan
     }
