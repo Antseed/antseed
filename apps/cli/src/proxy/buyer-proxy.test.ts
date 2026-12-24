@@ -10412,43 +10412,52 @@ test('a translated tool-result image reaches only a seller that announces image 
   }
 })
 
-function makeResponsesSeller(
-  seed: string,
-  opts: {
-    inputs?: Array<'text' | 'image'>
-    inputUsd: number
-    outputUsd: number
-    reputation?: number
-    protocols?: ('openai-responses' | 'openai-chat-completions')[]
-  },
-): PeerInfo {
-  const peer = makePeer(seed, ['openai'])
-  peer.reputationScore = opts.reputation ?? 80
-  peer.providerPricing = {
-    openai: {
-      defaults: { inputUsdPerMillion: opts.inputUsd, outputUsdPerMillion: opts.outputUsd },
-      services: { 'example-model': { inputUsdPerMillion: opts.inputUsd, outputUsdPerMillion: opts.outputUsd } },
-    },
-  }
-  peer.providerServiceApiProtocols = {
-    openai: { services: { 'example-model': opts.protocols ?? ['openai-responses'] } },
-  }
-  if (opts.inputs) {
-    peer.providerServiceCapabilities = {
-      openai: { services: { 'example-model': { inputs: opts.inputs } } },
+interface ToolImageOfferRow {
+  provider?: string
+  inputUsd: number
+  outputUsd: number
+  cachedInputUsd?: number
+  inputs?: Array<'text' | 'image'>
+  protocols?: ('openai-responses' | 'openai-chat-completions' | 'anthropic-messages')[]
+}
+
+function makeToolImageSeller(seed: string, offers: ToolImageOfferRow[], reputation = 80): PeerInfo {
+  const providers = offers.map((row) => row.provider ?? 'openai')
+  const peer = makePeer(seed, providers)
+  peer.reputationScore = reputation
+  peer.providerPricing = {}
+  peer.providerServiceApiProtocols = {}
+  const capabilities: NonNullable<PeerInfo['providerServiceCapabilities']> = {}
+  for (const row of offers) {
+    const provider = row.provider ?? 'openai'
+    const price = {
+      inputUsdPerMillion: row.inputUsd,
+      outputUsdPerMillion: row.outputUsd,
+      ...(row.cachedInputUsd !== undefined ? { cachedInputUsdPerMillion: row.cachedInputUsd } : {}),
+    }
+    peer.providerPricing[provider] = { defaults: price, services: { 'example-model': price } }
+    peer.providerServiceApiProtocols[provider] = {
+      services: { 'example-model': row.protocols ?? ['openai-responses'] },
+    }
+    if (row.inputs) {
+      capabilities[provider] = { services: { 'example-model': { inputs: row.inputs } } }
     }
   }
+  if (Object.keys(capabilities).length > 0) peer.providerServiceCapabilities = capabilities
   return peer
 }
 
 function makeToolImageProxy(
   peers: PeerInfo[],
-  options: { router?: ReturnType<typeof permissiveRouter> | Record<string, unknown>; preferFreePeers?: boolean } = {},
+  options: {
+    router?: ReturnType<typeof permissiveRouter> | Record<string, unknown>
+    preferFreePeers?: boolean
+    routingPreferences?: ModelRoutingPreferences
+  } = {},
 ) {
   const dispatches: Array<{ peerId: string; provider: string | undefined; path: string; body: string }> = []
-  const preferences = options.preferFreePeers
-    ? { ...priceAndTrustPreferences, preferFreePeers: true }
-    : undefined
+  const preferences = options.routingPreferences
+    ?? (options.preferFreePeers ? { ...priceAndTrustPreferences, preferFreePeers: true } : undefined)
   const proxy = makeBuyerProxyWithPeers(peers, peers, options.router ?? permissiveRouter(), undefined, preferences)
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     dispatches.push({
@@ -10470,8 +10479,8 @@ function makeToolImageProxy(
 }
 
 test('automatic routing prefers an image-capable seller over a cheaper text-only seller for a tool-result image', async () => {
-  const textOnly = makeResponsesSeller('a', { inputs: ['text'], inputUsd: 1, outputUsd: 2, reputation: 95 })
-  const imageCapable = makeResponsesSeller('b', { inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10, reputation: 70 })
+  const textOnly = makeToolImageSeller('a', [{ inputs: ['text'], inputUsd: 1, outputUsd: 2 }], 95)
+  const imageCapable = makeToolImageSeller('b', [{ inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10 }], 70)
   const { proxy, dispatches } = makeToolImageProxy([textOnly, imageCapable])
 
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))
@@ -10482,19 +10491,10 @@ test('automatic routing prefers an image-capable seller over a cheaper text-only
 })
 
 test('automatic routing prefers an image-capable offer over a cheaper text-only offer on the same seller for a tool-result image', async () => {
-  const dualOffer = makePeer('c', ['cheap', 'vision'])
-  dualOffer.providerPricing = {
-    cheap: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'example-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
-    vision: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 }, services: { 'example-model': { inputUsdPerMillion: 5, outputUsdPerMillion: 10 } } },
-  }
-  dualOffer.providerServiceApiProtocols = {
-    cheap: { services: { 'example-model': ['openai-responses'] } },
-    vision: { services: { 'example-model': ['openai-responses'] } },
-  }
-  dualOffer.providerServiceCapabilities = {
-    cheap: { services: { 'example-model': { inputs: ['text'] } } },
-    vision: { services: { 'example-model': { inputs: ['text', 'image'] } } },
-  }
+  const dualOffer = makeToolImageSeller('c', [
+    { provider: 'cheap', inputUsd: 1, outputUsd: 2, inputs: ['text'] },
+    { provider: 'vision', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] },
+  ])
   const { proxy, dispatches } = makeToolImageProxy([dualOffer])
 
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))
@@ -10504,12 +10504,12 @@ test('automatic routing prefers an image-capable offer over a cheaper text-only 
 })
 
 test('automatic routing selects Responses over Chat Completions on a multi-protocol offer for a tool-result image', async () => {
-  const multiProto = makeResponsesSeller('m', {
+  const multiProto = makeToolImageSeller('1', [{
     inputs: ['text', 'image'],
     inputUsd: 2,
     outputUsd: 4,
     protocols: ['openai-chat-completions', 'openai-responses'],
-  })
+  }])
   const { proxy, dispatches } = makeToolImageProxy([multiProto])
 
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))
@@ -10520,19 +10520,10 @@ test('automatic routing selects Responses over Chat Completions on a multi-proto
 })
 
 test('automatic routing falls back to the policy-allowed text-only offer when the image offer exceeds the price cap for a tool-result image', async () => {
-  const cappedSeller = makePeer('c', ['cheap', 'pricey-vision'])
-  cappedSeller.providerPricing = {
-    cheap: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 4 }, services: { 'example-model': { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } } },
-    'pricey-vision': { defaults: { inputUsdPerMillion: 25, outputUsdPerMillion: 50 }, services: { 'example-model': { inputUsdPerMillion: 25, outputUsdPerMillion: 50 } } },
-  }
-  cappedSeller.providerServiceApiProtocols = {
-    cheap: { services: { 'example-model': ['openai-responses'] } },
-    'pricey-vision': { services: { 'example-model': ['openai-responses'] } },
-  }
-  cappedSeller.providerServiceCapabilities = {
-    cheap: { services: { 'example-model': { inputs: ['text'] } } },
-    'pricey-vision': { services: { 'example-model': { inputs: ['text', 'image'] } } },
-  }
+  const cappedSeller = makeToolImageSeller('c', [
+    { provider: 'cheap', inputUsd: 2, outputUsd: 4, inputs: ['text'] },
+    { provider: 'pricey-vision', inputUsd: 25, outputUsd: 50, inputs: ['text', 'image'] },
+  ])
   const cappedRouter = {
     allowsPeerForPolicy: (request: SerializedHttpRequest, peer: PeerInfo) => {
       const provider = request.headers['x-antseed-provider'] ?? ''
@@ -10552,22 +10543,11 @@ test('automatic routing falls back to the policy-allowed text-only offer when th
 })
 
 test('automatic routing checks every eligible image offer on the same seller before falling back to text for a tool-result image', async () => {
-  const seller = makePeer('e', ['overcap-vision', 'eligible-vision', 'cheap-text'])
-  seller.providerPricing = {
-    'overcap-vision': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 6 }, services: { 'example-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 6 } } },
-    'eligible-vision': { defaults: { inputUsdPerMillion: 4, outputUsdPerMillion: 4 }, services: { 'example-model': { inputUsdPerMillion: 4, outputUsdPerMillion: 4 } } },
-    'cheap-text': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'example-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } },
-  }
-  seller.providerServiceApiProtocols = {
-    'overcap-vision': { services: { 'example-model': ['openai-responses'] } },
-    'eligible-vision': { services: { 'example-model': ['openai-responses'] } },
-    'cheap-text': { services: { 'example-model': ['openai-responses'] } },
-  }
-  seller.providerServiceCapabilities = {
-    'overcap-vision': { services: { 'example-model': { inputs: ['text', 'image'] } } },
-    'eligible-vision': { services: { 'example-model': { inputs: ['text', 'image'] } } },
-    'cheap-text': { services: { 'example-model': { inputs: ['text'] } } },
-  }
+  const seller = makeToolImageSeller('e', [
+    { provider: 'overcap-vision', inputUsd: 1, outputUsd: 6, inputs: ['text', 'image'] },
+    { provider: 'eligible-vision', inputUsd: 4, outputUsd: 4, inputs: ['text', 'image'] },
+    { provider: 'cheap-text', inputUsd: 1, outputUsd: 1, inputs: ['text'] },
+  ])
   const outputCappedRouter = {
     allowsPeerForPolicy: (request: SerializedHttpRequest, peer: PeerInfo) => {
       const provider = request.headers['x-antseed-provider'] ?? ''
@@ -10585,8 +10565,82 @@ test('automatic routing checks every eligible image offer on the same seller bef
   assert.ok(dispatches[0]!.body.includes('aW1hZ2U='), 'second eligible image offer must preserve the tool-result image')
 })
 
+test('automatic routing applies the buyer effective trust floor before discarding a cached text sibling for a tool-result image', async () => {
+  // Seller A lists cached-input pricing so uncached paid offers on Seller B have their effective trust halved (80 -> 40 < 60).
+  const cachedPeer = makeToolImageSeller('a', [{ inputUsd: 10, outputUsd: 20, cachedInputUsd: 5, inputs: ['text'] }], 80)
+  const mixedPeer = makeToolImageSeller('b', [
+    { provider: 'cached-text', inputUsd: 1, outputUsd: 2, cachedInputUsd: 0.5, inputs: ['text'] },
+    { provider: 'uncached-vision', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] },
+  ], 80)
+  const { proxy, dispatches } = makeToolImageProxy([cachedPeer, mixedPeer], {
+    routingPreferences: { ...priceAndTrustPreferences, minTrustScore: 60 },
+  })
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(dispatches.length, 1)
+  // mixedPeer recovers its cheaper cached-text offer (trust 80) instead of being dropped at trust 40.
+  assert.equal(dispatches[0]!.peerId, mixedPeer.peerId)
+  assert.equal(dispatches[0]!.provider, 'cached-text')
+})
+
+test('automatic routing recovers a cached image sibling when the cheaper uncached image offer fails the buyer trust floor for a tool-result image', async () => {
+  const cachedPeer = makeToolImageSeller('a', [{ inputUsd: 1, outputUsd: 2, cachedInputUsd: 0.5, inputs: ['text'] }], 80)
+  const tieredPeer = makeToolImageSeller('b', [
+    { provider: 'uncached-vision', inputUsd: 2, outputUsd: 4, inputs: ['text', 'image'] },
+    { provider: 'cached-vision', inputUsd: 4, outputUsd: 6, cachedInputUsd: 2, inputs: ['text', 'image'] },
+    { provider: 'cached-text', inputUsd: 1, outputUsd: 1, cachedInputUsd: 0.5, inputs: ['text'] },
+  ], 80)
+  const { proxy, dispatches } = makeToolImageProxy([cachedPeer, tieredPeer], {
+    routingPreferences: { ...priceAndTrustPreferences, minTrustScore: 60 },
+  })
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(dispatches.length, 1)
+  assert.equal(dispatches[0]!.peerId, tieredPeer.peerId)
+  assert.equal(dispatches[0]!.provider, 'cached-vision')
+  assert.ok(dispatches[0]!.body.includes('aW1hZ2U='), 'trust-eligible cached image sibling must preserve the tool-result image')
+})
+
+test('automatic routing falls back to a ready sibling provider when the image provider is in rate-limit backoff for a tool-result image', async () => {
+  const seller = makeToolImageSeller('2', [
+    { provider: 'cheap-text', inputUsd: 1, outputUsd: 2, inputs: ['text'] },
+    { provider: 'vision', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] },
+  ])
+  const { proxy, dispatches } = makeToolImageProxy([seller])
+  const okSend = (proxy as any)._node.sendRequest
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    if (request.headers['x-antseed-provider'] === 'vision') {
+      dispatches.push({
+        peerId: peer.peerId,
+        provider: request.headers['x-antseed-provider'],
+        path: request.path,
+        body: Buffer.from(request.body).toString('utf8'),
+      })
+      return {
+        requestId: request.requestId,
+        statusCode: 429,
+        headers: { 'content-type': 'application/json', 'retry-after': '60' },
+        body: new TextEncoder().encode(JSON.stringify({ error: { message: 'rate limited' } })),
+      }
+    }
+    return okSend(peer, request)
+  }
+
+  // First request hits `vision` and marks it in long rate-limit backoff.
+  const first = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))
+  assert.equal(first.statusCode, 429)
+  assert.equal(dispatches[0]!.provider, 'vision')
+
+  // Next request skips the marked `vision` provider and succeeds via ready `cheap-text`.
+  const second = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))
+  assert.equal(second.statusCode, 200, second.body)
+  assert.equal(dispatches[1]!.provider, 'cheap-text')
+})
+
 test('automatic routing falls back to text-only offers alone for a tool-result image', async () => {
-  const textOnly = makeResponsesSeller('a', { inputs: ['text'], inputUsd: 1, outputUsd: 2, reputation: 95 })
+  const textOnly = makeToolImageSeller('a', [{ inputs: ['text'], inputUsd: 1, outputUsd: 2 }], 95)
   const { proxy, dispatches } = makeToolImageProxy([textOnly])
 
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))
@@ -10598,8 +10652,8 @@ test('automatic routing falls back to text-only offers alone for a tool-result i
 })
 
 test('pinned text-only seller stays the caller choice for a tool-result image', async () => {
-  const textOnly = makeResponsesSeller('a', { inputs: ['text'], inputUsd: 1, outputUsd: 2, reputation: 95 })
-  const imageCapable = makeResponsesSeller('b', { inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10, reputation: 70 })
+  const textOnly = makeToolImageSeller('a', [{ inputs: ['text'], inputUsd: 1, outputUsd: 2 }], 95)
+  const imageCapable = makeToolImageSeller('b', [{ inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10 }], 70)
   const { proxy, dispatches } = makeToolImageProxy([textOnly, imageCapable])
 
   const res = await invokeProxy(proxy, makeProxyRequest({
@@ -10614,8 +10668,8 @@ test('pinned text-only seller stays the caller choice for a tool-result image', 
 })
 
 test('mid-conversation stateless tool-result image switches from a text-only seller to an image-capable seller', async () => {
-  const textOnly = makeResponsesSeller('a', { inputs: ['text'], inputUsd: 1, outputUsd: 2, reputation: 95 })
-  const imageCapable = makeResponsesSeller('b', { inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10, reputation: 70 })
+  const textOnly = makeToolImageSeller('a', [{ inputs: ['text'], inputUsd: 1, outputUsd: 2 }], 95)
+  const imageCapable = makeToolImageSeller('b', [{ inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10 }], 70)
   const { proxy, dispatches } = makeToolImageProxy([textOnly, imageCapable])
   const convHeaders = { 'x-session-id': 'conv-tool-img-stateless' }
 
@@ -10639,8 +10693,8 @@ test('mid-conversation stateless tool-result image switches from a text-only sel
 
 test('stored Responses continuation with previous_response_id stays on its owning seller even with a tool-result image', async () => {
   // Seller A does not advertise `inputs`, yet owns `resp_1` from turn 1.
-  const owner = makeResponsesSeller('a', { inputUsd: 1, outputUsd: 2, reputation: 95 })
-  const otherVision = makeResponsesSeller('b', { inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10, reputation: 70 })
+  const owner = makeToolImageSeller('a', [{ inputUsd: 1, outputUsd: 2 }], 95)
+  const otherVision = makeToolImageSeller('b', [{ inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10 }], 70)
   const { proxy, dispatches } = makeToolImageProxy([owner, otherVision])
   const convHeaders = { 'x-session-id': 'conv-responses-stateful' }
 
@@ -10674,19 +10728,10 @@ test('stored Responses continuation with previous_response_id stays on its ownin
 })
 
 test('stored Responses continuation with previous_response_id stays on its owning provider and protocol on the same seller even with a tool-result image', async () => {
-  const seller = makePeer('f', ['openai-resp', 'anthropic-vision'])
-  seller.providerPricing = {
-    'openai-resp': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'example-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
-    'anthropic-vision': { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 }, services: { 'example-model': { inputUsdPerMillion: 5, outputUsdPerMillion: 10 } } },
-  }
-  seller.providerServiceApiProtocols = {
-    'openai-resp': { services: { 'example-model': ['openai-responses'] } },
-    'anthropic-vision': { services: { 'example-model': ['anthropic-messages'] } },
-  }
-  seller.providerServiceCapabilities = {
-    'openai-resp': { services: { 'example-model': { inputs: ['text'] } } },
-    'anthropic-vision': { services: { 'example-model': { inputs: ['text', 'image'] } } },
-  }
+  const seller = makeToolImageSeller('f', [
+    { provider: 'openai-resp', inputUsd: 1, outputUsd: 2, inputs: ['text'], protocols: ['openai-responses'] },
+    { provider: 'anthropic-vision', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'], protocols: ['anthropic-messages'] },
+  ])
   const { proxy, dispatches } = makeToolImageProxy([seller])
   const convHeaders = { 'x-session-id': 'conv-responses-same-seller' }
 
@@ -10721,9 +10766,81 @@ test('stored Responses continuation with previous_response_id stays on its ownin
   assert.ok(dispatches[1]!.body.includes('resp_1'))
 })
 
+test('stored Responses continuation stays on a pricier owning image provider after an image turn for a tool-result image', async () => {
+  const seller = makeToolImageSeller('3', [
+    { provider: 'cheap-resp', inputUsd: 1, outputUsd: 2, inputs: ['text'] },
+    { provider: 'vision-resp', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] },
+  ])
+  const { proxy, dispatches } = makeToolImageProxy([seller])
+  const convHeaders = { 'x-session-id': 'conv-responses-vision-owner' }
+
+  // Turn 1 carries a tool-result image and creates resp_1 on `vision-resp`.
+  const turn1 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: convHeaders,
+    body: {
+      model: 'example-model',
+      input: [{
+        type: 'function_call_output',
+        call_id: 'c1',
+        output: [{ type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' }],
+      }],
+    },
+  }))
+  assert.equal(turn1.statusCode, 200, turn1.body)
+  assert.equal(dispatches[0]!.provider, 'vision-resp')
+
+  // Turn 2 continues resp_1 without an image; it must stay on `vision-resp`, not switch to `cheap-resp`.
+  const turn2 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: convHeaders,
+    body: { model: 'example-model', previous_response_id: 'resp_1', input: 'what did you see?' },
+  }))
+  assert.equal(turn2.statusCode, 200, turn2.body)
+  assert.equal(dispatches[1]!.provider, 'vision-resp')
+  assert.equal(dispatches[1]!.path, '/v1/responses')
+  assert.ok(dispatches[1]!.body.includes('resp_1'))
+})
+
+test('stored Responses conversation (string or object form) stays on its owning provider when a tool-result image appears', async () => {
+  for (const conversation of ['conv_str_1', { id: 'conv_obj_1' }] as const) {
+    const seller = makeToolImageSeller('4', [
+      { provider: 'cheap-resp', inputUsd: 1, outputUsd: 2, inputs: ['text'] },
+      { provider: 'vision-resp', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] },
+    ])
+    const { proxy, dispatches } = makeToolImageProxy([seller])
+
+    const turn1 = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses',
+      body: { model: 'example-model', conversation, input: 'start conversation' },
+    }))
+    assert.equal(turn1.statusCode, 200, turn1.body)
+    assert.equal(dispatches[0]!.provider, 'cheap-resp')
+
+    const turn2 = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses',
+      body: {
+        model: 'example-model',
+        conversation,
+        input: [{
+          type: 'function_call_output',
+          call_id: 'c1',
+          output: [
+            { type: 'input_text', text: 'Captured.' },
+            { type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' },
+          ],
+        }],
+      },
+    }))
+    assert.equal(turn2.statusCode, 200, turn2.body)
+    assert.equal(dispatches[1]!.provider, 'cheap-resp')
+    assert.equal(dispatches[1]!.path, '/v1/responses')
+  }
+})
+
 test('preferFreePeers keeps a ready free text-only seller ahead of a paid image-capable seller for a tool-result image', async () => {
-  const freeText = makeResponsesSeller('a', { inputs: ['text'], inputUsd: 0, outputUsd: 0, reputation: 70 })
-  const paidVision = makeResponsesSeller('b', { inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10, reputation: 95 })
+  const freeText = makeToolImageSeller('a', [{ inputs: ['text'], inputUsd: 0, outputUsd: 0 }], 70)
+  const paidVision = makeToolImageSeller('b', [{ inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10 }], 95)
   const { proxy, dispatches } = makeToolImageProxy([freeText, paidVision], { preferFreePeers: true })
 
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))
@@ -10733,20 +10850,10 @@ test('preferFreePeers keeps a ready free text-only seller ahead of a paid image-
 })
 
 test('preferFreePeers keeps a free text-only offer ahead of a paid image-capable offer on the same seller for a tool-result image', async () => {
-  const seller = makePeer('9', ['free-text', 'paid-vision'])
-  seller.reputationScore = 80
-  seller.providerPricing = {
-    'free-text': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'example-model': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
-    'paid-vision': { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 }, services: { 'example-model': { inputUsdPerMillion: 5, outputUsdPerMillion: 10 } } },
-  }
-  seller.providerServiceApiProtocols = {
-    'free-text': { services: { 'example-model': ['openai-responses'] } },
-    'paid-vision': { services: { 'example-model': ['openai-responses'] } },
-  }
-  seller.providerServiceCapabilities = {
-    'free-text': { services: { 'example-model': { inputs: ['text'] } } },
-    'paid-vision': { services: { 'example-model': { inputs: ['text', 'image'] } } },
-  }
+  const seller = makeToolImageSeller('9', [
+    { provider: 'free-text', inputUsd: 0, outputUsd: 0, inputs: ['text'] },
+    { provider: 'paid-vision', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] },
+  ])
   const { proxy, dispatches } = makeToolImageProxy([seller], { preferFreePeers: true })
 
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))
@@ -10756,8 +10863,8 @@ test('preferFreePeers keeps a free text-only offer ahead of a paid image-capable
 })
 
 test('explicit policy sort: price keeps cheaper text-only sellers and offers ahead of dearer image-capable ones for a tool-result image', () => {
-  const cheapText = makeResponsesSeller('a', { inputs: ['text'], inputUsd: 1, outputUsd: 2, reputation: 80 })
-  const priceyVision = makeResponsesSeller('b', { inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10, reputation: 95 })
+  const cheapText = makeToolImageSeller('a', [{ inputs: ['text'], inputUsd: 1, outputUsd: 2 }], 80)
+  const priceyVision = makeToolImageSeller('b', [{ inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10 }], 95)
   const proxy = makeBuyerProxyWithPeers([cheapText, priceyVision], [cheapText, priceyVision], permissiveRouter(), undefined, priceAndTrustPreferences)
   const request: SerializedHttpRequest = {
     requestId: 'req-price-sort',
@@ -10783,20 +10890,10 @@ test('explicit policy sort: price keeps cheaper text-only sellers and offers ahe
   assert.equal(planned.candidates[0]?.peerId, cheapText.peerId)
 
   // Also verify single-seller offer selection under explicit `sort: 'price'`.
-  const dualOffer = makePeer('8', ['cheap-text', 'pricey-vision'])
-  dualOffer.reputationScore = 80
-  dualOffer.providerPricing = {
-    'cheap-text': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'example-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
-    'pricey-vision': { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 }, services: { 'example-model': { inputUsdPerMillion: 5, outputUsdPerMillion: 10 } } },
-  }
-  dualOffer.providerServiceApiProtocols = {
-    'cheap-text': { services: { 'example-model': ['openai-responses'] } },
-    'pricey-vision': { services: { 'example-model': ['openai-responses'] } },
-  }
-  dualOffer.providerServiceCapabilities = {
-    'cheap-text': { services: { 'example-model': { inputs: ['text'] } } },
-    'pricey-vision': { services: { 'example-model': { inputs: ['text', 'image'] } } },
-  }
+  const dualOffer = makeToolImageSeller('8', [
+    { provider: 'cheap-text', inputUsd: 1, outputUsd: 2, inputs: ['text'] },
+    { provider: 'pricey-vision', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] },
+  ])
   const singleSellerPlans = new Map()
   const singlePlanned = proxy['_planModelRoutes']({
     modelPeers: [dualOffer],
@@ -10817,14 +10914,13 @@ test('explicit policy sort: price keeps cheaper text-only sellers and offers ahe
 })
 
 test('cheaper Chat Completions vision seller does not beat a Responses vision seller for a tool-result image', async () => {
-  const chatVision = makeResponsesSeller('d', {
+  const chatVision = makeToolImageSeller('d', [{
     inputs: ['text', 'image'],
     inputUsd: 1,
     outputUsd: 2,
-    reputation: 95,
     protocols: ['openai-chat-completions'],
-  })
-  const responsesVision = makeResponsesSeller('b', { inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10, reputation: 70 })
+  }], 95)
+  const responsesVision = makeToolImageSeller('b', [{ inputs: ['text', 'image'], inputUsd: 5, outputUsd: 10 }], 70)
   const { proxy, dispatches } = makeToolImageProxy([chatVision, responsesVision])
 
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))

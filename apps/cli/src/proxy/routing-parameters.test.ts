@@ -2,8 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { PeerInfo } from '@antseed/node'
 import {
+  extractResponsesConversationId,
   findMissingRequiredParameters,
   findUnannouncedRequestParameters,
+  hasStoredResponsesContinuation,
   hasToolResultImage,
   parseRequiredParametersHeader,
   resolvePeerRoutePlan,
@@ -205,6 +207,17 @@ test('detects images in tool results for Anthropic Messages and OpenAI Responses
     { 'content-type': 'application/json' },
     new TextEncoder().encode('{not-json'),
   )), false)
+
+  // Stored Responses continuation detection covers previous_response_id and both forms of conversation.
+  assert.equal(hasStoredResponsesContinuation({ previous_response_id: 'resp_1' }), true)
+  assert.equal(hasStoredResponsesContinuation({ conversation: 'conv_1' }), true)
+  assert.equal(hasStoredResponsesContinuation({ conversation: { id: 'conv_2' } }), true)
+  assert.equal(extractResponsesConversationId({ conversation: 'conv_1' }), 'conv_1')
+  assert.equal(extractResponsesConversationId({ conversation: { id: 'conv_2' } }), 'conv_2')
+  assert.equal(extractResponsesConversationId({ conversation: { id: '  ' } }), null)
+  assert.equal(hasStoredResponsesContinuation({ conversation: { id: '' } }), false)
+  assert.equal(hasStoredResponsesContinuation({ model: 'example-model', input: 'hi' }), false)
+  assert.equal(hasStoredResponsesContinuation(null), false)
 })
 
 test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers and protocols without dropping fallbacks', () => {
@@ -307,5 +320,18 @@ test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers and p
     isOfferEligible: (_plan, offer) => (offer.outputUsdPerMillion ?? Infinity) <= 5,
   })
   assert.equal(eligibleVision?.provider, 'eligible-vision')
+
+  // Provider readiness predicate: a rate-limited image offer yields to a ready sibling offer,
+  // and preferredRoute preserves a stored continuation's owning provider over a cheaper sibling.
+  const readyFallback = resolvePeerRoutePlan(multiOfferPeer, 'anthropic-messages', 'example-model', null, {
+    preferToolResultImages: true,
+    isOfferReady: (plan) => plan.provider !== 'vision',
+  })
+  assert.equal(readyFallback?.provider, 'cheap-text')
+
+  const preservedOwner = resolvePeerRoutePlan(multiOfferPeer, 'openai-responses', 'example-model', null, {
+    preferredRoute: { provider: 'vision', targetProtocol: 'openai-responses' },
+  })
+  assert.equal(preservedOwner?.provider, 'vision')
 })
 
