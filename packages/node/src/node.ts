@@ -621,7 +621,7 @@ const SELLER_STOP_TOP_UP_WAIT_MS = 5_000;
 /**
  * How long a stop waits for the last free usage records. Transactions are sent
  * one after another, about two a second: this covers some 60 buyers whose
- * channel is open on-chain, or half as many when it must be opened first.
+ * channel is open on-chain, or some 25 when it must be opened first.
  */
 const SELLER_STOP_FREE_USAGE_WAIT_MS = 30_000;
 /**

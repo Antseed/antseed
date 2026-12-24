@@ -82,6 +82,12 @@ const RECORD_DEADLINE_MARGIN_MS = 60_000;
  * with less time left than this flushes its first record at once.
  */
 const OPEN_AND_RECORD_DEADLINE_MARGIN_MS = 5 * 60_000;
+/**
+ * How many sessions a flush of all works on at once. The wallet sends one transaction after
+ * another: with all at once, every open goes out before the first record, and a stop can run
+ * out of time with channels opened and nothing recorded.
+ */
+const FLUSH_ALL_CONCURRENCY = 12;
 
 function normalizeTokenCount(value: number): bigint {
   if (!Number.isFinite(value) || value <= 0) return 0n;
@@ -199,14 +205,16 @@ export class SellerFreeUsageManager {
       ...[...this._sessions.entries()].map(([buyerPeerId, session]) => ({ buyerPeerId, session })),
       ...this._closingSessions.values(),
     ];
-    await Promise.all(
-      sessions.map(async ({ buyerPeerId, session }) => {
+    for (const { session } of sessions) this._clearFlushTimer(session);
+    // The workers share one iterator, so each session is flushed once.
+    const queue = sessions.values();
+    await Promise.all(Array.from({ length: FLUSH_ALL_CONCURRENCY }, async () => {
+      for (const { buyerPeerId, session } of queue) {
         // One already running can predate the latest signature.
         await session.flushPromise;
-        this._clearFlushTimer(session);
-        return this._flushPendingRecord(buyerPeerId, session);
-      }),
-    );
+        await this._flushPendingRecord(buyerPeerId, session);
+      }
+    }));
   }
 
   reportUsageRequest(
