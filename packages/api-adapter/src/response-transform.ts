@@ -126,13 +126,34 @@ export function transformResponseWithOutcome(
  */
 const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller could not complete this request' } };
 
-export function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
+function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
   if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
   // A bare `{"code":...,"message":...}` sent in place of an answer.
   const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
     && !['choices', 'output', 'content'].some((field) => field in parsed);
   const { code, type, message } = frameErrorOf(parsed, null) ?? (flat ? parsed : {});
   return [code, type, message].some(isNonEmptyString);
+}
+
+// A finish reason alone signals failure but supplies no error text. Never include generated content.
+export function chatResponseFailure(body: Uint8Array): { code?: string; message?: string } | null {
+  const parsed = parseJsonObject(body);
+  if (!parsed) return null;
+
+  const protocol = 'openai-chat-completions';
+  let source = parsed;
+  if (!saysItFailed(parsed, protocol)) {
+    const choice: unknown = Array.isArray(parsed.choices) ? parsed.choices[0] : undefined;
+    if (!isRecord(choice)) return null;
+    if (!choice.error || !saysItFailed(choice, protocol)) return choice.finish_reason === 'error' ? {} : null;
+    source = choice;
+  }
+
+  const { code, message } = frameErrorOf(source, null) ?? source;
+  return {
+    code: isNonEmptyString(code) ? code : undefined,
+    message: isNonEmptyString(message) ? message : undefined,
+  };
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {

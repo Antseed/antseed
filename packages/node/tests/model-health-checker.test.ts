@@ -208,6 +208,58 @@ describe('ModelHealthChecker', () => {
     expect(statusOf(provider, 'model-a')).toBe('healthy');
   });
 
+  it('keeps 200 probe error text out of content-free health and account diagnostics', async () => {
+    vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', '1');
+    try {
+      const provider = makeProvider({
+        services: ['model-a'],
+        onRequest: async (req) => jsonResponse(req.requestId, 200, {
+          error: { code: 'insufficient_quota', message: 'private account details' },
+        }),
+      });
+      const onChange = vi.fn();
+      const onUpstreamAccount = vi.fn();
+      const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1, onChange, onUpstreamAccount });
+      await checker.runSweep();
+
+      const detail = 'HTTP 200: chat probe failed';
+      expect(checker.getSnapshot()[0]).toMatchObject({ lastDetail: detail, reason: 'out_of_credit' });
+      expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ status: 'failing', detail }));
+      expect(onUpstreamAccount).toHaveBeenCalledWith(expect.objectContaining({ status: 'out_of_credit', detail }));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    { finish_reason: 'error' },
+    { error: { message: 'generation failed' } },
+  ])('ignores billing phrases in partial output on a 200 chat failure %j', async (failure) => {
+    const provider = makeProvider({
+      services: ['model-a'],
+      onRequest: async (req) => jsonResponse(req.requestId, 200, {
+        choices: [{ ...failure, message: { content: 'extra usage' } }],
+      }),
+    });
+    const onUpstreamAccount = vi.fn();
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1, onUpstreamAccount });
+    await checker.runSweep();
+    expect(checker.getSnapshot()[0]).toMatchObject({ status: 'failing', reason: 'upstream_error' });
+    expect(onUpstreamAccount).not.toHaveBeenCalled();
+  });
+
+  it('recognizes a credit error in the first choice of a 200 chat probe', async () => {
+    const provider = makeProvider({
+      services: ['model-a'],
+      onRequest: async (req) => jsonResponse(req.requestId, 200, {
+        choices: [{ error: { message: 'Insufficient credits' }, finish_reason: 'error' }],
+      }),
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+    await checker.runSweep();
+    expect(checker.getSnapshot()[0]).toMatchObject({ status: 'failing', reason: 'out_of_credit' });
+  });
+
   it('keeps probing a failing service and recovers it', async () => {
     const provider = makeProvider({
       onRequest: statusSequence({ 'model-a': [502, 502, 200] }),
