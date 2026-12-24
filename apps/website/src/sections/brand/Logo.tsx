@@ -1,8 +1,8 @@
 import type {JSX} from 'react';
 import clsx from 'clsx';
 import {Section, ThemedImg} from '../../components';
-import {Bar, Files, Head, kit} from './Kit';
-import {logoFiles, logoSrc, type LogoKind} from './logos';
+import {Bar, CaptionText, Files, Head, kit} from './Kit';
+import {ANTS_TOKEN_ICON, logoFiles, logoSrc, type LogoKind} from './logos';
 import styles from './Logo.module.css';
 
 function Plate({kind, name, width, height}: {kind: LogoKind; name: string; width: number; height: number}): JSX.Element {
@@ -30,6 +30,13 @@ export default function Logo(): JSX.Element {
         <Plate kind="mark" name="Mark" width={61} height={61} />
       </div>
       <Bar note="Leave the height of the capitals clear all around. Never stretch it, recolour it or set it on a painting." />
+      <div className={kit.cap}>
+        <div className={styles.token}>
+          <img src={ANTS_TOKEN_ICON} alt="Green Antseed mark on black" width={48} height={48} loading="lazy" decoding="async" />
+          <CaptionText title="ANTS token icon" meta="2048 × 2048 px" />
+        </div>
+        <Files items={[{label: 'PNG', href: ANTS_TOKEN_ICON}]} />
+      </div>
     </Section>
   );
 }

@@ -319,6 +319,13 @@ export interface SellerCLIConfig {
   /** Close a buyer's connection after this long with no traffic and no paid channel open on it; 0 keeps idle connections. Default: 30 minutes. */
   inboundIdleTimeoutMs?: number;
   /**
+   * Keep metering records (requests, receipts and sessions, each naming the buyer) this many days:
+   * finished sessions older than that are deleted whole, shortly after start and once a day. A session the seller
+   * is serving, those of a buyer whose payment channel is not known to have ended, and those from
+   * before the local payment channel store are kept whatever their age. Unset: kept forever.
+   */
+  meteringRetentionDays?: number;
+  /**
    * Verifier SDK ids this seller advertises and runs provers for (first is the
    * default). Chosen in `antseed seller setup`; overridden at launch by
    * `--verifiers` or the ANTSEED_VERIFIER_SDKS env var.
@@ -393,6 +400,12 @@ export interface BuyerCLIConfig {
    * `video_download_busy` with Retry-After. Default: 6.
    */
   maxVideoDownloads?: number;
+  /**
+   * Largest finished video the buyer accepts and streams to clients, in bytes.
+   * Sent to sellers in `x-antseed-video-max-bytes` on retrieve; a finished video
+   * above either peer's limit returns 413 `video_too_large`. Default: 512 MiB.
+   */
+  maxVideoDownloadBytes?: number;
   /** Disable per-service attribution in buyer-signed metadata v2. */
   disableMetadataV2Services: boolean;
   /**

@@ -18,6 +18,8 @@ Antseed: one word, capital A only. Tagline: The Open Intelligence Network.
 
 Each has a PNG version with the same name, ending `.png`.
 
+For token listings, use [the ANTS icon](antseed-ants-token.png), a 2048 × 2048 PNG with the green mark on black.
+
 - Clear space: at least the height of the capitals.
 - Smallest size: logo 96 px wide, mark 16 px.
 - Never stretch, rotate, recolour or redraw it. No shadow or effect. Never set it on a painting.

@@ -4,11 +4,11 @@ import { seed } from '../mock/data'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, UNKNOWN_OPERATOR } from '../mock/operator'
 import { DEPOSITS_OPERATOR_ABI } from '../wallet/operator-abi'
 import {
-  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName,
+  authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected, selfWithdrawSweepNotice, SWEEP_RESTART_GRACE_MS,
   type OperatorState,
 } from './operator'
 
-const BUYER = `0x${'11'.repeat(20)}`
+const BUYER = `0x${'1a'.repeat(20)}`
 const MINE = `0x${'0a'.repeat(20)}`
 const NEW_WALLET = `0x${'0d'.repeat(20)}`
 const OTHER = `0x${'0b'.repeat(20)}`
@@ -54,22 +54,62 @@ describe('operatorView', () => {
     expect(operatorView(state({ operator: OTHER, relation: 'unknown' }), OTHER).canManage).toBe(true)
   })
 
-  it('self: no browser actions; points at the CLI', () => {
-    const view = operatorView(state({ operator: BUYER, relation: 'self' }), BUYER)
+  it('self: points at the CLI; only the workspace wallet itself, connected, may transfer or remove', () => {
+    const view = operatorView(state({ operator: BUYER, relation: 'self' }), OTHER)
     expect(view).toMatchObject({ canAuthorize: false, canManage: false })
     expect(view.body).toMatch(/antseed gateway workspace operator transfer/)
+    expect(view.manageHint).toMatch(/connect 0x1a1a.* if you hold its key/)
+    expect(operatorView(state({ operator: BUYER, relation: 'self' }), BUYER.toUpperCase().replace('0X', '0x'))).toMatchObject({ canManage: true, manageHint: null })
   })
 })
 
-describe('operatorGate (withdraw, claim)', () => {
+describe('operatorGate (withdraw, claim, channel actions)', () => {
   it('explains each blocked state and passes only the connected operator', () => {
     expect(operatorGate(undefined, MINE, 'withdraw').ok).toBe(false)
     expect(operatorGate(state({ canAuthorize: true }), MINE, 'withdraw').reason).toMatch(/none is set\. Authorize one of your wallets/)
-    expect(operatorGate(state({}), MINE, 'claim rewards').reason).toMatch(/Ask the organization owner/)
-    expect(operatorGate(state({ operator: BUYER, relation: 'self' }), BUYER, 'withdraw').reason).toMatch(/gateway-held wallet itself/)
+    expect(operatorGate(state({}), MINE, 'claim').reason).toMatch(/can claim rewards, and none is set\. Ask the organization owner/)
     expect(operatorGate(state({ operator: MINE, relation: 'yours' }), null, 'withdraw').reason).toMatch(/^Connect the authorized wallet 0x0a0a/)
-    expect(operatorGate(state({ operator: MINE, relation: 'yours' }), OTHER, 'claim rewards').reason).toMatch(/is not the authorized wallet/)
-    expect(operatorGate(state({ operator: MINE, relation: 'yours' }), MINE, 'withdraw')).toEqual({ ok: true, reason: null, operator: MINE })
+    expect(operatorGate(state({ operator: MINE, relation: 'yours' }), OTHER, 'claim').reason).toMatch(/is not the authorized wallet/)
+    for (const action of ['withdraw', 'claim', 'request-close', 'withdraw-reserve'] as const) {
+      expect(operatorGate(state({ operator: MINE, relation: 'yours' }), MINE, action)).toEqual({ ok: true, reason: null, operator: MINE })
+    }
+  })
+
+  it('self: every operator action needs the workspace wallet connected, and then passes like any operator', () => {
+    const self = state({ operator: BUYER, relation: 'self' })
+    expect(operatorGate(self, null, 'withdraw').reason).toMatch(/is the gateway-held wallet 0x[0-9a-f]+…[0-9a-f]+ itself\. Connect it/)
+    for (const action of ['withdraw', 'claim', 'request-close', 'withdraw-reserve'] as const) {
+      expect(operatorGate(self, OTHER, action).ok).toBe(false)
+      expect(operatorGate(self, BUYER, action)).toEqual({ ok: true, reason: null, operator: BUYER })
+    }
+    expect(operatorGate(self, BUYER.toUpperCase().replace('0X', '0x'), 'withdraw').ok).toBe(true)
+    expect(selfOperatorNotConnected(self, BUYER)).toBe(false)
+    expect(selfOperatorNotConnected(self, null)).toBe(true)
+    expect(selfOperatorNotConnected(self, OTHER)).toBe(true)
+    expect(selfOperatorNotConnected(state({ operator: MINE, relation: 'yours' }), OTHER)).toBe(false)
+  })
+})
+
+describe('selfWithdrawSweepNotice', () => {
+  const self = state({ operator: BUYER, relation: 'self' })
+  const notice = (extra: Partial<Parameters<typeof selfWithdrawSweepNotice>[0]>) =>
+    selfWithdrawSweepNotice({ state: self, autoSweep: true, isOrgAdmin: true, restart: null, now: NOW, ...extra })
+
+  it('warns a self-authorized withdrawal about auto-sweep: admins can turn it off, others ask one', () => {
+    expect(notice({})).toBe('turn-off')
+    expect(notice({ autoSweep: false })).toBeNull()
+    expect(notice({ autoSweep: undefined })).toBeNull()
+    expect(notice({ autoSweep: undefined, isOrgAdmin: false })).toBe('ask-admin')
+    expect(notice({ state: state({ operator: MINE, relation: 'yours' }) })).toBeNull()
+    expect(notice({ state: undefined })).toBeNull()
+  })
+
+  it('keeps warning after turning it off until the buyer has restarted', () => {
+    // A PATCH answered with restartRequired: the setting is saved off, the running watcher still sweeps.
+    expect(notice({ autoSweep: false, restart: { kind: 'manual', at: NOW - HOUR } })).toBe('restart-needed')
+    expect(notice({ autoSweep: false, isOrgAdmin: false, restart: { kind: 'manual', at: NOW } })).toBe('restart-needed')
+    expect(notice({ autoSweep: false, restart: { kind: 'auto', at: NOW - 1_000 } })).toBe('restarting')
+    expect(notice({ autoSweep: false, restart: { kind: 'auto', at: NOW - SWEEP_RESTART_GRACE_MS } })).toBeNull()
   })
 })
 

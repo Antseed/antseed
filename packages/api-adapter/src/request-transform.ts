@@ -6,6 +6,7 @@ import {
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
+  withoutToolResultImages,
   type CanonicalLlmRequest,
 } from './canonical.js';
 import {
@@ -36,6 +37,29 @@ export interface ServiceApiRequestTransformOptions {
   from: ServiceApiProtocol;
   to: ServiceApiProtocol;
   streamRequested?: boolean;
+  /**
+   * Off by default. For `openai-chat-completions` targets that accept Anthropic-style `cache_control`,
+   * preserve client-declared breakpoints (including request-level `cache_control` and validated
+   * `ttl: '5m' | '1h'`; other `ttl` values are omitted) without synthesizing new ones. Each marker
+   * stays on the exact system block, tool definition, tool result, or content part the client marked
+   * (splitting multi-block text around breakpoints); a marked tool call closes the prefix on preceding
+   * assistant text when present and is omitted when no text precedes it, while images, blank text, and
+   * discarded blocks or tools are never marked. Strict upstreams may reject `cache_control` or
+   * content-part arrays on text-only `system`, `assistant`, or `tool` messages; the adapter does not
+   * retry without them.
+   */
+  chatCacheControl?: boolean;
+  /**
+   * Whether the target is known to take structured output. Unless `true`, the client's JSON output format and
+   * `strict` on its tools are left out: a model without structured outputs refuses both.
+   */
+  structuredOutput?: boolean;
+  /**
+   * Off by default: a translated request keeps only the text of tool results. Set it for an `openai-responses` or
+   * `anthropic-messages` target known to take images: one it rejects would fail this request and every later one
+   * that repeats the history. Chat Completions tool messages take text only, so there it changes nothing.
+   */
+  toolResultImages?: boolean;
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -63,6 +87,7 @@ const REQUEST_RENDERERS: Partial<Record<ServiceApiProtocol, RequestRenderer>> = 
       // A model's own earlier reasoning, which a Responses or Messages client returns, goes back to it
       // (see normalizeOpenAIResponsesRequestBody, adapterThinkingTextFor); a plain rendering leaves it out.
       reasoningContent: true,
+      cacheControl: options.chatCacheControl === true,
     },
   ),
   'openai-responses': (request, options) => renderCanonicalRequestToOpenAIResponsesBody(
@@ -107,10 +132,17 @@ export function transformRequest(
 
   const render = REQUEST_RENDERERS[options.to];
   if (!render) return null;
+  if (options.structuredOutput !== true) {
+    delete normalized.responseFormat;
+    for (const tool of normalized.tools ?? []) delete tool.strict;
+  }
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
-  const transformedBody = render(requestForRender, options);
+  const transformedBody = render(
+    options.toolResultImages === true ? requestForRender : withoutToolResultImages(requestForRender),
+    options,
+  );
   const transformedHeaders = headersForTargetProtocol(request.headers, options.to);
   if (options.to === 'openai-responses') {
     transformedBody.stream = true;

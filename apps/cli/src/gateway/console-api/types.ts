@@ -110,6 +110,12 @@ export interface Member {
   /** How many keys this member may create on their own; null means no limit. */
   maxKeys: number | null
   createdAt: number
+  /**
+   * True for someone invited who never joined (invited, or disabled before joining): they can get a new
+   * invite, and can be removed unless a key, request or ledger entry names them (409 member_has_history).
+   * Older gateways omit it.
+   */
+  neverJoined?: boolean
 }
 
 /** What a plain workspace member sees of the others in their workspace. */
@@ -122,6 +128,8 @@ export type MemberSummary = Pick<Member, 'id' | 'label' | 'orgRole' | 'status'>
 // PATCH  /members/:id                   Partial<MemberInput>      → Member
 // POST   /members/:id/disable           → Member  (revokes their keys and sessions)
 // POST   /members/:id/enable            → Member
+// POST   /members/:id/invite            { expiresInHours? }        → Invite (with url; only for members who never joined)
+// DELETE /members/:id                   → 204     (only for members who never joined and own no keys or requests)
 // DELETE /members/:id/credentials/:credentialId → 204
 export interface MemberInput {
   label: string
@@ -1173,6 +1181,24 @@ export interface Preset {
 // PATCH /settings/buyer            BuyerSettingsInput → Settings  (restarts the buyer)
 // PUT   /settings/observability    ObservabilitySettings → Settings
 // PUT   /settings/telemetry        { enabled: boolean } → Settings
+// GET   /branding                  → Branding   (public: the sign-in page shows it)
+// PUT   /settings/branding         Branding → Branding
+export const BRANDING_MAX_NAME_LENGTH = 40
+/** Every visitor to the sign-in page downloads the logos, so they stay small. */
+export const BRANDING_MAX_LOGO_BYTES = 256 * 1024
+export const BRANDING_LOGO_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'] as const
+export type BrandingLogoMimeType = (typeof BRANDING_LOGO_MIME_TYPES)[number]
+
+/** The operator's own name and logo, in place of Antseed's in the console. */
+export interface Branding {
+  /** null keeps "Antseed". */
+  name: string | null
+  /** PNG, JPEG, WebP or SVG as a base64 data URL. Without one the name shows as text. */
+  logo: string | null
+  /** Used on the dark theme instead of `logo`. */
+  logoDark: string | null
+}
+
 export interface GatewayStatus {
   version: string
   publicUrl: string | null
@@ -1361,6 +1387,7 @@ export interface TelemetrySettings {
 // GET /seller/status            → SellerStatus  ({ available: false } when no seller is found)
 // GET /seller/events?limit=     → { events: SellerEventView[] }  (newest first, limit ≤ 500)
 // GET /seller/usage?days=       → SellerUsage   (UTC days, days ≤ 30)
+// GET /seller/workers           → SellerWorkers ({ available: false } when the seller runs no colony pool)
 
 export interface SellerModelHealth {
   provider: string
@@ -1464,6 +1491,40 @@ export interface SellerUsageDay {
   sessions: number
   revenueUsd: number
 }
+
+/** A worker (e.g. a Mac running Antseed Colony) serving this seller's colony pool, from the pool's ledger. */
+export interface SellerWorker {
+  address: string
+  /** The app and name it announced, e.g. `antseed-mac/0.1.0 (Studio)`. */
+  agent: string | null
+  connected: boolean
+  lastSeenAt: number | null
+  onlineHoursWeek: number
+  requestsWeek: number
+  outputTokensWeek: number
+  /** Average decode speed over the last 7 days; null until measured. */
+  tokensPerSecond: number | null
+  /** The worker's share after the protocol fee and the pool's cut; the pool contract pays it at settlement. */
+  earnedWeekUsdc: number
+  earnedTotalUsdc: number
+  /**
+   * Standing by the pool's routing score among its connected workers, across every model (1 = highest);
+   * null while offline, benched or excluded. Not one model's routing order: the pool ranks each model's
+   * buyers among the workers verified for that model.
+   */
+  rank: number | null
+  /** Share of buyer requests it answered, over 24 hours and 7 days; null without requests. */
+  successRateDay: number | null
+  successRateWeek: number | null
+  /** Median time to first byte over 7 days, ms. */
+  firstByteMsMedian: number | null
+  /** Not routed before this time (ms) after failing to answer; null when not benched. */
+  benchedUntil: number | null
+  /** The operator's weight (COLONY_POOL_WORKER_PRIORITY); 0 means the pool never routes to it. */
+  priority: number
+}
+
+export type SellerWorkers = { available: false } | { available: true; workers: SellerWorker[] }
 
 export interface SellerUsage {
   days: SellerUsageDay[]

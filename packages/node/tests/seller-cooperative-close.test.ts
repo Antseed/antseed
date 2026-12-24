@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { Wallet } from 'ethers';
+import { keccak256, Wallet } from 'ethers';
 import { AntseedNode } from '../src/node.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { SellerPaymentManager, type SellerPaymentConfig } from '../src/payments/seller-payment-manager.js';
@@ -200,6 +200,23 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     expect(manager.channelsClient.close).toHaveBeenCalledWith(
       expect.anything(), CHANNEL_ID, 900_000n, expect.any(String), expect.any(String),
     );
+  });
+
+  it('closes at the stored signed auth when memory has dropped it and the buyer offers a lower one', async () => {
+    await manager.handleSpendingAuth(buyer.peerId, await buildSpendingAuth(buyer, 900_000n), mux);
+    manager.recordSpend(CHANNEL_ID, 900_000n);
+    expect(store.getChannel(CHANNEL_ID)).toMatchObject({ authMax: '900000' });
+    // Memory loses the channel's auth while the store keeps the channel active with it.
+    (manager as unknown as { _forgetChannelState: (id: string) => void })._forgetChannelState(CHANNEL_ID);
+
+    const result = await manager.handleCloseChannelRequest(buyer.peerId, await buildCloseRequest(buyer, 400_000n), mux);
+
+    expect(result.status).toBe('closed');
+    expect(result.finalAmount).toBe('900000');
+    expect(manager.channelsClient.close).toHaveBeenCalledWith(
+      expect.anything(), CHANNEL_ID, 900_000n, expect.any(String), expect.any(String),
+    );
+    expect(store.getChannel(CHANNEL_ID)).toMatchObject({ authMax: '900000' });
   });
 
   it('keeps the settleable auth when the buyer offers one above the deposit, and adopts it once the chain shows a larger deposit', async () => {
@@ -433,6 +450,8 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     const needAuth = mux.sentNeedAuths.at(-1) as Record<string, unknown>;
     expect(needAuth.channelId).toBe(CHANNEL_ID);
     expect(needAuth.requiredCumulativeAmount).toBe('750000');
+    // `deposit` is the reserve ceiling, not the accepted amount (400000).
+    expect(needAuth.deposit).toBe('10000000');
   }, 10_000);
 
   it('asks for the catch-up auth before waiting, so a buyer that answers gets its close', async () => {
@@ -456,6 +475,23 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     expect(result.status).toBe('closed');
     expect(result.finalAmount).toBe('750000');
     expect(mux.sentNeedAuths).toHaveLength(1);
+  });
+
+  it('does not close again when the seller closed the channel during the last chain read', async () => {
+    await manager.handleSpendingAuth(buyer.peerId, await buildSpendingAuth(buyer, 400_000n), mux);
+    manager.recordSpend(CHANNEL_ID, 400_000n);
+    let finishRead!: () => void;
+    vi.mocked(manager.channelsClient.getSession).mockImplementationOnce(() => new Promise((resolve) => {
+      finishRead = () => resolve(onChainChannel(buyer, seller, 0n));
+    }));
+
+    const result = manager.handleCloseChannelRequest(buyer.peerId, { version: 1, channelId: CHANNEL_ID }, mux);
+    await vi.waitFor(() => expect(finishRead).toBeDefined());
+    await manager.closeSessionWhenIdle(buyer.peerId);
+    finishRead();
+
+    expect(await result).toMatchObject({ status: 'rejected', code: 'no_channel' });
+    expect(manager.channelsClient.close).toHaveBeenCalledOnce();
   });
 
   it('accepts a buyer signature that covers the outstanding spend', async () => {
@@ -536,6 +572,80 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     expect(manager.channelsClient.close).toHaveBeenCalledWith(
       expect.anything(), CHANNEL_ID, 250_000n, '0x', '0x',
     );
+  });
+
+  it('sends the buyer\'s latest auth when it closes at the already-settled amount, for a colony pool to verify', async () => {
+    const auth = await buildSpendingAuth(buyer, 400_000n);
+    await manager.handleSpendingAuth(buyer.peerId, auth, mux);
+    manager.recordSpend(CHANNEL_ID, 400_000n);
+    // A settlement already took the channel to that auth's amount.
+    vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue(onChainChannel(buyer, seller, 400_000n));
+
+    const result = await manager.handleCloseChannelRequest(buyer.peerId, { version: 1, channelId: CHANNEL_ID }, mux);
+
+    expect(result.status).toBe('closed');
+    expect(result.finalAmount).toBe('400000');
+    const [, , amount, metadata, sig] = vi.mocked(manager.channelsClient.close).mock.calls.at(-1)!;
+    expect(amount).toBe(400_000n);
+    expect(metadata).not.toBe('0x');
+    expect(sig).not.toBe('0x');
+  });
+
+  it('closes with a buyer\'s close auth at the settled amount when it carries worker credit (the reserve ceiling)', async () => {
+    await manager.handleSpendingAuth(buyer.peerId, await buildSpendingAuth(buyer, 400_000n), mux);
+    manager.recordSpend(CHANNEL_ID, 400_000n);
+    vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue(onChainChannel(buyer, seller, 400_000n));
+    const worker = '0x1000000000000000000000000000000000000001';
+    manager.recordWorkerAnswer(CHANNEL_ID, worker);
+    // The channel can't advance, so the buyer signs the worker's credit at the same amount.
+    const metadata = encodeMetadata({ ...metadataFor(400_000n), workers: [{ worker, cumulativeAmount: 100_000n }] });
+    const metadataHash = keccak256(metadata);
+    const spendingAuthSig = await signSpendingAuth(buyer.wallet, makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR), { channelId: CHANNEL_ID, cumulativeAmount: 400_000n, metadataHash });
+
+    const result = await manager.handleCloseChannelRequest(buyer.peerId, {
+      version: 1, channelId: CHANNEL_ID, cumulativeAmount: '400000', metadataHash, metadata, spendingAuthSig,
+    }, mux);
+
+    expect(result.status).toBe('closed');
+    expect(manager.channelsClient.close).toHaveBeenLastCalledWith(expect.anything(), CHANNEL_ID, 400_000n, metadata, spendingAuthSig);
+  });
+
+  it('keeps its own auth over a close auth that drops a worker\'s credit', async () => {
+    const worker = '0x1000000000000000000000000000000000000001';
+    manager.recordWorkerAnswer(CHANNEL_ID, worker);
+    const credited = encodeMetadata({ ...metadataFor(400_000n), workers: [{ worker, cumulativeAmount: 100_000n }] });
+    const creditedSig = await signSpendingAuth(buyer.wallet, makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR), { channelId: CHANNEL_ID, cumulativeAmount: 400_000n, metadataHash: keccak256(credited) });
+    expect(await manager.handleSpendingAuth(buyer.peerId, { channelId: CHANNEL_ID, cumulativeAmount: '400000', metadataHash: keccak256(credited), metadata: credited, spendingAuthSig: creditedSig }, mux)).toBe('accepted');
+    manager.recordSpend(CHANNEL_ID, 400_000n);
+    vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue(onChainChannel(buyer, seller, 0n));
+
+    // A higher close auth whose tail no longer credits the worker.
+    const result = await manager.handleCloseChannelRequest(buyer.peerId, await buildCloseRequest(buyer, 500_000n), mux);
+
+    expect(result.status).toBe('closed');
+    expect(manager.channelsClient.close).toHaveBeenLastCalledWith(expect.anything(), CHANNEL_ID, 400_000n, credited, creditedSig);
+  });
+
+  it('keeps its newer same-amount worker auth over a close auth whose tail credits no one more', async () => {
+    const worker = '0x1000000000000000000000000000000000000001';
+    manager.recordWorkerAnswer(CHANNEL_ID, worker);
+    const domain = makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR);
+    // The latest auth carries the worker's credit and one more request's usage.
+    const latest = encodeMetadata({ ...metadataFor(400_000n), cumulativeRequestCount: 2n, workers: [{ worker, cumulativeAmount: 100_000n }] });
+    const latestSig = await signSpendingAuth(buyer.wallet, domain, { channelId: CHANNEL_ID, cumulativeAmount: 400_000n, metadataHash: keccak256(latest) });
+    expect(await manager.handleSpendingAuth(buyer.peerId, { channelId: CHANNEL_ID, cumulativeAmount: '400000', metadataHash: keccak256(latest), metadata: latest, spendingAuthSig: latestSig }, mux)).toBe('accepted');
+    manager.recordSpend(CHANNEL_ID, 400_000n);
+    vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue(onChainChannel(buyer, seller, 0n));
+
+    // An older close signature at the same amount: the same tail, older usage.
+    const older = encodeMetadata({ ...metadataFor(400_000n), cumulativeRequestCount: 1n, workers: [{ worker, cumulativeAmount: 100_000n }] });
+    const olderSig = await signSpendingAuth(buyer.wallet, domain, { channelId: CHANNEL_ID, cumulativeAmount: 400_000n, metadataHash: keccak256(older) });
+    const result = await manager.handleCloseChannelRequest(buyer.peerId, {
+      version: 1, channelId: CHANNEL_ID, cumulativeAmount: '400000', metadataHash: keccak256(older), metadata: older, spendingAuthSig: olderSig,
+    }, mux);
+
+    expect(result.status).toBe('closed');
+    expect(manager.channelsClient.close).toHaveBeenLastCalledWith(expect.anything(), CHANNEL_ID, 400_000n, latest, latestSig);
   });
 
   it('keeps RPC credentials out of the close result sent to the buyer', async () => {

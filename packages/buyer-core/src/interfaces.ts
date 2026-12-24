@@ -31,6 +31,11 @@ export interface FrameSender {
    * sent. Never rejects. A transport without it never asks a sender to wait.
    */
   whenWritable?(): Promise<void> | undefined;
+  /**
+   * Resolves true once everything sent so far has left this machine, false when
+   * the connection ends first. Never rejects.
+   */
+  whenFlushed?(): Promise<boolean>;
 }
 
 /** Connection surface used by the buyer request/payment machinery. */

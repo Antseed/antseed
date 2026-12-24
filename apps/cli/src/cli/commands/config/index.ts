@@ -522,6 +522,7 @@ const DYNAMIC_KEYS = new Set([
   'seller.freeUsage.recordBatchSize',
   'seller.freeUsage.recordFlushIntervalMs',
   'seller.restrictedCountries',
+  'seller.meteringRetentionDays',
   'seller.gasCheck.enabled',
   'seller.gasCheck.intervalMs',
   'seller.gasCheck.minBalanceEth',
@@ -530,6 +531,8 @@ const DYNAMIC_KEYS = new Set([
   'seller.gasRefuel.swapUsdc',
   'seller.gasRefuel.maxUsdcPerDay',
   'seller.gasRefuel.slippageBps',
+  'network.noOfficialBootstrap',
+  'network.allowPrivateIPs',
 ]);
 
 export function isDynamicKey(key: string): boolean {
