@@ -17,7 +17,8 @@ const server = createServer((_request, response) => response.end(version));
 server.listen(Number(port), '127.0.0.1', () => console.log('http://127.0.0.1:' + server.address().port));
 `;
 
-type Started = { text: string; url: string; pid: number };
+/** A start that fails has no url and pid. */
+type Started = { text: string; url?: string; pid?: number };
 
 async function devServerFolder(t: TestContext) {
   const cwd = await mkdtemp(path.join(tmpdir(), 'antseed-dev-server-'));
@@ -33,14 +34,15 @@ async function devServerFolder(t: TestContext) {
   return {
     async start(command: string, port?: number, signal?: AbortSignal): Promise<Started> {
       const result = await tool.execute('call', { command, cwd, ...(port ? { port } : {}) }, signal, undefined, {} as never);
-      const { url, pid } = result.details as { url: string; pid: number };
-      pids.push(pid);
+      const { url, pid } = result.details as Pick<Started, 'url' | 'pid'>;
+      if (pid) pids.push(pid);
       return { text: (result.content[0] as { text: string }).text, url, pid };
     },
   };
 }
 
-function isAlive(pid: number): boolean {
+function isAlive(pid: number | undefined): boolean {
+  assert.ok(pid);
   try {
     process.kill(-pid, 0);
     return true;
@@ -57,7 +59,10 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-const answer = async (url: string) => (await fetch(url)).text();
+async function answer(url: string | undefined): Promise<string> {
+  assert.ok(url);
+  return (await fetch(url)).text();
+}
 
 test('each new dev server in a folder replaces the one before it', { skip: process.platform === 'win32' }, async (t) => {
   const folder = await devServerFolder(t);
@@ -92,29 +97,33 @@ test('a dev server that ignores SIGTERM is killed when it is replaced', { skip: 
 test('two starts at once leave one dev server running', { skip: process.platform === 'win32' }, async (t) => {
   const folder = await devServerFolder(t);
   const first = await folder.start('node server.mjs v1 0');
-  const abort = new AbortController();
-  const starts = ['v2', 'v3'].map((version) => folder.start(`node server.mjs ${version} 0`, undefined, abort.signal));
-  await Promise.race(starts);
-  // The start whose server was replaced would go on waiting for its output.
-  abort.abort();
-  const both = await Promise.all(starts);
+  const [second, third] = await Promise.all([folder.start('node server.mjs v2 0'), folder.start('node server.mjs v3 0')]);
   assert.equal(isAlive(first.pid), false);
-  assert.equal(both.filter(({ pid }) => isAlive(pid)).length, 1);
+  assert.match(second.text, /was replaced by a newer start/);
+  assert.equal(await answer(third.url), 'v3');
 });
 
 test('a start during a restart waits for the old dev server too', { skip: process.platform === 'win32' }, async (t) => {
   const folder = await devServerFolder(t);
   const port = await freePort();
   await folder.start(`cd . && node server.mjs v1 ${port} slow; true`, port);
-  const answers: string[] = [];
-  const starts = ['v2', 'v3'].map(async (version, index) => {
-    // The second start finds v1's shell gone and its server still answering.
-    await delay(index * 100);
-    const { url } = await folder.start(`node server.mjs ${version} ${port}`, port);
-    answers.push(await answer(url));
-  });
-  await Promise.all(starts);
-  assert.deepEqual(answers, ['v3', 'v3']);
+  const second = folder.start(`node server.mjs v2 ${port}`, port);
+  // The third start finds v1's shell gone and its server still answering.
+  await delay(100);
+  const third = await folder.start(`node server.mjs v3 ${port}`, port);
+  assert.equal(await answer(third.url), 'v3');
+  // v3 answers on the port now, but not for the start of v2.
+  assert.match((await second).text, /was replaced by a newer start/);
+});
+
+test('a dev server whose command has exited is still replaced', { skip: process.platform === 'win32' }, async (t) => {
+  const folder = await devServerFolder(t);
+  const port = await freePort();
+  const first = await folder.start(`node server.mjs v1 ${port} & sleep 0.1`, port);
+  await delay(300);
+  assert.equal(await answer(first.url), 'v1');
+  const restarted = await folder.start(`node server.mjs v2 ${port}`, port);
+  assert.equal(await answer(restarted.url), 'v2');
 });
 
 test('a restart cancelled while the old dev server stops starts nothing', { skip: process.platform === 'win32' }, async (t) => {

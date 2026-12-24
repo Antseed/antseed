@@ -70,10 +70,16 @@ const StartDevServerParams = Type.Object({
   ),
 });
 
-/** Process id of the dev server running in each folder, so a new start there replaces it. */
-const runningDevServers = new Map<string, number>();
-/** The stop under way in each folder. Every start there waits for it. */
-const stoppingDevServers = new Map<string, Promise<boolean>>();
+interface DevServer {
+  pid: number;
+  /** Aborted when a new start in the folder begins to stop this server. */
+  replaced: AbortController;
+  /** The stop under way. Every start in the folder waits for it. */
+  stopping?: Promise<boolean>;
+}
+
+/** The dev server running in each folder, so a new start there replaces it. */
+const runningDevServers = new Map<string, DevServer>();
 
 function getDevServerShell(command: string): { file: string; args: string[] } {
   if (process.platform === 'win32') {
@@ -104,7 +110,7 @@ function killDetachedDevServer(pid: number, signal: 'SIGTERM' | 'SIGKILL'): void
   try {
     process.kill(-pid, signal);
   } catch {
-    // Nothing is left of it.
+    // Best effort: stopDevServer checks whether anything is left of it.
   }
 }
 
@@ -131,17 +137,26 @@ async function stopDevServer(pid: number): Promise<boolean> {
 
 /** Stops the server of a folder, or joins the stop under way there. Undefined if there is none to stop. */
 function stopDevServerIn(cwd: string): Promise<boolean> | undefined {
-  const pid = runningDevServers.get(cwd);
-  if (stoppingDevServers.has(cwd) || pid === undefined) return stoppingDevServers.get(cwd);
-  const stopping = stopDevServer(pid).then((stopped) => {
-    stoppingDevServers.delete(cwd);
-    if (stopped) runningDevServers.delete(cwd);
-    // Its command may be gone while something it started is not.
-    else runningDevServers.set(cwd, pid);
+  const server = runningDevServers.get(cwd);
+  if (!server) return undefined;
+  server.replaced.abort();
+  server.stopping ??= stopDevServer(server.pid).then((stopped) => {
+    server.stopping = undefined;
+    if (stopped) forgetDevServer(cwd, server);
     return stopped;
   });
-  stoppingDevServers.set(cwd, stopping);
-  return stopping;
+  return server.stopping;
+}
+
+function forgetDevServer(cwd: string, server: DevServer): void {
+  // A newer server may have taken this folder's place already.
+  if (runningDevServers.get(cwd) === server) runningDevServers.delete(cwd);
+}
+
+/** Forgets a server whose command has exited, once nothing that the command started is left. */
+function forgetDevServerWhenGone(cwd: string, server: DevServer): void {
+  if (isDevServerAlive(server.pid)) setTimeout(() => forgetDevServerWhenGone(cwd, server), 1_000).unref();
+  else forgetDevServer(cwd, server);
 }
 
 function waitForPort(port: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
@@ -228,10 +243,8 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
       // Unref so the Electron process can exit even if the dev server is still running
       child.unref();
 
-      child.on('exit', () => {
-        // A newer server may have taken this folder's place already.
-        if (runningDevServers.get(cwd) === child.pid) runningDevServers.delete(cwd);
-      });
+      const server: DevServer = { pid: child.pid, replaced: new AbortController() };
+      child.on('exit', () => forgetDevServerWhenGone(cwd, server));
 
       const collectOutput = (chunk: Buffer) => {
         output += chunk.toString();
@@ -252,16 +265,19 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
         exitCode = code;
       });
 
-      runningDevServers.set(cwd, child.pid);
+      runningDevServers.set(cwd, server);
 
       // Wait for the server to become ready
       const startTime = Date.now();
       const maxWaitMs = 30_000;
+      const replaced = server.replaced.signal;
+      const waitSignal = signal ? AbortSignal.any([signal, replaced]) : replaced;
 
       // If we know the port, poll for it
       if (expectedPort) {
-        const ready = await waitForPort(expectedPort, maxWaitMs, signal ?? undefined);
-        if (ready) {
+        const ready = await waitForPort(expectedPort, maxWaitMs, waitSignal);
+        // Once this server is replaced, the port may be the newer one's.
+        if (ready && !replaced.aborted) {
           const url = `http://localhost:${expectedPort}`;
           sendBrowserPreviewOpen(sendToRenderer, url);
           return {
@@ -276,7 +292,7 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
         const deadline = startTime + maxWaitMs;
 
         const poll = () => {
-          if (signal?.aborted) { resolve(null); return; }
+          if (waitSignal.aborted) { resolve(null); return; }
           const url = extractUrlFromOutput(output);
           if (url) { resolve(url); return; }
           if (Date.now() > deadline) { resolve(null); return; }
@@ -288,8 +304,18 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
       if (foundUrl) {
         // Give it a tiny bit more time after URL appears (compilation may still be running)
         const port = parseInt(new URL(foundUrl).port, 10);
-        if (port) await waitForPort(port, 10_000, signal ?? undefined);
+        if (port) await waitForPort(port, 10_000, waitSignal);
+      }
 
+      if (replaced.aborted) {
+        return {
+          content: [{ type: 'text', text: `This dev server was replaced by a newer start in ${cwd}.` }],
+          details: { cwd, command, error: 'replaced' },
+          isError: true,
+        };
+      }
+
+      if (foundUrl) {
         sendBrowserPreviewOpen(sendToRenderer, foundUrl);
         return {
           content: [{ type: 'text', text: `Dev server running at ${foundUrl} (pid ${child.pid})` }],
