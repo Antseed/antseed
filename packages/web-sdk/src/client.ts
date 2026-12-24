@@ -551,6 +551,10 @@ export class AntseedWebClient {
     await this.negotiator.recoverPendingReserveBeforeRequest(peer, session.conn);
     const streamCallbacks = callbacks?.onChunk
       ? {
+          // A stream can open with bytes of its own, which come before its chunks and only here.
+          onResponseStart: (start: SerializedHttpResponse, { streaming }: { streaming: boolean }) => {
+            if (streaming && start.body.length > 0) callbacks.onChunk!(start.body, false);
+          },
           onResponseChunk: (chunk: { data: Uint8Array; done: boolean }) =>
             callbacks.onChunk!(chunk.data, chunk.done),
         }

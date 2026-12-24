@@ -278,14 +278,6 @@ export class BuyerRequestHandler {
     // The first frame's body of an error the seller streamed: the response keeps only the chunks after
     // it (those are what receipts and metering read), so the client's copy adds it back, once.
     const streamedErrorStartBodies = new WeakMap<SerializedHttpResponse, Uint8Array>();
-    // The opening frame's body of a live stream: the caller got it in onResponseStart and the response
-    // keeps only the chunks, but usage the seller bills (an Anthropic message_start's input and cache
-    // tokens) can sit in it, so metering reads it in front of the chunks.
-    const liveStreamOpeningBodies = new WeakMap<SerializedHttpResponse, Uint8Array>();
-    const meteredResponse = (response: SerializedHttpResponse): SerializedHttpResponse => {
-      const opening = liveStreamOpeningBodies.get(response);
-      return opening ? { ...response, body: concatChunks([opening, response.body]) } : response;
-    };
     const adaptPeerResponse = (response: SerializedHttpResponse): SerializedHttpResponse => {
       const startBody = streamedErrorStartBodies.get(response);
       const clientCopy = startBody ? { ...response, body: concatChunks([startBody, response.body]) } : response;
@@ -570,17 +562,11 @@ export class BuyerRequestHandler {
       // `clientStartBody`: the start-frame body of an error stream, for the client's copy only. Passed by
       // the stream's end alone, never read from `errorStartBody`: an answer can still end in a whole
       // response after a stream started, and that one has no start frame.
-      const finish = (
-        response: SerializedHttpResponse,
-        raw: SerializedHttpResponse = response,
-        clientStartBody?: Uint8Array,
-        liveOpeningBody?: Uint8Array,
-      ): void => {
+      const finish = (response: SerializedHttpResponse, raw: SerializedHttpResponse = response, clientStartBody?: Uint8Array): void => {
         if (!beginSettlement()) return;
         releaseBuffers();
         const cleaned = stripPeerControlledResponseHeaders(stripStreamingHeader(response));
         if (clientStartBody && clientStartBody.length > 0) streamedErrorStartBodies.set(cleaned, clientStartBody);
-        if (liveOpeningBody && liveOpeningBody.length > 0) liveStreamOpeningBodies.set(cleaned, liveOpeningBody);
         // Receipts verify against the full wire response (sealed bytes, or opening frame + chunks for live streams).
         wireResponse = raw === response ? null : stripPeerControlledResponseHeaders(stripStreamingHeader(raw));
         debugLog(`[BuyerRequest] Response for ${req.requestId.slice(0, 8)}: status=${cleaned.statusCode} (${Date.now() - startTime}ms, ${cleaned.body.length}b)`);
@@ -824,8 +810,6 @@ export class BuyerRequestHandler {
             { ...active.start, body },
             verificationBody !== undefined ? { ...active.start, body: verificationBody } : undefined,
             active.errorStartBody,
-            // A sealed stream's plaintext is all in its chunks; an unsealed live one opened with bytes of its own.
-            active.forward && !active.sealed && active.start.statusCode < 400 ? active.start.body : undefined,
           );
         },
         // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.
@@ -924,7 +908,10 @@ export class BuyerRequestHandler {
           // for it is the next frame, travels on another mux, and is judged
           // against this. A 402 the buyer retries leaves nothing to charge.
           if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-            this._estimatePaidCost(negotiator, peer, plainReq, meteredResponse(answer), requestedService);
+            // A live stream's answer keeps only the chunks, but usage the seller bills (an Anthropic
+            // message_start's input and cache tokens) can sit in its opening frame: read the full wire
+            // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
+            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService);
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
