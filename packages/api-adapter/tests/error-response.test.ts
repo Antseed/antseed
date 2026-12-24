@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   errorEventStreamAsJson,
   transformResponse,
+  transformResponseWithOutcome,
   type SerializedHttpResponse,
   type ServiceApiProtocol,
 } from '../src/index.js';
@@ -131,6 +132,100 @@ describe('transformResponse with an HTTP error sent as an event stream', () => {
       expect(transformResponse(native, { from, to: from, streamRequested: true })).toBe(native);
     });
   }
+});
+
+describe('transformResponse with a 2xx answer that says it failed', () => {
+  const OUTPUT = [
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'half an answer' }] },
+    { type: 'function_call', call_id: 'call_1', name: 'lookup', arguments: '{}' },
+  ];
+  const translate = (from: ServiceApiProtocol, to: ServiceApiProtocol, body: unknown, streamRequested = false) =>
+    transformResponseWithOutcome(response(200, STALE_HEADERS, JSON.stringify(body)), { from, to, streamRequested })!;
+  const SELLER_FAILED = 'The seller could not complete this request';
+  /** What Pi, the agent in the desktop chat, asks again for by itself: it reads the text of the SDK's error (`_isRetryableError`). */
+  const PI_RETRIES = /overloaded|provider.?returned.?error|rate.?limit|too many requests|429|500|502|503|504|service.?unavailable|server.?error|internal.?error|network.?error|connection.?error|connection.?refused|other side closed|fetch failed|upstream.?connect|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay/i;
+
+  for (const to of ['openai-chat-completions', 'anthropic-messages'] as const) {
+    for (const streamRequested of [false, true]) {
+      it(`answers a failed Responses body as a ${to} error without its output (stream: ${streamRequested})`, () => {
+        for (const output of [[], OUTPUT]) {
+          const error = { code: 'server_error', message: 'backend failed' };
+          const result = translate('openai-responses', to, { id: 'resp_1', status: 'failed', error, output }, streamRequested);
+          expect(result.noAnswer).toBe(output.length === 0);
+          expect(result.response.statusCode).toBe(424);
+          expect(result.response.headers).toEqual({ 'x-request-id': 'upstream-1', 'content-type': 'application/json' });
+          expect(jsonOf(result.response)).toEqual(to === 'anthropic-messages'
+            ? { type: 'error', error: { type: 'api_error', message: SELLER_FAILED } }
+            : { error: { type: 'api_error', message: SELLER_FAILED } });
+        }
+      });
+    }
+  }
+
+  it.each(['failed', 'cancelled'])('answers a %s Responses body that names no error as an error', (status) => {
+    const { response: result } = translate('openai-responses', 'openai-chat-completions', { id: 'resp_1', status, error: null, output: OUTPUT });
+    expect(result.statusCode).toBe(424);
+    expect(jsonOf(result)).toEqual({ error: { type: 'api_error', message: SELLER_FAILED } });
+  });
+
+  for (const { from, to } of TRANSLATED_PAIRS) {
+    it(`answers a 200 error body from ${from} as a ${to} error`, () => {
+      const { response: result, noAnswer } = translate(from, to, { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } });
+      expect(noAnswer).toBe(true);
+      expect(result.statusCode).toBe(424);
+      expect(jsonOf(result)).toEqual(to === 'anthropic-messages'
+        ? { type: 'error', error: { type: 'api_error', message: SELLER_FAILED } }
+        : { error: { type: 'api_error', message: SELLER_FAILED } });
+    });
+  }
+
+  it('passes on no code, type, param or text of the seller\'s', () => {
+    const MARKER = 'org_example_marker';
+    for (const written of [MARKER, 'invalid_prompt', 'rate_limit_exceeded', { [MARKER]: MARKER, toString: null }, [MARKER]]) {
+      const error = { code: written, type: written, message: MARKER, param: written, [MARKER]: written };
+      for (const { from, to } of TRANSLATED_PAIRS) {
+        for (const body of [
+          { error, message: MARKER, [MARKER]: MARKER },
+          { type: 'error', error, request_id: MARKER },
+          ...(from === 'openai-responses' ? [{ ...error, id: MARKER, status: 'failed', error: null, output: OUTPUT, metadata: { [MARKER]: MARKER } }] : []),
+        ]) {
+          const { response: result } = translate(from, to, body);
+          expect([result.statusCode, jsonOf(result)]).toEqual([424, to === 'anthropic-messages'
+            ? { type: 'error', error: { type: 'api_error', message: SELLER_FAILED } }
+            : { error: { type: 'api_error', message: SELLER_FAILED } }]);
+          // The OpenAI SDK's error text holds the message, Anthropic's the whole body.
+          expect(`${result.statusCode} ${to === 'anthropic-messages' ? JSON.stringify(jsonOf(result)) : SELLER_FAILED}`).not.toMatch(PI_RETRIES);
+        }
+      }
+    }
+  });
+
+  it.each([
+    { status: 'failed', error: null, code: 'rate_limit_exceeded', message: 'Slow down.', output: OUTPUT },
+    { type: 'error', code: 'rate_limit_exceeded', message: 'Slow down.', param: null, sequence_number: 0 },
+    { code: 'rate_limit_exceeded', message: 'Slow down.' },
+    { error: 'rate_limit_exceeded', message: 'Slow down.' },
+  ])('answers the flat error %j as an error', (body) => {
+    const { response: result } = translate('openai-responses', 'openai-chat-completions', body);
+    expect([result.statusCode, jsonOf(result)]).toEqual([424, { error: { type: 'api_error', message: SELLER_FAILED } }]);
+  });
+
+  it('leaves an answer that also has a top-level code and message as it was', () => {
+    const { response: result } = translate('openai-responses', 'anthropic-messages', { status: 'completed', code: 'ok', message: 'success', output: OUTPUT });
+    expect([result.statusCode, jsonOf(result).stop_reason]).toEqual([200, 'tool_use']);
+  });
+
+  it('leaves incomplete, empty and complete answers as they were, also with an error that says nothing', () => {
+    const read = (body: Record<string, unknown>) => {
+      const { response: result, noAnswer } = translate('openai-responses', 'anthropic-messages', body);
+      return [result.statusCode, jsonOf(result).stop_reason, noAnswer];
+    };
+    expect(read({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, error: null, output: [] })).toEqual([200, 'max_tokens', false]);
+    expect(read({ status: 'completed', error: null, output: [] })).toEqual([200, 'end_turn', true]);
+    for (const error of [null, {}, { code: null, message: '' }]) {
+      expect(read({ status: 'completed', error, output: OUTPUT })).toEqual([200, 'tool_use', false]);
+    }
+  });
 });
 
 describe('transformResponse with a translated success', () => {
