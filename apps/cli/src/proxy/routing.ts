@@ -98,6 +98,111 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
+  /** Soft preference for routes that can carry an image inside a tool result (Responses or Messages with `image` input). */
+  preferToolResultImages?: boolean
+}
+
+/** Whether an offer's announced `capabilities.inputs` includes every modality in `requiredInputs`. */
+export function offerSupportsInputs(inputs: unknown, requiredInputs: readonly string[]): boolean {
+  if (requiredInputs.length === 0) return true
+  if (!Array.isArray(inputs) || inputs.length === 0) return false
+  const announced = new Set(
+    inputs
+      .filter((entry): entry is string => typeof entry === 'string')
+      .map((entry) => entry.trim().toLowerCase()),
+  )
+  return requiredInputs.every((input) => announced.has(input.trim().toLowerCase()))
+}
+
+/**
+ * Whether a planned route can deliver an image inside a tool result.
+ * Only `openai-responses` and `anthropic-messages` carry tool-result images
+ * (Chat Completions strips them even when the model accepts user-message images).
+ */
+export function routeSupportsToolResultImages(
+  inputs: unknown,
+  targetProtocol: ServiceApiProtocol | null | undefined,
+): boolean {
+  if (targetProtocol && targetProtocol !== 'openai-responses' && targetProtocol !== 'anthropic-messages') {
+    return false
+  }
+  return offerSupportsInputs(inputs, ['image'])
+}
+
+function isAnthropicImageBlock(part: unknown): boolean {
+  if (!part || typeof part !== 'object' || Array.isArray(part)) return false
+  const block = part as Record<string, unknown>
+  if (block['type'] !== 'image') return false
+  const source = block['source']
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return false
+  const src = source as Record<string, unknown>
+  if (src['type'] === 'base64') return typeof src['media_type'] === 'string' && typeof src['data'] === 'string' && src['data'].length > 0
+  if (src['type'] === 'url') return typeof src['url'] === 'string' && src['url'].length > 0
+  return false
+}
+
+function isOpenAIImagePart(part: unknown): boolean {
+  if (!part || typeof part !== 'object' || Array.isArray(part)) return false
+  const block = part as Record<string, unknown>
+  if (block['type'] === 'input_image') {
+    return typeof block['image_url'] === 'string' && block['image_url'].length > 0
+  }
+  if (block['type'] === 'image_url') {
+    const img = block['image_url']
+    if (typeof img === 'string') return img.length > 0
+    if (img && typeof img === 'object' && !Array.isArray(img)) {
+      const url = (img as Record<string, unknown>)['url']
+      return typeof url === 'string' && url.length > 0
+    }
+  }
+  return isAnthropicImageBlock(part)
+}
+
+function hasImagePart(content: unknown, matcher: (part: unknown) => boolean): boolean {
+  if (Array.isArray(content)) return content.some(matcher)
+  return matcher(content)
+}
+
+/**
+ * Whether a JSON LLM request carries an image inside a tool result
+ * (Anthropic `tool_result`, OpenAI Responses `function_call_output`, or OpenAI Chat `tool` message).
+ * Used as a soft routing preference so image-capable offers are chosen when available.
+ */
+export function requestHasToolResultImage(request: SerializedHttpRequest): boolean {
+  const fields = extractRequestBodyFields(request.headers, request.body)
+  if (!fields) return false
+
+  const messages = fields['messages']
+  if (Array.isArray(messages)) {
+    for (const rawMsg of messages) {
+      if (!rawMsg || typeof rawMsg !== 'object' || Array.isArray(rawMsg)) continue
+      const msg = rawMsg as Record<string, unknown>
+      if (msg['role'] === 'user' && Array.isArray(msg['content'])) {
+        for (const rawBlock of msg['content']) {
+          if (!rawBlock || typeof rawBlock !== 'object' || Array.isArray(rawBlock)) continue
+          const block = rawBlock as Record<string, unknown>
+          if (block['type'] === 'tool_result' && hasImagePart(block['content'], isAnthropicImageBlock)) {
+            return true
+          }
+        }
+      } else if (msg['role'] === 'tool' && hasImagePart(msg['content'], isOpenAIImagePart)) {
+        return true
+      }
+    }
+  }
+
+  const input = fields['input']
+  if (Array.isArray(input)) {
+    for (const rawItem of input) {
+      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue
+      const item = rawItem as Record<string, unknown>
+      if (item['type'] === 'function_call_output' && hasImagePart(item['output'], isOpenAIImagePart)) {
+        return true
+      }
+    }
+  }
+
+  return false
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -437,6 +542,7 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
+  preferToolResultImages: boolean,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -490,6 +596,15 @@ function selectAdvertisedServiceByProtocol(
     ))
     if (free.length > 0) pool = free
   }
+  if (preferToolResultImages) {
+    // Soft preference for routes that can actually deliver a tool-result image
+    // (Responses/Messages announcing `image` input) before price tie-breaking,
+    // keeping text-only and Chat Completions offers as fallbacks.
+    const matching = pool.filter(
+      (candidate) => routeSupportsToolResultImages(candidate.plan.inputs, candidate.plan.selection.targetProtocol),
+    )
+    if (matching.length > 0) pool = matching
+  }
   const selectedOffer = selectLowestPricedNetworkServiceOffer(pool.map((candidate) => candidate.offer))
   return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
 }
@@ -501,7 +616,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [], preferToolResultImages = false } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -539,9 +654,13 @@ export function resolvePeerRoutePlan(
           const activePool = capable.length > 0 ? capable : offers
           const isCapable = capable.length > 0
           const freeOffers = preferFreeRoutes ? activePool.filter((offer) => isOfferFreeByPrice(peer, offer)) : []
-          const chosen = pickAdvertisedServiceOffer(requestedService, freeOffers.length > 0 ? freeOffers : activePool)
+          const pricePool = freeOffers.length > 0 ? freeOffers : activePool
+          const inputMatches = preferToolResultImages
+            ? pricePool.filter((offer) => routeSupportsToolResultImages(offer.capabilities?.inputs, offer.protocol))
+            : []
+          const chosen = pickAdvertisedServiceOffer(requestedService, inputMatches.length > 0 ? inputMatches : pricePool)
           if (!chosen) continue
-          const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
+          const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId, inputs: chosen.capabilities?.inputs }
           if (isCapable && (!preferFreeRoutes || freeOffers.length > 0)) return plan
           if (isCapable && !capableFallback) capableFallback = plan
           if (!fallback) fallback = plan
@@ -567,6 +686,7 @@ export function resolvePeerRoutePlan(
         voice,
         preferFreeRoutes,
         requiredParameters,
+        preferToolResultImages,
       )
       if (exactPlan) return exactPlan
     }

@@ -138,8 +138,10 @@ import {
   isRequestedServiceMatch,
   narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
+  requestHasToolResultImage,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
+  routeSupportsToolResultImages,
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
@@ -2148,6 +2150,7 @@ export class BuyerProxy {
     requestedService: string
     explicitProvider: string | null
     requiredParameters: readonly string[]
+    preferToolResultImages?: boolean
     requestPolicy: RoutingPolicy | null
     preferredPeerId: string | null
     /** Route preview: no random spreading or probing, so it shows the expected order. */
@@ -2157,7 +2160,7 @@ export class BuyerProxy {
     /** The buyer's open-channel sellers, when the caller plans many models and read them once. */
     openChannels?: () => Set<string> | null
   }) {
-    const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
+    const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters, preferToolResultImages = false } = input
     const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
     const requestPolicy = input.requestPolicy
     // Under a gateway policy the buyer's config is the top level of the
@@ -2183,7 +2186,7 @@ export class BuyerProxy {
     }
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters })
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, preferToolResultImages })
       if (!plan?.serviceId) continue
       const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
       if (!offer) continue
@@ -2213,12 +2216,14 @@ export class BuyerProxy {
       const nativeBillingReason = freeOnlyPlan
         ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
         : null
+      const targetProtocol = plan.selection?.targetProtocol ?? requestProtocol
       routeCandidates.push({
         offer,
         peer,
         peerId: peer.peerId,
         serviceId: plan.serviceId,
-        targetProtocol: plan.selection?.targetProtocol ?? requestProtocol,
+        targetProtocol,
+        supportsToolResultImages: !preferToolResultImages || routeSupportsToolResultImages(plan.inputs, targetProtocol),
         nativeBillingReason,
         reputation: normalizedModelReputationScore(peer) ?? -1,
         hasCachedInputPricing: offer.cachedInputUsdPerMillion !== undefined,
@@ -2368,18 +2373,36 @@ export class BuyerProxy {
     // policy already allows, and yields to an explicit per-model route.
     const preferredPeerId = input.preferredPeerId
     let conversationFirst = false
-    if (preferredPeerId && !findModelRoute(effectivePolicy, requestedService)) {
+    const hasRouteChain = Boolean(findModelRoute(effectivePolicy, requestedService))
+    const isAvailable = (candidate: (typeof ranked)[number]): boolean => (
+      !isCooling(candidate)
+      && !healthOf(candidate).unhealthy
+      && !isRateLimited(candidate)
+    )
+    const preferMultimodalPeer = preferToolResultImages
+      && !hasRouteChain
+      && candidates.some((candidate) => candidate.supportsToolResultImages && isAvailable(candidate))
+    if (preferredPeerId && !hasRouteChain) {
       const preferredIndex = candidates.findIndex((candidate) => (
         candidate.peer.peerId.toLowerCase() === preferredPeerId
-        && !isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
-        && !healthOf(candidate).unhealthy
-        && !isRateLimited(candidate)
+        && isAvailable(candidate)
+        // If an image appears mid-conversation, prefer switching to a healthy
+        // image-capable seller rather than staying on a text-only sticky seller
+        // and silently stripping the tool image. Once switched, conversation
+        // affinity warms on the image-capable seller for subsequent turns.
+        && (!preferMultimodalPeer || candidate.supportsToolResultImages)
       ))
       if (preferredIndex > 0) {
         const [preferred] = candidates.splice(preferredIndex, 1)
         if (preferred) candidates.unshift(preferred)
       }
       conversationFirst = preferredIndex >= 0
+    }
+    if (preferMultimodalPeer) {
+      const matchingAvailable = candidates.filter((candidate) => isAvailable(candidate) && candidate.supportsToolResultImages)
+      const otherAvailable = candidates.filter((candidate) => isAvailable(candidate) && !candidate.supportsToolResultImages)
+      const unavailable = candidates.filter((candidate) => !isAvailable(candidate))
+      candidates = [...matchingAvailable, ...otherAvailable, ...unavailable]
     }
     // How the eligible sellers were put in order. Only the buyer's adaptive
     // order, unsorted by the policy and with no route chain, spreads traffic.
@@ -5475,11 +5498,17 @@ export class BuyerProxy {
         }
       }
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
+      // A tool result with an image prefers an offer that can deliver it
+      // (Responses/Messages announcing `image` input) without making `image` a
+      // hard requirement, so text-only models keep working and translated
+      // requests are not rejected by findMissingRouteParameters.
+      const preferToolResultImages = requestHasToolResultImage(serializedReq)
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
         selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
+          preferToolResultImages,
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -5508,6 +5537,7 @@ export class BuyerProxy {
         requestedService,
         explicitProvider,
         requiredParameters: routeRequiredParameters,
+        preferToolResultImages,
         requestPolicy,
         preferredPeerId: preferredConversationPeerId,
         affinityKey,

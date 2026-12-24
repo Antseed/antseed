@@ -4,7 +4,11 @@ import type { PeerInfo } from '@antseed/node'
 import {
   findMissingRequiredParameters,
   findUnannouncedRequestParameters,
+  offerSupportsInputs,
   parseRequiredParametersHeader,
+  requestHasToolResultImage,
+  resolvePeerRoutePlan,
+  routeSupportsToolResultImages,
 } from './routing.js'
 
 const encode = (value: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(value))
@@ -171,5 +175,100 @@ test('skips unparseable bodies and requests without a resolved service or protoc
   const request = makeRequest({ model: 'gpt-image-1', prompt: 'an ant', seed: 42 })
   assert.deepEqual(findUnannouncedRequestParameters(imagePeer, 'openai', null, 'openai-images', request), [])
   assert.deepEqual(findUnannouncedRequestParameters(imagePeer, 'openai', 'gpt-image-1', null, request), [])
+})
+
+test('detects images in tool results across Anthropic Messages, OpenAI Responses, and Chat formats', () => {
+  const mk = (path: string, body: unknown) => ({
+    requestId: 'req-img',
+    method: 'POST',
+    path,
+    headers: { 'content-type': 'application/json' },
+    body: encode(body),
+  })
+  assert.equal(requestHasToolResultImage(mk('/v1/messages', {
+    model: 'example-model',
+    messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [
+      { type: 'text', text: 'ok' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
+    ] }] }],
+  })), true)
+  assert.equal(requestHasToolResultImage(mk('/v1/messages', {
+    model: 'example-model',
+    messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'text only' }] }],
+  })), false)
+  assert.equal(requestHasToolResultImage(mk('/v1/responses', {
+    model: 'example-model',
+    input: [{ type: 'function_call_output', call_id: 'c1', output: [
+      { type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' },
+    ] }],
+  })), true)
+  assert.equal(requestHasToolResultImage(mk('/v1/chat/completions', {
+    model: 'example-model',
+    messages: [{ role: 'tool', tool_call_id: 'c1', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }],
+  })), true)
+  assert.equal(requestHasToolResultImage({
+    requestId: 'req-bad',
+    method: 'POST',
+    path: '/v1/messages',
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode('{not-json'),
+  }), false)
+})
+
+test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers without dropping fallbacks', () => {
+  assert.equal(offerSupportsInputs(['text', 'Image'], ['image']), true)
+  assert.equal(offerSupportsInputs(['text'], ['image']), false)
+  assert.equal(offerSupportsInputs(undefined, ['image']), false)
+  assert.equal(offerSupportsInputs({ image: true }, ['image']), false)
+  assert.equal(routeSupportsToolResultImages(['text', 'image'], 'openai-responses'), true)
+  assert.equal(routeSupportsToolResultImages(['text', 'image'], 'anthropic-messages'), true)
+  assert.equal(routeSupportsToolResultImages(['text', 'image'], 'openai-chat-completions'), false)
+
+  const multiOfferPeer = makePeer({
+    providers: ['cheap-text', 'cheap-chat-vision', 'vision'],
+    providerPricing: {
+      'cheap-text': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'example-model': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      'cheap-chat-vision': { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'example-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+      vision: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 }, services: { 'example-model': { inputUsdPerMillion: 5, outputUsdPerMillion: 10 } } },
+    },
+    providerServiceApiProtocols: {
+      'cheap-text': { services: { 'example-model': ['openai-responses'] } },
+      'cheap-chat-vision': { services: { 'example-model': ['openai-chat-completions'] } },
+      vision: { services: { 'example-model': ['openai-responses'] } },
+    },
+    providerServiceCapabilities: {
+      'cheap-text': { services: { 'example-model': { inputs: ['text'] } } },
+      'cheap-chat-vision': { services: { 'example-model': { inputs: ['text', 'image'] } } },
+      vision: { services: { 'example-model': { inputs: ['text', 'image'] } } },
+    },
+  })
+
+  // Normal routing: prefers the dearer Responses image-capable offer over both cheaper text-only and Chat Completions vision offers.
+  const picked = resolvePeerRoutePlan(multiOfferPeer, 'anthropic-messages', 'example-model', null, {
+    preferToolResultImages: true,
+  })
+  assert.equal(picked?.provider, 'vision')
+
+  // Without preferToolResultImages: picks the cheapest offer.
+  const cheapest = resolvePeerRoutePlan(multiOfferPeer, 'anthropic-messages', 'example-model', null)
+  assert.equal(cheapest?.provider, 'cheap-text')
+
+  // Under free-only routing: a paid image-capable offer must not hide the free text-only offer.
+  const freeOnly = resolvePeerRoutePlan(multiOfferPeer, 'anthropic-messages', 'example-model', null, {
+    preferFreeRoutes: true,
+    preferToolResultImages: true,
+  })
+  assert.equal(freeOnly?.provider, 'cheap-text')
+
+  // Text-only seller: soft preference still keeps the text-only offer routable.
+  const textOnlyPeer = makePeer({
+    providers: ['cheap-text'],
+    providerServiceApiProtocols: { 'cheap-text': { services: { 'example-model': ['openai-responses'] } } },
+    providerServiceCapabilities: { 'cheap-text': { services: { 'example-model': { inputs: ['text'] } } } },
+  })
+  const fallback = resolvePeerRoutePlan(textOnlyPeer, 'anthropic-messages', 'example-model', null, {
+    preferToolResultImages: true,
+  })
+  assert.equal(fallback?.provider, 'cheap-text')
 })
 

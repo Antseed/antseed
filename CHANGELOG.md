@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Buyer proxy (`@antseed/cli`): when a request carries an image inside a tool result, automatic routing now prefers sellers and offers that can deliver it (`openai-responses` or `anthropic-messages` announcing `image` input) over cheaper text-only or Chat Completions offers, while still falling back to them when none is available and leaving pinned sellers as the caller's choice. When a tool-result image first appears mid-conversation, automatic routing switches from a text-only sticky seller to a healthy image-capable seller so the image is not dropped.
+
 ## 2026-12-24 — CLI 0.1.288, Node 0.2.210
 
 ### Packages
