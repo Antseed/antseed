@@ -12,7 +12,8 @@ export const PAYMENT_REQUIRED_HEADER = 'payment-required'
 export const PAYMENT_SIGNATURE_HEADER = 'payment-signature'
 export const PAYMENT_RESPONSE_HEADER = 'payment-response'
 
-const DEFAULT_MAX_TIMEOUT_SECONDS = 300
+/** The 402's `maxTimeoutSeconds`: how long a payment may stay valid, which x402 clients sign for. */
+export const DEFAULT_MAX_TIMEOUT_SECONDS = 300
 /** The least validity a payment must have left for a facilitator to land it. */
 const MIN_REMAINING_VALIDITY_SECS = 6
 
@@ -73,7 +74,6 @@ export interface SettlementResponse {
  * the type it reads it as. The values themselves are checked by {@link checkPaymentPayload}.
  */
 export function isPaymentPayload(value: unknown): value is PaymentPayload {
-  const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
   if (!isObject(value) || typeof value.x402Version !== 'number' || !isObject(value.accepted) || !isObject(value.payload)) return false
   const { accepted, payload } = value
   if (!['scheme', 'network', 'asset', 'payTo'].every((field) => typeof accepted[field] === 'string')) return false
@@ -82,6 +82,10 @@ export function isPaymentPayload(value: unknown): value is PaymentPayload {
     && isObject(authorization)
     && ['from', 'to', 'value', 'nonce'].every((field) => typeof authorization[field] === 'string')
     && ['validAfter', 'validBefore'].every((field) => typeof authorization[field] === 'string' || typeof authorization[field] === 'number')
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 export function encodeHeaderJson(value: unknown): string {
@@ -162,8 +166,9 @@ export async function checkPaymentPayload(
   asset: X402Asset,
   nowSeconds: number,
   checkContractSignature?: ContractSignatureCheck,
-  minRemainingSecs = MIN_REMAINING_VALIDITY_SECS,
+  window: { minRemainingSecs?: number; maxRemainingSecs?: number } = {},
 ): Promise<string | null> {
+  const { minRemainingSecs = MIN_REMAINING_VALIDITY_SECS, maxRemainingSecs = Number.POSITIVE_INFINITY } = window
   if (!isPaymentPayload(payment)) return 'invalid_payload'
   if (payment.x402Version !== X402_VERSION) return 'invalid_x402_version'
   const { accepted, payload: { authorization, signature } } = payment
@@ -182,8 +187,9 @@ export async function checkPaymentPayload(
     return 'invalid_payload'
   }
   if (Number(authorization.validAfter) > nowSeconds) return 'invalid_exact_evm_payload_authorization_valid_after'
-  // Leave the settlement enough time to land the transaction.
-  if (Number(authorization.validBefore) < nowSeconds + minRemainingSecs) return 'invalid_exact_evm_payload_authorization_valid_before'
+  // Leave the settlement enough time to land the transaction, and no more than it waits for.
+  const remainingSecs = Number(authorization.validBefore) - nowSeconds
+  if (remainingSecs < minRemainingSecs || remainingSecs > maxRemainingSecs) return 'invalid_exact_evm_payload_authorization_valid_before'
   let digest: string
   try {
     digest = TypedDataEncoder.hash(

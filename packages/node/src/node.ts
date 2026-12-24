@@ -3310,14 +3310,14 @@ export class AntseedNode extends EventEmitter {
    * failed loses its turn and is offered sweeps last for a while. Progress still arrives as 'sweep:receipt'
    * events, and the wire protocol is unchanged — relayers need no upgrade.
    * A sweep with `funding` goes only to relayers that advertise funded sweeps.
-   * `submitted` says whether any relayer reported it was sending. `declined` says every relayer it
-   * was offered to explicitly refused it before sending anything; only then can nothing of the sweep
-   * (or its funding) be on its way to the chain, since a silent relayer may still send it.
+   * `declined` says every relayer it was offered to explicitly refused it before sending anything;
+   * only then can nothing of the sweep (or its funding) be on its way to the chain, since a silent
+   * relayer may still send it.
    */
   async dispatchSweepRequest(
     payload: SweepRequestPayload,
     opts?: { perPeerTimeoutMs?: number; submitFailureGraceMs?: number },
-  ): Promise<{ offered: number; accepted: boolean; submitted: boolean; declined: boolean }> {
+  ): Promise<{ offered: number; accepted: boolean; declined: boolean }> {
     if (!this._connectionManager) {
       throw new Error('Node not started');
     }
@@ -3357,7 +3357,7 @@ export class AntseedNode extends EventEmitter {
       }
       offered++;
       const receipt = await this._waitForSweepReceipt(peerId, wantNonce, perPeerTimeoutMs);
-      if (receipt?.status === 'confirmed') return { offered, accepted: true, submitted: true, declined: false };
+      if (receipt?.status === 'confirmed') return { offered, accepted: true, declined: false };
       if (receipt?.status === 'submitted') {
         // A relayer says 'submitted' before it sends the sweep, so one that then cannot send it
         // (a wallet without the ETH for gas, an RPC refusing the tx) reports 'rejected' moments
@@ -3365,14 +3365,13 @@ export class AntseedNode extends EventEmitter {
         // next retry while every round stops at the same kind of relayer.
         const failed = outcomes.failed(peerId)
           || (await this._waitForSweepReceipt(peerId, wantNonce, submitFailureGraceMs))?.status === 'rejected';
-        if (!failed) return { offered, accepted: true, submitted: true, declined: false };
+        if (!failed) return { offered, accepted: true, declined: false };
       }
       if (receipt?.status === 'rejected') declined++;
       // 'rejected' or silence — pass the opportunity to the next relayer.
     }
     outcomes.stop();
-    const submitted = outcomes.submitted();
-    return { offered, accepted: false, submitted, declined: offered > 0 && declined === offered && !submitted };
+    return { offered, accepted: false, declined: offered > 0 && declined === offered && !outcomes.submitted() };
   }
 
   /**

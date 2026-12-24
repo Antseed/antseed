@@ -92,7 +92,7 @@ export interface DepositWatcherDeps {
   usdcAddress: string
   evmChainId: number
   depositRelayAddress: string
-  /** Offer the signed payload to relayers (one at a time, via a node); `submitted`: a relayer started sending it. */
+  /** Offer the signed payload to relayers (one at a time, via a node). */
   dispatch: (payload: SweepRequestPayload) => Promise<SweepDispatch>
   /** Refresh discovery and connect to a few relay-capable peers (`funded`: ones that relay funded sweeps). */
   connectRelayers: (options?: { funded?: boolean }) => Promise<void>
@@ -109,16 +109,14 @@ export interface DepositWatcherDeps {
   scheduler?: DepositWatchScheduler
   /** What a new session reserves (the buyer's `maxReserveAmountUsdc`); defaults to $1. */
   sessionReserveBaseUnits?: bigint
-  /** How long a funded top-up waits for its transfer to land once a relayer started it (tests shorten it). */
-  fundingConfirmTimeoutMs?: number
+  /** The clock a funded top-up's validity is judged by, in ms (tests move it). */
+  now?: () => number
 }
 
 /** How an offer to relayers went (`AntseedNode.dispatchSweepRequest`). */
 export interface SweepDispatch {
   offered: number
   accepted: boolean
-  /** Whether any relayer started sending it. */
-  submitted?: boolean
   /** Every relayer it was offered to refused it before sending anything: none of it can reach the chain. */
   declined?: boolean
 }
@@ -153,8 +151,9 @@ const FUNDED_DISPATCH_ALLOWANCE_SECS = 30
  */
 export const FUNDED_TOPUP_MIN_VALIDITY_SECS =
   RELAY_MIN_REMAINING_VALIDITY_SECS + FUNDED_SWEEP_QUEUE_MS / 1_000 + FUNDED_DISPATCH_ALLOWANCE_SECS
-// How long a funded top-up waits for its transfer to land once a relayer took it.
-const FUNDING_CONFIRM_TIMEOUT_MS = 60_000
+// A payer authorization used by a transaction the logs do not show yet is looked for this long.
+const FUNDING_PROOF_TIMEOUT_MS = 60_000
+const FUNDING_UNPROVEN_MESSAGE = 'The payment authorization is used, but no transaction using it was found.'
 // AntseedDeposits enforces a minimum first deposit (net of the fee). Read
 // from the contract; this is the fallback when the read fails.
 const MIN_FIRST_DEPOSIT_BASE_UNITS = 1_000_000n
@@ -200,28 +199,19 @@ export function reserveBaseUnits(value: string | undefined): bigint | undefined 
 export type FundedTopup = Omit<SweepFundingPayload, 'value'> & { value: bigint }
 
 /**
- * Why a funded top-up was refused or not settled. Nothing moved, except for `pending`.
+ * Why a funded top-up was refused. Every one is final, and nothing was charged.
  * busy — another sweep of this wallet is still running.
  * expiring — the payment expires too soon for a relayer to take it.
  * below-minimum — the amount does not cover the relay fee and the first-deposit floor.
  * credit-limit — the credits would pass the wallet's credit limit; `maxBaseUnits` is the most it takes now.
  * no-relayer — no connected peer relays funded sweeps.
- * not-settled — every relayer refused it before sending anything, or it expired without landing: it never will.
- * pending — offered and not proven either way yet: it can land until `validBefore` (or it landed and the
- *   chain cannot show it yet). The same payment, sent again, answers how it went; a new one could charge
- *   the payer twice.
- * unknown — asked only to check, about a payment this buyer has not offered and that has not landed.
+ * not-settled — every relayer refused it before sending anything, or it expired without landing.
  * used — the chain shows the payer's authorization used without paying this wallet (cancelled, say).
  */
-export const FUNDED_TOPUP_ERROR_CODES = ['busy', 'expiring', 'below-minimum', 'credit-limit', 'no-relayer', 'not-settled', 'pending', 'unknown', 'used'] as const
-export type FundedTopupErrorCode = typeof FUNDED_TOPUP_ERROR_CODES[number]
+export type FundedTopupErrorCode = 'busy' | 'expiring' | 'below-minimum' | 'credit-limit' | 'no-relayer' | 'not-settled' | 'used'
 
 export class FundedTopupError extends Error {
-  constructor(
-    readonly code: FundedTopupErrorCode,
-    message: string,
-    readonly details: { maxBaseUnits?: bigint; validBefore?: number } = {},
-  ) {
+  constructor(readonly code: FundedTopupErrorCode, message: string, readonly maxBaseUnits?: bigint) {
     super(message)
   }
 }
@@ -234,12 +224,6 @@ export interface FundedTopupAnswer {
   error?: string
   /** credit-limit: the most the wallet takes now, in base units. */
   maxBaseUnits?: string
-  /** pending: when the payment stops being able to land (unix seconds). */
-  validBefore?: number
-}
-
-function pendingError(funding: FundedTopup): FundedTopupError {
-  return new FundedTopupError('pending', 'The payment is on its way and can still land. Send this same payment again to check; do not sign a new one.', { validBefore: funding.validBefore })
 }
 
 /** What the deposits contract allows a sweep into this wallet now. */
@@ -284,8 +268,6 @@ export class DepositWatcher {
   private _seq = 0
   private _stopped = false
   private _minFirstDeposit: bigint | null = null
-  /** Funded top-ups offered to relayers that have not landed yet, by payer and nonce. */
-  private readonly _pendingFunding = new Set<string>()
 
   constructor(deps: DepositWatcherDeps) {
     this._deps = deps
@@ -456,36 +438,29 @@ export class DepositWatcher {
   }
 
   /**
-   * Land a payer's transfer into this wallet together with its sweep (an x402 top-up): sign a
-   * sweep of exactly the transferred amount and offer both to relayers that relay funded sweeps.
-   * Resolves once the transfer is proven on-chain (the payer's authorization used by a transaction
-   * that moved the amount into this wallet), with that transaction; the sweep is confirmed in the
-   * background and reported as usual. Refuses, before anything moves, a top-up the deposits
-   * contract would not credit or a relayer would not take in time (see {@link FundedTopupError}).
+   * Land a payer's transfer into this wallet, then its sweep (an x402 top-up): sign a sweep of
+   * exactly the transferred amount and offer both to relayers that relay funded sweeps. Answers
+   * only once the outcome is final: resolves when the chain proves the transfer landed (the payer's
+   * authorization used by a transaction that moved the amount into this wallet), with that
+   * transaction, and throws {@link FundedTopupError} when it was refused, or expired unused, with
+   * nothing charged. That can take until the payment's `validBefore`. The sweep is confirmed in the
+   * background and reported as usual.
    *
-   * The same payment sent again answers how it went, from the chain: landed, still `pending`, or
-   * never to land. A sweep that fails after the transfer landed (the credit limit shrank meanwhile,
-   * or gas rose past the fee) leaves the USDC in the wallet, and the watcher, kept polling until
-   * then, sweeps it like any deposit: every top-up is at least the amount an ordinary sweep takes.
+   * The same payment sent again is answered from the chain. A sweep that fails after the transfer
+   * landed (the credit limit shrank meanwhile, or gas rose past the fee) leaves the USDC in the
+   * wallet, and the watcher, kept polling until then, sweeps it like any deposit: every top-up is at
+   * least the amount an ordinary sweep takes.
    */
-  async fundedSweep(funding: FundedTopup, options: { checkOnly?: boolean } = {}): Promise<{ fundingTxHash: string }> {
+  async fundedSweep(funding: FundedTopup): Promise<{ fundingTxHash: string }> {
     const landed = await this._landedFunding(funding)
     if (landed) return landed
-    const key = fundingKey(funding)
-    const expired = funding.validBefore <= Math.floor(Date.now() / 1000)
-    if (expired) {
-      this._pendingFunding.delete(key)
-      throw new FundedTopupError('not-settled', 'The payment expired without landing, so it never will. Sign a new one.')
-    }
-    if (this._pendingFunding.has(key)) throw pendingError(funding)
-    if (options.checkOnly) throw new FundedTopupError('unknown', 'This buyer has not offered that payment, and it has not landed.')
     if (!await this._claimSweep()) {
       throw new FundedTopupError('busy', 'A deposit into this wallet is still in progress. Try again in a minute.')
     }
     let handedOff = false
     try {
       // Checked after any wait for the lock, so what is left covers the offer and the relayer's margin.
-      if (funding.validBefore - Math.floor(Date.now() / 1000) < RELAY_MIN_REMAINING_VALIDITY_SECS + FUNDED_DISPATCH_ALLOWANCE_SECS) {
+      if (funding.validBefore - this._nowSecs() < RELAY_MIN_REMAINING_VALIDITY_SECS + FUNDED_DISPATCH_ALLOWANCE_SECS) {
         throw new FundedTopupError('expiring', 'The payment authorization expires too soon to settle. Sign a new one.')
       }
       const limits = await this._readLimits()
@@ -497,32 +472,19 @@ export class DepositWatcher {
       }
       if (amount - limits.fee > limits.headroom) {
         const maxBaseUnits = limits.headroom > 0n ? limits.headroom + limits.fee : 0n
-        throw new FundedTopupError('credit-limit', 'The top-up would pass this wallet\'s credit limit.', { maxBaseUnits })
+        throw new FundedTopupError('credit-limit', 'The top-up would pass this wallet\'s credit limit.', maxBaseUnits)
       }
 
       const payload = await this._signSweep(amount, { ...funding, value: amount.toString() })
       this._emit({ phase: 'sweeping', amountBaseUnits: amount.toString() })
-      // From here a relayer may have it: until the chain proves otherwise, it can land.
-      this._pendingFunding.add(key)
       const dispatch = await this._offer(payload)
-      const fundingTxHash = await this._waitForFunding(
-        funding,
-        payload.nonce,
-        dispatch.submitted ? this._deps.fundingConfirmTimeoutMs ?? FUNDING_CONFIRM_TIMEOUT_MS : 0,
-      )
-      if (!fundingTxHash) {
-        if (dispatch.offered === 0 || dispatch.declined) {
-          this._pendingFunding.delete(key)
-          if (dispatch.offered === 0) throw new FundedTopupError('no-relayer', 'No peer that settles top-ups is reachable right now.')
-          throw new FundedTopupError('not-settled', 'Every relayer refused the top-up before sending anything. Nothing was charged.')
-        }
-        // A relayer started it, or stayed silent and still may: keep watching, so a late landing is swept.
-        this._keepWatching()
-        throw pendingError(funding)
-      }
+      if (dispatch.offered === 0) throw new FundedTopupError('no-relayer', 'No peer that settles top-ups is reachable right now.')
+      if (dispatch.declined) throw new FundedTopupError('not-settled', 'Every relayer refused the top-up before sending anything. Nothing was charged.')
+      // A relayer took it, or stayed silent and still may send it: wait until the chain decides.
+      const fundingTxHash = await this._waitForFunding(funding, payload.nonce)
+      if (!fundingTxHash) throw new FundedTopupError('not-settled', 'The payment expired without landing. Nothing was charged.')
 
       // The transfer landed; the sweep is confirmed in the background, holding the sweep lock.
-      this._pendingFunding.delete(key)
       handedOff = true
       this._keepWatching()
       void this._finishSweep({ initialTotal: limits.total, expectedNet: amount - limits.fee, fee: limits.fee, authNonce: payload.nonce })
@@ -534,21 +496,15 @@ export class DepositWatcher {
     }
   }
 
-  /**
-   * A payment whose authorization is used, answered from the chain: its transaction when it paid this
-   * wallet, `used` when the chain shows it did not, and `pending` while the chain cannot show which yet
-   * (its logs can trail its state). Null while the authorization is unused.
-   */
+  /** A payment whose authorization is already used, answered from the chain; null while it is unused. */
   private async _landedFunding(funding: FundedTopup): Promise<{ fundingTxHash: string } | null> {
     const { relayClient, usdcAddress } = this._deps
     if (!await relayClient.isAuthorizationUsed(usdcAddress, funding.from, funding.nonce)) return null
-    const proof = await relayClient.findFundingTransfer(usdcAddress, this._expectedTransfer(funding)).catch(() => null)
-    if (!proof) throw pendingError(funding)
-    this._pendingFunding.delete(fundingKey(funding))
-    if (!proof.paid) throw new FundedTopupError('used', 'This payment authorization was used without paying this wallet.')
-    // Its sweep may have failed, or never run (a late landing): sweep what is in the wallet.
+    const fundingTxHash = await this._waitForFunding(funding)
+    if (!fundingTxHash) throw new Error(FUNDING_UNPROVEN_MESSAGE)
+    // Its sweep may have failed, or never run: sweep what is in the wallet.
     this._keepWatching()
-    return { fundingTxHash: proof.txHash }
+    return { fundingTxHash }
   }
 
   private _expectedTransfer(funding: FundedTopup): ExpectedFundingTransfer {
@@ -576,26 +532,31 @@ export class DepositWatcher {
   }
 
   /**
-   * The transaction that landed the payer's transfer, proven on-chain; the relayer's report only
-   * says where to look first. Null once `timeoutMs` passes without proof. `used` when the chain shows
-   * the payer's authorization used without paying this wallet.
+   * The transaction that landed the payer's transfer, proven on-chain; the relayer's receipt for
+   * `sweepNonce` only says where to look first. Null once the payment expired with its authorization
+   * unused, so it never will land. `used` when the chain shows the authorization used without paying
+   * this wallet. A used authorization whose transaction the logs never show is an error.
    */
-  private async _waitForFunding(funding: FundedTopup, sweepNonce: string, timeoutMs: number): Promise<string | null> {
+  private async _waitForFunding(funding: FundedTopup, sweepNonce?: string): Promise<string | null> {
     const { relayClient, usdcAddress } = this._deps
-    const deadline = Date.now() + timeoutMs
+    let usedSince: number | null = null
     for (;;) {
       if (await relayClient.isAuthorizationUsed(usdcAddress, funding.from, funding.nonce).catch(() => false)) {
-        const hint = (await this._deps.getReceipt(sweepNonce).catch(() => null))?.fundingTxHash
+        usedSince ??= Date.now()
+        const hint = sweepNonce ? (await this._deps.getReceipt(sweepNonce).catch(() => null))?.fundingTxHash : undefined
         const proof = await relayClient.findFundingTransfer(usdcAddress, this._expectedTransfer(funding), hint).catch(() => null)
         if (proof?.paid) return proof.txHash
-        if (proof) {
-          this._pendingFunding.delete(fundingKey(funding))
-          throw new FundedTopupError('used', 'The payment authorization was used without paying this wallet.')
-        }
+        if (proof) throw new FundedTopupError('used', 'The payment authorization was used without paying this wallet.')
+        if (Date.now() - usedSince > FUNDING_PROOF_TIMEOUT_MS) throw new Error(FUNDING_UNPROVEN_MESSAGE)
+      } else if (this._nowSecs() >= funding.validBefore) {
+        return null
       }
-      if (Date.now() >= deadline) return null
-      await sleep(SWEEP_POLL_INTERVAL_MS / 2)
+      await sleep(SWEEP_POLL_INTERVAL_MS)
     }
+  }
+
+  private _nowSecs(): number {
+    return Math.floor((this._deps.now?.() ?? Date.now()) / 1000)
   }
 
   /** The deposits contract's limits on a sweep into this wallet now. */
@@ -838,8 +799,4 @@ export class DepositWatcher {
     }
     return undefined
   }
-}
-
-function fundingKey(funding: FundedTopup): string {
-  return `${funding.from.toLowerCase()}:${funding.nonce.toLowerCase()}`
 }

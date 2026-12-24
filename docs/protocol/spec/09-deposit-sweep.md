@@ -175,15 +175,13 @@ successful transaction in which USDC emitted `AuthorizationUsed(payer, nonce)` a
 `Transfer(payer, buyer, value)`. A relayer's `fundingTxHash` only says where to look first; without
 it, the buyer finds the transaction through USDC's `AuthorizationUsed` logs.
 
-A buyer reports a funded sweep it offered as failed, with nothing charged, only when every relayer
-it offered it to explicitly rejected it before reporting `submitted`. A relayer that stayed silent
-may still send it, and one that reported `submitted` may have, even if it later reports `rejected`:
-the transfer can land until the payer's `validBefore`. The buyer reports such a payment pending,
-not failed, and answers the same payment offered again from the chain instead of offering it again:
-landed (the proof above), used without paying the buyer (a transaction in which USDC used the nonce
-with no such transfer), still pending (including a used nonce whose transaction the logs do not show
-yet), or, after `validBefore` with the nonce unused, never to land. Asked only to check, it offers
-nothing and answers only for payments it offered.
+A buyer answers a funded sweep only once its outcome is final. It reports the payment failed, with
+nothing charged, when every relayer it offered it to explicitly rejected it before reporting
+`submitted`. Otherwise a relayer may still send it, even one that stayed silent or reported
+`rejected` after `submitted`, so the buyer waits until the chain decides: the transfer landed (the
+proof above), the nonce was used without paying the buyer, or `validBefore` passed with the nonce
+unused. A gateway therefore accepts only payments that expire within the time it waits. The same
+payment offered again is answered from the chain.
 
 So that the ordinary sweep can always take what a failed funded sweep leaves, a buyer offers a
 funded sweep only when `amount` covers `FEE` plus the deposits contract's minimum first deposit,

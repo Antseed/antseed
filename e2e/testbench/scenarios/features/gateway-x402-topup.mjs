@@ -76,7 +76,8 @@ async function signPayment(agent, required, accepted) {
     to: accepted.payTo,
     value: accepted.amount,
     validAfter: String(now - 60),
-    validBefore: String(now + 600),
+    // As x402 clients sign: valid for the 402's maxTimeoutSeconds.
+    validBefore: String(now + accepted.maxTimeoutSeconds),
     nonce: hexlify(randomBytes(32)),
   };
   const chainId = Number(String(accepted.network).split(':')[1]);
@@ -142,7 +143,7 @@ export async function run(tb) {
     const latencyMs = Date.now() - started;
     const paidBody = await paid.json().catch(() => null);
     tb.metric('topupLatencyMs', latencyMs);
-    tb.check('the paid top-up answers 200 with the funding transaction, credits within seconds', paid.status === 200 && paidBody?.data?.status === 'settled' && /^0x[0-9a-fA-F]{64}$/.test(paidBody?.data?.transaction ?? '') && paidBody.data.credits_available === 'within seconds', { status: paid.status, body: paidBody, latencyMs });
+    tb.check('the paid top-up answers 200 with the funding transaction, credits within seconds', paid.status === 200 && /^0x[0-9a-fA-F]{64}$/.test(paidBody?.data?.transaction ?? '') && paidBody.data.credits_available === 'within seconds', { status: paid.status, body: paidBody, latencyMs });
     const fundingTx = await provider.getTransactionReceipt(paidBody.data.transaction);
     const usdcEvents = (fundingTx?.logs ?? [])
       .filter((log) => log.address.toLowerCase() === tb.contracts.usdc.toLowerCase())

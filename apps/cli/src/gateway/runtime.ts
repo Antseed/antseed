@@ -14,7 +14,7 @@ import { SpendFeedPoller } from './spend-feed.js'
 import { GatewayStore, gatewayDir } from './store.js'
 import { StreamResumeStore } from './stream-resume.js'
 import { join } from 'node:path'
-import { X402Facilitator, erc1271SignatureCheck, type X402Asset } from './x402.js'
+import { DEFAULT_MAX_TIMEOUT_SECONDS, X402Facilitator, erc1271SignatureCheck, type X402Asset } from './x402.js'
 import { facilitatorSettler, networkSettler } from './topup-settlement.js'
 import { FUNDED_TOPUP_MIN_VALIDITY_SECS } from '../proxy/deposit-watcher.js'
 import { GatewayTelemetry } from '../telemetry/gateway.js'
@@ -196,7 +196,8 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
         ? facilitatorSettler(new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }), (message) => options.onLog?.(message))
         : networkSettler({ buyerPort, secret: controlSecret }),
       // The network settles through a relayer, which needs more time left than a facilitator.
-      ...(options.topup.facilitatorUrl ? {} : { minValiditySecs: FUNDED_TOPUP_MIN_VALIDITY_SECS }),
+      // The network waits for a payment until it expires: no longer than the 402 asks for, give or take a minute.
+      ...(options.topup.facilitatorUrl ? {} : { minValiditySecs: FUNDED_TOPUP_MIN_VALIDITY_SECS, maxValiditySecs: DEFAULT_MAX_TIMEOUT_SECONDS + 60 }),
       minUsdc: parseUsdToUsdc(options.topup.minUsd ?? DEFAULT_TOPUP_MIN_USD),
       maxUsdc: parseUsdToUsdc(options.topup.maxUsd ?? DEFAULT_TOPUP_MAX_USD),
     }

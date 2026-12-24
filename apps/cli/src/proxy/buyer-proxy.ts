@@ -2839,7 +2839,7 @@ export class BuyerProxy {
 
   /**
    * `POST /_antseed/deposits/funded`: an x402 top-up the gateway accepted. Lands the payer's transfer
-   * and its sweep (`checkOnly`: only answers how a payment offered before went, offering nothing).
+   * and its sweep, answering once the outcome is final (up to the payment's expiry).
    */
   private async _handleFundedTopup(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
     // Only the gateway (or, before it made a control secret, a local caller) hands in payments.
@@ -2855,12 +2855,10 @@ export class BuyerProxy {
     }
     let funding: FundedTopup
     let bodyIdentity: string | undefined
-    let checkOnly = false
     try {
-      const body = JSON.parse(raw.toString('utf8') || '{}') as { identity?: unknown; funding?: unknown; checkOnly?: unknown }
+      const body = JSON.parse(raw.toString('utf8') || '{}') as { identity?: unknown; funding?: unknown }
       funding = parseFundedTopup(body.funding)
       if (typeof body.identity === 'string') bodyIdentity = body.identity
-      checkOnly = body.checkOnly === true
     } catch (err) {
       sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON body' })
       return
@@ -2870,17 +2868,15 @@ export class BuyerProxy {
     const watcher = this._depositWatcherOr503(res, identity)
     if (!watcher) return
     try {
-      const { fundingTxHash } = await watcher.fundedSweep(funding, { checkOnly })
+      const { fundingTxHash } = await watcher.fundedSweep(funding)
       sendJson(res, 200, { ok: true, address: watcher.address, fundingTxHash } satisfies FundedTopupAnswer & { address: string })
     } catch (err) {
       if (err instanceof FundedTopupError) {
-        const { maxBaseUnits, validBefore } = err.details
         sendJson(res, 409, {
           ok: false,
           code: err.code,
           error: err.message,
-          ...(maxBaseUnits !== undefined ? { maxBaseUnits: maxBaseUnits.toString() } : {}),
-          ...(validBefore !== undefined ? { validBefore } : {}),
+          ...(err.maxBaseUnits !== undefined ? { maxBaseUnits: err.maxBaseUnits.toString() } : {}),
         } satisfies FundedTopupAnswer)
         return
       }
