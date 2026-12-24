@@ -126,6 +126,16 @@ test('a dev server whose command has exited is still replaced', { skip: process.
   assert.equal(await answer(restarted.url), 'v2');
 });
 
+test('a start whose command failed does not report the next dev server as its own', { skip: process.platform === 'win32' }, async (t) => {
+  const folder = await devServerFolder(t);
+  const port = await freePort();
+  const failed = folder.start('exit 1', port);
+  await delay(1_500);
+  const retried = await folder.start(`node server.mjs v2 ${port}`, port);
+  assert.equal(await answer(retried.url), 'v2');
+  assert.equal((await failed).url, undefined);
+});
+
 test('a restart cancelled while the old dev server stops starts nothing', { skip: process.platform === 'win32' }, async (t) => {
   const folder = await devServerFolder(t);
   const port = await freePort();

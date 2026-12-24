@@ -72,6 +72,8 @@ const StartDevServerParams = Type.Object({
 
 interface DevServer {
   pid: number;
+  /** Whether its start still waits for it to answer. */
+  starting: boolean;
   /** Aborted when a new start in the folder begins to stop this server. */
   replaced: AbortController;
   /** The stop under way. Every start in the folder waits for it. */
@@ -153,9 +155,12 @@ function forgetDevServer(cwd: string, server: DevServer): void {
   if (runningDevServers.get(cwd) === server) runningDevServers.delete(cwd);
 }
 
-/** Forgets a server whose command has exited, once nothing that the command started is left. */
+/**
+ * Forgets a server whose command has exited, once nothing that the command started is left. Its start may
+ * still wait for the port then (`docker compose up -d`), and a newer start has to be able to end that wait.
+ */
 function forgetDevServerWhenGone(cwd: string, server: DevServer): void {
-  if (isDevServerAlive(server.pid)) setTimeout(() => forgetDevServerWhenGone(cwd, server), 1_000).unref();
+  if (server.starting || isDevServerAlive(server.pid)) setTimeout(() => forgetDevServerWhenGone(cwd, server), 1_000).unref();
   else forgetDevServer(cwd, server);
 }
 
@@ -177,6 +182,30 @@ function extractUrlFromOutput(output: string): string | null {
   // Match common dev server URL patterns
   const m = output.match(/https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d+\/?/);
   return m ? m[0].replace('0.0.0.0', 'localhost') : null;
+}
+
+/** Waits for a server to answer on its expected port, or else to print its URL. Null if it does neither in time. */
+async function waitForUrl(
+  output: () => string,
+  expectedPort: number | undefined,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<string | null> {
+  const deadline = Date.now() + timeoutMs;
+  if (expectedPort && await waitForPort(expectedPort, timeoutMs, signal)) return `http://localhost:${expectedPort}`;
+
+  while (!signal.aborted) {
+    const url = extractUrlFromOutput(output());
+    if (url) {
+      // Give it a tiny bit more time after URL appears (compilation may still be running)
+      const port = parseInt(new URL(url).port, 10);
+      if (port) await waitForPort(port, 10_000, signal);
+      return url;
+    }
+    if (Date.now() > deadline) return null;
+    await delay(500);
+  }
+  return null;
 }
 
 export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolDefinition {
@@ -243,7 +272,7 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
       // Unref so the Electron process can exit even if the dev server is still running
       child.unref();
 
-      const server: DevServer = { pid: child.pid, replaced: new AbortController() };
+      const server: DevServer = { pid: child.pid, starting: true, replaced: new AbortController() };
       child.on('exit', () => forgetDevServerWhenGone(cwd, server));
 
       const collectOutput = (chunk: Buffer) => {
@@ -267,46 +296,12 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
 
       runningDevServers.set(cwd, server);
 
-      // Wait for the server to become ready
-      const startTime = Date.now();
       const maxWaitMs = 30_000;
       const replaced = server.replaced.signal;
-      const waitSignal = signal ? AbortSignal.any([signal, replaced]) : replaced;
+      const url = await waitForUrl(() => output, expectedPort, maxWaitMs, signal ? AbortSignal.any([signal, replaced]) : replaced);
+      server.starting = false;
 
-      // If we know the port, poll for it
-      if (expectedPort) {
-        const ready = await waitForPort(expectedPort, maxWaitMs, waitSignal);
-        // Once this server is replaced, the port may be the newer one's.
-        if (ready && !replaced.aborted) {
-          const url = `http://localhost:${expectedPort}`;
-          sendBrowserPreviewOpen(sendToRenderer, url);
-          return {
-            content: [{ type: 'text', text: `Dev server running at ${url} (pid ${child.pid})` }],
-            details: { url, pid: child.pid, cwd },
-          };
-        }
-      }
-
-      // Otherwise, watch the output for a URL
-      const foundUrl = await new Promise<string | null>((resolve) => {
-        const deadline = startTime + maxWaitMs;
-
-        const poll = () => {
-          if (waitSignal.aborted) { resolve(null); return; }
-          const url = extractUrlFromOutput(output);
-          if (url) { resolve(url); return; }
-          if (Date.now() > deadline) { resolve(null); return; }
-          setTimeout(poll, 500);
-        };
-        poll();
-      });
-
-      if (foundUrl) {
-        // Give it a tiny bit more time after URL appears (compilation may still be running)
-        const port = parseInt(new URL(foundUrl).port, 10);
-        if (port) await waitForPort(port, 10_000, waitSignal);
-      }
-
+      // Checked first: on the port, the newer server may have answered.
       if (replaced.aborted) {
         return {
           content: [{ type: 'text', text: `This dev server was replaced by a newer start in ${cwd}.` }],
@@ -315,11 +310,11 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
         };
       }
 
-      if (foundUrl) {
-        sendBrowserPreviewOpen(sendToRenderer, foundUrl);
+      if (url) {
+        sendBrowserPreviewOpen(sendToRenderer, url);
         return {
-          content: [{ type: 'text', text: `Dev server running at ${foundUrl} (pid ${child.pid})` }],
-          details: { url: foundUrl, pid: child.pid, cwd },
+          content: [{ type: 'text', text: `Dev server running at ${url} (pid ${child.pid})` }],
+          details: { url, pid: child.pid, cwd },
         };
       }
 
