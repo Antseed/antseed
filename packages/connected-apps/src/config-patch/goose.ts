@@ -12,7 +12,6 @@ import {
   backupConfigFile,
   forgetSelection,
   pickModel,
-  readConfigText,
   readSelection,
   rememberSelection,
   sha256Hex,
@@ -91,6 +90,18 @@ export function removeYamlTopLevelKey(lines: readonly string[], key: string): st
   const index = yamlTopLevelKeyIndex(lines, key);
   if (index === -1) return [...lines];
   return [...lines.slice(0, index), ...lines.slice(index + 1)];
+}
+
+/**
+ * A goose config's lines. The byte order mark goes, unless its key is there a
+ * second time: versions that did not see a key behind the mark added their own
+ * below it. The mark then keeps the user's key apart from the one we wrote.
+ */
+export function readGooseConfigLines(filePath: string): string[] {
+  const lines = readFileSync(filePath, 'utf8').split('\n');
+  const markedKey = lines[0]!.match(/^\uFEFF(\w+)\s*:/)?.[1];
+  if (markedKey && yamlTopLevelKeyIndex(lines, markedKey) !== -1) return lines;
+  return [lines[0]!.replace(/^\uFEFF/, ''), ...lines.slice(1)];
 }
 
 /** True for host values only this patch would have written: a loopback root,
@@ -202,7 +213,7 @@ export function hasLegacyGooseSignature(apiKey: string | undefined, model: strin
 
 export function applyGooseCustomProviderToFile(filePath: string, patch: GooseConfigPatchDef, baseURL: string, t: ResolvedTarget): void {
   backupConfigFile(filePath);
-  const previous = existsSync(filePath) ? readConfigText(filePath).split('\n') : [];
+  const previous = existsSync(filePath) ? readGooseConfigLines(filePath) : [];
   const provider = readYamlTopLevelString(previous, 'GOOSE_PROVIDER');
   // A pick from an earlier patch (which pointed goose's openai provider at the
   // gateway) is still the user's. A legacy buyer-proxy patch is ours too, though
@@ -296,8 +307,7 @@ export function applyGooseProviderToFile(filePath: string, patch: GooseConfigPat
     return;
   }
   backupConfigFile(filePath);
-  const raw = existsSync(filePath) ? readConfigText(filePath) : '';
-  let lines = raw.length > 0 ? raw.split('\n') : [];
+  let lines = existsSync(filePath) ? readGooseConfigLines(filePath) : [];
   while (lines.length > 0 && lines[lines.length - 1]!.trim() === '') lines.pop();
   const provider = readYamlTopLevelString(lines, 'GOOSE_PROVIDER');
   // Coming from our gateway provider: the user's own selection was saved when
@@ -336,7 +346,7 @@ export function removeGooseProviderFromFile(
     forgetSelection(filePath);
     return removed || restored || state !== null;
   }
-  const plan = planGooseCleanup(filePath, readConfigText(filePath).split('\n'), patch, extraHosts, keepSelection);
+  const plan = planGooseCleanup(filePath, readGooseConfigLines(filePath), patch, extraHosts, keepSelection);
   if (plan.changed) {
     backupConfigFile(filePath);
     const lines = [...plan.lines];

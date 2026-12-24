@@ -207,6 +207,25 @@ for (const { tool, makePatch: patchFor, config } of BOM_CONFIGS) {
   }
 }
 
+for (const { name, target } of BOM_TARGETS) {
+  test(`goose disconnects from a config whose first key an earlier version missed behind a byte order mark (${name})`, async () => {
+    await withTempConfig(async (_dir, configPath) => {
+      const patch = makeGoosePatch(configPath);
+      // That version patched the rest of the file as if the first line had no key.
+      await writeFile(configPath, 'GOOSE_MODEL: claude-sonnet-5\n', 'utf8');
+      writeConfigPatch(patch, target);
+      const patched = await readFile(configPath, 'utf8');
+      await writeFile(configPath, `\uFEFFGOOSE_PROVIDER: anthropic\n${patched}`, 'utf8');
+
+      assert.equal(isConfigPatchConnected(patch), true);
+      // A refresh must not take our own model for the user's.
+      writeConfigPatch(patch, target);
+      assert.equal(removeConfigPatch(patch), true);
+      assert.equal(await readFile(configPath, 'utf8'), '\uFEFFGOOSE_PROVIDER: anthropic\n\nGOOSE_MODEL: "claude-sonnet-5"\n');
+    });
+  });
+}
+
 test('applyConfigPatch leaves malformed existing configs unchanged', async () => {
   await withTempConfig(async (_dir, configPath) => {
     const original = '{ "provider": { "broken": } }\n';
