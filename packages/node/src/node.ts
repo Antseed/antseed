@@ -1303,6 +1303,15 @@ export class AntseedNode extends EventEmitter {
     this._startBackgroundPeerDiscoverySweep();
   }
 
+  /**
+   * True when discovery last dropped validly signed seller metadata only for
+   * its timestamp (see `PeerLookup.clockSkewSuspected`). A clock that is off,
+   * here or on the sellers, is a possible cause, not a proven one.
+   */
+  get discoveryClockSkewSuspected(): boolean {
+    return this._peerLookup?.clockSkewSuspected ?? false;
+  }
+
   /** The exhaustive discovery sweep in progress (it resolves when the sweep ends), or null when none is running. */
   get peerDiscoverySweep(): Promise<PeerInfo[]> | null {
     return this._backgroundPeerDiscoveryPromise;

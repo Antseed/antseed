@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- CLI buyer: when discovery finds no sellers and the last validly signed seller announcement it checked was rejected only for its timestamp, the `No sellers available` error adds a hint that a clock that is off, on this machine or on the sellers', can cause this. Acceptance is unchanged: freshness is still judged against the local clock only.
+
 ## 2026-12-24 — CLI 0.1.288, Node 0.2.210
 
 ### Packages
