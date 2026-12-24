@@ -618,7 +618,8 @@ contract AntseedEmissionsGateTest is Test {
         delegation.claimSellerEmissions(epochs);
     }
 
-    function _setupStakerRewardsFixture() internal returns (uint256 positionId) {
+    /// @dev The gate, seller pools and staker rewards wired together, with no stake and no time passed.
+    function _deployStakerRewardsFixture() internal {
         _deployGate(4);
 
         sellerPools = new AntseedSellerPools(address(token), address(gate), address(identityRegistry), address(sellerAgentLookup));
@@ -627,6 +628,10 @@ contract AntseedEmissionsGateTest is Test {
             new AntseedSellerPoolsRewards(address(gate), address(sellerPools), address(usageAccounting));
         sellerPools.setRewardStaker(address(sellerPoolsRewards), true);
         _setSellerPoolsMinter(address(sellerPoolsRewards));
+    }
+
+    function _setupStakerRewardsFixture() internal returns (uint256 positionId) {
+        _deployStakerRewardsFixture();
 
         _createSellerPool(sellerPools, seller, 5_000, keccak256("terms"));
         positionId = sellerPools.nextPositionId() - 1;
@@ -3034,12 +3039,7 @@ contract AntseedEmissionsGateTest is Test {
     ///      `backerStake` from a backer, all locked 52 epochs; the small pool holds 100 ANTS for
     ///      52 epochs. With `shareBps` non-zero the real cap policy is installed.
     function _powerCapRun(uint256 shareBps, uint256 backerStake) internal returns (PowerCapRun memory run) {
-        _deployGate(4);
-        sellerPools = new AntseedSellerPools(address(token), address(gate), address(identityRegistry), address(sellerAgentLookup));
-        usageAccounting.setSellerPools(address(sellerPools));
-        sellerPoolsRewards = new AntseedSellerPoolsRewards(address(gate), address(sellerPools), address(usageAccounting));
-        sellerPools.setRewardStaker(address(sellerPoolsRewards), true);
-        _setSellerPoolsMinter(address(sellerPoolsRewards));
+        _deployStakerRewardsFixture();
         if (shareBps != 0) {
             usageAccounting.setPoolWeightPolicy(
                 address(new AntseedPoolPowerCapPolicy(address(sellerPools), shareBps, address(this)))

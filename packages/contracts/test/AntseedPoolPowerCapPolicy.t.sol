@@ -27,8 +27,6 @@ contract AntseedPoolPowerCapPolicyTest is Test {
     AntseedPoolPowerCapPolicy policy;
     address owner = address(0xA11CE);
 
-    event MaxPoolShareSet(uint256 maxPoolShareBps, uint256 fromEpoch);
-
     function setUp() public {
         pools = new PowerCapPoolsMock();
         pools.setEpoch(EPOCH);
@@ -89,13 +87,37 @@ contract AntseedPoolPowerCapPolicyTest is Test {
         vm.expectRevert(AntseedPoolPowerCapPolicy.InvalidValue.selector);
         new AntseedPoolPowerCapPolicy(address(pools), 0, owner);
         vm.expectRevert(AntseedPoolPowerCapPolicy.InvalidValue.selector);
-        new AntseedPoolPowerCapPolicy(address(pools), 10_000, owner);
+        new AntseedPoolPowerCapPolicy(address(pools), 10_001, owner);
         vm.startPrank(owner);
         vm.expectRevert(AntseedPoolPowerCapPolicy.InvalidValue.selector);
         policy.setMaxPoolShareBps(0);
         vm.expectRevert(AntseedPoolPowerCapPolicy.InvalidValue.selector);
-        policy.setMaxPoolShareBps(10_000);
+        policy.setMaxPoolShareBps(10_001);
         vm.stopPrank();
+    }
+
+    function test_fullShareCapsNothing() public {
+        AntseedPoolPowerCapPolicy off = new AntseedPoolPowerCapPolicy(address(pools), 10_000, owner);
+        // Other pools hold 100 of 1,000; at 20% this pool would count only 25.
+        assertEq(off.poolWeight(1, EPOCH, 900), 900);
+        assertEq(off.maxPoolPower(EPOCH, 900), type(uint256).max);
+    }
+
+    function test_switchingOnAndOffAppliesFromTheNextEpoch() public {
+        AntseedPoolPowerCapPolicy cap = new AntseedPoolPowerCapPolicy(address(pools), 10_000, owner);
+        pools.setTotal(EPOCH + 1, 1_000);
+        pools.setTotal(EPOCH + 2, 1_000);
+        vm.prank(owner);
+        cap.setMaxPoolShareBps(2_000);
+        // The running epoch stays uncapped; the next one is capped at 20%.
+        assertEq(cap.poolWeight(1, EPOCH, 900), 900);
+        assertEq(cap.poolWeight(1, EPOCH + 1, 900), 25);
+
+        pools.setEpoch(EPOCH + 1);
+        vm.prank(owner);
+        cap.setMaxPoolShareBps(10_000);
+        assertEq(cap.poolWeight(1, EPOCH + 1, 900), 25);
+        assertEq(cap.poolWeight(1, EPOCH + 2, 900), 900);
     }
 
     function test_rejectsPoolsWithoutCode() public {
@@ -107,7 +129,7 @@ contract AntseedPoolPowerCapPolicyTest is Test {
 
     function test_changeAppliesFromTheNextEpoch() public {
         vm.expectEmit(address(policy));
-        emit MaxPoolShareSet(5_000, EPOCH + 1);
+        emit AntseedPoolPowerCapPolicy.MaxPoolShareSet(5_000, EPOCH + 1);
         vm.prank(owner);
         policy.setMaxPoolShareBps(5_000);
 

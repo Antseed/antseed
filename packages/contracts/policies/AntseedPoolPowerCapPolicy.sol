@@ -22,11 +22,16 @@ import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
 ///         who split the pool's share by raw position power, are diluted. The ceiling moves with
 ///         the network, so it needs no retuning as total stake grows.
 ///
+///         A share of 10,000 (100%) caps nothing. Deploy with it, install the policy at any time,
+///         then switch the cap on with `setMaxPoolShareBps`, which applies from the next epoch, so
+///         no epoch is weighted partly with and partly without the cap. Switch it off the same way.
+///
 /// @dev    Set as `AntseedUsageAccounting.poolWeightPolicy`. Pool power and total power for an
 ///         epoch are fixed when it starts, except that an early withdrawal removes its power in
 ///         the current epoch. A change to the share applies from the next epoch, so one epoch is
 ///         never weighted by two shares. A per-pool cap can be sidestepped by splitting stake and
-///         usage across pools.
+///         usage across pools. `sellerPools` is fixed: if the accounting moves to other seller
+///         pools, deploy a new policy for them.
 contract AntseedPoolPowerCapPolicy is IAntseedPoolWeightPolicy, Ownable2Step {
     uint256 internal constant BPS = 10_000;
 
@@ -51,7 +56,8 @@ contract AntseedPoolPowerCapPolicy is IAntseedPoolWeightPolicy, Ownable2Step {
         emit MaxPoolShareSet(maxPoolShareBps_, 0);
     }
 
-    /// @notice Set the share. It applies from the next epoch.
+    /// @notice Set the share, from 1 to 10,000 basis points; 10,000 caps nothing. It applies from
+    ///         the next epoch.
     function setMaxPoolShareBps(uint256 maxPoolShareBps_) external onlyOwner {
         _checkShare(maxPoolShareBps_);
         uint256 fromEpoch = sellerPools.currentEpoch() + 1;
@@ -62,17 +68,25 @@ contract AntseedPoolPowerCapPolicy is IAntseedPoolWeightPolicy, Ownable2Step {
         emit MaxPoolShareSet(maxPoolShareBps_, fromEpoch);
     }
 
-    /// @notice The share in effect for `epoch`, in basis points.
+    /// @notice The share for `epoch`, in basis points: the share in effect, or the scheduled one
+    ///         from the epoch it applies.
+    /// @dev    Only two shares are kept, so this is not a historical lookup: once a later change
+    ///         replaces a share, earlier epochs read the newer one. `MaxPoolShareSet` events record
+    ///         every setting.
     function maxPoolShareBps(uint256 epoch) public view returns (uint256) {
         return epoch >= _nextFromEpoch ? _nextShareBps : _shareBps;
     }
 
-    /// @notice The most pool power that counts for a pool with `poolPower` in `epoch`. A pool
-    ///         with no other pool power beside it is not capped.
+    /// @notice The ceiling on counted power for a pool with `poolPower` in `epoch`, before it is
+    ///         clamped to `poolPower`, so it can exceed it. `poolWeight` returns the power that
+    ///         actually counts.
+    /// @dev    Returns `type(uint256).max` when the share is 10,000 or there is no other pool
+    ///         power, so a pool alone is not capped. The result rounds down.
     function maxPoolPower(uint256 epoch, uint256 poolPower) public view returns (uint256) {
+        uint256 share = maxPoolShareBps(epoch);
+        if (share == BPS) return type(uint256).max;
         uint256 others = Math.saturatingSub(sellerPools.totalPowerWeightAtEpoch(epoch), poolPower);
         if (others == 0) return type(uint256).max;
-        uint256 share = maxPoolShareBps(epoch);
         return Math.mulDiv(others, share, BPS - share);
     }
 
@@ -82,6 +96,6 @@ contract AntseedPoolPowerCapPolicy is IAntseedPoolWeightPolicy, Ownable2Step {
     }
 
     function _checkShare(uint256 shareBps) private pure {
-        if (shareBps == 0 || shareBps >= BPS) revert InvalidValue();
+        if (shareBps == 0 || shareBps > BPS) revert InvalidValue();
     }
 }
