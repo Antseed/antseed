@@ -1040,7 +1040,7 @@ export class AntseedNode extends EventEmitter {
       this._rpcHealth = null;
     }
     if (this._sellerFreeUsageManager) {
-      await this._sellerFreeUsageManager.flushAllPendingRecords();
+      await this._sellerFreeUsageManager.stop();
     }
 
     if (this._sessionTracker) {
