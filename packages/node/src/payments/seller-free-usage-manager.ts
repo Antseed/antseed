@@ -26,16 +26,22 @@ export interface SellerFreeUsageConfig {
   chainId: number;
   recordBatchSize?: number;
   recordFlushIntervalMs?: number;
-  /** Optional callback returning whether the seller currently offers any zero-priced services. */
+  /** Optional callback returning whether the seller currently offers any zero-priced selectable route. */
   hasFreeServices?: () => boolean;
-  /** Sliding window in ms for on-chain FreeUsageOpen rate limiting (default: 1 hour). */
+  /**
+   * Sliding window in ms for on-chain FreeUsageOpen attempt rate limiting
+   * (default: 1 hour). An admitted attempt counts against the limits below
+   * even if the on-chain call fails.
+   */
   openRateWindowMs?: number;
-  /** Max on-chain FreeUsageOpen txs per buyer address per window (default: 5; 0 = unlimited). */
+  /** Max on-chain open attempts per buyer address per window (default: 5; 0 = unlimited). */
   maxOpensPerBuyerPerWindow?: number;
-  /** Max on-chain FreeUsageOpen txs per remote IP per window (default: 10; 0 = unlimited). */
+  /** Max on-chain open attempts per remote IP per window (default: 10; 0 = unlimited). */
   maxOpensPerIpPerWindow?: number;
-  /** Max on-chain FreeUsageOpen txs across all buyers per window (default: 60; 0 = unlimited). */
+  /** Max on-chain open attempts across all buyers per window (default: 60; 0 = unlimited). */
   maxGlobalOpensPerWindow?: number;
+  /** Optional clock for open rate limiting (defaults to `Date.now`). */
+  now?: () => number;
 }
 
 interface SellerFreeUsageSession {
@@ -115,9 +121,9 @@ export class SellerFreeUsageManager {
   private readonly _maxOpensPerBuyer: number;
   private readonly _maxOpensPerIp: number;
   private readonly _maxGlobalOpens: number;
-  private readonly _opensByBuyer = new Map<string, number[]>();
-  private readonly _opensByIp = new Map<string, number[]>();
-  private _globalOpens: number[] = [];
+  private readonly _now: () => number;
+  private readonly _openHits = new Map<string, number[]>();
+  private _lastOpenRateSweepAt = 0;
   private readonly _sessions = new Map<string, SellerFreeUsageSession>();
   private readonly _buyerLocks = new Map<string, Promise<void>>();
 
@@ -136,6 +142,7 @@ export class SellerFreeUsageManager {
     this._maxOpensPerBuyer = Math.max(0, Math.trunc(config.maxOpensPerBuyerPerWindow ?? DEFAULT_MAX_OPENS_PER_BUYER));
     this._maxOpensPerIp = Math.max(0, Math.trunc(config.maxOpensPerIpPerWindow ?? DEFAULT_MAX_OPENS_PER_IP));
     this._maxGlobalOpens = Math.max(0, Math.trunc(config.maxGlobalOpensPerWindow ?? DEFAULT_MAX_GLOBAL_OPENS));
+    this._now = config.now ?? Date.now;
     this._client = new FreeUsageClient({
       rpcUrl: config.rpcUrl,
       ...(config.fallbackRpcUrls ? { fallbackRpcUrls: config.fallbackRpcUrls } : {}),
@@ -274,9 +281,11 @@ export class SellerFreeUsageManager {
     }
 
     // Refuse to spend gas opening a free channel when the seller offers no free services.
+    // Evaluate `_hasFreeServices` first so nodes with dynamic service catalogs
+    // (such as colony pools) refresh the limiter snapshot before both checks run.
     if (
       (this._hasFreeServices && !this._hasFreeServices())
-      || (this._freeTierLimiter && !this._freeTierLimiter.hasFreeServices)
+      || this._freeTierLimiter?.hasNoKnownFreeServices
     ) {
       throw new Error('free_usage_not_offered: seller offers no free services');
     }
@@ -334,46 +343,48 @@ export class SellerFreeUsageManager {
   }
 
   private _consumeOpenRateLimit(buyerEvmAddr: string, remoteIp: string | null): void {
-    const now = Date.now();
+    const now = this._now();
     const cutoff = now - this._openRateWindowMs;
+    if (this._lastOpenRateSweepAt === 0) {
+      this._lastOpenRateSweepAt = now;
+    } else if (now - this._lastOpenRateSweepAt >= this._openRateWindowMs) {
+      this._evictExpiredOpenBuckets(cutoff);
+      this._lastOpenRateSweepAt = now;
+    }
+
     const buyerKey = buyerEvmAddr.toLowerCase();
     const ipKey = normalizeIpForRateLimit(remoteIp);
-
-    if (this._maxGlobalOpens > 0) {
-      this._globalOpens = pruneTimestamps(this._globalOpens, cutoff);
-      if (this._globalOpens.length >= this._maxGlobalOpens) {
-        throw new Error(`free_usage_open_rate_limited: scope=global limit=${this._maxGlobalOpens}`);
+    const scopes = [
+      { scope: 'global', key: 'global', limit: this._maxGlobalOpens },
+      { scope: 'buyer', key: `buyer:${buyerKey}`, limit: this._maxOpensPerBuyer },
+      { scope: 'ip', key: ipKey ? `ip:${ipKey}` : null, limit: this._maxOpensPerIp },
+    ];
+    const pending: [string, number[]][] = [];
+    for (const { scope, key, limit } of scopes) {
+      if (key === null || !(limit > 0)) continue;
+      const hits = pruneTimestamps(this._openHits.get(key) ?? [], cutoff);
+      const full = hits.length >= limit;
+      if (hits.length === 0) {
+        this._openHits.delete(key);
+      } else if (scope === 'global' || full) {
+        this._openHits.set(key, hits);
       }
-    }
-
-    let buyerHits: number[] | null = null;
-    if (this._maxOpensPerBuyer > 0) {
-      buyerHits = pruneTimestamps(this._opensByBuyer.get(buyerKey) ?? [], cutoff);
-      if (buyerHits.length >= this._maxOpensPerBuyer) {
-        this._opensByBuyer.set(buyerKey, buyerHits);
-        throw new Error(`free_usage_open_rate_limited: scope=buyer limit=${this._maxOpensPerBuyer}`);
+      if (full) {
+        throw new Error(`free_usage_open_rate_limited: scope=${scope} limit=${limit}`);
       }
+      pending.push([key, hits]);
     }
+    for (const [key, hits] of pending) {
+      hits.push(now);
+      this._openHits.set(key, hits);
+    }
+  }
 
-    let ipHits: number[] | null = null;
-    if (ipKey && this._maxOpensPerIp > 0) {
-      ipHits = pruneTimestamps(this._opensByIp.get(ipKey) ?? [], cutoff);
-      if (ipHits.length >= this._maxOpensPerIp) {
-        this._opensByIp.set(ipKey, ipHits);
-        throw new Error(`free_usage_open_rate_limited: scope=ip limit=${this._maxOpensPerIp}`);
+  private _evictExpiredOpenBuckets(cutoff: number): void {
+    for (const [key, hits] of this._openHits) {
+      if (hits.length === 0 || hits[hits.length - 1]! <= cutoff) {
+        this._openHits.delete(key);
       }
-    }
-
-    if (this._maxGlobalOpens > 0) {
-      this._globalOpens.push(now);
-    }
-    if (buyerHits !== null) {
-      buyerHits.push(now);
-      this._opensByBuyer.set(buyerKey, buyerHits);
-    }
-    if (ipKey && ipHits !== null) {
-      ipHits.push(now);
-      this._opensByIp.set(ipKey, ipHits);
     }
   }
 

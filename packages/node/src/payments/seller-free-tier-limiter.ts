@@ -373,12 +373,13 @@ export class SellerFreeTierLimiter {
   }
 
   /**
-   * Whether the seller offers at least one free service. Returns `true` when
-   * `setFreeServices` has not been called yet (e.g. standalone tests), and
-   * `false` once explicitly told the seller has zero free services.
+   * Whether the limiter has been explicitly told (via `setFreeServices`) that
+   * the seller offers zero free services. Returns `false` when `setFreeServices`
+   * has not been called yet, so it can rule out free services without
+   * confirming they exist; live provider offerings are checked separately.
    */
-  get hasFreeServices(): boolean {
-    return this._freeServices === null || this._freeServices.length > 0;
+  get hasNoKnownFreeServices(): boolean {
+    return this._freeServices?.length === 0;
   }
 
   /**

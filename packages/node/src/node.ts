@@ -12,7 +12,7 @@ import { loadOrCreateIdentity } from "./p2p/identity.js";
 import type { PeerId } from "./types/peer.js";
 import type { PeerInfo, PeerVerificationResults } from "./types/peer.js";
 import { peerIdToAddress } from "./types/peer.js";
-import { isPricedProviderService } from "./billing/priced-service.js";
+import { hasFreeProviderRoute, isPricedProviderService } from "./billing/priced-service.js";
 import type {
   SerializedHttpRequest,
   SerializedHttpResponse,
@@ -805,6 +805,7 @@ export class AntseedNode extends EventEmitter {
 
   registerProvider(provider: Provider): void {
     this._providers.push(provider);
+    this._syncSellerFreeTierServices();
   }
 
   /**
@@ -814,6 +815,7 @@ export class AntseedNode extends EventEmitter {
    * `GET /metadata` fetch reflects the change immediately.
    */
   async refreshSellerMetadata(): Promise<void> {
+    this._syncSellerFreeTierServices();
     await this._announcer?.refreshMetadata();
   }
 
@@ -2512,9 +2514,7 @@ export class AntseedNode extends EventEmitter {
     this._sellerFreeTierLimiter = this._config.freeTier
       ? new SellerFreeTierLimiter(this._config.freeTier, this._metering)
       : null;
-    const offered = this._offeredServicesByPrice();
-    this._sellerFreeTierLimiter?.setPaidServices(offered.paid);
-    this._sellerFreeTierLimiter?.setFreeServices(offered.free);
+    this._syncSellerFreeTierServices();
     await this._initializePayments(dataDir);
     this._warnIfFreeUsageMeteringUnavailable();
     this._initializeFreeTierStakeResolver(identity);
@@ -3055,7 +3055,7 @@ export class AntseedNode extends EventEmitter {
             this._identity,
             {
               ...freeUsageConfig,
-              hasFreeServices: () => this._offeredServicesByPrice().free.length > 0,
+              hasFreeServices: () => this._syncSellerFreeTierServices().free.length > 0,
             },
             this._sellerFreeTierLimiter,
           );
@@ -3568,20 +3568,29 @@ export class AntseedNode extends EventEmitter {
    * learn them from the seller's refusals instead.
    */
   /**
-   * Offered services by whether some provider charges for them (tokens or any
-   * priced unit-billing model), as the request handler decides it. A paid
-   * service's allowance never admits a free-usage channel; the free ones decide admission.
+   * Offered services classified by selectable route pricing, matching request
+   * handling. A service stays in `free` if any provider exposes a free
+   * selectable route for it, even when another provider charges for the same
+   * service ID.
    */
   private _offeredServicesByPrice(): { paid: string[]; free: string[] } {
     const paid = new Set<string>();
-    const offered = new Set<string>();
+    const free = new Set<string>();
     for (const provider of this._providers) {
       for (const service of provider.services) {
-        offered.add(service);
         if (isPricedProviderService(provider, service)) paid.add(service);
+        if (hasFreeProviderRoute(provider, service)) free.add(service);
       }
     }
-    return { paid: [...paid], free: [...offered].filter((service) => !paid.has(service)) };
+    return { paid: [...paid], free: [...free] };
+  }
+
+  /** Refresh the free-tier limiter's paid/free service snapshot from live providers. */
+  private _syncSellerFreeTierServices(): { paid: string[]; free: string[] } {
+    const offered = this._offeredServicesByPrice();
+    this._sellerFreeTierLimiter?.setPaidServices(offered.paid);
+    this._sellerFreeTierLimiter?.setFreeServices(offered.free);
+    return offered;
   }
 
   private _freeTierCapabilities(usedCapabilities: number): string[] {

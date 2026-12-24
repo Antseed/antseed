@@ -4,7 +4,7 @@ import { MeteringStorage } from '../src/metering/storage.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { PaymentMux } from '../src/p2p/payment-mux.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
-import { SellerFreeUsageManager } from '../src/payments/seller-free-usage-manager.js';
+import { SellerFreeUsageManager, type SellerFreeUsageConfig } from '../src/payments/seller-free-usage-manager.js';
 import type { FreeTierStakeResolver } from '../src/payments/free-tier-stake-resolver.js';
 import {
   encodeFreeTierDelegationsHeader,
@@ -28,11 +28,11 @@ const config = {
   chainId: 31337,
 };
 
-async function signedOpen(saltByte = '44') {
+async function signedOpen(saltByte = '44', signer = buyer) {
   const salt = '0x' + saltByte.repeat(32);
-  const channelId = computeFreeUsageChannelId(buyer.wallet.address, seller.wallet.address, salt);
+  const channelId = computeFreeUsageChannelId(signer.wallet.address, seller.wallet.address, salt);
   const deadline = Math.floor(Date.now() / 1000) + 3600;
-  const openSig = await buyer.wallet.signTypedData(
+  const openSig = await signer.wallet.signTypedData(
     makeFreeUsageDomain(config.chainId, config.freeUsageContractAddress),
     FREE_USAGE_OPEN_TYPES,
     { channelId, deadline: BigInt(deadline) },
@@ -40,8 +40,8 @@ async function signedOpen(saltByte = '44') {
   return { channelId, salt, deadline, openSig };
 }
 
-function harness(limiter: SellerFreeTierLimiter | null) {
-  const manager = new SellerFreeUsageManager(seller, config, limiter);
+function harness(limiter: SellerFreeTierLimiter | null, overrides: Partial<SellerFreeUsageConfig> = {}) {
+  const manager = new SellerFreeUsageManager(seller, { ...config, ...overrides }, limiter);
   const open = vi.spyOn(manager.client, 'open').mockResolvedValue('0xopen');
   const send = vi.fn();
   const mux = new PaymentMux({ send } as unknown as ConstructorParameters<typeof PaymentMux>[0]);
@@ -193,31 +193,20 @@ it('rejects FreeUsageOpen without spending gas when the seller offers no free se
 });
 
 it('rejects FreeUsageOpen when hasFreeServices callback returns false even without a limiter', async () => {
-  const manager = new SellerFreeUsageManager(seller, { ...config, hasFreeServices: () => false }, null);
-  const open = vi.spyOn(manager.client, 'open').mockResolvedValue('0xopen');
-  const send = vi.fn();
-  const mux = new PaymentMux({ send } as unknown as ConstructorParameters<typeof PaymentMux>[0]);
+  const { manager, open, send, mux } = harness(null, { hasFreeServices: () => false });
   manager.handleOpen(buyer.peerId, await signedOpen(), mux, remoteIp);
   await drainOpenQueue();
   expect(open).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
 });
 
-it('rate-limits repeated FreeUsageOpen calls per buyer, per IP, and globally before spending gas', async () => {
-  const manager = new SellerFreeUsageManager(
-    seller,
-    {
-      ...config,
-      openRateWindowMs: 60_000,
-      maxOpensPerBuyerPerWindow: 2,
-      maxOpensPerIpPerWindow: 3,
-      maxGlobalOpensPerWindow: 4,
-    },
-    null,
-  );
-  const open = vi.spyOn(manager.client, 'open').mockResolvedValue('0xopen');
-  const send = vi.fn();
-  const mux = new PaymentMux({ send } as unknown as ConstructorParameters<typeof PaymentMux>[0]);
+it('rate-limits repeated FreeUsageOpen attempts per buyer, per IP, and globally before spending gas', async () => {
+  const { manager, open, mux } = harness(null, {
+    openRateWindowMs: 60_000,
+    maxOpensPerBuyerPerWindow: 2,
+    maxOpensPerIpPerWindow: 3,
+    maxGlobalOpensPerWindow: 4,
+  });
 
   // Same buyer hits per-buyer cap (2)
   for (const salt of ['11', '22', '33']) {
@@ -227,34 +216,58 @@ it('rate-limits repeated FreeUsageOpen calls per buyer, per IP, and globally bef
   expect(open).toHaveBeenCalledTimes(2);
 
   // Different buyer on same IP allowed once (IP hits cap 3), then blocked
-  const signFor = async (id: typeof buyer, saltByte: string) => {
-    const salt = '0x' + saltByte.repeat(32);
-    const channelId = computeFreeUsageChannelId(id.wallet.address, seller.wallet.address, salt);
-    const deadline = Math.floor(Date.now() / 1000) + 3600;
-    const openSig = await id.wallet.signTypedData(
-      makeFreeUsageDomain(config.chainId, config.freeUsageContractAddress),
-      FREE_USAGE_OPEN_TYPES,
-      { channelId, deadline: BigInt(deadline) },
-    );
-    return { channelId, salt, deadline, openSig };
-  };
-
-  manager.handleOpen(otherBuyer.peerId, await signFor(otherBuyer, '44'), mux, remoteIp);
+  manager.handleOpen(otherBuyer.peerId, await signedOpen('44', otherBuyer), mux, remoteIp);
   await drainOpenQueue();
   expect(open).toHaveBeenCalledTimes(3);
 
   const thirdBuyer = identityFromPrivateKeyHex('44'.repeat(32));
-  manager.handleOpen(thirdBuyer.peerId, await signFor(thirdBuyer, '55'), mux, remoteIp);
+  manager.handleOpen(thirdBuyer.peerId, await signedOpen('55', thirdBuyer), mux, remoteIp);
   await drainOpenQueue();
   expect(open).toHaveBeenCalledTimes(3); // blocked by per-IP cap (3)
 
   // Different IP allowed once (hits global cap 4), then blocked
-  manager.handleOpen(thirdBuyer.peerId, await signFor(thirdBuyer, '66'), mux, '198.51.100.20');
+  manager.handleOpen(thirdBuyer.peerId, await signedOpen('66', thirdBuyer), mux, '198.51.100.20');
   await drainOpenQueue();
   expect(open).toHaveBeenCalledTimes(4);
 
   const fourthBuyer = identityFromPrivateKeyHex('55'.repeat(32));
-  manager.handleOpen(fourthBuyer.peerId, await signFor(fourthBuyer, '77'), mux, '198.51.100.21');
+  manager.handleOpen(fourthBuyer.peerId, await signedOpen('77', fourthBuyer), mux, '198.51.100.21');
   await drainOpenQueue();
   expect(open).toHaveBeenCalledTimes(4); // blocked by global cap (4)
+});
+
+it('evicts expired buyer and IP rate-limit buckets across successive windows', async () => {
+  let nowMs = 1_000_000;
+  const { manager, open, mux } = harness(null, {
+    openRateWindowMs: 10_000,
+    maxOpensPerBuyerPerWindow: 1,
+    maxOpensPerIpPerWindow: 2,
+    maxGlobalOpensPerWindow: 10,
+    now: () => nowMs,
+  });
+  const openHits = (manager as unknown as { _openHits: Map<string, number[]> })._openHits;
+
+  const first = identityFromPrivateKeyHex('61'.repeat(32));
+  const second = identityFromPrivateKeyHex('62'.repeat(32));
+  manager.handleOpen(first.peerId, await signedOpen('a1', first), mux, '198.51.100.1');
+  await drainOpenQueue();
+  manager.handleOpen(second.peerId, await signedOpen('a2', second), mux, '198.51.100.2');
+  await drainOpenQueue();
+  expect(open).toHaveBeenCalledTimes(2);
+  // global + 2 buyers + 2 IPs = 5 buckets
+  expect(openHits.size).toBe(5);
+
+  // Advance past the sliding window and open from a fresh buyer/IP
+  nowMs += 10_001;
+  const third = identityFromPrivateKeyHex('63'.repeat(32));
+  manager.handleOpen(third.peerId, await signedOpen('a3', third), mux, '198.51.100.3');
+  await drainOpenQueue();
+  expect(open).toHaveBeenCalledTimes(3);
+  // Previous expired buyer/IP buckets are evicted; only global + third buyer + third IP remain
+  expect(openHits.size).toBe(3);
+  expect([...openHits.keys()].sort()).toEqual([
+    `buyer:${third.wallet.address.toLowerCase()}`,
+    'global',
+    'ip:198.51.100.3',
+  ]);
 });

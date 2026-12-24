@@ -20,3 +20,27 @@ export function isPricedProviderService(
   return Object.values(provider.serviceUnitBillingModels?.[serviceId] ?? {})
     .some((model) => model !== undefined && !isFreeUnitBillingModel(model));
 }
+
+/**
+ * Whether a provider exposes at least one selectable free route for `serviceId`
+ * (zero token pricing, and either a non-unit-billed protocol or a free unit
+ * billing model), matching request-handler pricing rules.
+ */
+export function hasFreeProviderRoute(
+  provider: Pick<Provider, 'pricing' | 'serviceUnitBillingModels' | 'serviceApiProtocols'>,
+  serviceId: string,
+): boolean {
+  if (isChargeablePrice(provider.pricing.services?.[serviceId] ?? provider.pricing.defaults)) return false;
+  const unitModels = provider.serviceUnitBillingModels?.[serviceId];
+  if (!unitModels) return true;
+  const definedEntries = Object.entries(unitModels).filter(([, model]) => model !== undefined);
+  if (definedEntries.length === 0) return true;
+  const protocols = provider.serviceApiProtocols?.[serviceId];
+  if (protocols && protocols.length > 0) {
+    return protocols.some((protocol) => {
+      const model = unitModels[protocol as keyof typeof unitModels];
+      return model === undefined || isFreeUnitBillingModel(model);
+    });
+  }
+  return definedEntries.some(([, model]) => isFreeUnitBillingModel(model!));
+}
