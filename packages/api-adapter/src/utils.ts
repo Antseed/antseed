@@ -741,6 +741,8 @@ export function openAIResponsesEnding(finishReason: string | null): {
 } {
   if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
   if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
+  // Messages gave up matching the client's schema: no finished answer, and Responses has no reason for it.
+  if (finishReason === 'schema_enforcement_failed') return { status: 'incomplete' };
   return { status: 'completed' };
 }
 
@@ -815,6 +817,7 @@ export function openAIChatFinishReason(
   hasToolCalls = false,
 ): string | null {
   if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
+  if (finishReason === 'schema_enforcement_failed') return 'length';
   return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
 }
 
