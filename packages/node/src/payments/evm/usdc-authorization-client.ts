@@ -27,7 +27,6 @@ export interface TransferAuthorizationParams {
  */
 const USDC_AUTHORIZATION_ABI = [
   'function transferWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, bytes signature) external',
-  'function authorizationState(address authorizer, bytes32 nonce) external view returns (bool)',
 ] as const;
 
 /** Submits a third party's signed USDC transfer: the funding half of a funded sweep. */
@@ -53,12 +52,6 @@ export class UsdcAuthorizationClient extends BaseEvmClient {
       'transferWithAuthorization',
       ...transferArgs(params),
     );
-  }
-
-  /** Whether USDC has consumed `authorizer`'s EIP-3009 `nonce`. */
-  async isAuthorizationUsed(authorizer: string, nonce: string): Promise<boolean> {
-    const contract = new Contract(this._contractAddress, USDC_AUTHORIZATION_ABI, this._provider);
-    return contract.getFunction('authorizationState')(authorizer, nonce) as Promise<boolean>;
   }
 }
 

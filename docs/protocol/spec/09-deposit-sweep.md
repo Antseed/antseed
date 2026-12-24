@@ -161,9 +161,17 @@ after steps 1–3 above:
 3. Reports `submitted`, sends the transfer and waits for it to mine, reports `funded` with
    `fundingTxHash`, then sends the sweep and reports `confirmed`.
 
+Each write, the transfer and the sweep, stays within the gas price at which the one `FEE` stops
+covering both: it is not sent when gas already costs more, and its speed-ups stop there.
+
 A sweep that fails after the transfer mined is reported `rejected` with `fundingTxHash`. The USDC
 then waits in the buyer's wallet, where the buyer's next ordinary sweep moves it. The buyer treats
 the payer's consumed EIP-3009 nonce on-chain, not a receipt, as proof the payment landed.
+
+So that the ordinary sweep can always take what a failed funded sweep leaves, a buyer offers a
+funded sweep only when `amount` covers `FEE` plus the deposits contract's minimum first deposit,
+even when it already holds credits. It also offers one only while the payer's authorization has
+more than the relayer's 30 seconds left, plus the time it needs to offer it.
 
 ## Buyer dispatch strategy (sequential offers)
 

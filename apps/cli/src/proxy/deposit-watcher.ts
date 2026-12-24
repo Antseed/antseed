@@ -11,7 +11,7 @@
  * (dispatch through the live node) and inside one-shot CLI commands
  * (dispatch through an ephemeral node).
  */
-import { buildReceiveAuthorization, makeUsdcDomain } from '@antseed/node'
+import { buildReceiveAuthorization, decodeSweepFunding, makeUsdcDomain, RELAY_MIN_REMAINING_VALIDITY_SECS } from '@antseed/node'
 import type { Identity, SweepReceiptPayload, SweepRequestPayload } from '@antseed/node'
 import { log } from './request-utils.js'
 
@@ -131,6 +131,14 @@ const SWEEP_POLL_INTERVAL_MS = 1_000
 const SWEEP_RETRY_COOLDOWN_MS = 60_000
 // A funded top-up waits this long for a sweep already in flight to finish.
 const FUNDED_SWEEP_QUEUE_MS = 30_000
+// Offering a funded top-up to relayers, and connecting to more of them, can take this long.
+const FUNDED_DISPATCH_ALLOWANCE_SECS = 30
+/**
+ * The least validity a funded top-up's payment must have left when it arrives: what a relayer
+ * requires when it gets it, after a wait for a sweep in flight and the offer to relayers.
+ */
+export const FUNDED_TOPUP_MIN_VALIDITY_SECS =
+  RELAY_MIN_REMAINING_VALIDITY_SECS + FUNDED_SWEEP_QUEUE_MS / 1_000 + FUNDED_DISPATCH_ALLOWANCE_SECS
 // How long a funded top-up waits for its transfer to land once a relayer took it.
 const FUNDING_CONFIRM_TIMEOUT_MS = 60_000
 // After the transfer is seen on-chain, how long to wait for the relayer to name its transaction.
@@ -197,7 +205,7 @@ export interface FundedTopup {
  * not-settled — relayers declined it, or it did not land in time.
  * used — the payer's authorization was already used: a replay of a settled (or otherwise spent) payment.
  */
-export type FundedTopupErrorCode = 'busy' | 'below-minimum' | 'credit-limit' | 'no-relayer' | 'not-settled' | 'used'
+export type FundedTopupErrorCode = 'busy' | 'expiring' | 'below-minimum' | 'credit-limit' | 'no-relayer' | 'not-settled' | 'used'
 
 export class FundedTopupError extends Error {
   constructor(readonly code: FundedTopupErrorCode, message: string, readonly maxBaseUnits?: bigint) {
@@ -205,32 +213,10 @@ export class FundedTopupError extends Error {
   }
 }
 
-const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/
-const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/
-const FUNDING_SIGNATURE_RE = /^0x(?:[0-9a-fA-F]{2}){65,2048}$/
-
 /** A funded top-up from untrusted JSON (the shape the sweep codec accepts); throws on anything else. */
 export function parseFundedTopup(value: unknown): FundedTopup {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('funding must be an object')
-  const obj = value as Record<string, unknown>
-  const text = (field: string, re: RegExp): string => {
-    const v = obj[field]
-    if (typeof v !== 'string' || !re.test(v)) throw new Error(`funding.${field} is invalid`)
-    return v
-  }
-  const seconds = (field: string): number => {
-    const v = obj[field]
-    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) throw new Error(`funding.${field} is invalid`)
-    return v
-  }
-  return {
-    from: text('from', ADDRESS_RE),
-    value: BigInt(text('value', /^[0-9]{1,78}$/)),
-    validAfter: seconds('validAfter'),
-    validBefore: seconds('validBefore'),
-    nonce: text('nonce', BYTES32_RE),
-    signature: text('signature', FUNDING_SIGNATURE_RE),
-  }
+  const funding = decodeSweepFunding(value)
+  return { ...funding, value: BigInt(funding.value) }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -430,7 +416,10 @@ export class DepositWatcher {
    * sweep of exactly the transferred amount and offer both to relayers that relay funded sweeps.
    * Resolves once the transfer is on-chain, with the relayer's transaction when it named one; the
    * sweep is confirmed in the background and reported as usual. Refuses, before anything moves,
-   * a top-up the deposits contract would not credit (see {@link FundedTopupError}).
+   * a top-up the deposits contract would not credit or a relayer would not take in time (see
+   * {@link FundedTopupError}). A sweep that fails after the transfer landed (the credit limit
+   * shrank meanwhile, or gas rose past the fee) leaves the USDC in the wallet, and the watcher
+   * sweeps it like any deposit: every top-up is at least the amount an ordinary sweep takes.
    */
   async fundedSweep(funding: FundedTopup): Promise<{ fundingTxHash: string | null }> {
     if (!await this._claimSweep()) {
@@ -438,7 +427,11 @@ export class DepositWatcher {
     }
     let handedOff = false
     try {
-      const { depositsClient, relayClient, address, wallet } = this._deps
+      // Checked after any wait for the lock, so what is left covers the offer and the relayer's margin.
+      if (funding.validBefore - Math.floor(Date.now() / 1000) < RELAY_MIN_REMAINING_VALIDITY_SECS + FUNDED_DISPATCH_ALLOWANCE_SECS) {
+        throw new FundedTopupError('expiring', 'The payment authorization expires too soon to settle. Sign a new one.')
+      }
+      const { depositsClient, relayClient, address } = this._deps
       const [used, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
         relayClient.isAuthorizationUsed(this._deps.usdcAddress, funding.from, funding.nonce),
         depositsClient.getBuyerBalance(address),
@@ -450,9 +443,10 @@ export class DepositWatcher {
       if (used) throw new FundedTopupError('used', 'This payment authorization was already used.')
       const total = deposits.available + deposits.reserved
       const amount = funding.value
-      // The relay's guards: the first deposit's floor, and the credit limit on the total.
-      if (amount <= fee || (total === 0n && amount - fee < minFirstDeposit)) {
-        throw new FundedTopupError('below-minimum', `A top-up must cover the ${fee} base unit relay fee and the first deposit's minimum.`)
+      // The relay's floor on a first deposit, applied to every top-up as the ordinary sweep applies
+      // it, so USDC a failed sweep leaves in the wallet is always enough for that sweep to take.
+      if (amount < minFirstDeposit + fee) {
+        throw new FundedTopupError('below-minimum', `A top-up must cover the ${fee} base unit relay fee and the ${minFirstDeposit} base unit deposit minimum.`)
       }
       const headroom = creditLimit > total ? creditLimit - total : 0n
       if (amount - fee > headroom) {
@@ -460,47 +454,18 @@ export class DepositWatcher {
         throw new FundedTopupError('credit-limit', 'The top-up would pass this wallet\'s credit limit.', max)
       }
 
-      const usdcDomain = makeUsdcDomain(this._deps.evmChainId, this._deps.usdcAddress)
-      if (!await relayClient.verifyUsdcDomain(this._deps.usdcAddress, usdcDomain)) {
-        throw new Error('USDC EIP-712 domain mismatch — refusing to sign the sweep authorization.')
-      }
-      const nowSecs = Math.floor(Date.now() / 1000)
-      const validAfter = nowSecs - 60
-      const validBefore = nowSecs + SWEEP_AUTH_VALIDITY_SECS
-      const { message, signature: sig3009 } = await buildReceiveAuthorization(wallet, usdcDomain, {
-        to: this._deps.depositRelayAddress,
-        value: amount,
-        validAfter: BigInt(validAfter),
-        validBefore: BigInt(validBefore),
+      const payload = await this._signSweep(amount, {
+        from: funding.from,
+        value: amount.toString(),
+        validAfter: funding.validAfter,
+        validBefore: funding.validBefore,
+        nonce: funding.nonce,
+        signature: funding.signature,
       })
-      const payload: SweepRequestPayload = {
-        version: 1,
-        evmChainId: this._deps.evmChainId,
-        relayAddress: this._deps.depositRelayAddress,
-        from: address,
-        amount: amount.toString(),
-        validAfter,
-        validBefore,
-        nonce: message.nonce,
-        sig3009,
-        funding: {
-          from: funding.from,
-          value: amount.toString(),
-          validAfter: funding.validAfter,
-          validBefore: funding.validBefore,
-          nonce: funding.nonce,
-          signature: funding.signature,
-        },
-      }
-
       this._emit({ phase: 'sweeping', amountBaseUnits: amount.toString() })
-      let dispatch = await this._deps.dispatch(payload)
-      if (dispatch.offered === 0) {
-        await this._deps.connectRelayers({ funded: true })
-        dispatch = await this._deps.dispatch(payload)
-      }
+      const dispatch = await this._offer(payload, { funded: true })
       // A relayer that declined after sending the transfer still moved the USDC: the chain decides.
-      const funded = await this._waitForFunding(funding, message.nonce, dispatch.accepted ? FUNDING_CONFIRM_TIMEOUT_MS : 0)
+      const funded = await this._waitForFunding(funding, payload.nonce, dispatch.accepted ? FUNDING_CONFIRM_TIMEOUT_MS : 0)
       if (!funded) {
         if (dispatch.offered === 0) throw new FundedTopupError('no-relayer', 'No peer that settles top-ups is reachable right now.')
         throw new FundedTopupError('not-settled', 'No relayer settled the top-up.')
@@ -508,7 +473,7 @@ export class DepositWatcher {
 
       // The transfer landed; the sweep is confirmed in the background, holding the sweep lock.
       handedOff = true
-      void this._finishSweep({ initialTotal: total, expectedNet: amount - fee, fee, authNonce: message.nonce })
+      void this._finishSweep({ initialTotal: total, expectedNet: amount - fee, fee, authNonce: payload.nonce })
         .catch((err: unknown) => this._emit({ phase: 'error', error: err instanceof Error ? err.message : String(err) }))
         .finally(() => { this._sweepInFlight = false })
       return { fundingTxHash: funded.txHash }
@@ -540,25 +505,15 @@ export class DepositWatcher {
       const receipt = await this._deps.getReceipt(sweepNonce).catch(() => null)
       if (receipt?.fundingTxHash) return { txHash: receipt.fundingTxHash }
       if (await relayClient.isAuthorizationUsed(usdcAddress, funding.from, funding.nonce).catch(() => false)) {
-        return { txHash: await this._pollFundingTxHash(sweepNonce, FUNDING_TX_HASH_GRACE_MS) }
+        return { txHash: await this._pollReceipt(sweepNonce, FUNDING_TX_HASH_GRACE_MS, 250, (receipt) => receipt.fundingTxHash) ?? null }
       }
       if (receipt?.status === 'rejected' || Date.now() >= deadline) return null
       await sleep(SWEEP_POLL_INTERVAL_MS / 2)
     }
   }
 
-  private async _pollFundingTxHash(sweepNonce: string, graceMs: number): Promise<string | null> {
-    const deadline = Date.now() + graceMs
-    while (Date.now() < deadline) {
-      const receipt = await this._deps.getReceipt(sweepNonce).catch(() => null)
-      if (receipt?.fundingTxHash) return receipt.fundingTxHash
-      await sleep(250)
-    }
-    return null
-  }
-
   private async _sweepOnce(): Promise<void> {
-    const { depositsClient, relayClient, address, wallet } = this._deps
+    const { depositsClient, relayClient, address } = this._deps
 
     const [usdcBalance, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
       depositsClient.getUSDCBalance(address),
@@ -604,44 +559,8 @@ export class DepositWatcher {
     if (amount - fee > headroom) amount = headroom + fee
 
     this._emit({ phase: 'sweeping', amountBaseUnits: amount.toString() })
-
-    // A wrong USDC domain (name/version differ per deployment) would produce
-    // signatures the token silently rejects — refuse to sign.
-    const usdcDomain = makeUsdcDomain(this._deps.evmChainId, this._deps.usdcAddress)
-    const domainOk = await relayClient.verifyUsdcDomain(this._deps.usdcAddress, usdcDomain)
-    if (!domainOk) {
-      throw new Error('USDC EIP-712 domain mismatch — refusing to sign the sweep authorization.')
-    }
-
-    // The single EIP-3009 signature, addressed to the relay contract, is the
-    // consent to its immutable fixed FEE — no second signature.
-    const nowSecs = Math.floor(Date.now() / 1000)
-    const validAfter = nowSecs - 60
-    const validBefore = nowSecs + SWEEP_AUTH_VALIDITY_SECS
-    const { message, signature: sig3009 } = await buildReceiveAuthorization(wallet, usdcDomain, {
-      to: this._deps.depositRelayAddress,
-      value: amount,
-      validAfter: BigInt(validAfter),
-      validBefore: BigInt(validBefore),
-    })
-
-    const payload: SweepRequestPayload = {
-      version: 1,
-      evmChainId: this._deps.evmChainId,
-      relayAddress: this._deps.depositRelayAddress,
-      from: address,
-      amount: amount.toString(),
-      validAfter,
-      validBefore,
-      nonce: message.nonce,
-      sig3009,
-    }
-
-    let dispatch = await this._deps.dispatch(payload)
-    if (dispatch.offered === 0) {
-      await this._deps.connectRelayers()
-      dispatch = await this._deps.dispatch(payload)
-    }
+    const payload = await this._signSweep(amount)
+    const dispatch = await this._offer(payload)
     if (dispatch.offered === 0) {
       throw new Error('No deposit relayers are reachable right now. Your USDC is safe in the wallet — retrying automatically.')
     }
@@ -652,7 +571,51 @@ export class DepositWatcher {
       throw new Error('No deposit relayer accepted the request right now. Your USDC is safe in the wallet — retrying automatically.')
     }
 
-    await this._finishSweep({ initialTotal: depositsBalance, expectedNet: amount - fee, fee, authNonce: message.nonce })
+    await this._finishSweep({ initialTotal: depositsBalance, expectedNet: amount - fee, fee, authNonce: payload.nonce })
+  }
+
+  /**
+   * Sign a sweep of `amount` from this wallet into its deposits, carrying the payer's transfer for a
+   * funded sweep. The single EIP-3009 signature, addressed to the relay contract, is the consent to
+   * its immutable fixed FEE: no second signature.
+   */
+  private async _signSweep(amount: bigint, funding?: SweepRequestPayload['funding']): Promise<SweepRequestPayload> {
+    const { relayClient, wallet } = this._deps
+    // A wrong USDC domain (name/version differ per deployment) would produce
+    // signatures the token silently rejects — refuse to sign.
+    const usdcDomain = makeUsdcDomain(this._deps.evmChainId, this._deps.usdcAddress)
+    if (!await relayClient.verifyUsdcDomain(this._deps.usdcAddress, usdcDomain)) {
+      throw new Error('USDC EIP-712 domain mismatch — refusing to sign the sweep authorization.')
+    }
+    const nowSecs = Math.floor(Date.now() / 1000)
+    const validAfter = nowSecs - 60
+    const validBefore = nowSecs + SWEEP_AUTH_VALIDITY_SECS
+    const { message, signature: sig3009 } = await buildReceiveAuthorization(wallet, usdcDomain, {
+      to: this._deps.depositRelayAddress,
+      value: amount,
+      validAfter: BigInt(validAfter),
+      validBefore: BigInt(validBefore),
+    })
+    return {
+      version: 1,
+      evmChainId: this._deps.evmChainId,
+      relayAddress: this._deps.depositRelayAddress,
+      from: this._deps.address,
+      amount: amount.toString(),
+      validAfter,
+      validBefore,
+      nonce: message.nonce,
+      sig3009,
+      ...(funding ? { funding } : {}),
+    }
+  }
+
+  /** Offer a sweep to the relayers, connecting to more of them once when none is reachable. */
+  private async _offer(payload: SweepRequestPayload, relayers?: { funded?: boolean }): Promise<{ offered: number; accepted: boolean }> {
+    const dispatch = await this._deps.dispatch(payload)
+    if (dispatch.offered > 0) return dispatch
+    await (relayers ? this._deps.connectRelayers(relayers) : this._deps.connectRelayers())
+    return this._deps.dispatch(payload)
   }
 
   /** Wait for a dispatched sweep to land and report it credited (throws when it does not land in time). */
@@ -673,7 +636,7 @@ export class DepositWatcher {
     // receipt (the only carrier of the tx hash) arrives. Never delay the
     // credited status for it — backfill the hash when the receipt lands.
     if (!result.txHash) {
-      void this._pollReceiptTxHash(params.authNonce, 15_000).then((txHash) => {
+      void this._pollReceipt(params.authNonce, 15_000, 1_000, (receipt) => receipt.txHash).then((txHash) => {
         if (!txHash || this._stopped) return
         this._emit({ phase: 'credited', amountBaseUnits: result.credited.toString(), txHash })
       })
@@ -757,12 +720,19 @@ export class DepositWatcher {
     return null
   }
 
-  private async _pollReceiptTxHash(authNonce: string, graceMs: number): Promise<string | undefined> {
+  /** A field of the relayer's receipt for `authNonce`, polled every `intervalMs` until it is set or `graceMs` passes. */
+  private async _pollReceipt(
+    authNonce: string,
+    graceMs: number,
+    intervalMs: number,
+    pick: (receipt: SweepReceiptPayload) => string | undefined,
+  ): Promise<string | undefined> {
     const deadline = Date.now() + graceMs
     while (Date.now() < deadline) {
       const receipt = await this._deps.getReceipt(authNonce).catch(() => null)
-      if (receipt?.txHash) return receipt.txHash
-      await sleep(1_000)
+      const value = receipt ? pick(receipt) : undefined
+      if (value) return value
+      await sleep(intervalMs)
     }
     return undefined
   }

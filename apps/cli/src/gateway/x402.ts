@@ -12,6 +12,8 @@ export const PAYMENT_SIGNATURE_HEADER = 'payment-signature'
 export const PAYMENT_RESPONSE_HEADER = 'payment-response'
 
 const DEFAULT_MAX_TIMEOUT_SECONDS = 300
+/** The least validity a payment must have left for a facilitator to land it. */
+const MIN_REMAINING_VALIDITY_SECS = 6
 
 export interface X402Asset {
   /** CAIP-2 network id, e.g. `eip155:8453` for Base. */
@@ -143,6 +145,7 @@ export async function checkPaymentPayload(
   asset: X402Asset,
   nowSeconds: number,
   checkContractSignature?: ContractSignatureCheck,
+  minRemainingSecs = MIN_REMAINING_VALIDITY_SECS,
 ): Promise<string | null> {
   if (payment.x402Version !== X402_VERSION) return 'invalid_x402_version'
   const accepted = payment.accepted
@@ -160,8 +163,8 @@ export async function checkPaymentPayload(
     return 'invalid_payload'
   }
   if (Number(authorization.validAfter) > nowSeconds) return 'invalid_exact_evm_payload_authorization_valid_after'
-  // Leave the facilitator enough time to land the transaction.
-  if (Number(authorization.validBefore) < nowSeconds + 6) return 'invalid_exact_evm_payload_authorization_valid_before'
+  // Leave the settlement enough time to land the transaction.
+  if (Number(authorization.validBefore) < nowSeconds + minRemainingSecs) return 'invalid_exact_evm_payload_authorization_valid_before'
   let digest: string
   try {
     digest = TypedDataEncoder.hash(

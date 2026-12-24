@@ -106,6 +106,7 @@ function networkErrorReason(answer: FundedSweepAnswer): string {
     }
     case 'below-minimum': return 'amount_below_minimum'
     case 'busy': return 'settlement_busy: try again in a minute'
+    case 'expiring': return 'invalid_exact_evm_payload_authorization_valid_before'
     case 'no-relayer': return 'settlement_unavailable: no peer that settles top-ups is reachable; try again later'
     case 'not-settled': return 'settlement_failed: no peer settled the payment; try again'
     case 'used': return 'payment_already_used: sign a new payment'

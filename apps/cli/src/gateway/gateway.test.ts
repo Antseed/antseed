@@ -13,6 +13,7 @@ import { GatewayServer, workspaceOutOfCreditsBody, type GatewayServerOptions, ty
 import { SpendFeedPoller } from './spend-feed.js'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
 import { BUYER_IDENTITY_HEADER } from '../proxy/request-utils.js'
+import { FUNDED_TOPUP_MIN_VALIDITY_SECS } from '../proxy/deposit-watcher.js'
 import { GatewayStore } from './store.js'
 import { liveBuyerIdentityAddress } from './runtime.js'
 import { Wallet, recoverAddress } from 'ethers'
@@ -1977,7 +1978,7 @@ async function fakeFacilitator() {
   }
 }
 
-async function signPayment(payer: Pick<Wallet, 'address' | 'signTypedData'>, required: PaymentRequired, overrides: Partial<{ value: string; to: string }> = {}): Promise<string> {
+async function signPayment(payer: Pick<Wallet, 'address' | 'signTypedData'>, required: PaymentRequired, overrides: Partial<{ value: string; to: string; validForSecs: number }> = {}): Promise<string> {
   const accepted = required.accepts[0]!
   const now = Math.floor(Date.now() / 1000)
   const authorization = {
@@ -1985,7 +1986,7 @@ async function signPayment(payer: Pick<Wallet, 'address' | 'signTypedData'>, req
     to: overrides.to ?? accepted.payTo,
     value: overrides.value ?? accepted.amount,
     validAfter: String(now - 5),
-    validBefore: String(now + 300),
+    validBefore: String(now + (overrides.validForSecs ?? 300)),
     nonce: `0x${randomBytes(32).toString('hex')}`,
   }
   const signature = await payer.signTypedData(
@@ -2223,6 +2224,32 @@ test('x402 top-up settled by the network: the buyer gets the payment for the key
       nonce: sent.authorization.nonce,
       signature: sent.signature,
     })
+  } finally {
+    await gateway.stop()
+    await buyer.close()
+    await network.close()
+    cleanup()
+  }
+})
+
+test('x402 top-up settled by the network: a payment that expires before a relayer could land it is refused before the buyer sees it', async () => {
+  const { store, cleanup } = tempDataDir()
+  const buyer = await fakeBuyer()
+  const network = await fakeFundedSweepBuyer({ status: 200, body: { ok: true, address: TEAM_WALLET, fundingTxHash: `0x${'ab'.repeat(32)}` } })
+  const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
+  const gateway = await startGateway(store, buyer.port, 300_000, { ...network.topup(), minValiditySecs: FUNDED_TOPUP_MIN_VALIDITY_SECS })
+  const topup = (headers: http.OutgoingHttpHeaders = {}) =>
+    request(gateway.port, '/v1/key/topup', { method: 'POST', key: team.secret, body: '{"amount_usd":"5"}', headers })
+  try {
+    const required = decodeHeaderJson<PaymentRequired>((await topup()).headers['payment-required'] as string)!
+    // Valid for longer than a facilitator needs, but not long enough for a relayer to take it.
+    const refused = await topup({ 'payment-signature': await signPayment(Wallet.createRandom(), required, { validForSecs: 60 }) })
+    assert.equal(refused.status, 402)
+    assert.equal(JSON.parse(refused.body).error, 'invalid_exact_evm_payload_authorization_valid_before')
+    assert.equal(network.calls.length, 0)
+    const paid = await topup({ 'payment-signature': await signPayment(Wallet.createRandom(), required, { validForSecs: FUNDED_TOPUP_MIN_VALIDITY_SECS + 10 }) })
+    assert.equal(paid.status, 200)
+    assert.equal(network.calls.length, 1)
   } finally {
     await gateway.stop()
     await buyer.close()

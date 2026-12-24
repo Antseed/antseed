@@ -16,6 +16,7 @@ import { StreamResumeStore } from './stream-resume.js'
 import { join } from 'node:path'
 import { X402Facilitator, erc1271SignatureCheck, type X402Asset } from './x402.js'
 import { facilitatorSettler, networkSettler } from './topup-settlement.js'
+import { FUNDED_TOPUP_MIN_VALIDITY_SECS } from '../proxy/deposit-watcher.js'
 import { GatewayTelemetry } from '../telemetry/gateway.js'
 import { createAlertTransport } from './alerts/channels.js'
 import { GatewayAlerts } from './alerts/engine.js'
@@ -194,6 +195,8 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
       settle: options.topup.facilitatorUrl
         ? facilitatorSettler(new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }), (message) => options.onLog?.(message))
         : networkSettler({ buyerPort, secret: controlSecret }),
+      // The network settles through a relayer, which needs more time left than a facilitator.
+      ...(options.topup.facilitatorUrl ? {} : { minValiditySecs: FUNDED_TOPUP_MIN_VALIDITY_SECS }),
       minUsdc: parseUsdToUsdc(options.topup.minUsd ?? DEFAULT_TOPUP_MIN_USD),
       maxUsdc: parseUsdToUsdc(options.topup.maxUsd ?? DEFAULT_TOPUP_MAX_USD),
     }

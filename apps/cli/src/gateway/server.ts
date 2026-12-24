@@ -278,6 +278,8 @@ export interface GatewayTopupOptions {
   settle: TopupSettler
   /** Accepts smart-account (ERC-1271) payers; without it only ECDSA signatures are accepted. */
   checkContractSignature?: ContractSignatureCheck
+  /** The least validity a payment must have left for `settle` to land it; the x402 default when unset. */
+  minValiditySecs?: number
   minUsdc: number
   maxUsdc: number
 }
@@ -1361,7 +1363,7 @@ export class GatewayServer {
     }
     let localError: string | null
     try {
-      localError = await checkPaymentPayload(payment, requirements, asset, Math.floor(Date.now() / 1000), topup.checkContractSignature)
+      localError = await checkPaymentPayload(payment, requirements, asset, Math.floor(Date.now() / 1000), topup.checkContractSignature, topup.minValiditySecs)
     } catch (error) {
       this._log(`gateway top-up: smart-account signature check failed: key=${key.id}: ${errorMessage(error)}`)
       localError = 'unexpected_verify_error'

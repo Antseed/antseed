@@ -1,6 +1,7 @@
 import { Contract, Interface, TypedDataEncoder, getBigInt } from 'ethers';
 import type { AbstractSigner, TypedDataDomain } from 'ethers';
 import { BaseEvmClient, bufferedGasLimit } from './base-evm-client.js';
+import { DEPOSITS_ABI } from './deposits-client.js';
 import { debugLog } from '../../utils/debug.js';
 import { formatRpcErrorForLog } from '../rpc-error-log.js';
 
@@ -85,13 +86,6 @@ const DEPOSIT_RELAY_ABI = [
 
 const DEPOSIT_RELAY_INTERFACE = new Interface(DEPOSIT_RELAY_ABI);
 
-/** The AntseedDeposits views the relay checks before crediting a sweep. */
-const DEPOSITS_GUARD_ABI = [
-  'function getBuyerBalance(address buyer) external view returns (uint256 available, uint256 reserved, uint256 lastActivityAt)',
-  'function getBuyerCreditLimit(address buyer) external view returns (uint256)',
-  'function MIN_BUYER_DEPOSIT() external view returns (uint256)',
-] as const;
-
 /**
  * Gas a funded sweep's `sweepDeposit` is priced at before its funding lands (it cannot be
  * simulated until the buyer holds the USDC). Above what a sweep uses, so the estimate is cautious.
@@ -174,7 +168,7 @@ export class DepositRelayClient extends BaseEvmClient {
   async sweepGuardFailure(buyer: string, net: bigint): Promise<SweepGuardFailure | null> {
     const relay = new Contract(this._contractAddress, DEPOSIT_RELAY_ABI, this._provider);
     const depositsAddress = await relay.getFunction('deposits')() as string;
-    const deposits = new Contract(depositsAddress, DEPOSITS_GUARD_ABI, this._provider);
+    const deposits = new Contract(depositsAddress, DEPOSITS_ABI, this._provider);
     const [balance, limit, minDeposit] = await Promise.all([
       deposits.getFunction('getBuyerBalance')(buyer) as Promise<[bigint, bigint, bigint]>,
       deposits.getFunction('getBuyerCreditLimit')(buyer) as Promise<bigint>,

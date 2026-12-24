@@ -13,11 +13,11 @@
 // credits nothing.
 import { spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { Contract, JsonRpcProvider, Wallet, hexlify, randomBytes } from 'ethers';
 import { cliArgs } from '../../lib/cli-node.mjs';
 import { cliCommandEnv } from '../../lib/cli-run.mjs';
+import { freePort } from '../../lib/env.mjs';
 
 export const meta = {
   description: 'An agent pays a gateway key\'s x402 top-up from its own wallet; a seller settles it on-chain (transfer, then deposit sweep) with no facilitator. The agent pays exactly the amount, the key\'s credits grow by it less the relay fee, the seller earns the fee, an over-limit top-up is refused before anything moves, and a replay credits nothing.',
@@ -49,17 +49,6 @@ const RELAY_ABI = ['function FEE() view returns (uint256)'];
 
 const encodeHeader = (value) => Buffer.from(JSON.stringify(value), 'utf8').toString('base64');
 const decodeHeader = (value) => JSON.parse(Buffer.from(String(value), 'base64').toString('utf8'));
-
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
-}
 
 async function startGateway(tb, port) {
   const logPath = join(tb.manifest.dir, 'logs', 'gateway.log');

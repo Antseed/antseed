@@ -294,7 +294,7 @@ The flow is standard x402 v2, so x402 clients such as Coinbase AgentKit or an ag
 
 By default the Antseed network settles them, with no facilitator and no account on the gateway host. The gateway hands the signed payment to its buyer, which offers it to a connected seller together with a deposit of the same amount. The seller submits the payment, then the deposit, and keeps the deposit relay's fixed fee (0.05 USDC), which pays the gas of both. Only sellers on a release that relays funded deposits take these; until the buyer reaches one, a top-up answers `402` with `settlement_unavailable` and nothing is charged.
 
-A wallet's credits are capped by its credit limit, which grows as the wallet is used. A top-up that would pass it is refused before anything moves, and the `402` says the most the wallet takes now (`credit_limit_exceeded`). A payment sent again after it settled is refused with `payment_already_used` and credits nothing; sign a new one.
+A wallet's credits are capped by its credit limit, which grows as the wallet is used. A top-up that would pass it is refused before anything moves, and the `402` says the most the wallet takes now (`credit_limit_exceeded`). A payment sent again after it settled is refused with `payment_already_used` and credits nothing; sign a new one. A payment must stay valid for at least 90 seconds after it reaches the gateway (`validBefore`), so a seller has time to land it; one that expires sooner is refused before anything moves. x402 clients sign for the 402's `maxTimeoutSeconds` (300), which is enough.
 
 To settle through an x402 facilitator instead, pick one on the gateway host. The facilitator sends the payment to the key's wallet, and the running buyer moves it into the credits, usually within a minute:
 

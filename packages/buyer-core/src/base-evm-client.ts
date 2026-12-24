@@ -280,6 +280,15 @@ export class ReceiptWaitTimeoutError extends Error {
   }
 }
 
+/** A write refused before it was sent: the gas price now is above the most it may pay per gas. */
+export class FeeLimitExceededError extends Error {
+  readonly code = 'FEE_LIMIT';
+  constructor(readonly expectedFeePerGasWei: bigint, readonly maxFeePerGasWei: bigint) {
+    super(`gas costs ${expectedFeePerGasWei} wei now, above the ${maxFeePerGasWei} wei per gas this write may pay`);
+    this.name = 'FeeLimitExceededError';
+  }
+}
+
 export const ERC20_ABI = [
   'function approve(address spender, uint256 amount) external returns (bool)',
   'function balanceOf(address owner) external view returns (uint256)',
@@ -407,7 +416,7 @@ export abstract class BaseEvmClient {
     maxFeePerGasWei: bigint | null = null,
   ): Promise<TransactionReceipt> {
     const owner = {};
-    const tx = await this._sendBuffered(connected, signerAddress, populated, owner);
+    const tx = await this._sendBuffered(connected, signerAddress, populated, owner, maxFeePerGasWei);
     const replaceable = !(connected instanceof NonceManager) && typeof tx.nonce === 'number' && tx.nonce === populated.nonce;
     return this._waitForReceipt(
       tx,
@@ -585,18 +594,34 @@ export abstract class BaseEvmClient {
     )), FALLBACK_STALL_TIMEOUT_MS).catch(() => null);
   }
 
-  /** Apply the gas buffer and fees, and broadcast on the signer's next nonce. */
+  /**
+   * Apply the gas buffer and fees, and broadcast on the signer's next nonce. With
+   * `maxFeePerGasWei`, the first send stays within it as its speed-ups do: its max fee is capped,
+   * and it is not sent at all when the base fee and tip already cost more ({@link FeeLimitExceededError}).
+   */
   private async _sendBuffered(
     connected: AbstractSigner,
     signerAddress: string,
     populated: TransactionRequest,
     owner?: object,
+    maxFeePerGasWei: bigint | null = null,
   ): Promise<TransactionResponse> {
     return this._sendWithNonce(signerAddress, async (nonce) => {
       populated.nonce = nonce;
       const estimated = await connected.estimateGas(populated);
       populated.gasLimit = bufferedGasLimit(estimated);
-      if (populated.maxFeePerGas == null && populated.gasPrice == null) Object.assign(populated, await this._feeFields());
+      if (populated.maxFeePerGas == null && populated.gasPrice == null) {
+        const fees = await this._feeFields();
+        if (maxFeePerGasWei !== null && fees.maxFeePerGas != null && fees.maxPriorityFeePerGas != null) {
+          const maxFee = getBigInt(fees.maxFeePerGas);
+          const tip = getBigInt(fees.maxPriorityFeePerGas);
+          // _feeFields prices the max fee at twice the base fee plus the tip.
+          const expected = (maxFee - tip) / 2n + tip;
+          if (expected > maxFeePerGasWei) throw new FeeLimitExceededError(expected, maxFeePerGasWei);
+          fees.maxFeePerGas = min(maxFee, maxFeePerGasWei);
+        }
+        Object.assign(populated, fees);
+      }
       return connected.sendTransaction(populated);
     }, owner);
   }

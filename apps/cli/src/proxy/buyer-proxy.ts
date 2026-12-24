@@ -3907,20 +3907,14 @@ export class BuyerProxy {
     }
 
     if (path === '/_antseed/peer-health/clear' && method === 'POST') {
-      const chunks: Buffer[] = []
-      let totalSize = 0
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length
-        if (totalSize > 8192) {
-          res.writeHead(413, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
-          return
-        }
-        chunks.push(chunk as Buffer)
+      const rawBody = await readLimitedBody(req, 8192)
+      if (rawBody === null) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
       }
       let peerId: string
       try {
-        const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
+        const body = JSON.parse(rawBody.toString()) as Record<string, unknown>
         peerId = typeof body.peerId === 'string' ? body.peerId.trim().toLowerCase() : ''
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
@@ -3956,21 +3950,15 @@ export class BuyerProxy {
     }
 
     if (path === '/_antseed/route' && method === 'POST') {
-      const chunks: Buffer[] = []
-      let totalSize = 0
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length
-        if (totalSize > 8192) {
-          res.writeHead(413, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
-          return
-        }
-        chunks.push(chunk as Buffer)
+      const rawBody = await readLimitedBody(req, 8192)
+      if (rawBody === null) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
       }
       let body: Record<string, unknown>
       let model: string
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
+        body = JSON.parse(rawBody.toString()) as Record<string, unknown>
         model = typeof body.model === 'string' ? body.model.trim() : ''
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
@@ -4026,20 +4014,14 @@ export class BuyerProxy {
     }
 
     if (path === '/_antseed/conversations/update' && method === 'POST') {
-      const chunks: Buffer[] = []
-      let totalSize = 0
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length
-        if (totalSize > 8192) {
-          res.writeHead(413, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
-          return
-        }
-        chunks.push(chunk as Buffer)
+      const rawBody = await readLimitedBody(req, 8192)
+      if (rawBody === null) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
       }
       let parsed: Record<string, unknown>
       try {
-        parsed = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
+        parsed = JSON.parse(rawBody.toString()) as Record<string, unknown>
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid conversation update')
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
@@ -4102,20 +4084,14 @@ export class BuyerProxy {
     }
 
     if (path === '/_antseed/connect' && method === 'POST') {
-      const chunks: Buffer[] = []
-      let totalSize = 0
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length
-        if (totalSize > 8192) {
-          res.writeHead(413, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
-          return
-        }
-        chunks.push(chunk as Buffer)
+      const rawBody = await readLimitedBody(req, 8192)
+      if (rawBody === null) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
       }
       let peerId: string
       try {
-        const body = JSON.parse(Buffer.concat(chunks).toString())
+        const body = JSON.parse(rawBody.toString())
         peerId = String(body.peerId ?? '')
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
@@ -4228,20 +4204,14 @@ export class BuyerProxy {
     // reverted transactions. Responds only after a relayer accepts, every
     // candidate declines, or the offer round runs out of peers.
     if (path === '/_antseed/sweep' && method === 'POST') {
-      const chunks: Buffer[] = []
-      let totalSize = 0
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length
-        if (totalSize > 8192) {
-          res.writeHead(413, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
-          return
-        }
-        chunks.push(chunk as Buffer)
+      const rawBody = await readLimitedBody(req, 8192)
+      if (rawBody === null) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
       }
       try {
         // Re-validate through the wire codec — same rules as inbound P2P frames.
-        const payload = decodeSweepRequest(new Uint8Array(Buffer.concat(chunks)))
+        const payload = decodeSweepRequest(new Uint8Array(rawBody))
         const { offered, accepted } = await this._node.dispatchSweepRequest(payload)
         log(`Sweep request ${payload.nonce.slice(0, 10)}... offered to ${offered} peer(s), accepted=${accepted}`)
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -4258,23 +4228,17 @@ export class BuyerProxy {
     // on-chain request-close → grace → withdraw flow. Needs the daemon's live
     // seller connection, so it can only run here.
     if (path === '/_antseed/channels/close' && method === 'POST') {
-      const chunks: Buffer[] = []
-      let totalSize = 0
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length
-        if (totalSize > 8192) {
-          res.writeHead(413, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
-          return
-        }
-        chunks.push(chunk as Buffer)
+      const rawBody = await readLimitedBody(req, 8192)
+      if (rawBody === null) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
       }
       let peerId: string
       let includeAuth = true
       let identityParam: string | undefined
       let channelId: string | undefined
       try {
-        const body = JSON.parse(Buffer.concat(chunks).toString())
+        const body = JSON.parse(rawBody.toString())
         peerId = String(body.peerId ?? '')
         if (body.includeAuth === false) includeAuth = false
         if (typeof body.identity === 'string') identityParam = body.identity
@@ -4350,21 +4314,15 @@ export class BuyerProxy {
     }
 
     if (controlPathname === '/_antseed/deposits/watch' && method === 'POST') {
-      const chunks: Buffer[] = []
-      let totalSize = 0
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length
-        if (totalSize > 1024) {
-          res.writeHead(413, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
-          return
-        }
-        chunks.push(chunk as Buffer)
+      const rawBody = await readLimitedBody(req, 1024)
+      if (rawBody === null) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
       }
       let mode: string
       let bodyIdentity: string | undefined
       try {
-        const body = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+        const body = JSON.parse(rawBody.toString() || '{}')
         mode = String(body.mode ?? 'active')
         if (typeof body.identity === 'string') bodyIdentity = body.identity
       } catch {

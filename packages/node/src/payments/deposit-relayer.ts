@@ -53,8 +53,11 @@ const DEFAULT_MAX_IN_FLIGHT = 2;
 const DEFAULT_MAX_PER_PEER_PER_MINUTE = 6;
 const SEEN_NONCES_MAX = 1024;
 const RATE_WINDOW_MS = 60_000;
-/** Don't bother submitting when the authorization expires too soon to land. */
-const MIN_REMAINING_VALIDITY_SECS = 30;
+/**
+ * A relayer refuses a sweep, or a funded sweep's transfer, whose authorization expires within this
+ * many seconds: too soon to land. A buyer offering a funded sweep checks it first (`@antseed/cli`).
+ */
+export const MIN_REMAINING_VALIDITY_SECS = 30;
 
 /**
  * Seller-side permissionless relayer for buyer deposit sweeps.
@@ -129,7 +132,7 @@ export class DepositRelayer {
 
     const nowSecs = Math.floor(Date.now() / 1000);
     if (nowSecs <= payload.validAfter || nowSecs >= payload.validBefore - MIN_REMAINING_VALIDITY_SECS) {
-      this._sendReceipt(mux, payload, 'rejected', undefined, 'authorization window invalid or expiring');
+      this._sendReceipt(mux, payload, 'rejected', { reason: 'authorization window invalid or expiring' });
       return 'rejected';
     }
 
@@ -137,18 +140,18 @@ export class DepositRelayer {
     try {
       amount = BigInt(payload.amount);
     } catch {
-      this._sendReceipt(mux, payload, 'rejected', undefined, 'malformed amount');
+      this._sendReceipt(mux, payload, 'rejected', { reason: 'malformed amount' });
       return 'rejected';
     }
 
     if (!this._verifySignature(payload, amount)) {
-      this._sendReceipt(mux, payload, 'rejected', undefined, 'invalid signature');
+      this._sendReceipt(mux, payload, 'rejected', { reason: 'invalid signature' });
       return 'rejected';
     }
 
     const funding = payload.funding ? fundingParams(payload, nowSecs) : null;
     if (funding && 'error' in funding) {
-      this._sendReceipt(mux, payload, 'rejected', undefined, funding.error);
+      this._sendReceipt(mux, payload, 'rejected', { reason: funding.error });
       return 'rejected';
     }
 
@@ -176,7 +179,7 @@ export class DepositRelayer {
       } catch (err) {
         debugLog(`[Relayer] Simulation failed for nonce ${payload.nonce.slice(0, 10)}...: ${formatRpcErrorForLog(err)}`);
         this._seenNonces.delete(nonceKey);
-        this._sendReceipt(mux, payload, 'rejected', undefined, 'simulation failed');
+        this._sendReceipt(mux, payload, 'rejected', { reason: 'simulation failed' });
         return 'rejected';
       }
 
@@ -184,7 +187,7 @@ export class DepositRelayer {
       if (estimate.profitUsdc < minProfit) {
         debugLog(`[Relayer] Unprofitable sweep for nonce ${payload.nonce.slice(0, 10)}...: fee=${estimate.fee} gasEst=${estimate.estGasCostUsdc} profit=${estimate.profitUsdc} min=${minProfit} gasPrice=${estimate.gasPriceWei} ethUsdE8=${estimate.ethPriceUsdE8}`);
         this._seenNonces.delete(nonceKey);
-        this._sendReceipt(mux, payload, 'rejected', undefined, 'unprofitable for relayer');
+        this._sendReceipt(mux, payload, 'rejected', { reason: 'unprofitable for relayer' });
         return 'rejected';
       }
 
@@ -192,7 +195,7 @@ export class DepositRelayer {
       // 'submitted', lets the buyer offer the sweep to the next relayer at once.
       if (estimate.balanceWei < estimate.upfrontGasCostWei) {
         this._seenNonces.delete(nonceKey);
-        this._sendReceipt(mux, payload, 'rejected', undefined, 'insufficient gas balance');
+        this._sendReceipt(mux, payload, 'rejected', { reason: 'insufficient gas balance' });
         this._reportFailure(peerId, payload, 'insufficient-gas',
           `the relayer wallet holds ${formatEther(estimate.balanceWei)} ETH and sending the sweep needs ${formatEther(estimate.upfrontGasCostWei)} ETH`);
         return 'rejected';
@@ -202,13 +205,13 @@ export class DepositRelayer {
       // Speed-ups of a stalled sweep stop where it would no longer pay for itself.
       const txHash = await this._client.sweep(this._identity.wallet, params, { maxFeePerGasWei: estimate.maxFeePerGasWei });
       debugLog(`[Relayer] Sweep confirmed for ${payload.from.slice(0, 10)}...: tx=${txHash} fee=${estimate.fee}`);
-      this._sendReceipt(mux, payload, 'confirmed', txHash);
+      this._sendReceipt(mux, payload, 'confirmed', { txHash });
       return 'submitted';
     } catch (err) {
       // Losing the submission race (nonce consumed by another relayer) is normal.
       const detail = formatRpcErrorForLog(err);
       debugLog(`[Relayer] Sweep submission failed for nonce ${payload.nonce.slice(0, 10)}...: ${detail}`);
-      this._sendReceipt(mux, payload, 'rejected', undefined, 'submission failed');
+      this._sendReceipt(mux, payload, 'rejected', { reason: 'submission failed' });
       this._reportFailure(peerId, payload, 'submission-failed', detail);
       return 'rejected';
     } finally {
@@ -233,7 +236,7 @@ export class DepositRelayer {
     const nonceKey = payload.nonce.toLowerCase();
     const reject = (reason: string): SweepHandleResult => {
       this._seenNonces.delete(nonceKey);
-      this._sendReceipt(mux, payload, 'rejected', undefined, reason);
+      this._sendReceipt(mux, payload, 'rejected', { reason: reason });
       return 'rejected';
     };
     this._inFlight++;
@@ -267,7 +270,7 @@ export class DepositRelayer {
       this._sendReceipt(mux, payload, 'submitted');
       // Both transactions share the one FEE: the funding may spend up to the same cap per gas.
       fundingTxHash = await this._usdc.transfer(this._identity.wallet, funding, { maxFeePerGasWei: estimate.maxFeePerGasWei });
-      this._sendReceipt(mux, payload, 'funded', undefined, undefined, fundingTxHash);
+      this._sendReceipt(mux, payload, 'funded', { fundingTxHash });
 
       const params = {
         from: payload.from,
@@ -279,12 +282,12 @@ export class DepositRelayer {
       };
       const txHash = await this._client.sweep(this._identity.wallet, params, { maxFeePerGasWei: estimate.maxFeePerGasWei });
       debugLog(`[Relayer] Funded sweep confirmed for ${payload.from.slice(0, 10)}...: funding=${fundingTxHash} tx=${txHash} fee=${estimate.fee}`);
-      this._sendReceipt(mux, payload, 'confirmed', txHash, undefined, fundingTxHash);
+      this._sendReceipt(mux, payload, 'confirmed', { txHash, fundingTxHash });
       return 'submitted';
     } catch (err) {
       const detail = formatRpcErrorForLog(err);
       debugLog(`[Relayer] Funded sweep failed for nonce ${payload.nonce.slice(0, 10)}...: ${detail}`);
-      this._sendReceipt(mux, payload, 'rejected', undefined, fundingTxHash ? 'sweep failed after funding' : 'submission failed', fundingTxHash);
+      this._sendReceipt(mux, payload, 'rejected', { reason: fundingTxHash ? 'sweep failed after funding' : 'submission failed', fundingTxHash });
       this._reportFailure(peerId, payload, 'submission-failed', detail);
       return 'rejected';
     } finally {
@@ -348,9 +351,7 @@ export class DepositRelayer {
     mux: SweepMux,
     payload: SweepRequestPayload,
     status: SweepReceiptPayload['status'],
-    txHash?: string,
-    reason?: string,
-    fundingTxHash?: string,
+    { txHash, fundingTxHash, reason }: Partial<Pick<SweepReceiptPayload, 'txHash' | 'fundingTxHash' | 'reason'>> = {},
   ): void {
     try {
       mux.sendSweepReceipt({

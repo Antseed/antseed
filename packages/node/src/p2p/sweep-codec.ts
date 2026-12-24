@@ -67,14 +67,15 @@ export function decodeSweepRequest(data: Uint8Array): SweepRequestPayload {
   };
 }
 
-function decodeSweepFunding(value: unknown): SweepFundingPayload {
+/** A funded sweep's payer transfer, from untrusted input (a peer's sweep request or a gateway's JSON). */
+export function decodeSweepFunding(value: unknown): SweepFundingPayload {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('Sweep payload field "funding" must be an object');
   }
   const obj = value as Record<string, unknown>;
   const validAfter = requireFiniteNumberField(obj, 'validAfter');
   const validBefore = requireFiniteNumberField(obj, 'validBefore');
-  if (validAfter < 0 || validBefore <= 0) {
+  if (!Number.isSafeInteger(validAfter) || !Number.isSafeInteger(validBefore) || validAfter < 0 || validBefore <= 0) {
     throw new Error('Sweep funding validity window out of range');
   }
   return {

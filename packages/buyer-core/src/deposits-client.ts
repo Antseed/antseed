@@ -16,7 +16,7 @@ export interface BuyerBalanceInfo {
   lastActivityAt: bigint;
 }
 
-const DEPOSITS_ABI = [
+export const DEPOSITS_ABI = [
   'function deposit(address buyer, uint256 amount) external',
   'function withdraw(address buyer, uint256 amount) external',
   'function getBuyerBalance(address buyer) external view returns (uint256 available, uint256 reserved, uint256 lastActivityAt)',
