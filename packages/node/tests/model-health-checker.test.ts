@@ -652,6 +652,17 @@ describe('ModelHealthChecker free media health checks', () => {
     expect(failingServices(provider)).toEqual([]);
   });
 
+  it('counts an out-of-credit account check for every service when a buyer request confirms it meanwhile', async () => {
+    const { provider, checkServiceHealth } = makeCheckedProvider([available], [noCredits]);
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+    checkServiceHealth.mockImplementationOnce(async () => {
+      checker.reportUpstreamResponse(provider, 402, '{"error":"Insufficient credits"}', true, 'wan-2.5');
+      return available;
+    });
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
+  });
+
   it('marks failing only the model the provider no longer offers', async () => {
     const { provider } = makeCheckedProvider([both({ status: 'unavailable', reason: 'Venice no longer offers this model' }, { status: 'available' })], [funded(5)]);
     const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });

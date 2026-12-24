@@ -385,7 +385,7 @@ export class ModelHealthChecker {
    * `unavailable` counts as a failed check, `available` as a pass,
    * `unknown` changes nothing, except that a funded account clears a failure
    * the account alone caused. An account answer is dropped when live traffic
-   * said something about the account while the checks ran.
+   * contradicted it while the checks ran.
    */
   private async _checkServices(target: ModelHealthTarget, checkProvider: Provider, services: string[]): Promise<void> {
     const provider = target.provider;
@@ -405,8 +405,10 @@ export class ModelHealthChecker {
         ? timed('model check', () => checkProvider.checkServiceHealth!(services)).catch(() => null)
         : undefined,
     ]);
-    const account: UpstreamAccountStatus | undefined = checkedAccount && this._accountAnswers.get(provider) !== answersBefore
-      ? { status: 'unknown', reason: 'live traffic told the account state during the check' }
+    const contradicted = this._accountAnswers.get(provider) !== answersBefore
+      && (this._accounts.get(provider) === 'out') !== (checkedAccount?.status === 'unavailable');
+    const account: UpstreamAccountStatus | undefined = checkedAccount && contradicted
+      ? { status: 'unknown', reason: 'live traffic contradicted the account check' }
       : checkedAccount;
     const balance = account?.status === 'available' ? account.balanceUsd : undefined;
     const accountOutOfCredit = account?.status === 'unavailable' && (account.outOfCredit === true || isUpstreamOutOfCredit(null, account.reason));
