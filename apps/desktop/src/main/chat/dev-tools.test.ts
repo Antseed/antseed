@@ -101,3 +101,48 @@ test('two starts at once leave one dev server running', { skip: process.platform
   assert.equal(isAlive(first.pid), false);
   assert.equal(both.filter(({ pid }) => isAlive(pid)).length, 1);
 });
+
+test('a start during a restart waits for the old dev server too', { skip: process.platform === 'win32' }, async (t) => {
+  const folder = await devServerFolder(t);
+  const port = await freePort();
+  await folder.start(`cd . && node server.mjs v1 ${port} slow; true`, port);
+  const answers: string[] = [];
+  const starts = ['v2', 'v3'].map(async (version, index) => {
+    // The second start finds v1's shell gone and its server still answering.
+    await delay(index * 100);
+    const { url } = await folder.start(`node server.mjs ${version} ${port}`, port);
+    answers.push(await answer(url));
+  });
+  await Promise.all(starts);
+  assert.deepEqual(answers, ['v3', 'v3']);
+});
+
+test('a restart cancelled while the old dev server stops starts nothing', { skip: process.platform === 'win32' }, async (t) => {
+  const folder = await devServerFolder(t);
+  const port = await freePort();
+  const first = await folder.start(`node server.mjs v1 ${port} slow`, port);
+  const abort = new AbortController();
+  const restart = folder.start(`node server.mjs v2 ${port}`, port, abort.signal);
+  await delay(100);
+  abort.abort();
+  const cancelled = await restart;
+  assert.equal(cancelled.pid, undefined);
+  assert.match(cancelled.text, /^Cancelled/);
+  assert.equal(isAlive(first.pid), false);
+});
+
+test('a restart fails while the old dev server cannot be stopped', { skip: process.platform === 'win32' }, async (t) => {
+  const folder = await devServerFolder(t);
+  const first = await folder.start('node server.mjs v1 0');
+  // A process stuck in the kernel outlives SIGKILL.
+  const kill = t.mock.method(process, 'kill', () => true);
+  const failed = await folder.start('node server.mjs v2 0');
+  kill.mock.restore();
+  assert.equal(failed.pid, undefined);
+  assert.match(failed.text, /did not stop/);
+  assert.equal(await answer(first.url), 'v1');
+
+  // It is still known, so the next start replaces it.
+  await folder.start('node server.mjs v3 0');
+  assert.equal(isAlive(first.pid), false);
+});

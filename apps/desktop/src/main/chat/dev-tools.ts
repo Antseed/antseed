@@ -72,6 +72,8 @@ const StartDevServerParams = Type.Object({
 
 /** Process id of the dev server running in each folder, so a new start there replaces it. */
 const runningDevServers = new Map<string, number>();
+/** The stop under way in each folder. Every start there waits for it. */
+const stoppingDevServers = new Map<string, Promise<boolean>>();
 
 function getDevServerShell(command: string): { file: string; args: string[] } {
   if (process.platform === 'win32') {
@@ -116,14 +118,30 @@ function isDevServerAlive(pid: number): boolean {
   }
 }
 
-/** Stops a dev server and waits until it is gone, so its port is free again. */
-async function stopDevServer(pid: number): Promise<void> {
+/** Stops a dev server and waits for it to go. Resolves to false if it is still there after both signals. */
+async function stopDevServer(pid: number): Promise<boolean> {
   for (const [signal, timeoutMs] of [['SIGTERM', 5_000], ['SIGKILL', 1_000]] as const) {
     killDetachedDevServer(pid, signal);
     const deadline = Date.now() + timeoutMs;
     while (isDevServerAlive(pid) && Date.now() < deadline) await delay(50);
-    if (!isDevServerAlive(pid)) return;
+    if (!isDevServerAlive(pid)) return true;
   }
+  return false;
+}
+
+/** Stops the server of a folder, or joins the stop under way there. Undefined if there is none to stop. */
+function stopDevServerIn(cwd: string): Promise<boolean> | undefined {
+  const pid = runningDevServers.get(cwd);
+  if (stoppingDevServers.has(cwd) || pid === undefined) return stoppingDevServers.get(cwd);
+  const stopping = stopDevServer(pid).then((stopped) => {
+    stoppingDevServers.delete(cwd);
+    if (stopped) runningDevServers.delete(cwd);
+    // Its command may be gone while something it started is not.
+    else runningDevServers.set(cwd, pid);
+    return stopped;
+  });
+  stoppingDevServers.set(cwd, stopping);
+  return stopping;
 }
 
 function waitForPort(port: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
@@ -168,10 +186,24 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
       }
 
       // Checked again after each wait: a second call for this folder may have
-      // started its own server meanwhile.
-      for (let previous = runningDevServers.get(cwd); previous !== undefined; previous = runningDevServers.get(cwd)) {
-        runningDevServers.delete(cwd);
-        await stopDevServer(previous);
+      // started its own server meanwhile, or the user stopped the chat.
+      for (;;) {
+        if (signal?.aborted) {
+          return {
+            content: [{ type: 'text', text: 'Cancelled before the dev server was started.' }],
+            details: { cwd, command, error: 'cancelled' },
+            isError: true,
+          };
+        }
+        const stopping = stopDevServerIn(cwd);
+        if (!stopping) break;
+        if (!(await stopping)) {
+          return {
+            content: [{ type: 'text', text: `The dev server already running in ${cwd} did not stop, so no new one was started.` }],
+            details: { cwd, command, error: 'previous dev server still running' },
+            isError: true,
+          };
+        }
       }
 
       let output = '';
