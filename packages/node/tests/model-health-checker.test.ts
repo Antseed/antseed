@@ -208,13 +208,13 @@ describe('ModelHealthChecker', () => {
     expect(statusOf(provider, 'model-a')).toBe('healthy');
   });
 
-  it('keeps 200 probe error text out of content-free health and account diagnostics', async () => {
-    vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', '1');
+  it.each(['0', '1'])('keeps 200 probe errors out of health and account diagnostics with content-free logging %s', async (flag) => {
+    vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', flag);
     try {
       const provider = makeProvider({
         services: ['model-a'],
         onRequest: async (req) => jsonResponse(req.requestId, 200, {
-          error: { code: 'insufficient_quota', message: 'private account details' },
+          error: { code: 'insufficient_quota', message: 'Invalid API key: sk-test-example' },
         }),
       });
       const onChange = vi.fn();
@@ -246,6 +246,17 @@ describe('ModelHealthChecker', () => {
     await checker.runSweep();
     expect(checker.getSnapshot()[0]).toMatchObject({ status: 'failing', reason: 'upstream_error' });
     expect(onUpstreamAccount).not.toHaveBeenCalled();
+  });
+
+  it('recognizes a 200 chat quota error identified only by type', async () => {
+    const provider = makeProvider({
+      services: ['model-a'],
+      onRequest: async (req) => jsonResponse(req.requestId, 200, { error: { type: 'insufficient_quota' } }),
+    });
+    const onUpstreamAccount = vi.fn();
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1, onUpstreamAccount });
+    await checker.runSweep();
+    expect(onUpstreamAccount).toHaveBeenCalledWith(expect.objectContaining({ status: 'out_of_credit' }));
   });
 
   it('recognizes a credit error in the first choice of a 200 chat probe', async () => {

@@ -495,11 +495,9 @@ export class ModelHealthChecker {
       if (chatFailure) {
         outcome = 'unhealthy';
         // Partial completion text can mention billing without the account being out of credit.
-        errorText = [chatFailure.code, chatFailure.message].filter(Boolean).join(' ');
-        const detail = isContentFreeLogging() || !errorText
-          ? 'chat probe failed'
-          : summarizeBody(new TextEncoder().encode(errorText.slice(0, 200)));
-        state.lastDetail = `HTTP ${response.statusCode}: ${detail}`;
+        errorText = [chatFailure.code, chatFailure.type, chatFailure.message].filter(Boolean).join(' ');
+        // Providers can echo credentials in errors, even with content-free logging disabled.
+        state.lastDetail = `HTTP ${response.statusCode}: chat probe failed`;
       } else if (outcome !== 'healthy') {
         // A billing code can follow a long message, beyond the 200-byte summary.
         errorText = decodeBody(response.body, 16_384);

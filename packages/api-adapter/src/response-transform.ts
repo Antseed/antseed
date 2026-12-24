@@ -128,32 +128,37 @@ const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller c
 
 function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
   if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
+  return responseError(parsed) !== null;
+}
+
+type ResponseError = { code?: string; type?: string; message?: string };
+
+function responseError(parsed: Record<string, unknown>): ResponseError | null {
   // A bare `{"code":...,"message":...}` sent in place of an answer.
   const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
     && !['choices', 'output', 'content'].some((field) => field in parsed);
-  const { code, type, message } = frameErrorOf(parsed, null) ?? (flat ? parsed : {});
-  return [code, type, message].some(isNonEmptyString);
+  const error = frameErrorOf(parsed, null) ?? (flat ? parsed : null);
+  if (!error) return null;
+  const { code, type, message } = error;
+  if (![code, type, message].some(isNonEmptyString)) return null;
+  return {
+    code: isNonEmptyString(code) ? code : undefined,
+    type: isNonEmptyString(type) ? type : undefined,
+    message: isNonEmptyString(message) ? message : undefined,
+  };
 }
 
 // A finish reason alone signals failure but supplies no error text. Never include generated content.
-export function chatResponseFailure(body: Uint8Array): { code?: string; message?: string } | null {
+export function chatResponseFailure(body: Uint8Array): ResponseError | null {
   const parsed = parseJsonObject(body);
   if (!parsed) return null;
+  const error = responseError(parsed);
+  if (error) return error;
 
-  const protocol = 'openai-chat-completions';
-  let source = parsed;
-  if (!saysItFailed(parsed, protocol)) {
-    const choice: unknown = Array.isArray(parsed.choices) ? parsed.choices[0] : undefined;
-    if (!isRecord(choice)) return null;
-    if (!choice.error || !saysItFailed(choice, protocol)) return choice.finish_reason === 'error' ? {} : null;
-    source = choice;
-  }
-
-  const { code, message } = frameErrorOf(source, null) ?? source;
-  return {
-    code: isNonEmptyString(code) ? code : undefined,
-    message: isNonEmptyString(message) ? message : undefined,
-  };
+  const choice: unknown = Array.isArray(parsed.choices) ? parsed.choices[0] : undefined;
+  if (!isRecord(choice)) return null;
+  const choiceError = choice.error ? responseError(choice) : null;
+  return choiceError ?? (choice.finish_reason === 'error' ? {} : null);
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
