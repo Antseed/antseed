@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Buyer proxy (CLI, desktop, gateway): a seller's translated, non-streamed reply that says it failed (a Responses `failed` or `cancelled` status, or a 200 whose body is an error) now counts as a failure when sellers are ranked, also when it holds partial output or comes from a pinned seller. It counted as a success, which cleared the seller's earlier failures and its cooldown. Which replies are asked of another seller is unchanged.
+
 ## 2026-12-24 — CLI 0.1.288, Node 0.2.210
 
 ### Packages
