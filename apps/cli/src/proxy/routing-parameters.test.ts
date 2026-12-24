@@ -2,12 +2,16 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { PeerInfo } from '@antseed/node'
 import {
+  extractPreviousResponseId,
   extractResponsesConversationId,
+  extractResponsesReplyId,
+  extractResponsesStreamEventId,
   findMissingRequiredParameters,
   findUnannouncedRequestParameters,
   hasStoredResponsesContinuation,
   hasToolResultImage,
   parseRequiredParametersHeader,
+  peerHasEligibleCachedInputOffer,
   resolvePeerRoutePlan,
   routeSupportsToolResultImages,
 } from './routing.js'
@@ -209,6 +213,8 @@ test('detects images in tool results for Anthropic Messages and OpenAI Responses
   )), false)
 
   // Stored Responses continuation detection covers previous_response_id and both forms of conversation.
+  assert.equal(extractPreviousResponseId({ previous_response_id: ' resp_1 ' }), 'resp_1')
+  assert.equal(extractPreviousResponseId({ previous_response_id: '  ' }), null)
   assert.equal(hasStoredResponsesContinuation({ previous_response_id: 'resp_1' }), true)
   assert.equal(hasStoredResponsesContinuation({ conversation: 'conv_1' }), true)
   assert.equal(hasStoredResponsesContinuation({ conversation: { id: 'conv_2' } }), true)
@@ -218,6 +224,10 @@ test('detects images in tool results for Anthropic Messages and OpenAI Responses
   assert.equal(hasStoredResponsesContinuation({ conversation: { id: '' } }), false)
   assert.equal(hasStoredResponsesContinuation({ model: 'example-model', input: 'hi' }), false)
   assert.equal(hasStoredResponsesContinuation(null), false)
+  assert.equal(extractResponsesReplyId(encode({ id: 'resp_buf_1', object: 'response' })), 'resp_buf_1')
+  assert.equal(extractResponsesReplyId(encode({ id: 'err_1', error: { message: 'bad' } })), null)
+  assert.equal(extractResponsesStreamEventId('data: {"type":"response.created","response":{"id":"resp_sse_1"}}'), 'resp_sse_1')
+  assert.equal(extractResponsesStreamEventId('data: [DONE]'), null)
 })
 
 test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers and protocols without dropping fallbacks', () => {
@@ -333,5 +343,35 @@ test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers and p
     preferredRoute: { provider: 'vision', targetProtocol: 'openai-responses' },
   })
   assert.equal(preservedOwner?.provider, 'vision')
+
+  // Cached-input detection inspects compatible hard-eligible offers before soft image narrowing.
+  const cachedSiblingPeer = makePeer({
+    providers: ['cached-text', 'uncached-vision'],
+    providerPricing: {
+      'cached-text': {
+        defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 },
+        services: { 'example-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.5 } },
+      },
+      'uncached-vision': {
+        defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 },
+        services: { 'example-model': { inputUsdPerMillion: 5, outputUsdPerMillion: 10 } },
+      },
+    },
+    providerServiceApiProtocols: {
+      'cached-text': { services: { 'example-model': ['openai-responses'] } },
+      'uncached-vision': { services: { 'example-model': ['openai-responses'] } },
+    },
+    providerServiceCapabilities: {
+      'cached-text': { services: { 'example-model': { inputs: ['text'] } } },
+      'uncached-vision': { services: { 'example-model': { inputs: ['text', 'image'] } } },
+    },
+  })
+  assert.equal(peerHasEligibleCachedInputOffer(cachedSiblingPeer, 'anthropic-messages', 'example-model', null), true)
+  assert.equal(
+    peerHasEligibleCachedInputOffer(cachedSiblingPeer, 'anthropic-messages', 'example-model', null, {
+      isOfferEligible: (plan) => plan.provider !== 'cached-text',
+    }),
+    false,
+  )
 })
 
