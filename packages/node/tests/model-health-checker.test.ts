@@ -663,6 +663,58 @@ describe('ModelHealthChecker free media health checks', () => {
     expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
   });
 
+  it('counts a balance below the minimum for the other services when a buyer request succeeds meanwhile', async () => {
+    const belowMinimum: UpstreamAccountStatus = { status: 'unavailable', reason: 'Balance $0.50 is at or below $1', outOfCredit: true };
+    const { provider, checkServiceHealth } = makeCheckedProvider([available], [belowMinimum]);
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
+    await checker.runSweep();
+    checkServiceHealth.mockImplementationOnce(async () => {
+      checker.reportUpstreamResponse(provider, 200, '', true, 'wan-2.5');
+      return available;
+    });
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['kling-2']);
+  });
+
+  it('does not count forgiven out-of-credit answers toward a model failure', async () => {
+    const gone = both({ status: 'unavailable', reason: 'Venice no longer offers this model' });
+    const { provider } = makeCheckedProvider([gone], [funded(20)]);
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 3 });
+    for (let i = 0; i < 2; i++) checker.reportUpstreamResponse(provider, 402, '{"error":"Insufficient credits"}', true, 'wan-2.5');
+    await checker.runSweep();
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual([]);
+
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
+  });
+
+  it('drops only the account failures from a mixed streak once the account is funded', async () => {
+    const gone = both({ status: 'unavailable', reason: 'Venice no longer offers this model' });
+    const unsure = both({ status: 'unknown', reason: 'Venice model list timed out' });
+    const { provider } = makeCheckedProvider([gone, unsure, unsure, gone], [funded(20), noCredits, funded(20)]);
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 3 });
+    for (let i = 0; i < 4; i++) await checker.runSweep();
+    expect(failingServices(provider)).toEqual([]);
+
+    // The third model failure.
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
+  });
+
+  it('drops only the out-of-credit answers from mixed buyer failures once the account has a balance', async () => {
+    const { provider } = makeCheckedProvider([available], [funded(20)]);
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 3 });
+    checker.reportUpstreamResponse(provider, 500, '', true, 'wan-2.5');
+    checker.reportUpstreamResponse(provider, 402, '{"error":"Insufficient credits"}', true, 'wan-2.5');
+    await checker.runSweep();
+    checker.reportUpstreamResponse(provider, 500, '', true, 'wan-2.5');
+    expect(failingServices(provider)).toEqual([]);
+
+    checker.reportUpstreamResponse(provider, 500, '', true, 'wan-2.5');
+    expect(failingServices(provider)).toEqual(['wan-2.5']);
+  });
+
   it('marks failing only the model the provider no longer offers', async () => {
     const { provider } = makeCheckedProvider([both({ status: 'unavailable', reason: 'Venice no longer offers this model' }, { status: 'available' })], [funded(5)]);
     const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });

@@ -136,10 +136,10 @@ interface TrackedService {
   probeInFlight: boolean;
   /**
    * A buyer request failed since the last successful one: only another success clears it, never a passing
-   * account or model check. `credit` while every such failure was the upstream out of credit: those a
-   * balance read by the account check also clears.
+   * account or model check, unless every such failure was the upstream out of credit and the account check
+   * reads a balance again.
    */
-  liveFailed: false | 'credit' | 'other';
+  liveFailed: boolean;
   /**
    * A service no probe can check, announced as failing on live failures alone
    * and back to unknown so buyers try it again: the next live failure marks it
@@ -150,10 +150,12 @@ interface TrackedService {
   accountFollowed: number | null;
   /** Its failed checks since the last success include the upstream being out of credit, which credit again forgives. */
   accountFailed: boolean;
-  /** Its failed free checks since the last success include the account check failing it. */
-  accountCheckFailed: boolean;
-  /** Its failed free checks since the last success include the model check confirming the model unavailable. */
-  modelCheckFailed: boolean;
+  /** For a service with free checks: its failures in a row include some the account caused (a failed account check, or a buyer's out-of-credit answer). */
+  accountFailurePending: boolean;
+  /** Of its failures in a row, the free checks that found the model unavailable. Credit on the account does not forgive them. */
+  modelFailures: number;
+  /** Of its failures in a row, the buyer requests that failed for another reason than credit. Credit on the account does not forgive them. */
+  otherLiveFailures: number;
 }
 
 class ProbeTimeoutError extends Error {}
@@ -353,28 +355,15 @@ export class ModelHealthChecker {
       state.accountFailed = true;
       this._recordFailure(state, 'out_of_credit', null, null);
     } else if (account !== undefined && state.accountFailed && !state.liveFailed) {
-      this._recoverFromAccountFailure(state, 'followed');
-    }
-  }
-
-  /**
-   * The account that failed a service has credit again: announce the recovery
-   * of a failing service, and forgive a streak below the threshold silently.
-   */
-  private _recoverFromAccountFailure(state: TrackedService, origin: 'free-check' | 'followed'): void {
-    if (state.status === 'failing' || state.retrying) {
-      if (origin === 'free-check') {
-        state.lastProbeAt = Date.now();
-        state.lastStatusCode = null;
+      if (state.status === 'failing' || state.retrying) {
+        this._recordSuccess(state, 'probe', 'The upstream account has credit again');
+      } else {
+        state.consecutiveFailures = 0;
+        state.failingSince = null;
+        state.reason = null;
+        state.accountFailed = false;
       }
-      this._recordSuccess(state, 'probe', 'The upstream account has credit again');
-      return;
     }
-    state.consecutiveFailures = 0;
-    state.failingSince = null;
-    state.reason = null;
-    state.accountFailed = false;
-    if (origin === 'free-check') state.accountCheckFailed = false;
   }
 
   /**
@@ -384,8 +373,8 @@ export class ModelHealthChecker {
    * when either check says so, and available only when no check is unsure.
    * `unavailable` counts as a failed check, `available` as a pass,
    * `unknown` changes nothing, except that a funded account clears a failure
-   * the account alone caused. An account answer is dropped when live traffic
-   * contradicted it while the checks ran.
+   * the account alone caused. A passing account answer is dropped when a
+   * request found the account out of credit while the checks ran.
    */
   private async _checkServices(target: ModelHealthTarget, checkProvider: Provider, services: string[]): Promise<void> {
     const provider = target.provider;
@@ -405,10 +394,11 @@ export class ModelHealthChecker {
         ? timed('model check', () => checkProvider.checkServiceHealth!(services)).catch(() => null)
         : undefined,
     ]);
-    const contradicted = this._accountAnswers.get(provider) !== answersBefore
-      && (this._accounts.get(provider) === 'out') !== (checkedAccount?.status === 'unavailable');
-    const account: UpstreamAccountStatus | undefined = checkedAccount && contradicted
-      ? { status: 'unknown', reason: 'live traffic contradicted the account check' }
+    // Not the other way round: a request that succeeded does not disprove a failed account check, which
+    // also fails a balance that still pays for that request but is below the operator's minimum.
+    const ranOutMeanwhile = this._accountAnswers.get(provider) !== answersBefore && this._accounts.get(provider) === 'out';
+    const account: UpstreamAccountStatus | undefined = checkedAccount?.status === 'available' && ranOutMeanwhile
+      ? { status: 'unknown', reason: 'a request found the account out of credit during the account check' }
       : checkedAccount;
     const balance = account?.status === 'available' ? account.balanceUsd : undefined;
     const accountOutOfCredit = account?.status === 'unavailable' && (account.outOfCredit === true || isUpstreamOutOfCredit(null, account.reason));
@@ -423,6 +413,7 @@ export class ModelHealthChecker {
       else if (!unproven) this._setAccount(provider, 'ok', balance === undefined ? 'Account check passed' : `Balance $${balance.toFixed(2)}`, balance ?? null);
     }
     const failedAccount = account?.status === 'unavailable' ? account : undefined;
+    const accountFailureReason = failedAccount && (accountOutOfCredit ? 'out_of_credit' : reasonForAccount(failedAccount.reason));
     // The account answered and has credit (a balance-less answer after "out" is no proof of it, see above).
     const accountRecovered = account?.status === 'available' && this._accounts.get(provider) !== 'out';
     for (const service of services) {
@@ -434,18 +425,27 @@ export class ModelHealthChecker {
       const failure = failedAccount ?? failedModel;
       const unsure = [account, model].find((result) => result?.status === 'unknown');
       const state = this._stateFor(provider, service);
-      if (model?.status === 'available') state.modelCheckFailed = false;
-      // Buyers found the account out of credit and it has a balance again: the account's failure, like the check's own.
-      if (state.liveFailed === 'credit' && accountRecovered && balance !== undefined) {
-        state.liveFailed = false;
-        state.accountCheckFailed = true;
+      if (model?.status === 'available') state.modelFailures = 0;
+      // Buyers' out-of-credit answers are the account's failures too, but only a balance disproves them.
+      if (accountRecovered && balance !== undefined && state.otherLiveFailures === 0) state.liveFailed = false;
+      const forgiven = accountRecovered && state.accountFailurePending && (balance !== undefined || !state.liveFailed);
+      if (forgiven && state.status !== 'failing' && !state.retrying) {
+        // Below the threshold: only the failures the account did not cause still count.
+        state.accountFailurePending = false;
+        state.consecutiveFailures = state.modelFailures + state.otherLiveFailures;
+        if (state.consecutiveFailures === 0) {
+          state.failingSince = null;
+          state.reason = null;
+        }
       }
       if (!failure && unsure) {
         // A model check that can never confirm the model (a private model missing from a public list)
         // must not keep a service failing after the account that failed it has credit again. A model
         // failure the checks confirmed, or a buyer request that failed it, is not the account's to clear.
-        if (accountRecovered && state.accountCheckFailed && !state.modelCheckFailed && !state.liveFailed) {
-          this._recoverFromAccountFailure(state, 'free-check');
+        if (forgiven && (state.status === 'failing' || state.retrying) && state.modelFailures === 0 && !state.liveFailed) {
+          state.lastProbeAt = Date.now();
+          state.lastStatusCode = null;
+          this._recordSuccess(state, 'probe', 'The upstream account has credit again');
           continue;
         }
         debugLog(`[ModelHealth] ${provider.name}/${service}: inconclusive (${unsure.reason ?? 'no result'})`);
@@ -455,9 +455,8 @@ export class ModelHealthChecker {
       state.lastStatusCode = null;
       if (failure) {
         state.lastDetail = failure.reason;
-        const reason = !failedAccount ? 'model_unavailable' : accountOutOfCredit ? 'out_of_credit' : reasonForAccount(failedAccount.reason);
         // Both when they fail it in the same sweep: only a failure the account alone caused is cleared by the account alone.
-        this._recordFailure(state, reason, null, checkStartedAt, 'probe', { account: Boolean(failedAccount), model: Boolean(failedModel) });
+        this._recordFailure(state, accountFailureReason ?? 'model_unavailable', null, checkStartedAt, 'probe', { account: Boolean(failedAccount), model: Boolean(failedModel) });
         continue;
       }
       // A funded account and a listed model say nothing about generations that fail.
@@ -496,8 +495,9 @@ export class ModelHealthChecker {
         retrying: false,
         accountFollowed: null,
         accountFailed: false,
-        accountCheckFailed: false,
-        modelCheckFailed: false,
+        accountFailurePending: false,
+        modelFailures: 0,
+        otherLiveFailures: 0,
       };
       this._states.set(key, state);
     }
@@ -760,8 +760,9 @@ export class ModelHealthChecker {
     state.retrying = false;
     state.liveFailed = false;
     state.accountFailed = false;
-    state.accountCheckFailed = false;
-    state.modelCheckFailed = false;
+    state.accountFailurePending = false;
+    state.modelFailures = 0;
+    state.otherLiveFailures = 0;
     state.consecutiveFailures = 0;
     state.failingSince = null;
     state.reason = null;
@@ -793,9 +794,12 @@ export class ModelHealthChecker {
     }
     const now = Date.now();
     state.consecutiveFailures += 1;
-    if (source === 'traffic') state.liveFailed = reason === 'out_of_credit' && state.liveFailed !== 'other' ? 'credit' : 'other';
-    if (failedBy?.account) state.accountCheckFailed = true;
-    if (failedBy?.model) state.modelCheckFailed = true;
+    if (source === 'traffic') {
+      state.liveFailed = true;
+      if (reason !== 'out_of_credit') state.otherLiveFailures += 1;
+    }
+    if (failedBy?.account || (source === 'traffic' && reason === 'out_of_credit')) state.accountFailurePending = true;
+    if (failedBy?.model) state.modelFailures += 1;
     state.reason = reason;
     state.httpStatus = httpStatus;
     state.failingSince ??= now;
