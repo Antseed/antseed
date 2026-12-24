@@ -134,6 +134,55 @@ async function openSellerSession(
   expect(sellerManager.client.open).not.toHaveBeenCalled();
 }
 
+/** Has the seller ask for usage authorization and the buyer sign it; returns the signed auth. */
+async function submitSignedUsage(
+  ctx: {
+    buyerManager: BuyerFreeUsageManager;
+    sellerManager: SellerFreeUsageManager;
+    sellerConn: ReturnType<typeof makeConn>;
+    sellerMux: PaymentMux;
+    buyerConn: ReturnType<typeof makeConn>;
+    buyerMux: PaymentMux;
+  },
+  requestId: string,
+) {
+  ctx.sellerConn.frames.length = 0;
+  ctx.buyerConn.frames.length = 0;
+  ctx.sellerManager.reportUsageRequest(buyer.peerId, ctx.sellerMux, {
+    requestId,
+    inputTokens: 12,
+    outputTokens: 7,
+    service: 'gpt-free',
+  });
+  ctx.buyerManager.trackRequestService(requestId, 'gpt-free');
+  await ctx.buyerManager.handleNeedAuth(
+    seller.peerId,
+    decodeNeedFreeUsageAuth(decodeSentFrame(ctx.sellerConn.frames[0]!).payload),
+    ctx.buyerMux,
+  );
+  const authPayload = decodeFreeUsageAuth(decodeSentFrame(ctx.buyerConn.frames[0]!).payload);
+  ctx.sellerManager.handleAuth(buyer.peerId, authPayload, ctx.sellerMux);
+  return authPayload;
+}
+
+/** Wires a buyer and seller with an acknowledged open, ready for signed usage. */
+async function openFreeChannel(
+  sellerOverrides: Parameters<typeof sellerConfig>[0] = {},
+  buyerOverrides: Parameters<typeof freeUsageConfig>[0] = {},
+) {
+  const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig(buyerOverrides));
+  const sellerManager = new SellerFreeUsageManager(seller, sellerConfig(sellerOverrides));
+  const client = installMockClient(sellerManager);
+  const sellerConn = makeConn();
+  const sellerMux = new PaymentMux(sellerConn.conn as any);
+  const buyerConn = makeConn();
+  const buyerMux = new PaymentMux(buyerConn.conn as any);
+  const openPayload = await prepareOpen(buyerManager);
+  await openSellerSession(sellerManager, openPayload, sellerMux);
+  buyerManager.handleAck(seller.peerId, { channelId: openPayload.channelId, acceptedSequence: '0' });
+  return { buyerManager, sellerManager, client, sellerConn, sellerMux, buyerConn, buyerMux, openPayload };
+}
+
 describe('FreeUsage P2P lifecycle', () => {
   it('buyer opens and signs free usage without deposits', async () => {
     const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
@@ -689,9 +738,6 @@ describe('FreeUsage P2P lifecycle', () => {
       const openPayload = await prepareOpen(buyerManager);
 
       await openSellerSession(sellerManager, openPayload, sellerMux);
-      // As if an earlier record had opened the channel, so only the record is retried here;
-      // an unopened channel this close to its deadline is not opened at all.
-      (sellerManager as any)._sessions.get(buyer.peerId).openedOnChain = true;
       buyerManager.handleAck(seller.peerId, {
         channelId: openPayload.channelId,
         acceptedSequence: '0',
@@ -715,11 +761,13 @@ describe('FreeUsage P2P lifecycle', () => {
       // The flush is clamped to the channel deadline: one attempt before it fails and is retried,
       // the retry lands after the deadline and must drop the record instead of rescheduling.
       await vi.advanceTimersByTimeAsync(1_000);
+      expect(client.open).toHaveBeenCalledOnce();
       expect(client.record).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(client.record).toHaveBeenCalledTimes(2);
 
       await vi.advanceTimersByTimeAsync(120_000);
+      expect(client.open).toHaveBeenCalledOnce();
       expect(client.record).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
@@ -980,33 +1028,12 @@ describe('FreeUsage P2P lifecycle', () => {
   it('seller retries a failed on-chain open with the next record flush, logging no RPC URL', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
-      const sellerManager = new SellerFreeUsageManager(seller, sellerConfig({ recordBatchSize: 1 }));
-      const client = installMockClient(sellerManager);
-      client.open.mockRejectedValueOnce(new Error('server response 500 (requestUrl="https://private-fallback.example.test/v2/example-key")'));
-      const sellerConn = makeConn();
-      const sellerMux = new PaymentMux(sellerConn.conn as any);
-      const buyerConn = makeConn();
-      const buyerMux = new PaymentMux(buyerConn.conn as any);
-      const openPayload = await prepareOpen(buyerManager);
       debug.warn.mockClear();
+      const ctx = await openFreeChannel({ recordBatchSize: 1 });
+      const { client, sellerManager } = ctx;
+      client.open.mockRejectedValueOnce(new Error('server response 500 (requestUrl="https://private-fallback.example.test/v2/example-key")'));
 
-      await openSellerSession(sellerManager, openPayload, sellerMux);
-      buyerManager.handleAck(seller.peerId, { channelId: openPayload.channelId, acceptedSequence: '0' });
-      sellerConn.frames.length = 0;
-      sellerManager.reportUsageRequest(buyer.peerId, sellerMux, {
-        requestId: 'req-free-retry-1',
-        inputTokens: 12,
-        outputTokens: 7,
-        service: 'gpt-free',
-      });
-      buyerManager.trackRequestService('req-free-retry-1', 'gpt-free');
-      await buyerManager.handleNeedAuth(
-        seller.peerId,
-        decodeNeedFreeUsageAuth(decodeSentFrame(sellerConn.frames[0]!).payload),
-        buyerMux,
-      );
-      sellerManager.handleAuth(buyer.peerId, decodeFreeUsageAuth(decodeSentFrame(buyerConn.frames[0]!).payload), sellerMux);
+      await submitSignedUsage(ctx, 'req-free-retry-1');
 
       await vi.waitFor(() => {
         expect(client.open).toHaveBeenCalledOnce();
@@ -1031,33 +1058,11 @@ describe('FreeUsage P2P lifecycle', () => {
   it('seller retries the first open and close after a disconnect until the usage is recorded', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
-      const sellerManager = new SellerFreeUsageManager(seller, sellerConfig({ recordBatchSize: 16 }));
-      const client = installMockClient(sellerManager);
+      const ctx = await openFreeChannel({ recordBatchSize: 16 });
+      const { client, sellerManager, openPayload } = ctx;
       client.open.mockRejectedValueOnce(new Error('temporary RPC failure'));
-      const sellerConn = makeConn();
-      const sellerMux = new PaymentMux(sellerConn.conn as any);
-      const buyerConn = makeConn();
-      const buyerMux = new PaymentMux(buyerConn.conn as any);
-      const openPayload = await prepareOpen(buyerManager);
 
-      await openSellerSession(sellerManager, openPayload, sellerMux);
-      buyerManager.handleAck(seller.peerId, { channelId: openPayload.channelId, acceptedSequence: '0' });
-      sellerConn.frames.length = 0;
-      sellerManager.reportUsageRequest(buyer.peerId, sellerMux, {
-        requestId: 'req-free-disconnect-1',
-        inputTokens: 12,
-        outputTokens: 7,
-        service: 'gpt-free',
-      });
-      buyerManager.trackRequestService('req-free-disconnect-1', 'gpt-free');
-      await buyerManager.handleNeedAuth(
-        seller.peerId,
-        decodeNeedFreeUsageAuth(decodeSentFrame(sellerConn.frames[0]!).payload),
-        buyerMux,
-      );
-      const authPayload = decodeFreeUsageAuth(decodeSentFrame(buyerConn.frames[0]!).payload);
-      sellerManager.handleAuth(buyer.peerId, authPayload, sellerMux);
+      const authPayload = await submitSignedUsage(ctx, 'req-free-disconnect-1');
       await flushAsync();
       expect(client.open).not.toHaveBeenCalled();
 
@@ -1090,39 +1095,73 @@ describe('FreeUsage P2P lifecycle', () => {
     }
   });
 
-  it('seller does not open a channel too close to its deadline to also record', async () => {
-    const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig({ defaultAuthDurationSecs: 90 }));
-    const sellerManager = new SellerFreeUsageManager(seller, sellerConfig({ recordBatchSize: 1 }));
-    const client = installMockClient(sellerManager);
-    const sellerConn = makeConn();
-    const sellerMux = new PaymentMux(sellerConn.conn as any);
-    const buyerConn = makeConn();
-    const buyerMux = new PaymentMux(buyerConn.conn as any);
-    const openPayload = await prepareOpen(buyerManager);
-    debug.warn.mockClear();
+  it('seller closes with usage accepted while the first open was confirming', async () => {
+    const ctx = await openFreeChannel({ recordBatchSize: 1 });
+    const { client, sellerManager, openPayload } = ctx;
+    let confirmOpen!: () => void;
+    client.open.mockImplementationOnce(() => new Promise<string>((resolve) => {
+      confirmOpen = () => resolve('0xopen');
+    }));
 
-    await openSellerSession(sellerManager, openPayload, sellerMux);
-    buyerManager.handleAck(seller.peerId, { channelId: openPayload.channelId, acceptedSequence: '0' });
-    sellerConn.frames.length = 0;
-    sellerManager.reportUsageRequest(buyer.peerId, sellerMux, {
-      requestId: 'req-free-late-1',
-      inputTokens: 12,
-      outputTokens: 7,
-      service: 'gpt-free',
+    await submitSignedUsage(ctx, 'req-free-during-open-1');
+    await vi.waitFor(() => {
+      expect(client.open).toHaveBeenCalledOnce();
     });
-    buyerManager.trackRequestService('req-free-late-1', 'gpt-free');
-    await buyerManager.handleNeedAuth(
-      seller.peerId,
-      decodeNeedFreeUsageAuth(decodeSentFrame(sellerConn.frames[0]!).payload),
-      buyerMux,
-    );
-    sellerManager.handleAuth(buyer.peerId, decodeFreeUsageAuth(decodeSentFrame(buyerConn.frames[0]!).payload), sellerMux);
+    // A second request is signed and accepted while the open is still confirming,
+    // then the buyer disconnects.
+    const latest = await submitSignedUsage(ctx, 'req-free-during-open-2');
+    await flushAsync();
+    sellerManager.onPeerDisconnect(buyer.peerId);
+    confirmOpen();
 
     await vi.waitFor(() => {
-      expect(debug.warn).toHaveBeenCalledWith(expect.stringContaining('too close to the channel deadline'));
+      expect(client.close).toHaveBeenCalledOnce();
     });
-    expect(client.open).not.toHaveBeenCalled();
     expect(client.record).not.toHaveBeenCalled();
+    expect(client.close).toHaveBeenCalledWith(
+      seller.wallet,
+      openPayload.channelId,
+      2n,
+      latest.metadata,
+      BigInt(latest.deadline),
+      latest.usageSig,
+    );
+    await flushAsync();
+    expect((sellerManager as any)._closingSessions.size).toBe(0);
+  });
+
+  it('seller opens and records at once for a channel with a short deadline', async () => {
+    const ctx = await openFreeChannel({ recordBatchSize: 16 }, { defaultAuthDurationSecs: 90 });
+    const { client } = ctx;
+
+    await submitSignedUsage(ctx, 'req-free-short-1');
+
+    await vi.waitFor(() => {
+      expect(client.open).toHaveBeenCalledOnce();
+      expect(client.record).toHaveBeenCalledOnce();
+    }, { timeout: 3_000 });
+    expect(client.open.mock.invocationCallOrder[0]!).toBeLessThan(client.record.mock.invocationCallOrder[0]!);
+  });
+
+  it('seller sends nothing more after stopping, even when the final close fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const ctx = await openFreeChannel({ recordBatchSize: 16 });
+      const { client, sellerManager } = ctx;
+      client.close.mockRejectedValue(new Error('temporary RPC failure'));
+
+      await submitSignedUsage(ctx, 'req-free-stop-1');
+      await flushAsync();
+      sellerManager.onPeerDisconnect(buyer.peerId);
+      await sellerManager.stop();
+      const writes = client.open.mock.calls.length + client.close.mock.calls.length + client.record.mock.calls.length;
+      expect(client.close).toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(client.open.mock.calls.length + client.close.mock.calls.length + client.record.mock.calls.length).toBe(writes);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('cleans up free usage sessions on peer disconnect', async () => {

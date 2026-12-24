@@ -75,10 +75,11 @@ const DEFAULT_RECORD_BATCH_SIZE = 16;
 const DEFAULT_RECORD_FLUSH_INTERVAL_MS = 15 * 60_000;
 /** Margin before the channel deadline for a flush that only records or closes. */
 const RECORD_DEADLINE_MARGIN_MS = 60_000;
-/** Margin for the first flush, which must also confirm the open before the deadline. */
+/**
+ * Margin for the first flush, which must also confirm the open before the deadline. A channel
+ * with less time left than this flushes its first record at once.
+ */
 const OPEN_AND_RECORD_DEADLINE_MARGIN_MS = 5 * 60_000;
-/** Too little time left to confirm both the open and the record: opening would only waste gas. */
-const MIN_TIME_TO_OPEN_AND_RECORD_MS = 2 * 60_000;
 
 function normalizeTokenCount(value: number): bigint {
   if (!Number.isFinite(value) || value <= 0) return 0n;
@@ -98,6 +99,8 @@ export class SellerFreeUsageManager {
    * reconnect cannot replace them. They retry until the usage is closed on-chain or expires.
    */
   private readonly _closingSessions = new Map<string, { buyerPeerId: string; session: SellerFreeUsageSession }>();
+  /** Set when the node stops: no flush is scheduled after the final one. */
+  private _stopped = false;
   private readonly _buyerLocks = new Map<string, Promise<void>>();
 
   constructor(
@@ -159,6 +162,18 @@ export class SellerFreeUsageManager {
       this._closingSessions.set(session.channelId.toLowerCase(), { buyerPeerId, session });
       void this._flushPendingRecord(buyerPeerId, session);
     }
+  }
+
+  /**
+   * Flushes every pending record one last time and schedules no retry afterwards, so a stopped
+   * node sends no further transactions.
+   */
+  async stop(): Promise<void> {
+    this._stopped = true;
+    await this.flushAllPendingRecords();
+    for (const session of this._sessions.values()) this._clearFlushTimer(session);
+    for (const { session } of this._closingSessions.values()) this._clearFlushTimer(session);
+    this._closingSessions.clear();
   }
 
   async flushAllPendingRecords(): Promise<void> {
@@ -295,26 +310,19 @@ export class SellerFreeUsageManager {
    */
   private async _ensureOpenedOnChain(session: SellerFreeUsageSession): Promise<void> {
     if (session.openedOnChain) return;
-    await this._openOnChain(session);
-    session.openedOnChain = true;
-  }
-
-  private async _openOnChain(session: SellerFreeUsageSession): Promise<void> {
     try {
       await this._client.open(this._signer, session.buyerEvmAddr, session.salt, BigInt(session.deadline), session.openSig);
       debugLog(`[SellerFreeUsage] Open reported on-chain channel=${session.channelId.slice(0, 18)}...`);
     } catch (err) {
+      // An earlier open may have landed without its receipt reaching us.
       const existing = await this._tryGetExistingSession(session.channelId);
-      if (
-        existing
+      const alreadyOpen = existing
         && existing.status === 1
         && existing.buyer.toLowerCase() === session.buyerEvmAddr.toLowerCase()
-        && existing.seller.toLowerCase() === this._sellerEvmAddr.toLowerCase()
-      ) {
-        return;
-      }
-      throw err;
+        && existing.seller.toLowerCase() === this._sellerEvmAddr.toLowerCase();
+      if (!alreadyOpen) throw err;
     }
+    session.openedOnChain = true;
   }
 
   private async _handleAuthInner(
@@ -405,7 +413,7 @@ export class SellerFreeUsageManager {
     session: SellerFreeUsageSession,
     opts: { retry?: boolean } = {},
   ): void {
-    if (!session.pendingRecord || session.flushPromise) return;
+    if (!session.pendingRecord || session.flushPromise || this._stopped) return;
     if (opts.retry && session.deadline * 1000 <= Date.now()) {
       // The contract rejects records after the channel deadline, so retrying can never succeed.
       debugWarn(
@@ -453,7 +461,7 @@ export class SellerFreeUsageManager {
       }
       if (!session.pendingRecord) {
         this._releaseClosingSession(session);
-      } else if (!session.closeRequested || !flushed) {
+      } else {
         // A disconnected buyer's usage that failed to close keeps retrying until it expires.
         this._scheduleRecordFlush(buyerPeerId, session, flushed ? {} : { retry: true });
       }
@@ -466,33 +474,15 @@ export class SellerFreeUsageManager {
     buyerPeerId: string,
     session: SellerFreeUsageSession,
   ): Promise<boolean> {
-    const record = session.pendingRecord;
+    let record = session.pendingRecord;
     if (!record) return true;
 
     this._clearFlushTimer(session);
-    if (!session.openedOnChain && session.deadline * 1000 - Date.now() < MIN_TIME_TO_OPEN_AND_RECORD_MS) {
-      debugWarn(
-        `[SellerFreeUsage] Dropping unrecorded usage for ${buyerPeerId.slice(0, 12)}... ` +
-        `channel=${session.channelId.slice(0, 18)}... sequence=${record.sequence}: ` +
-        'too close to the channel deadline to open it and record',
-      );
-      session.pendingRecord = null;
-      session.recordsSinceFlush = 0;
-      return true;
-    }
     try {
       await this._ensureOpenedOnChain(session);
-      const closeRequested = session.closeRequested;
-      if (closeRequested) {
-        await this._client.close(
-          this._signer,
-          session.channelId,
-          record.sequence,
-          record.metadata,
-          record.deadline,
-          record.usageSig,
-        );
-      } else {
+      // Usage accepted while the open was confirming is newer than the record read above.
+      record = session.pendingRecord ?? record;
+      if (!session.closeRequested) {
         await this._client.record(
           this._signer,
           session.channelId,
@@ -502,7 +492,10 @@ export class SellerFreeUsageManager {
           record.usageSig,
         );
       }
-      if (!closeRequested && session.closeRequested) {
+      if (session.closeRequested) {
+        // Closing is final, so it carries the latest usage the seller accepted, even if that
+        // arrived while an earlier transaction was confirming.
+        record = session.pendingRecord ?? record;
         await this._client.close(
           this._signer,
           session.channelId,
