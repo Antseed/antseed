@@ -2695,7 +2695,7 @@ export class AntseedNode extends EventEmitter {
       maxUploadBodyBytes: this._config.maxUploadBodyBytes,
       maxInFlightRequestBytes: this._config.maxInFlightRequestBytes,
       resourceOwnershipStore: this._resourceOwnership,
-      isBuyerBlocked: (buyerPeerId) => this._blockedBuyers.has(normalizePeerId(buyerPeerId)),
+      isBuyerBlocked: (buyerPeerId) => this._isBuyerBlocked(buyerPeerId),
       servicePerformance: this._servicePerformance,
       ...(this._config.payments?.reserveEstimateOverdraftUsdc != null
         ? { reserveEstimateOverdraftUsdc: BigInt(this._config.payments.reserveEstimateOverdraftUsdc) }
@@ -3055,11 +3055,8 @@ export class AntseedNode extends EventEmitter {
             this._identity,
             {
               ...freeUsageConfig,
-              hasFreeServices: () => {
-                const offered = this._offeredServicesByPrice();
-                this._syncSellerFreeTierServices(offered);
-                return offered.free.length > 0;
-              },
+              hasFreeServices: () => this._refreshFreeUsageAvailability(),
+              isBuyerBlocked: (buyerPeerId) => this._isBuyerBlocked(buyerPeerId),
             },
             this._sellerFreeTierLimiter,
           );
@@ -3587,6 +3584,20 @@ export class AntseedNode extends EventEmitter {
       }
     }
     return { paid: [...paid], free: [...free] };
+  }
+
+  private _isBuyerBlocked(buyerPeerId: string): boolean {
+    return this._blockedBuyers.has(normalizePeerId(buyerPeerId));
+  }
+
+  /**
+   * Compute live free-route availability and refresh the limiter snapshot
+   * before free-usage admission checks run.
+   */
+  private _refreshFreeUsageAvailability(): boolean {
+    const offered = this._offeredServicesByPrice();
+    this._syncSellerFreeTierServices(offered);
+    return offered.free.length > 0;
   }
 
   /** Refresh the free-tier limiter's paid/free service snapshot from live providers. */

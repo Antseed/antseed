@@ -1,4 +1,4 @@
-import { normalizeRemoteIp } from './payments/seller-free-tier-limiter.js';
+import { normalizeRemoteIp } from './utils/remote-ip.js';
 
 interface RateWindow {
   start: number;

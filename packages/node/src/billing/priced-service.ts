@@ -1,3 +1,4 @@
+import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import type { ServicePricing } from '@antseed/buyer-core/pricing';
 import type { Provider } from '../interfaces/seller-provider.js';
 import { isFreeUnitBillingModel } from './unit.js';
@@ -22,9 +23,29 @@ export function isPricedProviderService(
 }
 
 /**
+ * Resolve the protocol candidates and fallback protocol for billing a service
+ * on `provider`, shared between request billing and free-route classification.
+ */
+export function resolveServiceProtocolCandidates(
+  provider: Pick<Provider, 'serviceApiProtocols' | 'serviceUnitBillingModels'>,
+  serviceId: string,
+): {
+  protocols: ServiceApiProtocol[] | undefined;
+  billingProtocols: ServiceApiProtocol[];
+  candidates: ServiceApiProtocol[];
+  fallbackProtocol: ServiceApiProtocol;
+} {
+  const protocols = provider.serviceApiProtocols?.[serviceId];
+  const billingProtocols = Object.keys(provider.serviceUnitBillingModels?.[serviceId] ?? {}) as ServiceApiProtocol[];
+  const candidates = protocols ?? billingProtocols;
+  const fallbackProtocol = protocols?.[0] ?? billingProtocols[0] ?? 'openai-chat-completions';
+  return { protocols, billingProtocols, candidates, fallbackProtocol };
+}
+
+/**
  * Whether a provider exposes at least one selectable free route for `serviceId`
  * (zero token pricing, and either a non-unit-billed protocol or a free unit
- * billing model), matching request-handler pricing rules.
+ * billing model), matching request-handler protocol selection and fallback rules.
  */
 export function hasFreeProviderRoute(
   provider: Pick<Provider, 'pricing' | 'serviceUnitBillingModels' | 'serviceApiProtocols'>,
@@ -33,14 +54,10 @@ export function hasFreeProviderRoute(
   if (isChargeablePrice(provider.pricing.services?.[serviceId] ?? provider.pricing.defaults)) return false;
   const unitModels = provider.serviceUnitBillingModels?.[serviceId];
   if (!unitModels) return true;
-  const models = Object.values(unitModels).filter((model) => model !== undefined);
-  if (models.length === 0) return true;
-  const protocols = provider.serviceApiProtocols?.[serviceId];
-  if (protocols?.length) {
-    return protocols.some((protocol) => {
-      const model = unitModels[protocol];
-      return model === undefined || isFreeUnitBillingModel(model);
-    });
-  }
-  return models.some(isFreeUnitBillingModel);
+  const { candidates, fallbackProtocol } = resolveServiceProtocolCandidates(provider, serviceId);
+  const selectable = candidates.length > 0 ? candidates : [fallbackProtocol];
+  return selectable.some((protocol) => {
+    const model = unitModels[protocol];
+    return model === undefined || isFreeUnitBillingModel(model);
+  });
 }

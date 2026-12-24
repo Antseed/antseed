@@ -27,8 +27,14 @@ export interface SellerFreeUsageConfig extends FreeUsageOpenRateLimitConfig {
   chainId: number;
   recordBatchSize?: number;
   recordFlushIntervalMs?: number;
-  /** Optional callback returning whether the seller currently offers any zero-priced selectable route. */
+  /**
+   * Optional callback returning whether the seller currently offers any
+   * zero-priced selectable route. Evaluated before the limiter snapshot is
+   * read so dynamic catalogs (e.g. colony pools) stay synchronized.
+   */
   hasFreeServices?: () => boolean;
+  /** Optional predicate returning whether a buyer peer ID is blocked by this seller. */
+  isBuyerBlocked?: (buyerPeerId: string) => boolean;
 }
 
 interface SellerFreeUsageSession {
@@ -87,6 +93,7 @@ export class SellerFreeUsageManager {
   private readonly _recordBatchSize: number;
   private readonly _recordFlushIntervalMs: number;
   private readonly _hasFreeServices: (() => boolean) | null;
+  private readonly _isBuyerBlocked: ((buyerPeerId: string) => boolean) | null;
   private readonly _openRateLimiter: FreeUsageOpenRateLimiter;
   private readonly _sessions = new Map<string, SellerFreeUsageSession>();
   private readonly _buyerLocks = new Map<string, Promise<void>>();
@@ -102,6 +109,7 @@ export class SellerFreeUsageManager {
     this._recordBatchSize = Math.max(1, Math.trunc(config.recordBatchSize ?? DEFAULT_RECORD_BATCH_SIZE));
     this._recordFlushIntervalMs = Math.max(1, Math.trunc(config.recordFlushIntervalMs ?? DEFAULT_RECORD_FLUSH_INTERVAL_MS));
     this._hasFreeServices = config.hasFreeServices ?? null;
+    this._isBuyerBlocked = config.isBuyerBlocked ?? null;
     this._openRateLimiter = new FreeUsageOpenRateLimiter(config);
     this._client = new FreeUsageClient({
       rpcUrl: config.rpcUrl,
@@ -240,7 +248,8 @@ export class SellerFreeUsageManager {
       throw new Error(`invalid FreeUsageOpen signer recovered=${recovered} expected=${buyerEvmAddr}`);
     }
 
-    // Refuse early to avoid unnecessary stake lookups when no free routes exist.
+    // Refuse blocked buyers and sellers without free routes before any stake lookup or gas spend.
+    this._assertBuyerNotBlocked(buyerPeerId);
     this._assertFreeServicesOffered();
 
     // Check inside the buyer lock, immediately before spending gas. Opening
@@ -250,7 +259,8 @@ export class SellerFreeUsageManager {
     // before the first request; an older buyer's open falls back to those
     // remembered from its requests.
     const standing = (await this._freeTierLimiter?.resolveStanding(buyerPeerId, payload.freeTierDelegations)) ?? null;
-    // Recheck after awaiting stake resolution in case the final free route disappeared mid-flight.
+    // Recheck after awaiting stake resolution in case the buyer was blocked or the final free route disappeared mid-flight.
+    this._assertBuyerNotBlocked(buyerPeerId);
     this._assertFreeServicesOffered();
     const admission = this._freeTierLimiter?.check({ buyerPeerId, remoteIp, standing });
     if (admission && !admission.allowed) {
@@ -297,13 +307,17 @@ export class SellerFreeUsageManager {
     debugLog(`[SellerFreeUsage] Open reported on-chain channel=${payload.channelId.slice(0, 18)}...`);
   }
 
+  private _assertBuyerNotBlocked(buyerPeerId: string): void {
+    if (this._isBuyerBlocked?.(buyerPeerId)) {
+      throw new Error(`buyer_blocked: buyer ${buyerPeerId.slice(0, 12)}... is blocked by seller`);
+    }
+  }
+
   private _assertFreeServicesOffered(): void {
     // Evaluate `_hasFreeServices` first so nodes with dynamic service catalogs
     // (such as colony pools) refresh the limiter snapshot before both checks run.
-    if (
-      (this._hasFreeServices && !this._hasFreeServices())
-      || this._freeTierLimiter?.hasNoKnownFreeServices
-    ) {
+    const offersFreeServices = this._hasFreeServices?.();
+    if (offersFreeServices === false || this._freeTierLimiter?.hasNoKnownFreeServices) {
       throw new Error('free_usage_not_offered: seller offers no free services');
     }
   }

@@ -1,4 +1,4 @@
-import { normalizeRemoteIp } from './seller-free-tier-limiter.js';
+import { normalizeRemoteIp } from '../utils/remote-ip.js';
 
 export interface FreeUsageOpenRateLimitConfig {
   /** Sliding window in ms for on-chain open attempt rate limiting (default: 1 hour). */

@@ -7,11 +7,7 @@ import type { Provider } from '../src/interfaces/seller-provider.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { PaymentMux } from '../src/p2p/payment-mux.js';
 import { decodeFreeTierDelegationsHeader, type FreeTierDelegation } from '../src/payments/free-tier-delegation.js';
-import {
-  computeFreeUsageChannelId,
-  FREE_USAGE_OPEN_TYPES,
-  makeFreeUsageDomain,
-} from '../src/payments/evm/signatures.js';
+import { createSignedFreeUsageOpen } from './helpers/signed-free-usage-open.js';
 
 const dirs: string[] = [];
 const nodes: AntseedNode[] = [];
@@ -97,7 +93,34 @@ describe('seller free-tier service classification', () => {
     expect(offered.free.sort()).toEqual(['mixed-protocol-model', 'shared-model']);
   });
 
-  it('admits FreeUsageOpen without restart after a free service becomes available on a dynamic provider', async () => {
+  it('distinguishes omitted vs explicitly empty serviceApiProtocols to match request billing fallback', () => {
+    const node = new AntseedNode({ role: 'seller', bootstrapNodes: [], noOfficialBootstrap: true });
+    const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+    const paidUnit = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.02 }] };
+    const freeUnit = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0 }] };
+    node.registerProvider(testProvider({
+      name: 'unit-fallback',
+      services: ['omitted-protocols', 'empty-protocols-paid-first', 'empty-protocols-free-first'],
+      pricing: { defaults: free },
+      serviceApiProtocols: {
+        // Explicit empty protocol lists fall back only to the first configured unit-billing key.
+        'empty-protocols-paid-first': [],
+        'empty-protocols-free-first': [],
+      },
+      serviceUnitBillingModels: {
+        'omitted-protocols': { 'openai-images': paidUnit, 'openai-audio-speech': freeUnit },
+        'empty-protocols-paid-first': { 'openai-images': paidUnit, 'openai-audio-speech': freeUnit },
+        'empty-protocols-free-first': { 'openai-audio-speech': freeUnit, 'openai-images': paidUnit },
+      },
+    }));
+
+    const offered = (node as unknown as { _offeredServicesByPrice(): { paid: string[]; free: string[] } })._offeredServicesByPrice();
+    // Omitted protocol list exposes all unit-billing protocols (includes free audio-speech).
+    // Empty protocol list falls back only to the first key (paid -> not free; free -> free).
+    expect(offered.free.sort()).toEqual(['empty-protocols-free-first', 'omitted-protocols']);
+  });
+
+  it('admits FreeUsageOpen without restart after a free service becomes available and enforces blockedBuyers', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'antseed-dynamic-free-'));
     dirs.push(dataDir);
     const freeUsageAddress = '0x0165878A594ca255338adfa4d48449f69242Eb8F';
@@ -120,7 +143,7 @@ describe('seller free-tier service classification', () => {
         rpcUrl: 'http://127.0.0.1:8545',
         chainId,
         freeUsageAddress,
-      } as never,
+      },
     });
     nodes.push(node);
     node.registerProvider(testProvider({
@@ -136,18 +159,15 @@ describe('seller free-tier service classification', () => {
     const send = vi.fn();
     const mux = new PaymentMux({ send } as unknown as ConstructorParameters<typeof PaymentMux>[0]);
     const buyer = identityFromPrivateKeyHex('22'.repeat(32));
+    const blockedBuyer = identityFromPrivateKeyHex('33'.repeat(32));
 
-    const signOpen = async (saltByte: string) => {
-      const salt = '0x' + saltByte.repeat(32);
-      const channelId = computeFreeUsageChannelId(buyer.wallet.address, node.identity!.wallet.address, salt);
-      const deadline = Math.floor(Date.now() / 1000) + 3600;
-      const openSig = await buyer.wallet.signTypedData(
-        makeFreeUsageDomain(chainId, freeUsageAddress),
-        FREE_USAGE_OPEN_TYPES,
-        { channelId, deadline: BigInt(deadline) },
-      );
-      return { channelId, salt, deadline, openSig };
-    };
+    const signOpen = (saltByte: string, signer = buyer) => createSignedFreeUsageOpen({
+      buyerWallet: signer.wallet,
+      sellerAddress: node.identity!.wallet.address,
+      chainId,
+      freeUsageContractAddress: freeUsageAddress,
+      saltByte,
+    });
     const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
 
     // At startup no free services exist, so FreeUsageOpen is refused before spending gas.
@@ -158,6 +178,15 @@ describe('seller free-tier service classification', () => {
 
     // A free worker connects at runtime without restarting the node.
     dynamicServices.push('free-worker-model');
+
+    // A blocked buyer is still refused without calling open() or ACK.
+    node.setBlockedBuyers([blockedBuyer.peerId]);
+    manager.handleOpen(blockedBuyer.peerId, await signOpen('21', blockedBuyer), mux, '192.0.2.10');
+    await drain();
+    expect(open).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+
+    // An eligible buyer is admitted without restart.
     manager.handleOpen(buyer.peerId, await signOpen('22'), mux, '192.0.2.10');
     await drain();
     expect(open).toHaveBeenCalledOnce();

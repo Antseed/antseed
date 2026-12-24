@@ -12,11 +12,7 @@ import {
   freeTierDelegationMessage,
   makeFreeTierDelegationDomain,
 } from '../src/payments/free-tier-delegation.js';
-import {
-  computeFreeUsageChannelId,
-  FREE_USAGE_OPEN_TYPES,
-  makeFreeUsageDomain,
-} from '../src/payments/evm/signatures.js';
+import { createSignedFreeUsageOpen } from './helpers/signed-free-usage-open.js';
 
 const buyer = identityFromPrivateKeyHex('22'.repeat(32));
 const otherBuyer = identityFromPrivateKeyHex('33'.repeat(32));
@@ -29,15 +25,13 @@ const config = {
 };
 
 async function signedOpen(saltByte = '44', signer = buyer) {
-  const salt = '0x' + saltByte.repeat(32);
-  const channelId = computeFreeUsageChannelId(signer.wallet.address, seller.wallet.address, salt);
-  const deadline = Math.floor(Date.now() / 1000) + 3600;
-  const openSig = await signer.wallet.signTypedData(
-    makeFreeUsageDomain(config.chainId, config.freeUsageContractAddress),
-    FREE_USAGE_OPEN_TYPES,
-    { channelId, deadline: BigInt(deadline) },
-  );
-  return { channelId, salt, deadline, openSig };
+  return createSignedFreeUsageOpen({
+    buyerWallet: signer.wallet,
+    sellerAddress: seller.wallet.address,
+    chainId: config.chainId,
+    freeUsageContractAddress: config.freeUsageContractAddress,
+    saltByte,
+  });
 }
 
 function harness(limiter: SellerFreeTierLimiter | null, overrides: Partial<SellerFreeUsageConfig> = {}) {
@@ -263,4 +257,26 @@ it('refuses FreeUsageOpen if the last free service disappears while stake resolu
   await drainOpenQueue();
   expect(open).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
+});
+
+it('rejects blocked buyers without spending gas or consuming shared IP/global open capacity', async () => {
+  const blocked = new Set([buyer.peerId]);
+  const { manager, open, send, mux } = harness(null, {
+    isBuyerBlocked: (peerId) => blocked.has(peerId),
+    maxOpensPerBuyerPerWindow: 1,
+    maxOpensPerIpPerWindow: 1,
+    maxGlobalOpensPerWindow: 1,
+  });
+
+  // Blocked buyer attempts open on the shared IP — must not open or consume shared quota.
+  manager.handleOpen(buyer.peerId, await signedOpen('81', buyer), mux, remoteIp);
+  await drainOpenQueue();
+  expect(open).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+
+  // An eligible buyer sharing the exact same IP still gets the single available slot.
+  manager.handleOpen(otherBuyer.peerId, await signedOpen('82', otherBuyer), mux, remoteIp);
+  await drainOpenQueue();
+  expect(open).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledOnce();
 });

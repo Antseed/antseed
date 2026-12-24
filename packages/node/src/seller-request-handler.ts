@@ -1,4 +1,5 @@
 import type { PeerAnnouncer } from './discovery/announcer.js';
+import { resolveServiceProtocolCandidates } from './billing/priced-service.js';
 import { WORKER_E2E_CAPABILITY } from './colony-pool/worker-crypto.js';
 import { envelopePayment, sealedResponseWorker } from './colony-pool/worker-payment.js';
 import type {
@@ -2042,16 +2043,13 @@ export class SellerRequestHandler {
     service: string,
     request: SerializedHttpRequest,
   ): ServiceApiProtocol {
-    const protocols = provider.serviceApiProtocols?.[service];
-    const billingProtocols = Object.keys(provider.serviceUnitBillingModels?.[service] ?? {}) as ServiceApiProtocol[];
-    const candidates = protocols ?? billingProtocols;
+    const { candidates, fallbackProtocol } = resolveServiceProtocolCandidates(provider, service);
     const requestProtocol = detectRequestServiceApiProtocol(request);
     const selected = selectTargetProtocolForRequest(requestProtocol, candidates);
     if (selected) return selected.targetProtocol;
     // Not a protocol this service speaks or could be translated to: billing it as one of those would measure nothing it delivered.
     if (requestProtocol && candidates.length > 0) throw new Error(`Service "${service}" does not offer ${requestProtocol}`);
-    if (protocols?.[0]) return protocols[0];
-    return billingProtocols[0] ?? "openai-chat-completions";
+    return fallbackProtocol;
   }
 
   private _estimateUnitRequestCostUsdc(
