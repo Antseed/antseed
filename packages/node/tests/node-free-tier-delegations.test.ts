@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AntseedNode } from '../src/node.js';
+import type { Provider } from '../src/interfaces/seller-provider.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { PaymentMux } from '../src/p2p/payment-mux.js';
 import { decodeFreeTierDelegationsHeader, type FreeTierDelegation } from '../src/payments/free-tier-delegation.js';
@@ -45,11 +46,20 @@ describe('default buyer free-tier delegations', () => {
   });
 });
 
+function testProvider(catalog: Omit<Provider, 'maxConcurrency' | 'handleRequest' | 'getCapacity'>): Provider {
+  return {
+    ...catalog,
+    maxConcurrency: 1,
+    handleRequest: async () => { throw new Error('unused'); },
+    getCapacity: () => ({ current: 0, max: 1 }),
+  };
+}
+
 describe('seller free-tier service classification', () => {
   it('counts a unit-priced service as paid, like the request handler does', () => {
     const node = new AntseedNode({ role: 'seller', bootstrapNodes: [], noOfficialBootstrap: true });
     const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
-    node.registerProvider({
+    node.registerProvider(testProvider({
       name: 'images',
       services: ['paid-image', 'free-image', 'paid-chat', 'free-chat'],
       pricing: { defaults: free, services: { 'paid-chat': { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0.1 } } },
@@ -57,10 +67,7 @@ describe('seller free-tier service classification', () => {
         'paid-image': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.02 }] } },
         'free-image': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } },
       },
-      maxConcurrency: 1,
-      handleRequest: async () => { throw new Error('unused'); },
-      getCapacity: () => ({ current: 0, max: 1 }),
-    } as never);
+    }));
     const offered = (node as unknown as { _offeredServicesByPrice(): { paid: string[]; free: string[] } })._offeredServicesByPrice();
     expect(offered.paid.sort()).toEqual(['paid-chat', 'paid-image']);
     expect(offered.free.sort()).toEqual(['free-chat', 'free-image']);
@@ -70,15 +77,12 @@ describe('seller free-tier service classification', () => {
     const node = new AntseedNode({ role: 'seller', bootstrapNodes: [], noOfficialBootstrap: true });
     const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
     const paid = { inputUsdPerMillion: 1, outputUsdPerMillion: 5 };
-    node.registerProvider({
+    node.registerProvider(testProvider({
       name: 'paid-provider',
       services: ['shared-model'],
       pricing: { defaults: paid },
-      maxConcurrency: 1,
-      handleRequest: async () => { throw new Error('unused'); },
-      getCapacity: () => ({ current: 0, max: 1 }),
-    } as never);
-    node.registerProvider({
+    }));
+    node.registerProvider(testProvider({
       name: 'free-provider',
       services: ['shared-model', 'mixed-protocol-model'],
       pricing: { defaults: free },
@@ -86,10 +90,7 @@ describe('seller free-tier service classification', () => {
       serviceUnitBillingModels: {
         'mixed-protocol-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.02 }] } },
       },
-      maxConcurrency: 1,
-      handleRequest: async () => { throw new Error('unused'); },
-      getCapacity: () => ({ current: 0, max: 1 }),
-    } as never);
+    }));
 
     const offered = (node as unknown as { _offeredServicesByPrice(): { paid: string[]; free: string[] } })._offeredServicesByPrice();
     expect(offered.paid.sort()).toEqual(['mixed-protocol-model', 'shared-model']);
@@ -122,14 +123,11 @@ describe('seller free-tier service classification', () => {
       } as never,
     });
     nodes.push(node);
-    node.registerProvider({
+    node.registerProvider(testProvider({
       name: 'colony-pool',
       services: dynamicServices,
       pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
-      maxConcurrency: 1,
-      handleRequest: async () => { throw new Error('unused'); },
-      getCapacity: () => ({ current: 0, max: 1 }),
-    } as never);
+    }));
 
     await node.start();
     const manager = node.sellerFreeUsageManager!;

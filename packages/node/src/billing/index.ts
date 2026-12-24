@@ -15,4 +15,4 @@ export {
   type FinalUnitBillingResult,
 } from "./unit.js";
 
-export { hasFreeProviderRoute, isPricedProviderService } from "./priced-service.js";
+export { isPricedProviderService } from "./priced-service.js";

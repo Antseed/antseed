@@ -236,38 +236,31 @@ it('rate-limits repeated FreeUsageOpen attempts per buyer, per IP, and globally 
   expect(open).toHaveBeenCalledTimes(4); // blocked by global cap (4)
 });
 
-it('evicts expired buyer and IP rate-limit buckets across successive windows', async () => {
-  let nowMs = 1_000_000;
-  const { manager, open, mux } = harness(null, {
-    openRateWindowMs: 10_000,
-    maxOpensPerBuyerPerWindow: 1,
-    maxOpensPerIpPerWindow: 2,
-    maxGlobalOpensPerWindow: 10,
-    now: () => nowMs,
+it('refuses FreeUsageOpen if the last free service disappears while stake resolution is pending', async () => {
+  const limit = new SellerFreeTierLimiter({
+    services: { k3: { maxRequestsPerAddress: 10, stakersOnly: true, stakeTiers: [{ minPower: 100, multiplier: 1 }] } },
   });
-  const openHits = (manager as unknown as { _openHits: Map<string, number[]> })._openHits;
+  limit.setFreeServices(['k3']);
+  let releaseStake!: () => void;
+  const resolve = vi.fn(
+    () => new Promise<{ stakers: string[]; power: bigint; positionIds: number[] }>((resolvePromise) => {
+      releaseStake = () => resolvePromise({ stakers: [buyer.wallet.address], power: 100n * 10n ** 18n, positionIds: [1] });
+    }),
+  );
+  limit.setStakeResolver({ resolve } as unknown as FreeTierStakeResolver, config.chainId);
 
-  const first = identityFromPrivateKeyHex('61'.repeat(32));
-  const second = identityFromPrivateKeyHex('62'.repeat(32));
-  manager.handleOpen(first.peerId, await signedOpen('a1', first), mux, '198.51.100.1');
+  let hasFree = true;
+  const { manager, open, send, mux } = harness(limit, { hasFreeServices: () => hasFree });
+  manager.handleOpen(buyer.peerId, await signedOpen('71'), mux, remoteIp);
   await drainOpenQueue();
-  manager.handleOpen(second.peerId, await signedOpen('a2', second), mux, '198.51.100.2');
-  await drainOpenQueue();
-  expect(open).toHaveBeenCalledTimes(2);
-  // global + 2 buyers + 2 IPs = 5 buckets
-  expect(openHits.size).toBe(5);
+  expect(resolve).toHaveBeenCalledOnce();
+  expect(open).not.toHaveBeenCalled();
 
-  // Advance past the sliding window and open from a fresh buyer/IP
-  nowMs += 10_001;
-  const third = identityFromPrivateKeyHex('63'.repeat(32));
-  manager.handleOpen(third.peerId, await signedOpen('a3', third), mux, '198.51.100.3');
+  // Final free service goes offline before stake lookup finishes.
+  hasFree = false;
+  limit.setFreeServices([]);
+  releaseStake();
   await drainOpenQueue();
-  expect(open).toHaveBeenCalledTimes(3);
-  // Previous expired buyer/IP buckets are evicted; only global + third buyer + third IP remain
-  expect(openHits.size).toBe(3);
-  expect([...openHits.keys()].sort()).toEqual([
-    `buyer:${third.wallet.address.toLowerCase()}`,
-    'global',
-    'ip:198.51.100.3',
-  ]);
+  expect(open).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
 });

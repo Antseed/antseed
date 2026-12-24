@@ -3055,7 +3055,11 @@ export class AntseedNode extends EventEmitter {
             this._identity,
             {
               ...freeUsageConfig,
-              hasFreeServices: () => this._syncSellerFreeTierServices().free.length > 0,
+              hasFreeServices: () => {
+                const offered = this._offeredServicesByPrice();
+                this._syncSellerFreeTierServices(offered);
+                return offered.free.length > 0;
+              },
             },
             this._sellerFreeTierLimiter,
           );
@@ -3586,11 +3590,12 @@ export class AntseedNode extends EventEmitter {
   }
 
   /** Refresh the free-tier limiter's paid/free service snapshot from live providers. */
-  private _syncSellerFreeTierServices(): { paid: string[]; free: string[] } {
-    const offered = this._offeredServicesByPrice();
-    this._sellerFreeTierLimiter?.setPaidServices(offered.paid);
-    this._sellerFreeTierLimiter?.setFreeServices(offered.free);
-    return offered;
+  private _syncSellerFreeTierServices(offered?: { paid: string[]; free: string[] }): void {
+    const limiter = this._sellerFreeTierLimiter;
+    if (!limiter) return;
+    const current = offered ?? this._offeredServicesByPrice();
+    limiter.setPaidServices(current.paid);
+    limiter.setFreeServices(current.free);
   }
 
   private _freeTierCapabilities(usedCapabilities: number): string[] {

@@ -10,6 +10,7 @@ import { peerIdToAddress } from '../types/peer.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
 import { FreeUsageClient } from './evm/free-usage-client.js';
+import { FreeUsageOpenRateLimiter, type FreeUsageOpenRateLimitConfig } from './free-usage-open-rate-limiter.js';
 import type { SellerFreeTierLimiter } from './seller-free-tier-limiter.js';
 import {
   computeFreeUsageChannelId,
@@ -19,7 +20,7 @@ import {
   makeFreeUsageDomain,
 } from './evm/signatures.js';
 
-export interface SellerFreeUsageConfig {
+export interface SellerFreeUsageConfig extends FreeUsageOpenRateLimitConfig {
   rpcUrl: string;
   fallbackRpcUrls?: string[];
   freeUsageContractAddress: string;
@@ -28,20 +29,6 @@ export interface SellerFreeUsageConfig {
   recordFlushIntervalMs?: number;
   /** Optional callback returning whether the seller currently offers any zero-priced selectable route. */
   hasFreeServices?: () => boolean;
-  /**
-   * Sliding window in ms for on-chain FreeUsageOpen attempt rate limiting
-   * (default: 1 hour). An admitted attempt counts against the limits below
-   * even if the on-chain call fails.
-   */
-  openRateWindowMs?: number;
-  /** Max on-chain open attempts per buyer address per window (default: 5; 0 = unlimited). */
-  maxOpensPerBuyerPerWindow?: number;
-  /** Max on-chain open attempts per remote IP per window (default: 10; 0 = unlimited). */
-  maxOpensPerIpPerWindow?: number;
-  /** Max on-chain open attempts across all buyers per window (default: 60; 0 = unlimited). */
-  maxGlobalOpensPerWindow?: number;
-  /** Optional clock for open rate limiting (defaults to `Date.now`). */
-  now?: () => number;
 }
 
 interface SellerFreeUsageSession {
@@ -86,23 +73,6 @@ const FREE_USAGE_METADATA_ABI = [
 
 const DEFAULT_RECORD_BATCH_SIZE = 16;
 const DEFAULT_RECORD_FLUSH_INTERVAL_MS = 15 * 60_000;
-const DEFAULT_OPEN_RATE_WINDOW_MS = 60 * 60_000;
-const DEFAULT_MAX_OPENS_PER_BUYER = 5;
-const DEFAULT_MAX_OPENS_PER_IP = 10;
-const DEFAULT_MAX_GLOBAL_OPENS = 60;
-
-function normalizeIpForRateLimit(ip: string | null): string | null {
-  if (!ip) return null;
-  const trimmed = ip.trim().toLowerCase();
-  if (!trimmed) return null;
-  return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
-}
-
-function pruneTimestamps(timestamps: number[], cutoff: number): number[] {
-  let i = 0;
-  while (i < timestamps.length && timestamps[i]! <= cutoff) i++;
-  return i === 0 ? timestamps : timestamps.slice(i);
-}
 
 function normalizeTokenCount(value: number): bigint {
   if (!Number.isFinite(value) || value <= 0) return 0n;
@@ -117,13 +87,7 @@ export class SellerFreeUsageManager {
   private readonly _recordBatchSize: number;
   private readonly _recordFlushIntervalMs: number;
   private readonly _hasFreeServices: (() => boolean) | null;
-  private readonly _openRateWindowMs: number;
-  private readonly _maxOpensPerBuyer: number;
-  private readonly _maxOpensPerIp: number;
-  private readonly _maxGlobalOpens: number;
-  private readonly _now: () => number;
-  private readonly _openHits = new Map<string, number[]>();
-  private _lastOpenRateSweepAt = 0;
+  private readonly _openRateLimiter: FreeUsageOpenRateLimiter;
   private readonly _sessions = new Map<string, SellerFreeUsageSession>();
   private readonly _buyerLocks = new Map<string, Promise<void>>();
 
@@ -138,11 +102,7 @@ export class SellerFreeUsageManager {
     this._recordBatchSize = Math.max(1, Math.trunc(config.recordBatchSize ?? DEFAULT_RECORD_BATCH_SIZE));
     this._recordFlushIntervalMs = Math.max(1, Math.trunc(config.recordFlushIntervalMs ?? DEFAULT_RECORD_FLUSH_INTERVAL_MS));
     this._hasFreeServices = config.hasFreeServices ?? null;
-    this._openRateWindowMs = Math.max(1, Math.trunc(config.openRateWindowMs ?? DEFAULT_OPEN_RATE_WINDOW_MS));
-    this._maxOpensPerBuyer = Math.max(0, Math.trunc(config.maxOpensPerBuyerPerWindow ?? DEFAULT_MAX_OPENS_PER_BUYER));
-    this._maxOpensPerIp = Math.max(0, Math.trunc(config.maxOpensPerIpPerWindow ?? DEFAULT_MAX_OPENS_PER_IP));
-    this._maxGlobalOpens = Math.max(0, Math.trunc(config.maxGlobalOpensPerWindow ?? DEFAULT_MAX_GLOBAL_OPENS));
-    this._now = config.now ?? Date.now;
+    this._openRateLimiter = new FreeUsageOpenRateLimiter(config);
     this._client = new FreeUsageClient({
       rpcUrl: config.rpcUrl,
       ...(config.fallbackRpcUrls ? { fallbackRpcUrls: config.fallbackRpcUrls } : {}),
@@ -280,15 +240,8 @@ export class SellerFreeUsageManager {
       throw new Error(`invalid FreeUsageOpen signer recovered=${recovered} expected=${buyerEvmAddr}`);
     }
 
-    // Refuse to spend gas opening a free channel when the seller offers no free services.
-    // Evaluate `_hasFreeServices` first so nodes with dynamic service catalogs
-    // (such as colony pools) refresh the limiter snapshot before both checks run.
-    if (
-      (this._hasFreeServices && !this._hasFreeServices())
-      || this._freeTierLimiter?.hasNoKnownFreeServices
-    ) {
-      throw new Error('free_usage_not_offered: seller offers no free services');
-    }
+    // Refuse early to avoid unnecessary stake lookups when no free routes exist.
+    this._assertFreeServicesOffered();
 
     // Check inside the buyer lock, immediately before spending gas. Opening
     // does not consume quota; the inference handler accounts for requests.
@@ -297,6 +250,8 @@ export class SellerFreeUsageManager {
     // before the first request; an older buyer's open falls back to those
     // remembered from its requests.
     const standing = (await this._freeTierLimiter?.resolveStanding(buyerPeerId, payload.freeTierDelegations)) ?? null;
+    // Recheck after awaiting stake resolution in case the final free route disappeared mid-flight.
+    this._assertFreeServicesOffered();
     const admission = this._freeTierLimiter?.check({ buyerPeerId, remoteIp, standing });
     if (admission && !admission.allowed) {
       throw new Error(
@@ -307,7 +262,7 @@ export class SellerFreeUsageManager {
 
     // Bound on-chain open() gas spend even if attackers send FreeUsageOpen
     // without ever sending inference requests.
-    this._consumeOpenRateLimit(buyerEvmAddr, remoteIp);
+    this._openRateLimiter.consume(buyerEvmAddr, remoteIp);
 
     const openPromise = this._openOnChain(buyerEvmAddr, payload);
     const session: SellerFreeUsageSession = {
@@ -342,49 +297,14 @@ export class SellerFreeUsageManager {
     debugLog(`[SellerFreeUsage] Open reported on-chain channel=${payload.channelId.slice(0, 18)}...`);
   }
 
-  private _consumeOpenRateLimit(buyerEvmAddr: string, remoteIp: string | null): void {
-    const now = this._now();
-    const cutoff = now - this._openRateWindowMs;
-    if (this._lastOpenRateSweepAt === 0) {
-      this._lastOpenRateSweepAt = now;
-    } else if (now - this._lastOpenRateSweepAt >= this._openRateWindowMs) {
-      this._evictExpiredOpenBuckets(cutoff);
-      this._lastOpenRateSweepAt = now;
-    }
-
-    const buyerKey = buyerEvmAddr.toLowerCase();
-    const ipKey = normalizeIpForRateLimit(remoteIp);
-    const scopes = [
-      { scope: 'global', key: 'global', limit: this._maxGlobalOpens },
-      { scope: 'buyer', key: `buyer:${buyerKey}`, limit: this._maxOpensPerBuyer },
-      { scope: 'ip', key: ipKey ? `ip:${ipKey}` : null, limit: this._maxOpensPerIp },
-    ];
-    const pending: [string, number[]][] = [];
-    for (const { scope, key, limit } of scopes) {
-      if (key === null || !(limit > 0)) continue;
-      const hits = pruneTimestamps(this._openHits.get(key) ?? [], cutoff);
-      const full = hits.length >= limit;
-      if (hits.length === 0) {
-        this._openHits.delete(key);
-      } else if (scope === 'global' || full) {
-        this._openHits.set(key, hits);
-      }
-      if (full) {
-        throw new Error(`free_usage_open_rate_limited: scope=${scope} limit=${limit}`);
-      }
-      pending.push([key, hits]);
-    }
-    for (const [key, hits] of pending) {
-      hits.push(now);
-      this._openHits.set(key, hits);
-    }
-  }
-
-  private _evictExpiredOpenBuckets(cutoff: number): void {
-    for (const [key, hits] of this._openHits) {
-      if (hits.length === 0 || hits[hits.length - 1]! <= cutoff) {
-        this._openHits.delete(key);
-      }
+  private _assertFreeServicesOffered(): void {
+    // Evaluate `_hasFreeServices` first so nodes with dynamic service catalogs
+    // (such as colony pools) refresh the limiter snapshot before both checks run.
+    if (
+      (this._hasFreeServices && !this._hasFreeServices())
+      || this._freeTierLimiter?.hasNoKnownFreeServices
+    ) {
+      throw new Error('free_usage_not_offered: seller offers no free services');
     }
   }
 
