@@ -437,8 +437,9 @@ export interface SweepRequestPayload {
   sig3009: string;
   /**
    * A third party's USDC transfer into the buyer's wallet that the relayer
-   * submits before the sweep, so a payment (an x402 top-up) and its deposit
-   * land together. Only relayers advertising
+   * submits, then the sweep, in two transactions: the payment (an x402
+   * top-up) mines first and its deposit after it, or not at all if the sweep
+   * fails, leaving the USDC for the buyer's next sweep. Only relayers advertising
    * {@link CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1} are offered one.
    */
   funding?: SweepFundingPayload;

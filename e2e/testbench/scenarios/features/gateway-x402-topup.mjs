@@ -37,7 +37,12 @@ const AGENT_MICROS = 20_000_000n;
 const GATEWAY_READY_MS = 60_000;
 const TOPUP_TIMEOUT_MS = 150_000;
 
-const USDC_ABI = ['function balanceOf(address) view returns (uint256)', 'function authorizationState(address, bytes32) view returns (bool)'];
+const USDC_ABI = [
+  'function balanceOf(address) view returns (uint256)',
+  'function authorizationState(address, bytes32) view returns (bool)',
+  'event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce)',
+  'event Transfer(address indexed from, address indexed to, uint256 value)',
+];
 const DEPOSITS_ABI = [
   'function getBuyerBalance(address buyer) external view returns (uint256 available, uint256 reserved, uint256 lastActivityAt)',
   'function getBuyerCreditLimit(address buyer) external view returns (uint256)',
@@ -48,9 +53,11 @@ const encodeHeader = (value) => Buffer.from(JSON.stringify(value), 'utf8').toStr
 const decodeHeader = (value) => JSON.parse(Buffer.from(String(value), 'base64').toString('utf8'));
 
 async function startGateway(tb, port) {
-  const args = cliArgs(REPO, tb.manifest.buyerDir, ['gateway', 'start', '--no-buyer', '--buyer-port', String(tb.manifest.proxyPort), '--port', String(port), '--no-console']);
+  // The gateway is part of the buyer's CLI: run it from the buyer's checkout (`--buyer-tree`).
+  const tree = tb.manifest.trees?.buyer?.path ?? REPO;
+  const args = cliArgs(tree, tb.manifest.buyerDir, ['gateway', 'start', '--no-buyer', '--buyer-port', String(tb.manifest.proxyPort), '--port', String(port), '--no-console']);
   args.splice(args.indexOf('--config') + 1, 1, tb.manifest.buyerConfig);
-  const gateway = spawnCliNode({ who: 'gateway', args, env: cliNodeEnv(process.env, tb.manifest.home), logPath: join(tb.manifest.dir, 'logs', 'gateway.log') });
+  const gateway = spawnCliNode({ who: 'gateway', args, env: cliNodeEnv(process.env, tb.manifest.home, {}, tree), logPath: join(tb.manifest.dir, 'logs', 'gateway.log') });
   await tb.event('gateway-start', { port, logPath: gateway.logPath });
   try {
     await waitForCliReady(gateway, () => fetch(`http://127.0.0.1:${port}/v1/models`, { signal: AbortSignal.timeout(2_000) }).then((reply) => reply.status > 0, () => false), { timeoutMs: GATEWAY_READY_MS, intervalMs: 300 });
@@ -99,7 +106,8 @@ export async function run(tb) {
 
   // The skill's key: its own buyer wallet, top-ups allowed.
   // It prints the key's secret: kept out of the run's recorded events.
-  const created = await tb.cli(['gateway', 'key', 'create', '--label', 'Agent', '--new-identity', 'agent', '--allow-topup', '--json'], { timeoutMs: 60_000, secret: true });
+  // No identity name: the CLI picks an unused one, so a rerun on a kept testbench gets its own wallet.
+  const created = await tb.cli(['gateway', 'key', 'create', '--label', 'Agent', '--new-identity', '--allow-topup', '--json'], { timeoutMs: 60_000, secret: true });
   tb.check('gateway key create --new-identity --allow-topup exits 0', created.code === 0 && created.json?.apiKey && created.json?.identityAddress, { code: created.code, stderr: created.stderr.slice(-600) });
   const apiKey = created.json.apiKey;
   const wallet = created.json.identityAddress;
@@ -136,7 +144,14 @@ export async function run(tb) {
     tb.metric('topupLatencyMs', latencyMs);
     tb.check('the paid top-up answers 200 with the funding transaction, credits within seconds', paid.status === 200 && paidBody?.data?.status === 'settled' && /^0x[0-9a-fA-F]{64}$/.test(paidBody?.data?.transaction ?? '') && paidBody.data.credits_available === 'within seconds', { status: paid.status, body: paidBody, latencyMs });
     const fundingTx = await provider.getTransactionReceipt(paidBody.data.transaction);
-    tb.check('the transaction the gateway names is a mined one that used the agent\'s authorization', fundingTx?.status === 1, { transaction: paidBody.data.transaction });
+    const usdcEvents = (fundingTx?.logs ?? [])
+      .filter((log) => log.address.toLowerCase() === tb.contracts.usdc.toLowerCase())
+      .map((log) => { try { return usdc.interface.parseLog(log); } catch { return null; } })
+      .filter(Boolean);
+    const sameAddress = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+    const usedHere = usdcEvents.some((event) => event.name === 'AuthorizationUsed' && sameAddress(event.args.authorizer, agent.address) && sameAddress(event.args.nonce, payment.authorization.nonce));
+    const paidHere = usdcEvents.some((event) => event.name === 'Transfer' && sameAddress(event.args.from, agent.address) && sameAddress(event.args.to, wallet) && event.args.value === TOPUP_MICROS);
+    tb.check('the transaction the gateway names used the agent\'s authorization and paid the key\'s wallet the top-up', fundingTx?.status === 1 && usedHere && paidHere, { transaction: paidBody.data.transaction, usedHere, paidHere });
     tb.check('the agent\'s authorization is used on-chain when the gateway answers', await usdc.authorizationState(agent.address, payment.authorization.nonce), payment.authorization.nonce);
 
     const expectedCredits = before.credits + TOPUP_MICROS - fee;

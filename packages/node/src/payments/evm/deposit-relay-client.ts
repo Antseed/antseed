@@ -104,6 +104,15 @@ export interface ExpectedFundingTransfer {
 }
 
 /**
+ * The transaction that used a payer's authorization: `paid` when it moved exactly the expected
+ * amount into the expected wallet, false when it used the nonce otherwise (a cancellation, say).
+ */
+export interface FundingTransferProof {
+  txHash: string;
+  paid: boolean;
+}
+
+/**
  * Gas a funded sweep's `sweepDeposit` is priced at before its funding lands (it cannot be
  * simulated until the buyer holds the USDC). Above what a sweep uses, so the estimate is cautious.
  */
@@ -355,14 +364,17 @@ export class DepositRelayClient extends BaseEvmClient {
   }
 
   /**
-   * The transaction that landed `expected`: a successful one in which USDC used the payer's
-   * authorization nonce and moved exactly `value` from the payer to `to`. `txHashHint` (a relayer's
-   * report) is only where to look first; without a match there, USDC's `AuthorizationUsed` logs of
-   * the last hour are searched. Null when no transaction proves the transfer, as when the payer
-   * cancelled the authorization instead (which uses its nonce and moves nothing).
+   * The transaction that used the payer's authorization nonce, read from the chain: a successful one
+   * in which USDC emitted `AuthorizationUsed(from, nonce)`, and whether USDC moved exactly `value`
+   * from the payer to `to` in it ({@link FundingTransferProof}). `txHashHint` (a relayer's report) is
+   * only where to look first; without a match there, USDC's `AuthorizationUsed` logs of the last hour
+   * are searched. Null when no such transaction is found (yet: log indexes can trail the state).
    */
-  async findFundingTransfer(usdcAddress: string, expected: ExpectedFundingTransfer, txHashHint?: string): Promise<string | null> {
-    if (txHashHint && await this._provesFundingTransfer(txHashHint, usdcAddress, expected)) return txHashHint;
+  async findFundingTransfer(usdcAddress: string, expected: ExpectedFundingTransfer, txHashHint?: string): Promise<FundingTransferProof | null> {
+    if (txHashHint) {
+      const paid = await this._fundingTransferIn(txHashHint, usdcAddress, expected);
+      if (paid !== null) return { txHash: txHashHint, paid };
+    }
     const latest = await this._provider.getBlockNumber();
     const logs = await this._provider.getLogs({
       address: usdcAddress,
@@ -371,14 +383,17 @@ export class DepositRelayClient extends BaseEvmClient {
       toBlock: latest,
     });
     for (const txHash of new Set(logs.map((log) => log.transactionHash))) {
-      if (txHash !== txHashHint && await this._provesFundingTransfer(txHash, usdcAddress, expected)) return txHash;
+      if (txHash === txHashHint) continue;
+      const paid = await this._fundingTransferIn(txHash, usdcAddress, expected);
+      if (paid !== null) return { txHash, paid };
     }
     return null;
   }
 
-  private async _provesFundingTransfer(txHash: string, usdcAddress: string, expected: ExpectedFundingTransfer): Promise<boolean> {
+  /** Whether `txHash` used the payer's authorization and paid `expected` with it; null when it did not use it. */
+  private async _fundingTransferIn(txHash: string, usdcAddress: string, expected: ExpectedFundingTransfer): Promise<boolean | null> {
     const receipt = await this._provider.getTransactionReceipt(txHash);
-    if (!receipt || receipt.status !== 1) return false;
+    if (!receipt || receipt.status !== 1) return null;
     let authorized = false;
     let transferred = false;
     for (const log of receipt.logs) {
@@ -399,7 +414,7 @@ export class DepositRelayClient extends BaseEvmClient {
           && (parsed.args.value as bigint) === expected.value;
       }
     }
-    return authorized && transferred;
+    return authorized ? transferred : null;
   }
 
   /**

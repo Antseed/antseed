@@ -278,7 +278,7 @@ A key holder can also paste their key on the console's sign-in page for a read-o
 
 ## Top up a key with x402
 
-Key holders can fund their own key with an [x402](https://github.com/coinbase/x402) payment in USDC on Base. The payment lands in the key's wallet and in that wallet's credits together, so the credits can be spent within seconds. Top-ups add funds; they do not change the key's limits.
+Key holders can fund their own key with an [x402](https://github.com/coinbase/x402) payment in USDC on Base. The payment lands in the key's wallet, and a deposit into that wallet's credits follows it, so the credits can usually be spent within seconds. Top-ups add funds; they do not change the key's limits.
 
 An admin allows top-ups per key; keys without them return `403 topup_not_allowed`. A key paid from the `default` wallet can be allowed too: its top-ups fund that wallet, which every key on it spends from. `GET /v1/key` reports `topup_enabled`.
 
@@ -289,6 +289,8 @@ The flow is standard x402 v2, so x402 clients such as Coinbase AgentKit or an ag
 3. The client repeats the request with a signed `PAYMENT-SIGNATURE` header.
 4. The gateway checks the payment and has it settled on-chain.
 5. The answer is `200` with a `PAYMENT-RESPONSE` header naming the transaction that moved the USDC. The top-up shows as `topped_up_usd` in `GET /v1/key`.
+
+A `200` confirms the payment, not yet spendable credits: the deposit into the credits is a second transaction, which usually follows within seconds and, if it fails, is retried until it lands. Before paid requests that need the new funds, check `balance.available_usd` in `GET /v1/key`.
 
 A payment that is on its way but has not landed yet answers `202` with `"status": "pending"` and its `valid_before`. It is not a failure: do not sign a new payment, which could charge twice. Send the same payment again to check; the answer is `200` once it lands, `202` while it still can, or `402` with `settlement_failed` once it expired without landing, when nothing was charged. The gateway also checks pending payments by itself and adds each to the key when it lands.
 

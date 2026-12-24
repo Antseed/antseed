@@ -31,9 +31,9 @@ import {
   buildPaymentRequirements,
   checkPaymentPayload,
   decodeHeaderJson,
+  isPaymentPayload,
   encodeHeaderJson,
   type ContractSignatureCheck,
-  type PaymentPayload,
   type PaymentRequired,
   type X402Asset,
 } from './x402.js'
@@ -296,13 +296,13 @@ export class GatewayServer {
   private _backfilling: Promise<void> | null = null
   private _pruning: Promise<number> | null = null
   private readonly _exporter: OtlpExporter
-  /** Top-ups answered as pending, settled again until they land or never can. */
-  private readonly _pendingTopups: PendingTopups | null
+  /** x402 top-ups, when on: their options, and the top-ups answered as pending, settled again until they land or never can. */
+  private readonly _topups: { options: GatewayTopupOptions; pending: PendingTopups } | null
 
   constructor(private readonly _options: GatewayServerOptions) {
     this._exporter = _options.exporter ?? new OtlpExporter(() => observabilitySettings(_options.store), { onLog: (m) => this._log(m) })
-    this._pendingTopups = _options.topup
-      ? new PendingTopups(_options.topup.settle, (topup, settlement) => this._recordTopup(topup, settlement))
+    this._topups = _options.topup
+      ? { options: _options.topup, pending: new PendingTopups(_options.topup.settle, (topup, settlement) => this._recordTopup(topup, settlement)) }
       : null
   }
 
@@ -403,7 +403,7 @@ export class GatewayServer {
     this._port = 0
     if (this._retentionTimer) clearInterval(this._retentionTimer)
     this._retentionTimer = null
-    this._pendingTopups?.stop()
+    this._topups?.pending.stop()
     // The backfill sees the gateway stopping and ends after its current chunk.
     await this._backfilling
     // No retry can reach a stopping gateway: cancel the streams waiting for one. Streams a client is
@@ -1312,11 +1312,11 @@ export class GatewayServer {
    * Without a PAYMENT-SIGNATURE the answer is the 402 an x402 client pays.
    */
   private async _topup(req: http.IncomingMessage, res: http.ServerResponse, key: ApiKeyRecord): Promise<void> {
-    const topup = this._options.topup
-    if (!topup) {
+    if (!this._topups) {
       sendError(res, 501, 'invalid_request_error', 'topup_unavailable', 'This gateway does not accept top-ups')
       return
     }
+    const { options: topup, pending: pendingTopups } = this._topups
     if (!key.topupEnabled) {
       sendError(res, 403, 'invalid_request_error', 'topup_not_allowed', 'Top-ups are not enabled for this API key')
       return
@@ -1362,34 +1362,45 @@ export class GatewayServer {
       paymentRequired('PAYMENT-SIGNATURE header is required')
       return
     }
-    const payment = decodeHeaderJson<PaymentPayload>(signature)
-    if (!payment) {
-      sendError(res, 400, 'invalid_request_error', 'invalid_payload', 'PAYMENT-SIGNATURE is not base64-encoded JSON')
+    const payment = decodeHeaderJson<unknown>(signature)
+    if (!isPaymentPayload(payment)) {
+      sendError(res, 400, 'invalid_request_error', 'invalid_payload', 'PAYMENT-SIGNATURE is not a base64-encoded x402 payment')
       return
     }
-    const replayed = this._pendingTopups?.match(payment, key.id) ?? null
+    const replayed = pendingTopups.match(payment, key.id)
     let topupSettlement: TopupSettlement
     let settledTopup: Omit<PendingTopup, 'giveUpAt'>
     if (replayed) {
       // The same payment again, while it was pending: it passed the checks when it first came (and
       // may have expired since). Settling it again answers how it went, and records it if it landed.
       settledTopup = replayed
-      topupSettlement = await this._pendingTopups!.recheck(replayed)
+      topupSettlement = await pendingTopups.recheck(replayed)
     } else {
+      const checkPayment = (minRemainingSecs?: number) =>
+        checkPaymentPayload(payment, requirements, asset, Math.floor(Date.now() / 1000), topup.checkContractSignature, minRemainingSecs)
       let localError: string | null
+      let windowOnly = false
       try {
-        localError = await checkPaymentPayload(payment, requirements, asset, Math.floor(Date.now() / 1000), topup.checkContractSignature, topup.minValiditySecs)
+        localError = await checkPayment(topup.minValiditySecs)
+        // Too little time left to settle it now, but otherwise sound: it may be a payment handed in
+        // before (this gateway restarted since, or recorded it already), which the settler can answer.
+        windowOnly = localError === 'invalid_exact_evm_payload_authorization_valid_before'
+          && await checkPayment(Number.NEGATIVE_INFINITY) === null
       } catch (error) {
         this._log(`gateway top-up: smart-account signature check failed: key=${key.id}: ${errorMessage(error)}`)
         localError = 'unexpected_verify_error'
       }
-      if (localError) {
+      settledTopup = { keyId: key.id, buyerIdentity: key.buyerIdentity, amountUsdc, payment, requirements }
+      if (localError && !windowOnly) {
         paymentRequired(localError)
         return
       }
-      settledTopup = { keyId: key.id, buyerIdentity: key.buyerIdentity, amountUsdc, payment, requirements }
-      topupSettlement = await topup.settle(payment, requirements, key.buyerIdentity)
-      if (topupSettlement.pending) this._pendingTopups!.add(settledTopup, topupSettlement.pending.validBefore)
+      topupSettlement = await topup.settle(payment, requirements, key.buyerIdentity, windowOnly ? { checkOnly: true } : undefined)
+      if (windowOnly && !topupSettlement.response.success && !topupSettlement.pending) {
+        paymentRequired(localError!)
+        return
+      }
+      if (topupSettlement.pending) pendingTopups.add(settledTopup, topupSettlement.pending.validBefore)
       else if (topupSettlement.response.success) this._recordTopup(settledTopup, topupSettlement)
     }
     const { response: settled, creditsAvailable, pending } = topupSettlement
@@ -1505,7 +1516,7 @@ export class GatewayServer {
       created_at: new Date(key.createdAt).toISOString(),
       expires_at: key.expiresAt === null ? null : new Date(key.expiresAt).toISOString(),
       // Whether POST /v1/key/topup accepts payments for this key.
-      topup_enabled: key.topupEnabled && Boolean(this._options.topup),
+      topup_enabled: key.topupEnabled && this._topups !== null,
       // The wallet that pays sellers for this key's requests.
       buyer_address: buyerAddress,
       // Its deposits (public on-chain for that address), so an app on this key

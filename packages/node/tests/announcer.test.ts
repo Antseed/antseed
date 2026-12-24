@@ -165,6 +165,18 @@ describe('PeerAnnouncer capabilities', () => {
   });
 });
 
+describe('PeerAnnouncer capability limit', () => {
+  it('still publishes a relaying seller whose capabilities already fill the list, leaving funded sweeps out', async () => {
+    const extras = Array.from({ length: 11 }, (_, i) => `x-cap-${i}.v1`);
+    const announcer = new PeerAnnouncer({ ...makeBaseConfig(), relaysSweeps: true, capabilities: extras });
+    await announcer.announce();
+    const capabilities = announcer.getLatestMetadata()?.capabilities;
+    expect(capabilities).toHaveLength(16);
+    expect(capabilities).toContain(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1);
+    expect(capabilities).not.toContain(CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1);
+  });
+});
+
 describe('PeerAnnouncer configured capabilities', () => {
   it('drops repeats and built-in duplicates instead of publishing invalid metadata', async () => {
     const announcer = new PeerAnnouncer({

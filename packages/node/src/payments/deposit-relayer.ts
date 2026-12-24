@@ -1,7 +1,7 @@
 import { formatEther, verifyTypedData } from 'ethers';
 import type { Identity } from '../p2p/identity.js';
 import type { PeerId } from '../types/peer.js';
-import type { SweepRequestPayload, SweepReceiptPayload } from '../types/protocol.js';
+import type { SweepFundingPayload, SweepRequestPayload, SweepReceiptPayload } from '../types/protocol.js';
 import type { SweepMux } from '../p2p/sweep-mux.js';
 import { DepositRelayClient, type SweepParams, type SweepProfitEstimate } from './evm/deposit-relay-client.js';
 import { UsdcAuthorizationClient, type TransferAuthorizationParams } from './evm/usdc-authorization-client.js';
@@ -131,7 +131,7 @@ export class DepositRelayer {
     }
 
     const nowSecs = Math.floor(Date.now() / 1000);
-    if (nowSecs <= payload.validAfter || nowSecs >= payload.validBefore - MIN_REMAINING_VALIDITY_SECS) {
+    if (!windowOpenLongEnough(payload, nowSecs)) {
       this._sendReceipt(mux, payload, 'rejected', { reason: 'authorization window invalid or expiring' });
       return 'rejected';
     }
@@ -149,7 +149,7 @@ export class DepositRelayer {
       return 'rejected';
     }
 
-    const funding = payload.funding ? fundingParams(payload, nowSecs) : null;
+    const funding = payload.funding ? fundingParams(payload, payload.funding, nowSecs) : null;
     if (funding && 'error' in funding) {
       this._sendReceipt(mux, payload, 'rejected', { reason: funding.error });
       return 'rejected';
@@ -353,6 +353,11 @@ export class DepositRelayer {
   }
 }
 
+/** An EIP-3009 window that has opened and stays open long enough for a relayer to land it. */
+function windowOpenLongEnough(window: { validAfter: number; validBefore: number }, nowSecs: number): boolean {
+  return nowSecs > window.validAfter && nowSecs < window.validBefore - MIN_REMAINING_VALIDITY_SECS;
+}
+
 /** The relay's `sweepDeposit` arguments for a sweep of `amount`. */
 function sweepParams(payload: SweepRequestPayload, amount: bigint): SweepParams {
   return {
@@ -369,12 +374,9 @@ function sweepParams(payload: SweepRequestPayload, amount: bigint): SweepParams 
  * A funded sweep's transfer as USDC takes it: into the sweep's buyer, of exactly the swept amount,
  * inside a window that leaves time to land both transactions. An `error` when it is not.
  */
-function fundingParams(payload: SweepRequestPayload, nowSecs: number): TransferAuthorizationParams | { error: string } {
-  const funding = payload.funding!;
+function fundingParams(payload: SweepRequestPayload, funding: SweepFundingPayload, nowSecs: number): TransferAuthorizationParams | { error: string } {
   if (funding.value !== payload.amount) return { error: 'funding does not match the sweep amount' };
-  if (nowSecs <= funding.validAfter || nowSecs >= funding.validBefore - MIN_REMAINING_VALIDITY_SECS) {
-    return { error: 'funding window invalid or expiring' };
-  }
+  if (!windowOpenLongEnough(funding, nowSecs)) return { error: 'funding window invalid or expiring' };
   return {
     from: funding.from,
     to: payload.from,

@@ -13,7 +13,8 @@ import {
   formatUsdc,
   parseUsdcToBaseUnits,
 } from '../../payment-utils.js'
-import { AntseedNode, peerRelaysSweeps } from '@antseed/node'
+import { AntseedNode } from '@antseed/node'
+import { connectDepositRelayers } from './deposit-relayers.js'
 import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
 import {
   DepositWatcher,
@@ -26,7 +27,6 @@ import { daemonDepositsStatus, daemonSetWatchMode } from './daemon.js'
 
 const DAEMON_STATUS_POLL_MS = 1_000
 const BALANCE_CHECK_INTERVAL_MS = 5_000
-const MAX_PEERS_TO_CONNECT = 4
 const PAYMENTS_PORT = 3118
 
 export interface DepositCommandOptions {
@@ -251,8 +251,7 @@ async function watchStandalone(
     node.on('sweep:receipt', (event: AttributedSweepReceipt) => {
       if (supersedesSweepReceipt(latestReceipt, event)) latestReceipt = event
     })
-    const relayers = (await node.discoverPeers()).filter(peerRelaysSweeps)
-    await Promise.allSettled(relayers.slice(0, MAX_PEERS_TO_CONNECT).map((peer) => node!.connectToPeer(peer)))
+    await connectDepositRelayers(node)
     return node
   }
 
@@ -267,11 +266,7 @@ async function watchStandalone(
     evmChainId: crypto.evmChainId,
     depositRelayAddress: crypto.depositRelayAddress,
     dispatch: async (payload) => (await ensureNode()).dispatchSweepRequest(payload),
-    connectRelayers: async () => {
-      const n = await ensureNode()
-      const relayers = (await n.discoverPeers()).filter(peerRelaysSweeps)
-      await Promise.allSettled(relayers.slice(0, MAX_PEERS_TO_CONNECT).map((peer) => n.connectToPeer(peer)))
-    },
+    connectRelayers: async () => { await connectDepositRelayers(await ensureNode()) },
     getReceipt: async (authNonce) =>
       latestReceipt && latestReceipt.payload.authNonce === authNonce ? latestReceipt.payload : null,
     onEvent: (event) => {

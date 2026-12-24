@@ -243,7 +243,7 @@ describe('DepositRelayClient funding transfer proof', () => {
 
   it('proves a transfer by the payer\'s authorization and the exact amount into the wallet, in one successful transaction', async () => {
     const { relay } = client({ [TX_HASH]: landed([usdcLog('AuthorizationUsed', [PAYER, PAYER_NONCE]), usdcLog('Transfer', [PAYER, BUYER, 5_000_000n])]) });
-    expect(await relay.findFundingTransfer(USDC, expected, TX_HASH)).toBe(TX_HASH);
+    expect(await relay.findFundingTransfer(USDC, expected, TX_HASH)).toEqual({ txHash: TX_HASH, paid: true });
   });
 
   it('is not fooled by a relayer naming a transaction that moved nothing, or moved it elsewhere', async () => {
@@ -254,7 +254,10 @@ describe('DepositRelayClient funding transfer proof', () => {
       [elsewhere]: landed([usdcLog('AuthorizationUsed', [PAYER, PAYER_NONCE]), usdcLog('Transfer', [PAYER, RELAYER, 5_000_000n])]),
       [reverted]: landed([usdcLog('AuthorizationUsed', [PAYER, PAYER_NONCE]), usdcLog('Transfer', [PAYER, BUYER, 5_000_000n])], 0),
     });
-    for (const hint of [TX_HASH, elsewhere, reverted]) expect(await relay.findFundingTransfer(USDC, expected, hint)).toBeNull();
+    // Nothing moved, or it reverted: no proof the nonce was used at all. Moved elsewhere: used without paying.
+    expect(await relay.findFundingTransfer(USDC, expected, TX_HASH)).toBeNull();
+    expect(await relay.findFundingTransfer(USDC, expected, reverted)).toBeNull();
+    expect(await relay.findFundingTransfer(USDC, expected, elsewhere)).toEqual({ txHash: elsewhere, paid: false });
     // Events from a contract other than USDC prove nothing either.
     const { relay: spoofed } = client({ [TX_HASH]: landed([usdcLog('AuthorizationUsed', [PAYER, PAYER_NONCE], RELAYER), usdcLog('Transfer', [PAYER, BUYER, 5_000_000n], RELAYER)]) });
     expect(await spoofed.findFundingTransfer(USDC, expected, TX_HASH)).toBeNull();
@@ -265,10 +268,13 @@ describe('DepositRelayClient funding transfer proof', () => {
       { [TX_HASH]: landed([usdcLog('AuthorizationUsed', [PAYER, PAYER_NONCE]), usdcLog('Transfer', [PAYER, BUYER, 5_000_000n])]) },
       [{ transactionHash: TX_HASH }],
     );
-    expect(await relay.findFundingTransfer(USDC, expected)).toBe(TX_HASH);
+    expect(await relay.findFundingTransfer(USDC, expected)).toEqual({ txHash: TX_HASH, paid: true });
     expect(getLogs.mock.calls[0]![0]).toMatchObject({ address: USDC, fromBlock: 3_200, toBlock: 5_000 });
     // A cancelled authorization uses the nonce and moves nothing.
     const { relay: cancelled } = client({ [TX_HASH]: landed([usdcLog('AuthorizationUsed', [PAYER, PAYER_NONCE])]) }, [{ transactionHash: TX_HASH }]);
-    expect(await cancelled.findFundingTransfer(USDC, expected)).toBeNull();
+    expect(await cancelled.findFundingTransfer(USDC, expected)).toEqual({ txHash: TX_HASH, paid: false });
+    // Not indexed yet: nothing found, which proves nothing either way.
+    const { relay: lagging } = client({});
+    expect(await lagging.findFundingTransfer(USDC, expected)).toBeNull();
   });
 });

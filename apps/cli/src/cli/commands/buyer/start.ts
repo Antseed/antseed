@@ -12,7 +12,8 @@ import { loadConfig } from '../../../config/loader.js'
 import { buildBuyerBootstrapNodes } from '../../../config/buyer-network.js'
 import { networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
-import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysFundedSweeps, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
+import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, resolveChainConfig } from '@antseed/node'
+import { connectDepositRelayers } from './deposit-relayers.js'
 import type { Identity, NodePaymentsConfig } from '@antseed/node'
 import { setupShutdownHandler } from '../../shutdown.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
@@ -712,10 +713,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           evmChainId: chainConfig.evmChainId,
           depositRelayAddress,
           dispatch: (payload) => node.dispatchSweepRequest(payload),
-          connectRelayers: async (options) => {
-            const relayers = (await node.discoverPeers()).filter(options?.funded ? peerRelaysFundedSweeps : peerRelaysSweeps)
-            await Promise.allSettled(relayers.slice(0, 4).map((peer) => node.connectToPeer(peer)))
-          },
+          connectRelayers: async (options) => { await connectDepositRelayers(node, options) },
           getReceipt: async (authNonce) => proxy.getSweepReceipt(authNonce),
         })
         depositWatcher = createDepositWatcher(node.identity!)

@@ -68,6 +68,22 @@ export interface SettlementResponse {
   errorReason?: string
 }
 
+/**
+ * Whether decoded JSON has the shape of an x402 `exact` payment: every field the gateway reads, of
+ * the type it reads it as. The values themselves are checked by {@link checkPaymentPayload}.
+ */
+export function isPaymentPayload(value: unknown): value is PaymentPayload {
+  const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+  if (!isObject(value) || typeof value.x402Version !== 'number' || !isObject(value.accepted) || !isObject(value.payload)) return false
+  const { accepted, payload } = value
+  if (!['scheme', 'network', 'asset', 'payTo'].every((field) => typeof accepted[field] === 'string')) return false
+  const authorization = payload.authorization
+  return typeof payload.signature === 'string'
+    && isObject(authorization)
+    && ['from', 'to', 'value', 'nonce'].every((field) => typeof authorization[field] === 'string')
+    && ['validAfter', 'validBefore'].every((field) => typeof authorization[field] === 'string' || typeof authorization[field] === 'number')
+}
+
 export function encodeHeaderJson(value: unknown): string {
   return Buffer.from(JSON.stringify(value), 'utf8').toString('base64')
 }
@@ -148,16 +164,14 @@ export async function checkPaymentPayload(
   checkContractSignature?: ContractSignatureCheck,
   minRemainingSecs = MIN_REMAINING_VALIDITY_SECS,
 ): Promise<string | null> {
+  if (!isPaymentPayload(payment)) return 'invalid_payload'
   if (payment.x402Version !== X402_VERSION) return 'invalid_x402_version'
-  const accepted = payment.accepted
-  if (!accepted || accepted.scheme !== 'exact') return 'unsupported_scheme'
+  const { accepted, payload: { authorization, signature } } = payment
+  if (accepted.scheme !== 'exact') return 'unsupported_scheme'
   if (accepted.network !== required.network) return 'invalid_network'
   if (!sameAddress(accepted.asset, required.asset) || !sameAddress(accepted.payTo, required.payTo)) {
     return 'invalid_payment_requirements'
   }
-  const authorization = payment.payload?.authorization
-  const signature = payment.payload?.signature
-  if (!authorization || typeof signature !== 'string') return 'invalid_payload'
   // Bytes USDC can check: ECDSA, or a smart account's, up to the size a funded sweep carries.
   if (!isHexString(signature, true) || signature.length < 4 || (signature.length - 2) / 2 > MAX_FUNDING_SIGNATURE_BYTES) {
     return 'invalid_exact_evm_payload_signature'

@@ -21,8 +21,15 @@ export interface TopupSettlement {
  * Settles an x402 top-up the gateway has already checked (amount, recipient,
  * window, signature) into the wallet of `buyerIdentity`. A failed settlement
  * has `success: false` and an `errorReason` the 402 answer carries.
+ * `checkOnly` settles nothing: it only answers how a payment handed in before
+ * went (a settler that cannot tell answers a failure).
  */
-export type TopupSettler = (payment: PaymentPayload, requirements: PaymentRequirements, buyerIdentity: string) => Promise<TopupSettlement>
+export type TopupSettler = (
+  payment: PaymentPayload,
+  requirements: PaymentRequirements,
+  buyerIdentity: string,
+  options?: { checkOnly?: boolean },
+) => Promise<TopupSettlement>
 
 function failure(payment: PaymentPayload, requirements: PaymentRequirements, errorReason: string): SettlementResponse {
   return { success: false, errorReason, transaction: '', network: requirements.network, payer: payment.payload.authorization.from }
@@ -34,8 +41,9 @@ function failure(payment: PaymentPayload, requirements: PaymentRequirements, err
  * sweeps the wallet into its credits on its next check.
  */
 export function facilitatorSettler(facilitator: X402Facilitator, log: (message: string) => void = () => {}): TopupSettler {
-  return async (payment, requirements) => {
+  return async (payment, requirements, _buyerIdentity, options) => {
     const creditsAvailable = 'within about a minute'
+    if (options?.checkOnly) return { response: failure(payment, requirements, 'unexpected_settle_error'), creditsAvailable }
     try {
       const verified = await facilitator.verify(payment, requirements)
       if (!verified.isValid) return { response: failure(payment, requirements, verified.invalidReason ?? 'unexpected_verify_error'), creditsAvailable }
@@ -58,9 +66,16 @@ const NETWORK_SETTLE_TIMEOUT_MS = 120_000
  * the credits can be spent right after.
  */
 export function networkSettler(options: { buyerPort: number; secret: string; timeoutMs?: number }): TopupSettler {
-  return async (payment, requirements, buyerIdentity) => {
+  return async (payment, requirements, buyerIdentity, settleOptions) => {
     const creditsAvailable = 'within seconds'
     const authorization = payment.payload.authorization
+    const validBefore = Number(authorization.validBefore)
+    // The buyer may have it and gave no clear answer: it may be on its way, so it is not a failure
+    // the payer should answer with a new payment while it can still land.
+    const indeterminate = (): TopupSettlement => validBefore > Math.floor(Date.now() / 1000)
+      ? { response: failure(payment, requirements, NETWORK_ERROR_REASONS.pending), creditsAvailable, pending: { validBefore } }
+      : { response: failure(payment, requirements, 'settlement_unavailable'), creditsAvailable }
+    let status: number
     let answer: FundedTopupAnswer
     try {
       const response = await buyerFetch(
@@ -70,20 +85,23 @@ export function networkSettler(options: { buyerPort: number; secret: string; tim
           method: 'POST',
           body: {
             identity: buyerIdentity,
+            ...(settleOptions?.checkOnly ? { checkOnly: true } : {}),
             funding: {
               from: authorization.from,
               value: authorization.value,
               validAfter: Number(authorization.validAfter),
-              validBefore: Number(authorization.validBefore),
+              validBefore,
               nonce: authorization.nonce,
               signature: payment.payload.signature,
             },
           },
         },
       )
-      answer = await response.json().catch(() => ({})) as FundedTopupAnswer
+      status = response.status
+      answer = await response.json() as FundedTopupAnswer
     } catch {
-      return { response: failure(payment, requirements, 'settlement_unavailable'), creditsAvailable }
+      // A timeout or a lost or unreadable answer: the buyer may still be settling it.
+      return indeterminate()
     }
     if (answer.ok && answer.fundingTxHash) {
       return {
@@ -91,9 +109,11 @@ export function networkSettler(options: { buyerPort: number; secret: string; tim
         creditsAvailable,
       }
     }
+    if (answer.code === 'pending') return { ...indeterminate(), pending: { validBefore: answer.validBefore ?? validBefore } }
+    // The buyer failed with no refusal of its own (a 5xx): it may have offered the payment first.
+    if (!answer.code && status >= 500 && status !== 503) return indeterminate()
     const settlement: TopupSettlement = { response: failure(payment, requirements, networkErrorReason(answer)), creditsAvailable }
-    if (answer.code === 'pending') settlement.pending = { validBefore: answer.validBefore ?? Number(authorization.validBefore) }
-    if (answer.code === 'not-settled') settlement.final = true
+    if (answer.code === 'not-settled' || answer.code === 'used') settlement.final = true
     return settlement
   }
 }
@@ -107,6 +127,7 @@ const NETWORK_ERROR_REASONS: Record<FundedTopupErrorCode, string> = {
   'no-relayer': 'settlement_unavailable: no peer that settles top-ups is reachable; try again later',
   'not-settled': 'settlement_failed: the payment did not land and nothing was charged; sign a new one',
   pending: 'settlement_pending: the payment is on its way; send this same payment again to check, and sign no new one',
+  unknown: 'settlement_failed: this payment was not handed in before; sign a new one',
   used: 'payment_already_used: sign a new payment',
 }
 

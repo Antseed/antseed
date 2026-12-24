@@ -298,6 +298,7 @@ export {
   type SweepProfitEstimate,
   type SweepEventConfirmation,
   type ExpectedFundingTransfer,
+  type FundingTransferProof,
 } from './payments/evm/deposit-relay-client.js';
 export {
   UsdcAuthorizationClient,

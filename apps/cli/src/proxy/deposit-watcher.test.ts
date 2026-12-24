@@ -15,6 +15,7 @@ import {
   type DepositWatcherDeps,
   type DepositWatcherDepositsReader,
   type DepositWatcherRelayReader,
+  type SweepDispatch,
   supersedesSweepReceipt,
 } from './deposit-watcher.js'
 
@@ -28,8 +29,9 @@ interface FakeChain {
   depositsReserved: bigint
   creditLimit: bigint
   authorizationUsed: boolean
-  /** The transaction that moved a payer's transfer into the wallet, once one did. */
+  /** The transaction that used a payer's authorization, once one did; `fundingPaid: false` when it paid elsewhere. */
   fundingTransfer?: string
+  fundingPaid?: boolean
 }
 
 function makeDepositsReader(chain: FakeChain): DepositWatcherDepositsReader {
@@ -46,7 +48,7 @@ function makeRelayReader(chain: FakeChain): DepositWatcherRelayReader {
     verifyUsdcDomain: async () => true,
     getSweepConfirmation: async () => null,
     isAuthorizationUsed: async () => chain.authorizationUsed,
-    findFundingTransfer: async () => chain.fundingTransfer ?? null,
+    findFundingTransfer: async () => chain.fundingTransfer ? { txHash: chain.fundingTransfer, paid: chain.fundingPaid !== false } : null,
   }
 }
 
@@ -477,10 +479,15 @@ test('funded sweep: a relayer\'s report of a transfer is not proof; only the tra
 
   await assert.rejects(watcher.fundedSweep(makeFunding(5_000_000n)), (err: unknown) => err instanceof FundedTopupError && err.code === 'pending')
 
-  // The payer's authorization used by a transaction that did not pay this wallet (a cancellation, say).
+  // The payer's authorization used by a transaction the chain shows did not pay this wallet (a cancellation, say).
   const other = { ...makeFunding(5_000_000n), nonce: '0x' + '45'.repeat(32) }
   const { watcher: second, cleanup: cleanupSecond } = await makeWatcher(chain, {
-    dispatch: async () => { chain.authorizationUsed = true; return { offered: 1, accepted: true, submitted: true } },
+    dispatch: async () => {
+      chain.authorizationUsed = true
+      chain.fundingTransfer = '0x' + 'ee'.repeat(32)
+      chain.fundingPaid = false
+      return { offered: 1, accepted: true, submitted: true }
+    },
     fundingConfirmTimeoutMs: 50,
   })
   t.after(async () => { second.stop(); await cleanupSecond() })
@@ -545,28 +552,55 @@ test('funded sweep: a replayed payment answers from the chain: settled when it p
   t.after(async () => { watcher.stop(); await cleanup() })
 
   assert.deepEqual(await watcher.fundedSweep(makeFunding(5_000_000n)), { fundingTxHash: FUNDING_TX })
-  // Used, but by no transfer into this wallet.
+  // Used, but the chain cannot show by which transaction yet (its logs trail its state): still pending.
   chain.fundingTransfer = undefined
+  await assert.rejects(watcher.fundedSweep(makeFunding(5_000_000n)), (err: unknown) => err instanceof FundedTopupError && err.code === 'pending')
+  // Used by a transaction that paid someone else.
+  chain.fundingTransfer = '0x' + 'ee'.repeat(32)
+  chain.fundingPaid = false
   await assert.rejects(watcher.fundedSweep(makeFunding(5_000_000n)), (err: unknown) => err instanceof FundedTopupError && err.code === 'used')
   assert.equal(dispatched.length, 0)
   assert.equal(watcher.status().sweepInFlight, false)
 })
 
-test('funded sweep: no relayer, or relayers that decline before sending, settle nothing and release the sweep lock', async (t) => {
+test('funded sweep: no relayer, or relayers that all refuse before sending, settle nothing; a silent one leaves it pending', async (t) => {
   const chain: FakeChain = { walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 10_000_000n, authorizationUsed: false }
   const connects: Array<{ funded?: boolean } | undefined> = []
-  let offered = 0
+  let dispatch: SweepDispatch = { offered: 0, accepted: false, submitted: false, declined: false }
   const { watcher, cleanup } = await makeWatcher(chain, {
-    dispatch: async () => ({ offered, accepted: false, submitted: false }),
+    dispatch: async () => dispatch,
     connectRelayers: async (options) => { connects.push(options) },
   })
   t.after(async () => { watcher.stop(); await cleanup() })
+  const nonce = (n: number) => ({ ...makeFunding(5_000_000n), nonce: '0x' + n.toString(16).padStart(64, '0') })
 
-  await assert.rejects(watcher.fundedSweep(makeFunding(5_000_000n)), (err: unknown) => err instanceof FundedTopupError && err.code === 'no-relayer')
+  await assert.rejects(watcher.fundedSweep(nonce(1)), (err: unknown) => err instanceof FundedTopupError && err.code === 'no-relayer')
   assert.deepEqual(connects, [{ funded: true }])
-  offered = 2
-  await assert.rejects(watcher.fundedSweep(makeFunding(5_000_000n)), (err: unknown) => err instanceof FundedTopupError && err.code === 'not-settled')
+  dispatch = { offered: 2, accepted: false, submitted: false, declined: true }
+  await assert.rejects(watcher.fundedSweep(nonce(2)), (err: unknown) => err instanceof FundedTopupError && err.code === 'not-settled')
+  // A relayer that did not answer in time may still send it: not a failure to answer with a new payment.
+  dispatch = { offered: 2, accepted: false, submitted: false, declined: false }
+  await assert.rejects(watcher.fundedSweep(nonce(3)), (err: unknown) => err instanceof FundedTopupError && err.code === 'pending')
   assert.equal(watcher.status().sweepInFlight, false)
+})
+
+test('funded sweep: a check offers nothing, and answers only for payments this buyer offered', async (t) => {
+  const chain: FakeChain = { walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 10_000_000n, authorizationUsed: false }
+  const { watcher, dispatched, cleanup } = await makeWatcher(chain, {
+    dispatch: async (payload) => { dispatched.push(payload); return { offered: 1, accepted: true, submitted: true, declined: false } },
+    fundingConfirmTimeoutMs: 50,
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+  const funding = makeFunding(5_000_000n)
+
+  await assert.rejects(watcher.fundedSweep(funding, { checkOnly: true }), (err: unknown) => err instanceof FundedTopupError && err.code === 'unknown')
+  assert.equal(dispatched.length, 0)
+  await assert.rejects(watcher.fundedSweep(funding), (err: unknown) => err instanceof FundedTopupError && err.code === 'pending')
+  await assert.rejects(watcher.fundedSweep(funding, { checkOnly: true }), (err: unknown) => err instanceof FundedTopupError && err.code === 'pending')
+  chain.authorizationUsed = true
+  chain.fundingTransfer = FUNDING_TX
+  assert.deepEqual(await watcher.fundedSweep(funding, { checkOnly: true }), { fundingTxHash: FUNDING_TX })
+  assert.equal(dispatched.length, 1)
 })
 
 test('funded sweep: a payment that expires before a relayer could take it is refused before anything moves', async (t) => {

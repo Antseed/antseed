@@ -2830,6 +2830,64 @@ export class BuyerProxy {
   }
 
   /** Watcher for an identity (null = default) and, when there is none, why. */
+  /** The identity's deposit watcher, or a 503 saying why it has none (then null). */
+  private _depositWatcherOr503(res: ServerResponse, identity: string | null): DepositWatcher | null {
+    const { watcher, reason } = this._depositWatcherFor(identity)
+    if (!watcher) sendJson(res, 503, { ok: false, reason, error: (reason && WATCHER_ABSENCE_ERRORS[reason]) ?? 'Deposit watcher unavailable.' })
+    return watcher
+  }
+
+  /**
+   * `POST /_antseed/deposits/funded`: an x402 top-up the gateway accepted. Lands the payer's transfer
+   * and its sweep (`checkOnly`: only answers how a payment offered before went, offering nothing).
+   */
+  private async _handleFundedTopup(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    // Only the gateway (or, before it made a control secret, a local caller) hands in payments.
+    if (!isLoopbackAddress(req.socket?.remoteAddress)
+      || (this._readControlSecret() !== null && !this._isGatewayAuthenticated(req.headers))) {
+      sendJson(res, 401, { ok: false, error: 'gateway_auth_required' })
+      return
+    }
+    const raw = await readLimitedBody(req, FUNDED_TOPUP_MAX_BODY_BYTES)
+    if (raw === null) {
+      sendJson(res, 413, { ok: false, error: 'Request body too large' })
+      return
+    }
+    let funding: FundedTopup
+    let bodyIdentity: string | undefined
+    let checkOnly = false
+    try {
+      const body = JSON.parse(raw.toString('utf8') || '{}') as { identity?: unknown; funding?: unknown; checkOnly?: unknown }
+      funding = parseFundedTopup(body.funding)
+      if (typeof body.identity === 'string') bodyIdentity = body.identity
+      checkOnly = body.checkOnly === true
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON body' })
+      return
+    }
+    const identity = await this._controlPlaneIdentity(path, bodyIdentity)
+    if (identity === undefined) return sendUnknownBuyerIdentity(res)
+    const watcher = this._depositWatcherOr503(res, identity)
+    if (!watcher) return
+    try {
+      const { fundingTxHash } = await watcher.fundedSweep(funding, { checkOnly })
+      sendJson(res, 200, { ok: true, address: watcher.address, fundingTxHash } satisfies FundedTopupAnswer & { address: string })
+    } catch (err) {
+      if (err instanceof FundedTopupError) {
+        const { maxBaseUnits, validBefore } = err.details
+        sendJson(res, 409, {
+          ok: false,
+          code: err.code,
+          error: err.message,
+          ...(maxBaseUnits !== undefined ? { maxBaseUnits: maxBaseUnits.toString() } : {}),
+          ...(validBefore !== undefined ? { validBefore } : {}),
+        } satisfies FundedTopupAnswer)
+        return
+      }
+      sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
   private _depositWatcherFor(identity: string | null): { watcher: DepositWatcher | null; reason: DepositWatcherAbsenceReason | null } {
     const watcher = identity ? this._identityDepositWatchers.get(identity) ?? null : this._depositWatcher
     if (watcher) return { watcher, reason: null }
@@ -4337,13 +4395,8 @@ export class BuyerProxy {
       }
       const identity = await this._controlPlaneIdentity(path, bodyIdentity)
       if (identity === undefined) return sendUnknownBuyerIdentity(res)
-      const { watcher, reason } = this._depositWatcherFor(identity)
-      if (!watcher) {
-        const error = (reason && WATCHER_ABSENCE_ERRORS[reason]) ?? 'Deposit watcher unavailable.'
-        res.writeHead(503, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: false, reason, error }))
-        return
-      }
+      const watcher = this._depositWatcherOr503(res, identity)
+      if (!watcher) return
       // Only the gateway console's watch lapses on its own (it re-requests it
       // while its page is open); the desktop and `antseed deposit` demote
       // explicitly, as they always have.
@@ -4358,55 +4411,7 @@ export class BuyerProxy {
       return
     }
 
-    // An x402 top-up the gateway accepted: land the payer's transfer and its sweep together.
-    if (controlPathname === '/_antseed/deposits/funded' && method === 'POST') {
-      // Only the gateway (or, before it made a control secret, a local caller) hands in payments.
-      if (!isLoopbackAddress(req.socket?.remoteAddress)
-        || (this._readControlSecret() !== null && !this._isGatewayAuthenticated(req.headers))) {
-        sendJson(res, 401, { ok: false, error: 'gateway_auth_required' })
-        return
-      }
-      const raw = await readLimitedBody(req, FUNDED_TOPUP_MAX_BODY_BYTES)
-      if (raw === null) {
-        sendJson(res, 413, { ok: false, error: 'Request body too large' })
-        return
-      }
-      let funding: FundedTopup
-      let bodyIdentity: string | undefined
-      try {
-        const body = JSON.parse(raw.toString('utf8') || '{}') as { identity?: unknown; funding?: unknown }
-        funding = parseFundedTopup(body.funding)
-        if (typeof body.identity === 'string') bodyIdentity = body.identity
-      } catch (err) {
-        sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON body' })
-        return
-      }
-      const identity = await this._controlPlaneIdentity(path, bodyIdentity)
-      if (identity === undefined) return sendUnknownBuyerIdentity(res)
-      const { watcher, reason } = this._depositWatcherFor(identity)
-      if (!watcher) {
-        sendJson(res, 503, { ok: false, reason, error: (reason && WATCHER_ABSENCE_ERRORS[reason]) ?? 'Deposit watcher unavailable.' })
-        return
-      }
-      try {
-        const { fundingTxHash } = await watcher.fundedSweep(funding)
-        sendJson(res, 200, { ok: true, address: watcher.address, fundingTxHash } satisfies FundedTopupAnswer & { address: string })
-      } catch (err) {
-        if (err instanceof FundedTopupError) {
-          const { maxBaseUnits, validBefore } = err.details
-          sendJson(res, 409, {
-            ok: false,
-            code: err.code,
-            error: err.message,
-            ...(maxBaseUnits !== undefined ? { maxBaseUnits: maxBaseUnits.toString() } : {}),
-            ...(validBefore !== undefined ? { validBefore } : {}),
-          } satisfies FundedTopupAnswer)
-          return
-        }
-        sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) })
-      }
-      return
-    }
+    if (controlPathname === '/_antseed/deposits/funded' && method === 'POST') return this._handleFundedTopup(req, res, path)
 
     const sweepReceiptMatch = path.match(/^\/_antseed\/sweep\/(0x[0-9a-fA-F]{64})$/)
     if (sweepReceiptMatch && method === 'GET') {
