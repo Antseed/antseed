@@ -119,6 +119,27 @@ export interface OutputItem extends Record<string, unknown> {
   content?: unknown;
 }
 
+/**
+ * Tells the items of one Responses stream apart. Some providers name an item by its ID alone,
+ * at first or throughout. The result of `read` is an item's upstream index, or its ID if it
+ * came without an index at first.
+ */
+export function createItemKeys() {
+  /** The key of each item that has an ID. */
+  const byId = new Map<unknown, unknown>();
+  /** The IDs of the items that came without an index at first, by the index they got later. */
+  const lateIndexes = new Map<unknown, unknown>();
+  const read = ({ output_index: index, item_id: itemId, item }: Record<string, unknown>): unknown => {
+    const id = (item as OutputItem | undefined)?.id ?? itemId;
+    const early = byId.get(id);
+    if (id && early === id && index !== undefined) lateIndexes.set(index, id);
+    const key = lateIndexes.get(index) ?? index ?? early ?? id;
+    if (id) byId.set(id, key);
+    return key;
+  };
+  return { byId, lateIndexes, read };
+}
+
 /** Whether two finished items with different IDs hold the same. Some providers give an item a new ID at the end. */
 export function haveSameContent(a: OutputItem, b: OutputItem): boolean {
   return isDeepStrictEqual({ ...a, id: undefined, status: undefined }, { ...b, id: undefined, status: undefined });
@@ -140,7 +161,6 @@ function mergeOutput(streamed: OutputItem[], output: OutputItem[]): OutputItem[]
   const merged: OutputItem[] = [];
   let next = 0;
   for (const item of streamed) {
-    if (!item) continue;
     const position = output.findIndex(other => isSameItem(item, other));
     if (position < 0) {
       merged.push(item);
@@ -350,10 +370,17 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: Stre
   let model = '';
   let status = '';
   let endResponse: Record<string, unknown> = {};
-  const outputItems: Record<string, unknown>[] = [];
+  const keys = createItemKeys();
+  const outputItems = new Map<unknown, OutputItem>();
+  /** The finished items by index, or as they came if any has none. */
+  const listItems = (): OutputItem[] => {
+    const entries = [...outputItems];
+    if (entries.every(([key]) => typeof key === 'number')) entries.sort(([a], [b]) => (a as number) - (b as number));
+    return entries.map(([, item]) => item);
+  };
 
-  // Track in-progress output items by index
-  const builders: Map<number, Record<string, unknown>> = new Map();
+  // Track in-progress output items by key
+  const builders: Map<unknown, Record<string, unknown>> = new Map();
 
   for (const { type: event, payload: data } of events) {
     if (!data) continue;
@@ -371,16 +398,16 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: Stre
         const output = response.output as OutputItem[];
         stream.hasOpenCall = [...builders.values()].some(call =>
           isResponsesCall(call) && !output.some(item => isSameItem(call, item)));
-        return { ...response, status, output: mergeOutput(outputItems, output) };
+        return { ...response, status, output: mergeOutput(listItems(), output) };
       }
     } else if (event === 'response.output_item.added') {
-      const idx = data.output_index as number;
+      const idx = keys.read(data);
       const item = data.item as Record<string, unknown>;
       if (item) {
         builders.set(idx, { ...item });
       }
     } else if (event === 'response.output_text.delta') {
-      const idx = data.output_index as number;
+      const idx = keys.read(data);
       const builder = builders.get(idx);
       if (builder && typeof data.delta === 'string') {
         // Accumulate text in the message's content part
@@ -391,7 +418,7 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: Stre
         }
       }
     } else if (event === 'response.content_part.added') {
-      const idx = data.output_index as number;
+      const idx = keys.read(data);
       const builder = builders.get(idx);
       const part = data.part as Record<string, unknown>;
       if (builder && part) {
@@ -399,14 +426,15 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: Stre
         (builder.content as unknown[]).push({ ...part });
       }
     } else if (event === 'response.function_call_arguments.delta') {
-      const idx = data.output_index as number;
+      const idx = keys.read(data);
       const builder = builders.get(idx);
       if (builder) appendFragment(builder, 'arguments', data.delta);
     } else if (event === 'response.output_item.done') {
-      const idx = data.output_index as number;
+      const idx = keys.read(data);
       const item = data.item as Record<string, unknown>;
       if (item) {
-        outputItems[idx] = item;
+        // An item without any identity must not take the place of another one.
+        outputItems.set(idx ?? item, item);
         builders.delete(idx);
       }
     }
@@ -414,8 +442,8 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: Stre
 
   // Fill in any remaining builders that didn't get a done event
   for (const [idx, builder] of builders) {
-    if (outputItems[idx]) continue;
-    outputItems[idx] = builder;
+    if (outputItems.has(idx)) continue;
+    outputItems.set(idx, builder);
     if (isResponsesCall(builder)) stream.hasOpenCall = true;
   }
 
@@ -424,7 +452,7 @@ function parseOpenAIResponsesSSE(events: Iterable<DecodedSseEvent>, stream: Stre
     id,
     object: 'response',
     model,
-    output: outputItems.filter(Boolean),
+    output: listItems(),
     status,
   };
 }

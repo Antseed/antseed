@@ -7,6 +7,7 @@ import type { ProviderStreamCallbacks } from '@antseed/node';
 import {
   RESPONSES_END_STATUS,
   SSE_EVENT_DELIMITER,
+  createItemKeys,
   decodeSseEvent,
   encodeSseEvent,
   haveSameContent,
@@ -172,9 +173,7 @@ export function createBuyerStreamForwarder(
     const eventBuffer = createSseEventBuffer();
     /** Buyer-facing index by upstream index, or by `callKey`; undefined for an internal call. */
     const indexes = new Map<unknown, number | undefined>();
-    const upstreamIndexById = new Map<unknown, unknown>();
-    /** The IDs of the items that came without an index at first, by the index they got later. */
-    const lateIndexes = new Map<unknown, unknown>();
+    const { byId: upstreamIndexById, lateIndexes, read: readItemKey } = createItemKeys();
     /** The last that was streamed of each Responses item, by upstream index. */
     const streamedItems = new Map<unknown, { item: OutputItem; isDone: boolean }>();
     /** The upstream indexes of the Responses items that the buyer was told of. */
@@ -204,14 +203,9 @@ export function createBuyerStreamForwarder(
     const callKey = (choice: number, call: number): string => `${choice}/${call}`;
 
     /** The upstream index of the item that a Responses event is about, or its ID if that came without one at first. */
-    const upstreamItemIndex = (
-      { type, output_index: index, item_id: itemId, item }: Record<string, unknown>,
-    ): unknown => {
-      const id = (item as OutputItem | undefined)?.id ?? itemId;
-      const early = upstreamIndexById.get(id);
-      if (id && early === id && index !== undefined) lateIndexes.set(index, id);
-      const known = lateIndexes.get(index) ?? index ?? early ?? id;
-      if (id) upstreamIndexById.set(id, known);
+    const upstreamItemIndex = (payload: Record<string, unknown>): unknown => {
+      const { type, item } = payload;
+      const known = readItemKey(payload);
       if (item) streamedItems.set(known, { item: item as OutputItem, isDone: type === 'response.output_item.done' });
       return known;
     };

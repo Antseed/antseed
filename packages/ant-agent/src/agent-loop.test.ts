@@ -1600,6 +1600,29 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     });
 
     it.each([
+      { naming: 'IDs alone', name: (id: string) => ({ item: { id } }) },
+      { naming: 'an index only once they are done', name: (id: string, index: number, isDone: boolean) => ({ item: { id }, ...(isDone && { output_index: index }) }) },
+      { naming: 'neither', name: () => ({ item: {} }) },
+    ])('runs the finished Responses calls that upstream names by $naming', async ({ name }) => {
+      const calls = ['internal_1', 'internal_2'].map(call_id => ({ type: 'function_call', call_id, name: 'antseed_load_knowledge', arguments: '{}' }));
+      const event = (type: string, item: (typeof calls)[number], index: number, isDone: boolean) => {
+        const { item: identity, ...place } = name(`fc_${index}`, index, isDone);
+        return sse({ type, ...place, item: { ...item, ...identity } });
+      };
+      const stream = [
+        sse({ type: 'response.created', response: { id: 'resp_1', output: [] } }),
+        ...calls.flatMap((item, index) => [
+          event('response.output_item.added', item, index, false), event('response.output_item.done', item, index, true),
+        ]),
+        sse({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', output: [] } }),
+      ].join('');
+
+      const { toolCalls, requestCount } = await runCounted([stream, ''], '/v1/responses');
+
+      expect([toolCalls, requestCount]).toEqual([2, 2]);
+    });
+
+    it.each([
       { path: '/v1/chat/completions', end: '[DONE]', stream: chatRound('{}', 'tool_calls').replace(chatCompletionChunk({}, 'tool_calls'), '') },
       { path: '/v1/messages', end: 'its stop reason', stream: anthropicRound('{}', 'tool_use').replace(sse({ type: 'message_stop' }), '') },
       { path: '/v1/messages', end: 'message_stop', stream: anthropicRound('{}', 'tool_use').replace(sse({ type: 'message_delta', delta: { stop_reason: 'tool_use' } }), '') },
