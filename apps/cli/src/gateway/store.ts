@@ -478,7 +478,7 @@ export interface RequestLogRow {
   /** Served by a free seller: its cost is $0 with no spend to wait for. */
   servedFree: boolean
   /**
-   * A model request that did not fail and was not served free, but has no
+   * A model request that did not fail (a 424 aside) and was not served free, but has no
    * spend recorded yet (the buyer reports it a moment after the response).
    * Video creates and polls are never charged, so they are never pending.
    */
@@ -1858,7 +1858,8 @@ export class GatewayStore {
       errorMessage: row['error_message'] as string | null,
       servedFree,
       // A router's fee alone is not the request's cost: the seller's spend is still to come.
-      costPending: chargeable && row['inference_entries'] === 0 && !servedFree && row['model'] !== null && (status === null || status < 400),
+      // A 424 can stand for a seller's 200 that said it failed, which the seller may charge for.
+      costPending: chargeable && row['inference_entries'] === 0 && !servedFree && row['model'] !== null && (status === null || status < 400 || status === 424),
       video: videoAction === null ? null : {
         action: videoAction,
         jobId: row['video_job_id'] as string | null,

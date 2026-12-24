@@ -203,6 +203,29 @@ test('remove-service refuses the last service of any provider, whatever its plug
   assert.deepEqual(Object.keys(edited.openai.services), ['chat']);
 });
 
+test('seller.meteringRetentionDays can be set via config set and is validated', async () => {
+  assert.equal(isDynamicKey('seller.meteringRetentionDays'), true);
+
+  const dir = mkdtempSync(join(tmpdir(), 'config-set-metering-retention-'));
+  const path = join(dir, 'config.json');
+  try {
+    writeFileSync(path, JSON.stringify({ seller: {} }));
+    await set(path, 'seller.meteringRetentionDays', '30');
+    const config = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
+    assert.equal(config.seller.meteringRetentionDays, 30);
+
+    for (const bad of [0, -1, 1.5, '30']) {
+      assert.throws(
+        () => configFromObject({ seller: { meteringRetentionDays: bad } }),
+        /seller\.meteringRetentionDays must be an integer >= 1/,
+        `expected ${JSON.stringify(bad)} to be rejected`,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('local network opt-in keys can be set and reset via config set', async () => {
   assert.equal(isDynamicKey('network.noOfficialBootstrap'), true);
   assert.equal(isDynamicKey('network.allowPrivateIPs'), true);

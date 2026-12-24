@@ -51,7 +51,7 @@ export function reasonEscalates(reason: PeerFailureReason): boolean {
   return reason === 'request-failed' || reason === 'seller-5xx' || reason === 'seller-timeout'
 }
 
-export type PeerHealthEntry = {
+type PeerHealthRecord = {
   failureStreak: number
   windowStartedAt: number
   /** Start of the current coalesced failure episode. */
@@ -64,13 +64,22 @@ export type PeerHealthEntry = {
   lastSuccessAt: number
 }
 
+export type PeerHealthEntry = PeerHealthRecord & {
+  /**
+   * The same record built only from failures known to be the seller's, which is
+   * what a buyer-side outage leaves standing. Absent when there are none. Kept
+   * inside the entry so it is saved, pruned and reset together with it.
+   */
+  sellerOnly?: PeerHealthRecord
+}
+
 export function computeCooldownMs(failureStreak: number): number {
   if (!Number.isFinite(failureStreak) || failureStreak < MAX_FAILURES) return 0
   const penaltyPower = Math.min(MAX_DOUBLINGS, Math.trunc(failureStreak) - MAX_FAILURES)
   return Math.min(BASE_COOLDOWN_MS * (2 ** penaltyPower), PEER_HEALTH_MAX_COOLDOWN_MS)
 }
 
-function emptyEntry(): PeerHealthEntry {
+function emptyEntry(): PeerHealthRecord {
   return {
     failureStreak: 0,
     windowStartedAt: 0,
@@ -87,15 +96,29 @@ function emptyEntry(): PeerHealthEntry {
  *
  * `escalate` comes from the attribution gates: when false the failure is still
  * recorded for diagnostics and UI, but the streak and cooldown stay put.
+ * `sellerFault` marks a failure known to be the seller's, which also counts in
+ * `sellerOnly`.
  */
 export function recordPeerFailureEntry(
   previous: PeerHealthEntry | undefined,
   reason: PeerFailureReason,
   now: number,
   escalate: boolean,
+  sellerFault = false,
 ): PeerHealthEntry {
-  const prev = previous ?? emptyEntry()
+  const next = foldFailure(previous ?? emptyEntry(), reason, now, escalate)
+  const sellerOnly = sellerFault && escalate
+    ? foldFailure(previous?.sellerOnly ?? emptyEntry(), reason, now, true)
+    : previous?.sellerOnly
+  return sellerOnly ? { ...next, sellerOnly } : next
+}
 
+function foldFailure(
+  prev: PeerHealthRecord,
+  reason: PeerFailureReason,
+  now: number,
+  escalate: boolean,
+): PeerHealthRecord {
   if (!escalate) {
     return { ...prev, lastFailureAt: now, lastReason: reason }
   }
@@ -150,13 +173,25 @@ export function clearPeerHealthEntry(
 
 /** End a peer's failure streak and release its cooldown, keeping the rest. */
 export function resetPeerFailureStreak(entry: PeerHealthEntry): PeerHealthEntry {
+  const { sellerOnly: _dropped, ...rest } = entry
   return {
-    ...entry,
+    ...rest,
     failureStreak: 0,
     windowStartedAt: 0,
     episodeStartedAt: 0,
     cooldownUntil: 0,
   }
+}
+
+/**
+ * Undo the failures a buyer-side outage blamed on a peer: back to the streak
+ * and cooldown its own failures earned, or to none. The failure time goes back
+ * too, so a forgiven failure cannot keep an old streak from expiring.
+ */
+export function forgiveOutageFailures(entry: PeerHealthEntry): PeerHealthEntry {
+  const { sellerOnly } = entry
+  if (!sellerOnly) return resetPeerFailureStreak(entry)
+  return { ...markPeerAnswered(sellerOnly, entry.lastSuccessAt), sellerOnly }
 }
 
 export function isCoolingDown(entry: PeerHealthEntry | undefined, now: number): boolean {
@@ -166,7 +201,7 @@ export function isCoolingDown(entry: PeerHealthEntry | undefined, now: number): 
 }
 
 /** Whether an entry still carries information worth persisting. */
-function isEntryMeaningful(entry: PeerHealthEntry, now: number): boolean {
+function isEntryMeaningful(entry: PeerHealthRecord, now: number): boolean {
   if (entry.cooldownUntil > now) return true
   const lastActivity = Math.max(entry.lastFailureAt, entry.lastSuccessAt)
   if (lastActivity <= 0) return false
@@ -212,43 +247,50 @@ export function parsePersistedPeerHealth(
   for (const [rawPeerId, rawEntry] of Object.entries(raw as Record<string, unknown>)) {
     const peerId = rawPeerId.toLowerCase()
     if (!/^[0-9a-f]{40}$/.test(peerId)) continue
-    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue
-
-    const entry = rawEntry as Record<string, unknown>
-    const lastFailureAt = finiteNonNegative(entry.lastFailureAt)
-    const lastSuccessAt = finiteNonNegative(entry.lastSuccessAt)
-
-    // Timestamps ahead of the clock mean the entry cannot be reasoned about.
-    if (lastFailureAt > now || lastSuccessAt > now) continue
-
-    const rawStreak = finiteNonNegative(entry.failureStreak)
-    const failureStreak = Math.min(64, Math.trunc(rawStreak))
-    const lastReason = FAILURE_REASONS.includes(entry.lastReason as PeerFailureReason)
-      ? (entry.lastReason as PeerFailureReason)
-      : 'request-failed'
-
-    const rawCooldown = finiteNonNegative(entry.cooldownUntil)
-    const cooldownUntil = rawCooldown > now && rawCooldown - now <= PEER_HEALTH_MAX_COOLDOWN_MS
-      ? rawCooldown
-      : 0
-
-    const candidate: PeerHealthEntry = {
-      failureStreak,
-      windowStartedAt: Math.min(finiteNonNegative(entry.windowStartedAt), now),
-      episodeStartedAt: Math.min(
-        finiteNonNegative(entry.episodeStartedAt) || lastFailureAt,
-        now,
-      ),
-      lastFailureAt,
-      lastReason,
-      cooldownUntil,
-      lastSuccessAt,
-    }
-    if (!isEntryMeaningful(candidate, now)) continue
-    result.set(peerId, candidate)
+    const entry = parseRecord(rawEntry, now)
+    if (!entry) continue
+    const sellerOnly = parseRecord((rawEntry as { sellerOnly?: unknown }).sellerOnly, now)
+    result.set(peerId, sellerOnly ? { ...entry, sellerOnly } : entry)
   }
 
   return prunePeerHealth(result, now)
+}
+
+/** One saved record, or null when it is malformed, in the future or too old to matter. */
+function parseRecord(raw: unknown, now: number): PeerHealthRecord | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+
+  const entry = raw as Record<string, unknown>
+  const lastFailureAt = finiteNonNegative(entry.lastFailureAt)
+  const lastSuccessAt = finiteNonNegative(entry.lastSuccessAt)
+
+  // Timestamps ahead of the clock mean the entry cannot be reasoned about.
+  if (lastFailureAt > now || lastSuccessAt > now) return null
+
+  const rawStreak = finiteNonNegative(entry.failureStreak)
+  const failureStreak = Math.min(64, Math.trunc(rawStreak))
+  const lastReason = FAILURE_REASONS.includes(entry.lastReason as PeerFailureReason)
+    ? (entry.lastReason as PeerFailureReason)
+    : 'request-failed'
+
+  const rawCooldown = finiteNonNegative(entry.cooldownUntil)
+  const cooldownUntil = rawCooldown > now && rawCooldown - now <= PEER_HEALTH_MAX_COOLDOWN_MS
+    ? rawCooldown
+    : 0
+
+  const candidate: PeerHealthRecord = {
+    failureStreak,
+    windowStartedAt: Math.min(finiteNonNegative(entry.windowStartedAt), now),
+    episodeStartedAt: Math.min(
+      finiteNonNegative(entry.episodeStartedAt) || lastFailureAt,
+      now,
+    ),
+    lastFailureAt,
+    lastReason,
+    cooldownUntil,
+    lastSuccessAt,
+  }
+  return isEntryMeaningful(candidate, now) ? candidate : null
 }
 
 export function serializePeerHealth(
