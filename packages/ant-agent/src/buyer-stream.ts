@@ -19,6 +19,7 @@ import {
 } from './sse-parser.js';
 import {
   isInternalToolName,
+  keepFinishedChoices,
   readStoreSetting,
   reasonWithoutCalls,
   restoreBuyerRequest,
@@ -131,8 +132,8 @@ export interface BuyerStreamRound {
   hasData: () => boolean;
   /** Whether the provider's answer holds something of the agent's that the buyer must not get. */
   hidesData: () => boolean;
-  /** Close a round that another one follows. */
-  join: () => void;
+  /** Close a round that another one follows, which answers for all but the finished Chat Completions choices. */
+  join: (finishedChoices?: ReadonlyMap<number, unknown>) => void;
   /** Close the last round, and the buyer's stream with it. */
   finish: () => void;
 }
@@ -158,6 +159,8 @@ export function createBuyerStreamForwarder(
   const startsSent = new Set<string>();
   /** The next buyer-facing index, by Chat Completions choice. The other formats have no choices and use 0. */
   const nextIndexes = new Map<number, number>();
+  /** The Chat Completions choices that earlier rounds finished. What later rounds say for them is left out. */
+  const closedChoices = new Set<number>();
   let roundCount = 0;
   let firstResponseId: string | undefined;
   let lastSequence = -1;
@@ -273,10 +276,17 @@ export function createBuyerStreamForwarder(
 
     // Each of these gives what the buyer may see of an event, or undefined when nothing is left.
 
-    /** Without `keepsEnd` the event does not say that the answer ends. */
-    const toBuyerChatEvent = ({ raw, payload, choices = [] }: DecodedSseEvent, keepsEnd = true): string | undefined => {
+    /** With `finishedChoices` the event does not say that any other choice ends. */
+    const toBuyerChatEvent = (
+      { raw, payload, choices = [] }: DecodedSseEvent, finishedChoices?: ReadonlyMap<number, unknown>,
+    ): string | undefined => {
       let changed = false;
       const visibleChoices = choices.flatMap(({ index: choiceIndex, choice, toolCalls }) => {
+        if (closedChoices.has(choiceIndex)) {
+          changed = true;
+          return [];
+        }
+        const keepsEnd = !finishedChoices || finishedChoices.has(choiceIndex);
         const finishReason = keepsEnd ? visibleReason(choice.finish_reason, choiceIndex) : null;
         let keepsCalls = true;
         const visibleCalls = toolCalls.flatMap((call) => {
@@ -482,14 +492,15 @@ export function createBuyerStreamForwarder(
       },
       hasData: () => hasData,
       hidesData: () => internalCallers.size > 0 || hasAgentRequest,
-      join: () => {
+      join: (finishedChoices = new Map()) => {
         eventBuffer.flush().forEach(forward);
         const [end] = heldEvents;
         if (format === 'openai-responses' && end?.payload) sendMissingItems(end.payload);
         // The chunk that ends a choice may also hold text or reasoning, and other choices may go on after it.
         for (const event of heldEvents) {
-          if (event.choices?.length) send(toBuyerChatEvent(event, false));
+          if (event.choices?.length) send(toBuyerChatEvent(event, finishedChoices));
         }
+        for (const index of finishedChoices.keys()) closedChoices.add(index);
       },
       finish: () => {
         eventBuffer.flush().forEach(forward);
@@ -501,10 +512,12 @@ export function createBuyerStreamForwarder(
 }
 
 /** Take the agent's tool calls and request out of the whole body of one response, SSE or JSON. */
-export function hideAgentData(body: Uint8Array, request: BuyerRequest): Uint8Array {
+export function hideAgentData(
+  body: Uint8Array, request: BuyerRequest, finishedChoices?: ReadonlyMap<number, unknown>,
+): Uint8Array {
   try {
     const response = JSON.parse(decoder.decode(body)) as Record<string, unknown>;
-    return encoder.encode(JSON.stringify(toBuyerResponse(response, request)));
+    return encoder.encode(JSON.stringify(toBuyerResponse(response, request, finishedChoices)));
   } catch { /* not JSON, so an SSE stream */ }
   const parts: Uint8Array[] = [];
   const round = createBuyerStreamForwarder(request, ({ data }) => { parts.push(data); })();
@@ -513,8 +526,10 @@ export function hideAgentData(body: Uint8Array, request: BuyerRequest): Uint8Arr
   return Buffer.concat(parts);
 }
 
-/** What the buyer may see of a whole response. */
-export function toBuyerResponse(response: Record<string, unknown>, { format, body }: BuyerRequest): Record<string, unknown> {
-  const stripped = stripInternalToolCalls(response, format);
+/** What the buyer may see of a whole response, with the Chat Completions choices that earlier rounds finished. */
+export function toBuyerResponse(
+  response: Record<string, unknown>, { format, body }: BuyerRequest, finishedChoices: ReadonlyMap<number, unknown> = new Map(),
+): Record<string, unknown> {
+  const stripped = stripInternalToolCalls(keepFinishedChoices(response, finishedChoices), format);
   return format === 'openai-responses' ? restoreBuyerRequest(stripped, body) : stripped;
 }

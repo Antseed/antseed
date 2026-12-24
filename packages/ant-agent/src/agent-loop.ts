@@ -15,6 +15,7 @@ import {
   inspectResponse,
   executeTools,
   appendToolLoop,
+  keepFinishedChoices,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import {
@@ -109,6 +110,8 @@ export async function runAgentLoop(
   let { body } = prepared;
   const { format } = buyerRequest;
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
+  /** The choices of a Chat Completions answer that needed no further round, by index. */
+  let finishedChoices = new Map<number, unknown>();
 
   // Force non-streaming for the buffered loop
   delete body.stream;
@@ -125,7 +128,7 @@ export async function runAgentLoop(
 
     let responseBody: Record<string, unknown>;
     try {
-      responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
+      responseBody = keepFinishedChoices(JSON.parse(decoder.decode(response.body)) as Record<string, unknown>, finishedChoices);
     } catch {
       return response;
     }
@@ -139,7 +142,8 @@ export async function runAgentLoop(
     debugLog(`${reqTag}: executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
     const results = await executeTools(action.internalCalls, agent.tools);
     debugLog(`${reqTag}: tool results: ${results.map(r => `${r.id}:${r.isError ? 'error' : 'ok'}`).join(', ')}`);
-    body = appendToolLoop(body, responseBody, results, format);
+    body = appendToolLoop(body, responseBody, results, format, action.position);
+    finishedChoices = action.finishedChoices ?? finishedChoices;
   }
 
   // Max iterations — one final call, which must answer without our tools
@@ -151,7 +155,7 @@ export async function runAgentLoop(
   const response = await inner.handleRequest(finalReq);
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
-    const cleaned = toBuyerResponse(responseBody, buyerRequest);
+    const cleaned = toBuyerResponse(responseBody, buyerRequest, finishedChoices);
     return { ...response, body: encoder.encode(JSON.stringify(cleaned)) };
   } catch {
     return response;
@@ -184,6 +188,8 @@ export async function runAgentLoopStream(
   let { body } = prepared;
   const { format } = buyerRequest;
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
+  /** The choices of a Chat Completions answer that needed no further round, by index. */
+  let finishedChoices = new Map<number, unknown>();
   let isStreaming = false;
   /** Whether the provider announced a plain response, which goes to the buyer in one piece. */
   let answersWhole = false;
@@ -227,7 +233,8 @@ export async function runAgentLoopStream(
    */
   const finish = (round: BuyerStreamRound, response: SerializedHttpResponse): SerializedHttpResponse => {
     round.finish();
-    const visible = round.hidesData() ? { ...response, body: hideAgentData(response.body, buyerRequest) } : response;
+    const visible = round.hidesData() || finishedChoices.size > 0
+      ? { ...response, body: hideAgentData(response.body, buyerRequest, finishedChoices) } : response;
     if (!isStreaming && answersWhole) {
       // A buyer takes a start without the streaming marker for the whole response, so it holds the body.
       callbacks.onResponseStart(visible);
@@ -267,7 +274,8 @@ export async function runAgentLoopStream(
       return finish(round, streamResponse);
     }
 
-    const action = inspectResponse(parsed.response, format, parsed.isComplete);
+    const answer = keepFinishedChoices(parsed.response, finishedChoices);
+    const action = inspectResponse(answer, format, parsed.isComplete);
     if (action.type === 'done') {
       // A round that also calls the buyer's own tools ends here, without running ours.
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls to run)`);
@@ -278,8 +286,9 @@ export async function runAgentLoopStream(
     debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
     const results = await executeTools(action.internalCalls, agent.tools);
     debugLog(`${reqTag}: stream iteration ${i + 1} — tool results: ${results.map(r => `${r.id}:${r.isError ? 'error' : 'ok'}`).join(', ')}`);
-    body = appendToolLoop(body, parsed.response, results, format);
-    round.join();
+    body = appendToolLoop(body, answer, results, format, action.position);
+    finishedChoices = action.finishedChoices ?? finishedChoices;
+    round.join(finishedChoices);
   }
 
   // Max iterations — one final call, which must answer without our tools

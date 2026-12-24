@@ -299,13 +299,19 @@ describe('inspectResponse — arguments', () => {
   });
 
   it.each([
-    { other: 'calls an internal tool too', message: { tool_calls: [{ id: 'tc2', function: { name, arguments: '{"name":"other"}' } }] }, type: 'continue' },
-    { other: 'answers', message: { content: 'Hello' }, type: 'done' },
-    { other: "calls the buyer's tool", message: { tool_calls: [{ id: 'tc2', function: { name: 'get_time', arguments: '{}' } }] }, type: 'done' },
-  ])('gives $type for an internal call when the second choice $other', ({ message, type }) => {
+    { other: 'calls an internal tool too', second: { message: { tool_calls: [{ id: 'tc2', function: { name, arguments: '{"name":"other"}' } }] } }, isFinished: false },
+    { other: 'answers', second: { message: { content: 'Hello' } }, isFinished: true },
+    { other: "calls the buyer's tool", second: { message: { tool_calls: [{ id: 'tc2', function: { name: 'get_time', arguments: '{}' } }] } }, isFinished: true },
+    { other: 'was cut off in its call', second: { ...chat('{}', 'length').choices[0] }, isFinished: true },
+  ])('goes on from an internal call when another choice $other', ({ second, isFinished }) => {
     const [first] = chat('{"name":"faq"}', 'tool_calls').choices;
-    expect(inspectResponse({ choices: [first, { message }] }, 'openai')).toEqual(
-      type === 'continue' ? { type, internalCalls: [{ id: 'tc1', name, arguments: { name: 'faq' } }] } : { type });
+    const internalCalls = [{ id: 'tc1', name, arguments: { name: 'faq' } }];
+    expect(inspectResponse({ choices: [first, second] }, 'openai')).toEqual(
+      { type: 'continue', internalCalls, position: 0, finishedChoices: new Map(isFinished ? [[1, second]] : []) });
+    if (isFinished) {
+      expect(inspectResponse({ choices: [second, first] }, 'openai')).toEqual(
+        { type: 'continue', internalCalls, position: 1, finishedChoices: new Map([[0, second]]) });
+    }
   });
 });
 

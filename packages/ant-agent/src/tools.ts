@@ -26,7 +26,14 @@ export interface InternalToolCall {
 
 /** What the agent loop should do after inspecting a response. */
 export type LoopAction =
-  | { type: 'continue'; internalCalls: InternalToolCall[] }
+  | {
+    type: 'continue';
+    internalCalls: InternalToolCall[];
+    /** The place of the Chat Completions choice that made the calls, if it is not the first. */
+    position?: number;
+    /** The Chat Completions choices that need no further round, by index. */
+    finishedChoices?: Map<number, unknown>;
+  }
   | { type: 'done' };
 
 /**
@@ -175,11 +182,11 @@ function listToolCalls(body: Record<string, unknown>, format: RequestFormat): To
     .map(block => ({ id: block.id, name: block.name, arguments: block.input }))];
 }
 
-/** Why a response stopped, in the words of its format. */
-function stopReason(body: Record<string, unknown>, format: RequestFormat): unknown {
+/** Why a response, or one of its Chat Completions choices, stopped, in the words of its format. */
+function stopReason(body: Record<string, unknown>, format: RequestFormat, position: number): unknown {
   if (format === 'anthropic') return body.stop_reason;
   if (format === 'openai-responses') return body.status;
-  return (body.choices as { finish_reason?: unknown }[] | undefined)?.[0]?.finish_reason;
+  return (body.choices as ({ finish_reason?: unknown } | null)[])[position]?.finish_reason;
 }
 
 /** The stop reasons, of all formats, that say a response is not whole. */
@@ -214,27 +221,53 @@ export function parseToolArguments(args: unknown): Record<string, unknown> | und
  *
  * The loop goes on only if it can answer every call of the round: a call for the buyer,
  * or one whose arguments are malformed, would be sent back without a result. Of several Chat
- * Completions choices only the first can go on, and the next round answers for all of them. So
- * the loop ends if another choice has an answer or a call for the buyer.
+ * Completions choices, those with an answer or a call for the buyer are finished. The next round
+ * goes on from the first of the others and answers for all of them.
  */
 export function inspectResponse(
   responseBody: Record<string, unknown>,
   format: RequestFormat,
   isComplete = true,
 ): LoopAction {
-  if (!isComplete || UNFINISHED_REASONS.has(stopReason(responseBody, format))) return { type: 'done' };
-  const [calls = [], ...otherChoices] = listToolCalls(responseBody, format);
-  if (calls.length === 0) return { type: 'done' };
-  if (otherChoices.some(other => other.length === 0 || !other.every(({ name }) => isInternalToolName(name)))) return { type: 'done' };
+  if (!isComplete) return { type: 'done' };
+  const runnable = listToolCalls(responseBody, format).map((calls, position) =>
+    (UNFINISHED_REASONS.has(stopReason(responseBody, format, position)) ? undefined : readInternalCalls(calls)));
+  const position = runnable.findIndex(Boolean);
+  if (position < 0) return { type: 'done' };
+  const action: LoopAction = { type: 'continue', internalCalls: runnable[position]! };
+  if (runnable.length === 1) return action;
 
+  const finishedChoices = new Map<number, unknown>();
+  for (const [place, choice] of (responseBody.choices as ({ index?: number } | null)[]).entries()) {
+    if (!runnable[place]) finishedChoices.set(choice?.index ?? place, choice);
+  }
+  return { ...action, position, finishedChoices };
+}
+
+/** The calls of one answer, if there are any and the loop can answer them all. */
+function readInternalCalls(calls: ToolCall[]): InternalToolCall[] | undefined {
   const internalCalls: InternalToolCall[] = [];
   for (const { id, name, arguments: rawArguments } of calls) {
-    if (!id || !isInternalToolName(name)) return { type: 'done' };
     const args = parseToolArguments(rawArguments);
-    if (!args) return { type: 'done' };
+    if (!id || !isInternalToolName(name) || !args) return undefined;
     internalCalls.push({ id, name, arguments: args });
   }
-  return { type: 'continue', internalCalls };
+  return internalCalls.length > 0 ? internalCalls : undefined;
+}
+
+/**
+ * Put the Chat Completions choices that earlier rounds finished in place of what this round
+ * answered for them, as the buyer gets each choice once.
+ */
+export function keepFinishedChoices(
+  body: Record<string, unknown>,
+  finishedChoices: ReadonlyMap<number, unknown>,
+): Record<string, unknown> {
+  if (finishedChoices.size === 0 || !Array.isArray(body.choices)) return body;
+  const choices = new Map<number, unknown>();
+  for (const [place, choice] of (body.choices as ({ index?: number } | null)[]).entries()) choices.set(choice?.index ?? place, choice);
+  for (const [index, choice] of finishedChoices) choices.set(index, choice);
+  return { ...body, choices: [...choices].sort(([a], [b]) => a - b).map(([, choice]) => choice) };
 }
 
 // ─── Tool execution ─────────────────────────────────────────────
@@ -267,13 +300,15 @@ export async function executeTools(
 
 /**
  * Append the assistant's response (with tool calls) and tool results
- * to the message history for the next agent loop iteration.
+ * to the message history for the next agent loop iteration. `position` is the place of
+ * the Chat Completions choice that made the calls.
  */
 export function appendToolLoop(
   body: Record<string, unknown>,
   assistantResponse: Record<string, unknown>,
   results: ToolResult[],
   format: RequestFormat,
+  position = 0,
 ): Record<string, unknown> {
   if (format === 'openai-responses') {
     // A string input stands for one user message.
@@ -299,7 +334,7 @@ export function appendToolLoop(
 
   if (format === 'openai') {
     const choices = assistantResponse.choices as { message: Record<string, unknown> }[] | undefined;
-    const assistantMsg = choices?.[0]?.message;
+    const assistantMsg = choices?.[position]?.message;
     if (assistantMsg) messages.push(assistantMsg);
     for (const result of results) {
       messages.push({

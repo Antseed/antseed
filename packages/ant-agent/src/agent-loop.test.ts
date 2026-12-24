@@ -1068,7 +1068,7 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
       expect(doneCount).toBe(1);
     });
 
-    it('filters each choice of an answer with several and runs no tool', async () => {
+    it('goes on for the choice with only an internal call and keeps the one with a buyer call too', async () => {
       const chunk = (...choices: object[]) => `data: ${JSON.stringify({ id: 'c1', choices })}\n\n`;
       const choice = (index: number, delta: object, finish_reason: string | null = null) => ({ index, delta, finish_reason });
       const internalCall = start('internal_1', 'antseed_load_knowledge', 0);
@@ -1079,19 +1079,81 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
         chunk(choice(0, {}, 'tool_calls'), choice(1, {}, 'tool_calls')),
         CHAT_DONE,
       ].join('');
+      const second = [
+        chunk(choice(0, { content: ', done' }), choice(1, { content: 'Again' })),
+        chunk(choice(0, {}, 'stop'), choice(1, {}, 'stop')),
+        CHAT_DONE,
+      ].join('');
       const { requests, onRequest } = captureRequests();
 
-      const { text, returned, doneCount } = await runLoop(streamFake([stream, answer], [[], []], onRequest), { path, body: { n: 2 } });
+      const { text, doneCount } = await runLoop(streamFake([stream, second], [[], []], onRequest), { path, body: { n: 2 } });
 
-      expect(requests).toHaveLength(1);
+      expect(requests).toHaveLength(2);
       expect(text).toBe([
         chunk(choice(1, { content: 'It is ' })),
         chunk(choice(0, { content: 'Hello' }), choice(1, { tool_calls: [{ ...buyerCall, index: 0 }] })),
-        chunk(choice(0, {}, 'stop'), choice(1, {}, 'tool_calls')),
+        chunk(choice(1, {}, 'tool_calls')),
+        chunk(choice(0, { content: ', done' })),
+        chunk(choice(0, {}, 'stop')),
         CHAT_DONE,
       ].join(''));
-      expect(returned).toBe(text);
       expect(doneCount).toBe(1);
+    });
+
+    describe('when only one of two choices calls an internal tool', () => {
+      const chunk = (...choices: object[]) => `data: ${JSON.stringify({ id: 'c1', choices })}\n\n`;
+      const internalCalls = [start('internal_1', 'antseed_load_knowledge', 0)];
+      const whole = (contents: (string | null)[]) => ({
+        id: 'c1',
+        choices: contents.map((content, index) => (content === null
+          ? { index, message: { role: 'assistant', content, tool_calls: internalCalls }, finish_reason: 'tool_calls' }
+          : { index, message: { role: 'assistant', content }, finish_reason: 'stop' })),
+      });
+
+      it.each([
+        { caller: 0, contents: [null, 'Kept'], expected: ['New 0', 'Kept'] },
+        { caller: 1, contents: ['Kept', null], expected: ['Kept', 'New 1'] },
+      ])('answers both once in a stream when choice $caller does', async ({ caller, contents, expected }) => {
+        const first = contents.flatMap((content, index) => [
+          chunk({ index, delta: content === null ? { tool_calls: internalCalls } : { content }, finish_reason: null }),
+          chunk({ index, delta: {}, finish_reason: content === null ? 'tool_calls' : 'stop' }),
+        ]).join('') + CHAT_DONE;
+        const second = chunk(...[0, 1].map(index => ({ index, delta: { content: `New ${index}` }, finish_reason: 'stop' }))) + CHAT_DONE;
+        const { requests, onRequest } = captureRequests();
+
+        const { text } = await runLoop(streamFake([first, second], [[], []], onRequest), { path, body: { n: 2 } });
+
+        expect(requests).toHaveLength(2);
+        expect(requests[1].messages.at(-2)).toMatchObject({ role: 'assistant', tool_calls: [{ id: 'internal_1' }] });
+        const seen = expectWellFormedSse<ChatChunk>(text).payloads.flatMap(({ choices }) => choices as (ChatChunk['choices'][number] & { index: number })[]);
+        for (const [index, content] of expected.entries()) {
+          const own = seen.filter(choice => choice.index === index);
+          expect(own.map(({ delta }) => delta.content ?? '').join('')).toBe(content);
+          expect(own.map(choice => choice.finish_reason).filter(Boolean)).toEqual(['stop']);
+        }
+      });
+
+      it.each([
+        { way: 'the buffered loop', maxIterations: 5, stream: false },
+        { way: 'the buffered loop at its round limit', maxIterations: 1, stream: false },
+        { way: 'the streaming loop', maxIterations: 5, stream: true },
+        { way: 'the streaming loop at its round limit', maxIterations: 1, stream: true },
+      ])('answers both once in the plain body of $way', async ({ maxIterations, stream }) => {
+        const bodies = [whole([null, 'Kept']), whole(['New 0', 'New 1'])];
+        const answerNext = async (): Promise<SerializedHttpResponse> => ({
+          requestId: 'req-1', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(bodies.shift())),
+        });
+        const inner: Provider = { ...fakeStreamProvider('fake', () => ''), handleRequest: answerNext, handleRequestStream: answerNext };
+        const resolve = () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] });
+        const req = makeReq(path, { n: 2 });
+
+        const response = stream
+          ? await runAgentLoopStream(inner, req, resolve, collectBuyerStream().callbacks, { maxIterations })
+          : await runAgentLoop(inner, req, resolve, { maxIterations });
+
+        expect(bodies).toEqual([]);
+        expect(JSON.parse(decoder.decode(response.body))).toEqual(whole(['New 0', 'Kept']));
+      });
     });
 
     it('goes on from the first choice when every choice holds only internal calls', async () => {
