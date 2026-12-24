@@ -948,6 +948,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     verificationStorage?: { insertResponseAuth: (record: StoredResponseAuth, context?: ResponseAuthContext) => void } | null;
     waitForResponseAuth?: () => Promise<StoredResponseAuth>;
     workerE2E?: WorkerE2EClient | null;
+    negotiator?: unknown;
   }) {
     let onResponse: ProxyAnswer | null = null;
     let onChunk: ((chunk: SerializedHttpResponseChunk) => void | Promise<void>) | null = null;
@@ -969,7 +970,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       { maxStreamBufferBytes: options.maxStreamBufferBytes, maxStreamDurationMs: 60_000 },
       {
         localPeerId: toPeerId('4'.repeat(40)),
-        negotiator: null,
+        negotiator: (options.negotiator ?? null) as never,
         verificationStorage: options.verificationStorage ?? null,
         verificationSampler: null,
         getConnection: async () => connection as never,
@@ -1165,6 +1166,32 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     expect(seenChunks).toEqual([chunkBody]);
     expect(res.body).toEqual(chunkBody);
     expect(cancelProxyRequest).not.toHaveBeenCalled();
+  });
+
+  it('meters a paid live stream from its opening bytes and chunks, and still returns only the chunks', async () => {
+    const { negotiator } = makeHandler([]);
+    const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({ negotiator });
+    const encoder = new TextEncoder();
+    // Anthropic reports input and cache usage in message_start, output usage in a later message_delta.
+    const startBody = encoder.encode(
+      'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":4000,"output_tokens":1}}}\n\n',
+    );
+    const chunkBody = encoder.encode(
+      'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":20}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
+    );
+    const wholeStream = Buffer.concat([startBody, chunkBody]).toString('utf8');
+    const req = chatRequest('live-paid-metering');
+    // The caller may reuse or transfer the opening bytes it got: metering must not read its copy.
+    const pending = handler.sendRequest(chatPeer(), req, { onResponseStart: (start) => { start.body.fill(0); }, onResponseChunk: () => {} });
+    await waitUntilRegistered();
+    emitStart(req.requestId, 200, { 'content-type': 'text/event-stream' }, startBody);
+    await emitChunk({ requestId: req.requestId, data: chunkBody, done: true });
+
+    const res = await pending;
+    expect(res.body).toEqual(chunkBody);
+    expect(negotiator.estimateCostFromResponse).toHaveBeenCalledOnce();
+    const metered = negotiator.estimateCostFromResponse.mock.calls[0]![1] as SerializedHttpResponse;
+    expect(Buffer.from(metered.body).toString('utf8')).toBe(wholeStream);
   });
 
   const makeSealedWorkerPeer = (): BuyerPeerView => {

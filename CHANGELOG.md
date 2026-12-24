@@ -6,6 +6,11 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): a paid live stream is now metered from its opening frame and its chunks together. Usage in the opening frame, such as the input and cache tokens of an Anthropic `message_start`, was left out, so the buyer recorded a lower cost than the seller billed for the same answer. The body returned to the caller is unchanged.
+- Web SDK: `onChunk` now also gets the bytes a stream carries in its opening frame, before its chunks. They were dropped.
+
 ## 2026-12-24 — CLI 0.1.288, Node 0.2.210
 
 ### Packages

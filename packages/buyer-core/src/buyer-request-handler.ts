@@ -699,7 +699,8 @@ export class BuyerRequestHandler {
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
             if (acceptedStream) {
-              callbacks?.onResponseStart?.(start, { streaming: true });
+              // Its own copy of the bytes: receipts and metering read these when the stream ends.
+              callbacks?.onResponseStart?.({ ...start, body: new Uint8Array(start.body) }, { streaming: true });
             }
             return;
           }
@@ -908,7 +909,10 @@ export class BuyerRequestHandler {
           // for it is the next frame, travels on another mux, and is judged
           // against this. A 402 the buyer retries leaves nothing to charge.
           if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-            this._estimatePaidCost(negotiator, peer, plainReq, answer, requestedService);
+            // A live stream's answer keeps only the chunks, but usage the seller bills (an Anthropic
+            // message_start's input and cache tokens) can sit in its opening frame: read the full wire
+            // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
+            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService);
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
