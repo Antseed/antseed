@@ -94,8 +94,10 @@ export class SellerFreeUsageManager {
   private readonly _recordFlushIntervalMs: number;
   private readonly _hasFreeServices: (() => boolean) | null;
   private readonly _isBuyerBlocked: ((buyerPeerId: string) => boolean) | null;
+  private readonly _now: () => number;
   private readonly _openRateLimiter: FreeUsageOpenRateLimiter;
   private readonly _sessions = new Map<string, SellerFreeUsageSession>();
+  private readonly _retiringFlushes = new Set<Promise<void>>();
   private readonly _buyerLocks = new Map<string, Promise<void>>();
 
   constructor(
@@ -110,6 +112,7 @@ export class SellerFreeUsageManager {
     this._recordFlushIntervalMs = Math.max(1, Math.trunc(config.recordFlushIntervalMs ?? DEFAULT_RECORD_FLUSH_INTERVAL_MS));
     this._hasFreeServices = config.hasFreeServices ?? null;
     this._isBuyerBlocked = config.isBuyerBlocked ?? null;
+    this._now = config.now ?? Date.now;
     this._openRateLimiter = new FreeUsageOpenRateLimiter(config);
     this._client = new FreeUsageClient({
       rpcUrl: config.rpcUrl,
@@ -143,38 +146,49 @@ export class SellerFreeUsageManager {
     });
   }
 
-  /** Whether this buyer has a free usage channel open on its current connection. */
+  /** Whether this buyer has an active, unexpired free usage channel open on its current connection. */
   hasSession(buyerPeerId: string): boolean {
-    return this._sessions.has(buyerPeerId);
+    const session = this._sessions.get(buyerPeerId);
+    return Boolean(session && !session.closeRequested && session.deadline > Math.floor(this._now() / 1000));
   }
 
   onPeerDisconnect(buyerPeerId: string): void {
     const session = this._sessions.get(buyerPeerId);
     if (session) {
-      this._clearFlushTimer(session);
-      session.closeRequested = true;
-      if (session.pendingRecord || session.flushPromise) {
-        void this._flushPendingRecord(buyerPeerId, session).finally(() => {
-          if (this._sessions.get(buyerPeerId) === session) {
-            this._sessions.delete(buyerPeerId);
-          }
-        });
-      } else {
-        this._sessions.delete(buyerPeerId);
-      }
+      this._retireSession(buyerPeerId, session);
     } else {
       this._sessions.delete(buyerPeerId);
     }
     this._buyerLocks.delete(buyerPeerId);
   }
 
+  private _retireSession(buyerPeerId: string, session: SellerFreeUsageSession): void {
+    this._clearFlushTimer(session);
+    session.closeRequested = true;
+    const canFlush = session.deadline > Math.floor(this._now() / 1000);
+    const flushSource = session.flushPromise
+      ?? (canFlush && session.pendingRecord ? this._flushPendingRecord(buyerPeerId, session) : null);
+    if (flushSource) {
+      const flush = flushSource.finally(() => {
+        this._retiringFlushes.delete(flush);
+        if (this._sessions.get(buyerPeerId) === session) {
+          this._sessions.delete(buyerPeerId);
+        }
+      });
+      this._retiringFlushes.add(flush);
+    } else if (this._sessions.get(buyerPeerId) === session) {
+      this._sessions.delete(buyerPeerId);
+    }
+  }
+
   async flushAllPendingRecords(): Promise<void> {
-    await Promise.all(
-      [...this._sessions.entries()].map(([buyerPeerId, session]) => {
+    await Promise.all([
+      ...[...this._sessions.entries()].map(([buyerPeerId, session]) => {
         this._clearFlushTimer(session);
         return this._flushPendingRecord(buyerPeerId, session);
       }),
-    );
+      ...this._retiringFlushes,
+    ]);
   }
 
   reportUsageRequest(
@@ -183,8 +197,13 @@ export class SellerFreeUsageManager {
     usage: { requestId?: string; inputTokens: number; outputTokens: number; service?: string },
   ): void {
     const session = this._sessions.get(buyerPeerId);
-    if (!session) {
+    if (!session || session.closeRequested) {
       debugWarn(`[SellerFreeUsage] Cannot request usage auth for ${buyerPeerId.slice(0, 12)}...: no free usage channel`);
+      return;
+    }
+    if (session.deadline <= Math.floor(this._now() / 1000)) {
+      this._retireSession(buyerPeerId, session);
+      debugWarn(`[SellerFreeUsage] Free usage channel expired for ${buyerPeerId.slice(0, 12)}...`);
       return;
     }
 
@@ -234,7 +253,7 @@ export class SellerFreeUsageManager {
     if (expectedChannelId.toLowerCase() !== payload.channelId.toLowerCase()) {
       throw new Error(`channelId mismatch expected=${expectedChannelId} got=${payload.channelId}`);
     }
-    if (payload.deadline <= Math.floor(Date.now() / 1000)) {
+    if (payload.deadline <= Math.floor(this._now() / 1000)) {
       throw new Error('free usage open expired');
     }
 
@@ -248,9 +267,17 @@ export class SellerFreeUsageManager {
       throw new Error(`invalid FreeUsageOpen signer recovered=${recovered} expected=${buyerEvmAddr}`);
     }
 
+    // The buyer already replaced its local session before sending a verified
+    // renewal. Retire any superseded session immediately so a refused renewal
+    // stops reporting usage against the old channel while preserving flush of
+    // any already-signed record.
+    const existingSession = this._sessions.get(buyerPeerId);
+    if (existingSession && existingSession.channelId.toLowerCase() !== payload.channelId.toLowerCase()) {
+      this._retireSession(buyerPeerId, existingSession);
+    }
+
     // Refuse blocked buyers and sellers without free routes before any stake lookup or gas spend.
-    this._assertBuyerNotBlocked(buyerPeerId);
-    this._assertFreeServicesOffered();
+    this._assertOpenEligible(buyerPeerId);
 
     // Check inside the buyer lock, immediately before spending gas. Opening
     // does not consume quota; the inference handler accounts for requests.
@@ -260,8 +287,7 @@ export class SellerFreeUsageManager {
     // remembered from its requests.
     const standing = (await this._freeTierLimiter?.resolveStanding(buyerPeerId, payload.freeTierDelegations)) ?? null;
     // Recheck after awaiting stake resolution in case the buyer was blocked or the final free route disappeared mid-flight.
-    this._assertBuyerNotBlocked(buyerPeerId);
-    this._assertFreeServicesOffered();
+    this._assertOpenEligible(buyerPeerId);
     const admission = this._freeTierLimiter?.check({ buyerPeerId, remoteIp, standing });
     if (admission && !admission.allowed) {
       throw new Error(
@@ -307,13 +333,10 @@ export class SellerFreeUsageManager {
     debugLog(`[SellerFreeUsage] Open reported on-chain channel=${payload.channelId.slice(0, 18)}...`);
   }
 
-  private _assertBuyerNotBlocked(buyerPeerId: string): void {
+  private _assertOpenEligible(buyerPeerId: string): void {
     if (this._isBuyerBlocked?.(buyerPeerId)) {
       throw new Error(`buyer_blocked: buyer ${buyerPeerId.slice(0, 12)}... is blocked by seller`);
     }
-  }
-
-  private _assertFreeServicesOffered(): void {
     // Evaluate `_hasFreeServices` first so nodes with dynamic service catalogs
     // (such as colony pools) refresh the limiter snapshot before both checks run.
     const offersFreeServices = this._hasFreeServices?.();
@@ -345,7 +368,7 @@ export class SellerFreeUsageManager {
     paymentMux: PaymentMux,
   ): Promise<void> {
     const session = this._sessions.get(buyerPeerId);
-    if (!session || session.channelId.toLowerCase() !== payload.channelId.toLowerCase()) {
+    if (!session || session.closeRequested || session.channelId.toLowerCase() !== payload.channelId.toLowerCase()) {
       throw new Error(`unknown free usage channel ${payload.channelId}`);
     }
 
@@ -445,7 +468,7 @@ export class SellerFreeUsageManager {
     }
     if (session.flushTimer) return;
     // Records revert on-chain after the channel deadline, so never wait past it.
-    const untilDeadlineMs = session.deadline * 1000 - Date.now() - 60_000;
+    const untilDeadlineMs = session.deadline * 1000 - this._now() - 60_000;
     const delayMs = Math.min(this._recordFlushIntervalMs, Math.max(1_000, untilDeadlineMs));
     session.flushTimer = setTimeout(() => {
       session.flushTimer = null;

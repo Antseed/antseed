@@ -280,3 +280,49 @@ it('rejects blocked buyers without spending gas or consuming shared IP/global op
   expect(open).toHaveBeenCalledOnce();
   expect(send).toHaveBeenCalledOnce();
 });
+
+it('stops reporting usage against a superseded channel when its renewal is refused under a full cap', async () => {
+  const { manager, open, send, mux } = harness(null, {
+    maxOpensPerBuyerPerWindow: 1,
+    maxOpensPerIpPerWindow: 1,
+    maxGlobalOpensPerWindow: 1,
+  });
+
+  // Initial channel opens and is acknowledged.
+  manager.handleOpen(buyer.peerId, await signedOpen('91'), mux, remoteIp);
+  await drainOpenQueue();
+  expect(open).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledOnce();
+  expect(manager.hasSession(buyer.peerId)).toBe(true);
+
+  // Verified renewal arrives once the buyer replaces its local channel, but hits the open cap.
+  manager.handleOpen(buyer.peerId, await signedOpen('92'), mux, remoteIp);
+  await drainOpenQueue();
+  expect(open).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledOnce();
+  expect(manager.hasSession(buyer.peerId)).toBe(false);
+
+  // Subsequent served requests must not emit NeedFreeUsageAuth against the superseded channel.
+  send.mockClear();
+  manager.reportUsageRequest(buyer.peerId, mux, { inputTokens: 100, outputTokens: 20 });
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('stops reporting usage and retires a free usage channel once its deadline expires', async () => {
+  const startMs = Date.now();
+  let nowMs = startMs;
+  const { manager, open, send, mux } = harness(null, { now: () => nowMs });
+
+  const openPayload = await signedOpen('93');
+  manager.handleOpen(buyer.peerId, openPayload, mux, remoteIp);
+  await drainOpenQueue();
+  expect(open).toHaveBeenCalledOnce();
+  expect(manager.hasSession(buyer.peerId)).toBe(true);
+
+  // Advance clock to channel deadline.
+  nowMs = openPayload.deadline * 1000;
+  expect(manager.hasSession(buyer.peerId)).toBe(false);
+  send.mockClear();
+  manager.reportUsageRequest(buyer.peerId, mux, { inputTokens: 50, outputTokens: 10 });
+  expect(send).not.toHaveBeenCalled();
+});

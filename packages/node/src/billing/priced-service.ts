@@ -30,16 +30,16 @@ export function resolveServiceProtocolCandidates(
   provider: Pick<Provider, 'serviceApiProtocols' | 'serviceUnitBillingModels'>,
   serviceId: string,
 ): {
-  protocols: ServiceApiProtocol[] | undefined;
-  billingProtocols: ServiceApiProtocol[];
   candidates: ServiceApiProtocol[];
   fallbackProtocol: ServiceApiProtocol;
 } {
   const protocols = provider.serviceApiProtocols?.[serviceId];
   const billingProtocols = Object.keys(provider.serviceUnitBillingModels?.[serviceId] ?? {}) as ServiceApiProtocol[];
+  // An omitted protocol list uses all configured unit-billing keys as candidates,
+  // while an explicit empty list leaves no candidates and uses only the fallback.
   const candidates = protocols ?? billingProtocols;
   const fallbackProtocol = protocols?.[0] ?? billingProtocols[0] ?? 'openai-chat-completions';
-  return { protocols, billingProtocols, candidates, fallbackProtocol };
+  return { candidates, fallbackProtocol };
 }
 
 /**

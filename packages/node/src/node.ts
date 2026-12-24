@@ -3569,10 +3569,9 @@ export class AntseedNode extends EventEmitter {
    * learn them from the seller's refusals instead.
    */
   /**
-   * Offered services classified by selectable route pricing, matching request
-   * handling. A service stays in `free` if any provider exposes a free
-   * selectable route for it, even when another provider charges for the same
-   * service ID.
+   * `paid` includes services with a positive token rate or any configured paid
+   * unit-billing model. `free` includes services with at least one selectable
+   * free route. A service can appear in both lists.
    */
   private _offeredServicesByPrice(): { paid: string[]; free: string[] } {
     const paid = new Set<string>();
@@ -3595,18 +3594,16 @@ export class AntseedNode extends EventEmitter {
    * before free-usage admission checks run.
    */
   private _refreshFreeUsageAvailability(): boolean {
-    const offered = this._offeredServicesByPrice();
-    this._syncSellerFreeTierServices(offered);
-    return offered.free.length > 0;
+    const { paid, free } = this._offeredServicesByPrice();
+    const limiter = this._sellerFreeTierLimiter;
+    limiter?.setPaidServices(paid);
+    limiter?.setFreeServices(free);
+    return free.length > 0;
   }
 
   /** Refresh the free-tier limiter's paid/free service snapshot from live providers. */
-  private _syncSellerFreeTierServices(offered?: { paid: string[]; free: string[] }): void {
-    const limiter = this._sellerFreeTierLimiter;
-    if (!limiter) return;
-    const current = offered ?? this._offeredServicesByPrice();
-    limiter.setPaidServices(current.paid);
-    limiter.setFreeServices(current.free);
+  private _syncSellerFreeTierServices(): void {
+    if (this._sellerFreeTierLimiter) this._refreshFreeUsageAvailability();
   }
 
   private _freeTierCapabilities(usedCapabilities: number): string[] {
