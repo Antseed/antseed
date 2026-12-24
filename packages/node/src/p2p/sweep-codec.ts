@@ -10,8 +10,13 @@ const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
 const SIGNATURE_RE = /^0x[0-9a-fA-F]{130}$/; // 65-byte r||s||v
 const UINT256_DECIMAL_RE = /^[0-9]{1,78}$/;
-/** A funding signature: 65-byte ECDSA or a smart account's ERC-1271 bytes, up to 2 KiB. */
-const FUNDING_SIGNATURE_RE = /^0x(?:[0-9a-fA-F]{2}){65,2048}$/;
+/** The longest funding signature a sweep carries, in bytes (a smart account's ERC-1271 bytes). */
+export const MAX_FUNDING_SIGNATURE_BYTES = 2048;
+/**
+ * A funding signature: opaque bytes USDC checks, a 65-byte ECDSA signature or whatever the payer's
+ * contract approves (ERC-1271), which can be shorter.
+ */
+const FUNDING_SIGNATURE_RE = new RegExp(`^0x(?:[0-9a-fA-F]{2}){1,${MAX_FUNDING_SIGNATURE_BYTES}}$`);
 
 const RECEIPT_STATUSES: readonly SweepReceiptStatus[] = ['submitted', 'funded', 'confirmed', 'rejected'];
 

@@ -297,6 +297,7 @@ export {
   type SweepParams,
   type SweepProfitEstimate,
   type SweepEventConfirmation,
+  type ExpectedFundingTransfer,
 } from './payments/evm/deposit-relay-client.js';
 export {
   UsdcAuthorizationClient,
@@ -460,7 +461,7 @@ export { formatUsdc, parseUsdc } from './payments/usdc-utils.js';
 export { ProxyMux } from './proxy/proxy-mux.js';
 export { encodeHttpRequest, encodeHttpResponse, decodeHttpRequest, decodeHttpResponse } from './proxy/request-codec.js';
 export { SweepMux, type SweepMessageHandler } from './p2p/sweep-mux.js';
-export { encodeSweepRequest, decodeSweepRequest, decodeSweepFunding, encodeSweepReceipt, decodeSweepReceipt } from './p2p/sweep-codec.js';
+export { encodeSweepRequest, decodeSweepRequest, decodeSweepFunding, encodeSweepReceipt, decodeSweepReceipt, MAX_FUNDING_SIGNATURE_BYTES } from './p2p/sweep-codec.js';
 export {
   VerificationMux,
   VerificationSampler,

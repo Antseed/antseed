@@ -12,13 +12,13 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
-- The gateway accepts x402 top-ups by default and settles them through the Antseed network, with no facilitator or account: a seller lands the payment and its deposit together, so the credits can be spent within seconds. `--x402-facilitator cdp|payai|<url>` picks a facilitator instead, and `off` turns top-ups off. Top-ups still need **Allow top-ups** on the key, and a top-up past the wallet's credit limit is refused before anything moves. A payment must stay valid for at least 90 seconds after it reaches the gateway.
+- The gateway accepts x402 top-ups by default and settles them through the Antseed network, with no facilitator or account: a seller lands the payment and its deposit together, so the credits can be spent within seconds. `--x402-facilitator cdp|payai|<url>` picks a facilitator instead, and `off` turns top-ups off. Top-ups still need **Allow top-ups** on the key, and a top-up past the wallet's credit limit is refused before anything moves. A payment must stay valid for at least 90 seconds after it reaches the gateway. A payment counts as paid only once its transfer into the key's wallet is found on-chain. One still on its way answers `202` with `"status": "pending"` rather than a `402` inviting a second payment; sending the same payment again answers how it went, and the gateway adds it to the key by itself when it lands.
 - Keys paid from the `default` wallet can now allow x402 top-ups, which fund that wallet. The setup skill creates its first key with top-ups allowed, so an agent with an x402 wallet (such as Coinbase AgentKit) can add funds when its user asks.
 - The setup skill's funding step: after the free answer it tells the user more models are available at discounted prices once they add funds. An agent with its own x402 wallet tops up the key itself; otherwise the user picks USDC on Base (the agent shows the deposit QR code in the chat) or a card (the console link).
 
 ### Fixed
 
-- Sellers relaying deposit sweeps (`@antseed/node`, through `@antseed/buyer-core`): a sweep is not sent when gas already costs more than the relay fee covers, and its max fee is capped there. Before, only its speed-ups were held to that limit.
+- Sellers relaying deposit sweeps (`@antseed/node`, through `@antseed/buyer-core`): a sweep is not sent when gas already costs more than the relay fee covers, or when the base fee cannot be read to check, and its max fee is capped there. Before, only its speed-ups were held to that limit.
 - `antseed buyer deposit` prints its QR code as plain Unicode blocks, without terminal color codes, when its output is not a terminal, so an agent can paste it into a chat and a phone wallet still scans it.
 - The setup skill's network summary (Step 5) read the model list wrongly and failed, and its free-model check skipped free sellers that have no trust score yet.
 

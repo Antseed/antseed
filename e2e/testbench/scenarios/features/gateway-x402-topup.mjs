@@ -10,17 +10,14 @@
 // Checks on-chain: the agent paid exactly the amount, the key's wallet holds nothing afterwards (the buyer's hot wallet
 // never keeps funds), its credits grew by the amount less the relay fee, and the seller earned that fee. A second top-up
 // past the wallet's credit limit is refused with the most it can take, before anything moves, and a replayed payment
-// credits nothing.
-import { spawn } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
+// answers from the chain: settled once, credited and charged once.
 import { join } from 'node:path';
 import { Contract, JsonRpcProvider, Wallet, hexlify, randomBytes } from 'ethers';
-import { cliArgs } from '../../lib/cli-node.mjs';
-import { cliCommandEnv } from '../../lib/cli-run.mjs';
+import { cliArgs, cliNodeEnv, spawnCliNode, stopWithGrace, waitForCliReady } from '../../lib/cli-node.mjs';
 import { freePort } from '../../lib/env.mjs';
 
 export const meta = {
-  description: 'An agent pays a gateway key\'s x402 top-up from its own wallet; a seller settles it on-chain (transfer, then deposit sweep) with no facilitator. The agent pays exactly the amount, the key\'s credits grow by it less the relay fee, the seller earns the fee, an over-limit top-up is refused before anything moves, and a replay credits nothing.',
+  description: 'An agent pays a gateway key\'s x402 top-up from its own wallet; a seller settles it on-chain (transfer, then deposit sweep) with no facilitator. The agent pays exactly the amount, the key\'s credits grow by it less the relay fee, the seller earns the fee, an over-limit top-up is refused before anything moves, and a replay settles nothing twice.',
   targets: ['local'],
   covers: [
     'gateway x402 top-up settled by the network (apps/cli/src/gateway/topup-settlement.ts networkSettler)',
@@ -51,32 +48,18 @@ const encodeHeader = (value) => Buffer.from(JSON.stringify(value), 'utf8').toStr
 const decodeHeader = (value) => JSON.parse(Buffer.from(String(value), 'base64').toString('utf8'));
 
 async function startGateway(tb, port) {
-  const logPath = join(tb.manifest.dir, 'logs', 'gateway.log');
-  const log = createWriteStream(logPath, { flags: 'a' });
   const args = cliArgs(REPO, tb.manifest.buyerDir, ['gateway', 'start', '--no-buyer', '--buyer-port', String(tb.manifest.proxyPort), '--port', String(port), '--no-console']);
   args.splice(args.indexOf('--config') + 1, 1, tb.manifest.buyerConfig);
-  const child = spawn(process.execPath, args, { env: cliCommandEnv(process.env, tb.manifest.home, { ANTSEED_DEBUG: '1' }), stdio: ['ignore', 'pipe', 'pipe'] });
-  child.stdout.pipe(log);
-  child.stderr.pipe(log);
-  await tb.event('gateway-start', { port, logPath });
-  const deadline = Date.now() + GATEWAY_READY_MS;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null) throw new Error(`gateway exited with ${child.exitCode} before it was ready (see ${logPath})`);
-    const ready = await fetch(`http://127.0.0.1:${port}/v1/models`, { signal: AbortSignal.timeout(2_000) }).then((reply) => reply.status > 0, () => false);
-    if (ready) return { child, logPath };
-    await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+  const gateway = spawnCliNode({ who: 'gateway', args, env: cliNodeEnv(process.env, tb.manifest.home), logPath: join(tb.manifest.dir, 'logs', 'gateway.log') });
+  await tb.event('gateway-start', { port, logPath: gateway.logPath });
+  try {
+    await waitForCliReady(gateway, () => fetch(`http://127.0.0.1:${port}/v1/models`, { signal: AbortSignal.timeout(2_000) }).then((reply) => reply.status > 0, () => false), { timeoutMs: GATEWAY_READY_MS, intervalMs: 300 });
+  } catch (error) {
+    await stopWithGrace(gateway.child, { graceMs: 15_000 });
+    throw error;
   }
-  child.kill('SIGTERM');
-  throw new Error(`gateway did not listen on ${port} within ${GATEWAY_READY_MS} ms (see ${logPath})`);
-}
-
-async function stopGateway(gateway) {
-  if (!gateway || gateway.child.exitCode !== null) return;
-  const exited = new Promise((resolveExit) => gateway.child.once('exit', resolveExit));
-  gateway.child.kill('SIGTERM');
-  const timer = setTimeout(() => gateway.child.kill('SIGKILL'), 15_000);
-  await exited;
-  clearTimeout(timer);
+  gateway.stopCapture();
+  return gateway;
 }
 
 async function signPayment(agent, required, accepted) {
@@ -115,7 +98,8 @@ export async function run(tb) {
   const fee = await new Contract(tb.contracts.depositRelay, RELAY_ABI, provider).FEE();
 
   // The skill's key: its own buyer wallet, top-ups allowed.
-  const created = await tb.cli(['gateway', 'key', 'create', '--label', 'Agent', '--new-identity', 'agent', '--allow-topup', '--json'], { timeoutMs: 60_000 });
+  // It prints the key's secret: kept out of the run's recorded events.
+  const created = await tb.cli(['gateway', 'key', 'create', '--label', 'Agent', '--new-identity', 'agent', '--allow-topup', '--json'], { timeoutMs: 60_000, secret: true });
   tb.check('gateway key create --new-identity --allow-topup exits 0', created.code === 0 && created.json?.apiKey && created.json?.identityAddress, { code: created.code, stderr: created.stderr.slice(-600) });
   const apiKey = created.json.apiKey;
   const wallet = created.json.identityAddress;
@@ -150,7 +134,9 @@ export async function run(tb) {
     const latencyMs = Date.now() - started;
     const paidBody = await paid.json().catch(() => null);
     tb.metric('topupLatencyMs', latencyMs);
-    tb.check('the paid top-up answers 200 with the funding transaction, credits within seconds', paid.status === 200 && /^0x[0-9a-fA-F]{64}$/.test(paidBody?.data?.transaction ?? '') && paidBody.data.credits_available === 'within seconds', { status: paid.status, body: paidBody, latencyMs });
+    tb.check('the paid top-up answers 200 with the funding transaction, credits within seconds', paid.status === 200 && paidBody?.data?.status === 'settled' && /^0x[0-9a-fA-F]{64}$/.test(paidBody?.data?.transaction ?? '') && paidBody.data.credits_available === 'within seconds', { status: paid.status, body: paidBody, latencyMs });
+    const fundingTx = await provider.getTransactionReceipt(paidBody.data.transaction);
+    tb.check('the transaction the gateway names is a mined one that used the agent\'s authorization', fundingTx?.status === 1, { transaction: paidBody.data.transaction });
     tb.check('the agent\'s authorization is used on-chain when the gateway answers', await usdc.authorizationState(agent.address, payment.authorization.nonce), payment.authorization.nonce);
 
     const expectedCredits = before.credits + TOPUP_MICROS - fee;
@@ -176,13 +162,16 @@ export async function run(tb) {
     tb.check('the refused authorization was never used', !(await usdc.authorizationState(agent.address, overPayment.authorization.nonce)), overPayment.authorization.nonce);
     tb.check('the agent kept its USDC after the refusal', (await usdc.balanceOf(agent.address)) === after.agent, String(after.agent));
 
-    // 4. A replay of the settled payment credits nothing.
+    // 4. A replay of the settled payment answers from the chain: the same settlement, nothing moved again.
     const replay = await topup('3', payment.header);
     const replayBody = await replay.json().catch(() => null);
-    tb.check('a replayed payment is refused with payment_already_used', replay.status === 402 && /^payment_already_used/.test(replayBody?.error ?? ''), { status: replay.status, body: replayBody });
+    tb.check('a replayed payment answers 200 with the same transaction', replay.status === 200 && replayBody?.data?.transaction === paidBody.data.transaction, { status: replay.status, body: replayBody });
     tb.check('a replay credits nothing and charges nothing', (await deposits.getBuyerBalance(wallet)).available === after.credits && (await usdc.balanceOf(agent.address)) === after.agent, { credits: String(after.credits) });
+    const keyInfo = await fetch(`http://127.0.0.1:${gatewayPort}/v1/key`, { headers: { authorization: `Bearer ${apiKey}` } }).then((reply) => reply.json()).catch(() => null);
+    const toppedUp = (keyInfo?.data ?? keyInfo)?.usage?.topped_up_usd;
+    tb.check('the key counts the top-up once', toppedUp === '3.000000', { toppedUp });
   } finally {
-    await stopGateway(gateway);
+    if (gateway) await stopWithGrace(gateway.child, { graceMs: 15_000 });
     provider.destroy();
   }
 }

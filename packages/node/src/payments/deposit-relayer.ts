@@ -3,7 +3,7 @@ import type { Identity } from '../p2p/identity.js';
 import type { PeerId } from '../types/peer.js';
 import type { SweepRequestPayload, SweepReceiptPayload } from '../types/protocol.js';
 import type { SweepMux } from '../p2p/sweep-mux.js';
-import { DepositRelayClient, type SweepProfitEstimate } from './evm/deposit-relay-client.js';
+import { DepositRelayClient, type SweepParams, type SweepProfitEstimate } from './evm/deposit-relay-client.js';
 import { UsdcAuthorizationClient, type TransferAuthorizationParams } from './evm/usdc-authorization-client.js';
 import { RECEIVE_WITH_AUTHORIZATION_TYPES, makeUsdcDomain } from './evm/signatures.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
@@ -156,16 +156,8 @@ export class DepositRelayer {
     }
 
     this._rememberNonce(nonceKey);
-    if (funding) return this._relayFunded(peerId, payload, amount, funding, mux);
-
-    const params = {
-      from: payload.from,
-      amount,
-      validAfter: BigInt(payload.validAfter),
-      validBefore: BigInt(payload.validBefore),
-      nonce: payload.nonce,
-      sig3009: payload.sig3009,
-    };
+    const params = sweepParams(payload, amount);
+    if (funding) return this._relayFunded(peerId, payload, params, funding, mux);
 
     this._inFlight++;
     try {
@@ -229,10 +221,11 @@ export class DepositRelayer {
   private async _relayFunded(
     peerId: PeerId,
     payload: SweepRequestPayload,
-    amount: bigint,
+    params: SweepParams,
     funding: TransferAuthorizationParams,
     mux: SweepMux,
   ): Promise<SweepHandleResult> {
+    const { amount } = params;
     const nonceKey = payload.nonce.toLowerCase();
     const reject = (reason: string): SweepHandleResult => {
       this._seenNonces.delete(nonceKey);
@@ -272,14 +265,6 @@ export class DepositRelayer {
       fundingTxHash = await this._usdc.transfer(this._identity.wallet, funding, { maxFeePerGasWei: estimate.maxFeePerGasWei });
       this._sendReceipt(mux, payload, 'funded', { fundingTxHash });
 
-      const params = {
-        from: payload.from,
-        amount,
-        validAfter: BigInt(payload.validAfter),
-        validBefore: BigInt(payload.validBefore),
-        nonce: payload.nonce,
-        sig3009: payload.sig3009,
-      };
       const txHash = await this._client.sweep(this._identity.wallet, params, { maxFeePerGasWei: estimate.maxFeePerGasWei });
       debugLog(`[Relayer] Funded sweep confirmed for ${payload.from.slice(0, 10)}...: funding=${fundingTxHash} tx=${txHash} fee=${estimate.fee}`);
       this._sendReceipt(mux, payload, 'confirmed', { txHash, fundingTxHash });
@@ -366,6 +351,18 @@ export class DepositRelayer {
       debugLog(`[Relayer] Failed to send receipt: ${err instanceof Error ? err.message : err}`);
     }
   }
+}
+
+/** The relay's `sweepDeposit` arguments for a sweep of `amount`. */
+function sweepParams(payload: SweepRequestPayload, amount: bigint): SweepParams {
+  return {
+    from: payload.from,
+    amount,
+    validAfter: BigInt(payload.validAfter),
+    validBefore: BigInt(payload.validBefore),
+    nonce: payload.nonce,
+    sig3009: payload.sig3009,
+  };
 }
 
 /**

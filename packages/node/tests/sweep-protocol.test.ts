@@ -10,6 +10,7 @@ import {
   decodeSweepRequest,
   encodeSweepReceipt,
   decodeSweepReceipt,
+  MAX_FUNDING_SIGNATURE_BYTES,
 } from '../src/p2p/sweep-codec.js';
 import type { SweepRequestPayload, SweepReceiptPayload } from '../src/types/protocol.js';
 
@@ -137,9 +138,18 @@ describe('sweep codec', () => {
     const decode = (value: unknown) => decodeSweepRequest(encodeSweepRequest({ ...validRequest, funding: value } as SweepRequestPayload));
     expect(() => decode('x')).toThrow(/funding/);
     expect(() => decode({ ...funding, from: 'nope' })).toThrow(/from/);
-    expect(() => decode({ ...funding, signature: '0x' + '55'.repeat(64) })).toThrow(/signature/);
+    expect(() => decode({ ...funding, signature: '0x' })).toThrow(/signature/);
+    expect(() => decode({ ...funding, signature: '0x' + '55'.repeat(MAX_FUNDING_SIGNATURE_BYTES + 1) })).toThrow(/signature/);
     expect(() => decode({ ...funding, signature: '0x' + '5'.repeat(131) })).toThrow(/signature/);
     expect(() => decode({ ...funding, value: '1.5' })).toThrow(/value/);
+  });
+
+  it('keeps a smart account\'s funding signature of any length up to the maximum', () => {
+    const funding = { from: '0x' + '33'.repeat(20), value: '5000000', validAfter: 0, validBefore: 1, nonce: '0x' + '44'.repeat(32) };
+    for (const signature of ['0x' + '55'.repeat(20), '0x' + '55'.repeat(MAX_FUNDING_SIGNATURE_BYTES)]) {
+      const decoded = decodeSweepRequest(encodeSweepRequest({ ...validRequest, funding: { ...funding, signature } }));
+      expect(decoded.funding?.signature).toBe(signature);
+    }
   });
 
   it('rejects invalid receipt statuses', () => {

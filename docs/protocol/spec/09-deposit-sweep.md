@@ -142,7 +142,7 @@ same amount.
 | validAfter  | number | EIP-3009 window start, unix seconds (exclusive) |
 | validBefore | number | EIP-3009 window end, unix seconds (exclusive) |
 | nonce       | string | The payer's EIP-3009 nonce (bytes32 hex) |
-| signature   | string | 65-byte ECDSA, or up to 2 KiB a smart account approves (ERC-1271) |
+| signature   | string | 65-byte ECDSA, or 1 byte to 2 KiB that a smart account approves (ERC-1271) |
 
 The transfer's recipient is the sweep's `from`; it is not sent, because the signature fixes it.
 Whoever submits the transfer, a front-runner included, can only move the payer's USDC into the
@@ -162,11 +162,25 @@ after steps 1–3 above:
    `fundingTxHash`, then sends the sweep and reports `confirmed`.
 
 Each write, the transfer and the sweep, stays within the gas price at which the one `FEE` stops
-covering both: it is not sent when gas already costs more, and its speed-ups stop there.
+covering both: it is not sent when gas already costs more, nor when the base fee cannot be read to
+check, and its speed-ups stop there.
 
 A sweep that fails after the transfer mined is reported `rejected` with `fundingTxHash`. The USDC
-then waits in the buyer's wallet, where the buyer's next ordinary sweep moves it. The buyer treats
-the payer's consumed EIP-3009 nonce on-chain, not a receipt, as proof the payment landed.
+then waits in the buyer's wallet, where the buyer's next ordinary sweep moves it; a buyer whose
+automatic sweeps are off keeps watching its wallet after a funded sweep until then.
+
+A receipt is never proof the payment landed, and neither is the payer's consumed nonce alone (a
+cancelled authorization consumes it too). The buyer accepts a payment as landed only for a
+successful transaction in which USDC emitted `AuthorizationUsed(payer, nonce)` and
+`Transfer(payer, buyer, value)`. A relayer's `fundingTxHash` only says where to look first; without
+it, the buyer finds the transaction through USDC's `AuthorizationUsed` logs.
+
+Until some relayer reports `submitted`, nothing of a funded sweep can reach the chain, and a
+buyer whose offer no relayer took reports that nothing was charged. Once one has, the transfer can
+land until the payer's `validBefore`, even after the relayer reports `rejected`: the buyer reports
+the payment pending, not failed, and the same payment offered again is answered from the chain
+(landed, still pending, or, after `validBefore` with the nonce unused, never to land) instead of
+being offered again.
 
 So that the ordinary sweep can always take what a failed funded sweep leaves, a buyer offers a
 funded sweep only when `amount` covers `FEE` plus the deposits contract's minimum first deposit,

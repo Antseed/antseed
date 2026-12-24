@@ -87,7 +87,7 @@ describe('AntseedNode sweep broadcast capabilities', () => {
       funding: { from: '0x' + '33'.repeat(20), value: '5000000', validAfter: 0, validBefore: 2_000_000_000, nonce: '0x' + '44'.repeat(32), signature: '0x' + '55'.repeat(65) },
     };
 
-    expect(await node.dispatchSweepRequest(funded, { perPeerTimeoutMs: 50 })).toEqual({ offered: 1, accepted: true });
+    expect(await node.dispatchSweepRequest(funded, { perPeerTimeoutMs: 50 })).toEqual({ offered: 1, accepted: true, submitted: true });
     expect(offered).toEqual([fundedRelayer]);
     expect(node.broadcastSweepRequest(funded)).toBe(1);
     expect(offered).toEqual([fundedRelayer, fundedRelayer]);
@@ -160,7 +160,7 @@ describe('AntseedNode sequential sweep dispatch', () => {
     ]);
 
     const result = await node.dispatchSweepRequest(makePayload(), { perPeerTimeoutMs: 200, submitFailureGraceMs: 20 });
-    expect(result).toEqual({ offered: 1, accepted: true });
+    expect(result).toEqual({ offered: 1, accepted: true, submitted: true });
     expect(offers).toHaveLength(1);
     vi.restoreAllMocks();
   });
@@ -175,7 +175,7 @@ describe('AntseedNode sequential sweep dispatch', () => {
     ]);
 
     const result = await node.dispatchSweepRequest(makePayload(), { perPeerTimeoutMs: 200 });
-    expect(result).toEqual({ offered: 2, accepted: true });
+    expect(result).toEqual({ offered: 2, accepted: true, submitted: true });
     expect(offers).toEqual([a, b]);
     vi.restoreAllMocks();
   });
@@ -190,7 +190,7 @@ describe('AntseedNode sequential sweep dispatch', () => {
     ]);
 
     const result = await node.dispatchSweepRequest(makePayload(), { perPeerTimeoutMs: 50, submitFailureGraceMs: 20 });
-    expect(result).toEqual({ offered: 2, accepted: true });
+    expect(result).toEqual({ offered: 2, accepted: true, submitted: true });
     expect(offers).toEqual([a, b]);
     vi.restoreAllMocks();
   });
@@ -205,11 +205,11 @@ describe('AntseedNode sequential sweep dispatch', () => {
     ]);
 
     const first = makePayload();
-    expect(await node.dispatchSweepRequest(first, { perPeerTimeoutMs: 200, submitFailureGraceMs: 20 })).toEqual({ offered: 1, accepted: true });
+    expect(await node.dispatchSweepRequest(first, { perPeerTimeoutMs: 200, submitFailureGraceMs: 20 })).toEqual({ offered: 1, accepted: true, submitted: true });
     node.emit('sweep:receipt', { peerId: a, payload: { version: 1, authNonce: first.nonce, status: 'rejected', reason: 'submission failed' } });
 
     const second = { ...makePayload(), nonce: '0x' + 'bb'.repeat(32) };
-    expect(await node.dispatchSweepRequest(second, { perPeerTimeoutMs: 200, submitFailureGraceMs: 20 })).toEqual({ offered: 1, accepted: true });
+    expect(await node.dispatchSweepRequest(second, { perPeerTimeoutMs: 200, submitFailureGraceMs: 20 })).toEqual({ offered: 1, accepted: true, submitted: true });
     expect(offers).toEqual([a, b]);
     vi.restoreAllMocks();
   });
@@ -224,9 +224,9 @@ describe('AntseedNode sequential sweep dispatch', () => {
     ]);
 
     const opts = { perPeerTimeoutMs: 200, submitFailureGraceMs: 20 };
-    expect(await node.dispatchSweepRequest(makePayload(), opts)).toEqual({ offered: 2, accepted: true });
+    expect(await node.dispatchSweepRequest(makePayload(), opts)).toEqual({ offered: 2, accepted: true, submitted: true });
     // a failed after accepting, so the next sweep goes to b first.
-    expect(await node.dispatchSweepRequest({ ...makePayload(), nonce: '0x' + 'cc'.repeat(32) }, opts)).toEqual({ offered: 1, accepted: true });
+    expect(await node.dispatchSweepRequest({ ...makePayload(), nonce: '0x' + 'cc'.repeat(32) }, opts)).toEqual({ offered: 1, accepted: true, submitted: true });
     expect(offers).toEqual([a, b, b]);
     vi.restoreAllMocks();
   });
@@ -240,7 +240,7 @@ describe('AntseedNode sequential sweep dispatch', () => {
       { peerId: b, behavior: 'confirmed' },
     ]);
 
-    expect(await node.dispatchSweepRequest(makePayload(), { perPeerTimeoutMs: 200, submitFailureGraceMs: 500 })).toEqual({ offered: 2, accepted: true });
+    expect(await node.dispatchSweepRequest(makePayload(), { perPeerTimeoutMs: 200, submitFailureGraceMs: 500 })).toEqual({ offered: 2, accepted: true, submitted: true });
     expect(offers).toEqual([a, b]);
     vi.restoreAllMocks();
   });
@@ -253,7 +253,7 @@ describe('AntseedNode sequential sweep dispatch', () => {
       { peerId: b, behavior: 'submitted-then-failed' },
     ]);
 
-    expect(await node.dispatchSweepRequest(makePayload(), { perPeerTimeoutMs: 200, submitFailureGraceMs: 500 })).toEqual({ offered: 2, accepted: false });
+    expect(await node.dispatchSweepRequest(makePayload(), { perPeerTimeoutMs: 200, submitFailureGraceMs: 500 })).toEqual({ offered: 2, accepted: false, submitted: true });
   });
 
   it('reports no acceptance when every relayer declines', async () => {
@@ -265,7 +265,7 @@ describe('AntseedNode sequential sweep dispatch', () => {
     ]);
 
     const result = await node.dispatchSweepRequest(makePayload(), { perPeerTimeoutMs: 200 });
-    expect(result).toEqual({ offered: 2, accepted: false });
+    expect(result).toEqual({ offered: 2, accepted: false, submitted: false });
   });
 
   it('never offers to peers without the relay capability', async () => {
@@ -277,7 +277,7 @@ describe('AntseedNode sequential sweep dispatch', () => {
     ]);
 
     const result = await node.dispatchSweepRequest(makePayload(), { perPeerTimeoutMs: 200, submitFailureGraceMs: 20 });
-    expect(result).toEqual({ offered: 1, accepted: true });
+    expect(result).toEqual({ offered: 1, accepted: true, submitted: true });
     expect(offers).toEqual([b]);
   });
 
@@ -287,7 +287,7 @@ describe('AntseedNode sequential sweep dispatch', () => {
 
     const payload = { ...makePayload(), validBefore: Math.floor(Date.now() / 1000) + 5 };
     const result = await node.dispatchSweepRequest(payload, { perPeerTimeoutMs: 200 });
-    expect(result).toEqual({ offered: 0, accepted: false });
+    expect(result).toEqual({ offered: 0, accepted: false, submitted: false });
     expect(offers).toHaveLength(0);
   });
 });

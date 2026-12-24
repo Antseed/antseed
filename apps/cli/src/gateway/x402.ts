@@ -1,4 +1,5 @@
 import { Contract, TypedDataEncoder, getAddress, isError, isHexString, recoverAddress, type ContractRunner } from 'ethers'
+import { MAX_FUNDING_SIGNATURE_BYTES } from '@antseed/node'
 
 /**
  * x402 v2 over HTTP, `exact` scheme with EIP-3009 USDC transfers: the
@@ -157,6 +158,10 @@ export async function checkPaymentPayload(
   const authorization = payment.payload?.authorization
   const signature = payment.payload?.signature
   if (!authorization || typeof signature !== 'string') return 'invalid_payload'
+  // Bytes USDC can check: ECDSA, or a smart account's, up to the size a funded sweep carries.
+  if (!isHexString(signature, true) || signature.length < 4 || (signature.length - 2) / 2 > MAX_FUNDING_SIGNATURE_BYTES) {
+    return 'invalid_exact_evm_payload_signature'
+  }
   if (!sameAddress(authorization.to, required.payTo)) return 'invalid_exact_evm_payload_recipient_mismatch'
   if (authorization.value !== required.amount) return 'invalid_exact_evm_payload_authorization_value_mismatch'
   if (!/^\d+$/.test(String(authorization.validAfter)) || !/^\d+$/.test(String(authorization.validBefore))) {
@@ -176,7 +181,7 @@ export async function checkPaymentPayload(
     return 'invalid_exact_evm_payload_signature'
   }
   if (recoversTo(digest, signature, authorization.from)) return null
-  if (!checkContractSignature || !isHexString(signature, true)) return 'invalid_exact_evm_payload_signature'
+  if (!checkContractSignature) return 'invalid_exact_evm_payload_signature'
   return await checkContractSignature(authorization.from, digest, signature) ? null : 'invalid_exact_evm_payload_signature'
 }
 

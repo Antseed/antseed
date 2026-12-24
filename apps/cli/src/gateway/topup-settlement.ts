@@ -1,3 +1,4 @@
+import type { FundedTopupAnswer, FundedTopupErrorCode } from '../proxy/deposit-watcher.js'
 import { buyerFetch } from './buyer-control.js'
 import { formatUsdc } from './money.js'
 import type { PaymentPayload, PaymentRequirements, SettlementResponse, X402Facilitator } from './x402.js'
@@ -7,6 +8,13 @@ export interface TopupSettlement {
   response: SettlementResponse
   /** Shown as `credits_available`. */
   creditsAvailable: string
+  /**
+   * Not settled yet, and not failed: the transfer is on its way and can land until `validBefore`
+   * (unix seconds). Settling the same payment again answers how it went.
+   */
+  pending?: { validBefore: number }
+  /** A failure that settling the same payment again cannot change: it never landed and never will. */
+  final?: boolean
 }
 
 /**
@@ -42,14 +50,6 @@ export function facilitatorSettler(facilitator: X402Facilitator, log: (message: 
 /** A funded sweep can wait for a sweep in flight, then for the transfer to land. */
 const NETWORK_SETTLE_TIMEOUT_MS = 120_000
 
-interface FundedSweepAnswer {
-  ok?: boolean
-  fundingTxHash?: string | null
-  code?: string
-  error?: string
-  maxBaseUnits?: string
-}
-
 /**
  * Settlement by the Antseed network, with no facilitator: the gateway hands
  * the payment to its buyer (`POST /_antseed/deposits/funded`), which offers
@@ -61,7 +61,7 @@ export function networkSettler(options: { buyerPort: number; secret: string; tim
   return async (payment, requirements, buyerIdentity) => {
     const creditsAvailable = 'within seconds'
     const authorization = payment.payload.authorization
-    let answer: FundedSweepAnswer
+    let answer: FundedTopupAnswer
     try {
       const response = await buyerFetch(
         { buyerPort: options.buyerPort, secret: options.secret, timeoutMs: options.timeoutMs ?? NETWORK_SETTLE_TIMEOUT_MS },
@@ -81,35 +81,126 @@ export function networkSettler(options: { buyerPort: number; secret: string; tim
           },
         },
       )
-      answer = await response.json().catch(() => ({})) as FundedSweepAnswer
+      answer = await response.json().catch(() => ({})) as FundedTopupAnswer
     } catch {
       return { response: failure(payment, requirements, 'settlement_unavailable'), creditsAvailable }
     }
-    if (answer.ok) {
+    if (answer.ok && answer.fundingTxHash) {
       return {
-        response: { success: true, transaction: answer.fundingTxHash ?? '', network: requirements.network, payer: authorization.from },
+        response: { success: true, transaction: answer.fundingTxHash, network: requirements.network, payer: authorization.from },
         creditsAvailable,
       }
     }
-    return { response: failure(payment, requirements, networkErrorReason(answer)), creditsAvailable }
+    const settlement: TopupSettlement = { response: failure(payment, requirements, networkErrorReason(answer)), creditsAvailable }
+    if (answer.code === 'pending') settlement.pending = { validBefore: answer.validBefore ?? Number(authorization.validBefore) }
+    if (answer.code === 'not-settled') settlement.final = true
+    return settlement
   }
 }
 
-/** The 402's error for a refused funded sweep; a credit limit names the most the wallet takes now. */
-function networkErrorReason(answer: FundedSweepAnswer): string {
-  switch (answer.code) {
-    case 'credit-limit': {
-      const max = answer.maxBaseUnits && /^\d+$/.test(answer.maxBaseUnits) ? Number(answer.maxBaseUnits) : 0
-      return max > 0 && Number.isSafeInteger(max)
-        ? `credit_limit_exceeded: this key's wallet can take at most ${formatUsdc(max)} right now`
-        : 'credit_limit_exceeded: this key\'s wallet is at its credit limit; spend some credits first'
-    }
-    case 'below-minimum': return 'amount_below_minimum'
-    case 'busy': return 'settlement_busy: try again in a minute'
-    case 'expiring': return 'invalid_exact_evm_payload_authorization_valid_before'
-    case 'no-relayer': return 'settlement_unavailable: no peer that settles top-ups is reachable; try again later'
-    case 'not-settled': return 'settlement_failed: no peer settled the payment; try again'
-    case 'used': return 'payment_already_used: sign a new payment'
-    default: return 'settlement_failed'
+/** The 402's error for each refusal of a funded top-up by the buyer. */
+const NETWORK_ERROR_REASONS: Record<FundedTopupErrorCode, string> = {
+  'credit-limit': 'credit_limit_exceeded: this key\'s wallet is at its credit limit; spend some credits first',
+  'below-minimum': 'amount_below_minimum',
+  busy: 'settlement_busy: try again in a minute',
+  expiring: 'invalid_exact_evm_payload_authorization_valid_before',
+  'no-relayer': 'settlement_unavailable: no peer that settles top-ups is reachable; try again later',
+  'not-settled': 'settlement_failed: the payment did not land and nothing was charged; sign a new one',
+  pending: 'settlement_pending: the payment is on its way; send this same payment again to check, and sign no new one',
+  used: 'payment_already_used: sign a new payment',
+}
+
+/** The 402's error for a refused funded top-up; a credit limit names the most the wallet takes now. */
+function networkErrorReason(answer: FundedTopupAnswer): string {
+  if (answer.code === 'credit-limit') {
+    const max = answer.maxBaseUnits && /^\d+$/.test(answer.maxBaseUnits) ? Number(answer.maxBaseUnits) : 0
+    if (max > 0 && Number.isSafeInteger(max)) return `credit_limit_exceeded: this key's wallet can take at most ${formatUsdc(max)} right now`
   }
+  return (answer.code && NETWORK_ERROR_REASONS[answer.code]) ?? 'settlement_failed'
+}
+
+/** A top-up the gateway answered as pending: what to record once it lands. */
+export interface PendingTopup {
+  keyId: string
+  buyerIdentity: string
+  amountUsdc: number
+  payment: PaymentPayload
+  requirements: PaymentRequirements
+  /** When to stop asking (ms): an hour past the payment's expiry, for a buyer that cannot answer. */
+  giveUpAt: number
+}
+
+/** How often pending top-ups are settled again. */
+const PENDING_TOPUP_RECHECK_MS = 15_000
+const PENDING_TOPUP_GRACE_MS = 60 * 60_000
+
+/**
+ * Top-ups answered as pending, settled again until they land (then `onSettled` records them), turn
+ * out never to land, or give up an hour past their expiry. Kept in memory: after a restart, the
+ * payer's own retry of the same payment answers from the chain.
+ */
+export class PendingTopups {
+  private readonly _entries = new Map<string, PendingTopup>()
+  private _timer: ReturnType<typeof setInterval> | null = null
+  private _checking = false
+
+  constructor(
+    private readonly _settle: TopupSettler,
+    private readonly _onSettled: (topup: PendingTopup, settlement: TopupSettlement) => void,
+    private readonly _recheckMs = PENDING_TOPUP_RECHECK_MS,
+  ) {}
+
+  get size(): number {
+    return this._entries.size
+  }
+
+  add(topup: Omit<PendingTopup, 'giveUpAt'>, validBefore: number): void {
+    this._entries.set(pendingKey(topup.payment), { ...topup, giveUpAt: validBefore * 1000 + PENDING_TOPUP_GRACE_MS })
+    this._timer ??= setInterval(() => { void this.recheckAll() }, this._recheckMs)
+    this._timer.unref?.()
+  }
+
+  /** The pending top-up this exact payment (same nonce and signature) started, for the same key. */
+  match(payment: PaymentPayload, keyId: string): PendingTopup | null {
+    const entry = this._entries.get(pendingKey(payment))
+    return entry && entry.keyId === keyId && entry.payment.payload.signature === payment.payload.signature ? entry : null
+  }
+
+  /** Settle one pending top-up again; records it when it landed and forgets it once that can no longer change. */
+  async recheck(topup: PendingTopup): Promise<TopupSettlement> {
+    const settlement = await this._settle(topup.payment, topup.requirements, topup.buyerIdentity)
+    const key = pendingKey(topup.payment)
+    if (settlement.response.success) {
+      this._entries.delete(key)
+      this._onSettled(topup, settlement)
+    } else if (settlement.final || (!settlement.pending && Date.now() >= topup.giveUpAt)) {
+      this._entries.delete(key)
+    }
+    this._stopWhenEmpty()
+    return settlement
+  }
+
+  async recheckAll(): Promise<void> {
+    if (this._checking) return
+    this._checking = true
+    try {
+      for (const topup of [...this._entries.values()]) await this.recheck(topup).catch(() => undefined)
+    } finally {
+      this._checking = false
+    }
+  }
+
+  stop(): void {
+    if (this._timer) clearInterval(this._timer)
+    this._timer = null
+  }
+
+  private _stopWhenEmpty(): void {
+    if (this._entries.size === 0) this.stop()
+  }
+}
+
+function pendingKey(payment: PaymentPayload): string {
+  const { from, nonce } = payment.payload.authorization
+  return `${payment.accepted.network}:${from.toLowerCase()}:${nonce.toLowerCase()}`
 }

@@ -170,7 +170,7 @@ import { ConversationStore, conversationId, removeLegacyConversationFiles, type 
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
-import { DEPOSIT_WATCH_ACTIVE_TTL_MS, FundedTopupError, parseFundedTopup, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher, type FundedTopup } from './deposit-watcher.js'
+import { DEPOSIT_WATCH_ACTIVE_TTL_MS, FundedTopupError, parseFundedTopup, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher, type FundedTopup, type FundedTopupAnswer } from './deposit-watcher.js'
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
   recordPeerFailureEntry,
@@ -4390,15 +4390,17 @@ export class BuyerProxy {
       }
       try {
         const { fundingTxHash } = await watcher.fundedSweep(funding)
-        sendJson(res, 200, { ok: true, address: watcher.address, fundingTxHash })
+        sendJson(res, 200, { ok: true, address: watcher.address, fundingTxHash } satisfies FundedTopupAnswer & { address: string })
       } catch (err) {
         if (err instanceof FundedTopupError) {
+          const { maxBaseUnits, validBefore } = err.details
           sendJson(res, 409, {
             ok: false,
             code: err.code,
             error: err.message,
-            ...(err.maxBaseUnits !== undefined ? { maxBaseUnits: err.maxBaseUnits.toString() } : {}),
-          })
+            ...(maxBaseUnits !== undefined ? { maxBaseUnits: maxBaseUnits.toString() } : {}),
+            ...(validBefore !== undefined ? { validBefore } : {}),
+          } satisfies FundedTopupAnswer)
           return
         }
         sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) })

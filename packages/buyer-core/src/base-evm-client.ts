@@ -289,6 +289,15 @@ export class FeeLimitExceededError extends Error {
   }
 }
 
+/** A write with a fee limit refused before it was sent: the base fee could not be read to check it. */
+export class FeeUnknownError extends Error {
+  readonly code = 'FEE_UNKNOWN';
+  constructor(readonly maxFeePerGasWei: bigint) {
+    super(`cannot read the base fee to keep this write within ${maxFeePerGasWei} wei per gas`);
+    this.name = 'FeeUnknownError';
+  }
+}
+
 export const ERC20_ABI = [
   'function approve(address spender, uint256 amount) external returns (bool)',
   'function balanceOf(address owner) external view returns (uint256)',
@@ -546,20 +555,30 @@ export abstract class BaseEvmClient {
    * eth_maxPriorityFeePerGas read into a 1 gwei tip, 100-1000x a normal Base tip, without any error.
    * Here the tip is read directly and a failure falls back to DEFAULT_PRIORITY_FEE_WEI instead. If the
    * base fee cannot be read, or the chain has none, the signer prices the transaction as before.
+   *
+   * With `maxFeePerGasWei` the fees stay within it: the max fee is capped there, and a write whose
+   * base fee plus tip already costs more is refused ({@link FeeLimitExceededError}), as is one whose
+   * base fee cannot be read to check ({@link FeeUnknownError}).
    */
-  protected async _feeFields(): Promise<Pick<TransactionRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>> {
+  protected async _feeFields(maxFeePerGasWei: bigint | null = null): Promise<Pick<TransactionRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>> {
     let baseFee: bigint | null | undefined;
     try {
       baseFee = (await this._provider.getBlock('latest'))?.baseFeePerGas;
     } catch {
+      baseFee = null;
+    }
+    if (baseFee == null) {
+      if (maxFeePerGasWei !== null) throw new FeeUnknownError(maxFeePerGasWei);
       return {};
     }
-    if (baseFee == null) return {};
     const [suggested, recent] = await Promise.all([this._readPriorityFee(), this._readRecentTip()]);
     // The RPC's suggestion can trail what blocks include (0.001 gwei while blocks take 0.02), and a tx
     // below that waits unmined; a delegated (EIP-7702) account then cannot send anything else.
     const tip = max(suggested ?? DEFAULT_PRIORITY_FEE_WEI, min(recent ?? 0n, MAX_RECENT_TIP_WEI));
-    return { maxPriorityFeePerGas: tip, maxFeePerGas: baseFee * 2n + tip };
+    const maxFee = baseFee * 2n + tip;
+    if (maxFeePerGasWei === null) return { maxPriorityFeePerGas: tip, maxFeePerGas: maxFee };
+    if (baseFee + tip > maxFeePerGasWei) throw new FeeLimitExceededError(baseFee + tip, maxFeePerGasWei);
+    return { maxPriorityFeePerGas: tip, maxFeePerGas: min(maxFee, maxFeePerGasWei) };
   }
 
   /** Median over recent blocks of their RECENT_TIP_PERCENTILE tip (eth_feeHistory), or null when no RPC answers. */
@@ -596,8 +615,7 @@ export abstract class BaseEvmClient {
 
   /**
    * Apply the gas buffer and fees, and broadcast on the signer's next nonce. With
-   * `maxFeePerGasWei`, the first send stays within it as its speed-ups do: its max fee is capped,
-   * and it is not sent at all when the base fee and tip already cost more ({@link FeeLimitExceededError}).
+   * `maxFeePerGasWei`, the first send stays within it as its speed-ups do (see {@link _feeFields}).
    */
   private async _sendBuffered(
     connected: AbstractSigner,
@@ -611,16 +629,7 @@ export abstract class BaseEvmClient {
       const estimated = await connected.estimateGas(populated);
       populated.gasLimit = bufferedGasLimit(estimated);
       if (populated.maxFeePerGas == null && populated.gasPrice == null) {
-        const fees = await this._feeFields();
-        if (maxFeePerGasWei !== null && fees.maxFeePerGas != null && fees.maxPriorityFeePerGas != null) {
-          const maxFee = getBigInt(fees.maxFeePerGas);
-          const tip = getBigInt(fees.maxPriorityFeePerGas);
-          // _feeFields prices the max fee at twice the base fee plus the tip.
-          const expected = (maxFee - tip) / 2n + tip;
-          if (expected > maxFeePerGasWei) throw new FeeLimitExceededError(expected, maxFeePerGasWei);
-          fees.maxFeePerGas = min(maxFee, maxFeePerGasWei);
-        }
-        Object.assign(populated, fees);
+        Object.assign(populated, await this._feeFields(maxFeePerGasWei));
       }
       return connected.sendTransaction(populated);
     }, owner);

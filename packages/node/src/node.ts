@@ -3310,11 +3310,13 @@ export class AntseedNode extends EventEmitter {
    * failed loses its turn and is offered sweeps last for a while. Progress still arrives as 'sweep:receipt'
    * events, and the wire protocol is unchanged — relayers need no upgrade.
    * A sweep with `funding` goes only to relayers that advertise funded sweeps.
+   * `submitted` says whether any relayer reported it was sending: until one has, nothing of the
+   * sweep (or its funding) can be on its way to the chain.
    */
   async dispatchSweepRequest(
     payload: SweepRequestPayload,
     opts?: { perPeerTimeoutMs?: number; submitFailureGraceMs?: number },
-  ): Promise<{ offered: number; accepted: boolean }> {
+  ): Promise<{ offered: number; accepted: boolean; submitted: boolean }> {
     if (!this._connectionManager) {
       throw new Error('Node not started');
     }
@@ -3359,7 +3361,7 @@ export class AntseedNode extends EventEmitter {
       }
       offered++;
       const receipt = await this._waitForSweepReceipt(peerId, wantNonce, perPeerTimeoutMs);
-      if (receipt?.status === 'confirmed') return { offered, accepted: true };
+      if (receipt?.status === 'confirmed') return { offered, accepted: true, submitted: true };
       if (receipt?.status === 'submitted') {
         // A relayer says 'submitted' before it sends the sweep, so one that then cannot send it
         // (a wallet without the ETH for gas, an RPC refusing the tx) reports 'rejected' moments
@@ -3367,20 +3369,21 @@ export class AntseedNode extends EventEmitter {
         // next retry while every round stops at the same kind of relayer.
         const failed = outcomes.failed(peerId)
           || (await this._waitForSweepReceipt(peerId, wantNonce, submitFailureGraceMs))?.status === 'rejected';
-        if (!failed) return { offered, accepted: true };
+        if (!failed) return { offered, accepted: true, submitted: true };
       }
       // 'rejected' or silence — pass the opportunity to the next relayer.
     }
     outcomes.stop();
-    return { offered, accepted: false };
+    return { offered, accepted: false, submitted: outcomes.submitted() };
   }
 
   /**
    * Until stopped or SWEEP_OUTCOME_WATCH_MS pass, remember any relayer that accepts `authNonce`
    * ('submitted') and then reports it could not submit it, so later sweeps go to it last.
-   * `failed(peerId)` says whether that relayer has done so for this sweep.
+   * `failed(peerId)` says whether that relayer has done so for this sweep; `submitted()` whether
+   * any relayer accepted it.
    */
-  private _watchSweepOutcomes(authNonce: string): { stop: () => void; failed: (peerId: string) => boolean } {
+  private _watchSweepOutcomes(authNonce: string): { stop: () => void; failed: (peerId: string) => boolean; submitted: () => boolean } {
     const accepted = new Set<string>();
     const failed = new Set<string>();
     const listener = (event: { peerId: string; payload: SweepReceiptPayload }): void => {
@@ -3398,7 +3401,7 @@ export class AntseedNode extends EventEmitter {
       this.off('sweep:receipt', listener);
     };
     this.on('sweep:receipt', listener);
-    return { stop: cleanup, failed: (peerId) => failed.has(peerId) };
+    return { stop: cleanup, failed: (peerId) => failed.has(peerId), submitted: () => accepted.size > 0 };
   }
 
   /** Resolve with the first 'sweep:receipt' from `peerId` for `authNonce`

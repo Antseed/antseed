@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Interface, JsonRpcProvider, makeError, NonceManager, type AbstractSigner, type InterfaceAbi, type TransactionReceipt, type TransactionRequest, type TransactionResponse } from 'ethers';
-import { BaseEvmClient, FeeLimitExceededError, ReceiptWaitTimeoutError, type BaseEvmClientOptions } from '../src/payments/evm/base-evm-client.js';
+import { BaseEvmClient, FeeLimitExceededError, FeeUnknownError, ReceiptWaitTimeoutError, type BaseEvmClientOptions } from '../src/payments/evm/base-evm-client.js';
 
 class TestEvmClient extends BaseEvmClient {
   constructor(options?: BaseEvmClientOptions) {
@@ -258,6 +258,14 @@ describe('BaseEvmClient speed-ups within a fee limit', () => {
     const client = pricedClient();
     const sent: TransactionRequest[] = [];
     await expect(execWithin(client, sent, 5_000_000n)).rejects.toBeInstanceOf(FeeLimitExceededError);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('sends nothing within a fee limit when the base fee cannot be read to check it', async () => {
+    const client = pricedClient();
+    vi.spyOn(client.provider as JsonRpcProvider, 'getBlock').mockRejectedValue(new Error('rpc down'));
+    const sent: TransactionRequest[] = [];
+    await expect(execWithin(client, sent, 8_000_000n)).rejects.toBeInstanceOf(FeeUnknownError);
     expect(sent).toHaveLength(0);
   });
 });
