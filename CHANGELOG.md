@@ -9,7 +9,6 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - Funded deposit sweeps: a sweep request can carry a third party's signed USDC transfer into the buyer's wallet, which a relaying seller submits before the sweep, for the same relay fee. Sellers that relay them announce `payments.relays-funded-sweeps.v1`.
-- Node and CLI seller: `seller.meteringRetentionDays` keeps metering records (requests, receipts and sessions in `metering.db`, each naming the buyer) only this many days. Finished sessions older than that are deleted whole, in the background shortly after start and once a day. A session the seller is serving, those of a buyer whose payment channel is not known to have ended (a channel whose close attempts ran out counts until a settlement is recorded), and those from before the local payment channel store are kept whatever their age. `antseed seller start` warns when records are left for a reason the seller should know: that store cannot be opened or is newer than they are, or a run failed. The all-time totals of `antseed metrics serve` keep counting deleted records; the seller dashboard's daily usage does not. Unset, nothing changes: records are kept as before. Set it with `antseed config seller set meteringRetentionDays 30`.
 
 ### Changed
 
@@ -22,6 +21,36 @@ This project uses selective package publishing. Each release entry lists the pub
 - Sellers relaying deposit sweeps (`@antseed/node`, through `@antseed/buyer-core`): a sweep is not sent when gas already costs more than the relay fee covers, and its max fee is capped there. Before, only its speed-ups were held to that limit.
 - `antseed buyer deposit` prints its QR code as plain Unicode blocks, without terminal color codes, when its output is not a terminal, so an agent can paste it into a chat and a phone wallet still scans it.
 - The setup skill's network summary (Step 5) read the model list wrongly and failed, and its free-model check skipped free sellers that have no trust score yet.
+
+## 2026-12-24 — CLI 0.1.288, Node 0.2.210
+
+### Packages
+
+- `@antseed/cli@0.1.288`
+- `@antseed/node@0.2.210`
+- `@antseed/protocol@0.1.28`
+- `@antseed/api-adapter@0.1.80`
+- `@antseed/buyer-core@0.1.71`
+- `@antseed/connected-apps@0.1.22`
+- `@antseed/web-sdk@0.1.65`
+- `@antseed/payments@0.1.137`
+- `@antseed/ants@0.1.96`
+- `@antseed/gateway-console@0.1.46`
+- `@antseed/provider-alibaba-video@0.1.29`
+- `@antseed/provider-colony-pool@0.1.7`
+- `@antseed/provider-fal-image@0.1.25`
+- `@antseed/provider-fal-video@0.1.41`
+- `@antseed/provider-runware-image@0.1.11`
+- `@antseed/provider-runware-video@0.1.10`
+- `@antseed/provider-venice-video@0.1.42`
+
+### Added
+
+- Node and CLI seller: `seller.meteringRetentionDays` keeps metering records (requests, receipts and sessions in `metering.db`, each naming the buyer) only this many days. Finished sessions older than that are deleted whole, in the background shortly after start and once a day. A session the seller is serving, those of a buyer whose payment channel is not known to have ended (a channel whose close attempts ran out counts until a settlement is recorded), and those from before the local payment channel store are kept whatever their age. `antseed seller start` warns when records are left for a reason the seller should know: that store cannot be opened or is newer than they are, or a run failed. The all-time totals of `antseed metrics serve` keep counting deleted records; the seller dashboard's daily usage does not. Unset, nothing changes: records are kept as before. Set it with `antseed config seller set meteringRetentionDays 30`.
+
+### Fixed
+
+- Node seller: the seller no longer sends an on-chain transaction when a buyer asks to open a free usage channel. Instead, it opens the channel on-chain just before writing the first buyer-signed usage record on-chain. Opening a channel uses no free-tier quota, so a stream of open requests from new keys made the seller pay gas for each, with or without free services. Signed usage left unrecorded when a buyer disconnects keeps retrying until the channel expires.
 - Gateway console sign-up: a sign-up started from an invite link can only finish with that invite. Once the link is used, replaced or cancelled, a sign-up already under way from it is refused and adds no sign-in method. Single sign-on uses up its sign-up ticket in the same step that activates the member. A member an admin enabled before upgrading to CLI 0.1.287 now counts as joined (a new migration), so they can be enabled again instead of being treated as an invitee.
 - Node: the `deposit` field of a seller's NeedAuth now always carries the channel's reserve ceiling, as its name says. Five of the six places that send a NeedAuth put the buyer's accepted amount there, which `currentAcceptedCumulative` already carries. Antseed buyers do not read the field.
 - Desktop: a Telegram reply whose code block runs past one message keeps its formatting. The rest of the block was sent as plain text without its first line's indentation, and the text after it as code; each message now shows its part of the block as code. A split also no longer cuts an emoji in half.
