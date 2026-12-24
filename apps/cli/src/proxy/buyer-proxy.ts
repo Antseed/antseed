@@ -134,11 +134,11 @@ import {
   findFailingServiceOffers,
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
+  hasToolResultImage,
   isOfferFreeByPrice,
   isRequestedServiceMatch,
   narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
-  requestHasToolResultImage,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
   routeSupportsToolResultImages,
@@ -571,8 +571,11 @@ function conversationKeySource(
  * Size of a request, for weighing a seller's price against its speed: input
  * from the body size (~4 bytes a token), output from the requested cap.
  */
-function requestShape(request: SerializedHttpRequest): RouteRequestShape {
-  const fields = extractRequestBodyFields(request.headers, request.body)
+function requestShape(
+  request: SerializedHttpRequest,
+  parsedFields?: Record<string, unknown> | null,
+): RouteRequestShape {
+  const fields = parsedFields === undefined ? extractRequestBodyFields(request.headers, request.body) : parsedFields
   const cap = [fields?.['max_tokens'], fields?.['max_completion_tokens'], fields?.['max_output_tokens']]
     .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
   return {
@@ -2151,6 +2154,8 @@ export class BuyerProxy {
     explicitProvider: string | null
     requiredParameters: readonly string[]
     preferToolResultImages?: boolean
+    /** Keep the conversation's owning seller first when a request depends on upstream response state (e.g. `previous_response_id`). */
+    preservePreferredPeer?: boolean
     requestPolicy: RoutingPolicy | null
     preferredPeerId: string | null
     /** Route preview: no random spreading or probing, so it shows the expected order. */
@@ -2160,7 +2165,18 @@ export class BuyerProxy {
     /** The buyer's open-channel sellers, when the caller plans many models and read them once. */
     openChannels?: () => Set<string> | null
   }) {
-    const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters, preferToolResultImages = false } = input
+    const {
+      modelPeers,
+      modelPlans,
+      request,
+      shape,
+      requestProtocol,
+      requestedService,
+      explicitProvider,
+      requiredParameters,
+      preferToolResultImages = false,
+      preservePreferredPeer = false,
+    } = input
     const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
     const requestPolicy = input.requestPolicy
     // Under a gateway policy the buyer's config is the top level of the
@@ -2184,14 +2200,12 @@ export class BuyerProxy {
       }
       return cached
     }
-    for (const peer of modelPeers) {
-      const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, preferToolResultImages })
-      if (!plan?.serviceId) continue
+    const includeFreeOnlyPricing = requestPolicy !== null && isFreeOnlyPolicy(requestPolicy)
+    const evaluatePlan = (peer: PeerInfo, plan: PeerProtocolRoutePlan) => {
+      if (!plan.serviceId) return null
       const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
-      if (!offer) continue
+      if (!offer) return null
       const verdict: ModelRouteVerdict = { peer, serviceId: plan.serviceId, offer, eligible: false, rank: null, reasons: [] }
-      verdicts.set(peer.peerId, verdict)
       const missingRequired = findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters)
       if (missingRequired.length > 0) {
         log(
@@ -2199,40 +2213,87 @@ export class BuyerProxy {
           + `missing required parameter(s): ${missingRequired.join(', ')}`,
         )
         verdict.reasons.push(`missing required parameter(s): ${missingRequired.join(', ')}`)
-        continue
+        return { verdict, candidate: null }
       }
       if (voice !== undefined && speechVoiceProblem(offer.capabilities?.speech, voice)) {
         log(`Voice filter: peer ${peer.peerId.slice(0, 12)}... service="${plan.serviceId}" does not offer the requested voice`)
         verdict.reasons.push(UNSUPPORTED_VOICE_REASON)
-        continue
+        return { verdict, candidate: null }
       }
       const requestForPolicy = routedRequestFor(plan.serviceId)
       // Price policy against the provider this route sends through, not the router's own pick.
       const policyRequest = withProviderHeader(requestForPolicy, plan.provider)
       if (!peerAllowedByPolicy(policyRouter, policyRequest, peer)) {
         verdict.reasons.push(buyerConfigReason(policyRouter?.explainPolicyRejection?.(policyRequest, peer) ?? 'outside buyer pricing/reputation limits'))
-        continue
+        return { verdict, candidate: null }
       }
+      const targetProtocol = plan.selection?.targetProtocol ?? requestProtocol
       const nativeBillingReason = freeOnlyPlan
         ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
         : null
-      const targetProtocol = plan.selection?.targetProtocol ?? requestProtocol
-      routeCandidates.push({
-        offer,
-        peer,
-        peerId: peer.peerId,
-        serviceId: plan.serviceId,
-        targetProtocol,
-        supportsToolResultImages: !preferToolResultImages || routeSupportsToolResultImages(plan.inputs, targetProtocol),
-        nativeBillingReason,
-        reputation: normalizedModelReputationScore(peer) ?? -1,
-        hasCachedInputPricing: offer.cachedInputUsdPerMillion !== undefined,
-        hasDiffVerdict: hasLiveDiffVerdict(peer, plan.serviceId, this._now()),
-        inputUsdPerMillion: offer.inputUsdPerMillion ?? null,
-        outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
-        minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
-        speechUsdPerCharacter: speechOfferUsdPerCharacter(offer),
-      })
+      return {
+        verdict,
+        candidate: {
+          offer,
+          peer,
+          peerId: peer.peerId,
+          serviceId: plan.serviceId,
+          targetProtocol,
+          supportsToolResultImages: !preferToolResultImages || routeSupportsToolResultImages(plan.inputs, targetProtocol),
+          nativeBillingReason,
+          reputation: normalizedModelReputationScore(peer) ?? -1,
+          hasCachedInputPricing: offer.cachedInputUsdPerMillion !== undefined,
+          hasDiffVerdict: hasLiveDiffVerdict(peer, plan.serviceId, this._now()),
+          inputUsdPerMillion: offer.inputUsdPerMillion ?? null,
+          outputUsdPerMillion: offer.outputUsdPerMillion ?? null,
+          minImageUsdPerImage: offer.minImageUsdPerImage ?? null,
+          speechUsdPerCharacter: speechOfferUsdPerCharacter(offer),
+        },
+      }
+    }
+    const passesRequestPolicy = (candidate: NonNullable<NonNullable<ReturnType<typeof evaluatePlan>>['candidate']>): boolean => {
+      if (!requestPolicy || !effectivePolicy) return true
+      const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })
+      if (policyExclusionReasons(requestPolicy, facts).length > 0) return false
+      if (includeFreeOnlyPricing && candidate.nativeBillingReason) return false
+      return true
+    }
+    for (const peer of modelPeers) {
+      const primaryPlan = modelPlans.get(peer.peerId)
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, preferToolResultImages })
+      if (!primaryPlan?.serviceId) continue
+      let chosenPlan = primaryPlan
+      let evaluated = evaluatePlan(peer, primaryPlan)
+      if (!evaluated) continue
+      // Soft image preference must never hide an eligible text-only / ordinary
+      // offer on the same seller when the preferred image offer fails hard
+      // buyer or gateway eligibility checks (for example a price cap).
+      if (preferToolResultImages && (!evaluated.candidate || !passesRequestPolicy(evaluated.candidate))) {
+        const fallbackPlan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, {
+          voice,
+          preferFreeRoutes: freeOnlyPlan,
+          requiredParameters,
+          preferToolResultImages: false,
+        })
+        if (
+          fallbackPlan?.serviceId
+          && (
+            fallbackPlan.provider !== primaryPlan.provider
+            || fallbackPlan.serviceId !== primaryPlan.serviceId
+            || fallbackPlan.selection?.targetProtocol !== primaryPlan.selection?.targetProtocol
+          )
+        ) {
+          const fallbackEvaluated = evaluatePlan(peer, fallbackPlan)
+          if (fallbackEvaluated?.candidate && passesRequestPolicy(fallbackEvaluated.candidate)) {
+            chosenPlan = fallbackPlan
+            evaluated = fallbackEvaluated
+          }
+        }
+      }
+      verdicts.set(peer.peerId, evaluated.verdict)
+      if (!evaluated.candidate) continue
+      modelPlans.set(peer.peerId, chosenPlan)
+      routeCandidates.push(evaluated.candidate)
     }
     const now = this._now()
     const preferCachedPricing = routeCandidates.some((candidate) => candidate.hasCachedInputPricing)
@@ -2386,11 +2447,12 @@ export class BuyerProxy {
       const preferredIndex = candidates.findIndex((candidate) => (
         candidate.peer.peerId.toLowerCase() === preferredPeerId
         && isAvailable(candidate)
-        // If an image appears mid-conversation, prefer switching to a healthy
-        // image-capable seller rather than staying on a text-only sticky seller
-        // and silently stripping the tool image. Once switched, conversation
-        // affinity warms on the image-capable seller for subsequent turns.
-        && (!preferMultimodalPeer || candidate.supportsToolResultImages)
+        // If an image appears mid-conversation on a stateless turn, prefer
+        // switching to a healthy image-capable seller rather than silently
+        // dropping the tool image. Stateful Responses continuations
+        // (`previous_response_id`) stay on their owning seller so the upstream
+        // can resolve the stored response ID.
+        && (preservePreferredPeer || !preferMultimodalPeer || candidate.supportsToolResultImages)
       ))
       if (preferredIndex > 0) {
         const [preferred] = candidates.splice(preferredIndex, 1)
@@ -2399,10 +2461,30 @@ export class BuyerProxy {
       conversationFirst = preferredIndex >= 0
     }
     if (preferMultimodalPeer) {
-      const matchingAvailable = candidates.filter((candidate) => isAvailable(candidate) && candidate.supportsToolResultImages)
-      const otherAvailable = candidates.filter((candidate) => isAvailable(candidate) && !candidate.supportsToolResultImages)
-      const unavailable = candidates.filter((candidate) => !isAvailable(candidate))
-      candidates = [...matchingAvailable, ...otherAvailable, ...unavailable]
+      // Keep a stateful continuation's owning seller at index 0, and bucket the
+      // remaining candidates in one pass while respecting the buyer's
+      // free-first tier (`preferFreePeers`) when enabled.
+      const pinnedHead = preservePreferredPeer && conversationFirst ? candidates.slice(0, 1) : []
+      const toBucket = pinnedHead.length > 0 ? candidates.slice(1) : candidates
+      const preserveFreeTier = orderingPolicy?.preferFreePeers === true
+      const freeMatching: typeof candidates = []
+      const freeOther: typeof candidates = []
+      const paidMatching: typeof candidates = []
+      const paidOther: typeof candidates = []
+      const unavailable: typeof candidates = []
+      for (const candidate of toBucket) {
+        if (!isAvailable(candidate)) {
+          unavailable.push(candidate)
+        } else if (preserveFreeTier && modelRouteTotalPrice(candidate) === 0) {
+          if (candidate.supportsToolResultImages) freeMatching.push(candidate)
+          else freeOther.push(candidate)
+        } else if (candidate.supportsToolResultImages) {
+          paidMatching.push(candidate)
+        } else {
+          paidOther.push(candidate)
+        }
+      }
+      candidates = [...pinnedHead, ...freeMatching, ...freeOther, ...paidMatching, ...paidOther, ...unavailable]
     }
     // How the eligible sellers were put in order. Only the buyer's adaptive
     // order, unsorted by the policy and with no route chain, spreads traffic.
@@ -5486,13 +5568,13 @@ export class BuyerProxy {
         && !requiredParameters.includes('image')
         ? [...requiredParameters, 'image']
         : [...requiredParameters]
+      const bodyFields = extractRequestBodyFields(serializedReq.headers, serializedReq.body)
       // Likewise a video edit needs a seller whose model takes the source
       // (or reference) videos the create sends, and a lip-synced video one
       // whose model takes the audio.
       if (nativeVideo?.action === 'create') {
-        const fields = extractRequestBodyFields(serializedReq.headers, serializedReq.body)
         for (const field of ['video_url', 'reference_video_urls', 'audio_url']) {
-          const value = fields?.[field]
+          const value = bodyFields?.[field]
           if ((typeof value === 'string' || Array.isArray(value)) && value.length > 0
             && !routeRequiredParameters.includes(field)) routeRequiredParameters.push(field)
         }
@@ -5502,7 +5584,12 @@ export class BuyerProxy {
       // (Responses/Messages announcing `image` input) without making `image` a
       // hard requirement, so text-only models keep working and translated
       // requests are not rejected by findMissingRouteParameters.
-      const preferToolResultImages = requestHasToolResultImage(serializedReq)
+      const preferToolResultImages = hasToolResultImage(bodyFields)
+      // Responses continuations with `previous_response_id` depend on the
+      // upstream account that created the stored response; do not switch away
+      // from their owning seller solely for image preference.
+      const preservePreferredPeer = typeof bodyFields?.['previous_response_id'] === 'string'
+        && bodyFields['previous_response_id'].trim().length > 0
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
         selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
           voice: requestedVoice,
@@ -5527,7 +5614,7 @@ export class BuyerProxy {
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
-      const shape = requestShape(serializedReq)
+      const shape = requestShape(serializedReq, bodyFields)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
@@ -5538,6 +5625,7 @@ export class BuyerProxy {
         explicitProvider,
         requiredParameters: routeRequiredParameters,
         preferToolResultImages,
+        preservePreferredPeer,
         requestPolicy,
         preferredPeerId: preferredConversationPeerId,
         affinityKey,

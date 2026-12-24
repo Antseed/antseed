@@ -4,7 +4,7 @@ import type { PeerInfo } from '@antseed/node'
 import {
   findMissingRequiredParameters,
   findUnannouncedRequestParameters,
-  offerSupportsInputs,
+  hasToolResultImage,
   parseRequiredParametersHeader,
   requestHasToolResultImage,
   resolvePeerRoutePlan,
@@ -177,7 +177,7 @@ test('skips unparseable bodies and requests without a resolved service or protoc
   assert.deepEqual(findUnannouncedRequestParameters(imagePeer, 'openai', 'gpt-image-1', null, request), [])
 })
 
-test('detects images in tool results across Anthropic Messages, OpenAI Responses, and Chat formats', () => {
+test('detects images in tool results for Anthropic Messages and OpenAI Responses only', () => {
   const mk = (path: string, body: unknown) => ({
     requestId: 'req-img',
     method: 'POST',
@@ -202,10 +202,12 @@ test('detects images in tool results across Anthropic Messages, OpenAI Responses
       { type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' },
     ] }],
   })), true)
+  // Chat Completions tool messages are normalized to text-only by the adapter and must not trigger image preference.
   assert.equal(requestHasToolResultImage(mk('/v1/chat/completions', {
     model: 'example-model',
     messages: [{ role: 'tool', tool_call_id: 'c1', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }],
-  })), true)
+  })), false)
+  assert.equal(hasToolResultImage(null), false)
   assert.equal(requestHasToolResultImage({
     requestId: 'req-bad',
     method: 'POST',
@@ -215,14 +217,33 @@ test('detects images in tool results across Anthropic Messages, OpenAI Responses
   }), false)
 })
 
-test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers without dropping fallbacks', () => {
-  assert.equal(offerSupportsInputs(['text', 'Image'], ['image']), true)
-  assert.equal(offerSupportsInputs(['text'], ['image']), false)
-  assert.equal(offerSupportsInputs(undefined, ['image']), false)
-  assert.equal(offerSupportsInputs({ image: true }, ['image']), false)
-  assert.equal(routeSupportsToolResultImages(['text', 'image'], 'openai-responses'), true)
+test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers and protocols without dropping fallbacks', () => {
+  assert.equal(routeSupportsToolResultImages(['text', 'Image'], 'openai-responses'), true)
   assert.equal(routeSupportsToolResultImages(['text', 'image'], 'anthropic-messages'), true)
   assert.equal(routeSupportsToolResultImages(['text', 'image'], 'openai-chat-completions'), false)
+  assert.equal(routeSupportsToolResultImages(['text'], 'openai-responses'), false)
+  assert.equal(routeSupportsToolResultImages(undefined, 'openai-responses'), false)
+  assert.equal(routeSupportsToolResultImages({ image: true }, 'openai-responses'), false)
+
+  // Single multi-protocol offer advertising both Chat Completions and Responses:
+  // with preferToolResultImages, picks Responses over Chat Completions' default fallback order.
+  const multiProtoPeer = makePeer({
+    providers: ['openai'],
+    providerServiceApiProtocols: {
+      openai: { services: { 'example-model': ['openai-chat-completions', 'openai-responses'] } },
+    },
+    providerServiceCapabilities: {
+      openai: { services: { 'example-model': { inputs: ['text', 'image'] } } },
+    },
+  })
+  assert.equal(
+    resolvePeerRoutePlan(multiProtoPeer, 'anthropic-messages', 'example-model', null, { preferToolResultImages: true })?.selection?.targetProtocol,
+    'openai-responses',
+  )
+  assert.equal(
+    resolvePeerRoutePlan(multiProtoPeer, 'anthropic-messages', 'example-model', null)?.selection?.targetProtocol,
+    'openai-chat-completions',
+  )
 
   const multiOfferPeer = makePeer({
     providers: ['cheap-text', 'cheap-chat-vision', 'vision'],

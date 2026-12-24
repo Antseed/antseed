@@ -102,18 +102,6 @@ export interface RoutePlanOptions {
   preferToolResultImages?: boolean
 }
 
-/** Whether an offer's announced `capabilities.inputs` includes every modality in `requiredInputs`. */
-export function offerSupportsInputs(inputs: unknown, requiredInputs: readonly string[]): boolean {
-  if (requiredInputs.length === 0) return true
-  if (!Array.isArray(inputs) || inputs.length === 0) return false
-  const announced = new Set(
-    inputs
-      .filter((entry): entry is string => typeof entry === 'string')
-      .map((entry) => entry.trim().toLowerCase()),
-  )
-  return requiredInputs.every((input) => announced.has(input.trim().toLowerCase()))
-}
-
 /**
  * Whether a planned route can deliver an image inside a tool result.
  * Only `openai-responses` and `anthropic-messages` carry tool-result images
@@ -126,7 +114,9 @@ export function routeSupportsToolResultImages(
   if (targetProtocol && targetProtocol !== 'openai-responses' && targetProtocol !== 'anthropic-messages') {
     return false
   }
-  return offerSupportsInputs(inputs, ['image'])
+  return Array.isArray(inputs) && inputs.some(
+    (input: unknown) => typeof input === 'string' && input.trim().toLowerCase() === 'image',
+  )
 }
 
 function isAnthropicImageBlock(part: unknown): boolean {
@@ -164,12 +154,11 @@ function hasImagePart(content: unknown, matcher: (part: unknown) => boolean): bo
 }
 
 /**
- * Whether a JSON LLM request carries an image inside a tool result
- * (Anthropic `tool_result`, OpenAI Responses `function_call_output`, or OpenAI Chat `tool` message).
- * Used as a soft routing preference so image-capable offers are chosen when available.
+ * Whether parsed JSON request body fields carry an image inside a tool result
+ * that the adapter can preserve (Anthropic `tool_result` or OpenAI Responses `function_call_output`).
+ * Chat Completions `role: 'tool'` messages are normalized to text-only by the adapter and are intentionally omitted.
  */
-export function requestHasToolResultImage(request: SerializedHttpRequest): boolean {
-  const fields = extractRequestBodyFields(request.headers, request.body)
+export function hasToolResultImage(fields: Record<string, unknown> | null): boolean {
   if (!fields) return false
 
   const messages = fields['messages']
@@ -185,8 +174,6 @@ export function requestHasToolResultImage(request: SerializedHttpRequest): boole
             return true
           }
         }
-      } else if (msg['role'] === 'tool' && hasImagePart(msg['content'], isOpenAIImagePart)) {
-        return true
       }
     }
   }
@@ -203,6 +190,10 @@ export function requestHasToolResultImage(request: SerializedHttpRequest): boole
   }
 
   return false
+}
+
+export function requestHasToolResultImage(request: SerializedHttpRequest): boolean {
+  return hasToolResultImage(extractRequestBodyFields(request.headers, request.body))
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -568,6 +559,27 @@ function selectAdvertisedServiceByProtocol(
         offer,
         plan: { provider, selection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs },
       })
+      // When translation is already required on a multi-protocol offer (e.g. an
+      // offer advertising both Chat Completions and Responses), also consider an
+      // image-preserving translated target so Chat Completions' default fallback
+      // order does not hide Responses before the image preference runs.
+      if (
+        preferToolResultImages
+        && selection.requiresTransform
+        && !routeSupportsToolResultImages(offer.capabilities?.inputs, selection.targetProtocol)
+        && routeSupportsToolResultImages(offer.capabilities?.inputs, null)
+      ) {
+        const imagePreservingProtocols = supportedProtocols.filter(
+          (protocol) => protocol === 'openai-responses' || protocol === 'anthropic-messages',
+        )
+        const imageSelection = selectTargetProtocolForRequest(requestProtocol, imagePreservingProtocols)
+        if (imageSelection && imageSelection.targetProtocol !== selection.targetProtocol) {
+          compatible.push({
+            offer,
+            plan: { provider, selection: imageSelection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs },
+          })
+        }
+      }
     }
   }
   // A speech request goes to the cheapest provider that offers its voice. When
