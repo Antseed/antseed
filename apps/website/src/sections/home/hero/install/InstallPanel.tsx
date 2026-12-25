@@ -12,7 +12,8 @@ const CHECK_ICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://
 /** The skill the prompt points the agent at. */
 const SKILL_HREF = '/skill.md';
 
-/** The prompt for the agent with its copy button. Where the browser blocks copying, the whole prompt shows under the row, selected
+/** The prompt for the agent with its copy button; on a phone the prompt wraps to show it whole and the button is only its icon.
+ *  Where the browser blocks copying, the whole prompt shows under the row, selected
  *  to copy by hand, since a narrow row cuts it short. */
 function PromptRow(): JSX.Element {
   const {copied, copy} = useCopy();
@@ -26,9 +27,9 @@ function PromptRow(): JSX.Element {
     <>
       <div className={styles.row}>
         <code className={styles.command}>{AGENT_PROMPT}</code>
-        <button className={styles.copyLabel} type="button" onClick={onCopy}>
+        <button className={styles.copyLabel} type="button" onClick={onCopy} aria-label={copied ? 'Copied' : 'Copy the prompt'}>
           <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
-          <span>{copied ? 'Copied' : 'Copy'}</span>
+          <span className={styles.copyWord} aria-hidden>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
       {manual && <CopyField value={AGENT_PROMPT} label="Prompt to copy" />}
