@@ -478,6 +478,16 @@ export class SellerFreeUsageManager {
     if (!record) return true;
 
     this._clearFlushTimer(session);
+    if (!session.openedOnChain) {
+      const usage = this._decodeFreeUsageMetadata(record.metadata);
+      if (usage.cumulativeInputTokens === 0n && usage.cumulativeOutputTokens === 0n) {
+        // Nothing was served yet (the requests failed), so it is not worth a channel on-chain.
+        // Usage is cumulative: the first record with tokens opens the channel and carries these too.
+        session.pendingRecord = null;
+        session.recordsSinceFlush = 0;
+        return true;
+      }
+    }
     try {
       await this._ensureOpenedOnChain(session);
       // Usage accepted while the open was confirming is newer than the record read above.
