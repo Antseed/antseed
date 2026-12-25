@@ -1587,6 +1587,38 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'req-free-failed', failed: true }));
   });
 
+  it.each([
+    ['throws', [], true],
+    ['sends an error event', ['event: error\ndata: {"error":{"message":"upstream down"}}\n\n'], false],
+  ] as Array<[string, string[], boolean]>)('marks a free stream that started with 200 and %s as failed when reporting its usage', async (_case, events, thenThrow) => {
+    const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
+    provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+      const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) };
+      callbacks.onResponseStart(start);
+      const body = new TextEncoder().encode(events.join(''));
+      if (body.length > 0) callbacks.onResponseChunk({ requestId: request.requestId, data: body, done: false });
+      if (thenThrow) throw new Error('upstream reset');
+      callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+      return { ...start, body };
+    });
+    const reportUsageRequest = vi.fn();
+    const handler = makeSellerRequestHandler({
+      providers: [provider],
+      sellerPaymentManager: null,
+      sellerFreeUsageManager: { reportUsageRequest } as any,
+      sessionTracker: null,
+      channelsClient: {} as any,
+      announcer: null,
+      emit: () => false,
+    });
+    const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
+    const { mux } = handler.handleConnection(makeConn([]), 'b'.repeat(40), paymentMux);
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-free-stream-failed', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test', stream: true })) }) });
+
+    expect(provider.handleRequestStream).toHaveBeenCalledOnce();
+    expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'req-free-stream-failed', failed: true }));
+  });
+
   it('uses cumulative spend as NeedAuth required amount without double-counting the latest request', async () => {
     const provider = makeProvider(1, 1, {
       name: 'openai-responses',
