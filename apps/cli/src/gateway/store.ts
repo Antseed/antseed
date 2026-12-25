@@ -2113,12 +2113,12 @@ export class GatewayStore {
     return row ? toTopupPayment(row) : null
   }
 
-  /** Pending payments, those read from the chain longest ago first, so none waits behind others forever. */
-  pendingTopupPayments(limit = 100): TopupPaymentRecord[] {
+  /** One network's pending payments, those read from the chain longest ago first, so none waits behind others forever. */
+  pendingTopupPayments(network: string, limit = 100): TopupPaymentRecord[] {
     return (this._stmt(`
-      SELECT * FROM topup_payments WHERE status = 'pending'
+      SELECT * FROM topup_payments WHERE status = 'pending' AND network = ?
       ORDER BY COALESCE(checked_at, 0), created_at LIMIT ?
-    `).all(limit) as TopupPaymentRow[]).map(toTopupPayment)
+    `).all(network, limit) as TopupPaymentRow[]).map(toTopupPayment)
   }
 
   /** Note that the chain was read for a pending payment. */
