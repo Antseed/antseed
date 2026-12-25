@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `@antseed/provider-core`: stop reading video download streams once all declared `Content-Length` bytes have been forwarded for HTTP-framed responses from `fetchVideoFile` (or when `trustContentLength` is enabled), avoiding trailing EOF `TypeError: terminated` failures on Node 24 while keeping cancellation checks and EOF validation for custom `Response` bodies.
+
 ## 2026-12-25 — CLI 0.1.289, Node 0.2.211, Desktop 0.2.119
 
 ### Packages

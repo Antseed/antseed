@@ -143,6 +143,9 @@ export interface VideoFileOptions {
  * can be checked. A redirect is refused unless the provider's result links may redirect (`followHttpsRedirects`), and a
  * host the provider's results don't come from (`allowedHost`) is never contacted.
  */
+/** Responses returned by {@link fetchVideoFile}, whose bodies are bounded by HTTP `Content-Length` framing. */
+const contentLengthFramedResponses = new WeakSet<Response>();
+
 export async function fetchVideoFile(url: string, signal: AbortSignal, options: VideoFileOptions = {}): Promise<Response> {
   const follow = options.followHttpsRedirects === true;
   let target = url;
@@ -151,7 +154,10 @@ export async function fetchVideoFile(url: string, signal: AbortSignal, options: 
     if (options.allowedHost && !options.allowedHost(hostname)) throw new Error(`Refused a video download from ${hostname}`);
     const response = await fetch(target, { headers: { 'accept-encoding': 'identity' }, redirect: follow ? 'manual' : 'error', signal });
     const location = response.headers.get('location');
-    if (!follow || !REDIRECT_STATUSES.has(response.status) || !location) return response;
+    if (!follow || !REDIRECT_STATUSES.has(response.status) || !location) {
+      contentLengthFramedResponses.add(response);
+      return response;
+    }
     await response.body?.cancel();
     const next = new URL(location, target);
     if (redirects >= MAX_VIDEO_REDIRECTS || next.protocol !== 'https:' || next.username || next.password) {
@@ -324,6 +330,12 @@ function normalizeSellerMaxBytes(maxBytes: number | undefined): number {
 export interface VideoDownloadLimitOptions {
   /** Seller's maximum video size in bytes (clamped to `[1, 0xFFFF_FFFF]`, default {@link DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES}). */
   maxBytes?: number;
+  /**
+   * Stop reading once all declared `Content-Length` bytes are forwarded instead
+   * of performing an extra EOF read. Automatically enabled for responses from
+   * {@link fetchVideoFile}; custom `Response` bodies retain EOF validation unless opted in.
+   */
+  trustContentLength?: boolean;
 }
 
 /**
@@ -402,6 +414,7 @@ export async function streamVideoResponse(
   // A stalled read does not observe the signal, so cancel the reader directly.
   const cancel = () => { void reader.cancel().catch(() => {}); };
   download.signal.addEventListener('abort', cancel, { once: true });
+  const trustContentLength = options?.trustContentLength === true || contentLengthFramedResponses.has(upstream);
   try {
     callbacks.onResponseStart(response);
     download.progress();
@@ -419,10 +432,12 @@ export async function streamVideoResponse(
         await callbacks.onResponseChunk({ requestId: request.requestId, data: value.subarray(offset, offset + VIDEO_DOWNLOAD_CHUNK_BYTES), done: false });
         download.progress();
       }
-      // All Content-Length bytes have been received and forwarded; avoid an extra EOF read() that can throw undici TypeError: terminated.
-      if (length !== null && received === length) break;
+      // For HTTP-framed responses, avoid an extra EOF read() that can throw undici TypeError: terminated after all Content-Length bytes were forwarded.
+      if (trustContentLength && length !== null && received === length) break;
     }
     if (length !== null && received !== length) throw new Error('Incomplete video');
+    // Re-check cancellation in case the deadline expired while waiting for the final chunk's acknowledgement.
+    download.signal.throwIfAborted();
     await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
     return response;
   } catch {
