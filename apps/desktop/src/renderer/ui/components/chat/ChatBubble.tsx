@@ -3,8 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { BrowserIcon } from '@hugeicons/core-free-icons';
 import type { ReactNode } from 'react';
-import { MarkdownContent } from './chat-utils.js';
-import { findSensitiveChatArtifacts } from './chat-safety';
+import { MarkdownContent, collectShownMarkdownTexts } from './chat-utils.js';
+import { RevealedAddressesContext, createRevealedAddresses, useRevealedAddresses, withHiddenAddresses } from './revealed-addresses';
 import styles from './ChatBubble.module.scss';
 import { AttachmentViewer, type ViewerAttachment } from './AttachmentViewer';
 import { ChatCopyButton } from './ChatCopyButton';
@@ -924,32 +924,45 @@ function formatFileSize(bytes: number): string {
   return `${(mb / 1024).toFixed(1)} GB`;
 }
 
-function extractPlainText(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return (content as ContentBlock[])
-      .filter((block) => block.type === 'text' || block.type === 'thinking')
-      .map((block) => (block.type === 'thinking' ? String(block.thinking || '') : String(block.text || '')))
-      .filter(Boolean)
-      .join('\n\n');
+/**
+ * The text of a reply as Copy response copies it (`raw`), and the pieces of markdown the bubble shows
+ * for it (`shown`): thinking blocks in a row are trimmed and shown as one.
+ */
+function extractCopyContent(content: unknown): { raw: string; shown: string[] } {
+  if (!Array.isArray(content)) return typeof content === 'string' ? { raw: content, shown: [content] } : { raw: '', shown: [] };
+  const raw: string[] = [];
+  const shown: string[] = [];
+  let thinking: ContentBlock[] = [];
+  const flushThinking = (): void => {
+    if (thinking.length > 0) shown.push(String(mergeThinkingBlocks(thinking).thinking));
+    thinking = [];
+  };
+  for (const block of content as ContentBlock[]) {
+    if (block.type === 'thinking') {
+      raw.push(String(block.thinking || ''));
+      thinking.push(block);
+      continue;
+    }
+    flushThinking();
+    if (block.type === 'text') {
+      raw.push(String(block.text || ''));
+      shown.push(String(block.text || ''));
+    }
   }
-  return '';
+  flushThinking();
+  return { raw: raw.filter(Boolean).join('\n\n'), shown };
 }
 
 function CopyResponseButton({ content }: { content: unknown }) {
-  const getText = useCallback(() => extractPlainText(content), [content]);
-  const confirmCopy = useCallback((text: string) => {
-    const artifacts = findSensitiveChatArtifacts(text);
-    if (artifacts.length === 0) return true;
-    return window.confirm(
-      'This response contains hidden addresses or gated links. Antseed will never ask you to send funds, deposit, top up, connect a wallet, or approve transactions from chat. Copy the original response anyway?',
-    );
-  }, []);
+  const revealed = useRevealedAddresses();
+  const getText = useCallback(() => {
+    const { raw, shown } = extractCopyContent(content);
+    return withHiddenAddresses(raw, revealed, shown.flatMap(collectShownMarkdownTexts));
+  }, [content, revealed]);
 
   return (
     <ChatCopyButton
       getText={getText}
-      onBeforeCopy={confirmCopy}
       className={styles.copyResponseBtn}
       copiedClassName={styles.copyResponseBtnCopied}
       iconSize={16}
@@ -991,6 +1004,7 @@ type ChatBubbleProps = {
 
 export function ChatBubble({ message, streaming = false, onOpenPreview, conversationId, searchQuery, searchActive, quietWork = false }: ChatBubbleProps) {
   const metaParts = useMemo(() => buildChatMetaParts(message), [message]);
+  const [revealedAddresses] = useState(createRevealedAddresses);
   const hasStreamingBlocks = useMemo(
     () =>
       Array.isArray(message.content) &&
@@ -1048,15 +1062,17 @@ export function ChatBubble({ message, streaming = false, onOpenPreview, conversa
     ) : null;
 
   return (
-    <div className={`${styles.chatBubble} ${message.role === 'user' ? styles.own : styles.other}`}>
-      {bubbleMeta}
-      <div>{content}</div>
-      {message.role !== 'user' && !isStreamingBubble ? (
-        <div className={styles.messageActions}>
-          <CopyResponseButton content={message.content} />
-          <RoutedModelIndicator message={message} />
-        </div>
-      ) : null}
-    </div>
+    <RevealedAddressesContext.Provider value={revealedAddresses}>
+      <div className={`${styles.chatBubble} ${message.role === 'user' ? styles.own : styles.other}`}>
+        {bubbleMeta}
+        <div>{content}</div>
+        {message.role !== 'user' && !isStreamingBubble ? (
+          <div className={styles.messageActions}>
+            <CopyResponseButton content={message.content} />
+            <RoutedModelIndicator message={message} />
+          </div>
+        ) : null}
+      </div>
+    </RevealedAddressesContext.Provider>
   );
 }
