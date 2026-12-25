@@ -22,27 +22,6 @@ You do the work; the user watches it work. Keep to this order:
 
 Steps 1–4 never wait on the user except for the tool question. Talk in short lines and lead with results.
 
-## Step 0: Check where you are running
-
-The gateway is a program that keeps running on a computer or server. Before Step 1, check that you can install it on one that stays up:
-
-- **You can run shell commands on a machine that stays up**: carry on with Step 1. This includes a coding agent on the user's computer, a session the user drives from their phone while it runs on their computer (remote control), and an agent with its own server, such as Hermes or OpenClaw. Run `uname -s` to confirm: `Darwin` or `Linux` is fine. With no desktop session (a server), use `where: server`.
-- **You can run commands, but in a temporary sandbox** (a cloud session that is deleted when the chat ends, which its own instructions or environment usually say): the gateway, its wallet and the key would be lost with it. Do not install there; treat it as the next case.
-- **You cannot run commands at all**: a chat app on a phone, or a chat on the web with no computer behind it. Do not pretend to install anything and do not print the steps for the user to type. Say it in one short message:
-
-  > Antseed runs your own gateway on a computer or server that stays on, and I can't reach one from here. Two ways to go on:
-  > 1. **Later, on your computer:** open your coding agent there (Claude Code, Codex, Cursor…) and paste: `Set up Antseed for me: https://antseed.com/skill.md`
-  > 2. **Now, on a small server:** I'll guide you through renting one and setting it up from your phone, and you then use it from anywhere.
-
-  If they pick 1, stop there. If they pick 2, guide them one step at a time, waiting for each to be done:
-  1. Rent a small Linux server (1 vCPU and 1–2 GB of RAM are enough) with Ubuntu, from any cloud provider they like. Never pick a provider, a plan or a price for them.
-  2. Point a hostname at the server's IP address (an `A` record at their domain's DNS), so the gateway can serve HTTPS. Without a hostname it is reachable only on the server itself, which is no use from a phone.
-  3. Open the provider's web console (in the browser) or an SSH app on the phone, and run the server installer from Step 1: `curl -fsSL https://antseed.com/install.sh | bash -s -- --domain <host>`.
-  4. Ask them to paste back the installer's summary without the API key, and keep the key to themselves: it is shown once.
-  5. Then go on from Step 2 with `$BASE` = `https://<host>`: the user runs each command you give them and pastes the output back, and you never ask for a secret. For funding (Step 7), card works best from the phone: `sudo antseed gateway console-link` on the server, and they open the link themselves.
-
-  Their agents, scripts and phone apps then use `https://<host>/v1` with an Antseed API key. See https://antseed.com/docs/gateway/server.
-
 ## Picture
 
 ```
