@@ -13,6 +13,7 @@ import {
   type ServiceHealth,
 } from '@antseed/node'
 import { canonicalModelKey } from '@antseed/node/model-identity'
+import { asJsonObject } from '@antseed/provider-core'
 import {
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
@@ -90,6 +91,11 @@ export function findMissingRequiredParameters(
 // and surfaces the seller's real upstream error.
 export type ServiceFilterMode = 'strict' | 'lenient'
 
+export interface PreferredRouteTarget {
+  provider: string
+  targetProtocol: ServiceApiProtocol | null
+}
+
 export interface RoutePlanOptions {
   serviceFilterMode?: ServiceFilterMode
   /** A speech request's `voice`: providers that list it are preferred. */
@@ -98,6 +104,145 @@ export interface RoutePlanOptions {
   preferFreeRoutes?: boolean
   /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
   requiredParameters?: readonly string[]
+  /** Soft preference for routes that can carry an image inside a tool result (Responses or Messages with `image` input). */
+  preferToolResultImages?: boolean
+  /** When true (file-backed tool images such as `file_id` / `source.type: 'file'`), only native routes without protocol translation match. */
+  toolResultImagesRequireNative?: boolean
+  /** Optional hard-eligibility predicate checked before readiness, free-first, image preference, and price tie-breaking. */
+  isOfferEligible?: (plan: PeerProtocolRoutePlan, offer: NetworkServiceOffer) => boolean
+  /** Optional readiness predicate (e.g. provider not in rate-limit backoff), checked after hard eligibility and before free-first/image preference. */
+  isOfferReady?: (plan: PeerProtocolRoutePlan, offer: NetworkServiceOffer) => boolean
+  /** Preferred upstream route for stored Responses continuations (`previous_response_id` / `conversation`). */
+  preferredRoute?: PreferredRouteTarget | null
+  /** When true, return no plan if `preferredRoute` is not available in the eligible pool rather than falling back to a sibling route. */
+  strictPreferredRoute?: boolean
+}
+
+/** Whether an offer's announced `capabilities.inputs` includes `image`. */
+export function announcesImageInput(inputs: unknown): boolean {
+  return Array.isArray(inputs) && inputs.some(
+    (input: unknown) => typeof input === 'string' && input.trim().toLowerCase() === 'image',
+  )
+}
+
+/** Whether a target API protocol carries images inside tool results. */
+export function protocolCarriesToolResultImages(protocol: ServiceApiProtocol | null | undefined): boolean {
+  return protocol === 'openai-responses' || protocol === 'anthropic-messages'
+}
+
+/**
+ * Whether a planned route can deliver an image inside a tool result.
+ * Only `openai-responses` and `anthropic-messages` carry tool-result images
+ * (Chat Completions strips them even when the model accepts user-message images).
+ * When `requireNative` is true (file-backed tool images), translated routes are excluded.
+ */
+export function routeSupportsToolResultImages(
+  inputs: unknown,
+  targetProtocol: ServiceApiProtocol | null | undefined,
+  options?: { requireNative?: boolean; requiresTransform?: boolean },
+): boolean {
+  if (options?.requireNative && options.requiresTransform !== false) {
+    return false
+  }
+  if (targetProtocol && !protocolCarriesToolResultImages(targetProtocol)) {
+    return false
+  }
+  return announcesImageInput(inputs)
+}
+
+export type ToolResultImageKind = 'none' | 'portable' | 'file'
+
+function anthropicImageBlockKind(part: unknown): ToolResultImageKind {
+  const block = asJsonObject(part)
+  if (block?.['type'] !== 'image') return 'none'
+  const src = asJsonObject(block['source'])
+  if (!src) return 'none'
+  if (src['type'] === 'base64' && typeof src['media_type'] === 'string' && typeof src['data'] === 'string' && src['data'].length > 0) {
+    return 'portable'
+  }
+  if (src['type'] === 'url' && typeof src['url'] === 'string' && src['url'].length > 0) {
+    return 'portable'
+  }
+  if (src['type'] === 'file' && typeof src['file_id'] === 'string' && src['file_id'].length > 0) {
+    return 'file'
+  }
+  return 'none'
+}
+
+function openAIImagePartKind(part: unknown): ToolResultImageKind {
+  const block = asJsonObject(part)
+  if (!block) return 'none'
+  if (block['type'] === 'input_image') {
+    if (typeof block['image_url'] === 'string' && block['image_url'].length > 0) return 'portable'
+    if (typeof block['file_id'] === 'string' && block['file_id'].length > 0) return 'file'
+    return 'none'
+  }
+  if (block['type'] === 'image_url') {
+    const img = block['image_url']
+    if (typeof img === 'string' && img.length > 0) return 'portable'
+    const imgObj = asJsonObject(img)
+    if (typeof imgObj?.['url'] === 'string' && imgObj['url'].length > 0) return 'portable'
+    return 'none'
+  }
+  return anthropicImageBlockKind(part)
+}
+
+function toolResultContentImageKind(content: unknown, classifier: (part: unknown) => ToolResultImageKind): ToolResultImageKind {
+  if (!Array.isArray(content)) return classifier(content)
+  let foundPortable = false
+  for (const part of content) {
+    const kind = classifier(part)
+    if (kind === 'file') return 'file'
+    if (kind === 'portable') foundPortable = true
+  }
+  return foundPortable ? 'portable' : 'none'
+}
+
+/**
+ * Classify images nested inside tool results that routing can preserve:
+ * - `'file'`: at least one file-ID-backed image (`file_id` / `source.type: 'file'`, readable only on matching native routes)
+ * - `'portable'`: only portable base64 or URL images (survive native and translated Responses/Messages routes)
+ * - `'none'`: no preservable tool-result images (Chat Completions `role: 'tool'` is omitted).
+ */
+export function detectToolResultImageKind(fields: Record<string, unknown> | null): ToolResultImageKind {
+  if (!fields) return 'none'
+  let foundPortable = false
+
+  const messages = fields['messages']
+  if (Array.isArray(messages)) {
+    for (const rawMsg of messages) {
+      const msg = asJsonObject(rawMsg)
+      if (msg?.['role'] === 'user' && Array.isArray(msg['content'])) {
+        for (const rawBlock of msg['content']) {
+          const block = asJsonObject(rawBlock)
+          if (block?.['type'] === 'tool_result') {
+            const kind = toolResultContentImageKind(block['content'], anthropicImageBlockKind)
+            if (kind === 'file') return 'file'
+            if (kind === 'portable') foundPortable = true
+          }
+        }
+      }
+    }
+  }
+
+  const input = fields['input']
+  if (Array.isArray(input)) {
+    for (const rawItem of input) {
+      const item = asJsonObject(rawItem)
+      if (item?.['type'] === 'function_call_output') {
+        const kind = toolResultContentImageKind(item['output'], openAIImagePartKind)
+        if (kind === 'file') return 'file'
+        if (kind === 'portable') foundPortable = true
+      }
+    }
+  }
+
+  return foundPortable ? 'portable' : 'none'
+}
+
+/** Whether parsed JSON request body fields carry any image inside a tool result. */
+export function hasToolResultImage(fields: Record<string, unknown> | null): boolean {
+  return detectToolResultImageKind(fields) !== 'none'
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -428,17 +573,106 @@ type CompatiblePlan = PeerProtocolRoutePlan & {
   selection: NonNullable<PeerProtocolRoutePlan['selection']>
 }
 
-function selectAdvertisedServiceByProtocol(
+interface OfferPreferenceCandidate<P extends PeerProtocolRoutePlan = PeerProtocolRoutePlan> {
+  offer: NetworkServiceOffer
+  plan: P
+}
+
+function preferenceProtocol({ plan, offer }: OfferPreferenceCandidate): ServiceApiProtocol | null | undefined {
+  return plan.selection?.targetProtocol ?? offer.protocol
+}
+
+/**
+ * Narrow an offer pool through the shared precedence order:
+ * hard eligibility -> stored-continuation route -> readiness (not rate-limited) -> free-first -> tool-result image support.
+ *
+ * When the eligibility predicate matches nothing, the incoming pool is retained
+ * solely so downstream diagnostics can explain why the seller was excluded; it
+ * never authorizes dispatch (the caller re-checks eligibility on the chosen plan).
+ */
+function applyOfferPreferences<C extends OfferPreferenceCandidate>(
+  initialPool: C[],
+  options: Pick<
+    RoutePlanOptions,
+    'isOfferEligible' | 'preferredRoute' | 'strictPreferredRoute' | 'isOfferReady' | 'preferFreeRoutes' | 'preferToolResultImages' | 'toolResultImagesRequireNative'
+  >,
+  isFree: (candidate: C) => boolean,
+): { pool: C[]; matchedEligibility: boolean; matchedFree: boolean } {
+  let pool = initialPool
+  let matchedEligibility = true
+  if (options.isOfferEligible) {
+    const eligible = pool.filter((candidate) => options.isOfferEligible!(candidate.plan, candidate.offer))
+    matchedEligibility = eligible.length > 0
+    if (matchedEligibility) pool = eligible
+  }
+  if (options.preferredRoute) {
+    const target = options.preferredRoute
+    const preferred = pool.filter((candidate) => (
+      candidate.plan.provider === target.provider
+      && (!target.targetProtocol || preferenceProtocol(candidate) === target.targetProtocol)
+    ))
+    if (preferred.length > 0) {
+      pool = preferred
+    } else if (options.strictPreferredRoute) {
+      return { pool: [], matchedEligibility: false, matchedFree: false }
+    }
+  }
+  if (options.isOfferReady) {
+    const ready = pool.filter((candidate) => options.isOfferReady!(candidate.plan, candidate.offer))
+    if (ready.length > 0) pool = ready
+  }
+  let matchedFree = false
+  if (options.preferFreeRoutes) {
+    const free = pool.filter(isFree)
+    matchedFree = free.length > 0
+    if (matchedFree) pool = free
+  }
+  if (options.preferToolResultImages) {
+    const matching = pool.filter((candidate) => routeSupportsToolResultImages(
+      candidate.plan.inputs,
+      preferenceProtocol(candidate),
+      { requireNative: options.toolResultImagesRequireNative, requiresTransform: candidate.plan.selection?.requiresTransform },
+    ))
+    if (matching.length > 0) pool = matching
+  }
+  return { pool, matchedEligibility, matchedFree }
+}
+
+function routeSearchScope(
+  peer: PeerInfo,
+  explicitProvider: string | null,
+  serviceFilterMode: ServiceFilterMode,
+): { candidates: string[]; healthPasses: readonly boolean[] } | null {
+  const providers = peer.providers
+    .map((provider) => provider.trim().toLowerCase())
+    .filter((provider) => provider.length > 0)
+  if (providers.length === 0) return null
+  const named = explicitProvider !== null && providers.includes(explicitProvider)
+  // A pinned request (lenient) naming a provider its peer does not announce,
+  // such as a plugin name from before sellers announced provider IDs, states
+  // no preference; automatic routing skips the peer.
+  if (explicitProvider && !named && serviceFilterMode !== 'lenient') return null
+  const candidates = named ? [explicitProvider] : providers
+  // Automatic routing skips services the seller's own health check announces
+  // as failing. A pinned request (lenient) prefers a healthy provider and
+  // otherwise still reaches the seller, which explains the failure if the
+  // upstream is still down.
+  const healthPasses = serviceFilterMode === 'lenient' ? [false, true] : [false]
+  return { candidates, healthPasses }
+}
+
+function collectCompatibleProtocolPlans(
   peer: PeerInfo,
   candidates: string[],
   requestProtocol: ServiceApiProtocol,
   requestedService: string,
   includeFailing: boolean,
   voice: unknown,
-  preferFreeRoutes: boolean,
   requiredParameters: readonly string[],
-): PeerProtocolRoutePlan | null {
-  const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
+  preferToolResultImages: boolean,
+  preferredRoute?: PreferredRouteTarget | null,
+): Array<OfferPreferenceCandidate<CompatiblePlan>> {
+  const compatible: Array<OfferPreferenceCandidate<CompatiblePlan>> = []
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
     for (const offer of offers) {
@@ -458,10 +692,44 @@ function selectAdvertisedServiceByProtocol(
       }
       const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
       if (!selection) continue
-      compatible.push({
-        offer,
-        plan: { provider, selection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs },
-      })
+      const plan: CompatiblePlan = { provider, selection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs }
+      compatible.push({ offer, plan })
+      // Preserve a stored continuation's exact target protocol when this offer
+      // supports it alongside the default target protocol.
+      if (
+        preferredRoute
+        && preferredRoute.provider === provider
+        && preferredRoute.targetProtocol
+        && selection.targetProtocol !== preferredRoute.targetProtocol
+        && supportedProtocols.includes(preferredRoute.targetProtocol)
+      ) {
+        const preferredSelection = selectTargetProtocolForRequest(requestProtocol, [preferredRoute.targetProtocol])
+        if (preferredSelection) {
+          compatible.push({
+            offer,
+            plan: { ...plan, selection: preferredSelection },
+          })
+        }
+      }
+      // When translation is already required on a multi-protocol offer (e.g. an
+      // offer advertising both Chat Completions and Responses), also consider an
+      // image-preserving translated target so Chat Completions' default fallback
+      // order does not hide Responses before the image preference runs.
+      if (
+        preferToolResultImages
+        && selection.requiresTransform
+        && announcesImageInput(offer.capabilities?.inputs)
+        && !protocolCarriesToolResultImages(selection.targetProtocol)
+      ) {
+        const imagePreservingProtocols = supportedProtocols.filter(protocolCarriesToolResultImages)
+        const imageSelection = selectTargetProtocolForRequest(requestProtocol, imagePreservingProtocols)
+        if (imageSelection) {
+          compatible.push({
+            offer,
+            plan: { ...plan, selection: imageSelection },
+          })
+        }
+      }
     }
   }
   // A speech request goes to the cheapest provider that offers its voice. When
@@ -470,28 +738,111 @@ function selectAdvertisedServiceByProtocol(
   const voiced = voice === undefined
     ? compatible
     : compatible.filter((candidate) => !speechVoiceProblem(candidate.offer.capabilities?.speech, voice))
-  let pool = voiced.length > 0 ? voiced : compatible
+  let basePool = voiced.length > 0 ? voiced : compatible
   if (requiredParameters.length > 0) {
     // Check required parameters before narrowing to a single free/cheapest offer
     // so an incapable free offer cannot hide a capable free offer on the same peer.
-    const capable = pool.filter(
+    const capable = basePool.filter(
       (candidate) => findMissingRouteParameters(peer, candidate.plan, candidate.offer.serviceId, requiredParameters).length === 0,
     )
-    if (capable.length > 0) pool = capable
+    if (capable.length > 0) basePool = capable
   }
-  if (preferFreeRoutes) {
-    // Filter out paid offers before ranking so a paid provider or alias on the
-    // same seller cannot tie-break ahead of a free one and drop the peer.
-    const free = pool.filter((candidate) => isRouteFreeByPrice(
+  return basePool
+}
+
+function selectAdvertisedServiceByProtocol(
+  peer: PeerInfo,
+  candidates: string[],
+  requestProtocol: ServiceApiProtocol,
+  requestedService: string,
+  includeFailing: boolean,
+  options: Pick<
+    RoutePlanOptions,
+    'voice' | 'preferFreeRoutes' | 'requiredParameters' | 'preferToolResultImages' | 'toolResultImagesRequireNative' | 'isOfferEligible' | 'isOfferReady' | 'preferredRoute' | 'strictPreferredRoute'
+  >,
+): PeerProtocolRoutePlan | null {
+  const basePool = collectCompatibleProtocolPlans(
+    peer,
+    candidates,
+    requestProtocol,
+    requestedService,
+    includeFailing,
+    options.voice,
+    options.requiredParameters ?? [],
+    options.preferToolResultImages === true && !options.toolResultImagesRequireNative,
+    options.preferredRoute,
+  )
+  const { pool } = applyOfferPreferences(
+    basePool,
+    options,
+    (candidate) => isRouteFreeByPrice(
       peer,
       candidate.plan.provider,
       candidate.offer.serviceId,
       candidate.plan.selection.targetProtocol,
-    ))
-    if (free.length > 0) pool = free
-  }
+    ),
+  )
   const selectedOffer = selectLowestPricedNetworkServiceOffer(pool.map((candidate) => candidate.offer))
   return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
+}
+
+/**
+ * Whether `peer` has at least one compatible, hard-eligible offer advertising
+ * `cachedInputUsdPerMillion` before soft image/free preferences narrow sibling offers.
+ */
+export function peerHasEligibleCachedInputOffer(
+  peer: PeerInfo,
+  requestProtocol: ServiceApiProtocol | null,
+  requestedService: string | null,
+  explicitProvider: string | null,
+  options: Pick<RoutePlanOptions, 'serviceFilterMode' | 'voice' | 'requiredParameters' | 'isOfferEligible'> = {},
+): boolean {
+  if (!requestedService?.trim()) return false
+  const { serviceFilterMode = 'strict', voice, requiredParameters = [], isOfferEligible } = options
+  const scope = routeSearchScope(peer, explicitProvider, serviceFilterMode)
+  if (!scope) return false
+  const { candidates, healthPasses } = scope
+
+  if (!requestProtocol) {
+    for (const includeFailing of healthPasses) {
+      let foundAny = false
+      for (const provider of candidates) {
+        const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+        if (offers.length === 0) continue
+        foundAny = true
+        const matching = offers.some((offer) => {
+          if (offer.cachedInputUsdPerMillion === undefined) return false
+          if (requiredParameters.length > 0 && findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length > 0) {
+            return false
+          }
+          const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs }
+          return !isOfferEligible || isOfferEligible(plan, offer)
+        })
+        if (matching) return true
+      }
+      if (foundAny) return false
+    }
+    return false
+  }
+
+  for (const includeFailing of healthPasses) {
+    const basePool = collectCompatibleProtocolPlans(
+      peer,
+      candidates,
+      requestProtocol,
+      requestedService,
+      includeFailing,
+      voice,
+      requiredParameters,
+      false,
+    )
+    if (basePool.length === 0) continue
+    return basePool.some((candidate) => (
+      candidate.offer.cachedInputUsdPerMillion !== undefined
+      && (!isOfferEligible || isOfferEligible(candidate.plan, candidate.offer))
+    ))
+  }
+  return false
 }
 
 export function resolvePeerRoutePlan(
@@ -501,29 +852,14 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
-  const providers = peer.providers
-    .map((provider) => provider.trim().toLowerCase())
-    .filter((provider) => provider.length > 0)
-
-  if (providers.length === 0) {
-    return null
-  }
-
-  const named = explicitProvider !== null && providers.includes(explicitProvider)
-  // A pinned request (lenient) naming a provider its peer does not announce,
-  // such as a plugin name from before sellers announced provider IDs, states
-  // no preference; automatic routing skips the peer.
-  if (explicitProvider && !named && serviceFilterMode !== 'lenient') {
-    return null
-  }
-
-  const candidates = named ? [explicitProvider] : providers
-  // Automatic routing skips services the seller's own health check announces
-  // as failing. A pinned request (lenient) prefers a healthy provider and
-  // otherwise still reaches the seller, which explains the failure if the
-  // upstream is still down.
-  const healthPasses = serviceFilterMode === 'lenient' ? [false, true] : [false]
+  const {
+    serviceFilterMode = 'strict',
+    preferFreeRoutes = false,
+    requiredParameters = [],
+  } = options
+  const scope = routeSearchScope(peer, explicitProvider, serviceFilterMode)
+  if (!scope) return null
+  const { candidates, healthPasses } = scope
 
   if (!requestProtocol) {
     if (requestedService) {
@@ -536,13 +872,27 @@ export function resolvePeerRoutePlan(
           const capable = requiredParameters.length > 0
             ? offers.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length === 0)
             : offers
-          const activePool = capable.length > 0 ? capable : offers
-          const isCapable = capable.length > 0
-          const freeOffers = preferFreeRoutes ? activePool.filter((offer) => isOfferFreeByPrice(peer, offer)) : []
-          const chosen = pickAdvertisedServiceOffer(requestedService, freeOffers.length > 0 ? freeOffers : activePool)
+          const baseOffers = capable.length > 0 ? capable : offers
+          const baseCandidates: OfferPreferenceCandidate[] = baseOffers.map((offer) => ({
+            offer,
+            plan: {
+              provider,
+              selection: null,
+              serviceId: offer.serviceId,
+              inputs: offer.capabilities?.inputs,
+            },
+          }))
+          const { pool, matchedEligibility, matchedFree } = applyOfferPreferences(
+            baseCandidates,
+            options,
+            (candidate) => isOfferFreeByPrice(peer, candidate.offer),
+          )
+          const isCapable = capable.length > 0 && matchedEligibility
+          const chosen = pickAdvertisedServiceOffer(requestedService, pool.map((candidate) => candidate.offer))
           if (!chosen) continue
-          const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
-          if (isCapable && (!preferFreeRoutes || freeOffers.length > 0)) return plan
+          const plan = pool.find((candidate) => candidate.offer === chosen)?.plan ?? null
+          if (!plan) continue
+          if (isCapable && (!preferFreeRoutes || matchedFree)) return plan
           if (isCapable && !capableFallback) capableFallback = plan
           if (!fallback) fallback = plan
         }
@@ -564,9 +914,7 @@ export function resolvePeerRoutePlan(
         requestProtocol,
         requestedService,
         includeFailing,
-        voice,
-        preferFreeRoutes,
-        requiredParameters,
+        options,
       )
       if (exactPlan) return exactPlan
     }

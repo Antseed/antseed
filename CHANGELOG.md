@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Buyer proxy (`@antseed/cli`): when a request carries an image inside a tool result, automatic routing now prefers ready, policy- and trust-eligible sellers, offers, and translated protocols that can deliver it (`openai-responses` or `anthropic-messages` announcing `image` input; native-only when any tool-result image is file-ID-backed) within the active free-first tier, falling back to ready eligible text-only or Chat Completions offers when needed and leaving pinned sellers as the caller's choice. Explicit non-balanced gateway sorts and model route chains prevent image-driven seller reordering, while image preference can still guide offer selection within a seller unless sorting by price. When routing policy and tier permit, a stateless turn carrying a tool-result image can switch from a text-only sticky seller to a healthy image-capable seller. For stored Responses continuations (`previous_response_id` and `conversation`), image-driven switching is disabled, translated replies are not recorded as stored-state owners, and unambiguous known native continuations are routed strictly to their recorded upstream route when available and allowed by policy.
+
 ## 2026-12-24 — CLI 0.1.288, Node 0.2.210
 
 ### Packages
