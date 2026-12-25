@@ -1468,7 +1468,9 @@ export class SellerRequestHandler {
               billingUsage: billingUsageReport ?? undefined,
             }, buyerPeerId, 'post-response');
           }
-        } else if (isFreeTierRequest) {
+        } else if (isFreeTierRequest && (responseUsage.inputTokens > 0 || responseUsage.outputTokens > 0)) {
+          // A free request that used no tokens (failed requests are zeroed above) has nothing to
+          // record, and asking for its usage auth would make the seller open and record it on-chain.
           this._deps.sellerFreeUsageManager?.reportUsageRequest(buyerPeerId, paymentMux, {
             requestId: request.requestId,
             inputTokens: responseUsage.inputTokens,

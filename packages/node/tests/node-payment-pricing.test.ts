@@ -1520,8 +1520,8 @@ describe('SellerRequestHandler payment pricing selection', () => {
       headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(JSON.stringify({
         usage: {
-          prompt_tokens: 0,
-          completion_tokens: 0,
+          prompt_tokens: 12,
+          completion_tokens: 3,
           prompt_tokens_details: { cached_tokens: 0 },
         },
       })),
@@ -1545,7 +1545,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
     const paymentMux = { sendNeedAuth, sendPaymentRequired: vi.fn() } as any;
 
     const { mux } = handler.handleConnection(conn, 'b'.repeat(40), paymentMux);
-    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-zero-cost', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test' })) }) });
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-free', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test' })) }) });
 
     expect(provider.handleRequest).toHaveBeenCalledOnce();
     expect(sentFrames.length).toBeGreaterThan(0);
@@ -1553,11 +1553,42 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(sendNeedAuth).not.toHaveBeenCalled();
     expect(reportUsageRequest).toHaveBeenCalledOnce();
     expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, {
-      requestId: 'req-zero-cost',
-      inputTokens: 0,
-      outputTokens: 0,
+      requestId: 'req-free',
+      inputTokens: 12,
+      outputTokens: 3,
       service: 'local-test',
     });
+  });
+
+  it.each([
+    ['answers with no tokens', 200, { usage: { prompt_tokens: 0, completion_tokens: 0 } }],
+    ['fails', 500, { error: { message: 'upstream down' } }],
+  ])('asks no usage auth for a free request that %s, so nothing is opened or recorded on-chain', async (_case, statusCode, body) => {
+    const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode,
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify(body)),
+    }));
+    const reportUsageRequest = vi.fn();
+    const handler = makeSellerRequestHandler({
+      providers: [provider],
+      sellerPaymentManager: null,
+      sellerFreeUsageManager: { reportUsageRequest } as any,
+      sessionTracker: null,
+      channelsClient: {} as any,
+      announcer: null,
+      emit: () => false,
+    });
+    const sentFrames: Uint8Array[] = [];
+    const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
+    const { mux } = handler.handleConnection(makeConn(sentFrames), 'b'.repeat(40), paymentMux);
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-empty', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test' })) }) });
+
+    expect(provider.handleRequest).toHaveBeenCalledOnce();
+    expect(sentFrames.length).toBeGreaterThan(0);
+    expect(reportUsageRequest).not.toHaveBeenCalled();
   });
 
   it('uses cumulative spend as NeedAuth required amount without double-counting the latest request', async () => {

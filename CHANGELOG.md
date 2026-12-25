@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- A seller no longer asks for a usage signature, or opens and records a free-usage channel on-chain, for a free request that failed or used no tokens, so such requests cost the seller no gas.
+
 ## 2026-12-24 — CLI 0.1.288, Node 0.2.210
 
 ### Packages
