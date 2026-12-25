@@ -419,6 +419,8 @@ export async function streamVideoResponse(
         await callbacks.onResponseChunk({ requestId: request.requestId, data: value.subarray(offset, offset + VIDEO_DOWNLOAD_CHUNK_BYTES), done: false });
         download.progress();
       }
+      // All Content-Length bytes have been received and forwarded; avoid an extra EOF read() that can throw undici TypeError: terminated.
+      if (length !== null && received === length) break;
     }
     if (length !== null && received !== length) throw new Error('Incomplete video');
     await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });

@@ -239,6 +239,74 @@ describe('streamVideoResponse on an abort', () => {
     expect(chunks.some(chunk => chunk.done)).toBe(false);
     download.done();
   });
+
+  it('completes without an extra EOF read once Content-Length bytes have been forwarded', async () => {
+    const payload = new Uint8Array(1024).fill(7);
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls === 1) {
+          controller.enqueue(payload);
+          return;
+        }
+        controller.error(new TypeError('terminated'));
+      },
+    });
+    const controller = new AbortController();
+    const download = videoDownloadSignal(controller.signal);
+    const chunks: Array<{ len: number; done: boolean }> = [];
+    try {
+      const response = await streamVideoResponse(
+        request,
+        new Response(body, { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(payload.length) } }),
+        {
+          signal: controller.signal,
+          onResponseStart() {},
+          onResponseChunk(chunk) { chunks.push({ len: chunk.data.length, done: chunk.done }); },
+        },
+        download,
+      );
+      expect(response.statusCode).toBe(200);
+      expect(chunks.reduce((sum, c) => sum + c.len, 0)).toBe(payload.length);
+      expect(chunks.at(-1)?.done).toBe(true);
+    } finally {
+      download.done();
+    }
+  });
+
+  it('still throws Video download interrupted when the stream errors before Content-Length is reached', async () => {
+    const fullLength = 1024;
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls === 1) {
+          controller.enqueue(new Uint8Array(fullLength / 2).fill(7));
+          return;
+        }
+        controller.error(new TypeError('terminated'));
+      },
+    });
+    const controller = new AbortController();
+    const download = videoDownloadSignal(controller.signal);
+    const chunks: Array<{ done: boolean }> = [];
+    try {
+      await expect(streamVideoResponse(
+        request,
+        new Response(body, { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(fullLength) } }),
+        {
+          signal: controller.signal,
+          onResponseStart() {},
+          onResponseChunk(chunk) { chunks.push({ done: chunk.done }); },
+        },
+        download,
+      )).rejects.toThrow('Video download interrupted');
+      expect(chunks.some(c => c.done)).toBe(false);
+    } finally {
+      download.done();
+    }
+  });
 });
 
 describe('streamVideoResponse size negotiation, 413 video_too_large, and edge cases', () => {
