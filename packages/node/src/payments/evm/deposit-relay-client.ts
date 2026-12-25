@@ -138,9 +138,31 @@ export class DepositRelayClient extends BaseEvmClient {
       params.nonce,
       params.sig3009,
     );
+    // Estimated alongside the pricing reads, not before them.
+    return this._priceGas(connected, connected.estimateGas(populated), opts);
+  }
+
+  /**
+   * The same estimate for another transaction of `gasEstimate` gas the relayer sends, priced against
+   * the relay's FEE: a relayed USDC transfer, which earns nothing itself and is paid for by the
+   * deposit sweep that follows it.
+   */
+  async estimateGasAgainstFee(
+    signer: AbstractSigner,
+    gasEstimate: bigint,
+    opts?: { ethPriceUsd?: bigint; minProfitUsdc?: bigint },
+  ): Promise<SweepProfitEstimate> {
+    return this._priceGas(this._ensureConnected(signer), gasEstimate, opts);
+  }
+
+  private async _priceGas(
+    connected: AbstractSigner,
+    gasEstimateOrPending: bigint | Promise<bigint>,
+    opts?: { ethPriceUsd?: bigint; minProfitUsdc?: bigint },
+  ): Promise<SweepProfitEstimate> {
     const signerAddress = await connected.getAddress();
     const [gasEstimate, block, feeFields, fee, balanceWei] = await Promise.all([
-      connected.estimateGas(populated),
+      gasEstimateOrPending,
       this._provider.getBlock('latest'),
       // The tip the sweep itself would send (see BaseEvmClient._feeFields).
       this._feeFields(),

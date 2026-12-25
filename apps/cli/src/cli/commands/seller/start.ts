@@ -2,6 +2,7 @@ import type { Command } from 'commander'
 import chalk from 'chalk'
 import ora from 'ora'
 import { readFile, rename, writeFile, unlink } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, resolve, isAbsolute, dirname } from 'node:path'
 import { getGlobalOptions } from '../types.js'
@@ -9,6 +10,7 @@ import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { resolveConfigPath } from '../../../config/loader.js'
 import { configOverridesPath, loadSellerConfig } from '../../../config/overrides.js'
+import { isTeeSeller } from '../../../config/tee-seller.js'
 import { networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_RESTRICTED_COUNTRIES } from '../../../config/defaults.js'
 import {
@@ -65,7 +67,9 @@ import { fillProviders, initializeProvider } from './provider-init.js'
 import { restoreDivergedCapabilities } from './same-name-capabilities.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
 import { rpcUsage, withRpcSource } from '../../../proxy/rpc-sources.js'
-import { DEFAULT_LOW_BALANCE_USD, SellerAlerts } from '../../../seller-alerts/alerts.js'
+import { DEFAULT_LOW_BALANCE_USD, SellerAlerts, type SellerAlertsOptions } from '../../../seller-alerts/alerts.js'
+import { alertOverridesPath, alertSecretsPath, DEFAULT_TELEGRAM_TOKEN_ENV } from '../../../seller-alerts/settings.js'
+import { normalizeSellerAlerts } from '../../../config/seller-alerts.js'
 import { UpstreamAlerts } from '../../../seller-alerts/upstream-alerts.js'
 import { ethToWei } from './gas.js'
 import { gasRefuelState, loadGasRefuelHistory, resolveGasRefuelSettings, saveGasRefuelHistory } from './gas-refuel.js'
@@ -611,6 +615,62 @@ export function mergeSellerRuntimeEnv(
   return merged
 }
 
+/**
+ * Gives a seller config without a display name one derived from its identity, saved where dashboard saves go. A TEE
+ * seller keeps the name in memory: it writes no settings.
+ */
+export async function ensureSellerDisplayName(config: AntseedConfig, configPath: string, dataDir: string, teeSeller: boolean): Promise<void> {
+  await ensureDerivedIdentityDisplayName({
+    config,
+    configPath,
+    dataDir,
+    // Only the name, where dashboard saves go (the config file, or its overrides when it is read-only):
+    // the config loaded here has the overrides applied, so writing it whole would bake them into the file.
+    // Pass `teeSeller` explicitly so a fresh daemon.state.json left by a crashed TEE seller cannot block a non-TEE start.
+    save: teeSeller ? async () => {} : (displayName) => patchSellerConfig(resolveConfigPath(configPath), dataDir, (raw) => {
+      const identity = (raw.identity && typeof raw.identity === 'object' ? raw.identity : (raw.identity = {})) as Record<string, unknown>
+      identity.displayName = displayName
+    }, undefined, process.env, false).catch(() => {}),
+  })
+}
+
+/**
+ * The settings files saved in a data dir that a TEE seller does not apply, those that exist: the dashboard's config
+ * overrides, alert settings and alert secrets.
+ */
+export function ignoredTeeSavedFiles(dataDir: string): string[] {
+  return [configOverridesPath(dataDir), alertOverridesPath(dataDir), alertSecretsPath(dataDir)].filter((file) => existsSync(file))
+}
+
+/** The start notice naming the saved settings files a TEE seller leaves out; null when there are none. */
+export function ignoredTeeFilesNotice(configPath: string, files: readonly string[]): string | null {
+  if (files.length === 0) return null
+  const named = files.length === 1 ? files[0] : `${files.slice(0, -1).join(', ')} and ${files.at(-1)}`
+  return `TEE seller: running from ${configPath} alone; ${named} ${files.length === 1 ? 'is' : 'are'} not applied.`
+}
+
+/** Whether `seller start` serves the dashboard: unless `--no-dashboard`, and never for a TEE seller, whose settings can't change while it runs. */
+export function sellerDashboardEnabled(dashboardOption: unknown, teeSeller: boolean): boolean {
+  return dashboardOption !== false && !teeSeller
+}
+
+/**
+ * Where a running seller's alert settings come from: the config file, re-read when it changes, so alert edits
+ * (dashboard, console, by hand) apply without a restart; for a TEE seller, the config it loaded at start.
+ */
+export function sellerAlertsSource(config: AntseedConfig, configPath: string, teeSeller: boolean): Pick<SellerAlertsOptions, 'config' | 'configPath'> {
+  if (!teeSeller) return { configPath: resolveConfigPath(configPath) }
+  const alerts = normalizeSellerAlerts(config.seller.alerts)
+  return alerts ? { config: alerts } : {}
+}
+
+/** The start line when no alert channel is set up: how to set one up for this seller. */
+export function alertsOffLine(teeSeller: boolean): string {
+  return teeSeller
+    ? `  alerts: off (journal only). A TEE seller sends them to Telegram or a webhook when \`seller.alerts\` in its config file names one; the Telegram bot token comes from its bot-token environment variable (default ${DEFAULT_TELEGRAM_TOKEN_ENV}).`
+    : '  alerts: off (journal only). Send them to Telegram or a webhook with `antseed seller alerts set` or `antseed seller dashboard`; a running seller picks the change up.'
+}
+
 export function registerSellerStartCommand(sellerCmd: Command): void {
   sellerCmd
     .command('start')
@@ -629,27 +689,21 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
     .option('--verifiers <ids>', `comma-separated verifier SDK ids this seller supports (first is default; also ${ANTSEED_VERIFIER_SDKS_ENV})`)
     .action(async (options) => {
       const globalOpts = getGlobalOptions(sellerCmd)
-      // Settings saved from the dashboard when the config file is read-only apply over it.
+      // Settings saved from the dashboard when the config file is read-only apply over it, except in a TEE.
+      const teeSeller = isTeeSeller(process.env)
       let config: AntseedConfig
       let overriddenSettings: string[] = []
       try {
-        ({ config, overridden: overriddenSettings } = await loadSellerConfig(globalOpts.config, globalOpts.dataDir))
+        ({ config, overridden: overriddenSettings } = await loadSellerConfig(globalOpts.config, globalOpts.dataDir, process.env))
       } catch (err) {
         console.error(chalk.red(`Could not load the seller config: ${(err as Error).message}`))
-        console.error(chalk.dim(`  Settings saved from the dashboard are in ${configOverridesPath(globalOpts.dataDir)}; fix or delete that file to start from the config file alone.`))
+        // A TEE seller never reads the data dir's overrides file.
+        if (!teeSeller) console.error(chalk.dim(`  Settings saved from the dashboard are in ${configOverridesPath(globalOpts.dataDir)}; fix or delete that file to start from the config file alone.`))
         process.exit(1)
       }
-      await ensureDerivedIdentityDisplayName({
-        config,
-        configPath: globalOpts.config,
-        dataDir: globalOpts.dataDir,
-        // Only the name, where dashboard saves go (the config file, or its overrides when it is read-only):
-        // the config loaded here has the overrides applied, so writing it whole would bake them into the file.
-        save: (displayName) => patchSellerConfig(resolveConfigPath(globalOpts.config), globalOpts.dataDir, (raw) => {
-          const identity = (raw.identity && typeof raw.identity === 'object' ? raw.identity : (raw.identity = {})) as Record<string, unknown>
-          identity.displayName = displayName
-        }).catch(() => {}),
-      })
+      const ignoredNotice = teeSeller ? ignoredTeeFilesNotice(resolveConfigPath(globalOpts.config), ignoredTeeSavedFiles(globalOpts.dataDir)) : null
+      if (ignoredNotice) console.log(chalk.dim(ignoredNotice))
+      await ensureSellerDisplayName(config, globalOpts.config, globalOpts.dataDir, teeSeller)
       let baseRpcUrlOverride: string | undefined
       try {
         baseRpcUrlOverride = resolveBaseRpcUrlOverride({
@@ -1006,6 +1060,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       }
       const inboundIdleTimeoutMs = parseOptionalNonNegativeIntegerEnv(process.env['ANTSEED_INBOUND_IDLE_TIMEOUT_MS'])
         ?? effectiveSellerConfig.inboundIdleTimeoutMs
+      const meteringRetentionDays = effectiveSellerConfig.meteringRetentionDays
+      if (meteringRetentionDays !== undefined) {
+        console.log(chalk.dim(`  metering retention: set to ${meteringRetentionDays} day(s)`))
+      }
       if (inboundIdleTimeoutMs !== undefined) {
         console.log(chalk.dim(`  idle buyer connections: ${inboundIdleTimeoutMs === 0 ? 'kept' : `closed after ${Math.round(inboundIdleTimeoutMs / 60_000)} min`}`))
       }
@@ -1079,6 +1137,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         ...(metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute } : {}),
         ...(announceProviderIds ? { announceProviderIds } : {}),
         ...(inboundIdleTimeoutMs !== undefined ? { inboundIdleTimeoutMs } : {}),
+        ...(meteringRetentionDays !== undefined ? { meteringRetentionDays } : {}),
         ...(sellerFreeTier ? { freeTier: sellerFreeTier } : {}),
         ...(effectiveSellerConfig.freeUsage ? { freeUsage: effectiveSellerConfig.freeUsage } : {}),
         ...(effectiveSellerConfig.buyerLimits ? { buyerLimits: effectiveSellerConfig.buyerLimits } : {}),
@@ -1165,6 +1224,11 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         console.log(chalk.dim(`  Verifier prover embedded: ${prover.name}`))
       }
 
+      // Before start, so a store that cannot be opened is reported too.
+      node.on('metering:retention-warning', ({ message }: { message: string }) => {
+        console.warn(chalk.yellow(`Metering retention: ${message.replace(/\s+/g, ' ').slice(0, 300)}`))
+      })
+
       try {
         await node.start()
         nodeSpinner.succeed(chalk.green('Seeding active'))
@@ -1196,8 +1260,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       // and sent to the channels in seller.alerts (if any).
       const alerts = new SellerAlerts({
         dataDir: globalOpts.dataDir,
-        // Re-read on change: alert edits (dashboard, console, by hand) apply without a restart.
-        configPath: resolveConfigPath(globalOpts.config),
+        ...sellerAlertsSource(config, globalOpts.config, teeSeller),
+        teeSeller,
         sellerName: config.identity.displayName || `seller ${(node.peerId ?? '').slice(0, 8)}`,
         ...(node.peerId ? { peerId: node.peerId } : {}),
         log: (line) => console.log(chalk.yellow(line)),
@@ -1207,7 +1271,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       if (crashed) void alerts.record(crashed)
       void alerts.record({ kind: 'started', severity: 'info', title: `Seller started (v${pkg.version})` })
       if (alerts.channels().length > 0) console.log(chalk.dim(`  alerts: ${alerts.channels().join(', ')}`))
-      else console.log(chalk.dim('  alerts: off (journal only). Send them to Telegram or a webhook with `antseed seller alerts set` or `antseed seller dashboard`; a running seller picks the change up.'))
+      else console.log(chalk.dim(alertsOffLine(teeSeller)))
       // Model and upstream-credit alerts go out per upstream: one message for a round of withdrawals, and the cause when it is billing.
       const upstreamHost = (providerId: string) => {
         const baseUrl = effectiveSellerConfig.providers[providerId]?.baseUrl
@@ -1394,6 +1458,9 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           alerts: alerts.state(),
           // Chain RPC calls this process made, per source (the dashboard and metrics exporter show them).
           rpc: rpcUsage(),
+          // Read by other processes (`antseed seller settings`, the gateway), which may not share this environment:
+          // a TEE seller ignores settings saved in its data dir.
+          teeSeller,
           updatedAt: now,
           proxyPort: null,
         }
@@ -1543,7 +1610,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       // The local dashboard, unless turned off. Its link carries a session token, so it is printed only to a
       // terminal; a service's logs say how to get it (`antseed seller dashboard` reads it from the data dir).
       let dashboard: SellerDashboardServer | null = null
-      if (options.dashboard !== false) {
+      if (sellerDashboardEnabled(options.dashboard, teeSeller)) {
         // A restart from the dashboard is a clean stop: only offered where a supervisor starts the seller again.
         const supervisor = restartSupervisor()
         const restart = {
@@ -1577,6 +1644,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         } catch (err) {
           console.log(chalk.yellow(`  dashboard unavailable: ${(err as Error).message}`))
         }
+      } else if (options.dashboard !== false) {
+        console.log(chalk.dim('  dashboard: off (a TEE seller runs from its config file and environment alone)'))
       }
 
       const updateWatch = watchForUpdates({

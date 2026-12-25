@@ -244,7 +244,18 @@ export {
 } from './discovery/verification-links.js';
 export { MetadataServer, type MetadataServerConfig } from './discovery/metadata-server.js';
 export { parseVerifierCapabilities, normalizeAdvertisedVerifierIds, advertisesTeeSupport } from './discovery/verifier-capabilities.js';
-export { parsePublicAddress, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
+export { parsePublicAddress, formatPublicAddress, unwrapBracketedHost, MAX_PUBLIC_ADDRESS_LENGTH, type ParsedPublicAddress } from './discovery/public-address.js';
+export {
+  BlockedAddressError,
+  isBlockedHost,
+  isForbiddenIp,
+  isPrivateDiscoveryNetwork,
+  assertPublicDialAddress,
+  createGuardedLookup,
+  guardedLookup,
+  selectDialLookup,
+  type DialAddressLookup,
+} from './discovery/address-guard.js';
 export { sanitizePeerDisplayName } from './discovery/display-name.js';
 export {
   SELLER_SELF_HEALTH_FAILING_CODE,
@@ -287,6 +298,11 @@ export {
   type SweepProfitEstimate,
   type SweepEventConfirmation,
 } from './payments/evm/deposit-relay-client.js';
+export {
+  UsdcAuthorizationClient,
+  type UsdcAuthorizationClientConfig,
+  type TransferAuthorizationParams,
+} from './payments/evm/usdc-authorization-client.js';
 export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult, type SweepRelayFailure } from './payments/deposit-relayer.js';
 export { ChannelsClient, type ChannelsClientConfig, type ChannelInfo, type AgentStats } from './payments/evm/channels-client.js';
 export {
@@ -444,7 +460,7 @@ export { formatUsdc, parseUsdc } from './payments/usdc-utils.js';
 export { ProxyMux } from './proxy/proxy-mux.js';
 export { encodeHttpRequest, encodeHttpResponse, decodeHttpRequest, decodeHttpResponse } from './proxy/request-codec.js';
 export { SweepMux, type SweepMessageHandler } from './p2p/sweep-mux.js';
-export { encodeSweepRequest, decodeSweepRequest, encodeSweepReceipt, decodeSweepReceipt } from './p2p/sweep-codec.js';
+export { encodeSweepRequest, decodeSweepRequest, encodeSweepReceipt, decodeSweepReceipt, encodeTransferRequest, decodeTransferRequest, MAX_TRANSFER_SIGNATURE_BYTES } from './p2p/sweep-codec.js';
 export {
   VerificationMux,
   VerificationSampler,

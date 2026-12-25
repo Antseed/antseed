@@ -30,17 +30,19 @@ import {
   X402_VERSION,
   buildPaymentRequirements,
   checkPaymentPayload,
+  checkRemainingValidity,
   decodeHeaderJson,
   encodeHeaderJson,
+  isPaymentPayload,
   type ContractSignatureCheck,
-  type PaymentPayload,
   type PaymentRequired,
-  type PaymentRequirements,
+  type SettlementResponse,
   type X402Asset,
-  type X402Facilitator,
 } from './x402.js'
+import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
+import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
@@ -68,6 +70,7 @@ const HOP_BY_HOP = new Set([
   'proxy-authenticate',
   'proxy-authorization',
   'te',
+  'trailer',
   'trailers',
   'transfer-encoding',
   'upgrade',
@@ -273,7 +276,8 @@ export interface GatewayRequestAlerts {
 
 export interface GatewayTopupOptions {
   asset: () => Promise<X402Asset>
-  facilitator: X402Facilitator
+  /** Lands a checked payment in the key's wallet: through the network by default, or a facilitator. */
+  settle: TopupSettler
   /** Accepts smart-account (ERC-1271) payers; without it only ECDSA signatures are accepted. */
   checkContractSignature?: ContractSignatureCheck
   minUsdc: number
@@ -907,7 +911,7 @@ export class GatewayServer {
   private _forward(req: http.IncomingMessage, res: http.ServerResponse, request: ForwardedRequest): void {
     const { tag, key, method, startedAt, endUser, body } = request
     const buyerPort = this._options.buyerPort
-    let finish: ((status: number, buyerRequestId: string | null) => void) | null = null
+    let finish: ((status: number, buyerRequestId: string | null, acceptanceStatus?: number) => void) | null = null
     let sentToBuyer = false
     try {
       this._log(`gateway request: key=${key.id} identity=${key.buyerIdentity} ${method} ${request.path} -> ${request.buyerPath}`)
@@ -940,10 +944,11 @@ export class GatewayServer {
       let usageReader: ResponseUsageReader | null = null
 
       let clientClosed = false
+      let upstreamInterrupted = false
       let finished = false
       // The answer, when it is kept for a retry of this request (see stream-resume.ts).
       let resumable: ResumableStream | null = null
-      finish =(status: number, buyerRequestId: string | null): void => {
+      finish = (status: number, buyerRequestId: string | null, acceptanceStatus: number = status): void => {
         if (finished) return
         finished = true
         const finishedAt = Date.now()
@@ -954,7 +959,7 @@ export class GatewayServer {
         let videoJobId: string | null = null
         try {
           videoJobId = videoCreateChunks && request.video
-            ? nativeVideoAcceptance(request.video.protocol, { requestId: tag, statusCode: status, headers: {}, body: Buffer.concat(videoCreateChunks) })
+            ? nativeVideoAcceptance(request.video.protocol, { requestId: tag, statusCode: acceptanceStatus, headers: {}, body: Buffer.concat(videoCreateChunks) })
             : null
         } catch (error) {
           this._log(`gateway could not read video acceptance for ${tag}: ${errorMessage(error)}`)
@@ -1017,11 +1022,13 @@ export class GatewayServer {
       }
 
       let upstream: http.ClientRequest
+      let onUpstreamResponseError: ((detail?: string) => void) | null = null
       // Set while the request waits for a restarting buyer.
       let retryTimer: ReturnType<typeof setTimeout> | null = null
       let refusedSince: number | null = null
       const send = (): void => {
         retryTimer = null
+        onUpstreamResponseError = null
         upstream = http.request({
           hostname: '127.0.0.1',
           port: buyerPort,
@@ -1075,12 +1082,31 @@ export class GatewayServer {
               upstream.destroy()
             }) ?? null
           }
-          upstreamRes.once('error', () => {
-            finish!(status, buyerRequestId)
-            // The buyer's answer broke off: end the client's too, rather than leave it waiting.
+          const abortUpstreamStream = (detail?: string): void => {
+            if (finished || upstreamInterrupted || clientClosed || upstreamRes.complete) return
+            upstreamInterrupted = true
+            const message = detail
+              ? `Upstream response stream interrupted: ${detail}`
+              : 'Upstream response stream ended before completing'
+            this._log(`gateway upstream stream interrupted: key=${key.id} tag=${tag} (${message})`)
+            if (!gatewayError) {
+              gatewayError = { code: 'upstream_stream_interrupted', message }
+            }
+            const recordedStatus = !res.headersSent ? 502 : (status >= 400 ? status : 502)
+            finish!(recordedStatus, buyerRequestId, status)
+            // The buyer's answer broke off: abort the client's transfer too, rather than leave it waiting.
             if (resumable) resumable.fail()
-            else res.destroy()
-          })
+            else if (!res.headersSent) {
+              if (!res.destroyed && !res.writableEnded) {
+                sendError(res, 502, 'api_error', 'upstream_stream_interrupted', message)
+              }
+            } else if (!res.destroyed && !res.writableEnded) {
+              upstreamRes.unpipe(res)
+              res.destroy()
+            }
+          }
+          onUpstreamResponseError = abortUpstreamStream
+          observeResponseInterruption(upstreamRes, abortUpstreamStream)
           // A client that dropped while its answer is kept is not finished yet: the answer is still being generated.
           res.once('close', () => { if (!resumable?.waitingForRetry) finish!(status, buyerRequestId) })
           const modelListPolicy = request.modelListPolicy
@@ -1088,6 +1114,7 @@ export class GatewayServer {
             const chunks: Buffer[] = []
             upstreamRes.on('data', (chunk: Buffer) => chunks.push(chunk))
             upstreamRes.once('end', () => {
+              if (upstreamInterrupted) return
               const answer = filterModelAnswer(Buffer.concat(chunks), modelListPolicy, request.hideVideoModels)
               res.writeHead(answer.status, { ...responseHeaders, 'content-length': String(answer.body.length) })
               res.end(answer.body)
@@ -1113,6 +1140,7 @@ export class GatewayServer {
             }
             upstreamRes.on('data', collect)
             upstreamRes.once('end', async () => {
+              if (upstreamInterrupted) return
               if (passThrough) {
                 finish!(status, buyerRequestId)
                 return
@@ -1143,6 +1171,7 @@ export class GatewayServer {
             }
             upstreamRes.on('data', collect)
             upstreamRes.once('end', () => {
+              if (upstreamInterrupted) return
               const answer = passThrough ? null : this._ownVideoJobHold(key, Buffer.concat(chunks))
               const body = answer ?? Buffer.from(JSON.stringify({ error: { code: 'video_jobs_held', message: VIDEO_JOBS_HELD_MESSAGE, jobs: [] } }))
               delete responseHeaders['transfer-encoding']
@@ -1153,33 +1182,44 @@ export class GatewayServer {
             return
           }
           res.writeHead(status, responseHeaders)
+          const finishCompleteStream = (): boolean => {
+            const streamError = readStreamErrorTrailer(upstreamRes)
+            if (streamError) {
+              gatewayError = streamError
+              finish!(status >= 400 ? status : 502, buyerRequestId, status)
+              return true
+            }
+            // An interrupted download is not charged: the job stays committed until it is downloaded in full.
+            videoDelivered = videoStream
+            finish!(status, buyerRequestId)
+            return false
+          }
           if (resumable) {
             const kept = resumable
             kept.attach(res)
             upstreamRes.on('data', (chunk: Buffer) => kept.append(chunk))
             upstreamRes.once('end', () => {
-              finish!(status, buyerRequestId)
-              kept.end()
-            })
-            upstreamRes.once('close', () => {
-              if (upstreamRes.complete) return
-              finish!(status, buyerRequestId)
-              kept.fail()
+              if (upstreamInterrupted) return
+              const failed = finishCompleteStream()
+              kept.end({ keepForRetry: !failed })
             })
             return
           }
-          upstreamRes.pipe(res)
           upstreamRes.once('end', () => {
-            // An interrupted download is not charged: the job stays committed until it is downloaded in full.
-            videoDelivered = videoStream
-            finish!(status, buyerRequestId)
+            if (upstreamInterrupted) return
+            finishCompleteStream()
           })
+          upstreamRes.pipe(res)
         })
 
         upstream.on('error', (error) => {
           // Destroying the buyer request for a client that left fails it too; that is the client's cancel, not a buyer outage.
           if (clientClosed) {
             closedByClient()
+            return
+          }
+          if (onUpstreamResponseError) {
+            onUpstreamResponseError(error.message)
             return
           }
           // Refused: the buyer never saw the request and is restarting, so it is safe to send again.
@@ -1223,7 +1263,7 @@ export class GatewayServer {
       }
       // A client that disconnects mid-stream should stop the paid request too, unless its answer is kept for its retry.
       res.once('close', () => {
-        if (res.writableFinished) return
+        if (res.writableFinished || upstreamInterrupted) return
         if (resumable?.detach(res)) {
           this._log(`gateway client dropped a stream, kept for its retry: key=${key.id} tag=${tag}`)
           return
@@ -1260,18 +1300,17 @@ export class GatewayServer {
   }
 
   /**
-   * x402 top-up: the key holder pays USDC straight to the key's buyer wallet.
-   * The buyer's deposit watcher then sweeps it into that identity's credits.
+   * x402 top-up: the key holder pays USDC straight to the key's buyer wallet,
+   * the operator's `default` wallet included, once an admin allows it.
+   * `topup.settle` lands it there, and the buyer's deposit watcher sweeps it into that identity's
+   * credits (see topup-settlement.ts). A payment the network has not decided yet answers 202, and the
+   * same payment sent again answers it.
    * Without a PAYMENT-SIGNATURE the answer is the 402 an x402 client pays.
    */
   private async _topup(req: http.IncomingMessage, res: http.ServerResponse, key: ApiKeyRecord): Promise<void> {
     const topup = this._options.topup
     if (!topup) {
       sendError(res, 501, 'invalid_request_error', 'topup_unavailable', 'This gateway does not accept top-ups')
-      return
-    }
-    if (key.buyerIdentity === DEFAULT_BUYER_IDENTITY) {
-      sendError(res, 403, 'invalid_request_error', 'topup_not_available', 'This key is paid from the operator\'s wallet and cannot be topped up')
       return
     }
     if (!key.topupEnabled) {
@@ -1319,73 +1358,66 @@ export class GatewayServer {
       paymentRequired('PAYMENT-SIGNATURE header is required')
       return
     }
-    const payment = decodeHeaderJson<PaymentPayload>(signature)
-    if (!payment) {
-      sendError(res, 400, 'invalid_request_error', 'invalid_payload', 'PAYMENT-SIGNATURE is not base64-encoded JSON')
+    const payment = decodeHeaderJson<unknown>(signature)
+    if (!isPaymentPayload(payment)) {
+      sendError(res, 400, 'invalid_request_error', 'invalid_payload', 'PAYMENT-SIGNATURE is not a base64-encoded x402 payment')
       return
     }
-    let localError: string | null
-    try {
-      localError = await checkPaymentPayload(payment, requirements, asset, Math.floor(Date.now() / 1000), topup.checkContractSignature)
-    } catch (error) {
-      this._log(`gateway top-up: smart-account signature check failed: key=${key.id}: ${errorMessage(error)}`)
-      localError = 'unexpected_verify_error'
-    }
-    if (localError) {
-      paymentRequired(localError)
-      return
-    }
-    const settled = await this._settleTopup(topup, payment, requirements)
-    if (!settled.success) {
-      this._log(`gateway top-up failed: key=${key.id} reason=${settled.errorReason ?? 'unknown'}`)
-      res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settled))
-      paymentRequired(settled.errorReason ?? 'unexpected_settle_error')
-      return
+    const nowSeconds = Math.floor(Date.now() / 1000)
+    const { settle } = topup
+    // A payment sent before is answered from its record: whatever validity it has left now, and
+    // whatever a smart account's signer approves now, so a payer who lost the answer can always get it.
+    let answer = await settle.recall?.(payment, requirements) ?? null
+    if (!answer) {
+      let localError: string | null
+      try {
+        localError = await checkPaymentPayload(payment, requirements, asset, nowSeconds, topup.checkContractSignature)
+          ?? checkRemainingValidity(payment.payload.authorization, nowSeconds, { minSecs: settle.minValiditySecs, maxSecs: settle.maxValiditySecs })
+      } catch (error) {
+        this._log(`gateway top-up: smart-account signature check failed: key=${key.id}: ${errorMessage(error)}`)
+        localError = 'unexpected_verify_error'
+      }
+      if (localError) {
+        paymentRequired(localError)
+        return
+      }
+      answer = await settle.settle(payment, requirements, { id: key.id, buyerIdentity: key.buyerIdentity })
     }
 
     const authorization = payment.payload.authorization
-    // The USDC has already moved; a failed bookkeeping write must not turn
-    // the settled payment into an error the client would retry.
-    try {
-      this._options.store.recordLedgerEntry({
-        kind: 'credit',
-        keyId: key.id,
-        buyerIdentity: key.buyerIdentity,
-        amountUsdc,
-        externalRef: `x402:${requirements.network}:${authorization.nonce.toLowerCase()}`,
-        note: `x402 top-up from ${settled.payer || authorization.from}, tx ${settled.transaction}`,
-        createdAt: Date.now(),
-      })
-    } catch (error) {
-      this._log(`gateway top-up settled but NOT recorded in the ledger: key=${key.id} amount=${formatUsdc(amountUsdc)} tx=${settled.transaction}: ${errorMessage(error)}`)
+    if (answer.kind === 'failed') {
+      this._log(`gateway top-up failed: key=${key.id} reason=${answer.errorReason}`)
+      res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson({
+        success: false, errorReason: answer.errorReason, transaction: '', network: requirements.network, payer: authorization.from,
+      } satisfies SettlementResponse))
+      paymentRequired(answer.errorReason)
+      return
     }
-    this._log(`gateway top-up: key=${key.id} identity=${key.buyerIdentity} amount=${formatUsdc(amountUsdc)} tx=${settled.transaction}`)
+    if (answer.kind === 'pending') {
+      res.setHeader('retry-after', String(TOPUP_RETRY_AFTER_SECS))
+      sendJson(res, 202, {
+        data: {
+          status: 'pending',
+          retry_after_seconds: TOPUP_RETRY_AFTER_SECS,
+          message: 'The payment was handed to the network and has not landed yet. Send the same PAYMENT-SIGNATURE again for the result; it is charged at most once.',
+        },
+      })
+      return
+    }
+    this._log(`gateway top-up: key=${answer.keyId} identity=${answer.buyerIdentity} amount=${formatUsdc(answer.amountUsdc)} tx=${answer.transaction}`)
+    const settled: SettlementResponse = { success: true, transaction: answer.transaction, network: requirements.network, payer: answer.payer }
     res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settled))
     sendJson(res, 200, {
       data: {
-        topped_up_usd: usdcToDecimalString(amountUsdc),
+        status: 'paid',
+        topped_up_usd: usdcToDecimalString(answer.amountUsdc),
         buyer_address: requirements.payTo,
-        transaction: settled.transaction,
-        network: settled.network,
-        payer: settled.payer || authorization.from,
-        // The buyer sweeps the wallet into its deposits on its next check.
-        credits_available: 'within about a minute',
+        transaction: answer.transaction,
+        network: requirements.network,
+        payer: answer.payer,
+        credits_available: settle.creditsAvailable,
       },
     })
-  }
-
-  private async _settleTopup(topup: GatewayTopupOptions, payment: PaymentPayload, requirements: PaymentRequirements) {
-    const failure = (errorReason: string) => ({
-      success: false, errorReason, transaction: '', network: requirements.network, payer: payment.payload.authorization.from,
-    })
-    try {
-      const verified = await topup.facilitator.verify(payment, requirements)
-      if (!verified.isValid) return failure(verified.invalidReason ?? 'unexpected_verify_error')
-      return await topup.facilitator.settle(payment, requirements)
-    } catch (error) {
-      this._log(`gateway facilitator error: ${errorMessage(error)}`)
-      return failure('unexpected_settle_error')
-    }
   }
 
   /** `GET /v1/key/rewards`: the paying wallet's buyer rewards; null when they can't be read. */
@@ -1438,7 +1470,7 @@ export class GatewayServer {
       created_at: new Date(key.createdAt).toISOString(),
       expires_at: key.expiresAt === null ? null : new Date(key.expiresAt).toISOString(),
       // Whether POST /v1/key/topup accepts payments for this key.
-      topup_enabled: key.topupEnabled && key.buyerIdentity !== DEFAULT_BUYER_IDENTITY && Boolean(this._options.topup),
+      topup_enabled: key.topupEnabled && Boolean(this._options.topup),
       // The wallet that pays sellers for this key's requests.
       buyer_address: buyerAddress,
       // Its deposits (public on-chain for that address), so an app on this key

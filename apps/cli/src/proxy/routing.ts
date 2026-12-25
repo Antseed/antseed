@@ -27,6 +27,8 @@ export type PeerProtocolRoutePlan = {
   provider: string
   selection: TargetProtocolSelection | null
   serviceId: string | null
+  /** The input types announced for exactly this service: another provider's or service's name may differ only by case. */
+  inputs?: string[]
 }
 
 export type CandidatePeerRouteSelection = {
@@ -169,7 +171,7 @@ function getPeerProviderProtocols(
 // substitute them for an unrestricted request unless they were asked for by name.
 const CODING_ONLY_SERVICE_ID = /(?:[-:._\s]+coding[-:._\s]+only|codingonly)$/i
 
-function isRequestedServiceMatch(advertisedService: string, requestedService: string): boolean {
+export function isRequestedServiceMatch(advertisedService: string, requestedService: string): boolean {
   if (canonicalModelKey(advertisedService) !== canonicalModelKey(requestedService)) return false
   if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
     return advertisedService.trim().toLowerCase() === requestedService.trim().toLowerCase()
@@ -458,7 +460,7 @@ function selectAdvertisedServiceByProtocol(
       if (!selection) continue
       compatible.push({
         offer,
-        plan: { provider, selection, serviceId: offer.serviceId },
+        plan: { provider, selection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs },
       })
     }
   }

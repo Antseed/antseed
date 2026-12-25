@@ -23,7 +23,7 @@ Find the error code or symptom, then apply the fix. API errors from the gateway 
 | `403 model_not_allowed` | A routing policy on the key, its owner, its workspace or the gateway has an allow list of models, and the request named another model, or none. | Use an allowed model, or have an admin add it. **Try a request** on the **Routing** page names the level whose rule blocks the model. See [Routing policies and presets](/docs/gateway/routing). |
 | `400 preset_not_found` | The request used `@preset/<slug>` with a slug that doesn't exist. | Check the slug on the **Presets** page. |
 | `502 buyer_unavailable` | The gateway can't reach its buyer. | Check that the buyer is running (`journalctl -u antseed-buyer` on an installed server) and that `--buyer-port` matches it. |
-| `503 discovery_in_progress` | The buyer just started and is still discovering sellers. It has not found a seller it can use for this model yet. | Retry after the `Retry-After` seconds. Once discovery ends (at most two minutes after the buyer starts), a model nobody serves gets `502 model_not_found` instead: check the id with `GET /v1/models`. |
+| `503 discovery_in_progress` | The buyer just started and is still discovering sellers. It has not found a seller it can use for this model yet. | Retry after the `Retry-After` seconds. Once discovery ends (at most two minutes after the buyer starts), a model nobody serves gets `model_not_found` instead: check the id with `GET /v1/models`. |
 | `503 spend_tracking_unavailable` | The gateway can't confirm spend with the buyer, so it won't let paid requests through. See [below](#503-spend_tracking_unavailable). | |
 | `422 buyer-budget-too-low` | A video costs more than is left under the key's limits. | Use a cheaper or shorter video, or have an admin raise the limit. See [Videos](/docs/gateway/budgets#videos). |
 | `404 video_route_not_found` | The video job is unknown, failed, or was created with another key. | Poll and download a video with the key that created it. |
@@ -34,6 +34,8 @@ Find the error code or symptom, then apply the fix. API errors from the gateway 
 | `409 video_payment_pending` | A video this key downloaded from the seller isn't paid for yet. `error.jobs` lists it. | Retry after the `Retry-After` seconds; the buyer pays for it on its own. |
 | `409 video_jobs_held` | The seller is holding back new videos for this gateway because of videos started with other keys. | Retry later, or use another seller. |
 | `503 buyer_upgrade_required` | A key with limits created a video, and the buyer is too old to check the price against the limit. | Upgrade the buyer to the gateway's version. |
+| `402` on `POST /v1/key/topup` (`credit_limit_exceeded`, `amount_below_minimum`, `settlement_unavailable`, `payment_already_used`, `settlement_failed`) | An x402 top-up was refused or did not land. Nothing was charged. | The message says why. See [When a top-up is refused](/docs/gateway/api#when-a-top-up-is-refused). |
+| `202` on `POST /v1/key/topup` | The top-up was handed to the network and has not landed yet. | Send the same `PAYMENT-SIGNATURE` again after the `Retry-After` seconds; it is charged at most once. |
 | `503 routing_policy_unavailable`, `503 buyer_policy_unsupported` | The key has a policy that restricts sellers, and the buyer can't apply it. | Upgrade the buyer to the gateway's version, and run both with the same data dir. |
 
 Requests the gateway refuses itself (an invalid key, a disallowed model, a spent budget) are not added to the request log.

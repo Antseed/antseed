@@ -13,14 +13,13 @@ import {
 } from '../../payment-utils.js'
 import { AntseedNode, buildReceiveAuthorization, makeUsdcDomain, peerRelaysSweeps } from '@antseed/node'
 import type { DepositRelayClient, DepositsClient, SweepRequestPayload, SweepReceiptPayload } from '@antseed/node'
-import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
-import { buildBuyerBootstrapEntries } from './start.js'
+import { standaloneBuyerNodeOptions } from '../../../config/buyer-network.js'
+import { connectDepositRelayers, MAX_RELAYERS_TO_CONNECT } from './deposit-relayers.js'
 import { daemonFetch } from './daemon.js'
 
 const AUTH_VALIDITY_SECS = 3600
 const POLL_INTERVAL_MS = 3000
 const DEFAULT_TIMEOUT_SECS = 120
-const MAX_PEERS_TO_CONNECT = 4
 /** Deposits contract default MIN_BUYER_DEPOSIT (1 USDC); pre-flight only —
  *  relayers simulate against the live value before submitting. */
 const DEFAULT_MIN_BUYER_DEPOSIT = 1_000_000n
@@ -71,7 +70,7 @@ async function daemonRefreshAndConnect(port: number): Promise<void> {
   } | null
   const peers = (body?.peers ?? []).filter(peerRelaysSweeps)
   await Promise.allSettled(
-    peers.slice(0, MAX_PEERS_TO_CONNECT).map((p) =>
+    peers.slice(0, MAX_RELAYERS_TO_CONNECT).map((p) =>
       daemonFetch(port, '/_antseed/connect', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -327,24 +326,13 @@ export function registerBuyerSweepCommand(buyerCmd: Command): void {
         } else {
           // Fallback: no daemon — join the network with an ephemeral node.
           netSpinner.text = 'No running daemon — connecting to P2P network directly...'
-          const bootstrapNodes = toBootstrapConfig(
-            parseBootstrapList(buildBuyerBootstrapEntries(config.network?.bootstrapNodes)),
-          )
-          node = new AntseedNode({
-            role: 'buyer',
-            bootstrapNodes,
-            allowPrivateIPs: true,
-            dataDir: globalOpts.dataDir,
-            autoReconcileBuyerChannels: false,
-          })
+          node = new AntseedNode(standaloneBuyerNodeOptions(config.network, globalOpts.dataDir))
           await node.start()
 
-          const peers = (await node.discoverPeers()).filter(peerRelaysSweeps)
-          if (peers.length === 0) {
+          if (await connectDepositRelayers(node) === 0) {
             netSpinner.fail(chalk.red('No sweep relayers found on the network. Your funds have not moved — try again later.'))
             process.exit(1)
           }
-          await Promise.allSettled(peers.slice(0, MAX_PEERS_TO_CONNECT).map((peer) => node!.connectToPeer(peer)))
 
           let latestReceipt: SweepReceiptPayload | null = null
           node.on('sweep:receipt', (event: { peerId: string; payload: SweepReceiptPayload }) => {

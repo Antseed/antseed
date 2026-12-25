@@ -46,7 +46,7 @@ Serve the buyer API to many users with API keys, spend limits, routing policies 
 
 | Command | Purpose | Key flags |
 |---|---|---|
-| `antseed gateway start` | Run the gateway and its console locally; also starts a buyer | `--port` (8379), `--host` (127.0.0.1), `--public-url <url>`, `--no-buyer`, `--buyer-port`, `--no-console`, `--x402-facilitator <url\|cdp\|payai>`, `--topup-min-usd` (2), `--topup-max-usd` (500) |
+| `antseed gateway start` | Run the gateway and its console locally; also starts a buyer | `--port` (8379), `--host` (127.0.0.1), `--public-url <url>`, `--no-buyer`, `--buyer-port`, `--no-console`, `--x402-facilitator <network\|cdp\|payai\|url\|off>` (network), `--topup-min-usd` (2), `--topup-max-usd` (500) |
 | `antseed gateway service install` | Run `gateway start` as a background service that starts at login and restarts if it exits: a launchd agent on macOS, a systemd user service on Linux; no root. Run it again to update the service | `--port` (8379), `--wait <seconds>` (120; 0 to not wait) |
 | `antseed gateway service status` | Whether the service is installed, running and answering; exits 1 when it isn't answering | `--port` (8379) |
 | `antseed gateway service uninstall` | Stop the service and remove it; keys, wallets and settings stay | |
@@ -88,12 +88,14 @@ Serve the buyer API to many users with API keys, spend limits, routing policies 
 | `antseed gateway member invite` | Print a single-use invite link | `--label`, `--email`, `--role member\|admin\|owner`, `--workspace <id\|name[:admin]>`, `--expires-in-hours` (72) |
 | `antseed gateway member invites` | List open invites | |
 | `antseed gateway member cancel-invite <inviteId>` | Cancel an open invite | |
+| `antseed gateway member reinvite <member>` | Print a new invite link for someone who never joined; their old links stop working | `--expires-in-hours` (72) |
+| `antseed gateway member remove <member>` | Remove someone who never joined, so their email can be invited again | |
 | `antseed gateway member list` | List console members | |
 | `antseed gateway member show <member>` | Show role, workspaces, limits, key quota, policy and sign-in methods | |
 | `antseed gateway member update <member>` | Change name, email, org role, spend caps across their keys, key quota | `--role`, `--max-keys`, `--daily-limit`, `--monthly-limit`, `--total-limit` |
 | `antseed gateway member policy show\|set\|clear <member>` | A member's routing policy, applied to every key they own | [policy flags](#routing-policy-flags) |
 | `antseed gateway member disable <member>` | End their sessions and revoke the keys they own | |
-| `antseed gateway member enable <member>` | Re-enable a member (revoked keys stay revoked) | |
+| `antseed gateway member enable <member>` | Re-enable a member who joined (revoked keys stay revoked) | |
 | `antseed gateway member credentials list <member>` | List a member's sign-in methods | |
 | `antseed gateway member credentials remove <member> <credentialId>` | Remove a sign-in method and end their sessions | `--allow-last` |
 | `antseed gateway admin-token create` | Create a management token for `/console/api` | `--label`, `--scope read\|admin`, `--expires-in-days` (90, max 365), `--no-expiry` |

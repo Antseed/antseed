@@ -81,8 +81,11 @@ export function useAntscan<K extends ResourceKey>(key: K, live = true): AntscanR
 /** Lifetime users, providers, requests, tokens and USDC settled. */
 export const useNetworkTotals = (): NetworkTotals => useAntscan('totals');
 
+/** Models on sale now. Every count of models the site states comes from here, so no two of them disagree. */
+export const useModelCount = (): number => useAntscan('modelCount');
+
 /**
- * The count of models on offer and the price board's lanes. Read live once the visitor scrolls or `near` (the section showing them)
+ * The price board's lanes. Read live once the visitor scrolls or `near` (the section showing them)
  * is on screen, so the read never weighs on the first screen; without `near`, the build's snapshot (or this session's earlier read).
  */
 export function useMarket(near?: RefObject<Element | null>): MarketView {

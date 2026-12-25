@@ -500,4 +500,57 @@ export const MIGRATIONS: readonly string[] = [
   // recorded before are rolled up in the background (see `backfillStatementRollup`); until that is
   // done, statements read the ledger as before.
   statementRollupMigrationSql(),
+  // When each member joined (first used an invite, claimed the console, or added a sign-in method), so a member
+  // who never joined can be told apart from one who joined and later lost every sign-in method. Backfilled from
+  // used invites, then from the member's own sign-in, claim or sign-in method in the audit log; a member no
+  // invite or invite audit entry names (the first owner) joined when created. Members with sign-in methods are
+  // marked by console auth when it opens the database.
+  `
+  ALTER TABLE members ADD COLUMN joined_at INTEGER;
+  UPDATE members SET joined_at = COALESCE(
+    (SELECT MIN(i.used_at) FROM invites i WHERE i.member_id = members.id AND i.used_at IS NOT NULL),
+    (SELECT MIN(a.at) FROM audit_log a WHERE a.actor_kind = 'member' AND a.actor_id = members.id
+      AND a.action IN ('auth.sign_in', 'auth.credential_add', 'auth.invite_accept', 'auth.recovery_claim')),
+    CASE
+      WHEN EXISTS (SELECT 1 FROM invites i WHERE i.member_id = members.id) THEN NULL
+      WHEN EXISTS (SELECT 1 FROM audit_log a WHERE a.action = 'invite.create' AND a.target_kind = 'member' AND a.target_id = members.id) THEN NULL
+      ELSE created_at
+    END
+  );
+  `,
+  // A member an admin enabled before migration 21 counts as joined from then: while active they could sign in
+  // through Cloudflare Access by email, which leaves no credential or sign-in record of its own. Enabling
+  // someone who never joined is refused since, so only older enables count.
+  `
+  UPDATE members SET joined_at = (
+    SELECT MIN(a.at) FROM audit_log a WHERE a.action = 'member.enable' AND a.target_kind = 'member' AND a.target_id = members.id
+  )
+  WHERE joined_at IS NULL
+    AND EXISTS (SELECT 1 FROM audit_log a WHERE a.action = 'member.enable' AND a.target_kind = 'member' AND a.target_id = members.id);
+  `,
+  // x402 top-ups handed to the network's relayers, by payer and nonce: written before anyone else sees the
+  // payment, so the key it tops up, and where on the chain to look for it, survive a lost answer or a restart.
+  // Settled from the chain alone; `paid` rows are booked to the ledger once.
+  `
+  CREATE TABLE topup_payments (
+    network TEXT NOT NULL,
+    payer TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    buyer_identity TEXT NOT NULL,
+    pay_to TEXT NOT NULL,
+    amount_usdc INTEGER NOT NULL,
+    valid_before INTEGER NOT NULL,
+    from_block INTEGER NOT NULL,
+    signature_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'not_paid')),
+    transaction_hash TEXT,
+    reason TEXT,
+    created_at INTEGER NOT NULL,
+    checked_at INTEGER,
+    settled_at INTEGER,
+    PRIMARY KEY (network, payer, nonce)
+  );
+  CREATE INDEX topup_payments_pending ON topup_payments(checked_at, created_at) WHERE status = 'pending';
+  `,
 ]

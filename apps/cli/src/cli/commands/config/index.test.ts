@@ -11,7 +11,9 @@ import {
   setValidatedConfigValue,
 } from './index.js';
 import { patchValidatedConfig } from '../../../config/patch.js';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { configFromObject } from '../../../config/loader.js';
+import { networkNodeOptions } from '../../../config/network.js';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -199,5 +201,62 @@ test('remove-service refuses the last service of any provider, whatever its plug
   assert.deepEqual(Object.keys(edited.router.services), ['free-router']);
   removeSellerService(edited, 'openai', 'embed');
   assert.deepEqual(Object.keys(edited.openai.services), ['chat']);
+});
+
+test('seller.meteringRetentionDays can be set via config set and is validated', async () => {
+  assert.equal(isDynamicKey('seller.meteringRetentionDays'), true);
+
+  const dir = mkdtempSync(join(tmpdir(), 'config-set-metering-retention-'));
+  const path = join(dir, 'config.json');
+  try {
+    writeFileSync(path, JSON.stringify({ seller: {} }));
+    await set(path, 'seller.meteringRetentionDays', '30');
+    const config = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
+    assert.equal(config.seller.meteringRetentionDays, 30);
+
+    for (const bad of [0, -1, 1.5, '30']) {
+      assert.throws(
+        () => configFromObject({ seller: { meteringRetentionDays: bad } }),
+        /seller\.meteringRetentionDays must be an integer >= 1/,
+        `expected ${JSON.stringify(bad)} to be rejected`,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('local network opt-in keys can be set and reset via config set', async () => {
+  assert.equal(isDynamicKey('network.noOfficialBootstrap'), true);
+  assert.equal(isDynamicKey('network.allowPrivateIPs'), true);
+
+  const dir = mkdtempSync(join(tmpdir(), 'config-set-local-net-'));
+  const path = join(dir, 'config.json');
+  try {
+    writeFileSync(path, JSON.stringify({ network: { bootstrapNodes: [] } }));
+    await set(path, 'network.bootstrapNodes', '["127.0.0.1:16881"]');
+    await set(path, 'network.noOfficialBootstrap', 'true');
+    await set(path, 'network.allowPrivateIPs', 'true');
+
+    const enabled = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
+    assert.deepEqual(networkNodeOptions(enabled.network), {
+      noOfficialBootstrap: true,
+      allowPrivateIPs: true,
+      allowPrivateAddresses: true,
+    });
+
+    await set(path, 'network.bootstrapNodes', '[]');
+    await set(path, 'network.noOfficialBootstrap', 'false');
+    await set(path, 'network.allowPrivateIPs', 'false');
+
+    const reset = configFromObject(JSON.parse(readFileSync(path, 'utf-8')));
+    assert.deepEqual(networkNodeOptions(reset.network), {
+      noOfficialBootstrap: false,
+      allowPrivateIPs: false,
+      allowPrivateAddresses: false,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
