@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  buildContinuationSessionKeys,
   createResponsesIdStreamScanner,
   extractResponsesContinuationIds,
   extractResponsesReplyId,
@@ -38,39 +39,61 @@ test('extractResponsesStreamEventId and createResponsesIdStreamScanner extract I
   assert.equal(scanner.finish(), 'resp_split_1')
 })
 
-test('ResponsesRouteRegistry tracks exact owners, flags collisions ambiguous, and disambiguates via pin or affinity', () => {
+test('ResponsesRouteRegistry disambiguates colliding IDs by issuing turn even after intervening session turns', () => {
   const registry = new ResponsesRouteRegistry(10)
-  const routeA: RecordedUpstreamRoute = { peerId: 'a'.repeat(40), provider: 'openai', targetProtocol: 'openai-responses' }
-  const routeA2: RecordedUpstreamRoute = { peerId: 'a'.repeat(40), provider: 'vision', targetProtocol: 'openai-responses' }
-  const routeB: RecordedUpstreamRoute = { peerId: 'b'.repeat(40), provider: 'openai', targetProtocol: 'openai-responses' }
+  const routeA: RecordedUpstreamRoute = { peerId: 'a'.repeat(40), provider: 'openai', targetProtocol: 'openai-responses', serviceId: 'example-model' }
+  const routeA2: RecordedUpstreamRoute = { peerId: 'a'.repeat(40), provider: 'vision', targetProtocol: 'openai-responses', serviceId: 'example-model' }
+  const routeB: RecordedUpstreamRoute = { peerId: 'b'.repeat(40), provider: 'openai', targetProtocol: 'openai-responses', serviceId: 'example-model' }
 
-  registry.recordResponseId('buyer-1', 'resp_1', routeA)
+  const sess1Keys = buildContinuationSessionKeys('buyer-1', 'sess-1', null)
+  const sess2Keys = buildContinuationSessionKeys('buyer-1', 'sess-2', null)
+
+  // Session 1 receives `resp_1` from routeA; Session 2 receives the same `resp_1` from routeB.
+  registry.recordAnsweredRoute(routeA, { buyerScope: 'buyer-1', responseId: 'resp_1', trackedConversationId: 'sess-1' })
   assert.deepEqual(registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }), { status: 'found', route: routeA })
   assert.deepEqual(registry.lookupExact('buyer-2', { previousResponseId: 'resp_1' }), { status: 'none' })
 
-  // Duplicate ID from another seller becomes ambiguous instead of overwriting ownership.
-  registry.recordResponseId('buyer-1', 'resp_1', routeB)
-  const ambiguous = registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' })
-  assert.equal(ambiguous.status, 'ambiguous')
+  registry.recordAnsweredRoute(routeB, { buyerScope: 'buyer-1', responseId: 'resp_1', trackedConversationId: 'sess-2' })
+  assert.equal(registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }).status, 'ambiguous')
 
-  // Independent session affinity or explicit seller pin disambiguates when it matches a unique issuer.
+  // Session 1 later sends an unrelated turn that lands on routeB, updating mutable session affinity to routeB.
+  registry.recordAnsweredRoute(routeB, { buyerScope: 'buyer-1', responseId: 'resp_other', trackedConversationId: 'sess-1' })
+  assert.deepEqual(registry.lookupAffinity('sess-1', null), routeB)
+
+  // Continuing `resp_1` in Session 1 MUST still resolve to routeA (the issuing turn), NOT routeB!
   assert.deepEqual(
-    registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }, { affinityRoute: routeA }),
+    registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }, { sessionKeys: sess1Keys }),
     { status: 'found', route: routeA },
   )
+  assert.deepEqual(
+    registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }, { sessionKeys: sess2Keys }),
+    { status: 'found', route: routeB },
+  )
+  // Explicit seller pin disambiguates across sellers even without session keys.
   assert.deepEqual(
     registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }, { peerId: routeB.peerId }),
     { status: 'found', route: routeB },
   )
 
-  // Two colliding providers on the same pinned seller stay ambiguous without affinity.
-  registry.recordResponseId('buyer-1', 'resp_1', routeA2)
+  // Two colliding providers on the same pinned seller: intervening affinity change to routeA does not redirect sess-2 away from routeA2.
+  registry.recordAnsweredRoute(routeA2, { buyerScope: 'buyer-1', responseId: 'resp_1', trackedConversationId: 'sess-3' })
+  registry.recordAnsweredRoute(routeA, { buyerScope: 'buyer-1', responseId: 'resp_later', trackedConversationId: 'sess-3' })
   assert.equal(
     registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }, { peerId: routeA.peerId }).status,
     'ambiguous',
   )
   assert.deepEqual(
-    registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }, { peerId: routeA.peerId, affinityRoute: routeA2 }),
+    registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }, {
+      peerId: routeA.peerId,
+      sessionKeys: buildContinuationSessionKeys('buyer-1', 'sess-3', null),
+    }),
     { status: 'found', route: routeA2 },
+  )
+
+  // If the same session received the same ID from two different routes, stay ambiguous.
+  registry.recordAnsweredRoute(routeA2, { buyerScope: 'buyer-1', responseId: 'resp_1', trackedConversationId: 'sess-1' })
+  assert.equal(
+    registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }, { peerId: routeA.peerId, sessionKeys: sess1Keys }).status,
+    'ambiguous',
   )
 })

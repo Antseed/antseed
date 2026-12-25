@@ -6,11 +6,12 @@ const MAX_SSE_ID_SCAN_BYTES = 65_536
 const DEFAULT_ROUTE_REGISTRY_MAX_ENTRIES = 2_000
 const MAX_ROUTES_PER_EXACT_ID = 16
 
-/** Recorded upstream route `(peerId, provider, targetProtocol)` for stored OpenAI Responses continuations. */
+/** Recorded upstream route `(peerId, provider, targetProtocol, serviceId)` for stored OpenAI Responses continuations. */
 export interface RecordedUpstreamRoute {
   peerId: string
   provider: string
   targetProtocol: ServiceApiProtocol | null
+  serviceId?: string | null
 }
 
 /** Result of looking up an exact Responses continuation ID (`previous_response_id` or `conversation`). */
@@ -19,8 +20,25 @@ export type ExactRouteLookupResult =
   | { status: 'ambiguous'; routes: readonly RecordedUpstreamRoute[] }
   | { status: 'none' }
 
+interface ExactRouteRecord {
+  route: RecordedUpstreamRoute
+  sessionKeys: Set<string>
+}
+
 function sameUpstreamRoute(a: RecordedUpstreamRoute, b: RecordedUpstreamRoute): boolean {
   return a.peerId === b.peerId && a.provider === b.provider && a.targetProtocol === b.targetProtocol
+}
+
+/** Build buyer-scoped session keys representing the turn's conversation/cache identity. */
+export function buildContinuationSessionKeys(
+  buyerScope: string,
+  trackedConversationId: string | null | undefined,
+  affinityKey: string | null | undefined,
+): string[] {
+  const keys: string[] = []
+  if (trackedConversationId) keys.push(`${buyerScope}\0conv:${trackedConversationId}`)
+  if (affinityKey && affinityKey !== trackedConversationId) keys.push(`${buyerScope}\0aff:${affinityKey}`)
+  return keys
 }
 
 function lruSet<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
@@ -38,11 +56,12 @@ function lruSet<V>(map: Map<string, V>, key: string, value: V, maxEntries: numbe
  * affinity entries.
  *
  * Exact ID entries never silently overwrite ownership on cross-route collisions:
- * conflicting routes are preserved so callers can disambiguate via an explicit
- * seller pin, conversation ID, or session affinity, and fail closed otherwise.
+ * conflicting routes and their issuing-turn session keys are preserved so callers
+ * can disambiguate via an explicit seller pin, conversation ID, or the issuing
+ * turn's session identity, and fail closed otherwise.
  */
 export class ResponsesRouteRegistry {
-  private readonly _exact = new Map<string, RecordedUpstreamRoute[]>()
+  private readonly _exact = new Map<string, ExactRouteRecord[]>()
   private readonly _affinity = new Map<string, RecordedUpstreamRoute>()
   private readonly _maxEntries: number
 
@@ -58,29 +77,66 @@ export class ResponsesRouteRegistry {
     return `${buyerScope}\0resp-conv:${id}`
   }
 
-  private _recordExactKey(key: string, route: RecordedUpstreamRoute): void {
+  private _recordExactKey(key: string, route: RecordedUpstreamRoute, sessionKeys: readonly string[] = []): void {
     const existing = this._exact.get(key)
-    let next: RecordedUpstreamRoute[]
+    let next: ExactRouteRecord[]
     if (!existing) {
-      next = [route]
-    } else if (existing.some((candidate) => sameUpstreamRoute(candidate, route))) {
-      next = existing
+      next = [{ route, sessionKeys: new Set(sessionKeys) }]
     } else {
-      next = existing.length < MAX_ROUTES_PER_EXACT_ID ? [...existing, route] : existing
+      const match = existing.find((candidate) => sameUpstreamRoute(candidate.route, route))
+      if (match) {
+        if (!match.route.serviceId && route.serviceId) match.route = route
+        for (const sessionKey of sessionKeys) match.sessionKeys.add(sessionKey)
+        next = existing
+      } else {
+        next = existing.length < MAX_ROUTES_PER_EXACT_ID
+          ? [...existing, { route, sessionKeys: new Set(sessionKeys) }]
+          : existing
+      }
     }
     lruSet(this._exact, key, next, this._maxEntries)
   }
 
-  recordResponseId(buyerScope: string, responseId: string, route: RecordedUpstreamRoute): void {
-    this._recordExactKey(this._responseIdKey(buyerScope, responseId), route)
+  recordResponseId(buyerScope: string, responseId: string, route: RecordedUpstreamRoute, sessionKeys: readonly string[] = []): void {
+    this._recordExactKey(this._responseIdKey(buyerScope, responseId), route, sessionKeys)
   }
 
-  recordConversationId(buyerScope: string, conversationId: string, route: RecordedUpstreamRoute): void {
-    this._recordExactKey(this._conversationIdKey(buyerScope, conversationId), route)
+  recordConversationId(buyerScope: string, conversationId: string, route: RecordedUpstreamRoute, sessionKeys: readonly string[] = []): void {
+    this._recordExactKey(this._conversationIdKey(buyerScope, conversationId), route, sessionKeys)
   }
 
   recordAffinity(key: string, route: RecordedUpstreamRoute): void {
     lruSet(this._affinity, key, route, this._maxEntries)
+  }
+
+  /** Record exact native Responses IDs (when present) and soft session affinity for an answered turn. */
+  recordAnsweredRoute(
+    route: RecordedUpstreamRoute,
+    context: {
+      buyerScope: string
+      responseId?: string | null
+      conversationId?: string | null
+      trackedConversationId?: string | null
+      affinityKey?: string | null
+    },
+  ): void {
+    const sessionKeys = buildContinuationSessionKeys(
+      context.buyerScope,
+      context.trackedConversationId,
+      context.affinityKey,
+    )
+    if (context.responseId) {
+      this.recordResponseId(context.buyerScope, context.responseId, route, sessionKeys)
+    }
+    if (context.trackedConversationId) {
+      this.recordAffinity(context.trackedConversationId, route)
+    }
+    if (context.conversationId) {
+      this.recordConversationId(context.buyerScope, context.conversationId, route, sessionKeys)
+    }
+    if (context.affinityKey && context.affinityKey !== context.trackedConversationId) {
+      this.recordAffinity(context.affinityKey, route)
+    }
   }
 
   lookupAffinity(trackedConversationId: string | null, affinityKey: string | null): RecordedUpstreamRoute | null {
@@ -100,58 +156,45 @@ export class ResponsesRouteRegistry {
     ids: { previousResponseId?: string | null; conversationId?: string | null },
     options: {
       peerId?: string | null
-      affinityRoute?: RecordedUpstreamRoute | null
-      preferredPeerId?: string | null
+      sessionKeys?: readonly string[]
     } = {},
   ): ExactRouteLookupResult {
-    const responseRoutes = ids.previousResponseId
+    const responseRecords = ids.previousResponseId
       ? this._exact.get(this._responseIdKey(buyerScope, ids.previousResponseId))
       : undefined
-    const conversationRoutes = ids.conversationId
+    const conversationRecords = ids.conversationId
       ? this._exact.get(this._conversationIdKey(buyerScope, ids.conversationId))
       : undefined
 
-    let candidates = responseRoutes ?? conversationRoutes
+    let candidates = responseRecords ?? conversationRecords
     if (!candidates || candidates.length === 0) return { status: 'none' }
 
     // If `previous_response_id` collided across routes, intersect with any
     // recorded `conversation` owners when both IDs are present.
-    if (responseRoutes && responseRoutes.length > 1 && conversationRoutes && conversationRoutes.length > 0) {
-      const narrowed = responseRoutes.filter((route) =>
-        conversationRoutes.some((convRoute) => sameUpstreamRoute(route, convRoute)),
+    if (responseRecords && responseRecords.length > 1 && conversationRecords && conversationRecords.length > 0) {
+      const narrowed = responseRecords.filter((record) =>
+        conversationRecords.some((convRecord) => sameUpstreamRoute(record.route, convRecord.route)),
       )
       if (narrowed.length > 0) candidates = narrowed
     }
 
-    if (options.peerId) {
-      const onPeer = candidates.filter((route) => route.peerId === options.peerId)
-      if (onPeer.length === 0) return { status: 'none' }
-      if (onPeer.length === 1) return { status: 'found', route: onPeer[0]! }
-      if (options.affinityRoute) {
-        const exactMatch = onPeer.find((route) => sameUpstreamRoute(route, options.affinityRoute!))
-        if (exactMatch) return { status: 'found', route: exactMatch }
-      }
-      return { status: 'ambiguous', routes: onPeer }
+    const { peerId, sessionKeys } = options
+    if (peerId) {
+      candidates = candidates.filter((record) => record.route.peerId === peerId)
+    }
+    if (candidates.length === 0) return { status: 'none' }
+    if (candidates.length === 1) return { status: 'found', route: candidates[0]!.route }
+
+    // Disambiguate colliding upstream IDs using only the session identity
+    // recorded on the issuing turn (never mutable latest-turn affinity).
+    if (sessionKeys && sessionKeys.length > 0) {
+      const matching = candidates.filter((record) =>
+        sessionKeys.some((key) => record.sessionKeys.has(key)),
+      )
+      if (matching.length === 1) return { status: 'found', route: matching[0]!.route }
     }
 
-    if (candidates.length === 1) {
-      return { status: 'found', route: candidates[0]! }
-    }
-
-    // Disambiguate colliding upstream IDs using independent session affinity
-    // only when affinity points to one of the routes that actually issued the ID.
-    if (options.affinityRoute) {
-      const exactMatch = candidates.find((route) => sameUpstreamRoute(route, options.affinityRoute!))
-      if (exactMatch) return { status: 'found', route: exactMatch }
-      const peerMatches = candidates.filter((route) => route.peerId === options.affinityRoute!.peerId)
-      if (peerMatches.length === 1) return { status: 'found', route: peerMatches[0]! }
-    }
-    if (options.preferredPeerId) {
-      const peerMatches = candidates.filter((route) => route.peerId === options.preferredPeerId)
-      if (peerMatches.length === 1) return { status: 'found', route: peerMatches[0]! }
-    }
-
-    return { status: 'ambiguous', routes: candidates }
+    return { status: 'ambiguous', routes: candidates.map((record) => record.route) }
   }
 }
 

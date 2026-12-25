@@ -126,6 +126,7 @@ import {
   type NetworkRouterEntry,
 } from './network-models.js'
 import {
+  buildContinuationSessionKeys,
   createResponsesIdStreamScanner,
   extractResponsesContinuationIds,
   extractResponsesReplyId,
@@ -133,6 +134,7 @@ import {
   type RecordedUpstreamRoute,
 } from './responses-continuation.js'
 import {
+  announcesImageInput,
   detectToolResultImageKind,
   findFailingServiceRoutes,
   findMissingRouteParameters,
@@ -2169,8 +2171,6 @@ export class BuyerProxy {
     explicitProvider: string | null
     requiredParameters: readonly string[]
     preferToolResultImages?: boolean
-    /** When true (file-backed tool images), only native routes without protocol translation count as image-capable. */
-    toolResultImagesRequireNative?: boolean
     /** Owning upstream `(peerId, provider, targetProtocol)` for stored Responses continuations. */
     owningRoute?: (PreferredRouteTarget & { peerId: string }) | null
     /** When true (exact response-ID or conversation-ID owner matched), restrict planning strictly to `owningRoute`. */
@@ -2202,7 +2202,6 @@ export class BuyerProxy {
       explicitProvider,
       requiredParameters,
       preferToolResultImages = false,
-      toolResultImagesRequireNative = false,
       owningRoute = null,
       strictOwningRoute = false,
       requireNativeResponses = false,
@@ -2368,7 +2367,6 @@ export class BuyerProxy {
         supportsToolResultImages: !preferToolResultImages || routeSupportsToolResultImages(
           plan.inputs,
           targetProtocol,
-          { requireNative: toolResultImagesRequireNative, requiresTransform: plan.selection?.requiresTransform },
         ),
         nativeBillingReason,
         reputation: normalizedModelReputationScore(peer) ?? -1,
@@ -2394,7 +2392,6 @@ export class BuyerProxy {
           preferFreeRoutes: preferFreeOffers,
           requiredParameters,
           preferToolResultImages: preferToolResultImages && policySort !== 'price',
-          toolResultImagesRequireNative,
           preferredRoute: preferredRouteForPeer,
           strictPreferredRoute: strictOwningRoute && preferredRouteForPeer !== null,
           isOfferEligible: (candidatePlan, candidateOffer) => (
@@ -2580,9 +2577,8 @@ export class BuyerProxy {
     // Image preference yields to explicit per-model route chains and explicit
     // non-balanced gateway sorts (`price`, `latency`, `trust`), and stays inside
     // the free-first tier when `preferFreePeers` is enabled.
-    const preferMultimodalPeer = preferToolResultImages
-      && !hasRouteChain
-      && policySort === null
+    const allowImageCrossSellerPreference = preferToolResultImages && !hasRouteChain && policySort === null
+    const preferMultimodalPeer = allowImageCrossSellerPreference
       && candidates.some((candidate) => candidate.supportsToolResultImages && isAvailable(candidate))
     if (preferredPeerId && !hasRouteChain) {
       const preferredIndex = candidates.findIndex((candidate) => (
@@ -2698,7 +2694,7 @@ export class BuyerProxy {
       else if (conversationFirst || (input.affinityKey && pool.length > 1 && pool.includes(first) && first === adaptive.ordered[0])) firstPick = 'conversation'
       else if (first === adaptive.ordered[0] && pool.includes(first)) firstPick = pool.length > 1 ? 'spread' : 'best'
     }
-    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick, preferCachedPricing }
+    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick, preferCachedPricing, allowImageCrossSellerPreference }
   }
 
   /**
@@ -5289,6 +5285,56 @@ export class BuyerProxy {
   ): Promise<void> {
     const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag } = context
     const conversationId = this._trackRouterConversation(context)
+    // Stored OpenAI Responses continuations must resolve their recorded owner
+    // BEFORE asking the routing service so a recommendation cannot redirect
+    // `previous_response_id` or `conversation` to another seller.
+    const routerRequestProtocol = detectRequestServiceApiProtocol(request)
+    if (routerRequestProtocol === 'openai-responses' && !getExplicitProviderOverride(request)) {
+      const routerBodyFields = extractRequestBodyFields(request.headers, request.body)
+      const { previousResponseId, conversationId: responsesConversationId } = extractResponsesContinuationIds(routerBodyFields)
+      if (previousResponseId !== null || responsesConversationId !== null) {
+        const buyerScope = request.headers[BUYER_IDENTITY_HEADER] ?? ''
+        const sessionKeys = buildContinuationSessionKeys(
+          buyerScope,
+          conversationId,
+          routingConversationKey ?? promptCacheKey(routerBodyFields),
+        )
+        const exactLookup = this._responsesRoutes.lookupExact(
+          buyerScope,
+          { previousResponseId, conversationId: responsesConversationId },
+          { sessionKeys },
+        )
+        if (exactLookup.status === 'ambiguous') {
+          log('Router request rejected: owning route for stored Responses continuation is ambiguous across multiple upstreams')
+          writeDispatchFailure(res, dispatchFailure(409, { 'content-type': 'application/json' }, JSON.stringify({
+            error: {
+              type: 'continuation_route_ambiguous',
+              code: 'continuation_route_ambiguous',
+              message: 'The upstream route owning this Responses continuation is ambiguous across multiple sellers or providers. Pin the seller or pass a session identifier to disambiguate.',
+              param: previousResponseId ? 'previous_response_id' : 'conversation',
+            },
+          })))
+          return
+        }
+        if (exactLookup.status === 'found') {
+          const owner = exactLookup.route
+          let ownerAttempt: SerializedHttpRequest = {
+            ...request,
+            requestId: randomUUID(),
+            headers: {
+              ...request.headers,
+              'x-antseed-pin-peer': owner.peerId,
+            },
+          }
+          if (owner.serviceId) ownerAttempt = withRoutedModel(ownerAttempt, owner.serviceId)
+          if (spendAttributionTag) this._spendAttribution.track(ownerAttempt.requestId, spendAttributionTag)
+          if (conversationId) this._trackRequestConversation(ownerAttempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
+          const result = await this._dispatchInference(res, context, ownerAttempt, conversationId, 'recommendation')
+          if (!result.done && !signal.aborted) writeDispatchFailure(res, result)
+          return
+        }
+      }
+    }
     if (conversationId && selection.service) this._conversations.setLastRouter(conversationId, `${selection.service.peerId}@${selection.service.serviceId}`)
     // Merged into whatever answer this request gets, so a gateway can tell routed requests (and failed rankings) apart.
     if (selection.service) {
@@ -5729,18 +5775,18 @@ export class BuyerProxy {
         requestProtocol === 'openai-responses' ? bodyFields : null,
       )
       const hasStoredContinuation = previousResponseId !== null || responsesConversationId !== null
-      // A tool result with an image prefers an offer that can deliver it
-      // (Responses/Messages announcing `image` input) without making `image` a
-      // hard requirement, so text-only models keep working and translated
-      // requests are not rejected by findMissingRouteParameters. File-backed
-      // tool images (`file_id` / `source.type: 'file'`) only match native routes.
+      // A tool result with a portable image (inline base64 or URL) prefers an
+      // offer that can deliver it (Responses/Messages announcing `image` input)
+      // without making `image` a hard requirement, so text-only models keep
+      // working. File-backed tool images (`file_id` / `source.type: 'file'`)
+      // belong to an upstream account and never trigger image-driven switching.
       const toolResultImageKind = hasStoredContinuation ? 'none' : detectToolResultImageKind(bodyFields)
-      const preferToolResultImages = toolResultImageKind !== 'none'
-      const toolResultImagesRequireNative = toolResultImageKind === 'file'
+      const preferToolResultImages = toolResultImageKind === 'portable'
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(bodyFields)
       const buyerScope = serializedReq.headers[BUYER_IDENTITY_HEADER] ?? ''
+      const continuationSessionKeys = buildContinuationSessionKeys(buyerScope, trackedConversationId, affinityKey)
       const affinityRoute = hasStoredContinuation && !explicitProvider
         ? this._responsesRoutes.lookupAffinity(trackedConversationId, affinityKey)
         : null
@@ -5748,7 +5794,7 @@ export class BuyerProxy {
         ? this._responsesRoutes.lookupExact(
           buyerScope,
           { previousResponseId, conversationId: responsesConversationId },
-          { affinityRoute, preferredPeerId: preferredConversationPeerId },
+          { sessionKeys: continuationSessionKeys },
         )
         : { status: 'none' as const }
       if (exactLookup.status === 'ambiguous') {
@@ -5772,7 +5818,6 @@ export class BuyerProxy {
           preferFreeRoutes: preferFreeOffers,
           requiredParameters: routeRequiredParameters,
           preferToolResultImages,
-          toolResultImagesRequireNative,
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -5799,7 +5844,6 @@ export class BuyerProxy {
         explicitProvider,
         requiredParameters: routeRequiredParameters,
         preferToolResultImages,
-        toolResultImagesRequireNative,
         owningRoute,
         strictOwningRoute,
         requireNativeResponses: hasStoredContinuation,
@@ -5825,7 +5869,7 @@ export class BuyerProxy {
         plan = planRoutes(selection)
       }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
-      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick, preferCachedPricing } = plan
+      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick, preferCachedPricing, allowImageCrossSellerPreference } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
       const requireTee = effectivePolicy?.requireTee === true
       if (candidates.length === 0) {
@@ -5985,7 +6029,6 @@ export class BuyerProxy {
       const preferFreeCrossSeller = effectivePolicy?.preferFreePeers === true
         || this._routingPreferences?.preferFreePeers === true
       const policySort = effectivePolicy?.sort && effectivePolicy.sort !== 'balanced' ? effectivePolicy.sort : null
-      const hasRouteChain = Boolean(findModelRoute(effectivePolicy, requestedService))
       for (const [index, initialSelected] of candidates.entries()) {
         let selected = initialSelected
         if (unfunded && !servesUnfunded(selected)) {
@@ -6066,7 +6109,6 @@ export class BuyerProxy {
             })
             if (hasCheaperReadySellerAfter) return false
           }
-          const allowImageCrossSellerPreference = preferToolResultImages && !hasRouteChain && policySort === null
           const hasReadyImageSellerAfter = allowImageCrossSellerPreference && !sibling.supportsToolResultImages
             && laterCandidates.some((candidate) => (
               candidate.supportsToolResultImages
@@ -6170,20 +6212,18 @@ export class BuyerProxy {
                 peerId: selected.peer.peerId.toLowerCase(),
                 provider: selected.offer.provider.toLowerCase(),
                 targetProtocol: selected.targetProtocol,
-              }
-              if (isNativeResponsesRoute && capturedResponsesId) {
-                this._responsesRoutes.recordResponseId(buyerScope, capturedResponsesId, recordedUpstreamRoute)
+                serviceId: selected.serviceId,
               }
               if (trackedConversationId) {
                 this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
-                this._responsesRoutes.recordAffinity(trackedConversationId, recordedUpstreamRoute)
               }
-              if (isNativeResponsesRoute && responsesConversationId) {
-                this._responsesRoutes.recordConversationId(buyerScope, responsesConversationId, recordedUpstreamRoute)
-              }
-              if (affinityKey && affinityKey !== trackedConversationId) {
-                this._responsesRoutes.recordAffinity(affinityKey, recordedUpstreamRoute)
-              }
+              this._responsesRoutes.recordAnsweredRoute(recordedUpstreamRoute, {
+                buyerScope,
+                responseId: isNativeResponsesRoute ? capturedResponsesId : null,
+                conversationId: isNativeResponsesRoute ? responsesConversationId : null,
+                trackedConversationId,
+                affinityKey,
+              })
             }
             return result
           }
@@ -6268,6 +6308,7 @@ export class BuyerProxy {
     const pinnedHasStoredContinuation = pinnedPreviousResponseId !== null || pinnedResponsesConversationId !== null
     const pinnedBuyerScope = serializedReq.headers[BUYER_IDENTITY_HEADER] ?? ''
     const pinnedAffinityKey = routingConversationKey ?? promptCacheKey(pinnedBodyFields)
+    const pinnedSessionKeys = buildContinuationSessionKeys(pinnedBuyerScope, trackedConversationId, pinnedAffinityKey)
     const pinnedAffinityRoute = pinnedHasStoredContinuation && !explicitProvider
       ? this._responsesRoutes.lookupAffinity(trackedConversationId, pinnedAffinityKey)
       : null
@@ -6275,7 +6316,7 @@ export class BuyerProxy {
       ? this._responsesRoutes.lookupExact(
         pinnedBuyerScope,
         { previousResponseId: pinnedPreviousResponseId, conversationId: pinnedResponsesConversationId },
-        { peerId: pinnedPeerId, affinityRoute: pinnedAffinityRoute },
+        { peerId: pinnedPeerId, sessionKeys: pinnedSessionKeys },
       )
       : { status: 'none' as const }
     if (pinnedExactLookup.status === 'ambiguous') {
@@ -6325,6 +6366,9 @@ export class BuyerProxy {
       voice: requestedVoice,
       preferFreeRoutes: pinnedFreeOnly,
       requiredParameters,
+      ...(pinnedHasStoredContinuation
+        ? { isOfferEligible: (candidatePlan: PeerProtocolRoutePlan) => (candidatePlan.selection?.targetProtocol ?? requestProtocol) === 'openai-responses' }
+        : {}),
       ...(pinnedPreferredRoute ? { preferredRoute: pinnedPreferredRoute, strictPreferredRoute: pinnedStrictOwningRoute } : {}),
     }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
@@ -6436,6 +6480,18 @@ export class BuyerProxy {
     if (pinnedStrictOwningRoute && !selectedPlan) {
       log(`Pinned peer ${pinnedPeerId.slice(0, 12)}... no longer has an eligible owning route for stored Responses continuation`)
       return pinnedContinuationUnavailable()
+    }
+    if (pinnedHasStoredContinuation && selectedPlan && (selectedPlan.selection?.targetProtocol ?? requestProtocol) !== 'openai-responses') {
+      const targetModel = selectedPlan.serviceId ?? requestedService ?? 'unknown'
+      log(`Request rejected: pinned stored Responses continuation on ${targetModel} requires a native openai-responses route`)
+      return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
+        error: {
+          type: 'invalid_request_error',
+          code: 'unsupported_continuation',
+          message: `Responses continuations (${pinnedPreviousResponseId ? 'previous_response_id' : 'conversation'}) require a native openai-responses route and cannot be translated for "${targetModel}".`,
+          param: pinnedPreviousResponseId ? 'previous_response_id' : 'conversation',
+        },
+      }))
     }
     if (selectedPlan) routingPlans.set(selectedPeer.peerId, selectedPlan)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
@@ -6560,19 +6616,15 @@ export class BuyerProxy {
         peerId: selectedPeer.peerId.toLowerCase(),
         provider: selectedPlan.provider.toLowerCase(),
         targetProtocol: selectedPlan.selection?.targetProtocol ?? requestProtocol,
+        serviceId: selectedPlan.serviceId ?? pinnedServiceId ?? null,
       }
-      if (isPinnedNativeResponsesRoute && capturedPinnedResponsesId) {
-        this._responsesRoutes.recordResponseId(pinnedBuyerScope, capturedPinnedResponsesId, recordedUpstreamRoute)
-      }
-      if (trackedConversationId) {
-        this._responsesRoutes.recordAffinity(trackedConversationId, recordedUpstreamRoute)
-      }
-      if (isPinnedNativeResponsesRoute && pinnedResponsesConversationId) {
-        this._responsesRoutes.recordConversationId(pinnedBuyerScope, pinnedResponsesConversationId, recordedUpstreamRoute)
-      }
-      if (pinnedAffinityKey && pinnedAffinityKey !== trackedConversationId) {
-        this._responsesRoutes.recordAffinity(pinnedAffinityKey, recordedUpstreamRoute)
-      }
+      this._responsesRoutes.recordAnsweredRoute(recordedUpstreamRoute, {
+        buyerScope: pinnedBuyerScope,
+        responseId: isPinnedNativeResponsesRoute ? capturedPinnedResponsesId : null,
+        conversationId: isPinnedNativeResponsesRoute ? pinnedResponsesConversationId : null,
+        trackedConversationId,
+        affinityKey: pinnedAffinityKey,
+      })
     }
     // A cancelled, broken, empty or failed answer still leaves the chat on its
     // pinned seller, but only a whole answer makes it the one that answered last.
@@ -6888,7 +6940,7 @@ export class BuyerProxy {
         chatCacheControl: strategy.chatCacheControl,
         structuredOutput: findExactAdvertisedServiceOffer(selectedPeer, selectedRoutePlan.provider, latencyServiceId ?? '', true)?.capabilities?.structuredOutput,
         // A text-only seller would reject a tool image now and on every later turn. A cached list can be malformed.
-        toolResultImages: Array.isArray(selectedRoutePlan.inputs) && selectedRoutePlan.inputs.includes('image'),
+        toolResultImages: announcesImageInput(selectedRoutePlan.inputs),
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })

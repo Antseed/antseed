@@ -5,7 +5,6 @@ import {
   detectToolResultImageKind,
   findMissingRequiredParameters,
   findUnannouncedRequestParameters,
-  hasToolResultImage,
   parseRequiredParametersHeader,
   peerHasEligibleCachedInputOffer,
   resolvePeerRoutePlan,
@@ -180,35 +179,35 @@ test('skips unparseable bodies and requests without a resolved service or protoc
 })
 
 test('detects images in tool results for Anthropic Messages and OpenAI Responses only', () => {
-  assert.equal(hasToolResultImage({
+  assert.equal(detectToolResultImageKind({
     model: 'example-model',
     messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [
       { type: 'text', text: 'ok' },
       { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } },
     ] }] }],
-  }), true)
-  assert.equal(hasToolResultImage({
+  }), 'portable')
+  assert.equal(detectToolResultImageKind({
     model: 'example-model',
     messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'text only' }] }],
-  }), false)
-  assert.equal(hasToolResultImage({
+  }), 'none')
+  assert.equal(detectToolResultImageKind({
     model: 'example-model',
     input: [{ type: 'function_call_output', call_id: 'c1', output: [
       { type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' },
     ] }],
-  }), true)
+  }), 'portable')
   // Chat Completions tool messages are normalized to text-only by the adapter and must not trigger image preference.
-  assert.equal(hasToolResultImage({
+  assert.equal(detectToolResultImageKind({
     model: 'example-model',
     messages: [{ role: 'tool', tool_call_id: 'c1', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] }],
-  }), false)
-  assert.equal(hasToolResultImage(null), false)
-  assert.equal(hasToolResultImage(extractRequestBodyFields(
+  }), 'none')
+  assert.equal(detectToolResultImageKind(null), 'none')
+  assert.equal(detectToolResultImageKind(extractRequestBodyFields(
     { 'content-type': 'application/json' },
     new TextEncoder().encode('{not-json'),
-  )), false)
+  )), 'none')
 
-  // File-backed tool images are distinguished from portable inline/URL images so only native routes match them.
+  // File-backed tool images are distinguished from portable inline/URL images so they do not trigger image-driven switching.
   assert.equal(detectToolResultImageKind({
     model: 'example-model',
     messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [
@@ -221,13 +220,7 @@ test('detects images in tool results for Anthropic Messages and OpenAI Responses
       { type: 'input_image', file_id: 'file_resp_1' },
     ] }],
   }), 'file')
-  assert.equal(detectToolResultImageKind({
-    model: 'example-model',
-    input: [{ type: 'function_call_output', call_id: 'c1', output: [
-      { type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' },
-    ] }],
-  }), 'portable')
-  // Mixed portable + file-backed images (within one tool result or across tool results) give `'file'` precedence so native routes are preferred.
+  // Mixed portable + file-backed images (within one tool result or across tool results) give `'file'` precedence.
   assert.equal(detectToolResultImageKind({
     model: 'example-model',
     input: [{ type: 'function_call_output', call_id: 'c1', output: [
@@ -368,20 +361,29 @@ test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers and p
     null,
   )
 
-  // File-backed tool images (`toolResultImagesRequireNative`) promote native image offers only, not translated ones.
+  // Lenient strict preferredRoute preserves protocol-only native routes for unlisted models without widening to siblings.
+  const protocolOnlyPeer = makePeer({
+    providers: ['other-resp', 'owner-resp'],
+    providerServiceApiProtocols: {
+      'other-resp': { services: { 'listed-model': ['openai-responses'] } },
+      'owner-resp': { services: { 'listed-model': ['openai-responses'] } },
+    },
+  })
+  const strictProtocolOnly = resolvePeerRoutePlan(protocolOnlyPeer, 'openai-responses', 'unlisted-model', null, {
+    serviceFilterMode: 'lenient',
+    preferredRoute: { provider: 'owner-resp', targetProtocol: 'openai-responses' },
+    strictPreferredRoute: true,
+  })
+  assert.equal(strictProtocolOnly?.provider, 'owner-resp')
+  assert.equal(strictProtocolOnly?.serviceId, null)
+  assert.equal(strictProtocolOnly?.selection?.targetProtocol, 'openai-responses')
   assert.equal(
-    resolvePeerRoutePlan(multiOfferPeer, 'anthropic-messages', 'example-model', null, {
-      preferToolResultImages: true,
-      toolResultImagesRequireNative: true,
-    })?.provider,
-    'cheap-text',
-  )
-  assert.equal(
-    resolvePeerRoutePlan(multiOfferPeer, 'openai-responses', 'example-model', null, {
-      preferToolResultImages: true,
-      toolResultImagesRequireNative: true,
-    })?.provider,
-    'vision',
+    resolvePeerRoutePlan(protocolOnlyPeer, 'openai-responses', 'unlisted-model', null, {
+      serviceFilterMode: 'lenient',
+      preferredRoute: { provider: 'missing-resp', targetProtocol: 'openai-responses' },
+      strictPreferredRoute: true,
+    }),
+    null,
   )
 
   // Cached-input detection inspects compatible hard-eligible offers before soft image narrowing.
