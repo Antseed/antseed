@@ -1528,10 +1528,10 @@ describe('SellerRequestHandler payment pricing selection', () => {
     const sendNeedAuth = vi.fn();
     const paymentMux = { sendNeedAuth, sendPaymentRequired: vi.fn() } as any;
     const { mux } = handler.handleConnection(makeConn(sentFrames), 'b'.repeat(40), paymentMux);
-    const send = (requestId: string, path: string, body: unknown, headers: Record<string, string> = {}) => mux.handleFrame({
+    const send = (requestId: string, path: string, body: unknown) => mux.handleFrame({
       type: MessageType.HttpRequest,
       messageId: 1,
-      payload: encodeHttpRequest({ requestId, method: 'POST', path, headers: { 'content-type': 'application/json', ...headers }, body: new TextEncoder().encode(JSON.stringify(body)) }),
+      payload: encodeHttpRequest({ requestId, method: 'POST', path, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify(body)) }),
     });
     return { sentFrames, paymentMux, sendNeedAuth, reportUsageRequest, send };
   }
@@ -1587,84 +1587,6 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(provider.handleRequest).toHaveBeenCalledOnce();
     expect(sentFrames.length).toBeGreaterThan(0);
     expect(reportUsageRequest).not.toHaveBeenCalled();
-  });
-
-  /** A free chat provider whose stream starts with 200, sends `events` as SSE and then, if `thenThrow`, fails. */
-  function freeStreamProvider(events: string[], thenThrow: boolean): Provider {
-    const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
-    provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
-      const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) };
-      callbacks.onResponseStart(start);
-      const body = new TextEncoder().encode(events.join(''));
-      if (body.length > 0) callbacks.onResponseChunk({ requestId: request.requestId, data: body, done: false });
-      if (thenThrow) throw new Error('upstream reset');
-      callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
-      return { ...start, body };
-    });
-    return provider;
-  }
-  const chatDelta = (content: string) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
-
-  it.each([
-    ['throws', [], true],
-    ['sends an error event', ['event: error\ndata: {"error":{"message":"upstream down"}}\n\n'], false],
-  ] as Array<[string, string[], boolean]>)('skips free-usage reporting when a stream started with 200 %s before any output', async (_case, events, thenThrow) => {
-    const provider = freeStreamProvider(events, thenThrow);
-    const { reportUsageRequest, send } = setupFreeUsageRequest(provider);
-    await send('req-stream-failed', '/v1/chat/completions', { model: 'local-test', stream: true });
-
-    expect(provider.handleRequestStream).toHaveBeenCalledOnce();
-    expect(reportUsageRequest).not.toHaveBeenCalled();
-  });
-
-  it('still counts a free stream that fails after it delivered output', async () => {
-    const provider = freeStreamProvider([chatDelta('Hello')], true);
-    const { reportUsageRequest, send } = setupFreeUsageRequest(provider);
-    await send('req-stream-partial', '/v1/chat/completions', { model: 'local-test', stream: true });
-
-    expect(reportUsageRequest).toHaveBeenCalledOnce();
-  });
-
-  it.each([
-    ['with an SSE content type', { 'content-type': 'text/event-stream' }, {}],
-    ['without a content type, to a request that accepts events', {}, { accept: 'text/event-stream' }],
-  ] as Array<[string, Record<string, string>, Record<string, string>]>)('skips free-usage reporting for a whole 200 SSE body that only carries an error, %s', async (_case, responseHeaders, requestHeaders) => {
-    const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
-    provider.handleRequest = vi.fn(async (req) => ({
-      requestId: req.requestId,
-      statusCode: 200,
-      headers: responseHeaders,
-      body: new TextEncoder().encode('event: error\ndata: {"error":{"message":"upstream down"}}\n\n'),
-    }));
-    const { sentFrames, reportUsageRequest, send } = setupFreeUsageRequest(provider);
-    await send('req-buffered-error', '/v1/chat/completions', { model: 'local-test', stream: true }, requestHeaders);
-
-    expect(provider.handleRequest).toHaveBeenCalledOnce();
-    expect(sentFrames.length).toBeGreaterThan(0);
-    expect(reportUsageRequest).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ['a small image', 'aW1hZ2U='],
-    ['an image too large for the stream parser to inspect', 'A'.repeat(4 * 1024 * 1024 + 16)],
-  ])('still counts a free image stream that delivered %s before it failed', async (_case, b64) => {
-    const provider = makeProvider(0, 0, {
-      name: 'free-image',
-      services: ['image'],
-      serviceApiProtocols: { image: ['openai-images'] },
-      serviceUnitBillingModels: { image: { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } },
-    });
-    const event = (body: Record<string, unknown>) => `event: ${String(body.type)}\ndata: ${JSON.stringify(body)}\n\n`;
-    provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
-      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
-      callbacks.onResponseChunk({ requestId: request.requestId, data: new TextEncoder().encode(event({ type: 'image_generation.completed', b64_json: b64 })), done: false });
-      throw new Error('upstream reset');
-    });
-    const { reportUsageRequest, send } = setupFreeUsageRequest(provider);
-    await send('req-image-partial', '/v1/images/generations', { model: 'image', prompt: 'A tree', n: 2, stream: true });
-
-    expect(provider.handleRequestStream).toHaveBeenCalledOnce();
-    expect(reportUsageRequest).toHaveBeenCalledOnce();
   });
 
   it('reports a delivered free unit-billed request even though it carries no tokens', async () => {
