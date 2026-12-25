@@ -106,6 +106,11 @@ function paymentChain(config: Awaited<ReturnType<typeof loadConfig>>): ReturnTyp
   })
 }
 
+/** The x402 network id of the payment chain: the one payments are asked for and pending ones are settled on. */
+function x402Network(chain: ReturnType<typeof resolveChainConfig>): string {
+  return `eip155:${chain.evmChainId}`
+}
+
 /**
  * The USDC the buyer's chain uses, with the EIP-712 domain its
  * `transferWithAuthorization` signatures are checked against.
@@ -120,7 +125,7 @@ function usdcAsset(chain: ReturnType<typeof resolveChainConfig>): () => Promise<
         'function version() view returns (string)',
       ], sharedChainProvider(chain))
       const [name, version] = await Promise.all([token.getFunction('name')(), token.getFunction('version')()]) as [string, string]
-      return { network: `eip155:${chain.evmChainId}`, chainId: chain.evmChainId, address: chain.usdcContractAddress, name, version }
+      return { network: x402Network(chain), chainId: chain.evmChainId, address: chain.usdcContractAddress, name, version }
     })().catch((error: unknown) => {
       asset = null
       throw error
@@ -196,7 +201,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   // from the chain after the gateway restarts with a facilitator, or with top-ups off.
   const networkSettlement = new NetworkTopupSettlement({
     store,
-    network: `eip155:${chain.evmChainId}`,
+    network: x402Network(chain),
     chain: usdcTopupChain(sharedChainProvider(chain), chain.usdcContractAddress),
     buyerPort,
     secret: controlSecret,
@@ -204,7 +209,12 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   })
   let settle: TopupSettler | null = null
   if (options.topup?.facilitatorUrl) {
-    settle = facilitatorSettler(new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }), store, log)
+    settle = facilitatorSettler(
+      new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }),
+      store,
+      log,
+      (payment, requirements) => networkSettlement.recall(payment, requirements),
+    )
   } else if (options.topup) {
     settle = networkSettlement
   }

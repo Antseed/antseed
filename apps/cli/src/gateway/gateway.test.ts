@@ -28,7 +28,7 @@ import {
   type SettlementResponse,
   type X402Asset,
 } from './x402.js'
-import { facilitatorSettler, NetworkTopupSettlement } from './topup-settlement.js'
+import { facilitatorSettler, NetworkTopupSettlement, type TopupSettler } from './topup-settlement.js'
 import type { TopupChain, TopupChainOutcome, TopupPaymentOnChain } from './topup-chain.js'
 
 const NO_LIMITS = { daily: null, monthly: null, total: null }
@@ -1969,9 +1969,9 @@ async function fakeFacilitator() {
   const port = await listen(server)
   return {
     calls,
-    topup: (store: GatewayStore, log?: (message: string) => void): GatewayTopupOptions => ({
+    topup: (store: GatewayStore, log?: (message: string) => void, recall?: TopupSettler['recall']): GatewayTopupOptions => ({
       asset: async () => USDC,
-      settle: facilitatorSettler(new X402Facilitator({ url: `http://127.0.0.1:${port}` }), store, log),
+      settle: facilitatorSettler(new X402Facilitator({ url: `http://127.0.0.1:${port}` }), store, log, recall),
       minUsdc: 1_000_000,
       maxUsdc: 100_000_000,
     }),
@@ -2474,6 +2474,31 @@ test('x402 top-up settled by a facilitator: two payers who chose the same nonce 
     await buyer.close()
     await facilitator.close()
     cleanup()
+  }
+})
+
+test('x402 top-up: after a switch to a facilitator, a payment still pending on the network sent again through another key is credited only to its first key', async () => {
+  const net = await networkGateway([{ state: 'open' }])
+  const facilitator = await fakeFacilitator()
+  const buyer = await fakeBuyer()
+  // The gateway restarts with a facilitator; the network settlement still answers what it handed on.
+  const gateway = await startGateway(net.store, buyer.port, 300_000, facilitator.topup(net.store, undefined, (payment, requirements) => net.settlement.recall(payment, requirements)))
+  const other = net.store.createKey({ label: 'Other', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
+  try {
+    const signature = await signPayment(Wallet.createRandom(), net.required)
+    assert.equal((await net.topup({ 'payment-signature': signature })).status, 202)
+
+    net.chain.set([{ state: 'paid', transaction: PAID_TX }])
+    const again = await request(gateway.port, '/v1/key/topup', { method: 'POST', key: other.secret, body: '{"amount_usd":"5"}', headers: { 'payment-signature': signature } })
+    assert.equal(again.status, 200, again.body)
+    assert.deepEqual(facilitator.calls, [])
+    assert.equal(net.store.usageStats(net.team.key.id).creditedUsdc, 5_000_000)
+    assert.equal(net.store.usageStats(other.key.id).creditedUsdc, 0)
+  } finally {
+    await gateway.stop()
+    await buyer.close()
+    await facilitator.close()
+    await net.close()
   }
 })
 

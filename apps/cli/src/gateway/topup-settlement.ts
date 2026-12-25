@@ -1,4 +1,4 @@
-import { getAddress, keccak256 } from 'ethers'
+import { getAddress, isHexString, keccak256 } from 'ethers'
 import { buyerFetch } from './buyer-control.js'
 import { errorMessage } from './errors.js'
 import { formatUsdc } from './money.js'
@@ -45,22 +45,18 @@ export interface TopupSettler {
 }
 
 /**
- * A paid top-up's ledger reference: one per payment, so it is booked once. EIP-3009 nonces are per
- * payer, so two payers may choose the same one; the payer is part of it. (Top-ups a facilitator
- * settled before this left the payer out; a facilitator never settles the same payment twice.)
+ * The ledger credit of a paid top-up. Its reference is one per payment, so it is booked once.
+ * EIP-3009 nonces are per payer, so two payers may choose the same one; the payer is part of it.
+ * (Top-ups a facilitator settled before this left the payer out; a facilitator never settles the
+ * same payment twice.)
  */
-export function topupLedgerRef(network: string, payer: string, nonce: string): string {
-  return `x402:${network}:${payer.toLowerCase()}:${nonce.toLowerCase()}`
-}
-
-/** The ledger credit of a paid top-up: `externalRef` makes it count once. */
-function topupCredit(paid: PaidAnswer, externalRef: string): LedgerEntryInput {
+function topupCredit(paid: PaidAnswer, network: string, payer: string, nonce: string): LedgerEntryInput {
   return {
     kind: 'credit',
     keyId: paid.keyId,
     buyerIdentity: paid.buyerIdentity,
     amountUsdc: paid.amountUsdc,
-    externalRef,
+    externalRef: `x402:${network}:${payer.toLowerCase()}:${nonce.toLowerCase()}`,
     note: `x402 top-up from ${paid.payer}, tx ${paid.transaction}`,
     createdAt: Date.now(),
   }
@@ -69,14 +65,18 @@ function topupCredit(paid: PaidAnswer, externalRef: string): LedgerEntryInput {
 /**
  * Settlement by an x402 facilitator (`--x402-facilitator cdp|payai|<url>`): it submits the transfer
  * into the key's wallet, and the buyer's deposit watcher sweeps the wallet into its credits.
+ * `recall` answers payments handed to the network before the gateway switched to the facilitator,
+ * so one of them sent again is never settled a second time for another key.
  */
 export function facilitatorSettler(
   facilitator: X402Facilitator,
   store: GatewayStore,
   log: (message: string) => void = () => {},
+  recall?: TopupSettler['recall'],
 ): TopupSettler {
   return {
     creditsAvailable: 'within about a minute',
+    ...(recall ? { recall } : {}),
     async settle(payment, requirements, key) {
       let paid: PaidAnswer
       try {
@@ -97,7 +97,7 @@ export function facilitatorSettler(
         return { kind: 'failed', errorReason: 'unexpected_settle_error' }
       }
       try {
-        store.recordLedgerEntry(topupCredit(paid, topupLedgerRef(requirements.network, payment.payload.authorization.from, payment.payload.authorization.nonce)))
+        store.recordLedgerEntry(topupCredit(paid, requirements.network, payment.payload.authorization.from, payment.payload.authorization.nonce))
       } catch (error) {
         // The USDC has already moved; a failed bookkeeping write must not turn the payment into an error.
         log(`gateway top-up settled but NOT recorded in the ledger: key=${key.id} amount=${formatUsdc(paid.amountUsdc)} tx=${paid.transaction}: ${errorMessage(error)}`)
@@ -106,8 +106,6 @@ export function facilitatorSettler(
     },
   }
 }
-
-const HEX_BYTES = /^0x(?:[0-9a-fA-F]{2})*$/
 
 /** Blocks before the head a payment is searched from, for an RPC whose head is a little behind another's. */
 const FROM_BLOCK_MARGIN = 5
@@ -184,7 +182,7 @@ export class NetworkTopupSettlement implements TopupSettler {
   async recall(payment: PaymentPayload, requirements: PaymentRequirements): Promise<TopupAnswer | null> {
     const { authorization, signature } = payment.payload
     // A signature that is not bytes was never recorded: the gateway's own checks refuse it.
-    if (!HEX_BYTES.test(signature)) return null
+    if (!isHexString(signature, true)) return null
     const record = this._o.store.getTopupPayment(requirements.network, authorization.from, authorization.nonce)
     if (!record) return null
     // The same payment is the same signature, for the same wallet and amount. Anything else under
@@ -300,7 +298,7 @@ export class NetworkTopupSettlement implements TopupSettler {
         this._o.store.settleTopupPayment(record, {
           status: 'paid',
           transactionHash: outcome.transaction,
-          credit: topupCredit(paid, topupLedgerRef(record.network, record.payer, record.nonce)),
+          credit: topupCredit(paid, record.network, record.payer, record.nonce),
         }, at)
         this._o.log(`gateway top-up: key=${record.keyId} identity=${record.buyerIdentity} amount=${formatUsdc(record.amountUsdc)} tx=${outcome.transaction}`)
       } catch (error) {

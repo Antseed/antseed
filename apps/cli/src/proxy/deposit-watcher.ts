@@ -230,6 +230,8 @@ export class DepositWatcher {
    * against the credit limit, so two top-ups at once cannot both claim the same room.
    */
   private readonly _transfersInFlight = new Map<string, TransferTopup>()
+  /** The admission of the last top-up; the next one waits for it. */
+  private _admissions: Promise<unknown> = Promise.resolve()
 
   constructor(deps: DepositWatcherDeps) {
     this._deps = deps
@@ -404,41 +406,18 @@ export class DepositWatcher {
    * is relayed; the watch is promoted, so the USDC is swept into this wallet's credits as soon as it
    * lands, like any deposit. Refused up front, before anyone sees the payment, when the amount is
    * below what a sweep takes or would pass the credit limit, counting USDC already in the wallet and
-   * not yet swept. Two top-ups in flight at once can still pass it together; what does not fit then
-   * waits in the wallet, as a deposit over the limit does.
+   * not yet swept and top-ups still on their way. Top-ups are admitted one at a time.
    */
   async relayTransfer(transfer: TransferTopup): Promise<TransferTopupResult> {
-    const { depositsClient, relayClient, address, dispatchTransfer } = this._deps
+    const { address, dispatchTransfer } = this._deps
     if (!dispatchTransfer) return { refused: 'no-relayer' }
-    // Holds are let go only once their transfer has landed, and before the balances are read, so the
-    // wallet balance read next already holds what they held. A hold let go after that (by another
-    // top-up) still counts here: it is kept in this copy.
-    await this._forgetLandedTransfers()
-    const held = new Map(this._transfersInFlight)
-    const [usdcBalance, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
-      depositsClient.getUSDCBalance(address),
-      depositsClient.getBuyerBalance(address),
-      depositsClient.getBuyerCreditLimit(address),
-      relayClient.fee(),
-      this._readMinFirstDeposit(),
-    ])
-    // Top-ups held since the copy count too.
-    for (const [key, hold] of this._transfersInFlight) held.set(key, hold)
-    // The sweep that follows applies the same floor to every sweep (see _sweepOnce).
-    const minimum = minFirstDeposit + fee
-    if (transfer.value < minimum) return { refused: 'below-minimum', minBaseUnits: minimum }
-    // Everything on its way into the credits (USDC in the wallet, transfers in flight and this one)
-    // must fit the credit limit after the one fee its sweep pays.
-    const credited = deposits.available + deposits.reserved
-    const headroom = creditLimit > credited ? creditLimit - credited : 0n
-    let incoming = usdcBalance
-    for (const hold of held.values()) incoming += hold.value
-    const room = headroom + fee > incoming ? headroom + fee - incoming : 0n
-    if (transfer.value > room) return { refused: 'credit-limit', maxBaseUnits: room }
+    // Top-ups are admitted one at a time, so no hold is taken or let go while another reads balances.
+    const admission = this._admissions.then(() => this._admitTransfer(transfer))
+    this._admissions = admission.catch(() => {})
+    const refused = await admission
+    if (refused) return refused
 
-    // Held from here, before anything is awaited, so a concurrent top-up sees it.
     const key = transferKey(transfer.from, transfer.nonce)
-    this._transfersInFlight.set(key, transfer)
     const payload: TransferRequestPayload = {
       version: 1,
       evmChainId: this._deps.evmChainId,
@@ -467,6 +446,42 @@ export class DepositWatcher {
   }
 
   /**
+   * Refuse a top-up below what a sweep takes or past the credit limit, or hold its room. Holds are let
+   * go only once their transfer has landed, and before the balances are read, so the wallet balance
+   * read next already holds what they held.
+   */
+  private async _admitTransfer(transfer: TransferTopup): Promise<Extract<TransferTopupResult, { refused: string }> | null> {
+    await this._forgetLandedTransfers()
+    const { usdcBalance, deposits, creditLimit, fee, minFirstDeposit } = await this._readDepositState()
+    // The sweep that follows applies the same floor to every sweep (see _sweepOnce).
+    const minimum = minFirstDeposit + fee
+    if (transfer.value < minimum) return { refused: 'below-minimum', minBaseUnits: minimum }
+    // Everything on its way into the credits (USDC in the wallet, transfers in flight and this one)
+    // must fit the credit limit after the one fee its sweep pays.
+    const credited = deposits.available + deposits.reserved
+    const headroom = creditLimit > credited ? creditLimit - credited : 0n
+    let incoming = usdcBalance
+    for (const hold of this._transfersInFlight.values()) incoming += hold.value
+    const room = headroom + fee > incoming ? headroom + fee - incoming : 0n
+    if (transfer.value > room) return { refused: 'credit-limit', maxBaseUnits: room }
+    this._transfersInFlight.set(transferKey(transfer.from, transfer.nonce), transfer)
+    return null
+  }
+
+  /** The balances, limit, relay fee and deposit floor a sweep and a top-up's admission are decided on. */
+  private async _readDepositState() {
+    const { depositsClient, relayClient, address } = this._deps
+    const [usdcBalance, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
+      depositsClient.getUSDCBalance(address),
+      depositsClient.getBuyerBalance(address),
+      depositsClient.getBuyerCreditLimit(address),
+      relayClient.fee(),
+      this._readMinFirstDeposit(),
+    ])
+    return { usdcBalance, deposits, creditLimit, fee, minFirstDeposit }
+  }
+
+  /**
    * Stop holding room for transfers that landed (their USDC is in the wallet, or already swept) or
    * expired unused. A read that fails keeps the transfer held: refusing a top-up is the safe side.
    */
@@ -485,13 +500,7 @@ export class DepositWatcher {
   private async _sweepOnce(): Promise<void> {
     const { depositsClient, relayClient, address, wallet } = this._deps
 
-    const [usdcBalance, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
-      depositsClient.getUSDCBalance(address),
-      depositsClient.getBuyerBalance(address),
-      depositsClient.getBuyerCreditLimit(address),
-      relayClient.fee(),
-      this._readMinFirstDeposit(),
-    ])
+    const { usdcBalance, deposits, creditLimit, fee, minFirstDeposit } = await this._readDepositState()
 
     const depositsBalance = deposits.available + deposits.reserved
     // Below the sweepable minimum (fee, plus the contract's deposit floor —
