@@ -1512,40 +1512,46 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(updateLoad).toHaveBeenCalledWith('venice', 1);
   });
 
-  it('does not touch payment state for free responses even when a paid session exists', async () => {
+  /** Sends one free `local-test` request through a seller whose free-usage manager is a spy. */
+  async function runFreeUsageRequest(opts: {
+    requestId: string;
+    statusCode: number;
+    body: unknown;
+    sellerPaymentManager?: ReturnType<typeof makeSpmMock> | null;
+  }) {
     const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
     provider.handleRequest = vi.fn(async (req) => ({
       requestId: req.requestId,
-      statusCode: 200,
+      statusCode: opts.statusCode,
       headers: { 'content-type': 'application/json' },
-      body: new TextEncoder().encode(JSON.stringify({
-        usage: {
-          prompt_tokens: 12,
-          completion_tokens: 3,
-          prompt_tokens_details: { cached_tokens: 0 },
-        },
-      })),
+      body: new TextEncoder().encode(JSON.stringify(opts.body)),
     }));
-
-    const sendNeedAuth = vi.fn();
-    const recordSpend = vi.fn();
     const reportUsageRequest = vi.fn();
     const handler = makeSellerRequestHandler({
       providers: [provider],
-      sellerPaymentManager: makeSpmMock({ recordSpend, getPaymentRequirements: () => ({ minBudgetPerRequest: '0', suggestedAmount: '0' }) }),
+      sellerPaymentManager: opts.sellerPaymentManager ?? null,
       sellerFreeUsageManager: { reportUsageRequest } as any,
       sessionTracker: null,
       channelsClient: {} as any,
       announcer: null,
       emit: () => false,
     });
-
     const sentFrames: Uint8Array[] = [];
-    const conn = makeConn(sentFrames);
+    const sendNeedAuth = vi.fn();
     const paymentMux = { sendNeedAuth, sendPaymentRequired: vi.fn() } as any;
+    const { mux } = handler.handleConnection(makeConn(sentFrames), 'b'.repeat(40), paymentMux);
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: opts.requestId, method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test' })) }) });
+    return { provider, sentFrames, paymentMux, sendNeedAuth, reportUsageRequest };
+  }
 
-    const { mux } = handler.handleConnection(conn, 'b'.repeat(40), paymentMux);
-    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-free', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test' })) }) });
+  it('does not touch payment state for free responses even when a paid session exists', async () => {
+    const recordSpend = vi.fn();
+    const { provider, sentFrames, paymentMux, sendNeedAuth, reportUsageRequest } = await runFreeUsageRequest({
+      requestId: 'req-free',
+      statusCode: 200,
+      body: { usage: { prompt_tokens: 12, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 0 } } },
+      sellerPaymentManager: makeSpmMock({ recordSpend, getPaymentRequirements: () => ({ minBudgetPerRequest: '0', suggestedAmount: '0' }) }),
+    });
 
     expect(provider.handleRequest).toHaveBeenCalledOnce();
     expect(sentFrames.length).toBeGreaterThan(0);
@@ -1563,14 +1569,26 @@ describe('SellerRequestHandler payment pricing selection', () => {
   it.each([
     ['answers with no tokens', 200, { usage: { prompt_tokens: 0, completion_tokens: 0 } }],
     ['fails', 500, { error: { message: 'upstream down' } }],
-  ])('asks no usage auth for a free request that %s, so nothing is opened or recorded on-chain', async (_case, statusCode, body) => {
-    const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
-    provider.handleRequest = vi.fn(async (req) => ({
-      requestId: req.requestId,
-      statusCode,
-      headers: { 'content-type': 'application/json' },
-      body: new TextEncoder().encode(JSON.stringify(body)),
-    }));
+  ])('skips free-usage reporting when the upstream %s', async (_case, statusCode, body) => {
+    const { provider, sentFrames, reportUsageRequest } = await runFreeUsageRequest({ requestId: 'req-empty', statusCode, body });
+
+    expect(provider.handleRequest).toHaveBeenCalledOnce();
+    expect(sentFrames.length).toBeGreaterThan(0);
+    expect(reportUsageRequest).not.toHaveBeenCalled();
+  });
+
+  it('reports a delivered free unit-billed request even though it carries no tokens', async () => {
+    const provider = makeProvider(0, 0, {
+      name: 'free-speech',
+      services: ['speech'],
+      serviceApiProtocols: { speech: ['openai-audio-speech'] },
+      serviceUnitBillingModels: { speech: { 'openai-audio-speech': { version: 1, components: [{ unit: 'input_characters', priceUsd: 0 }] } } },
+    });
+    // An MP3: three 417-byte MPEG-1 layer III frames (128 kbps, 44.1 kHz).
+    const mp3 = new Uint8Array(417 * 3);
+    for (let frame = 0; frame < 3; frame++) mp3.set([0xff, 0xfb, 0x90, 0x00], frame * 417);
+    provider.handleRequest = vi.fn(async (req) => ({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'audio/mpeg' }, body: mp3 }));
+    delete (provider as Partial<Provider>).handleRequestStream;
     const reportUsageRequest = vi.fn();
     const handler = makeSellerRequestHandler({
       providers: [provider],
@@ -1581,14 +1599,13 @@ describe('SellerRequestHandler payment pricing selection', () => {
       announcer: null,
       emit: () => false,
     });
-    const sentFrames: Uint8Array[] = [];
     const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
-    const { mux } = handler.handleConnection(makeConn(sentFrames), 'b'.repeat(40), paymentMux);
-    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-empty', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test' })) }) });
+    const { mux } = handler.handleConnection(makeConn([]), 'b'.repeat(40), paymentMux);
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-speech', method: 'POST', path: '/v1/audio/speech', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'speech', input: 'Hello there', voice: 'alloy', stream_format: 'audio' })) }) });
 
     expect(provider.handleRequest).toHaveBeenCalledOnce();
-    expect(sentFrames.length).toBeGreaterThan(0);
-    expect(reportUsageRequest).not.toHaveBeenCalled();
+    expect(reportUsageRequest).toHaveBeenCalledOnce();
+    expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'req-speech', inputTokens: 0, outputTokens: 0 }));
   });
 
   it('uses cumulative spend as NeedAuth required amount without double-counting the latest request', async () => {
