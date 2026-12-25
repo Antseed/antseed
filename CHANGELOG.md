@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: every integration guide (/integrations/<tool>/) now opens with the fastest setup: a box with the prompt to paste into a coding agent, `Set up Antseed for me: https://antseed.com/skill.md`, which installs a gateway, shows a free model answering first, then connects the tool. The manual steps follow unchanged.
+
 ## 2026-12-25 — CLI 0.1.289, Node 0.2.211, Desktop 0.2.119
 
 ### Packages
