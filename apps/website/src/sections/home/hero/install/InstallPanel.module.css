@@ -63,16 +63,15 @@
 @media (max-width: 760px) {
   .install { width: 420px; }
 }
-/* on a phone the prompt wraps to two lines so it shows whole, and the copy button is only its icon (its name stays for screen readers) */
+/* on a phone the prompt wraps to two lines so it shows whole, and the copy button is only its icon (its name stays for screen
+   readers). The phone sets these on the block, where it sets the touch areas: a narrow screen, or a phone or tablet at any width */
+.row:has(.command) { height: var(--prompt-row-height, 48px); min-height: 48px; padding: var(--prompt-row-padding, 0 6px 0 16px); }
+.row .command { white-space: var(--prompt-wrap, nowrap); overflow-wrap: anywhere; line-height: var(--prompt-line, 13px); }
+.copyLabel .copyWord { display: var(--copy-word, inline); }
+.row .copyLabel { padding: var(--copy-padding, 0 12px); }
 @media (max-width: 760px) {
-  .row:has(.command) { height: auto; min-height: 48px; padding: 8px 6px 8px 14px; }
-  .row .command { white-space: normal; overflow-wrap: anywhere; line-height: 20px; }
-  .copyLabel .copyWord { display: none; }
-  .row .copyLabel { padding: 0 11px; }
+  .install { --prompt-row-height: auto; --prompt-row-padding: 8px 6px 8px 14px; --prompt-wrap: normal; --prompt-line: 20px; --copy-word: none; --copy-padding: 0 11px; }
 }
 @media not all and (max-width: 760px) {
-  :global(html[data-mobile-device]) .row:has(.command) { height: auto; min-height: 48px; padding: 8px 6px 8px 14px; }
-  :global(html[data-mobile-device]) .row .command { white-space: normal; overflow-wrap: anywhere; line-height: 20px; }
-  :global(html[data-mobile-device]) .copyLabel .copyWord { display: none; }
-  :global(html[data-mobile-device]) .row .copyLabel { padding: 0 11px; }
+  :global(html[data-mobile-device]) .install { --prompt-row-height: auto; --prompt-row-padding: 8px 6px 8px 14px; --prompt-wrap: normal; --prompt-line: 20px; --copy-word: none; --copy-padding: 0 11px; }
 }

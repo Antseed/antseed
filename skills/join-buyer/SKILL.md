@@ -37,9 +37,10 @@ The gateway is a program that keeps running on a computer or server. Before Step
   If they pick 1, stop there. If they pick 2, guide them one step at a time, waiting for each to be done:
   1. Rent a small Linux server (1 vCPU and 1–2 GB of RAM are enough) with Ubuntu, from any cloud provider they like. Never pick a provider, a plan or a price for them.
   2. Point a hostname at the server's IP address (an `A` record at their domain's DNS), so the gateway can serve HTTPS. Without a hostname it is reachable only on the server itself, which is no use from a phone.
-  3. Open the provider's web console (in the browser) or an SSH app on the phone, and run the server installer from Step 1: `curl -fsSL https://antseed.com/install.sh | bash -s -- --domain <host>`.
-  4. Ask them to paste back the installer's summary without the API key, and keep the key to themselves: it is shown once.
-  5. Then go on from Step 2 with `$BASE` = `https://<host>`: the user runs each command you give them and pastes the output back, and you never ask for a secret. For funding (Step 7), card works best from the phone: `sudo antseed gateway console-link` on the server, and they open the link themselves.
+  3. Open inbound TCP ports 80 and 443 in the provider's firewall (and the server's own, if it has one), so the certificate can be issued and the phone can reach it. Keep every other port closed, 8379 and 8377 included.
+  4. Open the provider's web console (in the browser) or an SSH app on the phone, and run the server installer for HTTPS at a hostname from Step 1.
+  5. Ask only whether it finished, and have them open `https://<host>/console` on the phone to check it loads (they don't sign in yet). Never ask for the installer's summary: it holds the `admin` API key and can hold a one-time console setup link, and both stay with the user, out of the chat. If a setup link was pasted anyway, have them make a fresh one later (`sudo antseed gateway console-link`) and open it themselves.
+  6. Then go on from Step 2 with `$BASE` = `https://<host>`: the user runs each command you give them and pastes the output back, and you never ask for a secret. For funding (Step 7), card works best from the phone: `sudo antseed gateway console-link` on the server, and they open the link themselves.
 
   Their agents, scripts and phone apps then use `https://<host>/v1` with an Antseed API key. See https://antseed.com/docs/gateway/server.
 
