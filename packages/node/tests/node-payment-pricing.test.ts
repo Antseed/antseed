@@ -1588,9 +1588,10 @@ describe('SellerRequestHandler payment pricing selection', () => {
   });
 
   it.each([
-    ['throws', [], true],
-    ['sends an error event', ['event: error\ndata: {"error":{"message":"upstream down"}}\n\n'], false],
-  ] as Array<[string, string[], boolean]>)('marks a free stream that started with 200 and %s as failed when reporting its usage', async (_case, events, thenThrow) => {
+    ['throws', [], true, true],
+    ['sends an error event', ['event: error\ndata: {"error":{"message":"upstream down"}}\n\n'], false, true],
+    ['delivers text before it throws', [`data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello' } }] })}\n\n`], true, false],
+  ] as Array<[string, string[], boolean, boolean]>)('reports whether a free stream that started with 200 and %s failed', async (_case, events, thenThrow, failed) => {
     const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
     provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
       const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) };
@@ -1616,7 +1617,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
     await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-free-stream-failed', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test', stream: true })) }) });
 
     expect(provider.handleRequestStream).toHaveBeenCalledOnce();
-    expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'req-free-stream-failed', failed: true }));
+    expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'req-free-stream-failed', failed }));
   });
 
   it('uses cumulative spend as NeedAuth required amount without double-counting the latest request', async () => {
