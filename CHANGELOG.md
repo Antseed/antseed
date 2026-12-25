@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Sellers (`@antseed/node`, CLI): stopping a seller, or restarting it from the seller dashboard, now lets the requests it is serving finish instead of cutting them off. It stops advertising, answers new requests, and ones still waiting on a payment, with 503 `seller_shutting_down`, opens no new payment channel, tries to give back what a refused video create had reserved, and collects the final SpendingAuths, including ones waiting for a top-up that is mined within 5 seconds, and the final free-usage signatures, before it closes connections. A buyer retries a refused request with another seller when it has one, but never a video request. The wait is at most 60 seconds by default: set it with `antseed seller start --shutdown-drain-timeout-ms`, `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS` or the SDK's `shutdownDrainTimeoutMs`; `0` skips it. In a terminal, pressing Ctrl-C again, at least a second after the first, stops the seller at once. Give a service manager a longer stop timeout than the wait, with time left for cleanup. Sellers in the TEE image stop as before, without this wait.
 
+### Fixed
+
+- A seller no longer opens a free-usage channel on-chain, or records or closes it, while every free request on it failed, so failed free requests cost the seller no gas.
+
 ## 2026-12-25 — CLI 0.1.289, Node 0.2.211, Desktop 0.2.119
 
 ### Packages

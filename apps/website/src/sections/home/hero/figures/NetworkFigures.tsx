@@ -13,7 +13,7 @@ function useFigures(): Figure[] {
   return [
     totals.savedUsd === null
       ? {label: 'Active users', value: formatFigure(totals.users)}
-      : {label: 'Saved vs OpenRouter', value: formatUsd(totals.savedUsd)},
+      : {label: 'Saved', value: formatUsd(totals.savedUsd)},
     {label: 'Tokens consumed', value: formatFigure(totals.tokens)},
     {label: 'Models', value: formatFigure(models)},
     {label: 'Providers', value: formatFigure(totals.providers)},
