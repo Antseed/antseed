@@ -5,6 +5,7 @@ import type { ServiceApiProtocol } from './service-api-adapter.js'
 const MAX_SSE_ID_SCAN_BYTES = 65_536
 const DEFAULT_ROUTE_REGISTRY_MAX_ENTRIES = 2_000
 const MAX_ROUTES_PER_EXACT_ID = 16
+const MAX_SESSION_KEYS_PER_ROUTE_RECORD = 32
 
 /** Recorded upstream route `(peerId, provider, targetProtocol, serviceId)` for stored OpenAI Responses continuations. */
 export interface RecordedUpstreamRoute {
@@ -41,7 +42,7 @@ export function buildContinuationSessionKeys(
   return keys
 }
 
-function lruSet<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+function setWithOldestWriteEviction<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
   map.delete(key)
   map.set(key, value)
   if (map.size > maxEntries) {
@@ -50,23 +51,39 @@ function lruSet<V>(map: Map<string, V>, key: string, value: V, maxEntries: numbe
   }
 }
 
+function addBoundedSessionKey(set: Set<string>, key: string, maxKeys: number): void {
+  set.delete(key)
+  set.add(key)
+  if (set.size > maxKeys) {
+    const oldest = set.values().next().value
+    if (oldest !== undefined) set.delete(oldest)
+  }
+}
+
 /**
- * Bounded LRU registry tracking which upstream route owns each OpenAI Responses
- * response/conversation ID (scoped per buyer identity) alongside soft session
- * affinity entries.
+ * Bounded registry that evicts the least recently written entry; lookups do not
+ * refresh eviction order. Tracks which upstream route owns each OpenAI Responses
+ * response/conversation ID (scoped per buyer identity) alongside buyer-scoped
+ * soft session affinity entries.
  *
  * Exact ID entries never silently overwrite ownership on cross-route collisions:
- * conflicting routes and their issuing-turn session keys are preserved so callers
- * can disambiguate via an explicit seller pin, conversation ID, or the issuing
- * turn's session identity, and fail closed otherwise.
+ * conflicting routes and their issuing-turn session keys are preserved (bounded
+ * per route record) so callers can disambiguate via an explicit seller/provider
+ * pin, conversation ID, or the issuing turn's session identity, and fail closed
+ * otherwise.
  */
 export class ResponsesRouteRegistry {
   private readonly _exact = new Map<string, ExactRouteRecord[]>()
   private readonly _affinity = new Map<string, RecordedUpstreamRoute>()
   private readonly _maxEntries: number
+  private readonly _maxSessionKeysPerRecord: number
 
-  constructor(maxEntries = DEFAULT_ROUTE_REGISTRY_MAX_ENTRIES) {
+  constructor(
+    maxEntries = DEFAULT_ROUTE_REGISTRY_MAX_ENTRIES,
+    maxSessionKeysPerRecord = MAX_SESSION_KEYS_PER_ROUTE_RECORD,
+  ) {
     this._maxEntries = maxEntries
+    this._maxSessionKeysPerRecord = maxSessionKeysPerRecord
   }
 
   private _responseIdKey(buyerScope: string, id: string): string {
@@ -81,35 +98,27 @@ export class ResponsesRouteRegistry {
     const existing = this._exact.get(key)
     let next: ExactRouteRecord[]
     if (!existing) {
-      next = [{ route, sessionKeys: new Set(sessionKeys) }]
+      const bounded = new Set<string>()
+      for (const sessionKey of sessionKeys) addBoundedSessionKey(bounded, sessionKey, this._maxSessionKeysPerRecord)
+      next = [{ route, sessionKeys: bounded }]
     } else {
       const match = existing.find((candidate) => sameUpstreamRoute(candidate.route, route))
       if (match) {
         if (!match.route.serviceId && route.serviceId) match.route = route
-        for (const sessionKey of sessionKeys) match.sessionKeys.add(sessionKey)
+        for (const sessionKey of sessionKeys) addBoundedSessionKey(match.sessionKeys, sessionKey, this._maxSessionKeysPerRecord)
         next = existing
+      } else if (existing.length < MAX_ROUTES_PER_EXACT_ID) {
+        const bounded = new Set<string>()
+        for (const sessionKey of sessionKeys) addBoundedSessionKey(bounded, sessionKey, this._maxSessionKeysPerRecord)
+        next = [...existing, { route, sessionKeys: bounded }]
       } else {
-        next = existing.length < MAX_ROUTES_PER_EXACT_ID
-          ? [...existing, { route, sessionKeys: new Set(sessionKeys) }]
-          : existing
+        next = existing
       }
     }
-    lruSet(this._exact, key, next, this._maxEntries)
+    setWithOldestWriteEviction(this._exact, key, next, this._maxEntries)
   }
 
-  recordResponseId(buyerScope: string, responseId: string, route: RecordedUpstreamRoute, sessionKeys: readonly string[] = []): void {
-    this._recordExactKey(this._responseIdKey(buyerScope, responseId), route, sessionKeys)
-  }
-
-  recordConversationId(buyerScope: string, conversationId: string, route: RecordedUpstreamRoute, sessionKeys: readonly string[] = []): void {
-    this._recordExactKey(this._conversationIdKey(buyerScope, conversationId), route, sessionKeys)
-  }
-
-  recordAffinity(key: string, route: RecordedUpstreamRoute): void {
-    lruSet(this._affinity, key, route, this._maxEntries)
-  }
-
-  /** Record exact native Responses IDs (when present) and soft session affinity for an answered turn. */
+  /** Record exact native Responses IDs (when present) and buyer-scoped soft Responses affinity for an answered turn. */
   recordAnsweredRoute(
     route: RecordedUpstreamRoute,
     context: {
@@ -126,27 +135,26 @@ export class ResponsesRouteRegistry {
       context.affinityKey,
     )
     if (context.responseId) {
-      this.recordResponseId(context.buyerScope, context.responseId, route, sessionKeys)
-    }
-    if (context.trackedConversationId) {
-      this.recordAffinity(context.trackedConversationId, route)
+      this._recordExactKey(this._responseIdKey(context.buyerScope, context.responseId), route, sessionKeys)
     }
     if (context.conversationId) {
-      this.recordConversationId(context.buyerScope, context.conversationId, route, sessionKeys)
+      this._recordExactKey(this._conversationIdKey(context.buyerScope, context.conversationId), route, sessionKeys)
     }
-    if (context.affinityKey && context.affinityKey !== context.trackedConversationId) {
-      this.recordAffinity(context.affinityKey, route)
+    if (route.targetProtocol === 'openai-responses') {
+      for (const sessionKey of sessionKeys) {
+        setWithOldestWriteEviction(this._affinity, sessionKey, route, this._maxEntries)
+      }
     }
   }
 
-  lookupAffinity(trackedConversationId: string | null, affinityKey: string | null): RecordedUpstreamRoute | null {
-    if (trackedConversationId) {
-      const tracked = this._affinity.get(trackedConversationId)
-      if (tracked) return tracked
-    }
-    if (affinityKey) {
-      const affinity = this._affinity.get(affinityKey)
-      if (affinity) return affinity
+  lookupAffinity(
+    buyerScope: string,
+    trackedConversationId: string | null,
+    affinityKey: string | null,
+  ): RecordedUpstreamRoute | null {
+    for (const sessionKey of buildContinuationSessionKeys(buyerScope, trackedConversationId, affinityKey)) {
+      const route = this._affinity.get(sessionKey)
+      if (route) return route
     }
     return null
   }
@@ -156,6 +164,7 @@ export class ResponsesRouteRegistry {
     ids: { previousResponseId?: string | null; conversationId?: string | null },
     options: {
       peerId?: string | null
+      provider?: string | null
       sessionKeys?: readonly string[]
     } = {},
   ): ExactRouteLookupResult {
@@ -178,9 +187,12 @@ export class ResponsesRouteRegistry {
       if (narrowed.length > 0) candidates = narrowed
     }
 
-    const { peerId, sessionKeys } = options
+    const { peerId, provider, sessionKeys } = options
     if (peerId) {
       candidates = candidates.filter((record) => record.route.peerId === peerId)
+    }
+    if (provider) {
+      candidates = candidates.filter((record) => record.route.provider === provider)
     }
     if (candidates.length === 0) return { status: 'none' }
     if (candidates.length === 1) return { status: 'found', route: candidates[0]!.route }

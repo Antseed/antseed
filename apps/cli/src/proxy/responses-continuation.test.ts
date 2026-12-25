@@ -52,13 +52,16 @@ test('ResponsesRouteRegistry disambiguates colliding IDs by issuing turn even af
   registry.recordAnsweredRoute(routeA, { buyerScope: 'buyer-1', responseId: 'resp_1', trackedConversationId: 'sess-1' })
   assert.deepEqual(registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }), { status: 'found', route: routeA })
   assert.deepEqual(registry.lookupExact('buyer-2', { previousResponseId: 'resp_1' }), { status: 'none' })
+  // Provider filter preserves matching owner and excludes mismatched explicit provider.
+  assert.deepEqual(registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }, { provider: 'openai' }), { status: 'found', route: routeA })
+  assert.deepEqual(registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }, { provider: 'other' }), { status: 'none' })
 
   registry.recordAnsweredRoute(routeB, { buyerScope: 'buyer-1', responseId: 'resp_1', trackedConversationId: 'sess-2' })
   assert.equal(registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }).status, 'ambiguous')
 
   // Session 1 later sends an unrelated turn that lands on routeB, updating mutable session affinity to routeB.
   registry.recordAnsweredRoute(routeB, { buyerScope: 'buyer-1', responseId: 'resp_other', trackedConversationId: 'sess-1' })
-  assert.deepEqual(registry.lookupAffinity('sess-1', null), routeB)
+  assert.deepEqual(registry.lookupAffinity('buyer-1', 'sess-1', null), routeB)
 
   // Continuing `resp_1` in Session 1 MUST still resolve to routeA (the issuing turn), NOT routeB!
   assert.deepEqual(
@@ -75,7 +78,7 @@ test('ResponsesRouteRegistry disambiguates colliding IDs by issuing turn even af
     { status: 'found', route: routeB },
   )
 
-  // Two colliding providers on the same pinned seller: intervening affinity change to routeA does not redirect sess-2 away from routeA2.
+  // Two colliding providers on the same pinned seller: intervening affinity change to routeA does not redirect sess-3 away from routeA2.
   registry.recordAnsweredRoute(routeA2, { buyerScope: 'buyer-1', responseId: 'resp_1', trackedConversationId: 'sess-3' })
   registry.recordAnsweredRoute(routeA, { buyerScope: 'buyer-1', responseId: 'resp_later', trackedConversationId: 'sess-3' })
   assert.equal(
@@ -95,5 +98,41 @@ test('ResponsesRouteRegistry disambiguates colliding IDs by issuing turn even af
   assert.equal(
     registry.lookupExact('buyer-1', { previousResponseId: 'resp_1' }, { peerId: routeA.peerId, sessionKeys: sess1Keys }).status,
     'ambiguous',
+  )
+})
+
+test('ResponsesRouteRegistry scopes soft affinity per buyer, ignores non-Responses turns, and bounds per-ID session keys', () => {
+  const registry = new ResponsesRouteRegistry(10, 2)
+  const routeA: RecordedUpstreamRoute = { peerId: 'a'.repeat(40), provider: 'resp-a', targetProtocol: 'openai-responses', serviceId: 'example-model' }
+  const routeB: RecordedUpstreamRoute = { peerId: 'b'.repeat(40), provider: 'resp-b', targetProtocol: 'openai-responses', serviceId: 'example-model' }
+  const chatRoute: RecordedUpstreamRoute = { peerId: 'c'.repeat(40), provider: 'chat-c', targetProtocol: 'openai-chat-completions', serviceId: 'example-model' }
+
+  // Two buyers sharing the same prompt-cache key keep isolated soft affinity.
+  registry.recordAnsweredRoute(routeA, { buyerScope: 'buyer-1', affinityKey: 'shared-cache-key' })
+  registry.recordAnsweredRoute(routeB, { buyerScope: 'buyer-2', affinityKey: 'shared-cache-key' })
+  assert.deepEqual(registry.lookupAffinity('buyer-1', null, 'shared-cache-key'), routeA)
+  assert.deepEqual(registry.lookupAffinity('buyer-2', null, 'shared-cache-key'), routeB)
+
+  // Non-Responses turns do not overwrite Responses soft affinity.
+  registry.recordAnsweredRoute(chatRoute, { buyerScope: 'buyer-1', affinityKey: 'shared-cache-key' })
+  assert.deepEqual(registry.lookupAffinity('buyer-1', null, 'shared-cache-key'), routeA)
+
+  // Per-record session keys are bounded (cap = 2): adding a 3rd key evicts the oldest key,
+  // leaving a collision ambiguous rather than guessing if the evicted key is later queried.
+  registry.recordAnsweredRoute(routeA, { buyerScope: 'buyer-1', conversationId: 'conv_shared', affinityKey: 'k1' })
+  registry.recordAnsweredRoute(routeA, { buyerScope: 'buyer-1', conversationId: 'conv_shared', affinityKey: 'k2' })
+  registry.recordAnsweredRoute(routeA, { buyerScope: 'buyer-1', conversationId: 'conv_shared', affinityKey: 'k3' })
+  registry.recordAnsweredRoute(routeB, { buyerScope: 'buyer-1', conversationId: 'conv_shared', affinityKey: 'k4' })
+  assert.equal(
+    registry.lookupExact('buyer-1', { conversationId: 'conv_shared' }, {
+      sessionKeys: buildContinuationSessionKeys('buyer-1', null, 'k1'),
+    }).status,
+    'ambiguous',
+  )
+  assert.deepEqual(
+    registry.lookupExact('buyer-1', { conversationId: 'conv_shared' }, {
+      sessionKeys: buildContinuationSessionKeys('buyer-1', null, 'k3'),
+    }),
+    { status: 'found', route: routeA },
   )
 })

@@ -297,6 +297,99 @@ const DEFAULT_OUTPUT_RESERVATION_TOKENS = 8_192;
 const ATTEST_RATE_MAX_PER_WINDOW = 10;
 /** Per-buyer limit a minute for free provider control routes (its remote address gets ten buyers' worth). */
 const CONTROL_RATE_MAX_PER_WINDOW = 30;
+/** Bounded seller-side table binding stored OpenAI Responses IDs to the issuing Provider upstream account. */
+const MAX_RESPONSES_UPSTREAM_BINDINGS = 2_000;
+const MAX_PROVIDERS_PER_RESPONSE_BINDING = 2;
+const MAX_SELLER_SSE_ID_SCAN_BYTES = 65_536;
+
+function extractSellerResponsesContinuationIds(request: SerializedHttpRequest): {
+  previousResponseId: string | null;
+  conversationId: string | null;
+} {
+  if (detectRequestServiceApiProtocol(request) !== 'openai-responses') {
+    return { previousResponseId: null, conversationId: null };
+  }
+  if (!hasJsonContentType(request.headers)) {
+    return { previousResponseId: null, conversationId: null };
+  }
+  const parsed = tryParseJsonObject(request.body);
+  if (!parsed) return { previousResponseId: null, conversationId: null };
+  const prev = parsed['previous_response_id'];
+  const previousResponseId = typeof prev === 'string' && prev.trim().length > 0 ? prev.trim() : null;
+  const conv = parsed['conversation'];
+  let conversationId: string | null = null;
+  if (typeof conv === 'string' && conv.trim().length > 0) {
+    conversationId = conv.trim();
+  } else if (conv && typeof conv === 'object' && !Array.isArray(conv)) {
+    const id = (conv as Record<string, unknown>)['id'];
+    if (typeof id === 'string' && id.trim().length > 0) conversationId = id.trim();
+  }
+  return { previousResponseId, conversationId };
+}
+
+function extractSellerResponsesJsonId(body: Uint8Array): string | null {
+  if (body.length === 0) return null;
+  const parsed = tryParseJsonObject(body);
+  if (!parsed || parsed['error'] != null) return null;
+  const id = parsed['id'];
+  return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null;
+}
+
+function createSellerResponsesSseIdScanner(onId: (id: string) => void): {
+  feed: (bytes: Uint8Array) => void;
+  finish: () => string | null;
+} {
+  const decoder = new TextDecoder();
+  let capturedId: string | null = null;
+  let pending = '';
+  let scannedBytes = 0;
+
+  const parseLine = (line: string): string | null => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) return null;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === '[DONE]') return null;
+    const parsed = tryParseJsonObject(new TextEncoder().encode(payload));
+    if (!parsed) return null;
+    const nested = parsed['response'];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const nestedId = (nested as Record<string, unknown>)['id'];
+      if (typeof nestedId === 'string' && nestedId.trim().length > 0) return nestedId.trim();
+    }
+    if (parsed['object'] === 'response' && typeof parsed['id'] === 'string' && parsed['id'].trim().length > 0) {
+      return parsed['id'].trim();
+    }
+    return null;
+  };
+
+  const scan = (bytes: Uint8Array, flush: boolean): void => {
+    if (capturedId !== null) return;
+    if (!flush) {
+      if (scannedBytes >= MAX_SELLER_SSE_ID_SCAN_BYTES) return;
+      scannedBytes += bytes.length;
+    }
+    pending += decoder.decode(bytes, { stream: !flush });
+    const lines = pending.split('\n');
+    pending = flush ? '' : (lines.pop() ?? '');
+    for (const line of lines) {
+      const id = parseLine(line);
+      if (id) {
+        capturedId = id;
+        pending = '';
+        onId(id);
+        break;
+      }
+    }
+  };
+
+  return {
+    feed: (bytes: Uint8Array) => scan(bytes, false),
+    finish: () => {
+      scan(new Uint8Array(0), true);
+      return capturedId;
+    },
+  };
+}
 /**
  * Handles all seller-side request processing: provider matching, execution,
  * cost tracking, payment auth checks, and load management.
@@ -317,6 +410,8 @@ export class SellerRequestHandler {
   private readonly _controlLimiter = new FreeRouteLimiter({ maxPerPeer: CONTROL_RATE_MAX_PER_WINDOW });
   /** The provider and service pairs already reported as sending no usage figure; each is reported once. */
   private readonly _usageMissingReported = new Set<string>();
+  /** Buyer-scoped stored OpenAI Responses ID/conversation → issuing Provider instance(s), bounded by oldest write. */
+  private readonly _responsesUpstreamBindings = new Map<string, Set<Provider>>();
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
@@ -498,9 +593,20 @@ export class SellerRequestHandler {
 
       // Match the requested model to one of our published services BEFORE any
       // payment handshake or upstream forwarding. Rejecting unknown/missing
-      // models locally avoids reserving payment for something we won't serve
-      // and surfaces a clear error instead of an opaque upstream 4xx.
-      const provider = this.matchProvider(request);
+      // models or unavailable stored-Responses upstream accounts locally avoids
+      // reserving payment for something we won't serve.
+      const resolvedProvider = this._resolveProviderForRequest(request, buyerPeerId);
+      if (resolvedProvider.status === 'error') {
+        this._sendJsonError(
+          mux,
+          request.requestId,
+          resolvedProvider.statusCode,
+          resolvedProvider.code,
+          resolvedProvider.message,
+        );
+        return;
+      }
+      const provider = resolvedProvider.status === 'found' ? resolvedProvider.provider : undefined;
       if (!provider) {
         const requested = this._requestedService(request);
         const allServices = this._deps.providers.flatMap((p) => p.services);
@@ -1192,6 +1298,20 @@ export class SellerRequestHandler {
           // Token-priced services show the buyer the seller's own price in the body; a per-unit
           // charge (images, video) is settled on delivery, so no estimate is shown for those. A request
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
+          const isNativeResponsesRequest = detectRequestServiceApiProtocol(request) === 'openai-responses';
+          const requestResponsesIds = isNativeResponsesRequest
+            ? extractSellerResponsesContinuationIds(request)
+            : { previousResponseId: null, conversationId: null };
+          let recordedStreamedResponseId: string | null = null;
+          const responsesSseScanner = isNativeResponsesRequest
+            ? createSellerResponsesSseIdScanner((id) => {
+                recordedStreamedResponseId = id;
+                this._recordResponsesUpstreamBinding(buyerPeerId, provider, {
+                  responseId: id,
+                  conversationId: requestResponsesIds.conversationId,
+                });
+              })
+            : null;
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
           let response = await this._executeRequest(provider, request, sellerCost, {
@@ -1205,11 +1325,17 @@ export class SellerRequestHandler {
               statusCode = streamResponseStart.statusCode;
               streamAuthStatusCode = streamResponseStart.statusCode;
               streamAuthHeaders = { ...streamResponseStart.headers };
+              if (responsesSseScanner && streamResponseStart.statusCode < 400 && streamResponseStart.body?.length) {
+                responsesSseScanner.feed(streamResponseStart.body);
+              }
               mux.sendProxyResponse(streamResponseStart);
             },
             onResponseChunk: (chunk) => {
               if (!streamedResponseStarted) return;
               if (!downloadHash) streamOutcome.observe(chunk.data);
+              if (responsesSseScanner && streamAuthStatusCode < 400 && chunk.data.byteLength > 0) {
+                responsesSseScanner.feed(chunk.data);
+              }
               if (downloadHash) {
                 downloadHash.update(chunk.data);
                 if (!chunk.done) return mux.sendDownloadChunk(chunk);
@@ -1298,6 +1424,15 @@ export class SellerRequestHandler {
             }
           }
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
+          if (statusCode < 400 && isNativeResponsesRequest) {
+            const finalResponseId = recordedStreamedResponseId
+              ?? responsesSseScanner?.finish()
+              ?? extractSellerResponsesJsonId(responseBody);
+            this._recordResponsesUpstreamBinding(buyerPeerId, provider, {
+              responseId: finalResponseId,
+              conversationId: requestResponsesIds.conversationId,
+            });
+          }
           if (!streamedResponseStarted) {
             reportDelivery(mux.sendProxyResponse(response));
           } else if (heldDoneChunkData !== null) {
@@ -1883,6 +2018,89 @@ export class SellerRequestHandler {
       headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(JSON.stringify({ object: 'list', data: models })),
     };
+  }
+
+  private _recordResponsesUpstreamBinding(
+    buyerPeerId: string,
+    provider: Provider,
+    ids: { responseId?: string | null; conversationId?: string | null },
+  ): void {
+    const scope = buyerPeerId.toLowerCase();
+    const recordKey = (key: string): void => {
+      const existing = this._responsesUpstreamBindings.get(key);
+      const next = existing ? new Set(existing) : new Set<Provider>();
+      if (!next.has(provider) && next.size < MAX_PROVIDERS_PER_RESPONSE_BINDING) {
+        next.add(provider);
+      }
+      this._responsesUpstreamBindings.delete(key);
+      this._responsesUpstreamBindings.set(key, next);
+      if (this._responsesUpstreamBindings.size > MAX_RESPONSES_UPSTREAM_BINDINGS) {
+        const oldest = this._responsesUpstreamBindings.keys().next().value;
+        if (oldest !== undefined) this._responsesUpstreamBindings.delete(oldest);
+      }
+    };
+    if (ids.responseId) recordKey(`${scope}\0resp:${ids.responseId}`);
+    if (ids.conversationId) recordKey(`${scope}\0conv:${ids.conversationId}`);
+  }
+
+  private _resolveProviderForRequest(
+    request: SerializedHttpRequest,
+    buyerPeerId: string,
+  ):
+    | { status: 'found'; provider: Provider }
+    | { status: 'none' }
+    | { status: 'error'; statusCode: number; code: string; message: string } {
+    const requestedService = this._extractRequestedService(request);
+    if (requestedService === null) {
+      return { status: 'none' };
+    }
+    const { previousResponseId, conversationId } = extractSellerResponsesContinuationIds(request);
+    if (previousResponseId || conversationId) {
+      const scope = buyerPeerId.toLowerCase();
+      const respSet = previousResponseId ? this._responsesUpstreamBindings.get(`${scope}\0resp:${previousResponseId}`) : undefined;
+      const convSet = conversationId ? this._responsesUpstreamBindings.get(`${scope}\0conv:${conversationId}`) : undefined;
+      let bound: Set<Provider> | undefined = respSet ?? convSet;
+      if (respSet && convSet) {
+        const intersection = new Set<Provider>([...respSet].filter((p) => convSet.has(p)));
+        bound = intersection;
+        if (intersection.size === 0) {
+          return {
+            status: 'error',
+            statusCode: 409,
+            code: 'continuation_route_ambiguous',
+            message: `Stored Responses continuation IDs map to conflicting upstream accounts for "${requestedService}".`,
+          };
+        }
+      }
+      if (bound && bound.size > 1) {
+        return {
+          status: 'error',
+          statusCode: 409,
+          code: 'continuation_route_ambiguous',
+          message: `Stored Responses continuation ID is ambiguous across multiple upstream accounts for "${requestedService}".`,
+        };
+      }
+      if (bound && bound.size === 1) {
+        const owner = [...bound][0]!;
+        const requestedProvider = this._extractRequestedProvider(request);
+        const matchesOwner = this._deps.providers.includes(owner)
+          && owner.services.includes(requestedService)
+          && (!requestedProvider || this._matchesRequestedProvider(owner, requestedProvider));
+        const ownerHealthy = owner.healthCheckAvailable !== false
+          && !isServiceHealthFailing(serviceHealthOf(owner.serviceHealth, requestedService));
+        if (matchesOwner && ownerHealthy) {
+          return { status: 'found', provider: owner };
+        }
+        return {
+          status: 'error',
+          statusCode: 503,
+          code: 'continuation_route_unavailable',
+          message: `The upstream account owning this stored Responses continuation for "${requestedService}" is currently unavailable.`,
+        };
+      }
+    }
+    const matched = this.matchProvider(request);
+    return matched ? { status: 'found', provider: matched } : { status: 'none' };
   }
 
   // -- Provider matching (public for announcer pricing in _startSeller) --

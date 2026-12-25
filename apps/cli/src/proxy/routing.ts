@@ -1,5 +1,6 @@
 import {
   buildNetworkServiceOffers,
+  compareNetworkServiceOfferPrice,
   isRouteFreeByPrice,
   isServiceHealthFailing,
   providerServiceHealthFor,
@@ -145,7 +146,37 @@ export function routeSupportsToolResultImages(
 
 export type ToolResultImageKind = 'none' | 'portable' | 'file'
 
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+/** Whether a content block/item references an upstream account-scoped file ID. */
+function hasAccountScopedFileReference(part: unknown): boolean {
+  const block = asJsonObject(part)
+  if (!block) return false
+  const src = asJsonObject(block['source'])
+  if (src?.['type'] === 'file' && hasNonEmptyString(src['file_id'])) return true
+  const type = block['type']
+  if (
+    (type === 'container_upload' || type === 'input_image' || type === 'input_file' || type === 'computer_screenshot' || type === 'file')
+    && hasNonEmptyString(block['file_id'])
+  ) {
+    return true
+  }
+  if (type === 'file') {
+    const fileObj = asJsonObject(block['file'])
+    if (hasNonEmptyString(fileObj?.['file_id'])) return true
+  }
+  return false
+}
+
+function contentHasAccountScopedFileReference(content: unknown): boolean {
+  if (!Array.isArray(content)) return hasAccountScopedFileReference(content)
+  return content.some((part) => hasAccountScopedFileReference(part))
+}
+
 function anthropicImageBlockKind(part: unknown): ToolResultImageKind {
+  if (hasAccountScopedFileReference(part)) return 'file'
   const block = asJsonObject(part)
   if (block?.['type'] !== 'image') return 'none'
   const src = asJsonObject(block['source'])
@@ -156,18 +187,15 @@ function anthropicImageBlockKind(part: unknown): ToolResultImageKind {
   if (src['type'] === 'url' && typeof src['url'] === 'string' && src['url'].length > 0) {
     return 'portable'
   }
-  if (src['type'] === 'file' && typeof src['file_id'] === 'string' && src['file_id'].length > 0) {
-    return 'file'
-  }
   return 'none'
 }
 
 function openAIImagePartKind(part: unknown): ToolResultImageKind {
+  if (hasAccountScopedFileReference(part)) return 'file'
   const block = asJsonObject(part)
   if (!block) return 'none'
   if (block['type'] === 'input_image') {
     if (typeof block['image_url'] === 'string' && block['image_url'].length > 0) return 'portable'
-    if (typeof block['file_id'] === 'string' && block['file_id'].length > 0) return 'file'
     return 'none'
   }
   if (block['type'] === 'image_url') {
@@ -192,10 +220,11 @@ function toolResultContentImageKind(content: unknown, classifier: (part: unknown
 }
 
 /**
- * Classify images nested inside tool results that routing can preserve:
- * - `'file'`: at least one file-ID-backed image (`file_id` / `source.type: 'file'`, readable only on matching native routes)
- * - `'portable'`: only portable base64 or URL images (survive native and translated Responses/Messages routes)
- * - `'none'`: no preservable tool-result images (Chat Completions `role: 'tool'` is omitted).
+ * Classify images nested inside tool results and account-scoped file references
+ * across the full request history:
+ * - `'file'`: at least one account-scoped file reference (`file_id` / `source.type: 'file'`) anywhere in request history or tool results
+ * - `'portable'`: portable base64 or URL tool-result image(s) with no account-scoped file references
+ * - `'none'`: no preservable tool-result images and no account-scoped file references.
  */
 export function detectToolResultImageKind(fields: Record<string, unknown> | null): ToolResultImageKind {
   if (!fields) return 'none'
@@ -205,13 +234,20 @@ export function detectToolResultImageKind(fields: Record<string, unknown> | null
   if (Array.isArray(messages)) {
     for (const rawMsg of messages) {
       const msg = asJsonObject(rawMsg)
-      if (msg?.['role'] === 'user' && Array.isArray(msg['content'])) {
-        for (const rawBlock of msg['content']) {
+      if (!msg) continue
+      const content = msg['content']
+      if (contentHasAccountScopedFileReference(content)) return 'file'
+      if (Array.isArray(content)) {
+        for (const rawBlock of content) {
           const block = asJsonObject(rawBlock)
           if (block?.['type'] === 'tool_result') {
-            const kind = toolResultContentImageKind(block['content'], anthropicImageBlockKind)
-            if (kind === 'file') return 'file'
-            if (kind === 'portable') foundPortable = true
+            if (msg['role'] === 'user') {
+              const kind = toolResultContentImageKind(block['content'], anthropicImageBlockKind)
+              if (kind === 'file') return 'file'
+              if (kind === 'portable') foundPortable = true
+            } else if (contentHasAccountScopedFileReference(block['content'])) {
+              return 'file'
+            }
           }
         }
       }
@@ -221,11 +257,16 @@ export function detectToolResultImageKind(fields: Record<string, unknown> | null
   const input = fields['input']
   if (Array.isArray(input)) {
     for (const rawItem of input) {
+      if (hasAccountScopedFileReference(rawItem)) return 'file'
       const item = asJsonObject(rawItem)
-      if (item?.['type'] === 'function_call_output') {
+      if (!item) continue
+      if (contentHasAccountScopedFileReference(item['content'])) return 'file'
+      if (item['type'] === 'function_call_output') {
         const kind = toolResultContentImageKind(item['output'], openAIImagePartKind)
         if (kind === 'file') return 'file'
         if (kind === 'portable') foundPortable = true
+      } else if (item['type'] === 'computer_call_output') {
+        if (contentHasAccountScopedFileReference(item['output'])) return 'file'
       }
     }
   }
@@ -776,8 +817,7 @@ function selectAdvertisedServiceByProtocol(
       candidate.plan.selection.targetProtocol,
     ),
   )
-  const selectedOffer = selectLowestPricedNetworkServiceOffer(pool.map((candidate) => candidate.offer))
-  return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
+  return [...pool].sort((a, b) => compareNetworkServiceOfferPrice(a.offer, b.offer))[0]?.plan ?? null
 }
 
 function collectProtocolLessPlans(

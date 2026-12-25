@@ -235,6 +235,30 @@ test('detects images in tool results for Anthropic Messages and OpenAI Responses
       { type: 'tool_result', tool_use_id: 'c2', content: [{ type: 'image', source: { type: 'file', file_id: 'file_msg_mix' } }] },
     ] }],
   }), 'file')
+  // Account-scoped file references outside tool results (replayed history) still return `'file'` even alongside a portable tool image.
+  assert.equal(detectToolResultImageKind({
+    model: 'example-model',
+    input: [
+      { role: 'user', content: [{ type: 'input_image', file_id: 'file_user_hist' }] },
+      { type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' }] },
+    ],
+  }), 'file')
+  assert.equal(detectToolResultImageKind({
+    model: 'example-model',
+    messages: [
+      { role: 'user', content: [{ type: 'document', source: { type: 'file', file_id: 'file_doc_1' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } }] }] },
+    ],
+  }), 'file')
+  assert.equal(detectToolResultImageKind({
+    model: 'example-model',
+    input: [{ type: 'container_upload', file_id: 'file_upload_1' }],
+  }), 'file')
+  // Ordinary user-message portable images (no tool result, no file_id) do not trigger tool-result image switching.
+  assert.equal(detectToolResultImageKind({
+    model: 'example-model',
+    input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' }] }],
+  }), 'none')
 })
 
 test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers and protocols without dropping fallbacks', () => {

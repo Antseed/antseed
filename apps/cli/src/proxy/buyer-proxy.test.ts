@@ -48,6 +48,7 @@ import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
+import { ROUTED_MODEL_ALIAS } from './request-utils.js'
 import {
   BuyerProxy,
   classifyFailedAttempt,
@@ -10848,6 +10849,44 @@ test('file-backed and mixed tool images do not trigger image-driven seller switc
   assert.equal(mixTurn.statusCode, 200, mixTurn.body)
   assert.equal(respDispatches[2]!.peerId, sessionOwner.peerId)
 
+  // Replayed user-message history with file_id + new portable tool-result image must ALSO keep the session's current seller.
+  const histTurn = await invokeProxy(respProxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: convHeaders,
+    body: {
+      model: 'example-model',
+      input: [
+        { role: 'user', content: [{ type: 'input_image', file_id: 'file_user_turn_1' }] },
+        { type: 'function_call_output', call_id: 'c3', output: [{ type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' }] },
+      ],
+    },
+  }))
+  assert.equal(histTurn.statusCode, 200, histTurn.body)
+  assert.equal(respDispatches[3]!.peerId, sessionOwner.peerId)
+
+  // A long 429 on a file-backed turn must NOT switch to a sibling provider on the same seller.
+  const dualFileSeller = makeToolImageSeller('f', [
+    { provider: 'acct-a', inputUsd: 1, outputUsd: 2, inputs: ['text', 'image'], protocols: ['openai-responses'] },
+    { provider: 'acct-b', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'], protocols: ['openai-responses'] },
+  ], 95)
+  const { proxy: file429Proxy, dispatches: file429Dispatches } = makeToolImageProxy([dualFileSeller], {
+    respond: (_peer, request) => (
+      request.headers['x-antseed-provider'] === 'acct-a'
+        ? retryAfterResponse(request.requestId, '60', { error: { message: 'rate limited' } })
+        : undefined
+    ),
+  })
+  const file429Res = await invokeProxy(file429Proxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: {
+      model: 'example-model',
+      input: [{ type: 'function_call_output', call_id: 'c4', output: [{ type: 'input_image', file_id: 'file_only_on_a' }] }],
+    },
+  }))
+  assert.equal(file429Res.statusCode, 429, file429Res.body)
+  assert.equal(file429Dispatches.length, 1)
+  assert.equal(file429Dispatches[0]!.provider, 'acct-a')
+
   // Anthropic Messages source.type: 'file' does not promote a translated Responses vision seller either.
   const translatedVision = makeToolImageSeller('c', [{ inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'], protocols: ['openai-responses'] }], 70)
   const { proxy: msgProxy, dispatches: msgDispatches } = makeToolImageProxy([sessionOwner, translatedVision])
@@ -10948,6 +10987,29 @@ test('duplicate upstream response IDs across sellers disambiguate by issuing tur
   assert.equal(dispatches.length, 4)
 })
 
+function makeDispatchContext(
+  request: SerializedHttpRequest,
+  requestPolicy: Parameters<BuyerProxy['_dispatchInference']>[1]['requestPolicy'] = null,
+): Parameters<BuyerProxy['_dispatchInference']>[1] {
+  return {
+    request,
+    requiredParameters: [],
+    requestPolicy,
+    signal: new AbortController().signal,
+    systemRoutedModel: false,
+    conversationIdentity: null,
+    conversationBody: null,
+    storedConversation: null,
+    effectivePinnedPeer: null,
+    effectiveRoutedModel: null,
+    chatPinnedModel: null,
+    preferredConversationPeerId: null,
+    routingConversationKey: null,
+    spendAttributionTag: null,
+    trackedRequestIds: [],
+  }
+}
+
 test('sibling retry after a 429 under explicit sort: price yields to a cheaper ready seller for a tool-result image', async () => {
   const sellerA = makeToolImageSeller('a', [
     { provider: 'cheap-a', inputUsd: 1, outputUsd: 1, inputs: ['text'] },
@@ -10973,23 +11035,7 @@ test('sibling retry after a 429 under explicit sort: price yields to a cheaper r
   }
   const result = await proxy['_dispatchInference'](
     res as unknown as Parameters<BuyerProxy['_dispatchInference']>[0],
-    {
-      request,
-      requiredParameters: [],
-      requestPolicy: { sort: 'price' },
-      signal: new AbortController().signal,
-      systemRoutedModel: false,
-      conversationIdentity: null,
-      conversationBody: null,
-      storedConversation: null,
-      effectivePinnedPeer: null,
-      effectiveRoutedModel: null,
-      chatPinnedModel: null,
-      preferredConversationPeerId: null,
-      routingConversationKey: null,
-      spendAttributionTag: null,
-      trackedRequestIds: [],
-    },
+    makeDispatchContext(request, { sort: 'price' }),
     request,
     null,
     'direct',
@@ -11000,6 +11046,34 @@ test('sibling retry after a 429 under explicit sort: price yields to a cheaper r
   assert.equal(dispatches[0]!.provider, 'cheap-a')
   assert.equal(dispatches[1]!.peerId, sellerB.peerId)
   assert.equal(dispatches[1]!.provider, 'mid-b')
+
+  // When the cheaper later seller is in cooldown, the ready sibling provider on sellerA must NOT be discarded.
+  const { proxy: coolProxy, dispatches: coolDispatches } = makeToolImageProxy([sellerA, sellerB], {
+    respond: (_peer, request) => (
+      request.headers['x-antseed-provider'] === 'cheap-a'
+        ? retryAfterResponse(request.requestId, '60', { error: { message: 'rate limited' } })
+        : undefined
+    ),
+  })
+  ;(coolProxy as any)._peerHealth.set(sellerB.peerId, {
+    failureStreak: 3,
+    cooldownUntil: Date.now() + 60_000,
+    lastFailureAt: Date.now(),
+  })
+  const coolRes = makeProxyResponse()
+  const coolResult = await coolProxy['_dispatchInference'](
+    coolRes as unknown as Parameters<BuyerProxy['_dispatchInference']>[0],
+    makeDispatchContext(request, { sort: 'price' }),
+    request,
+    null,
+    'direct',
+  )
+  assert.equal(coolResult.done, true)
+  assert.equal(coolRes.statusCode, 200)
+  assert.equal(coolDispatches.length, 2)
+  assert.equal(coolDispatches[0]!.provider, 'cheap-a')
+  assert.equal(coolDispatches[1]!.peerId, sellerA.peerId)
+  assert.equal(coolDispatches[1]!.provider, 'pricey-sibling-a')
 })
 
 test('sibling retry after a 429 keeps cheaper text sibling under sort: price and free text sibling under preferFreePeers even when a pricier image seller is ready for a tool-result image', async () => {
@@ -11028,23 +11102,7 @@ test('sibling retry after a 429 keeps cheaper text sibling under sort: price and
   }
   const priceResult = await priceProxy['_dispatchInference'](
     priceRes as unknown as Parameters<BuyerProxy['_dispatchInference']>[0],
-    {
-      request: imageRequest,
-      requiredParameters: [],
-      requestPolicy: { sort: 'price' },
-      signal: new AbortController().signal,
-      systemRoutedModel: false,
-      conversationIdentity: null,
-      conversationBody: null,
-      storedConversation: null,
-      effectivePinnedPeer: null,
-      effectiveRoutedModel: null,
-      chatPinnedModel: null,
-      preferredConversationPeerId: null,
-      routingConversationKey: null,
-      spendAttributionTag: null,
-      trackedRequestIds: [],
-    },
+    makeDispatchContext(imageRequest, { sort: 'price' }),
     imageRequest,
     null,
     'direct',
@@ -11178,12 +11236,29 @@ test('pinned Responses continuation rejects translated-only sellers and preserve
   assert.equal(protoDispatches[1]!.provider, 'native-resp')
 })
 
-test('router-dispatched Responses continuation resolves stored ownership before calling the routing service for a tool-result image', async () => {
-  const sellerA = makeToolImageSeller('a', [{ provider: 'resp-a', inputUsd: 1, outputUsd: 2, inputs: ['text'] }], 90)
-  const sellerB = makeToolImageSeller('b', [{ provider: 'resp-b', inputUsd: 1, outputUsd: 2, inputs: ['text'] }], 90)
-  const { proxy, dispatches } = makeToolImageProxy([sellerA, sellerB])
+test('router-dispatched Responses continuation resolves stored ownership before router preflight, recommendations, and explicit provider routing for a tool-result image', async () => {
+  const sellerA = makeToolImageSeller('a', [{ provider: 'shared-resp', inputUsd: 0, outputUsd: 0, inputs: ['text'] }], 90)
+  const sellerB = makeToolImageSeller('b', [{ provider: 'shared-resp', inputUsd: 0, outputUsd: 0, inputs: ['text'] }], 90)
+  const paidRouterPeer = makePeer('f', ['router'])
+  paidRouterPeer.providerPricing = {
+    router: {
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+      services: { 'router-v1': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
+    },
+  }
+  paidRouterPeer.providerServiceApiProtocols = {
+    router: { services: { 'router-v1': ['typesafe-systemone'] } },
+  }
+  const { proxy, dispatches } = makeToolImageProxy([sellerA, sellerB, paidRouterPeer])
+  ;(proxy as any)._defaultRouter = {
+    kind: 'router',
+    service: { peerId: paidRouterPeer.peerId, provider: 'router', serviceId: 'router-v1', protocol: 'typesafe-systemone' },
+  }
+  ;(proxy as any)._routerRefusal = () => ({
+    error: { type: 'permission_error', code: 'peer_not_allowed', message: 'paid ranking, free sellers only' },
+  })
 
-  // Turn 1: create `resp_1` on sellerA (e.g. via automatic or prior routed turn).
+  // Turn 1: create `resp_1` on free sellerA (`shared-resp`).
   const turn1 = await invokeProxy(proxy, makeProxyRequest({
     path: '/v1/responses',
     headers: { 'x-antseed-pin-peer': sellerA.peerId },
@@ -11192,54 +11267,43 @@ test('router-dispatched Responses continuation resolves stored ownership before 
   assert.equal(turn1.statusCode, 200, turn1.body)
   assert.equal(dispatches[0]!.peerId, sellerA.peerId)
 
-  // Turn 2: goes through `_dispatchViaModelRouter` with `model: 'auto'`.
-  // The router client would throw if called (proving ownership resolved BEFORE asking the routing service).
+  // Turn 2 (public handler!): router is disallowed (would return 403), yet known continuation bypasses router preflight and routes to sellerA!
   let routerCalled = false
   ;(proxy as any)._modelRoutingClient = {
     route: async () => {
       routerCalled = true
-      return { recommendations: [{ peerId: sellerB.peerId, provider: 'resp-b', serviceId: 'example-model' }] }
+      return { recommendations: [{ peerId: sellerB.peerId, provider: 'shared-resp', serviceId: 'example-model' }] }
     },
   }
-  const routerReq: SerializedHttpRequest = {
-    requestId: 'req-router-cont',
-    method: 'POST',
+  const turn2 = await invokeProxy(proxy, makeProxyRequest({
     path: '/v1/responses',
-    headers: { 'content-type': 'application/json' },
-    body: new TextEncoder().encode(JSON.stringify({ model: 'auto', previous_response_id: 'resp_1', input: 'continue via router' })),
-  }
-  const routerRes = makeProxyResponse()
-  await proxy['_dispatchViaModelRouter'](
-    routerRes as unknown as Parameters<BuyerProxy['_dispatchViaModelRouter']>[0],
-    {
-      request: routerReq,
-      requiredParameters: [],
-      requestPolicy: null,
-      signal: new AbortController().signal,
-      systemRoutedModel: false,
-      conversationIdentity: null,
-      conversationBody: null,
-      storedConversation: null,
-      effectivePinnedPeer: null,
-      effectiveRoutedModel: null,
-      chatPinnedModel: null,
-      preferredConversationPeerId: null,
-      routingConversationKey: null,
-      spendAttributionTag: null,
-      trackedRequestIds: [],
-    },
-    {
-      kind: 'router',
-      service: { peerId: 'f'.repeat(40), provider: 'router', serviceId: 'router-v1' } as any,
-    },
-    [sellerA, sellerB],
-  )
+    body: { model: ROUTED_MODEL_ALIAS, previous_response_id: 'resp_1', input: 'continue via public router path' },
+  }))
   assert.equal(routerCalled, false, 'known Responses continuation must bypass the routing service')
-  assert.equal(routerRes.statusCode, 200, routerRes.body)
+  assert.equal(turn2.statusCode, 200, turn2.body)
   assert.equal(dispatches.length, 2)
   assert.equal(dispatches[1]!.peerId, sellerA.peerId)
-  assert.equal(dispatches[1]!.provider, 'resp-a')
+  assert.equal(dispatches[1]!.provider, 'shared-resp')
   assert.ok(dispatches[1]!.body.includes('"model":"example-model"'))
+
+  // Turn 3 (public handler with x-antseed-provider matching owner!): must STILL resolve stored ownership to sellerA instead of calling router.
+  const turn3 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-antseed-provider': 'shared-resp' },
+    body: { model: ROUTED_MODEL_ALIAS, previous_response_id: 'resp_1', input: 'continue with explicit provider' },
+  }))
+  assert.equal(routerCalled, false, 'explicit matching provider must not bypass stored Responses ownership')
+  assert.equal(turn3.statusCode, 200, turn3.body)
+  assert.equal(dispatches.length, 3)
+  assert.equal(dispatches[2]!.peerId, sellerA.peerId)
+  assert.equal(dispatches[2]!.provider, 'shared-resp')
+
+  // Unrelated non-continuation request through the same disallowed router still hits 403 preflight.
+  const disallowedRes = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: { model: ROUTED_MODEL_ALIAS, input: 'brand new request' },
+  }))
+  assert.equal(disallowedRes.statusCode, 403, disallowedRes.body)
 })
 
 test('translated Responses replies are not recorded as continuation owners and continuations fail clearly instead of translating for a tool-result image', async () => {
