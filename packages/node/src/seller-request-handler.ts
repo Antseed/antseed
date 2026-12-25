@@ -1468,13 +1468,10 @@ export class SellerRequestHandler {
               billingUsage: billingUsageReport ?? undefined,
             }, buyerPeerId, 'post-response');
           }
-        } else if (
-          isFreeTierRequest
-          && (responseUsage.inputTokens > 0 || responseUsage.outputTokens > 0 || (billingUsageReport !== null && statusCode < 400))
-        ) {
-          // A free request that failed, or used no tokens and no billed units, has nothing to
-          // record, and asking for its usage auth would make the seller open and record it on-chain.
-          // Unit-billed services (speech, routing) report zero tokens, so their delivered units count.
+        } else if (isFreeTierRequest && statusCode < 400) {
+          // A failed free request served nothing, and asking for its usage auth would make the
+          // seller open and record its channel on-chain. Any answered request still counts, even
+          // with zero tokens: a stream without usage, a unit-billed answer or a video create.
           this._deps.sellerFreeUsageManager?.reportUsageRequest(buyerPeerId, paymentMux, {
             requestId: request.requestId,
             inputTokens: responseUsage.inputTokens,
