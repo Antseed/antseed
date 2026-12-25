@@ -6,6 +6,28 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-25 — CLI 0.1.289, Node 0.2.211
+
+### Packages
+
+- `@antseed/cli@0.1.289`
+- `@antseed/node@0.2.211`
+- `@antseed/ants@0.1.97`
+- `@antseed/api-adapter@0.1.81`
+- `@antseed/buyer-core@0.1.72`
+- `@antseed/connected-apps@0.1.23`
+- `@antseed/gateway-console@0.1.47`
+- `@antseed/payments@0.1.138`
+- `@antseed/protocol@0.1.29`
+- `@antseed/provider-alibaba-video@0.1.30`
+- `@antseed/provider-colony-pool@0.1.8`
+- `@antseed/provider-fal-image@0.1.26`
+- `@antseed/provider-fal-video@0.1.42`
+- `@antseed/provider-runware-image@0.1.12`
+- `@antseed/provider-runware-video@0.1.11`
+- `@antseed/provider-venice-video@0.1.43`
+- `@antseed/web-sdk@0.1.66`
+
 ### Added
 
 - Relayed transfers: a buyer can send a third party's signed USDC transfer into its wallet (`TransferRequest`, `0xA2`) to sellers that announce `payments.relays-transfers.v1`, which submit it; the buyer's ordinary sweep then deposits it. Sellers announce the capability only when their capability list has room, so no seller's discovery metadata grows past its limit.
