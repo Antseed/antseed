@@ -8,7 +8,7 @@ Who earns what is decided by policy contracts set by address, never by branches 
 | --- | --- | --- | --- | --- |
 | Points | `IAntseedPointsPolicy` | `AntseedUsageAccounting` | seller and buyer points per settlement | `AntseedPointsPolicyRegistry` |
 | Modifiers | `IAntseedPointsModifier` | the registry (max 8, in order) | one step on the previous step's seller and buyer points | `AntseedWashTradingPointsPolicy`, then `AntseedVerificationPointsPolicy`; `AntseedStakeBackedUsagePolicy` (AIP-7, M005) goes last once registered |
-| Pool weight | `IAntseedPoolWeightPolicy` | `AntseedUsageAccounting` | stake power to reward weight | unset (raw power) |
+| Pool weight | `IAntseedPoolWeightPolicy` | `AntseedUsageAccounting` | stake power to reward weight | unset (raw power); `AntseedPoolPowerCapPolicy` (AIP-8, M006) once the accounting owner sets it |
 | Seller claim | `IAntseedSellerClaimPolicy` | `AntseedSellerRewardsPool` | claimable share of locked rewards | `AntseedLegacySellerClaimPolicy` |
 | Seller unlock | `IAntseedSellerUnlockPolicy` | `AntseedEmissionsV2` (legacy) | claim now instead of vesting | `AntseedSellerUnlockPolicy` |
 
