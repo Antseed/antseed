@@ -1474,6 +1474,7 @@ export class SellerRequestHandler {
             inputTokens: responseUsage.inputTokens,
             outputTokens: responseUsage.outputTokens,
             service: this._extractRequestedService(request) ?? undefined,
+            failed: statusCode >= 400,
           });
         }
 

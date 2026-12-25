@@ -1557,7 +1557,34 @@ describe('SellerRequestHandler payment pricing selection', () => {
       inputTokens: 0,
       outputTokens: 0,
       service: 'local-test',
+      failed: false,
     });
+  });
+
+  it('marks a free request whose answer has an error status as failed when reporting its usage', async () => {
+    const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 500,
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { message: 'upstream down' } })),
+    }));
+    const reportUsageRequest = vi.fn();
+    const handler = makeSellerRequestHandler({
+      providers: [provider],
+      sellerPaymentManager: null,
+      sellerFreeUsageManager: { reportUsageRequest } as any,
+      sessionTracker: null,
+      channelsClient: {} as any,
+      announcer: null,
+      emit: () => false,
+    });
+    const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
+    const { mux } = handler.handleConnection(makeConn([]), 'b'.repeat(40), paymentMux);
+    await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-free-failed', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'local-test' })) }) });
+
+    expect(reportUsageRequest).toHaveBeenCalledOnce();
+    expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'req-free-failed', failed: true }));
   });
 
   it('uses cumulative spend as NeedAuth required amount without double-counting the latest request', async () => {

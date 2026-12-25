@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- A seller no longer opens a free-usage channel on-chain, or records or closes it, while the buyer's free usage carries no tokens (its requests failed), so failed free requests cost the seller no gas.
+- A seller no longer opens a free-usage channel on-chain, or records or closes it, while every free request on it failed, so failed free requests cost the seller no gas.
 
 ## 2026-12-25 — CLI 0.1.289, Node 0.2.211, Desktop 0.2.119
 
