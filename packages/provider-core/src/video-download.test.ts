@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   VIDEO_DOWNLOAD_BUSY_CODE as NODE_BUSY_CODE,
   VIDEO_DOWNLOAD_HARD_MAX_BYTES as NODE_VIDEO_DOWNLOAD_HARD_MAX_BYTES,
@@ -238,6 +238,185 @@ describe('streamVideoResponse on an abort', () => {
     await expect(streamed).rejects.toThrow();
     expect(chunks.some(chunk => chunk.done)).toBe(false);
     download.done();
+  });
+});
+
+describe('streamVideoResponse Content-Length handling', () => {
+  const retrieve: SerializedHttpRequest = { ...request, headers: { 'x-antseed-video-download': 'video-stream-v1' } };
+  let controller: AbortController;
+  let download: ReturnType<typeof videoDownloadSignal>;
+
+  function terminatingVideoResponse(payload: Uint8Array, contentLength: number): Response {
+    let sent = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(streamController) {
+        if (sent) {
+          streamController.error(new TypeError('terminated'));
+          return;
+        }
+        sent = true;
+        streamController.enqueue(payload);
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': String(contentLength) },
+    });
+  }
+
+  beforeEach(() => {
+    controller = new AbortController();
+    download = videoDownloadSignal(controller.signal);
+  });
+
+  afterEach(() => {
+    download.done();
+    vi.unstubAllGlobals();
+  });
+
+  it('completes without an extra EOF read once Content-Length bytes are forwarded when trustContentLength is set', async () => {
+    const payload = new Uint8Array(1024).fill(7);
+    const chunks: Array<{ len: number; done: boolean }> = [];
+    const response = await streamVideoResponse(
+      request,
+      terminatingVideoResponse(payload, payload.length),
+      {
+        signal: controller.signal,
+        onResponseStart() {},
+        onResponseChunk(chunk) { chunks.push({ len: chunk.data.length, done: chunk.done }); },
+      },
+      download,
+      { trustContentLength: true },
+    );
+    expect(response.statusCode).toBe(200);
+    expect(chunks.reduce((sum, c) => sum + c.len, 0)).toBe(payload.length);
+    expect(chunks.at(-1)?.done).toBe(true);
+  });
+
+  it('forwards trustContentLength through createVideoResponseStreamer and retrieveVideo for unmarked responses', async () => {
+    const payload = new Uint8Array(1024).fill(5);
+    const streamer = createVideoResponseStreamer(1);
+
+    const directChunks: Array<{ len: number; done: boolean }> = [];
+    const directResponse = await streamer(
+      request,
+      terminatingVideoResponse(payload, payload.length),
+      {
+        signal: controller.signal,
+        onResponseStart() {},
+        onResponseChunk(chunk) { directChunks.push({ len: chunk.data.length, done: chunk.done }); },
+      },
+      download,
+      { trustContentLength: true },
+    );
+    expect(directResponse.statusCode).toBe(200);
+    expect(directChunks.reduce((sum, c) => sum + c.len, 0)).toBe(payload.length);
+    expect(directChunks.at(-1)?.done).toBe(true);
+
+    const wrappedChunks: Array<{ len: number; done: boolean }> = [];
+    const wrappedResponse = await retrieveVideo(
+      retrieve,
+      {
+        signal: controller.signal,
+        onResponseStart() {},
+        onResponseChunk(chunk) { wrappedChunks.push({ len: chunk.data.length, done: chunk.done }); },
+      },
+      streamer,
+      'Upstream',
+      async () => new VideoFile(terminatingVideoResponse(payload, payload.length)),
+      { trustContentLength: true },
+    );
+    expect(wrappedResponse.statusCode).toBe(200);
+    expect(wrappedChunks.reduce((sum, c) => sum + c.len, 0)).toBe(payload.length);
+    expect(wrappedChunks.at(-1)?.done).toBe(true);
+  });
+
+  it('automatically completes without an extra EOF read for fetchVideoFile responses via retrieveVideo and VideoFile.at', async () => {
+    const payload = new Uint8Array(1024).fill(9);
+    const fetchMock = vi.fn(async () => terminatingVideoResponse(payload, payload.length));
+    vi.stubGlobal('fetch', fetchMock);
+    const chunks: Array<{ len: number; done: boolean }> = [];
+    const response = await retrieveVideo(
+      retrieve,
+      {
+        signal: controller.signal,
+        onResponseStart() {},
+        onResponseChunk(chunk) { chunks.push({ len: chunk.data.length, done: chunk.done }); },
+      },
+      createVideoResponseStreamer(1),
+      'Upstream',
+      async (signal) => VideoFile.at('https://cdn.example/video.mp4', signal),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(response.statusCode).toBe(200);
+    expect(chunks.reduce((sum, c) => sum + c.len, 0)).toBe(payload.length);
+    expect(chunks.at(-1)?.done).toBe(true);
+  });
+
+  it('still throws Video download interrupted when the stream errors before Content-Length is reached', async () => {
+    const fullLength = 1024;
+    const chunks: Array<{ done: boolean }> = [];
+    await expect(streamVideoResponse(
+      request,
+      terminatingVideoResponse(new Uint8Array(fullLength / 2).fill(7), fullLength),
+      {
+        signal: controller.signal,
+        onResponseStart() {},
+        onResponseChunk(chunk) { chunks.push({ done: chunk.done }); },
+      },
+      download,
+      { trustContentLength: true },
+    )).rejects.toThrow('Video download interrupted');
+    expect(chunks.some(c => c.done)).toBe(false);
+  });
+
+  it('rechecks cancellation before signaling done when the final chunk callback aborts and resolves', async () => {
+    const payload = new Uint8Array(1024).fill(7);
+    const chunks: Array<{ done: boolean }> = [];
+    await expect(streamVideoResponse(
+      request,
+      new Response(payload, { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(payload.length) } }),
+      {
+        signal: controller.signal,
+        onResponseStart() {},
+        async onResponseChunk(chunk) {
+          chunks.push({ done: chunk.done });
+          if (!chunk.done) controller.abort();
+        },
+      },
+      download,
+      { trustContentLength: true },
+    )).rejects.toThrow('Video download interrupted');
+    expect(chunks.some(c => c.done)).toBe(false);
+  });
+
+  it('keeps EOF validation for custom Response bodies split at a declared Content-Length that understates the body', async () => {
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(streamController) {
+        if (sent === 0) {
+          sent = 1;
+          streamController.enqueue(new Uint8Array(512).fill(1));
+        } else if (sent === 1) {
+          sent = 2;
+          streamController.enqueue(new Uint8Array(64).fill(2));
+        } else {
+          streamController.close();
+        }
+      },
+    });
+    const chunks: Array<{ done: boolean }> = [];
+    await expect(streamVideoResponse(
+      request,
+      new Response(body, { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': '512' } }),
+      {
+        signal: controller.signal,
+        onResponseStart() {},
+        onResponseChunk(chunk) { chunks.push({ done: chunk.done }); },
+      },
+      download,
+    )).rejects.toThrow('Video download interrupted');
+    expect(chunks.some(c => c.done)).toBe(false);
   });
 });
 
