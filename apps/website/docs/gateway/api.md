@@ -278,29 +278,64 @@ A key holder can also paste their key on the console's sign-in page for a read-o
 
 ## Top up a key with x402
 
-Key holders can fund their own key with an [x402](https://github.com/coinbase/x402) payment in USDC on Base. The payment lands in the key's wallet, and the running buyer deposits it into that wallet's credits, usually within a minute. Top-ups add funds; they do not change the key's limits.
+A key holder, or an agent using the key, can add funds to the key by paying USDC on Base with [x402](https://github.com/coinbase/x402), the standard for paying over HTTP. Nobody needs an account, a card or the console: an x402 client such as Coinbase AgentKit, or an agent with its own x402 wallet, pays without any Antseed-specific code. Top-ups add funds; they never change the key's limits.
 
-An admin allows top-ups per key; keys without them return `403 topup_not_allowed`. A key paid from the `default` wallet can be allowed too: its top-ups fund that wallet, which every key on it spends from. `GET /v1/key` reports `topup_enabled`.
+### Turn it on
 
-The flow is standard x402 v2, so x402 clients such as Coinbase AgentKit or an agent's own x402 wallet pay it without Antseed-specific code. An agent with such a wallet can add funds when its user asks:
+The gateway accepts top-ups by default, but only for keys an admin allows:
+
+- **Allow top-ups** in the key's form in the console,
+- `--allow-topup` on `antseed gateway key create`, or
+- `antseed gateway key topup <keyId> on`.
+
+`GET /v1/key` reports `topup_enabled`. A key paid from the `default` wallet can be allowed too; its top-ups fund that wallet, which every key on it spends from.
+
+On the gateway host, `--topup-min-usd` (default 2) and `--topup-max-usd` (default 500) bound each top-up, and `--x402-facilitator off` turns top-ups off.
+
+### Pay
 
 1. `POST /v1/key/topup` with `{"amount_usd": "5"}` and the key as a bearer token.
-2. The gateway answers `402` with a `PAYMENT-REQUIRED` header asking for USDC on Base (`eip155:8453`), paid to the key's wallet.
-3. The client repeats the request with a signed `PAYMENT-SIGNATURE` header.
-4. The gateway checks the payment and has it settled on-chain.
-5. The answer is `200` with a `PAYMENT-RESPONSE` header naming the transaction that moved the USDC. The top-up shows as `topped_up_usd` in `GET /v1/key`.
+2. The gateway answers `402` with a `PAYMENT-REQUIRED` header: USDC on Base (`eip155:8453`), paid to the key's wallet.
+3. The client signs the payment and sends the same request again with a `PAYMENT-SIGNATURE` header.
+4. The gateway answers with one of these:
 
-A `200` confirms the payment, not yet spendable credits: the deposit into the credits is a second transaction, which usually follows within a minute and, if it fails, is retried until it lands. Before paid requests that need the new funds, check `balance.available_usd` in `GET /v1/key`.
+| Answer | What it means | What to do |
+|---|---|---|
+| `200` | The payment is on-chain. The `PAYMENT-RESPONSE` header and `transaction` name the transaction that moved the USDC. | Wait for the credits (below). |
+| `202` with `"status": "pending"` | The payment was handed to the network and has not landed yet (after about 45 seconds). | Wait the `Retry-After` seconds, then send the **same** `PAYMENT-SIGNATURE` again. |
+| `402` | The payment was refused or did not land. `error` says why; nothing was charged. | Fix what it says, or sign a new payment. |
 
-A payment the network has not landed within about 45 seconds answers `202` with `"status": "pending"` and a `Retry-After` header. Send the same `PAYMENT-SIGNATURE` again for the result: `200` once the payment is on-chain, or `402` once it can no longer land (used another way, or expired unused). The same payment is charged at most once and always credits the key it was first sent for, and the gateway records it when it lands even if nobody asks again.
+Sending the same payment again is always safe: it is charged at most once, counted once in `topped_up_usd`, and always credits the key it was first sent for. The gateway also records a payment that lands after it answered `202`, even if nobody asks again.
+
+**The credits follow the payment.** A `200` means the USDC reached the key's wallet. Moving it into the wallet's credits is a second transaction, which usually follows within a minute, and is retried until it lands. Before a paid request that needs the new funds, check `balance.available_usd` in `GET /v1/key`.
+
+### When a top-up is refused
+
+| Status and code | Why | Charged |
+|---|---|---|
+| `403 topup_not_allowed` | The key does not allow top-ups. | No |
+| `501 topup_unavailable` | The gateway runs with top-ups off. | No |
+| `402 credit_limit_exceeded` | The wallet's credits would pass its credit limit, which grows as the wallet is used. The message says the most it takes now. | No |
+| `402 amount_below_minimum` | The amount does not cover the deposit minimum and the 0.05 USDC network fee. The message says the minimum. | No |
+| `402 invalid_exact_evm_payload_authorization_valid_before` | The payment expires too soon, or too late. A new payment must stay valid for at least 60 seconds after it reaches the gateway, and at most 6 minutes. x402 clients sign for 5. | No |
+| `402 settlement_unavailable` | No seller that settles top-ups is reachable right now. | No; try again later |
+| `402 payment_already_used` | This payment was already used another way, or cancelled. | Not by this gateway |
+| `402 settlement_failed` | The payment expired before it landed. | No |
+
+The credit limit is checked against the credits, the USDC already waiting in the wallet, and the top-ups still on their way, so two top-ups at once cannot both take the same room.
 
 ### How top-ups settle
 
-By default the Antseed network settles them, with no facilitator and no account on the gateway host. The gateway records the signed payment, then hands it to its buyer, which offers it to a connected seller. The seller submits the payment into the key's wallet, and the buyer deposits it into the credits like any deposit, for the deposit relay's fixed fee (0.05 USDC). The gateway decides the answer from the chain alone, never from what a seller reports. Only sellers on a release that relays transfers take these; until the buyer reaches one, a top-up answers `402` with `settlement_unavailable` and nothing is charged.
+By default the Antseed network settles them, so the gateway host needs no account anywhere:
 
-A wallet's credits are capped by its credit limit, which grows as the wallet is used. A top-up that would pass it is refused before anything moves, and the `402` says the most the wallet takes now (`credit_limit_exceeded`). A payment sent again after it settled answers `200` with the same transaction and is counted once. One whose authorization was already used (cancelled, say) is refused with `payment_already_used`, and one that did not land is refused with `settlement_failed`. A new payment must stay valid for at least 60 seconds after it reaches the gateway (`validBefore`), so a seller has time to land it, and at most a minute longer than the 402's `maxTimeoutSeconds` (300), which x402 clients sign for; others are refused before anything moves.
+1. The gateway checks the payment, then records it before anyone else sees it.
+2. It hands the payment to its buyer, which offers it to a seller that settles top-ups.
+3. The seller submits it on-chain, into the key's wallet.
+4. The buyer moves the USDC into the wallet's credits like any deposit, for the network's fixed 0.05 USDC fee.
 
-To settle through an x402 facilitator instead, pick one on the gateway host. The facilitator sends the payment to the key's wallet, and the running buyer moves it into the credits, usually within a minute:
+The gateway decides every answer from the chain alone, never from what a seller says. A top-up works once at least one seller on a recent release is reachable; until then the answer is `402 settlement_unavailable`.
+
+To settle through an x402 facilitator instead, pick one on the gateway host. The facilitator sends the payment to the key's wallet, and the buyer moves it into the credits the same way:
 
 | Settlement | `--x402-facilitator` | Credentials |
 |---|---|---|
@@ -316,7 +351,7 @@ export CDP_API_KEY_SECRET="…"
 antseed gateway start --x402-facilitator cdp
 ```
 
-`--topup-min-usd` (default 2) and `--topup-max-usd` (default 500) bound each top-up. Then enable top-ups per key: **Allow top-ups** in the key's form, `--allow-topup` on `antseed gateway key create`, or `antseed gateway key topup <keyId> on`.
+With a facilitator, the gateway answers `200` or `402` and never `202`.
 
 ## Advanced: buyer identities {#buyer-identities}
 

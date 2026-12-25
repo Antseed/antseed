@@ -15,7 +15,7 @@ import { GatewayStore, gatewayDir } from './store.js'
 import { StreamResumeStore } from './stream-resume.js'
 import { join } from 'node:path'
 import { X402Facilitator, erc1271SignatureCheck, type X402Asset } from './x402.js'
-import { facilitatorSettler, NetworkTopupSettlement } from './topup-settlement.js'
+import { facilitatorSettler, NetworkTopupSettlement, type TopupSettler } from './topup-settlement.js'
 import { usdcTopupChain } from './topup-chain.js'
 import { GatewayTelemetry } from '../telemetry/gateway.js'
 import { createAlertTransport } from './alerts/channels.js'
@@ -191,22 +191,24 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   })
   const chain = paymentChain(config)
   const log = (message: string): void => options.onLog?.(message)
-  const networkSettlement = options.topup && !options.topup.facilitatorUrl
-    ? new NetworkTopupSettlement({
+  let networkSettlement: NetworkTopupSettlement | null = null
+  let settle: TopupSettler | null = null
+  if (options.topup?.facilitatorUrl) {
+    settle = facilitatorSettler(new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }), store, log)
+  } else if (options.topup) {
+    settle = networkSettlement = new NetworkTopupSettlement({
       store,
       chain: usdcTopupChain(sharedChainProvider(chain), chain.usdcContractAddress),
       buyerPort,
       secret: controlSecret,
       log,
     })
-    : null
-  const topup: GatewayTopupOptions | null = options.topup
+  }
+  const topup: GatewayTopupOptions | null = options.topup && settle
     ? {
       asset: usdcAsset(chain),
       checkContractSignature: erc1271SignatureCheck(sharedChainProvider(chain)),
-      settle: options.topup.facilitatorUrl
-        ? facilitatorSettler(new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }), log)
-        : networkSettlement!,
+      settle,
       minUsdc: parseUsdToUsdc(options.topup.minUsd ?? DEFAULT_TOPUP_MIN_USD),
       maxUsdc: parseUsdToUsdc(options.topup.maxUsd ?? DEFAULT_TOPUP_MAX_USD),
     }

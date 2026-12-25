@@ -542,12 +542,15 @@ export const MIGRATIONS: readonly string[] = [
     amount_usdc INTEGER NOT NULL,
     valid_before INTEGER NOT NULL,
     from_block INTEGER NOT NULL,
+    signature_hash TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'not_paid')),
     transaction_hash TEXT,
+    reason TEXT,
     created_at INTEGER NOT NULL,
+    checked_at INTEGER,
     settled_at INTEGER,
     PRIMARY KEY (network, payer, nonce)
   );
-  CREATE INDEX topup_payments_pending ON topup_payments(status) WHERE status = 'pending';
+  CREATE INDEX topup_payments_pending ON topup_payments(checked_at, created_at) WHERE status = 'pending';
   `,
 ]

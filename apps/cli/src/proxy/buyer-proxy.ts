@@ -2880,7 +2880,8 @@ export class BuyerProxy {
         sendJson(res, 409, {
           ok: false,
           code: result.refused,
-          ...(result.maxBaseUnits !== undefined ? { maxBaseUnits: result.maxBaseUnits.toString() } : {}),
+          ...(result.refused === 'credit-limit' ? { maxBaseUnits: result.maxBaseUnits.toString() } : {}),
+          ...(result.refused === 'below-minimum' ? { minBaseUnits: result.minBaseUnits.toString() } : {}),
         })
         return
       }

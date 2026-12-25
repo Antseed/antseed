@@ -59,6 +59,10 @@ async function startGateway(tb, port) {
   const args = cliArgs(tree, tb.manifest.buyerDir, ['gateway', 'start', '--no-buyer', '--buyer-port', String(tb.manifest.proxyPort), '--port', String(port), '--no-console']);
   args.splice(args.indexOf('--config') + 1, 1, tb.manifest.buyerConfig);
   const gateway = spawnCliNode({ who: 'gateway', args, env: cliNodeEnv(process.env, tb.manifest.home, {}, tree), logPath: join(tb.manifest.dir, 'logs', 'gateway.log') });
+  // A run that times out exits without waiting for the scenario's own cleanup: never leave the gateway behind.
+  const killOnExit = () => { if (gateway.child.exitCode === null) gateway.child.kill('SIGKILL'); };
+  process.once('exit', killOnExit);
+  gateway.child.once('exit', () => process.removeListener('exit', killOnExit));
   await tb.event('gateway-start', { port, logPath: gateway.logPath });
   try {
     await waitForCliReady(gateway, () => fetch(`http://127.0.0.1:${port}/v1/models`, { signal: AbortSignal.timeout(2_000) }).then((reply) => reply.status > 0, () => false), { timeoutMs: GATEWAY_READY_MS, intervalMs: 300 });

@@ -39,7 +39,7 @@ import {
   type SettlementResponse,
   type X402Asset,
 } from './x402.js'
-import { bookTopup, TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js'
+import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
@@ -1364,27 +1364,21 @@ export class GatewayServer {
       return
     }
     const nowSeconds = Math.floor(Date.now() / 1000)
-    let localError: string | null
-    try {
-      localError = await checkPaymentPayload(payment, requirements, asset, nowSeconds, topup.checkContractSignature)
-    } catch (error) {
-      this._log(`gateway top-up: smart-account signature check failed: key=${key.id}: ${errorMessage(error)}`)
-      localError = 'unexpected_verify_error'
-    }
-    if (localError) {
-      paymentRequired(localError)
-      return
-    }
     const { settle } = topup
-    // A payment sent before is answered from its record, whatever validity it has left now.
+    // A payment sent before is answered from its record: whatever validity it has left now, and
+    // whatever a smart account's signer approves now, so a payer who lost the answer can always get it.
     let answer = await settle.recall?.(payment, requirements) ?? null
     if (!answer) {
-      const windowError = checkRemainingValidity(payment.payload.authorization, nowSeconds, {
-        minSecs: settle.minValiditySecs,
-        maxSecs: settle.maxValiditySecs,
-      })
-      if (windowError) {
-        paymentRequired(windowError)
+      let localError: string | null
+      try {
+        localError = await checkPaymentPayload(payment, requirements, asset, nowSeconds, topup.checkContractSignature)
+          ?? checkRemainingValidity(payment.payload.authorization, nowSeconds, { minSecs: settle.minValiditySecs, maxSecs: settle.maxValiditySecs })
+      } catch (error) {
+        this._log(`gateway top-up: smart-account signature check failed: key=${key.id}: ${errorMessage(error)}`)
+        localError = 'unexpected_verify_error'
+      }
+      if (localError) {
+        paymentRequired(localError)
         return
       }
       answer = await settle.settle(payment, requirements, { id: key.id, buyerIdentity: key.buyerIdentity })
@@ -1410,7 +1404,6 @@ export class GatewayServer {
       })
       return
     }
-    bookTopup(this._options.store, answer, requirements.network, authorization.nonce, (message) => this._log(message))
     this._log(`gateway top-up: key=${answer.keyId} identity=${answer.buyerIdentity} amount=${formatUsdc(answer.amountUsdc)} tx=${answer.transaction}`)
     const settled: SettlementResponse = { success: true, transaction: answer.transaction, network: requirements.network, payer: answer.payer }
     res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settled))

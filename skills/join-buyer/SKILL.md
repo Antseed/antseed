@@ -200,7 +200,7 @@ Then ask **"What do you want to use it for?"** and offer what people use Antseed
 | Images and videos | `gh skill install Antseed/antseed antseed-images` and `antseed-videos` |
 | A second opinion from another model | `gh skill install Antseed/antseed antseed-ask` |
 
-Set up only what the user picks, then send one prompt through each tool to show it works. Then go on to Step 7 right away: the setup is not finished until you have sent its funding message. Each tool can get its own key (`antseed gateway key create --label "<tool>"`), so its usage shows up separately in the log.
+Set up only what the user picks, then send one prompt through each tool to show it works. Then go on to Step 7 right away: unless the user already has funds, the setup is not finished until you have sent its funding message. Each tool can get its own key (`antseed gateway key create --label "<tool>"`), so its usage shows up separately in the log.
 
 Models: a bare id (`deepseek-v4-flash`) lets the gateway pick the provider and fail over. `<peerId>@<model>` pins one provider; use it only when the user asks to pin. Until the user funds, use the free model from Step 4.
 
@@ -271,13 +271,15 @@ A local gateway is only reachable on its own machine. For agents elsewhere, run 
 
 ## Step 7: Add funds for every model
 
+Skip this step when Step 2 found the user already has funds, unless they ask to add more; then go to "If they say yes" below.
+
 Once the tools work, send this as its own message, word for word. It is Antseed's own wording: do not shorten or rephrase it, only translate it if the user writes in another language.
 
 > You can use Antseed for free right now. Antseed has many more models, at discounted prices, once you add funds. Want to add funds?
 
 If not, stop here: everything keeps working on free models.
 
-Never suggest an amount; the user names it. The money comes only from the user, by one of the ways below: never look for funds any other way (faucets, minting, test accounts, raw chain calls). Then pick the first way that applies:
+**If they say yes.** Before anything moves, note the balance: `depositsAvailable` from `antseed buyer balance --json`. Never suggest an amount; the user names it. The money comes only from the user, by one of the ways below: never look for funds any other way (faucets, minting, test accounts, raw chain calls). Then pick the first way that applies:
 
 **1. You have x402.** Check your own tools, not the user's machine: a tool that pays x402 requests from a USDC wallet on Base (for example Coinbase AgentKit's `make_http_request_with_x402`, a Coinbase wallet or another x402 client). Do not install one. If you have it, say so, ask how much, and pay with it:
 
@@ -290,7 +292,7 @@ Never suggest an amount; the user names it. The money comes only from the user, 
 - **USDC on Base:** run `antseed buyer deposit --no-watch` and copy its QR code and address into your reply, inside a code block, exactly as printed. Never leave the QR code out or tell the user to run the command: it is plain text made for chat, and the user scans it from your message with a phone wallet. The first deposit must be at least $1. Base only, never another network. The running gateway moves it into the credits by itself within a minute or two.
 - **Card:** run `antseed gateway console-link` and give the user the link it prints. They open it, click **Create a passkey** (or **Sign in with a wallet**), then **Wallet & Funding → Add funds → Card** ($1–$200, not in every region). Whoever claims the console owns the wallet, so **never open the link yourself**. On a server without `--domain`, they first forward the port: `ssh -N -L 8379:127.0.0.1:8379 <user>@<server>`. If the console already has an owner, `console-link` prints its URL instead.
 
-When the user says they paid, or the x402 top-up answered `200`, check `antseed buyer balance --json` every 30 seconds until `depositsAvailable` is above zero (a card payment can take a few minutes). Then tell them the balance and go on. A new wallet's credits have a limit that grows as it is used: USDC above it stays in the wallet (`walletUSDC`) until there is room, so say so if part of the payment shows there.
+When the user says they paid, or the x402 top-up answered `200`, say the payment is confirmed and the credits are on their way. Then check `antseed buyer balance --json` every 30 seconds until `depositsAvailable` is above the balance you noted before the payment (a card payment can take a few minutes). Then tell them the balance and go on. A new wallet's credits have a limit that grows as it is used: USDC above it stays in the wallet (`walletUSDC`) until there is room, so say so if part of the payment shows there.
 
 ## Step 8: Ask what matters most, and set routing
 
@@ -341,7 +343,7 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 - [ ] A free model answered in chat, and `antseed gateway logs --limit 1` shows it with cost $0
 - [ ] The user has the base URL, the key and a model, and saw what the network offers
 - [ ] Each tool the user picked answers a prompt through the gateway
-- [ ] You sent the Step 7 funding message, and funded the way that applies (x402, USDC or card) if the user said yes
+- [ ] Unless the user already had funds, you sent the Step 7 funding message, and funded the way that applies (x402, USDC or card) if the user said yes
 - [ ] If the user funded: the balance shows, the routing preference is set, and a paid model answers
 
 ## Troubleshooting

@@ -118,27 +118,8 @@ export class DepositRelayer {
     }
 
     const nonceKey = payload.nonce.toLowerCase();
-    if (this._seenNonces.has(nonceKey)) {
-      debugLog(`[Relayer] Dropping sweep from ${peerId.slice(0, 12)}...: nonce already seen`);
-      return 'dropped';
-    }
-
-    if (!this._admitPeerRequest(peerId)) {
-      debugWarn(`[Relayer] Rate limit exceeded for ${peerId.slice(0, 12)}...`);
-      return 'dropped';
-    }
-
-    const maxInFlight = this._config.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT;
-    if (this._inFlight >= maxInFlight) {
-      debugLog(`[Relayer] Dropping sweep from ${peerId.slice(0, 12)}...: ${this._inFlight} sweeps already in flight`);
-      return 'dropped';
-    }
-
-    const nowSecs = Math.floor(Date.now() / 1000);
-    if (nowSecs <= payload.validAfter || nowSecs >= payload.validBefore - MIN_REMAINING_VALIDITY_SECS) {
-      this._sendReceipt(mux, payload, 'rejected', undefined, 'authorization window invalid or expiring');
-      return 'rejected';
-    }
+    const refused = this._admit(peerId, nonceKey, 'sweep', payload, mux);
+    if (refused) return refused;
 
     let amount: bigint;
     try {
@@ -233,23 +214,8 @@ export class DepositRelayer {
     }
     // Keyed by payer as well: EIP-3009 nonces are per authorizer.
     const nonceKey = `transfer:${payload.from.toLowerCase()}:${payload.nonce.toLowerCase()}`;
-    if (this._seenNonces.has(nonceKey)) {
-      debugLog(`[Relayer] Dropping transfer from ${peerId.slice(0, 12)}...: nonce already seen`);
-      return 'dropped';
-    }
-    if (!this._admitPeerRequest(peerId)) {
-      debugWarn(`[Relayer] Rate limit exceeded for ${peerId.slice(0, 12)}...`);
-      return 'dropped';
-    }
-    if (this._inFlight >= (this._config.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT)) {
-      debugLog(`[Relayer] Dropping transfer from ${peerId.slice(0, 12)}...: ${this._inFlight} relays already in flight`);
-      return 'dropped';
-    }
-    const nowSecs = Math.floor(Date.now() / 1000);
-    if (nowSecs <= payload.validAfter || nowSecs >= payload.validBefore - MIN_REMAINING_VALIDITY_SECS) {
-      this._sendReceipt(mux, payload, 'rejected', undefined, 'authorization window invalid or expiring');
-      return 'rejected';
-    }
+    const refused = this._admit(peerId, nonceKey, 'transfer', payload, mux);
+    if (refused) return refused;
     const params: TransferAuthorizationParams = {
       from: payload.from,
       to: payload.to,
@@ -302,6 +268,38 @@ export class DepositRelayer {
     } finally {
       this._inFlight--;
     }
+  }
+
+  /**
+   * The checks every relay request passes first, sweeps and transfers alike: a nonce not seen
+   * before, the peer's rate limit, room in flight, and a validity window open with time to spare.
+   * Null when admitted.
+   */
+  private _admit(
+    peerId: PeerId,
+    nonceKey: string,
+    kind: 'sweep' | 'transfer',
+    payload: { nonce: string; validAfter: number; validBefore: number },
+    mux: SweepMux,
+  ): SweepHandleResult | null {
+    if (this._seenNonces.has(nonceKey)) {
+      debugLog(`[Relayer] Dropping ${kind} from ${peerId.slice(0, 12)}...: nonce already seen`);
+      return 'dropped';
+    }
+    if (!this._admitPeerRequest(peerId)) {
+      debugWarn(`[Relayer] Rate limit exceeded for ${peerId.slice(0, 12)}...`);
+      return 'dropped';
+    }
+    if (this._inFlight >= (this._config.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT)) {
+      debugLog(`[Relayer] Dropping ${kind} from ${peerId.slice(0, 12)}...: ${this._inFlight} relays already in flight`);
+      return 'dropped';
+    }
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (nowSecs <= payload.validAfter || nowSecs >= payload.validBefore - MIN_REMAINING_VALIDITY_SECS) {
+      this._sendReceipt(mux, payload, 'rejected', undefined, 'authorization window invalid or expiring');
+      return 'rejected';
+    }
+    return null;
   }
 
   private _reportFailure(peerId: PeerId, buyer: string, reason: SweepRelayFailure['reason'], detail: string): void {

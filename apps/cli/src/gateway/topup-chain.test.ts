@@ -64,13 +64,13 @@ test('a used authorization pays only through the transfer USDC made with it', as
     [used(3)],
   ]) {
     const other = provider({ used: true, logs: [used(3)], receiptLogs })
-    assert.deepEqual(await other.chain.outcome(payment), { state: 'not-paid' })
+    assert.deepEqual(await other.chain.outcome(payment), { state: 'not-paid', reason: 'used-otherwise' })
   }
 })
 
 test('a cancelled authorization never pays; a used one whose logs are not served yet is unknown', async () => {
   const cancelled = provider({ used: true, logs: [log(USDC, 'AuthorizationCanceled', [PAYER, NONCE], 2)] })
-  assert.deepEqual(await cancelled.chain.outcome(payment), { state: 'not-paid' })
+  assert.deepEqual(await cancelled.chain.outcome(payment), { state: 'not-paid', reason: 'cancelled' })
   assert.deepEqual(await provider({ used: true }).chain.outcome(payment), { state: 'unknown' })
   assert.deepEqual(await provider({ used: true, logs: [used(3)], receiptLogs: null }).chain.outcome(payment), { state: 'unknown' })
 })

@@ -468,10 +468,11 @@ test('a relayed transfer is refused before it goes anywhere: no relayer, below t
   })
   t.after(async () => { watcher.stop(); await cleanup() })
   // Below the deposit floor plus the fee: the sweep after it could never take it.
-  assert.deepEqual(await watcher.relayTransfer(transferTopup(1_000_000n)), { refused: 'below-minimum' })
+  assert.deepEqual(await watcher.relayTransfer(transferTopup(1_000_000n)), { refused: 'below-minimum', minBaseUnits: 1_050_000n })
   assert.equal(sends, 0)
-  // $10 of headroom, $2 of it already waiting in the wallet: at most $8 more, plus the fee its sweep pays.
-  assert.deepEqual(await watcher.relayTransfer(transferTopup(9_000_000n)), { refused: 'credit-limit', maxBaseUnits: 8_050_000n })
+  // $10 of headroom, $2.05 already waiting in the wallet, one $0.05 fee for the sweep that takes both:
+  // at most $8 more.
+  assert.deepEqual(await watcher.relayTransfer(transferTopup(9_000_000n)), { refused: 'credit-limit', maxBaseUnits: 8_000_000n })
   assert.equal(sends, 0)
   // Within the limit, but no relayer of transfers is reachable even after connecting.
   assert.deepEqual(await watcher.relayTransfer(transferTopup(5_000_000n)), { refused: 'no-relayer' })
@@ -480,4 +481,26 @@ test('a relayed transfer is refused before it goes anywhere: no relayer, below t
   const { watcher: without, cleanup: cleanupWithout } = await makeWatcher(chain)
   t.after(async () => { without.stop(); await cleanupWithout() })
   assert.deepEqual(await without.relayTransfer(transferTopup(5_000_000n)), { refused: 'no-relayer' })
+})
+
+test('two top-ups at once cannot both claim the same room; a landed one stops holding it', async (t) => {
+  // $10 of headroom and nothing in the wallet.
+  const chain: FakeChain = { walletBalance: 0n, depositsAvailable: 90_000_000n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false }
+  const landed = new Set<string>()
+  const { watcher, cleanup } = await makeWatcher(chain, {
+    dispatchTransfer: async () => ({ offered: 1, accepted: true, attempted: 1 }),
+    relayClient: { ...makeRelayReader(chain), isAuthorizationUsed: async (_usdc, _from, nonce) => landed.has(nonce) },
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+  const first = { ...transferTopup(6_000_000n), nonce: '0x' + 'a1'.repeat(32) }
+  const second = { ...transferTopup(6_000_000n), nonce: '0x' + 'a2'.repeat(32) }
+  const [a, b] = await Promise.all([watcher.relayTransfer(first), watcher.relayTransfer(second)])
+  assert.deepEqual(a, { attempted: 1, accepted: true })
+  assert.deepEqual(b, { refused: 'credit-limit', maxBaseUnits: 4_050_000n })
+
+  // The first lands in the wallet: its room is now held by the wallet balance, not twice.
+  landed.add(first.nonce)
+  chain.walletBalance = 6_000_000n
+  assert.deepEqual(await watcher.relayTransfer(second), { refused: 'credit-limit', maxBaseUnits: 4_050_000n })
+  assert.deepEqual(await watcher.relayTransfer({ ...second, value: 4_000_000n }), { attempted: 1, accepted: true })
 })

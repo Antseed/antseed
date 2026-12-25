@@ -138,7 +138,8 @@ export class DepositRelayClient extends BaseEvmClient {
       params.nonce,
       params.sig3009,
     );
-    return this._priceGas(connected, await connected.estimateGas(populated), opts);
+    // Estimated alongside the pricing reads, not before them.
+    return this._priceGas(connected, connected.estimateGas(populated), opts);
   }
 
   /**
@@ -156,11 +157,12 @@ export class DepositRelayClient extends BaseEvmClient {
 
   private async _priceGas(
     connected: AbstractSigner,
-    gasEstimate: bigint,
+    gasEstimateOrPending: bigint | Promise<bigint>,
     opts?: { ethPriceUsd?: bigint; minProfitUsdc?: bigint },
   ): Promise<SweepProfitEstimate> {
     const signerAddress = await connected.getAddress();
-    const [block, feeFields, fee, balanceWei] = await Promise.all([
+    const [gasEstimate, block, feeFields, fee, balanceWei] = await Promise.all([
+      gasEstimateOrPending,
       this._provider.getBlock('latest'),
       // The tip the sweep itself would send (see BaseEvmClient._feeFields).
       this._feeFields(),

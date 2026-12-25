@@ -1,8 +1,9 @@
-import { getAddress } from 'ethers'
+import { getAddress, keccak256 } from 'ethers'
 import { buyerFetch } from './buyer-control.js'
+import { errorMessage } from './errors.js'
 import { formatUsdc } from './money.js'
-import type { GatewayStore, TopupPaymentRecord } from './store.js'
-import type { TopupChain, TopupChainOutcome } from './topup-chain.js'
+import type { GatewayStore, LedgerEntryInput, TopupNotPaidReason, TopupPaymentRecord } from './store.js'
+import type { TopupChain, TopupChainOutcome, TopupPaymentOnChain } from './topup-chain.js'
 import { DEFAULT_MAX_TIMEOUT_SECONDS, type PaymentPayload, type PaymentRequirements, type X402Facilitator } from './x402.js'
 
 /** The key a top-up is for: its id and the buyer identity whose wallet it pays. */
@@ -22,6 +23,8 @@ export type TopupAnswer =
   | { kind: 'failed'; errorReason: string }
   | { kind: 'pending' }
 
+type PaidAnswer = Extract<TopupAnswer, { kind: 'paid' }>
+
 export interface TopupSettler {
   /** What a payer is told about when its credits can be spent, once paid. */
   readonly creditsAvailable: string
@@ -31,34 +34,26 @@ export interface TopupSettler {
   readonly maxValiditySecs?: number
   /**
    * A payment this settlement has seen before, answered from its record and the chain whatever its
-   * validity now; null for a payment it has not seen.
+   * validity now (and whatever a smart account's signer approves now); null for one it has not seen.
    */
   recall?(payment: PaymentPayload, requirements: PaymentRequirements): Promise<TopupAnswer | null>
-  /** Settle a payment the gateway checked (amount, recipient, signature, validity) for `key`. */
+  /**
+   * Settle a payment the gateway checked (amount, recipient, signature, validity) for `key`. A paid
+   * answer is already booked to the ledger.
+   */
   settle(payment: PaymentPayload, requirements: PaymentRequirements, key: TopupKey): Promise<TopupAnswer>
 }
 
-/** The ledger's credit for a paid top-up: once per payment (its nonce), to the key it was sent for. */
-export function bookTopup(
-  store: GatewayStore,
-  paid: Extract<TopupAnswer, { kind: 'paid' }>,
-  network: string,
-  nonce: string,
-  log: (message: string) => void,
-): void {
-  try {
-    store.recordLedgerEntry({
-      kind: 'credit',
-      keyId: paid.keyId,
-      buyerIdentity: paid.buyerIdentity,
-      amountUsdc: paid.amountUsdc,
-      externalRef: `x402:${network}:${nonce.toLowerCase()}`,
-      note: `x402 top-up from ${paid.payer}, tx ${paid.transaction}`,
-      createdAt: Date.now(),
-    })
-  } catch (error) {
-    // The USDC has already moved; a failed bookkeeping write must not turn the payment into an error.
-    log(`gateway top-up settled but NOT recorded in the ledger: key=${paid.keyId} amount=${formatUsdc(paid.amountUsdc)} tx=${paid.transaction}: ${errorMessage(error)}`)
+/** The ledger credit of a paid top-up: `externalRef` makes it count once. */
+function topupCredit(paid: PaidAnswer, externalRef: string): LedgerEntryInput {
+  return {
+    kind: 'credit',
+    keyId: paid.keyId,
+    buyerIdentity: paid.buyerIdentity,
+    amountUsdc: paid.amountUsdc,
+    externalRef,
+    note: `x402 top-up from ${paid.payer}, tx ${paid.transaction}`,
+    createdAt: Date.now(),
   }
 }
 
@@ -66,16 +61,21 @@ export function bookTopup(
  * Settlement by an x402 facilitator (`--x402-facilitator cdp|payai|<url>`): it submits the transfer
  * into the key's wallet, and the buyer's deposit watcher sweeps the wallet into its credits.
  */
-export function facilitatorSettler(facilitator: X402Facilitator, log: (message: string) => void = () => {}): TopupSettler {
+export function facilitatorSettler(
+  facilitator: X402Facilitator,
+  store: GatewayStore,
+  log: (message: string) => void = () => {},
+): TopupSettler {
   return {
     creditsAvailable: 'within about a minute',
     async settle(payment, requirements, key) {
+      let paid: PaidAnswer
       try {
         const verified = await facilitator.verify(payment, requirements)
         if (!verified.isValid) return { kind: 'failed', errorReason: verified.invalidReason ?? 'unexpected_verify_error' }
         const settled = await facilitator.settle(payment, requirements)
         if (!settled.success) return { kind: 'failed', errorReason: settled.errorReason ?? 'unexpected_settle_error' }
-        return {
+        paid = {
           kind: 'paid',
           transaction: settled.transaction,
           payer: settled.payer || payment.payload.authorization.from,
@@ -87,6 +87,14 @@ export function facilitatorSettler(facilitator: X402Facilitator, log: (message: 
         log(`gateway facilitator error: ${errorMessage(error)}`)
         return { kind: 'failed', errorReason: 'unexpected_settle_error' }
       }
+      try {
+        // The reference top-ups settled by a facilitator have always used, so none is booked twice.
+        store.recordLedgerEntry(topupCredit(paid, `x402:${requirements.network}:${payment.payload.authorization.nonce.toLowerCase()}`))
+      } catch (error) {
+        // The USDC has already moved; a failed bookkeeping write must not turn the payment into an error.
+        log(`gateway top-up settled but NOT recorded in the ledger: key=${key.id} amount=${formatUsdc(paid.amountUsdc)} tx=${paid.transaction}: ${errorMessage(error)}`)
+      }
+      return paid
     },
   }
 }
@@ -103,12 +111,18 @@ export const TOPUP_RETRY_AFTER_SECS = 15
 
 const FAILURE = {
   alreadyUsed: 'payment_already_used: this authorization was already used or cancelled; sign a new payment',
-  notPaid: 'settlement_failed: the payment did not pay this key and nothing was charged; sign a new one',
+  expiredUnpaid: 'settlement_failed: the payment expired before it landed and nothing was charged; sign a new one',
   expired: 'invalid_exact_evm_payload_authorization_valid_before',
   unavailable: 'settlement_unavailable: no peer that settles top-ups is reachable; try again later',
   belowMinimum: 'amount_below_minimum: the top-up does not cover the relay fee and the deposit minimum',
   creditLimit: 'credit_limit_exceeded: this key\'s wallet is at its credit limit; spend some credits first',
 } as const
+
+/** What the gateway sends its buyer's `POST /_antseed/deposits/transfer`. */
+export interface TransferTopupBody {
+  identity: string
+  transfer: { from: string; value: string; validAfter: number; validBefore: number; nonce: string; signature: string }
+}
 
 export interface NetworkSettlementOptions {
   store: GatewayStore
@@ -132,9 +146,9 @@ export interface NetworkSettlementOptions {
  * - refused before anyone else saw it (below the minimum, over the credit limit, no relayer): 402,
  *   and the record is dropped, so the same payment may be sent again;
  * - handed on: 200 once the chain shows it paid this key's wallet, 402 once it shows it never will
- *   (used otherwise, or expired unused), and 202 while it has not decided. The record keeps the
- *   key it was sent for, so a lost answer, a restart or a retry on another key of the same wallet
- *   never books it twice or elsewhere; {@link resolvePending} settles records nobody asks about.
+ *   (used otherwise, cancelled, or expired unused), and 202 while it has not decided. The record
+ *   keeps the key it was sent for, so a lost answer, a restart or a retry on another key of the same
+ *   wallet never books it twice or elsewhere; {@link resolvePending} settles records nobody asks about.
  */
 export class NetworkTopupSettlement implements TopupSettler {
   readonly creditsAvailable = 'within about a minute'
@@ -156,26 +170,29 @@ export class NetworkTopupSettlement implements TopupSettler {
   }
 
   async recall(payment: PaymentPayload, requirements: PaymentRequirements): Promise<TopupAnswer | null> {
-    const { from, nonce } = payment.payload.authorization
-    const record = this._o.store.getTopupPayment(requirements.network, from, nonce)
+    const { authorization, signature } = payment.payload
+    const record = this._o.store.getTopupPayment(requirements.network, authorization.from, authorization.nonce)
     if (!record) return null
-    // The same nonce signed for another wallet or amount is another payment, and only one can land.
-    if (record.payTo.toLowerCase() !== requirements.payTo.toLowerCase() || String(record.amountUsdc) !== requirements.amount) {
-      return { kind: 'failed', errorReason: FAILURE.alreadyUsed }
-    }
+    // The same payment is the same signature, for the same wallet and amount. Anything else under
+    // this payer's nonce is another payment, and only one of them can ever land.
+    const same = record.signatureHash === keccak256(signature).toLowerCase()
+      && sameAddress(record.payTo, requirements.payTo) && sameAddress(record.payTo, authorization.to)
+      && String(record.amountUsdc) === requirements.amount && String(record.amountUsdc) === authorization.value
+    if (!same) return { kind: 'failed', errorReason: FAILURE.alreadyUsed }
     return this._answer(record, this._o.now() + this._o.answerWaitMs)
   }
 
   async settle(payment: PaymentPayload, requirements: PaymentRequirements, key: TopupKey): Promise<TopupAnswer> {
     const { authorization, signature } = payment.payload
-    const network = requirements.network
     const until = this._o.now() + this._o.answerWaitMs
     let fromBlock: number
     try {
       // Only a payment still open is handed on; one used already did not come through this gateway.
-      const head = await this._o.chain.head()
-      fromBlock = Math.max(0, head - FROM_BLOCK_MARGIN)
-      const before = await this._o.chain.outcome(this._onChain(requirements, authorization, fromBlock))
+      fromBlock = Math.max(0, await this._o.chain.head() - FROM_BLOCK_MARGIN)
+      const before = await this._o.chain.outcome({
+        payer: authorization.from, payTo: requirements.payTo, value: BigInt(requirements.amount),
+        nonce: authorization.nonce, validBefore: Number(authorization.validBefore), fromBlock,
+      })
       if (before.state === 'expired') return { kind: 'failed', errorReason: FAILURE.expired }
       if (before.state !== 'open') return { kind: 'failed', errorReason: FAILURE.alreadyUsed }
     } catch (error) {
@@ -184,7 +201,7 @@ export class NetworkTopupSettlement implements TopupSettler {
     }
 
     const record = {
-      network,
+      network: requirements.network,
       payer: authorization.from,
       nonce: authorization.nonce,
       keyId: key.id,
@@ -193,24 +210,28 @@ export class NetworkTopupSettlement implements TopupSettler {
       amountUsdc: Number(requirements.amount),
       validBefore: Number(authorization.validBefore),
       fromBlock,
+      signatureHash: keccak256(signature),
       createdAt: this._o.now(),
     }
     // Written before anyone else sees the payment. A concurrent copy of it answers from the first.
     if (!this._o.store.insertTopupPayment(record)) return (await this.recall(payment, requirements))!
 
-    const handed = await this._handToBuyer(key, {
-      from: authorization.from,
-      value: authorization.value,
-      validAfter: Number(authorization.validAfter),
-      validBefore: Number(authorization.validBefore),
-      nonce: authorization.nonce,
-      signature,
+    const refused = await this._handToBuyer(key, {
+      identity: key.buyerIdentity,
+      transfer: {
+        from: authorization.from,
+        value: authorization.value,
+        validAfter: Number(authorization.validAfter),
+        validBefore: Number(authorization.validBefore),
+        nonce: authorization.nonce,
+        signature,
+      },
     })
-    if (handed.refused) {
+    if (refused) {
       this._o.store.deleteUnsentTopupPayment(record)
-      return { kind: 'failed', errorReason: handed.refused }
+      return { kind: 'failed', errorReason: refused }
     }
-    return this._answer(this._o.store.getTopupPayment(network, record.payer, record.nonce)!, until)
+    return this._answer(this._o.store.getTopupPayment(record.network, record.payer, record.nonce)!, until)
   }
 
   /**
@@ -231,108 +252,123 @@ export class NetworkTopupSettlement implements TopupSettler {
   private async _answer(record: TopupPaymentRecord, until: number): Promise<TopupAnswer> {
     for (;;) {
       const current = record.status === 'pending' ? await this._resolve(record) : record
-      if (current.status === 'paid') {
-        const paid: TopupAnswer = {
-          kind: 'paid',
-          transaction: current.transactionHash!,
-          payer: getAddress(current.payer),
-          keyId: current.keyId,
-          buyerIdentity: current.buyerIdentity,
-          amountUsdc: current.amountUsdc,
-        }
-        // Booked here as well as when resolved: a ledger write that failed then is retried.
-        bookTopup(this._o.store, paid, current.network, current.nonce, this._o.log)
-        return paid
+      if (current.status === 'paid') return paidAnswer(current, current.transactionHash!)
+      if (current.status === 'not_paid') {
+        return { kind: 'failed', errorReason: current.reason === 'expired' ? FAILURE.expiredUnpaid : FAILURE.alreadyUsed }
       }
-      if (current.status === 'not_paid') return { kind: 'failed', errorReason: FAILURE.notPaid }
       if (this._o.now() + this._o.pollMs > until) return { kind: 'pending' }
       await this._o.sleep(this._o.pollMs)
       record = current
     }
   }
 
-  /** Read the chain for a pending record and settle it when the chain has decided; the record as it stands. */
+  /**
+   * Read the chain for a pending record and settle it when the chain has decided: the record as it
+   * stands. A payment found paid whose ledger credit cannot be written stays pending in the store
+   * (the resolver tries again), but is answered as paid.
+   */
   private async _resolve(record: TopupPaymentRecord): Promise<TopupPaymentRecord> {
     let outcome: TopupChainOutcome
     try {
-      outcome = await this._o.chain.outcome(this._onChain({ network: record.network, payTo: record.payTo, amount: String(record.amountUsdc) }, {
-        from: record.payer, nonce: record.nonce, validBefore: record.validBefore,
-      }, record.fromBlock))
+      outcome = await this._o.chain.outcome(onChain(record))
     } catch (error) {
       this._o.log(`gateway top-up: chain unreadable for payment ${record.nonce.slice(0, 10)}...: ${errorMessage(error)}`)
       return record
+    } finally {
+      this._o.store.markTopupPaymentChecked(record)
     }
     if (outcome.state === 'open' || outcome.state === 'unknown') return record
+    const at = this._o.now()
     if (outcome.state === 'paid') {
-      this._o.store.settleTopupPayment(record, { status: 'paid', transactionHash: outcome.transaction })
-      this._o.log(`gateway top-up: key=${record.keyId} identity=${record.buyerIdentity} amount=${formatUsdc(record.amountUsdc)} tx=${outcome.transaction}`)
-      bookTopup(this._o.store, {
-        kind: 'paid', transaction: outcome.transaction, payer: getAddress(record.payer), keyId: record.keyId,
-        buyerIdentity: record.buyerIdentity, amountUsdc: record.amountUsdc,
-      }, record.network, record.nonce, this._o.log)
+      const paid = paidAnswer(record, outcome.transaction)
+      try {
+        this._o.store.settleTopupPayment(record, {
+          status: 'paid',
+          transactionHash: outcome.transaction,
+          credit: topupCredit(paid, `x402:${record.network}:${record.payer.toLowerCase()}:${record.nonce.toLowerCase()}`),
+        }, at)
+        this._o.log(`gateway top-up: key=${record.keyId} identity=${record.buyerIdentity} amount=${formatUsdc(record.amountUsdc)} tx=${outcome.transaction}`)
+      } catch (error) {
+        this._o.log(`gateway top-up paid but NOT recorded yet, retrying: key=${record.keyId} amount=${formatUsdc(record.amountUsdc)} tx=${outcome.transaction}: ${errorMessage(error)}`)
+        return { ...record, status: 'paid', transactionHash: outcome.transaction, settledAt: at }
+      }
     } else {
-      this._o.store.settleTopupPayment(record, { status: 'not_paid' })
-      this._o.log(`gateway top-up did not pay: key=${record.keyId} payment=${record.nonce.slice(0, 10)}... (${outcome.state})`)
+      const reason: TopupNotPaidReason = outcome.state === 'not-paid' ? outcome.reason : 'expired'
+      this._o.store.settleTopupPayment(record, { status: 'not_paid', reason }, at)
+      this._o.log(`gateway top-up did not pay: key=${record.keyId} payment=${record.nonce.slice(0, 10)}... (${reason})`)
     }
     return this._o.store.getTopupPayment(record.network, record.payer, record.nonce) ?? record
   }
 
-  private _onChain(
-    requirements: Pick<PaymentRequirements, 'payTo' | 'amount'> & { network: string },
-    authorization: { from: string; nonce: string; validBefore: string | number },
-    fromBlock: number,
-  ) {
-    return {
-      payer: authorization.from,
-      payTo: requirements.payTo,
-      value: BigInt(requirements.amount),
-      nonce: authorization.nonce,
-      validBefore: Number(authorization.validBefore),
-      fromBlock,
-    }
-  }
-
   /**
-   * Hand the payment to the buyer. `refused` (a 402 reason) only when the buyer certainly sent it
-   * nowhere: it refused it, or could not be reached at all. Any other outcome (handed on, a timeout,
+   * Hand the payment to the buyer: a 402 reason only when the buyer certainly sent it nowhere (it
+   * refused it, or could not be reached at all), else null. Any other outcome (handed on, a timeout,
    * a failure partway) may have reached a relayer, so the chain decides.
    */
-  private async _handToBuyer(key: TopupKey, transfer: Record<string, string | number>): Promise<{ refused?: string }> {
+  private async _handToBuyer(key: TopupKey, body: TransferTopupBody): Promise<string | null> {
     let response: Response
     try {
       response = await buyerFetch(
         { buyerPort: this._o.buyerPort, secret: this._o.secret, timeoutMs: this._o.answerWaitMs },
         '/_antseed/deposits/transfer',
-        { method: 'POST', body: { identity: key.buyerIdentity, transfer } },
+        { method: 'POST', body },
       )
     } catch (error) {
-      if (connectionRefused(error)) return { refused: FAILURE.unavailable }
+      if (connectionRefused(error)) return FAILURE.unavailable
       this._o.log(`gateway top-up: buyer did not answer: key=${key.id}: ${errorMessage(error)}`)
-      return {}
+      return null
     }
-    if (response.ok) return {}
+    if (response.ok) return null
     // 4xx and 503 are answered before the payment goes anywhere; a 5xx otherwise may come after.
-    if (response.status >= 500 && response.status !== 503) return {}
-    const body = await response.json().catch(() => ({})) as { code?: string; maxBaseUnits?: string; error?: string }
-    this._o.log(`gateway top-up refused by the buyer: key=${key.id} status=${response.status} ${body.code ?? body.error ?? ''}`)
-    if (body.code === 'below-minimum') return { refused: FAILURE.belowMinimum }
-    if (body.code === 'credit-limit') {
-      const max = body.maxBaseUnits && /^\d+$/.test(body.maxBaseUnits) ? Number(body.maxBaseUnits) : 0
-      return {
-        refused: max > 0 && Number.isSafeInteger(max)
-          ? `credit_limit_exceeded: this key's wallet can take at most ${formatUsdc(max)} right now`
-          : FAILURE.creditLimit,
-      }
+    if (response.status >= 500 && response.status !== 503) return null
+    const refusal = await response.json().catch(() => ({})) as { code?: string; maxBaseUnits?: string; minBaseUnits?: string; error?: string }
+    this._o.log(`gateway top-up refused by the buyer: key=${key.id} status=${response.status} ${refusal.code ?? refusal.error ?? ''}`)
+    if (refusal.code === 'below-minimum') {
+      const min = baseUnits(refusal.minBaseUnits)
+      return min > 0 ? `amount_below_minimum: a top-up must be at least ${formatUsdc(min)}` : FAILURE.belowMinimum
     }
-    return { refused: FAILURE.unavailable }
+    if (refusal.code === 'credit-limit') {
+      const max = baseUnits(refusal.maxBaseUnits)
+      return max > 0 ? `credit_limit_exceeded: this key's wallet can take at most ${formatUsdc(max)} right now` : FAILURE.creditLimit
+    }
+    return FAILURE.unavailable
   }
+}
+
+/** The paid answer for a recorded payment: always for the key it was first sent for. */
+function paidAnswer(record: TopupPaymentRecord, transaction: string): PaidAnswer {
+  return {
+    kind: 'paid',
+    transaction,
+    payer: getAddress(record.payer),
+    keyId: record.keyId,
+    buyerIdentity: record.buyerIdentity,
+    amountUsdc: record.amountUsdc,
+  }
+}
+
+function onChain(record: TopupPaymentRecord): TopupPaymentOnChain {
+  return {
+    payer: record.payer,
+    payTo: record.payTo,
+    value: BigInt(record.amountUsdc),
+    nonce: record.nonce,
+    validBefore: record.validBefore,
+    fromBlock: record.fromBlock,
+  }
+}
+
+/** A positive safe-integer amount of base units from a decimal string, else 0. */
+function baseUnits(value: string | undefined): number {
+  const parsed = value && /^\d+$/.test(value) ? Number(value) : 0
+  return Number.isSafeInteger(parsed) ? parsed : 0
+}
+
+function sameAddress(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase()
 }
 
 function connectionRefused(error: unknown): boolean {
   const cause = (error as { cause?: { code?: string } } | null)?.cause
   return cause?.code === 'ECONNREFUSED'
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }

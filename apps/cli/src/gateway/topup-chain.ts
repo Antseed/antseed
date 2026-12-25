@@ -6,8 +6,8 @@ import { Contract, Interface, zeroPadValue, type AbstractProvider, type Log } fr
  *
  * paid      — a transaction used the payer's authorization and, in the same call, moved exactly the
  *             signed amount from the payer to the key's wallet (`transaction`).
- * not-paid  — the authorization was used without paying the key's wallet: cancelled by the payer, or
- *             spent by another transfer signed with the same nonce. It can never pay now.
+ * not-paid  — the authorization was used without paying the key's wallet (`reason`): cancelled by the
+ *             payer, or spent by another transfer signed with the same nonce. It can never pay now.
  * expired   — unused at a block whose timestamp is at or past `validBefore`: USDC refuses it from
  *             then on, so it can never pay.
  * open      — unused, and still able to land.
@@ -15,7 +15,8 @@ import { Contract, Interface, zeroPadValue, type AbstractProvider, type Log } fr
  */
 export type TopupChainOutcome =
   | { state: 'paid'; transaction: string }
-  | { state: 'not-paid' | 'expired' | 'open' | 'unknown' }
+  | { state: 'not-paid'; reason: 'cancelled' | 'used-otherwise' }
+  | { state: 'expired' | 'open' | 'unknown' }
 
 export interface TopupPaymentOnChain {
   payer: string
@@ -70,9 +71,9 @@ export function usdcTopupChain(provider: AbstractProvider, usdcAddress: string):
         if (!receipt) return { state: 'unknown' }
         if (paysWithUse(receipt.logs, use, usdcAddress, payment)) return { state: 'paid', transaction: use.transactionHash }
       }
-      if (uses.length > 0) return { state: 'not-paid' }
+      if (uses.length > 0) return { state: 'not-paid', reason: 'used-otherwise' }
       const cancels = await provider.getLogs({ address: usdcAddress, topics: topics(AUTHORIZATION_CANCELED), ...range })
-      return { state: cancels.length > 0 ? 'not-paid' : 'unknown' }
+      return cancels.length > 0 ? { state: 'not-paid', reason: 'cancelled' } : { state: 'unknown' }
     },
   }
 }
