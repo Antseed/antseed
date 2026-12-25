@@ -1469,9 +1469,11 @@ export class SellerRequestHandler {
             }, buyerPeerId, 'post-response');
           }
         } else if (isFreeTierRequest && statusCode < 400) {
-          // A failed free request served nothing, and asking for its usage auth would make the
-          // seller open and record its channel on-chain. Any answered request still counts, even
-          // with zero tokens: a stream without usage, a unit-billed answer or a video create.
+          // A free answer with an error status served nothing, and asking for its usage auth would
+          // make the seller open and record its channel on-chain. Any answer with a success status
+          // still counts, even with zero tokens: a stream without usage, a unit-billed answer or a
+          // video create. A stream that fails after it started with 200 keeps that status and is
+          // still counted; telling it apart is left to a separate change.
           this._deps.sellerFreeUsageManager?.reportUsageRequest(buyerPeerId, paymentMux, {
             requestId: request.requestId,
             inputTokens: responseUsage.inputTokens,

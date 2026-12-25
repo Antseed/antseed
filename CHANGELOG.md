@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- A seller no longer asks for a usage signature, or opens and records a free-usage channel on-chain, for a free request that failed, so failed free requests cost the seller no gas.
+- A seller no longer asks for a usage signature, or opens and records a free-usage channel on-chain, for a free request whose answer has an error status (400 or above), so those requests cost the seller no gas. A stream that fails after it started with 200 is still counted, as before.
 
 ## 2026-12-24 — CLI 0.1.288, Node 0.2.210
 
