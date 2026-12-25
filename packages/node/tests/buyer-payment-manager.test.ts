@@ -112,6 +112,8 @@ function makeConfig(dataDir: string, overrides?: Partial<BuyerPaymentConfig>): B
 
 /** Standard test pricing: $3/M input, $15/M output (similar to GPT-4). */
 const TEST_PRICING = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
+/** A price at which the small charges some tests claim cover their token counts. */
+const CHEAP_PRICING = { inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.1 };
 
 /** Realistic test content to get stable tokenx estimates. */
 const SAMPLE_INPUT = enc.encode(
@@ -560,7 +562,7 @@ describe('BuyerPaymentManager', () => {
 
   it('signPerRequestAuth appends cumulative per-service metadata', async () => {
     const sellerPeerId = fakePeerId('seller-service-meta');
-    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, CHEAP_PRICING);
 
     await manager.signPerRequestAuth(
       sellerPeerId,
@@ -580,7 +582,7 @@ describe('BuyerPaymentManager', () => {
       {
         inputBytes: SAMPLE_INPUT,
         outputBytes: SAMPLE_OUTPUT,
-        sellerClaimedCost: 150n,
+        sellerClaimedCost: 50n,
         reportedInputTokens: 500n,
         reportedCachedInputTokens: 100n,
         reportedOutputTokens: 25n,
@@ -610,7 +612,7 @@ describe('BuyerPaymentManager', () => {
     expect(services).toHaveLength(2);
     expect(services).toContainEqual({
       serviceId: id('gpt-5'),
-      cumulativeAmount: 250n,
+      cumulativeAmount: 150n,
       cumulativeInputTokens: 1500n,
       cumulativeCachedInputTokens: 300n,
       cumulativeOutputTokens: 75n,
@@ -633,7 +635,7 @@ describe('BuyerPaymentManager', () => {
     expect(storedServices).toHaveLength(2);
     expect(storedServices).toContainEqual(expect.objectContaining({
       serviceId: id('gpt-5'),
-      cumulativeAmount: '250',
+      cumulativeAmount: '150',
       cumulativeInputTokens: '1500',
       cumulativeCachedInputTokens: '300',
       cumulativeOutputTokens: '75',
@@ -648,7 +650,7 @@ describe('BuyerPaymentManager', () => {
     manager.setSigner(Wallet.createRandom());
 
     const sellerPeerId = fakePeerId('seller-no-service-meta');
-    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, CHEAP_PRICING);
 
     const { payload } = await manager.signPerRequestAuth(
       sellerPeerId,
@@ -675,7 +677,7 @@ describe('BuyerPaymentManager', () => {
 
   it('signPerRequestAuth hydrates cumulative service metadata after restart', async () => {
     const sellerPeerId = fakePeerId('seller-service-restart');
-    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, CHEAP_PRICING);
     await manager.handleAuthAck(sellerPeerId, { channelId });
 
     await manager.signPerRequestAuth(
@@ -701,7 +703,7 @@ describe('BuyerPaymentManager', () => {
       {
         inputBytes: SAMPLE_INPUT,
         outputBytes: SAMPLE_OUTPUT,
-        sellerClaimedCost: 150n,
+        sellerClaimedCost: 50n,
         reportedInputTokens: 500n,
         reportedCachedInputTokens: 100n,
         reportedOutputTokens: 25n,
@@ -712,7 +714,7 @@ describe('BuyerPaymentManager', () => {
     const [service] = decodeMetadataServices(payload.metadata);
     expect(service).toEqual({
       serviceId: id('gpt-5'),
-      cumulativeAmount: 250n,
+      cumulativeAmount: 150n,
       cumulativeInputTokens: 1500n,
       cumulativeCachedInputTokens: 300n,
       cumulativeOutputTokens: 75n,
@@ -756,8 +758,8 @@ describe('BuyerPaymentManager', () => {
     await manager.signPerRequestAuth(sellerPeerId, stats('req-b', 150n));
     // A request no worker was assigned (an ordinary provider of the same seller) stays unattributed.
     manager.trackPoolSellerRequest(sellerPeerId, 'req-c');
-    delivered('req-c', 50n);
-    const { payload } = await manager.signPerRequestAuth(sellerPeerId, stats('req-c', 50n));
+    delivered('req-c', 450n);
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, stats('req-c', 450n));
     expect(decodeWorkerTail(payload.metadata)).toEqual([
       { worker: workerA, cumulativeAmount: 100n },
       { worker: workerB, cumulativeAmount: 150n },
@@ -1960,6 +1962,7 @@ describe('BuyerPaymentManager', () => {
     const sellerPeerId = fakePeerId('seller-needauth-persist-fail');
     const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
     manager.trackRequestService('needauth-persist-fail', 'gpt-test');
+    manager.recordDeliveredResponse(sellerPeerId, 'needauth-persist-fail', { costUsdc: 141n });
     mux.sentSpendingAuths.length = 0;
     const originalCommit = store.commitAuthorization.bind(store);
     Object.assign(store, {
@@ -1976,7 +1979,7 @@ describe('BuyerPaymentManager', () => {
       requiredCumulativeAmount: '50000',
       currentAcceptedCumulative: '0',
       deposit: '1000000',
-      lastRequestCost: '0',
+      lastRequestCost: '141',
       inputTokens: '12',
       outputTokens: '7',
     };
@@ -2195,7 +2198,7 @@ describe('BuyerPaymentManager', () => {
     manager.setSigner(Wallet.createRandom());
 
     const sellerPeerId = fakePeerId('seller-needauth-no-service-meta');
-    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, CHEAP_PRICING);
     manager.trackRequestService('req-sensitive-needauth', 'sensitive-model');
     mux.sentSpendingAuths.length = 0;
 
@@ -2222,6 +2225,51 @@ describe('BuyerPaymentManager', () => {
     const channel = store.getActiveChannelByPeer(sellerPeerId, CHANNEL_ROLE.BUYER);
     expect(channel).not.toBeNull();
     expect(store.getServiceTotals(channel!.sessionId)).toEqual([]);
+  });
+
+  it('handleNeedAuth pays a charge but signs no token counts the charge does not cover', async () => {
+    const sellerPeerId = fakePeerId('seller-needauth-unpaid-tokens');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    manager.trackRequestService('req-unpaid-tokens', 'gpt-5');
+    mux.sentSpendingAuths.length = 0;
+
+    // 500 billion output tokens at the advertised price cost millions; the seller charged 1000 base units.
+    manager.recordDeliveredResponse(sellerPeerId, 'req-unpaid-tokens', { costUsdc: 1000n });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId,
+      requestId: 'req-unpaid-tokens',
+      requiredCumulativeAmount: '1000',
+      currentAcceptedCumulative: '0',
+      deposit: '1000000',
+      lastRequestCost: '1000',
+      inputTokens: '100',
+      outputTokens: '500000000000',
+    }, mux);
+
+    expect(mux.sentSpendingAuths.length).toBe(1);
+    const sent = mux.sentSpendingAuths[0] as Record<string, string>;
+    expect(BigInt(sent.cumulativeAmount)).toBe(1000n);
+    const meta = decodeMetadataTokens(sent.metadata);
+    expect(meta.inputTokens).toBe(0n);
+    expect(meta.outputTokens).toBe(0n);
+  });
+
+  it('signPerRequestAuth signs no reported token counts the seller\'s charge does not cover', async () => {
+    const sellerPeerId = fakePeerId('seller-per-request-unpaid-tokens');
+    await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+
+    const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+      inputBytes: SAMPLE_INPUT,
+      outputBytes: SAMPLE_OUTPUT,
+      sellerClaimedCost: 1000n,
+      reportedInputTokens: 100n,
+      reportedOutputTokens: 500_000_000_000n,
+      service: 'gpt-5',
+    });
+
+    const meta = decodeMetadataTokens(payload.metadata);
+    expect(meta.inputTokens).toBe(0n);
+    expect(meta.outputTokens).toBe(0n);
   });
 
   it('handleNeedAuth rejects positive token/image cost when image unit billingUsage is omitted', async () => {
@@ -2554,7 +2602,7 @@ describe('BuyerPaymentManager', () => {
 
   it('handleNeedAuth refuses a cost claim for a request signPerRequestAuth paid, and counts its service totals once', async () => {
     const sellerPeerId = fakePeerId('seller-service-dedup');
-    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, CHEAP_PRICING);
     manager.trackRequestService('req-dedup', 'gpt-5');
     manager.recordDeliveredResponse(sellerPeerId, 'req-dedup', { costUsdc: 100n });
 
@@ -3784,13 +3832,14 @@ describe('BuyerPaymentManager', () => {
     const sellerPeerId = fakePeerId('seller-replay-meta');
     const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
     manager.trackRequestService('replay-meta-request', 'gpt-5');
+    manager.recordDeliveredResponse(sellerPeerId, 'replay-meta-request', { costUsdc: 90n });
     await manager.handleNeedAuth(sellerPeerId, {
       channelId,
       requestId: 'replay-meta-request',
       requiredCumulativeAmount: '50000',
       currentAcceptedCumulative: '0',
       deposit: '1000000',
-      lastRequestCost: '0',
+      lastRequestCost: '90',
       inputTokens: '10',
       outputTokens: '4',
     }, mux);

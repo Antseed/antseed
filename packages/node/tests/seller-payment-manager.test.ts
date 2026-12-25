@@ -528,6 +528,7 @@ describe('SellerPaymentManager', () => {
     const channelId = makeChannelId(26);
     await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
 
+    manager.recordSpend(channelId, 200_000n, { inputTokens: 100, outputTokens: 50 });
     const metadata = encodeMetadataV4(100n, 50n, 1n);
     const metadataHash = keccak256(metadata);
     const spendingAuthSig = await signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR), {
@@ -551,6 +552,7 @@ describe('SellerPaymentManager', () => {
       const spendingAuthSig = await signSpendingAuth(buyerIdentity.wallet, domain, { channelId, cumulativeAmount: 200_000n, metadataHash });
       return { channelId, cumulativeAmount: '200000', metadataHash, metadata, spendingAuthSig };
     };
+    manager.recordSpend(channelId, 200_000n, { inputTokens: 100, outputTokens: 50 });
     const headroom = await signAt(encodeMetadataV4(100n, 50n, 1n));
     expect(await manager.handleSpendingAuth(buyerIdentity.peerId, headroom, mux)).toBe('accepted');
     // The buyer attributes the same signed amount (e.g. to a Colony worker): new metadata, same cumulative.
@@ -579,6 +581,38 @@ describe('SellerPaymentManager', () => {
 
     expect(await manager.handleSpendingAuth(buyerIdentity.peerId, payload, mux)).toBe('reserved');
     expect(store.getChannel(channelId)!.latestMetadata).toBe(zeroV4);
+  });
+
+  it('refuses a SpendingAuth that signs more tokens than the seller served', async () => {
+    const channelId = makeChannelId(29);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+
+    const inflated = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 500_000_000_000n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, inflated, mux)).toBe('rejected');
+    expect(manager.getAcceptedCumulative(channelId)).toBe(0n);
+
+    const served = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 50n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, served, mux)).toBe('accepted');
+  });
+
+  it('waits for usage still being recorded before judging signed token counts', async () => {
+    const channelId = makeChannelId(31);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    // The answer reached the buyer, which signed it before the seller recorded its usage.
+    manager.beginBillableRequest(buyerIdentity.peerId);
+    const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 50n,
+    });
+    const pending = manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+    manager.endBillableRequest(buyerIdentity.peerId);
+    expect(await pending).toBe('accepted');
   });
 
   it('rejects SpendingAuth when raw metadata does not match signed metadataHash', async () => {
@@ -2286,7 +2320,8 @@ describe('SellerPaymentManager', () => {
     const payload1 = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true });
     await manager.handleSpendingAuth(buyerIdentity.peerId, payload1, mux);
 
-    // Accept a SpendingAuth with real metadata
+    // Accept a SpendingAuth with real metadata, for usage served
+    manager.recordSpend(channelId, 0n, { inputTokens: 100, outputTokens: 500 });
     const payload2 = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
       cumulativeAmount: 200_000n,
       cumulativeInputTokens: 100n,
@@ -2509,8 +2544,8 @@ describe('SellerPaymentManager', () => {
       cumulativeOutputTokens: 20n,
       reserveMaxAmount: '1000000',
     });
+    manager.recordSpend(channelId, 300_000n, { inputTokens: 10, outputTokens: 20 });
     await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux);
-    manager.recordSpend(channelId, 300_000n);
 
     const closeSpy = manager.channelsClient.close as ReturnType<typeof vi.fn>;
     closeSpy.mockRejectedValueOnce(new Error('estimate failed')).mockResolvedValue('0xclose-hash');

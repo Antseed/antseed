@@ -1432,7 +1432,7 @@ export class SellerRequestHandler {
             // response never reached the buyer, so it is not billed.
             debugLog(`[SellerHandler] Not billed (connections closed during stop): buyer=${buyerPeerId.slice(0, 12)}... cost=${costUsdc}`);
           } else if (session) {
-            spm.recordSpend(session.sessionId, costUsdc);
+            spm.recordSpend(session.sessionId, costUsdc, usage);
             try {
               provider.onRequestCharged?.({
                 requestId: request.requestId,

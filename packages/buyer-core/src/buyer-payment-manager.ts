@@ -40,6 +40,7 @@ import {
   computeCostUsdc,
   computeUsageCostUsdc,
   type ServicePricing,
+  type UsageCounts,
 } from './pricing.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { BillingRequestFacts } from './unit-billing.js';
@@ -655,6 +656,23 @@ export class BuyerPaymentManager {
    */
   private _costToleranceFor(billing: BuyerRequestBillingEntry | undefined | null): number {
     return billing?.requestFacts?.kind === 'video' ? 1 : this._costTolerance;
+  }
+
+  /**
+   * Whether a seller's reported token counts are paid for: priced at the
+   * service's own price, they cost no more than the seller charged, within
+   * the cost tolerance. The buyer signs the counts into the metadata the stats
+   * contract records, so counts the charge does not cover are left out of it.
+   */
+  private _reportedTokensPaidFor(
+    usage: UsageCounts,
+    charged: bigint,
+    pricing: ServicePricing | null | undefined,
+    billing: BuyerRequestBillingEntry | undefined,
+  ): boolean {
+    if (!pricing) return true;
+    const tokenCost = computeUsageCostUsdc(usage, pricing);
+    return tokenCost <= BigInt(Math.ceil(Number(charged) * this._costToleranceFor(billing)));
   }
 
   private get _disableMetadataV2Services(): boolean {
@@ -2201,6 +2219,23 @@ export class BuyerPaymentManager {
       debugLog(
         `[BuyerPayment] Using reported tokens: in=${estimatedInputTokens} cached=${cachedInputTokens} out=${estimatedOutputTokens} cost=${buyerEstimatedRequestCost}`,
       );
+      // Counts the seller's own charge does not cover are not signed. A worker's
+      // counts are authenticated and checked against its charge already.
+      if (
+        !workerUsage
+        && responseStats.sellerClaimedCost != null
+        && !this._reportedTokensPaidFor(
+          { inputTokens: estimatedInputTokens, cachedInputTokens, outputTokens: estimatedOutputTokens },
+          responseStats.sellerClaimedCost,
+          pricing,
+          requestBilling,
+        )
+      ) {
+        debugWarn(`[BuyerPayment] Reported tokens cost more than the seller's charge ${responseStats.sellerClaimedCost} — not counted`);
+        estimatedInputTokens = 0n;
+        estimatedOutputTokens = 0n;
+        estimatedCachedInputTokens = 0n;
+      }
     } else {
       // Fall back to byte-based estimation
       byteEstimatedTokens = true;
@@ -2835,8 +2870,23 @@ export class BuyerPaymentManager {
       ? (acceptedServiceCost < signedDelta ? acceptedServiceCost : signedDelta)
       : 0n;
     // Attribution only — never cost; mirrors signPerRequestAuth.
-    let attributedInputTokens = reportedInputTokens;
-    let attributedOutputTokens = reportedOutputTokens;
+    const countsPaidFor = this._reportedTokensPaidFor(
+      {
+        inputTokens: reportedInputTokens,
+        cachedInputTokens: reportedCachedInputTokens,
+        outputTokens: reportedOutputTokens,
+        ...(payload.freshInputTokens != null ? { freshInputTokens: BigInt(payload.freshInputTokens) } : {}),
+      },
+      acceptedServiceCost,
+      requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService),
+      requestBilling,
+    );
+    if (!countsPaidFor) {
+      debugWarn(`[BuyerPayment] NeedAuth: reported tokens in=${reportedInputTokens} out=${reportedOutputTokens} cost more than the charge ${acceptedServiceCost} — not counted`);
+    }
+    let attributedInputTokens = countsPaidFor ? reportedInputTokens : 0n;
+    let attributedOutputTokens = countsPaidFor ? reportedOutputTokens : 0n;
+    const attributedCachedInputTokens = countsPaidFor ? reportedCachedInputTokens : 0n;
     if (acceptedOutputImages > 0n) {
       attributedOutputTokens += acceptedOutputImages * OUTPUT_IMAGE_TOKEN_EQUIVALENT;
       if (attributedInputTokens <= 0n) {
@@ -2849,7 +2899,7 @@ export class BuyerPaymentManager {
       normalizeRequestUsageDelta({
         amount: serviceAmountDelta,
         inputTokens: attributedInputTokens,
-        cachedInputTokens: reportedCachedInputTokens,
+        cachedInputTokens: attributedCachedInputTokens,
         outputTokens: attributedOutputTokens,
         requests: 1n,
         outputImages: acceptedOutputImages,
