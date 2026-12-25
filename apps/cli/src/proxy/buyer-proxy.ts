@@ -32,6 +32,7 @@ import {
   isRequestFreeByPrice,
   computeTrustScore,
   decodeSweepRequest,
+  decodeTransferRequest,
   faultAttributionOf,
   faultCodeOf,
   isModelRouteCoolingDown,
@@ -170,7 +171,7 @@ import { ConversationStore, conversationId, removeLegacyConversationFiles, type 
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
-import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher } from './deposit-watcher.js'
+import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher, type TransferTopup } from './deposit-watcher.js'
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
   recordPeerFailureEntry,
@@ -1590,6 +1591,26 @@ function sendUnknownBuyerIdentity(res: ServerResponse): void {
   sendJson(res, 404, { ok: false, error: 'Unknown buyer identity' })
 }
 
+/** A transfer top-up's body: the payer's authorization, its signature up to 2 KiB, and an identity. */
+const TRANSFER_TOPUP_MAX_BODY_BYTES = 8 * 1024
+
+/** A gateway's top-up from untrusted JSON, checked by the same rules a relayer applies to the wire. */
+function parseTransferTopup(value: unknown): TransferTopup {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('"transfer" must be an object')
+  // The chain, token and recipient are the buyer's own; only the payer's fields come from the body.
+  const decoded = decodeTransferRequest(new TextEncoder().encode(JSON.stringify({
+    ...value, version: 1, evmChainId: 0, token: ZERO_ADDRESS, to: ZERO_ADDRESS,
+  })))
+  return {
+    from: decoded.from,
+    value: BigInt(decoded.value),
+    validAfter: decoded.validAfter,
+    validBefore: decoded.validBefore,
+    nonce: decoded.nonce,
+    signature: decoded.signature,
+  }
+}
+
 export class BuyerProxy {
   private readonly _server: Server
   private readonly _node: AntseedNode
@@ -2815,6 +2836,61 @@ export class BuyerProxy {
   }
 
   /** Watcher for an identity (null = default) and, when there is none, why. */
+  /**
+   * `POST /_antseed/deposits/transfer` (gateway only): hand an x402 top-up the gateway checked to a
+   * relayer, which submits the payer's transfer into the identity's wallet; the deposit watcher then
+   * sweeps it into credits. Answers as soon as relayers were offered it, never with whether it
+   * landed: the gateway reads that from the chain. `409` means nothing was sent anywhere.
+   */
+  private async _handleTransferTopup(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    if (!isLoopbackAddress(req.socket?.remoteAddress) || !this._isGatewayAuthenticated(req.headers)) {
+      sendJson(res, 401, { ok: false, error: 'gateway_auth_required' })
+      return
+    }
+    const chunks: Buffer[] = []
+    let totalSize = 0
+    for await (const chunk of req) {
+      totalSize += (chunk as Buffer).length
+      if (totalSize > TRANSFER_TOPUP_MAX_BODY_BYTES) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
+      }
+      chunks.push(chunk as Buffer)
+    }
+    let transfer: TransferTopup
+    let bodyIdentity: string | undefined
+    try {
+      const body = JSON.parse(Buffer.concat(chunks).toString() || '{}') as { identity?: unknown; transfer?: unknown }
+      transfer = parseTransferTopup(body.transfer)
+      if (typeof body.identity === 'string') bodyIdentity = body.identity
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON body' })
+      return
+    }
+    const identity = await this._controlPlaneIdentity(path, bodyIdentity)
+    if (identity === undefined) return sendUnknownBuyerIdentity(res)
+    const { watcher, reason } = this._depositWatcherFor(identity)
+    if (!watcher) {
+      sendJson(res, 503, { ok: false, reason, error: (reason && WATCHER_ABSENCE_ERRORS[reason]) ?? 'Deposit watcher unavailable.' })
+      return
+    }
+    try {
+      const result = await watcher.relayTransfer(transfer)
+      if (result.refused) {
+        sendJson(res, 409, {
+          ok: false,
+          code: result.refused,
+          ...(result.refused === 'credit-limit' ? { maxBaseUnits: result.maxBaseUnits.toString() } : {}),
+          ...(result.refused === 'below-minimum' ? { minBaseUnits: result.minBaseUnits.toString() } : {}),
+        })
+        return
+      }
+      sendJson(res, 200, { ok: true, address: watcher.address, attempted: result.attempted, accepted: result.accepted })
+    } catch (err) {
+      sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
   private _depositWatcherFor(identity: string | null): { watcher: DepositWatcher | null; reason: DepositWatcherAbsenceReason | null } {
     const watcher = identity ? this._identityDepositWatchers.get(identity) ?? null : this._depositWatcher
     if (watcher) return { watcher, reason: null }
@@ -4333,6 +4409,8 @@ export class BuyerProxy {
       res.end(JSON.stringify({ ok: true, ...(identity ? { identity } : {}), address, deposits }))
       return
     }
+
+    if (controlPathname === '/_antseed/deposits/transfer' && method === 'POST') return this._handleTransferTopup(req, res, path)
 
     if (controlPathname === '/_antseed/deposits/watch' && method === 'POST') {
       const chunks: Buffer[] = []

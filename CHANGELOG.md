@@ -6,6 +6,21 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Relayed transfers: a buyer can send a third party's signed USDC transfer into its wallet (`TransferRequest`, `0xA2`) to sellers that announce `payments.relays-transfers.v1`, which submit it; the buyer's ordinary sweep then deposits it. Sellers announce the capability only when their capability list has room, so no seller's discovery metadata grows past its limit.
+
+### Changed
+
+- The gateway accepts x402 top-ups by default and settles them through the Antseed network, with no facilitator or account: a seller submits the payment into the key's wallet, and the buyer deposits it into the credits like any deposit, usually within a minute. `--x402-facilitator cdp|payai|<url>` picks a facilitator instead, and `off` turns top-ups off. Top-ups still need **Allow top-ups** on the key, and a top-up below the deposit minimum, or past the wallet's credit limit counting top-ups still on their way, is refused before anything moves. The gateway records each payment before handing it on and decides its answer from the chain alone: `200` once the payment is on-chain, `402` once it can never land, and `202` with `Retry-After` while it is still open, so the payer sends the same payment again for the result. A payment is booked once, to the key it was first sent for, even if nobody asks again. A new payment must stay valid for at least 60 seconds after it reaches the gateway, and at most a minute longer than the 402's `maxTimeoutSeconds` (300).
+- Keys paid from the `default` wallet can now allow x402 top-ups, which fund that wallet. The setup skill creates its first key with top-ups allowed, so an agent with an x402 wallet (such as Coinbase AgentKit) can add funds when its user asks.
+- The setup skill's funding step: after the free answer it tells the user more models are available at discounted prices once they add funds. An agent with its own x402 wallet tops up the key itself; otherwise the user picks USDC on Base (the agent shows the deposit QR code in the chat) or a card (the console link).
+
+### Fixed
+
+- `antseed buyer deposit` prints its QR code as plain Unicode blocks, without terminal color codes, when its output is not a terminal, so an agent can paste it into a chat and a phone wallet still scans it.
+- The setup skill's network summary (Step 5) read the model list wrongly and failed, and its free-model check skipped free sellers that have no trust score yet.
+
 ## 2026-12-24 — CLI 0.1.288, Node 0.2.210
 
 ### Packages

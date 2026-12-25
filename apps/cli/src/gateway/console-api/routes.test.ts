@@ -252,7 +252,7 @@ test('keys: self-service within maxKeys, admin powers, rotation and key sessions
     await expectStatuses(as, 'POST', '/keys', { memberB: 403 }, { label: 'x', workspaceId: org.wsA.id, topupEnabled: true })
     await expectStatuses(as, 'POST', '/keys', { wsAdmin: 201 }, { label: 'For A', workspaceId: org.wsA.id, ownerMemberId: org.memberA.id, topupEnabled: true })
     await expectStatuses(as, 'POST', '/keys', { wsAdmin: 400 }, { label: 'For B', workspaceId: org.wsA.id, ownerMemberId: org.memberB.id })
-    await expectStatuses(as, 'POST', '/keys', { admin: 400 }, { label: 'x', workspaceId: DEFAULT_WORKSPACE_ID, topupEnabled: true })
+    await expectStatuses(as, 'POST', '/keys', { admin: 201 }, { label: 'x', workspaceId: DEFAULT_WORKSPACE_ID, topupEnabled: true })
 
     await expectStatuses(as, 'PATCH', `/keys/${key.id}`, { memberB: 404, keyholder: 403, memberA: 200 }, { label: 'Laptop 2' })
     await expectStatuses(as, 'PATCH', `/keys/${key.id}`, { memberA: 403 }, { topupEnabled: true })

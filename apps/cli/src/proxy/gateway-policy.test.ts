@@ -2161,3 +2161,34 @@ test('a speech request the buyer cannot fund falls back to a free speech seller'
   // The dearest (most trusted) seller refused; the other paid one is skipped; the free one answered.
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [dearSpeech.peerId, freeSpeech.peerId])
 })
+
+test('deposits/transfer hands a checked transfer to the watcher, only for the gateway with its secret', async (t) => {
+  const h = await startHarness(t, [cheap])
+  const relayed: unknown[] = []
+  let answer: unknown = { attempted: 1, accepted: true }
+  h.proxy.setDepositWatcher({
+    address: '0x' + 'ab'.repeat(20),
+    relayTransfer: async (transfer: unknown) => { relayed.push(transfer); return answer },
+  } as any)
+  const now = Math.floor(Date.now() / 1000)
+  const transfer = { from: '0x' + '33'.repeat(20), value: '5000000', validAfter: now - 5, validBefore: now + 300, nonce: '0x' + '44'.repeat(32), signature: '0x' + '55'.repeat(65) }
+  const send = (body: unknown, headers: Record<string, string> = { [GATEWAY_CONTROL_HEADER]: SECRET }) => fetch(`${h.url}/_antseed/deposits/transfer`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+  })
+
+  assert.equal((await send({ transfer }, {})).status, 401)
+  assert.equal((await send({ transfer }, { [GATEWAY_CONTROL_HEADER]: 'wrong' })).status, 401)
+  assert.equal((await send({ transfer: { ...transfer, signature: '0x' } })).status, 400)
+  assert.equal((await send({ transfer: { ...transfer, validBefore: transfer.validAfter } })).status, 400)
+  assert.equal(relayed.length, 0)
+
+  const ok = await send({ transfer })
+  assert.equal(ok.status, 200)
+  assert.deepEqual(await ok.json(), { ok: true, address: '0x' + 'ab'.repeat(20), attempted: 1, accepted: true })
+  assert.deepEqual(relayed, [{ ...transfer, value: 5_000_000n }])
+
+  answer = { refused: 'credit-limit', maxBaseUnits: 3_050_000n }
+  const refused = await send({ transfer })
+  assert.equal(refused.status, 409)
+  assert.deepEqual(await refused.json(), { ok: false, code: 'credit-limit', maxBaseUnits: '3050000' })
+})

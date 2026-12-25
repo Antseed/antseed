@@ -64,8 +64,13 @@ export function normalizeTopology(topology = {}, source, overrides = {}) {
       id, providers, mock: normalizeMock(seller.mock ?? {}, id),
       ...(seller.freeTier !== undefined ? { freeTier: normalizeFreeTier(seller.freeTier, `seller ${id} freeTier`) } : {}),
       ...(seller.env ? { env: normalizeEnv(seller.env, `seller ${id}`) } : {}),
+      ...(seller.relaySweeps === true ? { relaySweeps: true } : {}),
     };
   });
+  const relaySellers = sellers.filter((seller) => seller.relaySweeps);
+  if (relaySellers.length && requestedMode(overrides.mode, topology) !== 'cli') {
+    throw new Error(`Deposit-sweep relaying (seller ${relaySellers.map((seller) => seller.id).join(', ')}) needs mode cli: \`antseed seller start\` reads it from the seller config`);
+  }
   const buyerIn = topology.buyer ?? {};
   const freeTierSellers = sellers.filter((seller) => seller.freeTier || Object.values(seller.providers).some((provider) => Object.values(provider.services ?? {}).some((service) => service.freeTier)));
   if (freeTierSellers.length && requestedMode(overrides.mode, topology) !== 'cli') {

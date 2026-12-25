@@ -36,6 +36,8 @@ export async function startRpcProxy({
   receiptMissRate = 0.4,
   seed = 1,
   chain = { lastTxAt: 0 },
+  // When set, eth_maxPriorityFeePerGas and eth_feeHistory's rewards answer this tip (wei) instead of anvil's 1 gwei.
+  priorityFeeWei = null,
 }) {
   let rnd = seed >>> 0;
   const random = () => {
@@ -96,6 +98,16 @@ export async function startRpcProxy({
   };
 
   const handleOne = async (req) => {
+    if (priorityFeeWei !== null && req.method === 'eth_maxPriorityFeePerGas') {
+      return { jsonrpc: '2.0', id: req.id, result: `0x${BigInt(priorityFeeWei).toString(16)}` };
+    }
+    if (priorityFeeWei !== null && req.method === 'eth_feeHistory') {
+      // Recent blocks' tips too: on anvil they are the other nodes' 1 gwei sends.
+      const res = await forward(req);
+      const tip = `0x${BigInt(priorityFeeWei).toString(16)}`;
+      if (Array.isArray(res.result?.reward)) res.result.reward = res.result.reward.map((row) => row.map(() => tip));
+      return res;
+    }
     if (req.method === 'eth_sendRawTransaction' && topUpHold && !topUpHold.heldAt && isTopUpTransaction(req.params?.[0])) {
       const hold = topUpHold;
       hold.heldAt = Date.now();

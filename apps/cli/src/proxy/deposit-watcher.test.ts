@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { loadOrCreateIdentity } from '@antseed/node'
-import type { SweepRequestPayload } from '@antseed/node'
+import type { SweepRequestPayload, TransferRequestPayload } from '@antseed/node'
 import {
   DEPOSIT_WATCH_ACTIVE_TTL_MS,
   DepositWatcher,
@@ -422,4 +422,85 @@ test('a gateway heartbeat and a desktop hold keep each other\'s active watch ali
   // ...which lapses once its heartbeats stop.
   t.mock.timers.tick(DEPOSIT_WATCH_ACTIVE_TTL_MS)
   assert.equal(watcher.status().mode, 'background')
+})
+
+const PAYER = '0x' + '33'.repeat(20)
+
+function transferTopup(value: bigint) {
+  const now = Math.floor(Date.now() / 1000)
+  return { from: PAYER, value, validAfter: now - 5, validBefore: now + 300, nonce: '0x' + '44'.repeat(32), signature: '0x' + '55'.repeat(65) }
+}
+
+test('a relayed transfer goes to relayers of transfers, into the buyer\'s own wallet, and the watch turns active', async (t) => {
+  const chain: FakeChain = { walletBalance: 0n, depositsAvailable: 0n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false }
+  const sent: TransferRequestPayload[] = []
+  const connects: Array<{ transfers?: boolean } | undefined> = []
+  let attempted = 0
+  const { watcher, cleanup } = await makeWatcher(chain, {
+    dispatchTransfer: async (payload) => {
+      sent.push(payload)
+      return { offered: attempted, accepted: attempted > 0, attempted }
+    },
+    // No relayer of transfers is connected at first; connecting finds one.
+    connectRelayers: async (options) => {
+      connects.push(options)
+      attempted = 1
+    },
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+  const transfer = transferTopup(5_000_000n)
+  const result = await watcher.relayTransfer(transfer)
+  assert.deepEqual(result, { attempted: 1, accepted: true })
+  assert.deepEqual(connects, [{ transfers: true }])
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1], {
+    version: 1, evmChainId: 8453, token: USDC_ADDRESS, from: PAYER, to: watcher.status().address,
+    value: '5000000', validAfter: transfer.validAfter, validBefore: transfer.validBefore, nonce: transfer.nonce, signature: transfer.signature,
+  })
+  assert.equal(watcher.status().mode, 'active')
+})
+
+test('a relayed transfer is refused before it goes anywhere: no relayer, below the minimum, or past the credit limit', async (t) => {
+  const chain: FakeChain = { walletBalance: 2_050_000n, depositsAvailable: 90_000_000n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false }
+  let sends = 0
+  const { watcher, cleanup } = await makeWatcher(chain, {
+    dispatchTransfer: async () => { sends++; return { offered: 0, accepted: false, attempted: 0 } },
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+  // Below the deposit floor plus the fee: the sweep after it could never take it.
+  assert.deepEqual(await watcher.relayTransfer(transferTopup(1_000_000n)), { refused: 'below-minimum', minBaseUnits: 1_050_000n })
+  assert.equal(sends, 0)
+  // $10 of headroom, $2.05 already waiting in the wallet, one $0.05 fee for the sweep that takes both:
+  // at most $8 more.
+  assert.deepEqual(await watcher.relayTransfer(transferTopup(9_000_000n)), { refused: 'credit-limit', maxBaseUnits: 8_000_000n })
+  assert.equal(sends, 0)
+  // Within the limit, but no relayer of transfers is reachable even after connecting.
+  assert.deepEqual(await watcher.relayTransfer(transferTopup(5_000_000n)), { refused: 'no-relayer' })
+  assert.equal(sends, 2)
+
+  const { watcher: without, cleanup: cleanupWithout } = await makeWatcher(chain)
+  t.after(async () => { without.stop(); await cleanupWithout() })
+  assert.deepEqual(await without.relayTransfer(transferTopup(5_000_000n)), { refused: 'no-relayer' })
+})
+
+test('two top-ups at once cannot both claim the same room; a landed one stops holding it', async (t) => {
+  // $10 of headroom and nothing in the wallet.
+  const chain: FakeChain = { walletBalance: 0n, depositsAvailable: 90_000_000n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false }
+  const landed = new Set<string>()
+  const { watcher, cleanup } = await makeWatcher(chain, {
+    dispatchTransfer: async () => ({ offered: 1, accepted: true, attempted: 1 }),
+    relayClient: { ...makeRelayReader(chain), isAuthorizationUsed: async (_usdc, _from, nonce) => landed.has(nonce) },
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+  const first = { ...transferTopup(6_000_000n), nonce: '0x' + 'a1'.repeat(32) }
+  const second = { ...transferTopup(6_000_000n), nonce: '0x' + 'a2'.repeat(32) }
+  const [a, b] = await Promise.all([watcher.relayTransfer(first), watcher.relayTransfer(second)])
+  assert.deepEqual(a, { attempted: 1, accepted: true })
+  assert.deepEqual(b, { refused: 'credit-limit', maxBaseUnits: 4_050_000n })
+
+  // The first lands in the wallet: its room is now held by the wallet balance, not twice.
+  landed.add(first.nonce)
+  chain.walletBalance = 6_000_000n
+  assert.deepEqual(await watcher.relayTransfer(second), { refused: 'credit-limit', maxBaseUnits: 4_050_000n })
+  assert.deepEqual(await watcher.relayTransfer({ ...second, value: 4_000_000n }), { attempted: 1, accepted: true })
 })
