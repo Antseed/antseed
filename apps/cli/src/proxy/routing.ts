@@ -12,6 +12,7 @@ import {
   type SerializedHttpRequest,
   type ServiceHealth,
 } from '@antseed/node'
+import { parseJsonObject } from '@antseed/api-adapter'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import { asJsonObject } from '@antseed/provider-core'
 import {
@@ -106,12 +107,16 @@ export interface RoutePlanOptions {
   requiredParameters?: readonly string[]
   /** Soft preference for routes that can carry an image inside a tool result (Responses or Messages with `image` input). */
   preferToolResultImages?: boolean
+  /** When true (file-backed tool images such as `file_id` / `source.type: 'file'`), only native routes without protocol translation match. */
+  toolResultImagesRequireNative?: boolean
   /** Optional hard-eligibility predicate checked before readiness, free-first, image preference, and price tie-breaking. */
   isOfferEligible?: (plan: PeerProtocolRoutePlan, offer: NetworkServiceOffer) => boolean
   /** Optional readiness predicate (e.g. provider not in rate-limit backoff), checked after hard eligibility and before free-first/image preference. */
   isOfferReady?: (plan: PeerProtocolRoutePlan, offer: NetworkServiceOffer) => boolean
   /** Preferred upstream route for stored Responses continuations (`previous_response_id` / `conversation`). */
   preferredRoute?: PreferredRouteTarget | null
+  /** When true, return no plan if `preferredRoute` is not available in the eligible pool rather than falling back to a sibling route. */
+  strictPreferredRoute?: boolean
 }
 
 /** Whether an offer's announced `capabilities.inputs` includes `image`. */
@@ -126,15 +131,13 @@ export function protocolCarriesToolResultImages(protocol: ServiceApiProtocol | n
   return protocol === 'openai-responses' || protocol === 'anthropic-messages'
 }
 
-/** Extract a non-empty `previous_response_id` from parsed OpenAI Responses request fields. */
-export function extractPreviousResponseId(fields: Record<string, unknown> | null): string | null {
+function extractPreviousResponseId(fields: Record<string, unknown> | null): string | null {
   if (!fields) return null
   const id = fields['previous_response_id']
   return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null
 }
 
-/** Extract an OpenAI Responses `conversation` ID from either a string or `{ id }` object. */
-export function extractResponsesConversationId(fields: Record<string, unknown> | null): string | null {
+function extractResponsesConversationId(fields: Record<string, unknown> | null): string | null {
   if (!fields) return null
   const conv = fields['conversation']
   if (typeof conv === 'string' && conv.trim().length > 0) return conv.trim()
@@ -143,22 +146,24 @@ export function extractResponsesConversationId(fields: Record<string, unknown> |
   return null
 }
 
-/** Whether a parsed request body carries stored OpenAI Responses state (`previous_response_id` or `conversation`). */
-export function hasStoredResponsesContinuation(fields: Record<string, unknown> | null): boolean {
-  return extractPreviousResponseId(fields) !== null || extractResponsesConversationId(fields) !== null
+/** Extract stored OpenAI Responses continuation IDs (`previous_response_id` and `conversation`) from parsed body fields. */
+export function extractResponsesContinuationIds(fields: Record<string, unknown> | null): {
+  previousResponseId: string | null
+  conversationId: string | null
+} {
+  return {
+    previousResponseId: extractPreviousResponseId(fields),
+    conversationId: extractResponsesConversationId(fields),
+  }
 }
 
 /** Extract the response `id` from a buffered OpenAI Responses JSON payload. */
 export function extractResponsesReplyId(body: Uint8Array): string | null {
   if (body.length === 0) return null
-  try {
-    const parsed = asJsonObject(JSON.parse(new TextDecoder().decode(body)))
-    if (!parsed || parsed['error'] !== undefined) return null
-    const id = parsed['id']
-    return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null
-  } catch {
-    return null
-  }
+  const parsed = parseJsonObject(body)
+  if (!parsed || parsed['error'] !== undefined) return null
+  const id = parsed['id']
+  return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null
 }
 
 /** Extract the response `id` from a single OpenAI Responses SSE `data:` line. */
@@ -167,19 +172,15 @@ export function extractResponsesStreamEventId(line: string): string | null {
   if (!trimmed.startsWith('data:')) return null
   const payload = trimmed.slice(5).trim()
   if (!payload || payload === '[DONE]') return null
-  try {
-    const parsed = asJsonObject(JSON.parse(payload))
-    if (!parsed) return null
-    const nested = asJsonObject(parsed['response'])
-    const nestedId = nested?.['id']
-    if (typeof nestedId === 'string' && nestedId.trim().length > 0) return nestedId.trim()
-    if (parsed['object'] === 'response' && typeof parsed['id'] === 'string' && parsed['id'].trim().length > 0) {
-      return parsed['id'].trim()
-    }
-    return null
-  } catch {
-    return null
+  const parsed = parseJsonObject(payload)
+  if (!parsed) return null
+  const nested = asJsonObject(parsed['response'])
+  const nestedId = nested?.['id']
+  if (typeof nestedId === 'string' && nestedId.trim().length > 0) return nestedId.trim()
+  if (parsed['object'] === 'response' && typeof parsed['id'] === 'string' && parsed['id'].trim().length > 0) {
+    return parsed['id'].trim()
   }
+  return null
 }
 
 /**
@@ -197,43 +198,63 @@ export function routeSupportsToolResultImages(
   return announcesImageInput(inputs)
 }
 
-function isAnthropicImageBlock(part: unknown): boolean {
+export type ToolResultImageKind = 'none' | 'portable' | 'file'
+
+function anthropicImageBlockKind(part: unknown): ToolResultImageKind {
   const block = asJsonObject(part)
-  if (block?.['type'] !== 'image') return false
+  if (block?.['type'] !== 'image') return 'none'
   const src = asJsonObject(block['source'])
-  if (!src) return false
-  if (src['type'] === 'base64') return typeof src['media_type'] === 'string' && typeof src['data'] === 'string' && src['data'].length > 0
-  if (src['type'] === 'url') return typeof src['url'] === 'string' && src['url'].length > 0
-  return false
+  if (!src) return 'none'
+  if (src['type'] === 'base64' && typeof src['media_type'] === 'string' && typeof src['data'] === 'string' && src['data'].length > 0) {
+    return 'portable'
+  }
+  if (src['type'] === 'url' && typeof src['url'] === 'string' && src['url'].length > 0) {
+    return 'portable'
+  }
+  if (src['type'] === 'file' && typeof src['file_id'] === 'string' && src['file_id'].length > 0) {
+    return 'file'
+  }
+  return 'none'
 }
 
-function isOpenAIImagePart(part: unknown): boolean {
+function openAIImagePartKind(part: unknown): ToolResultImageKind {
   const block = asJsonObject(part)
-  if (!block) return false
+  if (!block) return 'none'
   if (block['type'] === 'input_image') {
-    return typeof block['image_url'] === 'string' && block['image_url'].length > 0
+    if (typeof block['image_url'] === 'string' && block['image_url'].length > 0) return 'portable'
+    if (typeof block['file_id'] === 'string' && block['file_id'].length > 0) return 'file'
+    return 'none'
   }
   if (block['type'] === 'image_url') {
     const img = block['image_url']
-    if (typeof img === 'string') return img.length > 0
+    if (typeof img === 'string' && img.length > 0) return 'portable'
     const imgObj = asJsonObject(img)
-    return typeof imgObj?.['url'] === 'string' && imgObj['url'].length > 0
+    if (typeof imgObj?.['url'] === 'string' && imgObj['url'].length > 0) return 'portable'
+    return 'none'
   }
-  return isAnthropicImageBlock(part)
+  return anthropicImageBlockKind(part)
 }
 
-function hasImagePart(content: unknown, matcher: (part: unknown) => boolean): boolean {
-  if (Array.isArray(content)) return content.some(matcher)
-  return matcher(content)
+function toolResultContentImageKind(content: unknown, classifier: (part: unknown) => ToolResultImageKind): ToolResultImageKind {
+  if (!Array.isArray(content)) return classifier(content)
+  let foundFile = false
+  for (const part of content) {
+    const kind = classifier(part)
+    if (kind === 'portable') return 'portable'
+    if (kind === 'file') foundFile = true
+  }
+  return foundFile ? 'file' : 'none'
 }
 
 /**
- * Whether parsed JSON request body fields carry an image inside a tool result
- * that the adapter can preserve (Anthropic `tool_result` or OpenAI Responses `function_call_output`).
- * Chat Completions `role: 'tool'` messages are normalized to text-only by the adapter and are intentionally omitted.
+ * Classify images nested inside tool results that routing can preserve:
+ * - `'portable'`: base64 or URL images (survive native and translated Responses/Messages routes)
+ * - `'file'`: file-ID-backed images (`file_id` / `source.type: 'file'`, readable only on matching native routes)
+ * - `'none'`: no preservable tool-result images (Chat Completions `role: 'tool'` is omitted).
  */
-export function hasToolResultImage(fields: Record<string, unknown> | null): boolean {
-  if (!fields) return false
+export function detectToolResultImageKind(fields: Record<string, unknown> | null): ToolResultImageKind {
+  if (!fields) return 'none'
+  let foundFile = false
 
   const messages = fields['messages']
   if (Array.isArray(messages)) {
@@ -242,8 +263,10 @@ export function hasToolResultImage(fields: Record<string, unknown> | null): bool
       if (msg?.['role'] === 'user' && Array.isArray(msg['content'])) {
         for (const rawBlock of msg['content']) {
           const block = asJsonObject(rawBlock)
-          if (block?.['type'] === 'tool_result' && hasImagePart(block['content'], isAnthropicImageBlock)) {
-            return true
+          if (block?.['type'] === 'tool_result') {
+            const kind = toolResultContentImageKind(block['content'], anthropicImageBlockKind)
+            if (kind === 'portable') return 'portable'
+            if (kind === 'file') foundFile = true
           }
         }
       }
@@ -254,13 +277,20 @@ export function hasToolResultImage(fields: Record<string, unknown> | null): bool
   if (Array.isArray(input)) {
     for (const rawItem of input) {
       const item = asJsonObject(rawItem)
-      if (item?.['type'] === 'function_call_output' && hasImagePart(item['output'], isOpenAIImagePart)) {
-        return true
+      if (item?.['type'] === 'function_call_output') {
+        const kind = toolResultContentImageKind(item['output'], openAIImagePartKind)
+        if (kind === 'portable') return 'portable'
+        if (kind === 'file') foundFile = true
       }
     }
   }
 
-  return false
+  return foundFile ? 'file' : 'none'
+}
+
+/** Whether parsed JSON request body fields carry any image inside a tool result. */
+export function hasToolResultImage(fields: Record<string, unknown> | null): boolean {
+  return detectToolResultImageKind(fields) !== 'none'
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -607,7 +637,10 @@ interface OfferPreferenceCandidate<P extends PeerProtocolRoutePlan = PeerProtoco
  */
 function applyOfferPreferences<C extends OfferPreferenceCandidate>(
   initialPool: C[],
-  options: Pick<RoutePlanOptions, 'isOfferEligible' | 'preferredRoute' | 'isOfferReady' | 'preferFreeRoutes' | 'preferToolResultImages'>,
+  options: Pick<
+    RoutePlanOptions,
+    'isOfferEligible' | 'preferredRoute' | 'strictPreferredRoute' | 'isOfferReady' | 'preferFreeRoutes' | 'preferToolResultImages' | 'toolResultImagesRequireNative'
+  >,
   isFree: (candidate: C) => boolean,
 ): { pool: C[]; matchedEligibility: boolean; matchedFree: boolean } {
   let pool = initialPool
@@ -623,7 +656,11 @@ function applyOfferPreferences<C extends OfferPreferenceCandidate>(
       candidate.plan.provider === target.provider
       && (!target.targetProtocol || candidate.preferenceProtocol === target.targetProtocol)
     ))
-    if (preferred.length > 0) pool = preferred
+    if (preferred.length > 0) {
+      pool = preferred
+    } else if (options.strictPreferredRoute) {
+      return { pool: [], matchedEligibility: false, matchedFree: false }
+    }
   }
   if (options.isOfferReady) {
     const ready = pool.filter((candidate) => options.isOfferReady!(candidate.plan, candidate.offer))
@@ -636,12 +673,36 @@ function applyOfferPreferences<C extends OfferPreferenceCandidate>(
     if (matchedFree) pool = free
   }
   if (options.preferToolResultImages) {
-    const matching = pool.filter((candidate) =>
-      routeSupportsToolResultImages(candidate.plan.inputs, candidate.preferenceProtocol),
-    )
+    const matching = pool.filter((candidate) => (
+      routeSupportsToolResultImages(candidate.plan.inputs, candidate.preferenceProtocol)
+      && (!options.toolResultImagesRequireNative || candidate.plan.selection?.requiresTransform === false)
+    ))
     if (matching.length > 0) pool = matching
   }
   return { pool, matchedEligibility, matchedFree }
+}
+
+function routeSearchScope(
+  peer: PeerInfo,
+  explicitProvider: string | null,
+  serviceFilterMode: ServiceFilterMode,
+): { candidates: string[]; healthPasses: readonly boolean[] } | null {
+  const providers = peer.providers
+    .map((provider) => provider.trim().toLowerCase())
+    .filter((provider) => provider.length > 0)
+  if (providers.length === 0) return null
+  const named = explicitProvider !== null && providers.includes(explicitProvider)
+  // A pinned request (lenient) naming a provider its peer does not announce,
+  // such as a plugin name from before sellers announced provider IDs, states
+  // no preference; automatic routing skips the peer.
+  if (explicitProvider && !named && serviceFilterMode !== 'lenient') return null
+  const candidates = named ? [explicitProvider] : providers
+  // Automatic routing skips services the seller's own health check announces
+  // as failing. A pinned request (lenient) prefers a healthy provider and
+  // otherwise still reaches the seller, which explains the failure if the
+  // upstream is still down.
+  const healthPasses = serviceFilterMode === 'lenient' ? [false, true] : [false]
+  return { candidates, healthPasses }
 }
 
 function collectCompatibleProtocolPlans(
@@ -743,7 +804,7 @@ function selectAdvertisedServiceByProtocol(
   includeFailing: boolean,
   options: Pick<
     RoutePlanOptions,
-    'voice' | 'preferFreeRoutes' | 'requiredParameters' | 'preferToolResultImages' | 'isOfferEligible' | 'isOfferReady' | 'preferredRoute'
+    'voice' | 'preferFreeRoutes' | 'requiredParameters' | 'preferToolResultImages' | 'toolResultImagesRequireNative' | 'isOfferEligible' | 'isOfferReady' | 'preferredRoute' | 'strictPreferredRoute'
   >,
 ): PeerProtocolRoutePlan | null {
   const basePool = collectCompatibleProtocolPlans(
@@ -754,7 +815,7 @@ function selectAdvertisedServiceByProtocol(
     includeFailing,
     options.voice,
     options.requiredParameters ?? [],
-    options.preferToolResultImages === true,
+    options.preferToolResultImages === true && !options.toolResultImagesRequireNative,
     options.preferredRoute,
   )
   const { pool } = applyOfferPreferences(
@@ -784,14 +845,9 @@ export function peerHasEligibleCachedInputOffer(
 ): boolean {
   if (!requestedService?.trim()) return false
   const { serviceFilterMode = 'strict', voice, requiredParameters = [], isOfferEligible } = options
-  const providers = peer.providers
-    .map((provider) => provider.trim().toLowerCase())
-    .filter((provider) => provider.length > 0)
-  if (providers.length === 0) return false
-  const named = explicitProvider !== null && providers.includes(explicitProvider)
-  if (explicitProvider && !named && serviceFilterMode !== 'lenient') return false
-  const candidates = named ? [explicitProvider] : providers
-  const healthPasses = serviceFilterMode === 'lenient' ? [false, true] : [false]
+  const scope = routeSearchScope(peer, explicitProvider, serviceFilterMode)
+  if (!scope) return false
+  const { candidates, healthPasses } = scope
 
   if (!requestProtocol) {
     for (const includeFailing of healthPasses) {
@@ -848,32 +904,15 @@ export function resolvePeerRoutePlan(
     preferFreeRoutes = false,
     requiredParameters = [],
     preferToolResultImages = false,
+    toolResultImagesRequireNative = false,
     isOfferEligible,
     isOfferReady,
     preferredRoute,
+    strictPreferredRoute = false,
   } = options
-  const providers = peer.providers
-    .map((provider) => provider.trim().toLowerCase())
-    .filter((provider) => provider.length > 0)
-
-  if (providers.length === 0) {
-    return null
-  }
-
-  const named = explicitProvider !== null && providers.includes(explicitProvider)
-  // A pinned request (lenient) naming a provider its peer does not announce,
-  // such as a plugin name from before sellers announced provider IDs, states
-  // no preference; automatic routing skips the peer.
-  if (explicitProvider && !named && serviceFilterMode !== 'lenient') {
-    return null
-  }
-
-  const candidates = named ? [explicitProvider] : providers
-  // Automatic routing skips services the seller's own health check announces
-  // as failing. A pinned request (lenient) prefers a healthy provider and
-  // otherwise still reaches the seller, which explains the failure if the
-  // upstream is still down.
-  const healthPasses = serviceFilterMode === 'lenient' ? [false, true] : [false]
+  const scope = routeSearchScope(peer, explicitProvider, serviceFilterMode)
+  if (!scope) return null
+  const { candidates, healthPasses } = scope
 
   if (!requestProtocol) {
     if (requestedService) {
@@ -899,7 +938,7 @@ export function resolvePeerRoutePlan(
           }))
           const { pool, matchedEligibility, matchedFree } = applyOfferPreferences(
             baseCandidates,
-            { isOfferEligible, preferredRoute, isOfferReady, preferFreeRoutes, preferToolResultImages },
+            { isOfferEligible, preferredRoute, strictPreferredRoute, isOfferReady, preferFreeRoutes, preferToolResultImages, toolResultImagesRequireNative },
             (candidate) => isOfferFreeByPrice(peer, candidate.offer),
           )
           const isCapable = capable.length > 0 && matchedEligibility
@@ -934,9 +973,11 @@ export function resolvePeerRoutePlan(
           preferFreeRoutes,
           requiredParameters,
           preferToolResultImages,
+          toolResultImagesRequireNative,
           isOfferEligible,
           isOfferReady,
           preferredRoute,
+          strictPreferredRoute,
         },
       )
       if (exactPlan) return exactPlan

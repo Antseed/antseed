@@ -126,8 +126,8 @@ import {
   type NetworkRouterEntry,
 } from './network-models.js'
 import {
-  extractPreviousResponseId,
-  extractResponsesConversationId,
+  detectToolResultImageKind,
+  extractResponsesContinuationIds,
   extractResponsesReplyId,
   extractResponsesStreamEventId,
   findFailingServiceRoutes,
@@ -138,7 +138,6 @@ import {
   findFailingServiceOffers,
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
-  hasToolResultImage,
   isOfferFreeByPrice,
   isRequestedServiceMatch,
   narrowOfferToFreeProtocols,
@@ -2177,8 +2176,12 @@ export class BuyerProxy {
     explicitProvider: string | null
     requiredParameters: readonly string[]
     preferToolResultImages?: boolean
+    /** When true (file-backed tool images), only native routes without protocol translation count as image-capable. */
+    toolResultImagesRequireNative?: boolean
     /** Owning upstream `(peerId, provider, targetProtocol)` for stored Responses continuations. */
     owningRoute?: (PreferredRouteTarget & { peerId: string }) | null
+    /** When true (exact response-ID or conversation-ID owner matched), restrict planning strictly to `owningRoute`. */
+    strictOwningRoute?: boolean
     /** Providers already tried on specific peers during this request (for same-request rate-limit fallback). */
     excludedProvidersByPeer?: ReadonlyMap<string, ReadonlySet<string>>
     /** Optional override when re-planning a single peer after a rate-limit refusal so the original cached-pricing tier stays fixed. */
@@ -2197,12 +2200,16 @@ export class BuyerProxy {
       modelPlans,
       request,
       shape,
+      voice,
+      speechCharacters = null,
       requestProtocol,
       requestedService,
       explicitProvider,
       requiredParameters,
       preferToolResultImages = false,
+      toolResultImagesRequireNative = false,
       owningRoute = null,
+      strictOwningRoute = false,
       excludedProvidersByPeer,
       preferCachedPricingHint,
     } = input
@@ -2212,17 +2219,6 @@ export class BuyerProxy {
     // chain: the gateway narrows it, never replaces it.
     const effectivePolicy = requestPolicy ? narrowPolicy(this._buyerPolicy(), requestPolicy) : null
     const verdicts = new Map<string, ModelRouteVerdict>()
-    // A speech seller refuses a voice it does not list, so it is not a route for one.
-    const fallbackSpeechBody = requestProtocol === 'openai-audio-speech'
-      && input.voice === undefined
-      && input.speechCharacters === undefined
-      ? extractRequestBodyFields(request.headers, request.body)
-      : null
-    const voice = input.voice !== undefined ? input.voice : fallbackSpeechBody?.['voice']
-    // What a speech request costs on a route: its price per character times the characters it reads.
-    const speechCharacters = input.speechCharacters !== undefined
-      ? input.speechCharacters
-      : (typeof fallbackSpeechBody?.['input'] === 'string' ? [...fallbackSpeechBody['input']].length : null)
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
     // Reuse one body rewrite per distinct alias spelling so multipart uploads are not copied per seller.
     const rewrittenByService = new Map<string, SerializedHttpRequest>()
@@ -2370,14 +2366,20 @@ export class BuyerProxy {
         peer,
         serviceId,
         targetProtocol,
-        supportsToolResultImages: !preferToolResultImages || routeSupportsToolResultImages(plan.inputs, targetProtocol),
+        supportsToolResultImages: !preferToolResultImages || (
+          routeSupportsToolResultImages(plan.inputs, targetProtocol)
+          && (!toolResultImagesRequireNative || plan.selection?.requiresTransform === false)
+        ),
         nativeBillingReason,
         reputation: normalizedModelReputationScore(peer) ?? -1,
         ...offerRankingFacts(peer, serviceId, offer),
       }
     }
+    const peersToPlan = strictOwningRoute && owningRoute
+      ? modelPeers.filter((peer) => peer.peerId.toLowerCase() === owningRoute.peerId)
+      : modelPeers
     const routeCandidates: Array<ReturnType<typeof buildCandidate>> = []
-    for (const peer of modelPeers) {
+    for (const peer of peersToPlan) {
       const preferredRouteForPeer = owningRoute && peer.peerId.toLowerCase() === owningRoute.peerId
         ? owningRoute
         : null
@@ -2392,7 +2394,9 @@ export class BuyerProxy {
           preferFreeRoutes: preferFreeOffers,
           requiredParameters,
           preferToolResultImages: preferToolResultImages && policySort !== 'price',
+          toolResultImagesRequireNative,
           preferredRoute: preferredRouteForPeer,
+          strictPreferredRoute: strictOwningRoute && preferredRouteForPeer !== null,
           isOfferEligible: (candidatePlan, candidateOffer) => (
             isOfferHardEligible(peer, candidatePlan, candidateOffer)
             && (!enforceBuyerTrustInSelection
@@ -2690,7 +2694,7 @@ export class BuyerProxy {
       else if (conversationFirst || (input.affinityKey && pool.length > 1 && pool.includes(first) && first === adaptive.ordered[0])) firstPick = 'conversation'
       else if (first === adaptive.ordered[0] && pool.includes(first)) firstPick = pool.length > 1 ? 'spread' : 'best'
     }
-    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick }
+    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick, preferCachedPricing }
   }
 
   /**
@@ -5716,19 +5720,19 @@ export class BuyerProxy {
       // Responses continuations with `previous_response_id` or `conversation`
       // depend on the upstream account, provider, and protocol that created the
       // stored state; disable image-driven route changes and resolve the owning
-      // route by response ID first before generic session affinity.
-      const previousResponseId = requestProtocol === 'openai-responses'
-        ? extractPreviousResponseId(bodyFields)
-        : null
-      const responsesConversationId = requestProtocol === 'openai-responses'
-        ? extractResponsesConversationId(bodyFields)
-        : null
+      // route by response/conversation ID first before generic session affinity.
+      const { previousResponseId, conversationId: responsesConversationId } = extractResponsesContinuationIds(
+        requestProtocol === 'openai-responses' ? bodyFields : null,
+      )
       const hasStoredContinuation = previousResponseId !== null || responsesConversationId !== null
       // A tool result with an image prefers an offer that can deliver it
       // (Responses/Messages announcing `image` input) without making `image` a
       // hard requirement, so text-only models keep working and translated
-      // requests are not rejected by findMissingRouteParameters.
-      const preferToolResultImages = !hasStoredContinuation && hasToolResultImage(bodyFields)
+      // requests are not rejected by findMissingRouteParameters. File-backed
+      // tool images (`file_id` / `source.type: 'file'`) only match native routes.
+      const toolResultImageKind = hasStoredContinuation ? 'none' : detectToolResultImageKind(bodyFields)
+      const preferToolResultImages = toolResultImageKind !== 'none'
+      const toolResultImagesRequireNative = toolResultImageKind === 'file'
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(bodyFields)
@@ -5748,6 +5752,7 @@ export class BuyerProxy {
           )
           : null
       )
+      const strictOwningRoute = explicitOwningRoute !== null
       const effectivePreferredPeerId = explicitOwningRoute?.peerId ?? preferredConversationPeerId ?? owningRoute?.peerId ?? null
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
         selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
@@ -5755,6 +5760,7 @@ export class BuyerProxy {
           preferFreeRoutes: preferFreeOffers,
           requiredParameters: routeRequiredParameters,
           preferToolResultImages,
+          toolResultImagesRequireNative,
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -5771,9 +5777,7 @@ export class BuyerProxy {
       }
       const router = this._node.router
       const shape = requestShape(serializedReq, bodyFields)
-      const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
-        modelPeers: selection.candidatePeers,
-        modelPlans: selection.routePlanByPeerId,
+      const requestPlanInput = {
         request: serializedReq,
         shape,
         voice: requestedVoice,
@@ -5783,10 +5787,17 @@ export class BuyerProxy {
         explicitProvider,
         requiredParameters: routeRequiredParameters,
         preferToolResultImages,
+        toolResultImagesRequireNative,
         owningRoute,
+        strictOwningRoute,
         requestPolicy,
         preferredPeerId: effectivePreferredPeerId,
         affinityKey,
+      }
+      const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
+        ...requestPlanInput,
+        modelPeers: selection.candidatePeers,
+        modelPlans: selection.routePlanByPeerId,
         ...(deterministic ? { deterministic } : {}),
       })
       let plan = planRoutes(selection)
@@ -5801,10 +5812,21 @@ export class BuyerProxy {
         plan = planRoutes(selection)
       }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
-      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
+      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick, preferCachedPricing } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
       const requireTee = effectivePolicy?.requireTee === true
       if (candidates.length === 0) {
+        if (strictOwningRoute) {
+          log(`Request rejected: owning route for stored Responses continuation on ${requestedService} is unavailable or excluded by policy`)
+          return dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+            error: {
+              type: 'continuation_route_unavailable',
+              code: 'continuation_route_unavailable',
+              message: `The upstream route owning this Responses continuation for "${requestedService}" is no longer available or allowed by policy.`,
+              param: previousResponseId ? 'previous_response_id' : 'conversation',
+            },
+          }))
+        }
         // Every seller of the model was left out only for not offering the voice asked for.
         const voiceVerdicts = verdicts.filter((verdict) => verdict.reasons.includes(UNSUPPORTED_VOICE_REASON))
         if (voiceVerdicts.length > 0 && voiceVerdicts.length === verdicts.length) {
@@ -5935,8 +5957,9 @@ export class BuyerProxy {
         trace.freeSellersKnown = candidates.filter((candidate) => modelRouteTotalPrice(candidate) === 0).length
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
       }
-      const originalPreferCachedPricing = candidates.some((candidate) => candidate.hasCachedInputPricing)
       const MAX_SIBLING_FALLBACKS_PER_PEER = 2
+      const preferFreeCrossSeller = effectivePolicy?.preferFreePeers === true
+        || this._routingPreferences?.preferFreePeers === true
       for (const [index, initialSelected] of candidates.entries()) {
         let selected = initialSelected
         if (unfunded && !servesUnfunded(selected)) {
@@ -5981,41 +6004,54 @@ export class BuyerProxy {
           }
           const siblingPlans = new Map<string, PeerProtocolRoutePlan>()
           const siblingPlanResult = this._planModelRoutes({
+            ...requestPlanInput,
             modelPeers: [selected.peer],
             modelPlans: siblingPlans,
-            request: serializedReq,
-            shape,
-            voice: requestedVoice,
-            speechCharacters: requestedSpeechCharacters,
-            requestProtocol,
-            requestedService,
             explicitProvider: null,
-            requiredParameters: routeRequiredParameters,
-            preferToolResultImages,
             owningRoute: null,
-            excludedProvidersByPeer: new Map([[selected.peerId, attemptedProviders]]),
-            preferCachedPricingHint: originalPreferCachedPricing,
-            requestPolicy,
+            strictOwningRoute: false,
             preferredPeerId: null,
-            affinityKey,
+            excludedProvidersByPeer: new Map([[selected.peerId, attemptedProviders]]),
+            preferCachedPricingHint: preferCachedPricing,
           })
           const sibling = siblingPlanResult.candidates[0]
           const siblingPlan = sibling ? siblingPlans.get(selected.peerId) : undefined
           if (!sibling || !siblingPlan) return false
           const providerKey = sibling.offer.provider.toLowerCase()
           if (attemptedProviders.has(providerKey)) return false
-          if (this._isRateLimited(buyerIdentity, sibling.peerId, sibling.offer.provider, sibling.serviceId, this._now())) {
+          if (unfunded && !servesUnfunded(sibling)) return false
+          const retryNow = this._now()
+          if (this._isRateLimited(buyerIdentity, sibling.peerId, sibling.offer.provider, sibling.serviceId, retryNow)) {
             return false
           }
+          const hasReadyFreeSellerAfter = preferFreeCrossSeller && candidates.slice(index + 1).some((candidate) => (
+            modelRouteTotalPrice(candidate) === 0
+            && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, retryNow)
+          ))
+          if (hasReadyFreeSellerAfter && modelRouteTotalPrice(sibling) !== 0) return false
           const hasReadyImageSellerAfter = preferToolResultImages && candidates.slice(index + 1).some((candidate) => (
             candidate.supportsToolResultImages
-            && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, this._now())
+            && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, retryNow)
           ))
           if (hasReadyImageSellerAfter && !sibling.supportsToolResultImages) return false
           attemptedProviders.add(providerKey)
           siblingFallbacksUsed += 1
           selected = sibling
           modelPlans.set(selected.peerId, siblingPlan)
+          const siblingSelection = siblingPlanResult.selections.get(sibling)
+          if (!res.headersSent) {
+            if (siblingSelection) {
+              res.setHeader(ROUTE_SELECTION_HEADER, encodeServedSelection({
+                ...siblingSelection,
+                rank: index + 1,
+                of: candidates.length,
+                attempt: index,
+                pick: 'failover',
+              }))
+            } else {
+              res.removeHeader(ROUTE_SELECTION_HEADER)
+            }
+          }
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... provider rate-limited; falling back to ready sibling provider "${sibling.offer.provider}".`)
           return true
         }
@@ -6146,27 +6182,18 @@ export class BuyerProxy {
           // is not asked again for this request.
           if (result.statusCode !== 429) break
           const askedMs = retryAfterMs(result.responseHeaders, this._now())
+          const tooLong = askedMs !== null && askedMs > MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS
           if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
             this._rememberRateLimited(rateLimitKey, askedMs)
-            const tooLong = askedMs > MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS
             log(
               `Peer ${selected.peer.peerId.slice(0, 12)}... asked to retry in ${Math.ceil(askedMs / 1000)}s; `
               + `${tooLong ? 'not asking it again for this request, and ' : ''}trying it after other sellers until then.`,
             )
-            if (tooLong) {
-              if (tryReadySiblingProvider()) {
-                peerAttempt = -1
-                continue
-              }
-              break
-            }
           }
-          if (peerAttempt + 1 >= MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER) {
-            if (tryReadySiblingProvider()) {
-              peerAttempt = -1
-              continue
-            }
-            break
+          if (tooLong || peerAttempt + 1 >= MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER) {
+            if (!tryReadySiblingProvider()) break
+            peerAttempt = -1
+            continue
           }
           const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; retrying in ${delayMs}ms.`)

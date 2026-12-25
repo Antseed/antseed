@@ -2,13 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { PeerInfo } from '@antseed/node'
 import {
-  extractPreviousResponseId,
-  extractResponsesConversationId,
+  detectToolResultImageKind,
+  extractResponsesContinuationIds,
   extractResponsesReplyId,
   extractResponsesStreamEventId,
   findMissingRequiredParameters,
   findUnannouncedRequestParameters,
-  hasStoredResponsesContinuation,
   hasToolResultImage,
   parseRequiredParametersHeader,
   peerHasEligibleCachedInputOffer,
@@ -212,18 +211,34 @@ test('detects images in tool results for Anthropic Messages and OpenAI Responses
     new TextEncoder().encode('{not-json'),
   )), false)
 
-  // Stored Responses continuation detection covers previous_response_id and both forms of conversation.
-  assert.equal(extractPreviousResponseId({ previous_response_id: ' resp_1 ' }), 'resp_1')
-  assert.equal(extractPreviousResponseId({ previous_response_id: '  ' }), null)
-  assert.equal(hasStoredResponsesContinuation({ previous_response_id: 'resp_1' }), true)
-  assert.equal(hasStoredResponsesContinuation({ conversation: 'conv_1' }), true)
-  assert.equal(hasStoredResponsesContinuation({ conversation: { id: 'conv_2' } }), true)
-  assert.equal(extractResponsesConversationId({ conversation: 'conv_1' }), 'conv_1')
-  assert.equal(extractResponsesConversationId({ conversation: { id: 'conv_2' } }), 'conv_2')
-  assert.equal(extractResponsesConversationId({ conversation: { id: '  ' } }), null)
-  assert.equal(hasStoredResponsesContinuation({ conversation: { id: '' } }), false)
-  assert.equal(hasStoredResponsesContinuation({ model: 'example-model', input: 'hi' }), false)
-  assert.equal(hasStoredResponsesContinuation(null), false)
+  // File-backed tool images are distinguished from portable inline/URL images so only native routes match them.
+  assert.equal(detectToolResultImageKind({
+    model: 'example-model',
+    messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [
+      { type: 'image', source: { type: 'file', file_id: 'file_msg_1' } },
+    ] }] }],
+  }), 'file')
+  assert.equal(detectToolResultImageKind({
+    model: 'example-model',
+    input: [{ type: 'function_call_output', call_id: 'c1', output: [
+      { type: 'input_image', file_id: 'file_resp_1' },
+    ] }],
+  }), 'file')
+  assert.equal(detectToolResultImageKind({
+    model: 'example-model',
+    input: [{ type: 'function_call_output', call_id: 'c1', output: [
+      { type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' },
+    ] }],
+  }), 'portable')
+
+  // Stored Responses continuation ID extraction covers previous_response_id, whitespace, and both forms of conversation.
+  assert.deepEqual(extractResponsesContinuationIds({ previous_response_id: ' resp_1 ' }), { previousResponseId: 'resp_1', conversationId: null })
+  assert.deepEqual(extractResponsesContinuationIds({ previous_response_id: '  ' }), { previousResponseId: null, conversationId: null })
+  assert.deepEqual(extractResponsesContinuationIds({ conversation: ' conv_1 ' }), { previousResponseId: null, conversationId: 'conv_1' })
+  assert.deepEqual(extractResponsesContinuationIds({ conversation: { id: ' conv_2 ' } }), { previousResponseId: null, conversationId: 'conv_2' })
+  assert.deepEqual(extractResponsesContinuationIds({ conversation: { id: '  ' } }), { previousResponseId: null, conversationId: null })
+  assert.deepEqual(extractResponsesContinuationIds({ model: 'example-model', input: 'hi' }), { previousResponseId: null, conversationId: null })
+  assert.deepEqual(extractResponsesContinuationIds(null), { previousResponseId: null, conversationId: null })
   assert.equal(extractResponsesReplyId(encode({ id: 'resp_buf_1', object: 'response' })), 'resp_buf_1')
   assert.equal(extractResponsesReplyId(encode({ id: 'err_1', error: { message: 'bad' } })), null)
   assert.equal(extractResponsesStreamEventId('data: {"type":"response.created","response":{"id":"resp_sse_1"}}'), 'resp_sse_1')
@@ -343,6 +358,32 @@ test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers and p
     preferredRoute: { provider: 'vision', targetProtocol: 'openai-responses' },
   })
   assert.equal(preservedOwner?.provider, 'vision')
+
+  // Strict preferredRoute returns null instead of falling back to a sibling provider when the owner is ineligible.
+  assert.equal(
+    resolvePeerRoutePlan(multiOfferPeer, 'openai-responses', 'example-model', null, {
+      preferredRoute: { provider: 'vision', targetProtocol: 'openai-responses' },
+      strictPreferredRoute: true,
+      isOfferEligible: (plan) => plan.provider !== 'vision',
+    }),
+    null,
+  )
+
+  // File-backed tool images (`toolResultImagesRequireNative`) promote native image offers only, not translated ones.
+  assert.equal(
+    resolvePeerRoutePlan(multiOfferPeer, 'anthropic-messages', 'example-model', null, {
+      preferToolResultImages: true,
+      toolResultImagesRequireNative: true,
+    })?.provider,
+    'cheap-text',
+  )
+  assert.equal(
+    resolvePeerRoutePlan(multiOfferPeer, 'openai-responses', 'example-model', null, {
+      preferToolResultImages: true,
+      toolResultImagesRequireNative: true,
+    })?.provider,
+    'vision',
+  )
 
   // Cached-input detection inspects compatible hard-eligible offers before soft image narrowing.
   const cachedSiblingPeer = makePeer({
