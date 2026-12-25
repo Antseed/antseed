@@ -65,6 +65,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: after a visit from a paid ad, the setup prompt on the homepage links to the setup skill with a short code that names the ad (`/skill.md?r=<code>`), so opens of the skill can be counted per ad. Every other visitor gets the same prompt as before.
 - Website: the number of models on the homepage and the Antseed Gateway page is read live from AntSeedStats' total of models on sale, instead of a fixed figure. The hero band shows the exact count, and titles and sentences round it down to the hundred.
 - Stake-backed usage policy (contracts): the commitment window is now an owner setting, `commitmentEpochs` (`setCommitmentEpochs`), instead of a fixed 10 epochs. It starts at 10, must stay below the seller pools' max lock, and a change applies to the next settlement. Migration M005 now also requires `STAKE_BACKED_COMMITMENT_EPOCHS` and sets it when it differs from 10. The policy is not deployed yet, so nothing on chain changes.
 

@@ -16,6 +16,7 @@ import {
   withGaAttribution,
 } from '@site/src/lib/analytics';
 import {useDocumentReveal} from '@site/src/lib/useDocumentReveal';
+import {currentAdCode} from '@site/src/lib/useAdCode';
 import {startStatsCheck} from '@site/src/lib/statsFallback';
 import {DEVICE_CHECKED_ATTR, MOBILE_DEVICE_ATTR, observeDevice, TOUCH_ONLY_ATTR} from '@site/src/lib/mobileDevice';
 import {DESKTOP_DOWNLOAD_ATTR, DIRECT_DOWNLOAD_ATTR, shouldRouteToGetStarted} from '@site/src/lib/useMobileGetStarted';
@@ -251,6 +252,11 @@ function useStatsFallback() {
   useEffect(() => startStatsCheck(), []);
 }
 
+/** Reads the landing URL's ad on whichever page the visit starts, before in-site navigation drops it; the home page's prompt uses it. */
+function useAdLanding() {
+  useEffect(() => { currentAdCode(); }, []);
+}
+
 export default function Root({children}: {children: React.ReactNode}) {
   useScrollState();
   useMobileDeviceMark();
@@ -258,5 +264,6 @@ export default function Root({children}: {children: React.ReactNode}) {
   useClickTracking();
   useDocumentReveal();
   useStatsFallback();
+  useAdLanding();
   return <>{children}</>;
 }

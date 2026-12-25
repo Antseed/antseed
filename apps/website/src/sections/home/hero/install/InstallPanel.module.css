@@ -24,6 +24,8 @@
 .command { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: #000; font: inherit;
   padding: 0; border: 0; border-radius: 0; background: none; }
 :global(:root[data-theme='dark']) .command { color: var(--cmd); }
+/* with an ad's code the prompt is 8 characters longer: set a touch tighter, it still fits whole beside the wider "Copied" */
+.command.coded { letter-spacing: -.2px; }
 /* the copy button with its word, for a prompt (not a shell command) the visitor may not know to copy */
 :where(.copyLabel) { all: unset; }
 .copyLabel { display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 12px; border-radius: 6px; background: rgba(255, 255, 255, .55);
