@@ -182,6 +182,8 @@ export class StreamOutcome {
 
   private _dispatch(): void {
     if (this._dataLines > 0 && !isStreamErrorType(this._event)) {
+      // An event too large to inspect (a finished image, say) still reached the buyer.
+      if (this._dataOverflowed && !this.failed) this.delivered = true;
       const event = this._dataOverflowed ? null : this._parseEvent(this._data, this.firstTokenAt !== null);
       if (event) {
         if (isStreamError(event)) this.failed = true;

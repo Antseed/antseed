@@ -1469,7 +1469,7 @@ export class SellerRequestHandler {
             }, buyerPeerId, 'post-response');
           }
         } else if (isFreeTierRequest && statusCode < 400 && !this._freeAnswerFailedBeforeOutput(
-          failureMessage !== null, streamOutcome, streamedResponseStarted ? null : responseForAuth, billingUsageReport,
+          failureMessage !== null, streamOutcome, streamedResponseStarted ? null : responseForAuth, request, billingUsageReport,
         )) {
           // A failed free request served nothing, and asking for its usage auth would make the
           // seller open and record its channel on-chain. Any answered request still counts, even
@@ -2298,10 +2298,11 @@ export class SellerRequestHandler {
     threw: boolean,
     streamOutcome: StreamOutcome,
     bufferedResponse: SerializedHttpResponse | null,
+    request: SerializedHttpRequest,
     billingUsage: UnitBillingUsageReportV1 | null,
   ): boolean {
     if (billingUsage && Object.values(billingUsage.units).some((count) => Number(count) > 0)) return false;
-    if (bufferedResponse && contentTypeOf(bufferedResponse.headers).includes('text/event-stream')) {
+    if (bufferedResponse && isEventStream(request, bufferedResponse)) {
       // A whole SSE body never passed the chunk observer, so read it here.
       const buffered = new StreamOutcome();
       buffered.observe(bufferedResponse.body ?? new Uint8Array(0));
