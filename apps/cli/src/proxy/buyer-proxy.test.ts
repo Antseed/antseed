@@ -9346,11 +9346,14 @@ test('a seller that answers on its own retry after a 429 is not counted against'
   assert.equal(health.failures, 0)
 })
 
-/** A seller's 429 asking to retry after `retryAfter`: by default its usage limit for this buyer. */
-const tooManyRequests = (requestId: string, retryAfter: string, code = 'buyer_usage_limited') => {
-  const response = jsonResponse(requestId, 429, { error: { code, message: 'retry later' } })
+const retryAfterResponse = (requestId: string, retryAfter: string, body: unknown) => {
+  const response = jsonResponse(requestId, 429, body)
   return { ...response, headers: { ...response.headers, 'retry-after': retryAfter } }
 }
+
+/** A seller's 429 asking to retry after `retryAfter`: by default its usage limit for this buyer. */
+const tooManyRequests = (requestId: string, retryAfter: string, code = 'buyer_usage_limited') =>
+  retryAfterResponse(requestId, retryAfter, { error: { code, message: 'retry later' } })
 
 test('a seller\'s 429 with a retry-after of more than 10 seconds is not retried while another seller is left', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
@@ -10476,6 +10479,7 @@ function makeToolImageProxy(
       object: 'response',
       model: 'example-model',
       status: 'completed',
+      error: null,
       output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'seen' }] }],
       usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
     })
@@ -10634,12 +10638,7 @@ test('automatic routing falls back to a ready sibling provider on the first rate
   const { proxy, dispatches } = makeToolImageProxy([seller], {
     respond: (_peer, request) => (
       request.headers['x-antseed-provider'] === 'vision'
-        ? {
-            requestId: request.requestId,
-            statusCode: 429,
-            headers: { 'content-type': 'application/json', 'retry-after': '60' },
-            body: new TextEncoder().encode(JSON.stringify({ error: { message: 'rate limited' } })),
-          }
+        ? retryAfterResponse(request.requestId, '60', { error: { message: 'rate limited' } })
         : undefined
     ),
   })
@@ -10671,12 +10670,7 @@ test('sibling retry after a 429 carries the original cached-pricing tier so an u
     routingPreferences: { ...priceAndTrustPreferences, minTrustScore: 60, preferFreePeers: true },
     respond: (_peer, request) => (
       request.headers['x-antseed-provider'] === 'free-vision'
-        ? {
-            requestId: request.requestId,
-            statusCode: 429,
-            headers: { 'content-type': 'application/json', 'retry-after': '60' },
-            body: new TextEncoder().encode(JSON.stringify({ error: { message: 'rate limited' } })),
-          }
+        ? retryAfterResponse(request.requestId, '60', { error: { message: 'rate limited' } })
         : undefined
     ),
   })
@@ -10704,12 +10698,7 @@ test('sibling retry after a 429 keeps a paid sibling behind a ready free seller 
     preferFreePeers: true,
     respond: (_peer, request) => (
       request.headers['x-antseed-provider'] === 'free-a'
-        ? {
-            requestId: request.requestId,
-            statusCode: 429,
-            headers: { 'content-type': 'application/json', 'retry-after': '60' },
-            body: new TextEncoder().encode(JSON.stringify({ error: { message: 'rate limited' } })),
-          }
+        ? retryAfterResponse(request.requestId, '60', { error: { message: 'rate limited' } })
         : undefined
     ),
   })
@@ -10748,12 +10737,7 @@ test('known stored Responses continuation stays strictly on its owning seller/pr
     router,
     respond: (peer, request) => {
       if (failOwnerWith429 && peer.peerId === owner.peerId) {
-        return {
-          requestId: request.requestId,
-          statusCode: 429,
-          headers: { 'content-type': 'application/json', 'retry-after': '60' },
-          body: new TextEncoder().encode(JSON.stringify({ error: { message: 'owner busy' } })),
-        }
+        return retryAfterResponse(request.requestId, '60', { error: { message: 'owner busy' } })
       }
       return undefined
     },
@@ -10914,6 +10898,15 @@ test('duplicate upstream response IDs across sellers become ambiguous instead of
   }))
   assert.equal(r3.statusCode, 200, r3.body)
   assert.equal(dispatches[2]!.peerId, sellerA.peerId)
+
+  // Without independent session affinity or a seller pin, continuing the colliding ID fails closed instead of guessing a seller.
+  const r4 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: { model: 'example-model', previous_response_id: 'resp_shared_id', input: 'continue without affinity' },
+  }))
+  assert.equal(r4.statusCode, 409, r4.body)
+  assert.match(r4.body, /continuation_route_ambiguous/)
+  assert.equal(dispatches.length, 3)
 })
 
 test('sibling retry after a 429 under explicit sort: price yields to a cheaper ready seller for a tool-result image', async () => {
@@ -10927,12 +10920,7 @@ test('sibling retry after a 429 under explicit sort: price yields to a cheaper r
   const { proxy, dispatches } = makeToolImageProxy([sellerA, sellerB], {
     respond: (_peer, request) => (
       request.headers['x-antseed-provider'] === 'cheap-a'
-        ? {
-            requestId: request.requestId,
-            statusCode: 429,
-            headers: { 'content-type': 'application/json', 'retry-after': '60' },
-            body: new TextEncoder().encode(JSON.stringify({ error: { message: 'rate limited' } })),
-          }
+        ? retryAfterResponse(request.requestId, '60', { error: { message: 'rate limited' } })
         : undefined
     ),
   })
@@ -10964,6 +10952,133 @@ test('sibling retry after a 429 under explicit sort: price yields to a cheaper r
   assert.equal(dispatches[0]!.provider, 'cheap-a')
   assert.equal(dispatches[1]!.peerId, sellerB.peerId)
   assert.equal(dispatches[1]!.provider, 'mid-b')
+})
+
+test('sibling retry after a 429 keeps cheaper text sibling under sort: price and free text sibling under preferFreePeers even when a pricier image seller is ready for a tool-result image', async () => {
+  // Case 1: explicit sort: price with an actual tool-result image -> ready $2 text sibling beats ready $5 image seller.
+  const priceSellerA = makeToolImageSeller('a', [
+    { provider: 'cheap-a', inputUsd: 1, outputUsd: 1, inputs: ['text'] },
+    { provider: 'mid-text-a', inputUsd: 2, outputUsd: 2, inputs: ['text'] },
+  ], 95)
+  const priceVisionB = makeToolImageSeller('b', [
+    { provider: 'pricey-vision-b', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] },
+  ], 80)
+  const { proxy: priceProxy, dispatches: priceDispatches } = makeToolImageProxy([priceSellerA, priceVisionB], {
+    respond: (_peer, request) => (
+      request.headers['x-antseed-provider'] === 'cheap-a'
+        ? retryAfterResponse(request.requestId, '60', { error: { message: 'rate limited' } })
+        : undefined
+    ),
+  })
+  const priceRes = makeProxyResponse()
+  const imageRequest: SerializedHttpRequest = {
+    requestId: 'req-sort-price-tool-image-429',
+    method: 'POST',
+    path: '/v1/messages',
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(TOOL_IMAGE_BODY),
+  }
+  const priceResult = await (priceProxy as any)._dispatchInference(
+    priceRes,
+    {
+      requiredParameters: [],
+      requestPolicy: { sort: 'price' },
+      signal: new AbortController().signal,
+      effectivePinnedPeer: null,
+      preferredConversationPeerId: null,
+      routingConversationKey: null,
+    },
+    imageRequest,
+    null,
+    'direct',
+  )
+  assert.equal(priceResult.done, true)
+  assert.equal(priceRes.statusCode, 200)
+  assert.equal(priceDispatches.length, 2)
+  assert.equal(priceDispatches[0]!.provider, 'cheap-a')
+  assert.equal(priceDispatches[1]!.peerId, priceSellerA.peerId)
+  assert.equal(priceDispatches[1]!.provider, 'mid-text-a')
+
+  // Case 2: preferFreePeers with an actual tool-result image -> ready free text sibling beats ready paid image seller.
+  const freeSellerA = makeToolImageSeller('c', [
+    { provider: 'free-vision-a', inputUsd: 0, outputUsd: 0, inputs: ['text', 'image'] },
+    { provider: 'free-text-a', inputUsd: 0, outputUsd: 0, inputs: ['text'] },
+  ], 95)
+  const paidVisionB = makeToolImageSeller('d', [
+    { provider: 'paid-vision-b', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] },
+  ], 95)
+  const { proxy: freeProxy, dispatches: freeDispatches } = makeToolImageProxy([freeSellerA, paidVisionB], {
+    preferFreePeers: true,
+    respond: (_peer, request) => (
+      request.headers['x-antseed-provider'] === 'free-vision-a'
+        ? retryAfterResponse(request.requestId, '60', { error: { message: 'rate limited' } })
+        : undefined
+    ),
+  })
+  const freeRes = await invokeProxy(freeProxy, makeProxyRequest({ path: '/v1/messages', rawBody: TOOL_IMAGE_BODY }))
+  assert.equal(freeRes.statusCode, 200, freeRes.body)
+  assert.equal(freeDispatches.length, 2)
+  assert.equal(freeDispatches[0]!.provider, 'free-vision-a')
+  assert.equal(freeDispatches[1]!.peerId, freeSellerA.peerId)
+  assert.equal(freeDispatches[1]!.provider, 'free-text-a')
+})
+
+test('pinned seller continuation honors known owning provider and fails closed when owner is disallowed for a tool-result image', async () => {
+  let disallowOwner = false
+  const seller = makeToolImageSeller('7', [
+    { provider: 'cheap-resp', inputUsd: 1, outputUsd: 2, inputs: ['text'] },
+    { provider: 'vision-resp', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] },
+  ])
+  const router = {
+    allowsPeerForPolicy: (request: SerializedHttpRequest) => !(disallowOwner && request.headers['x-antseed-provider'] === 'vision-resp'),
+    onResult: () => undefined,
+  }
+  const { proxy, dispatches } = makeToolImageProxy([seller], {
+    router,
+    respond: (_peer, request) => {
+      const parsed = JSON.parse(Buffer.from(request.body).toString('utf8')) as Record<string, unknown>
+      if (parsed['previous_response_id'] === 'resp_1' && request.headers['x-antseed-provider'] !== 'vision-resp') {
+        return jsonResponse(request.requestId, 404, { error: { message: 'unknown response id' } })
+      }
+      return undefined
+    },
+  })
+
+  // Turn 1 (unpinned): creates `resp_1` on `vision-resp` (buffered payload includes `error: null`).
+  const turn1 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: {
+      model: 'example-model',
+      input: [{
+        type: 'function_call_output',
+        call_id: 'c1',
+        output: [{ type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' }],
+      }],
+    },
+  }))
+  assert.equal(turn1.statusCode, 200, turn1.body)
+  assert.equal(dispatches[0]!.provider, 'vision-resp')
+
+  // Turn 2 (pinned to owning seller without specifying a provider): must stay on `vision-resp`, not `cheap-resp`.
+  const turn2 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-antseed-pin-peer': seller.peerId },
+    body: { model: 'example-model', previous_response_id: 'resp_1', input: 'follow up while pinned' },
+  }))
+  assert.equal(turn2.statusCode, 200, turn2.body)
+  assert.equal(dispatches.length, 2)
+  assert.equal(dispatches[1]!.provider, 'vision-resp')
+
+  // Turn 3 (owning provider disallowed by policy on pinned seller): must return continuation error instead of falling back to `cheap-resp`.
+  disallowOwner = true
+  const turn3 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-antseed-pin-peer': seller.peerId },
+    body: { model: 'example-model', previous_response_id: 'resp_1', input: 'follow up when owner blocked' },
+  }))
+  assert.equal(turn3.statusCode, 502, turn3.body)
+  assert.match(turn3.body, /continuation_route_unavailable/)
+  assert.equal(dispatches.length, 2)
 })
 
 test('translated Responses replies are not recorded as continuation owners and continuations fail clearly instead of translating for a tool-result image', async () => {

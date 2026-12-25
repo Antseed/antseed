@@ -2,12 +2,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { PeerInfo } from '@antseed/node'
 import {
-  createResponsesIdStreamScanner,
-  extractResponsesContinuationIds,
-  extractResponsesReplyId,
-  extractResponsesStreamEventId,
-} from './responses-continuation.js'
-import {
   detectToolResultImageKind,
   findMissingRequiredParameters,
   findUnannouncedRequestParameters,
@@ -248,23 +242,6 @@ test('detects images in tool results for Anthropic Messages and OpenAI Responses
       { type: 'tool_result', tool_use_id: 'c2', content: [{ type: 'image', source: { type: 'file', file_id: 'file_msg_mix' } }] },
     ] }],
   }), 'file')
-
-  // Stored Responses continuation ID extraction covers previous_response_id, whitespace, and both forms of conversation.
-  assert.deepEqual(extractResponsesContinuationIds({ previous_response_id: ' resp_1 ' }), { previousResponseId: 'resp_1', conversationId: null })
-  assert.deepEqual(extractResponsesContinuationIds({ previous_response_id: '  ' }), { previousResponseId: null, conversationId: null })
-  assert.deepEqual(extractResponsesContinuationIds({ conversation: ' conv_1 ' }), { previousResponseId: null, conversationId: 'conv_1' })
-  assert.deepEqual(extractResponsesContinuationIds({ conversation: { id: ' conv_2 ' } }), { previousResponseId: null, conversationId: 'conv_2' })
-  assert.deepEqual(extractResponsesContinuationIds({ conversation: { id: '  ' } }), { previousResponseId: null, conversationId: null })
-  assert.deepEqual(extractResponsesContinuationIds({ model: 'example-model', input: 'hi' }), { previousResponseId: null, conversationId: null })
-  assert.deepEqual(extractResponsesContinuationIds(null), { previousResponseId: null, conversationId: null })
-  assert.equal(extractResponsesReplyId(encode({ id: 'resp_buf_1', object: 'response' })), 'resp_buf_1')
-  assert.equal(extractResponsesReplyId(encode({ id: 'err_1', error: { message: 'bad' } })), null)
-  assert.equal(extractResponsesStreamEventId('data: {"type":"response.created","response":{"id":"resp_sse_1"}}'), 'resp_sse_1')
-  assert.equal(extractResponsesStreamEventId('data: [DONE]'), null)
-  const scanner = createResponsesIdStreamScanner()
-  scanner.feed(new TextEncoder().encode('event: response.created\ndata: {"type":"response.cre'))
-  scanner.feed(new TextEncoder().encode('ated","response":{"id":"resp_split_1"}}\n\n'))
-  assert.equal(scanner.finish(), 'resp_split_1')
 })
 
 test('resolvePeerRoutePlan prefers Responses/Messages image-capable offers and protocols without dropping fallbacks', () => {

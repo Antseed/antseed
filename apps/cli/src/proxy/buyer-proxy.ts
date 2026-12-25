@@ -129,6 +129,8 @@ import {
   createResponsesIdStreamScanner,
   extractResponsesContinuationIds,
   extractResponsesReplyId,
+  ResponsesRouteRegistry,
+  type RecordedUpstreamRoute,
 } from './responses-continuation.js'
 import {
   detectToolResultImageKind,
@@ -842,6 +844,7 @@ const REQUEST_CONVERSATION_RETENTION_MS = 60 * 60_000
 const MAX_REQUEST_CONVERSATIONS = 100_000
 /** Why a speech seller is not a route: it does not list the voice the request asks for. */
 const UNSUPPORTED_VOICE_REASON = 'does not offer the requested voice'
+const NATIVE_RESPONSES_REQUIRED_REASON = 'Responses continuations require a native openai-responses route'
 
 /** Min gap between background peer refreshes triggered by model_not_found responses. */
 const MODEL_NOT_FOUND_REFRESH_THROTTLE_MS = 30_000
@@ -1625,7 +1628,7 @@ export class BuyerProxy {
   private readonly _modelRoutingClient: ModelRoutingClientApi
   private readonly _conversations = new ConversationStore()
   /** Last successful upstream route `(peerId, provider, targetProtocol)` per conversation or buyer-scoped Responses ID; `'ambiguous'` if multiple distinct routes returned the same upstream ID. */
-  private readonly _conversationUpstreamRoutes = new Map<string, (PreferredRouteTarget & { peerId: string }) | 'ambiguous'>()
+  private readonly _responsesRoutes = new ResponsesRouteRegistry()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -2144,33 +2147,6 @@ export class BuyerProxy {
     this._peerStatePersistTimer.unref?.()
   }
 
-  private _rememberConversationUpstreamRoute(
-    key: string,
-    route: PreferredRouteTarget & { peerId: string },
-    options: { allowOverwrite?: boolean } = {},
-  ): void {
-    const existing = this._conversationUpstreamRoutes.get(key)
-    let next: (PreferredRouteTarget & { peerId: string }) | 'ambiguous' = route
-    if (options.allowOverwrite === false && existing !== undefined) {
-      const sameRoute = existing !== 'ambiguous'
-        && existing.peerId === route.peerId
-        && existing.provider === route.provider
-        && existing.targetProtocol === route.targetProtocol
-      if (!sameRoute) next = 'ambiguous'
-    }
-    this._conversationUpstreamRoutes.delete(key)
-    this._conversationUpstreamRoutes.set(key, next)
-    if (this._conversationUpstreamRoutes.size > 2_000) {
-      const oldest = this._conversationUpstreamRoutes.keys().next().value
-      if (oldest !== undefined) this._conversationUpstreamRoutes.delete(oldest)
-    }
-  }
-
-  private _lookupUpstreamRoute(key: string): (PreferredRouteTarget & { peerId: string }) | null {
-    const entry = this._conversationUpstreamRoutes.get(key)
-    return entry && entry !== 'ambiguous' ? entry : null
-  }
-
   /**
    * Candidate selection and ranking for a model-only request. The real
    * routing path and `GET /_antseed/route-preview` both call this; the preview
@@ -2310,10 +2286,12 @@ export class BuyerProxy {
       }
       return { kind: 'allowed', policyRequest }
     }
+    const meetsContinuationRequirement = (plan: PeerProtocolRoutePlan): boolean =>
+      !requireNativeResponses || (plan.selection?.targetProtocol ?? requestProtocol) === 'openai-responses'
     const isOfferHardEligible = (peer: PeerInfo, plan: PeerProtocolRoutePlan, offer: NetworkServiceOffer): boolean => {
       const serviceId = plan.serviceId
       if (!serviceId) return false
-      if (requireNativeResponses && (plan.selection?.targetProtocol ?? requestProtocol) !== 'openai-responses') return false
+      if (!meetsContinuationRequirement(plan)) return false
       const excluded = excludedProvidersByPeer?.get(peer.peerId)
       if (excluded?.has(offer.provider.toLowerCase())) return false
       const checked = checkOffer(peer, plan, serviceId, offer)
@@ -2439,8 +2417,8 @@ export class BuyerProxy {
       if (excludedProvidersByPeer?.get(peer.peerId)?.has(offer.provider.toLowerCase())) continue
       const verdict: ModelRouteVerdict = { peer, serviceId, offer, eligible: false, rank: null, reasons: [] }
       verdicts.set(peer.peerId, verdict)
-      if (requireNativeResponses && (plan.selection?.targetProtocol ?? requestProtocol) !== 'openai-responses') {
-        verdict.reasons.push('Responses continuations require a native openai-responses route')
+      if (!meetsContinuationRequirement(plan)) {
+        verdict.reasons.push(NATIVE_RESPONSES_REQUIRED_REASON)
         continue
       }
       const checked = checkOffer(peer, plan, serviceId, offer)
@@ -5763,22 +5741,29 @@ export class BuyerProxy {
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(bodyFields)
       const buyerScope = serializedReq.headers[BUYER_IDENTITY_HEADER] ?? ''
-      const responseIdRouteKey = (id: string): string => `${buyerScope}\0resp-id:${id}`
-      const responseConvRouteKey = (id: string): string => `${buyerScope}\0resp-conv:${id}`
-      const explicitOwningRoute = hasStoredContinuation && !explicitProvider
-        ? (
-          (previousResponseId ? this._lookupUpstreamRoute(responseIdRouteKey(previousResponseId)) : null)
-          ?? (responsesConversationId ? this._lookupUpstreamRoute(responseConvRouteKey(responsesConversationId)) : null)
-        )
+      const affinityRoute = hasStoredContinuation && !explicitProvider
+        ? this._responsesRoutes.lookupAffinity(trackedConversationId, affinityKey)
         : null
-      const owningRoute = explicitOwningRoute ?? (
-        hasStoredContinuation && !explicitProvider
-          ? (
-            (trackedConversationId ? this._lookupUpstreamRoute(trackedConversationId) : null)
-            ?? (affinityKey ? this._lookupUpstreamRoute(affinityKey) : null)
-          )
-          : null
-      )
+      const exactLookup = hasStoredContinuation && !explicitProvider
+        ? this._responsesRoutes.lookupExact(
+          buyerScope,
+          { previousResponseId, conversationId: responsesConversationId },
+          { affinityRoute, preferredPeerId: preferredConversationPeerId },
+        )
+        : { status: 'none' as const }
+      if (exactLookup.status === 'ambiguous') {
+        log(`Request rejected: owning route for stored Responses continuation on ${requestedService} is ambiguous across multiple upstreams`)
+        return dispatchFailure(409, { 'content-type': 'application/json' }, JSON.stringify({
+          error: {
+            type: 'continuation_route_ambiguous',
+            code: 'continuation_route_ambiguous',
+            message: `The upstream route owning this Responses continuation for "${requestedService}" is ambiguous across multiple sellers or providers. Pin the seller or pass a session identifier to disambiguate.`,
+            param: previousResponseId ? 'previous_response_id' : 'conversation',
+          },
+        }))
+      }
+      const explicitOwningRoute = exactLookup.status === 'found' ? exactLookup.route : null
+      const owningRoute = explicitOwningRoute ?? affinityRoute
       const strictOwningRoute = explicitOwningRoute !== null
       const effectivePreferredPeerId = explicitOwningRoute?.peerId ?? preferredConversationPeerId ?? owningRoute?.peerId ?? null
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
@@ -5855,7 +5840,7 @@ export class BuyerProxy {
             },
           }))
         }
-        if (hasStoredContinuation && verdicts.length > 0 && verdicts.every((v) => v.reasons.includes('Responses continuations require a native openai-responses route'))) {
+        if (hasStoredContinuation && verdicts.length > 0 && verdicts.every((v) => v.reasons.includes(NATIVE_RESPONSES_REQUIRED_REASON))) {
           log(`Request rejected: stored Responses continuation on ${requestedService} requires a native openai-responses route`)
           return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
             error: {
@@ -6000,6 +5985,7 @@ export class BuyerProxy {
       const preferFreeCrossSeller = effectivePolicy?.preferFreePeers === true
         || this._routingPreferences?.preferFreePeers === true
       const policySort = effectivePolicy?.sort && effectivePolicy.sort !== 'balanced' ? effectivePolicy.sort : null
+      const hasRouteChain = Boolean(findModelRoute(effectivePolicy, requestedService))
       for (const [index, initialSelected] of candidates.entries()) {
         let selected = initialSelected
         if (unfunded && !servesUnfunded(selected)) {
@@ -6034,7 +6020,8 @@ export class BuyerProxy {
         // Sellers that asked this buyer to retry later are ordered last and
         // are no fallback to time this one against: it keeps the full timeout.
         const now = this._now()
-        const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
+        const laterCandidates = candidates.slice(index + 1)
+        const unmarkedAfter = laterCandidates.some((candidate) =>
           !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
         const attemptedProviders = new Set<string>([selected.offer.provider.toLowerCase()])
         let siblingFallbacksUsed = 0
@@ -6061,30 +6048,32 @@ export class BuyerProxy {
           if (attemptedProviders.has(providerKey)) return false
           if (unfunded && !servesUnfunded(sibling)) return false
           const retryNow = this._now()
-          if (this._isRateLimited(buyerIdentity, sibling.peerId, sibling.offer.provider, sibling.serviceId, retryNow)) {
+          const isReady = (candidate: (typeof candidates)[number]): boolean =>
+            !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, retryNow)
+          if (!isReady(sibling)) {
             return false
           }
-          const hasReadyFreeSellerAfter = preferFreeCrossSeller && candidates.slice(index + 1).some((candidate) => (
-            modelRouteTotalPrice(candidate) === 0
-            && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, retryNow)
-          ))
-          if (hasReadyFreeSellerAfter && modelRouteTotalPrice(sibling) !== 0) return false
+          const siblingPrice = modelRouteTotalPrice(sibling)
+          const siblingIsFree = siblingPrice === 0
+          const hasReadyFreeSellerAfter = preferFreeCrossSeller && !siblingIsFree
+            && laterCandidates.some((candidate) => modelRouteTotalPrice(candidate) === 0 && isReady(candidate))
+          if (hasReadyFreeSellerAfter) return false
           if (policySort === 'price') {
-            const siblingPrice = modelRouteTotalPrice(sibling)
-            const hasCheaperReadySellerAfter = candidates.slice(index + 1).some((candidate) => {
-              if (this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, retryNow)) {
-                return false
-              }
+            const hasCheaperReadySellerAfter = laterCandidates.some((candidate) => {
+              if (!isReady(candidate)) return false
               const nextPrice = modelRouteTotalPrice(candidate)
               return nextPrice !== null && (siblingPrice === null || nextPrice < siblingPrice)
             })
             if (hasCheaperReadySellerAfter) return false
           }
-          const hasReadyImageSellerAfter = preferToolResultImages && candidates.slice(index + 1).some((candidate) => (
-            candidate.supportsToolResultImages
-            && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, retryNow)
-          ))
-          if (hasReadyImageSellerAfter && !sibling.supportsToolResultImages) return false
+          const allowImageCrossSellerPreference = preferToolResultImages && !hasRouteChain && policySort === null
+          const hasReadyImageSellerAfter = allowImageCrossSellerPreference && !sibling.supportsToolResultImages
+            && laterCandidates.some((candidate) => (
+              candidate.supportsToolResultImages
+              && (!preferFreeCrossSeller || !siblingIsFree || modelRouteTotalPrice(candidate) === 0)
+              && isReady(candidate)
+            ))
+          if (hasReadyImageSellerAfter) return false
           attemptedProviders.add(providerKey)
           siblingFallbacksUsed += 1
           selected = sibling
@@ -6177,23 +6166,23 @@ export class BuyerProxy {
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
             if (answered) {
-              const recordedUpstreamRoute = {
+              const recordedUpstreamRoute: RecordedUpstreamRoute = {
                 peerId: selected.peer.peerId.toLowerCase(),
                 provider: selected.offer.provider.toLowerCase(),
                 targetProtocol: selected.targetProtocol,
               }
               if (isNativeResponsesRoute && capturedResponsesId) {
-                this._rememberConversationUpstreamRoute(responseIdRouteKey(capturedResponsesId), recordedUpstreamRoute, { allowOverwrite: false })
+                this._responsesRoutes.recordResponseId(buyerScope, capturedResponsesId, recordedUpstreamRoute)
               }
               if (trackedConversationId) {
                 this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
-                this._rememberConversationUpstreamRoute(trackedConversationId, recordedUpstreamRoute)
+                this._responsesRoutes.recordAffinity(trackedConversationId, recordedUpstreamRoute)
               }
               if (isNativeResponsesRoute && responsesConversationId) {
-                this._rememberConversationUpstreamRoute(responseConvRouteKey(responsesConversationId), recordedUpstreamRoute, { allowOverwrite: false })
+                this._responsesRoutes.recordConversationId(buyerScope, responsesConversationId, recordedUpstreamRoute)
               }
               if (affinityKey && affinityKey !== trackedConversationId) {
-                this._rememberConversationUpstreamRoute(affinityKey, recordedUpstreamRoute)
+                this._responsesRoutes.recordAffinity(affinityKey, recordedUpstreamRoute)
               }
             }
             return result
@@ -6269,6 +6258,55 @@ export class BuyerProxy {
     }
 
     const pinnedPeerId = explicitPeerId!
+    const pinnedBodyFields = requestProtocol === 'openai-responses'
+      ? (speechFields === undefined ? extractRequestBodyFields(serializedReq.headers, serializedReq.body) : speechFields)
+      : null
+    const {
+      previousResponseId: pinnedPreviousResponseId,
+      conversationId: pinnedResponsesConversationId,
+    } = extractResponsesContinuationIds(pinnedBodyFields)
+    const pinnedHasStoredContinuation = pinnedPreviousResponseId !== null || pinnedResponsesConversationId !== null
+    const pinnedBuyerScope = serializedReq.headers[BUYER_IDENTITY_HEADER] ?? ''
+    const pinnedAffinityKey = routingConversationKey ?? promptCacheKey(pinnedBodyFields)
+    const pinnedAffinityRoute = pinnedHasStoredContinuation && !explicitProvider
+      ? this._responsesRoutes.lookupAffinity(trackedConversationId, pinnedAffinityKey)
+      : null
+    const pinnedExactLookup = pinnedHasStoredContinuation && !explicitProvider
+      ? this._responsesRoutes.lookupExact(
+        pinnedBuyerScope,
+        { previousResponseId: pinnedPreviousResponseId, conversationId: pinnedResponsesConversationId },
+        { peerId: pinnedPeerId, affinityRoute: pinnedAffinityRoute },
+      )
+      : { status: 'none' as const }
+    if (pinnedExactLookup.status === 'ambiguous') {
+      log(`Request rejected: owning route for stored Responses continuation on pinned peer ${pinnedPeerId.slice(0, 12)}... is ambiguous across providers`)
+      return dispatchFailure(409, { 'content-type': 'application/json' }, JSON.stringify({
+        error: {
+          type: 'continuation_route_ambiguous',
+          code: 'continuation_route_ambiguous',
+          message: `The upstream route owning this Responses continuation for "${requestedService ?? 'unknown'}" is ambiguous across multiple providers on the pinned seller. Specify an explicit provider or session identifier to disambiguate.`,
+          param: pinnedPreviousResponseId ? 'previous_response_id' : 'conversation',
+        },
+      }))
+    }
+    const pinnedOwningRoute = pinnedExactLookup.status === 'found' ? pinnedExactLookup.route : null
+    const pinnedPreferredRoute = pinnedOwningRoute
+      ?? (pinnedAffinityRoute && pinnedAffinityRoute.peerId === pinnedPeerId && pinnedAffinityRoute.targetProtocol === 'openai-responses'
+        ? pinnedAffinityRoute
+        : null)
+    const pinnedStrictOwningRoute = pinnedOwningRoute !== null
+    const pinnedContinuationUnavailable = (): DispatchFailure => dispatchFailure(
+      502,
+      { 'content-type': 'application/json' },
+      JSON.stringify({
+        error: {
+          type: 'continuation_route_unavailable',
+          code: 'continuation_route_unavailable',
+          message: `The upstream route owning this Responses continuation for "${requestedService ?? 'unknown'}" is no longer available or allowed by policy on the pinned seller.`,
+          param: pinnedPreviousResponseId ? 'previous_response_id' : 'conversation',
+        },
+      }),
+    )
 
     // Narrow the candidate set to just the pinned peer (if we already know
     // about it) before running the per-peer protocol/service match. This
@@ -6282,12 +6320,19 @@ export class BuyerProxy {
     }
 
     const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
+    const pinnedRouteOptions = {
+      serviceFilterMode: 'lenient' as const,
+      voice: requestedVoice,
+      preferFreeRoutes: pinnedFreeOnly,
+      requiredParameters,
+      ...(pinnedPreferredRoute ? { preferredRoute: pinnedPreferredRoute, strictPreferredRoute: pinnedStrictOwningRoute } : {}),
+    }
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      pinnedRouteOptions,
     )
 
     let hasForcedRefresh = false
@@ -6355,6 +6400,10 @@ export class BuyerProxy {
     }
 
     if (routingPeers.length === 0) {
+      if (pinnedStrictOwningRoute) {
+        log(`Pinned peer ${pinnedPeerId.slice(0, 12)}... no longer advertises the owning route for stored Responses continuation`)
+        return pinnedContinuationUnavailable()
+      }
       const protocolLabel = requestProtocol ? `protocol=${requestProtocol}` : 'protocol=unknown'
       const providerLabel = explicitProvider ? `provider=${explicitProvider}` : 'provider=auto'
       const serviceLabel = requestedService ? `service=${requestedService}` : 'service=none'
@@ -6383,12 +6432,12 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
-        serviceFilterMode: 'lenient',
-        voice: requestedVoice,
-        preferFreeRoutes: pinnedFreeOnly,
-        requiredParameters,
-      })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, pinnedRouteOptions)
+    if (pinnedStrictOwningRoute && !selectedPlan) {
+      log(`Pinned peer ${pinnedPeerId.slice(0, 12)}... no longer has an eligible owning route for stored Responses continuation`)
+      return pinnedContinuationUnavailable()
+    }
+    if (selectedPlan) routingPlans.set(selectedPeer.peerId, selectedPlan)
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
@@ -6404,6 +6453,7 @@ export class BuyerProxy {
       }))
     }
     const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
+    const pinnedPolicyRequest = selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
     // A hard pin cannot escape the gateway's policy: an excluded seller is
     // refused rather than silently swapped for another. Only the gateway
     // policy and the buyer's hard limits judge a pin, never the buyer's
@@ -6421,13 +6471,13 @@ export class BuyerProxy {
       })
       const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
       if (freeOnly && selectedPlan) {
-        const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
         const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
         if (nativeBillingReason) reasons.push(nativeBillingReason)
       }
       addBuyerConfigReasons(reasons, policyExclusionReasons(this._buyerHardPolicy(), facts))
       if (reasons.length > 0) {
         log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... refused by routing policy: ${reasons.join('; ')}`)
+        if (pinnedStrictOwningRoute) return pinnedContinuationUnavailable()
         return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
           error: {
             type: 'permission_error',
@@ -6437,8 +6487,9 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+    if (!peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
+      if (pinnedStrictOwningRoute) return pinnedContinuationUnavailable()
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
         + 'Pick a different service in Discover or adjust your buyer pricing/reputation limits.',
@@ -6479,6 +6530,9 @@ export class BuyerProxy {
         trace.previousSkipped = trace.routeMode === 'router' ? 'router_choice' : 'pinned_elsewhere'
       }
     }
+    const isPinnedNativeResponsesRoute = requestProtocol === 'openai-responses'
+      && (selectedPlan?.selection?.targetProtocol ?? requestProtocol) === 'openai-responses'
+    let capturedPinnedResponsesId: string | null = null
     const result = await this._dispatchToPeer(
       res,
       pinnedRequest,
@@ -6490,16 +6544,41 @@ export class BuyerProxy {
       router,
       true,
       signal,
-      { routingConversationKey, teeBinding, freeOnly: isFreeOnlyPolicy(pinnedPolicy) },
+      {
+        routingConversationKey,
+        teeBinding,
+        freeOnly: isFreeOnlyPolicy(pinnedPolicy),
+        onResponsesId: isPinnedNativeResponsesRoute ? (id) => { capturedPinnedResponsesId = id } : undefined,
+      },
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     const interruption = result.done ? dispatchInterruption(result) : null
     if (trace && interruption) trace.interrupted = interruption
+    const pinnedAnswered = result.done && isDispatchAnswer(result, res.statusCode)
+    if (pinnedAnswered && selectedPlan) {
+      const recordedUpstreamRoute: RecordedUpstreamRoute = {
+        peerId: selectedPeer.peerId.toLowerCase(),
+        provider: selectedPlan.provider.toLowerCase(),
+        targetProtocol: selectedPlan.selection?.targetProtocol ?? requestProtocol,
+      }
+      if (isPinnedNativeResponsesRoute && capturedPinnedResponsesId) {
+        this._responsesRoutes.recordResponseId(pinnedBuyerScope, capturedPinnedResponsesId, recordedUpstreamRoute)
+      }
+      if (trackedConversationId) {
+        this._responsesRoutes.recordAffinity(trackedConversationId, recordedUpstreamRoute)
+      }
+      if (isPinnedNativeResponsesRoute && pinnedResponsesConversationId) {
+        this._responsesRoutes.recordConversationId(pinnedBuyerScope, pinnedResponsesConversationId, recordedUpstreamRoute)
+      }
+      if (pinnedAffinityKey && pinnedAffinityKey !== trackedConversationId) {
+        this._responsesRoutes.recordAffinity(pinnedAffinityKey, recordedUpstreamRoute)
+      }
+    }
     // A cancelled, broken, empty or failed answer still leaves the chat on its
     // pinned seller, but only a whole answer makes it the one that answered last.
     // A seller a routing service named is no pin of the user's: as for an
     // automatic pick, only a seller that answered becomes the chat's route.
-    if (result.done && trackedConversationId && pinnedServiceId && (source === 'direct' || isDispatchAnswer(result, res.statusCode))) {
+    if (result.done && trackedConversationId && pinnedServiceId && (source === 'direct' || pinnedAnswered)) {
       this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${pinnedServiceId}`, conversationPinAtRouting, result)
     }
     // A pinned peer is never retried against another peer; the caller reports

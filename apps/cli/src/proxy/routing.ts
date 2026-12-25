@@ -667,11 +667,16 @@ function collectCompatibleProtocolPlans(
   requestProtocol: ServiceApiProtocol,
   requestedService: string,
   includeFailing: boolean,
-  voice: unknown,
-  requiredParameters: readonly string[],
-  preferToolResultImages: boolean,
-  preferredRoute?: PreferredRouteTarget | null,
+  options: Pick<RoutePlanOptions, 'voice' | 'requiredParameters' | 'preferredRoute'> & {
+    includeImagePreservingAlternative?: boolean
+  } = {},
 ): Array<OfferPreferenceCandidate<CompatiblePlan>> {
+  const {
+    voice,
+    requiredParameters = [],
+    preferredRoute,
+    includeImagePreservingAlternative = false,
+  } = options
   const compatible: Array<OfferPreferenceCandidate<CompatiblePlan>> = []
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
@@ -716,7 +721,7 @@ function collectCompatibleProtocolPlans(
       // image-preserving translated target so Chat Completions' default fallback
       // order does not hide Responses before the image preference runs.
       if (
-        preferToolResultImages
+        includeImagePreservingAlternative
         && selection.requiresTransform
         && announcesImageInput(offer.capabilities?.inputs)
         && !protocolCarriesToolResultImages(selection.targetProtocol)
@@ -767,10 +772,12 @@ function selectAdvertisedServiceByProtocol(
     requestProtocol,
     requestedService,
     includeFailing,
-    options.voice,
-    options.requiredParameters ?? [],
-    options.preferToolResultImages === true && !options.toolResultImagesRequireNative,
-    options.preferredRoute,
+    {
+      voice: options.voice,
+      requiredParameters: options.requiredParameters,
+      preferredRoute: options.preferredRoute,
+      includeImagePreservingAlternative: options.preferToolResultImages === true && !options.toolResultImagesRequireNative,
+    },
   )
   const { pool } = applyOfferPreferences(
     basePool,
@@ -832,9 +839,7 @@ export function peerHasEligibleCachedInputOffer(
       requestProtocol,
       requestedService,
       includeFailing,
-      voice,
-      requiredParameters,
-      false,
+      { voice, requiredParameters },
     )
     if (basePool.length === 0) continue
     return basePool.some((candidate) => (
@@ -926,6 +931,8 @@ export function resolvePeerRoutePlan(
     )
     if (hasAdvertisedCanonicalOffer) return null
   }
+
+  if (options.strictPreferredRoute) return null
 
   return selectProviderByProtocol(
     candidates,

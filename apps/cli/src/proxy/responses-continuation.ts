@@ -1,7 +1,159 @@
 import { parseJsonObject } from '@antseed/api-adapter'
 import { asJsonObject } from '@antseed/provider-core'
+import type { ServiceApiProtocol } from './service-api-adapter.js'
 
 const MAX_SSE_ID_SCAN_BYTES = 65_536
+const DEFAULT_ROUTE_REGISTRY_MAX_ENTRIES = 2_000
+const MAX_ROUTES_PER_EXACT_ID = 16
+
+/** Recorded upstream route `(peerId, provider, targetProtocol)` for stored OpenAI Responses continuations. */
+export interface RecordedUpstreamRoute {
+  peerId: string
+  provider: string
+  targetProtocol: ServiceApiProtocol | null
+}
+
+/** Result of looking up an exact Responses continuation ID (`previous_response_id` or `conversation`). */
+export type ExactRouteLookupResult =
+  | { status: 'found'; route: RecordedUpstreamRoute }
+  | { status: 'ambiguous'; routes: readonly RecordedUpstreamRoute[] }
+  | { status: 'none' }
+
+function sameUpstreamRoute(a: RecordedUpstreamRoute, b: RecordedUpstreamRoute): boolean {
+  return a.peerId === b.peerId && a.provider === b.provider && a.targetProtocol === b.targetProtocol
+}
+
+function lruSet<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+  map.delete(key)
+  map.set(key, value)
+  if (map.size > maxEntries) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+}
+
+/**
+ * Bounded LRU registry tracking which upstream route owns each OpenAI Responses
+ * response/conversation ID (scoped per buyer identity) alongside soft session
+ * affinity entries.
+ *
+ * Exact ID entries never silently overwrite ownership on cross-route collisions:
+ * conflicting routes are preserved so callers can disambiguate via an explicit
+ * seller pin, conversation ID, or session affinity, and fail closed otherwise.
+ */
+export class ResponsesRouteRegistry {
+  private readonly _exact = new Map<string, RecordedUpstreamRoute[]>()
+  private readonly _affinity = new Map<string, RecordedUpstreamRoute>()
+  private readonly _maxEntries: number
+
+  constructor(maxEntries = DEFAULT_ROUTE_REGISTRY_MAX_ENTRIES) {
+    this._maxEntries = maxEntries
+  }
+
+  private _responseIdKey(buyerScope: string, id: string): string {
+    return `${buyerScope}\0resp-id:${id}`
+  }
+
+  private _conversationIdKey(buyerScope: string, id: string): string {
+    return `${buyerScope}\0resp-conv:${id}`
+  }
+
+  private _recordExactKey(key: string, route: RecordedUpstreamRoute): void {
+    const existing = this._exact.get(key)
+    let next: RecordedUpstreamRoute[]
+    if (!existing) {
+      next = [route]
+    } else if (existing.some((candidate) => sameUpstreamRoute(candidate, route))) {
+      next = existing
+    } else {
+      next = existing.length < MAX_ROUTES_PER_EXACT_ID ? [...existing, route] : existing
+    }
+    lruSet(this._exact, key, next, this._maxEntries)
+  }
+
+  recordResponseId(buyerScope: string, responseId: string, route: RecordedUpstreamRoute): void {
+    this._recordExactKey(this._responseIdKey(buyerScope, responseId), route)
+  }
+
+  recordConversationId(buyerScope: string, conversationId: string, route: RecordedUpstreamRoute): void {
+    this._recordExactKey(this._conversationIdKey(buyerScope, conversationId), route)
+  }
+
+  recordAffinity(key: string, route: RecordedUpstreamRoute): void {
+    lruSet(this._affinity, key, route, this._maxEntries)
+  }
+
+  lookupAffinity(trackedConversationId: string | null, affinityKey: string | null): RecordedUpstreamRoute | null {
+    if (trackedConversationId) {
+      const tracked = this._affinity.get(trackedConversationId)
+      if (tracked) return tracked
+    }
+    if (affinityKey) {
+      const affinity = this._affinity.get(affinityKey)
+      if (affinity) return affinity
+    }
+    return null
+  }
+
+  lookupExact(
+    buyerScope: string,
+    ids: { previousResponseId?: string | null; conversationId?: string | null },
+    options: {
+      peerId?: string | null
+      affinityRoute?: RecordedUpstreamRoute | null
+      preferredPeerId?: string | null
+    } = {},
+  ): ExactRouteLookupResult {
+    const responseRoutes = ids.previousResponseId
+      ? this._exact.get(this._responseIdKey(buyerScope, ids.previousResponseId))
+      : undefined
+    const conversationRoutes = ids.conversationId
+      ? this._exact.get(this._conversationIdKey(buyerScope, ids.conversationId))
+      : undefined
+
+    let candidates = responseRoutes ?? conversationRoutes
+    if (!candidates || candidates.length === 0) return { status: 'none' }
+
+    // If `previous_response_id` collided across routes, intersect with any
+    // recorded `conversation` owners when both IDs are present.
+    if (responseRoutes && responseRoutes.length > 1 && conversationRoutes && conversationRoutes.length > 0) {
+      const narrowed = responseRoutes.filter((route) =>
+        conversationRoutes.some((convRoute) => sameUpstreamRoute(route, convRoute)),
+      )
+      if (narrowed.length > 0) candidates = narrowed
+    }
+
+    if (options.peerId) {
+      const onPeer = candidates.filter((route) => route.peerId === options.peerId)
+      if (onPeer.length === 0) return { status: 'none' }
+      if (onPeer.length === 1) return { status: 'found', route: onPeer[0]! }
+      if (options.affinityRoute) {
+        const exactMatch = onPeer.find((route) => sameUpstreamRoute(route, options.affinityRoute!))
+        if (exactMatch) return { status: 'found', route: exactMatch }
+      }
+      return { status: 'ambiguous', routes: onPeer }
+    }
+
+    if (candidates.length === 1) {
+      return { status: 'found', route: candidates[0]! }
+    }
+
+    // Disambiguate colliding upstream IDs using independent session affinity
+    // only when affinity points to one of the routes that actually issued the ID.
+    if (options.affinityRoute) {
+      const exactMatch = candidates.find((route) => sameUpstreamRoute(route, options.affinityRoute!))
+      if (exactMatch) return { status: 'found', route: exactMatch }
+      const peerMatches = candidates.filter((route) => route.peerId === options.affinityRoute!.peerId)
+      if (peerMatches.length === 1) return { status: 'found', route: peerMatches[0]! }
+    }
+    if (options.preferredPeerId) {
+      const peerMatches = candidates.filter((route) => route.peerId === options.preferredPeerId)
+      if (peerMatches.length === 1) return { status: 'found', route: peerMatches[0]! }
+    }
+
+    return { status: 'ambiguous', routes: candidates }
+  }
+}
 
 function extractPreviousResponseId(fields: Record<string, unknown> | null): string | null {
   if (!fields) return null
@@ -33,7 +185,7 @@ export function extractResponsesContinuationIds(fields: Record<string, unknown> 
 export function extractResponsesReplyId(body: Uint8Array): string | null {
   if (body.length === 0) return null
   const parsed = parseJsonObject(body)
-  if (!parsed || parsed['error'] !== undefined) return null
+  if (!parsed || parsed['error'] != null) return null
   const id = parsed['id']
   return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null
 }
