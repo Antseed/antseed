@@ -74,7 +74,7 @@ The CLI also reads `.env.local` and `.env` from the current directory, and the f
 | `ANTSEED_BUYER_DISABLE_METADATA_V2_SERVICES` | buyer | `true` turns off per-service attribution in signed request metadata |
 | `ANTSEED_SUPERVISED` | buyer | `1` declares that a supervisor (systemd, Docker, launchd, pm2) restarts the process, so the buyer accepts restart requests. The server installer sets it |
 | `ANTSEED_GATEWAY_PUBLIC_URL` | gateway, tunnel | Origin the console is reached at, for example `https://gateway.example.com`. Same as `gateway start --public-url`; needed for passkeys and single sign-on off this machine |
-| `ANTSEED_X402_FACILITATOR_URL` | gateway | Turns on x402 top-ups of key wallets: a facilitator URL, `cdp` or `payai`. Same as `--x402-facilitator` |
+| `ANTSEED_X402_FACILITATOR_URL` | gateway | How x402 top-ups of key wallets settle: `network` (default), `cdp`, `payai`, a facilitator URL, or `off`. Same as `--x402-facilitator` |
 | `ANTSEED_X402_FACILITATOR_AUTHORIZATION` | gateway | Static authorization token for a facilitator that needs one |
 | `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET` | gateway | Coinbase CDP credentials, required with the `cdp` facilitator |
 | `ANTSEED_OIDC_ISSUER`, `ANTSEED_OIDC_CLIENT_ID`, `ANTSEED_OIDC_CLIENT_SECRET` | gateway | Single sign-on (OpenID Connect) for the console. Needs an `https://` public URL. See [Sign-in](/docs/gateway/sign-in) |

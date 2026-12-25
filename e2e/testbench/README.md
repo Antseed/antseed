@@ -265,6 +265,10 @@ export const topology = {
 //   seller: { freeTier: { maxRequestsPerAddress: 2, maxRequestsPerIp, windowMs: 3600000, stakeTiers: [{ minPower: 1000, multiplier: 3 }], stakersOnly } }
 //   service: providers.<name>.services.<model>.freeTier, the same keys: that service's own program (on a priced service, a free allowance)
 
+// Deposit-sweep relaying (cli mode only; every other seller runs with the relayer off):
+//   seller: { relaySweeps: true }   (the seller relays buyers' deposit sweeps, funded ones included, for the relay's fee; its RPC link
+//   answers Base's usual 0.001 gwei tip instead of Anvil's 1 gwei, at which it would price every sweep as a loss)
+
 // Buyer peer refresh (optional): how often the buyer rediscovers sellers, 1000 to 3600000 ms (default 60000; the CLI's own default is 5 minutes).
 //   buyer: { peerRefreshIntervalMs: 1800000 }   (a long interval keeps an announcement the buyer holds from changing under a scenario)
 
@@ -310,6 +314,7 @@ Shipped scenarios:
 
 - `chat-basic`: catalog, a non-streaming and a streaming chat, receipts, then exact on-chain settlement with zero reserves after close.
 - `desktop-chat`: launches the built attach-only desktop under Playwright, sends a chat from the UI, checks the testbench reply, the upstream request, the signed channel and exact settlement, and saves screenshots plus `desktop-main.log` in the report.
+- `gateway-x402-topup` (cli mode, local chain): a real `antseed gateway start --no-buyer` on the testbench buyer. An agent wallet pays a key's x402 top-up, and a seller settles it on-chain (the payer's transfer, then the deposit sweep) with no facilitator: the agent pays exactly the amount, the key's credits grow by it less the relay fee, the seller earns the fee, the key's hot wallet ends empty, an over-limit top-up is refused before anything moves, and a replayed payment credits nothing.
 - `payment-flow`: the CI payment flow and more (default chain: local). Deposit, reserve locked on-chain, three paid chats on one channel with cumulative SpendingAuth, buyer disconnect, seller settles and closes on its own, exact settled amount, fee split and reserve release, buyer reconnects on a fresh channel, cooperative close, exact totals across both channels.
 - `mainnet-smoke`: case 3 on the real network (needs `--chain mainnet --real-funds`). Live discovery, one paid desktop chat, spend within the cap, consistent on-chain reserve.
 - `routing-smoke`: two sellers with different mock latency; the buyer sees only testbench sellers, pinned and auto-routed chats stay inside the testbench, and per-seller settlement is exact.

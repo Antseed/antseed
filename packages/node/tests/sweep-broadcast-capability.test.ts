@@ -3,9 +3,12 @@ import { AntseedNode } from '../src/node.js';
 import { ConnectionState } from '../src/types/connection.js';
 import {
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
+  CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1,
   type SweepRequestPayload,
+  type TransferRequestPayload,
 } from '../src/types/protocol.js';
 import { toPeerId } from '../src/types/peer.js';
+import { builtinPeerCapabilities, withOptionalPeerCapabilities } from '../src/discovery/announcer.js';
 
 function makePayload(): SweepRequestPayload {
   return {
@@ -253,5 +256,71 @@ describe('AntseedNode sequential sweep dispatch', () => {
     const result = await node.dispatchSweepRequest(payload, { perPeerTimeoutMs: 200 });
     expect(result).toEqual({ offered: 0, accepted: false });
     expect(offers).toHaveLength(0);
+  });
+});
+
+describe('AntseedNode transfer dispatch', () => {
+  const transfer: TransferRequestPayload = {
+    version: 1,
+    evmChainId: 31337,
+    token: '0x' + '22'.repeat(20),
+    from: '0x' + '33'.repeat(20),
+    to: '0x' + '11'.repeat(20),
+    value: '5000000',
+    validAfter: 0,
+    validBefore: 2_000_000_000,
+    nonce: '0x' + '44'.repeat(32),
+    signature: '0x' + '55'.repeat(65),
+  };
+
+  function makeTransferNode(peers: Array<{ peerId: string; capabilities: string[]; behavior: 'confirmed' | 'rejected' | 'throws' }>) {
+    const node = new AntseedNode({ role: 'buyer' });
+    const offers: string[] = [];
+    const internals = node as unknown as Omit<NodeInternals, '_getOrCreateSweepMux'> & {
+      _getOrCreateSweepMux: (peerId: string) => { sendTransferRequest: (payload: TransferRequestPayload) => void };
+    };
+    internals._connectionManager = { getConnection: () => ({ state: ConnectionState.Open }) };
+    internals._muxes = new Map(peers.map((p) => [p.peerId, {}]));
+    internals._peerCapabilities = new Map(peers.map((p) => [p.peerId, new Set(p.capabilities)]));
+    internals._getOrCreateSweepMux = (peerId) => ({
+      sendTransferRequest: (payload) => {
+        const behavior = peers.find((p) => p.peerId === peerId)!.behavior;
+        if (behavior === 'throws') throw new Error('channel closed');
+        offers.push(peerId);
+        setTimeout(() => node.emit('sweep:receipt', { peerId, payload: { version: 1, authNonce: payload.nonce, status: behavior } }), 0);
+      },
+    });
+    return { node, offers };
+  }
+
+  it('a relaying seller advertises relayed transfers too, when the list has room; a non-relaying one does not', () => {
+    expect(withOptionalPeerCapabilities(builtinPeerCapabilities(true), true)).toEqual(expect.arrayContaining([CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1, CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1]));
+    expect(withOptionalPeerCapabilities(builtinPeerCapabilities(false), false)).not.toContain(CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1);
+  });
+
+  it('offers a transfer only to peers that relay transfers', async () => {
+    const sweepsOnly = toPeerId('a'.repeat(40));
+    const transfers = toPeerId('c'.repeat(40));
+    const { node, offers } = makeTransferNode([
+      { peerId: sweepsOnly, capabilities: [CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1], behavior: 'confirmed' },
+      { peerId: transfers, capabilities: [CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1, CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1], behavior: 'confirmed' },
+    ]);
+    expect(await node.dispatchTransferRequest(transfer, { perPeerTimeoutMs: 50 })).toEqual({ offered: 1, accepted: true, attempted: 1 });
+    expect(offers).toEqual([transfers]);
+  });
+
+  it('counts a relayer whose send threw as attempted: the request may have left', async () => {
+    const a = toPeerId('a'.repeat(40));
+    const { node } = makeTransferNode([{ peerId: a, capabilities: [CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1], behavior: 'throws' }]);
+    expect(await node.dispatchTransferRequest(transfer, { perPeerTimeoutMs: 50 })).toEqual({ offered: 0, accepted: false, attempted: 1 });
+  });
+
+  it('attempts nothing with no relayer, or a payment about to expire', async () => {
+    const a = toPeerId('a'.repeat(40));
+    const none = makeTransferNode([{ peerId: a, capabilities: [CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1], behavior: 'confirmed' }]);
+    expect(await none.node.dispatchTransferRequest(transfer, { perPeerTimeoutMs: 50 })).toEqual({ offered: 0, accepted: false, attempted: 0 });
+    const expiring = makeTransferNode([{ peerId: a, capabilities: [CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1], behavior: 'confirmed' }]);
+    const soon = { ...transfer, validBefore: Math.floor(Date.now() / 1000) + 5 };
+    expect(await expiring.node.dispatchTransferRequest(soon, { perPeerTimeoutMs: 50 })).toEqual({ offered: 0, accepted: false, attempted: 0 });
   });
 });

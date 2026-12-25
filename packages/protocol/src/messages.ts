@@ -43,6 +43,7 @@ export enum MessageType {
   // Deposit sweep protocol (0xA0-0xAF)
   SweepRequest = 0xA0,
   SweepReceipt = 0xA1,
+  TransferRequest = 0xA2,
 
   Disconnect = 0xF0,
   Error = 0xFF,
@@ -52,6 +53,8 @@ import type { UnitBillingUsageReportV1 } from "./billing.js";
 
 export const CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 = 'verification.response-auth.v1' as const;
 export const CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1 = 'payments.relays-sweeps.v1' as const;
+/** Relayer also submits third parties' signed USDC transfers to a buyer (see {@link TransferRequestPayload}). */
+export const CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1 = 'payments.relays-transfers.v1' as const;
 /** Seller honours buyer-initiated cooperative channel close (0x59 / 0x5A). */
 export const CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1 = 'payments.cooperative-close.v1' as const;
 /**
@@ -69,6 +72,11 @@ export const CONNECTION_CAPABILITY_WEBRTC_V1 = 'transport.webrtc.v1' as const;
 export function peerRelaysSweeps(peer: { capabilities?: string[]; metadata?: { capabilities?: string[] } }): boolean {
   return peer.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1) === true
     || peer.metadata?.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1) === true;
+}
+
+export function peerRelaysTransfers(peer: { capabilities?: string[]; metadata?: { capabilities?: string[] } }): boolean {
+  return peer.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1) === true
+    || peer.metadata?.capabilities?.includes(CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1) === true;
 }
 
 export function peerSupportsCooperativeClose(
@@ -443,6 +451,36 @@ export interface SweepReceiptPayload {
   status: SweepReceiptStatus;
   txHash?: string;
   reason?: string;
+}
+
+/**
+ * Buyer asks a relayer to submit a third party's signed USDC
+ * `transferWithAuthorization` (EIP-3009) into the buyer's wallet: an x402
+ * top-up of a gateway key. The signature fixes payer, recipient and amount,
+ * so whoever submits it can only move that USDC into that wallet. The relayer
+ * pays the gas and earns nothing for this transaction; the deposit sweep that
+ * follows (an ordinary {@link SweepRequestPayload}) pays the usual fee. Only
+ * relayers advertising {@link CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1} are
+ * offered one. Progress comes back as a {@link SweepReceiptPayload} whose
+ * `authNonce` is this `nonce`; the buyer's source of truth is the chain.
+ */
+export interface TransferRequestPayload {
+  version: 1;
+  evmChainId: number;
+  /** The USDC contract the payer signed for. Relayers submit only to their own chain's USDC. */
+  token: string;
+  /** Payer. */
+  from: string;
+  /** The buyer's wallet. */
+  to: string;
+  /** USDC base units (uint256 decimal string). */
+  value: string;
+  validAfter: number;
+  validBefore: number;
+  /** The payer's EIP-3009 authorization nonce (bytes32 hex). Also the correlation key. */
+  nonce: string;
+  /** The payer's signature: 65-byte ECDSA, or bytes its contract approves (ERC-1271). */
+  signature: string;
 }
 
 // ─── Bilateral Verification Messages ───────────────────────────

@@ -1,4 +1,4 @@
-import type { SweepRequestPayload, SweepReceiptPayload, SweepReceiptStatus } from '../types/protocol.js';
+import type { SweepRequestPayload, SweepReceiptPayload, SweepReceiptStatus, TransferRequestPayload } from '../types/protocol.js';
 import { parseJsonObject, requireStringField, requireFiniteNumberField } from '../utils/json-codec.js';
 
 const encoder = new TextEncoder();
@@ -10,6 +10,10 @@ const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
 const SIGNATURE_RE = /^0x[0-9a-fA-F]{130}$/; // 65-byte r||s||v
 const UINT256_DECIMAL_RE = /^[0-9]{1,78}$/;
+/** The longest payer signature a transfer request carries, in bytes (a smart account's ERC-1271 bytes). */
+export const MAX_TRANSFER_SIGNATURE_BYTES = 2048;
+/** A payer signature: 65-byte ECDSA, or whatever the payer's contract approves (ERC-1271), which can be shorter. */
+const TRANSFER_SIGNATURE_RE = new RegExp(`^0x(?:[0-9a-fA-F]{2}){1,${MAX_TRANSFER_SIGNATURE_BYTES}}$`);
 
 const RECEIPT_STATUSES: readonly SweepReceiptStatus[] = ['submitted', 'confirmed', 'rejected'];
 
@@ -31,6 +35,10 @@ function requirePatternField(obj: Record<string, unknown>, field: string, re: Re
 // --- Encoders ---
 
 export function encodeSweepRequest(payload: SweepRequestPayload): Uint8Array {
+  return encoder.encode(JSON.stringify(payload));
+}
+
+export function encodeTransferRequest(payload: TransferRequestPayload): Uint8Array {
   return encoder.encode(JSON.stringify(payload));
 }
 
@@ -60,6 +68,34 @@ export function decodeSweepRequest(data: Uint8Array): SweepRequestPayload {
     validBefore,
     nonce: requirePatternField(obj, 'nonce', BYTES32_RE, 'bytes32'),
     sig3009: requirePatternField(obj, 'sig3009', SIGNATURE_RE, 'signature'),
+  };
+}
+
+/** Validity window of an EIP-3009 authorization: non-negative safe integers, closing after it opens. */
+function requireWindow(obj: Record<string, unknown>): { validAfter: number; validBefore: number } {
+  const validAfter = requireFiniteNumberField(obj, 'validAfter');
+  const validBefore = requireFiniteNumberField(obj, 'validBefore');
+  if (!Number.isSafeInteger(validAfter) || !Number.isSafeInteger(validBefore) || validAfter < 0 || validBefore <= validAfter) {
+    throw new Error('Transfer payload validity window out of range');
+  }
+  return { validAfter, validBefore };
+}
+
+export function decodeTransferRequest(data: Uint8Array): TransferRequestPayload {
+  const obj = parseSweepJson(data);
+  if (obj.version !== 1) {
+    throw new Error('Unsupported transfer request version');
+  }
+  return {
+    version: 1,
+    evmChainId: requireFiniteNumberField(obj, 'evmChainId'),
+    token: requirePatternField(obj, 'token', ADDRESS_RE, 'address'),
+    from: requirePatternField(obj, 'from', ADDRESS_RE, 'address'),
+    to: requirePatternField(obj, 'to', ADDRESS_RE, 'address'),
+    value: requirePatternField(obj, 'value', UINT256_DECIMAL_RE, 'uint256 decimal string'),
+    ...requireWindow(obj),
+    nonce: requirePatternField(obj, 'nonce', BYTES32_RE, 'bytes32'),
+    signature: requirePatternField(obj, 'signature', TRANSFER_SIGNATURE_RE, 'signature'),
   };
 }
 

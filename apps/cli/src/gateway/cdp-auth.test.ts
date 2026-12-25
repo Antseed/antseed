@@ -71,13 +71,20 @@ test('the facilitator client signs each call for its own endpoint', async () => 
   }
 })
 
-test('facilitator presets resolve, and CDP requires its API key', () => {
-  const saved = { id: process.env['CDP_API_KEY_ID'], secret: process.env['CDP_API_KEY_SECRET'] }
+test('top-ups settle through the network by default; facilitator presets resolve and CDP requires its API key', () => {
+  const saved = { id: process.env['CDP_API_KEY_ID'], secret: process.env['CDP_API_KEY_SECRET'], url: process.env['ANTSEED_X402_FACILITATOR_URL'] }
   try {
-    assert.equal(topupConfig({ x402Facilitator: 'payai' })?.facilitatorUrl, 'https://facilitator.payai.network')
-    assert.equal(topupConfig({}), undefined)
+    delete process.env['ANTSEED_X402_FACILITATOR_URL']
     delete process.env['CDP_API_KEY_ID']
     delete process.env['CDP_API_KEY_SECRET']
+    assert.equal(topupConfig({ x402Facilitator: 'payai' })?.facilitatorUrl, 'https://facilitator.payai.network')
+    // No facilitator: the Antseed network settles, with the bounds still applied.
+    assert.deepEqual(topupConfig({}), {})
+    assert.deepEqual(topupConfig({ x402Facilitator: 'network', topupMaxUsd: '50' }), { maxUsd: '50' })
+    assert.equal(topupConfig({ x402Facilitator: 'off' }), undefined)
+    process.env['ANTSEED_X402_FACILITATOR_URL'] = 'OFF'
+    assert.equal(topupConfig({}), undefined)
+    delete process.env['ANTSEED_X402_FACILITATOR_URL']
     assert.throws(() => topupConfig({ x402Facilitator: 'cdp' }), /CDP_API_KEY_ID/)
     process.env['CDP_API_KEY_ID'] = 'id'
     process.env['CDP_API_KEY_SECRET'] = 'secret'
@@ -85,7 +92,9 @@ test('facilitator presets resolve, and CDP requires its API key', () => {
     assert.equal(cdp?.facilitatorUrl, 'https://api.cdp.coinbase.com/platform/v2/x402')
     assert.deepEqual(cdp?.cdp, { keyId: 'id', keySecret: 'secret' })
     assert.equal(cdp?.minUsd, '3')
+    assert.deepEqual(topupConfig({}), {}, 'a CDP API key alone does not pick a facilitator')
   } finally {
+    if (saved.url === undefined) delete process.env['ANTSEED_X402_FACILITATOR_URL']; else process.env['ANTSEED_X402_FACILITATOR_URL'] = saved.url
     if (saved.id === undefined) delete process.env['CDP_API_KEY_ID']; else process.env['CDP_API_KEY_ID'] = saved.id
     if (saved.secret === undefined) delete process.env['CDP_API_KEY_SECRET']; else process.env['CDP_API_KEY_SECRET'] = saved.secret
   }

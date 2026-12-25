@@ -90,7 +90,8 @@ Exposure (pick at most one; default is 127.0.0.1 only, reach it over SSH):
 Options:
   --port <n>                   Gateway port (default: 8379).
   --key-label <name>           Label of the first API key (default: admin).
-  --x402-facilitator <value>   Accept x402 key top-ups: cdp, payai or a facilitator URL.
+  --x402-facilitator <value>   How x402 key top-ups settle: network (default, no account),
+                               cdp, payai, a facilitator URL, or off.
                                cdp needs CDP_API_KEY_ID and CDP_API_KEY_SECRET in the environment.
 
 Console sign-in with your own identity provider (optional; needs an https URL):

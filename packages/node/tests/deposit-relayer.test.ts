@@ -3,7 +3,7 @@ import { Wallet } from 'ethers';
 import { DepositRelayer } from '../src/payments/deposit-relayer.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { makeUsdcDomain, buildReceiveAuthorization } from '../src/payments/evm/signatures.js';
-import type { SweepRequestPayload } from '../src/types/protocol.js';
+import type { SweepRequestPayload, TransferRequestPayload } from '../src/types/protocol.js';
 import type { SweepMux } from '../src/p2p/sweep-mux.js';
 import type { SweepProfitEstimate } from '../src/payments/evm/deposit-relay-client.js';
 import type { PeerId } from '../src/types/peer.js';
@@ -278,5 +278,110 @@ describe('DepositRelayer', () => {
 
     // A different peer is unaffected.
     expect(await relayer.handleSweepRequest('peer-buyer-2' as PeerId, await makeValidPayload(), makeMux())).toBe('submitted');
+  });
+
+  describe('relayed transfers', () => {
+    const PAYER = '0x' + '33'.repeat(20);
+    const TRANSFER_TX = '0x' + '66'.repeat(32);
+
+    function makeTransferPayload(overrides?: Partial<TransferRequestPayload>): TransferRequestPayload {
+      const now = Math.floor(Date.now() / 1000);
+      return {
+        version: 1,
+        evmChainId: CHAIN_ID,
+        token: USDC,
+        from: PAYER,
+        to: buyer.address,
+        value: '5000000',
+        validAfter: now - 5,
+        validBefore: now + 300,
+        nonce: '0x' + '44'.repeat(32),
+        signature: '0x' + '55'.repeat(65),
+        ...overrides,
+      };
+    }
+
+    function makeTransferRelayer() {
+      const made = makeRelayer();
+      const estimateTransferSpy = vi.spyOn(made.relayer.usdcClient, 'estimateTransfer').mockResolvedValue(60_000n);
+      const transferSpy = vi.spyOn(made.relayer.usdcClient, 'transfer').mockResolvedValue(TRANSFER_TX);
+      const gasSpy = vi.spyOn(made.relayer.client, 'estimateGasAgainstFee').mockResolvedValue(makeEstimate({ gasEstimate: 60_000n }));
+      return { ...made, estimateTransferSpy, transferSpy, gasSpy };
+    }
+
+    it('submits the payer\'s transfer exactly as signed, and reports it', async () => {
+      const { relayer, transferSpy, gasSpy, sweepSpy } = makeTransferRelayer();
+      const mux = makeMux();
+      const payload = makeTransferPayload();
+
+      expect(await relayer.handleTransferRequest(PEER, payload, mux)).toBe('submitted');
+      expect(mux.sendSweepReceipt.mock.calls.map((c) => c[0])).toEqual([
+        { version: 1, authNonce: payload.nonce, status: 'submitted' },
+        { version: 1, authNonce: payload.nonce, status: 'confirmed', txHash: TRANSFER_TX },
+      ]);
+      expect(transferSpy.mock.calls[0][1]).toEqual({
+        from: PAYER,
+        to: buyer.address,
+        value: 5_000_000n,
+        validAfter: BigInt(payload.validAfter),
+        validBefore: BigInt(payload.validBefore),
+        nonce: payload.nonce,
+        signature: payload.signature,
+      });
+      // Priced on the transfer's own gas, against one relay fee; no sweep is sent.
+      expect(gasSpy.mock.calls[0][1]).toBe(60_000n);
+      expect(sweepSpy).not.toHaveBeenCalled();
+    });
+
+    it('drops a transfer for another chain or token without answering', async () => {
+      const { relayer, transferSpy } = makeTransferRelayer();
+      for (const overrides of [{ evmChainId: 1 }, { token: '0x' + '99'.repeat(20) }]) {
+        const mux = makeMux();
+        expect(await relayer.handleTransferRequest(PEER, makeTransferPayload(overrides), mux)).toBe('dropped');
+        expect(mux.sendSweepReceipt).not.toHaveBeenCalled();
+      }
+      expect(transferSpy).not.toHaveBeenCalled();
+    });
+
+    it('refuses a window that is closed or expiring, a transfer USDC would refuse, and one it cannot pay for', async () => {
+      const now = Math.floor(Date.now() / 1000);
+      const cases: Array<[Partial<TransferRequestPayload>, (r: ReturnType<typeof makeTransferRelayer>) => void]> = [
+        [{ validBefore: now + 10 }, () => {}],
+        [{ validAfter: now + 60, validBefore: now + 300 }, () => {}],
+        [{}, (r) => r.estimateTransferSpy.mockRejectedValue(new Error('FiatTokenV2: invalid signature'))],
+        [{}, (r) => r.gasSpy.mockResolvedValue(makeEstimate({ profitUsdc: -1n }))],
+        [{}, (r) => r.gasSpy.mockResolvedValue(makeEstimate({ balanceWei: 0n }))],
+      ];
+      for (const [overrides, setup] of cases) {
+        const made = makeTransferRelayer();
+        setup(made);
+        const mux = makeMux();
+        expect(await made.relayer.handleTransferRequest(PEER, makeTransferPayload(overrides), mux)).toBe('rejected');
+        expect(mux.sendSweepReceipt.mock.calls.map((c) => c[0].status)).toEqual(['rejected']);
+        expect(made.transferSpy).not.toHaveBeenCalled();
+      }
+    });
+
+    it('takes the same payment once, and again after a refusal', async () => {
+      const { relayer, transferSpy, estimateTransferSpy } = makeTransferRelayer();
+      estimateTransferSpy.mockRejectedValueOnce(new Error('rpc down'));
+      expect(await relayer.handleTransferRequest(PEER, makeTransferPayload(), makeMux())).toBe('rejected');
+      expect(await relayer.handleTransferRequest(PEER, makeTransferPayload(), makeMux())).toBe('submitted');
+      expect(await relayer.handleTransferRequest(PEER, makeTransferPayload(), makeMux())).toBe('dropped');
+      expect(transferSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports a transfer that failed after it was accepted, and tells its operator', async () => {
+      const onFailure = vi.fn();
+      const made = makeRelayer({ onFailure });
+      vi.spyOn(made.relayer.usdcClient, 'estimateTransfer').mockResolvedValue(60_000n);
+      vi.spyOn(made.relayer.client, 'estimateGasAgainstFee').mockResolvedValue(makeEstimate());
+      vi.spyOn(made.relayer.usdcClient, 'transfer').mockRejectedValue(new Error('replacement underpriced'));
+      const mux = makeMux();
+
+      expect(await made.relayer.handleTransferRequest(PEER, makeTransferPayload(), mux)).toBe('rejected');
+      expect(mux.sendSweepReceipt.mock.calls.map((c) => c[0].status)).toEqual(['submitted', 'rejected']);
+      expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ buyer: buyer.address, reason: 'submission-failed' }));
+    });
   });
 });

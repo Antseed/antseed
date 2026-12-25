@@ -1,16 +1,19 @@
 import type {JSX} from 'react';
 import {Tally} from '../../../../components';
 import {useModelCount, useNetworkTotals} from '../../../../lib/antscan';
-import {formatFigure, type Figure} from '../data';
+import {formatFigure, formatUsd, type Figure} from '../data';
 import styles from './NetworkFigures.module.css';
 
-/** Lifetime buyers, tokens served (paid and free) and the registered sellers, live from Antscan's totals, and the models on sale now,
- *  live from AntSeedStats' small total, which spares the first screen the heavy market read. */
+/** What buyers saved against OpenRouter's prices (lifetime buyers while Antscan has no such figure), tokens served (paid and free)
+ *  and the registered sellers, live from Antscan's totals, and the models on sale now, live from AntSeedStats' small total, which
+ *  spares the first screen the heavy market read. */
 function useFigures(): Figure[] {
   const totals = useNetworkTotals();
   const models = useModelCount();
   return [
-    {label: 'Active users', value: formatFigure(totals.users)},
+    totals.savedUsd === null
+      ? {label: 'Active users', value: formatFigure(totals.users)}
+      : {label: 'Saved vs OpenRouter', value: formatUsd(totals.savedUsd)},
     {label: 'Tokens consumed', value: formatFigure(totals.tokens)},
     {label: 'Models', value: formatFigure(models)},
     {label: 'Providers', value: formatFigure(totals.providers)},
