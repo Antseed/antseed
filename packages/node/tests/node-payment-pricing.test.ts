@@ -1625,6 +1625,42 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(reportUsageRequest).toHaveBeenCalledOnce();
   });
 
+  it('skips free-usage reporting for a whole 200 SSE body that only carries an error', async () => {
+    const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      body: new TextEncoder().encode('event: error\ndata: {"error":{"message":"upstream down"}}\n\n'),
+    }));
+    const { sentFrames, reportUsageRequest, send } = setupFreeUsageRequest(provider);
+    await send('req-buffered-error', '/v1/chat/completions', { model: 'local-test', stream: true });
+
+    expect(provider.handleRequest).toHaveBeenCalledOnce();
+    expect(sentFrames.length).toBeGreaterThan(0);
+    expect(reportUsageRequest).not.toHaveBeenCalled();
+  });
+
+  it('still counts a free image stream that delivered an image before it failed', async () => {
+    const provider = makeProvider(0, 0, {
+      name: 'free-image',
+      services: ['image'],
+      serviceApiProtocols: { image: ['openai-images'] },
+      serviceUnitBillingModels: { image: { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } },
+    });
+    const event = (body: Record<string, unknown>) => `event: ${String(body.type)}\ndata: ${JSON.stringify(body)}\n\n`;
+    provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+      callbacks.onResponseChunk({ requestId: request.requestId, data: new TextEncoder().encode(event({ type: 'image_generation.completed', b64_json: 'aW1hZ2U=' })), done: false });
+      throw new Error('upstream reset');
+    });
+    const { reportUsageRequest, send } = setupFreeUsageRequest(provider);
+    await send('req-image-partial', '/v1/images/generations', { model: 'image', prompt: 'A tree', n: 2, stream: true });
+
+    expect(provider.handleRequestStream).toHaveBeenCalledOnce();
+    expect(reportUsageRequest).toHaveBeenCalledOnce();
+  });
+
   it('reports a delivered free unit-billed request even though it carries no tokens', async () => {
     const provider = makeProvider(0, 0, {
       name: 'free-speech',

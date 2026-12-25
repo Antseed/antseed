@@ -17,6 +17,11 @@ export class StreamOutcome {
   firstTokenAt: number | null = null;
   /** The stream reported an error after it started (an upstream error event, or the relay's own when the upstream dropped). */
   failed = false;
+  /**
+   * Output reached the buyer before any error: a generated token, or a finished image or a piece of
+   * audio from a media stream. Unlike `firstTokenAt`, it is not a timing for model health.
+   */
+  delivered = false;
   private readonly _decoder = new TextDecoder();
   private readonly _lineScanner = new SseLineScanner();
   private _partial = '';
@@ -161,8 +166,9 @@ export class StreamOutcome {
     }
     this._parsedAnyLine = true;
     if (isStreamError(event)) this._lineFailed = true;
-    else if (!hasFirstToken && carriesGeneratedOutput(event)) {
-      this._lineFirstTokenAt = now;
+    else {
+      if (!hasFirstToken && carriesGeneratedOutput(event)) this._lineFirstTokenAt = now;
+      if (!this.failed && !this._lineFailed && carriesDeliveredOutput(event)) this.delivered = true;
     }
     return true;
   }
@@ -179,7 +185,10 @@ export class StreamOutcome {
       const event = this._dataOverflowed ? null : this._parseEvent(this._data, this.firstTokenAt !== null);
       if (event) {
         if (isStreamError(event)) this.failed = true;
-        else if (this.firstTokenAt === null && carriesGeneratedOutput(event)) this.firstTokenAt = this._lastDataLineNow;
+        else {
+          if (this.firstTokenAt === null && carriesGeneratedOutput(event)) this.firstTokenAt = this._lastDataLineNow;
+          if (!this.failed && carriesDeliveredOutput(event)) this.delivered = true;
+        }
       } else if (this._linesStandAlone()) {
         if (this._lineFailed) this.failed = true;
         if (this.firstTokenAt === null && this._lineFirstTokenAt !== null) this.firstTokenAt = this._lineFirstTokenAt;
@@ -202,7 +211,7 @@ export class StreamOutcome {
     const payload = raw.trim();
     if (payload === '' || payload === '[DONE]' || !payload.startsWith('{')) return null;
     // Once the first token is in, only an error is worth parsing for.
-    if (hasFirstToken && !payload.includes('"error"') && !payload.includes('response.failed')) return null;
+    if (hasFirstToken && this.delivered && !payload.includes('"error"') && !payload.includes('response.failed')) return null;
     return parseJsonObject(payload);
   }
 }
@@ -231,4 +240,14 @@ function carriesGeneratedOutput(event: Record<string, unknown>): boolean {
   }
   // OpenAI Responses: output text, reasoning or function arguments deltas.
   return event.type.startsWith('response.') && event.type.endsWith('.delta') && nonEmpty(event.delta);
+}
+
+/** Generated output, or a finished image or a piece of audio from an image or speech stream. */
+function carriesDeliveredOutput(event: Record<string, unknown>): boolean {
+  if (carriesGeneratedOutput(event)) return true;
+  if (typeof event.type !== 'string') return false;
+  // OpenAI images: `image_generation.completed` / `image_edit.completed` carry the final image.
+  if (event.type.endsWith('.completed') && (nonEmpty(event.b64_json) || nonEmpty(event.url))) return true;
+  // OpenAI speech: audio arrives in `speech.audio.delta` events.
+  return event.type.endsWith('.audio.delta') && nonEmpty(event.audio);
 }

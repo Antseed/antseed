@@ -1468,12 +1468,9 @@ export class SellerRequestHandler {
               billingUsage: billingUsageReport ?? undefined,
             }, buyerPeerId, 'post-response');
           }
-        } else if (
-          isFreeTierRequest
-          && statusCode < 400
-          // A stream starts with 200, so one that errored before its first output failed too.
-          && !((failureMessage !== null || streamOutcome.failed) && streamOutcome.firstTokenAt === null)
-        ) {
+        } else if (isFreeTierRequest && statusCode < 400 && !this._freeAnswerFailedBeforeOutput(
+          failureMessage !== null, streamOutcome, streamedResponseStarted ? null : responseForAuth, billingUsageReport,
+        )) {
           // A failed free request served nothing, and asking for its usage auth would make the
           // seller open and record its channel on-chain. Any answered request still counts, even
           // with zero tokens: a stream without usage, a unit-billed answer or a video create.
@@ -2290,6 +2287,28 @@ export class SellerRequestHandler {
       return 'The request carries a payment for another channel than the one it is billed on';
     }
     return this._deps.sellerPaymentManager!.admitWorkerPayment(buyerPeerId, channelId, carried.pay, paymentMux);
+  }
+
+  /**
+   * Whether a free answer that kept a 2xx status still failed before it delivered anything: the
+   * provider threw, or its stream (chunked, or a whole SSE body) reported an error, before any
+   * generated output or billed unit reached the buyer.
+   */
+  private _freeAnswerFailedBeforeOutput(
+    threw: boolean,
+    streamOutcome: StreamOutcome,
+    bufferedResponse: SerializedHttpResponse | null,
+    billingUsage: UnitBillingUsageReportV1 | null,
+  ): boolean {
+    if (billingUsage && Object.values(billingUsage.units).some((count) => Number(count) > 0)) return false;
+    if (bufferedResponse && contentTypeOf(bufferedResponse.headers).includes('text/event-stream')) {
+      // A whole SSE body never passed the chunk observer, so read it here.
+      const buffered = new StreamOutcome();
+      buffered.observe(bufferedResponse.body ?? new Uint8Array(0));
+      buffered.finish();
+      return buffered.failed && !buffered.delivered;
+    }
+    return (threw || streamOutcome.failed) && !streamOutcome.delivered;
   }
 
   private _sendNeedAuthBestEffort(
