@@ -44,6 +44,15 @@ export interface TopupSettler {
   settle(payment: PaymentPayload, requirements: PaymentRequirements, key: TopupKey): Promise<TopupAnswer>
 }
 
+/**
+ * A paid top-up's ledger reference: one per payment, so it is booked once. EIP-3009 nonces are per
+ * payer, so two payers may choose the same one; the payer is part of it. (Top-ups a facilitator
+ * settled before this left the payer out; a facilitator never settles the same payment twice.)
+ */
+export function topupLedgerRef(network: string, payer: string, nonce: string): string {
+  return `x402:${network}:${payer.toLowerCase()}:${nonce.toLowerCase()}`
+}
+
 /** The ledger credit of a paid top-up: `externalRef` makes it count once. */
 function topupCredit(paid: PaidAnswer, externalRef: string): LedgerEntryInput {
   return {
@@ -88,8 +97,7 @@ export function facilitatorSettler(
         return { kind: 'failed', errorReason: 'unexpected_settle_error' }
       }
       try {
-        // The reference top-ups settled by a facilitator have always used, so none is booked twice.
-        store.recordLedgerEntry(topupCredit(paid, `x402:${requirements.network}:${payment.payload.authorization.nonce.toLowerCase()}`))
+        store.recordLedgerEntry(topupCredit(paid, topupLedgerRef(requirements.network, payment.payload.authorization.from, payment.payload.authorization.nonce)))
       } catch (error) {
         // The USDC has already moved; a failed bookkeeping write must not turn the payment into an error.
         log(`gateway top-up settled but NOT recorded in the ledger: key=${key.id} amount=${formatUsdc(paid.amountUsdc)} tx=${paid.transaction}: ${errorMessage(error)}`)
@@ -98,6 +106,8 @@ export function facilitatorSettler(
     },
   }
 }
+
+const HEX_BYTES = /^0x(?:[0-9a-fA-F]{2})*$/
 
 /** Blocks before the head a payment is searched from, for an RPC whose head is a little behind another's. */
 const FROM_BLOCK_MARGIN = 5
@@ -126,6 +136,8 @@ export interface TransferTopupBody {
 
 export interface NetworkSettlementOptions {
   store: GatewayStore
+  /** The x402 network the chain reader reads, `eip155:<chainId>`. */
+  network: string
   chain: TopupChain
   buyerPort: number
   secret: string
@@ -171,6 +183,8 @@ export class NetworkTopupSettlement implements TopupSettler {
 
   async recall(payment: PaymentPayload, requirements: PaymentRequirements): Promise<TopupAnswer | null> {
     const { authorization, signature } = payment.payload
+    // A signature that is not bytes was never recorded: the gateway's own checks refuse it.
+    if (!HEX_BYTES.test(signature)) return null
     const record = this._o.store.getTopupPayment(requirements.network, authorization.from, authorization.nonce)
     if (!record) return null
     // The same payment is the same signature, for the same wallet and amount. Anything else under
@@ -236,13 +250,14 @@ export class NetworkTopupSettlement implements TopupSettler {
 
   /**
    * Settle every pending payment the chain has decided; run on a timer, so a payment is booked even
-   * if its payer never asks again. Never overlaps itself.
+   * if its payer never asks again, and whatever settles new top-ups now. Never overlaps itself.
    */
   async resolvePending(): Promise<void> {
     if (this._resolving) return
     this._resolving = true
     try {
-      for (const record of this._o.store.pendingTopupPayments()) await this._resolve(record)
+      // Only this chain's: a payment made on another (the gateway's chain was changed since) waits for it.
+      for (const record of this._o.store.pendingTopupPayments(this._o.network)) await this._resolve(record)
     } finally {
       this._resolving = false
     }
@@ -285,7 +300,7 @@ export class NetworkTopupSettlement implements TopupSettler {
         this._o.store.settleTopupPayment(record, {
           status: 'paid',
           transactionHash: outcome.transaction,
-          credit: topupCredit(paid, `x402:${record.network}:${record.payer.toLowerCase()}:${record.nonce.toLowerCase()}`),
+          credit: topupCredit(paid, topupLedgerRef(record.network, record.payer, record.nonce)),
         }, at)
         this._o.log(`gateway top-up: key=${record.keyId} identity=${record.buyerIdentity} amount=${formatUsdc(record.amountUsdc)} tx=${outcome.transaction}`)
       } catch (error) {

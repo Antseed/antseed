@@ -410,14 +410,20 @@ export class DepositWatcher {
   async relayTransfer(transfer: TransferTopup): Promise<TransferTopupResult> {
     const { depositsClient, relayClient, address, dispatchTransfer } = this._deps
     if (!dispatchTransfer) return { refused: 'no-relayer' }
+    // Holds are let go only once their transfer has landed, and before the balances are read, so the
+    // wallet balance read next already holds what they held. A hold let go after that (by another
+    // top-up) still counts here: it is kept in this copy.
+    await this._forgetLandedTransfers()
+    const held = new Map(this._transfersInFlight)
     const [usdcBalance, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
       depositsClient.getUSDCBalance(address),
       depositsClient.getBuyerBalance(address),
       depositsClient.getBuyerCreditLimit(address),
       relayClient.fee(),
       this._readMinFirstDeposit(),
-      this._forgetLandedTransfers(),
     ])
+    // Top-ups held since the copy count too.
+    for (const [key, hold] of this._transfersInFlight) held.set(key, hold)
     // The sweep that follows applies the same floor to every sweep (see _sweepOnce).
     const minimum = minFirstDeposit + fee
     if (transfer.value < minimum) return { refused: 'below-minimum', minBaseUnits: minimum }
@@ -426,7 +432,7 @@ export class DepositWatcher {
     const credited = deposits.available + deposits.reserved
     const headroom = creditLimit > credited ? creditLimit - credited : 0n
     let incoming = usdcBalance
-    for (const held of this._transfersInFlight.values()) incoming += held.value
+    for (const hold of held.values()) incoming += hold.value
     const room = headroom + fee > incoming ? headroom + fee - incoming : 0n
     if (transfer.value > room) return { refused: 'credit-limit', maxBaseUnits: room }
 

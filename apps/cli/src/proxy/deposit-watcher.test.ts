@@ -504,3 +504,42 @@ test('two top-ups at once cannot both claim the same room; a landed one stops ho
   assert.deepEqual(await watcher.relayTransfer(second), { refused: 'credit-limit', maxBaseUnits: 4_050_000n })
   assert.deepEqual(await watcher.relayTransfer({ ...second, value: 4_000_000n }), { attempted: 1, accepted: true })
 })
+
+test('a top-up whose balance was read before an earlier one landed still counts that one, even once another top-up lets it go', async (t) => {
+  // $10 of headroom; the first top-up ($6) is on its way.
+  const chain: FakeChain = { walletBalance: 0n, depositsAvailable: 90_000_000n, depositsReserved: 0n, creditLimit: 100_000_000n, authorizationUsed: false }
+  const landed = new Set<string>()
+  let stalled: { balance: bigint; release: () => void } | null = null
+  const reader = makeDepositsReader(chain)
+  const { watcher, cleanup } = await makeWatcher(chain, {
+    dispatchTransfer: async () => ({ offered: 1, accepted: true, attempted: 1 }),
+    relayClient: { ...makeRelayReader(chain), isAuthorizationUsed: async (_usdc, _from, nonce) => landed.has(nonce) },
+    depositsClient: {
+      ...reader,
+      getUSDCBalance: async () => {
+        const balance = chain.walletBalance
+        if (!stalled) return balance
+        // This read was taken now; its answer arrives later.
+        await new Promise<void>((resolve) => { stalled!.release = resolve })
+        return balance
+      },
+    },
+  })
+  t.after(async () => { watcher.stop(); await cleanup() })
+  const first = { ...transferTopup(6_000_000n), nonce: '0x' + 'b1'.repeat(32) }
+  assert.deepEqual(await watcher.relayTransfer(first), { attempted: 1, accepted: true })
+
+  // A second top-up reads the wallet before the first lands...
+  stalled = { balance: 0n, release: () => {} }
+  const second = watcher.relayTransfer({ ...transferTopup(6_000_000n), nonce: '0x' + 'b2'.repeat(32) })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const pending = stalled
+  stalled = null
+  // ...then the first lands, and a third top-up lets its hold go.
+  landed.add(first.nonce)
+  chain.walletBalance = 6_000_000n
+  assert.deepEqual(await watcher.relayTransfer({ ...transferTopup(6_000_000n), nonce: '0x' + 'b3'.repeat(32) }), { refused: 'credit-limit', maxBaseUnits: 4_050_000n })
+  pending.release()
+  // The second's stale balance does not hold the first, so its copy of the holds must.
+  assert.deepEqual(await second, { refused: 'credit-limit', maxBaseUnits: 4_050_000n })
+})

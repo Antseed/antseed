@@ -120,8 +120,10 @@ export function builtinPeerCapabilities(relaysSweeps: boolean): string[] {
  */
 export function withOptionalPeerCapabilities(capabilities: string[], relaysSweeps: boolean): string[] {
   const optional = relaysSweeps ? [CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1] : [];
+  // Compared as the metadata validator compares them, so a configured spelling of the same one is no duplicate.
+  const present = new Set(capabilities.map((capability) => capability.trim().toLowerCase()));
   for (const capability of optional) {
-    if (capabilities.length < MAX_PEER_CAPABILITIES && !capabilities.includes(capability)) capabilities.push(capability);
+    if (capabilities.length < MAX_PEER_CAPABILITIES && !present.has(capability)) capabilities.push(capability);
   }
   return capabilities;
 }
