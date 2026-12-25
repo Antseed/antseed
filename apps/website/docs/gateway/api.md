@@ -278,7 +278,7 @@ A key holder can also paste their key on the console's sign-in page for a read-o
 
 ## Top up a key with x402
 
-Key holders can fund their own key with an [x402](https://github.com/coinbase/x402) payment in USDC on Base. The payment lands in the key's wallet, and a deposit into that wallet's credits follows it, so the credits can usually be spent within seconds. Top-ups add funds; they do not change the key's limits.
+Key holders can fund their own key with an [x402](https://github.com/coinbase/x402) payment in USDC on Base. The payment lands in the key's wallet, and the running buyer deposits it into that wallet's credits, usually within a minute. Top-ups add funds; they do not change the key's limits.
 
 An admin allows top-ups per key; keys without them return `403 topup_not_allowed`. A key paid from the `default` wallet can be allowed too: its top-ups fund that wallet, which every key on it spends from. `GET /v1/key` reports `topup_enabled`.
 
@@ -290,15 +290,15 @@ The flow is standard x402 v2, so x402 clients such as Coinbase AgentKit or an ag
 4. The gateway checks the payment and has it settled on-chain.
 5. The answer is `200` with a `PAYMENT-RESPONSE` header naming the transaction that moved the USDC. The top-up shows as `topped_up_usd` in `GET /v1/key`.
 
-A `200` confirms the payment, not yet spendable credits: the deposit into the credits is a second transaction, which usually follows within seconds and, if it fails, is retried until it lands. Before paid requests that need the new funds, check `balance.available_usd` in `GET /v1/key`.
+A `200` confirms the payment, not yet spendable credits: the deposit into the credits is a second transaction, which usually follows within a minute and, if it fails, is retried until it lands. Before paid requests that need the new funds, check `balance.available_usd` in `GET /v1/key`.
 
-The answer comes once the outcome is final, which can take until the payment expires (a few minutes at most): `200` once the payment is on-chain, or `402` when it was refused or expired unused, with nothing charged.
+A payment the network has not landed within about 45 seconds answers `202` with `"status": "pending"` and a `Retry-After` header. Send the same `PAYMENT-SIGNATURE` again for the result: `200` once the payment is on-chain, or `402` once it can no longer land (used another way, or expired unused). The same payment is charged at most once and always credits the key it was first sent for, and the gateway records it when it lands even if nobody asks again.
 
 ### How top-ups settle
 
-By default the Antseed network settles them, with no facilitator and no account on the gateway host. The gateway hands the signed payment to its buyer, which offers it to a connected seller together with a deposit of the same amount. The seller submits the payment, then the deposit, and keeps the deposit relay's fixed fee (0.05 USDC), which pays the gas of both. Only sellers on a release that relays funded deposits take these; until the buyer reaches one, a top-up answers `402` with `settlement_unavailable` and nothing is charged.
+By default the Antseed network settles them, with no facilitator and no account on the gateway host. The gateway records the signed payment, then hands it to its buyer, which offers it to a connected seller. The seller submits the payment into the key's wallet, and the buyer deposits it into the credits like any deposit, for the deposit relay's fixed fee (0.05 USDC). The gateway decides the answer from the chain alone, never from what a seller reports. Only sellers on a release that relays transfers take these; until the buyer reaches one, a top-up answers `402` with `settlement_unavailable` and nothing is charged.
 
-A wallet's credits are capped by its credit limit, which grows as the wallet is used. A top-up that would pass it is refused before anything moves, and the `402` says the most the wallet takes now (`credit_limit_exceeded`). A payment sent again after it settled answers `200` with the same transaction and is counted once. One whose authorization was used without paying this key's wallet (cancelled, say) is refused with `payment_already_used`. A payment must stay valid for at least 90 seconds after it reaches the gateway (`validBefore`), so a seller has time to land it, and at most a minute longer than the 402's `maxTimeoutSeconds` (300), which x402 clients sign for; others are refused before anything moves.
+A wallet's credits are capped by its credit limit, which grows as the wallet is used. A top-up that would pass it is refused before anything moves, and the `402` says the most the wallet takes now (`credit_limit_exceeded`). A payment sent again after it settled answers `200` with the same transaction and is counted once. One whose authorization was already used (cancelled, say) is refused with `payment_already_used`, and one that did not land is refused with `settlement_failed`. A new payment must stay valid for at least 60 seconds after it reaches the gateway (`validBefore`), so a seller has time to land it, and at most a minute longer than the 402's `maxTimeoutSeconds` (300), which x402 clients sign for; others are refused before anything moves.
 
 To settle through an x402 facilitator instead, pick one on the gateway host. The facilitator sends the payment to the key's wallet, and the running buyer moves it into the credits, usually within a minute:
 

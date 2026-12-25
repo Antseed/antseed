@@ -237,6 +237,60 @@ export interface AuditInput {
  */
 export type LedgerEntryKind = 'spend' | 'credit'
 
+/** An x402 top-up handed to the network's relayers (see `topup-settlement.ts`). */
+export interface TopupPaymentRecord {
+  network: string
+  /** Lowercase. */
+  payer: string
+  /** Lowercase bytes32 hex. */
+  nonce: string
+  keyId: string
+  buyerIdentity: string
+  payTo: string
+  amountUsdc: number
+  validBefore: number
+  /** A block no later than the one the payment was handed on at. */
+  fromBlock: number
+  status: 'pending' | 'paid' | 'not_paid'
+  transactionHash: string | null
+  createdAt: number
+  settledAt: number | null
+}
+
+interface TopupPaymentRow {
+  network: string
+  payer: string
+  nonce: string
+  key_id: string
+  buyer_identity: string
+  pay_to: string
+  amount_usdc: number
+  valid_before: number
+  from_block: number
+  status: TopupPaymentRecord['status']
+  transaction_hash: string | null
+  created_at: number
+  settled_at: number | null
+}
+
+function toTopupPayment(row: TopupPaymentRow): TopupPaymentRecord {
+  return {
+    network: row.network,
+    payer: row.payer,
+    nonce: row.nonce,
+    keyId: row.key_id,
+    buyerIdentity: row.buyer_identity,
+    payTo: row.pay_to,
+    amountUsdc: row.amount_usdc,
+    validBefore: row.valid_before,
+    fromBlock: row.from_block,
+    status: row.status,
+    transactionHash: row.transaction_hash,
+    createdAt: row.created_at,
+    settledAt: row.settled_at,
+  }
+}
+
 export interface LedgerEntryInput {
   kind: LedgerEntryKind
   keyId: string
@@ -2018,6 +2072,58 @@ export class GatewayStore {
     if (isTimeGrouping(groupBy)) list.sort((a, b) => String(a.group).localeCompare(String(b.group)))
     else list.sort(bySize)
     return { totals, groups: capUserGroups(groupBy, list) }
+  }
+
+  // ── x402 top-ups handed to relayers ─────────────────────────────────────
+
+  /**
+   * Record a payment as pending before it is handed on; false when one with the same network, payer
+   * and nonce is already recorded (that record, and the key in it, stays).
+   */
+  insertTopupPayment(record: Omit<TopupPaymentRecord, 'status' | 'transactionHash' | 'settledAt'>): boolean {
+    const result = this._stmt(`
+      INSERT OR IGNORE INTO topup_payments
+        (network, payer, nonce, key_id, buyer_identity, pay_to, amount_usdc, valid_before, from_block, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+    `).run(
+      record.network, record.payer.toLowerCase(), record.nonce.toLowerCase(), record.keyId, record.buyerIdentity,
+      record.payTo, record.amountUsdc, record.validBefore, record.fromBlock, record.createdAt,
+    )
+    return result.changes > 0
+  }
+
+  getTopupPayment(network: string, payer: string, nonce: string): TopupPaymentRecord | null {
+    const row = this._stmt('SELECT * FROM topup_payments WHERE network = ? AND payer = ? AND nonce = ?')
+      .get(network, payer.toLowerCase(), nonce.toLowerCase()) as TopupPaymentRow | undefined
+    return row ? toTopupPayment(row) : null
+  }
+
+  /** Pending payments, oldest first. */
+  pendingTopupPayments(limit = 100): TopupPaymentRecord[] {
+    return (this._stmt("SELECT * FROM topup_payments WHERE status = 'pending' ORDER BY created_at LIMIT ?")
+      .all(limit) as TopupPaymentRow[]).map(toTopupPayment)
+  }
+
+  /** Settle a pending payment; a settled one never changes again. False when it was not pending. */
+  settleTopupPayment(
+    record: Pick<TopupPaymentRecord, 'network' | 'payer' | 'nonce'>,
+    outcome: { status: 'paid'; transactionHash: string } | { status: 'not_paid' },
+    at = this._now(),
+  ): boolean {
+    const result = this._stmt(`
+      UPDATE topup_payments SET status = ?, transaction_hash = ?, settled_at = ?
+      WHERE network = ? AND payer = ? AND nonce = ? AND status = 'pending'
+    `).run(
+      outcome.status, outcome.status === 'paid' ? outcome.transactionHash : null, at,
+      record.network, record.payer.toLowerCase(), record.nonce.toLowerCase(),
+    )
+    return result.changes > 0
+  }
+
+  /** Forget a pending payment that was never handed on, so the same payment can be sent again. */
+  deleteUnsentTopupPayment(record: Pick<TopupPaymentRecord, 'network' | 'payer' | 'nonce'>): void {
+    this._stmt("DELETE FROM topup_payments WHERE network = ? AND payer = ? AND nonce = ? AND status = 'pending'")
+      .run(record.network, record.payer.toLowerCase(), record.nonce.toLowerCase())
   }
 
   // ── Ledger ──────────────────────────────────────────────────────────────

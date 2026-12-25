@@ -13,7 +13,7 @@ import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metad
 import { toPeerId } from '../src/types/peer.js';
 import {
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
-  CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1,
+  CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1,
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
@@ -160,20 +160,20 @@ describe('PeerAnnouncer capabilities', () => {
       CONNECTION_CAPABILITY_SIGNED_SDP_V1,
       CONNECTION_CAPABILITY_TCP_ENC_V1,
       CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
-      CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1,
+      CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1,
     ]);
   });
 });
 
 describe('PeerAnnouncer capability limit', () => {
-  it('still publishes a relaying seller whose capabilities already fill the list, leaving funded sweeps out', async () => {
+  it('still publishes a relaying seller whose capabilities already fill the list, leaving relayed transfers out', async () => {
     const extras = Array.from({ length: 11 }, (_, i) => `x-cap-${i}.v1`);
     const announcer = new PeerAnnouncer({ ...makeBaseConfig(), relaysSweeps: true, capabilities: extras });
     await announcer.announce();
     const capabilities = announcer.getLatestMetadata()?.capabilities;
     expect(capabilities).toHaveLength(16);
     expect(capabilities).toContain(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1);
-    expect(capabilities).not.toContain(CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1);
+    expect(capabilities).not.toContain(CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1);
   });
 });
 

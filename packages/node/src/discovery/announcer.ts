@@ -29,7 +29,7 @@ import type { ChannelsClient } from "../payments/evm/channels-client.js";
 import type { DHTHealthMonitor } from "./dht-health.js";
 import {
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
-  CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1,
+  CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1,
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
@@ -115,11 +115,11 @@ export function builtinPeerCapabilities(relaysSweeps: boolean): string[] {
 
 /**
  * Built-in capabilities announced only when the list has room for them, after every other one, so
- * adding one never pushes a seller's metadata past {@link MAX_PEER_CAPABILITIES}: funded sweeps, for
- * a seller that relays sweeps.
+ * adding one never pushes a seller's metadata past {@link MAX_PEER_CAPABILITIES}: relayed transfers
+ * (x402 top-ups), for a seller that relays sweeps.
  */
 export function withOptionalPeerCapabilities(capabilities: string[], relaysSweeps: boolean): string[] {
-  const optional = relaysSweeps ? [CONNECTION_CAPABILITY_RELAYS_FUNDED_SWEEPS_V1] : [];
+  const optional = relaysSweeps ? [CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1] : [];
   for (const capability of optional) {
     if (capabilities.length < MAX_PEER_CAPABILITIES && !capabilities.includes(capability)) capabilities.push(capability);
   }

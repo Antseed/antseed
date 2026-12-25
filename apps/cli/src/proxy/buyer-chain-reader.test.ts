@@ -86,7 +86,6 @@ test('relay constants (fee, USDC domain) are read once', async () => {
     verifyUsdcDomain: async () => { domains++; return true },
     getSweepConfirmation: async () => null,
     isAuthorizationUsed: async () => false,
-    findFundingTransfer: async () => null,
   }
   const cached = constantRelayReads(relay)
   const domain = { name: 'USD Coin', version: '2', chainId: 8453, verifyingContract: USDC }

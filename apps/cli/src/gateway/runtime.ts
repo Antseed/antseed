@@ -14,9 +14,9 @@ import { SpendFeedPoller } from './spend-feed.js'
 import { GatewayStore, gatewayDir } from './store.js'
 import { StreamResumeStore } from './stream-resume.js'
 import { join } from 'node:path'
-import { DEFAULT_MAX_TIMEOUT_SECONDS, X402Facilitator, erc1271SignatureCheck, type X402Asset } from './x402.js'
-import { facilitatorSettler, networkSettler } from './topup-settlement.js'
-import { FUNDED_TOPUP_MIN_VALIDITY_SECS } from '../proxy/deposit-watcher.js'
+import { X402Facilitator, erc1271SignatureCheck, type X402Asset } from './x402.js'
+import { facilitatorSettler, NetworkTopupSettlement } from './topup-settlement.js'
+import { usdcTopupChain } from './topup-chain.js'
 import { GatewayTelemetry } from '../telemetry/gateway.js'
 import { createAlertTransport } from './alerts/channels.js'
 import { GatewayAlerts } from './alerts/engine.js'
@@ -27,6 +27,8 @@ import { cdpAuthorization, type CdpCredentials } from './cdp-auth.js'
 // AntseedDeposits takes at least 1 USDC on a first deposit, after the sweep fee.
 const DEFAULT_TOPUP_MIN_USD = '2'
 const DEFAULT_TOPUP_MAX_USD = '500'
+/** How often pending network top-ups are read from the chain (see NetworkTopupSettlement.resolvePending). */
+const TOPUP_RESOLVE_INTERVAL_MS = 30_000
 
 export interface GatewayTopupConfig {
   /**
@@ -188,16 +190,23 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     onLog: options.onLog,
   })
   const chain = paymentChain(config)
+  const log = (message: string): void => options.onLog?.(message)
+  const networkSettlement = options.topup && !options.topup.facilitatorUrl
+    ? new NetworkTopupSettlement({
+      store,
+      chain: usdcTopupChain(sharedChainProvider(chain), chain.usdcContractAddress),
+      buyerPort,
+      secret: controlSecret,
+      log,
+    })
+    : null
   const topup: GatewayTopupOptions | null = options.topup
     ? {
       asset: usdcAsset(chain),
       checkContractSignature: erc1271SignatureCheck(sharedChainProvider(chain)),
       settle: options.topup.facilitatorUrl
-        ? facilitatorSettler(new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }), (message) => options.onLog?.(message))
-        : networkSettler({ buyerPort, secret: controlSecret }),
-      // The network settles through a relayer, which needs more time left than a facilitator.
-      // The network waits for a payment until it expires: no longer than the 402 asks for, give or take a minute.
-      ...(options.topup.facilitatorUrl ? {} : { minValiditySecs: FUNDED_TOPUP_MIN_VALIDITY_SECS, maxValiditySecs: DEFAULT_MAX_TIMEOUT_SECONDS + 60 }),
+        ? facilitatorSettler(new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }), log)
+        : networkSettlement!,
       minUsdc: parseUsdToUsdc(options.topup.minUsd ?? DEFAULT_TOPUP_MIN_USD),
       maxUsdc: parseUsdToUsdc(options.topup.maxUsd ?? DEFAULT_TOPUP_MAX_USD),
     }
@@ -286,6 +295,12 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   const clearBuyerPortRecord = recordGatewayBuyerPort(options.dataDir, buyerPort)
   spendFeed.start()
   alerts.start()
+  // Network top-ups nobody asks about again are still settled, and booked, once the chain decides them.
+  const topupResolver = networkSettlement
+    ? setInterval(() => { void networkSettlement.resolvePending().catch((error: unknown) => log(`gateway top-up resolver: ${error instanceof Error ? error.message : String(error)}`)) }, TOPUP_RESOLVE_INTERVAL_MS)
+    : null
+  topupResolver?.unref?.()
+  if (networkSettlement) void networkSettlement.resolvePending().catch(() => {})
   await policyProbe.start()
   consoleHandler?.listening?.(port)
   void telemetry.start()
@@ -295,6 +310,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     store,
     console: consoleHandler,
     stop: async () => {
+      if (topupResolver) clearInterval(topupResolver)
       policyProbe.stop()
       clearBuyerPortRecord()
       await server.stop()

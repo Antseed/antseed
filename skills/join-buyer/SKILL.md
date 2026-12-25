@@ -303,7 +303,7 @@ Never suggest an amount; the user names it. The money comes only from the user, 
 **1. You have x402.** Check your own tools, not the user's machine: a tool that pays x402 requests from a USDC wallet on Base (for example Coinbase AgentKit's `make_http_request_with_x402`, a Coinbase wallet or another x402 client). Do not install one. If you have it, say so, ask how much, and pay with it:
 
 - `POST $BASE/v1/key/topup`, header `Authorization: Bearer <the API key>`, JSON body `{"amount_usd": "<amount>"}`.
-- The gateway answers `402` with what to pay; your x402 tool pays it and repeats the request. `200` with `topped_up_usd` means the payment went through: the credits are the amount less a $0.05 network fee, and usually arrive within seconds. Tell the user, then check the balance (below) before you rely on them.
+- The gateway answers `402` with what to pay; your x402 tool pays it and repeats the request. `200` with `topped_up_usd` means the payment went through: the credits are the amount less a $0.05 network fee, and usually arrive within a minute. `202` with `"status": "pending"` means it has not landed yet: wait the `Retry-After` seconds and send the same payment again (it is charged at most once). Tell the user, then check the balance (below) before you rely on them.
 - A top-up is $2–$500. On `credit_limit_exceeded` the error names the most it takes now: tell the user and ask again.
 
 **2. No x402.** Ask: **"Pay with USDC on Base, or by card?"**

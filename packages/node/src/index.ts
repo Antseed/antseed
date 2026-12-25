@@ -297,15 +297,13 @@ export {
   type SweepParams,
   type SweepProfitEstimate,
   type SweepEventConfirmation,
-  type ExpectedFundingTransfer,
-  type FundingTransferProof,
 } from './payments/evm/deposit-relay-client.js';
 export {
   UsdcAuthorizationClient,
   type UsdcAuthorizationClientConfig,
   type TransferAuthorizationParams,
 } from './payments/evm/usdc-authorization-client.js';
-export { DepositRelayer, MIN_REMAINING_VALIDITY_SECS as RELAY_MIN_REMAINING_VALIDITY_SECS, type DepositRelayerConfig, type SweepHandleResult, type SweepRelayFailure } from './payments/deposit-relayer.js';
+export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult, type SweepRelayFailure } from './payments/deposit-relayer.js';
 export { ChannelsClient, type ChannelsClientConfig, type ChannelInfo, type AgentStats } from './payments/evm/channels-client.js';
 export {
   FreeUsageClient,
@@ -462,7 +460,7 @@ export { formatUsdc, parseUsdc } from './payments/usdc-utils.js';
 export { ProxyMux } from './proxy/proxy-mux.js';
 export { encodeHttpRequest, encodeHttpResponse, decodeHttpRequest, decodeHttpResponse } from './proxy/request-codec.js';
 export { SweepMux, type SweepMessageHandler } from './p2p/sweep-mux.js';
-export { encodeSweepRequest, decodeSweepRequest, decodeSweepFunding, encodeSweepReceipt, decodeSweepReceipt, MAX_FUNDING_SIGNATURE_BYTES } from './p2p/sweep-codec.js';
+export { encodeSweepRequest, decodeSweepRequest, encodeSweepReceipt, decodeSweepReceipt, encodeTransferRequest, decodeTransferRequest, MAX_TRANSFER_SIGNATURE_BYTES } from './p2p/sweep-codec.js';
 export {
   VerificationMux,
   VerificationSampler,

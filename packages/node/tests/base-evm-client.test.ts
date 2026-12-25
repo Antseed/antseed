@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Interface, JsonRpcProvider, makeError, NonceManager, type AbstractSigner, type InterfaceAbi, type TransactionReceipt, type TransactionRequest, type TransactionResponse } from 'ethers';
-import { BaseEvmClient, FeeLimitExceededError, FeeUnknownError, ReceiptWaitTimeoutError, type BaseEvmClientOptions } from '../src/payments/evm/base-evm-client.js';
+import { BaseEvmClient, ReceiptWaitTimeoutError, type BaseEvmClientOptions } from '../src/payments/evm/base-evm-client.js';
 
 class TestEvmClient extends BaseEvmClient {
   constructor(options?: BaseEvmClientOptions) {
@@ -228,45 +228,6 @@ describe('BaseEvmClient speed-ups within a fee limit', () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  const execWithin = (client: TestEvmClient, sent: TransactionRequest[], maxFeePerGasWei: bigint) =>
-    (client as unknown as { _execWriteWithin: (...args: unknown[]) => Promise<string> })
-      ._execWriteWithin(signerSendingTo(sent, '0x' + '16'.repeat(20)), maxFeePerGasWei, ABI as unknown as InterfaceAbi, 'transfer', '0x' + '0b'.repeat(20), 1n);
-
-  function pricedClient(): TestEvmClient {
-    const client = new TestEvmClient();
-    const provider = client.provider as JsonRpcProvider;
-    vi.spyOn(provider, 'getBlock').mockResolvedValue({ baseFeePerGas: 5_000_000n } as never);
-    vi.spyOn(provider, '_perform').mockResolvedValue('0xf4240'); // 0.001 gwei tip
-    vi.spyOn(provider, 'send').mockRejectedValue(new Error('no fee history'));
-    vi.spyOn(provider, 'getTransactionCount').mockResolvedValue(41);
-    return client;
-  }
-
-  it('caps the first send\'s max fee at the max fee per gas allowed', async () => {
-    const client = pricedClient();
-    const sent: TransactionRequest[] = [];
-    // Priced at 0.011 gwei max (twice the base fee plus the tip); it costs 0.006 gwei now.
-    await execWithin(client, sent, 8_000_000n);
-    expect(sent).toHaveLength(1);
-    expect(BigInt(sent[0]!.maxFeePerGas!)).toBe(8_000_000n);
-    expect(BigInt(sent[0]!.maxPriorityFeePerGas!)).toBe(1_000_000n);
-  });
-
-  it('sends nothing when gas already costs more than the max fee per gas allowed', async () => {
-    const client = pricedClient();
-    const sent: TransactionRequest[] = [];
-    await expect(execWithin(client, sent, 5_000_000n)).rejects.toBeInstanceOf(FeeLimitExceededError);
-    expect(sent).toHaveLength(0);
-  });
-
-  it('sends nothing within a fee limit when the base fee cannot be read to check it', async () => {
-    const client = pricedClient();
-    vi.spyOn(client.provider as JsonRpcProvider, 'getBlock').mockRejectedValue(new Error('rpc down'));
-    const sent: TransactionRequest[] = [];
-    await expect(execWithin(client, sent, 8_000_000n)).rejects.toBeInstanceOf(FeeUnknownError);
-    expect(sent).toHaveLength(0);
   });
 });
 

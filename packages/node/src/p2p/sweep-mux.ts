@@ -1,6 +1,6 @@
 import type { PeerConnection } from './connection-manager.js';
 import { MessageType } from '../types/protocol.js';
-import type { SweepRequestPayload, SweepReceiptPayload, FramedMessage } from '../types/protocol.js';
+import type { SweepRequestPayload, SweepReceiptPayload, TransferRequestPayload, FramedMessage } from '../types/protocol.js';
 import { encodeFrame } from './message-protocol.js';
 import * as codec from './sweep-codec.js';
 import { debugLog } from '../utils/debug.js';
@@ -8,6 +8,7 @@ import { debugLog } from '../utils/debug.js';
 const MESSAGE_TYPE_NAME: Record<number, string> = {
   [MessageType.SweepRequest]: 'SweepRequest',
   [MessageType.SweepReceipt]: 'SweepReceipt',
+  [MessageType.TransferRequest]: 'TransferRequest',
 };
 
 export type SweepMessageHandler<T> = (payload: T) => void | Promise<void>;
@@ -23,6 +24,7 @@ export class SweepMux {
 
   private _onSweepRequest?: SweepMessageHandler<SweepRequestPayload>;
   private _onSweepReceipt?: SweepMessageHandler<SweepReceiptPayload>;
+  private _onTransferRequest?: SweepMessageHandler<TransferRequestPayload>;
 
   constructor(connection: PeerConnection) {
     this._connection = connection;
@@ -35,6 +37,9 @@ export class SweepMux {
   onSweepReceipt(handler: SweepMessageHandler<SweepReceiptPayload>): void {
     this._onSweepReceipt = handler;
   }
+  onTransferRequest(handler: SweepMessageHandler<TransferRequestPayload>): void {
+    this._onTransferRequest = handler;
+  }
 
   // --- Sending ---
   sendSweepRequest(payload: SweepRequestPayload): void {
@@ -42,6 +47,9 @@ export class SweepMux {
   }
   sendSweepReceipt(payload: SweepReceiptPayload): void {
     this._send(MessageType.SweepReceipt, codec.encodeSweepReceipt(payload));
+  }
+  sendTransferRequest(payload: TransferRequestPayload): void {
+    this._send(MessageType.TransferRequest, codec.encodeTransferRequest(payload));
   }
 
   // --- Receiving ---
@@ -58,6 +66,9 @@ export class SweepMux {
         return true;
       case MessageType.SweepReceipt:
         await this._onSweepReceipt?.(codec.decodeSweepReceipt(frame.payload));
+        return true;
+      case MessageType.TransferRequest:
+        await this._onTransferRequest?.(codec.decodeTransferRequest(frame.payload));
         return true;
       default:
         return false;

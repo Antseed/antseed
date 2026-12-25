@@ -713,6 +713,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           evmChainId: chainConfig.evmChainId,
           depositRelayAddress,
           dispatch: (payload) => node.dispatchSweepRequest(payload),
+          dispatchTransfer: (payload) => node.dispatchTransferRequest(payload),
           connectRelayers: async (options) => { await connectDepositRelayers(node, options) },
           getReceipt: async (authNonce) => proxy.getSweepReceipt(authNonce),
         })

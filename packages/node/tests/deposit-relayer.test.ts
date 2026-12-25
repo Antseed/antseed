@@ -3,8 +3,7 @@ import { Wallet } from 'ethers';
 import { DepositRelayer } from '../src/payments/deposit-relayer.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { makeUsdcDomain, buildReceiveAuthorization } from '../src/payments/evm/signatures.js';
-import { FUNDED_SWEEP_GAS_BOUND } from '../src/payments/evm/deposit-relay-client.js';
-import type { SweepRequestPayload } from '../src/types/protocol.js';
+import type { SweepRequestPayload, TransferRequestPayload } from '../src/types/protocol.js';
 import type { SweepMux } from '../src/p2p/sweep-mux.js';
 import type { SweepProfitEstimate } from '../src/payments/evm/deposit-relay-client.js';
 import type { PeerId } from '../src/types/peer.js';
@@ -281,99 +280,108 @@ describe('DepositRelayer', () => {
     expect(await relayer.handleSweepRequest('peer-buyer-2' as PeerId, await makeValidPayload(), makeMux())).toBe('submitted');
   });
 
-  describe('funded sweeps', () => {
+  describe('relayed transfers', () => {
     const PAYER = '0x' + '33'.repeat(20);
-    const FUNDING_TX = '0x' + '66'.repeat(32);
+    const TRANSFER_TX = '0x' + '66'.repeat(32);
 
-    async function makeFundedPayload(overrides?: Partial<NonNullable<SweepRequestPayload['funding']>>): Promise<SweepRequestPayload> {
+    function makeTransferPayload(overrides?: Partial<TransferRequestPayload>): TransferRequestPayload {
       const now = Math.floor(Date.now() / 1000);
-      return makeValidPayload({
-        funding: {
-          from: PAYER,
-          value: '5000000',
-          validAfter: now - 5,
-          validBefore: now + 300,
-          nonce: '0x' + '44'.repeat(32),
-          signature: '0x' + '55'.repeat(65),
-          ...overrides,
-        },
-      });
+      return {
+        version: 1,
+        evmChainId: CHAIN_ID,
+        token: USDC,
+        from: PAYER,
+        to: buyer.address,
+        value: '5000000',
+        validAfter: now - 5,
+        validBefore: now + 300,
+        nonce: '0x' + '44'.repeat(32),
+        signature: '0x' + '55'.repeat(65),
+        ...overrides,
+      };
     }
 
-    function makeFundedRelayer() {
+    function makeTransferRelayer() {
       const made = makeRelayer();
       const estimateTransferSpy = vi.spyOn(made.relayer.usdcClient, 'estimateTransfer').mockResolvedValue(60_000n);
-      const transferSpy = vi.spyOn(made.relayer.usdcClient, 'transfer').mockResolvedValue(FUNDING_TX);
-      const fundedEstimateSpy = vi.spyOn(made.relayer.client, 'estimateFundedSweepProfit').mockResolvedValue(makeEstimate({ gasEstimate: 60_000n + FUNDED_SWEEP_GAS_BOUND }));
-      const guardSpy = vi.spyOn(made.relayer.client, 'sweepGuardFailure').mockResolvedValue(null);
-      return { ...made, estimateTransferSpy, transferSpy, fundedEstimateSpy, guardSpy };
+      const transferSpy = vi.spyOn(made.relayer.usdcClient, 'transfer').mockResolvedValue(TRANSFER_TX);
+      const gasSpy = vi.spyOn(made.relayer.client, 'estimateGasAgainstFee').mockResolvedValue(makeEstimate({ gasEstimate: 60_000n }));
+      return { ...made, estimateTransferSpy, transferSpy, gasSpy };
     }
 
-    it('submits the payer\'s transfer into the buyer\'s wallet, reports it, then sweeps', async () => {
-      const { relayer, transferSpy, sweepSpy, fundedEstimateSpy, guardSpy, estimateSpy } = makeFundedRelayer();
+    it('submits the payer\'s transfer exactly as signed, and reports it', async () => {
+      const { relayer, transferSpy, gasSpy, sweepSpy } = makeTransferRelayer();
       const mux = makeMux();
-      const payload = await makeFundedPayload();
+      const payload = makeTransferPayload();
 
-      expect(await relayer.handleSweepRequest(PEER, payload, mux)).toBe('submitted');
-      const receipts = mux.sendSweepReceipt.mock.calls.map((c) => c[0]);
-      expect(receipts.map((r) => r.status)).toEqual(['submitted', 'funded', 'confirmed']);
-      expect(receipts[1].fundingTxHash).toBe(FUNDING_TX);
-      expect(receipts[2]).toMatchObject({ txHash: '0x' + '77'.repeat(32), fundingTxHash: FUNDING_TX });
-      // The transfer goes to the buyer, for the sweep's amount, with the payer's own signature.
+      expect(await relayer.handleTransferRequest(PEER, payload, mux)).toBe('submitted');
+      expect(mux.sendSweepReceipt.mock.calls.map((c) => c[0])).toEqual([
+        { version: 1, authNonce: payload.nonce, status: 'submitted' },
+        { version: 1, authNonce: payload.nonce, status: 'confirmed', txHash: TRANSFER_TX },
+      ]);
       expect(transferSpy.mock.calls[0][1]).toEqual({
         from: PAYER,
         to: buyer.address,
         value: 5_000_000n,
-        validAfter: BigInt(payload.funding!.validAfter),
-        validBefore: BigInt(payload.funding!.validBefore),
-        nonce: payload.funding!.nonce,
-        signature: payload.funding!.signature,
+        validAfter: BigInt(payload.validAfter),
+        validBefore: BigInt(payload.validBefore),
+        nonce: payload.nonce,
+        signature: payload.signature,
       });
-      expect(transferSpy.mock.invocationCallOrder[0]).toBeLessThan(sweepSpy.mock.invocationCallOrder[0]);
-      // Priced on the transfer's estimate plus the sweep's bound, and checked against the deposit guards.
-      expect(fundedEstimateSpy.mock.calls[0][1]).toBe(60_000n);
-      expect(guardSpy).toHaveBeenCalledWith(buyer.address, 5_000_000n - FEE);
-      // The sweep cannot be simulated before the funding lands.
-      expect(estimateSpy).not.toHaveBeenCalled();
+      // Priced on the transfer's own gas, against one relay fee; no sweep is sent.
+      expect(gasSpy.mock.calls[0][1]).toBe(60_000n);
+      expect(sweepSpy).not.toHaveBeenCalled();
     });
 
-    it('refuses funding that does not match the sweep, or expires too soon, before sending anything', async () => {
-      const { relayer, transferSpy } = makeFundedRelayer();
-      const now = Math.floor(Date.now() / 1000);
-      for (const overrides of [{ value: '4000000' }, { validBefore: now + 10 }, { validAfter: now + 60 }]) {
+    it('drops a transfer for another chain or token without answering', async () => {
+      const { relayer, transferSpy } = makeTransferRelayer();
+      for (const overrides of [{ evmChainId: 1 }, { token: '0x' + '99'.repeat(20) }]) {
         const mux = makeMux();
-        expect(await relayer.handleSweepRequest(PEER, await makeFundedPayload(overrides), mux)).toBe('rejected');
-        expect(mux.sendSweepReceipt.mock.calls.map((c) => c[0].status)).toEqual(['rejected']);
+        expect(await relayer.handleTransferRequest(PEER, makeTransferPayload(overrides), mux)).toBe('dropped');
+        expect(mux.sendSweepReceipt).not.toHaveBeenCalled();
       }
       expect(transferSpy).not.toHaveBeenCalled();
     });
 
-    it('refuses when the transfer would fail, the deposit would not be credited, or it does not pay', async () => {
-      const cases: Array<(r: ReturnType<typeof makeFundedRelayer>) => void> = [
-        (r) => r.estimateTransferSpy.mockRejectedValue(new Error('FiatTokenV2: invalid signature')),
-        (r) => r.guardSpy.mockResolvedValue('credit-limit'),
-        (r) => r.fundedEstimateSpy.mockResolvedValue(makeEstimate({ profitUsdc: -1n })),
-        (r) => r.fundedEstimateSpy.mockResolvedValue(makeEstimate({ balanceWei: 0n })),
+    it('refuses a window that is closed or expiring, a transfer USDC would refuse, and one it cannot pay for', async () => {
+      const now = Math.floor(Date.now() / 1000);
+      const cases: Array<[Partial<TransferRequestPayload>, (r: ReturnType<typeof makeTransferRelayer>) => void]> = [
+        [{ validBefore: now + 10 }, () => {}],
+        [{ validAfter: now + 60, validBefore: now + 300 }, () => {}],
+        [{}, (r) => r.estimateTransferSpy.mockRejectedValue(new Error('FiatTokenV2: invalid signature'))],
+        [{}, (r) => r.gasSpy.mockResolvedValue(makeEstimate({ profitUsdc: -1n }))],
+        [{}, (r) => r.gasSpy.mockResolvedValue(makeEstimate({ balanceWei: 0n }))],
       ];
-      for (const setup of cases) {
-        const made = makeFundedRelayer();
+      for (const [overrides, setup] of cases) {
+        const made = makeTransferRelayer();
         setup(made);
         const mux = makeMux();
-        expect(await made.relayer.handleSweepRequest(PEER, await makeFundedPayload(), mux)).toBe('rejected');
+        expect(await made.relayer.handleTransferRequest(PEER, makeTransferPayload(overrides), mux)).toBe('rejected');
         expect(mux.sendSweepReceipt.mock.calls.map((c) => c[0].status)).toEqual(['rejected']);
         expect(made.transferSpy).not.toHaveBeenCalled();
       }
     });
 
-    it('reports a sweep that failed after the funding landed, with the funding transaction', async () => {
-      const { relayer, sweepSpy } = makeFundedRelayer();
-      sweepSpy.mockRejectedValue(new Error('reverted'));
+    it('takes the same payment once, and again after a refusal', async () => {
+      const { relayer, transferSpy, estimateTransferSpy } = makeTransferRelayer();
+      estimateTransferSpy.mockRejectedValueOnce(new Error('rpc down'));
+      expect(await relayer.handleTransferRequest(PEER, makeTransferPayload(), makeMux())).toBe('rejected');
+      expect(await relayer.handleTransferRequest(PEER, makeTransferPayload(), makeMux())).toBe('submitted');
+      expect(await relayer.handleTransferRequest(PEER, makeTransferPayload(), makeMux())).toBe('dropped');
+      expect(transferSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports a transfer that failed after it was accepted, and tells its operator', async () => {
+      const onFailure = vi.fn();
+      const made = makeRelayer({ onFailure });
+      vi.spyOn(made.relayer.usdcClient, 'estimateTransfer').mockResolvedValue(60_000n);
+      vi.spyOn(made.relayer.client, 'estimateGasAgainstFee').mockResolvedValue(makeEstimate());
+      vi.spyOn(made.relayer.usdcClient, 'transfer').mockRejectedValue(new Error('replacement underpriced'));
       const mux = makeMux();
 
-      expect(await relayer.handleSweepRequest(PEER, await makeFundedPayload(), mux)).toBe('rejected');
-      const receipts = mux.sendSweepReceipt.mock.calls.map((c) => c[0]);
-      expect(receipts.map((r) => r.status)).toEqual(['submitted', 'funded', 'rejected']);
-      expect(receipts[2]).toMatchObject({ fundingTxHash: FUNDING_TX, reason: 'sweep failed after funding' });
+      expect(await made.relayer.handleTransferRequest(PEER, makeTransferPayload(), mux)).toBe('rejected');
+      expect(mux.sendSweepReceipt.mock.calls.map((c) => c[0].status)).toEqual(['submitted', 'rejected']);
+      expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ buyer: buyer.address, reason: 'submission-failed' }));
     });
   });
 });
