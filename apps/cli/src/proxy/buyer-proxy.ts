@@ -126,10 +126,12 @@ import {
   type NetworkRouterEntry,
 } from './network-models.js'
 import {
-  detectToolResultImageKind,
+  createResponsesIdStreamScanner,
   extractResponsesContinuationIds,
   extractResponsesReplyId,
-  extractResponsesStreamEventId,
+} from './responses-continuation.js'
+import {
+  detectToolResultImageKind,
   findFailingServiceRoutes,
   findMissingRouteParameters,
   findUnannouncedRequestParameters,
@@ -1622,8 +1624,8 @@ export class BuyerProxy {
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
   private readonly _conversations = new ConversationStore()
-  /** Last successful upstream route `(peerId, provider, targetProtocol)` per conversation/Responses conversation ID so stored continuations stay on their owning route. */
-  private readonly _conversationUpstreamRoutes = new Map<string, PreferredRouteTarget & { peerId: string }>()
+  /** Last successful upstream route `(peerId, provider, targetProtocol)` per conversation or buyer-scoped Responses ID; `'ambiguous'` if multiple distinct routes returned the same upstream ID. */
+  private readonly _conversationUpstreamRoutes = new Map<string, (PreferredRouteTarget & { peerId: string }) | 'ambiguous'>()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -2145,13 +2147,28 @@ export class BuyerProxy {
   private _rememberConversationUpstreamRoute(
     key: string,
     route: PreferredRouteTarget & { peerId: string },
+    options: { allowOverwrite?: boolean } = {},
   ): void {
+    const existing = this._conversationUpstreamRoutes.get(key)
+    let next: (PreferredRouteTarget & { peerId: string }) | 'ambiguous' = route
+    if (options.allowOverwrite === false && existing !== undefined) {
+      const sameRoute = existing !== 'ambiguous'
+        && existing.peerId === route.peerId
+        && existing.provider === route.provider
+        && existing.targetProtocol === route.targetProtocol
+      if (!sameRoute) next = 'ambiguous'
+    }
     this._conversationUpstreamRoutes.delete(key)
-    this._conversationUpstreamRoutes.set(key, route)
+    this._conversationUpstreamRoutes.set(key, next)
     if (this._conversationUpstreamRoutes.size > 2_000) {
       const oldest = this._conversationUpstreamRoutes.keys().next().value
       if (oldest !== undefined) this._conversationUpstreamRoutes.delete(oldest)
     }
+  }
+
+  private _lookupUpstreamRoute(key: string): (PreferredRouteTarget & { peerId: string }) | null {
+    const entry = this._conversationUpstreamRoutes.get(key)
+    return entry && entry !== 'ambiguous' ? entry : null
   }
 
   /**
@@ -2182,6 +2199,8 @@ export class BuyerProxy {
     owningRoute?: (PreferredRouteTarget & { peerId: string }) | null
     /** When true (exact response-ID or conversation-ID owner matched), restrict planning strictly to `owningRoute`. */
     strictOwningRoute?: boolean
+    /** When true (OpenAI Responses continuation), only native `openai-responses` routes are eligible; translated routes cannot carry stored state. */
+    requireNativeResponses?: boolean
     /** Providers already tried on specific peers during this request (for same-request rate-limit fallback). */
     excludedProvidersByPeer?: ReadonlyMap<string, ReadonlySet<string>>
     /** Optional override when re-planning a single peer after a rate-limit refusal so the original cached-pricing tier stays fixed. */
@@ -2210,6 +2229,7 @@ export class BuyerProxy {
       toolResultImagesRequireNative = false,
       owningRoute = null,
       strictOwningRoute = false,
+      requireNativeResponses = false,
       excludedProvidersByPeer,
       preferCachedPricingHint,
     } = input
@@ -2293,6 +2313,7 @@ export class BuyerProxy {
     const isOfferHardEligible = (peer: PeerInfo, plan: PeerProtocolRoutePlan, offer: NetworkServiceOffer): boolean => {
       const serviceId = plan.serviceId
       if (!serviceId) return false
+      if (requireNativeResponses && (plan.selection?.targetProtocol ?? requestProtocol) !== 'openai-responses') return false
       const excluded = excludedProvidersByPeer?.get(peer.peerId)
       if (excluded?.has(offer.provider.toLowerCase())) return false
       const checked = checkOffer(peer, plan, serviceId, offer)
@@ -2366,9 +2387,10 @@ export class BuyerProxy {
         peer,
         serviceId,
         targetProtocol,
-        supportsToolResultImages: !preferToolResultImages || (
-          routeSupportsToolResultImages(plan.inputs, targetProtocol)
-          && (!toolResultImagesRequireNative || plan.selection?.requiresTransform === false)
+        supportsToolResultImages: !preferToolResultImages || routeSupportsToolResultImages(
+          plan.inputs,
+          targetProtocol,
+          { requireNative: toolResultImagesRequireNative, requiresTransform: plan.selection?.requiresTransform },
         ),
         nativeBillingReason,
         reputation: normalizedModelReputationScore(peer) ?? -1,
@@ -2385,10 +2407,10 @@ export class BuyerProxy {
         : null
       const peerHasExclusions = Boolean(excludedProvidersByPeer?.get(peer.peerId)?.size)
       // When image preference, free-first preference, stored continuation route
-      // affinity, or same-request sibling exclusion is active, resolve per-peer
-      // plans with hard eligibility, buyer trust, and backoff readiness checked
-      // before narrowing sibling offers.
-      const plan = (preferToolResultImages || preferFreeOffers || preferredRouteForPeer || peerHasExclusions)
+      // affinity, native Responses requirement, or same-request sibling exclusion
+      // is active, resolve per-peer plans with hard eligibility, buyer trust, and
+      // backoff readiness checked before narrowing sibling offers.
+      const plan = (preferToolResultImages || preferFreeOffers || preferredRouteForPeer || requireNativeResponses || peerHasExclusions)
         ? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, {
           voice,
           preferFreeRoutes: preferFreeOffers,
@@ -2417,6 +2439,10 @@ export class BuyerProxy {
       if (excludedProvidersByPeer?.get(peer.peerId)?.has(offer.provider.toLowerCase())) continue
       const verdict: ModelRouteVerdict = { peer, serviceId, offer, eligible: false, rank: null, reasons: [] }
       verdicts.set(peer.peerId, verdict)
+      if (requireNativeResponses && (plan.selection?.targetProtocol ?? requestProtocol) !== 'openai-responses') {
+        verdict.reasons.push('Responses continuations require a native openai-responses route')
+        continue
+      }
       const checked = checkOffer(peer, plan, serviceId, offer)
       if (checked.kind === 'missing-parameters') {
         log(
@@ -5736,19 +5762,20 @@ export class BuyerProxy {
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(bodyFields)
+      const buyerScope = serializedReq.headers[BUYER_IDENTITY_HEADER] ?? ''
+      const responseIdRouteKey = (id: string): string => `${buyerScope}\0resp-id:${id}`
+      const responseConvRouteKey = (id: string): string => `${buyerScope}\0resp-conv:${id}`
       const explicitOwningRoute = hasStoredContinuation && !explicitProvider
         ? (
-          (previousResponseId ? this._conversationUpstreamRoutes.get(`resp-id:${previousResponseId}`) : undefined)
-          ?? (responsesConversationId ? this._conversationUpstreamRoutes.get(`resp-conv:${responsesConversationId}`) : undefined)
-          ?? null
+          (previousResponseId ? this._lookupUpstreamRoute(responseIdRouteKey(previousResponseId)) : null)
+          ?? (responsesConversationId ? this._lookupUpstreamRoute(responseConvRouteKey(responsesConversationId)) : null)
         )
         : null
       const owningRoute = explicitOwningRoute ?? (
         hasStoredContinuation && !explicitProvider
           ? (
-            (trackedConversationId ? this._conversationUpstreamRoutes.get(trackedConversationId) : undefined)
-            ?? (affinityKey ? this._conversationUpstreamRoutes.get(affinityKey) : undefined)
-            ?? null
+            (trackedConversationId ? this._lookupUpstreamRoute(trackedConversationId) : null)
+            ?? (affinityKey ? this._lookupUpstreamRoute(affinityKey) : null)
           )
           : null
       )
@@ -5790,6 +5817,7 @@ export class BuyerProxy {
         toolResultImagesRequireNative,
         owningRoute,
         strictOwningRoute,
+        requireNativeResponses: hasStoredContinuation,
         requestPolicy,
         preferredPeerId: effectivePreferredPeerId,
         affinityKey,
@@ -5823,6 +5851,17 @@ export class BuyerProxy {
               type: 'continuation_route_unavailable',
               code: 'continuation_route_unavailable',
               message: `The upstream route owning this Responses continuation for "${requestedService}" is no longer available or allowed by policy.`,
+              param: previousResponseId ? 'previous_response_id' : 'conversation',
+            },
+          }))
+        }
+        if (hasStoredContinuation && verdicts.length > 0 && verdicts.every((v) => v.reasons.includes('Responses continuations require a native openai-responses route'))) {
+          log(`Request rejected: stored Responses continuation on ${requestedService} requires a native openai-responses route`)
+          return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
+            error: {
+              type: 'invalid_request_error',
+              code: 'unsupported_continuation',
+              message: `Responses continuations (${previousResponseId ? 'previous_response_id' : 'conversation'}) require a native openai-responses route and cannot be translated for "${requestedService}".`,
               param: previousResponseId ? 'previous_response_id' : 'conversation',
             },
           }))
@@ -5960,6 +5999,7 @@ export class BuyerProxy {
       const MAX_SIBLING_FALLBACKS_PER_PEER = 2
       const preferFreeCrossSeller = effectivePolicy?.preferFreePeers === true
         || this._routingPreferences?.preferFreePeers === true
+      const policySort = effectivePolicy?.sort && effectivePolicy.sort !== 'balanced' ? effectivePolicy.sort : null
       for (const [index, initialSelected] of candidates.entries()) {
         let selected = initialSelected
         if (unfunded && !servesUnfunded(selected)) {
@@ -6029,6 +6069,17 @@ export class BuyerProxy {
             && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, retryNow)
           ))
           if (hasReadyFreeSellerAfter && modelRouteTotalPrice(sibling) !== 0) return false
+          if (policySort === 'price') {
+            const siblingPrice = modelRouteTotalPrice(sibling)
+            const hasCheaperReadySellerAfter = candidates.slice(index + 1).some((candidate) => {
+              if (this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, retryNow)) {
+                return false
+              }
+              const nextPrice = modelRouteTotalPrice(candidate)
+              return nextPrice !== null && (siblingPrice === null || nextPrice < siblingPrice)
+            })
+            if (hasCheaperReadySellerAfter) return false
+          }
           const hasReadyImageSellerAfter = preferToolResultImages && candidates.slice(index + 1).some((candidate) => (
             candidate.supportsToolResultImages
             && !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, retryNow)
@@ -6055,7 +6106,8 @@ export class BuyerProxy {
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... provider rate-limited; falling back to ready sibling provider "${sibling.offer.provider}".`)
           return true
         }
-        for (let peerAttempt = 0; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
+        let peerAttempt = 0
+        while (peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER) {
           const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
           const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
@@ -6070,6 +6122,7 @@ export class BuyerProxy {
             trace.candidates = candidates.length
             trace.rank = index + 1
           }
+          const isNativeResponsesRoute = requestProtocol === 'openai-responses' && selected.targetProtocol === 'openai-responses'
           let capturedResponsesId: string | null = null
           const result = await this._dispatchToPeer(
             res,
@@ -6098,7 +6151,7 @@ export class BuyerProxy {
                 ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
                 : null,
               teeBinding,
-              onResponsesId: requestProtocol === 'openai-responses' ? (id) => { capturedResponsesId = id } : undefined,
+              onResponsesId: isNativeResponsesRoute ? (id) => { capturedResponsesId = id } : undefined,
             },
           )
           trace?.noteAttemptResult(result, res.statusCode, Date.now())
@@ -6129,15 +6182,15 @@ export class BuyerProxy {
                 provider: selected.offer.provider.toLowerCase(),
                 targetProtocol: selected.targetProtocol,
               }
-              if (capturedResponsesId) {
-                this._rememberConversationUpstreamRoute(`resp-id:${capturedResponsesId}`, recordedUpstreamRoute)
+              if (isNativeResponsesRoute && capturedResponsesId) {
+                this._rememberConversationUpstreamRoute(responseIdRouteKey(capturedResponsesId), recordedUpstreamRoute, { allowOverwrite: false })
               }
               if (trackedConversationId) {
                 this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
                 this._rememberConversationUpstreamRoute(trackedConversationId, recordedUpstreamRoute)
               }
-              if (responsesConversationId) {
-                this._rememberConversationUpstreamRoute(`resp-conv:${responsesConversationId}`, recordedUpstreamRoute)
+              if (isNativeResponsesRoute && responsesConversationId) {
+                this._rememberConversationUpstreamRoute(responseConvRouteKey(responsesConversationId), recordedUpstreamRoute, { allowOverwrite: false })
               }
               if (affinityKey && affinityKey !== trackedConversationId) {
                 this._rememberConversationUpstreamRoute(affinityKey, recordedUpstreamRoute)
@@ -6192,12 +6245,13 @@ export class BuyerProxy {
           }
           if (tooLong || peerAttempt + 1 >= MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER) {
             if (!tryReadySiblingProvider()) break
-            peerAttempt = -1
+            peerAttempt = 0
             continue
           }
           const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; retrying in ${delayMs}ms.`)
           if (!await waitForRetry(delayMs, signal)) return { done: true, outcome: 'cancelled' }
+          peerAttempt += 1
         }
         if (index + 1 < candidates.length) {
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... failed retryably; trying next model peer.`)
@@ -6930,35 +6984,15 @@ export class BuyerProxy {
         res.writeHead(statusCode, headers)
       }
     }
-    let capturedStreamResponseId: string | null = null
-    const sseIdDecoder = onResponsesId && requestProtocol === 'openai-responses' ? new TextDecoder() : null
-    let sseIdPending = ''
-    let sseIdScannedBytes = 0
-    const MAX_SSE_ID_SCAN_BYTES = 65_536
-    const scanStreamForResponseId = (bytes: Uint8Array, flush = false): void => {
-      if (!sseIdDecoder || capturedStreamResponseId !== null) return
-      if (!flush) {
-        if (sseIdScannedBytes >= MAX_SSE_ID_SCAN_BYTES) return
-        sseIdScannedBytes += bytes.length
-      }
-      sseIdPending += sseIdDecoder.decode(bytes, { stream: !flush })
-      const lines = sseIdPending.split('\n')
-      sseIdPending = flush ? '' : (lines.pop() ?? '')
-      for (const line of lines) {
-        const id = extractResponsesStreamEventId(line)
-        if (id) {
-          capturedStreamResponseId = id
-          sseIdPending = ''
-          break
-        }
-      }
-    }
+    const responseIdScan = onResponsesId && requestProtocol === 'openai-responses'
+      ? createResponsesIdStreamScanner()
+      : null
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
       flushStreamHead()
       res.write(Buffer.from(bytes))
       clientTracker?.feed(bytes)
-      scanStreamForResponseId(bytes)
+      responseIdScan?.feed(bytes)
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
@@ -7150,10 +7184,8 @@ export class BuyerProxy {
           if (!res.writableEnded) {
             res.end()
           }
-          if (streamedOk && onResponsesId) {
-            scanStreamForResponseId(new Uint8Array(0), true)
-            if (capturedStreamResponseId) onResponsesId(capturedStreamResponseId)
-          }
+          const streamedResponseId = streamedOk ? responseIdScan?.finish() ?? null : null
+          if (streamedResponseId) onResponsesId?.(streamedResponseId)
           // Auto-routing logs it with the other attempts' failures.
           if (pinned && interruptionReason === 'missing-end-signal') {
             log(`Peer ${selectedPeer.peerId.slice(0, 12)}... ended its stream without finishing the answer; counted as a failed answer.`)

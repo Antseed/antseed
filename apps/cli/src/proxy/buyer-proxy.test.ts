@@ -46,6 +46,7 @@ import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
+import { decodeServedSelection, ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -10685,11 +10686,10 @@ test('sibling retry after a 429 carries the original cached-pricing tier so an u
   assert.equal(dispatches.length, 2)
   assert.equal(dispatches[0]!.provider, 'free-vision')
   assert.equal(dispatches[1]!.provider, 'cached-text')
-  const routeHeader = res.headers['x-antseed-route-selection']
-  assert.equal(typeof routeHeader, 'string')
-  const served = JSON.parse(Buffer.from(routeHeader as string, 'base64url').toString('utf8')) as Record<string, unknown>
-  assert.equal(served['pick'], 'failover')
-  assert.notEqual(served['channel'], 'free')
+  const served = decodeServedSelection(res.headers[ROUTE_SELECTION_HEADER])
+  assert.ok(served)
+  assert.equal(served.pick, 'failover')
+  assert.notEqual(served.channel, 'free')
 })
 
 test('sibling retry after a 429 keeps a paid sibling behind a ready free seller when preferFreePeers is enabled for a tool-result image', async () => {
@@ -10716,6 +10716,7 @@ test('sibling retry after a 429 keeps a paid sibling behind a ready free seller 
 
   const res = await invokeProxy(proxy, makeProxyRequest({
     path: '/v1/messages',
+    headers: { 'x-antseed-prefer-peer': sellerA.peerId },
     body: { model: 'example-model', max_tokens: 256, messages: [{ role: 'user', content: 'hello' }] },
   }))
   assert.equal(res.statusCode, 200, res.body)
@@ -10733,8 +10734,9 @@ test('known stored Responses continuation stays strictly on its owning seller/pr
     { provider: 'cheap-resp', inputUsd: 1, outputUsd: 2, inputs: ['text'] },
     { provider: 'vision-resp', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] },
   ], 80)
+  // The owner is the only image-capable seller, so the first turn creates the response there.
   const other = makeToolImageSeller('b', [
-    { provider: 'other-resp', inputUsd: 1, outputUsd: 2, inputs: ['text', 'image'] },
+    { provider: 'other-resp', inputUsd: 1, outputUsd: 2, inputs: ['text'] },
   ], 95)
   const router = {
     allowsPeerForPolicy: (request: SerializedHttpRequest, peer: PeerInfo) => (
@@ -10757,9 +10759,6 @@ test('known stored Responses continuation stays strictly on its owning seller/pr
     },
   })
 
-  // Turn 1: create `resp_1` on `owner / vision-resp` (prefer `owner` via higher image availability: give `other` text-only? No, make turn 1 use `owner` by pinning or routing).
-  // Use only `owner` for Turn 1's image? Better: make `other` text-only so Turn 1 routes automatically to `owner / vision-resp`.
-  other.providerServiceCapabilities = { 'other-resp': { services: { 'example-model': { inputs: ['text'] } } } }
   const turn1 = await invokeProxy(proxy, makeProxyRequest({
     path: '/v1/responses',
     body: {
@@ -10854,6 +10853,145 @@ test('file-backed tool images prefer a native image-capable seller and do not pr
   }))
   assert.equal(msgRes.statusCode, 200, msgRes.body)
   assert.equal(msgDispatches[0]!.peerId, cheapNativeText.peerId)
+
+  // Mixed portable + file-backed images in one request still prefer a native vision route over a cheaper translated vision route.
+  const cheapTranslatedVision = makeToolImageSeller('d', [{ inputUsd: 1, outputUsd: 2, inputs: ['text', 'image'], protocols: ['anthropic-messages'] }], 95)
+  const { proxy: mixProxy, dispatches: mixDispatches } = makeToolImageProxy([cheapTranslatedVision, nativeVision])
+  const mixRes = await invokeProxy(mixProxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: {
+      model: 'example-model',
+      input: [{ type: 'function_call_output', call_id: 'c1', output: [
+        { type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' },
+        { type: 'input_image', file_id: 'file_mix_123' },
+      ] }],
+    },
+  }))
+  assert.equal(mixRes.statusCode, 200, mixRes.body)
+  assert.equal(mixDispatches[0]!.peerId, nativeVision.peerId)
+})
+
+test('duplicate upstream response IDs across sellers become ambiguous instead of overwriting ownership for a tool-result image', async () => {
+  const sellerA = makeToolImageSeller('a', [{ provider: 'resp-a', inputUsd: 1, outputUsd: 2, inputs: ['text'] }], 95)
+  const sellerB = makeToolImageSeller('b', [{ provider: 'resp-b', inputUsd: 5, outputUsd: 10, inputs: ['text', 'image'] }], 70)
+  const { proxy, dispatches } = makeToolImageProxy([sellerA, sellerB], {
+    respond: (_peer, request) => jsonResponse(request.requestId, 200, {
+      id: 'resp_shared_id',
+      object: 'response',
+      model: 'example-model',
+      status: 'completed',
+      output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok' }] }],
+      usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+    }),
+  })
+
+  // Session 1 hits sellerA (cheapest text) and receives `resp_shared_id`.
+  const r1 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-session-id': 'sess-dup-a' },
+    body: { model: 'example-model', input: 'hello from A' },
+  }))
+  assert.equal(r1.statusCode, 200, r1.body)
+  assert.equal(dispatches[0]!.peerId, sellerA.peerId)
+
+  // Session 2 hits sellerB (image) and receives the SAME upstream ID `resp_shared_id`.
+  const r2 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-session-id': 'sess-dup-b' },
+    body: {
+      model: 'example-model',
+      input: [{ type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: 'data:image/png;base64,aW1hZ2U=' }] }],
+    },
+  }))
+  assert.equal(r2.statusCode, 200, r2.body)
+  assert.equal(dispatches[1]!.peerId, sellerB.peerId)
+
+  // Session 1 continues `resp_shared_id`: the ID is ambiguous so ownership was NOT overwritten to sellerB; session 1 stays on sellerA.
+  const r3 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-session-id': 'sess-dup-a' },
+    body: { model: 'example-model', previous_response_id: 'resp_shared_id', input: 'continue on A' },
+  }))
+  assert.equal(r3.statusCode, 200, r3.body)
+  assert.equal(dispatches[2]!.peerId, sellerA.peerId)
+})
+
+test('sibling retry after a 429 under explicit sort: price yields to a cheaper ready seller for a tool-result image', async () => {
+  const sellerA = makeToolImageSeller('a', [
+    { provider: 'cheap-a', inputUsd: 1, outputUsd: 1, inputs: ['text'] },
+    { provider: 'pricey-sibling-a', inputUsd: 5, outputUsd: 10, inputs: ['text'] },
+  ], 95)
+  const sellerB = makeToolImageSeller('b', [
+    { provider: 'mid-b', inputUsd: 2, outputUsd: 2, inputs: ['text'] },
+  ], 80)
+  const { proxy, dispatches } = makeToolImageProxy([sellerA, sellerB], {
+    respond: (_peer, request) => (
+      request.headers['x-antseed-provider'] === 'cheap-a'
+        ? {
+            requestId: request.requestId,
+            statusCode: 429,
+            headers: { 'content-type': 'application/json', 'retry-after': '60' },
+            body: new TextEncoder().encode(JSON.stringify({ error: { message: 'rate limited' } })),
+          }
+        : undefined
+    ),
+  })
+  const res = makeProxyResponse()
+  const request: SerializedHttpRequest = {
+    requestId: 'req-sort-price-429',
+    method: 'POST',
+    path: '/v1/messages',
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'example-model', max_tokens: 256, messages: [{ role: 'user', content: 'hi' }] })),
+  }
+  const result = await (proxy as any)._dispatchInference(
+    res,
+    {
+      requiredParameters: [],
+      requestPolicy: { sort: 'price' },
+      signal: new AbortController().signal,
+      effectivePinnedPeer: null,
+      preferredConversationPeerId: null,
+      routingConversationKey: null,
+    },
+    request,
+    null,
+    'direct',
+  )
+  assert.equal(result.done, true)
+  assert.equal(res.statusCode, 200)
+  assert.equal(dispatches.length, 2)
+  assert.equal(dispatches[0]!.provider, 'cheap-a')
+  assert.equal(dispatches[1]!.peerId, sellerB.peerId)
+  assert.equal(dispatches[1]!.provider, 'mid-b')
+})
+
+test('translated Responses replies are not recorded as continuation owners and continuations fail clearly instead of translating for a tool-result image', async () => {
+  const chatOnly = makeToolImageSeller('c', [
+    { provider: 'chat-only', inputUsd: 1, outputUsd: 2, inputs: ['text'], protocols: ['openai-chat-completions'] },
+  ], 95)
+  const { proxy, dispatches } = makeToolImageProxy([chatOnly], {
+    respond: (_peer, request) => chatAnswer(request.requestId),
+  })
+
+  // Turn 1: /v1/responses translated to Chat Completions succeeds and returns a synthesized response ID.
+  const turn1 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: { model: 'example-model', input: 'hello' },
+  }))
+  assert.equal(turn1.statusCode, 200, turn1.body)
+  assert.equal(dispatches[0]!.path, '/v1/chat/completions')
+  const turn1Body = JSON.parse(turn1.body) as Record<string, unknown>
+  assert.equal(typeof turn1Body['id'], 'string')
+
+  // Turn 2: continuing that ID must fail clearly with 400 unsupported_continuation rather than silently translating and dropping previous_response_id.
+  const turn2 = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: { model: 'example-model', previous_response_id: turn1Body['id'], input: 'follow up' },
+  }))
+  assert.equal(turn2.statusCode, 400, turn2.body)
+  assert.match(turn2.body, /unsupported_continuation/)
+  assert.equal(dispatches.length, 1)
 })
 
 test('automatic routing falls back to text-only offers alone for a tool-result image', async () => {

@@ -12,7 +12,6 @@ import {
   type SerializedHttpRequest,
   type ServiceHealth,
 } from '@antseed/node'
-import { parseJsonObject } from '@antseed/api-adapter'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import { asJsonObject } from '@antseed/provider-core'
 import {
@@ -131,67 +130,20 @@ export function protocolCarriesToolResultImages(protocol: ServiceApiProtocol | n
   return protocol === 'openai-responses' || protocol === 'anthropic-messages'
 }
 
-function extractPreviousResponseId(fields: Record<string, unknown> | null): string | null {
-  if (!fields) return null
-  const id = fields['previous_response_id']
-  return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null
-}
-
-function extractResponsesConversationId(fields: Record<string, unknown> | null): string | null {
-  if (!fields) return null
-  const conv = fields['conversation']
-  if (typeof conv === 'string' && conv.trim().length > 0) return conv.trim()
-  const convObj = asJsonObject(conv)
-  if (typeof convObj?.['id'] === 'string' && convObj['id'].trim().length > 0) return convObj['id'].trim()
-  return null
-}
-
-/** Extract stored OpenAI Responses continuation IDs (`previous_response_id` and `conversation`) from parsed body fields. */
-export function extractResponsesContinuationIds(fields: Record<string, unknown> | null): {
-  previousResponseId: string | null
-  conversationId: string | null
-} {
-  return {
-    previousResponseId: extractPreviousResponseId(fields),
-    conversationId: extractResponsesConversationId(fields),
-  }
-}
-
-/** Extract the response `id` from a buffered OpenAI Responses JSON payload. */
-export function extractResponsesReplyId(body: Uint8Array): string | null {
-  if (body.length === 0) return null
-  const parsed = parseJsonObject(body)
-  if (!parsed || parsed['error'] !== undefined) return null
-  const id = parsed['id']
-  return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null
-}
-
-/** Extract the response `id` from a single OpenAI Responses SSE `data:` line. */
-export function extractResponsesStreamEventId(line: string): string | null {
-  const trimmed = line.trim()
-  if (!trimmed.startsWith('data:')) return null
-  const payload = trimmed.slice(5).trim()
-  if (!payload || payload === '[DONE]') return null
-  const parsed = parseJsonObject(payload)
-  if (!parsed) return null
-  const nested = asJsonObject(parsed['response'])
-  const nestedId = nested?.['id']
-  if (typeof nestedId === 'string' && nestedId.trim().length > 0) return nestedId.trim()
-  if (parsed['object'] === 'response' && typeof parsed['id'] === 'string' && parsed['id'].trim().length > 0) {
-    return parsed['id'].trim()
-  }
-  return null
-}
-
 /**
  * Whether a planned route can deliver an image inside a tool result.
  * Only `openai-responses` and `anthropic-messages` carry tool-result images
  * (Chat Completions strips them even when the model accepts user-message images).
+ * When `requireNative` is true (file-backed tool images), translated routes are excluded.
  */
 export function routeSupportsToolResultImages(
   inputs: unknown,
   targetProtocol: ServiceApiProtocol | null | undefined,
+  options?: { requireNative?: boolean; requiresTransform?: boolean },
 ): boolean {
+  if (options?.requireNative && options.requiresTransform !== false) {
+    return false
+  }
   if (targetProtocol && !protocolCarriesToolResultImages(targetProtocol)) {
     return false
   }
@@ -237,24 +189,24 @@ function openAIImagePartKind(part: unknown): ToolResultImageKind {
 
 function toolResultContentImageKind(content: unknown, classifier: (part: unknown) => ToolResultImageKind): ToolResultImageKind {
   if (!Array.isArray(content)) return classifier(content)
-  let foundFile = false
+  let foundPortable = false
   for (const part of content) {
     const kind = classifier(part)
-    if (kind === 'portable') return 'portable'
-    if (kind === 'file') foundFile = true
+    if (kind === 'file') return 'file'
+    if (kind === 'portable') foundPortable = true
   }
-  return foundFile ? 'file' : 'none'
+  return foundPortable ? 'portable' : 'none'
 }
 
 /**
  * Classify images nested inside tool results that routing can preserve:
- * - `'portable'`: base64 or URL images (survive native and translated Responses/Messages routes)
- * - `'file'`: file-ID-backed images (`file_id` / `source.type: 'file'`, readable only on matching native routes)
+ * - `'file'`: at least one file-ID-backed image (`file_id` / `source.type: 'file'`, readable only on matching native routes)
+ * - `'portable'`: only portable base64 or URL images (survive native and translated Responses/Messages routes)
  * - `'none'`: no preservable tool-result images (Chat Completions `role: 'tool'` is omitted).
  */
 export function detectToolResultImageKind(fields: Record<string, unknown> | null): ToolResultImageKind {
   if (!fields) return 'none'
-  let foundFile = false
+  let foundPortable = false
 
   const messages = fields['messages']
   if (Array.isArray(messages)) {
@@ -265,8 +217,8 @@ export function detectToolResultImageKind(fields: Record<string, unknown> | null
           const block = asJsonObject(rawBlock)
           if (block?.['type'] === 'tool_result') {
             const kind = toolResultContentImageKind(block['content'], anthropicImageBlockKind)
-            if (kind === 'portable') return 'portable'
-            if (kind === 'file') foundFile = true
+            if (kind === 'file') return 'file'
+            if (kind === 'portable') foundPortable = true
           }
         }
       }
@@ -279,13 +231,13 @@ export function detectToolResultImageKind(fields: Record<string, unknown> | null
       const item = asJsonObject(rawItem)
       if (item?.['type'] === 'function_call_output') {
         const kind = toolResultContentImageKind(item['output'], openAIImagePartKind)
-        if (kind === 'portable') return 'portable'
-        if (kind === 'file') foundFile = true
+        if (kind === 'file') return 'file'
+        if (kind === 'portable') foundPortable = true
       }
     }
   }
 
-  return foundFile ? 'file' : 'none'
+  return foundPortable ? 'portable' : 'none'
 }
 
 /** Whether parsed JSON request body fields carry any image inside a tool result. */
@@ -624,7 +576,10 @@ type CompatiblePlan = PeerProtocolRoutePlan & {
 interface OfferPreferenceCandidate<P extends PeerProtocolRoutePlan = PeerProtocolRoutePlan> {
   offer: NetworkServiceOffer
   plan: P
-  preferenceProtocol: ServiceApiProtocol | null | undefined
+}
+
+function preferenceProtocol({ plan, offer }: OfferPreferenceCandidate): ServiceApiProtocol | null | undefined {
+  return plan.selection?.targetProtocol ?? offer.protocol
 }
 
 /**
@@ -654,7 +609,7 @@ function applyOfferPreferences<C extends OfferPreferenceCandidate>(
     const target = options.preferredRoute
     const preferred = pool.filter((candidate) => (
       candidate.plan.provider === target.provider
-      && (!target.targetProtocol || candidate.preferenceProtocol === target.targetProtocol)
+      && (!target.targetProtocol || preferenceProtocol(candidate) === target.targetProtocol)
     ))
     if (preferred.length > 0) {
       pool = preferred
@@ -673,9 +628,10 @@ function applyOfferPreferences<C extends OfferPreferenceCandidate>(
     if (matchedFree) pool = free
   }
   if (options.preferToolResultImages) {
-    const matching = pool.filter((candidate) => (
-      routeSupportsToolResultImages(candidate.plan.inputs, candidate.preferenceProtocol)
-      && (!options.toolResultImagesRequireNative || candidate.plan.selection?.requiresTransform === false)
+    const matching = pool.filter((candidate) => routeSupportsToolResultImages(
+      candidate.plan.inputs,
+      preferenceProtocol(candidate),
+      { requireNative: options.toolResultImagesRequireNative, requiresTransform: candidate.plan.selection?.requiresTransform },
     ))
     if (matching.length > 0) pool = matching
   }
@@ -737,7 +693,7 @@ function collectCompatibleProtocolPlans(
       const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols)
       if (!selection) continue
       const plan: CompatiblePlan = { provider, selection, serviceId: offer.serviceId, inputs: offer.capabilities?.inputs }
-      compatible.push({ offer, plan, preferenceProtocol: selection.targetProtocol })
+      compatible.push({ offer, plan })
       // Preserve a stored continuation's exact target protocol when this offer
       // supports it alongside the default target protocol.
       if (
@@ -752,7 +708,6 @@ function collectCompatibleProtocolPlans(
           compatible.push({
             offer,
             plan: { ...plan, selection: preferredSelection },
-            preferenceProtocol: preferredSelection.targetProtocol,
           })
         }
       }
@@ -772,7 +727,6 @@ function collectCompatibleProtocolPlans(
           compatible.push({
             offer,
             plan: { ...plan, selection: imageSelection },
-            preferenceProtocol: imageSelection.targetProtocol,
           })
         }
       }
@@ -900,15 +854,8 @@ export function resolvePeerRoutePlan(
 ): PeerProtocolRoutePlan | null {
   const {
     serviceFilterMode = 'strict',
-    voice,
     preferFreeRoutes = false,
     requiredParameters = [],
-    preferToolResultImages = false,
-    toolResultImagesRequireNative = false,
-    isOfferEligible,
-    isOfferReady,
-    preferredRoute,
-    strictPreferredRoute = false,
   } = options
   const scope = routeSearchScope(peer, explicitProvider, serviceFilterMode)
   if (!scope) return null
@@ -934,11 +881,10 @@ export function resolvePeerRoutePlan(
               serviceId: offer.serviceId,
               inputs: offer.capabilities?.inputs,
             },
-            preferenceProtocol: offer.protocol,
           }))
           const { pool, matchedEligibility, matchedFree } = applyOfferPreferences(
             baseCandidates,
-            { isOfferEligible, preferredRoute, strictPreferredRoute, isOfferReady, preferFreeRoutes, preferToolResultImages, toolResultImagesRequireNative },
+            options,
             (candidate) => isOfferFreeByPrice(peer, candidate.offer),
           )
           const isCapable = capable.length > 0 && matchedEligibility
@@ -968,17 +914,7 @@ export function resolvePeerRoutePlan(
         requestProtocol,
         requestedService,
         includeFailing,
-        {
-          voice,
-          preferFreeRoutes,
-          requiredParameters,
-          preferToolResultImages,
-          toolResultImagesRequireNative,
-          isOfferEligible,
-          isOfferReady,
-          preferredRoute,
-          strictPreferredRoute,
-        },
+        options,
       )
       if (exactPlan) return exactPlan
     }
