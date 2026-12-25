@@ -11,12 +11,11 @@ import { retailTokenCostUsd } from '@antseed/node/retail-prices'
 import { canonicalModelKey } from '@antseed/node'
 import { GatewayServer, workspaceOutOfCreditsBody, type GatewayServerOptions, type GatewayTopupOptions } from './server.js'
 import { SpendFeedPoller } from './spend-feed.js'
-import { DEFAULT_BUYER_IDENTITY, MAX_FUNDING_SIGNATURE_BYTES } from '@antseed/node'
+import { DEFAULT_BUYER_IDENTITY, MAX_TRANSFER_SIGNATURE_BYTES } from '@antseed/node'
 import { BUYER_IDENTITY_HEADER } from '../proxy/request-utils.js'
-import { FUNDED_TOPUP_MIN_VALIDITY_SECS } from '../proxy/deposit-watcher.js'
 import { GatewayStore } from './store.js'
 import { liveBuyerIdentityAddress } from './runtime.js'
-import { Wallet, recoverAddress } from 'ethers'
+import { Wallet, keccak256, recoverAddress } from 'ethers'
 import { randomBytes } from 'node:crypto'
 import { tempDataDir } from './console-api/test-support.js'
 import {
@@ -29,7 +28,8 @@ import {
   type SettlementResponse,
   type X402Asset,
 } from './x402.js'
-import { facilitatorSettler, networkSettler } from './topup-settlement.js'
+import { facilitatorSettler, NetworkTopupSettlement } from './topup-settlement.js'
+import type { TopupChain, TopupChainOutcome, TopupPaymentOnChain } from './topup-chain.js'
 
 const NO_LIMITS = { daily: null, monthly: null, total: null }
 
@@ -1968,9 +1968,9 @@ async function fakeFacilitator() {
   const port = await listen(server)
   return {
     calls,
-    topup: (): GatewayTopupOptions => ({
+    topup: (store: GatewayStore, log?: (message: string) => void): GatewayTopupOptions => ({
       asset: async () => USDC,
-      settle: facilitatorSettler(new X402Facilitator({ url: `http://127.0.0.1:${port}` })),
+      settle: facilitatorSettler(new X402Facilitator({ url: `http://127.0.0.1:${port}` }), store, log),
       minUsdc: 1_000_000,
       maxUsdc: 100_000_000,
     }),
@@ -1978,7 +1978,7 @@ async function fakeFacilitator() {
   }
 }
 
-async function signPayment(payer: Pick<Wallet, 'address' | 'signTypedData'>, required: PaymentRequired, overrides: Partial<{ value: string; to: string; validForSecs: number }> = {}): Promise<string> {
+async function signPayment(payer: Pick<Wallet, 'address' | 'signTypedData'>, required: PaymentRequired, overrides: Partial<{ value: string; to: string; validForSecs: number; nonce: string }> = {}): Promise<string> {
   const accepted = required.accepts[0]!
   const now = Math.floor(Date.now() / 1000)
   const authorization = {
@@ -1987,7 +1987,7 @@ async function signPayment(payer: Pick<Wallet, 'address' | 'signTypedData'>, req
     value: overrides.value ?? accepted.amount,
     validAfter: String(now - 5),
     validBefore: String(now + (overrides.validForSecs ?? 300)),
-    nonce: `0x${randomBytes(32).toString('hex')}`,
+    nonce: overrides.nonce ?? `0x${randomBytes(32).toString('hex')}`,
   }
   const signature = await payer.signTypedData(
     { name: USDC.name, version: USDC.version, chainId: USDC.chainId, verifyingContract: USDC.address },
@@ -2012,7 +2012,7 @@ test('x402 top-up: 402 names the key wallet, a signed payment is settled and cre
   const buyer = await fakeBuyer()
   const facilitator = await fakeFacilitator()
   const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
-  const gateway = await startGateway(store, buyer.port, 300_000, facilitator.topup())
+  const gateway = await startGateway(store, buyer.port, 300_000, facilitator.topup(store))
   const topup = (headers: http.OutgoingHttpHeaders = {}) =>
     request(gateway.port, '/v1/key/topup', { method: 'POST', key: team.secret, body: '{"amount_usd":"5"}', headers })
   try {
@@ -2056,7 +2056,7 @@ test('x402 top-up rejects payments that do not match before asking the facilitat
   const buyer = await fakeBuyer()
   const facilitator = await fakeFacilitator()
   const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
-  const gateway = await startGateway(store, buyer.port, 300_000, facilitator.topup())
+  const gateway = await startGateway(store, buyer.port, 300_000, facilitator.topup(store))
   const topup = (headers: http.OutgoingHttpHeaders = {}, body = '{"amount_usd":"5"}') =>
     request(gateway.port, '/v1/key/topup', { method: 'POST', key: team.secret, body, headers })
   try {
@@ -2108,7 +2108,7 @@ test('x402 top-up accepts a smart-account payer whose contract approves the sign
     address: account,
     signTypedData: async (...args: Parameters<Wallet['signTypedData']>) => `0x00${(await owner.signTypedData(...args)).slice(2)}`,
   }
-  const gateway = await startGateway(store, buyer.port, 300_000, { ...facilitator.topup(), checkContractSignature })
+  const gateway = await startGateway(store, buyer.port, 300_000, { ...facilitator.topup(store), checkContractSignature })
   const topup = (headers: http.OutgoingHttpHeaders = {}) =>
     request(gateway.port, '/v1/key/topup', { method: 'POST', key: team.secret, body: '{"amount_usd":"5"}', headers })
   const reasonFor = async (signature: string) =>
@@ -2160,14 +2160,32 @@ test('x402 top-up accepts a smart-account payer whose contract approves the sign
   }
 })
 
-/** A buyer's `/_antseed/deposits/funded`: records each call and answers with `answer`. */
-async function fakeFundedSweepBuyer(answer: { status: number; body: unknown }) {
-  const calls: Array<{ secret?: string; body: { identity?: string; funding?: Record<string, unknown> } }> = []
+/**
+ * The chain as network settlement reads it: every payment gets the outcomes in `script`, one per read,
+ * the last one repeating. Each read is recorded.
+ */
+function fakeTopupChain(script: TopupChainOutcome[] = [{ state: 'open' }]) {
+  const reads: TopupPaymentOnChain[] = []
+  const state = { script }
+  const chain: TopupChain = {
+    head: async () => 1_000,
+    outcome: async (payment) => {
+      reads.push(payment)
+      const next = state.script.length > 1 ? state.script.shift()! : state.script[0]!
+      return next
+    },
+  }
+  return { chain, reads, set: (outcomes: TopupChainOutcome[]) => { state.script = outcomes } }
+}
+
+/** A buyer's `POST /_antseed/deposits/transfer`: records each call and answers with `answer`. */
+async function fakeTransferBuyer(answer: { status: number; body: unknown }) {
+  const calls: Array<{ secret?: string; body: { identity?: string; transfer?: Record<string, unknown> } }> = []
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', (chunk: Buffer) => chunks.push(chunk))
     req.on('end', () => {
-      if (req.url !== '/_antseed/deposits/funded' || req.method !== 'POST') {
+      if (req.url !== '/_antseed/deposits/transfer' || req.method !== 'POST') {
         res.writeHead(404).end()
         return
       }
@@ -2177,46 +2195,62 @@ async function fakeFundedSweepBuyer(answer: { status: number; body: unknown }) {
     })
   })
   const port = await listen(server)
+  return { port, calls, close: () => new Promise<void>((resolve) => server.close(() => resolve())) }
+}
+
+const HANDED_ON = { status: 200, body: { ok: true, address: TEAM_WALLET, attempted: 1, accepted: true } }
+const PAID_TX = `0x${'ab'.repeat(32)}`
+
+function networkTopup(store: GatewayStore, buyerPort: number, chain: TopupChain, extra: Partial<GatewayTopupOptions> = {}) {
+  const settlement = new NetworkTopupSettlement({ store, chain, buyerPort, secret: 'control-secret', answerWaitMs: 60, pollMs: 10 })
+  const topup: GatewayTopupOptions = { asset: async () => USDC, settle: settlement, minUsdc: 1_000_000, maxUsdc: 100_000_000, ...extra }
+  return { settlement, topup }
+}
+
+/** A gateway with network top-ups, a key on team-a that allows them, and a `topup` call for it. */
+async function networkGateway(chainScript: TopupChainOutcome[], buyerAnswer: { status: number; body: unknown } = HANDED_ON, extra: Partial<GatewayTopupOptions> = {}) {
+  const { store, cleanup } = tempDataDir()
+  const buyer = await fakeBuyer()
+  const transfers = await fakeTransferBuyer(buyerAnswer)
+  const chain = fakeTopupChain(chainScript)
+  const { settlement, topup: options } = networkTopup(store, transfers.port, chain.chain, extra)
+  const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
+  const gateway = await startGateway(store, buyer.port, 300_000, options)
+  const topup = (headers: http.OutgoingHttpHeaders = {}, secret = team.secret, amount = '5') =>
+    request(gateway.port, '/v1/key/topup', { method: 'POST', key: secret, body: `{"amount_usd":"${amount}"}`, headers })
+  const required = decodeHeaderJson<PaymentRequired>((await topup()).headers['payment-required'] as string)!
   return {
-    calls,
-    topup: (): GatewayTopupOptions => ({
-      asset: async () => USDC,
-      settle: networkSettler({ buyerPort: port, secret: 'control-secret' }),
-      minUsdc: 1_000_000,
-      maxUsdc: 100_000_000,
-    }),
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    store, team, chain, transfers, settlement, topup, required,
+    close: async () => {
+      await gateway.stop()
+      await buyer.close()
+      await transfers.close()
+      cleanup()
+    },
   }
 }
 
-test('x402 top-up settled by the network: the buyer gets the payment for the key wallet, credits are ready at once', async () => {
-  const { store, cleanup } = tempDataDir()
-  const buyer = await fakeBuyer()
-  const fundingTx = `0x${'ab'.repeat(32)}`
-  const network = await fakeFundedSweepBuyer({ status: 200, body: { ok: true, address: TEAM_WALLET, fundingTxHash: fundingTx } })
-  const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
-  const gateway = await startGateway(store, buyer.port, 300_000, network.topup())
-  const topup = (headers: http.OutgoingHttpHeaders = {}) =>
-    request(gateway.port, '/v1/key/topup', { method: 'POST', key: team.secret, body: '{"amount_usd":"5"}', headers })
+test('x402 top-up settled by the network: the buyer relays the payment, and the gateway answers 200 once the chain shows it paid', async () => {
+  const net = await networkGateway([{ state: 'open' }, { state: 'paid', transaction: PAID_TX }])
   try {
-    const required = decodeHeaderJson<PaymentRequired>((await topup()).headers['payment-required'] as string)!
     const payer = Wallet.createRandom()
-    const signature = await signPayment(payer, required)
-    const paid = await topup({ 'payment-signature': signature })
-    assert.equal(paid.status, 200)
+    const signature = await signPayment(payer, net.required)
+    const paid = await net.topup({ 'payment-signature': signature })
+    assert.equal(paid.status, 200, paid.body)
     const data = JSON.parse(paid.body).data
-    assert.equal(data.transaction, fundingTx)
-    assert.equal(data.credits_available, 'within seconds')
+    assert.equal(data.status, 'paid')
+    assert.equal(data.transaction, PAID_TX)
+    assert.equal(data.credits_available, 'within about a minute')
     const settlement = decodeHeaderJson<SettlementResponse>(paid.headers['payment-response'] as string)!
-    assert.deepEqual(settlement, { success: true, transaction: fundingTx, network: 'eip155:8453', payer: payer.address })
-    assert.equal(store.usageStats(team.key.id).creditedUsdc, 5_000_000)
+    assert.deepEqual(settlement, { success: true, transaction: PAID_TX, network: 'eip155:8453', payer: payer.address })
+    assert.equal(net.store.usageStats(net.team.key.id).creditedUsdc, 5_000_000)
 
     // The buyer got the checked authorization, for the key's identity, with the control secret.
-    assert.equal(network.calls.length, 1)
     const sent = decodeHeaderJson<PaymentPayload>(signature)!.payload
-    assert.equal(network.calls[0]!.secret, 'control-secret')
-    assert.equal(network.calls[0]!.body.identity, 'team-a')
-    assert.deepEqual(network.calls[0]!.body.funding, {
+    assert.equal(net.transfers.calls.length, 1)
+    assert.equal(net.transfers.calls[0]!.secret, 'control-secret')
+    assert.equal(net.transfers.calls[0]!.body.identity, 'team-a')
+    assert.deepEqual(net.transfers.calls[0]!.body.transfer, {
       from: sent.authorization.from,
       value: '5000000',
       validAfter: Number(sent.authorization.validAfter),
@@ -2224,125 +2258,315 @@ test('x402 top-up settled by the network: the buyer gets the payment for the key
       nonce: sent.authorization.nonce,
       signature: sent.signature,
     })
+    // The chain is asked about exactly that payment, into the key's wallet, from before it was handed on.
+    const read = net.chain.reads.at(-1)!
+    assert.deepEqual({ ...read, payer: read.payer.toLowerCase(), payTo: read.payTo.toLowerCase() }, {
+      payer: sent.authorization.from.toLowerCase(), payTo: TEAM_WALLET, value: 5_000_000n, nonce: sent.authorization.nonce,
+      validBefore: Number(sent.authorization.validBefore), fromBlock: 995,
+    })
+
+    // The same payment again is answered from its record: the same transaction, credited once, never relayed again.
+    const again = await net.topup({ 'payment-signature': signature })
+    assert.equal(again.status, 200)
+    assert.equal(JSON.parse(again.body).data.transaction, PAID_TX)
+    assert.equal(net.transfers.calls.length, 1)
+    assert.equal(net.store.usageStats(net.team.key.id).creditedUsdc, 5_000_000)
+  } finally {
+    await net.close()
+  }
+})
+
+test('x402 top-up settled by the network: a payment not landed yet is a 202, settled later from the chain alone, for the key it was sent for', async () => {
+  const net = await networkGateway([{ state: 'open' }])
+  const second = net.store.createKey({ label: 'Second', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
+  try {
+    const signature = await signPayment(Wallet.createRandom(), net.required)
+    const pending = await net.topup({ 'payment-signature': signature })
+    assert.equal(pending.status, 202, pending.body)
+    assert.equal(JSON.parse(pending.body).data.status, 'pending')
+    assert.equal(pending.headers['retry-after'], '15')
+    assert.equal(net.store.usageStats(net.team.key.id).creditedUsdc, 0)
+
+    // Nobody asks again: the resolver books it once the chain shows it paid, even from a new process.
+    net.chain.set([{ state: 'paid', transaction: PAID_TX }])
+    const restarted = networkTopup(net.store, net.transfers.port, net.chain.chain).settlement
+    await restarted.resolvePending()
+    assert.equal(net.store.usageStats(net.team.key.id).creditedUsdc, 5_000_000)
+
+    // The payer resends it on another key of the same wallet: answered, booked to the first key only.
+    const retried = await net.topup({ 'payment-signature': signature }, second.secret)
+    assert.equal(retried.status, 200)
+    assert.equal(net.store.usageStats(second.key.id).creditedUsdc, 0)
+    assert.equal(net.store.usageStats(net.team.key.id).creditedUsdc, 5_000_000)
+    assert.equal(net.transfers.calls.length, 1)
+  } finally {
+    await net.close()
+  }
+})
+
+test('x402 top-up settled by the network: a payment handed on is recognized after it expired, never asked for again', async () => {
+  const net = await networkGateway([{ state: 'paid', transaction: PAID_TX }])
+  try {
+    // Sent earlier, its answer lost; it expired since. The record keeps it.
+    const payment = decodeHeaderJson<PaymentPayload>(await signPayment(Wallet.createRandom(), net.required, { validForSecs: -1 }))!
+    const { authorization } = payment.payload
+    net.store.insertTopupPayment({
+      network: 'eip155:8453', payer: authorization.from, nonce: authorization.nonce, keyId: net.team.key.id, buyerIdentity: 'team-a',
+      payTo: TEAM_WALLET, amountUsdc: 5_000_000, validBefore: Number(authorization.validBefore), fromBlock: 900,
+      signatureHash: keccak256(payment.payload.signature), createdAt: Date.now() - 60_000,
+    })
+    const recalled = await net.topup({ 'payment-signature': encodeHeaderJson(payment) })
+    assert.equal(recalled.status, 200, recalled.body)
+    assert.equal(net.store.usageStats(net.team.key.id).creditedUsdc, 5_000_000)
+
+    // An expired payment it never saw is refused, before the buyer or the chain.
+    const unseen = await net.topup({ 'payment-signature': await signPayment(Wallet.createRandom(), net.required, { validForSecs: -1 }) })
+    assert.equal(unseen.status, 402)
+    assert.equal(JSON.parse(unseen.body).error, 'invalid_exact_evm_payload_authorization_valid_before')
+    assert.equal(net.transfers.calls.length, 0)
+  } finally {
+    await net.close()
+  }
+})
+
+test('x402 top-up settled by the network: a 402 after handing it on only once the chain proves it can never pay', async () => {
+  const cases: Array<[TopupChainOutcome, RegExp]> = [
+    [{ state: 'expired' }, /^settlement_failed/],
+    [{ state: 'not-paid', reason: 'cancelled' }, /^payment_already_used/],
+    [{ state: 'not-paid', reason: 'used-otherwise' }, /^payment_already_used/],
+  ]
+  for (const [decided, error] of cases) {
+    const net = await networkGateway([{ state: 'open' }])
+    try {
+      const signature = await signPayment(Wallet.createRandom(), net.required)
+      // Open and unknown are not an answer: the payer is told to wait.
+      assert.equal((await net.topup({ 'payment-signature': signature })).status, 202)
+      net.chain.set([{ state: 'unknown' }])
+      assert.equal((await net.topup({ 'payment-signature': signature })).status, 202)
+      net.chain.set([decided])
+      const refused = await net.topup({ 'payment-signature': signature })
+      assert.equal(refused.status, 402, decided.state)
+      assert.match(JSON.parse(refused.body).error, error)
+      assert.equal(net.store.usageStats(net.team.key.id).creditedUsdc, 0)
+      const payment = decodeHeaderJson<PaymentPayload>(signature)!.payload.authorization
+      assert.equal(net.store.getTopupPayment('eip155:8453', payment.from, payment.nonce)?.status, 'not_paid')
+    } finally {
+      await net.close()
+    }
+  }
+})
+
+test('x402 top-up settled by the network: refused before anyone saw it is a 402 that says why, and the same payment may be sent again', async () => {
+  const cases: Array<[{ status: number; body: unknown }, RegExp]> = [
+    [{ status: 409, body: { ok: false, code: 'credit-limit', maxBaseUnits: '3050000' } }, /^credit_limit_exceeded: this key's wallet can take at most \$3\.05 right now$/],
+    [{ status: 409, body: { ok: false, code: 'below-minimum' } }, /^amount_below_minimum/],
+    [{ status: 409, body: { ok: false, code: 'no-relayer' } }, /^settlement_unavailable/],
+    [{ status: 503, body: { ok: false, reason: 'no-watcher' } }, /^settlement_unavailable/],
+  ]
+  for (const [answer, error] of cases) {
+    const net = await networkGateway([{ state: 'open' }], answer)
+    try {
+      const signature = await signPayment(Wallet.createRandom(), net.required)
+      const refused = await net.topup({ 'payment-signature': signature })
+      assert.equal(refused.status, 402)
+      assert.match(JSON.parse(refused.body).error, error)
+      const payment = decodeHeaderJson<PaymentPayload>(signature)!.payload.authorization
+      assert.equal(net.store.getTopupPayment('eip155:8453', payment.from, payment.nonce), null)
+      // Nothing went anywhere, so the same payment is handed to the buyer again.
+      await net.topup({ 'payment-signature': signature })
+      assert.equal(net.transfers.calls.length, 2)
+    } finally {
+      await net.close()
+    }
+  }
+})
+
+test('x402 top-up settled by the network: a buyer that answers badly or not at all leaves the payment to the chain', async () => {
+  const net = await networkGateway([{ state: 'open' }], { status: 502, body: { ok: false, error: 'relay failed' } })
+  try {
+    const signature = await signPayment(Wallet.createRandom(), net.required)
+    assert.equal((await net.topup({ 'payment-signature': signature })).status, 202)
+    const payment = decodeHeaderJson<PaymentPayload>(signature)!.payload.authorization
+    assert.equal(net.store.getTopupPayment('eip155:8453', payment.from, payment.nonce)?.status, 'pending')
+  } finally {
+    await net.close()
+  }
+
+  // A buyer that cannot be reached at all never saw the payment.
+  const { store, cleanup } = tempDataDir()
+  const buyer = await fakeBuyer()
+  const closed = await fakeTransferBuyer(HANDED_ON)
+  await closed.close()
+  const { topup } = networkTopup(store, closed.port, fakeTopupChain().chain)
+  const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
+  const gateway = await startGateway(store, buyer.port, 300_000, topup)
+  try {
+    const call = (headers: http.OutgoingHttpHeaders = {}) => request(gateway.port, '/v1/key/topup', { method: 'POST', key: team.secret, body: '{"amount_usd":"5"}', headers })
+    const required = decodeHeaderJson<PaymentRequired>((await call()).headers['payment-required'] as string)!
+    const refused = await call({ 'payment-signature': await signPayment(Wallet.createRandom(), required) })
+    assert.equal(refused.status, 402)
+    assert.match(JSON.parse(refused.body).error, /^settlement_unavailable/)
   } finally {
     await gateway.stop()
     await buyer.close()
-    await network.close()
     cleanup()
+  }
+})
+
+test('x402 top-up settled by the network: a payment already used, or its nonce reused for another amount, is never handed on', async () => {
+  const net = await networkGateway([{ state: 'not-paid', reason: 'used-otherwise' }])
+  try {
+    const refused = await net.topup({ 'payment-signature': await signPayment(Wallet.createRandom(), net.required) })
+    assert.equal(refused.status, 402)
+    assert.match(JSON.parse(refused.body).error, /^payment_already_used/)
+    assert.equal(net.transfers.calls.length, 0)
+
+    // A nonce already handed on for $5, signed again for $6: another payment, and only one can land.
+    net.chain.set([{ state: 'open' }])
+    const payer = Wallet.createRandom()
+    const first = decodeHeaderJson<PaymentPayload>(await signPayment(payer, net.required))!
+    assert.equal((await net.topup({ 'payment-signature': encodeHeaderJson(first) })).status, 202)
+    const sixRequired = decodeHeaderJson<PaymentRequired>((await net.topup({}, net.team.secret, '6')).headers['payment-required'] as string)!
+    const six = await signPayment(payer, sixRequired, { nonce: first.payload.authorization.nonce })
+    const reused = await net.topup({ 'payment-signature': six }, net.team.secret, '6')
+    assert.equal(reused.status, 402)
+    assert.match(JSON.parse(reused.body).error, /^payment_already_used/)
+    assert.equal(net.transfers.calls.length, 1)
+  } finally {
+    await net.close()
+  }
+})
+
+test('x402 top-up settled by the network: two payers who chose the same nonce are both credited', async () => {
+  const net = await networkGateway([{ state: 'open' }, { state: 'paid', transaction: PAID_TX }])
+  try {
+    const nonce = '0x' + '5e'.repeat(32)
+    for (const payer of [Wallet.createRandom(), Wallet.createRandom()]) {
+      net.chain.set([{ state: 'open' }, { state: 'paid', transaction: PAID_TX }])
+      const paid = await net.topup({ 'payment-signature': await signPayment(payer, net.required, { nonce }) })
+      assert.equal(paid.status, 200, paid.body)
+    }
+    assert.equal(net.store.usageStats(net.team.key.id).creditedUsdc, 10_000_000)
+  } finally {
+    await net.close()
+  }
+})
+
+test('x402 top-up settled by the network: a smart account that changed its signer since still gets its answer', async () => {
+  let approved = true
+  const short = '0x' + '5a'.repeat(20)
+  const checkContractSignature: ContractSignatureCheck = async (_address, _digest, signature) => approved && signature === short
+  const net = await networkGateway([{ state: 'open' }], HANDED_ON, { checkContractSignature })
+  try {
+    const payment = decodeHeaderJson<PaymentPayload>(await signPayment(Wallet.createRandom(), net.required))!
+    payment.payload.signature = short
+    assert.equal((await net.topup({ 'payment-signature': encodeHeaderJson(payment) })).status, 202)
+    // It landed while approved; the account no longer approves that signature.
+    approved = false
+    net.chain.set([{ state: 'paid', transaction: PAID_TX }])
+    const recalled = await net.topup({ 'payment-signature': encodeHeaderJson(payment) })
+    assert.equal(recalled.status, 200, recalled.body)
+    // Another signature under the same nonce is not the same payment.
+    payment.payload.signature = '0x' + '5b'.repeat(20)
+    const other = await net.topup({ 'payment-signature': encodeHeaderJson(payment) })
+    assert.equal(other.status, 402)
+    assert.match(JSON.parse(other.body).error, /^payment_already_used/)
+  } finally {
+    await net.close()
+  }
+})
+
+test('x402 top-up settled by the network: a paid payment the ledger cannot book yet is answered paid and booked later, once', async () => {
+  const net = await networkGateway([{ state: 'open' }])
+  try {
+    const signature = await signPayment(Wallet.createRandom(), net.required)
+    assert.equal((await net.topup({ 'payment-signature': signature })).status, 202)
+    net.chain.set([{ state: 'paid', transaction: PAID_TX }])
+    const record = net.store.recordLedgerEntry.bind(net.store)
+    net.store.recordLedgerEntry = () => { throw new Error('disk full') }
+    const paid = await net.topup({ 'payment-signature': signature })
+    assert.equal(paid.status, 200, paid.body)
+    const authorization = decodeHeaderJson<PaymentPayload>(signature)!.payload.authorization
+    assert.equal(net.store.getTopupPayment('eip155:8453', authorization.from, authorization.nonce)?.status, 'pending', 'paid and booked together, or neither')
+    net.store.recordLedgerEntry = record
+    await net.settlement.resolvePending()
+    await net.settlement.resolvePending()
+    assert.equal(net.store.getTopupPayment('eip155:8453', authorization.from, authorization.nonce)?.status, 'paid')
+    assert.equal(net.store.usageStats(net.team.key.id).creditedUsdc, 5_000_000)
+  } finally {
+    await net.close()
+  }
+})
+
+test('x402 top-up settled by the network: pending payments take turns, so one never decided cannot hold back the rest', async () => {
+  const net = await networkGateway([{ state: 'open' }])
+  try {
+    for (let i = 0; i < 3; i++) {
+      net.store.insertTopupPayment({
+        network: 'eip155:8453', payer: '0x' + String(i + 1).repeat(40), nonce: '0x' + String(i + 1).repeat(64), keyId: net.team.key.id,
+        buyerIdentity: 'team-a', payTo: TEAM_WALLET, amountUsdc: 5_000_000, validBefore: 2_000_000_000, fromBlock: 1,
+        signatureHash: '0x' + '0'.repeat(64), createdAt: i,
+      })
+    }
+    const first = net.store.pendingTopupPayments(1)[0]!
+    net.store.markTopupPaymentChecked(first, 10)
+    assert.notEqual(net.store.pendingTopupPayments(1)[0]!.nonce, first.nonce)
+  } finally {
+    await net.close()
   }
 })
 
 test('x402 top-up settled by the network: a payment valid too briefly or too long is refused before the buyer sees it', async () => {
-  const { store, cleanup } = tempDataDir()
-  const buyer = await fakeBuyer()
-  const network = await fakeFundedSweepBuyer({ status: 200, body: { ok: true, address: TEAM_WALLET, fundingTxHash: `0x${'ab'.repeat(32)}` } })
-  const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
-  const gateway = await startGateway(store, buyer.port, 300_000, { ...network.topup(), minValiditySecs: FUNDED_TOPUP_MIN_VALIDITY_SECS, maxValiditySecs: 360 })
-  const topup = (headers: http.OutgoingHttpHeaders = {}) =>
-    request(gateway.port, '/v1/key/topup', { method: 'POST', key: team.secret, body: '{"amount_usd":"5"}', headers })
+  const net = await networkGateway([{ state: 'open' }, { state: 'paid', transaction: PAID_TX }])
   try {
-    const required = decodeHeaderJson<PaymentRequired>((await topup()).headers['payment-required'] as string)!
     // Valid for longer than a facilitator needs, but not long enough for a relayer to take it; and
-    // valid for longer than the gateway waits for an answer.
-    for (const validForSecs of [60, 3_600]) {
-      const refused = await topup({ 'payment-signature': await signPayment(Wallet.createRandom(), required, { validForSecs }) })
+    // valid for longer than the network takes to decide it.
+    for (const validForSecs of [30, 3_600]) {
+      const refused = await net.topup({ 'payment-signature': await signPayment(Wallet.createRandom(), net.required, { validForSecs }) })
       assert.equal(refused.status, 402)
       assert.equal(JSON.parse(refused.body).error, 'invalid_exact_evm_payload_authorization_valid_before')
     }
-    assert.equal(network.calls.length, 0)
-    const paid = await topup({ 'payment-signature': await signPayment(Wallet.createRandom(), required, { validForSecs: 300 }) })
+    assert.equal(net.transfers.calls.length, 0)
+    const paid = await net.topup({ 'payment-signature': await signPayment(Wallet.createRandom(), net.required, { validForSecs: 300 }) })
     assert.equal(paid.status, 200)
-    assert.equal(network.calls.length, 1)
+    assert.equal(net.transfers.calls.length, 1)
   } finally {
-    await gateway.stop()
-    await buyer.close()
-    await network.close()
-    cleanup()
-  }
-})
-
-test('x402 top-up settled by the network: a refusal is a 402 that says why, and nothing is credited', async () => {
-  const { store, cleanup } = tempDataDir()
-  const buyer = await fakeBuyer()
-  const limited = await fakeFundedSweepBuyer({ status: 409, body: { ok: false, code: 'credit-limit', error: 'limit', maxBaseUnits: '3050000' } })
-  const noRelayer = await fakeFundedSweepBuyer({ status: 409, body: { ok: false, code: 'no-relayer', error: 'none' } })
-  const replayed = await fakeFundedSweepBuyer({ status: 409, body: { ok: false, code: 'used', error: 'used' } })
-  const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
-  const started: Array<Awaited<ReturnType<typeof startGateway>>> = []
-  for (const settler of [limited, noRelayer, replayed]) started.push(await startGateway(store, buyer.port, 300_000, settler.topup()))
-  try {
-    const errors: string[] = []
-    for (const gateway of started) {
-      const topup = (headers: http.OutgoingHttpHeaders = {}) =>
-        request(gateway.port, '/v1/key/topup', { method: 'POST', key: team.secret, body: '{"amount_usd":"5"}', headers })
-      const required = decodeHeaderJson<PaymentRequired>((await topup()).headers['payment-required'] as string)!
-      const refused = await topup({ 'payment-signature': await signPayment(Wallet.createRandom(), required) })
-      assert.equal(refused.status, 402)
-      errors.push(JSON.parse(refused.body).error)
-    }
-    assert.equal(errors[0], 'credit_limit_exceeded: this key\'s wallet can take at most $3.05 right now')
-    assert.match(errors[1]!, /^settlement_unavailable/)
-    assert.equal(errors[2], 'payment_already_used: this authorization was used without paying this key; sign a new payment')
-    assert.equal(store.usageStats(team.key.id).creditedUsdc, 0)
-  } finally {
-    for (const gateway of started) await gateway.stop()
-    await buyer.close()
-    await limited.close()
-    await noRelayer.close()
-    await replayed.close()
-    cleanup()
+    await net.close()
   }
 })
 
 test('x402 top-up: a payment header that is JSON of the wrong shape is a 400, not a server error', async () => {
-  const { store, cleanup } = tempDataDir()
-  const buyer = await fakeBuyer()
-  const network = await fakeFundedSweepBuyer({ status: 200, body: {} })
-  const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
-  const gateway = await startGateway(store, buyer.port, 300_000, network.topup())
+  const net = await networkGateway([{ state: 'open' }])
   try {
     for (const value of [{}, { x402Version: 2, accepted: {}, payload: { authorization: 7 } }, []]) {
-      const reply = await request(gateway.port, '/v1/key/topup', { method: 'POST', key: team.secret, body: '{"amount_usd":"5"}', headers: { 'payment-signature': encodeHeaderJson(value) } })
+      const reply = await net.topup({ 'payment-signature': encodeHeaderJson(value) })
       assert.equal(reply.status, 400, JSON.stringify(value))
     }
-    assert.equal(network.calls.length, 0)
+    assert.equal(net.transfers.calls.length, 0)
   } finally {
-    await gateway.stop()
-    await buyer.close()
-    await network.close()
-    cleanup()
+    await net.close()
   }
 })
 
 test('x402 top-up settled by the network: a smart account\'s short signature reaches the buyer unchanged, an oversized one is refused', async () => {
-  const { store, cleanup } = tempDataDir()
-  const buyer = await fakeBuyer()
-  const network = await fakeFundedSweepBuyer({ status: 200, body: { ok: true, address: TEAM_WALLET, fundingTxHash: `0x${'ab'.repeat(32)}` } })
-  const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
   // The account's contract approves a 20-byte signature of its own design.
   const short = '0x' + '5a'.repeat(20)
   const checkContractSignature: ContractSignatureCheck = async (_address, _digest, signature) => signature === short
-  const gateway = await startGateway(store, buyer.port, 300_000, { ...network.topup(), checkContractSignature })
-  const topup = (headers: http.OutgoingHttpHeaders = {}) =>
-    request(gateway.port, '/v1/key/topup', { method: 'POST', key: team.secret, body: '{"amount_usd":"5"}', headers })
+  const net = await networkGateway([{ state: 'open' }, { state: 'paid', transaction: PAID_TX }], HANDED_ON, { checkContractSignature })
   try {
-    const required = decodeHeaderJson<PaymentRequired>((await topup()).headers['payment-required'] as string)!
-    const payment = decodeHeaderJson<PaymentPayload>(await signPayment(Wallet.createRandom(), required))!
+    const payment = decodeHeaderJson<PaymentPayload>(await signPayment(Wallet.createRandom(), net.required))!
     payment.payload.signature = short
-    const paid = await topup({ 'payment-signature': encodeHeaderJson(payment) })
+    const paid = await net.topup({ 'payment-signature': encodeHeaderJson(payment) })
     assert.equal(paid.status, 200, paid.body)
-    assert.equal(network.calls[0]!.body.funding!.signature, short)
-    // Longer than a funded sweep carries: refused here, before the buyer.
-    payment.payload.signature = '0x' + '5a'.repeat(MAX_FUNDING_SIGNATURE_BYTES + 1)
+    assert.equal(net.transfers.calls[0]!.body.transfer!.signature, short)
+    // Longer than a relayed transfer carries: refused here, before the buyer.
+    payment.payload.signature = '0x' + '5a'.repeat(MAX_TRANSFER_SIGNATURE_BYTES + 1)
     payment.payload.authorization.nonce = '0x' + '77'.repeat(32)
-    const refused = await topup({ 'payment-signature': encodeHeaderJson(payment) })
+    const refused = await net.topup({ 'payment-signature': encodeHeaderJson(payment) })
     assert.equal(JSON.parse(refused.body).error, 'invalid_exact_evm_payload_signature')
-    assert.equal(network.calls.length, 1)
+    assert.equal(net.transfers.calls.length, 1)
   } finally {
-    await gateway.stop()
-    await buyer.close()
-    await network.close()
-    cleanup()
+    await net.close()
   }
 })
 
@@ -2351,7 +2575,8 @@ test('x402 top-up still answers 200 when the settled payment cannot be booked', 
   const buyer = await fakeBuyer()
   const facilitator = await fakeFacilitator()
   const team = store.createKey({ label: 'Team', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null, topupEnabled: true })
-  const gateway = await startGateway(store, buyer.port, 300_000, facilitator.topup())
+  const logs: string[] = []
+  const gateway = await startGateway(store, buyer.port, 300_000, facilitator.topup(store, (line) => logs.push(line)))
   const topup = (headers: http.OutgoingHttpHeaders = {}) =>
     request(gateway.port, '/v1/key/topup', { method: 'POST', key: team.secret, body: '{"amount_usd":"5"}', headers })
   try {
@@ -2360,7 +2585,7 @@ test('x402 top-up still answers 200 when the settled payment cannot be booked', 
     const paid = await topup({ 'payment-signature': await signPayment(Wallet.createRandom(), required) })
     assert.equal(paid.status, 200)
     assert.equal(decodeHeaderJson<SettlementResponse>(paid.headers['payment-response'] as string)!.success, true)
-    assert.ok(gateway.logs.some((line) => line.includes('NOT recorded in the ledger')))
+    assert.ok(logs.some((line) => line.includes('NOT recorded in the ledger')))
   } finally {
     await gateway.stop()
     await buyer.close()
@@ -2378,7 +2603,7 @@ test('x402 top-up is unavailable without a facilitator or when the admin has not
   const notAllowed = store.createKey({ label: 'Friend', buyerIdentity: 'team-a', limits: NO_LIMITS, expiresAt: null })
   // The live buyer lists its default wallet too (`/_antseed/buyer-identities`).
   const identityAddress = async (name: string) => (name === DEFAULT_BUYER_IDENTITY ? '0x00000000000000000000000000000000000000dd' : TEST_IDENTITY_ADDRESS(name))
-  const withTopup = await startGateway(store, buyer.port, 300_000, facilitator.topup(), undefined, identityAddress)
+  const withTopup = await startGateway(store, buyer.port, 300_000, facilitator.topup(store), undefined, identityAddress)
   const withoutTopup = await startGateway(store, buyer.port)
   try {
     // The skill's first key pays from the operator's default wallet; an allowed top-up funds that wallet.

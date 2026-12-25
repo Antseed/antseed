@@ -280,24 +280,6 @@ export class ReceiptWaitTimeoutError extends Error {
   }
 }
 
-/** A write refused before it was sent: the gas price now is above the most it may pay per gas. */
-export class FeeLimitExceededError extends Error {
-  readonly code = 'FEE_LIMIT';
-  constructor(readonly expectedFeePerGasWei: bigint, readonly maxFeePerGasWei: bigint) {
-    super(`gas costs ${expectedFeePerGasWei} wei now, above the ${maxFeePerGasWei} wei per gas this write may pay`);
-    this.name = 'FeeLimitExceededError';
-  }
-}
-
-/** A write with a fee limit refused before it was sent: the base fee could not be read to check it. */
-export class FeeUnknownError extends Error {
-  readonly code = 'FEE_UNKNOWN';
-  constructor(readonly maxFeePerGasWei: bigint) {
-    super(`cannot read the base fee to keep this write within ${maxFeePerGasWei} wei per gas`);
-    this.name = 'FeeUnknownError';
-  }
-}
-
 export const ERC20_ABI = [
   'function approve(address spender, uint256 amount) external returns (bool)',
   'function balanceOf(address owner) external view returns (uint256)',
@@ -425,7 +407,7 @@ export abstract class BaseEvmClient {
     maxFeePerGasWei: bigint | null = null,
   ): Promise<TransactionReceipt> {
     const owner = {};
-    const tx = await this._sendBuffered(connected, signerAddress, populated, owner, maxFeePerGasWei);
+    const tx = await this._sendBuffered(connected, signerAddress, populated, owner);
     const replaceable = !(connected instanceof NonceManager) && typeof tx.nonce === 'number' && tx.nonce === populated.nonce;
     return this._waitForReceipt(
       tx,
@@ -555,30 +537,20 @@ export abstract class BaseEvmClient {
    * eth_maxPriorityFeePerGas read into a 1 gwei tip, 100-1000x a normal Base tip, without any error.
    * Here the tip is read directly and a failure falls back to DEFAULT_PRIORITY_FEE_WEI instead. If the
    * base fee cannot be read, or the chain has none, the signer prices the transaction as before.
-   *
-   * With `maxFeePerGasWei` the fees stay within it: the max fee is capped there, and a write whose
-   * base fee plus tip already costs more is refused ({@link FeeLimitExceededError}), as is one whose
-   * base fee cannot be read to check ({@link FeeUnknownError}).
    */
-  protected async _feeFields(maxFeePerGasWei: bigint | null = null): Promise<Pick<TransactionRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>> {
+  protected async _feeFields(): Promise<Pick<TransactionRequest, 'maxFeePerGas' | 'maxPriorityFeePerGas'>> {
     let baseFee: bigint | null | undefined;
     try {
       baseFee = (await this._provider.getBlock('latest'))?.baseFeePerGas;
     } catch {
-      baseFee = null;
-    }
-    if (baseFee == null) {
-      if (maxFeePerGasWei !== null) throw new FeeUnknownError(maxFeePerGasWei);
       return {};
     }
+    if (baseFee == null) return {};
     const [suggested, recent] = await Promise.all([this._readPriorityFee(), this._readRecentTip()]);
     // The RPC's suggestion can trail what blocks include (0.001 gwei while blocks take 0.02), and a tx
     // below that waits unmined; a delegated (EIP-7702) account then cannot send anything else.
     const tip = max(suggested ?? DEFAULT_PRIORITY_FEE_WEI, min(recent ?? 0n, MAX_RECENT_TIP_WEI));
-    const maxFee = baseFee * 2n + tip;
-    if (maxFeePerGasWei === null) return { maxPriorityFeePerGas: tip, maxFeePerGas: maxFee };
-    if (baseFee + tip > maxFeePerGasWei) throw new FeeLimitExceededError(baseFee + tip, maxFeePerGasWei);
-    return { maxPriorityFeePerGas: tip, maxFeePerGas: min(maxFee, maxFeePerGasWei) };
+    return { maxPriorityFeePerGas: tip, maxFeePerGas: baseFee * 2n + tip };
   }
 
   /** Median over recent blocks of their RECENT_TIP_PERCENTILE tip (eth_feeHistory), or null when no RPC answers. */
@@ -613,24 +585,18 @@ export abstract class BaseEvmClient {
     )), FALLBACK_STALL_TIMEOUT_MS).catch(() => null);
   }
 
-  /**
-   * Apply the gas buffer and fees, and broadcast on the signer's next nonce. With
-   * `maxFeePerGasWei`, the first send stays within it as its speed-ups do (see {@link _feeFields}).
-   */
+  /** Apply the gas buffer and fees, and broadcast on the signer's next nonce. */
   private async _sendBuffered(
     connected: AbstractSigner,
     signerAddress: string,
     populated: TransactionRequest,
     owner?: object,
-    maxFeePerGasWei: bigint | null = null,
   ): Promise<TransactionResponse> {
     return this._sendWithNonce(signerAddress, async (nonce) => {
       populated.nonce = nonce;
       const estimated = await connected.estimateGas(populated);
       populated.gasLimit = bufferedGasLimit(estimated);
-      if (populated.maxFeePerGas == null && populated.gasPrice == null) {
-        Object.assign(populated, await this._feeFields(maxFeePerGasWei));
-      }
+      if (populated.maxFeePerGas == null && populated.gasPrice == null) Object.assign(populated, await this._feeFields());
       return connected.sendTransaction(populated);
     }, owner);
   }

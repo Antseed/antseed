@@ -7,6 +7,8 @@ export interface UsdcAuthorizationClientConfig {
   fallbackRpcUrls?: string[];
   usdcAddress: string;
   evmChainId?: number;
+  /** Longest a transfer waits to mine before it throws (see `BaseEvmClientOptions.receiptWaitLimitMs`). */
+  receiptWaitLimitMs?: number;
 }
 
 /** A signed EIP-3009 `transferWithAuthorization`, as anyone may submit it. */
@@ -29,10 +31,13 @@ const USDC_AUTHORIZATION_ABI = [
   'function transferWithAuthorization(address from, address to, uint256 value, uint256 validAfter, uint256 validBefore, bytes32 nonce, bytes signature) external',
 ] as const;
 
-/** Submits a third party's signed USDC transfer: the funding half of a funded sweep. */
+/** Submits a third party's signed USDC transfer (a relayed x402 top-up). */
 export class UsdcAuthorizationClient extends BaseEvmClient {
   constructor(config: UsdcAuthorizationClientConfig) {
-    super(config.rpcUrl, config.usdcAddress, config.fallbackRpcUrls, config.evmChainId);
+    super(
+      config.rpcUrl, config.usdcAddress, config.fallbackRpcUrls, config.evmChainId,
+      config.receiptWaitLimitMs !== undefined ? { receiptWaitLimitMs: config.receiptWaitLimitMs } : undefined,
+    );
   }
 
   /** Gas the transfer needs; throws when USDC would refuse it (bad signature, used nonce, low balance). */

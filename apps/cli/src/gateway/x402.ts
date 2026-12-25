@@ -1,5 +1,5 @@
 import { Contract, TypedDataEncoder, getAddress, isError, isHexString, recoverAddress, type ContractRunner } from 'ethers'
-import { MAX_FUNDING_SIGNATURE_BYTES } from '@antseed/node'
+import { MAX_TRANSFER_SIGNATURE_BYTES } from '@antseed/node'
 
 /**
  * x402 v2 over HTTP, `exact` scheme with EIP-3009 USDC transfers: the
@@ -15,7 +15,7 @@ export const PAYMENT_RESPONSE_HEADER = 'payment-response'
 /** The 402's `maxTimeoutSeconds`: how long a payment may stay valid, which x402 clients sign for. */
 export const DEFAULT_MAX_TIMEOUT_SECONDS = 300
 /** The least validity a payment must have left for a facilitator to land it. */
-const MIN_REMAINING_VALIDITY_SECS = 6
+export const MIN_REMAINING_VALIDITY_SECS = 6
 
 export interface X402Asset {
   /** CAIP-2 network id, e.g. `eip155:8453` for Base. */
@@ -150,10 +150,11 @@ function sameAddress(a: string, b: string): boolean {
 }
 
 /**
- * Checks the gateway can make before asking a facilitator: the payment pays
- * exactly what was asked, to the key's wallet, inside its validity window,
- * and is signed by the payer it names. Balance and nonce use are left to the
- * facilitator's on-chain simulation. Returns an x402 error reason, or null.
+ * Checks the gateway can make before settling: the payment pays exactly what
+ * was asked, to the key's wallet, has opened, and is signed by the payer it
+ * names. How much validity it has left is {@link checkRemainingValidity}'s, so
+ * a payment already handed on can be recognized after it expired. Balance and
+ * nonce use are left to the settlement. Returns an x402 error reason, or null.
  *
  * The signature is accepted as USDC accepts it: an ECDSA signature by the
  * payer, or, through `checkContractSignature`, one the contract at the payer's
@@ -166,9 +167,7 @@ export async function checkPaymentPayload(
   asset: X402Asset,
   nowSeconds: number,
   checkContractSignature?: ContractSignatureCheck,
-  window: { minRemainingSecs?: number; maxRemainingSecs?: number } = {},
 ): Promise<string | null> {
-  const { minRemainingSecs = MIN_REMAINING_VALIDITY_SECS, maxRemainingSecs = Number.POSITIVE_INFINITY } = window
   if (!isPaymentPayload(payment)) return 'invalid_payload'
   if (payment.x402Version !== X402_VERSION) return 'invalid_x402_version'
   const { accepted, payload: { authorization, signature } } = payment
@@ -177,8 +176,8 @@ export async function checkPaymentPayload(
   if (!sameAddress(accepted.asset, required.asset) || !sameAddress(accepted.payTo, required.payTo)) {
     return 'invalid_payment_requirements'
   }
-  // Bytes USDC can check: ECDSA, or a smart account's, up to the size a funded sweep carries.
-  if (!isHexString(signature, true) || signature.length < 4 || (signature.length - 2) / 2 > MAX_FUNDING_SIGNATURE_BYTES) {
+  // Bytes USDC can check: ECDSA, or a smart account's, up to the size a relayed transfer carries.
+  if (!isHexString(signature, true) || signature.length < 4 || (signature.length - 2) / 2 > MAX_TRANSFER_SIGNATURE_BYTES) {
     return 'invalid_exact_evm_payload_signature'
   }
   if (!sameAddress(authorization.to, required.payTo)) return 'invalid_exact_evm_payload_recipient_mismatch'
@@ -187,9 +186,6 @@ export async function checkPaymentPayload(
     return 'invalid_payload'
   }
   if (Number(authorization.validAfter) > nowSeconds) return 'invalid_exact_evm_payload_authorization_valid_after'
-  // Leave the settlement enough time to land the transaction, and no more than it waits for.
-  const remainingSecs = Number(authorization.validBefore) - nowSeconds
-  if (remainingSecs < minRemainingSecs || remainingSecs > maxRemainingSecs) return 'invalid_exact_evm_payload_authorization_valid_before'
   let digest: string
   try {
     digest = TypedDataEncoder.hash(
@@ -203,6 +199,19 @@ export async function checkPaymentPayload(
   if (recoversTo(digest, signature, authorization.from)) return null
   if (!checkContractSignature) return 'invalid_exact_evm_payload_signature'
   return await checkContractSignature(authorization.from, digest, signature) ? null : 'invalid_exact_evm_payload_signature'
+}
+
+/**
+ * Whether a payment not yet settled has enough validity left for the settlement to land it (at least
+ * `minSecs`), and no more than the settlement waits for (`maxSecs`). An x402 error reason, or null.
+ */
+export function checkRemainingValidity(
+  authorization: { validBefore: string | number },
+  nowSeconds: number,
+  { minSecs = MIN_REMAINING_VALIDITY_SECS, maxSecs = Number.POSITIVE_INFINITY }: { minSecs?: number; maxSecs?: number } = {},
+): string | null {
+  const remainingSecs = Number(authorization.validBefore) - nowSeconds
+  return remainingSecs < minSecs || remainingSecs > maxSecs ? 'invalid_exact_evm_payload_authorization_valid_before' : null
 }
 
 function recoversTo(digest: string, signature: string, address: string): boolean {

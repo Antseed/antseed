@@ -10,9 +10,11 @@ import {
   decodeSweepRequest,
   encodeSweepReceipt,
   decodeSweepReceipt,
-  MAX_FUNDING_SIGNATURE_BYTES,
+  encodeTransferRequest,
+  decodeTransferRequest,
+  MAX_TRANSFER_SIGNATURE_BYTES,
 } from '../src/p2p/sweep-codec.js';
-import type { SweepRequestPayload, SweepReceiptPayload } from '../src/types/protocol.js';
+import type { SweepRequestPayload, SweepReceiptPayload, TransferRequestPayload } from '../src/types/protocol.js';
 
 const BUYER = new Wallet('0x' + 'a1'.repeat(32));
 const RELAY = '0x8A791620dd6260079BF849Dc5567aDC3F2FdC318';
@@ -115,41 +117,39 @@ describe('sweep codec', () => {
     expect(() => decodeSweepRequest(encodeSweepRequest(bloated as SweepRequestPayload))).toThrow(/too large/);
   });
 
-  it('roundtrips a funded SweepRequest and a funded receipt', () => {
-    const funded: SweepRequestPayload = {
-      ...validRequest,
-      funding: {
-        from: '0x' + '33'.repeat(20),
-        value: '5000000',
-        validAfter: 0,
-        validBefore: 2_000_000_000,
-        nonce: '0x' + '44'.repeat(32),
-        // A smart account's ERC-1271 signature is longer than 65 bytes.
-        signature: '0x' + '55'.repeat(300),
-      },
+  describe('transfer requests', () => {
+    const transfer: TransferRequestPayload = {
+      version: 1,
+      evmChainId: 8453,
+      token: '0x' + '22'.repeat(20),
+      from: '0x' + '33'.repeat(20),
+      to: '0x' + '44'.repeat(20),
+      value: '5000000',
+      validAfter: 0,
+      validBefore: 2_000_000_000,
+      nonce: '0x' + '55'.repeat(32),
+      signature: '0x' + '66'.repeat(65),
     };
-    expect(decodeSweepRequest(encodeSweepRequest(funded))).toEqual(funded);
-    const receipt: SweepReceiptPayload = { version: 1, authNonce: '0x' + '11'.repeat(32), status: 'funded', fundingTxHash: '0x' + '22'.repeat(32) };
-    expect(decodeSweepReceipt(encodeSweepReceipt(receipt))).toEqual(receipt);
-  });
+    const decode = (value: unknown) => decodeTransferRequest(new TextEncoder().encode(JSON.stringify(value)));
 
-  it('rejects malformed funding', () => {
-    const funding = { from: '0x' + '33'.repeat(20), value: '5000000', validAfter: 0, validBefore: 1, nonce: '0x' + '44'.repeat(32), signature: '0x' + '55'.repeat(65) };
-    const decode = (value: unknown) => decodeSweepRequest(encodeSweepRequest({ ...validRequest, funding: value } as SweepRequestPayload));
-    expect(() => decode('x')).toThrow(/funding/);
-    expect(() => decode({ ...funding, from: 'nope' })).toThrow(/from/);
-    expect(() => decode({ ...funding, signature: '0x' })).toThrow(/signature/);
-    expect(() => decode({ ...funding, signature: '0x' + '55'.repeat(MAX_FUNDING_SIGNATURE_BYTES + 1) })).toThrow(/signature/);
-    expect(() => decode({ ...funding, signature: '0x' + '5'.repeat(131) })).toThrow(/signature/);
-    expect(() => decode({ ...funding, value: '1.5' })).toThrow(/value/);
-  });
+    it('roundtrips, keeping a smart account\'s signature of any length up to the maximum', () => {
+      expect(decodeTransferRequest(encodeTransferRequest(transfer))).toEqual(transfer);
+      for (const signature of ['0x' + '66'.repeat(20), '0x' + '66'.repeat(MAX_TRANSFER_SIGNATURE_BYTES)]) {
+        expect(decode({ ...transfer, signature }).signature).toBe(signature);
+      }
+    });
 
-  it('keeps a smart account\'s funding signature of any length up to the maximum', () => {
-    const funding = { from: '0x' + '33'.repeat(20), value: '5000000', validAfter: 0, validBefore: 1, nonce: '0x' + '44'.repeat(32) };
-    for (const signature of ['0x' + '55'.repeat(20), '0x' + '55'.repeat(MAX_FUNDING_SIGNATURE_BYTES)]) {
-      const decoded = decodeSweepRequest(encodeSweepRequest({ ...validRequest, funding: { ...funding, signature } }));
-      expect(decoded.funding?.signature).toBe(signature);
-    }
+    it('rejects malformed fields and windows', () => {
+      expect(() => decode({ ...transfer, version: 2 })).toThrow(/version/);
+      expect(() => decode({ ...transfer, to: 'nope' })).toThrow(/to/);
+      expect(() => decode({ ...transfer, token: '0x12' })).toThrow(/token/);
+      expect(() => decode({ ...transfer, value: '1.5' })).toThrow(/value/);
+      expect(() => decode({ ...transfer, signature: '0x' })).toThrow(/signature/);
+      expect(() => decode({ ...transfer, signature: '0x' + '66'.repeat(MAX_TRANSFER_SIGNATURE_BYTES + 1) })).toThrow(/signature/);
+      expect(() => decode({ ...transfer, signature: '0x' + '6'.repeat(131) })).toThrow(/signature/);
+      expect(() => decode({ ...transfer, validBefore: 0 })).toThrow(/window/);
+      expect(() => decode({ ...transfer, validAfter: 1.5 })).toThrow(/window/);
+    });
   });
 
   it('rejects invalid receipt statuses', () => {

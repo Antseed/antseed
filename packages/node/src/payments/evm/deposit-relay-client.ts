@@ -1,7 +1,6 @@
-import { Contract, Interface, TypedDataEncoder, getBigInt, zeroPadValue } from 'ethers';
+import { Contract, Interface, TypedDataEncoder, getBigInt } from 'ethers';
 import type { AbstractSigner, TypedDataDomain } from 'ethers';
 import { BaseEvmClient, bufferedGasLimit } from './base-evm-client.js';
-import { DepositsClient } from './deposits-client.js';
 import { debugLog } from '../../utils/debug.js';
 import { formatRpcErrorForLog } from '../rpc-error-log.js';
 
@@ -86,49 +85,11 @@ const DEPOSIT_RELAY_ABI = [
 
 const DEPOSIT_RELAY_INTERFACE = new Interface(DEPOSIT_RELAY_ABI);
 
-/** The USDC events an EIP-3009 transfer emits. */
-const USDC_TRANSFER_INTERFACE = new Interface([
-  'event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce)',
-  'event Transfer(address indexed from, address indexed to, uint256 value)',
-]);
-const AUTHORIZATION_USED_TOPIC = USDC_TRANSFER_INTERFACE.getEvent('AuthorizationUsed')!.topicHash;
-/** How far back a funding transfer is searched for when no transaction names it: about an hour on Base. */
-const FUNDING_TRANSFER_LOOKBACK_BLOCKS = 1_800;
-
-/** A signed USDC transfer as it should have landed: who paid whom, how much, under which nonce. */
-export interface ExpectedFundingTransfer {
-  from: string;
-  to: string;
-  value: bigint;
-  nonce: string;
-}
-
-/**
- * The transaction that used a payer's authorization: `paid` when it moved exactly the expected
- * amount into the expected wallet, false when it used the nonce otherwise (a cancellation, say).
- */
-export interface FundingTransferProof {
-  txHash: string;
-  paid: boolean;
-}
-
-/**
- * Gas a funded sweep's `sweepDeposit` is priced at before its funding lands (it cannot be
- * simulated until the buyer holds the USDC). Above what a sweep uses, so the estimate is cautious.
- */
-export const FUNDED_SWEEP_GAS_BOUND = 250_000n;
-
-/** Why the relay would revert a sweep of `net` for a buyer, mirroring its own guards. */
-export type SweepGuardFailure = 'below-min-deposit' | 'credit-limit';
-
 export class DepositRelayClient extends BaseEvmClient {
-  private readonly _config: DepositRelayClientConfig;
   private readonly _ethUsdPriceFeedAddress: string | null;
-  private _depositsClient: Promise<DepositsClient> | null = null;
 
   constructor(config: DepositRelayClientConfig) {
     super(config.rpcUrl, config.contractAddress, config.fallbackRpcUrls, config.evmChainId);
-    this._config = config;
     this._ethUsdPriceFeedAddress = config.ethUsdPriceFeedAddress ?? null;
   }
 
@@ -177,65 +138,31 @@ export class DepositRelayClient extends BaseEvmClient {
       params.nonce,
       params.sig3009,
     );
-    return this._priceGas(connected, await connected.estimateGas(populated), opts);
+    // Estimated alongside the pricing reads, not before them.
+    return this._priceGas(connected, connected.estimateGas(populated), opts);
   }
 
   /**
-   * The same estimate for a funded sweep, whose `sweepDeposit` cannot be simulated before the
-   * funding transfer lands: `fundingGas` (the transfer's own estimate) plus
-   * {@link FUNDED_SWEEP_GAS_BOUND}, against the one FEE the sweep pays.
+   * The same estimate for another transaction of `gasEstimate` gas the relayer sends, priced against
+   * the relay's FEE: a relayed USDC transfer, which earns nothing itself and is paid for by the
+   * deposit sweep that follows it.
    */
-  async estimateFundedSweepProfit(
+  async estimateGasAgainstFee(
     signer: AbstractSigner,
-    fundingGas: bigint,
+    gasEstimate: bigint,
     opts?: { ethPriceUsd?: bigint; minProfitUsdc?: bigint },
   ): Promise<SweepProfitEstimate> {
-    return this._priceGas(this._ensureConnected(signer), fundingGas + FUNDED_SWEEP_GAS_BOUND, opts);
-  }
-
-  /** The relay's own checks on crediting `net` to `buyer`; null when the sweep would pass them. */
-  async sweepGuardFailure(buyer: string, net: bigint): Promise<SweepGuardFailure | null> {
-    const deposits = await this._deposits();
-    const [balance, limit, minDeposit] = await Promise.all([
-      deposits.getBuyerBalance(buyer),
-      deposits.getBuyerCreditLimit(buyer),
-      deposits.getMinBuyerDeposit(),
-    ]);
-    const total = balance.available + balance.reserved;
-    if (total === 0n && net < minDeposit) return 'below-min-deposit';
-    if (total + net > limit) return 'credit-limit';
-    return null;
-  }
-
-  /** The deposits contract this relay credits, read once from the relay. */
-  private _deposits(): Promise<DepositsClient> {
-    this._depositsClient ??= (async () => {
-      const relay = new Contract(this._contractAddress, DEPOSIT_RELAY_ABI, this._provider);
-      const [depositsAddress, usdcAddress] = await Promise.all([
-        relay.getFunction('deposits')() as Promise<string>,
-        relay.getFunction('usdc')() as Promise<string>,
-      ]);
-      return new DepositsClient({
-        rpcUrl: this._config.rpcUrl,
-        ...(this._config.fallbackRpcUrls ? { fallbackRpcUrls: this._config.fallbackRpcUrls } : {}),
-        ...(this._config.evmChainId !== undefined ? { evmChainId: this._config.evmChainId } : {}),
-        contractAddress: depositsAddress,
-        usdcAddress,
-      });
-    })().catch((err: unknown) => {
-      this._depositsClient = null;
-      throw err;
-    });
-    return this._depositsClient;
+    return this._priceGas(this._ensureConnected(signer), gasEstimate, opts);
   }
 
   private async _priceGas(
     connected: AbstractSigner,
-    gasEstimate: bigint,
+    gasEstimateOrPending: bigint | Promise<bigint>,
     opts?: { ethPriceUsd?: bigint; minProfitUsdc?: bigint },
   ): Promise<SweepProfitEstimate> {
     const signerAddress = await connected.getAddress();
-    const [block, feeFields, fee, balanceWei] = await Promise.all([
+    const [gasEstimate, block, feeFields, fee, balanceWei] = await Promise.all([
+      gasEstimateOrPending,
       this._provider.getBlock('latest'),
       // The tip the sweep itself would send (see BaseEvmClient._feeFields).
       this._feeFields(),
@@ -364,60 +291,6 @@ export class DepositRelayClient extends BaseEvmClient {
   }
 
   /**
-   * The transaction that used the payer's authorization nonce, read from the chain: a successful one
-   * in which USDC emitted `AuthorizationUsed(from, nonce)`, and whether USDC moved exactly `value`
-   * from the payer to `to` in it ({@link FundingTransferProof}). `txHashHint` (a relayer's report) is
-   * only where to look first; without a match there, USDC's `AuthorizationUsed` logs of the last hour
-   * are searched. Null when no such transaction is found (yet: log indexes can trail the state).
-   */
-  async findFundingTransfer(usdcAddress: string, expected: ExpectedFundingTransfer, txHashHint?: string): Promise<FundingTransferProof | null> {
-    if (txHashHint) {
-      const paid = await this._fundingTransferIn(txHashHint, usdcAddress, expected);
-      if (paid !== null) return { txHash: txHashHint, paid };
-    }
-    const latest = await this._provider.getBlockNumber();
-    const logs = await this._provider.getLogs({
-      address: usdcAddress,
-      topics: [AUTHORIZATION_USED_TOPIC, zeroPadValue(expected.from, 32), expected.nonce],
-      fromBlock: Math.max(0, latest - FUNDING_TRANSFER_LOOKBACK_BLOCKS),
-      toBlock: latest,
-    });
-    for (const txHash of new Set(logs.map((log) => log.transactionHash))) {
-      if (txHash === txHashHint) continue;
-      const paid = await this._fundingTransferIn(txHash, usdcAddress, expected);
-      if (paid !== null) return { txHash, paid };
-    }
-    return null;
-  }
-
-  /** Whether `txHash` used the payer's authorization and paid `expected` with it; null when it did not use it. */
-  private async _fundingTransferIn(txHash: string, usdcAddress: string, expected: ExpectedFundingTransfer): Promise<boolean | null> {
-    const receipt = await this._provider.getTransactionReceipt(txHash);
-    if (!receipt || receipt.status !== 1) return null;
-    let authorized = false;
-    let transferred = false;
-    for (const log of receipt.logs) {
-      if (log.address.toLowerCase() !== usdcAddress.toLowerCase()) continue;
-      const parsed = (() => {
-        try {
-          return USDC_TRANSFER_INTERFACE.parseLog(log);
-        } catch {
-          return null;
-        }
-      })();
-      if (parsed?.name === 'AuthorizationUsed') {
-        authorized ||= sameAddress(parsed.args.authorizer, expected.from)
-          && (parsed.args.nonce as string).toLowerCase() === expected.nonce.toLowerCase();
-      } else if (parsed?.name === 'Transfer') {
-        transferred ||= sameAddress(parsed.args.from, expected.from)
-          && sameAddress(parsed.args.to, expected.to)
-          && (parsed.args.value as bigint) === expected.value;
-      }
-    }
-    return authorized ? transferred : null;
-  }
-
-  /**
    * Compare a locally computed EIP-712 domain against the deployed USDC
    * token's DOMAIN_SEPARATOR(). Circle's domain params (name/version) vary by
    * deployment — call this before signing EIP-3009 authorizations so a
@@ -432,8 +305,4 @@ export class DepositRelayClient extends BaseEvmClient {
     const onChain = await usdc.getFunction('DOMAIN_SEPARATOR')() as string;
     return onChain.toLowerCase() === TypedDataEncoder.hashDomain(domain).toLowerCase();
   }
-}
-
-function sameAddress(a: unknown, b: string): boolean {
-  return typeof a === 'string' && a.toLowerCase() === b.toLowerCase();
 }

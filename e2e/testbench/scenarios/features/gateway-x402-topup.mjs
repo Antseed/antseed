@@ -4,25 +4,26 @@
 // `antseed gateway start --no-buyer` on it (the gateway's default `--x402-facilitator network`). It creates a key with
 // its own buyer wallet and `--allow-topup`, then acts as an agent with a fresh wallet holding USDC: POST /v1/key/topup,
 // read the 402's PAYMENT-REQUIRED, sign the EIP-3009 transferWithAuthorization it asks for, and send it back as
-// PAYMENT-SIGNATURE. The gateway hands it to the buyer (/_antseed/deposits/funded), which offers it with a sweep of the
-// same amount to the seller; the seller submits the transfer, then the sweep, and keeps the relay's fee.
+// PAYMENT-SIGNATURE. The gateway records it and hands it to the buyer (/_antseed/deposits/transfer), which offers it to
+// the seller; the seller submits the transfer into the key's wallet, and the buyer's ordinary sweep deposits it, for the
+// relay's fee. The gateway answers from the chain: 200 once the transfer landed, or 202 until then (sent again for the result).
 //
 // Checks on-chain: the agent paid exactly the amount, the key's wallet holds nothing afterwards (the buyer's hot wallet
 // never keeps funds), its credits grew by the amount less the relay fee, and the seller earned that fee. A second top-up
 // past the wallet's credit limit is refused with the most it can take, before anything moves, and a replayed payment
-// answers from the chain: settled once, credited and charged once.
+// answers from its record: settled once, credited and charged once.
 import { join } from 'node:path';
 import { Contract, JsonRpcProvider, Wallet, hexlify, randomBytes } from 'ethers';
 import { cliArgs, cliNodeEnv, spawnCliNode, stopWithGrace, waitForCliReady } from '../../lib/cli-node.mjs';
 import { freePort } from '../../lib/env.mjs';
 
 export const meta = {
-  description: 'An agent pays a gateway key\'s x402 top-up from its own wallet; a seller settles it on-chain (transfer, then deposit sweep) with no facilitator. The agent pays exactly the amount, the key\'s credits grow by it less the relay fee, the seller earns the fee, an over-limit top-up is refused before anything moves, and a replay settles nothing twice.',
+  description: 'An agent pays a gateway key\'s x402 top-up from its own wallet; a seller relays the transfer and the buyer sweeps it into the credits, with no facilitator. The agent pays exactly the amount, the key\'s credits grow by it less the relay fee, the seller earns the fee, an over-limit top-up is refused before anything moves, and a replay settles nothing twice.',
   targets: ['local'],
   covers: [
-    'gateway x402 top-up settled by the network (apps/cli/src/gateway/topup-settlement.ts networkSettler)',
-    'buyer funded sweep (apps/cli/src/proxy/deposit-watcher.ts fundedSweep, POST /_antseed/deposits/funded)',
-    'seller funded-sweep relay (packages/node/src/payments/deposit-relayer.ts)',
+    'gateway x402 top-up settled by the network (apps/cli/src/gateway/topup-settlement.ts NetworkTopupSettlement, topup-chain.ts)',
+    'buyer relayed transfer (apps/cli/src/proxy/deposit-watcher.ts relayTransfer, POST /_antseed/deposits/transfer)',
+    'seller transfer relay (packages/node/src/payments/deposit-relayer.ts handleTransferRequest)',
   ],
 };
 
@@ -58,6 +59,10 @@ async function startGateway(tb, port) {
   const args = cliArgs(tree, tb.manifest.buyerDir, ['gateway', 'start', '--no-buyer', '--buyer-port', String(tb.manifest.proxyPort), '--port', String(port), '--no-console']);
   args.splice(args.indexOf('--config') + 1, 1, tb.manifest.buyerConfig);
   const gateway = spawnCliNode({ who: 'gateway', args, env: cliNodeEnv(process.env, tb.manifest.home, {}, tree), logPath: join(tb.manifest.dir, 'logs', 'gateway.log') });
+  // A run that times out exits without waiting for the scenario's own cleanup: never leave the gateway behind.
+  const killOnExit = () => { if (gateway.child.exitCode === null) gateway.child.kill('SIGKILL'); };
+  process.once('exit', killOnExit);
+  gateway.child.once('exit', () => process.removeListener('exit', killOnExit));
   await tb.event('gateway-start', { port, logPath: gateway.logPath });
   try {
     await waitForCliReady(gateway, () => fetch(`http://127.0.0.1:${port}/v1/models`, { signal: AbortSignal.timeout(2_000) }).then((reply) => reply.status > 0, () => false), { timeoutMs: GATEWAY_READY_MS, intervalMs: 300 });
@@ -139,11 +144,19 @@ export async function run(tb) {
     const before = { agent: await usdc.balanceOf(agent.address), seller: await usdc.balanceOf(seller.address), credits: (await deposits.getBuyerBalance(wallet)).available };
     const payment = await signPayment(agent, required, accepted);
     const started = Date.now();
-    const paid = await topup('3', payment.header);
+    // A payment still open answers 202; the same payment sent again answers it.
+    let paid = await topup('3', payment.header);
+    let pendingAnswers = 0;
+    while (paid.status === 202 && pendingAnswers < 10) {
+      pendingAnswers++;
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      paid = await topup('3', payment.header);
+    }
     const latencyMs = Date.now() - started;
     const paidBody = await paid.json().catch(() => null);
     tb.metric('topupLatencyMs', latencyMs);
-    tb.check('the paid top-up answers 200 with the funding transaction, credits within seconds', paid.status === 200 && /^0x[0-9a-fA-F]{64}$/.test(paidBody?.data?.transaction ?? '') && paidBody.data.credits_available === 'within seconds', { status: paid.status, body: paidBody, latencyMs });
+    tb.metric('topupPendingAnswers', pendingAnswers);
+    tb.check('the paid top-up answers 200 with the transfer\'s transaction', paid.status === 200 && /^0x[0-9a-fA-F]{64}$/.test(paidBody?.data?.transaction ?? '') && paidBody.data.credits_available === 'within about a minute', { status: paid.status, body: paidBody, latencyMs, pendingAnswers });
     const fundingTx = await provider.getTransactionReceipt(paidBody.data.transaction);
     const usdcEvents = (fundingTx?.logs ?? [])
       .filter((log) => log.address.toLowerCase() === tb.contracts.usdc.toLowerCase())
@@ -178,7 +191,7 @@ export async function run(tb) {
     tb.check('the refused authorization was never used', !(await usdc.authorizationState(agent.address, overPayment.authorization.nonce)), overPayment.authorization.nonce);
     tb.check('the agent kept its USDC after the refusal', (await usdc.balanceOf(agent.address)) === after.agent, String(after.agent));
 
-    // 4. A replay of the settled payment answers from the chain: the same settlement, nothing moved again.
+    // 4. A replay of the settled payment answers from its record: the same settlement, nothing moved again.
     const replay = await topup('3', payment.header);
     const replayBody = await replay.json().catch(() => null);
     tb.check('a replayed payment answers 200 with the same transaction', replay.status === 200 && replayBody?.data?.transaction === paidBody.data.transaction, { status: replay.status, body: replayBody });

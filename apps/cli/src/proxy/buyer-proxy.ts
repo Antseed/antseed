@@ -32,6 +32,7 @@ import {
   isRequestFreeByPrice,
   computeTrustScore,
   decodeSweepRequest,
+  decodeTransferRequest,
   faultAttributionOf,
   faultCodeOf,
   isModelRouteCoolingDown,
@@ -170,7 +171,7 @@ import { ConversationStore, conversationId, removeLegacyConversationFiles, type 
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
-import { DEPOSIT_WATCH_ACTIVE_TTL_MS, FundedTopupError, parseFundedTopup, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher, type FundedTopup, type FundedTopupAnswer } from './deposit-watcher.js'
+import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher, type TransferTopup } from './deposit-watcher.js'
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
   recordPeerFailureEntry,
@@ -1590,19 +1591,24 @@ function sendUnknownBuyerIdentity(res: ServerResponse): void {
   sendJson(res, 404, { ok: false, error: 'Unknown buyer identity' })
 }
 
-/** A funded top-up's body: the payer's authorization, its signature up to 2 KiB, and an identity. */
-const FUNDED_TOPUP_MAX_BODY_BYTES = 8 * 1024
+/** A transfer top-up's body: the payer's authorization, its signature up to 2 KiB, and an identity. */
+const TRANSFER_TOPUP_MAX_BODY_BYTES = 8 * 1024
 
-/** The request body, or null once it passes `maxBytes`. */
-async function readLimitedBody(req: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
-  const chunks: Buffer[] = []
-  let total = 0
-  for await (const chunk of req) {
-    total += (chunk as Buffer).length
-    if (total > maxBytes) return null
-    chunks.push(chunk as Buffer)
+/** A gateway's top-up from untrusted JSON, checked by the same rules a relayer applies to the wire. */
+function parseTransferTopup(value: unknown): TransferTopup {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('"transfer" must be an object')
+  // The chain, token and recipient are the buyer's own; only the payer's fields come from the body.
+  const decoded = decodeTransferRequest(new TextEncoder().encode(JSON.stringify({
+    ...value, version: 1, evmChainId: 0, token: ZERO_ADDRESS, to: ZERO_ADDRESS,
+  })))
+  return {
+    from: decoded.from,
+    value: BigInt(decoded.value),
+    validAfter: decoded.validAfter,
+    validBefore: decoded.validBefore,
+    nonce: decoded.nonce,
+    signature: decoded.signature,
   }
-  return Buffer.concat(chunks)
 }
 
 export class BuyerProxy {
@@ -2830,34 +2836,32 @@ export class BuyerProxy {
   }
 
   /** Watcher for an identity (null = default) and, when there is none, why. */
-  /** The identity's deposit watcher, or a 503 saying why it has none (then null). */
-  private _depositWatcherOr503(res: ServerResponse, identity: string | null): DepositWatcher | null {
-    const { watcher, reason } = this._depositWatcherFor(identity)
-    if (!watcher) sendJson(res, 503, { ok: false, reason, error: (reason && WATCHER_ABSENCE_ERRORS[reason]) ?? 'Deposit watcher unavailable.' })
-    return watcher
-  }
-
   /**
-   * `POST /_antseed/deposits/funded`: an x402 top-up the gateway accepted. Lands the payer's transfer
-   * and its sweep, answering once the outcome is final (up to the payment's expiry).
+   * `POST /_antseed/deposits/transfer` (gateway only): hand an x402 top-up the gateway checked to a
+   * relayer, which submits the payer's transfer into the identity's wallet; the deposit watcher then
+   * sweeps it into credits. Answers as soon as relayers were offered it, never with whether it
+   * landed: the gateway reads that from the chain. `409` means nothing was sent anywhere.
    */
-  private async _handleFundedTopup(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
-    // Only the gateway (or, before it made a control secret, a local caller) hands in payments.
-    if (!isLoopbackAddress(req.socket?.remoteAddress)
-      || (this._readControlSecret() !== null && !this._isGatewayAuthenticated(req.headers))) {
+  private async _handleTransferTopup(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    if (!isLoopbackAddress(req.socket?.remoteAddress) || !this._isGatewayAuthenticated(req.headers)) {
       sendJson(res, 401, { ok: false, error: 'gateway_auth_required' })
       return
     }
-    const raw = await readLimitedBody(req, FUNDED_TOPUP_MAX_BODY_BYTES)
-    if (raw === null) {
-      sendJson(res, 413, { ok: false, error: 'Request body too large' })
-      return
+    const chunks: Buffer[] = []
+    let totalSize = 0
+    for await (const chunk of req) {
+      totalSize += (chunk as Buffer).length
+      if (totalSize > TRANSFER_TOPUP_MAX_BODY_BYTES) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
+      }
+      chunks.push(chunk as Buffer)
     }
-    let funding: FundedTopup
+    let transfer: TransferTopup
     let bodyIdentity: string | undefined
     try {
-      const body = JSON.parse(raw.toString('utf8') || '{}') as { identity?: unknown; funding?: unknown }
-      funding = parseFundedTopup(body.funding)
+      const body = JSON.parse(Buffer.concat(chunks).toString() || '{}') as { identity?: unknown; transfer?: unknown }
+      transfer = parseTransferTopup(body.transfer)
       if (typeof body.identity === 'string') bodyIdentity = body.identity
     } catch (err) {
       sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON body' })
@@ -2865,21 +2869,24 @@ export class BuyerProxy {
     }
     const identity = await this._controlPlaneIdentity(path, bodyIdentity)
     if (identity === undefined) return sendUnknownBuyerIdentity(res)
-    const watcher = this._depositWatcherOr503(res, identity)
-    if (!watcher) return
+    const { watcher, reason } = this._depositWatcherFor(identity)
+    if (!watcher) {
+      sendJson(res, 503, { ok: false, reason, error: (reason && WATCHER_ABSENCE_ERRORS[reason]) ?? 'Deposit watcher unavailable.' })
+      return
+    }
     try {
-      const { fundingTxHash } = await watcher.fundedSweep(funding)
-      sendJson(res, 200, { ok: true, address: watcher.address, fundingTxHash } satisfies FundedTopupAnswer & { address: string })
-    } catch (err) {
-      if (err instanceof FundedTopupError) {
+      const result = await watcher.relayTransfer(transfer)
+      if (result.refused) {
         sendJson(res, 409, {
           ok: false,
-          code: err.code,
-          error: err.message,
-          ...(err.maxBaseUnits !== undefined ? { maxBaseUnits: err.maxBaseUnits.toString() } : {}),
-        } satisfies FundedTopupAnswer)
+          code: result.refused,
+          ...(result.refused === 'credit-limit' ? { maxBaseUnits: result.maxBaseUnits.toString() } : {}),
+          ...(result.refused === 'below-minimum' ? { minBaseUnits: result.minBaseUnits.toString() } : {}),
+        })
         return
       }
+      sendJson(res, 200, { ok: true, address: watcher.address, attempted: result.attempted, accepted: result.accepted })
+    } catch (err) {
       sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) })
     }
   }
@@ -3961,14 +3968,20 @@ export class BuyerProxy {
     }
 
     if (path === '/_antseed/peer-health/clear' && method === 'POST') {
-      const rawBody = await readLimitedBody(req, 8192)
-      if (rawBody === null) {
-        sendJson(res, 413, { ok: false, error: 'Request body too large' })
-        return
+      const chunks: Buffer[] = []
+      let totalSize = 0
+      for await (const chunk of req) {
+        totalSize += (chunk as Buffer).length
+        if (totalSize > 8192) {
+          res.writeHead(413, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
+          return
+        }
+        chunks.push(chunk as Buffer)
       }
       let peerId: string
       try {
-        const body = JSON.parse(rawBody.toString()) as Record<string, unknown>
+        const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
         peerId = typeof body.peerId === 'string' ? body.peerId.trim().toLowerCase() : ''
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
@@ -4004,15 +4017,21 @@ export class BuyerProxy {
     }
 
     if (path === '/_antseed/route' && method === 'POST') {
-      const rawBody = await readLimitedBody(req, 8192)
-      if (rawBody === null) {
-        sendJson(res, 413, { ok: false, error: 'Request body too large' })
-        return
+      const chunks: Buffer[] = []
+      let totalSize = 0
+      for await (const chunk of req) {
+        totalSize += (chunk as Buffer).length
+        if (totalSize > 8192) {
+          res.writeHead(413, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
+          return
+        }
+        chunks.push(chunk as Buffer)
       }
       let body: Record<string, unknown>
       let model: string
       try {
-        body = JSON.parse(rawBody.toString()) as Record<string, unknown>
+        body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
         model = typeof body.model === 'string' ? body.model.trim() : ''
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
@@ -4068,14 +4087,20 @@ export class BuyerProxy {
     }
 
     if (path === '/_antseed/conversations/update' && method === 'POST') {
-      const rawBody = await readLimitedBody(req, 8192)
-      if (rawBody === null) {
-        sendJson(res, 413, { ok: false, error: 'Request body too large' })
-        return
+      const chunks: Buffer[] = []
+      let totalSize = 0
+      for await (const chunk of req) {
+        totalSize += (chunk as Buffer).length
+        if (totalSize > 8192) {
+          res.writeHead(413, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
+          return
+        }
+        chunks.push(chunk as Buffer)
       }
       let parsed: Record<string, unknown>
       try {
-        parsed = JSON.parse(rawBody.toString()) as Record<string, unknown>
+        parsed = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid conversation update')
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
@@ -4138,14 +4163,20 @@ export class BuyerProxy {
     }
 
     if (path === '/_antseed/connect' && method === 'POST') {
-      const rawBody = await readLimitedBody(req, 8192)
-      if (rawBody === null) {
-        sendJson(res, 413, { ok: false, error: 'Request body too large' })
-        return
+      const chunks: Buffer[] = []
+      let totalSize = 0
+      for await (const chunk of req) {
+        totalSize += (chunk as Buffer).length
+        if (totalSize > 8192) {
+          res.writeHead(413, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
+          return
+        }
+        chunks.push(chunk as Buffer)
       }
       let peerId: string
       try {
-        const body = JSON.parse(rawBody.toString())
+        const body = JSON.parse(Buffer.concat(chunks).toString())
         peerId = String(body.peerId ?? '')
       } catch {
         res.writeHead(400, { 'content-type': 'application/json' })
@@ -4258,14 +4289,20 @@ export class BuyerProxy {
     // reverted transactions. Responds only after a relayer accepts, every
     // candidate declines, or the offer round runs out of peers.
     if (path === '/_antseed/sweep' && method === 'POST') {
-      const rawBody = await readLimitedBody(req, 8192)
-      if (rawBody === null) {
-        sendJson(res, 413, { ok: false, error: 'Request body too large' })
-        return
+      const chunks: Buffer[] = []
+      let totalSize = 0
+      for await (const chunk of req) {
+        totalSize += (chunk as Buffer).length
+        if (totalSize > 8192) {
+          res.writeHead(413, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
+          return
+        }
+        chunks.push(chunk as Buffer)
       }
       try {
         // Re-validate through the wire codec — same rules as inbound P2P frames.
-        const payload = decodeSweepRequest(new Uint8Array(rawBody))
+        const payload = decodeSweepRequest(new Uint8Array(Buffer.concat(chunks)))
         const { offered, accepted } = await this._node.dispatchSweepRequest(payload)
         log(`Sweep request ${payload.nonce.slice(0, 10)}... offered to ${offered} peer(s), accepted=${accepted}`)
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -4282,17 +4319,23 @@ export class BuyerProxy {
     // on-chain request-close → grace → withdraw flow. Needs the daemon's live
     // seller connection, so it can only run here.
     if (path === '/_antseed/channels/close' && method === 'POST') {
-      const rawBody = await readLimitedBody(req, 8192)
-      if (rawBody === null) {
-        sendJson(res, 413, { ok: false, error: 'Request body too large' })
-        return
+      const chunks: Buffer[] = []
+      let totalSize = 0
+      for await (const chunk of req) {
+        totalSize += (chunk as Buffer).length
+        if (totalSize > 8192) {
+          res.writeHead(413, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
+          return
+        }
+        chunks.push(chunk as Buffer)
       }
       let peerId: string
       let includeAuth = true
       let identityParam: string | undefined
       let channelId: string | undefined
       try {
-        const body = JSON.parse(rawBody.toString())
+        const body = JSON.parse(Buffer.concat(chunks).toString())
         peerId = String(body.peerId ?? '')
         if (body.includeAuth === false) includeAuth = false
         if (typeof body.identity === 'string') identityParam = body.identity
@@ -4367,16 +4410,24 @@ export class BuyerProxy {
       return
     }
 
+    if (controlPathname === '/_antseed/deposits/transfer' && method === 'POST') return this._handleTransferTopup(req, res, path)
+
     if (controlPathname === '/_antseed/deposits/watch' && method === 'POST') {
-      const rawBody = await readLimitedBody(req, 1024)
-      if (rawBody === null) {
-        sendJson(res, 413, { ok: false, error: 'Request body too large' })
-        return
+      const chunks: Buffer[] = []
+      let totalSize = 0
+      for await (const chunk of req) {
+        totalSize += (chunk as Buffer).length
+        if (totalSize > 1024) {
+          res.writeHead(413, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
+          return
+        }
+        chunks.push(chunk as Buffer)
       }
       let mode: string
       let bodyIdentity: string | undefined
       try {
-        const body = JSON.parse(rawBody.toString() || '{}')
+        const body = JSON.parse(Buffer.concat(chunks).toString() || '{}')
         mode = String(body.mode ?? 'active')
         if (typeof body.identity === 'string') bodyIdentity = body.identity
       } catch {
@@ -4391,8 +4442,13 @@ export class BuyerProxy {
       }
       const identity = await this._controlPlaneIdentity(path, bodyIdentity)
       if (identity === undefined) return sendUnknownBuyerIdentity(res)
-      const watcher = this._depositWatcherOr503(res, identity)
-      if (!watcher) return
+      const { watcher, reason } = this._depositWatcherFor(identity)
+      if (!watcher) {
+        const error = (reason && WATCHER_ABSENCE_ERRORS[reason]) ?? 'Deposit watcher unavailable.'
+        res.writeHead(503, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: false, reason, error }))
+        return
+      }
       // Only the gateway console's watch lapses on its own (it re-requests it
       // while its page is open); the desktop and `antseed deposit` demote
       // explicitly, as they always have.
@@ -4406,8 +4462,6 @@ export class BuyerProxy {
       res.end(JSON.stringify({ ok: true, status: watcher.status() }))
       return
     }
-
-    if (controlPathname === '/_antseed/deposits/funded' && method === 'POST') return this._handleFundedTopup(req, res, path)
 
     const sweepReceiptMatch = path.match(/^\/_antseed\/sweep\/(0x[0-9a-fA-F]{64})$/)
     if (sweepReceiptMatch && method === 'GET') {

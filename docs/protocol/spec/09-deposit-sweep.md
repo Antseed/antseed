@@ -51,6 +51,7 @@ unchanged.
 |------|--------------|------------------|---------|
 | 0xA0 | SweepRequest | Buyer -> Relay-capable peers | Broadcast a signed sweep for relayers to submit |
 | 0xA1 | SweepReceipt | Relayer -> Buyer | Optional progress report, correlated by the 3009 nonce |
+| 0xA2 | TransferRequest | Buyer -> Transfer-relaying peers | A third party's signed USDC transfer into the buyer's wallet (see Relayed transfers) |
 
 Payloads are UTF-8 JSON (like the payment protocol), capped at **8 KiB**.
 uint256 values are decimal strings; addresses, bytes32 values, and signatures
@@ -70,7 +71,6 @@ length, version) — payloads are untrusted peer input.
 | validBefore  | number | EIP-3009 window end, unix seconds (exclusive) |
 | nonce        | string | EIP-3009 nonce (bytes32 hex); correlation key |
 | sig3009      | string | 65-byte buyer signature over `ReceiveWithAuthorization` |
-| funding      | object | Optional. A third party's transfer into `from` to submit first (see Funded sweeps) |
 
 ### SweepReceipt (0xA1)
 
@@ -78,9 +78,8 @@ length, version) — payloads are untrusted peer input.
 |-----------|--------|-------------|
 | version   | number | Always `1` |
 | authNonce | string | The SweepRequest's 3009 nonce |
-| status    | string | `submitted` \| `funded` \| `confirmed` \| `rejected` |
+| status    | string | `submitted` \| `confirmed` \| `rejected` |
 | txHash    | string | Optional transaction hash (bytes32 hex) |
-| fundingTxHash | string | Funded sweeps: the funding transfer's transaction hash, on every receipt after it mined |
 | reason    | string | Optional human-readable rejection reason (≤256 chars) |
 
 Receipts are informational only. The buyer's source of truth is its on-chain
@@ -126,67 +125,56 @@ Losing the submission race (3009 nonce already consumed by another relayer) is
 normal: log and move on. The relayer is enabled by default for sellers and
 disabled with `relayer.enabled: false`.
 
-## Funded sweeps
+## Relayed transfers
 
-A funded sweep lands a third party's payment and its sweep together. The gateway uses it to settle
+A relayed transfer lands a third party's payment in the buyer's wallet. The gateway uses it to settle
 x402 top-ups of an API key without a facilitator: the payer signs a standard x402 `exact` payment
-(an EIP-3009 `transferWithAuthorization` to the buyer's wallet), and the buyer adds a sweep of the
-same amount.
+(an EIP-3009 `transferWithAuthorization` to the buyer's wallet), and a seller submits it. The buyer's
+ordinary sweep then moves the USDC into its credits; the sweep's relay fee is the only fee.
 
-`funding` carries the payer's authorization:
+### TransferRequest (0xA2)
 
 | Field       | Type   | Description |
 |-------------|--------|-------------|
+| version     | number | 1 |
+| evmChainId  | number | Chain id |
+| token       | string | USDC address |
 | from        | string | The payer |
-| value       | string | USDC base units; MUST equal the sweep's `amount` |
+| to          | string | The buyer's wallet |
+| value       | string | USDC base units |
 | validAfter  | number | EIP-3009 window start, unix seconds (exclusive) |
 | validBefore | number | EIP-3009 window end, unix seconds (exclusive) |
 | nonce       | string | The payer's EIP-3009 nonce (bytes32 hex) |
 | signature   | string | 65-byte ECDSA, or 1 byte to 2 KiB that a smart account approves (ERC-1271) |
 
-The transfer's recipient is the sweep's `from`; it is not sent, because the signature fixes it.
-Whoever submits the transfer, a front-runner included, can only move the payer's USDC into the
-buyer's wallet.
+Receipts are SweepReceipts (0xA1) whose `authNonce` is the transfer's `nonce`. The signature fixes
+every field, so whoever submits the transfer, a front-runner included, can only move the payer's
+USDC into the buyer's wallet.
 
-Sellers that relay funded sweeps MUST also announce `payments.relays-funded-sweeps.v1`, and buyers
-MUST offer a sweep with `funding` only to peers that announce it. On a funded sweep the relayer,
-after steps 1–3 above:
+Sellers that relay transfers MUST also announce `payments.relays-transfers.v1`, and buyers MUST send
+a TransferRequest only to peers that announce it. A relayer adds the capability only when its
+capability list has room. A relayer:
 
-1. Rejects funding whose `value` differs from `amount`, or whose window has not opened or closes
-   within 30 seconds.
-2. Simulates the transfer (USDC's `transferWithAuthorization` with a `bytes` signature). The sweep
-   itself cannot be simulated before the buyer holds the USDC, so the relayer checks the relay's
-   deposit guards for `amount - FEE` with view calls, and prices the transfer's gas plus a fixed
-   bound for the sweep against the one `FEE`.
-3. Reports `submitted`, sends the transfer and waits for it to mine, reports `funded` with
-   `fundingTxHash`, then sends the sweep and reports `confirmed`.
+1. Drops a request for another chain or token, a nonce it has seen from the same payer, or one past
+   its rate limits, like a sweep.
+2. Rejects a transfer whose window has not opened or closes within 30 seconds.
+3. Simulates the transfer (USDC's `transferWithAuthorization` with a `bytes` signature) and rejects it
+   when USDC would refuse it, or when its gas costs more than one sweep relay fee.
+4. Reports `submitted`, sends it, and reports `confirmed` with `txHash` once it mined.
 
-Each write, the transfer and the sweep, stays within the gas price at which the one `FEE` stops
-covering both: it is not sent when gas already costs more, nor when the base fee cannot be read to
-check, and its speed-ups stop there.
-
-A sweep that fails after the transfer mined is reported `rejected` with `fundingTxHash`. The USDC
-then waits in the buyer's wallet, where the buyer's next ordinary sweep moves it; a buyer whose
-automatic sweeps are off keeps watching its wallet after a funded sweep until then.
+A relayer is not paid for the transfer itself; it relays it so the buyer's next sweep, whose fee it
+may earn, has something to move.
 
 A receipt is never proof the payment landed, and neither is the payer's consumed nonce alone (a
-cancelled authorization consumes it too). The buyer accepts a payment as landed only for a
-successful transaction in which USDC emitted `AuthorizationUsed(payer, nonce)` and
-`Transfer(payer, buyer, value)`. A relayer's `fundingTxHash` only says where to look first; without
-it, the buyer finds the transaction through USDC's `AuthorizationUsed` logs.
+cancelled authorization consumes it too). A payment counts as landed only for a transaction in which
+USDC emitted `AuthorizationUsed(payer, nonce)` and, as the very next log, `Transfer(payer, buyer,
+value)`: USDC emits both in one call. It never landed when the nonce is still unused at a block whose
+timestamp is at or past `validBefore`, read at that same block. Until either holds, its outcome is
+open, whatever relayers reported.
 
-A buyer answers a funded sweep only once its outcome is final. It reports the payment failed, with
-nothing charged, when every relayer it offered it to explicitly rejected it before reporting
-`submitted`. Otherwise a relayer may still send it, even one that stayed silent or reported
-`rejected` after `submitted`, so the buyer waits until the chain decides: the transfer landed (the
-proof above), the nonce was used without paying the buyer, or `validBefore` passed with the nonce
-unused. A gateway therefore accepts only payments that expire within the time it waits. The same
-payment offered again is answered from the chain.
-
-So that the ordinary sweep can always take what a failed funded sweep leaves, a buyer offers a
-funded sweep only when `amount` covers `FEE` plus the deposits contract's minimum first deposit,
-even when it already holds credits. It also offers one only while the payer's authorization has
-more than the relayer's 30 seconds left, plus the time it needs to offer it.
+So that the ordinary sweep can always take what a relayed transfer brings, a buyer relays a transfer
+only when `value` covers the sweep's `FEE` plus the deposits contract's minimum first deposit, and
+only when it keeps the wallet within its credit limit.
 
 ## Buyer dispatch strategy (sequential offers)
 
