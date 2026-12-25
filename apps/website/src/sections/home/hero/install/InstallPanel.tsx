@@ -1,10 +1,9 @@
-import {useEffect, useRef, useState, type JSX, type ReactNode, type RefObject} from 'react';
+import {useState, type JSX, type RefObject} from 'react';
 import Link from '@docusaurus/Link';
 import {AGENT_PROMPT, ASSETS} from '../data';
 import {UI_ATTR} from '../seed/hand';
 import {useCopy} from '../../../../lib/useCopy';
 import {GET_STARTED} from '../../../../lib/getStarted';
-import {useShare, type ShareDestination} from '../../../../lib/useShare';
 import {CopyField} from '../../../../parts/CopyField';
 import styles from './InstallPanel.module.css';
 
@@ -13,37 +12,11 @@ const CHECK_ICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://
 /** The skill the prompt points the agent at. */
 const SKILL_HREF = '/skill.md';
 
-/**
- * The panel's face on a phone, which can't run a coding agent: one full-width button into the phone's own way in (GET_STARTED, a
- * Telegram bot now and Antseed Desktop later), and a line that sends that link on to a computer. `computer`: a way to the computer's own setup, shown wherever the device may be a computer
- * (InstallPanel.module.css): a computer's narrow window, or touch-only hardware as the only sign of a phone (html[data-touch-only],
- * Root.tsx), since that can be a touch-only Linux computer.
- */
-function PhoneFace({destination, runsOn, computer}: {
-  destination: ShareDestination & {label: string}; runsOn: string; computer: ReactNode;
-}): JSX.Element {
-  const {share, copied, manual} = useShare(destination);
-  return (
-    <div className={styles.phone}>
-      <Link className={styles.get} to={destination.href}>{destination.label}</Link>
-      <p className={styles.foot}>
-        <span>{runsOn}</span>{' '}
-        <button type="button" onClick={share}>{copied ? 'Copied' : 'Send me the link →'}</button>
-      </p>
-      {manual && <CopyField value={manual} />}
-      <div className={styles.computer}>{computer}</div>
-    </div>
-  );
-}
-
-/** The prompt for the agent with its copy button. `focus`: the copy button takes the focus when it appears, in place of the button
- *  that revealed it, so a keyboard or screen reader keeps its place. Where the browser blocks copying, the whole prompt shows under
- *  the row, selected to copy by hand, since a narrow row cuts it short. */
-function PromptRow({focus = false}: {focus?: boolean}): JSX.Element {
+/** The prompt for the agent with its copy button. Where the browser blocks copying, the whole prompt shows under the row, selected
+ *  to copy by hand, since a narrow row cuts it short. */
+function PromptRow(): JSX.Element {
   const {copied, copy} = useCopy();
   const [manual, setManual] = useState(false);
-  const button = useRef<HTMLButtonElement>(null);
-  useEffect(() => { if (focus) button.current?.focus(); }, [focus]);
   // cleared first, so a second failed try shows the field again, focused and selected
   const onCopy = async () => {
     setManual(false);
@@ -53,7 +26,7 @@ function PromptRow({focus = false}: {focus?: boolean}): JSX.Element {
     <>
       <div className={styles.row}>
         <code className={styles.command}>{AGENT_PROMPT}</code>
-        <button ref={button} className={styles.copyLabel} type="button" onClick={onCopy}>
+        <button className={styles.copyLabel} type="button" onClick={onCopy}>
           <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
           <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
@@ -63,28 +36,24 @@ function PromptRow({focus = false}: {focus?: boolean}): JSX.Element {
   );
 }
 
-/** How to start: a prompt to copy into a coding agent, which reads the setup skill and does the rest; on a phone, the Telegram guide into Antseed Desktop (PhoneFace). */
+/** How to start: a prompt to copy into an agent, which reads the setup skill and does the rest, on a computer or a phone. The
+ *  skill checks where the agent runs: a phone chat with no computer behind it gets a guide to a small server. On a phone the
+ *  line under it says so, and offers the Telegram guide into Antseed Desktop too. */
 export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | null>}): JSX.Element {
-  const [prompt, setPrompt] = useState(false);
   return (
     <div ref={rootRef} className={styles.install} {...{[UI_ATTR]: ''}}>
-      <p className={styles.label} id="hero-start">
-        <span className={styles.onWide}>Copy to your agent</span><span className={styles.onPhone}>Get started</span>
-      </p>
-      <div className={styles.wide} aria-labelledby="hero-start" role="group">
+      <p className={styles.label} id="hero-start">Copy to your agent</p>
+      <div aria-labelledby="hero-start" role="group">
         <PromptRow />
         <p className={styles.foot}>
-          Paste it into Claude Code, Codex or any agent. It starts you on free models.{' '}
+          <span className={styles.onWide}>Paste it into Claude Code, Codex or any agent. It starts you on free models.</span>
+          <span className={styles.onPhone}>Paste it into your agent, on your phone too. With no computer, it guides you to a small server.</span>{' '}
           <a href={SKILL_HREF} target="_blank" rel="noopener">Read the skill →</a>
         </p>
+        <p className={`${styles.foot} ${styles.onPhone}`}>
+          Or <Link to={GET_STARTED.href}>get Antseed Desktop →</Link>
+        </p>
       </div>
-      <PhoneFace
-        destination={GET_STARTED}
-        runsOn="Runs on your computer."
-        computer={prompt
-          ? <PromptRow focus />
-          : <p className={styles.foot}>On a computer?{' '}<button type="button" onClick={() => setPrompt(true)}>Show the prompt →</button></p>}
-      />
     </div>
   );
 }
