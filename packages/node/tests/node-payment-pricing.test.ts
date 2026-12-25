@@ -1589,6 +1589,42 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(reportUsageRequest).not.toHaveBeenCalled();
   });
 
+  /** A free chat provider whose stream starts with 200, sends `events` as SSE and then, if `thenThrow`, fails. */
+  function freeStreamProvider(events: string[], thenThrow: boolean): Provider {
+    const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });
+    provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+      const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) };
+      callbacks.onResponseStart(start);
+      const body = new TextEncoder().encode(events.join(''));
+      if (body.length > 0) callbacks.onResponseChunk({ requestId: request.requestId, data: body, done: false });
+      if (thenThrow) throw new Error('upstream reset');
+      callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+      return { ...start, body };
+    });
+    return provider;
+  }
+  const chatDelta = (content: string) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
+
+  it.each([
+    ['throws', [], true],
+    ['sends an error event', ['event: error\ndata: {"error":{"message":"upstream down"}}\n\n'], false],
+  ] as Array<[string, string[], boolean]>)('skips free-usage reporting when a stream started with 200 %s before any output', async (_case, events, thenThrow) => {
+    const provider = freeStreamProvider(events, thenThrow);
+    const { reportUsageRequest, send } = setupFreeUsageRequest(provider);
+    await send('req-stream-failed', '/v1/chat/completions', { model: 'local-test', stream: true });
+
+    expect(provider.handleRequestStream).toHaveBeenCalledOnce();
+    expect(reportUsageRequest).not.toHaveBeenCalled();
+  });
+
+  it('still counts a free stream that fails after it delivered output', async () => {
+    const provider = freeStreamProvider([chatDelta('Hello')], true);
+    const { reportUsageRequest, send } = setupFreeUsageRequest(provider);
+    await send('req-stream-partial', '/v1/chat/completions', { model: 'local-test', stream: true });
+
+    expect(reportUsageRequest).toHaveBeenCalledOnce();
+  });
+
   it('reports a delivered free unit-billed request even though it carries no tokens', async () => {
     const provider = makeProvider(0, 0, {
       name: 'free-speech',

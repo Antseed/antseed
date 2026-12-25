@@ -1468,7 +1468,12 @@ export class SellerRequestHandler {
               billingUsage: billingUsageReport ?? undefined,
             }, buyerPeerId, 'post-response');
           }
-        } else if (isFreeTierRequest && statusCode < 400) {
+        } else if (
+          isFreeTierRequest
+          && statusCode < 400
+          // A stream starts with 200, so one that errored before its first output failed too.
+          && !((failureMessage !== null || streamOutcome.failed) && streamOutcome.firstTokenAt === null)
+        ) {
           // A failed free request served nothing, and asking for its usage auth would make the
           // seller open and record its channel on-chain. Any answered request still counts, even
           // with zero tokens: a stream without usage, a unit-billed answer or a video create.
