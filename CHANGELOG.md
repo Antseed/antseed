@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
+
 ## 2026-12-26 — CLI 0.1.290, Node 0.2.212, Desktop 0.2.120
 
 ### Packages
