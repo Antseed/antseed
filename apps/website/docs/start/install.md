@@ -13,6 +13,16 @@ Every way of using Antseed runs a local buyer that discovers sellers and pays th
 - [Desktop app](#desktop-app): one person, a UI, and one-click setup for local coding tools.
 - [CLI](#cli): the bare buyer proxy for scripts and headless machines.
 
+## Fastest: let your coding agent set it up
+
+Paste this into Claude Code, Codex, Cursor or another coding agent:
+
+```
+Set up Antseed for me: https://antseed.com/skill.md
+```
+
+The agent follows the [setup skill](https://antseed.com/skill.md): it installs the gateway, tries a free model when one is available, creates an API key for your tools and tells you how to add funds only when you want paid models. No account to create. To do it by hand, follow the steps below.
+
 ## Gateway
 
 The gateway ships in the Antseed CLI. You can run it on your own computer or install it on a Linux server.
