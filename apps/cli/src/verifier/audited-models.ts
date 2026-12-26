@@ -6,11 +6,12 @@ import { canonicalModelKey } from '@antseed/node/model-identity'
  * says where reference answers come from (`verifier.referenceEndpoint`, `verifier.upstreams`) plus
  * optional per-model settings in `verifier.models`.
  *
- * Only the newest version of each model line is audited: older versions that a newer audited
- * model replaces (Claude Fable 5.1, Sonnet 5, Opus 4.6 and Opus 5, GPT-5.6 Sol, GPT-6.1 Sol, GPT-6
- * Astra, Grok 4.5) are left out, and so are Gemini 3 Flash Preview, DeepSeek V4 Pro 0813, and, for
- * now, Gemini 3.1 Pro Preview and MiniMax M3. A model's line is its name without the version: Gemini
- * 4 Neon and Gemini 4 Argon are two lines, and both are audited.
+ * By default, only the newest version of each model line is audited (GLM 5.3 remains an audit
+ * target alongside GLM 5.4): older versions that a newer audited model replaces (Claude Fable 5.1,
+ * Sonnet 5, Opus 4.6 and Opus 5, GPT-5.6 Sol, GPT-6.1 Sol, GPT-6 Astra, Grok 4.5) are left out,
+ * and so are Gemini 3 Flash Preview, DeepSeek V4 Pro 0813, and, for now, Gemini 3.1 Pro Preview
+ * and MiniMax M3. A model's line is its name without the version: Gemini 4 Neon and Gemini 4 Argon
+ * are two lines, and both are audited.
  *
  * The key is the service name sellers advertise and the probe-bank directory name
  * (`<dataDir>/verifier/banks/<key>`), so renaming a key orphans its bank.
@@ -140,7 +141,7 @@ export const AUDITED_MODELS: Readonly<Record<string, AuditedModel>> = Object.fre
     serviceAliases: ['glm-5-3', 'z-ai/glm-5.3', 'zai/glm-5.3', 'z-ai-glm-5-3'],
     contrastModels: ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna'],
   },
-  // GLM 5.3 is the cheaper sibling a seller would serve as GLM 5.4; kept alongside glm-5.3 for now.
+  // GLM 5.3 is the cheaper sibling used as a contrast for GLM 5.4.
   'glm-5.4': {
     upstreamModel: 'z-ai/glm-5.4',
     referenceProvider: ['z-ai/fp8'],

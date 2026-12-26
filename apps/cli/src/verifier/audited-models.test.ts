@@ -41,13 +41,26 @@ test('every audited model has FLIPS request settings measured for it, except the
   assert.deepEqual(Object.keys(FLIPS_REQUESTS).filter((service) => !AUDITED_MODELS[service]), [], 'FLIPS settings for a model that is not audited')
 })
 
+const EXISTING_AUDITED_MODEL_IDS = [
+  'claude-fable-5.2', 'claude-opus-5.5', 'claude-sonnet-5.5', 'deepseek-v4-pro',
+  'gemini-4-argon', 'gemini-4-neon', 'glm-5.3', 'gpt-6.2-astra', 'gpt-6.2-sol', 'grok-4.7',
+  'kimi-k3', 'kimi-k3.1-pro', 'mimo-v2.6-pro', 'qwen3.8-27b',
+] as const
+
+const OPEN_WEIGHT_ROUTES = {
+  'deepseek-v4.1-flash-1214': ['deepseek/deepseek-v4.1-flash-1214', ['deepseek'], ['deepseek/deepseek-v4.1-flash-1017', 'z-ai/glm-5.3-flash', 'openai/gpt-6-luna']],
+  'glm-5.4': ['z-ai/glm-5.4', ['z-ai/fp8'], ['z-ai/glm-5.3', 'z-ai/glm-5.3-flash', 'openai/gpt-6-luna']],
+  'minimax-m3.1-flash': ['minimax/minimax-m3.1-flash', ['minimax'], ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna']],
+  'mistral-5-nano': ['mistralai/mistral-5-nano', ['mistral/zdr'], ['meta-llama/llama-3.1-8b-instruct', 'mistralai/mistral-nemo', 'openai/gpt-oss-20b']],
+  'muse-glimmer-1.5': ['meta/muse-glimmer-1.5', ['deepinfra/fp4'], ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna']],
+  'qwen4-35b-a3b': ['qwen/qwen4-35b-a3b', ['alibaba'], ['meta-llama/llama-3.1-8b-instruct', 'mistralai/mistral-nemo', 'deepseek/deepseek-v4.1-flash-1017']],
+} as const
+
 test('the audited models include the newer open-weight lines alongside the existing set while retired models remain out', () => {
-  assert.deepEqual(Object.keys(AUDITED_MODELS).sort(), [
-    'claude-fable-5.2', 'claude-opus-5.5', 'claude-sonnet-5.5', 'deepseek-v4-pro', 'deepseek-v4.1-flash-1214',
-    'gemini-4-argon', 'gemini-4-neon', 'glm-5.3', 'glm-5.4', 'gpt-6.2-astra', 'gpt-6.2-sol', 'grok-4.7',
-    'kimi-k3', 'kimi-k3.1-pro', 'mimo-v2.6-pro', 'minimax-m3.1-flash', 'mistral-5-nano', 'muse-glimmer-1.5',
-    'qwen3.8-27b', 'qwen4-35b-a3b',
-  ])
+  assert.deepEqual(
+    Object.keys(AUDITED_MODELS).sort(),
+    [...EXISTING_AUDITED_MODEL_IDS, ...Object.keys(OPEN_WEIGHT_ROUTES)].sort(),
+  )
   for (const retired of RETIRED) assert.equal(AUDITED_MODELS[retired], undefined, `${retired} is not audited`)
 })
 
@@ -66,15 +79,7 @@ function assertAuditedModelRoutes(expected: Readonly<Record<string, readonly [
 }
 
 test('the newer open-weight models are pinned to their reference endpoints with cheaper contrast models', () => {
-  const expected = {
-    'deepseek-v4.1-flash-1214': ['deepseek/deepseek-v4.1-flash-1214', ['deepseek'], ['deepseek/deepseek-v4.1-flash-1017', 'z-ai/glm-5.3-flash', 'openai/gpt-6-luna']],
-    'glm-5.4': ['z-ai/glm-5.4', ['z-ai/fp8'], ['z-ai/glm-5.3', 'z-ai/glm-5.3-flash', 'openai/gpt-6-luna']],
-    'minimax-m3.1-flash': ['minimax/minimax-m3.1-flash', ['minimax'], ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna']],
-    'mistral-5-nano': ['mistralai/mistral-5-nano', ['mistral/zdr'], ['meta-llama/llama-3.1-8b-instruct', 'mistralai/mistral-nemo', 'openai/gpt-oss-20b']],
-    'muse-glimmer-1.5': ['meta/muse-glimmer-1.5', ['deepinfra/fp4'], ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna']],
-    'qwen4-35b-a3b': ['qwen/qwen4-35b-a3b', ['alibaba'], ['meta-llama/llama-3.1-8b-instruct', 'mistralai/mistral-nemo', 'deepseek/deepseek-v4.1-flash-1017']],
-  } as const
-  assertAuditedModelRoutes(expected)
+  assertAuditedModelRoutes(OPEN_WEIGHT_ROUTES)
 })
 
 test('the new models are pinned to their maker\'s endpoint, with cheaper contrast models and not their older versions', () => {

@@ -130,14 +130,19 @@ test('the audited model list is built in; config only adds settings', () => {
     ] as const) assert.equal(findVerifierModel(undefined, spelling)?.[0], key, spelling)
     for (const pro of ['openai/gpt-6.2-sol-pro', 'openai/gpt-6.2-astra-pro']) assert.equal(findVerifierModel(undefined, pro), undefined, pro)
     // Newer open-weight models resolve under their advertised spellings; abliterated/uncensored variants stay distinct.
-    for (const [spelling, key] of [
-      ['deepseek-v4.1-flash-1214', 'deepseek-v4.1-flash-1214'], ['deepseek/deepseek-v4.1-flash-1214', 'deepseek-v4.1-flash-1214'], ['deepseek-v4-1-flash-1214', 'deepseek-v4.1-flash-1214'],
-      ['minimax-m3.1-flash', 'minimax-m3.1-flash'], ['minimax/minimax-m3.1-flash', 'minimax-m3.1-flash'], ['minimax-m3-1-flash', 'minimax-m3.1-flash'],
-      ['glm-5.4', 'glm-5.4'], ['z-ai/glm-5.4', 'glm-5.4'], ['glm-5-4', 'glm-5.4'],
-      ['qwen4-35b-a3b', 'qwen4-35b-a3b'], ['qwen/qwen4-35b-a3b', 'qwen4-35b-a3b'], ['qwen-4-35b-a3b', 'qwen4-35b-a3b'],
-      ['mistral-5-nano', 'mistral-5-nano'], ['mistralai/mistral-5-nano', 'mistral-5-nano'], ['mistral-5-0-nano', 'mistral-5-nano'],
-      ['muse-glimmer-1.5', 'muse-glimmer-1.5'], ['meta/muse-glimmer-1.5', 'muse-glimmer-1.5'], ['muse-glimmer-1.5-30b', 'muse-glimmer-1.5'],
-    ] as const) assert.equal(findVerifierModel(undefined, spelling)?.[0], key, spelling)
+    const aliasesByService = {
+      'deepseek-v4.1-flash-1214': ['deepseek/deepseek-v4.1-flash-1214', 'deepseek-v4-1-flash-1214'],
+      'minimax-m3.1-flash': ['minimax/minimax-m3.1-flash', 'minimax-m3-1-flash'],
+      'glm-5.4': ['z-ai/glm-5.4', 'glm-5-4'],
+      'qwen4-35b-a3b': ['qwen/qwen4-35b-a3b', 'qwen-4-35b-a3b'],
+      'mistral-5-nano': ['mistralai/mistral-5-nano', 'mistral-5-0-nano'],
+      'muse-glimmer-1.5': ['meta/muse-glimmer-1.5', 'muse-glimmer-1.5-30b'],
+    } as const
+    for (const [key, aliases] of Object.entries(aliasesByService)) {
+      for (const spelling of [key, ...aliases]) {
+        assert.equal(findVerifierModel(undefined, spelling)?.[0], key, spelling)
+      }
+    }
     for (const distinct of [
       'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214-abliterated', 'glm-5.4-abliterated',
       'qwen4-35b-a3b-abliterated', 'mistral-5-nano-abliterated', 'muse-glimmer-1.5-abliterated',
