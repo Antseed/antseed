@@ -120,6 +120,21 @@ describe('attestation response codec (per-cap evidence)', () => {
   it('round-trips an empty evidence map', () => {
     expect(decodeAttestResponse(encodeAttestResponse({}))).toEqual({})
   })
+  it('round-trips the evidence of a Confidential Space seller, which is over 512 KiB in base64', () => {
+    const evidence = { 'seller-node-tee-genuine': randomBytes(396_896), 'seller-bound': randomBytes(65) }
+    const body = encodeAttestResponse(evidence)
+    expect(body.length).toBeGreaterThan(512 * 1024)
+    const decoded = decodeAttestResponse(body)
+    expect(Buffer.from(decoded['seller-node-tee-genuine']!).equals(evidence['seller-node-tee-genuine'])).toBe(true)
+    expect(Buffer.from(decoded['seller-bound']!).equals(evidence['seller-bound'])).toBe(true)
+  })
+  it('rejects a body over its limit before parsing it', () => {
+    expect(() => decodeAttestResponse(new Uint8Array(2 * 1024 * 1024 + 1))).toThrow(/attestation response exceeds 2097152 bytes/)
+    expect(() => decodeAttestRequest(new Uint8Array(512 * 1024 + 1))).toThrow(/attestation request exceeds 524288 bytes/)
+    // A body of exactly the limit reaches JSON.parse.
+    expect(() => decodeAttestResponse(new Uint8Array(2 * 1024 * 1024))).toThrow(SyntaxError)
+    expect(() => decodeAttestRequest(new Uint8Array(512 * 1024))).toThrow(SyntaxError)
+  })
   it('rejects a missing evidence object', () => {
     const body = new TextEncoder().encode(JSON.stringify({}))
     expect(() => decodeAttestResponse(body)).toThrow(/missing "evidence"/)
