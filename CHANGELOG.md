@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: every integration guide (/integrations/<tool>/) now opens with the fastest setup: a box with the prompt to paste into a coding agent, `Set up Antseed for me: https://antseed.com/skill.md`, followed by the tool to connect, which installs a gateway, shows a free model answering when one is available, then connects the tool. The manual steps follow unchanged.
+
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.

@@ -5,6 +5,7 @@ import {CodeBlock} from '../../../parts/CodeBlock';
 import {JOIN_BUYER_SKILL_COMMAND} from '../../../parts/CommandChip';
 import type {Integration} from '../../../integrations/integrations';
 import {RunFirst} from './runFirst/RunFirst';
+import {AgentSetup} from './AgentSetup';
 import {GuideSection} from './GuideSection';
 import {ConfigList, StepList} from './Steps';
 import {WireFormat} from './WireFormat';
@@ -36,6 +37,7 @@ export function Guide({integration: i}: {integration: Integration}): JSX.Element
   return (
     <Section cmp="integration/guide" label={`${i.name} setup guide`} railClassName={styles.rail} pad="x">
       <div className={styles.column}>
+        <AgentSetup integration={i} />
         <RunFirst />
         {i.prereqs && i.prereqs.length > 0 && (
           <GuideSection id="prerequisites" eyebrow="Before you start" title="Prerequisites">
