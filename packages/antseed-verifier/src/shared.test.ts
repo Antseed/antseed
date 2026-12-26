@@ -131,12 +131,13 @@ describe('attestation response codec (per-cap evidence)', () => {
   })
   it('round-trips an attestation response larger than the old 512 KiB limit', () => {
     // Synthetic evidence: the raw bytes fit under 512 KiB, but their base64 encoding does not.
-    const evidence = { 'seller-node-tee-genuine': randomBytes(396_896), 'seller-bound': randomBytes(65) }
+    const evidence = {
+      'seller-node-tee-genuine': new Uint8Array(randomBytes(396_896)),
+      'seller-bound': new Uint8Array(randomBytes(65)),
+    }
     const body = encodeAttestResponse(evidence)
     expect(body.length).toBeGreaterThan(512 * 1024)
-    const decoded = decodeAttestResponse(body)
-    expect(Buffer.from(decoded['seller-node-tee-genuine']!).equals(evidence['seller-node-tee-genuine'])).toBe(true)
-    expect(Buffer.from(decoded['seller-bound']!).equals(evidence['seller-bound'])).toBe(true)
+    expect(decodeAttestResponse(body)).toStrictEqual(evidence)
   })
   it('rejects a missing evidence object', () => {
     const body = new TextEncoder().encode(JSON.stringify({}))

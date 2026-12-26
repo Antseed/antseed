@@ -164,8 +164,8 @@ export function encodeAttestRequest(nonce: Uint8Array, caps: string[], bindChann
  * A response carries the evidence of every cap in base64: Confidential Space evidence alone
  * can take over 500 KiB of it.
  */
-export const MAX_ATTEST_REQUEST_BYTES = 512 * 1024
-export const MAX_ATTEST_RESPONSE_BYTES = 2 * 1024 * 1024
+const MAX_ATTEST_REQUEST_BYTES = 512 * 1024
+const MAX_ATTEST_RESPONSE_BYTES = 2 * 1024 * 1024
 
 function assertBodySize(body: Uint8Array, limit: number, what: string): void {
   if (body.length > limit) {
