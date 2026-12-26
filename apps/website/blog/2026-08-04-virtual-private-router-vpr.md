@@ -63,4 +63,4 @@ Hiding who you are and hiding what you asked are two separate properties, and a 
 
 ## Do you need a VPN, Antseed, or both?
 
-Name your risk in one sentence. If it is "the AI company should not tie my prompts to my name" or "I want to choose who serves my requests, up to providers on secure hardware," a VPN alone won't get you there. [Download Antseed Desktop](/docs/desktop/) and start on a free model, or ask your coding agent: "Set up Antseed for me: https://antseed.com/skill.md". If it is "the model is blocked where I am" or "encrypt my connection on this network," reach for a VPN. If it is both, run one under the other.
+Name your risk in one sentence. If it is "the AI company should not tie my prompts to my name" or "I want to choose who serves my requests, up to providers on secure hardware," a VPN alone won't get you there. Ask your coding agent: "Set up Antseed for me: https://antseed.com/skill.md". It starts you on a free model. If it is "the model is blocked where I am" or "encrypt my connection on this network," reach for a VPN. If it is both, run one under the other.
