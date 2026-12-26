@@ -2756,17 +2756,17 @@ export class BuyerPaymentManager {
     // the signature of a close at, an amount already settled.
     // Counted, attributed and credited as soon as an authorization is committed, before it is
     // sent: a send that fails leaves nothing to count again when the seller asks once more.
-    // The reported counts are signed only when the seller's charge covers them,
-    // priced as signed: total input with its cached share, and output.
-    const sellerCharge = BigInt(payload.lastRequestCost ?? '0');
+    // The reported counts are signed only when the cost accepted for them, after
+    // any cap at the buyer's own record, covers them, priced as signed: total
+    // input with its cached share, and output.
     const countsPaidFor = this._reportedTokensPaidFor(
       { inputTokens: reportedInputTokens, cachedInputTokens: reportedCachedInputTokens, outputTokens: reportedOutputTokens },
-      sellerCharge,
+      acceptedServiceCost,
       requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService),
       requestBilling,
     );
     if (!countsPaidFor) {
-      debugWarn(`[BuyerPayment] NeedAuth: reported tokens in=${reportedInputTokens} out=${reportedOutputTokens} cost more than the charge ${sellerCharge} — not counted`);
+      debugWarn(`[BuyerPayment] NeedAuth: reported tokens in=${reportedInputTokens} out=${reportedOutputTokens} cost more than the accepted charge ${acceptedServiceCost} — not counted`);
     }
     const paidInputTokens = countsPaidFor ? reportedInputTokens : 0n;
     const paidCachedInputTokens = countsPaidFor ? reportedCachedInputTokens : 0n;

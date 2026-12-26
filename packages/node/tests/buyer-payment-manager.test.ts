@@ -2254,6 +2254,30 @@ describe('BuyerPaymentManager', () => {
     expect(meta.outputTokens).toBe(0n);
   });
 
+  it('handleNeedAuth checks reported token counts against the cost it accepts, not the seller claim', async () => {
+    const sellerPeerId = fakePeerId('seller-needauth-capped-claim');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    manager.trackRequestService('req-capped-claim', 'gpt-5');
+    mux.sentSpendingAuths.length = 0;
+
+    // 600 output tokens fit the 10,000 claim, but the buyer's own record caps the cost it accepts at about 140.
+    manager.recordDeliveredResponse(sellerPeerId, 'req-capped-claim', { costUsdc: 100n });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId,
+      requestId: 'req-capped-claim',
+      requiredCumulativeAmount: '10000',
+      currentAcceptedCumulative: '0',
+      deposit: '1000000',
+      lastRequestCost: '10000',
+      inputTokens: '0',
+      outputTokens: '600',
+    }, mux);
+
+    expect(mux.sentSpendingAuths.length).toBe(1);
+    const meta = decodeMetadataTokens((mux.sentSpendingAuths[0] as Record<string, string>).metadata);
+    expect(meta.outputTokens).toBe(0n);
+  });
+
   it('handleNeedAuth prices the input count it signs, not a smaller fresh count', async () => {
     const sellerPeerId = fakePeerId('seller-needauth-fresh-mismatch');
     const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);

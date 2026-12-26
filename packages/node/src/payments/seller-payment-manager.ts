@@ -1366,14 +1366,17 @@ export class SellerPaymentManager {
   private _persistLatestAuth(channelId: string, auth: { spendingAuthSig: string; metadata: string }, storedAmount: string): void {
     const session = this._channelStore.getChannel(channelId);
     if (!session) return;
+    const raised = BigInt(storedAmount) > BigInt(session.authMax || '0');
     session.authMax = storedAmount;
     session.latestBuyerSig = auth.spendingAuthSig;
     session.latestSpendingAuthSig = auth.spendingAuthSig;
     session.latestMetadata = auth.metadata;
     session.updatedAt = Date.now();
     this._channelStore.upsertChannel(session);
+    // A replay of the auth held before the restart may lack the usage served
+    // but not yet signed then: only an auth for more sets the baseline.
     const restored = this._meteredTokens.get(channelId);
-    const signed = restored?.sinceRestart ? signedTokens(auth.metadata) : null;
+    const signed = restored?.sinceRestart && raised ? signedTokens(auth.metadata) : null;
     if (restored && signed) {
       this._meteredTokens.set(channelId, { input: signed.input + restored.input, output: signed.output + restored.output });
     }
@@ -1713,6 +1716,12 @@ export class SellerPaymentManager {
     try {
       if (!this._metadataMatchesHash(payload)) {
         debugWarn(`[SellerPayment] Rejecting one-off SpendingAuth: metadataHash mismatch channel=${payload.channelId.slice(0, 18)}...`);
+        return 'rejected';
+      }
+      // A one-off channel pays for a video, which serves no text tokens.
+      const signed = signedTokens(payload.metadata);
+      if (signed && (signed.input > 0n || signed.output > 0n)) {
+        debugWarn(`[SellerPayment] Rejecting one-off SpendingAuth: signs text tokens channel=${payload.channelId.slice(0, 18)}...`);
         return 'rejected';
       }
       const { channels: channelsAddr } = await this._resolvedAddresses;
