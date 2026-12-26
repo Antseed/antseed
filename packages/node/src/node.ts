@@ -48,6 +48,7 @@ import { mergeProviderAnnouncements, serviceHealthOf } from "./discovery/peer-me
 import { verifyPeerMetadataDomains } from "./discovery/domain-verification.js";
 import { verifyPeerMetadataGithub } from "./discovery/github-verification.js";
 import { normalizePeerId } from "./discovery/verification-utils.js";
+import { FlaggedPeers } from "./flagged-peers.js";
 import {
   PeerLookup,
   DEFAULT_LOOKUP_CONFIG,
@@ -687,6 +688,8 @@ export class AntseedNode extends EventEmitter {
   private _retentionChannelStore: ChannelStore | null = null;
   private _resourceOwnership: ResourceOwnershipStore | null = null;
   private _blockedBuyers = new Set<string>();
+  /** Buyers this seller caught signing tokens it never served: refused like blocked ones. */
+  private _flaggedBuyers: FlaggedPeers | null = null;
   /** How each service served buyers lately, announced in the seller's metadata. */
   private readonly _servicePerformance = new ServicePerformanceTracker();
   private _receiptGenerator: ReceiptGenerator | null = null;
@@ -2697,7 +2700,7 @@ export class AntseedNode extends EventEmitter {
       maxUploadBodyBytes: this._config.maxUploadBodyBytes,
       maxInFlightRequestBytes: this._config.maxInFlightRequestBytes,
       resourceOwnershipStore: this._resourceOwnership,
-      isBuyerBlocked: (buyerPeerId) => this._blockedBuyers.has(normalizePeerId(buyerPeerId)),
+      isBuyerBlocked: (buyerPeerId) => this._blockedBuyers.has(normalizePeerId(buyerPeerId)) || (this._flaggedBuyers?.has(buyerPeerId) ?? false),
       servicePerformance: this._servicePerformance,
       ...(this._config.payments?.reserveEstimateOverdraftUsdc != null
         ? { reserveEstimateOverdraftUsdc: BigInt(this._config.payments.reserveEstimateOverdraftUsdc) }
@@ -3136,6 +3139,13 @@ export class AntseedNode extends EventEmitter {
         this._channelStore,
         (buyerPeerId) => this._paymentMuxes.get(buyerPeerId as PeerId),
       );
+      const flaggedBuyers = new FlaggedPeers(join(this._config.dataDir ?? join(homedir(), ".antseed"), "flagged-buyers.json"));
+      this._flaggedBuyers = flaggedBuyers;
+      this._sellerPaymentManager.onBuyerFlagged = (buyerPeerId, reason) => {
+        if (!flaggedBuyers.flag(buyerPeerId, reason)) return;
+        debugWarn(`[Node] Flagged buyer ${buyerPeerId.slice(0, 12)}...: ${reason}. Its requests are refused from now on.`);
+        this.emit('buyer:flagged', { buyerPeerId, reason });
+      };
       debugLog(`[Node] SellerPaymentManager initialized`);
 
       // Deposit-sweep relayer (opt-out — ON by default when the chain has a relay)

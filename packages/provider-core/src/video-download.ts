@@ -138,6 +138,9 @@ export interface VideoFileOptions {
   allowedHost?: (hostname: string) => boolean;
 }
 
+/** Tracks responses returned by {@link fetchVideoFile} so the streamer can trust their `Content-Length` when present. */
+const fetchedVideoResponses = new WeakSet<Response>();
+
 /**
  * Fetches a finished video from the link an upstream returned: without the seller key, and unencoded so its bytes
  * can be checked. A redirect is refused unless the provider's result links may redirect (`followHttpsRedirects`), and a
@@ -151,7 +154,10 @@ export async function fetchVideoFile(url: string, signal: AbortSignal, options: 
     if (options.allowedHost && !options.allowedHost(hostname)) throw new Error(`Refused a video download from ${hostname}`);
     const response = await fetch(target, { headers: { 'accept-encoding': 'identity' }, redirect: follow ? 'manual' : 'error', signal });
     const location = response.headers.get('location');
-    if (!follow || !REDIRECT_STATUSES.has(response.status) || !location) return response;
+    if (!follow || !REDIRECT_STATUSES.has(response.status) || !location) {
+      fetchedVideoResponses.add(response);
+      return response;
+    }
     await response.body?.cancel();
     const next = new URL(location, target);
     if (redirects >= MAX_VIDEO_REDIRECTS || next.protocol !== 'https:' || next.username || next.password) {
@@ -324,6 +330,12 @@ function normalizeSellerMaxBytes(maxBytes: number | undefined): number {
 export interface VideoDownloadLimitOptions {
   /** Seller's maximum video size in bytes (clamped to `[1, 0xFFFF_FFFF]`, default {@link DEFAULT_MAX_VIDEO_DOWNLOAD_BYTES}). */
   maxBytes?: number;
+  /**
+   * Stop reading once all declared `Content-Length` bytes are forwarded instead
+   * of performing an extra EOF read. Automatically enabled for responses from
+   * {@link fetchVideoFile}; custom `Response` bodies retain EOF validation unless opted in.
+   */
+  trustContentLength?: boolean;
 }
 
 /**
@@ -402,6 +414,7 @@ export async function streamVideoResponse(
   // A stalled read does not observe the signal, so cancel the reader directly.
   const cancel = () => { void reader.cancel().catch(() => {}); };
   download.signal.addEventListener('abort', cancel, { once: true });
+  const trustContentLength = options?.trustContentLength === true || fetchedVideoResponses.has(upstream);
   try {
     callbacks.onResponseStart(response);
     download.progress();
@@ -419,8 +432,12 @@ export async function streamVideoResponse(
         await callbacks.onResponseChunk({ requestId: request.requestId, data: value.subarray(offset, offset + VIDEO_DOWNLOAD_CHUNK_BYTES), done: false });
         download.progress();
       }
+      // For HTTP-framed responses, avoid an extra EOF read() that can throw undici TypeError: terminated after all Content-Length bytes were forwarded.
+      if (trustContentLength && length !== null && received === length) break;
     }
     if (length !== null && received !== length) throw new Error('Incomplete video');
+    // Re-check cancellation in case the deadline expired while waiting for the final chunk's acknowledgement.
+    download.signal.throwIfAborted();
     await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
     return response;
   } catch {
@@ -474,7 +491,10 @@ export function createVideoResponseStreamer(maxDownloads: number, streamerOption
       return videoDownloadError(request, 429, VIDEO_DOWNLOAD_BUSY_CODE, 'Too many concurrent video downloads; retry shortly',
         { 'retry-after': String(VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS) });
     }
-    const streamOptions: VideoDownloadLimitOptions = { maxBytes };
+    const streamOptions: VideoDownloadLimitOptions = {
+      maxBytes,
+      ...(callOptions?.trustContentLength !== undefined ? { trustContentLength: callOptions.trustContentLength } : {}),
+    };
     activeDownloads += 1;
     try {
       if (typeof source !== 'function') return await streamVideoResponse(request, source, callbacks, download, streamOptions);
@@ -515,9 +535,13 @@ export async function retrieveVideo(
   poll: (signal: AbortSignal) => Promise<SerializedHttpResponse | VideoFile>,
   options?: RetrieveVideoOptions,
 ): Promise<SerializedHttpResponse> {
-  const limitOptions: VideoDownloadLimitOptions | undefined = options?.maxBytes !== undefined
-    ? { maxBytes: normalizeSellerMaxBytes(options.maxBytes) }
-    : undefined;
+  const limitOptions: VideoDownloadLimitOptions | undefined =
+    options?.maxBytes !== undefined || options?.trustContentLength !== undefined
+      ? {
+          ...(options.maxBytes !== undefined ? { maxBytes: normalizeSellerMaxBytes(options.maxBytes) } : {}),
+          ...(options.trustContentLength !== undefined ? { trustContentLength: options.trustContentLength } : {}),
+        }
+      : undefined;
   if (lookupHeader(request.headers, VIDEO_DOWNLOAD_STREAM_HEADER) !== VIDEO_DOWNLOAD_STREAM_VERSION || !callbacks.signal) {
     return videoDownloadError(request, 400, 'unsupported_video_download', 'A streaming video download is required');
   }

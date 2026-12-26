@@ -22,7 +22,8 @@ export interface DepositRelayerConfig {
    *  May be negative to relay at a loss (e.g. local testing where anvil's gas
    *  price dwarfs the fee). Default: 0. */
   minProfitBaseUnits?: bigint;
-  /** Max concurrent sweep submissions. Default: 2. */
+  /** Max concurrent submissions of each kind (sweeps, and transfers apart), so transfers waiting
+   *  to mine never take the slots sweeps need. Default: 2. */
   maxInFlight?: number;
   /** Max sweep requests accepted per peer per minute. Default: 6. */
   maxPerPeerPerMinute?: number;
@@ -81,7 +82,7 @@ export class DepositRelayer {
   private readonly _usdc: UsdcAuthorizationClient;
   private readonly _seenNonces = new Set<string>();
   private readonly _requestTimes = new Map<PeerId, number[]>();
-  private _inFlight = 0;
+  private readonly _inFlight = { sweep: 0, transfer: 0 };
 
   constructor(identity: Identity, config: DepositRelayerConfig) {
     this._identity = identity;
@@ -145,7 +146,7 @@ export class DepositRelayer {
       sig3009: payload.sig3009,
     };
 
-    this._inFlight++;
+    this._inFlight.sweep++;
     try {
       // Simulation failure (used nonce, bad sig, amount <= FEE, min-deposit,
       // credit limit) → reject.
@@ -193,7 +194,7 @@ export class DepositRelayer {
       this._reportFailure(peerId, payload.from, 'submission-failed', detail);
       return 'rejected';
     } finally {
-      this._inFlight--;
+      this._inFlight.sweep--;
     }
   }
 
@@ -232,7 +233,7 @@ export class DepositRelayer {
       return 'rejected';
     };
 
-    this._inFlight++;
+    this._inFlight.transfer++;
     try {
       const minProfit = this._config.minProfitBaseUnits ?? DEFAULT_MIN_PROFIT;
       let estimate;
@@ -266,13 +267,13 @@ export class DepositRelayer {
       this._reportFailure(peerId, payload.to, 'submission-failed', detail);
       return 'rejected';
     } finally {
-      this._inFlight--;
+      this._inFlight.transfer--;
     }
   }
 
   /**
    * The checks every relay request passes first, sweeps and transfers alike: a nonce not seen
-   * before, the peer's rate limit, room in flight, and a validity window open with time to spare.
+   * before, the peer's rate limit, room in flight for its kind, and a validity window open with time to spare.
    * Null when admitted.
    */
   private _admit(
@@ -290,8 +291,8 @@ export class DepositRelayer {
       debugWarn(`[Relayer] Rate limit exceeded for ${peerId.slice(0, 12)}...`);
       return 'dropped';
     }
-    if (this._inFlight >= (this._config.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT)) {
-      debugLog(`[Relayer] Dropping ${kind} from ${peerId.slice(0, 12)}...: ${this._inFlight} relays already in flight`);
+    if (this._inFlight[kind] >= (this._config.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT)) {
+      debugLog(`[Relayer] Dropping ${kind} from ${peerId.slice(0, 12)}...: ${this._inFlight[kind]} ${kind}s already in flight`);
       return 'dropped';
     }
     const nowSecs = Math.floor(Date.now() / 1000);

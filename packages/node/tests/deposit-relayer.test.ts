@@ -362,6 +362,23 @@ describe('DepositRelayer', () => {
       }
     });
 
+    it('keeps the sweep slots free while transfers wait to mine', async () => {
+      const { relayer, transferSpy, sweepSpy } = makeTransferRelayer();
+      let mined: () => void = () => {};
+      const mining = new Promise<void>((resolve) => { mined = resolve; });
+      transferSpy.mockImplementation(async () => { await mining; return TRANSFER_TX; });
+      const mux = makeMux();
+      // Both transfer slots are taken by transfers still mining.
+      const waiting = [1, 2].map((n) => relayer.handleTransferRequest(PEER, makeTransferPayload({ nonce: '0x' + String(n).repeat(64) }), mux));
+      await vi.waitFor(() => expect(transferSpy).toHaveBeenCalledTimes(2));
+      expect(await relayer.handleTransferRequest(PEER, makeTransferPayload({ nonce: '0x' + '3'.repeat(64) }), mux)).toBe('dropped');
+      // A sweep still gets its own slot.
+      expect(await relayer.handleSweepRequest(('d'.repeat(40)) as PeerId, await makeValidPayload(), mux)).toBe('submitted');
+      expect(sweepSpy).toHaveBeenCalledTimes(1);
+      mined();
+      expect(await Promise.all(waiting)).toEqual(['submitted', 'submitted']);
+    });
+
     it('takes the same payment once, and again after a refusal', async () => {
       const { relayer, transferSpy, estimateTransferSpy } = makeTransferRelayer();
       estimateTransferSpy.mockRejectedValueOnce(new Error('rpc down'));
