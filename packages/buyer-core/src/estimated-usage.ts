@@ -169,6 +169,34 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
   };
 }
 
+/** Output tokens any answer may report, however fast it came. */
+const OUTPUT_TOKEN_ALLOWANCE = 32_768;
+/** Output tokens per second of the answer's time, above any model's generation speed. */
+const MAX_OUTPUT_TOKENS_PER_SECOND = 20_000;
+/** Input tokens per second a seller-side agent may add to the request's own, above any prefill speed. */
+const MAX_ADDED_INPUT_TOKENS_PER_SECOND = 200_000;
+
+/**
+ * Usage no answer could honestly report: output beyond what any model generates
+ * in the time the buyer waited for it, and input beyond the request's own bytes
+ * plus what a seller-side agent could add in that time. Counts are cut to those
+ * bounds, so a seller's usage figure alone can never make the buyer owe more.
+ */
+export function boundedUsage(usage: ResponseUsage, requestBytes: number, elapsedMs: number): ResponseUsage {
+  const seconds = Math.max(0, elapsedMs) / 1000;
+  const maxOutput = Math.ceil(OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_OUTPUT_TOKENS_PER_SECOND);
+  const maxInput = Math.ceil(requestBytes + OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND);
+  if (usage.outputTokens <= maxOutput && usage.inputTokens <= maxInput) return usage;
+  const inputTokens = Math.min(usage.inputTokens, maxInput);
+  const cachedInputTokens = Math.min(usage.cachedInputTokens, inputTokens);
+  return {
+    inputTokens,
+    cachedInputTokens,
+    freshInputTokens: Math.min(usage.freshInputTokens, inputTokens - cachedInputTokens),
+    outputTokens: Math.min(usage.outputTokens, maxOutput),
+  };
+}
+
 /**
  * The usage a paid answer is billed by. The buyer and the seller both call it
  * on the same request and answer bytes, so they agree on the charge: the

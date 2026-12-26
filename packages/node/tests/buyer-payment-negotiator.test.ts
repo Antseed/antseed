@@ -1242,6 +1242,28 @@ describe('BuyerPaymentNegotiator', () => {
       expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-no-usage', expect.objectContaining({ costUsdc: BigInt(inputTokens + outputTokens) }));
     });
 
+    it('owes no more for an answer than the usage it could have produced in the time it took', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
+      const response: SerializedHttpResponse = {
+        requestId: 'req-inflated',
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 1_000_000_000, completion_tokens: 500_000_000_000 } })),
+      };
+
+      negotiator.estimateCostFromResponse(peer, response, 'm', 'req-inflated', requestBody, 900);
+
+      // 900 ms: output up to 32,768 + 0.9 s × 20,000; input up to the request's bytes + 32,768 + 0.9 s × 200,000.
+      const outputTokens = 32_768 + 18_000;
+      const inputTokens = requestBody.length + 32_768 + 180_000;
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, inputTokens, outputTokens);
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-inflated', expect.objectContaining({
+        costUsdc: BigInt(inputTokens + outputTokens),
+        usage: expect.objectContaining({ inputTokens: BigInt(inputTokens), outputTokens: BigInt(outputTokens) }),
+      }));
+    });
+
     it('prices nothing by estimate for an error answer, a failed stream or a body that is not a chat answer', () => {
       (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
       const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Tell me about seeds.' }], stream: true }));
