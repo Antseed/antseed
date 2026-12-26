@@ -253,8 +253,15 @@ async function extractOfficeText(buffer: Buffer): Promise<string> {
   return ast.toText().trim();
 }
 
+/** Windows tools (PowerShell's `>`, Excel's Unicode Text, Notepad) save text as UTF-16, marked by its first two bytes. Without that mark, text is read as UTF-8. */
+function textEncodingOf(buffer: Uint8Array): 'utf-8' | 'utf-16le' | 'utf-16be' {
+  if (buffer[0] === 0xff && buffer[1] === 0xfe) return 'utf-16le';
+  if (buffer[0] === 0xfe && buffer[1] === 0xff) return 'utf-16be';
+  return 'utf-8';
+}
+
 function decodeText(buffer: Uint8Array): string {
-  return new TextDecoder('utf-8', { fatal: false }).decode(buffer).replace(/^\uFEFF/, '');
+  return new TextDecoder(textEncodingOf(buffer), { fatal: false }).decode(buffer).replace(/^\uFEFF/, '');
 }
 
 function isUnsafeZipEntryName(entryName: string): boolean {
