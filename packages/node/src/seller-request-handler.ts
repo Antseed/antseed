@@ -89,6 +89,7 @@ import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.j
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
 import { usageForBilling } from '@antseed/buyer-core';
+import { OUTPUT_IMAGE_TOKEN_EQUIVALENT } from '@antseed/protocol/signatures';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
 import { FreeRouteLimiter } from './free-route-limiter.js';
@@ -261,6 +262,30 @@ export interface SellerRequestHandlerDeps {
   /** Records how each service served buyers, for the seller to announce. */
   servicePerformance?: ServicePerformanceTracker | null;
   emit: (event: string, ...args: unknown[]) => boolean;
+}
+
+/**
+ * The token counts a buyer signs for an answer, which the payment manager
+ * checks its SpendingAuths against; undefined when they cannot be known. As the buyer counts them, each output
+ * image adds OUTPUT_IMAGE_TOKEN_EQUIVALENT output tokens, and an image answer
+ * with no input count counts its prompt's estimated tokens.
+ */
+function signableUsage(
+  usage: { inputTokens: number; outputTokens: number },
+  report: UnitBillingUsageReportV1 | null,
+  facts: BillingRequestFacts | undefined,
+): { inputTokens: number; outputTokens: number } | undefined {
+  const images = Math.max(0, Math.floor(Number(report?.units.output_images ?? 0)));
+  // A unit-billed answer with no tokens of its own (speech, a completed
+  // request): a buyer without its billing context counts it by byte estimate,
+  // so it leaves the channel's counts unmetered rather than metered at zero.
+  if (report && images === 0 && usage.inputTokens === 0 && usage.outputTokens === 0) return undefined;
+  if (images === 0) return { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens };
+  const promptTokens = facts?.kind === 'image' ? facts.image.promptTokens ?? 0 : 0;
+  return {
+    inputTokens: usage.inputTokens > 0 ? usage.inputTokens : promptTokens,
+    outputTokens: usage.outputTokens + images * Number(OUTPUT_IMAGE_TOKEN_EQUIVALENT),
+  };
 }
 
 interface SellerBillingContext {
@@ -1533,7 +1558,7 @@ export class SellerRequestHandler {
             // response never reached the buyer, so it is not billed.
             debugLog(`[SellerHandler] Not billed (connections closed during stop): buyer=${buyerPeerId.slice(0, 12)}... cost=${costUsdc}`);
           } else if (session) {
-            spm.recordSpend(session.sessionId, costUsdc);
+            spm.recordSpend(session.sessionId, costUsdc, signableUsage(usage, billingUsageReport, requestBilling?.requestFacts));
             try {
               provider.onRequestCharged?.({
                 requestId: request.requestId,

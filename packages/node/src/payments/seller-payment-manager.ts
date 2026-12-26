@@ -1,4 +1,4 @@
-import { type AbstractSigner, keccak256, verifyTypedData } from 'ethers';
+import { AbiCoder, type AbstractSigner, keccak256, verifyTypedData } from 'ethers';
 import type { Identity } from '../p2p/identity.js';
 import type { PaymentMux } from '../p2p/payment-mux.js';
 import type {
@@ -163,6 +163,53 @@ const PENDING_TOP_UP_START_MS = 2_000;
 const PENDING_TOP_UP_POLL_MS = 50;
 /** How long a buyer has, from the first ask, to send again what a restart lost. */
 const RESTART_CATCH_UP_WINDOW_MS = 60_000;
+/** How far a buyer's signed token counts may run past what the seller metered (see _signedTokensWithinMetered). */
+const SIGNED_TOKEN_TOLERANCE = 2n;
+/**
+ * How long an auth whose counts run ahead of metering waits for requests
+ * still being billed: a buyer signs an answer as soon as it arrives, often
+ * before the seller has recorded its usage.
+ */
+const SIGNED_TOKENS_WAIT_MS = 5_000;
+/**
+ * Signed counts this many times what was metered, and at least
+ * FLAG_TOKEN_FLOOR over it, are no estimate difference: the buyer is flagged.
+ */
+const FLAG_TOKEN_FACTOR = 100n;
+const FLAG_TOKEN_FLOOR = 1_000_000n;
+
+interface MeteredTokens {
+  input: bigint;
+  output: bigint;
+  /**
+   * Set on a channel restored from disk: the counts are only the usage served
+   * since the restart, and signed counts are not checked until an auth is
+   * accepted (see _persistLatestAuth).
+   */
+  sinceRestart?: true;
+}
+
+/**
+ * The cumulative token counts a SpendingAuth's metadata carries, read from
+ * the first four words (version, input, output, requests) as the stats
+ * contract reads every layout; null when they cannot be read.
+ */
+function signedTokens(metadata: string): MeteredTokens | null {
+  try {
+    const [, input, output] = AbiCoder.defaultAbiCoder().decode(
+      ['uint256', 'uint256', 'uint256', 'uint256'], metadata,
+    ) as unknown as [bigint, bigint, bigint, bigint];
+    return { input, output };
+  } catch {
+    return null;
+  }
+}
+
+/** Whether metadata signs text tokens, which a one-off (video) channel never serves. */
+function signsTextTokens(metadata: string): boolean {
+  const signed = signedTokens(metadata);
+  return signed !== null && (signed.input > 0n || signed.output > 0n);
+}
 /** Minimum gap between on-chain reads of one channel's deposit. */
 const RESERVE_REFRESH_MIN_INTERVAL_MS = 10_000;
 /** `retryAfterMs` hint returned with 'busy' / 'pending_auth' rejections. */
@@ -348,8 +395,18 @@ export class SellerPaymentManager {
   /** channelId -> highest accepted cumulativeAmount from buyer's SpendingAuth */
   private readonly _acceptedCumulative = new Map<string, bigint>();
 
+  /** Called with a buyer that signed far more tokens than this seller served. */
+  onBuyerFlagged?: (buyerPeerId: string, reason: string) => void;
   /** channelId -> total USDC spent so far (sum of recordSpend calls) */
   private readonly _spent = new Map<string, bigint>();
+  /**
+   * channelId -> tokens this seller metered: a baseline of signed counts plus
+   * usage served since; null when the baseline's counts cannot be read. A
+   * restart loses usage the buyer had not yet signed, so a restored channel
+   * counts only usage served since (`sinceRestart`) until the first auth
+   * accepted after it sets the baseline.
+   */
+  private readonly _meteredTokens = new Map<string, MeteredTokens | null>();
 
   /** channelId -> on-chain reserveMaxAmount (budget ceiling from ReserveAuth) */
   private readonly _reserveMax = new Map<string, bigint>();
@@ -528,6 +585,7 @@ export class SellerPaymentManager {
     // Hydrate from persisted channels
     const activeChannels = this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER);
     for (const channel of activeChannels) {
+      this._meteredTokens.set(channel.sessionId, { input: 0n, output: 0n, sinceRestart: true });
       this._activeBuyers.add(channel.peerId);
       this._hydratedChannelIds.add(channel.sessionId);
       this._loadChannelWorkers(channel.sessionId);
@@ -776,6 +834,7 @@ export class SellerPaymentManager {
     }
 
     this._acceptedCumulative.set(channel.sessionId, persistedCumulative);
+    this._meteredTokens.set(channel.sessionId, { input: 0n, output: 0n, sinceRestart: true });
     this._latestAuth.set(channel.sessionId, {
       spendingAuthSig: channel.latestSpendingAuthSig,
       cumulativeAmount: persistedCumulative,
@@ -1013,6 +1072,10 @@ export class SellerPaymentManager {
           `[SellerPayment] Rejecting SpendingAuth for a channel another buyer owns: ` +
           `channel=${channelId.slice(0, 18)}... sender=${buyerPeerId.slice(0, 12)}...`,
         );
+        return 'rejected';
+      }
+      if (existingCumulative !== undefined && !(await this._signedTokensServed(buyerPeerId, channelId, payload.metadata))) {
+        debugWarn(`[SellerPayment] Rejecting SpendingAuth: signed token counts exceed what was served channel=${channelId.slice(0, 18)}...`);
         return 'rejected';
       }
 
@@ -1322,12 +1385,20 @@ export class SellerPaymentManager {
   private _persistLatestAuth(channelId: string, auth: { spendingAuthSig: string; metadata: string }, storedAmount: string): void {
     const session = this._channelStore.getChannel(channelId);
     if (!session) return;
+    const raised = BigInt(storedAmount) > BigInt(session.authMax || '0');
     session.authMax = storedAmount;
     session.latestBuyerSig = auth.spendingAuthSig;
     session.latestSpendingAuthSig = auth.spendingAuthSig;
     session.latestMetadata = auth.metadata;
     session.updatedAt = Date.now();
     this._channelStore.upsertChannel(session);
+    // A replay of the auth held before the restart may lack the usage served
+    // but not yet signed then: only an auth for more sets the baseline.
+    const restored = this._meteredTokens.get(channelId);
+    const signed = restored?.sinceRestart && raised ? signedTokens(auth.metadata) : null;
+    if (restored && signed) {
+      this._meteredTokens.set(channelId, { input: signed.input + restored.input, output: signed.output + restored.output });
+    }
   }
 
   /**
@@ -1677,6 +1748,11 @@ export class SellerPaymentManager {
         debugWarn(`[SellerPayment] Rejecting one-off SpendingAuth: metadataHash mismatch channel=${payload.channelId.slice(0, 18)}...`);
         return 'rejected';
       }
+      // A one-off channel pays for a video, which serves no text tokens.
+      if (signsTextTokens(payload.metadata)) {
+        debugWarn(`[SellerPayment] Rejecting one-off SpendingAuth: signs text tokens channel=${payload.channelId.slice(0, 18)}...`);
+        return 'rejected';
+      }
       const { channels: channelsAddr } = await this._resolvedAddresses;
       const channelsDomain = makeChannelsDomain(this._config.chainId, channelsAddr);
       if (this._oneOffChannelIds.has(payload.channelId)) {
@@ -1752,6 +1828,7 @@ export class SellerPaymentManager {
       const verified = this._verifyReserveBatch(channelId, batch, openingReserve, buyerEvmAddr, channelsDomain);
       if (
         !verified
+        || signsTextTokens(batch.metadata)
         || verified.cumulativeAmount !== plan.requiredCumulativeAmount
         || BigInt(batch.maxAmount) !== plan.requestCost
       ) {
@@ -2216,6 +2293,66 @@ export class SellerPaymentManager {
         await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
       }
     }
+  }
+
+  /**
+   * Tokens metered on a channel, from the latest accepted SpendingAuth, or
+   * from zero on a channel reserved with none yet. A channel with no accepted
+   * auth held, or whose counts cannot be read, is not metered (null).
+   */
+  private _meteredTokensFor(channelId: string): MeteredTokens | null {
+    const known = this._meteredTokens.get(channelId);
+    if (known !== undefined) return known;
+    const accepted = this._latestAuth.get(channelId);
+    if (!accepted) return null;
+    const metered = accepted.spendingAuthSig ? signedTokens(accepted.metadata) : { input: 0n, output: 0n };
+    this._meteredTokens.set(channelId, metered);
+    return metered;
+  }
+
+  /**
+   * Whether a buyer signed no more tokens than this seller served. The stats
+   * contract records the signed counts, so a buyer could otherwise inflate
+   * them at no cost. Buyers count some usage their own way (a byte estimate
+   * when an answer carries no usage figure), so the signed counts may be up to
+   * SIGNED_TOKEN_TOLERANCE times what was metered. `readSigned` decodes the
+   * auth's counts; a caller checking one auth repeatedly decodes it once.
+   */
+  private _signedTokensWithinMetered(channelId: string, readSigned: () => MeteredTokens | null): boolean {
+    // A colony pool cannot read its sealed answers: the buyer signs each
+    // worker's authenticated counts, which the worker tail already checks.
+    if (this._channelWorkers.has(channelId)) return true;
+    const metered = this._meteredTokensFor(channelId);
+    if (!metered || metered.sinceRestart) return true;
+    const signed = readSigned();
+    if (!signed) return true;
+    return signed.input <= metered.input * SIGNED_TOKEN_TOLERANCE
+      && signed.output <= metered.output * SIGNED_TOKEN_TOLERANCE;
+  }
+
+  /**
+   * _signedTokensWithinMetered, once the buyer's requests still being billed
+   * are recorded. A buyer that signs far more than was served is reported to
+   * `onBuyerFlagged`.
+   */
+  private async _signedTokensServed(buyerPeerId: string, channelId: string, metadata: string): Promise<boolean> {
+    let signed: MeteredTokens | null | undefined;
+    const readSigned = () => signed === undefined ? (signed = signedTokens(metadata)) : signed;
+    const deadline = Date.now() + SIGNED_TOKENS_WAIT_MS;
+    while (!this._signedTokensWithinMetered(channelId, readSigned)) {
+      if (!this.hasInFlightRequests(buyerPeerId) || Date.now() >= deadline) {
+        const metered = this._meteredTokensFor(channelId);
+        const counts = readSigned();
+        const gross = (signedCount: bigint, meteredCount: bigint) =>
+          signedCount > meteredCount * FLAG_TOKEN_FACTOR && signedCount - meteredCount >= FLAG_TOKEN_FLOOR;
+        if (metered && counts && (gross(counts.input, metered.input) || gross(counts.output, metered.output))) {
+          this.onBuyerFlagged?.(buyerPeerId, `signed ${counts.input} in / ${counts.output} out tokens; served ${metered.input} / ${metered.output}`);
+        }
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, PENDING_TOP_UP_POLL_MS));
+    }
+    return true;
   }
 
   /**
@@ -2851,9 +2988,12 @@ export class SellerPaymentManager {
   }
 
   /**
-   * Record USDC consumption after serving a request.
+   * Record USDC consumption after serving a request. `usage`: the token counts
+   * the buyer signs for the answer, which later SpendingAuths are checked
+   * against. A charge recorded without them leaves the channel's token counts
+   * unmetered, and so unchecked.
    */
-  recordSpend(sessionId: string, costUsdc: bigint): void {
+  recordSpend(sessionId: string, costUsdc: bigint, usage?: { inputTokens: number; outputTokens: number }): void {
     if (this._connectionsClosed) {
       debugLog(`[SellerPayment] recordSpend skipped after connections closed: channel=${sessionId.slice(0, 18)}... cost=${costUsdc}`);
       return;
@@ -2866,6 +3006,15 @@ export class SellerPaymentManager {
 
     const newSpent = current + costUsdc;
     this._spent.set(sessionId, newSpent);
+    if (!usage && costUsdc > 0n) this._meteredTokens.set(sessionId, null);
+    const metered = usage ? this._meteredTokensFor(sessionId) : null;
+    if (usage && metered) {
+      this._meteredTokens.set(sessionId, {
+        ...metered,
+        input: metered.input + BigInt(usage.inputTokens),
+        output: metered.output + BigInt(usage.outputTokens),
+      });
+    }
 
     // Persist spent amount to ChannelStore (using tokensDelivered field). Keep
     // the request count: it marks a one-off channel's create as started.
@@ -3038,6 +3187,7 @@ export class SellerPaymentManager {
   private _forgetChannelState(channelId: string, { keepPendingOneOffClose = false } = {}): void {
     this._acceptedCumulative.delete(channelId);
     this._spent.delete(channelId);
+    this._meteredTokens.delete(channelId);
     this._latestAuth.delete(channelId);
     this._channelWorkers.delete(channelId);
     this._closeRetryCount.delete(channelId);
@@ -4040,6 +4190,9 @@ export class SellerPaymentManager {
 
     if (keccak256(metadata).toLowerCase() !== metadataHash.toLowerCase()) {
       throw new Error('metadataHash does not match metadata');
+    }
+    if (!this._signedTokensWithinMetered(session.sessionId, () => signedTokens(metadata))) {
+      throw new Error('signed token counts exceed what was served');
     }
 
     const { channels } = await this._resolvedAddresses.catch((err: unknown) => {

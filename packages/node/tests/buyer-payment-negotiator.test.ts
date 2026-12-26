@@ -1242,6 +1242,62 @@ describe('BuyerPaymentNegotiator', () => {
       expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-no-usage', expect.objectContaining({ costUsdc: BigInt(inputTokens + outputTokens) }));
     });
 
+    it('owes no more for an answer than the usage it could have produced in the time it took', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
+      const response: SerializedHttpResponse = {
+        requestId: 'req-inflated',
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 1_000_000_000, completion_tokens: 500_000_000_000 } })),
+      };
+
+      negotiator.estimateCostFromResponse(peer, response, 'm', 'req-inflated', requestBody, 900);
+
+      // 900 ms: output up to 32,768 + 0.9 s × 20,000; input up to the request's bytes + 32,768 + 0.9 s × 200,000.
+      const outputTokens = 32_768 + 18_000;
+      const inputTokens = requestBody.length + 32_768 + 180_000;
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, inputTokens, outputTokens);
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-inflated', expect.objectContaining({
+        costUsdc: BigInt(inputTokens + outputTokens),
+        usage: expect.objectContaining({ inputTokens: BigInt(inputTokens), outputTokens: BigInt(outputTokens) }),
+      }));
+      // Far over anything possible: the seller is flagged.
+      expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
+    });
+
+    it('counts no more output than a few times the limit the request set', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', max_tokens: 1_000, messages: [{ role: 'user', content: 'Hi' }] }));
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-over-limit', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 600_000 } })),
+      }, 'm', 'req-over-limit', requestBody, 60_000);
+
+      // A minute allows 1.2M output tokens; the request's 1,000 limit allows 4 agent turns of it.
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 10, 4_000);
+      // 600,000 is 150 times the bound: flagged. A count a little over it is not.
+      expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
+      (emitter.emit as ReturnType<typeof vi.fn>).mockClear();
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-little-over', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 5_000 } })),
+      }, 'm', 'req-little-over', requestBody, 60_000);
+      expect(emitter.emit).not.toHaveBeenCalledWith('seller:flagged', expect.anything());
+    });
+
+    it('counts no more output than a few times the default limit when the request sets none, however long it took', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-no-limit', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 50_000_000 } })),
+      }, 'm', 'req-no-limit', requestBody, 3_600_000);
+
+      // An hour allows 72M by time; 4 × the 128,000 default is the bound.
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 10, 512_000);
+    });
+
     it('prices nothing by estimate for an error answer, a failed stream or a body that is not a chat answer', () => {
       (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
       const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Tell me about seeds.' }], stream: true }));

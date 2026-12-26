@@ -725,6 +725,7 @@ describe('SellerPaymentManager', () => {
     const channelId = makeChannelId(26);
     await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
 
+    manager.recordSpend(channelId, 200_000n, { inputTokens: 100, outputTokens: 50 });
     const metadata = encodeMetadataV4(100n, 50n, 1n);
     const metadataHash = keccak256(metadata);
     const spendingAuthSig = await signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR), {
@@ -748,6 +749,7 @@ describe('SellerPaymentManager', () => {
       const spendingAuthSig = await signSpendingAuth(buyerIdentity.wallet, domain, { channelId, cumulativeAmount: 200_000n, metadataHash });
       return { channelId, cumulativeAmount: '200000', metadataHash, metadata, spendingAuthSig };
     };
+    manager.recordSpend(channelId, 200_000n, { inputTokens: 100, outputTokens: 50 });
     const headroom = await signAt(encodeMetadataV4(100n, 50n, 1n));
     expect(await manager.handleSpendingAuth(buyerIdentity.peerId, headroom, mux)).toBe('accepted');
     // The buyer attributes the same signed amount (e.g. to a Colony worker): new metadata, same cumulative.
@@ -776,6 +778,136 @@ describe('SellerPaymentManager', () => {
 
     expect(await manager.handleSpendingAuth(buyerIdentity.peerId, payload, mux)).toBe('reserved');
     expect(store.getChannel(channelId)!.latestMetadata).toBe(zeroV4);
+  });
+
+  it('refuses a SpendingAuth that signs more tokens than the seller served', async () => {
+    const channelId = makeChannelId(29);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+
+    const inflated = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 500_000_000_000n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, inflated, mux)).toBe('rejected');
+    expect(manager.getAcceptedCumulative(channelId)).toBe(0n);
+
+    const served = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 50n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, served, mux)).toBe('accepted');
+  });
+
+  it('flags a buyer that signs far more tokens than were served, not one a little over', async () => {
+    const flagged: string[] = [];
+    manager.onBuyerFlagged = (buyerPeerId) => flagged.push(buyerPeerId);
+    const channelId = makeChannelId(36);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+
+    const littleOver = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 500n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, littleOver, mux)).toBe('rejected');
+    expect(flagged).toEqual([]);
+
+    const farOver = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 500_000_000_000n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, farOver, mux)).toBe('rejected');
+    expect(flagged).toEqual([buyerIdentity.peerId]);
+  });
+
+  it('checks the counts the stats contract reads even in metadata the full decoder refuses', async () => {
+    const channelId = makeChannelId(33);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+    // Version 99 has no full layout; the stats contract still reads input and output from words 2 and 3.
+    const metadata = AbiCoder.defaultAbiCoder().encode(['uint256', 'uint256', 'uint256', 'uint256'], [99n, 100n, 500_000_000_000n, 1n]);
+    const metadataHash = keccak256(metadata);
+    const spendingAuthSig = await signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR), {
+      channelId, cumulativeAmount: 1_000n, metadataHash,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, {
+      channelId, cumulativeAmount: '1000', metadataHash, metadata, spendingAuthSig,
+    }, mux)).toBe('rejected');
+  });
+
+  it('does not check token counts on a channel charged without them', async () => {
+    const channelId = makeChannelId(35);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n);
+    const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 50n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux)).toBe('accepted');
+  });
+
+  it('gives no token allowance for images the buyer signs but the seller never served', async () => {
+    const channelId = makeChannelId(34);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+    const metadata = encodeMetadata({
+      cumulativeInputTokens: 100n, cumulativeOutputTokens: 1_000_000_000n, cumulativeRequestCount: 1n, cumulativeOutputImages: 1_000_000n,
+    });
+    const metadataHash = keccak256(metadata);
+    const spendingAuthSig = await signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR), {
+      channelId, cumulativeAmount: 1_000n, metadataHash,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, {
+      channelId, cumulativeAmount: '1000', metadataHash, metadata, spendingAuthSig,
+    }, mux)).toBe('rejected');
+  });
+
+  it('waits for usage still being recorded before judging signed token counts', async () => {
+    const channelId = makeChannelId(31);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    // The answer reached the buyer, which signed it before the seller recorded its usage.
+    manager.beginBillableRequest(buyerIdentity.peerId);
+    const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 50n,
+    });
+    const pending = manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+    manager.endBillableRequest(buyerIdentity.peerId);
+    expect(await pending).toBe('accepted');
+  });
+
+  it('after a restart, meters from the first auth the buyer sends, which may sign usage served before it', async () => {
+    const channelId = makeChannelId(32);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+    const signed = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 50n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, signed, mux)).toBe('accepted');
+    // Served before the restart, never signed: the restart loses its usage.
+    manager.recordSpend(channelId, 9_000n, { inputTokens: 1_000, outputTokens: 500 });
+
+    const restarted = new SellerPaymentManager(sellerIdentity, {
+      rpcUrl: 'http://127.0.0.1:8545', channelsContractAddress: CONTRACT_ADDR, chainId: CHAIN_ID, dataDir: tempDir,
+    }, store);
+    // Served after the restart, before the buyer's next auth arrives.
+    restarted.recordSpend(channelId, 5_000n, { inputTokens: 5_000, outputTokens: 5_000 });
+    // An auth that fails its signature check sets no baseline.
+    const forged = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 10_000n, cumulativeInputTokens: 1_100n, cumulativeOutputTokens: 500_000_000_000n,
+    });
+    expect(await restarted.handleSpendingAuth(buyerIdentity.peerId, { ...forged, spendingAuthSig: signed.spendingAuthSig }, mux)).toBe('rejected');
+
+    const catchUp = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 10_000n, cumulativeInputTokens: 1_100n, cumulativeOutputTokens: 550n,
+    });
+    expect(await restarted.handleSpendingAuth(buyerIdentity.peerId, catchUp, mux)).toBe('accepted');
+    const afterRestart = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 15_000n, cumulativeInputTokens: 6_100n, cumulativeOutputTokens: 5_550n,
+    });
+    expect(await restarted.handleSpendingAuth(buyerIdentity.peerId, afterRestart, mux)).toBe('accepted');
+
+    const inflated = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 16_000n, cumulativeInputTokens: 6_100n, cumulativeOutputTokens: 500_000_000_000n,
+    });
+    expect(await restarted.handleSpendingAuth(buyerIdentity.peerId, inflated, mux)).toBe('rejected');
   });
 
   it('rejects SpendingAuth when raw metadata does not match signed metadataHash', async () => {
@@ -2500,7 +2632,8 @@ describe('SellerPaymentManager', () => {
     const payload1 = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true });
     await manager.handleSpendingAuth(buyerIdentity.peerId, payload1, mux);
 
-    // Accept a SpendingAuth with real metadata
+    // Accept a SpendingAuth with real metadata, for usage served
+    manager.recordSpend(channelId, 0n, { inputTokens: 100, outputTokens: 500 });
     const payload2 = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
       cumulativeAmount: 200_000n,
       cumulativeInputTokens: 100n,
@@ -2723,8 +2856,8 @@ describe('SellerPaymentManager', () => {
       cumulativeOutputTokens: 20n,
       reserveMaxAmount: '1000000',
     });
+    manager.recordSpend(channelId, 300_000n, { inputTokens: 10, outputTokens: 20 });
     await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux);
-    manager.recordSpend(channelId, 300_000n);
 
     const closeSpy = manager.channelsClient.close as ReturnType<typeof vi.fn>;
     closeSpy.mockRejectedValueOnce(new Error('estimate failed')).mockResolvedValue('0xclose-hash');
