@@ -8,17 +8,21 @@
  * (local dev, or before GTM_CONTAINER_ID is set).
  *
  * GA4 is configured as a tag inside the GTM container; nothing else is
- * loaded here.
+ * loaded here. One event goes to a pixel straight from the site, through the
+ * X pixel that GTM loads: a copy of the setup skill (trackSkillCopy).
  */
 
 import {DOWNLOAD_BASE_URL, RELEASES_URL} from './useLatestDesktopDownload';
 import {GET_STARTED} from './getStarted';
+import {isSkillCopy, xSkillCopyReporter} from './skillCopy';
 
 type DataLayerEvent = Record<string, unknown> & {event: string};
 
 declare global {
   interface Window {
     dataLayer?: DataLayerEvent[];
+    /** The X pixel, once GTM has loaded it. */
+    twq?: (...args: unknown[]) => void;
   }
 }
 
@@ -27,6 +31,15 @@ export function track(event: string, params: Record<string, unknown> = {}): void
   if (typeof window === 'undefined') return;
   window.dataLayer = window.dataLayer || [];
   window.dataLayer.push({event, ...params});
+}
+
+const reportSkillCopyToX = xSkillCopyReporter(() => window.twq, (retry, ms) => window.setTimeout(retry, ms));
+
+/** Counts a finished copy of `text` as `copy_prompt` when it hands an agent the setup skill (isSkillCopy), and reports it to X as a conversion. */
+export function trackSkillCopy(text: string): void {
+  if (!isSkillCopy(text)) return;
+  track('copy_prompt', {page_path: window.location.pathname});
+  reportSkillCopyToX();
 }
 
 /**
