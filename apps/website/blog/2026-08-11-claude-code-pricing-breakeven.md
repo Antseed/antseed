@@ -104,7 +104,7 @@ The table below compares Anthropic's list input price against what providers on 
 
 Read the last row before the other four. Sonnet 5's market median sits *above* Anthropic's list price, and only four of nine providers beat it. That is not a bug in the market, it is a lag: Anthropic cut Sonnet 5 to $2 as introductory pricing through 31 August, and independent providers have not repriced against a temporary discount that expires in three weeks.
 
-Caching tells a similar story. Of 201 Claude-family services quoting prices on the network, 162 publish a cached input rate, at a median discount of 7.7x. Anthropic's flat 10x is better. If your workload lives in the cache, first-party pricing is genuinely competitive and we are not going to pretend otherwise.
+Caching tells a similar story. Of 201 Claude-family services quoting prices on the network, 162 publish a cached input rate, at a median discount of 7.7x. Anthropic's flat 10x is better. If your workload lives in the cache, first-party pricing is hard to beat and we are not going to pretend otherwise.
 
 Where the market does win is the base input rate, which is the 56% of your bill we established earlier. A median of $3.00 against a list price of $5.00 on Opus 5 is a 40% cut on the largest line item.
 
