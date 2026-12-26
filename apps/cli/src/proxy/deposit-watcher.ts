@@ -12,7 +12,7 @@
  * (dispatch through an ephemeral node).
  */
 import { buildReceiveAuthorization, makeUsdcDomain } from '@antseed/node'
-import type { Identity, SweepReceiptPayload, SweepRequestPayload } from '@antseed/node'
+import type { Identity, SweepReceiptPayload, SweepRequestPayload, TransferRequestPayload } from '@antseed/node'
 import { log } from './request-utils.js'
 
 export type DepositWatchPhase = 'deferred' | 'received' | 'sweeping' | 'credited' | 'error'
@@ -92,8 +92,13 @@ export interface DepositWatcherDeps {
   depositRelayAddress: string
   /** Offer the signed payload to relayers (one at a time, via a node). */
   dispatch: (payload: SweepRequestPayload) => Promise<{ offered: number; accepted: boolean }>
-  /** Refresh discovery and connect to a few relay-capable peers. */
-  connectRelayers: () => Promise<void>
+  /** Refresh discovery and connect to a few relay-capable peers (`transfers`: ones that relay transfers). */
+  connectRelayers: (options?: { transfers?: boolean }) => Promise<void>
+  /**
+   * Offer a payer's signed transfer into this wallet to relayers that relay transfers (one at a time,
+   * via a node). `attempted` counts relayers it was handed to. Without it the watcher relays none.
+   */
+  dispatchTransfer?: (payload: TransferRequestPayload) => Promise<{ offered: number; accepted: boolean; attempted: number }>
   /** Latest relayer receipt for a sweep authNonce, if one arrived. */
   getReceipt: (authNonce: string) => Promise<SweepReceiptPayload | null>
   onEvent?: (event: DepositWatchEvent) => void
@@ -175,6 +180,32 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+/** A payer's signed USDC transfer into this wallet: an x402 top-up of a gateway key. */
+export interface TransferTopup {
+  from: string
+  value: bigint
+  validAfter: number
+  validBefore: number
+  nonce: string
+  signature: string
+}
+
+/**
+ * How handing a top-up to relayers went. `refused` (nothing was sent anywhere): the amount is below
+ * what a sweep takes, or would pass the wallet's credit limit (`maxBaseUnits`: the most it takes now),
+ * or no relayer of transfers is reachable. Otherwise `attempted` relayers were handed the payment,
+ * which from then on may land whatever they report: only the chain says whether it did.
+ */
+export type TransferTopupResult =
+  | { refused: 'below-minimum'; minBaseUnits: bigint }
+  | { refused: 'credit-limit'; maxBaseUnits: bigint }
+  | { refused: 'no-relayer' }
+  | { refused?: undefined; attempted: number; accepted: boolean }
+
+function transferKey(from: string, nonce: string): string {
+  return `${from.toLowerCase()}:${nonce.toLowerCase()}`
+}
+
 export class DepositWatcher {
   private readonly _deps: DepositWatcherDeps
   private _timer: NodeJS.Timeout | null = null
@@ -194,6 +225,13 @@ export class DepositWatcher {
   private _seq = 0
   private _stopped = false
   private _minFirstDeposit: bigint | null = null
+  /**
+   * Transfers handed to relayers that have not landed yet, by payer and nonce: their amounts are held
+   * against the credit limit, so two top-ups at once cannot both claim the same room.
+   */
+  private readonly _transfersInFlight = new Map<string, TransferTopup>()
+  /** The admission of the last top-up; the next one waits for it. */
+  private _admissions: Promise<unknown> = Promise.resolve()
 
   constructor(deps: DepositWatcherDeps) {
     this._deps = deps
@@ -363,9 +401,76 @@ export class DepositWatcher {
     }
   }
 
-  private async _sweepOnce(): Promise<void> {
-    const { depositsClient, relayClient, address, wallet } = this._deps
+  /**
+   * Hand a payer's signed transfer into this wallet to a relayer (an x402 top-up). Only the transfer
+   * is relayed; the watch is promoted, so the USDC is swept into this wallet's credits as soon as it
+   * lands, like any deposit. Refused up front, before anyone sees the payment, when the amount is
+   * below what a sweep takes or would pass the credit limit, counting USDC already in the wallet and
+   * not yet swept and top-ups still on their way. Top-ups are admitted one at a time.
+   */
+  async relayTransfer(transfer: TransferTopup): Promise<TransferTopupResult> {
+    const { address, dispatchTransfer } = this._deps
+    if (!dispatchTransfer) return { refused: 'no-relayer' }
+    // Top-ups are admitted one at a time, so no hold is taken or let go while another reads balances.
+    const admission = this._admissions.then(() => this._admitTransfer(transfer))
+    this._admissions = admission.catch(() => {})
+    const refused = await admission
+    if (refused) return refused
 
+    const key = transferKey(transfer.from, transfer.nonce)
+    const payload: TransferRequestPayload = {
+      version: 1,
+      evmChainId: this._deps.evmChainId,
+      token: this._deps.usdcAddress,
+      from: transfer.from,
+      to: address,
+      value: transfer.value.toString(),
+      validAfter: transfer.validAfter,
+      validBefore: transfer.validBefore,
+      nonce: transfer.nonce,
+      signature: transfer.signature,
+    }
+    // A dispatch that throws may still have reached a relayer: its room stays held until it lands or expires.
+    let dispatch = await dispatchTransfer(payload)
+    if (dispatch.attempted === 0) {
+      await this._deps.connectRelayers({ transfers: true })
+      dispatch = await dispatchTransfer(payload)
+    }
+    if (dispatch.attempted === 0) {
+      this._transfersInFlight.delete(key)
+      return { refused: 'no-relayer' }
+    }
+    // Sweep the payment as soon as it lands; the watch lapses back on its own.
+    this.promote(DEPOSIT_WATCH_ACTIVE_TTL_MS)
+    return { attempted: dispatch.attempted, accepted: dispatch.accepted }
+  }
+
+  /**
+   * Refuse a top-up below what a sweep takes or past the credit limit, or hold its room. Holds are let
+   * go only once their transfer has landed, and before the balances are read, so the wallet balance
+   * read next already holds what they held.
+   */
+  private async _admitTransfer(transfer: TransferTopup): Promise<Extract<TransferTopupResult, { refused: string }> | null> {
+    await this._forgetLandedTransfers()
+    const { usdcBalance, deposits, creditLimit, fee, minFirstDeposit } = await this._readDepositState()
+    // The sweep that follows applies the same floor to every sweep (see _sweepOnce).
+    const minimum = minFirstDeposit + fee
+    if (transfer.value < minimum) return { refused: 'below-minimum', minBaseUnits: minimum }
+    // Everything on its way into the credits (USDC in the wallet, transfers in flight and this one)
+    // must fit the credit limit after the one fee its sweep pays.
+    const credited = deposits.available + deposits.reserved
+    const headroom = creditLimit > credited ? creditLimit - credited : 0n
+    let incoming = usdcBalance
+    for (const hold of this._transfersInFlight.values()) incoming += hold.value
+    const room = headroom + fee > incoming ? headroom + fee - incoming : 0n
+    if (transfer.value > room) return { refused: 'credit-limit', maxBaseUnits: room }
+    this._transfersInFlight.set(transferKey(transfer.from, transfer.nonce), transfer)
+    return null
+  }
+
+  /** The balances, limit, relay fee and deposit floor a sweep and a top-up's admission are decided on. */
+  private async _readDepositState() {
+    const { depositsClient, relayClient, address } = this._deps
     const [usdcBalance, deposits, creditLimit, fee, minFirstDeposit] = await Promise.all([
       depositsClient.getUSDCBalance(address),
       depositsClient.getBuyerBalance(address),
@@ -373,6 +478,29 @@ export class DepositWatcher {
       relayClient.fee(),
       this._readMinFirstDeposit(),
     ])
+    return { usdcBalance, deposits, creditLimit, fee, minFirstDeposit }
+  }
+
+  /**
+   * Stop holding room for transfers that landed (their USDC is in the wallet, or already swept) or
+   * expired unused. A read that fails keeps the transfer held: refusing a top-up is the safe side.
+   */
+  private async _forgetLandedTransfers(): Promise<void> {
+    const nowSecs = Math.floor(Date.now() / 1000)
+    await Promise.all([...this._transfersInFlight].map(async ([key, held]) => {
+      if (nowSecs >= held.validBefore) {
+        this._transfersInFlight.delete(key)
+        return
+      }
+      const used = await this._deps.relayClient.isAuthorizationUsed(this._deps.usdcAddress, held.from, held.nonce).catch(() => false)
+      if (used) this._transfersInFlight.delete(key)
+    }))
+  }
+
+  private async _sweepOnce(): Promise<void> {
+    const { depositsClient, relayClient, address, wallet } = this._deps
+
+    const { usdcBalance, deposits, creditLimit, fee, minFirstDeposit } = await this._readDepositState()
 
     const depositsBalance = deposits.available + deposits.reserved
     // Below the sweepable minimum (fee, plus the contract's deposit floor —

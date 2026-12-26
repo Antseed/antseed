@@ -54,11 +54,11 @@ function createMockPaymentMux(): PaymentMux & { sentNeedAuths: unknown[] } {
   return mux as unknown as PaymentMux & { sentNeedAuths: unknown[] };
 }
 
-function metadataFor(inputTokens: bigint): SpendingAuthMetadata {
+function metadataFor(requests: bigint): SpendingAuthMetadata {
   return {
-    cumulativeInputTokens: inputTokens,
+    cumulativeInputTokens: 0n,
     cumulativeOutputTokens: 0n,
-    cumulativeRequestCount: 0n,
+    cumulativeRequestCount: requests,
   };
 }
 
@@ -450,6 +450,8 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     const needAuth = mux.sentNeedAuths.at(-1) as Record<string, unknown>;
     expect(needAuth.channelId).toBe(CHANNEL_ID);
     expect(needAuth.requiredCumulativeAmount).toBe('750000');
+    // `deposit` is the reserve ceiling, not the accepted amount (400000).
+    expect(needAuth.deposit).toBe('10000000');
   }, 10_000);
 
   it('asks for the catch-up auth before waiting, so a buyer that answers gets its close', async () => {
@@ -473,6 +475,23 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     expect(result.status).toBe('closed');
     expect(result.finalAmount).toBe('750000');
     expect(mux.sentNeedAuths).toHaveLength(1);
+  });
+
+  it('does not close again when the seller closed the channel during the last chain read', async () => {
+    await manager.handleSpendingAuth(buyer.peerId, await buildSpendingAuth(buyer, 400_000n), mux);
+    manager.recordSpend(CHANNEL_ID, 400_000n);
+    let finishRead!: () => void;
+    vi.mocked(manager.channelsClient.getSession).mockImplementationOnce(() => new Promise((resolve) => {
+      finishRead = () => resolve(onChainChannel(buyer, seller, 0n));
+    }));
+
+    const result = manager.handleCloseChannelRequest(buyer.peerId, { version: 1, channelId: CHANNEL_ID }, mux);
+    await vi.waitFor(() => expect(finishRead).toBeDefined());
+    await manager.closeSessionWhenIdle(buyer.peerId);
+    finishRead();
+
+    expect(await result).toMatchObject({ status: 'rejected', code: 'no_channel' });
+    expect(manager.channelsClient.close).toHaveBeenCalledOnce();
   });
 
   it('accepts a buyer signature that covers the outstanding spend', async () => {

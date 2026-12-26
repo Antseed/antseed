@@ -1,0 +1,73 @@
+{
+  "release": "005-stake-backed-usage",
+  "status": "active",
+  "sourceCommit": "e9e7aed18bb9c286368faea0fe4a8846cf3b4d3e",
+  "contracts": {
+    "stakeBackedUsagePolicy": {
+      "address": "0x560f15ec873863923f3e5fa17dc89e5a835b46a9",
+      "deploymentBlock": 73761068,
+      "transactionHash": "0x4681b6def05baeee293ccf3c0819de99ccff1172120f63f11136159d1fc8f34e",
+      "runtimeCodeHash": "0x665574a6ac0b6e5004ea59f6f992587f3faed27ed9a9a27f3554ac8211a2e242",
+      "version": "1",
+      "external": false,
+      "deployedInRelease": true,
+      "constructorArguments": [
+        "0xAdd2D85316153D7bfaF7921EE9Bf1Bb6c7A1cBc9",
+        "0x48F4142F4AbF7b77a03f0cDffcd511eDD9B6d54a"
+      ],
+      "owner": "0x48F4142F4AbF7b77a03f0cDffcd511eDD9B6d54a"
+    }
+  },
+  "transactions": [
+    {
+      "action": "deploy AntseedStakeBackedUsagePolicy",
+      "hash": "0x4681b6def05baeee293ccf3c0819de99ccff1172120f63f11136159d1fc8f34e",
+      "blockNumber": 73761068,
+      "from": "0x48f4142f4abf7b77a03f0cdffcd511edd9b6d54a",
+      "to": null
+    },
+    {
+      "action": "setPointsPerAnts(uint256)",
+      "hash": "0xa0b460d7aa0c2a5eba326555445e30a32526dc70fde866ba193fed0b3cadaf04",
+      "blockNumber": 73761072,
+      "from": "0x48f4142f4abf7b77a03f0cdffcd511edd9b6d54a",
+      "to": "0x560f15ec873863923f3e5fa17dc89e5a835b46a9"
+    },
+    {
+      "action": "setBuyerBpsAboveCap(uint256)",
+      "hash": "0xd9f0469668d7fbda51e2bf781401af11dd9ad8edc52afaa04ae0826516f4d985",
+      "blockNumber": 73761085,
+      "from": "0x48f4142f4abf7b77a03f0cdffcd511edd9b6d54a",
+      "to": "0x560f15ec873863923f3e5fa17dc89e5a835b46a9"
+    }
+  ],
+  "verificationConfiguration": {
+    "legacyEmissionsV2": "0xF13bE52c4A3afC6AE29536f073588d01A0564088",
+    "legacyEmissionsRegistry": "0x1fdb8Ac64A882FF87Ae5d69D4D6699828304f7f7",
+    "registryChannels": "0x0000000000000000000000000000000000000000",
+    "escrow": "0x4d0fC3C0BBb5233Af6c4Ce33223e5330c34db9ab",
+    "deposits": "0x0F7a3a8f4Da01637d1202bb5443fcF7F88F99fD2",
+    "sellerRewardsPool": "0xA065C0dE80dbd3d824F7b584E231b76b9fefB261",
+    "sellerUnlockPolicy": "0x0BC8c5751D640d619cDB64DdD3D93Db24A5dA484",
+    "legacyEmissionsV2Owner": "0x0000000000000000000000000000000000000000",
+    "sellerRewardsPoolOwner": "0x0000000000000000000000000000000000000000",
+    "sellerUnlockPolicyOwner": "0x0000000000000000000000000000000000000000",
+    "legacyEmissionsV1": "0x36877fBa8Fa333aa46a1c57b66D132E4995C86b5",
+    "legacyEmissionsV1Owner": "0x0000000000000000000000000000000000000000",
+    "escrowOwner": "0x0000000000000000000000000000000000000000",
+    "stakeBackedUsage": {
+      "usageAccounting": "0xadd2d85316153d7bfaf7921ee9bf1bb6c7a1cbc9",
+      "pointsPolicyRegistry": "0x212d2c1058b84507de248a147aafeb08fb19e3b6",
+      "owner": "0x48F4142F4AbF7b77a03f0cDffcd511eDD9B6d54a",
+      "deploymentNonce": 221,
+      "policyAddress": "0x560f15EC873863923f3e5fa17DC89E5A835B46a9",
+      "pointsPerAnts": 45000,
+      "buyerBpsAboveCap": 1000,
+      "commitmentEpochs": 10
+    }
+  },
+  "notes": "M005 deploys the AIP-7 stake-backed usage policy and sets pointsPerAnts, buyerBpsAboveCap and commitmentEpochs. It does not register the policy in the points policy registry; the registry owner appends it as the last modifier separately, so no points change until then.",
+  "$schema": "../../schema.json",
+  "network": "base-mainnet",
+  "chainId": 8453
+}

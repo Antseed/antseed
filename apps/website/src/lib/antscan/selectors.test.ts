@@ -23,7 +23,14 @@ test('totals add free usage to the paid counters and read USDC in base units', (
     requests: 34_000_000,
     tokens: 926_000_000_000,
     settledUsd: 401_409.845673,
+    savedUsd: null,
   });
+});
+
+test('the savings against OpenRouter come through when positive, and stay null otherwise', () => {
+  assert.equal(selectTotals({...TOTALS, savingsVsOpenRouter: {savedUsd: 1234.5}})?.savedUsd, 1234.5);
+  assert.equal(selectTotals({...TOTALS, savingsVsOpenRouter: {savedUsd: -3}})?.savedUsd, null);
+  assert.equal(selectTotals({...TOTALS, savingsVsOpenRouter: null})?.savedUsd, null);
 });
 
 test('empty or malformed totals are rejected', () => {

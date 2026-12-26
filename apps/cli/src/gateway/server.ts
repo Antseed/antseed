@@ -30,15 +30,16 @@ import {
   X402_VERSION,
   buildPaymentRequirements,
   checkPaymentPayload,
+  checkRemainingValidity,
   decodeHeaderJson,
   encodeHeaderJson,
+  isPaymentPayload,
   type ContractSignatureCheck,
-  type PaymentPayload,
   type PaymentRequired,
-  type PaymentRequirements,
+  type SettlementResponse,
   type X402Asset,
-  type X402Facilitator,
 } from './x402.js'
+import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
@@ -275,7 +276,8 @@ export interface GatewayRequestAlerts {
 
 export interface GatewayTopupOptions {
   asset: () => Promise<X402Asset>
-  facilitator: X402Facilitator
+  /** Lands a checked payment in the key's wallet: through the network by default, or a facilitator. */
+  settle: TopupSettler
   /** Accepts smart-account (ERC-1271) payers; without it only ECDSA signatures are accepted. */
   checkContractSignature?: ContractSignatureCheck
   minUsdc: number
@@ -1298,18 +1300,17 @@ export class GatewayServer {
   }
 
   /**
-   * x402 top-up: the key holder pays USDC straight to the key's buyer wallet.
-   * The buyer's deposit watcher then sweeps it into that identity's credits.
+   * x402 top-up: the key holder pays USDC straight to the key's buyer wallet,
+   * the operator's `default` wallet included, once an admin allows it.
+   * `topup.settle` lands it there, and the buyer's deposit watcher sweeps it into that identity's
+   * credits (see topup-settlement.ts). A payment the network has not decided yet answers 202, and the
+   * same payment sent again answers it.
    * Without a PAYMENT-SIGNATURE the answer is the 402 an x402 client pays.
    */
   private async _topup(req: http.IncomingMessage, res: http.ServerResponse, key: ApiKeyRecord): Promise<void> {
     const topup = this._options.topup
     if (!topup) {
       sendError(res, 501, 'invalid_request_error', 'topup_unavailable', 'This gateway does not accept top-ups')
-      return
-    }
-    if (key.buyerIdentity === DEFAULT_BUYER_IDENTITY) {
-      sendError(res, 403, 'invalid_request_error', 'topup_not_available', 'This key is paid from the operator\'s wallet and cannot be topped up')
       return
     }
     if (!key.topupEnabled) {
@@ -1357,73 +1358,66 @@ export class GatewayServer {
       paymentRequired('PAYMENT-SIGNATURE header is required')
       return
     }
-    const payment = decodeHeaderJson<PaymentPayload>(signature)
-    if (!payment) {
-      sendError(res, 400, 'invalid_request_error', 'invalid_payload', 'PAYMENT-SIGNATURE is not base64-encoded JSON')
+    const payment = decodeHeaderJson<unknown>(signature)
+    if (!isPaymentPayload(payment)) {
+      sendError(res, 400, 'invalid_request_error', 'invalid_payload', 'PAYMENT-SIGNATURE is not a base64-encoded x402 payment')
       return
     }
-    let localError: string | null
-    try {
-      localError = await checkPaymentPayload(payment, requirements, asset, Math.floor(Date.now() / 1000), topup.checkContractSignature)
-    } catch (error) {
-      this._log(`gateway top-up: smart-account signature check failed: key=${key.id}: ${errorMessage(error)}`)
-      localError = 'unexpected_verify_error'
-    }
-    if (localError) {
-      paymentRequired(localError)
-      return
-    }
-    const settled = await this._settleTopup(topup, payment, requirements)
-    if (!settled.success) {
-      this._log(`gateway top-up failed: key=${key.id} reason=${settled.errorReason ?? 'unknown'}`)
-      res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settled))
-      paymentRequired(settled.errorReason ?? 'unexpected_settle_error')
-      return
+    const nowSeconds = Math.floor(Date.now() / 1000)
+    const { settle } = topup
+    // A payment sent before is answered from its record: whatever validity it has left now, and
+    // whatever a smart account's signer approves now, so a payer who lost the answer can always get it.
+    let answer = await settle.recall?.(payment, requirements) ?? null
+    if (!answer) {
+      let localError: string | null
+      try {
+        localError = await checkPaymentPayload(payment, requirements, asset, nowSeconds, topup.checkContractSignature)
+          ?? checkRemainingValidity(payment.payload.authorization, nowSeconds, { minSecs: settle.minValiditySecs, maxSecs: settle.maxValiditySecs })
+      } catch (error) {
+        this._log(`gateway top-up: smart-account signature check failed: key=${key.id}: ${errorMessage(error)}`)
+        localError = 'unexpected_verify_error'
+      }
+      if (localError) {
+        paymentRequired(localError)
+        return
+      }
+      answer = await settle.settle(payment, requirements, { id: key.id, buyerIdentity: key.buyerIdentity })
     }
 
     const authorization = payment.payload.authorization
-    // The USDC has already moved; a failed bookkeeping write must not turn
-    // the settled payment into an error the client would retry.
-    try {
-      this._options.store.recordLedgerEntry({
-        kind: 'credit',
-        keyId: key.id,
-        buyerIdentity: key.buyerIdentity,
-        amountUsdc,
-        externalRef: `x402:${requirements.network}:${authorization.nonce.toLowerCase()}`,
-        note: `x402 top-up from ${settled.payer || authorization.from}, tx ${settled.transaction}`,
-        createdAt: Date.now(),
-      })
-    } catch (error) {
-      this._log(`gateway top-up settled but NOT recorded in the ledger: key=${key.id} amount=${formatUsdc(amountUsdc)} tx=${settled.transaction}: ${errorMessage(error)}`)
+    if (answer.kind === 'failed') {
+      this._log(`gateway top-up failed: key=${key.id} reason=${answer.errorReason}`)
+      res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson({
+        success: false, errorReason: answer.errorReason, transaction: '', network: requirements.network, payer: authorization.from,
+      } satisfies SettlementResponse))
+      paymentRequired(answer.errorReason)
+      return
     }
-    this._log(`gateway top-up: key=${key.id} identity=${key.buyerIdentity} amount=${formatUsdc(amountUsdc)} tx=${settled.transaction}`)
+    if (answer.kind === 'pending') {
+      res.setHeader('retry-after', String(TOPUP_RETRY_AFTER_SECS))
+      sendJson(res, 202, {
+        data: {
+          status: 'pending',
+          retry_after_seconds: TOPUP_RETRY_AFTER_SECS,
+          message: 'The payment was handed to the network and has not landed yet. Send the same PAYMENT-SIGNATURE again for the result; it is charged at most once.',
+        },
+      })
+      return
+    }
+    this._log(`gateway top-up: key=${answer.keyId} identity=${answer.buyerIdentity} amount=${formatUsdc(answer.amountUsdc)} tx=${answer.transaction}`)
+    const settled: SettlementResponse = { success: true, transaction: answer.transaction, network: requirements.network, payer: answer.payer }
     res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settled))
     sendJson(res, 200, {
       data: {
-        topped_up_usd: usdcToDecimalString(amountUsdc),
+        status: 'paid',
+        topped_up_usd: usdcToDecimalString(answer.amountUsdc),
         buyer_address: requirements.payTo,
-        transaction: settled.transaction,
-        network: settled.network,
-        payer: settled.payer || authorization.from,
-        // The buyer sweeps the wallet into its deposits on its next check.
-        credits_available: 'within about a minute',
+        transaction: answer.transaction,
+        network: requirements.network,
+        payer: answer.payer,
+        credits_available: settle.creditsAvailable,
       },
     })
-  }
-
-  private async _settleTopup(topup: GatewayTopupOptions, payment: PaymentPayload, requirements: PaymentRequirements) {
-    const failure = (errorReason: string) => ({
-      success: false, errorReason, transaction: '', network: requirements.network, payer: payment.payload.authorization.from,
-    })
-    try {
-      const verified = await topup.facilitator.verify(payment, requirements)
-      if (!verified.isValid) return failure(verified.invalidReason ?? 'unexpected_verify_error')
-      return await topup.facilitator.settle(payment, requirements)
-    } catch (error) {
-      this._log(`gateway facilitator error: ${errorMessage(error)}`)
-      return failure('unexpected_settle_error')
-    }
   }
 
   /** `GET /v1/key/rewards`: the paying wallet's buyer rewards; null when they can't be read. */
@@ -1476,7 +1470,7 @@ export class GatewayServer {
       created_at: new Date(key.createdAt).toISOString(),
       expires_at: key.expiresAt === null ? null : new Date(key.expiresAt).toISOString(),
       // Whether POST /v1/key/topup accepts payments for this key.
-      topup_enabled: key.topupEnabled && key.buyerIdentity !== DEFAULT_BUYER_IDENTITY && Boolean(this._options.topup),
+      topup_enabled: key.topupEnabled && Boolean(this._options.topup),
       // The wallet that pays sellers for this key's requests.
       buyer_address: buyerAddress,
       // Its deposits (public on-chain for that address), so an app on this key

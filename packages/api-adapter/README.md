@@ -168,10 +168,14 @@ selectTargetProtocolForRequest(requestProtocol, supportedProtocols): TargetProto
 ### Requests
 
 ```ts
-transformRequest(request, { from, to, streamRequested, chatCacheControl }): ServiceApiRequestTransformResult | null
+transformRequest(request, { from, to, streamRequested, chatCacheControl, structuredOutput, toolResultImages }): ServiceApiRequestTransformResult | null
 ```
 
 `from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`.
+
+The choice of one tool call at a time is always kept. A JSON output format and `strict` on tools are kept only with `structuredOutput: true`, for a target known to take them: a model without structured outputs refuses both. A Responses function tool that omits `strict` counts as strict when its schema fits strict mode; set `strict: false` to opt out. Between Messages and the OpenAI protocols the schema must also be one both sides enforce: every object closed, with all its properties in `required` (`[]` for none), only basic keywords, and at most 15,000 characters and about 1,000 enum values in all. Otherwise the tool is sent without `strict`, a Messages format is sent to OpenAI as not strict, and an OpenAI format (`json_object` too, or one with `strict: false`) is left out for Messages. `json_object` is also left out when no translated message contains the word JSON, which OpenAI requires.
+
+`toolResultImages` is off by default: a translated request keeps only the text of tool results. Set it to `true` for an `openai-responses` or `anthropic-messages` seller known to take images. A Chat Completions `tool` message takes text only, so toward `openai-chat-completions` these images are always left out. A same-protocol request always keeps its images.
 
 `chatCacheControl` is off by default. When set to `true` for an `openai-chat-completions` target, it keeps the Anthropic-style `cache_control: { type: 'ephemeral' }` breakpoints the client declared (including request-level `cache_control` and validated `ttl` of `'5m'` or `'1h'`; any other `ttl` value is omitted) on the exact system blocks, message content parts, tool results, and tool definitions without synthesizing new ones. A marked tool call with no text beside it is not carried (Chat Completions has no place for it). Strict OpenAI-compatible upstreams may reject `cache_control` or content-part arrays on text-only `system`, `assistant`, or `tool` messages, and the adapter does not retry without them.
 
@@ -190,7 +194,7 @@ transformResponse(response, { from, to, streamRequested, fallbackModel }): Seria
 transformResponseWithOutcome(response, { from, to, streamRequested, fallbackModel }): ServiceApiResponseTransformResult | null
 ```
 
-`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx JSON answer.
+`from` and `to` currently support `anthropic-messages`, `openai-chat-completions`, and `openai-responses`. Unsupported protocols return `null`. When `streamRequested` is true, a successful non-stream provider response is rendered as target-protocol SSE. `transformResponseWithOutcome` returns `{ response, noAnswer? }`, where `noAnswer` reports the adapter's canonical no-answer verdict for any translated 2xx JSON answer. A 2xx JSON body that says it failed (a Responses `status` of `failed` or `cancelled`, an `error` that names a message, code or type, or a flat `code` and `message` in place of an answer) is returned as one fixed JSON error with status 424 instead, because clients repeat a 5xx by themselves and the seller may charge for each 2xx. Its `noAnswer` still says whether the seller's 2xx carried an answer. Nothing the seller wrote is in the error, since it can hold the seller's key or name its account.
 
 ### Streaming
 

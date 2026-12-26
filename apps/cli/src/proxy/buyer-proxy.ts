@@ -32,6 +32,7 @@ import {
   isRequestFreeByPrice,
   computeTrustScore,
   decodeSweepRequest,
+  decodeTransferRequest,
   faultAttributionOf,
   faultCodeOf,
   isModelRouteCoolingDown,
@@ -79,6 +80,7 @@ import {
   type SweepReceiptPayload,
   type TokenPricingUsdPerMillion,
   VIDEO_JOB_RETIRED_HEADER,
+  FlaggedPeers,
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
@@ -170,13 +172,14 @@ import { ConversationStore, conversationId, removeLegacyConversationFiles, type 
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
-import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher } from './deposit-watcher.js'
+import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher, type TransferTopup } from './deposit-watcher.js'
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
   recordPeerFailureEntry,
   clearPeerHealthEntry,
   markPeerAnswered,
   resetPeerFailureStreak,
+  forgiveOutageFailures,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -911,6 +914,8 @@ type PeerDispatchResult =
     modelNotFound?: boolean
     /** A 2xx answer with no text and no tool call, held back so another seller can be asked. */
     emptyAnswer?: boolean
+    /** A seller asked before this one sent a 2xx that said it failed, and may have charged for it. */
+    mayBeCharged?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
     /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
@@ -939,6 +944,8 @@ function dispatchFailure(
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
   if (res.headersSent || res.writableEnded) return
   traceFor(res)?.noteFailure(result)
+  // The official SDKs repeat a 5xx, 408, 409 or 429 by themselves, and each repeat could be charged for again.
+  if (result.mayBeCharged) res.setHeader('x-should-retry', 'false')
   // A refusal can carry the seller's own headers: never let it name a router.
   res.writeHead(result.statusCode, withoutRouterHeaders(result.responseHeaders))
   res.end(result.responseBody)
@@ -1585,6 +1592,26 @@ function sendUnknownBuyerIdentity(res: ServerResponse): void {
   sendJson(res, 404, { ok: false, error: 'Unknown buyer identity' })
 }
 
+/** A transfer top-up's body: the payer's authorization, its signature up to 2 KiB, and an identity. */
+const TRANSFER_TOPUP_MAX_BODY_BYTES = 8 * 1024
+
+/** A gateway's top-up from untrusted JSON, checked by the same rules a relayer applies to the wire. */
+function parseTransferTopup(value: unknown): TransferTopup {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('"transfer" must be an object')
+  // The chain, token and recipient are the buyer's own; only the payer's fields come from the body.
+  const decoded = decodeTransferRequest(new TextEncoder().encode(JSON.stringify({
+    ...value, version: 1, evmChainId: 0, token: ZERO_ADDRESS, to: ZERO_ADDRESS,
+  })))
+  return {
+    from: decoded.from,
+    value: BigInt(decoded.value),
+    validAfter: decoded.validAfter,
+    validBefore: decoded.validBefore,
+    nonce: decoded.nonce,
+    signature: decoded.signature,
+  }
+}
+
 export class BuyerProxy {
   private readonly _server: Server
   private readonly _node: AntseedNode
@@ -1594,6 +1621,8 @@ export class BuyerProxy {
   private readonly _stateDir: string
   private readonly _depositLog: DepositLog
   private readonly _stateFile: string
+  /** Sellers caught reporting usage no answer could have; never routed to again. */
+  private readonly _flaggedSellers: FlaggedPeers
   private readonly _configPath: string | null
   private _stateFileWatching = false
   private _configFileWatching = false
@@ -1762,6 +1791,7 @@ export class BuyerProxy {
     this._stateDir = config.dataDir
     this._depositLog = new DepositLog(config.dataDir)
     this._stateFile = join(config.dataDir, 'buyer.state.json')
+    this._flaggedSellers = new FlaggedPeers(join(config.dataDir, 'flagged-sellers.json'))
     // Kept on disk so spend signed just before a restart still reaches the gateway.
     this._spendAttribution = new SpendAttributionFeed(undefined, {
       path: join(config.dataDir, SPEND_ATTRIBUTION_DB_FILE),
@@ -1812,6 +1842,16 @@ export class BuyerProxy {
       spendEventNode.on('payment:spend', (event: BuyerSpendEvent & { buyerIdentity?: string }) => {
         this._attributeSpend(event)
         this._spendAttribution.record(event)
+      })
+    }
+
+    const flaggedNode = this._node as AntseedNode & {
+      on?: (event: 'seller:flagged', listener: (event: { sellerPeerId: string; reason: string }) => void) => unknown
+    }
+    if (typeof flaggedNode.on === 'function') {
+      flaggedNode.on('seller:flagged', ({ sellerPeerId, reason }: { sellerPeerId: string; reason: string }) => {
+        if (!this._flaggedSellers.flag(sellerPeerId, reason)) return
+        console.warn(`[proxy] Flagged seller ${sellerPeerId}: ${reason}. It is no longer used; remove it from flagged-sellers.json in the data directory to lift this.`)
       })
     }
 
@@ -2196,6 +2236,10 @@ export class BuyerProxy {
       if (voice !== undefined && speechVoiceProblem(offer.capabilities?.speech, voice)) {
         log(`Voice filter: peer ${peer.peerId.slice(0, 12)}... service="${plan.serviceId}" does not offer the requested voice`)
         verdict.reasons.push(UNSUPPORTED_VOICE_REASON)
+        continue
+      }
+      if (this._flaggedSellers.has(peer.peerId)) {
+        verdict.reasons.push('flagged: reported usage it could not have served')
         continue
       }
       const requestForPolicy = routedRequestFor(plan.serviceId)
@@ -2810,6 +2854,61 @@ export class BuyerProxy {
   }
 
   /** Watcher for an identity (null = default) and, when there is none, why. */
+  /**
+   * `POST /_antseed/deposits/transfer` (gateway only): hand an x402 top-up the gateway checked to a
+   * relayer, which submits the payer's transfer into the identity's wallet; the deposit watcher then
+   * sweeps it into credits. Answers as soon as relayers were offered it, never with whether it
+   * landed: the gateway reads that from the chain. `409` means nothing was sent anywhere.
+   */
+  private async _handleTransferTopup(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    if (!isLoopbackAddress(req.socket?.remoteAddress) || !this._isGatewayAuthenticated(req.headers)) {
+      sendJson(res, 401, { ok: false, error: 'gateway_auth_required' })
+      return
+    }
+    const chunks: Buffer[] = []
+    let totalSize = 0
+    for await (const chunk of req) {
+      totalSize += (chunk as Buffer).length
+      if (totalSize > TRANSFER_TOPUP_MAX_BODY_BYTES) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
+      }
+      chunks.push(chunk as Buffer)
+    }
+    let transfer: TransferTopup
+    let bodyIdentity: string | undefined
+    try {
+      const body = JSON.parse(Buffer.concat(chunks).toString() || '{}') as { identity?: unknown; transfer?: unknown }
+      transfer = parseTransferTopup(body.transfer)
+      if (typeof body.identity === 'string') bodyIdentity = body.identity
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON body' })
+      return
+    }
+    const identity = await this._controlPlaneIdentity(path, bodyIdentity)
+    if (identity === undefined) return sendUnknownBuyerIdentity(res)
+    const { watcher, reason } = this._depositWatcherFor(identity)
+    if (!watcher) {
+      sendJson(res, 503, { ok: false, reason, error: (reason && WATCHER_ABSENCE_ERRORS[reason]) ?? 'Deposit watcher unavailable.' })
+      return
+    }
+    try {
+      const result = await watcher.relayTransfer(transfer)
+      if (result.refused) {
+        sendJson(res, 409, {
+          ok: false,
+          code: result.refused,
+          ...(result.refused === 'credit-limit' ? { maxBaseUnits: result.maxBaseUnits.toString() } : {}),
+          ...(result.refused === 'below-minimum' ? { minBaseUnits: result.minBaseUnits.toString() } : {}),
+        })
+        return
+      }
+      sendJson(res, 200, { ok: true, address: watcher.address, attempted: result.attempted, accepted: result.accepted })
+    } catch (err) {
+      sendJson(res, 502, { ok: false, error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
   private _depositWatcherFor(identity: string | null): { watcher: DepositWatcher | null; reason: DepositWatcherAbsenceReason | null } {
     const watcher = identity ? this._identityDepositWatchers.get(identity) ?? null : this._depositWatcher
     if (watcher) return { watcher, reason: null }
@@ -3378,11 +3477,11 @@ export class BuyerProxy {
     })
 
     const previous = this._peerHealth.get(peerId)
-    const entry = recordPeerFailureEntry(previous, reason, now, verdict.escalate)
+    const entry = recordPeerFailureEntry(previous, reason, now, verdict.escalate, fault === 'peer')
     this._peerHealth.set(peerId, entry)
 
     if (rollbackPeerIds.length > 0) {
-      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected')
+      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', forgiveOutageFailures)
     }
 
     if (verdict.escalate && isCoolingDown(entry, now)) {
@@ -3455,22 +3554,25 @@ export class BuyerProxy {
   }
 
   /**
-   * Undo cooldowns that turned out to be our fault.
+   * Undo failures that turned out not to be the sellers' fault.
    *
-   * When the attribution gates conclude the buyer itself was down — a suspend,
-   * a dropped network — the failures recorded during that window blamed the
-   * wrong party, so the streaks they created are wound back to zero.
+   * After a suspend or a manual clear, `rollback` winds the streaks back to
+   * zero. After a buyer-side outage, a seller keeps what its own failures earned.
    */
-  private _rollbackPeerHealth(peerIds: readonly string[], why: string): void {
+  private _rollbackPeerHealth(
+    peerIds: readonly string[],
+    why: string,
+    rollback: (entry: PeerHealthEntry) => PeerHealthEntry = resetPeerFailureStreak,
+  ): void {
     let changed = false
     for (const peerId of peerIds) {
       const entry = this._peerHealth.get(peerId)
       if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
-      this._peerHealth.set(peerId, resetPeerFailureStreak(entry))
+      this._peerHealth.set(peerId, rollback(entry))
       changed = true
     }
     if (changed) {
-      log(`Cleared peer cooldowns for ${peerIds.length} peer(s): ${why}.`)
+      log(`Rolled back failures of ${peerIds.length} peer(s): ${why}.`)
       this._schedulePeerStatePersist()
     }
   }
@@ -4326,6 +4428,8 @@ export class BuyerProxy {
       return
     }
 
+    if (controlPathname === '/_antseed/deposits/transfer' && method === 'POST') return this._handleTransferTopup(req, res, path)
+
     if (controlPathname === '/_antseed/deposits/watch' && method === 'POST') {
       const chunks: Buffer[] = []
       let totalSize = 0
@@ -5112,7 +5216,7 @@ export class BuyerProxy {
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      if (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
@@ -5640,6 +5744,8 @@ export class BuyerProxy {
       // answer) get one extra seller to compare against, not the whole list:
       // when every seller fails, the client gets that answer quickly.
       let comparisonUsed = false
+      // The error of a seller whose 2xx said it failed: the extra seller's empty buffered answer does not replace it.
+      let failedReply: DispatchFailure | null = null
       // A priced model with its own free allowance may still serve a buyer
       // without deposits: the seller answers 402 only when the allowance is out.
       const servesUnfunded = (candidate: (typeof candidates)[number]): boolean =>
@@ -5715,6 +5821,7 @@ export class BuyerProxy {
               freeOnly,
               routingConversationKey,
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
+              failedReply,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -5757,6 +5864,14 @@ export class BuyerProxy {
           // Never retry a video on another seller: a create may already have
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
+          if (result === failedReply) {
+            // It names the extra seller's rank, not that of the seller whose error this is.
+            res.removeHeader(ROUTE_SELECTION_HEADER)
+            countFailures(null)
+            return result
+          }
+          if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
+          else if (failedReply) result.mayBeCharged = true
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
@@ -6200,6 +6315,7 @@ export class BuyerProxy {
       freeOnly = false,
       routingConversationKey = null,
       extraAttempt = false,
+      failedReply = null,
       attemptTimeoutMs = null,
       teeBinding = null,
     }: {
@@ -6207,6 +6323,8 @@ export class BuyerProxy {
       freeOnly?: boolean
       routingConversationKey?: string | null
       extraAttempt?: boolean
+      /** Returned as it is, with nothing sent to the client, when this seller's buffered answer is empty for the client. */
+      failedReply?: DispatchFailure | null
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
@@ -6287,15 +6405,18 @@ export class BuyerProxy {
       // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
       // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
       // keep the raw emptiness check.
-      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && (
+      const recognizedEmptyAnswer = !isVideo && (
         adaptedNoAnswer !== undefined
           ? adaptedNoAnswer
-          : isEmptyAnswer(response.headers['content-type'], response.body)
+          : response.statusCode < 300 && isEmptyAnswer(response.headers['content-type'], response.body)
       )
+      // A 2xx that said it failed is an error for the client, but the seller may have charged for it:
+      // only an empty one is asked of another seller, once.
+      const failedAnswer = adaptedNoAnswer !== undefined && response.statusCode >= 400
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
       const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
-      if (retryEmptyAnswer || shouldTryNextPeer(response.statusCode, {
+      if (retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
         modelNotFound,
         pinned,
         gatewayAutoRoute,
@@ -6307,11 +6428,18 @@ export class BuyerProxy {
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
-      res.writeHead(response.statusCode, responseHeaders)
-      res.end(Buffer.from(response.body))
       // A reply with no body is no answer for the client either; it is
       // neither retried nor counted against the seller, as before.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
+      if (failedReply && response.statusCode < 300 && (emptyAutoRoutedAnswer || bodiless || untranslatedClientEmpty)) {
+        // The client gets nothing of this seller's: telemetry has no first token, and counts the attempt as empty.
+        const trace = traceFor(res)
+        if (trace) trace.firstByteAtMs = null
+        return failedReply
+      }
+      if (failedReply && response.statusCode >= 400) responseHeaders['x-should-retry'] = 'false'
+      res.writeHead(response.statusCode, responseHeaders)
+      res.end(Buffer.from(response.body))
       if (recognizedEmptyAnswer) return { done: true, outcome: 'empty' }
       return bodiless || untranslatedClientEmpty ? { done: true, outcome: 'incomplete-client-answer', reason: 'empty' } : { done: true, outcome: 'completed' }
     }
@@ -6331,6 +6459,9 @@ export class BuyerProxy {
         to: strategy.to,
         streamRequested: clientWantsStreaming,
         chatCacheControl: strategy.chatCacheControl,
+        structuredOutput: findExactAdvertisedServiceOffer(selectedPeer, selectedRoutePlan.provider, latencyServiceId ?? '', true)?.capabilities?.structuredOutput,
+        // A text-only seller would reject a tool image now and on every later turn. A cached list can be malformed.
+        toolResultImages: Array.isArray(selectedRoutePlan.inputs) && selectedRoutePlan.inputs.includes('image'),
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })
@@ -6541,6 +6672,7 @@ export class BuyerProxy {
             // omit it, which can cause the client's fetch body reader to not
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
+            if (failedReply && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
             if (streamResponseAdapter) {
               if (
                 adaptedStartResponse.statusCode >= 200
@@ -6590,7 +6722,7 @@ export class BuyerProxy {
 
         const finishedAt = Date.now()
         if (!streamed) {
-          traceFor(res)?.noteAnswered(finishedAt, response.statusCode, freeTierRefusal !== null, {
+          traceFor(res)?.noteAnswered(finishedAt, responseForClient.statusCode, freeTierRefusal !== null, {
             body: responseForClient.body,
             buyerFault: responseFaultAttribution(responseForClient) === 'buyer',
           })
@@ -6966,7 +7098,7 @@ export class BuyerProxy {
         if (trace && trace.interrupted === null) {
           trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
         }
-        writeDispatchFailure(res, failureResult)
+        writeDispatchFailure(res, { ...failureResult, mayBeCharged: failedReply !== null })
         return fault === 'buyer'
           ? { done: true, outcome: 'buyer-interrupted' }
           : { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }

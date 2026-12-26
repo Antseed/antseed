@@ -122,7 +122,6 @@ export function createKey(
   }
   const topupEnabled = input.topupEnabled ?? false
   if (topupEnabled && !admin) throw forbidden('Only workspace admins can enable top-ups')
-  if (topupEnabled && workspace.buyerIdentity === DEFAULT_BUYER_IDENTITY) throw badRequest('Keys paid from the default wallet cannot be topped up')
   if (!admin && self) {
     const member = store.getMember(self)
     if (member && member.maxKeys !== null && store.countActiveKeysForMember(self) >= member.maxKeys) {
@@ -204,7 +203,6 @@ export function updateKey(ctx: ServiceContext, actor: Actor, id: string, input: 
   if (input.workspaceId !== undefined && input.workspaceId !== key.workspaceId) throw badRequest('A key cannot move to another workspace')
   const topupEnabled = input.topupEnabled
   if (topupEnabled !== undefined && !admin) throw forbidden('Only workspace admins can change top-ups')
-  if (topupEnabled && key.buyerIdentity === DEFAULT_BUYER_IDENTITY) throw badRequest('Keys paid from the default wallet cannot be topped up')
   let ownerMemberId: string | null | undefined
   if (input.ownerMemberId !== undefined) {
     if (!admin) throw forbidden('Only workspace admins can change a key\'s owner')

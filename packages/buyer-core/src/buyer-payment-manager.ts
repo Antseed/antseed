@@ -40,6 +40,7 @@ import {
   computeCostUsdc,
   computeUsageCostUsdc,
   type ServicePricing,
+  type UsageCounts,
 } from './pricing.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { BillingRequestFacts } from './unit-billing.js';
@@ -655,6 +656,29 @@ export class BuyerPaymentManager {
    */
   private _costToleranceFor(billing: BuyerRequestBillingEntry | undefined | null): number {
     return billing?.requestFacts?.kind === 'video' ? 1 : this._costTolerance;
+  }
+
+  /** The most a cost may come to, rounded up, at this request's cost tolerance. */
+  private _costCeilingWithTolerance(amount: bigint, billing: BuyerRequestBillingEntry | undefined | null): bigint {
+    return BigInt(Math.ceil(Number(amount) * this._costToleranceFor(billing)));
+  }
+
+  /**
+   * Whether a seller's reported token counts are paid for: priced at the
+   * service's own price, they cost no more than the seller charged, within
+   * the cost tolerance. The buyer signs the counts into the metadata the stats
+   * contract records, so counts the charge does not cover are left out of it.
+   * With no price yet (a buyer restored before its session pricing), they stay.
+   */
+  private _reportedTokensPaidFor(
+    usage: UsageCounts,
+    charged: bigint,
+    pricing: ServicePricing | null | undefined,
+    billing: BuyerRequestBillingEntry | undefined,
+  ): boolean {
+    if (!pricing) return true;
+    const tokenCost = computeUsageCostUsdc(usage, pricing);
+    return tokenCost <= this._costCeilingWithTolerance(charged, billing);
   }
 
   private get _disableMetadataV2Services(): boolean {
@@ -2201,6 +2225,23 @@ export class BuyerPaymentManager {
       debugLog(
         `[BuyerPayment] Using reported tokens: in=${estimatedInputTokens} cached=${cachedInputTokens} out=${estimatedOutputTokens} cost=${buyerEstimatedRequestCost}`,
       );
+      // Counts the seller's own charge does not cover are not signed. A worker's
+      // counts are authenticated and checked against its charge already.
+      if (
+        !workerUsage
+        && responseStats.sellerClaimedCost != null
+        && !this._reportedTokensPaidFor(
+          { inputTokens: estimatedInputTokens, cachedInputTokens, outputTokens: estimatedOutputTokens },
+          responseStats.sellerClaimedCost,
+          pricing,
+          requestBilling,
+        )
+      ) {
+        debugWarn(`[BuyerPayment] Reported tokens cost more than the seller's charge ${responseStats.sellerClaimedCost} — not counted`);
+        estimatedInputTokens = 0n;
+        estimatedOutputTokens = 0n;
+        estimatedCachedInputTokens = 0n;
+      }
     } else {
       // Fall back to byte-based estimation
       byteEstimatedTokens = true;
@@ -2240,7 +2281,7 @@ export class BuyerPaymentManager {
     let acceptedCost: bigint;
     if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
       if (buyerEstimatedRequestCost > 0n) {
-        const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimatedRequestCost) * this._costToleranceFor(requestBilling)));
+        const maxAcceptable = this._costCeilingWithTolerance(buyerEstimatedRequestCost, requestBilling);
         if (responseStats.sellerClaimedCost > maxAcceptable) {
           debugWarn(
             `[BuyerPayment] Seller claimed ${responseStats.sellerClaimedCost} exceeds ${this._costTolerance}x buyer estimate ${buyerEstimatedRequestCost} — capping at ${maxAcceptable}`,
@@ -2611,7 +2652,7 @@ export class BuyerPaymentManager {
         if (sellerTotalCost > 0n && buyerEstimate <= 0n) {
           throw new Error("Positive NeedAuth total cost recomputed to zero");
         }
-        const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * this._costToleranceFor(requestBilling)));
+        const maxAcceptable = this._costCeilingWithTolerance(buyerEstimate, requestBilling);
         if (sellerTotalCost > maxAcceptable) {
           throw new Error(`Seller total cost ${sellerTotalCost} exceeds buyer estimate ${buyerEstimate}`);
         }
@@ -2683,7 +2724,7 @@ export class BuyerPaymentManager {
     // different usage report), so the frame is not refused: the rest is signed
     // only while it fits the overdraft window, like any prompt.
     const verifiableCost = record
-      ? BigInt(Math.ceil(Number(record.costUsdc) * this._costToleranceFor(requestBilling)))
+      ? this._costCeilingWithTolerance(record.costUsdc, requestBilling)
       : 0n;
     if (verifiedCostDelta > verifiableCost) {
       debugWarn(
@@ -2715,6 +2756,25 @@ export class BuyerPaymentManager {
     // the signature of a close at, an amount already settled.
     // Counted, attributed and credited as soon as an authorization is committed, before it is
     // sent: a send that fails leaves nothing to count again when the seller asks once more.
+    // The reported counts are signed only when the cost accepted for them, after
+    // any cap at the buyer's own record, covers them, priced as signed: total
+    // input with its cached share, and output.
+    const countsPaidFor = this._reportedTokensPaidFor(
+      { inputTokens: reportedInputTokens, cachedInputTokens: reportedCachedInputTokens, outputTokens: reportedOutputTokens },
+      acceptedServiceCost,
+      requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService),
+      requestBilling,
+    );
+    if (!countsPaidFor) {
+      debugWarn(`[BuyerPayment] NeedAuth: reported tokens in=${reportedInputTokens} out=${reportedOutputTokens} cost more than the accepted charge ${acceptedServiceCost} — not counted`);
+    }
+    // And never more than the buyer itself counted for the response it received.
+    const observed = record?.usage;
+    const atMostObserved = (reported: bigint, seen: bigint | undefined): bigint => (seen !== undefined && seen < reported ? seen : reported);
+    const paidInputTokens = countsPaidFor ? atMostObserved(reportedInputTokens, observed?.inputTokens) : 0n;
+    const paidCachedInputTokens = countsPaidFor ? atMostObserved(reportedCachedInputTokens, observed?.cachedInputTokens) : 0n;
+    const paidOutputTokens = countsPaidFor ? atMostObserved(reportedOutputTokens, observed?.outputTokens) : 0n;
+
     const recordCommittedNeedAuth = (
       credit: { metadata: SpendingAuthMetadata; due: WorkerCreditDue },
       countedCosts: Iterable<readonly [string, bigint]>,
@@ -2728,9 +2788,9 @@ export class BuyerPaymentManager {
       if (!record) return;
       const counted = [[payload.requestId!, verifiedCostDelta] as const];
       const usage = record.usage ?? {
-        inputTokens: reportedInputTokens,
-        cachedInputTokens: reportedCachedInputTokens,
-        outputTokens: reportedOutputTokens,
+        inputTokens: paidInputTokens,
+        cachedInputTokens: paidCachedInputTokens,
+        outputTokens: paidOutputTokens,
         ...(payload.billingUsage ? { unitUsage: unitUsageFromReport(payload.billingUsage) } : {}),
       };
       const usageMeta = this._advanceByResponse(this._metadata.get(sellerPeerId), record.service ?? buyerService, usage, verifiedCostDelta);
@@ -2835,8 +2895,8 @@ export class BuyerPaymentManager {
       ? (acceptedServiceCost < signedDelta ? acceptedServiceCost : signedDelta)
       : 0n;
     // Attribution only — never cost; mirrors signPerRequestAuth.
-    let attributedInputTokens = reportedInputTokens;
-    let attributedOutputTokens = reportedOutputTokens;
+    let attributedInputTokens = paidInputTokens;
+    let attributedOutputTokens = paidOutputTokens;
     if (acceptedOutputImages > 0n) {
       attributedOutputTokens += acceptedOutputImages * OUTPUT_IMAGE_TOKEN_EQUIVALENT;
       if (attributedInputTokens <= 0n) {
@@ -2849,7 +2909,7 @@ export class BuyerPaymentManager {
       normalizeRequestUsageDelta({
         amount: serviceAmountDelta,
         inputTokens: attributedInputTokens,
-        cachedInputTokens: reportedCachedInputTokens,
+        cachedInputTokens: paidCachedInputTokens,
         outputTokens: attributedOutputTokens,
         requests: 1n,
         outputImages: acceptedOutputImages,
@@ -2879,7 +2939,7 @@ export class BuyerPaymentManager {
       requestId: payload.requestId ?? null,
       amountUsdc: signedDelta.toString(),
       inputTokens: (deliveredResponse ? attributedInputTokens : 0n).toString(),
-      cachedInputTokens: (deliveredResponse ? reportedCachedInputTokens : 0n).toString(),
+      cachedInputTokens: (deliveredResponse ? paidCachedInputTokens : 0n).toString(),
       outputTokens: (deliveredResponse ? attributedOutputTokens : 0n).toString(),
       outputImages: (deliveredResponse ? acceptedOutputImages : 0n).toString(),
     });
