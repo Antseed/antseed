@@ -114,11 +114,11 @@ the dependencies of that code. The list below is a minimum, not the full set:
   are up to date with it, so a maintainer merges `main` into yours before merging. The PR
   guard check fails until it is ticked and the check runs again: push a commit, or ask a
   maintainer to re-run it.
-- Update `CHANGELOG.md` for user-facing changes: add a bullet under `## Unreleased`, in
-  `### Added`, `### Changed` or `### Fixed`, that names the affected packages and says what
-  changed for users, like the entries already there. If there is no user-facing change, say
-  so in the PR description. Never add to a dated release section: when a release goes out,
-  maintainers move everything under `## Unreleased` into that release's section.
+- For a user-facing change, add one changelog file, as the
+  [changelog entry guide](changelog.d/README.md) describes. If there is no user-facing change,
+  say so in the PR description. Do not edit `CHANGELOG.md`: the release moves the files into it.
+  A PR that already has a bullet under `## Unreleased` can keep it there. After merging `main`
+  into it, check that git did not move the bullet into a dated section.
 
 <a id="evidence"></a>
 ## Evidence

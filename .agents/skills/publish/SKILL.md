@@ -10,7 +10,7 @@ Decide which public `@antseed/*` packages need a release, bump their versions, a
 
 ## Prerequisites
 
-- Working directory is the monorepo root; `git fetch origin main` first so the analysis runs against the merged state.
+- Working directory is the monorepo root, on a new bump branch from the current main, so everything below runs on what will ship: `git fetch origin main && git checkout -b release/npm-bump-<YYYY-MM-DD> origin/main`.
 - No npm login is needed — CI publishes with the `NPM_TOKEN` repo secret.
 
 ## Workflow
@@ -77,37 +77,46 @@ The PUBLISH rows must exactly match the intended set, exit code 0. The CI workfl
 
 ### 5. Cut the changelog section
 
-Every release moves what it ships out of `## Unreleased` in `CHANGELOG.md`, in the bump PR itself, so `## Unreleased` only ever holds what is not released yet. Never open a bump PR without this step.
+Merged PRs leave their entries as files in `changelog.d/` (PRs from before that folder: under `## Unreleased` in `CHANGELOG.md`). Every release moves its own into a dated section, in the bump PR itself. Never open a bump PR without this step.
 
-1. Under `## Unreleased`, add a section for the release, newest first, in the format the file already uses:
+```bash
+node scripts/changelog.mjs cut            # npm release
+node scripts/changelog.mjs cut --desktop  # desktop release, after bumping apps/desktop/package.json
+```
 
-   ```markdown
-   ## Unreleased
+- **npm** takes the entries whose label (`changelog.d/README.md`) names a package it publishes, and with the CLI also those that name none. They get a new section, `## <YYYY-MM-DD> — CLI <version>, Node <version>`; a release with neither of the two is named after all its packages. `### Packages` lists the versions npm doesn't have. If the changelog already lists one of them, the cut stops: finish that earlier publish first.
+- **Desktop** takes the `- Desktop:` entries. They join the section of a CLI released the same day (which gets `### Desktop`, and `, Desktop <version>` in its heading). Without one, or if it has a desktop version already, they get a section of their own.
 
-   ## <YYYY-MM-DD> — CLI <cli version>, Node <node version>
+The text of the entries stays unchanged, files with nothing left are deleted, and the output lists what waits for a later release. A problem in an entry stops the cut before it changes anything.
 
-   ### Packages
+Read the diff: `### Packages` must match the PUBLISH rows of step 4. To cut again before you commit, first undo it with `git checkout HEAD -- CHANGELOG.md changelog.d`.
 
-   - `@antseed/cli@<version>`
-   - `@antseed/node@<version>`
+**Right before merging the bump PR,** if main has moved, bring what merged meanwhile into this release. Start the bump over on the same branch, so that the version bump comes after everything the release ships (steps 1 and 4 and the release notes count from it):
 
-   ### Added
-   ...
-   ```
+```bash
+git fetch origin main
+git merge -s ours --no-commit origin/main   # joins main's history
+git read-tree -u --reset origin/main        # and takes its files, without the old bump and cut
+git commit -m "chore: start over from main"
+```
 
-   Name only the versions this release publishes (leave Node out when it isn't bumped). A second npm release the same day goes into a new section of its own above the first.
-2. Move every entry from `## Unreleased` into it, keeping its subsection (`### Added`, `### Changed`, `### Fixed`, ...) and its text unchanged. Everything merged to main is in this release, so `## Unreleased` ends up empty; keep the heading.
-3. Check that nothing was lost: the sorted bullet lines of the file are the same before and after, apart from the `### Packages` lines you added (`bullets() { grep '^ *- ' | grep -v '^- `@antseed/[a-z-]*@[0-9.]*`$' | sort; }; diff <(git show origin/main:CHANGELOG.md | bullets) <(bullets < CHANGELOG.md)` prints nothing).
+Then do the bump again (steps 1 to 5, or for the desktop its version and `cut --desktop`), commit, push and wait for CI.
 
-A desktop release does the same in its bump PR (`apps/desktop/package.json`): add `### Desktop` with `` - `@antseed/desktop@<version>` `` to that day's section (adding `, Desktop <version>` to its heading), or open a `## <YYYY-MM-DD> — Desktop <version>` section when no npm release went out that day, and move any desktop entries still under `## Unreleased` into it.
+**After merging it,** release the bump PR's last commit, not main. The changelog was cut from that commit and CI tested it, so a PR that merged since is not in the build and waits for the next release with its entry. Tag the commit:
+
+```bash
+commit=$(gh pr view <bump PR> --json headRefOid --jq .headRefOid)
+tag=npm-$(git rev-parse --short "$commit")   # desktop: tag=desktop-v<version>
+git fetch origin main && git merge-base --is-ancestor "$commit" origin/main \
+  && git tag "$tag" "$commit" && git push origin "$tag"   # no output: the PR is not merged yet
+```
 
 ### 6. Open the bump PR
 
-Never commit to main. Branch, commit the changed `package.json` files and `CHANGELOG.md`, push, open a PR:
+Never commit to main. On the bump branch, commit the changed `package.json` files, `CHANGELOG.md` and what the cut changed in `changelog.d/`, push, open a PR:
 
 ```bash
-git checkout -b release/npm-bump-<YYYY-MM-DD> origin/main
-git add <changed package.json files> CHANGELOG.md
+git add <changed package.json files> CHANGELOG.md changelog.d   # changelog.d: stages the deletions too
 git commit -m "chore: bump versions for npm release"
 git push -u origin release/npm-bump-<YYYY-MM-DD>
 ```
@@ -116,7 +125,7 @@ PR body: say the changelog section was cut, list the bumped packages grouped as 
 
 ### 7. Merge and publish through CI
 
-The bump PR needs no review (AGENTS.md, Maintainers only): merge it with a merge commit once CI passes. Then confirm main has the new versions (`git show origin/main:apps/cli/package.json`) and run the `Publish npm packages` workflow on main: `gh workflow run npm-publish.yml --ref main` (with `-f dry_run=true` first to see the plan, if in doubt). Run it only when the user gave the go for this release. The workflow installs, re-validates the plan, bakes `ANTSEED_COMPARABLE_PRICES_URL` into the release artifacts, builds, runs the full test suite, publishes with `pnpm publish`, and creates the `cli-v<version>` GitHub release with notes from `scripts/github-release-notes.mjs` (packages, pull requests, Thanks).
+The bump PR needs no review (AGENTS.md, Maintainers only): if main has moved, start it over first (step 5), then merge it with a merge commit once CI passes. Then, only when the user gave the go for this release, tag its last commit (step 5) and run the `Publish npm packages` workflow on that tag: `gh workflow run npm-publish.yml --ref <tag>` (with `-f dry_run=true` first to see the plan, if in doubt). The workflow installs, re-validates the plan, bakes `ANTSEED_COMPARABLE_PRICES_URL` into the release artifacts, builds, runs the full test suite, publishes with `pnpm publish`, and creates the `cli-v<version>` GitHub release with notes from `scripts/github-release-notes.mjs` (packages, pull requests, Thanks).
 
 Never run `pnpm publish` or `npm publish` yourself.
 
@@ -173,10 +182,9 @@ The desktop bundles the CLI from the repository and runs it only as a buyer: its
 
 Not sure? Read the diff of each runtime commit and ask whether the desktop calls the changed code; if it does, release. When you skip it, say so in the bump PR ("No desktop release: seller-side changes only"), and the next release that changes the desktop ships these commits with it.
 
-1. Bump `apps/desktop/package.json` (patch) on a `chore/desktop-<version>` branch from the merged main, and cut the changelog as in step 5: add `### Desktop` with `` - `@antseed/desktop@<version>` `` to the day's section and `, Desktop <version>` to its heading. Open `chore(desktop): Bump to <version>` (body: the CLI it bundles and the main PRs) and merge it once CI passes, like the npm bump PR.
-2. Confirm the merge landed: `git show origin/main:apps/desktop/package.json` must show the new version. The workflow builds whatever main says, so a run started before the merge rebuilds and overwrites the previous release's files.
-3. Run `gh workflow run release-desktop.yml --ref main -f platforms=all`. It creates the draft `v<version>` with notes from `scripts/github-release-notes.mjs --desktop` (pull requests since the previous desktop bump, and Thanks for outside authors of desktop changes), builds and signs every platform, and publishes the release as latest once all of them uploaded.
-4. Check the published release: not a draft, marked latest, notes present, and the assets for macOS (dmg, zip, `desktop-mac.yml` and the bridge `latest-mac.yml`), Windows (exe, `latest.yml`) and Linux (AppImage, deb, `latest-linux*.yml`). A failed platform leaves the draft unpublished: rerun the failed job, and the release publishes when it passes.
+1. Bump `apps/desktop/package.json` (patch) on a `chore/desktop-<version>` branch from the merged main, and cut the changelog as in step 5 (`node scripts/changelog.mjs cut --desktop`). Commit `CHANGELOG.md` and `changelog.d` with it. Open `chore(desktop): Bump to <version>` (body: the CLI it bundles and the main PRs) and merge it once CI passes, like the npm bump PR: if main has moved, start it over first (step 5).
+2. Push the tag `desktop-v<version>` on the bump PR's last commit (step 5). That starts the `Release Desktop` workflow for all platforms; don't also start it by hand. It creates the draft `v<version>` with notes from `scripts/github-release-notes.mjs --desktop` (pull requests since the previous desktop bump, and Thanks for outside authors of desktop changes), builds and signs every platform, and publishes the release as latest once all of them uploaded.
+3. Check the published release: not a draft, marked latest, notes present, and the assets for macOS (dmg, zip, `desktop-mac.yml` and the bridge `latest-mac.yml`), Windows (exe, `latest.yml`) and Linux (AppImage, deb, `latest-linux*.yml`). A failed platform leaves the draft unpublished: rerun the failed job, and the release publishes when it passes.
 
 Reviewant posts each release's thank-yous on its own (step 7 for npm, here for desktop): when a release with a Thanks section is published, every credited PR gets a comment from the maintainer who merged it.
 

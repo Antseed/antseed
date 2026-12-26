@@ -111,7 +111,7 @@ jobs:
             echo "Release v${version} already exists; setting its notes"
             gh release edit "v${version}" --notes-file "$RUNNER_TEMP/release-notes.md"
           else
-            gh release create "v${version}" --draft --title "Desktop ${version}" --notes-file "$RUNNER_TEMP/release-notes.md"
+            gh release create "v${version}" --draft --target "$GITHUB_SHA" --title "Desktop ${version}" --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
 
   mac:
