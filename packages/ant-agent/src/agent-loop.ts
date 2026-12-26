@@ -18,8 +18,9 @@ import {
   stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { parseSSEResponse } from './sse-parser.js';
+import { parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
 import { TOOL_PREFIX } from './tools.js';
+import { AnswerEnd, isStart, LoopUsage } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -62,13 +63,6 @@ const DEBUG_ENABLED = isDebugEnabled();
 function debugLog(...args: unknown[]): void {
   if (DEBUG_ENABLED) console.log(...args);
 }
-
-/**
- * A blank line ends an SSE event. Lines end in CRLF, LF or CR (SSE spec), so
- * match two consecutive line endings in any mix. A CR followed by LF is one
- * CRLF ending, never two.
- */
-const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/;
 
 /**
  * Re-frame raw network chunks into complete SSE events.
@@ -147,17 +141,6 @@ function forwardChunkAsEvents(
   }
 }
 
-/** Check if an SSE event is an Anthropic message_start event. */
-function eventHasMessageStart(event: string): boolean {
-  return event.includes('event: message_start') || event.includes('"type":"message_start"') || event.includes('"type": "message_start"');
-}
-
-/** Check if an SSE event is a Responses API response.created event. */
-function eventHasResponseCreated(event: string): boolean {
-  return event.includes('event: response.created');
-}
-
-
 /**
  * Check if an SSE event contains an internal (antseed_*) tool call.
  * Used during streaming to decide whether to forward events to the buyer.
@@ -224,6 +207,7 @@ export async function runAgentLoop(
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
+  const usage = new LoopUsage(format);
 
   // Force non-streaming for the buffered loop
   delete body.stream;
@@ -247,9 +231,9 @@ export async function runAgentLoop(
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      const cleaned = stripInternalToolCalls(responseBody, format);
-      return { ...response, body: encoder.encode(JSON.stringify(cleaned)) };
+      return usage.finish(augReq.body, response, undefined, stripInternalToolCalls(responseBody, format));
     }
+    usage.add(augReq.body, response);
 
     debugLog(`${reqTag}: executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
     const results = await executeTools(action.internalCalls, agent.tools);
@@ -266,8 +250,7 @@ export async function runAgentLoop(
   const response = await inner.handleRequest(finalReq);
   try {
     const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
-    const cleaned = stripInternalToolCalls(responseBody, format);
-    return { ...response, body: encoder.encode(JSON.stringify(cleaned)) };
+    return usage.finish(finalReq.body, response, undefined, stripInternalToolCalls(responseBody, format));
   } catch {
     return response;
   }
@@ -293,8 +276,16 @@ export async function runAgentLoopStream(
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
+  const usage = new LoopUsage(format);
+  const sent: Uint8Array[] = [];
   let headersSent = false;
   let messageStartSent = false;
+  const onResponseStart = (res: SerializedHttpResponse): void => {
+    if (headersSent) return;
+    headersSent = true;
+    sent.push(res.body);
+    callbacks.onResponseStart(res);
+  };
 
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
@@ -312,42 +303,35 @@ export async function runAgentLoopStream(
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
     const eventBuffer = createSseEventBuffer();
+    const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0, sent);
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
       if (eventHasInternalToolCall(event, format)) {
         suppressingChunks = true;
         return;
       }
-      if (format === 'anthropic' && eventHasMessageStart(event)) {
-        // Suppress message_start if we already sent one (one continuous envelope)
+      if (isStart(event)) {
+        // Suppress message_start or response.created if we already sent one (one continuous envelope)
         if (messageStartSent) return;
         messageStartSent = true;
       }
-      if (format === 'openai-responses' && eventHasResponseCreated(event)) {
-        if (messageStartSent) return;
-        messageStartSent = true;
-      }
-      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
+      end.event(event);
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
-        onResponseStart: (res) => {
-          if (!headersSent) {
-            callbacks.onResponseStart(res);
-            headersSent = true;
-          }
-        },
+        onResponseStart,
         onResponseChunk: (chunk) => {
           // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
           if (suppressingChunks) return;
           forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
-            if (!suppressingChunks) callbacks.onResponseChunk(c);
+            if (!suppressingChunks) end.marker(c);
           });
         },
       });
     } catch (err) {
       // If streaming fails, try non-streaming fallback with tool call stripping
       debugLog(`${reqTag}: stream failed, falling back to non-streaming`);
+      end.release();
       const augReqNonStream: SerializedHttpRequest = {
         ...req,
         body: encoder.encode(JSON.stringify({ ...body, stream: false })),
@@ -374,19 +358,22 @@ export async function runAgentLoopStream(
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
-      return streamResponse;
+      return usage.finish(augReq.body, streamResponse, end);
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
+      const response = usage.finish(augReq.body, streamResponse, end, undefined, suppressingChunks);
       if (suppressingChunks) {
         // We suppressed chunks (detected internal tool call) but inspectResponse
         // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
         callbacks.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
       }
       debugLog(`${reqTag}: stream iteration ${i + 1} done (no internal tool calls)`);
-      return streamResponse;
+      return response;
     }
+    end.release();
+    usage.add(augReq.body, streamResponse);
 
     // Internal tool calls found — execute them
     debugLog(`${reqTag}: stream iteration ${i + 1} — executing ${action.internalCalls.length} tool(s): ${action.internalCalls.map(c => c.name).join(', ')}`);
@@ -407,20 +394,19 @@ export async function runAgentLoopStream(
     body: encoder.encode(JSON.stringify({ ...body, stream: true })),
   };
   const finalEventBuffer = createSseEventBuffer();
+  const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0, sent);
   const forwardFinalEvent = (event: string): void => {
-    if (format === 'anthropic' && messageStartSent && eventHasMessageStart(event)) return;
-    // Responses API: suppress response.created if we already sent one
-    if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
-    callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
+    if (messageStartSent && isStart(event)) return;
+    end.event(event);
   };
-  return inner.handleRequestStream!(finalReq, {
-    onResponseStart: (res) => {
-      if (!headersSent) {
-        callbacks.onResponseStart(res);
-      }
-    },
+  const response = await inner.handleRequestStream!(finalReq, {
+    onResponseStart,
     onResponseChunk: (chunk) => {
-      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { callbacks.onResponseChunk(c); });
+      forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { end.marker(c); });
     },
+  }).catch((err: unknown) => {
+    end.release();
+    throw err;
   });
+  return usage.finish(finalReq.body, response, end);
 }

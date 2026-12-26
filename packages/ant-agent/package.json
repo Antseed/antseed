@@ -14,8 +14,11 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
+  "dependencies": {
+    "@antseed/api-adapter": "workspace:*"
+  },
   "peerDependencies": {
-    "@antseed/node": ">=0.1.0"
+    "@antseed/node": ">=0.2.192"
   },
   "devDependencies": {
     "typescript": "catalog:",

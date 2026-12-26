@@ -6,11 +6,8 @@ import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
 
 /**
- * Review probe: what an ant-agent seller bills for a streamed Anthropic
- * request with an internal tool turn, against what the buyer can price from
- * the stream it receives. The seller prices the body its provider returns
- * (seller-request-handler: parseResponseUsage(response.body)); the buyer
- * prices the chunks it was sent (buyer-payment-negotiator.estimateCostFromResponse).
+ * Review probe: what a streamed request with an internal tool turn costs at an
+ * ant-agent seller. Seller and buyer both price the bytes forwarded to the buyer.
  */
 
 const PRICING = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
@@ -66,8 +63,8 @@ const cost = (body: Uint8Array): bigint => {
   return computeCostUsdc(usage.freshInputTokens, usage.outputTokens, PRICING, usage.cachedInputTokens);
 };
 
-describe('review probe: ant-agent seller billing against what the buyer can price', () => {
-  it('FINDING: a streamed Anthropic request with an internal tool turn is billed above the cost tolerance of what the buyer receives', async () => {
+describe('review probe: ant-agent seller billing', () => {
+  it('a streamed Anthropic request with an internal tool turn costs every model call', async () => {
     // Turn 1: 2,000 input tokens, the model loads a knowledge module. Turn 2: the
     // same prompt plus the 7,000-token module, then a 300-token answer.
     const upstream = streamingUpstream([
@@ -90,24 +87,14 @@ describe('review probe: ant-agent seller billing against what the buyer can pric
       onResponseChunk: (chunk) => { received.push(chunk.data); },
     });
 
-    const sellerUsage = parseResponseUsage(response.body);
-    const buyerUsage = parseResponseUsage(Buffer.concat(received));
-    const sellerCost = cost(response.body);
-    const buyerCost = cost(Buffer.concat(received));
-    const verifiable = BigInt(Math.ceil(Number(buyerCost) * 1.4));
-    console.log(
-      `[probe] ant-agent Anthropic stream: seller bills in=${sellerUsage.inputTokens} out=${sellerUsage.outputTokens} cost=${sellerCost}; ` +
-      `buyer prices in=${buyerUsage.inputTokens} out=${buyerUsage.outputTokens} cost=${buyerCost}; ` +
-      `verifiable (1.4x)=${verifiable}; unverified per request=${sellerCost - verifiable}; ` +
-      `requests until a 300,000 window is used up=${300_000n / (sellerCost - verifiable)}`,
-    );
-    // The buyer only sees turn 1's message_start (2,000 input tokens): turn 2's is suppressed.
-    expect(buyerUsage.inputTokens).toBe(2_000);
-    expect(sellerUsage.inputTokens).toBe(9_000);
-    expect(sellerCost > verifiable, 'the honest claim is above what counts as verified').toBe(true);
+    // Both model calls are billed: (2,000 + 9,000) * 3 + (40 + 300) * 15 = 38,100.
+    const forwarded = Buffer.concat(received);
+    expect(parseResponseUsage(forwarded)).toMatchObject({ inputTokens: 11_000, outputTokens: 340 });
+    expect(cost(forwarded)).toBe(38_100n);
+    expect(cost(response.body)).toBe(38_100n);
   });
 
-  it('an OpenAI chat stream with an internal tool turn prices the same on both sides', async () => {
+  it('an OpenAI chat stream with an internal tool turn costs every model call', async () => {
     const data = (chunk: Record<string, unknown>): Uint8Array => encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`);
     const upstream = streamingUpstream([
       [
@@ -135,7 +122,8 @@ describe('review probe: ant-agent seller billing against what the buyer can pric
       onResponseStart: () => {},
       onResponseChunk: (chunk) => { received.push(chunk.data); },
     });
+    // Both model calls are billed: (2,000 + 9,000) * 3 + (40 + 300) * 15 = 38,100.
     expect(cost(Buffer.concat(received))).toBe(cost(response.body));
-    expect(cost(response.body)).toBe(31_500n);
+    expect(cost(response.body)).toBe(38_100n);
   });
 });

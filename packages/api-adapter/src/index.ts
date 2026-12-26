@@ -14,6 +14,7 @@ export {
 
 export {
   errorEventStreamAsJson,
+  saysItFailed,
   transformResponse,
   transformResponseWithOutcome,
   type ServiceApiResponseTransformOptions,
