@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useMemo } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { Lexer } from 'marked';
 import { isToolResultOnlyMessage as isToolResultOnlyMessageShared } from './chat-shared';
@@ -7,6 +7,8 @@ import {
 } from './chat-safety';
 import type { SensitiveChatArtifact } from './chat-safety';
 import { ChatCopyButton } from './ChatCopyButton';
+import { HIDDEN_ADDRESS_LABEL, useIsAddressRevealed, useRevealedAddresses, withHiddenAddresses } from './revealed-addresses';
+import type { CopyPiece, RevealedAddresses } from './revealed-addresses';
 
 type MarkdownContentProps = {
   text: string;
@@ -115,11 +117,12 @@ function isSafeHref(rawHref: string): boolean {
 }
 
 function HiddenWalletAddress({ artifact }: { artifact: SensitiveChatArtifact }) {
-  const [revealed, setRevealed] = useState(false);
   const value = artifact.value;
+  const addresses = useRevealedAddresses();
+  const revealed = useIsAddressRevealed(value);
 
   const handleReveal = (): void => {
-    setRevealed(true);
+    addresses.reveal(value);
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLSpanElement>): void => {
@@ -138,7 +141,7 @@ function HiddenWalletAddress({ artifact }: { artifact: SensitiveChatArtifact }) 
         onClick={handleReveal}
         onKeyDown={handleKeyDown}
       >
-        [address hidden]
+        {HIDDEN_ADDRESS_LABEL}
       </span>
     );
   }
@@ -170,11 +173,54 @@ function splitSafeHighlightedText(text: string, query: string | undefined, keyPr
   );
 }
 
-function confirmCopyIfSensitive(_text: string): boolean {
-  return true;
+/** Where the label of a link ends in its source, which can have a `\` before a bracket. */
+function findLabelEnd(raw: string, label: string): number {
+  let end = raw === label ? 0 : 1;
+  for (let index = 0; index < label.length; index += 1) {
+    if (raw[end] === '\\' && /[[\]]/.test(label[index]!)) end += 1;
+    end += 1;
+  }
+  return end;
 }
 
-function flattenPlainText(tokens: MarkdownToken[] | undefined): string {
+/** The source of rendered markdown in order, split as `splitSafeHighlightedText` gets it. */
+function collectCopyPieces(tokens: MarkdownToken[] | undefined): CopyPiece[] {
+  return (tokens ?? []).flatMap((token): CopyPiece[] => {
+    const raw = normalizeText(token.raw);
+    // Its marker is also part of the text after it.
+    if (token.type === 'checkbox') return [];
+    if (token.type === 'image') return [{ source: raw, shown: false }];
+    if (token.type === 'code' && /^ {0,3}(`{3}|~{3})/.test(raw)) {
+      const [fence = '', ...code] = raw.split('\n');
+      return [{ source: fence, shown: false }, { source: code.join('\n'), shown: true }];
+    }
+    // A cell shows an escaped `\|` as `|`, and has no other `|`.
+    if (token.type === 'table') {
+      return [token.header, ...(token.rows ?? [])].flatMap(collectCopyPieces).map((piece) => ({ ...piece, source: piece.source.replaceAll('|', '\\|') }));
+    }
+    const children = [token.tokens, token.items].filter((list) => list?.length);
+    if (children.length === 0) return [{ source: raw || normalizeText(token.text), shown: token.type !== 'link' && token.type !== 'blockquote' }];
+    const pieces = children.flatMap(collectCopyPieces);
+    if (token.type !== 'link') return pieces;
+    // A label shows an escaped `\]` as `]`, so its pieces are split at the brackets.
+    const label = pieces.flatMap((piece) => piece.source.split(/[[\]]/).map((source) => ({ ...piece, source })));
+    return [...label, { source: raw.slice(findLabelEnd(raw, normalizeText(token.text))), shown: false }];
+  });
+}
+
+function lexMarkdown(text: string): MarkdownToken[] {
+  return Lexer.lex(text, { gfm: true, breaks: true }) as MarkdownToken[];
+}
+
+/** `text` in the pieces `MarkdownContent` shows it in. */
+export function collectMarkdownCopyPieces(text: string): CopyPiece[] {
+  return collectCopyPieces(lexMarkdown(text));
+}
+
+function flattenPlainText(
+  tokens: MarkdownToken[] | undefined,
+  leafText = (token: MarkdownToken) => normalizeText(token.text ?? token.raw),
+): string {
   if (!Array.isArray(tokens) || tokens.length === 0) return '';
   let output = '';
   for (const token of tokens) {
@@ -183,10 +229,10 @@ function flattenPlainText(tokens: MarkdownToken[] | undefined): string {
       continue;
     }
     if (Array.isArray(token.tokens) && token.tokens.length > 0) {
-      output += flattenPlainText(token.tokens);
+      output += flattenPlainText(token.tokens, leafText);
       continue;
     }
-    output += normalizeText(token.text ?? token.raw);
+    output += leafText(token);
   }
   return output;
 }
@@ -294,20 +340,22 @@ function renderListItemContent(token: MarkdownToken, key: string, highlightQuery
   return splitSafeHighlightedText(normalizeText(token.text ?? token.raw), highlightQuery, key, activeHighlight);
 }
 
-function CopyButton({ text, className, size = 14, stopClickPropagation = false }: {
-  text: string;
+type CopyButtonProps = {
   className: string;
   size?: number;
   stopClickPropagation?: boolean;
-}) {
+} & ({ text: string; getText?: never } | { text?: never; getText: (revealed: RevealedAddresses) => string });
+
+/** Copies `text` as the screen shows it, or what `getText` returns. */
+function CopyButton({ text, getText, className, size = 14, stopClickPropagation = false }: CopyButtonProps) {
+  const revealed = useRevealedAddresses();
   return (
     <ChatCopyButton
-      text={text}
+      getText={() => (getText ? getText(revealed) : withHiddenAddresses(text, revealed.has))}
       className={className}
       copiedClassName={`${className}-copied`}
       iconSize={size}
       stopClickPropagation={stopClickPropagation}
-      onBeforeCopy={confirmCopyIfSensitive}
     />
   );
 }
@@ -352,11 +400,17 @@ function renderBlockToken(token: MarkdownToken, key: string, highlightQuery?: st
     case 'code':
       return <CodeBlock key={key} code={normalizeText(token.text)} lang={token.lang} highlightQuery={highlightQuery} activeHighlight={activeHighlight} />;
     case 'blockquote': {
-      const bqText = flattenPlainText(token.tokens);
+      // Hidden part by part: joining the parts can run an address into the word before it.
+      const getQuoteText = (revealed: RevealedAddresses) => {
+        const inReply = revealed.inReply();
+        return flattenPlainText(token.tokens, (part) => (
+          withHiddenAddresses(normalizeText(part.text ?? part.raw), revealed.has, part.items || part.rows || part.type === 'blockquote' ? collectCopyPieces([part]) : undefined, inReply)
+        ));
+      };
       return (
         <div key={key} className="chat-blockquote-container">
           <div className="chat-blockquote-header">
-            <CopyButton text={bqText} className="chat-blockquote-copy-btn" />
+            <CopyButton getText={getQuoteText} className="chat-blockquote-copy-btn" />
           </div>
           <blockquote>{renderBlockTokens(token.tokens ?? [], key, highlightQuery, activeHighlight)}</blockquote>
         </div>
@@ -419,6 +473,6 @@ function renderBlockToken(token: MarkdownToken, key: string, highlightQuery?: st
 }
 
 export function MarkdownContent({ text, className = 'chat-bubble-content', highlightQuery, activeHighlight }: MarkdownContentProps) {
-  const tokens = useMemo(() => Lexer.lex(text, { gfm: true, breaks: true }) as MarkdownToken[], [text]);
+  const tokens = useMemo(() => lexMarkdown(text), [text]);
   return <div className={className}>{renderBlockTokens(tokens, 'md', highlightQuery, activeHighlight)}</div>;
 }

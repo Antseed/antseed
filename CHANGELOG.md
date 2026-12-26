@@ -13,6 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
+- `@antseed/desktop`: Copy response, and the copy buttons on code and quotes, no longer copy a wallet address that is still hidden on screen. It is copied as `[address hidden]` until you click to reveal it, and Copy response no longer asks before copying.
 
 ## 2026-12-26 — CLI 0.1.290, Node 0.2.212, Desktop 0.2.120
 
