@@ -175,6 +175,12 @@ const SIGNED_TOKENS_WAIT_MS = 5_000;
 interface MeteredTokens {
   input: bigint;
   output: bigint;
+  /**
+   * Set on a channel restored from disk: the counts are only the usage served
+   * since the restart, and signed counts are not checked until an auth is
+   * accepted (see _persistLatestAuth).
+   */
+  sinceRestart?: true;
 }
 
 /**
@@ -384,17 +390,13 @@ export class SellerPaymentManager {
   /** channelId -> total USDC spent so far (sum of recordSpend calls) */
   private readonly _spent = new Map<string, bigint>();
   /**
-   * channelId -> tokens this seller metered: the latest accepted auth's counts
-   * plus usage served since; null when that auth's counts cannot be read.
+   * channelId -> tokens this seller metered: a baseline of signed counts plus
+   * usage served since; null when the baseline's counts cannot be read. A
+   * restart loses usage the buyer had not yet signed, so a restored channel
+   * counts only usage served since (`sinceRestart`) until the first auth
+   * accepted after it sets the baseline.
    */
   private readonly _meteredTokens = new Map<string, MeteredTokens | null>();
-  /**
-   * Channels restored from disk. Usage served before the restart that the
-   * buyer had not yet signed is gone, so signed counts are not checked until
-   * the first auth accepted after it: its counts, plus the usage served since
-   * the restart, become the channel's metered tokens (see _persistLatestAuth).
-   */
-  private readonly _restoredUnmetered = new Set<string>();
 
   /** channelId -> on-chain reserveMaxAmount (budget ceiling from ReserveAuth) */
   private readonly _reserveMax = new Map<string, bigint>();
@@ -571,7 +573,7 @@ export class SellerPaymentManager {
     // Hydrate from persisted channels
     const activeChannels = this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER);
     for (const channel of activeChannels) {
-      this._restoredUnmetered.add(channel.sessionId);
+      this._meteredTokens.set(channel.sessionId, { input: 0n, output: 0n, sinceRestart: true });
       this._activeBuyers.add(channel.peerId);
       this._hydratedChannelIds.add(channel.sessionId);
       this._loadChannelWorkers(channel.sessionId);
@@ -820,7 +822,7 @@ export class SellerPaymentManager {
     }
 
     this._acceptedCumulative.set(channel.sessionId, persistedCumulative);
-    this._restoredUnmetered.add(channel.sessionId);
+    this._meteredTokens.set(channel.sessionId, { input: 0n, output: 0n, sinceRestart: true });
     this._latestAuth.set(channel.sessionId, {
       spendingAuthSig: channel.latestSpendingAuthSig,
       cumulativeAmount: persistedCumulative,
@@ -1370,16 +1372,10 @@ export class SellerPaymentManager {
     session.latestMetadata = auth.metadata;
     session.updatedAt = Date.now();
     this._channelStore.upsertChannel(session);
-    if (this._restoredUnmetered.has(channelId)) {
-      const signed = signedTokens(auth.metadata);
-      if (signed) {
-        const sinceRestart = this._meteredTokensFor(channelId);
-        this._restoredUnmetered.delete(channelId);
-        this._meteredTokens.set(channelId, {
-          input: signed.input + (sinceRestart?.input ?? 0n),
-          output: signed.output + (sinceRestart?.output ?? 0n),
-        });
-      }
+    const restored = this._meteredTokens.get(channelId);
+    const signed = restored?.sinceRestart ? signedTokens(auth.metadata) : null;
+    if (restored && signed) {
+      this._meteredTokens.set(channelId, { input: signed.input + restored.input, output: signed.output + restored.output });
     }
   }
 
@@ -2252,20 +2248,13 @@ export class SellerPaymentManager {
   }
 
   /**
-   * Tokens metered on a channel: from the latest accepted SpendingAuth, or
-   * from zero on a channel reserved with none yet. On a channel restored after
-   * a restart, the usage served since (see _restoredUnmetered). A channel with
-   * no accepted auth held, or whose counts cannot be read, is not metered (null).
+   * Tokens metered on a channel, from the latest accepted SpendingAuth, or
+   * from zero on a channel reserved with none yet. A channel with no accepted
+   * auth held, or whose counts cannot be read, is not metered (null).
    */
   private _meteredTokensFor(channelId: string): MeteredTokens | null {
     const known = this._meteredTokens.get(channelId);
     if (known !== undefined) return known;
-    if (this._restoredUnmetered.has(channelId)) {
-      // Usage served since the restart, counted until an auth is accepted.
-      const sinceRestart = { input: 0n, output: 0n };
-      this._meteredTokens.set(channelId, sinceRestart);
-      return sinceRestart;
-    }
     const accepted = this._latestAuth.get(channelId);
     if (!accepted) return null;
     const metered = accepted.spendingAuthSig ? signedTokens(accepted.metadata) : { input: 0n, output: 0n };
@@ -2285,10 +2274,10 @@ export class SellerPaymentManager {
     // A colony pool cannot read its sealed answers: the buyer signs each
     // worker's authenticated counts, which the worker tail already checks.
     if (this._channelWorkers.has(channelId)) return true;
-    if (this._restoredUnmetered.has(channelId)) return true;
-    const signed = readSigned();
     const metered = this._meteredTokensFor(channelId);
-    if (!signed || !metered) return true;
+    if (!metered || metered.sinceRestart) return true;
+    const signed = readSigned();
+    if (!signed) return true;
     return signed.input <= metered.input * SIGNED_TOKEN_TOLERANCE
       && signed.output <= metered.output * SIGNED_TOKEN_TOLERANCE;
   }
@@ -2947,6 +2936,7 @@ export class SellerPaymentManager {
     const metered = usage ? this._meteredTokensFor(sessionId) : null;
     if (usage && metered) {
       this._meteredTokens.set(sessionId, {
+        ...metered,
         input: metered.input + BigInt(usage.inputTokens),
         output: metered.output + BigInt(usage.outputTokens),
       });
@@ -3124,7 +3114,6 @@ export class SellerPaymentManager {
     this._acceptedCumulative.delete(channelId);
     this._spent.delete(channelId);
     this._meteredTokens.delete(channelId);
-    this._restoredUnmetered.delete(channelId);
     this._latestAuth.delete(channelId);
     this._channelWorkers.delete(channelId);
     this._closeRetryCount.delete(channelId);
