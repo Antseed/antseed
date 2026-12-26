@@ -170,6 +170,12 @@ const SIGNED_TOKEN_TOLERANCE = 2n;
  * before the seller has recorded its usage.
  */
 const SIGNED_TOKENS_WAIT_MS = 5_000;
+/**
+ * Signed counts this many times what was metered, and at least
+ * FLAG_TOKEN_FLOOR over it, are no estimate difference: the buyer is flagged.
+ */
+const FLAG_TOKEN_FACTOR = 100n;
+const FLAG_TOKEN_FLOOR = 1_000_000n;
 
 interface MeteredTokens {
   input: bigint;
@@ -387,6 +393,8 @@ export class SellerPaymentManager {
   /** channelId -> highest accepted cumulativeAmount from buyer's SpendingAuth */
   private readonly _acceptedCumulative = new Map<string, bigint>();
 
+  /** Called with a buyer that signed far more tokens than this seller served. */
+  onBuyerFlagged?: (buyerPeerId: string, reason: string) => void;
   /** channelId -> total USDC spent so far (sum of recordSpend calls) */
   private readonly _spent = new Map<string, bigint>();
   /**
@@ -2291,13 +2299,26 @@ export class SellerPaymentManager {
       && signed.output <= metered.output * SIGNED_TOKEN_TOLERANCE;
   }
 
-  /** _signedTokensWithinMetered, once the buyer's requests still being billed are recorded. */
+  /**
+   * _signedTokensWithinMetered, once the buyer's requests still being billed
+   * are recorded. A buyer that signs far more than was served is reported to
+   * `onBuyerFlagged`.
+   */
   private async _signedTokensServed(buyerPeerId: string, channelId: string, metadata: string): Promise<boolean> {
     let signed: MeteredTokens | null | undefined;
     const readSigned = () => signed === undefined ? (signed = signedTokens(metadata)) : signed;
     const deadline = Date.now() + SIGNED_TOKENS_WAIT_MS;
     while (!this._signedTokensWithinMetered(channelId, readSigned)) {
-      if (!this.hasInFlightRequests(buyerPeerId) || Date.now() >= deadline) return false;
+      if (!this.hasInFlightRequests(buyerPeerId) || Date.now() >= deadline) {
+        const metered = this._meteredTokensFor(channelId);
+        const counts = readSigned();
+        const gross = (signedCount: bigint, meteredCount: bigint) =>
+          signedCount > meteredCount * FLAG_TOKEN_FACTOR && signedCount - meteredCount >= FLAG_TOKEN_FLOOR;
+        if (metered && counts && (gross(counts.input, metered.input) || gross(counts.output, metered.output))) {
+          this.onBuyerFlagged?.(buyerPeerId, `signed ${counts.input} in / ${counts.output} out tokens; served ${metered.input} / ${metered.output}`);
+        }
+        return false;
+      }
       await new Promise((resolve) => setTimeout(resolve, PENDING_TOP_UP_POLL_MS));
     }
     return true;

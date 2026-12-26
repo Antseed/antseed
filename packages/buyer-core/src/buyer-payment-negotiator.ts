@@ -135,6 +135,9 @@ export interface SelectedBillingRoute {
   videoOptions?: VideoOptions;
 }
 
+/** Reported usage this many times its bound gets the seller flagged. */
+const FLAG_USAGE_FACTOR = 10;
+
 /** The output limit a chat, messages or responses request sets for itself, or 0. */
 function requestedMaxOutputTokens(body: Uint8Array): number {
   const parsed = tryParseJsonObject(body);
@@ -1247,6 +1250,13 @@ export class BuyerPaymentNegotiator {
         `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... reported in=${reportedUsage.inputTokens} out=${reportedUsage.outputTokens} ` +
         `in ${elapsedMs}ms: counting in=${usage.inputTokens} out=${usage.outputTokens}`,
       );
+      // Far over what the request allowed is no counting difference: the seller is flagged.
+      if (reportedUsage.inputTokens > usage.inputTokens * FLAG_USAGE_FACTOR || reportedUsage.outputTokens > usage.outputTokens * FLAG_USAGE_FACTOR) {
+        this._emit.emit('seller:flagged', {
+          sellerPeerId: peer.peerId,
+          reason: `reported ${reportedUsage.inputTokens} in / ${reportedUsage.outputTokens} out tokens; at most ${usage.inputTokens} / ${usage.outputTokens} possible`,
+        });
+      }
     }
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)

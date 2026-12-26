@@ -600,6 +600,26 @@ describe('SellerPaymentManager', () => {
     expect(await manager.handleSpendingAuth(buyerIdentity.peerId, served, mux)).toBe('accepted');
   });
 
+  it('flags a buyer that signs far more tokens than were served, not one a little over', async () => {
+    const flagged: string[] = [];
+    manager.onBuyerFlagged = (buyerPeerId) => flagged.push(buyerPeerId);
+    const channelId = makeChannelId(36);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+
+    const littleOver = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 500n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, littleOver, mux)).toBe('rejected');
+    expect(flagged).toEqual([]);
+
+    const farOver = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 500_000_000_000n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, farOver, mux)).toBe('rejected');
+    expect(flagged).toEqual([buyerIdentity.peerId]);
+  });
+
   it('checks the counts the stats contract reads even in metadata the full decoder refuses', async () => {
     const channelId = makeChannelId(33);
     await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);

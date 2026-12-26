@@ -1262,6 +1262,8 @@ describe('BuyerPaymentNegotiator', () => {
         costUsdc: BigInt(inputTokens + outputTokens),
         usage: expect.objectContaining({ inputTokens: BigInt(inputTokens), outputTokens: BigInt(outputTokens) }),
       }));
+      // Far over anything possible: the seller is flagged.
+      expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
     });
 
     it('counts no more output than a few times the limit the request set', () => {
@@ -1274,6 +1276,14 @@ describe('BuyerPaymentNegotiator', () => {
 
       // A minute allows 1.2M output tokens; the request's 1,000 limit allows 4 agent turns of it.
       expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 10, 4_000);
+      // 600,000 is 150 times the bound: flagged. A count a little over it is not.
+      expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
+      (emitter.emit as ReturnType<typeof vi.fn>).mockClear();
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-little-over', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 5_000 } })),
+      }, 'm', 'req-little-over', requestBody, 60_000);
+      expect(emitter.emit).not.toHaveBeenCalledWith('seller:flagged', expect.anything());
     });
 
     it('counts no more output than a few times the default limit when the request sets none, however long it took', () => {

@@ -80,6 +80,7 @@ import {
   type SweepReceiptPayload,
   type TokenPricingUsdPerMillion,
   VIDEO_JOB_RETIRED_HEADER,
+  FlaggedPeers,
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
@@ -1620,6 +1621,8 @@ export class BuyerProxy {
   private readonly _stateDir: string
   private readonly _depositLog: DepositLog
   private readonly _stateFile: string
+  /** Sellers caught reporting usage no answer could have; never routed to again. */
+  private readonly _flaggedSellers: FlaggedPeers
   private readonly _configPath: string | null
   private _stateFileWatching = false
   private _configFileWatching = false
@@ -1788,6 +1791,7 @@ export class BuyerProxy {
     this._stateDir = config.dataDir
     this._depositLog = new DepositLog(config.dataDir)
     this._stateFile = join(config.dataDir, 'buyer.state.json')
+    this._flaggedSellers = new FlaggedPeers(join(config.dataDir, 'flagged-sellers.json'))
     // Kept on disk so spend signed just before a restart still reaches the gateway.
     this._spendAttribution = new SpendAttributionFeed(undefined, {
       path: join(config.dataDir, SPEND_ATTRIBUTION_DB_FILE),
@@ -1838,6 +1842,16 @@ export class BuyerProxy {
       spendEventNode.on('payment:spend', (event: BuyerSpendEvent & { buyerIdentity?: string }) => {
         this._attributeSpend(event)
         this._spendAttribution.record(event)
+      })
+    }
+
+    const flaggedNode = this._node as AntseedNode & {
+      on?: (event: 'seller:flagged', listener: (event: { sellerPeerId: string; reason: string }) => void) => unknown
+    }
+    if (typeof flaggedNode.on === 'function') {
+      flaggedNode.on('seller:flagged', ({ sellerPeerId, reason }: { sellerPeerId: string; reason: string }) => {
+        if (!this._flaggedSellers.flag(sellerPeerId, reason)) return
+        console.warn(`[proxy] Flagged seller ${sellerPeerId}: ${reason}. It is no longer used; remove it from flagged-sellers.json in the data directory to lift this.`)
       })
     }
 
@@ -2222,6 +2236,10 @@ export class BuyerProxy {
       if (voice !== undefined && speechVoiceProblem(offer.capabilities?.speech, voice)) {
         log(`Voice filter: peer ${peer.peerId.slice(0, 12)}... service="${plan.serviceId}" does not offer the requested voice`)
         verdict.reasons.push(UNSUPPORTED_VOICE_REASON)
+        continue
+      }
+      if (this._flaggedSellers.has(peer.peerId)) {
+        verdict.reasons.push('flagged: reported usage it could not have served')
         continue
       }
       const requestForPolicy = routedRequestFor(plan.serviceId)
