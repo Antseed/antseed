@@ -173,6 +173,16 @@ function splitSafeHighlightedText(text: string, query: string | undefined, keyPr
   );
 }
 
+/** Where the label of a link ends in its source, which can have a `\` before a bracket. */
+function findLabelEnd(raw: string, label: string): number {
+  let end = raw === label ? 0 : 1;
+  for (let index = 0; index < label.length; index += 1) {
+    if (raw[end] === '\\' && /[[\]]/.test(label[index]!)) end += 1;
+    end += 1;
+  }
+  return end;
+}
+
 /** The source of rendered markdown in order, split as `splitSafeHighlightedText` gets it. */
 function collectCopyPieces(tokens: MarkdownToken[] | undefined): CopyPiece[] {
   return (tokens ?? []).flatMap((token): CopyPiece[] => {
@@ -184,12 +194,17 @@ function collectCopyPieces(tokens: MarkdownToken[] | undefined): CopyPiece[] {
       const [fence = '', ...code] = raw.split('\n');
       return [{ source: fence, shown: false }, { source: code.join('\n'), shown: true }];
     }
-    const children = [token.tokens, token.items, token.header, ...(token.rows ?? [])].filter((list) => list?.length);
+    // A cell shows an escaped `\|` as `|`, and has no other `|`.
+    if (token.type === 'table') {
+      return [token.header, ...(token.rows ?? [])].flatMap(collectCopyPieces).map((piece) => ({ ...piece, source: piece.source.replaceAll('|', '\\|') }));
+    }
+    const children = [token.tokens, token.items].filter((list) => list?.length);
     if (children.length === 0) return [{ source: raw || normalizeText(token.text), shown: token.type !== 'link' && token.type !== 'blockquote' }];
     const pieces = children.flatMap(collectCopyPieces);
     if (token.type !== 'link') return pieces;
-    const label = normalizeText(token.text);
-    return [...pieces, { source: raw.slice(raw.indexOf(label) + label.length), shown: false }];
+    // A label shows an escaped `\]` as `]`, so its pieces are split at the brackets.
+    const label = pieces.flatMap((piece) => piece.source.split(/[[\]]/).map((source) => ({ ...piece, source })));
+    return [...label, { source: raw.slice(findLabelEnd(raw, normalizeText(token.text))), shown: false }];
   });
 }
 
@@ -336,7 +351,7 @@ function CopyButton({ text, getText, className, size = 14, stopClickPropagation 
   const revealed = useRevealedAddresses();
   return (
     <ChatCopyButton
-      getText={() => (getText ? getText(revealed) : withHiddenAddresses(text, revealed))}
+      getText={() => (getText ? getText(revealed) : withHiddenAddresses(text, revealed.has))}
       className={className}
       copiedClassName={`${className}-copied`}
       iconSize={size}
@@ -389,7 +404,7 @@ function renderBlockToken(token: MarkdownToken, key: string, highlightQuery?: st
       const getQuoteText = (revealed: RevealedAddresses) => {
         const inReply = revealed.inReply();
         return flattenPlainText(token.tokens, (part) => (
-          withHiddenAddresses(normalizeText(part.text ?? part.raw), revealed, part.items || part.rows || part.type === 'blockquote' ? collectCopyPieces([part]) : undefined, inReply)
+          withHiddenAddresses(normalizeText(part.text ?? part.raw), revealed.has, part.items || part.rows || part.type === 'blockquote' ? collectCopyPieces([part]) : undefined, inReply)
         ));
       };
       return (
