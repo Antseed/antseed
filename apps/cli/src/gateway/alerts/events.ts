@@ -42,7 +42,8 @@ function base(type: AlertEventType, group: AlertEventGroup | null, severity: Ale
 
 export interface BalanceFacts {
   walletAddress: string | null
-  availableUsdc: number
+  /** Null when the whole balance is unread. */
+  availableUsdc: number | null
   /** USDC in the wallet itself, not yet moved into the credits; null when unread. */
   walletUsdc: number | null
   thresholdUsdc: number | null
@@ -50,14 +51,17 @@ export interface BalanceFacts {
   consoleUrl: string | null
 }
 
+/** Facts from a balance the buyer reports now: the credits are known, the wallet may not be. */
+export type ReadBalanceFacts = BalanceFacts & { availableUsdc: number }
+
 /**
  * What the workspace can still spend: its credits plus the USDC in its wallet,
  * which the buyer moves into the credits as they free up (deposits are capped
  * at the buyer's credit limit, so a large top-up waits in the wallet).
- * Null while the wallet is unread: it may hold any amount.
+ * Null while either is unread: it may hold any amount.
  */
 export function fundsUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc'>): number | null {
-  if (facts.walletUsdc === null) return null
+  if (facts.availableUsdc === null || facts.walletUsdc === null) return null
   return Math.max(0, facts.availableUsdc) + Math.max(0, facts.walletUsdc)
 }
 
@@ -73,7 +77,7 @@ export function suggestedTopup(facts: Pick<BalanceFacts, 'availableUsdc' | 'wall
 }
 
 /** "$X" or, with USDC still in the wallet, "$X ($C in credits, $W in the wallet)"; only the credits while the wallet is unread. */
-function fundsPhrase(facts: BalanceFacts): string {
+function fundsPhrase(facts: ReadBalanceFacts): string {
   const funds = fundsUsdc(facts)
   if (funds === null) return `${formatUsdc(Math.max(0, facts.availableUsdc))} in credits`
   const total = formatUsdc(funds)
@@ -97,7 +101,8 @@ function balanceData(facts: BalanceFacts): Record<string, unknown> {
 /** What to do about low credits: how much to add, where to send it, and USDC already on its way in. */
 function topupSentence(facts: BalanceFacts): string {
   const parts: string[] = []
-  if (facts.walletUsdc === null) parts.push('The USDC in the wallet could not be read, so check it before you top up.')
+  if (facts.availableUsdc === null) parts.push('The credits and the USDC in the wallet could not be read, so check them before you top up.')
+  else if (facts.walletUsdc === null) parts.push('The USDC in the wallet could not be read, so check it before you top up.')
   const topup = suggestedTopup(facts)
   if (topup) {
     const reach = facts.topupTargetUsdc === null ? '' : ` to reach ${formatUsdc(facts.topupTargetUsdc)}`
@@ -108,7 +113,7 @@ function topupSentence(facts: BalanceFacts): string {
   return parts.map((part) => ` ${part}`).join('')
 }
 
-export function balanceLowEvent(workspace: Workspace, facts: BalanceFacts & { thresholdUsdc: number }, now: number): AlertEvent {
+export function balanceLowEvent(workspace: Workspace, facts: ReadBalanceFacts & { thresholdUsdc: number }, now: number): AlertEvent {
   return {
     ...base('balance.low', 'balance', 'warning', workspace, now),
     title: `${workspace.name}: credits are low`,
@@ -126,7 +131,7 @@ export function balanceEmptyEvent(workspace: Workspace, facts: BalanceFacts, now
   }
 }
 
-export function balanceOkEvent(workspace: Workspace, facts: BalanceFacts, now: number): AlertEvent {
+export function balanceOkEvent(workspace: Workspace, facts: ReadBalanceFacts, now: number): AlertEvent {
   return {
     ...base('balance.ok', 'balance', 'info', workspace, now),
     title: `${workspace.name}: credits topped up`,

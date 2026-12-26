@@ -201,6 +201,7 @@ test('out of credits with the balance unread suggests no top-up', async () => {
   await settle()
   assert.deepEqual(types(), ['balance.empty'])
   const empty = sent[0]!.event
+  assert.equal(empty.data['available_usd'], null)
   assert.equal(empty.data['funds_usd'], null)
   assert.equal(empty.data['suggested_topup_usd'], null)
   assert.doesNotMatch(empty.message, /Top up \$/)

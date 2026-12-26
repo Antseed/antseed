@@ -18,7 +18,7 @@ import type { AlertTransport } from './channels.js'
 import {
   balanceEmptyEvent, balanceLowEvent, balanceOkEvent, fundsUsdc, limitNearEvent, limitReachedEvent,
   spendTrackingDownEvent, spendTrackingOkEvent, suggestedTopup, testEvent,
-  type AlertEvent, type BalanceFacts, type LimitFacts,
+  type AlertEvent, type BalanceFacts, type LimitFacts, type ReadBalanceFacts,
 } from './events.js'
 
 /** What the engine reads about a workspace wallet; USD amounts as the buyer's decimal strings. */
@@ -168,7 +168,7 @@ export class GatewayAlerts {
       if (open && !this._reminderDue(workspace.id, open.lastSentAt)) return
       const settings = this._store.getAlertSettings(workspace.id)
       // Unread, the alert still goes out: requests are failing either way.
-      const facts = await this._balanceFacts(workspace, settings) ?? { ...this._settingsFacts(settings), walletAddress: null, availableUsdc: 0, walletUsdc: null }
+      const facts = await this._balanceFacts(workspace, settings) ?? { ...this._settingsFacts(settings), walletAddress: null, availableUsdc: null, walletUsdc: null }
       this._raiseEmpty(workspace, facts)
     })
   }
@@ -284,7 +284,7 @@ export class GatewayAlerts {
   }
 
   /** The wallet as the buyer reports it now; null when it is unread or stale. */
-  private async _balanceFacts(workspace: WorkspaceRecord, settings: AlertSettingsRecord): Promise<BalanceFacts | null> {
+  private async _balanceFacts(workspace: WorkspaceRecord, settings: AlertSettingsRecord): Promise<ReadBalanceFacts | null> {
     const balance = await this._options.balance(workspace.buyerIdentity).catch(() => null)
     if (!balance || balance.stale) return null
     const available = decimalToUsdc(balance.available)
