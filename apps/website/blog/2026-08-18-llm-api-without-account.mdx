@@ -87,7 +87,7 @@ Sorted by ascending friction, not alphabetically. "What you hand over instead" i
 |---|---|---|---|---|---|
 | [Pollinations](https://github.com/pollinations/pollinations/blob/main/APIDOCS.md) (text endpoint) | No | IP address, no persistent ID | Free | Partial (simple GET endpoint) | Their newer `/v1` endpoint now wants a bearer key |
 | [LLM7](https://github.com/chigwell/llm7.io) | No (`unused` as key) | IP address, shared rate bucket | Free | Yes | 30 RPM anonymous; email gets you 120 RPM |
-| [Antseed](/docs/quickstart) | No | A public, pseudonymous wallet address | Free models at $0; paid models per request, funded by card or USDC | Yes | Free models are capped by each provider; paid models need funds first |
+| [Antseed](https://antseed.com/skill.md) | No | A public, pseudonymous wallet address | Free models at $0; paid models per request, funded by card or USDC | Yes | Free models are capped by each provider; paid models need funds first |
 | [Puter](https://developer.puter.com/tutorials/free-llm-api/) | No for the developer | The end user's own Puter login | End user pays via their account | No (custom SDK) | The "no account" is yours, not your users' |
 | [OpenRouter](https://openrouter.ai) free tier | Yes (email, GitHub, or Google) | An email or federated identity | Free, rate-limited | Yes | 20 req/min, 1,000/day; no card needed |
 | [Groq](https://console.groq.com) | Yes (email, verified) | A verified email address | Free tier, no card | Yes | Email verification step before first key |
@@ -133,23 +133,7 @@ The quickest way in is to paste one line into your coding agent (Claude Code, Co
 Set up Antseed for me: https://antseed.com/skill.md
 ```
 
-The agent installs the gateway, tries a free model if one is available and shows you the answer at $0.00, creates an API key for your tools and only then tells you how to add funds. To do it yourself on macOS or Linux (Node.js 20+), installing for your user:
-
-```bash
-curl -fsSL https://antseed.com/install.sh | bash -s -- --local
-```
-
-On a server, follow the [server install](/docs/install#on-a-server) instead.
-
-On first run the CLI generates a secp256k1 key at `~/.antseed/identity.key`. That one key is your peer ID, your signing identity and your wallet, all at once. There's no signup screen anywhere in this flow. The gateway serves an OpenAI- and Anthropic-compatible API at `http://localhost:8379/v1`, protected by API keys you create on your own machine, so nothing about you is registered anywhere. Create one and put the secret it prints into `ANTSEED_API_KEY` (the line below parses it with Node.js, which the installer already needs), then list the models:
-
-```bash
-export ANTSEED_API_KEY=$(antseed gateway key create --label "Blog quickstart" --json \
-  | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).apiKey))')
-curl http://localhost:8379/v1/models -H "Authorization: Bearer $ANTSEED_API_KEY"
-```
-
-The [Quickstart](/docs/quickstart) takes it from there to your first completion.
+The agent installs the gateway, tries a free model if one is available and shows you the answer at $0.00, creates an API key for your tools and only then tells you how to add funds. There's no signup screen anywhere in this flow: the gateway runs on your machine, serves an OpenAI- and Anthropic-compatible API at `http://localhost:8379/v1`, and your identity is a key generated locally, so nothing about you is registered anywhere.
 
 Free models are real but limited: providers that serve a model at $0 usually cap it, for example per address per day. For every other model you fund the workspace's wallet: by card in the Gateway Console or Antseed Desktop (between $1 and $200 a payment, not available in every region; US customers also have a Stripe-powered option), or by sending USDC on Base from an exchange or another wallet. You don't need to hold crypto first: a card payment delivers USDC for you. [Funding](/docs/gateway/funding) has the details. Each provider sets its own price per million input and output tokens, and you pay per request.
 
@@ -207,5 +191,3 @@ Nobody on this list is giving you anonymity for free. Every option, including ou
 ```
 Set up Antseed for me: https://antseed.com/skill.md
 ```
-
-Or follow the [Quickstart](/docs/quickstart) yourself.
