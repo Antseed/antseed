@@ -93,6 +93,27 @@ test('GPT-6.2 Sol, GPT-6.2 Astra and Gemini 4 Neon are priced from the catalog; 
   }
 })
 
+test('newer open-weight audited models are priced from the catalog', async () => {
+  const cases = [
+    ['deepseek-v4.1-flash-1214', 'deepseek/deepseek-v4.1-flash-1214', 0.15, 0.6],
+    ['minimax-m3.1-flash', 'minimax/minimax-m3.1-flash', 0.15, 0.6],
+    ['glm-5.4', 'z-ai/glm-5.4', 1.4, 4.4],
+    ['qwen4-35b-a3b', 'qwen/qwen4-35b-a3b', 0.06, 0.36],
+    ['mistral-5-nano', 'mistralai/mistral-5-nano', 0.0525, 0.15],
+    ['muse-glimmer-1.5', 'meta/muse-glimmer-1.5', 0.3, 1.2],
+  ] as const
+  const models = cases.map(([service]) => service)
+  const openWeights: VerifierModelCatalog = new Map(cases.map(
+    ([, upstreamModel, inputUsdPerMillion, outputUsdPerMillion]) => [
+      upstreamModel,
+      { upstreamModel, pricing: { inputUsdPerMillion, outputUsdPerMillion }, capabilityRank: 80 },
+    ] as const,
+  ))
+  const { caps, unpriced } = await resolveAuditPriceCaps({ referenceEndpoint: endpoint }, models, async () => openWeights)
+  assert.deepEqual([...unpriced.keys()], [])
+  assert.deepEqual([...caps.keys()], models)
+})
+
 test('the run resolves every model, loads the catalog at most once, and reports unpriced models', async () => {
   let loads = 0
   const { caps, unpriced } = await resolveAuditPriceCaps(

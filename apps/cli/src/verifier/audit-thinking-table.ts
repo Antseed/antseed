@@ -27,16 +27,22 @@ export const AUDIT_THINKING: Readonly<Record<string, Readonly<AuditThinkingEntry
   'gemini-4-argon': Object.freeze({ level: 'low', fallback: 'minimal' }),
   'gemini-4-neon': Object.freeze({ level: 'low', fallback: 'minimal' }),
   'glm-5.3': Object.freeze({ level: 'low', fallback: 'minimal' }),
+  'glm-5.4': Object.freeze({ level: 'low', fallback: 'minimal' }),
   'gpt-6.2-astra': Object.freeze({ level: 'low', fallback: 'minimal' }),
   'gpt-6.2-sol': Object.freeze({ level: 'low', fallback: 'minimal' }),
   'grok-4.7': Object.freeze({ level: 'low', fallback: 'minimal' }),
+  'minimax-m3.1-flash': Object.freeze({ level: 'low', fallback: 'minimal' }),
+  'mistral-5-nano': Object.freeze({ level: 'low', fallback: 'minimal' }),
+  'muse-glimmer-1.5': Object.freeze({ level: 'low', fallback: 'minimal' }),
   // Thinking can be turned off: the genuine route and most sellers answer `none` with no reasoning. The fallback is the
   // level that thought less on the genuine route (DeepSeek V4 Pro and MiMo v2.6 Pro think longer at `low`).
   'deepseek-v4-pro': Object.freeze({ level: 'none', fallback: 'minimal' }),
+  'deepseek-v4.1-flash-1214': Object.freeze({ level: 'none', fallback: 'low' }),
   'kimi-k3': Object.freeze({ level: 'none', fallback: 'low' }),
   'kimi-k3.1-pro': Object.freeze({ level: 'none', fallback: 'low' }),
   'mimo-v2.6-pro': Object.freeze({ level: 'none', fallback: 'minimal' }),
   'qwen3.8-27b': Object.freeze({ level: 'none', fallback: 'low' }),
+  'qwen4-35b-a3b': Object.freeze({ level: 'none', fallback: 'low' }),
 })
 
 /** The audited model's entry; undefined for a model the table does not name (a model a config adds). */
