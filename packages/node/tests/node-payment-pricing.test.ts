@@ -1656,7 +1656,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
     await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({ requestId: 'req-codex-cost', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.3-codex-spark' })) }) });
 
     expect(sentFrames.length).toBeGreaterThan(0);
-    expect(recordSpend).toHaveBeenCalledWith('session-1', costUsdc, expect.anything());
+    expect(recordSpend).toHaveBeenCalledWith('session-1', costUsdc, { inputTokens: 30_426, outputTokens: 108 });
     expect(sendNeedAuth).toHaveBeenCalledOnce();
     expect(sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'req-codex-cost', lastRequestCost: costUsdc.toString(), requiredCumulativeAmount: costUsdc.toString(), inputTokens: '30426', cachedInputTokens: '1920', freshInputTokens: '28506', outputTokens: '108' }));
   });
@@ -1790,7 +1790,8 @@ describe('SellerRequestHandler payment pricing selection', () => {
       }),
     });
 
-    expect(recordSpend).toHaveBeenCalledWith('session-1', totalCostUsdc, expect.anything());
+    // Each delivered image counts as OUTPUT_IMAGE_TOKEN_EQUIVALENT output tokens, as the buyer signs it.
+    expect(recordSpend).toHaveBeenCalledWith('session-1', totalCostUsdc, { inputTokens: 1000, outputTokens: 500 + 2 * 1290 });
     expect(sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({
       requestId: 'req-image-hybrid',
       lastRequestCost: totalCostUsdc.toString(),

@@ -1,4 +1,4 @@
-import { type AbstractSigner, keccak256, verifyTypedData } from 'ethers';
+import { AbiCoder, type AbstractSigner, keccak256, verifyTypedData } from 'ethers';
 import type { Identity } from '../p2p/identity.js';
 import type { PaymentMux } from '../p2p/payment-mux.js';
 import type {
@@ -20,7 +20,6 @@ import {
   zeroMetadataForHash,
   ZERO_METADATA_HASHES,
   decodeSpendingAuthMetadata,
-  OUTPUT_IMAGE_TOKEN_EQUIVALENT,
 } from './evm/signatures.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
@@ -178,15 +177,22 @@ interface MeteredTokens {
   output: bigint;
 }
 
-/** The cumulative token and image counts a SpendingAuth's metadata carries, or null when it cannot be read. */
-function signedTokens(metadata: string): { input: bigint; output: bigint; images: bigint } | null {
+/**
+ * The cumulative token counts a SpendingAuth's metadata carries, or null when
+ * it cannot be read. The stats contract reads only the first four words
+ * (version, input, output, requests), so a layout the full decoder refuses is
+ * still read by those.
+ */
+function signedTokens(metadata: string): MeteredTokens | null {
   try {
     const decoded = decodeSpendingAuthMetadata(metadata);
-    return {
-      input: decoded.cumulativeInputTokens,
-      output: decoded.cumulativeOutputTokens,
-      images: decoded.cumulativeOutputImages ?? 0n,
-    };
+    return { input: decoded.cumulativeInputTokens, output: decoded.cumulativeOutputTokens };
+  } catch {
+    // Not a supported layout: read the words the stats contract records.
+  }
+  try {
+    const [, input, output] = AbiCoder.defaultAbiCoder().decode(['uint256', 'uint256', 'uint256', 'uint256'], metadata) as unknown as bigint[];
+    return { input: input!, output: output! };
   } catch {
     return null;
   }
@@ -384,8 +390,9 @@ export class SellerPaymentManager {
   private readonly _meteredTokens = new Map<string, MeteredTokens | null>();
   /**
    * Channels restored from disk. Usage served before the restart that the
-   * buyer had not yet signed is gone, so each is metered from the counts of
-   * the first auth the buyer sends after it.
+   * buyer had not yet signed is gone, so signed counts are not checked until
+   * the first auth accepted after it: its counts, plus the usage served since
+   * the restart, become the channel's metered tokens (see _persistLatestAuth).
    */
   private readonly _restoredUnmetered = new Set<string>();
 
@@ -1363,6 +1370,17 @@ export class SellerPaymentManager {
     session.latestMetadata = auth.metadata;
     session.updatedAt = Date.now();
     this._channelStore.upsertChannel(session);
+    if (this._restoredUnmetered.has(channelId)) {
+      const signed = signedTokens(auth.metadata);
+      if (signed) {
+        const sinceRestart = this._meteredTokensFor(channelId);
+        this._restoredUnmetered.delete(channelId);
+        this._meteredTokens.set(channelId, {
+          input: signed.input + (sinceRestart?.input ?? 0n),
+          output: signed.output + (sinceRestart?.output ?? 0n),
+        });
+      }
+    }
   }
 
   /**
@@ -2235,18 +2253,22 @@ export class SellerPaymentManager {
 
   /**
    * Tokens metered on a channel: from the latest accepted SpendingAuth, or
-   * from zero on a channel reserved with none yet. A channel restored after a
-   * restart (see _restoredUnmetered), with no accepted auth held, or whose
-   * counts cannot be read, is not metered (null).
+   * from zero on a channel reserved with none yet. On a channel restored after
+   * a restart, the usage served since (see _restoredUnmetered). A channel with
+   * no accepted auth held, or whose counts cannot be read, is not metered (null).
    */
   private _meteredTokensFor(channelId: string): MeteredTokens | null {
-    if (this._restoredUnmetered.has(channelId)) return null;
     const known = this._meteredTokens.get(channelId);
     if (known !== undefined) return known;
+    if (this._restoredUnmetered.has(channelId)) {
+      // Usage served since the restart, counted until an auth is accepted.
+      const sinceRestart = { input: 0n, output: 0n };
+      this._meteredTokens.set(channelId, sinceRestart);
+      return sinceRestart;
+    }
     const accepted = this._latestAuth.get(channelId);
     if (!accepted) return null;
-    const signed = accepted.spendingAuthSig ? signedTokens(accepted.metadata) : { input: 0n, output: 0n };
-    const metered = signed ? { input: signed.input, output: signed.output } : null;
+    const metered = accepted.spendingAuthSig ? signedTokens(accepted.metadata) : { input: 0n, output: 0n };
     this._meteredTokens.set(channelId, metered);
     return metered;
   }
@@ -2254,31 +2276,29 @@ export class SellerPaymentManager {
   /**
    * Whether a buyer signed no more tokens than this seller served. The stats
    * contract records the signed counts, so a buyer could otherwise inflate
-   * them at no cost. Buyers count some usage their own way (an image as a
-   * fixed number of output tokens, a byte estimate when an answer carries no
-   * usage), so the signed counts may be up to SIGNED_TOKEN_TOLERANCE times
-   * what was metered, plus each signed image.
+   * them at no cost. Buyers count some usage their own way (a byte estimate
+   * when an answer carries no usage figure), so the signed counts may be up to
+   * SIGNED_TOKEN_TOLERANCE times what was metered. `readSigned` decodes the
+   * auth's counts; a caller checking one auth repeatedly decodes it once.
    */
-  private _signedTokensWithinMetered(channelId: string, metadata: string): boolean {
+  private _signedTokensWithinMetered(channelId: string, readSigned: () => MeteredTokens | null): boolean {
     // A colony pool cannot read its sealed answers: the buyer signs each
     // worker's authenticated counts, which the worker tail already checks.
     if (this._channelWorkers.has(channelId)) return true;
-    const signed = signedTokens(metadata);
-    if (this._restoredUnmetered.delete(channelId)) {
-      this._meteredTokens.set(channelId, signed ? { input: signed.input, output: signed.output } : null);
-      return true;
-    }
+    if (this._restoredUnmetered.has(channelId)) return true;
+    const signed = readSigned();
     const metered = this._meteredTokensFor(channelId);
     if (!signed || !metered) return true;
-    const images = signed.images * OUTPUT_IMAGE_TOKEN_EQUIVALENT;
-    return signed.input <= metered.input * SIGNED_TOKEN_TOLERANCE + images
-      && signed.output <= metered.output * SIGNED_TOKEN_TOLERANCE + images;
+    return signed.input <= metered.input * SIGNED_TOKEN_TOLERANCE
+      && signed.output <= metered.output * SIGNED_TOKEN_TOLERANCE;
   }
 
   /** _signedTokensWithinMetered, once the buyer's requests still being billed are recorded. */
   private async _signedTokensServed(buyerPeerId: string, channelId: string, metadata: string): Promise<boolean> {
+    let signed: MeteredTokens | null | undefined;
+    const readSigned = () => signed === undefined ? (signed = signedTokens(metadata)) : signed;
     const deadline = Date.now() + SIGNED_TOKENS_WAIT_MS;
-    while (!this._signedTokensWithinMetered(channelId, metadata)) {
+    while (!this._signedTokensWithinMetered(channelId, readSigned)) {
       if (!this.hasInFlightRequests(buyerPeerId) || Date.now() >= deadline) return false;
       await new Promise((resolve) => setTimeout(resolve, PENDING_TOP_UP_POLL_MS));
     }
@@ -2910,6 +2930,7 @@ export class SellerPaymentManager {
   /**
    * Record USDC consumption after serving a request.
    */
+  /** `usage`: the token counts the buyer signs for this answer, which later SpendingAuths are checked against. */
   recordSpend(sessionId: string, costUsdc: bigint, usage?: { inputTokens: number; outputTokens: number }): void {
     if (this._connectionsClosed) {
       debugLog(`[SellerPayment] recordSpend skipped after connections closed: channel=${sessionId.slice(0, 18)}... cost=${costUsdc}`);
@@ -4076,7 +4097,7 @@ export class SellerPaymentManager {
     if (keccak256(metadata).toLowerCase() !== metadataHash.toLowerCase()) {
       throw new Error('metadataHash does not match metadata');
     }
-    if (!this._signedTokensWithinMetered(session.sessionId, metadata)) {
+    if (!this._signedTokensWithinMetered(session.sessionId, () => signedTokens(metadata))) {
       throw new Error('signed token counts exceed what was served');
     }
 

@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Signed token counts now match what was paid for and served. A buyer leaves out of its SpendingAuth metadata any token counts the seller's charge does not cover at the service's price, and still pays the charge. A seller refuses a SpendingAuth or close authorization that signs more than twice the tokens it served, plus each signed image. Before, either side could put any token count into the stats a channel records on-chain.
+- Signed token counts now match what was paid for and served. Buyers leave reported token counts out of SpendingAuth metadata when their cost at the service's price exceeds the seller's charge beyond the configured cost tolerance, and still pay the charge. Sellers refuse a SpendingAuth or close authorization whose signed counts exceed twice the token counts they metered, counting each delivered output image and an image prompt's estimated tokens as the buyer does. Before, either side could put any token count into the stats a channel records on-chain.
 
 - A seller no longer opens a free-usage channel on-chain, or records or closes it, while every free request on it failed, so failed free requests cost the seller no gas.
 - `@antseed/provider-core`: stop reading video download streams once all declared `Content-Length` bytes have been forwarded for HTTP-framed responses from `fetchVideoFile` (or when `trustContentLength` is enabled), avoiding trailing EOF `TypeError: terminated` failures on Node 24 while keeping cancellation checks and EOF validation for custom `Response` bodies.

@@ -600,6 +600,37 @@ describe('SellerPaymentManager', () => {
     expect(await manager.handleSpendingAuth(buyerIdentity.peerId, served, mux)).toBe('accepted');
   });
 
+  it('checks the counts the stats contract reads even in metadata the full decoder refuses', async () => {
+    const channelId = makeChannelId(33);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+    // Version 99 has no full layout; the stats contract still reads input and output from words 2 and 3.
+    const metadata = AbiCoder.defaultAbiCoder().encode(['uint256', 'uint256', 'uint256', 'uint256'], [99n, 100n, 500_000_000_000n, 1n]);
+    const metadataHash = keccak256(metadata);
+    const spendingAuthSig = await signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR), {
+      channelId, cumulativeAmount: 1_000n, metadataHash,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, {
+      channelId, cumulativeAmount: '1000', metadataHash, metadata, spendingAuthSig,
+    }, mux)).toBe('rejected');
+  });
+
+  it('gives no token allowance for images the buyer signs but the seller never served', async () => {
+    const channelId = makeChannelId(34);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+    const metadata = encodeMetadata({
+      cumulativeInputTokens: 100n, cumulativeOutputTokens: 1_000_000_000n, cumulativeRequestCount: 1n, cumulativeOutputImages: 1_000_000n,
+    });
+    const metadataHash = keccak256(metadata);
+    const spendingAuthSig = await signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, CONTRACT_ADDR), {
+      channelId, cumulativeAmount: 1_000n, metadataHash,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, {
+      channelId, cumulativeAmount: '1000', metadataHash, metadata, spendingAuthSig,
+    }, mux)).toBe('rejected');
+  });
+
   it('waits for usage still being recorded before judging signed token counts', async () => {
     const channelId = makeChannelId(31);
     await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
@@ -629,13 +660,25 @@ describe('SellerPaymentManager', () => {
     const restarted = new SellerPaymentManager(sellerIdentity, {
       rpcUrl: 'http://127.0.0.1:8545', channelsContractAddress: CONTRACT_ADDR, chainId: CHAIN_ID, dataDir: tempDir,
     }, store);
+    // Served after the restart, before the buyer's next auth arrives.
+    restarted.recordSpend(channelId, 5_000n, { inputTokens: 5_000, outputTokens: 5_000 });
+    // An auth that fails its signature check sets no baseline.
+    const forged = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 10_000n, cumulativeInputTokens: 1_100n, cumulativeOutputTokens: 500_000_000_000n,
+    });
+    expect(await restarted.handleSpendingAuth(buyerIdentity.peerId, { ...forged, spendingAuthSig: signed.spendingAuthSig }, mux)).toBe('rejected');
+
     const catchUp = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
       cumulativeAmount: 10_000n, cumulativeInputTokens: 1_100n, cumulativeOutputTokens: 550n,
     });
     expect(await restarted.handleSpendingAuth(buyerIdentity.peerId, catchUp, mux)).toBe('accepted');
+    const afterRestart = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 15_000n, cumulativeInputTokens: 6_100n, cumulativeOutputTokens: 5_550n,
+    });
+    expect(await restarted.handleSpendingAuth(buyerIdentity.peerId, afterRestart, mux)).toBe('accepted');
 
     const inflated = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
-      cumulativeAmount: 11_000n, cumulativeInputTokens: 1_100n, cumulativeOutputTokens: 500_000_000_000n,
+      cumulativeAmount: 16_000n, cumulativeInputTokens: 6_100n, cumulativeOutputTokens: 500_000_000_000n,
     });
     expect(await restarted.handleSpendingAuth(buyerIdentity.peerId, inflated, mux)).toBe('rejected');
   });

@@ -2254,6 +2254,38 @@ describe('BuyerPaymentManager', () => {
     expect(meta.outputTokens).toBe(0n);
   });
 
+  it('handleNeedAuth prices the input count it signs, not a smaller fresh count', async () => {
+    const sellerPeerId = fakePeerId('seller-needauth-fresh-mismatch');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    manager.trackRequestService('req-fresh-mismatch', 'gpt-5');
+    mux.sentSpendingAuths.length = 0;
+    const spendEvents: Array<Record<string, string>> = [];
+    manager.setSpendListener((event) => spendEvents.push(event as unknown as Record<string, string>));
+
+    // 100 fresh tokens cover the charge, but the signed input total is a billion, cached 900 million.
+    manager.recordDeliveredResponse(sellerPeerId, 'req-fresh-mismatch', { costUsdc: 1000n });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId,
+      requestId: 'req-fresh-mismatch',
+      requiredCumulativeAmount: '1000',
+      currentAcceptedCumulative: '0',
+      deposit: '1000000',
+      lastRequestCost: '1000',
+      inputTokens: '1000000000',
+      cachedInputTokens: '900000000',
+      freshInputTokens: '100',
+      outputTokens: '10',
+    }, mux);
+
+    expect(mux.sentSpendingAuths.length).toBe(1);
+    const meta = decodeMetadataTokens((mux.sentSpendingAuths[0] as Record<string, string>).metadata);
+    expect(meta.inputTokens).toBe(0n);
+    expect(meta.outputTokens).toBe(0n);
+    // The spend event reports what was signed.
+    expect(spendEvents).toHaveLength(1);
+    expect(spendEvents[0]).toMatchObject({ inputTokens: '0', cachedInputTokens: '0', outputTokens: '0' });
+  });
+
   it('signPerRequestAuth signs no reported token counts the seller\'s charge does not cover', async () => {
     const sellerPeerId = fakePeerId('seller-per-request-unpaid-tokens');
     await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
