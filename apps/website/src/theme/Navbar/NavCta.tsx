@@ -2,7 +2,7 @@ import type {JSX} from 'react';
 import clsx from 'clsx';
 import NavLink from './NavLink';
 import {GATEWAY} from '@site/src/lib/gateway';
-import {GET_STARTED} from '@site/src/lib/getStarted';
+import {START_WITH_SKILL} from '@site/src/lib/getStarted';
 import styles from './NavCta.module.css';
 
 /**
@@ -13,7 +13,7 @@ import styles from './NavCta.module.css';
 export function NavSetupLinks(): JSX.Element {
   return (
     <>
-      <NavLink item={GET_STARTED} className={clsx(styles.cta, styles.getStarted)} />
+      <NavLink item={START_WITH_SKILL} className={clsx(styles.cta, styles.getStarted)} />
       <NavLink item={GATEWAY} className={clsx(styles.cta, styles.gateway)} />
     </>
   );

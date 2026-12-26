@@ -1,6 +1,6 @@
 import type {MouseEvent} from 'react';
 import {RELEASES_URL, useLatestDesktopDownload} from '../../lib/useLatestDesktopDownload';
-import {GET_STARTED} from '../../lib/getStarted';
+import {START_WITH_SKILL} from '../../lib/getStarted';
 import {DESKTOP_DOWNLOAD_ATTR, DIRECT_DOWNLOAD_ATTR, useMobileGetStarted, useRoutesToGetStarted} from '../../lib/useMobileGetStarted';
 
 export type Os = 'mac' | 'win' | 'linux';
@@ -37,6 +37,6 @@ export function useDesktopDownload(direct = false): DesktopDownload {
   const os = platform === 'unknown' ? null : platform;
   const detected = os ? `${os}-${arch}` : null;
   // a link that leads to /get-started goes there whichever way it is opened (a modified or middle click), not to an installer
-  if (routesToGetStarted) return {href: GET_STARTED.href, os: null, detected, routesToGetStarted, data};
+  if (routesToGetStarted) return {href: START_WITH_SKILL.href, os: null, detected, routesToGetStarted, data};
   return {href, os, detected, routesToGetStarted, onClick, data};
 }

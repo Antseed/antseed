@@ -1,7 +1,7 @@
 import type {CSSProperties, JSX, Ref} from 'react';
 import clsx from 'clsx';
 import {Button} from '@site/src/components/Button';
-import {GET_STARTED} from '@site/src/lib/getStarted';
+import {START_WITH_SKILL} from '@site/src/lib/getStarted';
 import NavLink from './NavLink';
 import {GATEWAY} from '@site/src/lib/gateway';
 import {MENU_TAIL, NETWORK, PROVIDERS, PROVIDERS_PAGE} from './links';
@@ -51,7 +51,7 @@ export function PhoneMenuLinks({onNavigate, className}: {onNavigate: () => void;
         <NavLink key={item.href} item={item} arrow {...row(2 + PROVIDERS.length + i)} />
       ))}
       <div className={styles.actions}>
-        <Button href={GET_STARTED.href} size="large" onClick={onNavigate}>{GET_STARTED.label}</Button>
+        <Button href={START_WITH_SKILL.href} size="large" onClick={onNavigate}>{START_WITH_SKILL.label}</Button>
         <Button href={GATEWAY.href} variant="ghost" size="large" onClick={onNavigate}>{GATEWAY.label}</Button>
       </div>
     </div>

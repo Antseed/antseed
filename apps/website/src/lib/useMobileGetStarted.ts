@@ -1,6 +1,6 @@
 import {useEffect, useState} from 'react';
 import {useHistory} from '@docusaurus/router';
-import {GET_STARTED} from './getStarted';
+import {START_WITH_SKILL} from './getStarted';
 import {observeMediaQuery} from './useMediaQuery';
 import {isMobileDevice, observeDevice} from './mobileDevice';
 
@@ -40,7 +40,7 @@ export function useMobileGetStarted(direct = false): (e: {preventDefault: () => 
   return (e) => {
     if (shouldRouteToGetStarted(direct)) {
       e.preventDefault();
-      history.push(GET_STARTED.href);
+      history.push(START_WITH_SKILL.href);
     }
   };
 }
