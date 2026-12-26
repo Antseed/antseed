@@ -1,5 +1,6 @@
 /** Test-only: a request and a response to hand the buyer proxy's handler, without a socket. */
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from 'node:http'
+import { connect } from 'node:net'
 import { Readable } from 'node:stream'
 import type { AntseedNode } from '@antseed/node'
 import type { BuyerProxy } from './buyer-proxy.js'
@@ -11,10 +12,10 @@ import type { BuyerProxy } from './buyer-proxy.js'
 export function streamingSellerStub(
   chunks: string[],
   headers: Record<string, string> = { 'content-type': 'text/event-stream' },
-  options?: { failAfterChunks?: (requestId: string) => Promise<never> | never },
+  options?: { statusCode?: number; failAfterChunks?: (requestId: string) => Promise<never> | never },
 ): AntseedNode['sendRequestStream'] {
   return async (_peer, sent, callbacks) => {
-    const start = { requestId: sent.requestId, statusCode: 200, headers, body: new Uint8Array() }
+    const start = { requestId: sent.requestId, statusCode: options?.statusCode ?? 200, headers, body: new Uint8Array() }
     callbacks.onResponseStart?.(start, { streaming: true })
     for (const [index, part] of chunks.entries()) {
       const done = !options?.failAfterChunks && index === chunks.length - 1
@@ -243,4 +244,26 @@ export function postStreamingChat(
       timeoutMs,
     },
   )
+}
+
+/** What an HTTP/1.0 client gets: it takes a closed connection for the end of the answer, unless the connection is reset. */
+export function postOverHttp10(
+  port: number,
+  { headers = {}, onData }: { headers?: Record<string, string>; onData?: () => void } = {},
+): Promise<{ text: string; reset: boolean }> {
+  const body = JSON.stringify({ model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+  const head = Object.entries({ 'content-type': 'application/json', 'content-length': String(body.length), ...headers })
+    .map(([name, value]) => `${name}: ${value}\r\n`).join('')
+  return new Promise((resolve) => {
+    let text = ''
+    let reset = false
+    const socket = connect(port, '127.0.0.1', () => socket.write(`POST /v1/chat/completions HTTP/1.0\r\n${head}\r\n${body}`))
+    socket.setTimeout(DEFAULT_STREAMING_HTTP_TIMEOUT_MS, () => socket.destroy())
+    socket.on('data', (chunk) => {
+      text += chunk.toString('utf8')
+      if (text.includes('partial')) onData?.()
+    })
+    socket.on('error', (error: NodeJS.ErrnoException) => { reset = error.code === 'ECONNRESET' })
+    socket.on('close', () => resolve({ text, reset }))
+  })
 }

@@ -42,7 +42,7 @@ import {
 import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
 import { GATEWAY_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
-import { observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
+import { abortResponse, observeResponseInterruption, readStreamErrorTrailer } from '../http/stream-interruption.js'
 import { streamFingerprint, type ResumableStream, type StreamResumeStore } from './stream-resume.js'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 
@@ -1102,7 +1102,7 @@ export class GatewayServer {
               }
             } else if (!res.destroyed && !res.writableEnded) {
               upstreamRes.unpipe(res)
-              res.destroy()
+              abortResponse(res)
             }
           }
           onUpstreamResponseError = abortUpstreamStream
@@ -1244,7 +1244,7 @@ export class GatewayServer {
           if (!res.headersSent) {
             sendError(res, 502, 'api_error', 'buyer_unavailable', 'Antseed buyer proxy is unavailable')
           } else {
-            res.destroy()
+            abortResponse(res)
           }
         })
         upstream.end(body)
