@@ -54,9 +54,11 @@ export interface BalanceFacts {
  * What the workspace can still spend: its credits plus the USDC in its wallet,
  * which the buyer moves into the credits as they free up (deposits are capped
  * at the buyer's credit limit, so a large top-up waits in the wallet).
+ * Null while the wallet is unread: it may hold any amount.
  */
-export function fundsUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc'>): number {
-  return Math.max(0, facts.availableUsdc) + Math.max(0, facts.walletUsdc ?? 0)
+export function fundsUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc'>): number | null {
+  if (facts.walletUsdc === null) return null
+  return Math.max(0, facts.availableUsdc) + Math.max(0, facts.walletUsdc)
 }
 
 /**
@@ -65,14 +67,16 @@ export function fundsUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsd
  */
 export function suggestedTopup(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc' | 'thresholdUsdc' | 'topupTargetUsdc'>): number | null {
   const goal = facts.topupTargetUsdc ?? facts.thresholdUsdc
-  if (goal === null || facts.walletUsdc === null) return null
-  return Math.max(0, goal - fundsUsdc(facts))
+  const funds = fundsUsdc(facts)
+  if (goal === null || funds === null) return null
+  return Math.max(0, goal - funds)
 }
 
 /** "$X" or, with USDC still in the wallet, "$X ($C in credits, $W in the wallet)"; only the credits while the wallet is unread. */
 function fundsPhrase(facts: BalanceFacts): string {
-  if (facts.walletUsdc === null) return `${formatUsdc(Math.max(0, facts.availableUsdc))} in credits`
-  const total = formatUsdc(fundsUsdc(facts))
+  const funds = fundsUsdc(facts)
+  if (funds === null) return `${formatUsdc(Math.max(0, facts.availableUsdc))} in credits`
+  const total = formatUsdc(funds)
   if (!facts.walletUsdc || facts.walletUsdc <= 0) return total
   return `${total} (${formatUsdc(Math.max(0, facts.availableUsdc))} in credits, ${formatUsdc(facts.walletUsdc)} in the wallet)`
 }
@@ -80,7 +84,7 @@ function fundsPhrase(facts: BalanceFacts): string {
 function balanceData(facts: BalanceFacts): Record<string, unknown> {
   return {
     wallet_address: facts.walletAddress,
-    funds_usd: facts.walletUsdc === null ? null : usd(fundsUsdc(facts)),
+    funds_usd: usd(fundsUsdc(facts)),
     available_usd: usd(facts.availableUsdc),
     wallet_usd: usd(facts.walletUsdc),
     threshold_usd: usd(facts.thresholdUsdc),

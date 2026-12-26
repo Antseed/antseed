@@ -201,6 +201,81 @@ test('out of credits with the balance unread suggests no top-up', async () => {
   assert.doesNotMatch(empty.message, /Top up \$/)
 })
 
+test('out of credits with the wallet unread sends the top-up once when a check reads it, repeats off', async () => {
+  destination(['balance'])
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: 5000 * USD, limitWarnPercent: null, repeatMinutes: null })
+  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  balance = { available: '0.010000', wallet: null, stale: false }
+  alerts.outOfCredits(key)
+  await settle()
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['balance.empty'], 'still unread: nothing to add')
+  assert.equal(sent[0]!.event.data['suggested_topup_usd'], null)
+
+  // The amount is still owed after a gateway restart.
+  await alerts.stop()
+  alerts = makeAlerts()
+  balance = { available: '0.010000', wallet: '0.000000', stale: false }
+  await alerts.tick()
+  await alerts.tick()
+  alerts.outOfCredits(key)
+  await settle()
+  assert.deepEqual(types(), ['balance.empty', 'balance.empty'], 'one follow-up')
+  assert.equal(sent[1]!.event.data['suggested_topup_usd'], '4999.990000')
+  assert.notEqual(sent[1]!.event.id, sent[0]!.event.id, 'a receiver that drops duplicates still takes it')
+})
+
+test('out of credits with the wallet unread sends no follow-up when the wallet holds enough, or once it is over', async () => {
+  destination(['balance'])
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
+  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  balance = { available: '0.010000', wallet: null, stale: false }
+  alerts.outOfCredits(key)
+  await settle()
+  balance = { available: '0.010000', wallet: '4400.000000', stale: false }
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['balance.empty'], 'no top-up is needed')
+
+  balance = { available: '500.000000', wallet: '3900.000000', stale: false }
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['balance.empty', 'balance.ok'])
+  assert.deepEqual(store.listAlertIncidents(workspaceId()), [])
+
+  // The next one opens with the wallet read, so its first alert has the amount and nothing is owed.
+  balance = { available: '0.010000', wallet: '0.000000', stale: false }
+  alerts.outOfCredits(key)
+  await settle()
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['balance.empty', 'balance.ok', 'balance.empty'])
+  assert.equal(sent[2]!.event.data['suggested_topup_usd'], '99.990000')
+})
+
+test('with repeats on, the top-up is still sent as soon as the wallet is read, and the repeats count from it', async () => {
+  destination(['balance'])
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
+  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  balance = { available: '0.010000', wallet: null, stale: false }
+  alerts.outOfCredits(key)
+  await settle()
+  now += 10 * 60_000
+  balance = { available: '0.010000', wallet: '0.000000', stale: false }
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(sent.map((entry) => entry.event.data['suggested_topup_usd']), [null, '99.990000'])
+  now += 29 * 60_000
+  await alerts.tick()
+  await settle()
+  assert.equal(sent.length, 2)
+  now += 60_000
+  await alerts.tick()
+  await settle()
+  assert.equal(sent.length, 3)
+})
+
 test('a stale or unread balance changes nothing', async () => {
   destination()
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })

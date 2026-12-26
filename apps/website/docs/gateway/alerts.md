@@ -24,7 +24,7 @@ Each alert goes out once when its condition starts. Credits and spend tracking a
 ## Thresholds
 
 - **Low credits below (USD)**: the funds that trigger a low-credits alert, counting the credits and the USDC still in the workspace wallet. Credits are capped at the wallet's credit limit, so a larger top-up waits in the wallet and is swept in as credits are spent; the alert counts it. Leave it empty to turn the alert off.
-- **Top up to (USD)**: the funds (credits plus wallet) you want after a top-up. Alerts include the difference as `suggested_topup_usd`, so a webhook knows how much to send. When the wallet's USDC cannot be read, a low-credits alert waits for the next check that reads it. An out-of-credits alert is still sent at once, with `funds_usd`, `wallet_usd` and `suggested_topup_usd` set to `null`, because the wallet may already hold the difference. A repeat of that alert carries the amount once the wallet is read, so set **Repeat an open alert** if a script tops up for you.
+- **Top up to (USD)**: the funds (credits plus wallet) you want after a top-up. Alerts include the difference as `suggested_topup_usd`, so a webhook knows how much to send. When the wallet's USDC cannot be read, a low-credits alert waits for the next check that reads it. An out-of-credits alert is still sent at once, with `funds_usd`, `wallet_usd` and `suggested_topup_usd` set to `null`, because the wallet may already hold the difference. If the workspace is still out of credits and needs a top-up when the wallet is read, the alert goes out once more with the amount, even with **Repeat an open alert** off.
 - **Warn at % of a spend limit**: for example `80`. Leave it empty to get alerts only when a limit is reached.
 
 ## Destinations
