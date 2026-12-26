@@ -303,7 +303,7 @@ On the gateway host, `--topup-min-usd` (default 2) and `--topup-max-usd` (defaul
 |---|---|---|
 | `200` | The payment is on-chain. The `PAYMENT-RESPONSE` header and `transaction` name the transaction that moved the USDC. | Wait for the credits (below). |
 | `202` with `"status": "pending"` | The payment was handed to the network and has not landed yet (after about 45 seconds). | Wait the `Retry-After` seconds, then send the **same** `PAYMENT-SIGNATURE` again. |
-| `402` | The payment was refused or did not land. `error` says why; nothing was charged. | Fix what it says, or sign a new payment. |
+| `402` | The payment was refused or did not land. `error` says why, and the table below says whether anything was charged. | Fix what it says. Sign a new payment only when the table says nothing was charged. |
 
 Sending the same payment again is always safe: it is charged at most once, counted once in `topped_up_usd`, and always credits the key it was first sent for. The gateway also records a payment that lands after it answered `202`, even if nobody asks again.
 
@@ -319,8 +319,9 @@ Sending the same payment again is always safe: it is charged at most once, count
 | `402 amount_below_minimum` | The amount does not cover the deposit minimum and the 0.05 USDC network fee. The message says the minimum. | No |
 | `402 invalid_exact_evm_payload_authorization_valid_before` | The payment expires too soon, or too late. A new payment must stay valid for at least 60 seconds after it reaches the gateway, and at most 6 minutes. x402 clients sign for 5. | No |
 | `402 settlement_unavailable` | No seller that settles top-ups is reachable right now. | No; try again later |
-| `402 payment_already_used` | This payment was already used another way, or cancelled. | Not by this gateway |
+| `402 payment_already_used` | This payment was already used: by another transfer, by a gateway that settled it before, or it was cancelled. This gateway did not credit it. | Check where the payment went before you sign another |
 | `402 settlement_failed` | The payment expired before it landed. | No |
+| `402 unexpected_settle_error` | The facilitator failed while it settled the payment (with a facilitator only). The payment may still land. | Maybe: check on-chain whether the payment's authorization was used before you sign another |
 
 The credit limit is checked against the credits, the USDC already waiting in the wallet, and the top-ups still on their way, so two top-ups at once cannot both take the same room.
 

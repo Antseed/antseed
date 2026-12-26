@@ -9,7 +9,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Signed token counts now match what was paid for and served. Buyers leave reported token counts out of SpendingAuth metadata when their cost at the service's price exceeds the seller's charge beyond the configured cost tolerance, and still pay the charge. Sellers refuse a SpendingAuth or close authorization whose signed counts exceed twice the token counts they metered, counting each delivered output image and an image prompt's estimated tokens as the buyer does. Before, either side could put any token count into the stats a channel records on-chain.
-
+- Fixed links to the protocol docs that pointed to a page that had moved.
 - A seller no longer opens a free-usage channel on-chain, or records or closes it, while every free request on it failed, so failed free requests cost the seller no gas.
 - `@antseed/provider-core`: stop reading video download streams once all declared `Content-Length` bytes have been forwarded for HTTP-framed responses from `fetchVideoFile` (or when `trustContentLength` is enabled), avoiding trailing EOF `TypeError: terminated` failures on Node 24 while keeping cancellation checks and EOF validation for custom `Response` bodies.
 
@@ -53,6 +53,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- x402 top-ups: a payment sent again with a malformed signature is refused as invalid instead of failing with a server error; payments already handed to the network are still settled after the gateway restarts with a facilitator or with top-ups off, and only from the chain they were made on, and one of them sent again through another key after a switch to a facilitator is still booked to its first key; two payers who choose the same nonce are both credited when a facilitator settles them; top-ups are admitted one at a time, so none can use credit room another still needs; a seller keeps its sweep slots while transfers wait to mine, and no longer announces the transfer capability twice when its config spells it differently. The docs say which refusals may still have moved the payment.
 - `antseed buyer deposit` prints its QR code as plain Unicode blocks, without terminal color codes, when its output is not a terminal, so an agent can paste it into a chat and a phone wallet still scans it.
 - The setup skill's network summary (Step 5) read the model list wrongly and failed, and its free-model check skipped free sellers that have no trust score yet.
 

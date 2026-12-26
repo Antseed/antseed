@@ -298,6 +298,12 @@ describe('AntseedNode transfer dispatch', () => {
     expect(withOptionalPeerCapabilities(builtinPeerCapabilities(false), false)).not.toContain(CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1);
   });
 
+  it('does not add the transfer capability again when the configured list spells it differently', () => {
+    const configured = [...builtinPeerCapabilities(true), ` ${CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1.toUpperCase()} `];
+    const announced = withOptionalPeerCapabilities([...configured], true);
+    expect(announced).toEqual(configured);
+  });
+
   it('offers a transfer only to peers that relay transfers', async () => {
     const sweepsOnly = toPeerId('a'.repeat(40));
     const transfers = toPeerId('c'.repeat(40));
