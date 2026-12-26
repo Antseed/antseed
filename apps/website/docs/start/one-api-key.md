@@ -1,28 +1,28 @@
 ---
 title: One OpenAI-compatible API key for every model
 slug: /one-api-key
-description: Get one OpenAI-compatible API key that works with many models, Claude, GPT, Gemini and open models alike, through your own Antseed gateway. Install, create the key and call it in a few minutes.
+description: Get one OpenAI-compatible API key that works with many models, Claude, GPT, Gemini and open models alike, through your own Antseed gateway. Your coding agent sets it up from one line.
 ---
 
 # One OpenAI-compatible API key for every model
 
-An Antseed gateway gives you one OpenAI-compatible API key that reaches the models the Antseed network offers from many providers. You install it with one command, create a key, and point any OpenAI or Anthropic SDK at its base URL.
+An Antseed gateway gives you one OpenAI-compatible API key that reaches the models the Antseed network offers from many providers. Your coding agent sets it up from one line, and you point any OpenAI or Anthropic SDK at its base URL.
 
-It takes about five minutes. You need macOS or Linux (including WSL), or a Linux server with systemd, and Node.js 20 or later.
+It takes a few minutes.
 
-## 1. Install and start the gateway
+## 1. Give your agent the setup skill
 
-```bash
-curl -fsSL https://antseed.com/install.sh | bash
+Paste this into your coding agent (Claude Code, Codex, Cursor and the like):
+
+```text
+Set up Antseed for me: https://antseed.com/skill.md
 ```
 
-This installs the Antseed CLI, starts the gateway in the background, and prints the base URL `http://localhost:8379/v1`, your first API key (labelled `admin`) and a one-time link to claim the console. Save the key, since it is shown only once. To run it on a server over HTTPS instead, see [Quickstart](/docs/quickstart#on-a-server).
+The agent installs the gateway on your machine, tries a free model if one is available, and creates your first API key. The gateway serves its API at `http://localhost:8379/v1`.
 
-If you prefer an AI agent to do the setup for you, give it the skill at [antseed.com/skill.md](https://antseed.com/skill.md).
+## 2. Add more API keys
 
-## 2. Create an API key
-
-In the console, open **Keys** and click **Create key**. On the gateway machine you can do the same without a browser:
+The agent made your first key. For more, open **Keys** in the console and click **Create key**, or on the gateway machine:
 
 ```bash
 antseed gateway key create --label "my-agent" --json | jq -r .apiKey
