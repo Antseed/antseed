@@ -13,6 +13,7 @@
 
 import {DOWNLOAD_BASE_URL, RELEASES_URL} from './useLatestDesktopDownload';
 import {GET_STARTED} from './getStarted';
+import {isSkillCopy} from './skillCopy';
 
 type DataLayerEvent = Record<string, unknown> & {event: string};
 
@@ -27,6 +28,11 @@ export function track(event: string, params: Record<string, unknown> = {}): void
   if (typeof window === 'undefined') return;
   window.dataLayer = window.dataLayer || [];
   window.dataLayer.push({event, ...params});
+}
+
+/** Counts a finished copy of `text` as `copy_prompt` when it hands an agent the setup skill (isSkillCopy). */
+export function trackSkillCopy(text: string): void {
+  if (isSkillCopy(text)) track('copy_prompt', {page_path: window.location.pathname});
 }
 
 /**
