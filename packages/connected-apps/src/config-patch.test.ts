@@ -169,6 +169,63 @@ test('applyConfigPatch rejects routes without a routable peer ID', async () => {
   });
 });
 
+// Each starts with what a byte order mark gets in the way of: the opening
+// brace, a table header, a key the patch replaces.
+const BOM_CONFIGS: Array<{ tool: string; makePatch: (configPath: string) => ConfigPatchDef; config: string }> = [
+  { tool: 'opencode', makePatch, config: '{ "theme": "dark" } // mine\n' },
+  { tool: 'claude-code', makePatch: makeClaudeCodePatch, config: '{ "model": "opus" }\n' },
+  { tool: 'codex', makePatch: makeCodexPatch, config: '[tui]\nnotifications = true\n' },
+  { tool: 'goose', makePatch: makeGoosePatch, config: 'GOOSE_PROVIDER: anthropic\nGOOSE_MODEL: claude-sonnet-5\n' },
+];
+const BOM_TARGETS: Array<{ name: string; target: ConfigPatchTarget | number }> = [
+  { name: 'buyer proxy', target: 8377 },
+  { name: 'gateway', target: { origin: 'http://localhost:8379', apiKey: 'test-key', models: [{ id: 'model-a' }] } },
+];
+
+for (const { tool, makePatch: patchFor, config } of BOM_CONFIGS) {
+  for (const { name, target } of BOM_TARGETS) {
+    test(`a byte order mark before a config changes nothing for connect and disconnect (${tool}, ${name})`, async () => {
+      const connectAndDisconnect = async (mark: string) => {
+        const seen: string[] = [];
+        await withTempConfig(async (_dir, configPath) => {
+          const patch = patchFor(configPath);
+          await writeFile(configPath, `${mark}${config}`, 'utf8');
+          writeConfigPatch(patch, target);
+          const connected = await readFile(configPath, 'utf8');
+          // As if an editor that adds the mark saved it while connected.
+          await writeFile(configPath, `${mark}${connected}`, 'utf8');
+          assert.equal(isConfigPatchConnected(patch), true);
+          assert.equal(removeConfigPatch(patch), true);
+          seen.push(connected, await readFile(configPath, 'utf8'));
+          assert.equal(await readFile(`${configPath}.antseed.bak`, 'utf8'), `${mark}${config}`);
+        });
+        return seen;
+      };
+
+      assert.deepEqual(await connectAndDisconnect('\uFEFF'), await connectAndDisconnect(''));
+    });
+  }
+}
+
+for (const { name, target } of BOM_TARGETS) {
+  test(`goose disconnects from a config whose first key an earlier version missed behind a byte order mark (${name})`, async () => {
+    await withTempConfig(async (_dir, configPath) => {
+      const patch = makeGoosePatch(configPath);
+      // That version patched the rest of the file as if the first line had no key.
+      await writeFile(configPath, 'GOOSE_MODEL: claude-sonnet-5\n', 'utf8');
+      writeConfigPatch(patch, target);
+      const patched = await readFile(configPath, 'utf8');
+      await writeFile(configPath, `\uFEFFGOOSE_PROVIDER: anthropic\n${patched}`, 'utf8');
+
+      assert.equal(isConfigPatchConnected(patch), true);
+      // A refresh must not take our own model for the user's.
+      writeConfigPatch(patch, target);
+      assert.equal(removeConfigPatch(patch), true);
+      assert.equal(await readFile(configPath, 'utf8'), '\uFEFFGOOSE_PROVIDER: anthropic\n\nGOOSE_MODEL: "claude-sonnet-5"\n');
+    });
+  });
+}
+
 test('applyConfigPatch leaves malformed existing configs unchanged', async () => {
   await withTempConfig(async (_dir, configPath) => {
     const original = '{ "provider": { "broken": } }\n';
