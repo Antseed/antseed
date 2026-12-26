@@ -95,7 +95,8 @@ async function assertFreed(run) {
   return manifest;
 }
 
-describe('a start that cannot finish fails by itself', () => {
+// Each case starts its own supervisor on its own home and stand-ins, so they run side by side.
+describe('a start that cannot finish fails by itself', { concurrency: true }, () => {
   it('a deploy whose transactions Anvil never mines ends the start with the reason, and the slot is free again', async () => {
     const run = await startSupervisor({ forge: 'park' });
     assert.equal(await run.exit(60_000), 1, run.log());
@@ -139,6 +140,20 @@ describe('a start that cannot finish fails by itself', () => {
     assert.equal(manifest.reason, 'starter-died');
   });
 
+  it('SIGTERM during the start ends it the same way: forge and Anvil stopped, slot free', async () => {
+    const run = await startSupervisor({ forge: 'hang-build' });
+    await run.forgeStarted();
+    run.child.kill('SIGTERM');
+    assert.equal(await run.exit(60_000), 1, run.log());
+    assert.equal(run.foundry.started('solc').length, 1, 'forge build ran a solc for the shutdown to stop');
+    const manifest = await assertFreed(run);
+    assert.match(manifest.startError, /The start was stopped by SIGTERM \(it was deploying the contracts: forge build\)/);
+  });
+});
+
+// On its own, after the cases above: its Anvil binds its port only after 30 s, so a case running beside it could take that
+// port, and its answers would pass for this Anvil's.
+describe('a start that is still waiting for Anvil', () => {
   it('an abort while the start waits for Anvil ends that wait at once and stops the Anvil it was waiting for', async () => {
     const gone = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
     await once(gone, 'exit');
@@ -155,16 +170,6 @@ describe('a start that cannot finish fails by itself', () => {
     assert.match(manifest.startError, /is gone, so the start was stopped \(it was starting Anvil\)/);
     assert.equal((await inspectLock(run.paths.lock)).state, 'free');
     assert.equal(manifest.starting, false);
-  });
-
-  it('SIGTERM during the start ends it the same way: forge and Anvil stopped, slot free', async () => {
-    const run = await startSupervisor({ forge: 'hang-build' });
-    await run.forgeStarted();
-    run.child.kill('SIGTERM');
-    assert.equal(await run.exit(60_000), 1, run.log());
-    assert.equal(run.foundry.started('solc').length, 1, 'forge build ran a solc for the shutdown to stop');
-    const manifest = await assertFreed(run);
-    assert.match(manifest.startError, /The start was stopped by SIGTERM \(it was deploying the contracts: forge build\)/);
   });
 });
 
