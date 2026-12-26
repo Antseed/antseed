@@ -185,7 +185,7 @@ function collectCopyPieces(tokens: MarkdownToken[] | undefined): CopyPiece[] {
       return [{ source: fence, shown: false }, { source: code.join('\n'), shown: true }];
     }
     const children = [token.tokens, token.items, token.header, ...(token.rows ?? [])].filter((list) => list?.length);
-    if (children.length === 0) return [{ source: raw || normalizeText(token.text), shown: token.type !== 'link' }];
+    if (children.length === 0) return [{ source: raw || normalizeText(token.text), shown: token.type !== 'link' && token.type !== 'blockquote' }];
     const pieces = children.flatMap(collectCopyPieces);
     if (token.type !== 'link') return pieces;
     const label = normalizeText(token.text);
@@ -247,7 +247,7 @@ function renderInlineToken(token: MarkdownToken, key: string, highlightQuery?: s
           <code className="chat-inline-code">
             {splitSafeHighlightedText(codeText, highlightQuery, key, activeHighlight)}
           </code>
-          <CopyButton getText={(revealed) => withHiddenAddresses(codeText, revealed)} className="chat-inline-code-copy-btn" size={12} stopClickPropagation />
+          <CopyButton text={codeText} className="chat-inline-code-copy-btn" size={12} stopClickPropagation />
         </span>
       );
     }
@@ -325,16 +325,18 @@ function renderListItemContent(token: MarkdownToken, key: string, highlightQuery
   return splitSafeHighlightedText(normalizeText(token.text ?? token.raw), highlightQuery, key, activeHighlight);
 }
 
-function CopyButton({ getText, className, size = 14, stopClickPropagation = false }: {
-  getText: (revealed: RevealedAddresses) => string;
+type CopyButtonProps = {
   className: string;
   size?: number;
   stopClickPropagation?: boolean;
-}) {
+} & ({ text: string; getText?: never } | { text?: never; getText: (revealed: RevealedAddresses) => string });
+
+/** Copies `text` as the screen shows it, or what `getText` returns. */
+function CopyButton({ text, getText, className, size = 14, stopClickPropagation = false }: CopyButtonProps) {
   const revealed = useRevealedAddresses();
   return (
     <ChatCopyButton
-      getText={() => getText(revealed)}
+      getText={() => (getText ? getText(revealed) : withHiddenAddresses(text, revealed))}
       className={className}
       copiedClassName={`${className}-copied`}
       iconSize={size}
@@ -350,7 +352,7 @@ function CodeBlock({ code, lang, highlightQuery, activeHighlight }: { code: stri
     <div className="chat-code-container">
       <div className="chat-code-header">
         <span className="code-lang">{langLabel}</span>
-        <CopyButton getText={(revealed) => withHiddenAddresses(code, revealed)} className="chat-code-copy-btn" />
+        <CopyButton text={code} className="chat-code-copy-btn" />
       </div>
       <pre>
         <code>{splitSafeHighlightedText(code, highlightQuery, 'code', activeHighlight)}</code>
@@ -384,9 +386,12 @@ function renderBlockToken(token: MarkdownToken, key: string, highlightQuery?: st
       return <CodeBlock key={key} code={normalizeText(token.text)} lang={token.lang} highlightQuery={highlightQuery} activeHighlight={activeHighlight} />;
     case 'blockquote': {
       // Hidden part by part: joining the parts can run an address into the word before it.
-      const getQuoteText = (revealed: RevealedAddresses) => flattenPlainText(token.tokens, (part) => (
-        withHiddenAddresses(normalizeText(part.text ?? part.raw), revealed, part.items || part.rows ? collectCopyPieces([part]) : undefined)
-      ));
+      const getQuoteText = (revealed: RevealedAddresses) => {
+        const inReply = revealed.inReply();
+        return flattenPlainText(token.tokens, (part) => (
+          withHiddenAddresses(normalizeText(part.text ?? part.raw), revealed, part.items || part.rows || part.type === 'blockquote' ? collectCopyPieces([part]) : undefined, inReply)
+        ));
+      };
       return (
         <div key={key} className="chat-blockquote-container">
           <div className="chat-blockquote-header">

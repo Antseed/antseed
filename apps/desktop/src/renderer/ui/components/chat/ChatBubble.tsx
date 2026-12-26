@@ -4,7 +4,7 @@ import { HugeiconsIcon } from '@hugeicons/react';
 import { BrowserIcon } from '@hugeicons/core-free-icons';
 import type { ReactNode } from 'react';
 import { MarkdownContent, collectMarkdownCopyPieces } from './chat-utils.js';
-import { RevealedAddressesContext, createRevealedAddresses, useRevealedAddresses, withHiddenAddresses } from './revealed-addresses';
+import { RevealedAddressesContext, addressesIn, createRevealedAddresses, useRevealedAddresses, withHiddenAddresses } from './revealed-addresses';
 import type { CopyPiece } from './revealed-addresses';
 import styles from './ChatBubble.module.scss';
 import { AttachmentViewer, type ViewerAttachment } from './AttachmentViewer';
@@ -589,16 +589,20 @@ function isRenderableThinkingBlock(block: ContentBlock): boolean {
   return Boolean(block.streaming) || String(block.thinking || '').trim().length > 0;
 }
 
+function mergeThinkingText(blocks: ContentBlock[]): string {
+  return blocks
+    .map((block) => String(block.thinking || '').trim())
+    .filter(Boolean)
+    .join('\n\n');
+}
+
 function mergeThinkingBlocks(blocks: ContentBlock[], fallbackIndex = 0): ContentBlock {
   const first = blocks[0] ?? { type: 'thinking' };
   return {
     ...first,
     type: 'thinking',
     renderKey: String(first.renderKey || first.id || first.tool_use_id || `thinking-group-${fallbackIndex}`),
-    thinking: blocks
-      .map((block) => String(block.thinking || '').trim())
-      .filter(Boolean)
-      .join('\n\n'),
+    thinking: mergeThinkingText(blocks),
     streaming: blocks.some((block) => block.streaming),
   };
 }
@@ -936,7 +940,7 @@ function extractCopyContent(content: unknown, quietWork: boolean): { raw: string
   let thinking: ContentBlock[] = [];
   const flushThinking = (): void => {
     if (thinking.length > 0) {
-      const merged = collectMarkdownCopyPieces(String(mergeThinkingBlocks(thinking).thinking));
+      const merged = collectMarkdownCopyPieces(mergeThinkingText(thinking));
       pieces.push(...(quietWork ? merged.map((piece) => ({ ...piece, shown: false })) : merged));
     }
     thinking = [];
@@ -1008,7 +1012,14 @@ type ChatBubbleProps = {
 
 export function ChatBubble({ message, streaming = false, onOpenPreview, conversationId, searchQuery, searchActive, quietWork = false }: ChatBubbleProps) {
   const metaParts = useMemo(() => buildChatMetaParts(message), [message]);
-  const [revealedAddresses] = useState(createRevealedAddresses);
+  const [revealed] = useState(createRevealedAddresses);
+  const revealedAddresses = useMemo(() => ({
+    ...revealed,
+    inReply: () => {
+      const { raw, pieces } = extractCopyContent(message.content, quietWork);
+      return addressesIn([{ source: raw, shown: true }, ...pieces]);
+    },
+  }), [revealed, message.content, quietWork]);
   const hasStreamingBlocks = useMemo(
     () =>
       Array.isArray(message.content) &&

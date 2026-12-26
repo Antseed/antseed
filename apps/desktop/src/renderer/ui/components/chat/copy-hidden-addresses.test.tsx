@@ -109,6 +109,64 @@ test('Copy response hides an address in one place when the same text is shown in
   }
 });
 
+test('Copy response does not swap an address the screen shows for one in markdown it drops', () => {
+  const wallet = `wallet_${FIRST}`;
+  const masked = `wallet_${HIDDEN}`;
+  const definition = '[r]: https://x.example/';
+  for (const [reply, copied] of [
+    // The screen shows the first definition of a link as text, and drops the next one with the same name.
+    [`${definition}${wallet}\n\n${wallet}\n\n${FIRST}`, `${definition}${wallet}\n\n${wallet}\n\n${HIDDEN}`],
+    [`${definition}\n${definition}${wallet}\n\n${wallet}\n\n${FIRST}`, `${definition}\n${definition}${masked}\n\n${masked}\n\n${HIDDEN}`],
+    [`${definition}\n\n> ${definition}${wallet}\n\n${wallet}\n\n${FIRST}`, `${definition}\n\n> ${definition}${masked}\n\n${wallet}\n\n${HIDDEN}`],
+    // The screen shows the dropped address nowhere.
+    [`${definition}\n\n> ${definition}${wallet}\n\n${FIRST}`, `${definition}\n\n> ${definition}${masked}\n\n${HIDDEN}`],
+    // It also drops a cell its table has no column for.
+    [`| a |\n| - |\n| b | ${wallet} |\n| ${wallet} |\n\n${FIRST}`, `| a |\n| - |\n| b | ${masked} |\n| ${masked} |\n\n${HIDDEN}`],
+  ] as const) {
+    created.length = 0;
+    show(reply);
+    copyResponse();
+    assert.equal(clipboard, copied);
+  }
+});
+
+test('the copy button of a quote hides an address in a list or table when the quote hides it elsewhere', () => {
+  for (const [quote, copied] of [
+    [`- [link](https://x.example/wallet_${FIRST})\n\n${FIRST}`, `- [link](https://x.example/wallet_${HIDDEN})\n${HIDDEN}`],
+    [`| a |\n| - |\n| b | wallet_${FIRST} |\n\n${FIRST}`, `| a |\n| - |\n| b | wallet_${HIDDEN} |\n${HIDDEN}`],
+  ] as const) {
+    created.length = 0;
+    show(quote.replace(/^/gm, '> '));
+    copyPart('chat-blockquote-copy-btn');
+    assert.equal(clipboard.replace(/\n+/g, '\n'), copied.replace(/\n+/g, '\n'));
+  }
+});
+
+test('the copy button of a quote hides an address the screen does not show when the reply has it elsewhere', () => {
+  const definition = '[r]: https://x.example/';
+  for (const [reply, copied] of [
+    // A quote in the quote that shows nothing.
+    [`${definition}\n\n> > ${definition}wallet_${FIRST}\n>\n> Pay ${FIRST}`, `${definition}wallet_${HIDDEN}\nPay ${HIDDEN}`],
+    // Outside the quote only, also in text the screen drops.
+    [`${definition}\n${definition}${FIRST}\n\n> - [link](https://x.example/wallet_${FIRST})`, `- [link](https://x.example/wallet_${HIDDEN})`],
+    [`> - [link](https://x.example/wallet_${FIRST})\n\nPay ${FIRST}`, `- [link](https://x.example/wallet_${HIDDEN})`],
+  ] as const) {
+    created.length = 0;
+    show(reply);
+    copyPart('chat-blockquote-copy-btn');
+    assert.equal(clipboard.replace(/\n+/g, '\n'), copied);
+  }
+});
+
+test('a revealed address in markdown the screen drops does not hide another one', () => {
+  const definition = `[r]: https://x.example/${FIRST}`;
+  const calldata = `${SECOND}${'0'.repeat(24)}`;
+  show(`${definition}\n\nPass \`${calldata}\` to \`${SECOND}\`\n\n${definition}`);
+  reveal(0);
+  copyResponse();
+  assert.equal(clipboard, `${definition}\n\nPass \`${calldata}\` to \`${HIDDEN}\`\n\n${definition}`);
+});
+
 test('Copy response reads a thinking block the way the screen does', () => {
   // The screen trims the block, so the tab does not make it a code block.
   show([{ type: 'thinking', thinking: `\t${FIRST}https://example.com` }, { type: 'text', text: 'Done' }]);

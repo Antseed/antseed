@@ -8,8 +8,7 @@ import styles from './ChatCopyButton.module.scss';
 type ChatCopyButtonProps = {
   className: string;
   copiedClassName?: string;
-  text?: string;
-  getText?: () => string;
+  getText: () => string;
   iconSize?: number;
   timeoutMs?: number;
   stopClickPropagation?: boolean;
@@ -22,7 +21,6 @@ type ChatCopyButtonProps = {
 export function ChatCopyButton({
   className,
   copiedClassName,
-  text,
   getText,
   iconSize = 14,
   timeoutMs = 1500,
@@ -44,7 +42,7 @@ export function ChatCopyButton({
   const handleCopy = useCallback((event: MouseEvent<HTMLButtonElement>) => {
     if (stopClickPropagation) event.stopPropagation();
 
-    const copyText = getText ? getText() : text;
+    const copyText = getText();
     if (!copyText) return;
 
     void navigator.clipboard.writeText(copyText).then(() => {
@@ -52,7 +50,7 @@ export function ChatCopyButton({
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       timerRef.current = window.setTimeout(() => setCopied(false), timeoutMs);
     }).catch(() => {/* clipboard denied */});
-  }, [getText, stopClickPropagation, text, timeoutMs]);
+  }, [getText, stopClickPropagation, timeoutMs]);
 
   const buttonClassName = [className, copied ? copiedClassName : ''].filter(Boolean).join(' ');
 

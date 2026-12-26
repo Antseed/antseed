@@ -8,9 +8,11 @@ export type RevealedAddresses = {
   has: (address: string) => boolean;
   reveal: (address: string) => void;
   subscribe: (listener: () => void) => () => void;
+  /** Every address in the reply, revealed or not. */
+  inReply: () => string[];
 };
 
-export function createRevealedAddresses(): RevealedAddresses {
+export function createRevealedAddresses(): Omit<RevealedAddresses, 'inReply'> {
   const revealed = new Set<string>();
   const listeners = new Set<() => void>();
   return {
@@ -43,13 +45,17 @@ export function useIsAddressRevealed(address: string): boolean {
 /** Letters and digits in a row, with the zero-width characters the screen drops. */
 const WORD_PATTERN = new RegExp(`[a-zA-Z0-9${ZERO_WIDTH_CHAR_RANGES}]+`, 'g');
 const ZERO_WIDTH_CHAR = new RegExp(`[${ZERO_WIDTH_CHAR_RANGES}]`);
-/** The length of the shortest address the chat hides. */
-const MIN_ADDRESS_LENGTH = 26;
 
 /** A part of a reply in the order it was written: text the screen shows as one piece, or source it does not show, such as a link's URL. */
 export type CopyPiece = { source: string; shown: boolean };
 
 type AsShown = (address: string) => string;
+
+/** The addresses the chat finds in `pieces`, each once. */
+export function addressesIn(pieces: CopyPiece[]): string[] {
+  const sources = new Set(pieces.map((piece) => piece.source));
+  return [...new Set([...sources].flatMap(findSensitiveChatArtifacts).map((artifact) => artifact.value))];
+}
 
 /** Hides addresses in text exactly where the screen hides them when it shows `text` as one piece. */
 function hideAsShown(text: string, asShown: AsShown): string {
@@ -78,9 +84,9 @@ function hideAnywhere(text: string, addresses: string[], asShown: AsShown): stri
   });
 }
 
-/** The words in `text` long enough to hold an address, as the screen shows them. */
-function longWords(text: string): string {
-  return (text.match(WORD_PATTERN) ?? []).map(stripZeroWidthChars).filter((word) => word.length >= MIN_ADDRESS_LENGTH).join(' ');
+/** The words in `text` of at least `minLength` characters, as the screen shows them. */
+function longWords(text: string, minLength: number): string {
+  return (text.match(WORD_PATTERN) ?? []).map(stripZeroWidthChars).filter((word) => word.length >= minLength).join(' ');
 }
 
 /**
@@ -88,14 +94,16 @@ function longWords(text: string): string {
  * everything else stays as written. `pieces` say how the screen splits `text`, because markdown can separate
  * an address from neighbours (`_0x…_`, `0x…https://…`) that `text` runs together. Each piece is matched to its
  * own place in `text`, so the same characters can be hidden in one place and shown in another. When that
- * does not work out, every address in `text` is hidden, also inside a longer value.
+ * does not work out, every address not revealed yet is hidden, also inside a longer value the screen shows.
+ * `inReply` are the addresses in the whole reply: `text` can have one of them inside a longer value.
  */
-export function withHiddenAddresses(text: string, revealed: RevealedAddresses, pieces: CopyPiece[] = [{ source: text, shown: true }]): string {
-  const found = new Set([text, ...pieces.map((piece) => piece.source)].flatMap(findSensitiveChatArtifacts).map((artifact) => artifact.value));
+export function withHiddenAddresses(text: string, revealed: RevealedAddresses, pieces: CopyPiece[] = [{ source: text, shown: true }], inReply: string[] = []): string {
+  const found = new Set([...addressesIn([{ source: text, shown: true }, ...pieces]), ...inReply]);
   if (found.size === 0) return text;
   // Longest first, so an address inside a longer one does not split it.
   const addresses = [...found].sort((a, b) => b.length - a.length);
   const asShown: AsShown = (address) => (revealed.has(address) ? address : HIDDEN_ADDRESS_LABEL);
+  let between = '';
   let output = '';
   let onScreen = '';
   let cursor = 0;
@@ -108,13 +116,19 @@ export function withHiddenAddresses(text: string, revealed: RevealedAddresses, p
     const start = text.indexOf(line, cursor);
     // Not as it was written: `\|` in a table is shown as `|`.
     if (start === -1) return hideAnywhere(text, addresses, asShown);
-    output += hideAnywhere(text.slice(cursor, start), addresses, asShown) + copied;
+    between += `${text.slice(cursor, start)}\n`;
+    output += text.slice(cursor, start) + copied;
     cursor = start + line.length;
   }
-  output += hideAnywhere(text.slice(cursor), addresses, asShown);
+  between = stripZeroWidthChars(between + text.slice(cursor));
+  output += text.slice(cursor);
+  // Markdown can drop text, such as a second definition of a link. An address in it can be one the screen
+  // shows elsewhere, and then a piece may be matched to the wrong one of the two.
+  if (addresses.some((address) => !revealed.has(address) && between.includes(address))) return hideAnywhere(text, addresses, asShown);
   // Last check, for a piece matched to the wrong place: no hidden address can be read more often than on screen.
-  const copiedWords = longWords(output);
-  const screenWords = longWords(onScreen);
+  const shortest = addresses.at(-1)!.length;
+  const copiedWords = longWords(output, shortest);
+  const screenWords = longWords(onScreen, shortest);
   const exposed = addresses.some((address) => (
     !revealed.has(address) && copiedWords.split(address).length > screenWords.split(address).length
   ));
