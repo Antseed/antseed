@@ -4,6 +4,14 @@ let shutdownCallbacks: ShutdownCallback[] = [];
 let isShuttingDown = false;
 let exitCode = 0;
 let runShutdown: (() => Promise<void>) | null = null;
+let shutdownStartedAt = 0;
+let onInterruptAgain: (() => void) | null = null;
+
+/**
+ * One Ctrl-C can arrive twice: the terminal signals the whole process group,
+ * and npm, npx and pnpm pass the signal on to the command they run as well.
+ */
+const REPEATED_INTERRUPT_MS = 1_000;
 
 /**
  * Register a callback to be called on shutdown (SIGINT/SIGTERM).
@@ -11,15 +19,20 @@ let runShutdown: (() => Promise<void>) | null = null;
  * The process exits after all callbacks complete.
  *
  * @param callback - Async function to run during shutdown
+ * @param options.onInterruptAgain - For a shutdown that can take long: another
+ *   Ctrl-C (SIGINT) while it runs calls this, to say so, and exits at once.
+ *   Without it, and always on SIGTERM, a repeated signal is ignored.
  */
-export function setupShutdownHandler(callback: ShutdownCallback): void {
+export function setupShutdownHandler(callback: ShutdownCallback, options: { onInterruptAgain?: () => void } = {}): void {
   shutdownCallbacks.push(callback);
+  if (options.onInterruptAgain) onInterruptAgain = options.onInterruptAgain;
 
   // Only register signal handlers once
   if (shutdownCallbacks.length === 1) {
     const handler = async () => {
       if (isShuttingDown) return; // Prevent double-shutdown
       isShuttingDown = true;
+      shutdownStartedAt = performance.now();
 
       // Execute callbacks in LIFO order
       const callbacks = [...shutdownCallbacks].reverse();
@@ -35,7 +48,13 @@ export function setupShutdownHandler(callback: ShutdownCallback): void {
     };
     runShutdown = handler;
 
-    process.on('SIGINT', handler);
+    process.on('SIGINT', () => {
+      if (isShuttingDown && onInterruptAgain && performance.now() - shutdownStartedAt >= REPEATED_INTERRUPT_MS) {
+        onInterruptAgain();
+        process.exit(130);
+      }
+      void handler();
+    });
     process.on('SIGTERM', handler);
   }
 }

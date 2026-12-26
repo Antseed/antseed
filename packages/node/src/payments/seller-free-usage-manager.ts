@@ -8,9 +8,11 @@ import type {
 } from '../types/protocol.js';
 import { peerIdToAddress } from '../types/peer.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
+import { withTimeout } from '../discovery/verification-utils.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
 import { FreeUsageClient } from './evm/free-usage-client.js';
 import type { SellerFreeTierLimiter } from './seller-free-tier-limiter.js';
+import { CLOSE_CATCH_UP_WAIT_MS } from './seller-payment-manager.js';
 import {
   computeFreeUsageChannelId,
   FREE_USAGE_AUTH_TYPES,
@@ -82,6 +84,12 @@ const RECORD_DEADLINE_MARGIN_MS = 60_000;
  * with less time left than this flushes its first record at once.
  */
 const OPEN_AND_RECORD_DEADLINE_MARGIN_MS = 5 * 60_000;
+/**
+ * How many sessions a flush of all works on at once. The wallet sends one transaction after
+ * another: with all at once, every open goes out before the first record, and a stop can run
+ * out of time with channels opened and nothing recorded.
+ */
+const FLUSH_ALL_CONCURRENCY = 12;
 
 function normalizeTokenCount(value: number): bigint {
   if (!Number.isFinite(value) || value <= 0) return 0n;
@@ -101,9 +109,13 @@ export class SellerFreeUsageManager {
    * reconnect cannot replace them. They retry until the usage is closed on-chain or expires.
    */
   private readonly _closingSessions = new Map<string, { buyerPeerId: string; session: SellerFreeUsageSession }>();
+  /** Sessions a flush of all has not come to yet. */
+  private readonly _flushQueue = new Set<SellerFreeUsageSession>();
   /** Set when the node stops: no flush is scheduled after the final one. */
   private _stopped = false;
   private readonly _buyerLocks = new Map<string, Promise<void>>();
+  /** Set by a stop with a time limit: no open, record or close starts from then on. One already handed to the wallet can still go out. */
+  private _flushDeadline = Infinity;
 
   constructor(
     identity: Identity,
@@ -162,17 +174,32 @@ export class SellerFreeUsageManager {
     if (session.pendingRecord || session.flushPromise) {
       // Keep the signed usage past the connection: a failed close retries until it expires.
       this._closingSessions.set(session.channelId.toLowerCase(), { buyerPeerId, session });
-      void this._flushPendingRecord(buyerPeerId, session);
+      // One still waiting for its turn in a flush of all is closed there: at once, its open would go out before the records of others.
+      if (!this._flushQueue.has(session)) void this._flushPendingRecord(buyerPeerId, session);
     }
+  }
+
+  /** Shutdown drain: gives connected buyers the usual catch-up time (at most `timeoutMs`) to sign for the free usage they were asked about. */
+  async drainPendingUsage(timeoutMs: number, isBuyerConnected: (peerId: string) => boolean): Promise<void> {
+    const deadline = Date.now() + Math.min(CLOSE_CATCH_UP_WAIT_MS, timeoutMs);
+    const unsigned = (): boolean => [...this._sessions].some(([peerId, session]) => session.expectedUsageBySequence.size > 0 && isBuyerConnected(peerId));
+    while (Date.now() < deadline && unsigned()) await new Promise((resolve) => setTimeout(resolve, 10));
   }
 
   /**
    * Flushes every pending record one last time and schedules no retry afterwards, so a stopped
-   * node sends no further transactions.
+   * node sends no further transactions. With `timeoutMs` it waits at most that long, and starts
+   * no open, record or close after that.
    */
-  async stop(): Promise<void> {
+  async stop(timeoutMs?: number): Promise<void> {
     this._stopped = true;
-    await this.flushAllPendingRecords();
+    if (timeoutMs !== undefined) this._flushDeadline = Date.now() + timeoutMs;
+    const sessions = [...this._sessions.values(), ...[...this._closingSessions.values()].map(({ session }) => session)];
+    const flushed = this.flushAllPendingRecords();
+    await (timeoutMs === undefined ? flushed : withTimeout(flushed, timeoutMs, 'not in time').catch(() => {
+      const open = sessions.flatMap(({ channelId, pendingRecord }) => pendingRecord ? [`${channelId.slice(0, 18)}... sequence=${pendingRecord.sequence}`] : []);
+      debugWarn(`[SellerFreeUsage] Stopping with free usage not recorded, or not seen mined yet: ${open.join(', ')}`);
+    }));
     for (const session of this._sessions.values()) this._clearFlushTimer(session);
     for (const { session } of this._closingSessions.values()) this._clearFlushTimer(session);
     this._closingSessions.clear();
@@ -183,12 +210,20 @@ export class SellerFreeUsageManager {
       ...[...this._sessions.entries()].map(([buyerPeerId, session]) => ({ buyerPeerId, session })),
       ...this._closingSessions.values(),
     ];
-    await Promise.all(
-      sessions.map(({ buyerPeerId, session }) => {
-        this._clearFlushTimer(session);
-        return this._flushPendingRecord(buyerPeerId, session);
-      }),
-    );
+    for (const { session } of sessions) {
+      this._clearFlushTimer(session);
+      this._flushQueue.add(session);
+    }
+    // The workers share one iterator, so each session is flushed once.
+    const queue = sessions.values();
+    await Promise.all(Array.from({ length: FLUSH_ALL_CONCURRENCY }, async () => {
+      for (const { buyerPeerId, session } of queue) {
+        this._flushQueue.delete(session);
+        // One already running can predate the latest signature.
+        await session.flushPromise;
+        await this._flushPendingRecord(buyerPeerId, session);
+      }
+    }));
   }
 
   reportUsageRequest(
@@ -456,6 +491,7 @@ export class SellerFreeUsageManager {
   private _flushPendingRecord(buyerPeerId: string, session: SellerFreeUsageSession): Promise<void> {
     if (!session.pendingRecord) return Promise.resolve();
     if (session.flushPromise) return session.flushPromise;
+    if (Date.now() >= this._flushDeadline) return Promise.resolve();
 
     let promise!: Promise<void>;
     promise = (async () => {
@@ -491,6 +527,7 @@ export class SellerFreeUsageManager {
     }
     try {
       await this._ensureOpenedOnChain(session);
+      if (Date.now() >= this._flushDeadline) return false;
       // Usage accepted while the open was confirming is newer than the record read above.
       record = session.pendingRecord ?? record;
       if (!session.closeRequested) {
@@ -503,7 +540,7 @@ export class SellerFreeUsageManager {
           record.usageSig,
         );
       }
-      if (session.closeRequested) {
+      if (session.closeRequested && Date.now() < this._flushDeadline) {
         // Closing is final, so it carries the latest usage the seller accepted, even if that
         // arrived while an earlier transaction was confirming.
         record = session.pendingRecord ?? record;

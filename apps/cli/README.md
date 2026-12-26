@@ -338,6 +338,27 @@ antseed buyer start --disable-metadata-v2-services
 
 For production sellers, prefer a dedicated Base JSON-RPC endpoint over public defaults. You can set it durably with `payments.crypto.rpcUrl`, at runtime with `ANTSEED_BASE_RPC_URL`, or for one run with `antseed seller start --base-rpc-url <url>`.
 
+### Graceful seller shutdown
+
+On SIGINT or SIGTERM, and on a restart from the seller dashboard, the seller:
+
+1. stops advertising, opens no new payment channel, and answers new requests, and ones still waiting on a payment, with 503 `seller_shutting_down`;
+2. lets running requests finish;
+3. collects the final payment authorizations, for up to 5 seconds: connected buyers sign for what they received, free answers included, and payments already signed that wait for a top-up to be mined are taken if it lands in time. One that is still waiting then is lost, unless its buyer comes back and signs again;
+4. sends what is still buffered, then closes connections and stops.
+
+Steps 2 to 4 share one time limit, 60 seconds by default:
+
+```bash
+antseed seller start --shutdown-drain-timeout-ms 120000
+```
+
+The SDK equivalent is `new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 120000 })`. `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS` sets it too; the flag wins. `0` skips the wait. Requests still running at the limit are cut off and not billed.
+
+To stop without waiting, press Ctrl-C again, at least a second after the first. Active requests are cut off, a payment still waiting on a top-up can be lost, and the next start reports an unexpected exit. A second SIGTERM is ignored.
+
+Give the service manager a longer stop timeout than this limit, with time left for cleanup: Docker sends SIGKILL after 10 seconds by default and Kubernetes after 30, and a killed seller cannot drain.
+
 ### Metadata v12 rollout
 
 This release announces metadata v12. Buyers supporting only older metadata versions drop v12 sellers from discovery, while updated buyers continue accepting older v10/v11 sellers. Upgrade buyer CLIs and desktop apps before upgrading sellers. Removing capability or unit-billing fields does not downgrade the metadata version; rollback requires running the older seller binary.
@@ -624,6 +645,7 @@ Use `base-sepolia` for testing with MockUSDC.
 - `ANTSEED_BUYER_METADATA_FETCH_TIMEOUT_MS=<ms>` — runtime override for buyer peer-discovery metadata fetch timeout
 - `ANTSEED_BUYER_DISABLE_METADATA_V2_SERVICES=true` — suppress buyer per-service metadata v2 attribution while keeping aggregate usage totals
 - `ANTSEED_SETTLEMENT_IDLE_MS=600000` — idle time before settling a session (default: 10 minutes)
+- `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS=60000` — how long a stopping seller lets requests finish; `--shutdown-drain-timeout-ms` takes precedence (default: 60 seconds)
 - `ANTSEED_DEFAULT_DEPOSIT_USDC=1` — default lock amount per session
 - `ANTSEED_IDENTITY_HEX=<hex>` — inject identity via env (supports 0x prefix)
 

@@ -65,6 +65,7 @@ import {
   parseOptionalPositiveIntegerEnv,
   resolveMinSettleDelta,
   restartSupervisor,
+  shutdownText,
   selectSellerProviderNames,
   summarizeUnreachableRpc,
 } from './start.js';
@@ -1191,3 +1192,32 @@ test('with alerts off, a TEE seller is pointed to its config file and environmen
   assert.doesNotMatch(tee, /alerts set|dashboard/);
   assert.match(alertsOffLine(false), /antseed seller alerts set/);
 });
+
+test('the shutdown text says how long it may take, and how to stop now only on a terminal', () => {
+  assert.equal(shutdownText(60_000, false), 'Shutting down: active requests get up to 60 s to finish.')
+  assert.match(shutdownText(1_500, true), /up to 1\.5 s.*Press Ctrl-C again to stop now; a payment still waiting on a top-up can then be lost\.$/)
+  assert.equal(shutdownText(0, false), 'Shutting down seeding daemon...')
+})
+
+test('the shutdown wait comes from the flag, else from the environment, else it is 60 s', () => {
+  const name = 'ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS'
+  const previous = process.env[name]
+  const wait = (env: string | undefined, args: string[] = []) => {
+    if (env === undefined) delete process.env[name]
+    else process.env[name] = env
+    const seller = new Command('seller')
+    registerSellerStartCommand(seller)
+    const start = seller.commands.find((command) => command.name() === 'start')!
+    start.parseOptions(args)
+    return start.opts()['shutdownDrainTimeoutMs']
+  }
+  try {
+    assert.equal(wait(undefined), 60_000)
+    assert.equal(wait('0'), 0)
+    assert.equal(wait('0', ['--shutdown-drain-timeout-ms', '1500']), 1_500)
+    assert.equal(wait(''), 60_000)
+  } finally {
+    if (previous === undefined) delete process.env[name]
+    else process.env[name] = previous
+  }
+})

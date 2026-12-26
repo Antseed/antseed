@@ -11,7 +11,8 @@ import type { Identity } from '../src/p2p/identity.js';
 import type { SpendingAuthPayload } from '../src/types/protocol.js';
 import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
-import { AbiCoder, keccak256, Wallet } from 'ethers';
+import { AbiCoder, id, keccak256, Transaction, Wallet, type JsonRpcProvider, type TransactionReceipt } from 'ethers';
+import { AntseedNode } from '../src/node.js';
 import { appendWorkerTail } from '@antseed/protocol/worker-attribution';
 import { signSpendingAuth, signReserveAuth, makeChannelsDomain, computeMetadataHash, encodeMetadata, ZERO_METADATA, ZERO_METADATA_HASH } from '../src/payments/evm/signatures.js';
 import type { SpendingAuthMessage, ReserveAuthMessage, SpendingAuthMetadata } from '../src/payments/evm/signatures.js';
@@ -192,6 +193,202 @@ describe('SellerPaymentManager', () => {
     expect(session!.latestSpendingAuthSig).toBeNull();
     expect(session!.channelsAddress).toBe(CONTRACT_ADDR);
     expect(manager.hasSession(buyerIdentity.peerId)).toBe(true);
+  });
+
+  it('waits for final spending authorization during drain, but respects the deadline', async () => {
+    const channelId = makeChannelId(72);
+    const payload = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true });
+    await manager.handleSpendingAuth(buyerIdentity.peerId, payload, mux);
+    manager.recordSpend(channelId, 100n);
+    let drained = false;
+    const draining = manager.drainPendingPayments(1000).then(() => { drained = true; });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(drained).toBe(false);
+    const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { cumulativeAmount: 100n });
+    await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux);
+    await draining;
+    expect(drained).toBe(true);
+    manager.recordSpend(channelId, 1n);
+    await manager.drainPendingPayments(5);
+    expect(manager.getCumulativeSpend(channelId)).toBe(101n);
+  });
+
+  it('does not wait during drain for a buyer that is gone, and gives a silent one only the catch-up time', async () => {
+    const channelId = makeChannelId(73);
+    const payload = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true });
+    await manager.handleSpendingAuth(buyerIdentity.peerId, payload, mux);
+    manager.recordSpend(channelId, 100n);
+    vi.useFakeTimers();
+    try {
+      await manager.drainPendingPayments(60_000, () => false);
+
+      let drained = false;
+      const draining = manager.drainPendingPayments(60_000, () => true).then(() => { drained = true; });
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(drained).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(drained).toBe(true);
+      await draining;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits briefly during drain for an auth parked behind a mining top-up, also when its buyer has left', async () => {
+    const channelId = makeChannelId(76);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    vi.useFakeTimers();
+    try {
+      (manager as any)._overCeilingAuths.set(channelId, new Set([new Promise<void>(() => {})]));
+      let gaveUp = false;
+      const stuck = manager.drainPendingPayments(60_000, () => false).then(() => { gaveUp = true; });
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(gaveUp).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(gaveUp).toBe(true);
+      await stuck;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    let land!: () => void;
+    (manager as any)._overCeilingAuths.set(channelId, new Set([new Promise<void>((resolve) => { land = resolve; })
+      .finally(() => (manager as any)._overCeilingAuths.delete(channelId))]));
+    let drained = false;
+    const draining = manager.drainPendingPayments(10_000, () => false).then(() => { drained = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(drained).toBe(false);
+    land();
+    await draining;
+    expect(drained).toBe(true);
+  });
+
+  it('rejects a new channel reserve once draining, but still accepts auths on open channels', async () => {
+    const openChannel = makeChannelId(74);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, openChannel, { isReserve: true }), mux);
+    manager.recordSpend(openChannel, 50n);
+    manager.beginDrain();
+
+    const otherBuyer = createTestIdentity();
+    const newChannel = makeChannelId(75);
+    const reserve = await buildSpendingAuth(otherBuyer, sellerIdentity, newChannel, { isReserve: true });
+    expect(await manager.handleSpendingAuth(otherBuyer.peerId, reserve, mux)).toBe('rejected');
+    expect(manager.channelsClient.reserve).toHaveBeenCalledOnce();
+
+    const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, openChannel, { cumulativeAmount: 50n });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux)).toBe('accepted');
+    expect(manager.getAcceptedCumulative(openChannel)).toBe(50n);
+  });
+
+  it('sends no reserve again once draining, when the first try was not taken', async () => {
+    vi.mocked(manager.channelsClient.reserve).mockRejectedValue(makeInFlightTxLimitError());
+    const payload = await buildSpendingAuth(buyerIdentity, sellerIdentity, makeChannelId(77), { isReserve: true });
+    vi.useFakeTimers();
+    try {
+      const outcome = manager.handleSpendingAuth(buyerIdentity.peerId, payload, mux);
+      await vi.waitFor(() => expect(manager.channelsClient.reserve).toHaveBeenCalledOnce());
+      manager.beginDrain();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await outcome).toBe('rejected');
+      expect(manager.channelsClient.reserve).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the channel of a reserve already sent when draining began', async () => {
+    let land!: (hash: string) => void;
+    vi.mocked(manager.channelsClient.reserve).mockImplementation(() => new Promise((resolve) => { land = resolve; }));
+    const channelId = makeChannelId(78);
+    const outcome = manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    await vi.waitFor(() => expect(manager.channelsClient.reserve).toHaveBeenCalledOnce());
+    manager.beginDrain();
+    land('0xreserve-hash');
+    expect(await outcome).toBe('reserved');
+    expect(store.getChannel(channelId)?.status).toBe(CHANNEL_STATUS.ACTIVE);
+  });
+
+  it.each([
+    ['session', 'the gas estimate'],
+    ['one-off', 'the gas estimate'],
+    ['session', "the wallet's own fee read, after ours failed"],
+    ['one-off', "the wallet's own fee read, after ours failed"],
+  ])('sends no %s reserve that still waits for %s when the stop begins, while a stream keeps the seller running', async (kind, waitsFor) => {
+    const failures: ReserveFailure[] = [];
+    (manager as any)._config.onReserveFailed = (failure: ReserveFailure) => failures.push(failure);
+    const client = manager.channelsClient;
+    vi.mocked(client.reserve).mockRestore();
+    vi.mocked(client.close).mockRestore();
+
+    // The real wallet and chain client; only the RPC is a stub.
+    const block = {
+      number: '0x1', hash: '0x' + '11'.repeat(32), parentHash: '0x' + '22'.repeat(32), timestamp: '0x1', nonce: '0x0000000000000000', difficulty: '0x0',
+      gasLimit: '0x1c9c380', gasUsed: '0x0', miner: '0x' + '00'.repeat(20), extraData: '0x', baseFeePerGas: '0x4c4b40', transactions: [],
+    };
+    const sent: Transaction[] = [];
+    let release: (() => void) | undefined;
+    const held = () => new Promise<void>((resolve) => { release = resolve; });
+    let blockReads = 0;
+    vi.spyOn(client.provider as JsonRpcProvider, 'send').mockImplementation(async (method, params) => {
+      switch (method) {
+        case 'eth_getTransactionCount': return '0x7';
+        case 'eth_estimateGas':
+          if (waitsFor === 'the gas estimate' && !release) await held();
+          return '0x5208';
+        case 'eth_getBlockByNumber':
+          blockReads += 1;
+          if (waitsFor !== 'the gas estimate' && blockReads === 1) {
+            // Longer than ethers keeps an answer, so the wallet reads again.
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            throw new Error('RPC unavailable');
+          }
+          if (waitsFor !== 'the gas estimate' && blockReads === 2) await held();
+          return block;
+        case 'eth_gasPrice': case 'eth_maxPriorityFeePerGas': return '0xf4240';
+        case 'eth_feeHistory': return { reward: [] };
+        case 'eth_blockNumber': return '0x1';
+        case 'eth_sendRawTransaction': {
+          const tx = Transaction.from((params as string[])[0]!);
+          sent.push(tx);
+          return tx.hash;
+        }
+        default: throw new Error(`unexpected ${method}`);
+      }
+    });
+    vi.spyOn(client.provider, 'getTransactionReceipt').mockImplementation(async (hash) => ({ hash, status: 1 }) as unknown as TransactionReceipt);
+
+    const channelId = makeChannelId(80);
+    const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true, salt: channelId, reserveMaxAmount: '800000' });
+    if (kind === 'one-off') manager.registerOneOffPlan(buyerIdentity.peerId, 'video-1', { openingReserveAmount: '800000', requiredCumulativeAmount: '0', requestCost: '800000' });
+    const outcome = manager.handleSpendingAuth(buyerIdentity.peerId, kind === 'one-off' ? { ...auth, oneOffRequestId: 'video-1' } : auth, mux);
+    await vi.waitFor(() => expect(release).toBeDefined());
+
+    let finishStream!: (completed: boolean) => void;
+    const node = new AntseedNode({ role: 'seller' });
+    Object.assign(node, { _started: true, _sellerPaymentManager: manager, _sellerHandler: { drain: () => new Promise((resolve) => { finishStream = resolve; }), clearMetadataRefreshTimer() {} } });
+    const stopping = node.stop();
+    await vi.waitFor(() => expect(finishStream).toBeDefined());
+    release!();
+
+    expect(await outcome).toBe('rejected');
+    expect(sent).toEqual([]);
+    expect(store.getChannel(channelId)).toBeNull();
+    expect(failures).toEqual([]);
+    // The wallet is free for the close of another channel, on the nonce the reserve did not use.
+    await client.close(sellerIdentity.wallet, makeChannelId(81), 1n, '0x', '0x');
+    expect(sent.map((tx) => [tx.nonce, tx.data.slice(0, 10)])).toEqual([[7, id('close(bytes32,uint128,bytes,bytes)').slice(0, 10)]]);
+    finishStream(true);
+    await stopping;
+  });
+
+  it('does not wait during drain for the receipt of a reserve that earned nothing', async () => {
+    vi.mocked(manager.channelsClient.reserve).mockImplementation(() => new Promise(() => {}));
+    void manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, makeChannelId(79), { isReserve: true }), mux);
+    await vi.waitFor(() => expect(manager.channelsClient.reserve).toHaveBeenCalledOnce());
+    let drained = false;
+    void manager.drainPendingPayments(60_000).then(() => { drained = true; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(drained).toBe(true);
   });
 
   it('reports a reserve that fails on-chain through onReserveFailed', async () => {
@@ -867,6 +1064,23 @@ describe('SellerPaymentManager', () => {
       };
       return { landTopUp };
     }
+
+    it('is still judged during drain when the auth arrived just before its buyer left', async () => {
+      const channelId = makeChannelId(95);
+      const { landTopUp } = await parkAuthThenDisconnect(channelId);
+      manager.recordSpend(channelId, 1_600_000n);
+      const late = manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+        cumulativeAmount: 1_600_000n, reserveMaxAmount: '1000000',
+      }), mux);
+      let drained = false;
+      const draining = manager.drainPendingPayments(60_000, () => false).then(() => { drained = true; });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(drained).toBe(false);
+      await landTopUp();
+      await draining;
+      expect(await late).toBe('accepted');
+      await vi.waitFor(() => expect(vi.mocked(manager.channelsClient.close).mock.calls[0]?.[2]).toBe(1_600_000n));
+    });
 
     it('closes at the parked auth, not at the old ceiling', async () => {
       const channelId = makeChannelId(96);
@@ -3221,6 +3435,57 @@ describe('SellerPaymentManager', () => {
 
       expect(manager.channelsClient.reserve).toHaveBeenCalledTimes(UNPAID_LIMIT);
       expect(outcomes.slice(UNPAID_LIMIT)).toEqual(['rejected', 'rejected', 'rejected']);
+    });
+
+    it('opens none once draining, but still takes the auth for one already open', async () => {
+      await openUnusedChannel(buyerIdentity, 1);
+      manager.beginDrain();
+
+      expect(await openUnusedChannel(buyerIdentity, 2)).toBe('rejected');
+      expect(manager.channelsClient.reserve).toHaveBeenCalledOnce();
+      const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, makeChannelId(1), { cumulativeAmount: 800_000n });
+      expect(await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux)).toBe('accepted');
+    });
+
+    it('waits during drain for the signature of a video just delivered, not for the close it pays for', async () => {
+      const channelId = makeChannelId(1);
+      await openUnusedChannel(buyerIdentity, 1);
+      manager.claimOneOffChannel(channelId);
+      manager.markOneOffCreateAccepted(channelId);
+      manager.recordSpend(channelId, 800_000n);
+      vi.mocked(manager.channelsClient.close).mockImplementation(() => new Promise(() => {}));
+      manager.beginDrain();
+      let drained = false;
+      void manager.drainPendingPayments(60_000).then(() => { drained = true; });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(drained).toBe(false);
+
+      void manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { cumulativeAmount: 800_000n }), mux);
+      await vi.waitFor(() => expect(manager.channelsClient.close).toHaveBeenCalledOnce());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(drained).toBe(true);
+      expect(store.getChannel(channelId)?.authMax).toBe('800000');
+    });
+
+    it('gives a stop a bounded wait for the close of an unused channel, but none for a paid one', async () => {
+      const [unused, paid] = [makeChannelId(1), makeChannelId(2)];
+      for (const n of [1, 2]) await openUnusedChannel(buyerIdentity, n);
+      manager.claimOneOffChannel(paid);
+      manager.markOneOffCreateAccepted(paid);
+      manager.recordSpend(paid, 800_000n);
+      const mine = new Map<string, () => void>();
+      vi.mocked(manager.channelsClient.close).mockImplementation((_signer, channelId) => new Promise((resolve) => { mine.set(channelId, () => resolve('0xclose')); }));
+      void manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, paid, { cumulativeAmount: 800_000n }), mux);
+      void manager.closeOneOffChannel(unused, 'seller shutting down');
+      await vi.waitFor(() => expect(mine.size).toBe(2));
+
+      expect(await manager.waitForUnusedOneOffCloses(20)).toBe(false);
+      const waiting = manager.waitForUnusedOneOffCloses(1_000);
+      mine.get(unused)!();
+      expect(await waiting).toBe(true);
+      // Recorded by then: the store may close now.
+      expect(store.getChannel(unused)).toMatchObject({ status: 'settled', settledAmount: '0' });
+      expect(store.getChannel(paid)?.status).toBe('active');
     });
 
     it('does not count a reserve that fails: nothing was opened or paid for', async () => {

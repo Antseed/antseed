@@ -1,6 +1,6 @@
 import type { Command } from 'commander'
 import chalk from 'chalk'
-import ora from 'ora'
+import ora, { type Ora } from 'ora'
 import { readFile, rename, writeFile, unlink } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -77,6 +77,7 @@ import { startIdleWatch, uncleanExitEvent, waitAtMost } from '../../../seller-al
 import { startSellerDashboard, type SellerDashboardServer } from '../../../seller-monitor/dashboard-server.js'
 import { previousDashboardPort, previousDashboardToken, removeDashboardLink, writeDashboardLink } from '../../../seller-monitor/dashboard-link.js'
 import { DEFAULT_SELLER_DASHBOARD_PORT } from './dashboard.js'
+import { SELLER_SHUTDOWN_DRAIN_MS } from '../../../shutdown-timeouts.js'
 import { patchSellerConfig } from '../../../seller-monitor/settings.js'
 
 /** How long shutdown waits, after channels are finalized, for a gas refuel swap already sent to be mined and recorded. */
@@ -679,6 +680,11 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
     .option('-r, --reserve <number>', 'runtime-only reserve floor override (does not write config file)', parseFloat)
     .option('--input-usd-per-million <number>', 'runtime-only input pricing override in USD per 1M tokens', parseFloat)
     .option('--output-usd-per-million <number>', 'runtime-only output pricing override in USD per 1M tokens', parseFloat)
+    .option('--shutdown-drain-timeout-ms <number>', 'maximum wait for active requests and final payment authorizations on shutdown', (value: string) => {
+      const timeout = Number(value)
+      if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 2_147_483_647 || value.trim() === '') throw new Error('Shutdown drain timeout must be an integer between 0 and 2147483647')
+      return timeout
+    }, parseOptionalNonNegativeIntegerEnv(process.env['ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS']) ?? SELLER_SHUTDOWN_DRAIN_MS)
     .option('--dht-port <number>', 'UDP port for DHT (default: 6881)', parseInt)
     .option('--signaling-port <number>', 'TCP port for P2P signaling (default: 6882)', parseInt)
     .option('--min-settle-delta <usdc>', 'minimum unsettled delta (USDC decimal, e.g. 0.002) before idle settle submits a tx')
@@ -1119,6 +1125,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
 
       const node = new AntseedNode({
         role: 'seller',
+        shutdownDrainTimeoutMs: options.shutdownDrainTimeoutMs as number,
         displayName: config.identity.displayName,
         ...(config.seller.publicAddress ? { publicAddress: config.seller.publicAddress } : {}),
         ...(effectiveSellerConfig.verifications ? { verifications: effectiveSellerConfig.verifications } : {}),
@@ -1658,6 +1665,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         log: (line) => console.log(chalk.yellow(line)),
       })
 
+      let stopSpinner: Ora | undefined
       setupShutdownHandler(async () => {
         updateWatch.stop()
         idleWatch.stop()
@@ -1675,12 +1683,12 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           // Never long: channels are finalized next, and a dashboard request must not hold that up.
           await waitAtMost((isRestarting() ? Promise.resolve() : removeDashboardLink(globalOpts.dataDir)).then(() => dashboard!.close()), 2_000)
         }
-        nodeSpinner.start('Shutting down seeding daemon...')
+        stopSpinner = startShutdownSpinner(options.shutdownDrainTimeoutMs as number)
         try {
           await node.stop()
-          nodeSpinner.succeed('Seeding daemon stopped. Channels finalized.')
+          stopSpinner.succeed('Seeding daemon stopped. Channels finalized.')
         } catch (err) {
-          nodeSpinner.fail(`Seeding daemon stopped with an error: ${err instanceof Error ? err.message : String(err)}`)
+          stopSpinner.fail(`Seeding daemon stopped with an error: ${err instanceof Error ? err.message : String(err)}`)
         } finally {
           // A clean stop, even one whose node shutdown failed: no state file, so the next start reports no crash.
           stateStopped = true
@@ -1690,8 +1698,21 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           // Only once the node is down, and never for long: alert delivery is remote and best effort.
           await waitAtMost(alerts.record({ kind: 'stopped', severity: 'info', title: 'Seller stopped' }))
         }
-      })
+      }, { onInterruptAgain: () => { (stopSpinner ?? ora()).fail('Stopped before the shutdown finished.') } })
     })
+}
+
+/** What the seller says while it stops: how long requests may still run and, on a terminal, how to stop at once. */
+export function shutdownText(drainTimeoutMs: number, isTerminal: boolean): string {
+  const text = drainTimeoutMs > 0
+    ? `Shutting down: active requests get up to ${drainTimeoutMs / 1_000} s to finish.`
+    : 'Shutting down seeding daemon...'
+  return isTerminal ? `${text} Press Ctrl-C again to stop now; a payment still waiting on a top-up can then be lost.` : text
+}
+
+/** By default a spinner takes over the terminal's input and swallows Ctrl-C; this one leaves it, so Ctrl-C again works. */
+export function startShutdownSpinner(drainTimeoutMs: number): Ora {
+  return ora({ text: shutdownText(drainTimeoutMs, process.stderr.isTTY === true), discardStdin: false }).start()
 }
 
 /**

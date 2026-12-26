@@ -131,6 +131,9 @@ process.env.ANTSEED_CONTENT_FREE_LOGS = '1'
 if (process.env.ANTSEED_IDENTITY_HEX && !process.env.ANTSEED_VERIFIER_SIGNING_KEY) process.env.ANTSEED_VERIFIER_SIGNING_KEY = process.env.ANTSEED_IDENTITY_HEX
 
 if (keeper && !keeper.valid()) fail('the state lease lapsed before the seller started')
+// The seller stops without a drain: one that lost its lease must not serve on, and any other needs the time for its last save.
+// An environment variable, not the flag: a CLI that has no drain yet ignores it.
+process.env.ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS = '0'
 // The seller runs as a child so its state can be saved once more after it has shut down cleanly.
 seller = spawn(process.execPath, [CLI, '--config', configPath, '--data-dir', DATA_DIR, ...process.argv.slice(2)], { stdio: 'inherit' })
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => seller.kill(signal))
