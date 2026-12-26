@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- `@antseed/protocol`: EIP-712 helpers for referral binds (`./signatures`): the `AntseedReferralRegistry` domain builder and the `BindBuyer` and `BindOperator` types and signers. The referral contracts are not deployed yet.
+
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
