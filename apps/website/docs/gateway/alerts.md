@@ -19,12 +19,12 @@ Alerts tell you about a problem before your requests start failing: a workspace 
 | Spend limit reached (`limit.reached`) | A spend limit is used up, so its requests are refused. | The next period, a raised limit or a removed key. No recovery alert is sent. |
 | Spend tracking down (`spend_tracking.down`) | For a few minutes the gateway cannot read spend from its buyer, so keys with a spend limit are refused. | Spend tracking recovered (`spend_tracking.ok`). |
 
-Each alert goes out once when its condition starts. Credits and spend tracking alerts get one recovery when the condition ends; spend limit alerts end quietly. To get reminders, set **Repeat an open alert**; the alert is then sent again on that schedule until it resolves.
+Each alert goes out once when its condition starts (an out-of-credits alert that had no top-up amount goes out once more with it, see [Thresholds](#thresholds)). Credits and spend tracking alerts get one recovery when the condition ends; spend limit alerts end quietly. To get reminders, set **Repeat an open alert**; the alert is then sent again on that schedule until it resolves.
 
 ## Thresholds
 
 - **Low credits below (USD)**: the funds that trigger a low-credits alert, counting the credits and the USDC still in the workspace wallet. Credits are capped at the wallet's credit limit, so a larger top-up waits in the wallet and is swept in as credits are spent; the alert counts it. Leave it empty to turn the alert off.
-- **Top up to (USD)**: the funds (credits plus wallet) you want after a top-up. Alerts include the difference as `suggested_topup_usd`, so a webhook knows how much to send. When the wallet's USDC cannot be read, a low-credits alert waits for the next check that reads it. An out-of-credits alert is still sent at once, with `funds_usd`, `wallet_usd` and `suggested_topup_usd` set to `null`, because the wallet may already hold the difference. When the credits cannot be read either, `available_usd` is `null` too. If the workspace is still out of credits and needs a top-up when the wallet is read, the alert goes out once more with the amount, even with **Repeat an open alert** off.
+- **Top up to (USD)**: the funds (credits plus wallet) you want after a top-up. Alerts include the difference as `suggested_topup_usd`, so a webhook knows how much to send. When the wallet's USDC cannot be read, a low-credits alert waits for the next check that reads it. An out-of-credits alert is still sent at once, with `funds_usd`, `wallet_usd` and `suggested_topup_usd` set to `null`, because the wallet may already hold the difference. When the credits cannot be read either, `available_usd` is `null` too. If the alert is still open and a top-up is needed when the wallet is read, the alert goes out once more with the amount, even with **Repeat an open alert** off.
 - **Warn at % of a spend limit**: for example `80`. Leave it empty to get alerts only when a limit is reached.
 
 ## Destinations

@@ -125,8 +125,8 @@ export function balanceLowEvent(workspace: Workspace, facts: ReadBalanceFacts & 
 export function balanceEmptyEvent(workspace: Workspace, facts: BalanceFacts, now: number): AlertEvent {
   return {
     ...base('balance.empty', 'balance', 'critical', workspace, now),
-    title: `${workspace.name}: out of credits`,
-    message: `Requests are being refused: the workspace wallet has too few credits to pay sellers.${topupSentence(facts)}`,
+    title: `${workspace.name}: credits ran out`,
+    message: `Requests were refused because the workspace wallet had too few credits to pay sellers.${topupSentence(facts)}`,
     data: balanceData(facts),
   }
 }

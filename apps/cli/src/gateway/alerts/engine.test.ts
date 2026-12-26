@@ -282,6 +282,23 @@ test('with repeats on, the top-up is still sent as soon as the wallet is read, a
   assert.equal(sent.length, 3)
 })
 
+test('an out-of-credits alert sent once credits can pay again does not say requests are still refused', async () => {
+  destination(['balance'])
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
+  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  balance = { available: '0.010000', wallet: null, stale: false }
+  alerts.outOfCredits(key)
+  await settle()
+  // Requests can pay again, but the funds are under the threshold, so the alert is still open.
+  balance = creditsWithEmptyWallet('60.000000')
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['balance.empty', 'balance.empty'])
+  const { title, message } = sent[1]!.event
+  assert.match(title, /: credits ran out$/)
+  assert.match(message, /^Requests were refused because the workspace wallet had too few credits to pay sellers\. Top up \$40\.00\./)
+})
+
 test('a stale or unread balance changes nothing', async () => {
   destination()
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
