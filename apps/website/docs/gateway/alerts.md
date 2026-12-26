@@ -24,7 +24,7 @@ Each alert goes out once when its condition starts. Credits and spend tracking a
 ## Thresholds
 
 - **Low credits below (USD)**: the funds that trigger a low-credits alert, counting the credits and the USDC still in the workspace wallet. Credits are capped at the wallet's credit limit, so a larger top-up waits in the wallet and is swept in as credits are spent; the alert counts it. Leave it empty to turn the alert off.
-- **Top up to (USD)**: the funds (credits plus wallet) you want after a top-up. Alerts include the difference as `suggested_topup_usd`, so a webhook knows how much to send.
+- **Top up to (USD)**: the funds (credits plus wallet) you want after a top-up. Alerts include the difference as `suggested_topup_usd`, so a webhook knows how much to send. When the wallet's USDC cannot be read, a low-credits alert waits for the next check that reads it. An out-of-credits alert is still sent at once, with `funds_usd`, `wallet_usd` and `suggested_topup_usd` set to `null`, because the wallet may already hold the difference. A repeat of that alert carries the amount once the wallet is read, so set **Repeat an open alert** if a script tops up for you.
 - **Warn at % of a spend limit**: for example `80`. Leave it empty to get alerts only when a limit is reached.
 
 ## Destinations
@@ -68,7 +68,7 @@ const valid = crypto.timingSafeEqual(Buffer.from(v1, 'hex'), Buffer.from(expecte
   && Math.abs(Date.now() / 1000 - Number(t)) < 300
 ```
 
-**Automatic top-ups.** Point a webhook at a script you run. On `balance.low` or `balance.empty`, the script sends `suggested_topup_usd` in USDC on Base to `wallet_address`, from your treasury wallet or an exchange account. With automatic sweeping on (the default), USDC that reaches the workspace wallet becomes credits on its own (see [Funding](/docs/gateway/funding)). The gateway never moves funds itself. The script decides what to send, so cap what it can spend.
+**Automatic top-ups.** Point a webhook at a script you run. On `balance.low` or `balance.empty`, the script sends `suggested_topup_usd` in USDC on Base to `wallet_address`, from your treasury wallet or an exchange account. With automatic sweeping on (the default), USDC that reaches the workspace wallet becomes credits on its own (see [Funding](/docs/gateway/funding)). The gateway never moves funds itself. The script decides what to send, so cap what it can spend, and send nothing when `suggested_topup_usd` is `null`.
 
 The webhook URL is never shown in full after it is saved, because URLs often carry a token. Webhooks may point at a private or loopback address, such as a script on the same host. Link-local and cloud metadata addresses are refused.
 

@@ -59,15 +59,19 @@ export function fundsUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsd
   return Math.max(0, facts.availableUsdc) + Math.max(0, facts.walletUsdc ?? 0)
 }
 
-/** What a top-up should add: up to the target when one is set, else back over the threshold. */
+/**
+ * What a top-up should add: up to the target when one is set, else back over the threshold.
+ * Null while the wallet is unread: counted as empty, it would ask for USDC the wallet may already hold.
+ */
 export function suggestedTopup(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc' | 'thresholdUsdc' | 'topupTargetUsdc'>): number | null {
   const goal = facts.topupTargetUsdc ?? facts.thresholdUsdc
-  if (goal === null) return null
+  if (goal === null || facts.walletUsdc === null) return null
   return Math.max(0, goal - fundsUsdc(facts))
 }
 
-/** "$X" or, with USDC still in the wallet, "$X ($C in credits, $W in the wallet)". */
+/** "$X" or, with USDC still in the wallet, "$X ($C in credits, $W in the wallet)"; only the credits while the wallet is unread. */
 function fundsPhrase(facts: BalanceFacts): string {
+  if (facts.walletUsdc === null) return `${formatUsdc(Math.max(0, facts.availableUsdc))} in credits`
   const total = formatUsdc(fundsUsdc(facts))
   if (!facts.walletUsdc || facts.walletUsdc <= 0) return total
   return `${total} (${formatUsdc(Math.max(0, facts.availableUsdc))} in credits, ${formatUsdc(facts.walletUsdc)} in the wallet)`
@@ -76,7 +80,7 @@ function fundsPhrase(facts: BalanceFacts): string {
 function balanceData(facts: BalanceFacts): Record<string, unknown> {
   return {
     wallet_address: facts.walletAddress,
-    funds_usd: usd(fundsUsdc(facts)),
+    funds_usd: facts.walletUsdc === null ? null : usd(fundsUsdc(facts)),
     available_usd: usd(facts.availableUsdc),
     wallet_usd: usd(facts.walletUsdc),
     threshold_usd: usd(facts.thresholdUsdc),
@@ -89,6 +93,7 @@ function balanceData(facts: BalanceFacts): Record<string, unknown> {
 /** What to do about low credits: how much to add, where to send it, and USDC already on its way in. */
 function topupSentence(facts: BalanceFacts): string {
   const parts: string[] = []
+  if (facts.walletUsdc === null) parts.push('The USDC in the wallet could not be read, so check it before you top up.')
   const topup = suggestedTopup(facts)
   if (topup) {
     const reach = facts.topupTargetUsdc === null ? '' : ` to reach ${formatUsdc(facts.topupTargetUsdc)}`
