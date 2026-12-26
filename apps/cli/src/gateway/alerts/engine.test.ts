@@ -53,6 +53,11 @@ function makeAlerts(overrides: Partial<ConstructorParameters<typeof GatewayAlert
   })
 }
 
+/** A fresh read of these credits and a wallet with nothing in it. */
+function creditsWithEmptyWallet(available: string): AlertWalletBalance {
+  return { available, wallet: '0.000000', stale: false }
+}
+
 function destination(events: AlertEventGroup[] = ['balance', 'limits', 'gateway']): AlertDestinationRecord {
   return store.createAlertDestination({ workspaceId: workspaceId(), kind: 'webhook', label: 'Ops', target: 'https://hooks.example.test/x', secret: 'whsec_test', events, enabled: true })
 }
@@ -75,7 +80,7 @@ beforeEach(() => {
   store = new GatewayStore(dir, () => now)
   sent = []
   failures = 0
-  balance = { available: '50.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('50.000000')
   feed = 'reporting'
   ledgerSeq = 0
   alerts = makeAlerts()
@@ -114,13 +119,13 @@ test('low credits alert once, recover once, then alert again on the next drop', 
   assert.equal(low.data['wallet_address'], `0x${'11'.repeat(20)}`)
   assert.equal(low.data['console_url'], 'https://gateway.example.test/console/wallet')
 
-  balance = { available: '60.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('60.000000')
   await alerts.tick()
   await alerts.tick()
   await settle()
   assert.deepEqual(types(), ['balance.low', 'balance.ok'])
 
-  balance = { available: '9.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('9.000000')
   await alerts.tick()
   await settle()
   assert.deepEqual(types(), ['balance.low', 'balance.ok', 'balance.low'])
@@ -216,7 +221,7 @@ test('out of credits with the wallet unread sends the top-up once when a check r
   // The amount is still owed after a gateway restart.
   await alerts.stop()
   alerts = makeAlerts()
-  balance = { available: '0.010000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('0.010000')
   await alerts.tick()
   await alerts.tick()
   alerts.outOfCredits(key)
@@ -245,7 +250,7 @@ test('out of credits with the wallet unread sends no follow-up when the wallet h
   assert.deepEqual(store.listAlertIncidents(workspaceId()), [])
 
   // The next one opens with the wallet read, so its first alert has the amount and nothing is owed.
-  balance = { available: '0.010000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('0.010000')
   alerts.outOfCredits(key)
   await settle()
   await alerts.tick()
@@ -262,7 +267,7 @@ test('with repeats on, the top-up is still sent as soon as the wallet is read, a
   alerts.outOfCredits(key)
   await settle()
   now += 10 * 60_000
-  balance = { available: '0.010000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('0.010000')
   await alerts.tick()
   await settle()
   assert.deepEqual(sent.map((entry) => entry.event.data['suggested_topup_usd']), [null, '99.990000'])
@@ -289,7 +294,7 @@ test('a stale or unread balance changes nothing', async () => {
 
 test('nothing opens without a destination for it, so a destination added later still hears of it', async () => {
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-  balance = { available: '1.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('1.000000')
   destination(['limits'])
   await alerts.tick()
   await settle()
@@ -305,7 +310,7 @@ test('nothing opens without a destination for it, so a destination added later s
 test('an open alert repeats every repeatMinutes', async () => {
   destination()
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
-  balance = { available: '1.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('1.000000')
   await alerts.tick()
   now += 29 * 60_000
   await alerts.tick()
@@ -441,7 +446,7 @@ test('a failed delivery is retried and every attempt is logged', async () => {
   alerts = makeAlerts({ retryDelaysMs: [1] })
   const dest = destination(['balance'])
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-  balance = { available: '1.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('1.000000')
   failures = 1
   await alerts.tick()
   await settle()
@@ -468,24 +473,24 @@ test('a resend still waiting when its incident closes or opens again is dropped'
   }
 
   // Low credits fails to go out; the workspace is topped up before its resend is due.
-  balance = { available: '1.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('1.000000')
   failures = 1
   await alerts.tick()
   await settle()
-  balance = { available: '60.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('60.000000')
   await alerts.tick()
   await waitForResends()
   assert.deepEqual(types(), ['balance.ok'], 'no low-credit alert, and no top-up asked for, after the recovery')
 
   // Low again; its recovery fails to go out, and credits drop again before the recovery's resend is due.
-  balance = { available: '1.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('1.000000')
   await alerts.tick()
   await settle()
   failures = 1
-  balance = { available: '60.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('60.000000')
   await alerts.tick()
   await settle()
-  balance = { available: '2.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('2.000000')
   await alerts.tick()
   await waitForResends()
   assert.deepEqual(types(), ['balance.ok', 'balance.low', 'balance.low'], 'no recovery after credits dropped again')
@@ -495,8 +500,8 @@ test('a recovery superseded by the next alert stays dropped after the incident c
   alerts = makeAlerts({ retryDelaysMs: [30] })
   destination(['balance'])
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-  const low = { available: '1.000000', wallet: '0.000000', stale: false }
-  const topped = { available: '60.000000', wallet: '0.000000', stale: false }
+  const low = creditsWithEmptyWallet('1.000000')
+  const topped = creditsWithEmptyWallet('60.000000')
   balance = low
   await alerts.tick()
   await settle()
@@ -519,11 +524,11 @@ test('a recovery is still resent after polls that find its condition over', asyn
   alerts = makeAlerts({ retryDelaysMs: [40] })
   destination(['balance'])
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-  balance = { available: '1.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('1.000000')
   await alerts.tick()
   await settle()
   failures = 1
-  balance = { available: '60.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('60.000000')
   await alerts.tick()
   await settle()
   // Healthy polls before the resend is due.
@@ -539,7 +544,7 @@ test('a resend is dropped when its destination stops taking that alert', async (
   alerts = makeAlerts({ retryDelaysMs: [30] })
   const dest = destination(['balance'])
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-  balance = { available: '1.000000', wallet: '0.000000', stale: false }
+  balance = creditsWithEmptyWallet('1.000000')
   failures = 1
   await alerts.tick()
   await settle()
