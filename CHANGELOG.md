@@ -226,6 +226,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: the October funding post opens with a dated update line that gives the $5.7M total from the December announcement and links to it, so readers and search answers quoting the older post see the current total.
 
+### Changed
+
+- Website: Blog posts now use the name Antseed Desktop. The August post formerly titled "What Is an AI VPN?" is now "Is a VPN Enough for Private AI? What It Protects and What It Doesn't" and explains how VPNs and Antseed Desktop serve different purposes.
+
 ## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
 
 ### Packages
