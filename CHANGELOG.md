@@ -230,6 +230,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: the October funding post opens with a dated update line that gives the $5.7M total from the December announcement and links to it, so readers and search answers quoting the older post see the current total.
 
+### Changed
+
+- Website: /agents describes the setup skill as it works now (install with no browser, a free answer first, then the base URL, key and tools, and funds last) and shows the line to paste into an agent, "Set up Antseed for me: https://antseed.com/skill.md". Its first screen no longer says the agent needs no API key, since the skill creates one.
+
 ## 2026-12-19 — CLI 0.1.285, Desktop 0.2.116
 
 ### Packages
