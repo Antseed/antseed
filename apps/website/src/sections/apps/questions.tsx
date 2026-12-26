@@ -16,6 +16,6 @@ export const QUESTIONS: readonly FaqItem[] = [
   },
   {
     question: 'Is Antseed Gateway an OpenAI-compatible API gateway?',
-    answer: <>Yes. Antseed Gateway serves an OpenAI- and Anthropic-compatible API at <code>/v1</code>, with Chat Completions, Responses and Messages, so tools built for those APIs connect with a new API address, key and model. You pay per request, by card or USDC. <a href="/docs/gateway/api/">Calling the API →</a></>,
+    answer: <>Yes. Antseed Gateway serves an OpenAI- and Anthropic-compatible API at <code>/v1</code>, with Chat Completions, Responses and Messages, so tools built for those APIs connect with a new API address, key and model. You pay per request, by card or USDC. To set it up, paste <code>Set up Antseed for me: https://antseed.com/skill.md</code> into your coding agent.</>,
   },
 ];
