@@ -31,10 +31,10 @@ function Thresholds({ workspaceId, settings }: { workspaceId: string; settings: 
         <div className="gc-grid gc-grid--2">
           <TextField label="Low credits below (USD)" inputMode="decimal" placeholder="e.g. 10" value={draft.lowBalanceUsd}
             onChange={(event) => set('lowBalanceUsd')(event.target.value)} error={errors.lowBalanceUsd}
-            hint="Checked every few minutes against the credits the workspace wallet can spend." />
+            hint="Checked every few minutes against the credits plus the USDC still in the workspace wallet." />
           <TextField label="Top up to (USD)" inputMode="decimal" placeholder="e.g. 50" value={draft.topupTargetUsd}
             onChange={(event) => set('topupTargetUsd')(event.target.value)} error={errors.topupTargetUsd}
-            hint="Alerts suggest the amount that brings the credits back here; a webhook can send it." />
+            hint="Alerts suggest the amount that brings the credits plus wallet USDC back here; a webhook can send it." />
           <TextField label="Warn at % of a spend limit" inputMode="numeric" placeholder="e.g. 80" value={draft.limitWarnPercent}
             onChange={(event) => set('limitWarnPercent')(event.target.value)} error={errors.limitWarnPercent}
             hint="For every key, member and workspace limit in this workspace." />
