@@ -382,6 +382,12 @@ export class SellerPaymentManager {
    * plus usage served since; null when that auth's counts cannot be read.
    */
   private readonly _meteredTokens = new Map<string, MeteredTokens | null>();
+  /**
+   * Channels restored from disk. Usage served before the restart that the
+   * buyer had not yet signed is gone, so each is metered from the counts of
+   * the first auth the buyer sends after it.
+   */
+  private readonly _restoredUnmetered = new Set<string>();
 
   /** channelId -> on-chain reserveMaxAmount (budget ceiling from ReserveAuth) */
   private readonly _reserveMax = new Map<string, bigint>();
@@ -558,6 +564,7 @@ export class SellerPaymentManager {
     // Hydrate from persisted channels
     const activeChannels = this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER);
     for (const channel of activeChannels) {
+      this._restoredUnmetered.add(channel.sessionId);
       this._activeBuyers.add(channel.peerId);
       this._hydratedChannelIds.add(channel.sessionId);
       this._loadChannelWorkers(channel.sessionId);
@@ -806,6 +813,7 @@ export class SellerPaymentManager {
     }
 
     this._acceptedCumulative.set(channel.sessionId, persistedCumulative);
+    this._restoredUnmetered.add(channel.sessionId);
     this._latestAuth.set(channel.sessionId, {
       spendingAuthSig: channel.latestSpendingAuthSig,
       cumulativeAmount: persistedCumulative,
@@ -2226,13 +2234,13 @@ export class SellerPaymentManager {
   }
 
   /**
-   * Tokens metered on a channel. Usage served before a restart and not yet
-   * signed is gone, so the count starts again from the latest accepted
-   * SpendingAuth, or from zero on a channel reserved with none yet. A channel
-   * with no accepted auth held, or whose counts cannot be read, is not
-   * metered (null).
+   * Tokens metered on a channel: from the latest accepted SpendingAuth, or
+   * from zero on a channel reserved with none yet. A channel restored after a
+   * restart (see _restoredUnmetered), with no accepted auth held, or whose
+   * counts cannot be read, is not metered (null).
    */
   private _meteredTokensFor(channelId: string): MeteredTokens | null {
+    if (this._restoredUnmetered.has(channelId)) return null;
     const known = this._meteredTokens.get(channelId);
     if (known !== undefined) return known;
     const accepted = this._latestAuth.get(channelId);
@@ -2256,6 +2264,10 @@ export class SellerPaymentManager {
     // worker's authenticated counts, which the worker tail already checks.
     if (this._channelWorkers.has(channelId)) return true;
     const signed = signedTokens(metadata);
+    if (this._restoredUnmetered.delete(channelId)) {
+      this._meteredTokens.set(channelId, signed ? { input: signed.input, output: signed.output } : null);
+      return true;
+    }
     const metered = this._meteredTokensFor(channelId);
     if (!signed || !metered) return true;
     const images = signed.images * OUTPUT_IMAGE_TOKEN_EQUIVALENT;
@@ -3091,6 +3103,7 @@ export class SellerPaymentManager {
     this._acceptedCumulative.delete(channelId);
     this._spent.delete(channelId);
     this._meteredTokens.delete(channelId);
+    this._restoredUnmetered.delete(channelId);
     this._latestAuth.delete(channelId);
     this._channelWorkers.delete(channelId);
     this._closeRetryCount.delete(channelId);

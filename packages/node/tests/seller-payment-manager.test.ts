@@ -615,6 +615,31 @@ describe('SellerPaymentManager', () => {
     expect(await pending).toBe('accepted');
   });
 
+  it('after a restart, meters from the first auth the buyer sends, which may sign usage served before it', async () => {
+    const channelId = makeChannelId(32);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n, { inputTokens: 100, outputTokens: 50 });
+    const signed = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 50n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, signed, mux)).toBe('accepted');
+    // Served before the restart, never signed: the restart loses its usage.
+    manager.recordSpend(channelId, 9_000n, { inputTokens: 1_000, outputTokens: 500 });
+
+    const restarted = new SellerPaymentManager(sellerIdentity, {
+      rpcUrl: 'http://127.0.0.1:8545', channelsContractAddress: CONTRACT_ADDR, chainId: CHAIN_ID, dataDir: tempDir,
+    }, store);
+    const catchUp = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 10_000n, cumulativeInputTokens: 1_100n, cumulativeOutputTokens: 550n,
+    });
+    expect(await restarted.handleSpendingAuth(buyerIdentity.peerId, catchUp, mux)).toBe('accepted');
+
+    const inflated = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 11_000n, cumulativeInputTokens: 1_100n, cumulativeOutputTokens: 500_000_000_000n,
+    });
+    expect(await restarted.handleSpendingAuth(buyerIdentity.peerId, inflated, mux)).toBe('rejected');
+  });
+
   it('rejects SpendingAuth when raw metadata does not match signed metadataHash', async () => {
     const channelId = makeChannelId(22);
 
