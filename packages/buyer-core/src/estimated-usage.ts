@@ -142,7 +142,7 @@ const positive = (value: unknown): number => (typeof value === 'number' && Numbe
  * The most output a chat request allows over all its answers, or 0 for no limit: the larger of its
  * two limit fields (an upstream may read only one) for each of its `n` answers.
  */
-function chatOutputLimit(request: Record<string, unknown> | null): number {
+export function chatOutputLimit(request: Record<string, unknown> | null): number {
   return Math.max(positive(request?.max_completion_tokens), positive(request?.max_tokens)) * Math.max(1, positive(request?.n));
 }
 
@@ -169,6 +169,8 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
   };
 }
 
+/** Upstream calls a seller-side agent may make for one request, each up to the request's output limit. */
+const AGENT_OUTPUT_MULTIPLIER = 4;
 /** Output tokens any answer may report, however fast it came. */
 const OUTPUT_TOKEN_ALLOWANCE = 32_768;
 /** Output tokens per second of the answer's time, above any model's generation speed. */
@@ -178,13 +180,22 @@ const MAX_ADDED_INPUT_TOKENS_PER_SECOND = 200_000;
 
 /**
  * Usage no answer could honestly report: output beyond what any model generates
- * in the time the buyer waited for it, and input beyond the request's own bytes
- * plus what a seller-side agent could add in that time. Counts are cut to those
- * bounds, so a seller's usage figure alone can never make the buyer owe more.
+ * in the time the buyer waited for it (`elapsedMs`) or beyond a few times the
+ * output limit the request set (`requestedOutputLimit`, 0 for none), and input
+ * beyond the request's own bytes plus what a seller-side agent could add in
+ * that time. Counts are cut to those bounds, so a seller's usage figure alone
+ * can never make the buyer owe more.
  */
-export function boundedUsage(usage: ResponseUsage, requestBytes: number, elapsedMs: number): ResponseUsage {
-  const seconds = Math.max(0, elapsedMs) / 1000;
-  const maxOutput = Math.ceil(OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_OUTPUT_TOKENS_PER_SECOND);
+export function boundedUsage(
+  usage: ResponseUsage,
+  requestBytes: number,
+  elapsedMs: number | undefined,
+  requestedOutputLimit = 0,
+): ResponseUsage {
+  const seconds = elapsedMs === undefined ? Infinity : Math.max(0, elapsedMs) / 1000;
+  const timeLimit = Math.ceil(OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_OUTPUT_TOKENS_PER_SECOND);
+  const requestLimit = requestedOutputLimit > 0 ? requestedOutputLimit * AGENT_OUTPUT_MULTIPLIER : Infinity;
+  const maxOutput = Math.min(timeLimit, requestLimit);
   const maxInput = Math.ceil(requestBytes + OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND);
   if (usage.outputTokens <= maxOutput && usage.inputTokens <= maxInput) return usage;
   const inputTokens = Math.min(usage.inputTokens, maxInput);

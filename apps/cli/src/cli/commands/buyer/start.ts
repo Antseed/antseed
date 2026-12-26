@@ -383,6 +383,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           // conservatively to bound the worst-case exposure a malicious
           // seller can extract via an inflated 402 target (per 402 round trip).
           maxPerRequestUsdc: config.payments?.maxPerRequestUsdc ?? '300000',
+          maxRequestCostUsdc: config.payments?.maxRequestCostUsdc ?? '5000000',
           maxReserveAmountUsdc: config.payments?.maxReserveAmountUsdc ?? '1000000',
           ...(config.payments?.maxVideoRequestUsdc ? { maxVideoRequestUsdc: config.payments.maxVideoRequestUsdc } : {}),
           ...(config.payments?.defaultAuthDurationSecs !== undefined ? { defaultAuthDurationSecs: config.payments.defaultAuthDurationSecs } : {}),

@@ -112,6 +112,8 @@ export interface BuyerPaymentConfig {
    * Default: 500000 ($0.50).
    */
   maxPerRequestUsdc: bigint;
+  /** Max token cost per answer in USDC base units. Default: 5000000 ($5.00). */
+  maxRequestCostUsdc?: bigint;
   /** Max USDC to reserve per ReserveAuth signature (base units). Default: 1000000 ($1.00). */
   maxReserveAmountUsdc: bigint;
   /**
@@ -3112,6 +3114,22 @@ export class BuyerPaymentManager {
   /** Max USDC overdraft (unverified exposure) from buyer config. */
   get maxPerRequestUsdc(): bigint {
     return this._config.maxPerRequestUsdc;
+  }
+
+  /** Hard token cost ceiling per answer, in USDC base units. */
+  get maxRequestCostUsdc(): bigint {
+    const ceiling = this._config.maxRequestCostUsdc ?? 5_000_000n;
+    return ceiling < 0n ? 0n : ceiling;
+  }
+
+  /**
+   * The most one answer's token cost may come to: $0.50 until the seller has
+   * $1.00 of verified cost on its channel, the configured ceiling after.
+   */
+  requestTokenCostCeiling(sellerPeerId: string): bigint {
+    const ceiling = this.maxRequestCostUsdc;
+    const verified = this._verifiedCost.get(sellerPeerId) ?? 0n;
+    return verified < 1_000_000n && ceiling > 500_000n ? 500_000n : ceiling;
   }
 
   /** Max USDC per ReserveAuth signature from buyer config. */

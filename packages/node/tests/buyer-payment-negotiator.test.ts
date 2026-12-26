@@ -61,6 +61,7 @@ function createMockBpm(): BuyerPaymentManager & Record<string, unknown> {
     isLockRejected: vi.fn().mockReturnValue(false),
     recordAndPersistTokens: vi.fn(),
     recordDeliveredResponse: vi.fn(),
+    requestTokenCostCeiling: vi.fn().mockReturnValue(5_000_000n),
     recordObservedUnitUsage: vi.fn(),
     getRequestBilling: vi.fn().mockReturnValue(undefined),
     getSessionPricing: vi.fn().mockReturnValue(null),
@@ -1262,6 +1263,31 @@ describe('BuyerPaymentNegotiator', () => {
         costUsdc: BigInt(inputTokens + outputTokens),
         usage: expect.objectContaining({ inputTokens: BigInt(inputTokens), outputTokens: BigInt(outputTokens) }),
       }));
+    });
+
+    it('counts no more output than a few times the limit the request set', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', max_tokens: 1_000, messages: [{ role: 'user', content: 'Hi' }] }));
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-over-limit', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 600_000 } })),
+      }, 'm', 'req-over-limit', requestBody, 60_000);
+
+      // A minute allows 1.2M output tokens; the request's 1,000 limit allows 4 agent turns of it.
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 10, 4_000);
+    });
+
+    it('owes no more for an answer than the ceiling the buyer sets for one', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      (bpm.requestTokenCostCeiling as ReturnType<typeof vi.fn>).mockReturnValue(500_000n);
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-ceiling', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 1_000_000 } })),
+      }, 'm', 'req-ceiling', requestBody, 60_000);
+
+      expect(bpm.requestTokenCostCeiling).toHaveBeenCalledWith(peer.peerId);
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-ceiling', expect.objectContaining({ costUsdc: 500_000n }));
     });
 
     it('prices nothing by estimate for an error answer, a failed stream or a body that is not a chat answer', () => {

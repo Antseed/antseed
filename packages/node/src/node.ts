@@ -325,6 +325,8 @@ export interface NodePaymentsConfig {
   reserveEstimateOverdraftUsdc?: string;
   /** Maximum USDC the buyer authorizes per single request (base units). Default: "500000" ($0.50). */
   maxPerRequestUsdc?: string;
+  /** Maximum token cost per answer in USDC base units. Default: "5000000" ($5.00). */
+  maxRequestCostUsdc?: string;
   /** Maximum total USDC the buyer will reserve in a single SpendingAuth (base units). Default: "10000000" ($10.00). */
   maxReserveAmountUsdc?: string;
   /** Maximum USDC the buyer pays for one video generation (base units). Default: "5000000" ($5.00). */
@@ -2133,6 +2135,7 @@ export class AntseedNode extends EventEmitter {
       chainId: payments.chainId ?? 8453,
       defaultAuthDurationSecs: payments.defaultAuthDurationSecs ?? 900, // 15 min — seller must call reserve() promptly
       maxPerRequestUsdc: BigInt(payments.maxPerRequestUsdc ?? "500000"),  // $0.50 default — covers most LLM requests
+      maxRequestCostUsdc: BigInt(payments.maxRequestCostUsdc ?? "5000000"),  // $5.00 default per answer
       maxReserveAmountUsdc: BigInt(payments.maxReserveAmountUsdc ?? "1000000"),  // $1.00 default per session (matches FIRST_SIGN_CAP)
       maxVideoRequestUsdc: BigInt(payments.maxVideoRequestUsdc ?? "5000000"),  // $5.00 default per video
       disableMetadataV2Services: payments.disableMetadataV2Services ?? false,

@@ -37,7 +37,7 @@ import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
-import { boundedUsage, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, chatOutputLimit, usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
@@ -138,11 +138,11 @@ export interface SelectedBillingRoute {
 /** The output limit a chat, messages or responses request sets for itself, or 0. */
 function requestedMaxOutputTokens(body: Uint8Array): number {
   const parsed = tryParseJsonObject(body);
-  for (const field of ['max_completion_tokens', 'max_tokens', 'max_output_tokens']) {
-    const value = parsed?.[field];
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.floor(value);
+  const responsesLimit = parsed?.max_output_tokens;
+  if (typeof responsesLimit === 'number' && Number.isFinite(responsesLimit) && responsesLimit >= 1) {
+    return Math.floor(responsesLimit);
   }
-  return 0;
+  return chatOutputLimit(parsed ?? null);
 }
 
 function parsePaymentRequiredBody(body: Uint8Array): Record<string, unknown> | null {
@@ -1239,8 +1239,8 @@ export class BuyerPaymentNegotiator {
     }
     const reportedUsage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
-    const usage = requestBody && elapsedMs !== undefined
-      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs)
+    const usage = requestBody
+      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, requestedMaxOutputTokens(requestBody))
       : reportedUsage;
     if (usage !== reportedUsage) {
       debugWarn(
@@ -1251,9 +1251,11 @@ export class BuyerPaymentNegotiator {
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
-    const tokenCostUsdc = pricing
+    const uncappedTokenCostUsdc = pricing
       ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
       : 0n;
+    const tokenCeiling = this._bpm.requestTokenCostCeiling(peer.peerId);
+    const tokenCostUsdc = uncappedTokenCostUsdc > tokenCeiling ? tokenCeiling : uncappedTokenCostUsdc;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
