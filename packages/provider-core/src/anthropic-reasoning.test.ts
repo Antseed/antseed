@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { anthropicModelReasoning, announceAnthropicReasoning } from './anthropic-reasoning.js';
+import type { ServiceCapabilities } from '@antseed/node';
+import { anthropicModelReasoning, anthropicModelTokenLimits, announceAnthropicCapabilities, announceAnthropicReasoning } from './anthropic-reasoning.js';
 
 // The plugin-level tests (headers, paging, lookups through `fillCapabilities`) are in plugins/provider-anthropic.
 const json = (body: unknown, status = 200) =>
@@ -42,5 +43,42 @@ describe('announceAnthropicReasoning and anthropicModelReasoning', () => {
     expect(anthropicModelReasoning({ capabilities: { effort: { supported: 'yes', low: yes } } })).toBeNull();
     expect(anthropicModelReasoning({ capabilities: { effort: { supported: true, low: yes, ultra: yes, high: { supported: 'true' } } } }))
       .toEqual({ efforts: ['low'], reasons: false });
+  });
+
+  it('reads max_input_tokens as the window and max_tokens as the output cap', () => {
+    expect(anthropicModelTokenLimits({ id: 'm', max_input_tokens: 200000, max_tokens: 64000 })).toEqual({ contextWindow: 200000, maxOutputTokens: 64000 });
+    expect(anthropicModelTokenLimits({ id: 'm', max_input_tokens: null, max_tokens: null })).toEqual({ contextWindow: null, maxOutputTokens: null });
+    expect(anthropicModelTokenLimits(null)).toBeNull();
+    expect(anthropicModelTokenLimits([])).toBeNull();
+  });
+
+  it('fills token limits from the same listing, for a service that awaits no reasoning levels', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => json(listing([
+      { type: 'model', id: 'model-a', max_input_tokens: 200000, max_tokens: 64000, capabilities: { effort: { supported: true, low: yes, high: yes } } },
+    ])));
+    const capabilities: Record<string, ServiceCapabilities> = { off: { reasoning: false }, listed: { reasoningEfforts: ['high'], maxOutputTokens: 32000 } };
+    const services = ['off', 'listed', 'fresh'];
+    await announceAnthropicCapabilities(
+      'https://api.anthropic.com', {}, services, Object.fromEntries(services.map((s) => [s, ['anthropic-messages' as const]])),
+      capabilities, () => 'model-a', fetchMock as unknown as typeof fetch,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(capabilities).toEqual({
+      off: { reasoning: false, contextWindow: 200000, maxOutputTokens: 64000 },
+      listed: { reasoningEfforts: ['high'], maxOutputTokens: 32000, contextWindow: 200000 },
+      fresh: { reasoningEfforts: ['low', 'high'], contextWindow: 200000, maxOutputTokens: 64000 },
+    });
+  });
+
+  it('keeps announceAnthropicReasoning to reasoning levels: no token limits, and no read for a service that awaits only those', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => json(listing([
+      { type: 'model', id: 'model-a', max_input_tokens: 200000, max_tokens: 64000, capabilities: { effort: { supported: true, low: yes } } },
+    ])));
+    const protocols = { off: ['anthropic-messages' as const], fresh: ['anthropic-messages' as const] };
+    const capabilities: Record<string, ServiceCapabilities> = { off: { reasoning: false } };
+    await announceAnthropicReasoning('https://api.anthropic.com', {}, ['off'], protocols, capabilities, () => 'model-a', fetchMock as unknown as typeof fetch);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await announceAnthropicReasoning('https://api.anthropic.com', {}, ['off', 'fresh'], protocols, capabilities, () => 'model-a', fetchMock as unknown as typeof fetch);
+    expect(capabilities).toEqual({ off: { reasoning: false }, fresh: { reasoningEfforts: ['low'] } });
   });
 });

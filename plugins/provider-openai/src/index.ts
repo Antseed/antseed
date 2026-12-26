@@ -14,15 +14,16 @@ import {
   parseServiceUnitBillingModelsJson,
   parseServiceAliasMap,
   parseServicePricingJson,
-  OPENAI_LISTING_PROTOCOLS,
+  openAiModelEntryTokenLimits,
   servicesAwaitingReasoning,
+  servicesAwaitingTokenLimits,
   stripRelayRequestHeaders,
   upstreamModelOf,
 } from '@antseed/provider-core';
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 import { announceVeniceSpeechVoices, withSpeechServiceCapabilityDefaults } from './speech.js';
-import { announceUpstreamReasoning, describedProtocols } from './reasoning.js';
+import { announceUpstreamCapabilities, describedProtocols, injectsOutputCap, tokenLimitProtocols, veniceModelTokenLimits } from './reasoning.js';
 
 const SPECIAL_OPENAI_COMPAT_PROVIDERS = ['openrouter', 'venice'] as const;
 type OpenAiCompatFlavor = 'generic' | (typeof SPECIAL_OPENAI_COMPAT_PROVIDERS)[number];
@@ -312,28 +313,41 @@ const plugin: AntseedProviderPlugin = {
     // Venice publishes its levels for `reasoning_effort`, so on Venice they describe Chat Completions only.
     const described = describedProtocols(pathRewrite, bodyInject)
       .filter((protocol) => flavor !== 'venice' || protocol === 'openai-chat-completions');
-    const reasoningServices = allowedServices.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => described.includes(protocol))
-      && !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
-    // Venice lists them in `model_spec.capabilities`. OpenRouter lists levels per model but not per host,
-    // so its catalogue is not read.
-    const fillsReasoning = (flavor === 'generic' || flavor === 'venice')
-      && servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
+    const primaryOnly = allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
+    // Venice lists them in `model_spec.capabilities`. OpenRouter lists levels and windows per model but not per
+    // host, and the host that serves a request may accept others or less, so its catalogue is not read.
+    const readsListing = flavor === 'generic' || flavor === 'venice';
+    const reasoningServices = readsListing
+      ? servicesAwaitingReasoning(primaryOnly, serviceApiProtocols, configuredCapabilities, described)
+      : [];
+    // A model's window and output cap hold whatever the effort or thinking switch, and for every text format.
+    const tokenLimitServices = readsListing
+      ? servicesAwaitingTokenLimits(primaryOnly, serviceApiProtocols, configuredCapabilities, tokenLimitProtocols(pathRewrite, bodyInject))
+        // With an injected output cap only a window is filled.
+        .filter((service) => !injectsOutputCap(bodyInject) || configuredCapabilities?.[service]?.contextWindow === undefined)
+      : [];
+    const fills = reasoningServices.length > 0 || tokenLimitServices.length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
-    const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
+    const serviceCapabilities = configuredCapabilities ?? (fills ? {} : undefined);
 
     const modelOf = upstreamModelOf(serviceRewriteMap);
-    // Upstreams that list each model's reasoning levels (by response shape) fill the lists the seller left unset.
-    const fillReasoning = fillsReasoning && serviceCapabilities
-      ? () => announceUpstreamReasoning(
+    const listedLimits = flavor === 'venice' ? veniceModelTokenLimits : openAiModelEntryTokenLimits;
+    // Upstreams that list each model's reasoning levels or token limits (by response shape) fill what the seller left unset.
+    const fillFromListing = fills && serviceCapabilities
+      ? () => announceUpstreamCapabilities({
           baseUrl,
           pathRewrite,
           // The headers a chat request carries, in the relay's order (extra headers after the key), filtered as the relay filters them.
-          stripRelayRequestHeaders({ authorization: `Bearer ${apiKey}`, ...extraHeaders }, { stripHeaderPrefixes: effectiveStripHeaderPrefixes }),
+          headers: stripRelayRequestHeaders({ authorization: `Bearer ${apiKey}`, ...extraHeaders }, { stripHeaderPrefixes: effectiveStripHeaderPrefixes }),
           reasoningServices,
-          serviceApiProtocols,
+          tokenLimitServices,
+          tokenLimitsOf: (entry) => {
+            const limits = listedLimits(entry);
+            return limits && injectsOutputCap(bodyInject) ? { contextWindow: limits.contextWindow } : limits;
+          },
           serviceCapabilities,
-          modelOf,
-        )
+          upstreamModelOf: modelOf,
+        })
       : undefined;
 
     const baseProvider = new BaseProvider({
@@ -344,7 +358,7 @@ const plugin: AntseedProviderPlugin = {
       ...(serviceUnitBillingModels ? { serviceUnitBillingModels } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
       // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
-      fillCapabilities: fillReasoning,
+      fillCapabilities: fillFromListing,
       relay: {
         baseUrl,
         authHeaderName: 'authorization',

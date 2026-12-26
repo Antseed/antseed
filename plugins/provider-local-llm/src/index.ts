@@ -1,5 +1,5 @@
 import type { AntseedProviderPlugin, Provider, ServiceApiProtocol } from '@antseed/node';
-import { BaseProvider, OPENAI_LISTING_PROTOCOLS, StaticTokenProvider, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, servicesAwaitingReasoning, upstreamModelOf } from '@antseed/provider-core';
+import { BaseProvider, OPENAI_LISTING_PROTOCOLS, StaticTokenProvider, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, servicesAwaitingReasoning, servicesAwaitingTokenLimits, upstreamModelOf } from '@antseed/provider-core';
 import { announceLocalReasoning } from './reasoning.js';
 
 function parseNonNegativeNumber(raw: string | undefined, key: string, fallback: number): number {
@@ -62,13 +62,15 @@ const plugin: AntseedProviderPlugin = {
     const serviceApiProtocols = buildServiceApiProtocols(allowedServices, 'openai-chat-completions');
     const serviceRewriteMap = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
-    const fillsReasoning = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
+    const fills = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0
+      || servicesAwaitingTokenLimits(allowedServices, serviceApiProtocols, configuredCapabilities).length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
-    const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
+    const serviceCapabilities = configuredCapabilities ?? (fills ? {} : undefined);
 
     const tokenProvider = apiKey ? new StaticTokenProvider(apiKey) : undefined;
-    // Ollama and llama.cpp list each model's reasoning levels; fill the ones the seller left unset.
-    const fillReasoning = fillsReasoning && serviceCapabilities
+    // Ollama and llama.cpp describe each model's reasoning levels and context, vLLM and SGLang its context;
+    // fill what the seller left unset.
+    const fillFromServer = fills && serviceCapabilities
       ? () => announceLocalReasoning(
           baseUrl,
           apiKey ? { authorization: `Bearer ${apiKey}` } : {},
@@ -86,7 +88,7 @@ const plugin: AntseedProviderPlugin = {
       ...(serviceApiProtocols ? { serviceApiProtocols } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
       // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
-      fillCapabilities: fillReasoning,
+      fillCapabilities: fillFromServer,
       relay: {
         baseUrl,
         authHeaderName: 'authorization',
