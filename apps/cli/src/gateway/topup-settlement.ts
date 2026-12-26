@@ -1,4 +1,4 @@
-import { getAddress, keccak256 } from 'ethers'
+import { getAddress, isHexString, keccak256 } from 'ethers'
 import { buyerFetch } from './buyer-control.js'
 import { errorMessage } from './errors.js'
 import { formatUsdc } from './money.js'
@@ -44,14 +44,19 @@ export interface TopupSettler {
   settle(payment: PaymentPayload, requirements: PaymentRequirements, key: TopupKey): Promise<TopupAnswer>
 }
 
-/** The ledger credit of a paid top-up: `externalRef` makes it count once. */
-function topupCredit(paid: PaidAnswer, externalRef: string): LedgerEntryInput {
+/**
+ * The ledger credit of a paid top-up. Its reference is one per payment, so it is booked once.
+ * EIP-3009 nonces are per payer, so two payers may choose the same one; the payer is part of it.
+ * (Top-ups a facilitator settled before this left the payer out; a facilitator never settles the
+ * same payment twice.)
+ */
+function topupCredit(paid: PaidAnswer, network: string, payer: string, nonce: string): LedgerEntryInput {
   return {
     kind: 'credit',
     keyId: paid.keyId,
     buyerIdentity: paid.buyerIdentity,
     amountUsdc: paid.amountUsdc,
-    externalRef,
+    externalRef: `x402:${network}:${payer.toLowerCase()}:${nonce.toLowerCase()}`,
     note: `x402 top-up from ${paid.payer}, tx ${paid.transaction}`,
     createdAt: Date.now(),
   }
@@ -60,14 +65,18 @@ function topupCredit(paid: PaidAnswer, externalRef: string): LedgerEntryInput {
 /**
  * Settlement by an x402 facilitator (`--x402-facilitator cdp|payai|<url>`): it submits the transfer
  * into the key's wallet, and the buyer's deposit watcher sweeps the wallet into its credits.
+ * `recall` answers payments handed to the network before the gateway switched to the facilitator,
+ * so one of them sent again is never settled a second time for another key.
  */
 export function facilitatorSettler(
   facilitator: X402Facilitator,
   store: GatewayStore,
   log: (message: string) => void = () => {},
+  recall?: TopupSettler['recall'],
 ): TopupSettler {
   return {
     creditsAvailable: 'within about a minute',
+    ...(recall ? { recall } : {}),
     async settle(payment, requirements, key) {
       let paid: PaidAnswer
       try {
@@ -88,8 +97,7 @@ export function facilitatorSettler(
         return { kind: 'failed', errorReason: 'unexpected_settle_error' }
       }
       try {
-        // The reference top-ups settled by a facilitator have always used, so none is booked twice.
-        store.recordLedgerEntry(topupCredit(paid, `x402:${requirements.network}:${payment.payload.authorization.nonce.toLowerCase()}`))
+        store.recordLedgerEntry(topupCredit(paid, requirements.network, payment.payload.authorization.from, payment.payload.authorization.nonce))
       } catch (error) {
         // The USDC has already moved; a failed bookkeeping write must not turn the payment into an error.
         log(`gateway top-up settled but NOT recorded in the ledger: key=${key.id} amount=${formatUsdc(paid.amountUsdc)} tx=${paid.transaction}: ${errorMessage(error)}`)
@@ -126,6 +134,8 @@ export interface TransferTopupBody {
 
 export interface NetworkSettlementOptions {
   store: GatewayStore
+  /** The x402 network the chain reader reads, `eip155:<chainId>`. */
+  network: string
   chain: TopupChain
   buyerPort: number
   secret: string
@@ -171,6 +181,8 @@ export class NetworkTopupSettlement implements TopupSettler {
 
   async recall(payment: PaymentPayload, requirements: PaymentRequirements): Promise<TopupAnswer | null> {
     const { authorization, signature } = payment.payload
+    // A signature that is not bytes was never recorded: the gateway's own checks refuse it.
+    if (!isHexString(signature, true)) return null
     const record = this._o.store.getTopupPayment(requirements.network, authorization.from, authorization.nonce)
     if (!record) return null
     // The same payment is the same signature, for the same wallet and amount. Anything else under
@@ -236,13 +248,14 @@ export class NetworkTopupSettlement implements TopupSettler {
 
   /**
    * Settle every pending payment the chain has decided; run on a timer, so a payment is booked even
-   * if its payer never asks again. Never overlaps itself.
+   * if its payer never asks again, and whatever settles new top-ups now. Never overlaps itself.
    */
   async resolvePending(): Promise<void> {
     if (this._resolving) return
     this._resolving = true
     try {
-      for (const record of this._o.store.pendingTopupPayments()) await this._resolve(record)
+      // Only this chain's: a payment made on another (the gateway's chain was changed since) waits for it.
+      for (const record of this._o.store.pendingTopupPayments(this._o.network)) await this._resolve(record)
     } finally {
       this._resolving = false
     }
@@ -285,7 +298,7 @@ export class NetworkTopupSettlement implements TopupSettler {
         this._o.store.settleTopupPayment(record, {
           status: 'paid',
           transactionHash: outcome.transaction,
-          credit: topupCredit(paid, `x402:${record.network}:${record.payer.toLowerCase()}:${record.nonce.toLowerCase()}`),
+          credit: topupCredit(paid, record.network, record.payer, record.nonce),
         }, at)
         this._o.log(`gateway top-up: key=${record.keyId} identity=${record.buyerIdentity} amount=${formatUsdc(record.amountUsdc)} tx=${outcome.transaction}`)
       } catch (error) {

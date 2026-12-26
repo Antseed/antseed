@@ -10,6 +10,49 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: the blog post "LLM APIs Without an Account" now describes Antseed as it works today: free models answer with no funds, setup starts from the paste line for a coding agent or the install script, the gateway runs at `localhost:8379`, and card funding is through the Gateway Console or Antseed Desktop. Its closing link goes to the setup skill and the Quickstart instead of /get-started.
 
+### Fixed
+
+- `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
+
+## 2026-12-26 — CLI 0.1.290, Node 0.2.212, Desktop 0.2.120
+
+### Packages
+
+- `@antseed/cli@0.1.290`
+- `@antseed/node@0.2.212`
+- `@antseed/ants@0.1.98`
+- `@antseed/buyer-core@0.1.73`
+- `@antseed/payments@0.1.139`
+- `@antseed/provider-core@0.2.78`
+- `@antseed/web-sdk@0.1.67`
+- `@antseed/provider-alibaba-video@0.1.31`
+- `@antseed/provider-anthropic@0.1.72`
+- `@antseed/provider-claude-code@0.1.72`
+- `@antseed/provider-claude-oauth@0.1.78`
+- `@antseed/provider-colony-pool@0.1.9`
+- `@antseed/provider-fal-image@0.1.27`
+- `@antseed/provider-fal-video@0.1.43`
+- `@antseed/provider-local-llm@0.1.72`
+- `@antseed/provider-openai@0.2.71`
+- `@antseed/provider-openai-responses@0.1.67`
+- `@antseed/provider-runware-image@0.1.13`
+- `@antseed/provider-runware-video@0.1.12`
+- `@antseed/provider-typesafe@0.1.24`
+- `@antseed/provider-venice-video@0.1.44`
+
+### Desktop
+
+- `@antseed/desktop@0.2.120`
+
+### Fixed
+
+- Signed token counts now match what was paid for and served. Buyers leave reported token counts out of SpendingAuth metadata when their cost at the service's price exceeds the seller's charge beyond the configured cost tolerance, and still pay the charge. Sellers refuse a SpendingAuth or close authorization whose signed counts exceed twice the token counts they metered, counting each delivered output image and an image prompt's estimated tokens as the buyer does. Before, either side could put any token count into the stats a channel records on-chain.
+- A buyer no longer owes more for an answer than it agreed to: reported output is counted up to four times the output limit the request set (128,000 tokens when it sets none), the room a seller-side agent's several calls need. As a second bound, output is counted up to 32,768 tokens plus 20,000 per second the buyer waited, and input up to the request's own bytes plus 32,768 tokens and 200,000 per second for what the seller adds to it. Before, a usage figure in the answer alone set what the buyer owed and signed.
+- Buyers and sellers flag a peer caught cheating on usage and stop dealing with it. A buyer whose seller reports ten times the usage its request allowed saves the seller in `flagged-sellers.json` in its data directory and no longer routes to it; a seller whose buyer signs a hundred times the tokens it served (and at least a million over) saves the buyer in `flagged-buyers.json` and refuses its requests. Both are printed when they happen; deleting an entry from the file, with the node stopped, lifts the flag.
+- Fixed links to the protocol docs that pointed to a page that had moved.
+- A seller no longer opens a free-usage channel on-chain, or records or closes it, while every free request on it failed, so failed free requests cost the seller no gas.
+- `@antseed/provider-core`: stop reading video download streams once all declared `Content-Length` bytes have been forwarded for HTTP-framed responses from `fetchVideoFile` (or when `trustContentLength` is enabled), avoiding trailing EOF `TypeError: terminated` failures on Node 24 while keeping cancellation checks and EOF validation for custom `Response` bodies.
+
 ## 2026-12-25 — CLI 0.1.289, Node 0.2.211, Desktop 0.2.119
 
 ### Packages
@@ -50,6 +93,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- x402 top-ups: a payment sent again with a malformed signature is refused as invalid instead of failing with a server error; payments already handed to the network are still settled after the gateway restarts with a facilitator or with top-ups off, and only from the chain they were made on, and one of them sent again through another key after a switch to a facilitator is still booked to its first key; two payers who choose the same nonce are both credited when a facilitator settles them; top-ups are admitted one at a time, so none can use credit room another still needs; a seller keeps its sweep slots while transfers wait to mine, and no longer announces the transfer capability twice when its config spells it differently. The docs say which refusals may still have moved the payment.
 - `antseed buyer deposit` prints its QR code as plain Unicode blocks, without terminal color codes, when its output is not a terminal, so an agent can paste it into a chat and a phone wallet still scans it.
 - The setup skill's network summary (Step 5) read the model list wrongly and failed, and its free-model check skipped free sellers that have no trust score yet.
 

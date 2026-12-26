@@ -141,10 +141,11 @@ curl -fsSL https://antseed.com/install.sh | bash -s -- --local
 
 On a server, follow the [server install](/docs/install#on-a-server) instead.
 
-On first run the CLI generates a secp256k1 key at `~/.antseed/identity.key`. That one key is your peer ID, your signing identity and your wallet, all at once. There's no signup screen anywhere in this flow. The gateway serves an OpenAI- and Anthropic-compatible API at `http://localhost:8379/v1`, protected by API keys you create on your own machine, so nothing about you is registered anywhere. Create one and put the secret it prints into `ANTSEED_API_KEY`, then list the models:
+On first run the CLI generates a secp256k1 key at `~/.antseed/identity.key`. That one key is your peer ID, your signing identity and your wallet, all at once. There's no signup screen anywhere in this flow. The gateway serves an OpenAI- and Anthropic-compatible API at `http://localhost:8379/v1`, protected by API keys you create on your own machine, so nothing about you is registered anywhere. Create one and put the secret it prints into `ANTSEED_API_KEY` (the line below parses it with Node.js, which the installer already needs), then list the models:
 
 ```bash
-export ANTSEED_API_KEY=$(antseed gateway key create --label "Blog quickstart" --json | jq -r .apiKey)
+export ANTSEED_API_KEY=$(antseed gateway key create --label "Blog quickstart" --json \
+  | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).apiKey))')
 curl http://localhost:8379/v1/models -H "Authorization: Bearer $ANTSEED_API_KEY"
 ```
 
@@ -171,7 +172,7 @@ An API can drop the login form entirely and still not give you that property, be
 ## Which one should you actually use
 
 - **Prototyping and throwaway scripts** — Pollinations or LLM7. Zero setup, and the rate limits won't bother a script you run twice.
-- **CI, where you can't store a secret** — LLM7's `unused` key. Antseed in CI needs its wallet key, which is a secret: keep it in a secrets manager and pass it as `ANTSEED_IDENTITY_HEX`.
+- **CI, where you can't store a secret** — LLM7's `unused` key. A CI job that only calls an Antseed gateway you already run needs a gateway API key, not the wallet: create one with `antseed gateway key create`, store it as a secret and send it as `ANTSEED_API_KEY`. Only a job that runs the gateway itself needs the wallet key, passed from a secrets manager as `ANTSEED_IDENTITY_HEX`.
 - **Work you don't want tied to a corporate identity** — Antseed, because the wallet is pseudonymous by default and isn't linked to a company Google Workspace or GitHub org.
 - **Production traffic** — honestly, most of this list is the wrong tool. Keyless gateways don't publish SLAs, and free tiers from the big providers throttle exactly when you need them not to. Pay someone, one way or another.
 

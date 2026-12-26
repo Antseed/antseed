@@ -23,6 +23,7 @@ import { GatewayAlerts } from './alerts/engine.js'
 import { readConsoleLocation } from './console-location.js'
 import type { ConsoleAlerts } from './console-api/deps.js'
 import { cdpAuthorization, type CdpCredentials } from './cdp-auth.js'
+import { errorMessage } from './errors.js'
 
 // AntseedDeposits takes at least 1 USDC on a first deposit, after the sweep fee.
 const DEFAULT_TOPUP_MIN_USD = '2'
@@ -105,6 +106,11 @@ function paymentChain(config: Awaited<ReturnType<typeof loadConfig>>): ReturnTyp
   })
 }
 
+/** The x402 network id of the payment chain: the one payments are asked for and pending ones are settled on. */
+function x402Network(chain: ReturnType<typeof resolveChainConfig>): string {
+  return `eip155:${chain.evmChainId}`
+}
+
 /**
  * The USDC the buyer's chain uses, with the EIP-712 domain its
  * `transferWithAuthorization` signatures are checked against.
@@ -119,7 +125,7 @@ function usdcAsset(chain: ReturnType<typeof resolveChainConfig>): () => Promise<
         'function version() view returns (string)',
       ], sharedChainProvider(chain))
       const [name, version] = await Promise.all([token.getFunction('name')(), token.getFunction('version')()]) as [string, string]
-      return { network: `eip155:${chain.evmChainId}`, chainId: chain.evmChainId, address: chain.usdcContractAddress, name, version }
+      return { network: x402Network(chain), chainId: chain.evmChainId, address: chain.usdcContractAddress, name, version }
     })().catch((error: unknown) => {
       asset = null
       throw error
@@ -191,18 +197,26 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   })
   const chain = paymentChain(config)
   const log = (message: string): void => options.onLog?.(message)
-  let networkSettlement: NetworkTopupSettlement | null = null
+  // Built whatever settles new top-ups: payments already handed to the network are still settled
+  // from the chain after the gateway restarts with a facilitator, or with top-ups off.
+  const networkSettlement = new NetworkTopupSettlement({
+    store,
+    network: x402Network(chain),
+    chain: usdcTopupChain(sharedChainProvider(chain), chain.usdcContractAddress),
+    buyerPort,
+    secret: controlSecret,
+    log,
+  })
   let settle: TopupSettler | null = null
   if (options.topup?.facilitatorUrl) {
-    settle = facilitatorSettler(new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }), store, log)
-  } else if (options.topup) {
-    settle = networkSettlement = new NetworkTopupSettlement({
+    settle = facilitatorSettler(
+      new X402Facilitator({ url: options.topup.facilitatorUrl, ...facilitatorAuth(options.topup) }),
       store,
-      chain: usdcTopupChain(sharedChainProvider(chain), chain.usdcContractAddress),
-      buyerPort,
-      secret: controlSecret,
       log,
-    })
+      (payment, requirements) => networkSettlement.recall(payment, requirements),
+    )
+  } else if (options.topup) {
+    settle = networkSettlement
   }
   const topup: GatewayTopupOptions | null = options.topup && settle
     ? {
@@ -298,11 +312,12 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   spendFeed.start()
   alerts.start()
   // Network top-ups nobody asks about again are still settled, and booked, once the chain decides them.
-  const topupResolver = networkSettlement
-    ? setInterval(() => { void networkSettlement.resolvePending().catch((error: unknown) => log(`gateway top-up resolver: ${error instanceof Error ? error.message : String(error)}`)) }, TOPUP_RESOLVE_INTERVAL_MS)
-    : null
-  topupResolver?.unref?.()
-  if (networkSettlement) void networkSettlement.resolvePending().catch(() => {})
+  const resolveTopups = (): void => {
+    void networkSettlement.resolvePending().catch((error: unknown) => log(`gateway top-up resolver: ${errorMessage(error)}`))
+  }
+  const topupResolver = setInterval(resolveTopups, TOPUP_RESOLVE_INTERVAL_MS)
+  topupResolver.unref?.()
+  resolveTopups()
   await policyProbe.start()
   consoleHandler?.listening?.(port)
   void telemetry.start()
@@ -312,7 +327,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     store,
     console: consoleHandler,
     stop: async () => {
-      if (topupResolver) clearInterval(topupResolver)
+      clearInterval(topupResolver)
       policyProbe.stop()
       clearBuyerPortRecord()
       await server.stop()
