@@ -1,4 +1,4 @@
-import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { extractImageRequestFacts, nativeVideoRoute, parseJsonObject, parseMultipartFormFields, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -7,6 +7,7 @@ import {
   STREAM_ERROR_CODE_TRAILER,
   STREAM_ERROR_MESSAGE_TRAILER,
   STREAM_ERROR_TRAILER_HEADER,
+  abortResponseAfterWrites,
   sanitizeStreamErrorTrailerValue,
 } from '../http/stream-interruption.js'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
@@ -189,7 +190,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, isSseContentType, nativeReplyExtent, readAnswerBody, SseStreamTracker, summarizeStreamedReply, WholeBodyReader, type ReplyExtent, type SellerStreamVerdict, type SseStreamSummary, type StreamAnswerState } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -974,9 +975,28 @@ function streamContentType(value: string | undefined): string {
   return value || 'text/event-stream'
 }
 
+/** How many images a request asks for. */
+function requestedImageCount(request: SerializedHttpRequest): number {
+  const body = parseJsonObject(request.body)
+    ?? parseMultipartFormFields(request.body, request.headers['content-type'])
+    ?? {}
+  return extractImageRequestFacts({ path: request.path, method: request.method, body }).requestedImages ?? 1
+}
+
+/** How many choices a chat completion request asks for. */
+function requestedChoiceCount(request: SerializedHttpRequest): number {
+  const n = parseJsonObject(request.body)?.['n']
+  return typeof n === 'number' ? n : 1
+}
+
 /** How a seller failure reads when its stream broke, or ended without its end signal. */
 function streamFailureDescription(reason: 'stream-error' | 'missing-end-signal'): string {
   return reason === 'missing-end-signal' ? 'stream ended unfinished' : 'stream interrupted'
+}
+
+/** The state of a native stream that was not cut: its end can stand in a last event with no blank line after it, where the state alone says `unfinished`. */
+function passedStreamState(summary: SseStreamSummary | null): StreamAnswerState | undefined {
+  return summary?.streamState === 'unfinished' ? 'answered' : summary?.streamState
 }
 
 /** Maps a translated stream's adapter outcome onto `SellerStreamVerdict`: upstream errors still count after client abort, while cut-offs and empty endings after abort map to `'other'`. */
@@ -6623,6 +6643,10 @@ export class BuyerProxy {
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
+    // Reads the seller's own stream.
+    let sellerTracker = null as SseStreamTracker | null
+    // Reads the reply of a native stream as one body, for one that is no SSE stream.
+    let wholeBodyReader = null as WholeBodyReader | null
     // For native streams, defer committing HTTP headers until the first non-empty payload byte
     // (or clean empty completion) so pre-payload failures such as buyer-stream-limit can still
     // return a structured HTTP error response instead of resetting the socket.
@@ -6636,11 +6660,44 @@ export class BuyerProxy {
         res.writeHead(statusCode, headers)
       }
     }
+    /** How much of the seller's reply arrived; null when it is translated, as the adapter ends it itself. */
+    const nativeExtent = (): ReplyExtent | null => {
+      if (!sellerTracker || !wholeBodyReader) return null
+      // Such a reply has no body: its head is all of it.
+      if (requestForPeer.method === 'HEAD' || streamedStatusCode === 204) return 'whole'
+      return nativeReplyExtent(sellerTracker.finish(), wholeBodyReader, {
+        isCompletion: isCompletionRequestPath(requestForPeer.path),
+        isMedia: ['openai-images', 'openai-audio-speech'].includes(detectRequestServiceApiProtocol(requestForPeer) ?? ''),
+        imageCount: () => requestedImageCount(requestForPeer),
+        choiceCount: () => requestedChoiceCount(requestForPeer),
+      })
+    }
     const writeToClient = (bytes: Uint8Array): void => {
       if (bytes.length === 0) return
       flushStreamHead()
       res.write(Buffer.from(bytes))
       clientTracker?.feed(bytes)
+    }
+    /** Ends a failed stream normally on the wire, with a trailer that tells the gateway and the system proxy that it failed. */
+    const endFailedStream = (code: string, reason: string): void => {
+      if (advertisedStreamErrorTrailer && res.chunkedEncoding !== false && typeof res.addTrailers === 'function') {
+        try {
+          res.addTrailers({
+            [STREAM_ERROR_CODE_TRAILER]: sanitizeStreamErrorTrailerValue(code, 'upstream_stream_interrupted'),
+            [STREAM_ERROR_MESSAGE_TRAILER]: sanitizeStreamErrorTrailerValue(reason, 'Upstream stream failed'),
+          })
+        } catch {
+          // Best-effort: only chunked HTTP/1.1 transports support trailing headers.
+        }
+      }
+      res.end()
+    }
+    /** Tells the client of a native SSE stream that the answer is unfinished, as a translated stream does: nothing the seller sent says so. */
+    const failNativeStream = (code: string, reason: string): void => {
+      const event = { type: 'error', error: { type: 'api_error', code, message: reason } }
+      // The blank line closes an event the seller left open, so the error reads as one of its own.
+      writeToClient(Buffer.from(`\n\nevent: error\ndata: ${JSON.stringify(event)}\n\n`))
+      endFailedStream(code, reason)
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
@@ -6658,6 +6715,8 @@ export class BuyerProxy {
             // A stream the upstream sent without a content type is read as SSE, as it is served.
             const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
             stream.start = { at, body: startResponse.body, tracker }
+            sellerTracker = tracker
+            if (!streamResponseAdapter) wholeBodyReader = new WholeBodyReader(startResponse.headers)
             const adaptedStartResponse = streamResponseAdapter
               ? streamResponseAdapter.adaptStart(startResponse)
               : startResponse
@@ -6673,22 +6732,26 @@ export class BuyerProxy {
             // detect end-of-stream properly.
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
             if (failedReply && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
-            if (streamResponseAdapter) {
-              if (
-                adaptedStartResponse.statusCode >= 200
-                && adaptedStartResponse.statusCode !== 204
-                && adaptedStartResponse.statusCode !== 304
-                && res.useChunkedEncodingByDefault !== false
-              ) {
-                for (const key of Object.keys(streamingHeaders)) {
-                  const lower = key.toLowerCase()
-                  if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'trailer') {
-                    delete streamingHeaders[key]
-                  }
+            if (
+              (streamResponseAdapter || isSseContentType(streamingHeaders['content-type']))
+              && requestForPeer.method !== 'HEAD'
+              && adaptedStartResponse.statusCode >= 200
+              && adaptedStartResponse.statusCode !== 204
+              && adaptedStartResponse.statusCode !== 304
+            ) {
+              for (const key of Object.keys(streamingHeaders)) {
+                const lower = key.toLowerCase()
+                if (lower === 'content-length' || lower === 'transfer-encoding' || lower === 'trailer') {
+                  delete streamingHeaders[key]
                 }
+              }
+              // HTTP/1.0 has no trailers.
+              if (res.useChunkedEncodingByDefault !== false) {
                 streamingHeaders['trailer'] = STREAM_ERROR_TRAILER_HEADER
                 advertisedStreamErrorTrailer = true
               }
+            }
+            if (streamResponseAdapter) {
               clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
               traceFor(res)?.noteFirstByte(at)
               res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
@@ -6697,6 +6760,7 @@ export class BuyerProxy {
             }
             writeToClient(adaptedStartResponse.body)
             tracker.feed(startResponse.body)
+            wholeBodyReader?.feed(startResponse.body)
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             const started = stream.start
@@ -6710,6 +6774,7 @@ export class BuyerProxy {
               }
             }
             started.tracker.feed(chunk.data)
+            wholeBodyReader?.feed(chunk.data)
           },
         }, nodeRequestOptions)
 
@@ -6774,19 +6839,22 @@ export class BuyerProxy {
         // classifier. Client cancellation prevents counting a cut-off or empty stream against
         // the seller, while an explicit upstream error still counts even after cancellation.
         const adapterOutcome = streamedOk ? (streamResponseAdapter?.outcome() ?? null) : null
+        const extent = streamedOk && !requestSignal.aborted ? nativeExtent() : null
         // Do not penalize the seller when the raw stream positively answered with output the adapter cannot translate
         // (for example a hosted Responses tool call); clientTracker still reports incomplete-client-answer.
-        const sellerStream = adapterOutcome !== null
+        const streamVerdict = adapterOutcome !== null
           ? (adapterOutcome === 'no_answer' && sellerSummary?.hasAnswer ? 'other' : classifyAdaptedStream(adapterOutcome, requestSignal.aborted))
-          : (streamedOk && sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other')
+          : (streamedOk && sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted || extent === 'whole' || extent === 'unknown') : 'other')
+        // A native reply that shows it was cut is a failed answer, also one whose events alone do not say so.
+        const sellerStream = extent === 'cut' && streamVerdict !== 'error' ? 'unfinished' : streamVerdict
         // Only a completion streamed with a success status is checked further.
         const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary
         const sellerState = adapterOutcome === 'completed' || adapterOutcome === 'incomplete'
           ? 'answered'
-          : sellerSummary?.streamState
+          : (extent === null ? sellerSummary?.streamState : passedStreamState(sellerSummary))
         const streamResult = completedStreamDispatch(
           sellerStream,
-          checked && sellerState ? { seller: sellerState, client: clientSummary.streamState } : null,
+          checked && sellerState ? { seller: sellerState, client: extent === null ? clientSummary.streamState : sellerState } : null,
         )
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
@@ -6827,10 +6895,29 @@ export class BuyerProxy {
               streamed: true,
             })
           }
-          // Flush staged headers if the stream completed cleanly with an empty body.
-          flushStreamHead()
           if (!res.writableEnded) {
-            res.end()
+            const failure = extent === 'whole' && !trackedSummary?.hasError ? null : interruptionReason
+            const reason = failure && `Seller ${streamFailureDescription(failure)}`
+            const isStream = isSseContentType(streamContentType(response.headers['content-type']))
+            if (reason !== null && !isStream && pendingStreamHead) {
+              // Nothing was sent yet, so the client can still get an error reply. The seller may charge for its empty one.
+              const error = { type: 'api_error', code: 'upstream_stream_interrupted', message: reason }
+              writeDispatchFailure(res, {
+                ...dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({ error }), { errorMessage: reason }),
+                mayBeCharged: true,
+              })
+            } else {
+              // Flush staged headers if the stream completed cleanly with an empty body.
+              flushStreamHead()
+              if (reason === null) res.end()
+              else {
+                const trace = streamResponseAdapter ? undefined : traceFor(res)
+                if (trace) trace.interrupted ??= 'seller'
+                if (streamResponseAdapter || trackedSummary?.errorArrived) endFailedStream('upstream_stream_interrupted', reason)
+                else if (isStream) failNativeStream('upstream_stream_interrupted', reason)
+                else abortResponseAfterWrites(res)
+              }
+            }
           }
           // Auto-routing logs it with the other attempts' failures.
           if (pinned && interruptionReason === 'missing-end-signal') {
@@ -6988,9 +7075,15 @@ export class BuyerProxy {
         const adapterOutcome = fault !== 'buyer' && streamedStatusCode > 0 && streamedStatusCode < 300
           ? (streamResponseAdapter?.outcome() ?? null)
           : null
+        // A native stream passes on what the seller sent, so nothing in it says that it broke off,
+        // unless an error status, the seller's own error or the end of the answer had arrived before.
+        const nativeSummary = streamResponseAdapter ? null : (sellerTracker?.finish() ?? null)
+        const nativeWhole = nativeExtent() === 'whole' && !nativeSummary?.hasError
+        const finishedNative = nativeWhole && fault !== 'buyer' && streamedStatusCode < 300 ? nativeSummary : null
         const alreadyFinishedAnswer = adapterOutcome === 'completed'
           || adapterOutcome === 'incomplete'
           || adapterOutcome === 'no_answer'
+          || finishedNative !== null
         if (!res.writableEnded) {
           // Mark interruptions before ending/destroying so the ServerResponse 'close' handler
           // cannot race ahead as a clean 200 success or client cancel.
@@ -7000,34 +7093,24 @@ export class BuyerProxy {
               trace.interrupted = fault === 'buyer' ? 'buyer' : 'seller'
             }
           }
-          if (hitBufferLimit && !ending.some((chunk) => chunk.data.length > 0)) {
+          const brokeOffSilently = !streamResponseAdapter && streamedStatusCode < 300 && !nativeSummary?.errorArrived && !nativeWhole
+          const failureCode = hitBufferLimit
+            ? 'buyer_stream_limit'
+            : (fault === 'buyer'
+              ? (faultCode ? faultCode.replace(/-/g, '_') : 'buyer_stream_error')
+              : 'upstream_stream_interrupted')
+          const failureReason = hitBufferLimit ? 'Response exceeded local stream buffer limit' : message
+          if (brokeOffSilently || (hitBufferLimit && !ending.some((chunk) => chunk.data.length > 0))) {
             // Native streams (and adapters that already closed) have no in-band failure signal
             // once HTTP 200 headers are sent: abort the HTTP transfer instead of terminating
             // cleanly with a chunked EOF.
-            res.destroy()
+            abortResponseAfterWrites(res)
           } else {
             for (const chunk of ending) {
               writeToClient(chunk.data)
             }
-            if (!alreadyFinishedAnswer && advertisedStreamErrorTrailer && res.chunkedEncoding !== false && typeof res.addTrailers === 'function') {
-              const trailerCode = hitBufferLimit
-                ? 'buyer_stream_limit'
-                : (fault === 'buyer'
-                  ? (faultCode ? faultCode.replace(/-/g, '_') : 'buyer_stream_error')
-                  : 'upstream_stream_interrupted')
-              const trailerMessage = hitBufferLimit
-                ? 'Response exceeded local stream buffer limit'
-                : message
-              try {
-                res.addTrailers({
-                  [STREAM_ERROR_CODE_TRAILER]: sanitizeStreamErrorTrailerValue(trailerCode, 'upstream_stream_interrupted'),
-                  [STREAM_ERROR_MESSAGE_TRAILER]: sanitizeStreamErrorTrailerValue(trailerMessage, 'Upstream stream failed'),
-                })
-              } catch {
-                // Best-effort: only chunked HTTP/1.1 transports support trailing headers.
-              }
-            }
-            res.end()
+            if (alreadyFinishedAnswer || nativeWhole) res.end()
+            else endFailedStream(failureCode, failureReason)
           }
         }
         if (adapterOutcome === 'completed' || adapterOutcome === 'incomplete') {
@@ -7039,7 +7122,12 @@ export class BuyerProxy {
               : null,
           )
         }
-        if (adapterOutcome === 'no_answer') {
+        const nativeEmpty = finishedNative !== null && wholeBodyReader?.summarize(finishedNative).isEmpty === true
+        if (finishedNative && !nativeEmpty) {
+          const state = passedStreamState(finishedNative)
+          return completedStreamDispatch('other', state && isCompletionRequestPath(requestForPeer.path) ? { seller: state, client: state } : null)
+        }
+        if (adapterOutcome === 'no_answer' || nativeEmpty) {
           if (!pinned) {
             if (router) router.onResult(selectedPeer, { success: false, latencyMs, tokens: 0 })
             this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')

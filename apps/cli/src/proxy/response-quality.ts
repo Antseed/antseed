@@ -19,6 +19,8 @@ const MAX_INSPECTED_ANSWER_BYTES = 4 * 1024 * 1024
 
 /** The most characters one SSE event's data is buffered to; longer single events fail open (or use their `event:` name). */
 const MAX_SSE_EVENT_CHARS = 4 * 1024 * 1024
+/** The characters kept of the start of an event over that cap: enough for its type. */
+const OVERFLOW_HEAD_CHARS = 128
 /** The most chat choices a stream tracks; a stream with more is not judged on its choices. */
 const MAX_TRACKED_CHOICES = 64
 /** A field name longer than this is no field the tracker reads (`data`, `event`). */
@@ -181,15 +183,46 @@ class AnswerContent {
 }
 
 /**
- * True for an event that ends its protocol's stream: Anthropic's `message_stop` or stop reason, or the
- * Responses API's last event. A chat stream ends choice by choice (`ChatChoices`).
+ * Whether an event reports the seller's error, also one sent as text (`{"error":"..."}`), as a translated stream reads it.
+ * The shared `isStreamError` takes only an error object.
+ */
+function reportsError(event: Json): boolean {
+  return isStreamError(event) || hasText(event['error'])
+}
+
+/** The events of OpenAI's image streams that carry a final image: one for each image asked for. */
+const FINAL_IMAGE_EVENTS = new Set<unknown>(['image_generation.completed', 'image_edit.completed'])
+/** What sellers send, as an event's name or its text, only to keep the connection open. */
+const KEEP_ALIVE = /^(ping|heartbeat|keep-?alive)$/i
+const MEDIA_EVENT = /^(image_generation|image_edit|speech\.audio)\./
+
+/** How far an image or speech stream got. */
+class MediaProgress {
+  kind: 'image' | 'speech' | null = null
+  finalImages = 0
+
+  feed(type: unknown): void {
+    if (typeof type !== 'string' || !MEDIA_EVENT.test(type)) return
+    this.kind = type.startsWith('speech.') ? 'speech' : 'image'
+    if (FINAL_IMAGE_EVENTS.has(type)) this.finalImages += 1
+  }
+
+  merge(other: MediaProgress): void {
+    this.kind ??= other.kind
+    this.finalImages += other.finalImages
+  }
+}
+
+/**
+ * True for an event that ends its protocol's stream: Anthropic's `message_stop` or stop reason, the
+ * Responses API's last event, or that of a speech stream. A chat stream ends choice by choice (`ChatChoices`).
  */
 function endsStream(event: Json): boolean {
   if (Array.isArray(event['choices'])) return false
   const type = event['type']
   if (type === 'message_stop') return true
-  if (type === 'message_delta') return typeof asObject(event['delta'])?.['stop_reason'] === 'string'
-  return type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed'
+  if (type === 'message_delta') return hasText(asObject(event['delta'])?.['stop_reason'])
+  return type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed' || type === 'speech.audio.done'
 }
 
 /**
@@ -208,8 +241,19 @@ class ChatChoices {
       this.overflowed = true
       return
     }
-    if (typeof finishReason === 'string') this.finishedByIndex.set(index, true)
+    // Some sellers send an empty reason with each chunk: it says nothing yet.
+    if (hasText(finishReason)) this.finishedByIndex.set(index, true)
     else if (!this.finishedByIndex.has(index)) this.finishedByIndex.set(index, false)
+  }
+
+  /** Adds the choices that another reading found. */
+  merge(other: ChatChoices): void {
+    this.overflowed ||= other.overflowed
+    for (const [index, finished] of other.finishedByIndex) this.feed(index, finished ? 'finished' : null)
+  }
+
+  get count(): number {
+    return this.finishedByIndex.size
   }
 
   get ended(): boolean {
@@ -226,7 +270,7 @@ const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'mess
  * the name every SSE event has by default, says nothing of its data.
  */
 function typeFromEventName(name: string): string | null {
-  return name.startsWith('response.') || ANTHROPIC_STREAM_EVENTS.has(name) || isStreamErrorType(name) ? name : null
+  return name === 'ping' || name.startsWith('response.') || ANTHROPIC_STREAM_EVENTS.has(name) || MEDIA_EVENT.test(name) || isStreamErrorType(name) ? name : null
 }
 
 /** Maps one provider reason onto the fixed set. */
@@ -288,7 +332,7 @@ function finishReasonOfEvent(event: Json): FinishReason | null {
   return null
 }
 
-function isSseContentType(contentType: string | undefined): boolean {
+export function isSseContentType(contentType: string | undefined): boolean {
   return (contentType ?? '').toLowerCase().includes('text/event-stream')
 }
 
@@ -299,7 +343,7 @@ function isSseContentType(contentType: string | undefined): boolean {
  * Anthropic's stop reason or `message_stop`, or the Responses API's last
  * event), `empty` (ended with no text, refusal or tool call, and not cut at
  * the output cap), `no_events` (no complete event with a JSON payload at
- * all) or `answered`. A stream in a format this does not recognise counts as
+ * all, other than Anthropic's `ping`) or `answered`. A stream in a format this does not recognise counts as
  * `answered`.
  */
 export type StreamAnswerState = 'answered' | 'empty' | 'no_events' | 'unfinished'
@@ -323,8 +367,27 @@ export interface SseStreamSummary {
    * completed answer.
    */
   readonly hasError: boolean
+  /** The failure came in a complete event: a client's reader drops one that was cut off, and takes the stream for a good one. */
+  readonly errorArrived: boolean
   /** What a client got from it (`StreamAnswerState`). For answer attribution; only `unfinished`, read on the seller's own stream, also counts against the seller. */
   readonly streamState: StreamAnswerState
+  /**
+   * Its end signal arrived, also in lines read on their own or in a last event with no blank line after it,
+   * where `streamState` still says `unfinished`. False for a stream this does not read, whose end it cannot see.
+   */
+  readonly ended: boolean
+  /** How many choices finished, when only their finish reasons say that it ended: a choice that sent nothing is not among them. Null otherwise. */
+  readonly finishedChoices: number | null
+  /** The final images in it: an image stream has ended once it has all that were asked for. */
+  readonly finalImages: number
+  /** It is an image or speech stream. Its `streamState` never says `unfinished`: that judges sellers on text answers only. */
+  readonly media: 'image' | 'speech' | null
+  /** An event too large to read may have been its end. */
+  readonly unread: boolean
+  /** It carried whole data, but of no protocol this reads: nothing shows where it ends. */
+  readonly unknownFormat: boolean
+  /** Its last event stops inside its JSON, or it is a chat stream whose every chunk had an empty list of choices: it was cut, whatever its format. */
+  readonly cutOff: boolean
   /**
    * It carried no text, no refusal and no tool call in a shape this reads, and
    * was not cut at the output cap. Unlike an `empty` stream state, an
@@ -358,9 +421,25 @@ type PendingData = { kind: 'json'; event: Json } | { kind: 'done' } | { kind: 'o
 class BoundedText {
   text = ''
   overflowed = false
+  /** The start of a text that overflowed. */
+  head = ''
+  /** Follows a text that overflowed, to tell whether its JSON was closed. */
+  private rest: JsonBodyReader | null = null
+
+  /** It starts a JSON object that is not closed yet. */
+  get endsInsideJson(): boolean {
+    if (!(this.head || this.text).startsWith('{')) return false
+    const reader = this.rest ?? new JsonBodyReader()
+    if (!this.rest) reader.feed(Buffer.from(this.text))
+    return reader.extent() === 'cut'
+  }
 
   append(source: string, start = 0, end = source.length): void {
-    if (this.overflowed || start >= end) return
+    if (start >= end) return
+    if (this.overflowed) {
+      this.rest?.feed(Buffer.from(source.slice(start, end)))
+      return
+    }
     let from = start
     // Skip leading whitespace while empty so whitespace-padded payloads (e.g. `[DONE]`) do not consume the cap.
     if (this.text.length === 0) {
@@ -368,6 +447,11 @@ class BoundedText {
       if (from === end) return
     }
     if (this.text.length + (end - from) > MAX_SSE_EVENT_CHARS) {
+      this.head = detachSlice(this.text, 0, Math.min(this.text.length, OVERFLOW_HEAD_CHARS))
+      this.head += detachSlice(source, from, Math.min(end, from + OVERFLOW_HEAD_CHARS - this.head.length))
+      this.rest = new JsonBodyReader()
+      this.rest.feed(Buffer.from(this.text))
+      this.rest.feed(Buffer.from(source.slice(from, end)))
       this.text = ''
       this.overflowed = true
       return
@@ -377,6 +461,8 @@ class BoundedText {
 
   reset(): void {
     this.text = ''
+    this.head = ''
+    this.rest = null
     this.overflowed = false
   }
 }
@@ -396,8 +482,16 @@ type LineReading = {
   hasNonJsonLine: boolean
   /** One of them was the `[DONE]` marker. */
   sawDone: boolean
+  /** One of them ends its protocol's stream. */
+  sawEnd: boolean
+  /** The chat choices in them. */
+  choices: ChatChoices
+  /** The image and speech events in them. */
+  media: MediaProgress
   /** One of them reports a failure. */
   error: boolean
+  /** One of them is a whole JSON object of no protocol this reads. */
+  unknownFormat: boolean
   /** One of them was too large to buffer: unread content counts as present. */
   unread: boolean
   content: AnswerContent
@@ -418,15 +512,28 @@ export class SseStreamTracker {
   private readonly decoder = new TextDecoder('utf-8', { fatal: false })
   private readonly lineScanner = new SseLineScanner()
   private readonly choices = new ChatChoices()
+  /** The choices in lines read on their own. */
+  private readonly lineChoices = new ChatChoices()
   /** What the complete events contained. */
   private readonly content = new AnswerContent(this.choices)
   /** What arrived outside a complete event: in lines read on their own, and in a last event with no blank line after it. */
-  private readonly loose = new AnswerContent()
+  private readonly loose = new AnswerContent(this.choices)
   private summary: SseStreamSummary | null = null
   private sawEvent = false
   private anthropicStream = false
   private ended = false
+  /** An end signal arrived outside a complete event. */
+  private looseEnd = false
+  private readonly media = new MediaProgress()
+  /** A complete event was too large to read and had no name: it may have ended the stream. */
+  private unread = false
+  /** The same, outside a complete event. */
+  private looseUnread = false
   private hasError = false
+  private errorArrived = false
+  private sawUnknownData = false
+  private sawChatChunk = false
+  private sawChoice = false
   private finishReason: FinishReason | null = null
   private sawResponsesToolCall = false
   private lineState: 'start' | 'event' | 'data' | 'ignore' = 'start'
@@ -457,13 +564,16 @@ export class SseStreamTracker {
   /** Ends the stream and says what it amounted to; later calls return the same summary. */
   finish(): SseStreamSummary {
     if (this.summary) return this.summary
-    if (!this.sse) return (this.summary = { hasError: false, streamState: 'answered', isEmpty: false, hasAnswer: false, finishReason: 'unknown' })
+    if (!this.sse) return (this.summary = { hasError: false, errorArrived: false, streamState: 'answered', ended: false, finishedChoices: null, finalImages: 0, media: null, unread: false, unknownFormat: false, cutOff: false, isEmpty: false, hasAnswer: false, finishReason: 'unknown' })
     const rest = this.decoder.decode()
     if (rest.length > 0) this.feedText(rest)
     // A last event cut off before its blank line did not arrive whole, but what it carried did.
     const name = this.eventName.trim()
     if (isStreamErrorType(name)) this.hasError = true
+    const endsInsideJson = this.data.endsInsideJson
     this.finishCurrentDataLine(false)
+    // Read first: only complete events say whether the stream ended.
+    const streamState = this.streamState()
     this.consumePendingEvent(name, false)
     this.data.reset()
     this.line.reset()
@@ -471,9 +581,20 @@ export class SseStreamTracker {
     const all = new AnswerContent()
     all.merge(this.content)
     all.merge(this.loose)
+    const allChoices = new ChatChoices()
+    allChoices.merge(this.choices)
+    allChoices.merge(this.lineChoices)
     return (this.summary = {
       hasError: this.hasError,
-      streamState: this.streamState(),
+      errorArrived: this.errorArrived,
+      streamState,
+      ended: this.ended || this.looseEnd || allChoices.ended,
+      finishedChoices: !this.ended && !this.looseEnd && allChoices.ended ? allChoices.count : null,
+      finalImages: this.media.finalImages,
+      media: this.media.kind,
+      unread: this.unread || this.looseUnread,
+      unknownFormat: this.sawUnknownData && !all.recognised,
+      cutOff: endsInsideJson || (this.sawChatChunk && !this.sawChoice),
       isEmpty: all.empty,
       hasAnswer: all.answered,
       finishReason: this.finishReason ?? 'unknown',
@@ -483,7 +604,7 @@ export class SseStreamTracker {
   private streamState(): StreamAnswerState {
     if (!this.sawEvent) return 'no_events'
     if (!(this.content.recognised || this.anthropicStream)) return 'answered'
-    if (!this.ended && !this.choices.ended) return 'unfinished'
+    if (!this.ended && !this.unread && !this.choices.ended) return 'unfinished'
     // A cut at the output cap is not judged empty: the request's own max_tokens may have caused it.
     return this.content.answered || this.content.truncated ? 'answered' : 'empty'
   }
@@ -540,14 +661,19 @@ export class SseStreamTracker {
       this.expectOptionalSpace = true
       // The first line is read on its own once a second one shows the event has several.
       if (this.dataLineCount === 1) {
+        const choices = new ChatChoices()
         this.lines = {
           firstLineStatus: 'other',
           parsedAny: false,
           hasNonJsonLine: false,
           sawDone: false,
+          sawEnd: false,
+          choices,
+          media: new MediaProgress(),
           error: false,
+          unknownFormat: false,
           unread: false,
-          content: new AnswerContent(),
+          content: new AnswerContent(choices),
           finishReason: null,
         }
         this.readFirstLine(this.data)
@@ -595,6 +721,11 @@ export class SseStreamTracker {
     this.line.reset()
   }
 
+  private noteError(closed: boolean): void {
+    this.hasError = true
+    if (closed) this.errorArrived = true
+  }
+
   /**
    * Resolves the event buffered so far: complete when `closed` (ended by a blank
    * line), trailing at EOF otherwise. Complete events drive end-signal and
@@ -603,34 +734,63 @@ export class SseStreamTracker {
    */
   private consumePendingEvent(name: string, closed: boolean): void {
     const pending = this.readPendingData()
+    if (closed && this.dataLineCount > 0 && isStreamErrorType(name)) this.errorArrived = true
     if (pending?.kind === 'json') {
-      if (isStreamError(pending.event)) this.hasError = true
+      if (reportsError(pending.event)) this.noteError(closed)
+      if (isUnknownEvent(pending.event, name)) this.sawUnknownData = true
+      if (Array.isArray(pending.event['choices'])) {
+        this.sawChatChunk = true
+        this.sawChoice ||= pending.event['choices'].length > 0
+      }
       if (closed) {
         this.feedEvent(pending.event, name)
       } else {
         const event = typedEvent(pending.event, name)
         this.loose.feed(event)
+        this.media.feed(event['type'])
+        if (endsStream(event)) this.looseEnd = true
         this.finishReason = finishReasonOfEvent(event) ?? this.finishReason
       }
       return
     }
     if (pending?.kind === 'done') {
       if (closed) this.ended = true
+      else this.looseEnd = true
       return
     }
+    // Text that is no JSON, in a line that is complete.
+    const text = pending === null ? this.data.text.trim() : ''
+    if (this.fieldName === '' && text !== '' && !text.startsWith('{') && !KEEP_ALIVE.test(text) && !KEEP_ALIVE.test(name)) this.sawUnknownData = true
     if (this.linesStandAlone(pending, name)) {
       const lines = this.lines
       if (!lines) return
-      if (lines.error) this.hasError = true
+      if (lines.error) this.noteError(closed)
+      if (lines.unknownFormat) this.sawUnknownData = true
       if (closed && lines.sawDone) this.ended = true
+      if (lines.sawDone || lines.sawEnd) this.looseEnd = true
+      this.lineChoices.merge(lines.choices)
       this.loose.merge(lines.content)
-      if (lines.unread) this.loose.answered = true
+      this.media.merge(lines.media)
+      if (lines.unread) {
+        this.loose.answered = true
+        this.looseUnread = true
+      }
       this.finishReason = lines.finishReason ?? this.finishReason
       return
     }
     if (pending?.kind === 'overflow') {
-      if (closed) this.dispatchOverflow(name)
-      else this.loose.answered = true
+      if (closed) {
+        this.dispatchOverflow(name)
+        return
+      }
+      this.loose.answered = true
+      const type = this.overflowType(name)
+      if (type === null || this.data.endsInsideJson) {
+        this.looseUnread = true
+        return
+      }
+      this.media.feed(type)
+      if (endsStream({ type })) this.looseEnd = true
     }
   }
 
@@ -696,7 +856,10 @@ export class SseStreamTracker {
       return false
     }
     lines.parsedAny = true
-    if (isStreamError(event)) lines.error = true
+    if (reportsError(event)) lines.error = true
+    if (isUnknownEvent(event, '')) lines.unknownFormat = true
+    if (endsStream(event)) lines.sawEnd = true
+    lines.media.feed(event['type'])
     lines.content.feed(event)
     lines.finishReason = finishReasonOfEvent(event) ?? lines.finishReason
     return true
@@ -705,10 +868,13 @@ export class SseStreamTracker {
   /** One parsed event of the stream. */
   private feedEvent(data: Json, eventName: string): void {
     const event = typedEvent(data, eventName)
+    // A keep-alive says nothing of the answer.
+    if (isKeepAlive(data, eventName)) return
     this.sawEvent = true
     if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
     this.content.feed(event)
     if (endsStream(event)) this.ended = true
+    this.media.feed(event['type'])
     const reason = finishReasonOfEvent(event)
     if (reason) this.finishReason = reason
     if (event['type'] === 'response.output_item.added' || event['type'] === 'response.output_item.done') {
@@ -718,23 +884,33 @@ export class SseStreamTracker {
     if (Array.isArray(output) && output.some(isResponsesToolCall)) this.sawResponsesToolCall = true
   }
 
+  /** The type of an event too large to read: it stands on the `event:` line, or starts the data. */
+  private overflowType(eventName: string): string | null {
+    return typeFromEventName(eventName) ?? typeFromEventName(/^\{\s*"type"\s*:\s*"([^"]+)"/.exec(this.data.head)?.[1] ?? '')
+  }
+
   /**
    * A complete single event larger than `MAX_SSE_EVENT_CHARS`: judged by its
-   * SSE `event:` name when known, otherwise fails open so an unreadable event
+   * type when known, otherwise fails open so an unreadable event
    * never falsely blames its seller.
    */
   private dispatchOverflow(eventName: string): void {
-    if (isStreamErrorType(eventName)) {
-      this.hasError = true
-      this.sawEvent = true
-      if (eventName === 'response.failed') {
+    const type = this.overflowType(eventName)
+    this.sawEvent = true
+    if (type !== null && isStreamErrorType(type)) {
+      this.noteError(true)
+      if (type === 'response.failed') {
         this.content.recognised = true
         this.ended = true
       }
       return
     }
-    const type = typeFromEventName(eventName)
-    this.sawEvent = true
+    if (type !== null && MEDIA_EVENT.test(type)) {
+      this.content.answered = true
+      this.media.feed(type)
+      if (endsStream({ type })) this.ended = true
+      return
+    }
     if (type === 'response.completed') {
       this.content.recognised = true
       this.content.answered = true
@@ -763,7 +939,7 @@ export class SseStreamTracker {
       return
     }
     this.content.answered = true
-    this.ended = true
+    this.unread = true
   }
 }
 
@@ -772,6 +948,200 @@ function typedEvent(data: Json, eventName: string): Json {
   if (typeof data['type'] === 'string') return data
   const type = typeFromEventName(eventName)
   return type === null ? data : { ...data, type }
+}
+
+/** True for an event that only keeps the connection open, such as Anthropic's `ping`. */
+function isKeepAlive(data: Json, eventName: string): boolean {
+  return !Array.isArray(data['choices']) && KEEP_ALIVE.test(typeof data['type'] === 'string' ? data['type'] : eventName)
+}
+
+/** True for an event of no protocol this reads. */
+function isUnknownEvent(data: Json, eventName: string): boolean {
+  if (isKeepAlive(data, eventName)) return false
+  const type = typedEvent(data, eventName)['type']
+  return !Array.isArray(data['choices']) && !(typeof type === 'string' && typeFromEventName(type) !== null)
+}
+
+/**
+ * Follows a JSON body as it arrives, only to tell whether each object or array in it was closed.
+ * It does not check the syntax: a body that is not valid JSON was not cut off for that.
+ */
+class JsonBodyReader {
+  /** The objects and arrays closed at the top level. */
+  private closed = 0
+  private depth = 0
+  private inString = false
+  private escaped = false
+  /** Something else stands at the top level. */
+  hasOther = false
+
+  feed(chunk: Uint8Array): void {
+    // Text of another kind: nothing in it says where it ends.
+    if (this.hasOther) return
+    for (const byte of chunk) {
+      if (this.inString) {
+        if (this.escaped) this.escaped = false
+        else if (byte === 0x5c /* \ */) this.escaped = true
+        else if (byte === 0x22 /* " */) this.inString = false
+      } else if (byte === 0x7b /* { */ || byte === 0x5b /* [ */) {
+        this.depth += 1
+      } else if (this.depth === 0) {
+        if (isAsciiWhitespace(byte)) continue
+        this.hasOther = true
+        return
+      } else if (byte === 0x22) {
+        this.inString = true
+      } else if (byte === 0x7d /* } */ || byte === 0x5d /* ] */) {
+        this.depth -= 1
+        if (this.depth === 0) this.closed += 1
+      }
+    }
+  }
+
+  /** It starts with an object or array. */
+  get isJson(): boolean {
+    return this.depth > 0 || this.closed > 0
+  }
+
+  /** One closed object or array is a whole body; with several, or other text after it, more could have followed. */
+  extent(): ReplyExtent {
+    if (this.hasOther) return 'unknown'
+    if (this.depth > 0) return 'cut'
+    return this.closed === 1 ? 'whole' : 'unknown'
+  }
+}
+
+/** Content types of a body with one JSON value per line. */
+const JSON_LINES_TYPE = /ndjson|jsonl|json-lines|json-seq/i
+
+/** Room for the error event that `endsWithError` looks for. */
+const MAX_ERROR_FRAME_BYTES = 64 * 1024
+
+/** Reads a streamed reply that may be no SSE stream as one body, as it arrives. */
+export class WholeBodyReader {
+  private readonly announcedBytes: number | null
+  private receivedBytes = 0
+  /** Null for a body of another type, such as audio. */
+  private readonly json: JsonBodyReader | null
+
+  readonly contentType: string | undefined
+  /** The seller itself labelled the reply as an SSE stream. */
+  readonly isLabelledSse: boolean
+  /** Its bytes are compressed, so nothing here can read them. */
+  readonly isEncoded: boolean
+  /** The chunks of a JSON body, while they are short enough to be inspected. */
+  private chunks: Uint8Array[] | null
+  /** The last chunks of a body that is no SSE stream. */
+  private tail: Uint8Array[] = []
+  private tailBytes = 0
+
+  constructor(headers: Record<string, string>) {
+    const named = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value.trim()]))
+    // The length of an encoded body says nothing of the bytes that arrive decoded.
+    this.isEncoded = !['', 'identity'].includes(named['content-encoding']?.toLowerCase() ?? '')
+    const length = named['content-length'] ?? ''
+    this.announcedBytes = !this.isEncoded && /^\d+$/.test(length) ? Number(length) : null
+    const contentType = named['content-type']
+    this.contentType = contentType
+    this.isLabelledSse = isSseContentType(contentType)
+    this.json = !contentType || isSseContentType(contentType) || contentType.toLowerCase().includes('json') ? new JsonBodyReader() : null
+    this.chunks = this.json ? [] : null
+  }
+
+  feed(chunk: Uint8Array): void {
+    this.receivedBytes += chunk.length
+    this.json?.feed(chunk)
+    if (this.receivedBytes > MAX_INSPECTED_ANSWER_BYTES || this.json?.hasOther) this.chunks = null
+    this.chunks?.push(chunk)
+    if (this.isLabelledSse) return
+    this.tail.push(chunk)
+    this.tailBytes += chunk.length
+    // Joined now and then, not at each chunk.
+    if (this.tailBytes > 2 * MAX_ERROR_FRAME_BYTES) this.joinTail()
+  }
+
+  private joinTail(): Buffer {
+    const tail = Buffer.from(Buffer.concat(this.tail).subarray(-MAX_ERROR_FRAME_BYTES))
+    this.tail = [tail]
+    this.tailBytes = tail.length
+    return tail
+  }
+
+  /** A seller whose provider fails ends any reply with an SSE error event, also one that is no stream. */
+  endsWithError(): boolean {
+    const text = `\n${this.joinTail().toString('latin1')}`
+    if (!text.endsWith('\n\n')) return false
+    // The text after the last blank line but one: the last event, with the line break before it.
+    const lastEvent = text.slice(text.lastIndexOf('\n\n', text.length - 3) + 1)
+    return lastEvent.includes('\nevent: error\ndata: ')
+  }
+
+  /** `summary`, with what a JSON body says of the answer. */
+  summarize(summary: SseStreamSummary): SseStreamSummary {
+    const chunks = this.chunks
+    return chunks ? summarizeStreamedReply(this.contentType, summary, { byteLength: this.receivedBytes, read: () => Buffer.concat(chunks) }) : summary
+  }
+
+  get isEmpty(): boolean {
+    return this.receivedBytes === 0
+  }
+
+  get isJson(): boolean {
+    return this.json?.isJson === true
+  }
+
+  /** What arrived against the announced length, or for a JSON body, against its own brackets. */
+  extent(): ReplyExtent {
+    if (this.announcedBytes !== null) {
+      if (this.receivedBytes < this.announcedBytes) return 'cut'
+      if (this.receivedBytes === this.announcedBytes) return 'whole'
+    }
+    const extent = this.isJson && this.json ? this.json.extent() : 'unknown'
+    // More lines could have followed the first.
+    return extent === 'whole' && JSON_LINES_TYPE.test(this.contentType ?? '') ? 'unknown' : extent
+  }
+}
+
+/** Whether a reply arrived whole, as far as what arrived shows. */
+export type ReplyExtent = 'whole' | 'cut' | 'unknown'
+
+/** What of a request says when its reply is whole. */
+interface ReplyRequest {
+  isCompletion: boolean
+  isMedia: boolean
+  imageCount: () => number
+  choiceCount: () => number
+}
+
+/**
+ * How much of a native reply arrived. When the connection breaks, only `whole` passes as an answer;
+ * when the seller closes it normally, only `cut` does not.
+ */
+export function nativeReplyExtent(summary: SseStreamSummary, body: WholeBodyReader, request: ReplyRequest): ReplyExtent {
+  if (body.endsWithError() && body.extent() !== 'whole') return 'cut'
+  if (body.isEncoded && !body.isEmpty) return 'unknown'
+  const extent = shownExtent(summary, body, request)
+  return extent === 'unknown' && summary.cutOff ? 'cut' : extent
+}
+
+/** `nativeReplyExtent` of a reply whose bytes can be read. */
+function shownExtent(
+  summary: SseStreamSummary,
+  body: WholeBodyReader,
+  request: ReplyRequest,
+): ReplyExtent {
+  if (summary.media === 'image') {
+    if (summary.finalImages > 0) return summary.ended || summary.finalImages >= request.imageCount() ? 'whole' : 'unknown'
+    return summary.unread || summary.unknownFormat ? 'unknown' : 'cut'
+  }
+  if (summary.ended) return summary.finishedChoices === null || summary.finishedChoices >= request.choiceCount() ? 'whole' : 'unknown'
+  if (summary.media === 'speech') return summary.unread || summary.unknownFormat ? 'unknown' : 'cut'
+  if (summary.streamState === 'unfinished') return summary.unread ? 'unknown' : 'cut'
+  // Nothing at all, or in a stream not one event: no answer. Media bytes with no content type are no such stream.
+  if ((request.isCompletion || request.isMedia) && body.isEmpty) return 'cut'
+  if (summary.streamState === 'no_events' && !body.isJson
+    && !summary.unknownFormat && !summary.unread && (request.isCompletion || (request.isMedia && body.isLabelledSse))) return 'cut'
+  return body.extent()
 }
 
 /** One whole body read as a stream. */

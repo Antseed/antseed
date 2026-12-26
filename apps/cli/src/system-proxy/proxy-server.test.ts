@@ -586,6 +586,14 @@ test('ResponsesSseNormalizer: passes a frame it cannot name through unchanged', 
   assert.equal(output, input)
 })
 
+test('ResponsesSseNormalizer: passes on the error event that ends an unfinished answer', () => {
+  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
+  const error = { type: 'api_error', code: 'upstream_stream_interrupted', message: 'Seller stream ended unfinished' }
+  const cut = 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"par'
+  const out = Buffer.concat(normalizer.feed(Buffer.from(`${cut}\n\nevent: error\ndata: ${JSON.stringify({ type: 'error', error })}\n\n`), true)).toString()
+  assert.ok(out.endsWith(`event: error\ndata: ${JSON.stringify({ error })}\n\n`))
+})
+
 test('ResponsesSseNormalizer: keeps a passthrough frame clean after a CRLF blank line split across chunks', () => {
   const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
   const out = [

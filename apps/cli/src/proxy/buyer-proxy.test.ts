@@ -7,7 +7,8 @@ import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { collectStreamingHttpOutcome, invokeProxy, makeProxyRequest, makeProxyResponse, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
+import { gzipSync } from 'node:zlib'
+import { collectStreamingHttpOutcome, invokeProxy, makeProxyRequest, makeProxyResponse, postOverHttp10, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub, type StreamingHttpOutcome } from './proxy-test-support.js'
 import {
   STREAM_ERROR_CODE_TRAILER,
   STREAM_ERROR_MESSAGE_TRAILER,
@@ -10003,6 +10004,10 @@ const pinnedStreamCases: Array<{ name: string; frames: string[]; headers?: Recor
     routerSuccess: false,
   },
   { name: 'a stream sent without a content type and cut off also counts against its seller', frames: UNFINISHED_FRAMES, headers: {}, failures: 1, successes: 0 },
+  { name: 'a stream with only keep-alives counts against its seller, and the router is told it failed', frames: [': keep-alive\n\n'], failures: 1, successes: 0, routerSuccess: false },
+  { name: 'cut JSON sent over the streaming transport counts against its seller, and the router is told it failed', frames: [TEXT_JSON_ANSWER.slice(0, 50)], headers: { 'content-type': 'application/json' }, failures: 1, successes: 0, routerSuccess: false },
+  { name: 'an empty JSON reply sent over the streaming transport counts against its seller, and the router is told it failed', frames: [''], headers: { 'content-type': 'application/json' }, failures: 1, successes: 0, routerSuccess: false },
+  { name: 'a finished stream with no blank line after its last event is an answer, and the router is told so', frames: [...UNFINISHED_FRAMES, FINISH_FRAME.trimEnd()], failures: 0, successes: 1, routerSuccess: true },
   { name: 'a JSON answer with text sent over the streaming transport is its seller\'s answer', frames: [TEXT_JSON_ANSWER], headers: {}, failures: 0, successes: 1 },
   {
     name: 'a pinned seller whose chat stream ends unfinished after more than 4 MiB has it counted against it, and the router is told it failed',
@@ -10560,6 +10565,521 @@ test('mid-stream buyer-stream-limit aborts native HTTP streams instead of ending
   }
 })
 
+const PARTIAL_CHAT_FRAME = 'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}\n\n'
+const FINISHED_CHAT_FRAME = 'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+const WHOLE_JSON_ANSWER = '{"id":"chatcmpl-1","object":"chat.completion","model":"example-model","choices":[{"index":0,"message":{"role":"assistant","content":"whole"},"finish_reason":"stop"}]}'
+const SELLER_ERROR_FRAME = 'event: error\ndata: {"error":{"message":"provider went away"}}\n\n'
+
+/** What an HTTP client gets of a chat seller's stream, asked as Chat Completions (native) or as Anthropic Messages (translated). */
+async function streamOverHttp(
+  client: 'native' | 'translated',
+  frames: string[],
+  fail?: () => never,
+  start: StreamStart = {},
+): Promise<StreamingHttpOutcome> {
+  return await withStreamingSeller(frames, fail, start, async (port, received) => {
+    if (client === 'native' && !start.path) return await postStreamingChat(port, { onData: received })
+    return await collectStreamingHttpOutcome(
+      (onResponse) => httpRequest({
+        hostname: '127.0.0.1', port, path: start.path ?? '/v1/messages', method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      }, onResponse),
+      { body: JSON.stringify(start.body ?? { ...cachedMessagesBody(), stream: true }), onData: received },
+    )
+  })
+}
+
+type StreamStart = { statusCode?: number; contentType?: string; contentLength?: number; contentEncoding?: string; path?: string; body?: Record<string, unknown>; telemetry?: BuyerTelemetry; prepare?: (proxy: BuyerProxy) => void; inspect?: (proxy: BuyerProxy) => void }
+
+/** Serves `frames` as a chat seller's stream; the connection breaks with `fail` once the client has some of it. */
+async function withStreamingSeller<T>(
+  frames: string[],
+  fail: (() => never) | undefined,
+  start: StreamStart,
+  ask: (port: number, received: () => void) => Promise<T>,
+): Promise<T> {
+  let received!: () => void
+  const clientHasData = new Promise<void>((resolve) => { received = resolve })
+  const peer = chatOnlySeller('b')
+  if (start.path?.startsWith('/v1/images') || start.path?.startsWith('/v1/audio')) peer.providerServiceApiProtocols = { openai: { services: { 'example-model': ['openai-images', 'openai-audio-speech'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, undefined, start.telemetry ? { telemetry: start.telemetry } : undefined)
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub(
+    frames,
+    {
+      ...(start.contentType === '' ? {} : { 'content-type': start.contentType ?? 'text/event-stream' }),
+      ...(start.contentEncoding ? { 'content-encoding': start.contentEncoding } : {}),
+      ...(start.contentLength === undefined ? {} : { 'content-length': String(start.contentLength) }),
+    },
+    { statusCode: start.statusCode, ...(fail ? { failAfterChunks: async () => { await clientHasData; return fail() } } : {}) },
+  )
+  start.prepare?.(proxy)
+  const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+  try {
+    const answer = await ask(port, received)
+    start.inspect?.(proxy)
+    return answer
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+}
+
+const IMAGES: StreamStart = { path: '/v1/images/generations', body: { model: 'example-model', prompt: 'a cat', stream: true } }
+const SPEECH: StreamStart = { path: '/v1/audio/speech', body: { model: 'example-model', input: 'hi', voice: 'alloy' } }
+
+const connectionLost = (): never => { throw new Error('connection to the seller was lost') }
+
+test('a native stream that breaks before the answer is finished aborts the HTTP transfer', async () => {
+  const outcome = await streamOverHttp('native', [PARTIAL_CHAT_FRAME], connectionLost)
+  assert.equal(outcome.timedOut, false)
+  assert.equal(outcome.statusCode, 200)
+  assert.match(outcome.body, /partial/)
+  assert.equal(outcome.endedCleanly, false, 'a cut-off answer must not look complete')
+  assert.equal(outcome.failed, true)
+})
+
+test('a stream that carries the seller\'s error ends with that error and the failure trailer', async () => {
+  for (const [label, client, fail] of [
+    ['native, then a normal end', 'native', undefined],
+    ['native, then a lost connection', 'native', connectionLost],
+    ['translated, then a normal end', 'translated', undefined],
+  ] as const) {
+    const outcome = await streamOverHttp(client, [PARTIAL_CHAT_FRAME, SELLER_ERROR_FRAME], fail)
+    assert.equal(outcome.endedCleanly, true, label)
+    assert.match(outcome.body, /partial/, label)
+    assert.match(outcome.body, /event: error/, label)
+    assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted', label)
+  }
+})
+
+/** The error in the last event of a stream, as a client's SSE reader gives it. */
+function lastEventError(body: string): unknown {
+  const event = body.trimEnd().split('\n\n').at(-1) ?? ''
+  const data = event.split('\n').find((line) => line.startsWith('data: '))
+  return data ? JSON.parse(data.slice('data: '.length)).error : undefined
+}
+
+function lastEventCode(body: string): string | undefined {
+  return (lastEventError(body) as { code?: string } | undefined)?.code
+}
+
+test('a stream the seller ends without finishing the answer ends with an error event and the failure trailer', async () => {
+  for (const client of ['native', 'translated'] as const) {
+    const outcome = await streamOverHttp(client, [PARTIAL_CHAT_FRAME])
+    assert.equal(outcome.endedCleanly, true, client)
+    assert.match(outcome.body, /partial/, client)
+    assert.ok(lastEventError(outcome.body), client)
+    assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted', client)
+  }
+})
+
+test('a finished answer ends cleanly with no failure trailer, also when the connection breaks after it', async () => {
+  for (const client of ['native', 'translated'] as const) {
+    for (const fail of [undefined, connectionLost]) {
+      const outcome = await streamOverHttp(client, [PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME, 'data: [DONE]\n\n'], fail)
+      const label = `${client}, ${fail ? 'connection lost' : 'normal end'}`
+      assert.equal(outcome.endedCleanly, true, label)
+      assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], undefined, label)
+    }
+  }
+})
+
+test('a finished answer whose last event has no blank line after it still ends cleanly', async () => {
+  for (const ending of [FINISHED_CHAT_FRAME.trimEnd(), `${FINISHED_CHAT_FRAME.trimEnd()}\n`, `${FINISHED_CHAT_FRAME.trimEnd()}\ndata: [DONE]\n`, `${PARTIAL_CHAT_FRAME.trimEnd()}\n${FINISHED_CHAT_FRAME.trimEnd()}\n`]) {
+    for (const fail of [undefined, connectionLost]) {
+      const outcome = await streamOverHttp('native', [PARTIAL_CHAT_FRAME, ending], fail)
+      const label = `${JSON.stringify(ending.slice(-20))}, ${fail ? 'connection lost' : 'normal end'}`
+      assert.equal(outcome.endedCleanly, true, label)
+      assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], undefined, label)
+    }
+  }
+})
+
+test('a native stream that breaks with only one of its two choices finished aborts the HTTP transfer', async () => {
+  const otherChoiceFinished = FINISHED_CHAT_FRAME.replace('"index":0', '"index":1')
+  for (const [label, frames] of [
+    ['one event each', [PARTIAL_CHAT_FRAME, otherChoiceFinished]],
+    ['no blank line after the last event', [PARTIAL_CHAT_FRAME, otherChoiceFinished.trimEnd()]],
+    ['no blank line between events', [PARTIAL_CHAT_FRAME.trimEnd() + '\n', otherChoiceFinished.trimEnd() + '\n']],
+    ['no blank line between the last events', [PARTIAL_CHAT_FRAME, otherChoiceFinished.trimEnd() + '\n', otherChoiceFinished.trimEnd() + '\n']],
+  ] as const) {
+    assert.equal((await streamOverHttp('native', [...frames], connectionLost)).endedCleanly, false, label)
+  }
+})
+
+test('a native stream with only empty finish reasons is not taken as finished', async () => {
+  const emptyReason = PARTIAL_CHAT_FRAME.replace('"finish_reason":null', '"finish_reason":""')
+  assert.equal((await streamOverHttp('native', [emptyReason], connectionLost)).endedCleanly, false)
+  assert.equal((await streamOverHttp('native', [emptyReason])).trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted')
+  const finished = await streamOverHttp('native', [emptyReason, FINISHED_CHAT_FRAME], connectionLost)
+  assert.equal(finished.endedCleanly, true)
+  assert.equal(finished.trailers[STREAM_ERROR_CODE_TRAILER], undefined)
+})
+
+test('a native stream that closes without one readable event ends with an error event and the failure trailer', async () => {
+  const unreadable = [[''], [': keep-alive\n\n'], ['event: ping\ndata: {"type":"ping"}\n\n'], [PARTIAL_CHAT_FRAME.slice(0, 60)]]
+  for (const [frames, contentType] of [
+    // Cut JSON under the stream label.
+    [[WHOLE_JSON_ANSWER.slice(0, 60)], undefined] as const,
+    ...unreadable.map((frames) => [frames, undefined] as const),
+    ...[...unreadable, [WHOLE_JSON_ANSWER.slice(0, 60)]].map((frames) => [frames, ''] as const),
+  ]) {
+    const outcome = await streamOverHttp('native', [...frames], undefined, { contentType })
+    const label = `${JSON.stringify(frames)}, ${contentType === '' ? 'no content type' : 'SSE'}`
+    assert.ok(lastEventError(outcome.body), label)
+    assert.equal(outcome.statusCode, 200, label)
+    assert.equal(outcome.endedCleanly, true, label)
+    assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted', label)
+  }
+})
+
+test('a whole JSON answer ends cleanly, also when the connection breaks after it', async () => {
+  for (const contentType of ['', 'application/json', 'text/event-stream']) {
+    for (const fail of [undefined, connectionLost]) {
+      const outcome = await streamOverHttp('native', [WHOLE_JSON_ANSWER.slice(0, 50), WHOLE_JSON_ANSWER.slice(50)], fail, { contentType })
+      const label = `${contentType || 'no content type'}, ${fail ? 'connection lost' : 'normal end'}`
+      assert.equal(outcome.body, WHOLE_JSON_ANSWER, label)
+      assert.equal(outcome.endedCleanly, true, label)
+      assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], undefined, label)
+    }
+    const cut = await streamOverHttp('native', [WHOLE_JSON_ANSWER.slice(0, 50)], connectionLost, { contentType })
+    assert.equal(cut.endedCleanly, false, contentType)
+  }
+})
+
+test('a reply that is no stream and that the seller closes too early aborts the HTTP transfer', async () => {
+  const half = WHOLE_JSON_ANSWER.slice(0, 50)
+  const jsonLines = `${WHOLE_JSON_ANSWER}\n${WHOLE_JSON_ANSWER}\n`
+  for (const [label, frames, start, whole] of [
+    ['cut JSON', [half], { contentType: 'application/json' }, false],
+    ['fewer bytes than announced', ['plain'], { contentType: 'text/plain', contentLength: 9 }, false],
+    ['an encoded length', ['plain'], { contentType: 'text/plain', contentLength: 9, contentEncoding: 'gzip' }, true],
+    ['an unencoded length', ['plain'], { contentType: 'text/plain', contentLength: 9, contentEncoding: 'identity' }, false],
+    ['audio that looks like JSON', ['{\"ID3'], { contentType: 'audio/pcm' }, true],
+    ['text that looks like JSON', ['[Note] {hello'], { contentType: 'text/plain' }, true],
+    ['JSON and an end marker', [`${WHOLE_JSON_ANSWER}\n\ndata: [DONE]\n\n`], { contentType: 'application/json' }, true],
+    ['JSON with a value that is not standard', ['{"score":NaN,"text":"} \\" {"}'], { contentType: 'application/json' }, true],
+    ['two JSON objects', [WHOLE_JSON_ANSWER + WHOLE_JSON_ANSWER], { contentType: 'application/json' }, true],
+    ['lines of JSON', [jsonLines], { contentType: 'application/x-ndjson' }, true],
+    ['an error reply', [half], { contentType: 'application/json', statusCode: 500 }, true],
+  ] as const) {
+    const outcome = await streamOverHttp('native', [...frames], undefined, start)
+    assert.equal(outcome.statusCode, 'statusCode' in start ? start.statusCode : 200, label)
+    assert.equal(outcome.body, frames.join(''), label)
+    assert.equal(outcome.endedCleanly, whole, label)
+  }
+})
+
+test('a reply that the client is told is unfinished is not counted as a success in telemetry', async () => {
+  for (const [frame, contentType] of [[': keep-alive\n\n', 'text/event-stream'], [WHOLE_JSON_ANSWER.slice(0, 50), 'application/json']] as const) {
+    const { telemetry, events } = makeTelemetry()
+    await streamOverHttp('native', [frame], undefined, { contentType, telemetry })
+    await telemetry.close()
+    const finished = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+    assert.deepEqual(finished.map((event) => [event['outcome'], event['failure_reason']]), [['failed', 'seller_dropped_mid_answer']], contentType)
+  }
+})
+
+test('a reply that is no stream and has nothing in it is answered with an error', async () => {
+  const speech: StreamStart = { path: '/v1/audio/speech', body: { model: 'example-model', input: 'hi', voice: 'alloy' }, contentType: 'audio/mpeg' }
+  for (const start of [{ contentType: 'application/json' }, { contentType: 'application/json', contentLength: 0 }, speech]) {
+    const outcome = await streamOverHttp('native', [''], undefined, start)
+    assert.equal(outcome.statusCode, 502)
+    assert.equal(outcome.headers['x-should-retry'], 'false')
+    assert.equal(JSON.parse(outcome.body).error.code, 'upstream_stream_interrupted')
+  }
+})
+
+test('an event too large to read is not taken as the end of a cut stream', async () => {
+  const large = 'A'.repeat(4.5 * 1024 * 1024)
+  const named = (type: string, field: string) => `event: ${type}\ndata: {"${field}":"${large}","type":"${type}"}\n\n`
+  const unnamed = (type: string, field: string) => `data: {"type":"${type}","${field}":"${large}"}\n\n`
+  const images: StreamStart = { path: '/v1/images/generations', body: { model: 'example-model', prompt: 'a cat', stream: true } }
+  for (const event of [named, unnamed]) {
+    for (const [label, frame, start, whole] of [
+      ['preview', event('image_generation.partial_image', 'b64_json'), images, false],
+      ['final image', event('image_generation.completed', 'b64_json'), images, true],
+      ['one of two images', event('image_generation.completed', 'b64_json'), { ...images, body: { ...images.body, n: 2 } }, false],
+      ['speech', event('speech.audio.delta', 'audio'), { path: '/v1/audio/speech', body: { model: 'example-model', input: 'hi', voice: 'alloy' } }, false],
+    ] as const) {
+      assert.equal((await streamOverHttp('native', [frame], connectionLost, start)).endedCleanly, whole, `${event.name} ${label}`)
+    }
+    const preview = await streamOverHttp('native', [event('image_generation.partial_image', 'b64_json')], undefined, images)
+    assert.equal(preview.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted', `${event.name} preview, closed`)
+  }
+  const chat = `data: {"choices":[{"index":0,"delta":{"content":"${large}"},"finish_reason":null}]}\n\n`
+  assert.equal((await streamOverHttp('native', [chat], connectionLost)).endedCleanly, false, 'chat')
+})
+
+test('a native stream whose seller sends its error as text carries the failure trailer', async () => {
+  const textError = 'data: {"error":"provider went away"}\n\n'
+  for (const frames of [[textError], [PARTIAL_CHAT_FRAME, textError], [PARTIAL_CHAT_FRAME, textError, 'data: [DONE]\n\n']]) {
+    for (const fail of [undefined, connectionLost]) {
+      const outcome = await streamOverHttp('native', frames, fail)
+      const label = `${frames.length} events, ${fail ? 'connection lost' : 'normal end'}`
+      assert.equal(outcome.body, frames.join(''), label)
+      assert.equal(outcome.endedCleanly, true, label)
+      assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted', label)
+    }
+  }
+})
+
+test('an image or audio reply that arrived whole ends cleanly, also when the connection breaks after it, and a cut one does not', async () => {
+  const image = 'data: {"type":"image_generation.completed","b64_json":"aGk="}\n\n'
+  const preview = 'data: {"type":"image_generation.partial_image","b64_json":"aGk="}\n\n'
+  const audio = 'data: {"type":"speech.audio.delta","audio":"aGk="}\n\n'
+  const audioEnd = 'data: {"type":"speech.audio.done"}\n\n'
+  const images = (n?: number): StreamStart => ({ path: '/v1/images/generations', body: { model: 'example-model', prompt: 'a cat', stream: true, ...(n ? { n } : {}) } })
+  const speech: StreamStart = { path: '/v1/audio/speech', body: { model: 'example-model', input: 'hi', voice: 'alloy' } }
+  for (const [label, frames, start, whole] of [
+    ['one image', [preview, image], images(), true],
+    ['only a preview', [preview], images(), false],
+    ['two of two images', [image, image], images(2), true],
+    ['no blank line after the image', [preview, image.trimEnd()], images(), true],
+    ['no blank lines at all', [preview.trimEnd() + '\n', image.trimEnd() + '\n'], images(), true],
+    ['one of two images', [image], images(2), false],
+    ['audio events with their end', [audio, audioEnd], speech, true],
+    ['audio events without their end', [audio], speech, false],
+    ['audio bytes, all that were announced', ['ID3 audio'], { ...speech, contentType: 'audio/mpeg', contentLength: 9 }, true],
+    ['audio bytes, fewer than announced', ['ID3 audio'], { ...speech, contentType: 'audio/mpeg', contentLength: 20 }, false],
+  ] as const) {
+    const outcome = await streamOverHttp('native', [...frames], connectionLost, start)
+    assert.equal(outcome.statusCode, 200, label)
+    assert.equal(outcome.body, frames.join(''), label)
+    assert.equal(outcome.endedCleanly, whole, label)
+  }
+  for (const [label, frames, start, whole] of [
+    ['only a preview', [preview], images(), false],
+    ['only a preview and an end marker', [preview, 'data: [DONE]\n\n'], images(), false],
+    ['one image', [preview, image], images(), true],
+    ['one image, no blank line after it', [preview, image.trimEnd()], images(), true],
+    ['fewer images than asked for', [image], images(2), true],
+    ['audio events without their end', [audio], speech, false],
+    ['audio events with their end', [audio, audioEnd], speech, true],
+    ['audio bytes', ['ID3 audio'], { ...speech, contentType: 'audio/mpeg' }, true],
+  ] as const) {
+    const outcome = await streamOverHttp('native', [...frames], undefined, start)
+    assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], whole ? undefined : 'upstream_stream_interrupted', `${label}, closed`)
+    if (whole) assert.equal(outcome.body, frames.join(''), `${label}, closed`)
+    else assert.ok(lastEventError(outcome.body), `${label}, closed`)
+  }
+})
+
+test('a reply that has no body by its status or method ends cleanly', async () => {
+  const headBody = JSON.stringify({ model: 'example-model', messages: [] })
+  for (const contentType of ['', 'application/json', 'text/event-stream']) {
+    const noContent = await streamOverHttp('native', [''], undefined, { statusCode: 204, contentType })
+    assert.equal(noContent.statusCode, 204, contentType)
+    assert.equal(noContent.endedCleanly, true, contentType)
+    const head = await withStreamingSeller([''], undefined, { contentType, contentLength: 40 }, (port) => collectStreamingHttpOutcome(
+      (onResponse) => httpRequest({ hostname: '127.0.0.1', port, path: '/v1/chat/completions', method: 'HEAD', headers: { 'content-type': 'application/json', 'content-length': headBody.length, accept: 'text/event-stream' } }, onResponse),
+      { body: headBody },
+    ))
+    assert.equal(head.statusCode, 200, contentType)
+    assert.equal(head.endedCleanly, true, contentType)
+    assert.equal(head.headers['trailer'], undefined, contentType)
+  }
+})
+
+test('a native stream cut inside its own error event does not pass for a finished one', async () => {
+  for (const cut of ['event: error\n', 'event: error\n\n', 'event: error\ndata: {"error":{"mess', SELLER_ERROR_FRAME.trimEnd(), 'data: {"error":{"message":"provider went away"}}']) {
+    const closed = await streamOverHttp('native', [PARTIAL_CHAT_FRAME, cut])
+    assert.equal(lastEventCode(closed.body), 'upstream_stream_interrupted', JSON.stringify(cut))
+    assert.equal(closed.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted', JSON.stringify(cut))
+    assert.equal((await streamOverHttp('native', [PARTIAL_CHAT_FRAME, cut], connectionLost)).endedCleanly, false, JSON.stringify(cut))
+  }
+})
+
+test('an image or speech stream that closes without one whole event ends with an error event', async () => {
+  for (const start of [IMAGES, SPEECH]) {
+    for (const frame of ['', ': keep-alive\n\n', 'event: image_generation.completed\ndata: {"b64_json":"aG']) {
+      const outcome = await streamOverHttp('native', [frame], undefined, start)
+      assert.equal(lastEventCode(outcome.body), 'upstream_stream_interrupted', `${start.path} ${frame}`)
+      assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted', `${start.path} ${frame}`)
+    }
+  }
+  // Without a content type the bytes may be the audio itself.
+  assert.equal((await streamOverHttp('native', ['ID3 audio'], undefined, { ...SPEECH, contentType: '' })).body, 'ID3 audio')
+})
+
+test('an image or speech stream that names its last event only on the event line is finished', async () => {
+  const preview = 'data: {"type":"image_generation.partial_image","b64_json":"aGk="}\n\n'
+  const audio = 'data: {"type":"speech.audio.delta","audio":"aGk="}\n\n'
+  const large = 'A'.repeat(4.5 * 1024 * 1024)
+  for (const [frames, start] of [
+    [[preview, 'event: image_generation.completed\ndata: {"b64_json":"aGk="}\n\n'], IMAGES],
+    [[audio, 'event: speech.audio.done\ndata: {"usage":{}}\n\n'], SPEECH],
+    [[audio, `event: speech.audio.done\ndata: {"usage":"${large}"}\n\n`], SPEECH],
+  ] as const) {
+    for (const fail of [undefined, connectionLost]) {
+      const outcome = await streamOverHttp('native', [...frames], fail, start)
+      assert.equal(outcome.endedCleanly, true, start.path)
+      assert.equal(outcome.body, frames.join(''), start.path)
+      assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], undefined, start.path)
+    }
+  }
+})
+
+test('a native stream that breaks before one of the choices asked for has sent anything aborts the HTTP transfer', async () => {
+  const messages = [{ role: 'user', content: 'hi' }]
+  const chat = (extra: object): StreamStart => ({ path: '/v1/chat/completions', body: { model: 'example-model', stream: true, messages, ...extra } })
+  const secondFinished = FINISHED_CHAT_FRAME.replace('"index":0', '"index":1')
+  for (const [label, frames, start, whole] of [
+    ['one of two', [PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME], chat({ n: 2 }), false],
+    ['both', [PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME, secondFinished], chat({ n: 2 }), true],
+    ['one, and the end marker', [PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME, 'data: [DONE]\n\n'], chat({ n: 2 }), true],
+    ['one, with no number asked for', [PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME], chat({}), true],
+  ] as const) {
+    const broken = await streamOverHttp('native', [...frames], connectionLost, start)
+    assert.equal(broken.statusCode, 200, label)
+    assert.equal(broken.endedCleanly, whole, label)
+    assert.equal((await streamOverHttp('native', [...frames], undefined, start)).trailers[STREAM_ERROR_CODE_TRAILER], undefined, `${label}, closed`)
+  }
+})
+
+test('a reply that shows no end passes when the seller closes it, and not when the connection breaks', async () => {
+  const gzipped = gzipSync(PARTIAL_CHAT_FRAME + FINISHED_CHAT_FRAME).toString('latin1')
+  for (const [label, frames, start] of [
+    // The same bytes can be a whole reply or the start of a longer one.
+    ['audio with no announced length', ['ID3 audio'], { ...SPEECH, contentType: 'audio/mpeg' }],
+    ['one JSON object per line', [`${WHOLE_JSON_ANSWER}\n${WHOLE_JSON_ANSWER}\n`], { contentType: 'application/x-ndjson' }],
+    ['the first of several lines of JSON', [`${WHOLE_JSON_ANSWER}\n`], { contentType: 'application/x-ndjson' }],
+    ['an unknown event after a preview image', ['data: {"type":"image_generation.partial_image","b64_json":"aGk="}\n\ndata: {"data":[{"b64_json":"aGk="}]}\n\n'], IMAGES],
+    ['text events', ['data: hello\n\ndata: bye\n\n'], {}],
+    ['an unknown event with no blank line after it', ['data: {"output":"hi"}\n'], {}],
+    ['an unknown image event with no blank line after it', ['data: {"data":[{"b64_json":"aGk="}]}\n'], IMAGES],
+    ['one of two choices, with no blank line after it', [PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME.trimEnd()], { path: '/v1/chat/completions', body: { model: 'example-model', stream: true, messages: [], n: 2 } }],
+    ['plain text with no announced length', ['Hello'], { contentType: 'text/plain' }],
+    ['plain text that goes on after an error event it quotes', ['Send this:\n\nevent: error\ndata: gone\n\nand close.\n\n'], { contentType: 'text/plain' }],
+    ['text events with an open bracket', ['data: [note] {x\n'], {}],
+    ['a chat stream with choices of an unknown shape', ['data: {"choices":[{"index":0,"messages":[{"delta":{"content":"hi"}}]}]}\n\n'], {}],
+    ['one of two images', ['data: {"type":"image_generation.completed","b64_json":"aGk="}\n\n'], { ...IMAGES, body: { ...IMAGES.body, n: 2 } }],
+    ['a compressed stream', [gzipped], { contentEncoding: 'gzip' }],
+    ['compressed JSON whose first byte is a bracket', ['[\u0001'], { contentType: 'application/json', contentEncoding: 'br' }],
+  ] as Array<[string, string[], StreamStart]>) {
+    const closed = await streamOverHttp('native', frames, undefined, start)
+    assert.equal(closed.statusCode, 200, label)
+    assert.equal(closed.endedCleanly, true, label)
+    assert.equal(closed.body, frames.join(''), label)
+    assert.equal(closed.trailers[STREAM_ERROR_CODE_TRAILER], undefined, label)
+    assert.equal((await streamOverHttp('native', frames, connectionLost, start)).endedCleanly, false, label)
+  }
+})
+
+test('audio that ends with the error event of a seller whose provider failed is aborted', async () => {
+  for (const message of ['The provider failed', 'x'.repeat(5_000), 'The provider\nfailed']) {
+    for (const contentEncoding of [undefined, 'gzip']) {
+      const outcome = await streamOverHttp('native', ['ID3 aud', `\n\nevent: error\ndata: ${message}\n\n`], undefined, { ...SPEECH, contentType: 'audio/mpeg', contentEncoding })
+      assert.equal(outcome.statusCode, 200, message)
+      assert.equal(outcome.endedCleanly, false, message)
+    }
+  }
+})
+
+test('a stream the seller closes before any answer, or inside an event of any format, ends with an error event', async () => {
+  const cutChunk = PARTIAL_CHAT_FRAME.slice(0, 60)
+  for (const frames of [
+    ['event: ping\ndata: ping\n\n'], ['event: ping\ndata: ping\n\n', cutChunk], ['data: keep-alive\n\n'], ['data: keep-alive\n\n', cutChunk], ['data: hello\n\n', cutChunk],
+    ['data: {"output":"hi"}\n\n', 'data: {"outp'], ['data: {"output":"hi"}\n', 'data: {"outp'],
+    ['data: {"choices":[],"prompt_filter_results":[]}\n\n'],
+    ['event: heartbeat\ndata: {"ts":1}\n\n'], ['event: keepalive\ndata: {}\n\n'], ['data: {"type":"keepalive"}\n\n'],
+  ]) {
+    const outcome = await streamOverHttp('native', frames)
+    assert.equal(lastEventCode(outcome.body), 'upstream_stream_interrupted', frames.join(''))
+    assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted', frames.join(''))
+  }
+})
+
+test('a JSON answer is recorded the same when the connection breaks after it as when the seller closes it', async (t) => {
+  for (const body of [WHOLE_JSON_ANSWER, WHOLE_JSON_ANSWER.replace('whole', '')]) {
+    for (const contentType of ['', 'application/json', 'text/event-stream']) {
+      const recorded: unknown[][] = []
+      for (const fail of [undefined, connectionLost]) {
+        await streamOverHttp('native', [body], fail, { contentType, prepare: (proxy) => { recorded.push(spyOnDispatch(t, proxy)) } })
+      }
+      assert.equal(recorded[0]!.length, 1, contentType)
+      assert.deepEqual(recorded[1], recorded[0], contentType)
+    }
+  }
+})
+
+test('a last event too large to read is judged by its type, and by whether its JSON is closed', async () => {
+  const large = 'A'.repeat(4.5 * 1024 * 1024)
+  const partialText = 'data: {"type":"response.output_text.delta","delta":"partial"}\n\n'
+  const preview = 'data: {"type":"image_generation.partial_image","b64_json":"aGk="}\n\n'
+  const unknown = 'data: {"output":"hi"}\n\n'
+  const chat = `data: {"choices":[{"index":0,"delta":{"content":"${large}"},"finish_reason":"stop"}]}\n\n`
+  for (const [label, frames, start, closed, broken] of [
+    ['its end', [partialText, `data: {"type":"response.completed","text":"${large}"}\n\n`], {}, true, true],
+    ['its end, with no blank line', [partialText, `data: {"type":"response.completed","text":"${large}"}\n`], {}, true, true],
+    ['text only', [partialText, `data: {"type":"response.output_text.delta","delta":"${large}"}\n\n`], {}, false, false],
+    ['a cut image', [preview, `data: {"type":"image_generation.completed","b64_json":"${large}`], IMAGES, false, false],
+    ['a cut image, named on its event line', [`event: image_generation.completed\ndata: {"b64_json":"${large}`], IMAGES, false, false],
+    ['an image with no blank line', [preview, `data: {"type":"image_generation.completed","b64_json":"${large}"}\n`], IMAGES, true, true],
+    ['a cut event of an unknown format', [unknown, `data: {"output":"${large}`], {}, false, false],
+    ['a chat event, which may be the end', [PARTIAL_CHAT_FRAME, chat], {}, true, false],
+    ['a chat event and the end marker', [PARTIAL_CHAT_FRAME, chat, 'data: [DONE]\n\n'], {}, true, true],
+  ] as Array<[string, string[], StreamStart, boolean, boolean]>) {
+    assert.equal((await streamOverHttp('native', frames, undefined, start)).trailers[STREAM_ERROR_CODE_TRAILER], closed ? undefined : 'upstream_stream_interrupted', `${label}, closed`)
+    const outcome = await streamOverHttp('native', frames, connectionLost, start)
+    assert.equal(outcome.endedCleanly, broken, `${label}, connection lost`)
+  }
+})
+
+test('an empty JSON answer counts as empty, also when the connection breaks after it', async (t) => {
+  for (const fail of [undefined, connectionLost]) {
+    let results: unknown[] = []
+    await streamOverHttp('native', [WHOLE_JSON_ANSWER.replace('whole', '')], fail, { contentType: 'application/json', prepare: (proxy) => { results = spyOnDispatch(t, proxy) } })
+    assert.deepEqual(results, [{ done: true, outcome: 'empty' }], fail ? 'connection lost' : 'normal end')
+  }
+})
+
+test('a finished native answer does not count against its seller when the connection breaks after it', async () => {
+  for (const frames of [[PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME, 'data: [DONE]\n\n'], [PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME.trimEnd()], [WHOLE_JSON_ANSWER]]) {
+    for (const fail of [undefined, connectionLost]) {
+      const { telemetry, events } = makeTelemetry()
+      let health: PeerInfo[] = []
+      await streamOverHttp('native', frames, fail, { telemetry, inspect: (proxy) => { health = [...(proxy as any)._peerHealth.values()].filter((entry) => entry.failureStreak > 0) } })
+      await telemetry.close()
+      const finished = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties['outcome'])
+      assert.deepEqual(finished, ['success'], `${frames.length} frames, ${fail ? 'connection lost' : 'normal end'}`)
+      assert.deepEqual(health, [], `${frames.length} frames, ${fail ? 'connection lost' : 'normal end'}`)
+    }
+  }
+})
+
+test('an HTTP/1.0 client can tell an unfinished native stream from a finished one', async () => {
+  const ask = (frames: string[], fail?: () => never) => withStreamingSeller(frames, fail, {}, (port, received) => postOverHttp10(port, { onData: received }))
+  assert.equal((await ask([PARTIAL_CHAT_FRAME], connectionLost)).reset, true, 'connection lost')
+  const closed = await ask([PARTIAL_CHAT_FRAME])
+  assert.equal(closed.reset, false, 'closed unfinished')
+  assert.ok(lastEventError(closed.text), 'closed unfinished')
+  const finished = await ask([PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME], connectionLost)
+  assert.equal(finished.reset, false, 'finished')
+  assert.ok(finished.text.endsWith(FINISHED_CHAT_FRAME), 'finished')
+})
+
+test('an error reply that has started to arrive is delivered when the connection breaks after it', async () => {
+  const whole = '{"error":{"message":"slow down"}}'
+  // A cut one too: its status already says that the request failed, and an aborted reply would hide it from the client.
+  for (const body of [whole, whole.slice(0, 20)]) {
+    for (const fail of [undefined, connectionLost]) {
+      const outcome = await streamOverHttp('native', [body], fail, { statusCode: 429, contentType: 'application/json' })
+      assert.equal(outcome.statusCode, 429, body)
+      assert.equal(outcome.body, body)
+      assert.equal(outcome.endedCleanly, true, body)
+    }
+  }
+})
+
+test('a text whose announced length arrived is whole, also when it ends with an error event it quotes', async () => {
+  const text = 'Hi\nevent: error\ndata: x\n\n'
+  const outcome = await streamOverHttp('native', [text], undefined, { contentType: 'text/plain', contentLength: text.length })
+  assert.equal(outcome.body, text)
+  assert.equal(outcome.endedCleanly, true)
+})
+
 test('mid-stream buyer-stream-limit reports the local buffer limit on translated streams and aborts if already ended', async () => {
   const peer = chatOnlySeller('d')
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
@@ -10756,7 +11276,7 @@ test('buyer-stream-limit before first payload byte on a native stream returns a 
     assert.equal(parsed.error?.param, 'buyer-stream-limit')
     assert.match(parsed.error?.message ?? '', /exceeded max buffered size/i)
 
-    // Clean empty native stream still flushes HTTP 200 SSE headers and completes cleanly.
+    // Clean empty native stream still flushes HTTP 200 SSE headers and ends with an error event.
     ;(proxy as any)._node.sendRequestStream = streamingSellerStub([], { 'content-type': 'text/event-stream' })
     const emptyOutcome = await postStreamingChat(port)
     assert.equal(emptyOutcome.failed, false)
@@ -10764,7 +11284,7 @@ test('buyer-stream-limit before first payload byte on a native stream returns a 
     assert.equal(emptyOutcome.complete, true)
     assert.equal(emptyOutcome.statusCode, 200)
     assert.match(String(emptyOutcome.headers['content-type'] ?? ''), /text\/event-stream/)
-    assert.equal(emptyOutcome.body, '')
+    assert.match(emptyOutcome.body, /^\n\nevent: error\n/)
     assert.deepEqual(serverErrors, [])
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -10775,7 +11295,8 @@ test('buyer-stream-limit before first payload byte on a native stream returns a 
   assert.equal(finished.length, 2)
   assert.equal(finished[0]!['outcome'], 'failed')
   assert.equal(finished[0]!['failure_reason'], 'local_error')
-  assert.equal(finished[1]!['outcome'], 'success')
+  assert.equal(finished[1]!['outcome'], 'failed')
+  assert.equal(finished[1]!['failure_reason'], 'seller_dropped_mid_answer')
 
   const attempts = events.filter((event) => event.event === 'buyer_seller_attempt').map((event) => event.properties)
   assert.equal(attempts.length, 2)
