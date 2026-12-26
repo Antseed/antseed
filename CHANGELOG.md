@@ -117,6 +117,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
+- Website: a pay-as-you-go FAQ at `/docs/pay-as-you-go/` answering "Is there a pay-as-you-go AI API with no subscription?", covering free and paid models, funding by card or USDC, spend caps, and setting up the gateway from a coding agent or by hand.
 - Node and CLI seller: `seller.meteringRetentionDays` keeps metering records (requests, receipts and sessions in `metering.db`, each naming the buyer) only this many days. Finished sessions older than that are deleted whole, in the background shortly after start and once a day. A session the seller is serving, those of a buyer whose payment channel is not known to have ended (a channel whose close attempts ran out counts until a settlement is recorded), and those from before the local payment channel store are kept whatever their age. `antseed seller start` warns when records are left for a reason the seller should know: that store cannot be opened or is newer than they are, or a run failed. The all-time totals of `antseed metrics serve` keep counting deleted records; the seller dashboard's daily usage does not. Unset, nothing changes: records are kept as before. Set it with `antseed config seller set meteringRetentionDays 30`.
 
 ### Fixed
