@@ -3,8 +3,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { BrowserIcon } from '@hugeicons/core-free-icons';
 import type { ReactNode } from 'react';
-import { MarkdownContent, collectShownMarkdownTexts } from './chat-utils.js';
+import { MarkdownContent, collectMarkdownCopyPieces } from './chat-utils.js';
 import { RevealedAddressesContext, createRevealedAddresses, useRevealedAddresses, withHiddenAddresses } from './revealed-addresses';
+import type { CopyPiece } from './revealed-addresses';
 import styles from './ChatBubble.module.scss';
 import { AttachmentViewer, type ViewerAttachment } from './AttachmentViewer';
 import { ChatCopyButton } from './ChatCopyButton';
@@ -925,16 +926,19 @@ function formatFileSize(bytes: number): string {
 }
 
 /**
- * The text of a reply as Copy response copies it (`raw`), and the pieces of markdown the bubble shows
- * for it (`shown`): thinking blocks in a row are trimmed and shown as one.
+ * The text of a reply as Copy response copies it (`raw`), and the pieces of it as the bubble shows them:
+ * thinking blocks in a row are trimmed and shown as one, or not shown at all in a quiet chat.
  */
-function extractCopyContent(content: unknown): { raw: string; shown: string[] } {
-  if (!Array.isArray(content)) return typeof content === 'string' ? { raw: content, shown: [content] } : { raw: '', shown: [] };
+function extractCopyContent(content: unknown, quietWork: boolean): { raw: string; pieces: CopyPiece[] } {
+  if (!Array.isArray(content)) return typeof content === 'string' ? { raw: content, pieces: collectMarkdownCopyPieces(content) } : { raw: '', pieces: [] };
   const raw: string[] = [];
-  const shown: string[] = [];
+  const pieces: CopyPiece[] = [];
   let thinking: ContentBlock[] = [];
   const flushThinking = (): void => {
-    if (thinking.length > 0) shown.push(String(mergeThinkingBlocks(thinking).thinking));
+    if (thinking.length > 0) {
+      const merged = collectMarkdownCopyPieces(String(mergeThinkingBlocks(thinking).thinking));
+      pieces.push(...(quietWork ? merged.map((piece) => ({ ...piece, shown: false })) : merged));
+    }
     thinking = [];
   };
   for (const block of content as ContentBlock[]) {
@@ -946,19 +950,19 @@ function extractCopyContent(content: unknown): { raw: string; shown: string[] } 
     flushThinking();
     if (block.type === 'text') {
       raw.push(String(block.text || ''));
-      shown.push(String(block.text || ''));
+      pieces.push(...collectMarkdownCopyPieces(String(block.text || '')));
     }
   }
   flushThinking();
-  return { raw: raw.filter(Boolean).join('\n\n'), shown };
+  return { raw: raw.filter(Boolean).join('\n\n'), pieces };
 }
 
-function CopyResponseButton({ content }: { content: unknown }) {
+function CopyResponseButton({ content, quietWork }: { content: unknown; quietWork: boolean }) {
   const revealed = useRevealedAddresses();
   const getText = useCallback(() => {
-    const { raw, shown } = extractCopyContent(content);
-    return withHiddenAddresses(raw, revealed, shown.flatMap(collectShownMarkdownTexts));
-  }, [content, revealed]);
+    const { raw, pieces } = extractCopyContent(content, quietWork);
+    return withHiddenAddresses(raw, revealed, pieces);
+  }, [content, quietWork, revealed]);
 
   return (
     <ChatCopyButton
@@ -1068,7 +1072,7 @@ export function ChatBubble({ message, streaming = false, onOpenPreview, conversa
         <div>{content}</div>
         {message.role !== 'user' && !isStreamingBubble ? (
           <div className={styles.messageActions}>
-            <CopyResponseButton content={message.content} />
+            <CopyResponseButton content={message.content} quietWork={quietWork} />
             <RoutedModelIndicator message={message} />
           </div>
         ) : null}

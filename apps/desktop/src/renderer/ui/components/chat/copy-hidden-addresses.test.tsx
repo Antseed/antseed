@@ -29,8 +29,8 @@ beforeEach(() => {
   vi.stubGlobal('window', { confirm: () => assert.fail('copying does not ask first'), setTimeout: () => 0, clearTimeout: () => {} });
 });
 
-function show(content: unknown): void {
-  renderToStaticMarkup(<ChatBubble message={{ role: 'assistant', content } as never} />);
+function show(content: unknown, quietWork = false): void {
+  renderToStaticMarkup(<ChatBubble message={{ role: 'assistant', content }} quietWork={quietWork} />);
 }
 
 function click(find: (props: Record<string, unknown>) => boolean, index = 0): void {
@@ -83,11 +83,59 @@ test('Copy response hides an address that only the markdown sets apart from its 
   }
 });
 
+test('Copy response hides an address in one place when the same text is shown in another', () => {
+  const glued = `${FIRST}https`;
+  const link = `${glued}://example.com`;
+  for (const [reply, copied] of [
+    [`Send to ${link}, see \`${link}\``, `Send to ${HIDDEN}https://example.com, see \`${link}\``],
+    [`See \`${glued}\`, send to ${link}`, `See \`${glued}\`, send to ${HIDDEN}https://example.com`],
+    [`\`wallet_${FIRST}\` is ${FIRST}`, `\`wallet_${FIRST}\` is ${HIDDEN}`],
+    [`> - ${link}\n>\n>   \`\`\`sh\n>   a\n>   ${glued}\n>   \`\`\``, `> - ${HIDDEN}https://example.com\n>\n>   \`\`\`sh\n>   a\n>   ${glued}\n>   \`\`\``],
+    // A link's URL and a table cell must not be taken for the text after them.
+    [`[a](https://x.example/${FIRST}/https) ${link} \`${glued}\``, `[a](https://x.example/${HIDDEN}/https) ${HIDDEN}https://example.com \`${glued}\``],
+    [`| a | b |\n| - | - |\n| \`x \\| send ${FIRST}\` | a |`, `| a | b |\n| - | - |\n| \`x \\| send ${HIDDEN}\` | a |`],
+    [`- [x] a | b\n| - | - |\n| [x] a | ${FIRST} |`, `- [x] a | b\n| - | - |\n| [x] a | ${HIDDEN} |`],
+    [`| a |\n| - |\n| \`x\\|${glued}\` |\n\nx|${link}`, `| a |\n| - |\n| \`x\\|${HIDDEN}https\` |\n\nx|${HIDDEN}https://example.com`],
+    // Markdown drops these from what it shows, or shows them as another piece.
+    [`[r]: https://x.example/${FIRST}\n\n[0x][r]`, `[r]: https://x.example/${HIDDEN}\n\n[0x][r]`],
+    [`| a |\n| - |\n| b | ${FIRST} |\n\n0x`, `| a |\n| - |\n| b | ${HIDDEN} |\n\n0x`],
+    [`Pay ${FIRST} [](https://x.example/wallet_${FIRST})`, `Pay ${HIDDEN} [](https://x.example/wallet_${HIDDEN})`],
+    [`    \`\`\`\n    wallet_${FIRST}\n\n${FIRST}`, `    \`\`\`\n    wallet_${FIRST}\n\n${HIDDEN}`],
+  ] as const) {
+    created.length = 0;
+    show(reply);
+    copyResponse();
+    assert.equal(clipboard, copied);
+  }
+});
+
 test('Copy response reads a thinking block the way the screen does', () => {
   // The screen trims the block, so the tab does not make it a code block.
   show([{ type: 'thinking', thinking: `\t${FIRST}https://example.com` }, { type: 'text', text: 'Done' }]);
   copyResponse();
   assert.equal(clipboard, `\t${HIDDEN}https://example.com\n\nDone`);
+});
+
+test('Copy response hides an address in thinking that Studio does not show', () => {
+  const content = [{ type: 'thinking', thinking: `wallet_${FIRST}\n\n\`${FIRST}\`` }, { type: 'text', text: `Pay ${FIRST} with \`wallet_${FIRST}\`` }];
+  show(content, true);
+  copyResponse();
+  assert.equal(clipboard, `wallet_${HIDDEN}\n\n\`${HIDDEN}\`\n\nPay ${HIDDEN} with \`wallet_${FIRST}\``);
+  // Only markdown sets the address apart, and it is nowhere else in the reply.
+  created.length = 0;
+  show([{ type: 'thinking', thinking: `Check _${FIRST}_` }, { type: 'text', text: 'Done' }], true);
+  copyResponse();
+  assert.equal(clipboard, `Check _${HIDDEN}_\n\nDone`);
+});
+
+test('revealing an address does not copy a hidden one that overlaps it', () => {
+  const overlapping = `ab1${'a'.repeat(39)}0x`;
+  const hiddenOne = `0x${'a'.repeat(40)}`;
+  const link = (address: string) => `[link](https://x.example/ab1${'a'.repeat(39)}${address})`;
+  show(`${overlapping}\n\n${hiddenOne}\n\n${link(hiddenOne)}`);
+  reveal(0);
+  copyResponse();
+  assert.equal(clipboard, `${overlapping}\n\n${HIDDEN}\n\n${link(HIDDEN)}`);
 });
 
 test('hiding an address leaves the rest of the reply as written', () => {

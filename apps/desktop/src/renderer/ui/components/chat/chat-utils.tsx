@@ -8,7 +8,7 @@ import {
 import type { SensitiveChatArtifact } from './chat-safety';
 import { ChatCopyButton } from './ChatCopyButton';
 import { HIDDEN_ADDRESS_LABEL, useIsAddressRevealed, useRevealedAddresses, withHiddenAddresses } from './revealed-addresses';
-import type { RevealedAddresses } from './revealed-addresses';
+import type { CopyPiece, RevealedAddresses } from './revealed-addresses';
 
 type MarkdownContentProps = {
   text: string;
@@ -173,12 +173,23 @@ function splitSafeHighlightedText(text: string, query: string | undefined, keyPr
   );
 }
 
-/** The pieces of text in rendered markdown, split as `splitSafeHighlightedText` gets them. */
-function collectShownTexts(tokens: MarkdownToken[] | undefined): string[] {
-  return (tokens ?? []).flatMap((token) => {
+/** The source of rendered markdown in order, split as `splitSafeHighlightedText` gets it. */
+function collectCopyPieces(tokens: MarkdownToken[] | undefined): CopyPiece[] {
+  return (tokens ?? []).flatMap((token): CopyPiece[] => {
+    const raw = normalizeText(token.raw);
+    // Its marker is also part of the text after it.
+    if (token.type === 'checkbox') return [];
+    if (token.type === 'image') return [{ source: raw, shown: false }];
+    if (token.type === 'code' && /^ {0,3}(`{3}|~{3})/.test(raw)) {
+      const [fence = '', ...code] = raw.split('\n');
+      return [{ source: fence, shown: false }, { source: code.join('\n'), shown: true }];
+    }
     const children = [token.tokens, token.items, token.header, ...(token.rows ?? [])].filter((list) => list?.length);
-    if (children.length > 0) return children.flatMap(collectShownTexts);
-    return [normalizeText(token.text ?? token.raw)];
+    if (children.length === 0) return [{ source: raw || normalizeText(token.text), shown: token.type !== 'link' }];
+    const pieces = children.flatMap(collectCopyPieces);
+    if (token.type !== 'link') return pieces;
+    const label = normalizeText(token.text);
+    return [...pieces, { source: raw.slice(raw.indexOf(label) + label.length), shown: false }];
   });
 }
 
@@ -186,9 +197,9 @@ function lexMarkdown(text: string): MarkdownToken[] {
   return Lexer.lex(text, { gfm: true, breaks: true }) as MarkdownToken[];
 }
 
-/** The pieces of text `MarkdownContent` shows for `text`. */
-export function collectShownMarkdownTexts(text: string): string[] {
-  return collectShownTexts(lexMarkdown(text));
+/** `text` in the pieces `MarkdownContent` shows it in. */
+export function collectMarkdownCopyPieces(text: string): CopyPiece[] {
+  return collectCopyPieces(lexMarkdown(text));
 }
 
 function flattenPlainText(
@@ -374,7 +385,7 @@ function renderBlockToken(token: MarkdownToken, key: string, highlightQuery?: st
     case 'blockquote': {
       // Hidden part by part: joining the parts can run an address into the word before it.
       const getQuoteText = (revealed: RevealedAddresses) => flattenPlainText(token.tokens, (part) => (
-        withHiddenAddresses(normalizeText(part.text ?? part.raw), revealed, collectShownTexts([part]))
+        withHiddenAddresses(normalizeText(part.text ?? part.raw), revealed, part.items || part.rows ? collectCopyPieces([part]) : undefined)
       ));
       return (
         <div key={key} className="chat-blockquote-container">
