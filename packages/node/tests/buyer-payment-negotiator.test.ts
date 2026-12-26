@@ -1276,6 +1276,18 @@ describe('BuyerPaymentNegotiator', () => {
       expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 10, 4_000);
     });
 
+    it('counts no more output than a few times the default limit when the request sets none, however long it took', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-no-limit', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 50_000_000 } })),
+      }, 'm', 'req-no-limit', requestBody, 3_600_000);
+
+      // An hour allows 72M by time; 4 × the 128,000 default is the bound.
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 10, 512_000);
+    });
+
     it('prices nothing by estimate for an error answer, a failed stream or a body that is not a chat answer', () => {
       (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
       const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Tell me about seeds.' }], stream: true }));

@@ -171,6 +171,8 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
 
 /** Upstream calls a seller-side agent may make for one request, each up to the request's output limit. */
 const AGENT_OUTPUT_MULTIPLIER = 4;
+/** The output limit of a request that sets none: above what any current model writes in one answer. */
+const DEFAULT_OUTPUT_LIMIT = 128_000;
 /** Output tokens any answer may report, however fast it came. */
 const OUTPUT_TOKEN_ALLOWANCE = 32_768;
 /** Output tokens per second of the answer's time, above any model's generation speed. */
@@ -179,12 +181,14 @@ const MAX_OUTPUT_TOKENS_PER_SECOND = 20_000;
 const MAX_ADDED_INPUT_TOKENS_PER_SECOND = 200_000;
 
 /**
- * Usage no answer could honestly report: output beyond what any model generates
- * in the time the buyer waited for it (`elapsedMs`) or beyond a few times the
- * output limit the request set (`requestedOutputLimit`, 0 for none), and input
- * beyond the request's own bytes plus what a seller-side agent could add in
- * that time. Counts are cut to those bounds, so a seller's usage figure alone
- * can never make the buyer owe more.
+ * Usage no answer could honestly report, cut to what the buyer agreed to pay
+ * for: output up to the limit the request set (`requestedOutputLimit`, or
+ * DEFAULT_OUTPUT_LIMIT when it sets none), a few times over for a seller-side
+ * agent's several calls. A second bound, by the time the buyer waited
+ * (`elapsedMs`), cuts output no model could write in that time, and input
+ * beyond the request's own bytes plus what the seller could add to it (its
+ * system prompt, an agent's turns) in that time. So a seller's usage figure
+ * alone can never make the buyer owe more.
  */
 export function boundedUsage(
   usage: ResponseUsage,
@@ -194,7 +198,7 @@ export function boundedUsage(
 ): ResponseUsage {
   const seconds = elapsedMs === undefined ? Infinity : Math.max(0, elapsedMs) / 1000;
   const timeLimit = Math.ceil(OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_OUTPUT_TOKENS_PER_SECOND);
-  const requestLimit = requestedOutputLimit > 0 ? requestedOutputLimit * AGENT_OUTPUT_MULTIPLIER : Infinity;
+  const requestLimit = (requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT) * AGENT_OUTPUT_MULTIPLIER;
   const maxOutput = Math.min(timeLimit, requestLimit);
   const maxInput = Math.ceil(requestBytes + OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND);
   if (usage.outputTokens <= maxOutput && usage.inputTokens <= maxInput) return usage;
