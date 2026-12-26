@@ -615,6 +615,16 @@ describe('SellerPaymentManager', () => {
     }, mux)).toBe('rejected');
   });
 
+  it('does not check token counts on a channel charged without them', async () => {
+    const channelId = makeChannelId(35);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);
+    manager.recordSpend(channelId, 1_000n);
+    const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 1_000n, cumulativeInputTokens: 100n, cumulativeOutputTokens: 50n,
+    });
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux)).toBe('accepted');
+  });
+
   it('gives no token allowance for images the buyer signs but the seller never served', async () => {
     const channelId = makeChannelId(34);
     await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true }), mux);

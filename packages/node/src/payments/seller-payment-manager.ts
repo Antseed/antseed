@@ -19,7 +19,6 @@ import {
   ZERO_METADATA,
   zeroMetadataForHash,
   ZERO_METADATA_HASHES,
-  decodeSpendingAuthMetadata,
 } from './evm/signatures.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
@@ -184,24 +183,25 @@ interface MeteredTokens {
 }
 
 /**
- * The cumulative token counts a SpendingAuth's metadata carries, or null when
- * it cannot be read. The stats contract reads only the first four words
- * (version, input, output, requests), so a layout the full decoder refuses is
- * still read by those.
+ * The cumulative token counts a SpendingAuth's metadata carries, read from
+ * the first four words (version, input, output, requests) as the stats
+ * contract reads every layout; null when they cannot be read.
  */
 function signedTokens(metadata: string): MeteredTokens | null {
   try {
-    const decoded = decodeSpendingAuthMetadata(metadata);
-    return { input: decoded.cumulativeInputTokens, output: decoded.cumulativeOutputTokens };
-  } catch {
-    // Not a supported layout: read the words the stats contract records.
-  }
-  try {
-    const [, input, output] = AbiCoder.defaultAbiCoder().decode(['uint256', 'uint256', 'uint256', 'uint256'], metadata) as unknown as bigint[];
-    return { input: input!, output: output! };
+    const [, input, output] = AbiCoder.defaultAbiCoder().decode(
+      ['uint256', 'uint256', 'uint256', 'uint256'], metadata,
+    ) as unknown as [bigint, bigint, bigint, bigint];
+    return { input, output };
   } catch {
     return null;
   }
+}
+
+/** Whether metadata signs text tokens, which a one-off (video) channel never serves. */
+function signsTextTokens(metadata: string): boolean {
+  const signed = signedTokens(metadata);
+  return signed !== null && (signed.input > 0n || signed.output > 0n);
 }
 /** Minimum gap between on-chain reads of one channel's deposit. */
 const RESERVE_REFRESH_MIN_INTERVAL_MS = 10_000;
@@ -1719,8 +1719,7 @@ export class SellerPaymentManager {
         return 'rejected';
       }
       // A one-off channel pays for a video, which serves no text tokens.
-      const signed = signedTokens(payload.metadata);
-      if (signed && (signed.input > 0n || signed.output > 0n)) {
+      if (signsTextTokens(payload.metadata)) {
         debugWarn(`[SellerPayment] Rejecting one-off SpendingAuth: signs text tokens channel=${payload.channelId.slice(0, 18)}...`);
         return 'rejected';
       }
@@ -1797,6 +1796,7 @@ export class SellerPaymentManager {
       const verified = this._verifyReserveBatch(channelId, batch, openingReserve, buyerEvmAddr, channelsDomain);
       if (
         !verified
+        || signsTextTokens(batch.metadata)
         || verified.cumulativeAmount !== plan.requiredCumulativeAmount
         || BigInt(batch.maxAmount) !== plan.requestCost
       ) {
@@ -2926,9 +2926,11 @@ export class SellerPaymentManager {
   }
 
   /**
-   * Record USDC consumption after serving a request.
+   * Record USDC consumption after serving a request. `usage`: the token counts
+   * the buyer signs for the answer, which later SpendingAuths are checked
+   * against. A charge recorded without them leaves the channel's token counts
+   * unmetered, and so unchecked.
    */
-  /** `usage`: the token counts the buyer signs for this answer, which later SpendingAuths are checked against. */
   recordSpend(sessionId: string, costUsdc: bigint, usage?: { inputTokens: number; outputTokens: number }): void {
     if (this._connectionsClosed) {
       debugLog(`[SellerPayment] recordSpend skipped after connections closed: channel=${sessionId.slice(0, 18)}... cost=${costUsdc}`);
@@ -2942,6 +2944,7 @@ export class SellerPaymentManager {
 
     const newSpent = current + costUsdc;
     this._spent.set(sessionId, newSpent);
+    if (!usage && costUsdc > 0n) this._meteredTokens.set(sessionId, null);
     const metered = usage ? this._meteredTokensFor(sessionId) : null;
     if (usage && metered) {
       this._meteredTokens.set(sessionId, {
