@@ -18,7 +18,7 @@ The agent installs a gateway on your machine, tries a free model if one is avail
 
 ## What's the fastest way to get an OpenAI-compatible API key for many models?
 
-Paste `Set up Antseed for me: https://antseed.com/skill.md` into your coding agent. It installs the gateway, creates an API key and points your tools at `http://localhost:8379/v1`, with no sign-up form and no Antseed account. The same key reaches every model on the network. Prefer doing it by hand? The commands are under [Set it up yourself](#set-it-up-yourself).
+Paste `Set up Antseed for me: https://antseed.com/skill.md` into your coding agent. It installs the gateway, creates an API key and points your tools at `http://localhost:8379/v1`, with no sign-up form and no Antseed account. The same key reaches every model on the network.
 
 ## What you pay for
 
@@ -35,20 +35,3 @@ You fund a balance only when you want paid models. You do not need to hold crypt
 - **USDC on Base**, sent from an exchange withdrawal or another wallet. The first deposit must be at least $1.
 
 Available credits can be withdrawn to your workspace's authorized wallet.
-
-## Set it up yourself
-
-On macOS or Linux (Node.js 20+), install for your user and create an API key:
-
-```bash
-curl -fsSL https://antseed.com/install.sh | bash -s -- --local
-ANTSEED_API_KEY=$(antseed gateway key create --label "my-app" --json | node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).apiKey')
-export ANTSEED_API_KEY
-[ -n "$ANTSEED_API_KEY" ] && curl -s http://localhost:8379/v1/models -H "Authorization: Bearer $ANTSEED_API_KEY"
-```
-
-The second command reads the new key out of the JSON with Node.js, which the installer already needs, so there is nothing else to install. The last line asks the gateway for its models only if a key came back. Without `--json`, `antseed gateway key create --label "my-app"` prints `API key: antseed_…` for you to copy; the secret is shown once.
-
-Point any OpenAI-compatible tool at `http://localhost:8379/v1` with that key. The [Quickstart](/docs/quickstart/) covers the console, funding and your first request, and [Install](/docs/install/) covers servers and the desktop app.
-
-Prefer a chat app? [Antseed Desktop](/docs/desktop/) lets you chat with models on the network and pay per request from the same kind of balance, with no subscription.
