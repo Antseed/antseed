@@ -7,6 +7,7 @@ import integrationsPagesPlugin from './plugins/integrations-pages';
 import docsSearchPlugin from './plugins/docs-search';
 import antscanSnapshotPlugin from './plugins/antscan-snapshot';
 import colonySharePagesPlugin from './plugins/colony-share-pages';
+import llmsFullPlugin from './plugins/llms-full';
 import {prismLight, prismDark} from './src/lib/prismTheme';
 import {integrations as integrationEntries} from './src/integrations/integrations';
 import desktopPkg from '../desktop/package.json';
@@ -124,6 +125,7 @@ const config: Config = {
     docsSearchPlugin,
     antscanSnapshotPlugin,
     colonySharePagesPlugin,
+    llmsFullPlugin,
   ],
 
   headTags: [
