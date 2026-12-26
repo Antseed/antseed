@@ -237,6 +237,9 @@ function renderSkillMarkdown(): string {
   out.push('> It tells any AI agent (Claude, Codex, OpenClaw, Hermes, custom) exactly');
   out.push('> how to wire its tool of choice up to the Antseed peer-to-peer inference network.');
   out.push('');
+  out.push('Setting up from scratch? Start with the setup skill: https://antseed.com/skill.md');
+  out.push('It installs the CLI, starts a gateway, creates an API key, connects your tool and funds it, step by step.');
+  out.push('');
 
   out.push('## What is Antseed?');
   out.push('');
