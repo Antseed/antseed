@@ -100,9 +100,9 @@ listing), and ends the whole read after 30 seconds; `provider-openai-responses` 
 one call per provider; `provider-local-llm` tries `/props` and then `/api/show` for each
 model, four models at a time, and ends the whole read after 30 seconds. When providers
 with the same name offer a service and their upstreams fill it differently,
-`antseed seller start` announces the configured capabilities for all of them and prints
-a warning, since buyers see one entry per provider name. Lists that differ only in order
-count as the same.
+`antseed seller start` puts back only the disagreeing fields to their configured values
+(keeping any filled fields all upstreams agreed on) and prints a warning, since buyers
+see one entry per provider name. Lists that differ only in order count as the same.
 
 ### When the plugins read it
 

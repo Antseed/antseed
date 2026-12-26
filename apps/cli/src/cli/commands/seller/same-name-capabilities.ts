@@ -17,7 +17,7 @@ export function restoreCapabilities({ provider, before }: InitializedProvider): 
   const capabilities = provider.serviceCapabilities
   if (!capabilities) return
   for (const service of new Set([...Object.keys(capabilities), ...Object.keys(before ?? {})])) {
-    if (!isDeepStrictEqual(ownCapabilities(capabilities, service), ownCapabilities(before, service))) restoreService(capabilities, before, service)
+    if (!isDeepStrictEqual(ownCapabilities(capabilities, service), ownCapabilities(before, service))) writeService(capabilities, service, structuredClone(ownCapabilities(before, service)))
   }
 }
 
@@ -26,11 +26,32 @@ function ownCapabilities(map: CapabilityMap | undefined, service: string): Servi
   return map && Object.hasOwn(map, service) ? map[service] : undefined
 }
 
-function restoreService(capabilities: CapabilityMap, before: CapabilityMap | undefined, service: string): void {
-  const prior = ownCapabilities(before, service)
-  if (prior === undefined) delete capabilities[service]
+function writeService(capabilities: CapabilityMap, service: string, entry: ServiceCapabilities | undefined): void {
+  if (entry === undefined) delete capabilities[service]
   // Defined, not assigned, so a service named `__proto__` is an entry and not the map's prototype.
-  else Object.defineProperty(capabilities, service, { value: structuredClone(prior), writable: true, enumerable: true, configurable: true })
+  else Object.defineProperty(capabilities, service, { value: entry, writable: true, enumerable: true, configurable: true })
+}
+
+/** The fields of `service` the members disagree on. A field only some of them have is one. */
+function divergedFields(members: readonly InitializedProvider[], service: string): (keyof ServiceCapabilities)[] {
+  const current = members.map(({ provider }) => ownCapabilities(provider.serviceCapabilities, service) ?? {})
+  const fields = new Set(current.flatMap((caps) => Object.keys(caps) as (keyof ServiceCapabilities)[]))
+  return [...fields].filter((field) =>
+    new Set(current.map((caps) => Object.hasOwn(caps, field) ? sameNameCapabilitiesKey({ [field]: caps[field] }) : null)).size > 1)
+}
+
+/** `current` with `fields` as they were in `prior`; no entry when nothing is left and there was none before. */
+function withPriorFields(
+  current: ServiceCapabilities | undefined,
+  prior: ServiceCapabilities | undefined,
+  fields: readonly (keyof ServiceCapabilities)[],
+): ServiceCapabilities | undefined {
+  const next: ServiceCapabilities = { ...current }
+  for (const field of fields) {
+    if (prior && Object.hasOwn(prior, field)) Object.assign(next, { [field]: structuredClone(prior[field]) })
+    else delete next[field]
+  }
+  return prior || Object.keys(next).length > 0 ? next : undefined
 }
 
 /**
@@ -39,10 +60,10 @@ function restoreService(capabilities: CapabilityMap, before: CapabilityMap | und
  * capabilities from its upstream at start (`fillCapabilities()`), and two upstreams
  * can answer differently (one publishes a list, the other fails or publishes none).
  * For each shared service whose capabilities agreed before the fill and differ after it,
- * this puts back what every provider involved had before, in place. It never
- * throws: an entry that can't be written (a map the plugin froze) is left as filled
- * and named in the warning, and the node's own check refuses the start if they
- * still differ.
+ * this puts back, in place, the fields that differ, and keeps the ones every upstream
+ * filled alike. It never throws: an entry that can't be written (a map the plugin
+ * froze) is left as filled and named in the warning, and the node's own check refuses
+ * the start if they still differ.
  *
  * Returns one warning line per provider name it changed.
  */
@@ -66,12 +87,16 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
     const key = name.toLowerCase()
     const entry = restored.get(key) ?? { name, services: [], failed: [] }
     restored.set(key, entry)
+    const fields = divergedFields(members, service)
     for (const member of members) {
       const capabilities = member.provider.serviceCapabilities
-      // Only a member whose fill changed the entry is written, so one that did not fill is left untouched.
-      if (!capabilities || sameNameCapabilitiesKey(ownCapabilities(capabilities, service)) === sameNameCapabilitiesKey(ownCapabilities(member.before, service))) continue
+      if (!capabilities) continue
+      const current = ownCapabilities(capabilities, service)
+      const next = withPriorFields(current, ownCapabilities(member.before, service), fields)
+      // Only an entry that changes is written, so a member that did not fill is left untouched.
+      if (sameNameCapabilitiesKey(next) === sameNameCapabilitiesKey(current)) continue
       try {
-        restoreService(capabilities, member.before, service)
+        writeService(capabilities, service, next)
       } catch (err) {
         // A map the plugin made read-only stays as filled; the node's start check then refuses the disagreement.
         entry.failed.push(`${service} (${err instanceof Error ? err.message : String(err)})`)
@@ -81,7 +106,7 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
   }
 
   return [...restored.values()].map(({ name, services, failed }) => failed.length === 0
-    ? `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}; announcing the configured capabilities for all of them`
+    ? `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}; announcing the configured values of the fields that differ`
     : `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}, and could not put back the configured capabilities for ${failed.join(', ')}`,
   )
 }

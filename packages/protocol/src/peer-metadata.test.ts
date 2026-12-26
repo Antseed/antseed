@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { speechVoiceProblem, validateServiceCapabilityFields } from './peer-metadata.js';
+import {
+  isServiceQuantization,
+  MAX_CAPABILITY_QUANTIZATION_LENGTH,
+  MAX_CAPABILITY_TOKEN_COUNT,
+  speechVoiceProblem,
+  validateServiceCapabilityFields,
+} from './peer-metadata.js';
 import { AUDIO_SPEECH_PROTOCOLS, isAudioSpeechProtocol, isKnownServiceApiProtocol } from './service-api.js';
 
 describe('speech capabilities', () => {
@@ -36,5 +42,32 @@ describe('speech capabilities', () => {
     expect(isAudioSpeechProtocol('openai-audio-speech')).toBe(true);
     expect(isAudioSpeechProtocol('openai-images')).toBe(false);
     expect(isKnownServiceApiProtocol('openai-audio-speech')).toBe(true);
+  });
+});
+
+describe('prompt limit and quantization capabilities', () => {
+  it('accepts valid maxPromptTokens and quantization labels', () => {
+    expect(validateServiceCapabilityFields({
+      contextWindow: 131_072,
+      maxPromptTokens: 4_000,
+      quantization: 'q4_k_m',
+    })).toEqual([]);
+    expect(validateServiceCapabilityFields({
+      maxPromptTokens: MAX_CAPABILITY_TOKEN_COUNT,
+      quantization: 'a'.repeat(MAX_CAPABILITY_QUANTIZATION_LENGTH),
+    })).toEqual([]);
+    expect(isServiceQuantization('bf16')).toBe(true);
+    expect(isServiceQuantization('fp8')).toBe(true);
+    expect(isServiceQuantization('q4_k_m')).toBe(true);
+  });
+
+  it('rejects out-of-range maxPromptTokens and malformed quantization labels', () => {
+    for (const bad of [0, -1, 1.5, MAX_CAPABILITY_TOKEN_COUNT + 1, Number.NaN]) {
+      expect(validateServiceCapabilityFields({ maxPromptTokens: bad }).join(';')).toContain('maxPromptTokens');
+    }
+    for (const bad of ['', 'FP8', 'fp 8', '-fp8', '_q4', 'fp8/int4', 'a'.repeat(MAX_CAPABILITY_QUANTIZATION_LENGTH + 1)]) {
+      expect(isServiceQuantization(bad)).toBe(false);
+      expect(validateServiceCapabilityFields({ quantization: bad }).join(';')).toContain('quantization');
+    }
   });
 });

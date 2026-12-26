@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import plugin from './index.js';
-import { announceLocalReasoning, llamaCppReasoning, ollamaReasoning } from './reasoning.js';
+import { announceLocalReasoning, llamaCppReasoning, ollamaQuantization, ollamaReasoning } from './reasoning.js';
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -273,5 +273,64 @@ describe('a local server that does not answer', () => {
     expect(ollamaReasoning({ thinking: { values: 'low' } })).toBeNull();
     expect(llamaCppReasoning({ chat_template_caps: { reasoning_effort_levels: 'low' } })).toBeNull();
     expect(llamaCppReasoning({ default_generation_settings: {} })).toBeNull();
+    expect(ollamaQuantization(null)).toBeNull();
+    expect(ollamaQuantization({ details: { quantization_level: 'unknown' } })).toBeNull();
+    expect(ollamaQuantization({ details: { quantization_level: 'Q4_K_M' } })).toBe('q4_k_m');
+  });
+});
+
+describe('quantization from Ollama /api/show', () => {
+  it('fills quantization alongside reasoning efforts in the same probe and normalizes case', async () => {
+    const fetchMock = mockServer({
+      show: () => json({ ...ollamaShow, details: { quantization_level: 'Q4_K_M' } }),
+    });
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
+    expect(provider.serviceCapabilities?.example).toEqual({
+      reasoning: true,
+      reasoningEfforts: ['low', 'medium', 'high'],
+      quantization: 'q4_k_m',
+    });
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/api/show'))).toHaveLength(1);
+  });
+
+  it('probes only /api/show (skips /props) when reasoning is already settled and quantization is unset', async () => {
+    const fetchMock = mockServer({
+      show: () => json({ details: { quantization_level: 'Q8_0' } }),
+    });
+    const provider = await startedProvider({
+      ANTSEED_ALLOWED_SERVICES: 'off,configured',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({
+        off: { reasoning: false },
+        configured: { reasoning: false, quantization: 'bf16' },
+      }),
+    });
+    expect(provider.serviceCapabilities?.off).toEqual({ reasoning: false, quantization: 'q8_0' });
+    expect(provider.serviceCapabilities?.configured).toEqual({ reasoning: false, quantization: 'bf16' });
+    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/api/show']);
+  });
+
+  it('ignores unknown or invalid Ollama quantization_level values', async () => {
+    mockServer({
+      show: (model) => json({ details: { quantization_level: model === 'unk' ? 'unknown' : 'bad quant' } }),
+    });
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'unk,bad' });
+    expect(provider.serviceCapabilities?.unk).toBeUndefined();
+    expect(provider.serviceCapabilities?.bad).toBeUndefined();
+  });
+
+  it('logs a quantization warning naming /api/show when only quantization was pending and the read fails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mockServer({ show: () => json({ error: 'boom' }, 500) });
+      await startedProvider({
+        ANTSEED_ALLOWED_SERVICES: 'example',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: '{"example":{"reasoning":false}}',
+      });
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
+        'quantization: could not read /api/show on localhost:11434; announcing no quantization for the services it would have filled',
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

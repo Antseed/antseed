@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { decodeMetadata, encodeMetadata, encodeMetadataForSigning, getMetadataCodec, SERVED_METADATA_VERSIONS } from '../src/discovery/metadata-codec.js';
 import { validateMetadata } from '../src/discovery/metadata-validator.js';
-import type { PeerMetadata } from '../src/discovery/peer-metadata.js';
+import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
 
 // Every field each version knows. The v10-v12 hashes are of the bytes the
 // codec signed before it was split into per-version files, v13's of the bytes
@@ -10,7 +10,8 @@ import type { PeerMetadata } from '../src/discovery/peer-metadata.js';
 // was added, v15's of the bytes it signed when v15 was added, and v16-v18's of
 // the bytes they signed when v19 (reasoning efforts) was added, and v19's of the
 // bytes it signed when v20 (free cached input) was added: buyers verify those
-// exact bytes, so they must never change.
+// exact bytes, so they must never change. v22 is pinned as it was added; its bytes
+// may still move until it is released.
 const fixture = (version: number): PeerMetadata => {
   const metadata = {
     peerId: "ab".repeat(20), version: 12, region: "eu-west-1", timestamp: 1_700_000_000_000,
@@ -65,6 +66,10 @@ const fixture = (version: number): PeerMetadata => {
     metadata.providers[0].servicePricing.m1 = { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0 };
     metadata.providers[1].defaultPricing.cachedInputUsdPerMillion = 0;
   }
+  if (version >= 22) {
+    metadata.providers[0].serviceCapabilities.m1.maxPromptTokens = 4000;
+    metadata.providers[0].serviceCapabilities.m1.quantization = "fp8";
+  }
   if (version < 12) {
     metadata.providers = metadata.providers.map((provider: any) => {
       const { serviceCapabilities: _capabilities, ...rest } = provider;
@@ -87,6 +92,7 @@ const GOLDEN_SHA256: Record<number, string> = {
   18: 'c1d6da3bd6d583d2c1e5546faad13af66e91ef8380df9d1291c2066199fd18a6',
   19: '6f878eb25c152a3a8cf16e618334f8e250310caf01c3c5f7114ce932fc47916b',
   20: '29c315a9f3f2e6dacd245c0b33a6f07effb6a9bd9defcbf054e74b1a1a39e980',
+  22: 'baf52ca034c54bdda9e7bbda1ac462f05df83881d2f192cf97caf01c1a660bae',
 };
 
 describe('metadata signing bytes', () => {
@@ -113,7 +119,7 @@ describe('metadata signing bytes', () => {
   // and survive its own codec unchanged.
   for (const version of SERVED_METADATA_VERSIONS) {
     it(`builds a valid v${version} document from the newest metadata`, () => {
-      const latest = { ...fixture(15), signature: 'ab'.repeat(65) };
+      const latest = { ...fixture(22), signature: 'ab'.repeat(65) };
       latest.providers = [...latest.providers, {
         // A wildcard provider that describes a speech service and a chat one.
         provider: 'wild', services: [], defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
@@ -125,6 +131,8 @@ describe('metadata signing bytes', () => {
       expect(validateMetadata(latest)).toEqual([]);
       const document = getMetadataCodec(version).fromLatest(latest);
       expect(document.version).toBe(version);
+      // The newest version drops nothing, so its layout must build on every earlier one.
+      if (version === METADATA_VERSION) expect(document).toEqual(latest);
       expect(validateMetadata(document)).toEqual([]);
       const decoded = decodeMetadata(encodeMetadata(document));
       expect(decoded.version).toBe(version);
@@ -132,6 +140,15 @@ describe('metadata signing bytes', () => {
       const speech = document.providers.some((provider) =>
         Object.values(provider.serviceApiProtocols ?? {}).some((protocols) => protocols.includes('openai-audio-speech')));
       expect(speech).toBe(version >= 15);
+      const reasoningEfforts = document.providers.some((provider) =>
+        Object.values(provider.serviceCapabilities ?? {}).some((caps) => caps.reasoningEfforts !== undefined));
+      expect(reasoningEfforts).toBe(version >= 19);
+      const promptLimit = document.providers.some((provider) =>
+        Object.values(provider.serviceCapabilities ?? {}).some((caps) => caps.maxPromptTokens !== undefined));
+      expect(promptLimit).toBe(version >= 22);
+      const quantization = document.providers.some((provider) =>
+        Object.values(provider.serviceCapabilities ?? {}).some((caps) => caps.quantization !== undefined));
+      expect(quantization).toBe(version >= 22);
       expect(document.providers.find((provider) => provider.provider === 'wild')?.services).toEqual([]);
     });
   }

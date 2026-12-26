@@ -6,6 +6,11 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Peer metadata v22 (`@antseed/protocol`, `@antseed/node`, `@antseed/provider-core`, `@antseed/provider-local-llm`, `@antseed/provider-openai`, CLI): a service's `capabilities` may announce `maxPromptTokens`, the largest prompt the seller accepts (often far below `contextWindow` on a free or size-limited tier), and `quantization`, a lowercase label for the served weights such as `bf16`, `fp8` or `q4_k_m`. Both are optional hints, set in the service config or in `antseed seller setup`. When `quantization` is unset, the `local-llm` plugin fills it from Ollama and the `openai` plugin from the upstream's model listing, where they report one. Documents for older buyers keep the service and leave both fields out. Nothing routes on them yet. Docs: **Provide → Config**, protocol spec **Discovery**.
+- Sellers (CLI): when providers that share a name read different capabilities from their upstreams at start, only the fields that differ go back to their configured values. Before, the whole entry did.
+
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.

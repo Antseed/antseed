@@ -48,6 +48,10 @@ When `antseed seller start` starts the provider, it asks the local server which 
 
 `reasoning: true` is set when the server says the model reasons. Nothing is filled for a service with `reasoning: false`, and a list with any label that breaks the label rule fills nothing. A filled list is exactly what the server publishes, so it may lack `none`. It asks about four models at a time, each call waits at most 10 seconds, and the whole read ends after 30 seconds, so a server that does not answer holds the start for at most 30 seconds. If the server answers with an error or more than 4 MiB, or not at all, the services without an answer keep their configured capabilities, the provider logs one line naming the host, and the seller starts normally. A server that has neither endpoint (it answers both with 404 or 405, as vLLM and SGLang do) publishes no levels: nothing is filled and nothing is logged.
 
+### Quantization
+
+In the same startup probe, Ollama's `POST /api/show` answer (`details.quantization_level`, lowercased — for example `Q4_K_M` → `q4_k_m`) fills `capabilities.quantization` for any service that does not configure `quantization` itself (placeholders such as `unknown` are ignored). When reasoning is already configured or disabled (`reasoning: false`), only `/api/show` is checked. The startup probe always runs when any service leaves `quantization` unset; set `capabilities.quantization` on the service to override it.
+
 ## How It Works
 
 Relays requests to a local LLM server. Pricing defaults to 0 (free) since you're running your own hardware. The CLI sets the plugin's concurrency from `seller.maxConcurrentBuyers`, which defaults to 50, so lower it with `antseed seller settings set --max-buyers 1` (or another number your hardware can handle) to avoid overloading local inference. The plugin's own default of 1 applies only when you load it outside the CLI.
