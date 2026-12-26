@@ -12,10 +12,17 @@ import {
   encodeAttestResponse,
   sellerBoundPreimage,
 } from './shared.js'
-import { encodeTeeTdxEvidence, type TdMeasurements, type VerifyQuoteFn } from './caps/tee-tdx.js'
+import { encodeConfidentialSpaceEvidence, encodeTeeTdxEvidence, type TdMeasurements, type VerifyQuoteFn } from './caps/tee-tdx.js'
+import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, confidentialSpaceNonce, type VerifyConfidentialSpaceTokenFn } from './confidential-space.js'
 import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
 import { PROVIDER_CLAIMS_CAP_ID, claimsReportData } from './caps/provider-claims.js'
-import { appCompose, bootEvents, referenceCompose, testBuilds } from './dstack-build.fixture.js'
+import { MAX_ATTESTED_BODY_INJECT_LENGTH, MAX_ATTESTED_CONFIG_JSON_LENGTH } from './index.js'
+import { TEST_IMAGE, appCompose, bootEvents, referenceCompose, testBuilds, withSellerConfigContent } from './dstack-build.fixture.js'
+import {
+  MAX_ATTESTED_BODY_INJECT_LENGTH as NODE_MAX_ATTESTED_BODY_INJECT_LENGTH,
+  MAX_ATTESTED_CONFIG_JSON_LENGTH as NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH,
+  parseAttestedSellerConfig,
+} from '../../node/src/verification/tee-status.js'
 
 // A seller key pair. seller-bound signatures must recover to this peer id.
 const PRIV = '03'.repeat(32)
@@ -256,6 +263,7 @@ describe('runVerify — required caps gate ok (all return ok:false, never throw)
     expect(findClaim(r, NODE)?.detail).toMatch(/TCB status not acceptable/)
     // seller-bound is independent of the quote TCB, so it still passes.
     expect(findClaim(r, BOUND)?.ok).toBe(true)
+    expect(r.metadata).toBeUndefined()
   })
 
   it('fails overall when seller-bound is signed by the wrong key', async () => {
@@ -288,6 +296,7 @@ describe('runVerify — required caps gate ok (all return ok:false, never throw)
     // Non-required caps are fine. The overall verdict still fails on the missing required node cap.
     expect(findClaim(r, PROVIDER)?.ok).toBe(true)
     expect(findClaim(r, BOUND)?.ok).toBe(true)
+    expect(r.metadata).toBeUndefined()
   })
 
   it('fails when DCAP verification throws', async () => {
@@ -377,5 +386,331 @@ describe('runVerify — transport failures fail every required cap', () => {
     const r = await runVerify(ctx, okVerify)
     expect(r.ok).toBe(false)
     expect(r.claims[0]?.detail).toMatch(/attestation request failed: peer unreachable/)
+    expect(r.metadata).toBeUndefined()
+  })
+})
+
+describe('runVerify — attested sellerConfig metadata', () => {
+  const sampleConfig = JSON.stringify({
+    seller: {
+      providers: {
+        primary: {
+          plugin: 'openai',
+          baseUrl: 'https://api.example.com/v1',
+          apiKeyEnv: 'OPENAI_API_KEY',
+          services: { 'model-a': { upstreamModel: 'vendor/model-a' } },
+        },
+      },
+    },
+  })
+
+  /** What is returned for sampleConfig: the fixed list of fields, and addresses as their origin only. */
+  const returnedConfig = (upstreamModel = 'vendor/model-a') => JSON.stringify({
+    seller: { providers: { primary: { plugin: 'openai', baseUrl: 'https://api.example.com', services: { 'model-a': { upstreamModel } } } } },
+  })
+
+  /** Every copy handed out must be one the buyer's parser accepts unchanged. */
+  function acceptedByParser(res: Awaited<ReturnType<typeof runVerify>>) {
+    const copy = res.metadata?.['sellerConfig']
+    if (copy !== undefined) expect(parseAttestedSellerConfig(copy)).toStrictEqual(copy)
+    return res
+  }
+
+  async function runDstackWith(configJson: string, bodyInject?: string) {
+    const compose = withSellerConfigContent(referenceCompose(), configJson)
+    if (bodyInject !== undefined) {
+      compose['services']['seller']['environment']['OPENAI_BODY_INJECT_JSON'] = bodyInject
+    }
+    const app = appCompose(compose)
+    const boot = bootEvents(app)
+    const verify: VerifyQuoteFn = async (quote) => ({
+      status: 'UpToDate',
+      td: td({ rtMr3: boot.rtmr3, reportData: quote.length === 64 ? new Uint8Array(quote) : new Uint8Array(64) }),
+    })
+    const { ctx } = makeCtx(async (nonce) => {
+      const bundle = {
+        'seller-node-tee-genuine': encodeTeeTdxEvidence(boundNodeQuote(nonce), undefined, undefined, {
+          eventLog: boot.eventLog,
+          appCompose: app,
+        }),
+      }
+      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+    })
+    return acceptedByParser(await runVerify(ctx, verify))
+  }
+
+  async function runConfidentialSpaceWith(configJson: string, bodyInject?: string) {
+    const verifyToken: VerifyConfidentialSpaceTokenFn = async (token) => JSON.parse(token)
+    const { ctx } = makeCtx(async (nonce) => {
+      const roundNonce = confidentialSpaceNonce(computeReportData(nonce, PEER, BINDING))
+      const tokenPayload = {
+        iss: CS_ISSUER,
+        aud: CS_AUDIENCE,
+        eat_nonce: [roundNonce],
+        hwmodel: 'GCP_INTEL_TDX',
+        swname: 'CONFIDENTIAL_SPACE',
+        dbgstat: 'disabled-since-boot',
+        secboot: true,
+        tdx: { gcp_attester_tcb_status: 'UpToDate' },
+        submods: {
+          confidential_space: { support_attributes: ['STABLE'] },
+          container: {
+            image_digest: TEST_IMAGE.digest,
+            env_override: {
+              ANTSEED_TEE_PEER_ID: PEER,
+              [CS_SELLER_CONFIG_ENV]: configJson,
+              [CS_SECRETS_ENV]: JSON.stringify({
+                audience: '//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/attestation',
+                secrets: {
+                  ANTSEED_IDENTITY_HEX: 'projects/1/secrets/identity/versions/1',
+                  OPENAI_API_KEY: 'projects/1/secrets/openai/versions/latest',
+                },
+              }),
+              ...(bodyInject !== undefined ? { OPENAI_BODY_INJECT_JSON: bodyInject } : {}),
+            },
+          },
+        },
+      }
+      const bundle = {
+        'seller-node-tee-genuine': encodeConfidentialSpaceEvidence(JSON.stringify(tokenPayload)),
+      }
+      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+    })
+    return acceptedByParser(await runVerify(ctx, okVerify, verifyToken))
+  }
+
+  it.each([
+    { label: 'unset', bodyInject: undefined },
+    { label: 'set', bodyInject: '{"custom_flag":true}' },
+  ])('emits metadata.sellerConfig for passing dstack and Confidential Space nodes (bodyInject $label) and round-trips through parseAttestedSellerConfig', async ({ bodyInject }) => {
+    const dstackRes = await runDstackWith(sampleConfig, bodyInject)
+    expect(dstackRes.ok).toBe(true)
+    expect(dstackRes.metadata).toStrictEqual({
+      sellerConfig: {
+        platform: 'dstack',
+        configJson: returnedConfig(),
+        ...(bodyInject !== undefined ? { bodyInject } : {}),
+      },
+    })
+    expect(parseAttestedSellerConfig(dstackRes.metadata?.['sellerConfig'])).toStrictEqual(dstackRes.metadata?.['sellerConfig'])
+
+    const csRes = await runConfidentialSpaceWith(sampleConfig, bodyInject)
+    expect(csRes.ok).toBe(true)
+    expect(csRes.metadata).toStrictEqual({
+      sellerConfig: {
+        platform: 'confidential-space',
+        configJson: returnedConfig(),
+        ...(bodyInject !== undefined ? { bodyInject } : {}),
+      },
+    })
+    expect(parseAttestedSellerConfig(csRes.metadata?.['sellerConfig'])).toStrictEqual(csRes.metadata?.['sellerConfig'])
+  })
+
+  it.each([
+    { platform: 'dstack', run: runDstackWith },
+    { platform: 'confidential-space', run: runConfidentialSpaceWith },
+  ])('returns only a fixed list of fields of the $platform config', async ({ platform, run }) => {
+    const hidden = { unknownField: 'example-secret' }
+    const alerts = {
+      telegram: { botTokenEnv: 'ANTSEED_ALERTS_TELEGRAM_TOKEN', chatId: 'example-secret' },
+      webhook: { url: 'https://hooks.example.com/example-secret' },
+    }
+    const complete = {
+      identity: { displayName: 'example-secret', ...hidden },
+      network: hidden,
+      telemetry: hidden,
+      payments: { ...hidden, crypto: { chainId: 'base-mainnet', rpcUrl: 'https://rpc.example.com/example-secret', ...hidden } },
+      seller: {
+        alerts,
+        maxConcurrentBuyers: 5,
+        healthCheck: hidden,
+        providers: {
+          primary: {
+            plugin: '@antseed/provider-openai',
+            baseUrl: 'https://api.example.com/example-secret/v1?key=example-secret#example-secret',
+            apiKeyEnv: 'OPENAI_API_KEY',
+            pathRewrite: { '/v1/chat/completions': '/example-secret' },
+            defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, ...hidden },
+            fallbackUpstreams: [
+              {
+                baseUrl: 'https://fallback.example.com:8443/example-secret?key=example-secret',
+                apiKeyEnv: 'OPENAI_API_KEY',
+                pathRewrite: { '/v1/chat/completions': '/example-secret' },
+                services: { 'model-a': { upstreamModel: 'fallback/model-a', ...hidden }, 'model-b': {}, 'model-d': null, 'model-e': 'example-secret' },
+              },
+              { baseUrl: 'https://all.example.com' },
+            ],
+            services: {
+              'model-a': {
+                upstreamModel: 'vendor/model-a',
+                imageEditModel: 'vendor/model-a-edit',
+                extraProtocols: ['openai-responses', 'example-secret', hidden, 'anthropic-messages'],
+                enabled: false,
+                pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+                capabilities: hidden,
+                ...hidden,
+              },
+              'model-b': { upstreamModel: hidden, imageEditModel: ['example-secret'], extraProtocols: 'example-secret', enabled: 'example-secret' },
+              'model-c': 'example-secret',
+            },
+          },
+          claude: { plugin: 'anthropic' },
+        },
+      },
+    }
+    const returned = { seller: { providers: {
+      primary: {
+        plugin: '@antseed/provider-openai',
+        baseUrl: 'https://api.example.com',
+        fallbackUpstreams: [
+          { baseUrl: 'https://fallback.example.com:8443', services: { 'model-a': { upstreamModel: 'fallback/model-a' }, 'model-b': {}, 'model-d': {}, 'model-e': {} } },
+          { baseUrl: 'https://all.example.com' },
+        ],
+        services: {
+          'model-a': {
+            upstreamModel: 'vendor/model-a',
+            imageEditModel: 'vendor/model-a-edit',
+            extraProtocols: ['openai-responses', 'anthropic-messages'],
+            enabled: false,
+          },
+          'model-b': {},
+        },
+      },
+      claude: { plugin: 'anthropic' },
+    } } }
+
+    // Also with repeated keys: the last one counts, and the earlier one is not returned either.
+    const repeated = `{"seller":${JSON.stringify({ alerts, providers: hidden })},${JSON.stringify(complete).slice(1)}`
+    for (const config of [JSON.stringify(complete, null, 2), repeated]) {
+      const res = await run(config, '{"custom_flag":true}')
+      expect(findClaim(res, NODE)).toMatchObject({ ok: true })
+      expect(res.ok).toBe(true)
+      const { configJson, ...others } = res.metadata?.['sellerConfig'] as { configJson: string }
+      expect(JSON.parse(configJson)).toStrictEqual(returned)
+      expect(others).toStrictEqual({ platform, bodyInject: '{"custom_flag":true}' })
+      expect(JSON.stringify(res)).not.toMatch(/example-secret|OPENAI_API_KEY|ALERTS_TELEGRAM/)
+    }
+
+    // The settings that are not returned are still checked: a config that breaks a rule there is refused.
+    const badToken = { ...alerts, telegram: { ...alerts.telegram, botTokenEnv: 'OPENAI_API_KEY' } }
+    const refused = await run(JSON.stringify({ ...complete, seller: { ...complete.seller, alerts: badToken } }))
+    expect(refused.ok).toBe(false)
+    expect(findClaim(refused, NODE)?.detail).toMatch(/seller\.alerts\.telegram\.botTokenEnv must be/)
+    expect(refused.metadata).toBeUndefined()
+  })
+
+  it('enforces exact 8,192 / 8,193 bodyInject boundaries (setting bodyInjectOmitted: true above cap while preserving configJson)', async () => {
+    const makeInjectOfLength = (totalLength: number): string => {
+      const prefix = '{"pad":"'
+      const suffix = '"}'
+      const out = `${prefix}${'x'.repeat(totalLength - prefix.length - suffix.length)}${suffix}`
+      expect(out.length).toBe(totalLength)
+      return out
+    }
+
+    const atLimit = makeInjectOfLength(MAX_ATTESTED_BODY_INJECT_LENGTH)
+    const atLimitRes = await runDstackWith(sampleConfig, atLimit)
+    expect(atLimitRes.ok).toBe(true)
+    expect(atLimitRes.metadata).toStrictEqual({
+      sellerConfig: {
+        platform: 'dstack',
+        configJson: returnedConfig(),
+        bodyInject: atLimit,
+      },
+    })
+    expect(parseAttestedSellerConfig(atLimitRes.metadata?.['sellerConfig'])).toStrictEqual(atLimitRes.metadata?.['sellerConfig'])
+
+    const overLimit = makeInjectOfLength(MAX_ATTESTED_BODY_INJECT_LENGTH + 1)
+    const overLimitRes = await runDstackWith(sampleConfig, overLimit)
+    expect(overLimitRes.ok).toBe(true)
+    expect(overLimitRes.metadata).toStrictEqual({
+      sellerConfig: {
+        platform: 'dstack',
+        configJson: returnedConfig(),
+        bodyInjectOmitted: true,
+      },
+    })
+    expect(parseAttestedSellerConfig(overLimitRes.metadata?.['sellerConfig'])).toStrictEqual(overLimitRes.metadata?.['sellerConfig'])
+  })
+
+  it('enforces exact 262,144 / 262,145 configJson boundaries (omitting metadata above cap while keeping attestation passing)', async () => {
+    const makeConfigOfLength = (totalLength: number): string => {
+      const padded = sampleConfig.replace('vendor/model-a', `vendor/model-a${'x'.repeat(totalLength - sampleConfig.length)}`)
+      expect(padded.length).toBe(totalLength)
+      return padded
+    }
+
+    const atLimit = makeConfigOfLength(MAX_ATTESTED_CONFIG_JSON_LENGTH)
+    const atLimitRes = await runDstackWith(atLimit)
+    expect(atLimitRes.ok).toBe(true)
+    expect(atLimitRes.metadata).toStrictEqual({
+      sellerConfig: {
+        platform: 'dstack',
+        configJson: returnedConfig(JSON.parse(atLimit).seller.providers.primary.services['model-a'].upstreamModel),
+      },
+    })
+    expect(parseAttestedSellerConfig(atLimitRes.metadata?.['sellerConfig'])).toStrictEqual(atLimitRes.metadata?.['sellerConfig'])
+
+    const overLimit = makeConfigOfLength(MAX_ATTESTED_CONFIG_JSON_LENGTH + 1)
+    const overLimitRes = await runDstackWith(overLimit)
+    expect(overLimitRes.ok).toBe(true)
+    expect(findClaim(overLimitRes, NODE)?.ok).toBe(true)
+    expect(findClaim(overLimitRes, claimId('seller-node-upstreams'))?.ok).toBe(true)
+    expect(overLimitRes.metadata).toBeUndefined()
+  })
+
+  it('passes the seller whatever happens to the returned copy', async () => {
+    const nested = await runConfidentialSpaceWith(`${sampleConfig.slice(0, -1)},"telemetry":{"extra":${'['.repeat(100_000)}${']'.repeat(100_000)}}}`)
+    expect(nested.ok).toBe(true)
+    expect(nested.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig() } })
+
+    // An address with an international name gets longer as an origin: here the copy grows over the cap.
+    const { seller } = JSON.parse(sampleConfig)
+    const fallbackUpstreams = Array(9_000).fill({ baseUrl: 'https://\u00fc.io' })
+    const config = JSON.stringify({ seller: { providers: { primary: { ...seller.providers.primary, fallbackUpstreams } } } })
+    expect(config.length).toBeLessThan(MAX_ATTESTED_CONFIG_JSON_LENGTH)
+    const grown = await runConfidentialSpaceWith(config)
+    expect(findClaim(grown, claimId('seller-node-upstreams'))).toMatchObject({ ok: true, detail: 'https://api.example.com, https://xn--tda.io' })
+    expect(grown.ok).toBe(true)
+    expect(grown.metadata).toBeUndefined()
+  })
+
+  it('omits metadata on Confidential Space token failure and unapproved dstack app compose', async () => {
+    // Confidential Space token verification failure
+    const failingToken: VerifyConfidentialSpaceTokenFn = async () => { throw new Error('invalid signature') }
+    const { ctx: csFailCtx } = makeCtx(async (nonce) => {
+      const bundle = { 'seller-node-tee-genuine': encodeConfidentialSpaceEvidence('bad-token') }
+      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+    })
+    const csFailRes = await runVerify(csFailCtx, okVerify, failingToken)
+    expect(csFailRes.ok).toBe(false)
+    expect(findClaim(csFailRes, NODE)?.ok).toBe(false)
+    expect(csFailRes.metadata).toBeUndefined()
+
+    // Unapproved dstack app compose
+    const badApp = appCompose(referenceCompose(), { pre_launch_script: 'echo bad' })
+    const badBoot = bootEvents(badApp)
+    const badAppVerify: VerifyQuoteFn = async (quote) => ({
+      status: 'UpToDate',
+      td: td({ rtMr3: badBoot.rtmr3, reportData: quote.length === 64 ? new Uint8Array(quote) : new Uint8Array(64) }),
+    })
+    const { ctx: badAppCtx } = makeCtx(async (nonce) => {
+      const bundle = {
+        'seller-node-tee-genuine': encodeTeeTdxEvidence(boundNodeQuote(nonce), undefined, undefined, {
+          eventLog: badBoot.eventLog,
+          appCompose: badApp,
+        }),
+      }
+      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+    })
+    const badAppRes = await runVerify(badAppCtx, badAppVerify)
+    expect(badAppRes.ok).toBe(false)
+    expect(findClaim(badAppRes, NODE)?.ok).toBe(false)
+    expect(badAppRes.metadata).toBeUndefined()
+  })
+
+  it('keeps exported attested config cap constants identical to packages/node/src/verification/tee-status.ts', () => {
+    expect(MAX_ATTESTED_CONFIG_JSON_LENGTH).toBe(NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH)
+    expect(MAX_ATTESTED_BODY_INJECT_LENGTH).toBe(NODE_MAX_ATTESTED_BODY_INJECT_LENGTH)
   })
 })

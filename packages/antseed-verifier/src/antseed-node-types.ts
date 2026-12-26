@@ -23,6 +23,8 @@ export interface ClaimResult {
 export interface VerifyResult {
   ok: boolean
   claims: ClaimResult[]
+  /** Optional structured metadata from the verifier plugin (e.g. attested seller config). */
+  readonly metadata?: Record<string, unknown>
 }
 
 /** A request the verifier sends to the seller over the existing buyer↔seller comms. */

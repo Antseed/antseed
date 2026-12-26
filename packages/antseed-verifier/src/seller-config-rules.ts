@@ -21,6 +21,32 @@ export interface SellerUpstream {
   origin: string
 }
 
+/** Literal environment variable holding extra JSON fields merged into OpenAI request bodies. */
+export const BODY_INJECT_ENV = 'OPENAI_BODY_INJECT_JSON'
+/** Defensive character-length caps matching `parseAttestedSellerConfig` in `@antseed/node/tee-status`. */
+export const MAX_ATTESTED_CONFIG_JSON_LENGTH = 262_144
+export const MAX_ATTESTED_BODY_INJECT_LENGTH = 8_192
+
+/** Neutral seller config facts attested from a TEE deployment's measured config and literal env. */
+export interface AttestedSellerConfig {
+  platform: 'dstack' | 'confidential-space'
+  /**
+   * A fixed list of fields of the attested seller config, as JSON: per provider in `seller.providers`
+   * its `plugin`, `baseUrl` (origin only, absent when not configured), `fallbackUpstreams` (`baseUrl` as origin, `upstreamModel`
+   * per service) and `services` (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`).
+   */
+  configJson: string
+  bodyInject?: string
+  bodyInjectOmitted?: boolean
+}
+
+/** Verified seller-config output carried from platform checkers into `recordSellerNode`. */
+export interface CheckedSellerConfig {
+  upstreams: SellerUpstream[]
+  configJson: string
+  bodyInject?: string
+}
+
 /**
  * The provider plugins a TEE seller may use (tee-provider-plugins.json, which also decides the
  * image's plugins): each one's default upstream, and whether the config's baseUrl (and
@@ -38,7 +64,7 @@ const RPC_ENVS = ['ANTSEED_BASE_RPC_URL', 'ANTSEED_BASE_FALLBACK_RPC_URLS']
  * which cannot change where a request goes) and the Base RPC URLs (they never see a request;
  * URLs holding API keys belong in secrets, since buyers read open settings).
  */
-const LITERAL_ENV_NAMES = new Set(['ANTSEED_TEE_PEER_ID', ...RPC_ENVS, 'OPENAI_BODY_INJECT_JSON'])
+const LITERAL_ENV_NAMES = new Set(['ANTSEED_TEE_PEER_ID', ...RPC_ENVS, BODY_INJECT_ENV])
 const VERIFIER_PROVIDER_ENV = /^ANTSEED_VERIFIER_PROVIDER_[A-Z0-9_]+$/
 export function isLiteralEnvName(name: string): boolean {
   return LITERAL_ENV_NAMES.has(name) || VERIFIER_PROVIDER_ENV.test(name)

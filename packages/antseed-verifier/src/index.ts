@@ -114,6 +114,12 @@ export {
 } from './nras.js'
 export type { NvidiaGpuEvidence, NrasEvidenceItem, NrasRequest, NrasSubmitFn, EarVerification } from './nras.js'
 
+export {
+  MAX_ATTESTED_CONFIG_JSON_LENGTH,
+  MAX_ATTESTED_BODY_INJECT_LENGTH,
+} from './seller-config-rules.js'
+export type { AttestedSellerConfig } from './seller-config-rules.js'
+
 // Shared constants and helpers.
 export {
   VERIFIER_ID,
