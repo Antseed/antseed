@@ -93,6 +93,26 @@ test('GPT-6.2 Sol, GPT-6.2 Astra and Gemini 4 Neon are priced from the catalog; 
   }
 })
 
+test('newer open-weight audited models are priced from the catalog', async () => {
+  const openWeights: VerifierModelCatalog = new Map([
+    ['deepseek/deepseek-v4.1-flash-1214', { upstreamModel: 'deepseek/deepseek-v4.1-flash-1214', pricing: { inputUsdPerMillion: 0.15, outputUsdPerMillion: 0.6 }, capabilityRank: 80 }],
+    ['minimax/minimax-m3.1-flash', { upstreamModel: 'minimax/minimax-m3.1-flash', pricing: { inputUsdPerMillion: 0.15, outputUsdPerMillion: 0.6 }, capabilityRank: 80 }],
+    ['z-ai/glm-5.4', { upstreamModel: 'z-ai/glm-5.4', pricing: { inputUsdPerMillion: 1.4, outputUsdPerMillion: 4.4 }, capabilityRank: 80 }],
+    ['qwen/qwen4-35b-a3b', { upstreamModel: 'qwen/qwen4-35b-a3b', pricing: { inputUsdPerMillion: 0.06, outputUsdPerMillion: 0.36 }, capabilityRank: 80 }],
+    ['mistralai/mistral-5-nano', { upstreamModel: 'mistralai/mistral-5-nano', pricing: { inputUsdPerMillion: 0.0525, outputUsdPerMillion: 0.15 }, capabilityRank: 80 }],
+    ['meta/muse-glimmer-1.5', { upstreamModel: 'meta/muse-glimmer-1.5', pricing: { inputUsdPerMillion: 0.3, outputUsdPerMillion: 1.2 }, capabilityRank: 80 }],
+  ])
+  const { caps, unpriced } = await resolveAuditPriceCaps(
+    { referenceEndpoint: endpoint },
+    ['deepseek-v4.1-flash-1214', 'minimax-m3.1-flash', 'glm-5.4', 'qwen4-35b-a3b', 'mistral-5-nano', 'muse-glimmer-1.5'],
+    async () => openWeights,
+  )
+  assert.deepEqual([...unpriced.keys()], [])
+  assert.deepEqual([...caps.keys()], [
+    'deepseek-v4.1-flash-1214', 'minimax-m3.1-flash', 'glm-5.4', 'qwen4-35b-a3b', 'mistral-5-nano', 'muse-glimmer-1.5',
+  ])
+})
+
 test('the run resolves every model, loads the catalog at most once, and reports unpriced models', async () => {
   let loads = 0
   const { caps, unpriced } = await resolveAuditPriceCaps(

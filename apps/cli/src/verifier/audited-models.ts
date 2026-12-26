@@ -109,6 +109,14 @@ export const AUDITED_MODELS: Readonly<Record<string, AuditedModel>> = Object.fre
     serviceAliases: ['deepseek/deepseek-v4-pro'],
     contrastModels: ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'z-ai/glm-5.3'],
   },
+  // Pinned to DeepSeek's own endpoint ($0.15/$0.60); includes the older 1017 checkpoint as a contrast
+  // so sellers substituting 1017 for 1214 are caught.
+  'deepseek-v4.1-flash-1214': {
+    upstreamModel: 'deepseek/deepseek-v4.1-flash-1214',
+    referenceProvider: ['deepseek'],
+    serviceAliases: ['deepseek-v4-1-flash-1214', 'deepseek/deepseek-v4.1-flash-1214'],
+    contrastModels: ['deepseek/deepseek-v4.1-flash-1017', 'z-ai/glm-5.3-flash', 'openai/gpt-6-luna'],
+  },
   'kimi-k3': {
     upstreamModel: 'moonshotai/kimi-k3',
     referenceProvider: ['moonshotai'],
@@ -132,11 +140,48 @@ export const AUDITED_MODELS: Readonly<Record<string, AuditedModel>> = Object.fre
     serviceAliases: ['glm-5-3', 'z-ai/glm-5.3', 'zai/glm-5.3', 'z-ai-glm-5-3'],
     contrastModels: ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna'],
   },
+  // GLM 5.3 is the cheaper sibling a seller would serve as GLM 5.4; kept alongside glm-5.3 for now.
+  'glm-5.4': {
+    upstreamModel: 'z-ai/glm-5.4',
+    referenceProvider: ['z-ai/fp8'],
+    serviceAliases: ['glm-5-4', 'z-ai/glm-5.4', 'zai/glm-5.4', 'z-ai-glm-5-4'],
+    contrastModels: ['z-ai/glm-5.3', 'z-ai/glm-5.3-flash', 'openai/gpt-6-luna'],
+  },
+  'minimax-m3.1-flash': {
+    upstreamModel: 'minimax/minimax-m3.1-flash',
+    referenceProvider: ['minimax'],
+    serviceAliases: ['minimax-m3-1-flash', 'minimax/minimax-m3.1-flash'],
+    contrastModels: ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna'],
+  },
+  'mistral-5-nano': {
+    upstreamModel: 'mistralai/mistral-5-nano',
+    referenceProvider: ['mistral/zdr'],
+    serviceAliases: ['mistral-5-0-nano', 'mistralai/mistral-5-nano'],
+    contrastModels: ['meta-llama/llama-3.1-8b-instruct', 'mistralai/mistral-nemo', 'openai/gpt-oss-20b'],
+  },
+  // OpenRouter has no first-party Meta endpoint for Muse Glimmer 1.5; DeepInfra (fp4) serves the reference.
+  'muse-glimmer-1.5': {
+    upstreamModel: 'meta/muse-glimmer-1.5',
+    referenceProvider: ['deepinfra/fp4'],
+    serviceAliases: [
+      'muse-glimmer-1-5',
+      'muse-glimmer-1.5-30b',
+      'meta/muse-glimmer-1.5',
+      'meta-models/muse-glimmer-1.5-30b',
+    ],
+    contrastModels: ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna'],
+  },
   'qwen3.8-27b': {
     upstreamModel: 'qwen/qwen3.8-27b',
     referenceProvider: ['alibaba'],
     serviceAliases: ['qwen-3-8-27b', 'qwen-3.8-27b', 'qwen3-8-27b', 'qwen/qwen3.8-27b'],
     contrastModels: ['anthropic/claude-haiku-5.5', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna'],
+  },
+  'qwen4-35b-a3b': {
+    upstreamModel: 'qwen/qwen4-35b-a3b',
+    referenceProvider: ['alibaba'],
+    serviceAliases: ['qwen-4-35b-a3b', 'qwen/qwen4-35b-a3b'],
+    contrastModels: ['meta-llama/llama-3.1-8b-instruct', 'mistralai/mistral-nemo', 'deepseek/deepseek-v4.1-flash-1017'],
   },
   'mimo-v2.6-pro': {
     upstreamModel: 'xiaomi/mimo-v2.6-pro',

@@ -20,7 +20,17 @@ test('every audited model lists its own built-in contrast models', () => {
 })
 
 /** Audited models the FLIPS eval never measured: FLIPS has no request settings for them and never counts for them. */
-const NEVER_MEASURED_BY_FLIPS = ['gemini-4-neon', 'gpt-6.2-astra', 'gpt-6.2-sol']
+const NEVER_MEASURED_BY_FLIPS = [
+  'deepseek-v4.1-flash-1214',
+  'gemini-4-neon',
+  'glm-5.4',
+  'gpt-6.2-astra',
+  'gpt-6.2-sol',
+  'minimax-m3.1-flash',
+  'mistral-5-nano',
+  'muse-glimmer-1.5',
+  'qwen4-35b-a3b',
+]
 /** Models no longer audited. */
 const RETIRED = ['gemini-3.1-pro-preview', 'gpt-6-astra', 'gpt-6.1-sol', 'minimax-m3']
 
@@ -31,12 +41,31 @@ test('every audited model has FLIPS request settings measured for it, except the
   assert.deepEqual(Object.keys(FLIPS_REQUESTS).filter((service) => !AUDITED_MODELS[service]), [], 'FLIPS settings for a model that is not audited')
 })
 
-test('the audited models: GPT-6.2 Sol and Astra replace GPT-6.1 Sol and GPT-6 Astra, Gemini 4 Neon joins Argon, MiniMax M3 and Gemini 3.1 Pro are not audited', () => {
+test('the audited models include the newer open-weight lines alongside the existing set while retired models remain out', () => {
   assert.deepEqual(Object.keys(AUDITED_MODELS).sort(), [
-    'claude-fable-5.2', 'claude-opus-5.5', 'claude-sonnet-5.5', 'deepseek-v4-pro', 'gemini-4-argon', 'gemini-4-neon', 'glm-5.3',
-    'gpt-6.2-astra', 'gpt-6.2-sol', 'grok-4.7', 'kimi-k3', 'kimi-k3.1-pro', 'mimo-v2.6-pro', 'qwen3.8-27b',
+    'claude-fable-5.2', 'claude-opus-5.5', 'claude-sonnet-5.5', 'deepseek-v4-pro', 'deepseek-v4.1-flash-1214',
+    'gemini-4-argon', 'gemini-4-neon', 'glm-5.3', 'glm-5.4', 'gpt-6.2-astra', 'gpt-6.2-sol', 'grok-4.7',
+    'kimi-k3', 'kimi-k3.1-pro', 'mimo-v2.6-pro', 'minimax-m3.1-flash', 'mistral-5-nano', 'muse-glimmer-1.5',
+    'qwen3.8-27b', 'qwen4-35b-a3b',
   ])
   for (const retired of RETIRED) assert.equal(AUDITED_MODELS[retired], undefined, `${retired} is not audited`)
+})
+
+test('the newer open-weight models are pinned to their reference endpoints with cheaper contrast models', () => {
+  const expected = {
+    'deepseek-v4.1-flash-1214': ['deepseek/deepseek-v4.1-flash-1214', ['deepseek'], ['deepseek/deepseek-v4.1-flash-1017', 'z-ai/glm-5.3-flash', 'openai/gpt-6-luna']],
+    'glm-5.4': ['z-ai/glm-5.4', ['z-ai/fp8'], ['z-ai/glm-5.3', 'z-ai/glm-5.3-flash', 'openai/gpt-6-luna']],
+    'minimax-m3.1-flash': ['minimax/minimax-m3.1-flash', ['minimax'], ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna']],
+    'mistral-5-nano': ['mistralai/mistral-5-nano', ['mistral/zdr'], ['meta-llama/llama-3.1-8b-instruct', 'mistralai/mistral-nemo', 'openai/gpt-oss-20b']],
+    'muse-glimmer-1.5': ['meta/muse-glimmer-1.5', ['deepinfra/fp4'], ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna']],
+    'qwen4-35b-a3b': ['qwen/qwen4-35b-a3b', ['alibaba'], ['meta-llama/llama-3.1-8b-instruct', 'mistralai/mistral-nemo', 'deepseek/deepseek-v4.1-flash-1017']],
+  } as const
+  for (const [service, [upstreamModel, referenceProvider, contrastModels]] of Object.entries(expected)) {
+    const model = AUDITED_MODELS[service]!
+    assert.equal(model.upstreamModel, upstreamModel, service)
+    assert.deepEqual(model.referenceProvider, referenceProvider, service)
+    assert.deepEqual([...model.contrastModels], contrastModels, service)
+  }
 })
 
 test('the new models are pinned to their maker\'s endpoint, with cheaper contrast models and not their older versions', () => {
