@@ -2768,9 +2768,12 @@ export class BuyerPaymentManager {
     if (!countsPaidFor) {
       debugWarn(`[BuyerPayment] NeedAuth: reported tokens in=${reportedInputTokens} out=${reportedOutputTokens} cost more than the accepted charge ${acceptedServiceCost} — not counted`);
     }
-    const paidInputTokens = countsPaidFor ? reportedInputTokens : 0n;
-    const paidCachedInputTokens = countsPaidFor ? reportedCachedInputTokens : 0n;
-    const paidOutputTokens = countsPaidFor ? reportedOutputTokens : 0n;
+    // And never more than the buyer itself counted for the response it received.
+    const observed = record?.usage;
+    const atMostObserved = (reported: bigint, seen: bigint | undefined): bigint => (seen !== undefined && seen < reported ? seen : reported);
+    const paidInputTokens = countsPaidFor ? atMostObserved(reportedInputTokens, observed?.inputTokens) : 0n;
+    const paidCachedInputTokens = countsPaidFor ? atMostObserved(reportedCachedInputTokens, observed?.cachedInputTokens) : 0n;
+    const paidOutputTokens = countsPaidFor ? atMostObserved(reportedOutputTokens, observed?.outputTokens) : 0n;
 
     const recordCommittedNeedAuth = (
       credit: { metadata: SpendingAuthMetadata; due: WorkerCreditDue },

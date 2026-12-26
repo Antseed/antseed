@@ -2254,6 +2254,34 @@ describe('BuyerPaymentManager', () => {
     expect(meta.outputTokens).toBe(0n);
   });
 
+  it('handleNeedAuth signs no more tokens than the buyer counted for the response', async () => {
+    const sellerPeerId = fakePeerId('seller-needauth-over-observed');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    manager.trackRequestService('req-over-observed', 'gpt-5');
+    mux.sentSpendingAuths.length = 0;
+
+    // The buyer counted 50 output tokens; the seller reports 60, within what its charge covers.
+    manager.recordDeliveredResponse(sellerPeerId, 'req-over-observed', {
+      costUsdc: 1_000n,
+      usage: { inputTokens: 10n, cachedInputTokens: 0n, outputTokens: 50n },
+    });
+    await manager.handleNeedAuth(sellerPeerId, {
+      channelId,
+      requestId: 'req-over-observed',
+      requiredCumulativeAmount: '1000',
+      currentAcceptedCumulative: '0',
+      deposit: '1000000',
+      lastRequestCost: '1000',
+      inputTokens: '10',
+      outputTokens: '60',
+    }, mux);
+
+    expect(mux.sentSpendingAuths.length).toBe(1);
+    const meta = decodeMetadataTokens((mux.sentSpendingAuths[0] as Record<string, string>).metadata);
+    expect(meta.inputTokens).toBe(10n);
+    expect(meta.outputTokens).toBe(50n);
+  });
+
   it('handleNeedAuth checks reported token counts against the cost it accepts, not the seller claim', async () => {
     const sellerPeerId = fakePeerId('seller-needauth-capped-claim');
     const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);

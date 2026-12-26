@@ -175,6 +175,8 @@ const AGENT_OUTPUT_MULTIPLIER = 4;
 const DEFAULT_OUTPUT_LIMIT = 128_000;
 /** Output tokens any answer may report, however fast it came. */
 const OUTPUT_TOKEN_ALLOWANCE = 32_768;
+/** Input tokens a seller may add to any request, however fast it answered, before the per-second allowance. */
+const ADDED_INPUT_TOKEN_ALLOWANCE = 32_768;
 /** Output tokens per second of the answer's time, above any model's generation speed. */
 const MAX_OUTPUT_TOKENS_PER_SECOND = 20_000;
 /** Input tokens per second a seller-side agent may add to the request's own, above any prefill speed. */
@@ -200,7 +202,7 @@ export function boundedUsage(
   const timeLimit = Math.ceil(OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_OUTPUT_TOKENS_PER_SECOND);
   const requestLimit = (requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT) * AGENT_OUTPUT_MULTIPLIER;
   const maxOutput = Math.min(timeLimit, requestLimit);
-  const maxInput = Math.ceil(requestBytes + OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND);
+  const maxInput = Math.ceil(requestBytes + ADDED_INPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND);
   if (usage.outputTokens <= maxOutput && usage.inputTokens <= maxInput) return usage;
   const inputTokens = Math.min(usage.inputTokens, maxInput);
   const cachedInputTokens = Math.min(usage.cachedInputTokens, inputTokens);

@@ -57,7 +57,7 @@ describe('completed-request seller payments', () => {
   it('charges exactly the fee for a well-formed ranking, with zero tokens', async () => {
     const harness = setup();
     expect((await harness.send()).statusCode).toBe(200);
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n, expect.anything());
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n, undefined);
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '1000', inputTokens: '0', outputTokens: '0', billingUsage: { version: 1, units: { completed_requests: '1' } } }));
   });
   it('sends the reserve ceiling, not the stored accepted amount, as the NeedAuth deposit', async () => {
@@ -116,13 +116,13 @@ describe('completed-request seller payments', () => {
     expect((await harness.send('first')).statusCode).toBe(200);
     expect((await harness.send('second')).statusCode).toBe(402);
     expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n, expect.anything());
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 1000n, undefined);
   });
   it('does not charge a malformed ranking, so the buyer and seller stay in agreement', async () => {
     const harness = setup();
     vi.mocked(harness.provider.handleRequest).mockImplementation(async request => ({ requestId: request.requestId, statusCode: 200, headers: {}, body: new TextEncoder().encode('{}') }));
     expect((await harness.send('opaque')).statusCode).toBe(200);
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n, expect.anything());
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n, undefined);
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '0', billingUsage: { version: 1, units: { completed_requests: '0' } } }));
   });
   it('uses ordinary concurrent dispatch for paid routing requests', async () => {
@@ -149,7 +149,7 @@ describe('completed-request seller payments', () => {
     const harness = setup();
     vi.mocked(harness.provider.handleRequest).mockImplementation(async request => ({ requestId: request.requestId, statusCode: 400, headers: {}, body: new TextEncoder().encode('{}') }));
     expect((await harness.send()).statusCode).toBe(400);
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n, expect.anything());
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n, undefined);
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '0', billingUsage: { version: 1, units: { completed_requests: '0' } } }));
   });
   it('preserves concurrent inference after a completed-request purchase', async () => {
@@ -302,7 +302,7 @@ describe('completed-request seller payments', () => {
       expect(response.statusCode).toBe(200);
       expect(harness.provider.handleRequest).not.toHaveBeenCalled();
       // 11 characters at $0.000015: 165 micro-USDC.
-      expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 165n, expect.anything());
+      expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 165n, undefined);
       expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ billingUsage: { version: 1, units: { input_characters: '11' } } }));
     });
 
@@ -3197,7 +3197,7 @@ describe('speech seller payments', () => {
     expect(response.statusCode).toBe(200);
     expect(response.headers['content-type']).toBe('audio/mpeg');
     expect(Array.from(response.body)).toEqual(Array.from(SPEECH_MP3));
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 62_500n, expect.anything());
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 62_500n, undefined);
     expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ lastRequestCost: '62500', billingUsage: { version: 1, units: { input_characters: '1000' } } }));
   });
 
@@ -3225,6 +3225,6 @@ describe('speech seller payments', () => {
   it('charges nothing when the upstream refuses, even with an audio content type', async () => {
     const harness = setup({ statusCode: 400, contentType: 'audio/mpeg; charset=utf-8', body: new TextEncoder().encode('{"error":"Voice is not supported"}') });
     expect((await harness.send({ model: 'tts-kokoro', input: 'Hello', voice: 'af_sky' })).statusCode).toBe(400);
-    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n, expect.anything());
+    expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n, undefined);
   });
 });
