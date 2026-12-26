@@ -11,10 +11,11 @@ import Alerts from './Alerts'
 it('says that the low-credits threshold and the top-up target count wallet USDC', () => {
   const value = { workspace: { id: 'ws_team' }, can: () => true } as unknown as ConsoleContextValue
   const client = new QueryClient()
-  client.setQueryData(qk.alerts('ws_team'), {
+  client.setQueryData<AlertsConfig>(qk.alerts('ws_team'), {
     settings: { lowBalance: null, topupTarget: null, limitWarnPercent: null, repeatMinutes: null },
     destinations: [],
-  } as unknown as AlertsConfig)
+    emailAvailable: false,
+  })
   const page = createElement(ToastProvider, null, createElement(ConsoleContext.Provider, { value }, createElement(Alerts)))
   const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, page))
   expect(html).toContain('against the credits plus the USDC still in the workspace wallet')
