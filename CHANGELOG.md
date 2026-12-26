@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Verifiers (`@antseed/cli`): add `deepseek-v4.1-flash-1214`, `glm-5.4`, `minimax-m3.1-flash`, `mistral-5-nano`, `muse-glimmer-1.5`, and `qwen4-35b-a3b` to the built-in audited model list and thinking table, bumping `antseedVerifier.compat` to 6.
 
+### Changed
+
+- Website: the home page figures show "Spent on AI" (lifetime USDC settled to providers, live from Antscan) instead of "Saved".
+
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
