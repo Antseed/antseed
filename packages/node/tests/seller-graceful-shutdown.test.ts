@@ -66,7 +66,7 @@ describe('seller graceful shutdown', () => {
     state.finish();
     await draining;
     expect(drained).toBe(true);
-    expect(state.recordSpend).toHaveBeenCalledWith('channel', 8n);
+    expect(state.recordSpend).toHaveBeenCalledWith('channel', 8n, { inputTokens: 2, outputTokens: 3 });
     expect(state.sendNeedAuth).toHaveBeenCalledOnce();
     expect(state.provider.handleRequestStream).toHaveBeenCalledOnce();
     expect(state.frames).toHaveLength(3);
@@ -115,7 +115,7 @@ describe('seller graceful shutdown', () => {
 
     expect(await state.handler.drain(5)).toBe(false);
     metered();
-    await vi.waitFor(() => expect(state.recordSpend).toHaveBeenCalledWith('channel', 8n));
+    await vi.waitFor(() => expect(state.recordSpend).toHaveBeenCalledWith('channel', 8n, { inputTokens: 2, outputTokens: 3 }));
   });
 
   it('rejects invalid shutdown deadlines', () => {
@@ -215,7 +215,7 @@ describe('seller graceful shutdown', () => {
     state.finish();
     await stopping;
     expect(state.recordSpend).toHaveBeenCalledOnce();
-    expect(state.recordSpend).toHaveBeenCalledWith('channel', 8n);
+    expect(state.recordSpend).toHaveBeenCalledWith('channel', 8n, { inputTokens: 2, outputTokens: 3 });
     expect(state.provider.onResponseDelivered).toHaveBeenCalledWith(expect.anything(), true);
     expect(leftAtClose).toBe(150);
   });
