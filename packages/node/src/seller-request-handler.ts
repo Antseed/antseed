@@ -1149,12 +1149,17 @@ export class SellerRequestHandler {
       let heldDoneChunkData: Uint8Array | null = null;
       /** The last two bytes streamed to the buyer (LF is 10): whether a cut stream left a line or an event open. */
       let streamTail: number[] = [10, 10];
+      const keepStreamTail = (data: Uint8Array | undefined): void => {
+        if (data?.length) streamTail = [...streamTail, ...data.subarray(-2)].slice(-2);
+      };
       let responseStartedAt = startTime;
       // First generated token and in-stream failures of a streamed answer, for the performance this seller announces.
       const streamOutcome = new StreamOutcome();
       let responseForAuth: SerializedHttpResponse | null = null;
-      let streamAuthStatusCode = 0;
-      let streamAuthHeaders: Record<string, string> | null = null;
+      // What the buyer checks the receipt of a stream against, for one that breaks off. A download hashes its bytes instead.
+      const streamedBytes: Uint8Array[] = [];
+      const keepsStreamedBytes = !isDownload && (buyerSupportsResponseAuth || isVideoRetrieve);
+      let streamAuthStart = null as Pick<SerializedHttpResponse, 'statusCode' | 'headers'> | null;
       let responseUsage: import('./utils/response-usage.js').ResponseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
       let billingUsageReport: UnitBillingUsageReportV1 | null = null;
       let unitCostUsdc = 0n;
@@ -1225,11 +1230,13 @@ export class SellerRequestHandler {
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
+              keepStreamTail(streamResponseStart.body);
               streamedResponseStarted = true;
               responseStartedAt = Date.now();
               statusCode = streamResponseStart.statusCode;
-              streamAuthStatusCode = streamResponseStart.statusCode;
-              streamAuthHeaders = { ...streamResponseStart.headers };
+              streamAuthStart = { statusCode: streamResponseStart.statusCode, headers: { ...streamResponseStart.headers } };
+              // Buyers leave the opening bytes of an error stream out of what they check.
+              if (keepsStreamedBytes && streamResponseStart.statusCode < 400) streamedBytes.push(streamResponseStart.body);
               mux.sendProxyResponse(streamResponseStart);
             },
             onResponseChunk: (chunk) => {
@@ -1245,7 +1252,8 @@ export class SellerRequestHandler {
                 // A download's end waits until the buyer acknowledged every chunk it was sent.
                 return isDownload ? mux.drainDownload(request.requestId) : undefined;
               }
-              if (chunk.data.byteLength > 0) streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
+              keepStreamTail(chunk.data);
+              if (keepsStreamedBytes) streamedBytes.push(chunk.data);
               mux.sendProxyChunk(chunk);
               // A provider that awaits this stops reading its upstream while the buyer is behind.
               return mux.whenWritable();
@@ -1297,6 +1305,14 @@ export class SellerRequestHandler {
           responseBody = response.body ?? new Uint8Array(0);
           responseForAuth = response;
           if (downloadHash) responseForAuth = { ...response, streamedBody: downloadHash.finish() };
+          // The buyer has the status and headers that opened the stream. A provider that makes several
+          // upstream calls may return those of the last one, which stay in `response` for health and billing.
+          else if (streamAuthStart !== null) {
+            responseForAuth = { ...response, ...streamAuthStart };
+            if (keepsStreamedBytes && streamAuthStart.statusCode >= 400) {
+              responseForAuth.body = concatBytes([...streamedBytes, heldDoneChunkData ?? new Uint8Array(0)]);
+            }
+          }
           if (statusCode >= 400) {
             const errBody = new TextDecoder().decode(responseBody).slice(0, 200);
             debugWarn(`[SellerHandler] Provider error response: status=${statusCode} provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) body=${errBody}`);
@@ -1368,14 +1384,7 @@ export class SellerRequestHandler {
               data: new Uint8Array(0),
               done: true,
             });
-            if (streamAuthHeaders !== null) {
-              responseForAuth = {
-                requestId: request.requestId,
-                statusCode: streamAuthStatusCode,
-                headers: streamAuthHeaders,
-                body: errorFrame,
-              };
-            }
+            if (streamAuthStart !== null) responseForAuth = { requestId: request.requestId, ...streamAuthStart, body: concatBytes([...streamedBytes, errorFrame]) };
           } else {
             const health = serviceHealthOf(provider.serviceHealth, requestedModel);
             responseForAuth = isServiceHealthFailing(health)
@@ -1391,12 +1400,15 @@ export class SellerRequestHandler {
             mux.sendProxyResponse(responseForAuth);
           }
         }
+        // The receipt has its body now, so the pieces need not stay in memory with it.
+        streamedBytes.length = 0;
 
           if (requestBilling && unitBillingModel && responseForAuth && billingUsageReport === null && videoRoute?.action !== 'create') {
             const finalBilling = computeFinalUnitBilling(
               unitBillingModel,
               requestBilling.context,
-              responseForAuth,
+              // The receipt of a broken stream also covers what came before the error, which is not billed.
+              { ...responseForAuth, body: responseBody },
               requestBilling.requestFacts,
             );
             responseUsage = finalBilling.tokenUsage;

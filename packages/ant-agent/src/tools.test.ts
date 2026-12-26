@@ -240,6 +240,81 @@ describe('inspectResponse', () => {
   });
 });
 
+describe('inspectResponse — arguments', () => {
+  const name = 'antseed_load_knowledge';
+  const chat = (args: unknown, finish_reason?: string) =>
+    ({ choices: [{ message: { tool_calls: [{ id: 'tc1', function: { name, arguments: args } }] }, finish_reason }] });
+  const responses = (args: unknown, status?: string) =>
+    ({ output: [{ type: 'function_call', call_id: 'tc1', name, arguments: args }], status });
+  const anthropic = (input: unknown, stop_reason?: string) =>
+    ({ content: [{ type: 'tool_use', id: 'tc1', name, input }], stop_reason });
+
+  it.each([
+    { format: 'openai' as const, body: chat('', 'tool_calls') },
+    { format: 'openai' as const, body: chat(undefined, 'stop') },
+    { format: 'openai-responses' as const, body: responses('', 'completed') },
+    { format: 'anthropic' as const, body: anthropic({}, 'tool_use') },
+  ])('takes empty arguments of a finished $format call as none', ({ format, body }) => {
+    expect(inspectResponse(body, format)).toEqual({ type: 'continue', internalCalls: [{ id: 'tc1', name, arguments: {} }] });
+  });
+
+  it.each([
+    { format: 'openai' as const, why: 'malformed', body: chat('{"name":', 'tool_calls') },
+    { format: 'openai' as const, why: 'not an object', body: chat('null', 'tool_calls') },
+    { format: 'openai' as const, why: 'empty at the length limit', body: chat('', 'length') },
+    { format: 'openai' as const, why: 'whole in a round at the length limit', body: chat('{}', 'length') },
+    { format: 'openai-responses' as const, why: 'malformed', body: responses('{"name":', 'completed') },
+    { format: 'openai-responses' as const, why: 'empty in an incomplete response', body: responses('', 'incomplete') },
+    { format: 'openai-responses' as const, why: 'whole in a response still in progress', body: responses('{}', 'in_progress') },
+    { format: 'anthropic' as const, why: 'malformed', body: anthropic('{"name":', 'tool_use') },
+    { format: 'anthropic' as const, why: 'empty at the token limit', body: anthropic({}, 'max_tokens') },
+  ])('does not run a $format call whose arguments are $why', ({ format, body }) => {
+    expect(inspectResponse(body, format).type).toBe('done');
+  });
+
+  it.each([
+    { format: 'openai' as const, body: chat('{}', 'tool_calls') },
+    { format: 'openai-responses' as const, body: responses('{}', 'completed') },
+    { format: 'anthropic' as const, body: anthropic({}, 'tool_use') },
+  ])('runs no $format call of a stream that broke off', ({ format, body }) => {
+    expect(inspectResponse(body, format, true).type).toBe('continue');
+    expect(inspectResponse(body, format, false).type).toBe('done');
+  });
+
+  it('runs no call when one of them cannot be run', () => {
+    const body = chat('{"name":"faq"}', 'tool_calls');
+    body.choices[0].message.tool_calls.push({ id: 'tc2', function: { name, arguments: '{"na' } });
+    expect(inspectResponse(body, 'openai').type).toBe('done');
+  });
+
+  it('leaves the round to the buyer when their custom tool is called too (Responses)', () => {
+    const body = responses('{}', 'completed');
+    const output = [...body.output, { type: 'custom_tool_call', call_id: 'tc2', name: 'run_code', input: 'x' }];
+    expect(inspectResponse({ ...body, output }, 'openai-responses').type).toBe('done');
+  });
+
+  it("leaves the buyer's custom tool to them when its name looks internal (Responses)", () => {
+    const output = [{ type: 'custom_tool_call', call_id: 'tc1', name, input: 'x' }];
+    expect(inspectResponse({ output, status: 'completed' }, 'openai-responses').type).toBe('done');
+  });
+
+  it.each([
+    { other: 'calls an internal tool too', second: { message: { tool_calls: [{ id: 'tc2', function: { name, arguments: '{"name":"other"}' } }] } }, isFinished: false },
+    { other: 'answers', second: { message: { content: 'Hello' } }, isFinished: true },
+    { other: "calls the buyer's tool", second: { message: { tool_calls: [{ id: 'tc2', function: { name: 'get_time', arguments: '{}' } }] } }, isFinished: true },
+    { other: 'was cut off in its call', second: { ...chat('{}', 'length').choices[0] }, isFinished: true },
+  ])('goes on from an internal call when another choice $other', ({ second, isFinished }) => {
+    const [first] = chat('{"name":"faq"}', 'tool_calls').choices;
+    const internalCalls = [{ id: 'tc1', name, arguments: { name: 'faq' } }];
+    expect(inspectResponse({ choices: [first, second] }, 'openai')).toEqual(
+      { type: 'continue', internalCalls, position: 0, finishedChoices: new Map(isFinished ? [[1, second]] : []) });
+    if (isFinished) {
+      expect(inspectResponse({ choices: [second, first] }, 'openai')).toEqual(
+        { type: 'continue', internalCalls, position: 1, finishedChoices: new Map([[0, second]]) });
+    }
+  });
+});
+
 describe('executeTools', () => {
   it('returns module content for valid knowledge load', async () => {
     const calls = [{ id: 'tc1', name: 'antseed_load_knowledge', arguments: { name: 'pricing' } }];
@@ -312,6 +387,23 @@ describe('appendToolLoop', () => {
     expect(resultBlocks[0].type).toBe('tool_result');
   });
 
+  it('drops unsigned thinking blocks when replaying the assistant turn', () => {
+    const body = { messages: [{ role: 'user', content: 'hello' }] };
+    const toolUse = { type: 'tool_use', id: 'tc1', name: 'antseed_load_knowledge', input: {} };
+    const signed = { type: 'thinking', thinking: '', signature: 'sig' };
+    const withText = { type: 'thinking', thinking: 'hmm' };
+    const assistantResponse = {
+      content: [{ type: 'thinking', thinking: '' }, signed, withText, { type: 'text', text: 'ok' }, toolUse],
+    };
+    const results = [{ id: 'tc1', content: 'x', isError: false }];
+    const updated = appendToolLoop(body, assistantResponse, results, 'anthropic');
+    const msgs = updated.messages as Record<string, unknown>[];
+    expect(msgs[1]).toEqual({
+      role: 'assistant',
+      content: [signed, { type: 'text', text: 'ok' }, toolUse],
+    });
+  });
+
   it('appends correctly in OpenAI format', () => {
     const body = { messages: [{ role: 'user', content: 'hello' }] };
     const assistantResponse = {
@@ -342,6 +434,36 @@ describe('appendToolLoop', () => {
     expect(input).toHaveLength(3); // original + function_call + function_call_output
     expect(input[1]).toEqual(assistantResponse.output[0]);
     expect(input[2]).toEqual({ type: 'function_call_output', call_id: 'call-1', output: 'Price is $10/mo' });
+  });
+
+  describe('with a Responses turn that reasons, speaks and calls a tool', () => {
+    const plain = { type: 'reasoning', id: 'rs_1', summary: [] };
+    const encrypted = { ...plain, encrypted_content: 'opaque' };
+    const message = { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text: 'Let me check.' }] };
+    const call = { type: 'function_call', id: 'fc_1', call_id: 'call-1', name: 'antseed_load_knowledge', arguments: '{}' };
+    const withoutId = ({ id: _id, ...item }: { id: string }) => item;
+
+    it.each([
+      { name: 'sends the whole turn back when it is stored', body: { store: true }, reasoning: plain, replayed: [plain, message, call] },
+      { name: 'sends encrypted reasoning back', body: {}, reasoning: encrypted, replayed: [encrypted, message, call] },
+      {
+        name: 'leaves out reasoning that upstream cannot look up, and the IDs that refer to it',
+        body: {}, reasoning: plain, replayed: [withoutId(message), withoutId(call)],
+      },
+    ])('$name', ({ body, reasoning, replayed }) => {
+      const updated = appendToolLoop(
+        { ...body, input: 'hi' },
+        { output: [reasoning, message, call] },
+        [{ id: 'call-1', content: 'tips', isError: false }],
+        'openai-responses',
+      );
+
+      expect(updated.input).toEqual([
+        { role: 'user', content: 'hi' },
+        ...replayed,
+        { type: 'function_call_output', call_id: 'call-1', output: 'tips' },
+      ]);
+    });
   });
 });
 
@@ -404,6 +526,17 @@ describe('stripInternalToolCalls', () => {
     const choices = stripped.choices as { message: Record<string, unknown>; finish_reason: string }[];
     expect(choices[0].message.tool_calls).toBeUndefined();
     expect(choices[0].finish_reason).toBe('stop');
+  });
+
+  it('keeps the reason of a response that was cut short', () => {
+    const chat = {
+      choices: [{ message: { tool_calls: [{ function: { name: 'antseed_load_knowledge' } }] }, finish_reason: 'length' }],
+    };
+    expect(stripInternalToolCalls(chat, 'openai')).toEqual({ choices: [{ message: {}, finish_reason: 'length' }] });
+    const responses = { output: [{ type: 'function_call', name: 'antseed_load_knowledge' }], status: 'incomplete' };
+    expect(stripInternalToolCalls(responses, 'openai-responses')).toEqual({ output: [], status: 'incomplete' });
+    const anthropic = { content: [{ type: 'tool_use', name: 'antseed_load_knowledge' }], stop_reason: 'max_tokens' };
+    expect(stripInternalToolCalls(anthropic, 'anthropic')).toEqual({ content: [], stop_reason: 'max_tokens' });
   });
 
   it('sets stop_reason to end_turn when all tool_use removed (Anthropic)', () => {

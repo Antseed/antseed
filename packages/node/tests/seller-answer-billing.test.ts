@@ -286,20 +286,25 @@ describe('seller billing of an answer without a usage report', () => {
   });
 
   it('ends a stream the provider fails mid-line or mid-event with an error event of its own, and charges nothing by estimate', async () => {
-    const cuts: Array<[string, string]> = [
+    const cuts: Array<[streamed: string, closing: string, opening?: string]> = [
       ['data: {"choices":[{"index":0,"delta":{"content":"Se', '\n\n'],
       ['data: {"choices":[{"index":0,"delta":{"content":"Seeds"}}]}\n', '\n'],
       ['data: {"choices":[{"index":0,"delta":{"content":"Seeds"}}]}\n\n', ''],
+      // A stream may open with bytes in its start.
+      ['', '\n\n', 'data: {"choices":[{"index":0,"delta":{"content":"Se'],
+      ['', '\n', 'data: {"choices":[{"index":0,"delta":{"content":"Seeds"}}]}\n'],
+      ['\n', '', 'data: {"choices":[{"index":0,"delta":{"content":"Seeds"}}]}\n'],
     ];
-    for (const [streamed, closing] of cuts) {
+    for (const [streamed, closing, opening = ''] of cuts) {
       const provider = streamingProvider([]);
       provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
-        callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+        callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: encoder.encode(opening) });
         callbacks.onResponseChunk({ requestId: request.requestId, data: encoder.encode(streamed), done: false });
         throw new Error('upstream reset');
       });
-      const { spent, needAuth, chunks } = await serve(provider);
-      expect(chunks.join('').startsWith(`${streamed}${closing}event: error\ndata: `), JSON.stringify(streamed)).toBe(true);
+      const { response, spent, needAuth, chunks } = await serve(provider);
+      const received = new TextDecoder().decode(response.body) + chunks.join('');
+      expect(received.startsWith(`${opening}${streamed}${closing}event: error\ndata: `), JSON.stringify(opening + streamed)).toBe(true);
       expect(needAuth?.lastRequestCost ?? '0').toBe('0');
       expect(spent).toBe(0n);
     }
