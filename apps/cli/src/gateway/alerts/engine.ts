@@ -272,6 +272,8 @@ export class GatewayAlerts {
       return
     }
     if (threshold !== null && funds < threshold) {
+      // The wallet may hold the rest: wait for a poll that reads it, so the alert is true and carries the right top-up.
+      if (facts.walletUsdc === null) return
       await this._raise(workspace, BALANCE_LOW, balanceLowEvent(workspace, { ...facts, thresholdUsdc: threshold }, this._now()))
       return
     }
