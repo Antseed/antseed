@@ -6,6 +6,32 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-26 — CLI 0.1.290, Node 0.2.212
+
+### Packages
+
+- `@antseed/cli@0.1.290`
+- `@antseed/node@0.2.212`
+- `@antseed/ants@0.1.98`
+- `@antseed/buyer-core@0.1.73`
+- `@antseed/payments@0.1.139`
+- `@antseed/provider-core@0.2.78`
+- `@antseed/web-sdk@0.1.67`
+- `@antseed/provider-alibaba-video@0.1.31`
+- `@antseed/provider-anthropic@0.1.72`
+- `@antseed/provider-claude-code@0.1.72`
+- `@antseed/provider-claude-oauth@0.1.78`
+- `@antseed/provider-colony-pool@0.1.9`
+- `@antseed/provider-fal-image@0.1.27`
+- `@antseed/provider-fal-video@0.1.43`
+- `@antseed/provider-local-llm@0.1.72`
+- `@antseed/provider-openai@0.2.71`
+- `@antseed/provider-openai-responses@0.1.67`
+- `@antseed/provider-runware-image@0.1.13`
+- `@antseed/provider-runware-video@0.1.12`
+- `@antseed/provider-typesafe@0.1.24`
+- `@antseed/provider-venice-video@0.1.44`
+
 ### Fixed
 
 - Signed token counts now match what was paid for and served. Buyers leave reported token counts out of SpendingAuth metadata when their cost at the service's price exceeds the seller's charge beyond the configured cost tolerance, and still pay the charge. Sellers refuse a SpendingAuth or close authorization whose signed counts exceed twice the token counts they metered, counting each delivered output image and an image prompt's estimated tokens as the buyer does. Before, either side could put any token count into the stats a channel records on-chain.
