@@ -461,6 +461,10 @@ test('an interrupted upstream stream resets the connection of an HTTP/1.0 client
       const outcome = await postOverHttp10(await gateway.start(), { headers: { authorization: `Bearer ${secret}` }, onData: releaseAbort })
       assert.match(outcome.text, /partial/, `resume: ${resume}`)
       assert.equal(outcome.reset, true, `resume: ${resume}`)
+      const recorded = await waitForFinishedRequest(store)
+      assert.equal(recorded.status, 502, `resume: ${resume}`)
+      assert.equal(recorded.errorCode, 'upstream_stream_interrupted', `resume: ${resume}`)
+      assert.equal(store.usageReport({}, null).totals.failedRequests, 1, `resume: ${resume}`)
     } finally {
       releaseAbort()
       await gateway.stop()

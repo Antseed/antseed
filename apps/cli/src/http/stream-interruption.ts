@@ -25,6 +25,21 @@ export function readStreamErrorTrailer(
   return { code, message }
 }
 
+/** Ends a failed stream normally on the wire, with a trailer, where one was announced, that tells the gateway and the system proxy that it failed. */
+export function endFailedStream(res: http.ServerResponse, advertisedTrailer: boolean, code: string, reason: string): void {
+  if (advertisedTrailer && res.chunkedEncoding !== false && typeof res.addTrailers === 'function') {
+    try {
+      res.addTrailers({
+        [STREAM_ERROR_CODE_TRAILER]: sanitizeStreamErrorTrailerValue(code, 'upstream_stream_interrupted'),
+        [STREAM_ERROR_MESSAGE_TRAILER]: sanitizeStreamErrorTrailerValue(reason, 'Upstream stream failed'),
+      })
+    } catch {
+      // Best-effort: only chunked HTTP/1.1 transports support trailing headers.
+    }
+  }
+  res.end()
+}
+
 /**
  * Breaks off a response that has started, so that its client does not take it for complete. An HTTP/1.0
  * client reads a closed connection as the normal end, so it gets a reset instead.

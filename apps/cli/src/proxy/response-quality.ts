@@ -1096,7 +1096,7 @@ export class WholeBodyReader {
       if (this.receivedBytes < this.announcedBytes) return 'cut'
       if (this.receivedBytes === this.announcedBytes) return 'whole'
     }
-    const extent = this.isJson && this.json ? this.json.extent() : 'unknown'
+    const extent = this.json?.isJson ? this.json.extent() : 'unknown'
     // More lines could have followed the first.
     return extent === 'whole' && JSON_LINES_TYPE.test(this.contentType ?? '') ? 'unknown' : extent
   }
