@@ -827,6 +827,8 @@ export class BuyerRequestHandler {
       && Boolean(negotiator)
       && !externalSpendingAuth
       && (!videoRoute || isPaymentRequired402(answer));
+    /** The channel the latest answer's ResponseAuth is expected to name. */
+    let receiptChannelId: string | null = null;
     const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
       bpm?.beginPaidRequest(peer.peerId);
       let answered = false;
@@ -903,6 +905,13 @@ export class BuyerRequestHandler {
           }
         }
         answered = true;
+        // Taken before the answer is priced: a refused video create retires its one-off channel then,
+        // and its receipt still names that channel.
+        if (shouldExpectResponseAuth(peer, answer, requestedService)) {
+          receiptChannelId = this._deps.negotiator?.bpm?.getResponseAuthChannelId(peer.peerId, req.requestId)
+            ?? this._deps.negotiator?.bpm?.getActiveSession(peer.peerId)?.sessionId
+            ?? null;
+        }
         try {
           // Price what arrived before anything else runs: the seller's NeedAuth
           // for it is the next frame, travels on another mux, and is judged
@@ -993,6 +1002,7 @@ export class BuyerRequestHandler {
       requestedService,
       verificationMux,
       options?.captureResponseAuthPreimages === true,
+      receiptChannelId,
     );
     return withVideoDelivered(adaptPeerResponse(finalResponse), videoDelivered);
   }
@@ -1079,6 +1089,7 @@ export class BuyerRequestHandler {
     requestedService: string | undefined,
     verificationMux: VerificationMux,
     capturePreimages: boolean,
+    expectedChannelId: string | null,
   ): void {
     if (!shouldExpectResponseAuth(peer, response, requestedService)) {
       return;
@@ -1089,9 +1100,6 @@ export class BuyerRequestHandler {
     response = { ...response, headers: { ...response.headers } };
     const storage = this._deps.verificationStorage;
     const advertisedService = requestedService ?? 'unknown';
-    const expectedChannelId = this._deps.negotiator?.bpm?.getResponseAuthChannelId(peer.peerId, request.requestId)
-      ?? this._deps.negotiator?.bpm?.getActiveSession(peer.peerId)?.sessionId
-      ?? null;
     const responseAuthPromise = verificationMux.waitForResponseAuth(
       request.requestId,
       this._config.responseAuthTimeoutMs ?? DEFAULT_RESPONSE_AUTH_GRACE_MS,

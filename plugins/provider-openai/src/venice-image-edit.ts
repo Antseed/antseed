@@ -284,6 +284,9 @@ export class VeniceImageEditProvider implements Provider {
   serviceCategories?: Provider['serviceCategories'];
   /** The delegate's own, so a host that calls it reaches the wrapped provider. */
   readonly fillCapabilities?: () => Promise<void>;
+  readonly acquireSlot?: Provider['acquireSlot'];
+  readonly refusesNewBuyer?: Provider['refusesNewBuyer'];
+  readonly stop?: Provider['stop'];
 
   constructor(
     private readonly delegate: Provider,
@@ -300,6 +303,9 @@ export class VeniceImageEditProvider implements Provider {
     this.serviceCategories = delegate.serviceCategories;
     const fill = delegate.fillCapabilities?.bind(delegate);
     if (fill) this.fillCapabilities = fill;
+    this.acquireSlot = delegate.acquireSlot?.bind(delegate);
+    this.refusesNewBuyer = delegate.refusesNewBuyer?.bind(delegate);
+    this.stop = delegate.stop?.bind(delegate);
   }
 
   async init(): Promise<void> {

@@ -22,6 +22,28 @@ export interface ProviderPricing {
   services?: Record<string, ProviderTokenPricingUsdPerMillion>;
 }
 
+/** A provider's slot held for one request. The seller releases it once, when the request ends. */
+export interface ProviderSlot {
+  /** What is left of the time the request may wait in all, in ms, when it got the slot. */
+  readonly waitLeftMs: number;
+  /**
+   * Marks the request as running on this slot. The mark is local to this
+   * process: a copy made with a spread keeps it, and it is never sent or logged.
+   */
+  bind(req: SerializedHttpRequest): void;
+  /**
+   * Frees the slot for good. `failed` when the request ended in an error,
+   * also one inside a stream that started with 200. Calling it again does
+   * nothing.
+   */
+  release(failed?: boolean): void;
+}
+
+/** What `Provider.acquireSlot` answers: the slot, or why there is none. */
+export type ProviderSlotAnswer =
+  | { slot: ProviderSlot }
+  | { refused: 'warm_full' | 'cold_full' | 'cancelled' };
+
 /**
  * Interface that seller nodes implement to provide inference.
  *
@@ -94,6 +116,22 @@ export interface Provider {
    * buyer nothing. Returns null to serve the request.
    */
   checkRequest?(req: SerializedHttpRequest): ProviderRequestRefusal | null;
+
+  /**
+   * Optional: wait for a slot before the request runs, for a provider that
+   * queues requests while it is full. The seller calls it once the request is
+   * settled for payment, runs the request on the slot and releases it. Absent
+   * when the provider queues nothing. `signal` aborts when the buyer leaves;
+   * `waitMs` is what an earlier slot of the same request left it to wait.
+   */
+  acquireSlot?(req: SerializedHttpRequest, options?: { signal?: AbortSignal; waitMs?: number }): Promise<ProviderSlotAnswer>;
+
+  /**
+   * Optional, with `acquireSlot`: whether the provider is too full now for a
+   * buyer that has no payment channel yet. Queues nothing. The seller asks
+   * before it tells the buyer to open a channel.
+   */
+  refusesNewBuyer?(buyerPeerId: string, service: string): boolean;
 
   /**
    * Optional streaming request handler. Implementations should call

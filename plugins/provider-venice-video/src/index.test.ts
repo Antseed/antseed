@@ -685,3 +685,25 @@ it('refuses reference videos before payment unless the service prices them', asy
   expect(priced.checkRequest!(create({ reference_video_urls: ['https://x/v.mp4'] }))).toBeNull();
   expect((await priced.handleRequest(create({ reference_video_urls: ['https://x/v.mp4'] }))).statusCode).toBe(200);
 });
+
+it('creates a video on the slot taken for it, polls without one, and has no slots without lanes', async () => {
+  const plain = plugin.createProvider(config) as Provider;
+  expect([plain.acquireSlot, plain.refusesNewBuyer, plain.stop]).toEqual([undefined, undefined, undefined]);
+  vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+  try {
+    const fetchMock = vi.fn(async () => Response.json({ model: 'wan-2.5', queue_id: 'queue-1', status: 'PROCESSING' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = plugin.createProvider({ ...config, ANTSEED_MAX_CONCURRENCY: '1' }) as Provider;
+    const create = request('/api/v1/video/queue', { model: 'wan-2.5', prompt: 'dance', duration: '5s' }, { 'x-antseed-buyer-peer-id': 'a', 'x-antseed-service': 'wan-2.5' });
+    const answer = await provider.acquireSlot!(create);
+    if (!('slot' in answer)) throw new Error('no slot');
+    answer.slot.bind(create);
+    expect((await provider.handleRequest(create)).statusCode).toBe(200);
+    expect(provider.getCapacity().current).toBe(1);
+    expect((await stream(provider)).statusCode).toBe(200);
+    answer.slot.release();
+    expect(provider.getCapacity().current).toBe(0);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

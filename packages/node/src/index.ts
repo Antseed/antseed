@@ -15,7 +15,7 @@ export {
   type ResponseAuthEvent,
 } from './node.js';
 export { DEFAULT_BUYER_IDENTITY, isValidBuyerIdentityName } from './buyer-identity-context.js';
-export type { Provider, ProviderRequestCharge, ProviderRequestRefusal, ProviderStreamCallbacks, ServiceHealthStatus, UpstreamAccountStatus } from './interfaces/seller-provider.js';
+export type { Provider, ProviderRequestCharge, ProviderRequestRefusal, ProviderSlot, ProviderSlotAnswer, ProviderStreamCallbacks, ServiceHealthStatus, UpstreamAccountStatus } from './interfaces/seller-provider.js';
 export { PROVIDER_BUSY_HEADER } from './interfaces/seller-provider.js';
 export {
   VIDEO_DOWNLOAD_STREAM_HEADER,

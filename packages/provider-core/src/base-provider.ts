@@ -34,6 +34,10 @@ export class BaseProvider implements Provider {
   readonly serviceCapabilities?: Provider['serviceCapabilities'];
   readonly fillCapabilities?: Provider['fillCapabilities'];
   readonly maxConcurrency: number;
+  /** Only while the relay runs its lanes, as the two below: without them nothing queues here. */
+  readonly acquireSlot?: Provider['acquireSlot'];
+  readonly refusesNewBuyer?: Provider['refusesNewBuyer'];
+  readonly stop?: Provider['stop'];
 
   private readonly _relay: HttpRelay;
   private _activeCount = 0;
@@ -56,6 +60,12 @@ export class BaseProvider implements Provider {
       },
       onResponseChunk: (chunk: SerializedHttpResponseChunk) => this._handlePendingChunk(chunk),
     });
+    const { lanes } = this._relay;
+    if (lanes) {
+      this.acquireSlot = (req, options) => this._relay.acquireSlot(lanes, req, options);
+      this.refusesNewBuyer = (buyerPeerId, service) => lanes.wouldRefuseCold(buyerPeerId.toLowerCase(), service);
+      this.stop = async () => lanes.close();
+    }
   }
 
   private _resolvePending(requestId: string, response: SerializedHttpResponse): void {
@@ -145,7 +155,21 @@ export class BaseProvider implements Provider {
     }
   }
 
+  /**
+   * With lanes, the answer to a request whose id is still being served: a second entry under it would take the first
+   * one's answer and leave that one, and the slot it holds, waiting forever.
+   */
+  private _duplicateAnswer(requestId: string): SerializedHttpResponse | null {
+    if (!this._relay.lanes || !this._pending.has(requestId)) return null;
+    return {
+      requestId, statusCode: 409, headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { code: 'duplicate_request', message: 'A request with this id is still being served' } })),
+    };
+  }
+
   async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
+    const duplicate = this._duplicateAnswer(req.requestId);
+    if (duplicate) return duplicate;
     this._activeCount++;
     try {
       const responsePromise = new Promise<SerializedHttpResponse>((resolve, reject) => {
@@ -176,6 +200,8 @@ export class BaseProvider implements Provider {
     req: SerializedHttpRequest,
     callbacks: ProviderStreamCallbacks,
   ): Promise<SerializedHttpResponse> {
+    const duplicate = this._duplicateAnswer(req.requestId);
+    if (duplicate) return duplicate;
     this._activeCount++;
     try {
       const responsePromise = new Promise<SerializedHttpResponse>((resolve, reject) => {
@@ -204,6 +230,9 @@ export class BaseProvider implements Provider {
   }
 
   getCapacity(): { current: number; max: number } {
+    const { lanes } = this._relay;
+    // Every call runs on a slot, and a slot also counts while no call runs on it.
+    if (lanes) return { current: lanes.active, max: Math.min(this.maxConcurrency, lanes.cap) };
     return {
       current: this._activeCount,
       max: this.maxConcurrency,
