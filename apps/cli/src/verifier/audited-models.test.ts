@@ -51,6 +51,20 @@ test('the audited models include the newer open-weight lines alongside the exist
   for (const retired of RETIRED) assert.equal(AUDITED_MODELS[retired], undefined, `${retired} is not audited`)
 })
 
+function assertAuditedModelRoutes(expected: Readonly<Record<string, readonly [
+  upstreamModel: string,
+  referenceProvider: readonly string[],
+  contrastModels: readonly string[],
+]>>): void {
+  for (const [service, [upstreamModel, referenceProvider, contrastModels]] of Object.entries(expected)) {
+    const model = AUDITED_MODELS[service]
+    assert.ok(model, `missing audited model: ${service}`)
+    assert.equal(model.upstreamModel, upstreamModel, service)
+    assert.deepEqual(model.referenceProvider, referenceProvider, service)
+    assert.deepEqual([...model.contrastModels], contrastModels, service)
+  }
+}
+
 test('the newer open-weight models are pinned to their reference endpoints with cheaper contrast models', () => {
   const expected = {
     'deepseek-v4.1-flash-1214': ['deepseek/deepseek-v4.1-flash-1214', ['deepseek'], ['deepseek/deepseek-v4.1-flash-1017', 'z-ai/glm-5.3-flash', 'openai/gpt-6-luna']],
@@ -60,12 +74,7 @@ test('the newer open-weight models are pinned to their reference endpoints with 
     'muse-glimmer-1.5': ['meta/muse-glimmer-1.5', ['deepinfra/fp4'], ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna']],
     'qwen4-35b-a3b': ['qwen/qwen4-35b-a3b', ['alibaba'], ['meta-llama/llama-3.1-8b-instruct', 'mistralai/mistral-nemo', 'deepseek/deepseek-v4.1-flash-1017']],
   } as const
-  for (const [service, [upstreamModel, referenceProvider, contrastModels]] of Object.entries(expected)) {
-    const model = AUDITED_MODELS[service]!
-    assert.equal(model.upstreamModel, upstreamModel, service)
-    assert.deepEqual(model.referenceProvider, referenceProvider, service)
-    assert.deepEqual([...model.contrastModels], contrastModels, service)
-  }
+  assertAuditedModelRoutes(expected)
 })
 
 test('the new models are pinned to their maker\'s endpoint, with cheaper contrast models and not their older versions', () => {
@@ -74,12 +83,7 @@ test('the new models are pinned to their maker\'s endpoint, with cheaper contras
     'gpt-6.2-astra': ['openai/gpt-6.2-astra', ['openai'], ['anthropic/claude-sonnet-5.5', 'openai/gpt-6.1-terra']],
     'gemini-4-neon': ['google/gemini-4-neon', ['google-ai-studio'], ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'google/gemini-4-argon']],
   } as const
-  for (const [service, [upstreamModel, referenceProvider, contrastModels]] of Object.entries(expected)) {
-    const model = AUDITED_MODELS[service]!
-    assert.equal(model.upstreamModel, upstreamModel, service)
-    assert.deepEqual(model.referenceProvider, referenceProvider, service)
-    assert.deepEqual([...model.contrastModels], contrastModels, service)
-  }
+  assertAuditedModelRoutes(expected)
   // GPT-6.1 Sol costs as much as GPT-6.2 Sol and GPT-6 Astra more than GPT-6.2 Astra: no seller gains by serving them.
   assert.ok(!AUDITED_MODELS['gpt-6.2-sol']!.contrastModels.includes('openai/gpt-6.1-sol'))
   assert.ok(!AUDITED_MODELS['gpt-6.2-astra']!.contrastModels.includes('openai/gpt-6-astra'))

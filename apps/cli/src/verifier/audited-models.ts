@@ -109,8 +109,8 @@ export const AUDITED_MODELS: Readonly<Record<string, AuditedModel>> = Object.fre
     serviceAliases: ['deepseek/deepseek-v4-pro'],
     contrastModels: ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'z-ai/glm-5.3'],
   },
-  // Pinned to DeepSeek's own endpoint ($0.15/$0.60); includes the older 1017 checkpoint as a contrast
-  // so sellers substituting 1017 for 1214 are caught.
+  // Pin OpenRouter to the first-party DeepSeek provider. Include the 1017 checkpoint
+  // as a contrast so the audit can distinguish it from 1214.
   'deepseek-v4.1-flash-1214': {
     upstreamModel: 'deepseek/deepseek-v4.1-flash-1214',
     referenceProvider: ['deepseek'],
