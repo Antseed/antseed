@@ -1251,11 +1251,9 @@ export class BuyerPaymentNegotiator {
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
-    const uncappedTokenCostUsdc = pricing
+    const tokenCostUsdc = pricing
       ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
       : 0n;
-    const tokenCeiling = this._bpm.requestTokenCostCeiling(peer.peerId);
-    const tokenCostUsdc = uncappedTokenCostUsdc > tokenCeiling ? tokenCeiling : uncappedTokenCostUsdc;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;

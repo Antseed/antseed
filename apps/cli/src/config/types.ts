@@ -473,8 +473,6 @@ export interface PaymentsCLIConfig {
    * fit a single long-context request on the priciest published models.
    */
   maxPerRequestUsdc?: string;
-  /** Maximum token cost per answer in USDC base units. Default: "5000000" ($5.00). */
-  maxRequestCostUsdc?: string;
   /** Maximum total USDC the buyer will reserve in a single SpendingAuth in base units. Default: "1000000" ($1.00). */
   maxReserveAmountUsdc?: string;
   /** Most the buyer pays for one video in base units; a gateway reserves up to this while a video is priced. Default: "5000000" ($5.00). */

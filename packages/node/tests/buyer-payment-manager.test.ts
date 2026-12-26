@@ -2254,13 +2254,6 @@ describe('BuyerPaymentManager', () => {
     expect(meta.outputTokens).toBe(0n);
   });
 
-  it('caps each answer of a seller the buyer has paid little at $0.50, then at the configured ceiling', async () => {
-    const sellerPeerId = fakePeerId('seller-new-ceiling');
-    expect(manager.requestTokenCostCeiling(sellerPeerId)).toBe(500_000n);
-    (manager as unknown as { _verifiedCost: Map<string, bigint> })._verifiedCost.set(sellerPeerId, 1_000_000n);
-    expect(manager.requestTokenCostCeiling(sellerPeerId)).toBe(5_000_000n);
-  });
-
   it('handleNeedAuth checks reported token counts against the cost it accepts, not the seller claim', async () => {
     const sellerPeerId = fakePeerId('seller-needauth-capped-claim');
     const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
