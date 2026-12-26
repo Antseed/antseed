@@ -25,8 +25,4 @@ The agent installs a gateway on your machine, creates an API key for your tools 
 - **You choose who serves you.** Your gateway's routing policies let you decide which providers are eligible and how they're ranked. See [what a policy can say](/docs/gateway/routing/#what-a-policy-can-say) and [how policy levels combine](/docs/gateway/routing/#policy-levels).
 - **Your gateway, your data.** Keys, budgets, policies and logs live in your gateway's console, on your machine or your server. Deposited USDC is held on Base and withdrawn to your workspace's authorized wallet; [Funding](/docs/gateway/funding/) covers deposits and withdrawals. The protocol, CLI, desktop app and node are open source on GitHub.
 
-## Set it up
-
-Prefer to set it up yourself? Follow the [Quickstart](/docs/quickstart/) to [install the gateway for your user](/docs/quickstart/#on-your-computer), [create an API key without a browser](/docs/quickstart/#without-a-browser) and [send your first request](/docs/quickstart/#send-your-first-request). [Install](/docs/install/) covers servers and Antseed Desktop, and [Gateway API](/docs/gateway/api/) lists the supported routes, base URL and SDKs.
-
 The live count of providers and models is on [Antscan](https://antscan.co).
