@@ -108,6 +108,7 @@ export { isReasoningEffort } from '@antseed/protocol/reasoning';
 
 // Types (re-export everything)
 export * from './types/index.js';
+export { FlaggedPeers, type PeerFlag } from './flagged-peers.js';
 export * from './billing/index.js';
 export { canonicalModelKey, preferredModelDisplayName, sameCanonicalModel } from './model-identity.js';
 export {
