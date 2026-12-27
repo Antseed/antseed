@@ -9,7 +9,7 @@ import { qk } from '../lib/queries'
 import Alerts from './Alerts'
 
 it('says that the low-credits threshold and the top-up target count wallet USDC', () => {
-  const value = { workspace: { id: 'ws_team' }, can: () => true } as unknown as ConsoleContextValue
+  const value = { workspace: { id: 'ws_team' } } as ConsoleContextValue
   const client = new QueryClient()
   client.setQueryData<AlertsConfig>(qk.alerts('ws_team'), {
     settings: { lowBalance: null, topupTarget: null, limitWarnPercent: null, repeatMinutes: null },
