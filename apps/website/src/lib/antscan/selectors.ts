@@ -9,18 +9,20 @@ const positive = (...values: number[]): boolean => values.every((v) => Number.is
 
 /**
  * Lifetime figures. Antscan's `total*` counters are the paid, settled ones (the indexer's networkSnapshot, as GraphQL returns
- * it); `free*` are buyer-reported free-tier usage, counted apart, so served requests and tokens are their sum.
- * null when the answer is empty or malformed.
+ * it); `free*` are buyer-reported free-tier usage, counted apart, so served requests and tokens are their sum. The savings
+ * stay null unless positive. null when the answer is empty or malformed.
  */
 export function selectTotals(res: TotalsResponse): NetworkTotals | null {
-  const totals: NetworkTotals = {
+  const totals: Omit<NetworkTotals, 'savedUsd'> = {
     users: res.buyerCount,
     providers: res.sellerCount,
     requests: sum(res.totalRequests, res.freeRequests),
     tokens: sum(res.totalInputTokens, res.totalOutputTokens, res.freeInputTokens, res.freeOutputTokens),
     settledUsd: Number(res.totalVolumeUsdc) / 1e6,
   };
-  return positive(...Object.values(totals)) ? totals : null;
+  if (!positive(...Object.values(totals))) return null;
+  const saved = res.savingsVsOpenRouter?.savedUsd;
+  return {...totals, savedUsd: typeof saved === 'number' && positive(saved) ? saved : null};
 }
 
 /** The models on sale. null when the answer is empty or malformed. */
