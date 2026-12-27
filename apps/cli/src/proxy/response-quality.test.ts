@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { classifySellerStream, isEmptyAnswer, isSseContentType, nativeReplyExtent, SseStreamTracker, summarizeStreamBody, summarizeStreamedReply, WholeBodyReader } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, SseStreamTracker, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
 import { repeatSseFrameBeyondInspectionLimit } from './proxy-test-support.js'
 
 const json = (value: unknown): Uint8Array => Buffer.from(JSON.stringify(value))
@@ -318,6 +318,7 @@ test('oversized data-only pretty-printed JSON never triggers false errors while 
     + 'data: }\n\n'
   const openBraceSummary = summarize(prettyOpenBrace)
   assert.equal(openBraceSummary.hasError, false)
+  assert.equal(openBraceSummary.closing, 'end')
   assert.equal(openBraceSummary.streamState, 'answered')
 
   // Data-only >4 MiB pretty-printed object where line 1 itself overflows and closes with `]}`.
@@ -327,6 +328,7 @@ test('oversized data-only pretty-printed JSON never triggers false errors while 
     + 'data: ]}}\n\n'
   const bigFirstSummary = summarize(respDelta + prettyBigFirstLine)
   assert.equal(bigFirstSummary.hasError, false)
+  assert.equal(bigFirstSummary.closing, 'end')
   assert.equal(bigFirstSummary.streamState, 'answered')
 
   // True line-delimited stream whose first line exceeds 4 MiB still detects a later standalone error,
@@ -401,8 +403,42 @@ test('an event spread over lines that parses as one object is read as one, error
     + 'data: ]}\n\n'
   const summary = summarize(pretty)
   assert.equal(summary.hasError, false)
+  assert.equal(summary.closing, 'end')
   assert.equal(summary.streamState, 'answered')
   assert.equal(summary.finishReason, 'stop')
+  assert.equal(summarize(pretty.replace('"stop"', 'null')).closing, null)
+})
+
+test('what closed a stream is judged on what came whole', () => {
+  const partial = chatFrame({ content: 'hi' })
+  const finished = partial + chatFrame({}, 'stop')
+  const error = 'event: error\ndata: {"error":{"message":"boom"}}'
+  for (const [body, closing, lastEventOpen] of [
+    [partial, null, false],
+    [finished, 'end', false],
+    [finished.trimEnd(), 'end', true],
+    [`${partial}data: [DONE]`, 'end', true],
+    [`${finished}data: [DO`, 'end', false],
+    [`${partial}${error}\n\n`, 'error', false],
+    [partial + error, 'error', true],
+    [`${partial}${error}\n\ndata: {"id":`, 'error', false],
+    [partial + error.slice(0, -3), null, false],
+    [`${partial}event: error\n\n`, null, false],
+    [`${finished}${error}\n\n`, 'error', false],
+    [`${partial.trimEnd()}\ndata: {"error":{"message":"boom"}}\n\n`, 'error', false],
+    [`${finished.trimEnd()}\ndata: {"choices":[],"usage":{"total_tokens":3}}\n\n`, 'end', false],
+    [`${finished.trimEnd()}\ndata: {"choices":[],"usage":{"total_tokens":3}}`, 'end', false],
+    [`${partial.trimEnd()}\ndata: [DONE]`, 'end', false],
+    [`${error}\n\n${finished.replaceAll('\n\n', '\n')}\n`, 'error', false],
+    [`${partial.trimEnd()}\n${partial}`, null, false],
+    ['data: {"type":"speech.audio.delta"}\ndata: {"type":"speech.audio.done"}\n\n', 'end', false],
+  ] as const) {
+    for (const size of [undefined, 3]) {
+      const summary = summarize(body, size)
+      assert.equal(summary.closing, closing, JSON.stringify(body.slice(-60)))
+      assert.equal(summary.lastEventOpen, lastEventOpen, JSON.stringify(body.slice(-60)))
+    }
+  }
 })
 
 test('a stream with more chat choices than are tracked is not judged on its choices', () => {
@@ -621,75 +657,4 @@ test('a reply sent over the streaming transport that is one JSON body is read as
   const lines = read(undefined, Buffer.from(chatLine({ role: 'assistant', content: '' }) + chatLine({}, 'stop') + '\n'))
   assert.equal(lines.isEmpty, true)
   assert.equal(lines.finishReason, 'stop')
-})
-
-/** Reads one reply as the proxy does, for a request for `count` choices or images. */
-function extentOf(headers: Record<string, string>, body: string, kind: 'completion' | 'media' | 'other' = 'completion', count = 1) {
-  const reader = new WholeBodyReader(headers)
-  // A byte at a time: a reply can be split anywhere.
-  for (const byte of Buffer.from(body)) reader.feed(Uint8Array.of(byte))
-  return nativeReplyExtent(summarizeStreamBody(headers['content-type'], Buffer.from(body)), reader, {
-    isCompletion: kind === 'completion', isMedia: kind === 'media', imageCount: () => count, choiceCount: () => count,
-  })
-}
-
-test('how much of a native reply arrived', () => {
-  const finished = 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
-  const image = 'event: image_generation.completed\ndata: {"b64_json":"aGk="}\n\n'
-  const stream = { 'content-type': SSE_TYPE }
-  const body = { 'content-type': JSON_TYPE }
-  for (const [label, extent, expected] of [
-    ['finished', extentOf(stream, finished), 'whole'],
-    ['fewer choices than asked for', extentOf(stream, finished, 'completion', 2), 'unknown'],
-    ['fewer choices, and the end marker', extentOf(stream, `${finished}data: [DONE]\n\n`, 'completion', 2), 'whole'],
-    ['only pings', extentOf(stream, 'event: ping\ndata: {}\n\n'), 'cut'],
-    ['an image named on its event line', extentOf(stream, image, 'media'), 'whole'],
-    ['one of two images', extentOf(stream, image, 'media', 2), 'unknown'],
-    ['no image event', extentOf(stream, ': keep-alive\n\n', 'media'), 'cut'],
-    ['no event on another path', extentOf(stream, ': keep-alive\n\n', 'other'), 'unknown'],
-    ['whole JSON', extentOf(body, '{"a":["}"]}'), 'whole'],
-    ['cut JSON', extentOf(body, '{"a":["}"]'), 'cut'],
-    ['nothing', extentOf(body, ''), 'cut'],
-    ['nothing on another path', extentOf(body, '', 'other'), 'unknown'],
-  ] as const) assert.equal(extent, expected, label)
-})
-
-test('an announced length is read whatever the case of its name, and only when it is a number', () => {
-  const text = (headers: Record<string, string>) => extentOf({ 'content-type': 'text/plain', ...headers }, 'plain')
-  assert.equal(text({ 'Content-Length': '9' }), 'cut')
-  assert.equal(text({ 'content-length': '5' }), 'whole')
-  assert.equal(text({ 'Content-Length': '9', 'Content-Encoding': 'gzip' }), 'unknown')
-  for (const length of ['', ' ', '-1', 'Infinity', '1e3', '9, 9']) assert.equal(text({ 'content-length': length }), 'unknown', length)
-})
-
-test('an error counts as arrived only in a complete event', () => {
-  const arrived = (body: string) => { const { hasError, errorArrived } = summarizeStreamBody(SSE_TYPE, Buffer.from(body)); return [hasError, errorArrived] }
-  assert.deepEqual(arrived('event: error\ndata: {"error":{}}\n\n'), [true, true])
-  assert.deepEqual(arrived('event: error\ndata: upstream failed\n\n'), [true, true])
-  assert.deepEqual(arrived('event: error\ndata: {"error":{}}'), [true, false])
-  assert.deepEqual(arrived('event: error\n\n'), [true, false])
-  assert.deepEqual(arrived('data: {"error":"gone"}'), [true, false])
-})
-
-test('a content type is SSE whatever its case and parameters', () => {
-  assert.equal(isSseContentType('Text/Event-Stream; charset=utf-8'), true)
-  assert.equal(isSseContentType(JSON_TYPE), false)
-  assert.equal(isSseContentType(undefined), false)
-})
-
-test('the error event at the end of a body that is no stream is found, however the body is split', () => {
-  const ends = (body: string, size: number) => {
-    const reader = new WholeBodyReader({ 'content-type': 'audio/mpeg' })
-    const bytes = Buffer.from(body)
-    for (let at = 0; at < bytes.length; at += size) reader.feed(bytes.subarray(at, at + size))
-    return reader.endsWithError()
-  }
-  const frame = '\n\nevent: error\ndata: gone\n\n'
-  for (const size of [1, 7, 1_000, 1_000_000]) {
-    assert.equal(ends('A'.repeat(300_000) + frame, size), true, `${size}`)
-    assert.equal(ends(frame.slice(2), size), true, `${size}, nothing before it`)
-    assert.equal(ends(`A\n${frame.slice(2, -2)}\nmore\n\n`, size), true, `${size}, two lines of text`)
-    assert.equal(ends(`${'A'.repeat(300_000)}${frame}more\n\n`, size), false, `${size}, text after it`)
-    assert.equal(ends(frame.trimEnd(), size), false, `${size}, no blank line`)
-  }
 })

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { chmod, lstat, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { createServer, request as httpRequest } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -709,6 +711,44 @@ test('an automatically chosen seller whose stream ends unfinished has it counted
   assert.equal(finished['output_tokens'], undefined, 'with no token counts')
   assert.equal(attempt['outcome'], 'failed', 'and so is its seller attempt')
   assert.equal(attempt['failure_reason'], 'seller_dropped_mid_answer')
+})
+
+test('a stream that ends with the seller\'s error, or unfinished, is logged as failed by its seller, also when the client leaves', async (t) => {
+  // Too much for the connection to take at once, so that some is still waiting when the client leaves.
+  const partial = Array.from({ length: 8 }, () => chatEvent({ content: 'x'.repeat(1024 * 1024) }))
+  for (const [label, frames, clientLeaves] of [
+    ['error', [...partial, 'data: {"error":{"message":"boom"}}\n\n'], false],
+    ['short, with an error', [chatEvent({ content: 'x' }), 'data: {"error":{"message":"boom"}}\n\n'], false],
+    ['short, unfinished', [chatEvent({ content: 'x' })], false],
+    ['unfinished', partial, false],
+    ['unfinished, client leaves', partial, true],
+  ] as const) {
+    const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200)
+    streamingSeller(proxy, [...frames])
+    let handled!: Promise<unknown>
+    const server = createServer((req, res) => {
+      const closed = new Promise((resolve) => { res.once('close', resolve) })
+      handled = Promise.all([(proxy as any)._handleRequest(req, res), closed])
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const body = JSON.stringify({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+    await new Promise<void>((resolve) => {
+      const req = httpRequest({ hostname: '127.0.0.1', port: (server.address() as AddressInfo).port, path: '/v1/chat/completions', method: 'POST', headers: { 'content-type': 'application/json' } }, (res) => {
+        res.on('error', () => {})
+        res.on('close', resolve)
+        if (clientLeaves) setTimeout(() => res.destroy(), 100)
+        else res.resume()
+      })
+      req.on('error', () => {})
+      req.end(body)
+    })
+    await handled
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await telemetry.close()
+    const finished = events.find((event) => event.event === 'buyer_request_finished')!.properties
+    assert.equal(finished['outcome'], 'failed', label)
+    assert.equal(finished['failure_reason'], 'seller_dropped_mid_answer')
+  }
 })
 
 test('a seller whose stream the adapter rewrites has its own unfinished stream counted against it', async (t) => {

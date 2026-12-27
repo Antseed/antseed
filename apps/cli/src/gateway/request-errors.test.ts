@@ -8,7 +8,7 @@ import { OtlpExporter, type RequestSpan } from './observability.js'
 import { GatewayServer, parseErrorBody } from './server.js'
 import { StreamResumeStore } from './stream-resume.js'
 import { tempDataDir } from './console-api/test-support.js'
-import { collectStreamingHttpOutcome, type StreamingHttpOutcome, postOverHttp10 } from '../proxy/proxy-test-support.js'
+import { collectStreamingHttpOutcome, type StreamingHttpOutcome } from '../proxy/proxy-test-support.js'
 import {
   STREAM_ERROR_CODE_TRAILER,
   STREAM_ERROR_MESSAGE_TRAILER,
@@ -434,47 +434,6 @@ test('an interrupted resumable upstream stream aborts the client transfer and is
   }
 })
 
-test('an interrupted upstream stream resets the connection of an HTTP/1.0 client, with and without resume', async () => {
-  for (const resume of [false, true]) {
-    const { store, dir, cleanup } = tempDataDir()
-    let releaseAbort!: () => void
-    const abortGate = new Promise<void>((resolve) => { releaseAbort = resolve })
-    const buyer = await fakeBuyer((res) => {
-      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-request-id': 'buyer-req-http10' })
-      res.write('data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"partial"}}]}\n\n')
-      void abortGate.then(() => res.destroy())
-    })
-    const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
-    const streamResume = resume ? new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 }) : undefined
-    streamResume?.prepare()
-    const gateway = new GatewayServer({
-      store,
-      accounting,
-      buyerPort: buyer.port,
-      identityAddress: async () => null,
-      spendFeedState: () => 'reporting' as const,
-      refreshSpendFeed: async () => {},
-      ...(streamResume ? { streamResume } : {}),
-    })
-    try {
-      const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
-      const outcome = await postOverHttp10(await gateway.start(), { headers: { authorization: `Bearer ${secret}` }, onData: releaseAbort })
-      assert.match(outcome.text, /partial/, `resume: ${resume}`)
-      assert.equal(outcome.reset, true, `resume: ${resume}`)
-      const recorded = await waitForFinishedRequest(store)
-      assert.equal(recorded.status, 502, `resume: ${resume}`)
-      assert.equal(recorded.errorCode, 'upstream_stream_interrupted', `resume: ${resume}`)
-      assert.equal(store.usageReport({}, null).totals.failedRequests, 1, `resume: ${resume}`)
-    } finally {
-      releaseAbort()
-      await gateway.stop()
-      await buyer.close()
-      accounting.dispose()
-      cleanup()
-    }
-  }
-})
-
 test('a translated stream error trailer over a complete HTTP 200 transfer is recorded as a failed gateway request', async () => {
   const { store, cleanup } = tempDataDir()
   const buyer = await fakeBuyer((res) => {
@@ -584,11 +543,11 @@ test('a translated stream error trailer on a resumable stream is recorded as a f
   }
 })
 
-async function assertFailedStreamIsNotReplayed(errorFrame: string): Promise<void> {
+async function assertFailedStreamIsNotReplayed(errorCode: string, fail: (res: http.ServerResponse) => void): Promise<void> {
   const { store, dir, cleanup } = tempDataDir()
   let calls = 0
-  let releaseErrorTrailer!: () => void
-  const errorGate = new Promise<void>((resolve) => { releaseErrorTrailer = resolve })
+  let releaseFailure!: () => void
+  const failureGate = new Promise<void>((resolve) => { releaseFailure = resolve })
   const buyer = await fakeBuyer((res) => {
     calls += 1
     if (calls === 1) {
@@ -598,14 +557,7 @@ async function assertFailedStreamIsNotReplayed(errorFrame: string): Promise<void
         trailer: STREAM_ERROR_TRAILER_HEADER,
       })
       res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n')
-      void errorGate.then(() => {
-        if (errorFrame) res.write(errorFrame)
-        res.addTrailers({
-          [STREAM_ERROR_CODE_TRAILER]: 'buyer_stream_limit',
-          [STREAM_ERROR_MESSAGE_TRAILER]: 'Response exceeded local stream buffer limit',
-        })
-        res.end()
-      })
+      void failureGate.then(() => fail(res))
       return
     }
     res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-request-id': 'buyer-req-fresh-retry' })
@@ -655,25 +607,25 @@ async function assertFailedStreamIsNotReplayed(errorFrame: string): Promise<void
       req.end(payload)
     })
 
-    // Wait for detach to actually mark the stream waiting for retry, then finish upstream with an error trailer.
+    // Wait for detach to actually mark the stream waiting for retry, then fail upstream.
     for (let attempt = 0; attempt < 100 && !logs.some((line) => line.includes('kept for its retry')); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 10))
     }
     assert.ok(logs.some((line) => line.includes('kept for its retry')), 'gateway must have detached the client and kept the stream for retry')
     assert.equal(streamResume.size, 1)
-    releaseErrorTrailer()
+    releaseFailure()
 
     const failedRow = await waitForFinishedRequest(store)
     assert.equal(failedRow.status, 502)
-    assert.equal(failedRow.errorCode, 'buyer_stream_limit')
+    assert.equal(failedRow.errorCode, errorCode)
     assert.equal(streamResume.size, 0, 'failed resumable stream must be evicted instead of remaining claimable')
 
     const retryOutcome = await postStreamThroughGateway(port, secret, undefined, { body: payload })
-    assert.equal(calls, 2, 'retry after error-trailed stream must hit the buyer fresh instead of replaying the error')
+    assert.equal(calls, 2, 'retry after a failed stream must hit the buyer fresh instead of replaying it')
     assert.equal(retryOutcome.statusCode, 200)
     assert.match(retryOutcome.body, /fresh-retry/)
   } finally {
-    releaseErrorTrailer()
+    releaseFailure()
     await gateway.stop()
     await buyer.close()
     accounting.dispose()
@@ -682,11 +634,18 @@ async function assertFailedStreamIsNotReplayed(errorFrame: string): Promise<void
 }
 
 test('a resumable stream that ends with an error trailer while waiting for retry is evicted so the retry starts fresh', () => (
-  assertFailedStreamIsNotReplayed('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Response exceeded local stream buffer limit"}}\n\n')
+  assertFailedStreamIsNotReplayed('buyer_stream_limit', (res) => {
+    res.write('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Response exceeded local stream buffer limit"}}\n\n')
+    res.addTrailers({
+      [STREAM_ERROR_CODE_TRAILER]: 'buyer_stream_limit',
+      [STREAM_ERROR_MESSAGE_TRAILER]: 'Response exceeded local stream buffer limit',
+    })
+    res.end()
+  })
 ))
 
-test('a resumable stream that ends with only an error trailer, and no error event, is not replayed to its retry', () => (
-  assertFailedStreamIsNotReplayed('')
+test('a resumable stream whose transfer is aborted while waiting for retry is evicted so the retry starts fresh', () => (
+  assertFailedStreamIsNotReplayed('upstream_stream_interrupted', (res) => { res.destroy() })
 ))
 
 test('an interrupted video create transfer preserves accepted job ownership and budget commitment while logging the transfer failure', async () => {

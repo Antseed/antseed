@@ -4,7 +4,6 @@ import { open, readFile, rm, type FileHandle } from 'node:fs/promises'
 import type * as http from 'node:http'
 import { join } from 'node:path'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
-import { abortResponse } from '../http/stream-interruption.js'
 import { errorMessage } from './errors.js'
 import { processExists } from './process-exists.js'
 
@@ -334,7 +333,7 @@ export class ResumableStream {
         if (this._ended) res.end()
       } catch (error) {
         this._store.log(`gateway could not replay stream ${this.tag}: ${errorMessage(error)}`)
-        abortResponse(res)
+        res.destroy()
       }
     })()
   }
@@ -349,7 +348,7 @@ export class ResumableStream {
     const target = this._target
     this._target = null
     this.dispose()
-    if (target) abortResponse(target)
+    target?.destroy()
   }
 
   /** Deletes the copy; with `abandon`, a generation still running is cancelled too. */
