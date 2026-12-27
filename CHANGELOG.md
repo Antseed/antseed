@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- `@antseed/antseed-verifier` and the TEE seller image: a seller on Google Confidential Space may set its config gzipped and base64 encoded in `ANTSEED_SELLER_CONFIG_JSON_GZ`, for a config past the 128 KiB one env variable can hold. Buyers decode it (up to 4 MiB) and check it against the same seller config rules; a token setting both it and `ANTSEED_SELLER_CONFIG_JSON` fails.
+
 ### Changed
 
 - Website: the home page figures show "Spent on AI" (lifetime USDC settled to providers, live from Antscan) instead of "Saved".
