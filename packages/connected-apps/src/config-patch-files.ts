@@ -184,10 +184,18 @@ export function parseJsoncObject(raw: string, filePath: string): JsonObject {
   return parsed as JsonObject;
 }
 
+/**
+ * A config's text without the byte order mark some Windows tools start a file
+ * with. JSON.parse rejects the mark, and the line-based edits (Codex, goose)
+ * would miss a key right after it or leave it in the middle of the file.
+ */
+export function readConfigText(filePath: string): string {
+  return readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+}
+
 export function readJsoncFile(filePath: string): JsonObject | null {
   try {
-    const raw = readFileSync(filePath, 'utf8');
-    return parseJsoncObject(raw, filePath);
+    return parseJsoncObject(readConfigText(filePath), filePath);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       return null;
