@@ -175,6 +175,20 @@ function sameOneOffPlan(a: OneOffChannelPlan, b: OneOffChannelPlan): boolean {
     && a.requestCost === b.requestCost;
 }
 
+interface CloseRequestOptions {
+  includeAuth: boolean;
+  timeoutMs: number;
+  maxCumulative: bigint | undefined;
+}
+
+function isConnectionDown(conn: BuyerConnection): boolean {
+  return conn.state === ConnectionState.Closing || conn.state === ConnectionState.Closed || conn.state === ConnectionState.Failed;
+}
+
+function assertUpForClose(peerId: string, conn: BuyerConnection): void {
+  if (isConnectionDown(conn)) throw new Error(`Connection to ${peerId.slice(0, 12)}... ${conn.state} before the channel close request was sent`);
+}
+
 /**
  * Manages all buyer-side payment negotiation state and logic.
  *
@@ -233,6 +247,13 @@ export class BuyerPaymentNegotiator {
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   }>();
+  /** Per seller peerId: the latest close call, from the call until it settles, for identical calls to share. */
+  private readonly _closesInFlight = new Map<string, {
+    conn: BuyerConnection;
+    channelId: string;
+    options: CloseRequestOptions;
+    result: Promise<CloseChannelResultPayload>;
+  }>();
   /** Payment calls in flight per seller peerId, counted by `_withPaymentWork`. */
   private readonly _paymentWork = new Map<string, number>();
   private _reconciling: Promise<ChannelReconcileResult> | null = null;
@@ -284,8 +305,7 @@ export class BuyerPaymentNegotiator {
     // Payment work still finishing on a connection that has since closed can
     // set the mux up on it again: every frame it sends would go into the dead
     // connection. A live connection to the peer replaces it.
-    const connDead = conn.state === ConnectionState.Closing || conn.state === ConnectionState.Closed || conn.state === ConnectionState.Failed;
-    if (existing && (existing.sendsOver(conn) || connDead)) {
+    if (existing && (existing.sendsOver(conn) || isConnectionDown(conn))) {
       return existing;
     }
 
@@ -688,11 +708,15 @@ export class BuyerPaymentNegotiator {
    * transaction hash. A rejection is a normal outcome (the seller may still be
    * serving requests, or be owed for work the buyer hasn't signed for), so it
    * resolves rather than throws; only "we never got an answer" throws.
+   *
+   * A call identical to one still in flight sends nothing and gets its answer.
+   * Any other call throws until that one settles. A close whose connection
+   * dropped before it was sent no longer counts.
    */
-  requestChannelClose(
+  async requestChannelClose(
     peerId: PeerId,
     conn: BuyerConnection,
-    options: {
+    { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, channelId }: {
       includeAuth?: boolean;
       timeoutMs?: number;
       /** Cap the attached authorization (e.g. at the on-chain deposit). */
@@ -701,18 +725,6 @@ export class BuyerPaymentNegotiator {
       channelId?: string;
     } = {},
   ): Promise<CloseChannelResultPayload> {
-    return this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, options));
-  }
-
-  private async _requestChannelClose(
-    peerId: PeerId,
-    conn: BuyerConnection,
-    { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, channelId }: Parameters<BuyerPaymentNegotiator['requestChannelClose']>[2] = {},
-  ): Promise<CloseChannelResultPayload> {
-    if (this._pendingCloseRequests.has(peerId)) {
-      throw new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
-    }
-
     const session = this._bpm.getActiveSession(peerId);
     if (!session) {
       throw new Error(`No active payment channel with seller ${peerId.slice(0, 12)}...`);
@@ -724,9 +736,41 @@ export class BuyerPaymentNegotiator {
       );
     }
 
+    // Nothing is awaited up to the claim below, so parallel calls see each other.
+    // A close whose connection dropped is not joined, and cannot send any more.
+    assertUpForClose(peerId, conn);
+    const latest = this._closesInFlight.get(peerId);
+    const running = latest && !isConnectionDown(latest.conn) ? latest : undefined;
+    if (
+      running?.channelId === session.sessionId
+      && running.options.includeAuth === includeAuth
+      && running.options.timeoutMs === timeoutMs
+      && running.options.maxCumulative === maxCumulative
+    ) {
+      return running.result;
+    }
+    if (running || this._pendingCloseRequests.has(peerId)) {
+      throw new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
+    }
+
+    const options = { includeAuth, timeoutMs, maxCumulative };
+    const result = this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, session, options)).finally(() => {
+      if (this._closesInFlight.get(peerId)?.result === result) this._closesInFlight.delete(peerId);
+    });
+    this._closesInFlight.set(peerId, { conn, channelId: session.sessionId, options, result });
+    return result;
+  }
+
+  private async _requestChannelClose(
+    peerId: PeerId,
+    conn: BuyerConnection,
+    session: StoredChannel,
+    { includeAuth, timeoutMs, maxCumulative }: CloseRequestOptions,
+  ): Promise<CloseChannelResultPayload> {
     // Flush any SpendingAuth the buyer still owes for the last response first —
     // otherwise the seller rejects with 'pending_auth' on the very first try.
     await this.drainPendingNeedAuth();
+    assertUpForClose(peerId, conn);
     // A close request can carry a claimable SpendingAuth. If persisting the
     // outstanding response authorization fails, abort rather than signing and
     // transmitting another authorization from non-durable in-memory state.
@@ -738,8 +782,10 @@ export class BuyerPaymentNegotiator {
       );
     }
 
+    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative, channelId: session.sessionId });
+    // After the last wait: a dropped connection would get its replacement's mux.
+    assertUpForClose(peerId, conn);
     const pmux = this.getOrCreatePaymentMux(peerId, conn);
-    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative });
 
     const result = await new Promise<CloseChannelResultPayload>((resolve, reject) => {
       const timer = setTimeout(() => {
