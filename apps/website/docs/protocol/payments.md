@@ -168,6 +168,8 @@ All amounts are USDC with 6 decimals (1 USDC = 1,000,000 base units).
 
 USDC sent to a buyer's own wallet address can be moved into Deposits without the buyer paying gas. The buyer signs one EIP-3009 `receiveWithAuthorization` addressed to `AntseedDepositRelay` and broadcasts it to connected peers (SweepRequest). Any relayer, by default a seller node, submits it; the relay pulls the USDC, credits `amount − FEE` to the buyer's deposit, and pays the fixed `FEE` to the relayer. The fee is immutable in the deployed relay (0.05 USDC on Base mainnet), and the buyer's wallet never receives funds back from the relay.
 
+A relayer that announces `payments.relays-transfers.v1` also submits a third party's signed USDC transfer into a buyer's wallet (a relayed transfer), which the buyer's next sweep then deposits. The gateway settles [x402 top-ups](/docs/gateway/api) this way, without a facilitator.
+
 ## Identity and wallet
 
 A node's identity is one secp256k1 key. Its EVM address is both the peer ID and the address that signs ReserveAuth, SpendingAuth, and free-usage records. Protocol messages are signed with EIP-191 `personal_sign` using domain prefixes such as `antseed-msg-v1:`. Key storage and passphrases are covered in [Security](/docs/security#key-storage) and [Wallet keys](/docs/gateway/wallet-keys).

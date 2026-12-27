@@ -145,13 +145,13 @@ async function submitSignedUsage(
     buyerMux: PaymentMux;
   },
   requestId: string,
+  tokens: { inputTokens: number; outputTokens: number; failed?: boolean } = { inputTokens: 12, outputTokens: 7 },
 ) {
   ctx.sellerConn.frames.length = 0;
   ctx.buyerConn.frames.length = 0;
   ctx.sellerManager.reportUsageRequest(buyer.peerId, ctx.sellerMux, {
     requestId,
-    inputTokens: 12,
-    outputTokens: 7,
+    ...tokens,
     service: 'gpt-free',
   });
   ctx.buyerManager.trackRequestService(requestId, 'gpt-free');
@@ -1023,6 +1023,71 @@ describe('FreeUsage P2P lifecycle', () => {
     expect(client.open).not.toHaveBeenCalled();
     expect(client.record).not.toHaveBeenCalled();
     expect(client.close).not.toHaveBeenCalled();
+  });
+
+  it('seller sends no transaction for free requests that failed, then records them with the first served one', async () => {
+    // A free request that failed is still signed; opening a channel for it costs gas for nothing.
+    const ctx = await openFreeChannel({ recordBatchSize: 1 });
+    const failed = { inputTokens: 0, outputTokens: 0, failed: true };
+    await submitSignedUsage(ctx, 'req-failed-1', failed);
+    await submitSignedUsage(ctx, 'req-failed-2', failed);
+    await flushAsync();
+
+    expect(ctx.client.open).not.toHaveBeenCalled();
+    expect(ctx.client.record).not.toHaveBeenCalled();
+
+    const auth = await submitSignedUsage(ctx, 'req-served');
+    await vi.waitFor(() => {
+      expect(ctx.client.record).toHaveBeenCalledOnce();
+    });
+    expect(ctx.client.open).toHaveBeenCalledOnce();
+    expect(ctx.client.record).toHaveBeenCalledWith(
+      seller.wallet,
+      ctx.openPayload.channelId,
+      3n,
+      auth.metadata,
+      BigInt(auth.deadline),
+      auth.usageSig,
+    );
+
+    // Once the channel is on-chain, every later record goes through as before.
+    await submitSignedUsage(ctx, 'req-failed-3', failed);
+    await vi.waitFor(() => {
+      expect(ctx.client.record).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('seller sends no close for a disconnected buyer whose free requests all failed', async () => {
+    const ctx = await openFreeChannel({ recordBatchSize: 10, recordFlushIntervalMs: 60_000 });
+    await submitSignedUsage(ctx, 'req-failed', { inputTokens: 0, outputTokens: 0, failed: true });
+    await flushAsync();
+    ctx.sellerManager.onPeerDisconnect(buyer.peerId);
+    await flushAsync();
+    await flushAsync();
+
+    expect(ctx.client.open).not.toHaveBeenCalled();
+    expect(ctx.client.record).not.toHaveBeenCalled();
+    expect(ctx.client.close).not.toHaveBeenCalled();
+  });
+
+  it('seller still opens and closes for a served free request that reported no tokens', async () => {
+    const ctx = await openFreeChannel({ recordBatchSize: 10, recordFlushIntervalMs: 60_000 });
+    const auth = await submitSignedUsage(ctx, 'req-served-no-usage', { inputTokens: 0, outputTokens: 0 });
+    await flushAsync();
+    ctx.sellerManager.onPeerDisconnect(buyer.peerId);
+
+    await vi.waitFor(() => {
+      expect(ctx.client.close).toHaveBeenCalledOnce();
+    });
+    expect(ctx.client.open).toHaveBeenCalledOnce();
+    expect(ctx.client.close).toHaveBeenCalledWith(
+      seller.wallet,
+      ctx.openPayload.channelId,
+      1n,
+      auth.metadata,
+      BigInt(auth.deadline),
+      auth.usageSig,
+    );
   });
 
   it('seller retries a failed on-chain open with the next record flush, logging no RPC URL', async () => {

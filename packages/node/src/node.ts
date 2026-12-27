@@ -48,6 +48,7 @@ import { mergeProviderAnnouncements, serviceHealthOf } from "./discovery/peer-me
 import { verifyPeerMetadataDomains } from "./discovery/domain-verification.js";
 import { verifyPeerMetadataGithub } from "./discovery/github-verification.js";
 import { normalizePeerId } from "./discovery/verification-utils.js";
+import { FlaggedPeers } from "./flagged-peers.js";
 import {
   PeerLookup,
   DEFAULT_LOOKUP_CONFIG,
@@ -63,10 +64,12 @@ import { VerificationMux } from "./verification/verification-mux.js";
 import { DepositRelayer } from "./payments/deposit-relayer.js";
 import {
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
+  CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_WEBRTC_V1,
   peerSupportsCooperativeClose,
   type SweepRequestPayload,
+  type TransferRequestPayload,
   type SweepReceiptPayload,
   type CloseChannelResultPayload,
 } from "./types/protocol.js";
@@ -685,6 +688,8 @@ export class AntseedNode extends EventEmitter {
   private _retentionChannelStore: ChannelStore | null = null;
   private _resourceOwnership: ResourceOwnershipStore | null = null;
   private _blockedBuyers = new Set<string>();
+  /** Buyers this seller caught signing tokens it never served: refused like blocked ones. */
+  private _flaggedBuyers: FlaggedPeers | null = null;
   /** How each service served buyers lately, announced in the seller's metadata. */
   private readonly _servicePerformance = new ServicePerformanceTracker();
   private _receiptGenerator: ReceiptGenerator | null = null;
@@ -2695,7 +2700,7 @@ export class AntseedNode extends EventEmitter {
       maxUploadBodyBytes: this._config.maxUploadBodyBytes,
       maxInFlightRequestBytes: this._config.maxInFlightRequestBytes,
       resourceOwnershipStore: this._resourceOwnership,
-      isBuyerBlocked: (buyerPeerId) => this._blockedBuyers.has(normalizePeerId(buyerPeerId)),
+      isBuyerBlocked: (buyerPeerId) => this._blockedBuyers.has(normalizePeerId(buyerPeerId)) || (this._flaggedBuyers?.has(buyerPeerId) ?? false),
       servicePerformance: this._servicePerformance,
       ...(this._config.payments?.reserveEstimateOverdraftUsdc != null
         ? { reserveEstimateOverdraftUsdc: BigInt(this._config.payments.reserveEstimateOverdraftUsdc) }
@@ -2929,6 +2934,11 @@ export class AntseedNode extends EventEmitter {
           debugWarn(`[Node] Sweep relay handler error for ${buyerPeerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
         });
       });
+      sweepMux.onTransferRequest((payload) => {
+        void relayer.handleTransferRequest(buyerPeerId, payload, sweepMux).catch((err) => {
+          debugWarn(`[Node] Transfer relay handler error for ${buyerPeerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
+        });
+      });
     }
     this._muxConnections.set(sweepMux, conn);
     this._sweepMuxes.set(buyerPeerId, sweepMux);
@@ -3129,6 +3139,13 @@ export class AntseedNode extends EventEmitter {
         this._channelStore,
         (buyerPeerId) => this._paymentMuxes.get(buyerPeerId as PeerId),
       );
+      const flaggedBuyers = new FlaggedPeers(join(this._config.dataDir ?? join(homedir(), ".antseed"), "flagged-buyers.json"));
+      this._flaggedBuyers = flaggedBuyers;
+      this._sellerPaymentManager.onBuyerFlagged = (buyerPeerId, reason) => {
+        if (!flaggedBuyers.flag(buyerPeerId, reason)) return;
+        debugWarn(`[Node] Flagged buyer ${buyerPeerId.slice(0, 12)}...: ${reason}. Its requests are refused from now on.`);
+        this.emit('buyer:flagged', { buyerPeerId, reason });
+      };
       debugLog(`[Node] SellerPaymentManager initialized`);
 
       // Deposit-sweep relayer (opt-out — ON by default when the chain has a relay)
@@ -3313,6 +3330,39 @@ export class AntseedNode extends EventEmitter {
     payload: SweepRequestPayload,
     opts?: { perPeerTimeoutMs?: number; submitFailureGraceMs?: number },
   ): Promise<{ offered: number; accepted: boolean }> {
+    const { offered, accepted } = await this._offerToRelayers(
+      CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1, payload, (mux) => mux.sendSweepRequest(payload), opts,
+    );
+    return { offered, accepted };
+  }
+
+  /**
+   * Offer a payer's signed USDC transfer into this buyer's wallet (an x402 top-up) to relayers that
+   * advertise {@link CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1}, one at a time, as
+   * {@link dispatchSweepRequest} offers a sweep. `attempted` counts every relayer the request was
+   * handed to, including any whose send threw: once it is above zero, the payment may be on its way
+   * to the chain, whatever the relayers report. Only the chain says whether it landed.
+   */
+  async dispatchTransferRequest(
+    payload: TransferRequestPayload,
+    opts?: { perPeerTimeoutMs?: number; submitFailureGraceMs?: number },
+  ): Promise<{ offered: number; accepted: boolean; attempted: number }> {
+    return this._offerToRelayers(
+      CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1, payload, (mux) => mux.sendTransferRequest(payload), opts,
+    );
+  }
+
+  /**
+   * Offer a request to connected relayers with `capability`, one at a time in random order (a relayer
+   * whose last accepted request failed goes last), until one confirms or accepts it. Receipts are
+   * correlated by the request's `nonce`.
+   */
+  private async _offerToRelayers(
+    capability: string,
+    payload: { nonce: string; validBefore: number },
+    send: (mux: SweepMux) => void,
+    opts?: { perPeerTimeoutMs?: number; submitFailureGraceMs?: number },
+  ): Promise<{ offered: number; accepted: boolean; attempted: number }> {
     if (!this._connectionManager) {
       throw new Error('Node not started');
     }
@@ -3323,7 +3373,7 @@ export class AntseedNode extends EventEmitter {
     const now = Date.now();
     for (const peerId of this._muxes.keys()) {
       const capabilities = this._peerCapabilities.get(peerId);
-      if (!capabilities?.has(CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1)) continue;
+      if (!capabilities?.has(capability)) continue;
       const conn = this._connectionManager.getConnection(peerId);
       if (!conn) continue;
       if (conn.state !== ConnectionState.Open && conn.state !== ConnectionState.Authenticated) continue;
@@ -3335,41 +3385,43 @@ export class AntseedNode extends EventEmitter {
       const j = Math.floor(Math.random() * (i + 1));
       [candidates[i], candidates[j]] = [candidates[j]!, candidates[i]!];
     }
-    // A relayer whose last accepted sweep failed is asked only when no other relayer takes it.
+    // A relayer whose last accepted request failed is asked only when no other relayer takes it.
     candidates.push(...skipped);
 
     const submitFailureGraceMs = opts?.submitFailureGraceMs ?? SWEEP_SUBMIT_FAILURE_GRACE_MS;
     const wantNonce = payload.nonce.toLowerCase();
-    // Watch the whole sweep before offering it: a relayer's 'submitted' and 'rejected' can arrive together.
+    // Watch the whole offer before making it: a relayer's 'submitted' and 'rejected' can arrive together.
     const outcomes = this._watchSweepOutcomes(wantNonce);
     let offered = 0;
+    let attempted = 0;
     for (const { peerId, conn } of candidates) {
       // Stop offering when the authorization is too close to expiry for a
       // relayer to safely land it (mirrors the relayer's own guard).
       const nowSecs = Math.floor(Date.now() / 1000);
       if (nowSecs >= payload.validBefore - MIN_SWEEP_DISPATCH_VALIDITY_SECS) break;
+      attempted++;
       try {
-        this._getOrCreateSweepMux(peerId, conn).sendSweepRequest(payload);
+        send(this._getOrCreateSweepMux(peerId, conn));
       } catch (err) {
-        debugWarn(`[Node] Failed to offer sweep request to ${peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
+        debugWarn(`[Node] Failed to offer relay request to ${peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
         continue;
       }
       offered++;
       const receipt = await this._waitForSweepReceipt(peerId, wantNonce, perPeerTimeoutMs);
-      if (receipt?.status === 'confirmed') return { offered, accepted: true };
+      if (receipt?.status === 'confirmed') return { offered, accepted: true, attempted };
       if (receipt?.status === 'submitted') {
-        // A relayer says 'submitted' before it sends the sweep, so one that then cannot send it
+        // A relayer says 'submitted' before it sends the transaction, so one that then cannot send it
         // (a wallet without the ETH for gas, an RPC refusing the tx) reports 'rejected' moments
-        // later. Give the sweep to the next relayer then, instead of leaving it to the buyer's
+        // later. Give the request to the next relayer then, instead of leaving it to the buyer's
         // next retry while every round stops at the same kind of relayer.
         const failed = outcomes.failed(peerId)
           || (await this._waitForSweepReceipt(peerId, wantNonce, submitFailureGraceMs))?.status === 'rejected';
-        if (!failed) return { offered, accepted: true };
+        if (!failed) return { offered, accepted: true, attempted };
       }
       // 'rejected' or silence — pass the opportunity to the next relayer.
     }
     outcomes.stop();
-    return { offered, accepted: false };
+    return { offered, accepted: false, attempted };
   }
 
   /**
