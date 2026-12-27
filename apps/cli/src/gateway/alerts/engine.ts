@@ -316,9 +316,9 @@ export class GatewayAlerts {
   private _raiseEmpty(workspace: WorkspaceRecord, facts: BalanceFacts): void {
     const opening = this._store.getAlertIncident(workspace.id, BALANCE_EMPTY) === null
     const owed = this._store.getAlertIncident(workspace.id, TOPUP_OWED) !== null
-    const actionable = facts.walletAddress !== null && (suggestedTopup(facts) ?? 0) > 0
-    if (!this._raise(workspace, BALANCE_EMPTY, balanceEmptyEvent(workspace, facts, this._now()), owed && actionable)) return
-    if (actionable) this._store.closeAlertIncident(workspace.id, TOPUP_OWED)
+    const topup = (suggestedTopup(facts) ?? 0) > 0
+    if (!this._raise(workspace, BALANCE_EMPTY, balanceEmptyEvent(workspace, facts, this._now()), owed && topup && facts.walletAddress !== null)) return
+    if (topup) this._store.closeAlertIncident(workspace.id, TOPUP_OWED)
     else if (opening && facts.walletUsdc === null) this._store.openAlertIncident(workspace.id, TOPUP_OWED)
   }
 
