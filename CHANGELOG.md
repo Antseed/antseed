@@ -6,7 +6,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-## 2026-12-27 — CLI 0.1.291, Node 0.2.213
+## 2026-12-27 — CLI 0.1.291, Node 0.2.213, Desktop 0.2.121
 
 ### Packages
 
@@ -19,6 +19,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/payments@0.1.140`
 - `@antseed/ants@0.1.99`
 - `@antseed/provider-irp-router@0.1.2`
+
+### Desktop
+
+- `@antseed/desktop@0.2.121`
 
 ### Added
 
