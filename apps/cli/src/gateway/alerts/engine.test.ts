@@ -41,6 +41,7 @@ function makeAlerts(overrides: Partial<ConstructorParameters<typeof GatewayAlert
     store,
     transport,
     balance: async () => balance,
+    chainBalance: async () => onChain(balance),
     walletAddress: async () => `0x${'11'.repeat(20)}`,
     spendFeedState: () => feed,
     consoleUrl: () => 'https://gateway.example.test',
@@ -51,6 +52,12 @@ function makeAlerts(overrides: Partial<ConstructorParameters<typeof GatewayAlert
     retryDelaysMs: [],
     ...overrides,
   })
+}
+
+/** What the chain says when it holds `held`; throws while the wallet can't be read. */
+function onChain(held: AlertWalletBalance | null): { availableUsdc: number; walletUsdc: number } {
+  if (!held?.wallet) throw new Error('chain unreachable')
+  return { availableUsdc: decimalToUsdc(held.available)!, walletUsdc: decimalToUsdc(held.wallet)! }
 }
 
 /** A fresh read of these credits and a wallet with nothing in it. */
@@ -282,7 +289,7 @@ test('with repeats on, the top-up is still sent as soon as the wallet is read, a
   assert.equal(sent.length, 3)
 })
 
-test('a repeat with an amount and no wallet address leaves the top-up owed until an alert has both', async () => {
+test('a repeat without the wallet address has no amount and leaves the top-up owed until an alert has both', async () => {
   destination(['balance'])
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
   const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
@@ -301,7 +308,7 @@ test('a repeat with an amount and no wallet address leaves the top-up owed until
   await check(10)
   assert.equal(sent.length, 1, 'no address to send it to yet')
   await check(20)
-  assert.deepEqual(topups(), [[null, null], ['99.990000', null]], 'the repeat is due')
+  assert.deepEqual(topups(), [[null, null], [null, null]], 'the repeat is due')
   address = `0x${'11'.repeat(20)}`
   await check(2)
   assert.deepEqual(topups()[2], ['99.990000', address])
@@ -317,6 +324,65 @@ test('a repeat with an amount and no wallet address leaves the top-up owed until
   assert.equal(sent.length, 4)
 })
 
+test('requests refused at once, beside a check, send an owed top-up once and never from the cached balance', async () => {
+  let release = () => {}
+  let read: Promise<void> = Promise.resolve()
+  let chain = creditsWithEmptyWallet('0.000000')
+  alerts = makeAlerts({ chainBalance: async () => { await read; return onChain(chain) } })
+  destination(['balance'])
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
+  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  balance = { available: '0.000000', wallet: null, stale: false }
+  alerts.outOfCredits(key)
+  await settle()
+  now += 31 * 60_000
+  balance = creditsWithEmptyWallet('0.000000')
+  chain = { available: '0.000000', wallet: '40.000000', stale: false }
+  // Every read of the chain ends at the same moment.
+  read = new Promise((resolve) => { release = resolve })
+  void alerts.tick()
+  for (let i = 0; i < 5; i += 1) alerts.outOfCredits(key)
+  await settle()
+  release()
+  await settle()
+  assert.deepEqual(sent.map((entry) => entry.event.data['suggested_topup_usd']), [null, '60.000000'])
+})
+
+test('an out-of-credits alert that closes while the chain is read does not open again', async () => {
+  let release = () => {}
+  alerts = makeAlerts({ chainBalance: () => new Promise((resolve) => { release = () => resolve(onChain(creditsWithEmptyWallet('0.000000'))) }) })
+  const key = outOfCreditsSetup({ repeatMinutes: 30 })
+  balance = { available: '0.000000', wallet: null, stale: false }
+  alerts.outOfCredits(key)
+  await settle()
+  now += 31 * 60_000
+  balance = creditsWithEmptyWallet('0.000000')
+  alerts.outOfCredits(key)
+  await settle()
+  balance = creditsWithEmptyWallet('150.000000')
+  await alerts.tick()
+  release()
+  await settle()
+  assert.deepEqual(sent.map((entry) => entry.event.type), ['balance.empty', 'balance.ok'])
+})
+
+test('a top-up stays owed while no destination takes it', async () => {
+  destination(['balance'])
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
+  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  balance = { available: '0.010000', wallet: null, stale: false }
+  alerts.outOfCredits(key)
+  await settle()
+  const [ops] = store.listAlertDestinations(workspaceId())
+  store.updateAlertDestination(ops!.id, { enabled: false })
+  now += 31 * 60_000
+  balance = creditsWithEmptyWallet('0.010000')
+  alerts.outOfCredits(key)
+  await settle()
+  assert.equal(sent.length, 1)
+  assert.ok(store.getAlertIncident(workspaceId(), 'balance.empty:topup_owed'))
+})
+
 test('an out-of-credits alert that read the wallet owes no top-up', async () => {
   destination(['balance'])
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
@@ -328,10 +394,10 @@ test('an out-of-credits alert that read the wallet owes no top-up', async () => 
   assert.deepEqual(store.listAlertIncidents(workspaceId()).map((entry) => entry.incident), ['balance.empty'])
 })
 
-test('USDC that arrived after an alert without an amount is counted: the balance is read past the cache while a top-up is owed', async () => {
-  let onChain: typeof balance = null
-  const reads: boolean[] = []
-  alerts = makeAlerts({ balance: async (_name, { fresh }) => { reads.push(fresh); return fresh ? onChain : balance } })
+test('USDC that arrived after an alert without an amount is counted: an owed top-up comes from the chain, not the cached balance', async () => {
+  let chain: typeof balance = null
+  let reads = 0
+  alerts = makeAlerts({ chainBalance: async () => { reads += 1; return onChain(chain) } })
   destination(['balance'])
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
   const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
@@ -342,16 +408,34 @@ test('USDC that arrived after an alert without an amount is counted: the balance
   await alerts.tick()
   await settle()
   assert.equal(sent.length, 1, 'the read failed: the amount waits')
-  onChain = { available: '0.000000', wallet: '100.000000', stale: false }
+  chain = { available: '0.000000', wallet: '100.000000', stale: false }
   await alerts.tick()
   await settle()
   assert.equal(sent.length, 1, 'the wallet holds enough')
-  onChain = { available: '0.000000', wallet: '30.000000', stale: false }
+  chain = { available: '0.000000', wallet: '30.000000', stale: false }
   await alerts.tick()
   await alerts.tick()
   await settle()
   assert.deepEqual(sent.map((entry) => entry.event.data['suggested_topup_usd']), [null, '70.000000'])
-  assert.deepEqual(reads, [false, true, true, true, false], 'the cache answers again once the amount is out')
+  assert.equal(reads, 3, 'the chain is not read again once the amount is out')
+})
+
+test('while the gateway cannot read the chain, repeats go out without an owed amount, and recovery still follows the buyer', async () => {
+  alerts = makeAlerts({ chainBalance: async () => { throw new Error('chain unreachable') } })
+  destination(['balance'])
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
+  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  balance = { available: '0.000000', wallet: null, stale: false }
+  alerts.outOfCredits(key)
+  await settle()
+  balance = creditsWithEmptyWallet('0.000000')
+  now += 31 * 60_000
+  await alerts.tick()
+  balance = { available: '60.000000', wallet: '90.000000', stale: false }
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(sent.map((entry) => [entry.event.type, entry.event.data['suggested_topup_usd']]), [['balance.empty', null], ['balance.empty', null], ['balance.ok', '0.000000']])
+  assert.deepEqual(store.listAlertIncidents(workspaceId()), [])
 })
 
 test('an out-of-credits alert sent once credits can pay again does not say requests are still refused', async () => {

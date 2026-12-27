@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { once } from 'node:events'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
+import { Interface } from 'ethers'
 import { startGatewayRuntime } from './runtime.js'
 import { GatewayStore } from './store.js'
 import { videoJobKey, videoReservationKey } from './video-jobs.js'
@@ -98,4 +102,62 @@ test('the startup sweep reads only unfinished requests, not the whole request lo
     store.close()
     rmSync(dataDir, { recursive: true, force: true })
   }
+})
+
+test('a restarted gateway reads an owed top-up from the chain it is set to now, not from the balance the buyer remembers', { timeout: 10_000 }, async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'antseed-gateway-restart-'))
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }))
+  const serve = async (answer: (path: string, body: any) => unknown) => {
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk as Buffer)
+      const body = Buffer.concat(chunks).toString()
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer(new URL(req.url ?? '/', 'http://x').pathname, body ? JSON.parse(body) : null)))
+    }).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(() => { server.closeAllConnections(); server.close() })
+    return (server.address() as AddressInfo).port
+  }
+  const chain = new Interface([
+    'function balanceOf(address) view returns (uint256)',
+    'function getBuyerBalance(address) view returns (uint256, uint256, uint256)',
+    'function aggregate3((address target, bool allowFailure, bytes callData)[]) payable returns ((bool success, bytes returnData)[])',
+  ])
+  const deposits = `0x${'2'.repeat(40)}`
+  const call = (target: string, data: string): string => {
+    const view = chain.getFunction(data.slice(0, 10))!
+    if (view.name === 'balanceOf') return chain.encodeFunctionResult(view, [30_000_000n])
+    if (view.name === 'getBuyerBalance') return chain.encodeFunctionResult(view, [target.toLowerCase() === deposits ? 0n : 500_000_000n, 0n, 0n])
+    return chain.encodeFunctionResult(view, [chain.decodeFunctionData(view, data)[0].map((entry: { target: string; callData: string }) => [true, call(entry.target, entry.callData)])])
+  }
+  const rpc = await serve((_path, body) => ({ jsonrpc: '2.0', id: body.id, result: body.method === 'eth_call' ? call(body.params[0].to, body.params[0].data) : '0x2105' }))
+  const address = `0x${'1'.repeat(40)}`
+  const useChainAt = (port: number) => writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ payments: { crypto: { chainId: 'base-mainnet', rpcUrl: `http://127.0.0.1:${port}`, depositsContractAddress: deposits } } }))
+  const buyerPort = await serve((path) => {
+    // Another endpoint is saved while the gateway runs.
+    if (path === '/_antseed/balances') useChainAt(rpc)
+    return ({
+      '/_antseed/balances': { address, available: '0.000000', reserved: '0.000000', walletUsdc: '0.000000' },
+      '/_antseed/channels': { channels: [] },
+      '/_antseed/buyer-identities': { identities: [{ name: DEFAULT_BUYER_IDENTITY, address }] },
+    })[path] ?? {}
+  })
+  let received = (_topup: unknown) => {}
+  const topup = new Promise((resolve) => { received = resolve })
+  const hook = await serve((_path, body) => { received(body.data.suggested_topup_usd); return {} })
+
+  // Out of credits an hour ago with the wallet unread; a repeat is due.
+  const seed = new GatewayStore(dataDir, () => Date.now() - 60 * 60_000)
+  seed.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const workspaceId = seed.defaultWorkspace().id
+  seed.createAlertDestination({ workspaceId, kind: 'webhook', label: 'Ops', target: `http://127.0.0.1:${hook}`, secret: 'whsec_test', events: ['balance'], enabled: true })
+  seed.setAlertSettings(workspaceId, { lowBalanceUsdc: 100_000_000, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
+  for (const incident of ['balance.empty', 'balance.empty:topup_owed']) seed.openAlertIncident(workspaceId, incident)
+  seed.touchAlertIncident(workspaceId, 'balance.empty')
+  seed.close()
+  useChainAt(1)
+
+  const runtime = await startGatewayRuntime({ ...runtimeOptions(dataDir), buyerPort })
+  t.after(() => runtime.stop())
+  assert.equal(await topup, '70.000000')
 })

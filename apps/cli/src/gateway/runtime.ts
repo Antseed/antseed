@@ -1,6 +1,7 @@
 import { resolveChainConfig } from '@antseed/node'
 import { Contract } from 'ethers'
 import { resolveBaseRpcUrlOverride } from '../cli/payment-utils.js'
+import { BuyerChainReads } from '../proxy/buyer-chain-reader.js'
 import { sharedChainProvider } from '../proxy/chain-rpc.js'
 import { loadConfig } from '../config/loader.js'
 import { DEFAULT_MAX_PER_REQUEST_USDC, GatewayAccounting } from './accounting.js'
@@ -102,6 +103,7 @@ function paymentChain(config: Awaited<ReturnType<typeof loadConfig>>): ReturnTyp
   return resolveChainConfig({
     chainId: crypto?.chainId,
     rpcUrl: resolveBaseRpcUrlOverride() ?? crypto?.rpcUrl,
+    depositsContractAddress: crypto?.depositsContractAddress,
     usdcContractAddress: crypto?.usdcContractAddress,
   })
 }
@@ -240,7 +242,14 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   const alerts = new GatewayAlerts({
     store,
     transport: alertTransport,
-    balance: (name, read) => keyWallet.balance(name, read),
+    balance: (name) => keyWallet.balance(name),
+    chainBalance: async (address) => {
+      // The config as it is now: saving another endpoint restarts the buyer, not the gateway.
+      const current = paymentChain(await loadConfig(options.configPath))
+      const reads = new BuyerChainReads({ provider: sharedChainProvider(current), depositsAddress: current.depositsContractAddress, usdcAddress: current.usdcContractAddress })
+      const [credits, wallet] = await Promise.all([reads.getBuyerBalance(address), reads.getUSDCBalance(address)])
+      return { availableUsdc: Number(credits.available), walletUsdc: Number(wallet) }
+    },
     walletAddress: identityAddress,
     spendFeedState: () => spendFeed.state,
     anyBudgets: () => {
