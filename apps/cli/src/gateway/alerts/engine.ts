@@ -266,19 +266,19 @@ export class GatewayAlerts {
     const threshold = settings.lowBalanceUsdc
     // The threshold is about everything the workspace can still spend: credits plus the USDC in its wallet
     // (deposits are capped at the buyer's credit limit, so a large top-up waits there until credits free up).
-    // With the wallet unread, the credits are the least it can spend.
-    const funds = fundsUsdc(facts) ?? Math.max(0, facts.availableUsdc)
+    const funds = fundsUsdc(facts)
+    const knownMinimum = funds ?? Math.max(0, facts.availableUsdc)
     // Out of credits is over once requests can pay again (one request's hold in the credits) and the funds
     // are above the threshold or, without one, that same hold.
-    const emptyOver = facts.availableUsdc >= this._options.emptyRecoveryUsdc && funds >= (threshold ?? this._options.emptyRecoveryUsdc)
+    const emptyOver = facts.availableUsdc >= this._options.emptyRecoveryUsdc && knownMinimum >= (threshold ?? this._options.emptyRecoveryUsdc)
     if (emptyOpen && !emptyOver) {
       // Still out: its reminder is due on schedule even with no request refused since; it says all low would.
       await this._raiseEmpty(workspace, facts)
       return
     }
-    if (threshold !== null && funds < threshold) {
+    if (threshold !== null && knownMinimum < threshold) {
       // The wallet may hold the rest: wait for a poll that reads it, so the alert is true and carries the right top-up.
-      if (facts.walletUsdc === null) return
+      if (funds === null) return
       await this._raise(workspace, BALANCE_LOW, balanceLowEvent(workspace, { ...facts, thresholdUsdc: threshold }, this._now()))
       return
     }

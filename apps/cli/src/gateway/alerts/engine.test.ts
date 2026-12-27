@@ -81,6 +81,13 @@ async function settle(): Promise<void> {
 
 const types = () => sent.map((entry) => entry.event.type)
 
+/** Credits alerts at a $100 threshold; returns a key to report out of credits. */
+function outOfCreditsSetup({ topupTargetUsdc = null, repeatMinutes = null }: { topupTargetUsdc?: number | null; repeatMinutes?: number | null } = {}) {
+  destination(['balance'])
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc, limitWarnPercent: null, repeatMinutes })
+  return store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null }).key
+}
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'antseed-alerts-'))
   now = T0
@@ -200,9 +207,7 @@ test('low credits with the wallet unread wait for a read of it, then alert with 
 })
 
 test('out of credits with the balance unread suggests no top-up', async () => {
-  destination(['balance'])
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: 5000 * USD, limitWarnPercent: null, repeatMinutes: null })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const key = outOfCreditsSetup({ topupTargetUsdc: 5000 * USD })
   balance = { available: '0.010000', wallet: '4400.000000', stale: true }
   alerts.outOfCredits(key)
   await settle()
@@ -215,9 +220,7 @@ test('out of credits with the balance unread suggests no top-up', async () => {
 })
 
 test('out of credits with the wallet unread sends the top-up once when a check reads it, repeats off', async () => {
-  destination(['balance'])
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: 5000 * USD, limitWarnPercent: null, repeatMinutes: null })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const key = outOfCreditsSetup({ topupTargetUsdc: 5000 * USD })
   balance = { available: '0.010000', wallet: null, stale: false }
   alerts.outOfCredits(key)
   await settle()
@@ -240,9 +243,7 @@ test('out of credits with the wallet unread sends the top-up once when a check r
 })
 
 test('out of credits with the wallet unread sends no follow-up when the wallet holds enough, or once it is over', async () => {
-  destination(['balance'])
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const key = outOfCreditsSetup()
   balance = { available: '0.010000', wallet: null, stale: false }
   alerts.outOfCredits(key)
   await settle()
@@ -268,9 +269,7 @@ test('out of credits with the wallet unread sends no follow-up when the wallet h
 })
 
 test('with repeats on, the top-up is still sent as soon as the wallet is read, and the repeats count from it', async () => {
-  destination(['balance'])
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const key = outOfCreditsSetup({ repeatMinutes: 30 })
   balance = { available: '0.010000', wallet: null, stale: false }
   alerts.outOfCredits(key)
   await settle()
@@ -290,9 +289,7 @@ test('with repeats on, the top-up is still sent as soon as the wallet is read, a
 })
 
 test('a repeat without the wallet address has no amount and leaves the top-up owed until an alert has both', async () => {
-  destination(['balance'])
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const key = outOfCreditsSetup({ repeatMinutes: 30 })
   let address: string | null = null
   alerts = makeAlerts({ walletAddress: async () => address })
   const topups = () => sent.map((entry) => [entry.event.data['suggested_topup_usd'], entry.event.data['wallet_address']])
@@ -329,9 +326,7 @@ test('requests refused at once, beside a check, send an owed top-up once and nev
   let read: Promise<void> = Promise.resolve()
   let chain = creditsWithEmptyWallet('0.000000')
   alerts = makeAlerts({ chainBalance: async () => { await read; return onChain(chain) } })
-  destination(['balance'])
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const key = outOfCreditsSetup({ repeatMinutes: 30 })
   balance = { available: '0.000000', wallet: null, stale: false }
   alerts.outOfCredits(key)
   await settle()
@@ -367,9 +362,7 @@ test('an out-of-credits alert that closes while the chain is read does not open 
 })
 
 test('a top-up stays owed while no destination takes it', async () => {
-  destination(['balance'])
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const key = outOfCreditsSetup({ repeatMinutes: 30 })
   balance = { available: '0.010000', wallet: null, stale: false }
   alerts.outOfCredits(key)
   await settle()
@@ -384,9 +377,7 @@ test('a top-up stays owed while no destination takes it', async () => {
 })
 
 test('an out-of-credits alert that read the wallet owes no top-up', async () => {
-  destination(['balance'])
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const key = outOfCreditsSetup()
   balance = { available: '0.010000', wallet: '4400.000000', stale: false }
   alerts.outOfCredits(key)
   await settle()
@@ -398,9 +389,7 @@ test('USDC that arrived after an alert without an amount is counted: an owed top
   let chain: typeof balance = null
   let reads = 0
   alerts = makeAlerts({ chainBalance: async () => { reads += 1; return onChain(chain) } })
-  destination(['balance'])
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const key = outOfCreditsSetup()
   balance = { available: '0.000000', wallet: null, stale: false }
   alerts.outOfCredits(key)
   await settle()
@@ -422,9 +411,7 @@ test('USDC that arrived after an alert without an amount is counted: an owed top
 
 test('while the gateway cannot read the chain, repeats go out without an owed amount, and recovery still follows the buyer', async () => {
   alerts = makeAlerts({ chainBalance: async () => { throw new Error('chain unreachable') } })
-  destination(['balance'])
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const key = outOfCreditsSetup({ repeatMinutes: 30 })
   balance = { available: '0.000000', wallet: null, stale: false }
   alerts.outOfCredits(key)
   await settle()
@@ -439,9 +426,7 @@ test('while the gateway cannot read the chain, repeats go out without an owed am
 })
 
 test('an out-of-credits alert sent once credits can pay again does not say requests are still refused', async () => {
-  destination(['balance'])
-  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
+  const key = outOfCreditsSetup()
   balance = { available: '0.010000', wallet: null, stale: false }
   alerts.outOfCredits(key)
   await settle()

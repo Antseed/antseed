@@ -58,17 +58,14 @@ export type ReadBalanceFacts = BalanceFacts & { availableUsdc: number }
  * What the workspace can still spend: its credits plus the USDC in its wallet,
  * which the buyer moves into the credits as they free up (deposits are capped
  * at the buyer's credit limit, so a large top-up waits in the wallet).
- * Null while either is unread: it may hold any amount.
+ * Null while either is unread: counted as empty, a top-up would ask for USDC it may already hold.
  */
 export function fundsUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc'>): number | null {
   if (facts.availableUsdc === null || facts.walletUsdc === null) return null
   return Math.max(0, facts.availableUsdc) + Math.max(0, facts.walletUsdc)
 }
 
-/**
- * What a top-up should add: up to the target when one is set, else back over the threshold.
- * Null while either is unread: counted as empty, it would ask for USDC the workspace may already hold.
- */
+/** What a top-up should add: up to the target when one is set, else back over the threshold. */
 export function suggestedTopup(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc' | 'thresholdUsdc' | 'topupTargetUsdc'>): number | null {
   const goal = facts.topupTargetUsdc ?? facts.thresholdUsdc
   const funds = fundsUsdc(facts)
@@ -76,11 +73,10 @@ export function suggestedTopup(facts: Pick<BalanceFacts, 'availableUsdc' | 'wall
   return Math.max(0, goal - funds)
 }
 
-/** "$X" or, with USDC still in the wallet, "$X ($C in credits, $W in the wallet)"; only the credits while the wallet is unread. */
+/** "$X" or, with USDC still in the wallet, "$X ($C in credits, $W in the wallet)". */
 function fundsPhrase(facts: ReadBalanceFacts): string {
-  const funds = fundsUsdc(facts)
-  if (funds === null) return `${formatUsdc(Math.max(0, facts.availableUsdc))} in credits`
-  const total = formatUsdc(funds)
+  const total = formatUsdc(fundsUsdc(facts) ?? Math.max(0, facts.availableUsdc))
+  if (facts.walletUsdc === null) return `${total} in credits`
   if (!facts.walletUsdc || facts.walletUsdc <= 0) return total
   return `${total} (${formatUsdc(Math.max(0, facts.availableUsdc))} in credits, ${formatUsdc(facts.walletUsdc)} in the wallet)`
 }
