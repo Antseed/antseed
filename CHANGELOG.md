@@ -8,8 +8,29 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- `@antseed/antseed-verifier` and the TEE seller image: a seller on Google Confidential Space may set its config gzipped and base64 encoded in `ANTSEED_SELLER_CONFIG_JSON_GZ`, for a config past the 128 KiB one env variable can hold. Buyers decode it (up to 4 MiB) and check it against the same seller config rules; a token setting both it and `ANTSEED_SELLER_CONFIG_JSON` fails.
 - Sellers (`@antseed/node`, CLI): stopping a seller, or restarting it from the seller dashboard, now lets the requests it is serving finish instead of cutting them off. It stops advertising, answers new requests, and ones still waiting on a payment, with 503 `seller_shutting_down`, opens no new payment channel, tries to give back what a refused video create had reserved, and collects the final SpendingAuths, including ones waiting for a top-up that is mined within 5 seconds, and the final free-usage signatures, before it closes connections. A buyer retries a refused request with another seller when it has one, but never a video request. The wait is at most 60 seconds by default: set it with `antseed seller start --shutdown-drain-timeout-ms`, `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS` or the SDK's `shutdownDrainTimeoutMs`; `0` skips it. In a terminal, pressing Ctrl-C again, at least a second after the first, stops the seller at once. Give a service manager a longer stop timeout than the wait, with time left for cleanup. Sellers in the TEE image stop as before, without this wait.
+
+## 2026-12-27 — CLI 0.1.291, Node 0.2.213, Desktop 0.2.121
+
+### Packages
+
+- `@antseed/cli@0.1.291`
+- `@antseed/node@0.2.213`
+- `@antseed/antseed-verifier@0.1.16`
+- `@antseed/buyer-core@0.1.74`
+- `@antseed/connected-apps@0.1.24`
+- `@antseed/web-sdk@0.1.68`
+- `@antseed/payments@0.1.140`
+- `@antseed/ants@0.1.99`
+- `@antseed/provider-irp-router@0.1.2`
+
+### Desktop
+
+- `@antseed/desktop@0.2.121`
+
+### Added
+
+- `@antseed/antseed-verifier` and the TEE seller image: a seller on Google Confidential Space may set its config gzipped and base64 encoded in `ANTSEED_SELLER_CONFIG_JSON_GZ`, for a config past the 128 KiB one env variable can hold. Buyers decode it (up to 4 MiB) and check it against the same seller config rules; a token setting both it and `ANTSEED_SELLER_CONFIG_JSON` fails.
 
 ### Changed
 
