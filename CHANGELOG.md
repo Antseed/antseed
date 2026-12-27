@@ -6,6 +6,20 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-27 — CLI 0.1.291, Node 0.2.213
+
+### Packages
+
+- `@antseed/cli@0.1.291`
+- `@antseed/node@0.2.213`
+- `@antseed/antseed-verifier@0.1.16`
+- `@antseed/buyer-core@0.1.74`
+- `@antseed/connected-apps@0.1.24`
+- `@antseed/web-sdk@0.1.68`
+- `@antseed/payments@0.1.140`
+- `@antseed/ants@0.1.99`
+- `@antseed/provider-irp-router@0.1.2`
+
 ### Added
 
 - `@antseed/antseed-verifier` and the TEE seller image: a seller on Google Confidential Space may set its config gzipped and base64 encoded in `ANTSEED_SELLER_CONFIG_JSON_GZ`, for a config past the 128 KiB one env variable can hold. Buyers decode it (up to 4 MiB) and check it against the same seller config rules; a token setting both it and `ANTSEED_SELLER_CONFIG_JSON` fails.
