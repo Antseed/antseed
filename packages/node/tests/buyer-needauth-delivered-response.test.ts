@@ -89,6 +89,10 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
   }
 
   const signed = (): bigint => manager.getCumulativeAmount(sellerPeerId);
+  /** The request and token totals the buyer signs with its amount. */
+  const signedUsage = () => (manager as unknown as {
+    _metadata: Map<string, { cumulativeRequestCount: bigint; cumulativeInputTokens: bigint }>;
+  })._metadata.get(sellerPeerId)!;
 
   // ── What the request handler tells the payment manager ──────────────────
   /** The request handler sends a paid request. */
@@ -183,7 +187,10 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     expect(signed(), 'the remainder of r2 was paid twice').toBe(1_200_000n);
   });
 
-  it('gap 3: a cost counted while a top-up was pending is signed by the buyer at close, without a seller prompt', async () => {
+  it.each([
+    { when: 'without a seller prompt', zeroFrameFirst: false },
+    { when: 'though a zero-cost frame came before its claim', zeroFrameFirst: true },
+  ])('gap 3: a cost counted while a top-up was pending is signed by the buyer at close, $when', async ({ zeroFrameFirst }) => {
     const topUp = holdNextTopUp();
     // r1 uses the whole reserve; the buyer signs it and starts a top-up.
     send('r1');
@@ -193,6 +200,7 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     // r2's cost arrives before the top-up is signed: nothing more fits under the ceiling.
     send('r2');
     deliver('r2', 300_000n);
+    if (zeroFrameFirst) await sellerSends({ ...claim('r2', 0n, 0n), inputTokens: '0' });
     const second = sellerSends(claim('r2', 300_000n, 1_300_000n));
     await vi.waitFor(() => expect(topUp.asked).toHaveBeenCalledTimes(2));
     expect(signed()).toBe(RESERVE);
@@ -203,9 +211,7 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     await signAtClose('r2', 300_000n);
     expect(signed(), 'the close would be refused as pending').toBe(1_300_000n);
     // r2 is in the usage the close signs, though its cost was counted before.
-    const meta = (manager as unknown as { _metadata: Map<string, { cumulativeRequestCount: bigint; cumulativeInputTokens: bigint }> })._metadata.get(sellerPeerId)!;
-    expect(meta.cumulativeRequestCount, 'r2 is missing from the signed usage').toBe(2n);
-    expect(meta.cumulativeInputTokens).toBe(RESERVE + 300_000n);
+    expect(signedUsage(), 'r2 is missing from the signed usage').toMatchObject({ cumulativeRequestCount: 2n, cumulativeInputTokens: RESERVE + 300_000n });
   });
 
   it('gap 4: a long-running request stays chargeable however many other requests the buyer sends meanwhile', async () => {
@@ -391,6 +397,38 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     await sellerSends(claim('priced', 100_000n, 100_000n));
     expect(signed()).toBe(100_000n);
     expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
+  });
+
+  it('does not pay a response the seller billed at zero on its own signing: not at close, not on a 402 retry', async () => {
+    const zero = (requestId: string, required: bigint): Partial<NeedAuthPayload> => ({ ...claim(requestId, 0n, required), inputTokens: '0' });
+    send('failed-late');
+    deliver('failed-late', 100_000n);
+    await sellerSends(zero('failed-late', 0n));
+    await signAtClose('failed-late', 100_000n);
+    expect(signed(), 'paid at close').toBe(0n);
+
+    // An over-claim uses up the window: verified 14k, signed 14k + the window.
+    send('served');
+    deliver('served', 10_000n);
+    await sellerSends(claim('served', 900_000n, 900_000n));
+    expect(signed()).toBe(14_000n + WINDOW);
+    // The 402 names more than was served: only priced responses the seller bills reopen the window.
+    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 14_000n + WINDOW + 50_000n);
+    expect(signed(), 'paid on a 402 retry').toBe(14_000n + WINDOW);
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(14_000n);
+  });
+
+  it('pays a retry in full after its first attempt was billed at zero, and signs its usage at close', async () => {
+    send('r1');
+    deliver('r1', 100_000n);
+    await sellerSends({ ...claim('r1', 0n, 0n), inputTokens: '0' });
+    // The retry keeps the request ID and is delivered; its cost frame never arrives.
+    send('r1');
+    deliver('r1', 100_000n);
+    await signAtClose('r1', 100_000n);
+    expect(signed()).toBe(100_000n);
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
+    expect(signedUsage()).toMatchObject({ cumulativeRequestCount: 1n, cumulativeInputTokens: 100_000n });
   });
 
   it('a 402 retry that reopens the window takes the responses before it as paid, at close too', async () => {

@@ -1,0 +1,138 @@
+/**
+ * A stream that opens with a 200, reports usage and then fails: the buyer owes what the seller
+ * bills for it, no more and no less. The real buyer stack (request handler, negotiator, payment
+ * manager, sqlite store) against the real seller stack; only the chain is faked.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AntAgentProvider } from '../../ant-agent/src/provider.js';
+import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
+import { ANTSEED_STREAMING_RESPONSE_HEADER, type SerializedHttpRequest, type SerializedHttpResponse } from '../src/types/http.js';
+import { setupBuyerSellerStack, type BuyerSellerStack } from './helpers/buyer-seller-stack.js';
+
+const PRICE = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
+/** 20,000 input tokens and 1 output token (the opening `message_start`) at PRICE. */
+const OPENING_COST = 60_015n;
+
+const encoder = new TextEncoder();
+const event = (name: string, data: Record<string, unknown>): string => `event: ${name}\ndata: ${JSON.stringify({ type: name, ...data })}\n\n`;
+const OPENING = [
+  event('message_start', { message: { id: 'msg', type: 'message', role: 'assistant', model: 'chat-model', content: [], usage: { input_tokens: 20_000, output_tokens: 1 } } }),
+  event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }),
+  event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'Let me look that up.' } }),
+  event('content_block_stop', { index: 0 }),
+];
+const TOOL_CALL = [
+  event('content_block_start', { index: 1, content_block: { type: 'tool_use', id: 'toolu_1', name: 'antseed_load_knowledge', input: {} } }),
+  event('content_block_delta', { index: 1, delta: { type: 'input_json_delta', partial_json: '{"name":"playbook"}' } }),
+  event('content_block_stop', { index: 1 }),
+  event('message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 40 } }),
+  event('message_stop', {}),
+];
+const RATE_LIMITED = event('error', { error: { type: 'rate_limit_error', message: 'slow down' } });
+
+type Stream = NonNullable<Provider['handleRequestStream']>;
+
+/** One upstream call that streams `events` under `statusCode`; with `failure`, it throws instead of ending. */
+function upstream(statusCode: number, events: string[], failure?: Error): Stream {
+  return async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks): Promise<SerializedHttpResponse> => {
+    const start: SerializedHttpResponse = {
+      requestId: request.requestId,
+      statusCode,
+      headers: { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' },
+      body: new Uint8Array(0),
+    };
+    callbacks.onResponseStart(start);
+    for (const data of events) await callbacks.onResponseChunk({ requestId: request.requestId, data: encoder.encode(data), done: false });
+    if (failure) throw failure;
+    await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+    return { ...start, body: encoder.encode(events.join('')) };
+  };
+}
+
+/** An agent with one internal tool whose upstream answers each round with the next of `rounds`. */
+function agent(rounds: Stream[]): Stream {
+  const provider = new AntAgentProvider({
+    name: 'venice',
+    services: ['chat-model'],
+    pricing: { defaults: PRICE },
+    maxConcurrency: 1,
+    getCapacity: () => ({ current: 0, max: 1 }),
+    handleRequest: async () => { throw new Error('not used'); },
+    handleRequestStream: (request, callbacks) => rounds.shift()!(request, callbacks),
+  }, {
+    name: 'advisor', persona: 'You are an advisor.', guardrails: [],
+    knowledge: [{ name: 'playbook', description: 'The playbook', content: 'Seeds first.' }],
+  });
+  return provider.handleRequestStream!;
+}
+
+const stacks: BuyerSellerStack[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const stack of stacks.splice(0)) stack.cleanup();
+});
+
+/** Sends one paid Anthropic stream per entry of `answers`, in order. */
+async function serve(...answers: Stream[]) {
+  const stack = setupBuyerSellerStack({
+    sellerPricing: { defaults: PRICE },
+    announced: {
+      providerPricing: { venice: { defaults: PRICE, services: { 'chat-model': PRICE } } },
+      providerServiceApiProtocols: { venice: { services: { 'chat-model': ['anthropic-messages'] } } },
+    },
+    usage: { promptTokens: 0, cachedTokens: 0, completionTokens: 0 },
+    maxPerRequestUsdc: 300_000n,
+    maxReserveAmountUsdc: 1_000_000n,
+    provider: {
+      serviceApiProtocols: { 'chat-model': ['anthropic-messages'] },
+      handleRequestStream: (request, callbacks) => answers.shift()!(request, callbacks),
+    },
+  });
+  stacks.push(stack);
+  const bodies: string[] = [];
+  for (let n = answers.length; n > 0; n -= 1) {
+    const response = await stack.send({
+      ...stack.chat(`stream-${n}`),
+      path: '/v1/messages',
+      body: encoder.encode(JSON.stringify({ model: 'chat-model', stream: true, max_tokens: 1_000, messages: [{ role: 'user', content: 'hi' }] })),
+    });
+    expect(response.statusCode).toBe(200);
+    bodies.push(new TextDecoder().decode(response.body));
+    await stack.settle();
+  }
+  return { stack, bodies };
+}
+
+describe('a stream that fails after it opened with a 200 and reported usage', () => {
+  it('owes nothing when a later agent tool round gets a 429, and the channel still closes', async () => {
+    const { stack, bodies } = await serve(agent([upstream(200, [...OPENING, ...TOOL_CALL]), upstream(429, [RATE_LIMITED])]));
+    expect(bodies[0]).toContain('"input_tokens":20000');
+    expect(bodies[0]).toContain('rate_limit_error');
+    expect(stack.sellerBilled()).toBe(0n);
+
+    const closed = await stack.close();
+    expect(stack.totalSigned(), 'the buyer signed for a request the seller did not bill').toBe(0n);
+    expect(closed).toMatchObject({ status: 'closed' });
+  }, 30_000);
+
+  it('owes nothing when the provider fails mid-stream, and the channel still closes', async () => {
+    const { stack, bodies } = await serve(upstream(200, OPENING, new Error('connection reset')));
+    expect(bodies[0]).toContain('"input_tokens":20000');
+    expect(stack.sellerBilled()).toBe(0n);
+
+    const closed = await stack.close();
+    expect(stack.totalSigned(), 'the buyer signed for a request the seller did not bill').toBe(0n);
+    expect(closed).toMatchObject({ status: 'closed' });
+  }, 30_000);
+
+  it('still pays a failed stream the seller does bill, and only that one', async () => {
+    const billed = upstream(200, [...OPENING, RATE_LIMITED]);
+    const notBilled = agent([upstream(200, [...OPENING, ...TOOL_CALL]), upstream(429, [RATE_LIMITED])]);
+    const { stack } = await serve(billed, notBilled);
+    expect(stack.sellerBilled()).toBe(OPENING_COST);
+
+    const closed = await stack.close();
+    expect(stack.totalSigned()).toBe(OPENING_COST);
+    expect(closed).toMatchObject({ status: 'closed', finalAmount: OPENING_COST.toString() });
+  }, 30_000);
+});
