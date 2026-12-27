@@ -67,7 +67,7 @@ export function fundsUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsd
 
 /**
  * What a top-up should add: up to the target when one is set, else back over the threshold.
- * Null while the wallet is unread: counted as empty, it would ask for USDC the wallet may already hold.
+ * Null while either is unread: counted as empty, it would ask for USDC the workspace may already hold.
  */
 export function suggestedTopup(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc' | 'thresholdUsdc' | 'topupTargetUsdc'>): number | null {
   const goal = facts.topupTargetUsdc ?? facts.thresholdUsdc

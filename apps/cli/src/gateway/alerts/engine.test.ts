@@ -372,7 +372,7 @@ test('an out-of-credits alert sent once credits can pay again does not say reque
 test('a stale or unread balance changes nothing', async () => {
   destination()
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-  balance = { available: '1.000000', wallet: null, stale: true }
+  balance = { ...creditsWithEmptyWallet('1.000000'), stale: true }
   await alerts.tick()
   balance = null
   await alerts.tick()
@@ -483,6 +483,8 @@ test('out of credits alerts once and closes with one recovery when credits are b
   await alerts.tick()
   await settle()
   assert.deepEqual(types(), ['balance.empty', 'balance.ok'])
+  assert.equal(sent[1]!.event.data['funds_usd'], null, 'the wallet is still unread')
+  assert.match(sent[1]!.event.message, /\$25\.00 in credits/)
 })
 
 test('out of credits repeats every repeatMinutes while it stays open, without another refused request', async () => {
@@ -647,7 +649,7 @@ test('a disabled destination gets nothing; a test goes to one destination', asyn
   const off = destination(['balance'])
   store.updateAlertDestination(off.id, { enabled: false })
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 10 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-  balance = { available: '1.000000', wallet: null, stale: false }
+  balance = creditsWithEmptyWallet('1.000000')
   await alerts.tick()
   await settle()
   assert.deepEqual(types(), [])
