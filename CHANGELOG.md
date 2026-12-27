@@ -13,6 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
+- `@antseed/antseed-verifier`: a buyer accepts attestation responses up to 2 MiB instead of 512 KiB, so the genuine evidence of a seller in Google Confidential Space is no longer rejected as too large.
 
 ## 2026-12-26 — CLI 0.1.290, Node 0.2.212, Desktop 0.2.120
 
