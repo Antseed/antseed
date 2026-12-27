@@ -9,6 +9,8 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Buyer core (through `@antseed/node`, the CLI and the web SDK): a buyer no longer signs for a stream that opened with a 200, reported usage and then failed, when the seller reports that it bills nothing for it: a provider that fails mid-stream, or an agent whose later tool round ends in a streamed 429. The buyer kept its own cost for the request and signed it when it closed the channel, and the seller refused that close. A failed stream the seller does bill is still paid.
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): a request to close a payment channel that waits behind another signature for the same seller no longer closes the channel opened in its place meanwhile. It fails and sends nothing, as it already did when the channel was replaced earlier in the wait.
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): parallel calls to close the same channel in the same way send the seller one request and all get its answer. Each sent its own, and all but the last got no answer and failed after the 60-second timeout. Parallel calls that differ, for example in whether they attach an authorization, fail at once with `A channel close request is already in flight`.
 
 ## 2026-12-27 — CLI 0.1.291, Node 0.2.213, Desktop 0.2.121
 

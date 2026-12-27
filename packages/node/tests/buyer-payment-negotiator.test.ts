@@ -572,6 +572,31 @@ describe('BuyerPaymentNegotiator', () => {
         expect(result.action).toBe('retry');
       });
 
+      it('opens one replacement for parallel requests that share the close', async () => {
+        setSigned(7_600_000n);
+        const ask = () => negotiator.handle402(make402Response(catchUp), peer, conn, makeRequest());
+        const channelId = makeActiveSession(peer.peerId).sessionId;
+        (bpm as Record<string, unknown>).buildCloseChannelRequest = vi.fn().mockResolvedValue({ version: 1, channelId });
+        (bpm.retireSession as ReturnType<typeof vi.fn>).mockImplementation(() => {
+          (bpm.getActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(null);
+        });
+        (bpm.authorizeSpending as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+          (bpm.isLockConfirmed as ReturnType<typeof vi.fn>).mockReturnValue(true);
+        });
+
+        const asks = Promise.all([ask(), ask()]);
+        await vi.waitFor(() => expect(conn.send).toHaveBeenCalled());
+        void negotiator.getOrCreatePaymentMux(peer.peerId, conn).handleFrame({
+          type: 0x5A,
+          messageId: 1,
+          payload: enc.encode(JSON.stringify({ version: 1, channelId, status: 'closed', finalAmount: '6000000' })),
+        });
+
+        expect((await asks).map((result) => result.action)).toEqual(['retry', 'retry']);
+        expect(conn.send).toHaveBeenCalledTimes(1);
+        expect(bpm.authorizeSpending).toHaveBeenCalledTimes(1);
+      });
+
       it('keeps a channel the seller will not close instead of abandoning its reserve', async () => {
         setSigned(30_393_050n);
         vi.spyOn(negotiator, 'requestChannelClose').mockResolvedValue({
@@ -1633,7 +1658,7 @@ describe('BuyerPaymentNegotiator', () => {
       const promise = negotiator.requestChannelClose(SELLER_PEER_ID, conn, { includeAuth: false });
       await vi.waitFor(() => expect(conn.send).toHaveBeenCalled());
       expect((bpm as Record<string, unknown>).buildCloseChannelRequest)
-        .toHaveBeenCalledWith(SELLER_PEER_ID, { includeAuth: false });
+        .toHaveBeenCalledWith(SELLER_PEER_ID, expect.objectContaining({ includeAuth: false }));
 
       replyWithResult({ version: 1, channelId: CHANNEL_ID, status: 'closed', finalAmount: '0' });
       await promise;
@@ -1655,13 +1680,135 @@ describe('BuyerPaymentNegotiator', () => {
       await expect(promise).rejects.toThrow(/disconnected/);
     });
 
-    it('refuses to start a second close while one is in flight', async () => {
-      const first = negotiator.requestChannelClose(SELLER_PEER_ID, conn);
-      await vi.waitFor(() => expect(conn.send).toHaveBeenCalled());
-      await expect(negotiator.requestChannelClose(SELLER_PEER_ID, conn)).rejects.toThrow(/already in flight/);
+    describe('while another close for the seller is in flight', () => {
+      const closed = { version: 1, channelId: CHANNEL_ID, status: 'closed', finalAmount: '750000' };
+      const busy = { version: 1, channelId: CHANNEL_ID, status: 'rejected', code: 'busy' };
+      const sent = (over: PeerConnection = conn) => (over.send as ReturnType<typeof vi.fn>).mock.calls.length;
+      const close = (options: Parameters<typeof negotiator.requestChannelClose>[2] = {}, over: PeerConnection = conn): Promise<string> =>
+        negotiator.requestChannelClose(SELLER_PEER_ID, over, { timeoutMs: 300, ...options })
+          .then((result) => result.status, (err: Error) => err.message);
 
-      replyWithResult({ version: 1, channelId: CHANNEL_ID, status: 'closed', finalAmount: '750000' });
-      await first;
+      /** The seller can be asked again, and its answer reaches the caller. */
+      async function expectNextCloseAnswered(): Promise<void> {
+        const before = sent();
+        const next = close();
+        await vi.waitFor(() => expect(sent()).toBe(before + 1));
+        replyWithResult(busy);
+        expect(await next).toBe('rejected');
+      }
+
+      it('sends one request for parallel callers and gives each the confirmed close', async () => {
+        const closes = Promise.all([close(), close(), close({ channelId: CHANNEL_ID })]);
+        await vi.waitFor(() => expect(sent()).toBeGreaterThan(0));
+        const late = close();
+        replyWithResult(closed);
+
+        expect({ outcomes: await closes, late: await late, sent: sent() })
+          .toEqual({ outcomes: ['closed', 'closed', 'closed'], late: 'closed', sent: 1 });
+        expect(bpm.retireSession).toHaveBeenCalledTimes(1);
+        expect(emitter.emit).toHaveBeenCalledTimes(1);
+      });
+
+      it('gives each parallel caller the refusal, and asks again on the next call', async () => {
+        const closes = Promise.all([close(), close(), close()]);
+        await vi.waitFor(() => expect(sent()).toBeGreaterThan(0));
+        replyWithResult(busy);
+
+        expect({ outcomes: await closes, sent: sent() }).toEqual({ outcomes: ['rejected', 'rejected', 'rejected'], sent: 1 });
+        await expectNextCloseAnswered();
+      });
+
+      it('fails each parallel caller when the seller never answers, and asks again on the next call', async () => {
+        const noAnswer = expect.stringMatching(/did not answer/);
+        const outcomes = await Promise.all([close(), close()]);
+
+        expect({ outcomes, sent: sent() }).toEqual({ outcomes: [noAnswer, noAnswer], sent: 1 });
+        await expectNextCloseAnswered();
+      });
+
+      it('fails each parallel caller when the connection drops, and asks again on the next call', async () => {
+        const dropped = expect.stringMatching(/disconnected/);
+        const closes = Promise.all([close(), close()]);
+        await vi.waitFor(() => expect(sent()).toBeGreaterThan(0));
+        negotiator.onPeerDisconnect(SELLER_PEER_ID);
+
+        expect({ outcomes: await closes, sent: sent() }).toEqual({ outcomes: [dropped, dropped], sent: 1 });
+        await expectNextCloseAnswered();
+      });
+
+      it('fails each parallel caller when the request cannot be signed, and asks again on the next call', async () => {
+        const build = (bpm as Record<string, unknown>).buildCloseChannelRequest as ReturnType<typeof vi.fn>;
+        build.mockRejectedValueOnce(new Error('signing failed'));
+
+        expect({ outcomes: await Promise.all([close(), close()]), sent: sent() })
+          .toEqual({ outcomes: ['signing failed', 'signing failed'], sent: 0 });
+        await expectNextCloseAnswered();
+      });
+
+      it.each([
+        { name: 'without an authorization', options: { includeAuth: false } },
+        { name: 'with a capped authorization', options: { maxCumulative: 500_000n } },
+        { name: 'with another timeout', options: { timeoutMs: 200 } },
+      ])('refuses a parallel close $name instead of sharing the answer', async ({ options }) => {
+        const first = close();
+        const other = close(options);
+        await vi.waitFor(() => expect(sent()).toBeGreaterThan(0));
+        replyWithResult(busy);
+
+        expect({ first: await first, other: await other, sent: sent() })
+          .toEqual({ first: 'rejected', other: expect.stringMatching(/already in flight/), sent: 1 });
+      });
+
+      it('refuses a parallel close for a channel that is not the live one', async () => {
+        const first = close();
+        const other = close({ channelId: '0x' + '99'.repeat(32) });
+        await vi.waitFor(() => expect(sent()).toBeGreaterThan(0));
+        replyWithResult(closed);
+
+        expect({ first: await first, other: await other, sent: sent() })
+          .toEqual({ first: 'closed', other: expect.stringMatching(/not the live channel/), sent: 1 });
+      });
+
+      it('does not answer a close of the replacement channel with the close of the old one', async () => {
+        const first = close();
+        await vi.waitFor(() => expect(sent()).toBe(1));
+        (bpm.getActiveSession as ReturnType<typeof vi.fn>)
+          .mockReturnValue({ ...makeActiveSession(SELLER_PEER_ID), sessionId: '0x' + '99'.repeat(32) });
+        const other = close();
+        replyWithResult(busy);
+
+        expect({ first: await first, other: await other, sent: sent() })
+          .toEqual({ first: 'rejected', other: expect.stringMatching(/already in flight/), sent: 1 });
+      });
+
+      it.each(['the old one is sent first', 'the new one is sent first'])('answers both a close waiting on a dropped connection and one on the new connection when %s', async (order) => {
+        const build = (bpm as Record<string, unknown>).buildCloseChannelRequest as ReturnType<typeof vi.fn>;
+        const payload = await build();
+        let release!: () => void;
+        build.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve(payload); }));
+        const first = close();
+        await vi.waitFor(() => expect(release).toBeDefined());
+
+        negotiator.onPeerDisconnect(SELLER_PEER_ID);
+        (conn.send as ReturnType<typeof vi.fn>).mockImplementation(() => { throw new Error('Cannot send in state Closed'); });
+        const newConn = createMockConn();
+        if (order === 'the old one is sent first') release();
+        const second = close({}, newConn);
+        await vi.waitFor(() => expect(sent(newConn)).toBe(1));
+        release();
+        const firstOutcome = await first;
+        // The end of the old close leaves the new one shared.
+        const third = close({}, newConn);
+        conn = newConn;
+        replyWithResult(busy);
+
+        expect({ first: firstOutcome, second: await second, third: await third, sent: sent(newConn) }).toEqual({
+          first: expect.stringMatching(/Cannot send|already in flight/),
+          second: 'rejected',
+          third: 'rejected',
+          sent: 1,
+        });
+      });
     });
   });
 });

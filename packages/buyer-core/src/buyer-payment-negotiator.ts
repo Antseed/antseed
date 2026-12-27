@@ -175,6 +175,16 @@ function sameOneOffPlan(a: OneOffChannelPlan, b: OneOffChannelPlan): boolean {
     && a.requestCost === b.requestCost;
 }
 
+interface CloseRequestOptions {
+  includeAuth: boolean;
+  timeoutMs: number;
+  maxCumulative: bigint | undefined;
+}
+
+function closeInFlightError(peerId: string): Error {
+  return new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
+}
+
 /**
  * Manages all buyer-side payment negotiation state and logic.
  *
@@ -232,6 +242,13 @@ export class BuyerPaymentNegotiator {
     resolve: (payload: CloseChannelResultPayload) => void;
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
+  }>();
+  /** Per seller peerId: the latest close call, from the call until it settles, for identical calls to share. */
+  private readonly _closesInFlight = new Map<string, {
+    conn: BuyerConnection;
+    channelId: string;
+    options: CloseRequestOptions;
+    result: Promise<CloseChannelResultPayload>;
   }>();
   /** Payment calls in flight per seller peerId, counted by `_withPaymentWork`. */
   private readonly _paymentWork = new Map<string, number>();
@@ -688,11 +705,14 @@ export class BuyerPaymentNegotiator {
    * transaction hash. A rejection is a normal outcome (the seller may still be
    * serving requests, or be owed for work the buyer hasn't signed for), so it
    * resolves rather than throws; only "we never got an answer" throws.
+   *
+   * A call identical to one still in flight sends nothing and gets its answer.
+   * Any other call throws until that one settles.
    */
-  requestChannelClose(
+  async requestChannelClose(
     peerId: PeerId,
     conn: BuyerConnection,
-    options: {
+    { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, channelId }: {
       includeAuth?: boolean;
       timeoutMs?: number;
       /** Cap the attached authorization (e.g. at the on-chain deposit). */
@@ -701,18 +721,6 @@ export class BuyerPaymentNegotiator {
       channelId?: string;
     } = {},
   ): Promise<CloseChannelResultPayload> {
-    return this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, options));
-  }
-
-  private async _requestChannelClose(
-    peerId: PeerId,
-    conn: BuyerConnection,
-    { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, channelId }: Parameters<BuyerPaymentNegotiator['requestChannelClose']>[2] = {},
-  ): Promise<CloseChannelResultPayload> {
-    if (this._pendingCloseRequests.has(peerId)) {
-      throw new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
-    }
-
     const session = this._bpm.getActiveSession(peerId);
     if (!session) {
       throw new Error(`No active payment channel with seller ${peerId.slice(0, 12)}...`);
@@ -724,6 +732,34 @@ export class BuyerPaymentNegotiator {
       );
     }
 
+    // Nothing is awaited up to the claim below, so parallel calls see each other.
+    // A close on another connection is not joined: that one may be gone.
+    const running = this._closesInFlight.get(peerId);
+    if (
+      running?.conn === conn
+      && running.channelId === session.sessionId
+      && running.options.includeAuth === includeAuth
+      && running.options.timeoutMs === timeoutMs
+      && running.options.maxCumulative === maxCumulative
+    ) {
+      return running.result;
+    }
+    if (running?.conn === conn || this._pendingCloseRequests.has(peerId)) throw closeInFlightError(peerId);
+
+    const options = { includeAuth, timeoutMs, maxCumulative };
+    const result = this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, session, options)).finally(() => {
+      if (this._closesInFlight.get(peerId)?.result === result) this._closesInFlight.delete(peerId);
+    });
+    this._closesInFlight.set(peerId, { conn, channelId: session.sessionId, options, result });
+    return result;
+  }
+
+  private async _requestChannelClose(
+    peerId: PeerId,
+    conn: BuyerConnection,
+    session: StoredChannel,
+    { includeAuth, timeoutMs, maxCumulative }: CloseRequestOptions,
+  ): Promise<CloseChannelResultPayload> {
     // Flush any SpendingAuth the buyer still owes for the last response first —
     // otherwise the seller rejects with 'pending_auth' on the very first try.
     await this.drainPendingNeedAuth();
@@ -739,7 +775,9 @@ export class BuyerPaymentNegotiator {
     }
 
     const pmux = this.getOrCreatePaymentMux(peerId, conn);
-    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative });
+    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative, channelId: session.sessionId });
+    // A close on another connection may have been sent meanwhile: never take over its answer.
+    if (this._pendingCloseRequests.has(peerId)) throw closeInFlightError(peerId);
 
     const result = await new Promise<CloseChannelResultPayload>((resolve, reject) => {
       const timer = setTimeout(() => {

@@ -1214,11 +1214,12 @@ export class BuyerPaymentManager {
    * amount owed. Signing costs nothing extra: the cumulative is unchanged, so
    * this authorizes no more than the seller could already claim. Pass
    * `includeAuth: false` to send a bare request and let the seller close using
-   * whatever auth it already holds.
+   * whatever auth it already holds. With `channelId`, fails without signing
+   * when another channel is live once it is this call's turn.
    */
   buildCloseChannelRequest(
     sellerPeerId: string,
-    options: { includeAuth?: boolean; maxCumulative?: bigint } = {},
+    options: { includeAuth?: boolean; maxCumulative?: bigint; channelId?: string } = {},
   ): Promise<CloseChannelRequestPayload> {
     // Under the seller lock, like every other signing step: a worker credit committed while the
     // close is signed (at the same amount, at the reserve ceiling) would otherwise be overwritten
@@ -1228,11 +1229,17 @@ export class BuyerPaymentManager {
 
   private async _buildCloseChannelRequest(
     sellerPeerId: string,
-    { includeAuth = true, maxCumulative }: { includeAuth?: boolean; maxCumulative?: bigint },
+    { includeAuth = true, maxCumulative, channelId }: { includeAuth?: boolean; maxCumulative?: bigint; channelId?: string },
   ): Promise<CloseChannelRequestPayload> {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
       throw buyerFault(`[BuyerPayment] No active session for seller ${sellerPeerId.slice(0, 12)}...`, 'buyer-session-state');
+    }
+    if (channelId && session.sessionId !== channelId) {
+      throw buyerFault(
+        `[BuyerPayment] Channel ${channelId.slice(0, 18)}... with seller ${sellerPeerId.slice(0, 12)}... was replaced before it could be closed`,
+        'buyer-session-state',
+      );
     }
 
     const signedCumulative = this._cumulativeAmount.get(sellerPeerId) ?? BigInt(session.authMax);
