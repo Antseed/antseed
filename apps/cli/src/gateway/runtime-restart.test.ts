@@ -150,7 +150,7 @@ test('a restarted gateway confirms an owed top-up with new reads on a slow chain
 
   writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ payments: { maxReserveAmountUsdc: '5000000' } }))
   const runtime = await startGatewayRuntime({ ...runtimeOptions(dataDir), buyerPort })
-  assert.equal(await alerted, '0.700000', 'up to what a new channel can reserve, however high the setting')
+  assert.equal(await alerted, '0.750000', 'enough to be swept, up to what a new channel can reserve, however high the setting')
   assert.ok(reads[1]! - reads[0]! > 3_200 + 5_000, 'the buyer answers from a read up to 5 s old')
   await runtime.stop()
 

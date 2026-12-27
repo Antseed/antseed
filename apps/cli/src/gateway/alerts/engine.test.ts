@@ -261,7 +261,7 @@ test('out of credits with the wallet unread sends no follow-up when the wallet h
   await alerts.tick()
   await settle()
   assert.deepEqual(types(), ['balance.empty', 'balance.ok', 'balance.empty'])
-  assert.equal(sent[2]!.event.data['suggested_topup_usd'], '99.990000')
+  assert.equal(sent[2]!.event.data['suggested_topup_usd'], '100.040000')
 })
 
 test('with repeats on, the top-up is still sent as soon as the wallet is read, and the repeats count from it', async () => {
@@ -273,7 +273,7 @@ test('with repeats on, the top-up is still sent as soon as the wallet is read, a
   balance = creditsWithEmptyWallet('0.010000')
   await alerts.tick()
   await settle()
-  assert.deepEqual(sent.map((entry) => entry.event.data['suggested_topup_usd']), [null, '99.990000'])
+  assert.deepEqual(sent.map((entry) => entry.event.data['suggested_topup_usd']), [null, '100.040000'])
   now += 29 * 60_000
   await alerts.tick()
   await settle()
@@ -300,7 +300,7 @@ test('a repeat with the wallet unread has no amount and leaves the top-up owed u
   assert.deepEqual(topups(), [null, null], 'the repeat is due')
   balance = creditsWithEmptyWallet('0.010000')
   await check(2)
-  assert.deepEqual(topups(), [null, null, '99.990000'])
+  assert.deepEqual(topups(), [null, null, '100.040000'])
   await check(2)
   assert.equal(sent.length, 3, 'once')
 
@@ -330,7 +330,7 @@ test('requests refused at once, beside a check, send an owed top-up once', async
   await settle()
   release()
   await settle()
-  assert.deepEqual(topups(), [null, '60.000000'])
+  assert.deepEqual(topups(), [null, '60.100000'])
 })
 
 test('an out-of-credits alert that closes while a refused request reads the balance does not open again', async () => {
@@ -369,8 +369,8 @@ test('while the balance is not confirmed, low credits wait and an out-of-credits
 
 test('an out-of-credits alert says to send USDC only when the credits and the wallet hold too little', async () => {
   const key = outOfCreditsSetup()
-  const message = async (available: string, wallet: string | null, lowBalanceUsdc: number | null) => {
-    store.setAlertSettings(workspaceId(), { lowBalanceUsdc, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
+  const message = async (available: string, wallet: string | null, lowBalanceUsdc: number | null, topupTargetUsdc: number | null = null) => {
+    store.setAlertSettings(workspaceId(), { lowBalanceUsdc, topupTargetUsdc, limitWarnPercent: null, repeatMinutes: null })
     balance = { available, wallet, stale: false }
     sent = []
     alerts.outOfCredits(key)
@@ -381,10 +381,11 @@ test('an out-of-credits alert says to send USDC only when the credits and the wa
   const send = ` Send USDC on Base to ${ADDRESS}, or add funds in the console.`
   assert.equal(await message('0.000000', '4400.000000', 100 * USD), ' It holds $4400.00 ($0.00 in credits, $4400.00 in the wallet) now. If requests are still refused, add funds in the console. $4400.00 is in the wallet and not yet in the credits.')
   assert.equal(await message('0.000000', '4400.000000', null), ' It holds $4400.00 ($0.00 in credits, $4400.00 in the wallet) now. If requests are still refused, add funds in the console. $4400.00 is in the wallet and not yet in the credits.')
-  assert.equal(await message('0.000000', '40.000000', 100 * USD), ` Top up $60.00.${send} $40.00 is in the wallet and not yet in the credits.`)
+  assert.equal(await message('0.000000', '40.000000', 100 * USD), ` Top up $60.10.${send} $40.00 is in the wallet and not yet in the credits.`)
   assert.equal(await message('5.000000', '0.000000', null), ' It holds $5.00 now. If requests are still refused, add funds in the console.', 'a request can need more than most')
   assert.equal(await message('0.500000', '1.000000', null), `${send} $1.00 is in the wallet and not yet in the credits.`)
-  assert.equal(await message('0.000000', '0.200000', 0.1 * USD), ` Top up $1.80.${send} $0.20 is in the wallet and not yet in the credits.`)
+  assert.equal(await message('0.000000', '0.200000', 0.1 * USD), ` Top up $1.85.${send} $0.20 is in the wallet and not yet in the credits.`)
+  assert.equal(await message('0.000000', '0.000000', null, 0.5 * USD), ` Top up $2.05.${send}`, 'more than the target needs, so not "to reach" it')
   assert.equal(await message('0.000000', null, null), ' The USDC in the wallet could not be confirmed, so check before you top up.')
 })
 
@@ -458,7 +459,7 @@ test('a request refused while a check reads the balance sends out of credits, no
   await tick
   await settle()
   assert.deepEqual(types(), ['balance.empty'])
-  assert.deepEqual(topups(), ['60.000000'])
+  assert.deepEqual(topups(), ['60.050000'])
 })
 
 test('a refused request is told although a check that began before it finds enough credits', async () => {
@@ -504,7 +505,7 @@ test('a check that ends while a refused request reads the balance leaves the ale
     await tick
     endRequest()
     await settle()
-    assert.deepEqual(sent.map(({ event }) => event.data['suggested_topup_usd']), ['100.000000'])
+    assert.deepEqual(sent.map(({ event }) => event.data['suggested_topup_usd']), ['100.050000'])
     store.closeAlertIncident(workspaceId(), 'balance.empty')
   }
 })
@@ -520,18 +521,80 @@ test('a burst of refused requests confirms the balance once', async () => {
   assert.deepEqual(types(), ['balance.empty'])
 })
 
-test('credits are topped up only once they can pay for a request, not while the USDC waits in the wallet', async () => {
-  outOfCreditsSetup()
+test('out of credits is over only once the credits can pay for a request, not while the USDC waits in the wallet', async () => {
+  const key = outOfCreditsSetup()
   balance = creditsWithEmptyWallet('0.500000')
-  await alerts.tick()
+  alerts.outOfCredits(key)
+  await settle()
   balance = { available: '0.500000', wallet: '200.000000', stale: false }
   await alerts.tick()
   await settle()
-  assert.deepEqual(types(), ['balance.low'])
+  assert.deepEqual(types(), ['balance.empty'])
   balance = creditsWithEmptyWallet('200.500000')
   await alerts.tick()
   await settle()
-  assert.deepEqual(types(), ['balance.low', 'balance.ok'])
+  assert.deepEqual(types(), ['balance.empty', 'balance.ok'])
+})
+
+test('paying exactly what an alert asks is enough to be swept, and ends the alert', async () => {
+  const key = outOfCreditsSetup()
+  alerts = makeAlerts({ emptyRecoveryUsdc: 1 * USD })
+  const sweep = (credits: number, wallet: number) => (wallet >= 1.05 ? [credits + wallet - 0.05, 0] : [credits, wallet]) as [number, number]
+  const read = ([credits, wallet]: [number, number]) => ({ available: credits.toFixed(6), wallet: wallet.toFixed(6), stale: false })
+  for (const [lowBalanceUsdc, credits, wallet] of [[0.5, 0, 0.3], [0.5, 0, 1], [0.5, 0.6, 0.6], [1, 0.9, 0], [10, 0, 0], [10, 9.97, 0], [100, 0, 40]] as const) {
+    sent = []
+    store.setAlertSettings(workspaceId(), { lowBalanceUsdc: lowBalanceUsdc * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
+    balance = read([credits, wallet])
+    alerts.outOfCredits(key)
+    await settle()
+    const paid = Number(topups()[0])
+    // What the wallet held is swept first, if it is enough on its own.
+    const [left, waiting] = sweep(credits, wallet)
+    balance = read(sweep(left, waiting + paid))
+    await alerts.tick()
+    await settle()
+    assert.deepEqual(types(), ['balance.empty', 'balance.ok'], `$${credits} in credits, $${wallet} in the wallet, paid $${paid}`)
+  }
+})
+
+test('a refused request is told although a check that began after it ends first and finds enough credits', async () => {
+  const key = outOfCreditsSetup()
+  let release = () => {}
+  const slow = new Promise<AlertWalletBalance>((resolve) => { release = () => resolve({ address: ADDRESS, ...creditsWithEmptyWallet('0.000000') }) })
+  let reads = 0
+  alerts = makeAlerts({ balance: async () => (reads += 1) === 1 ? slow : { address: ADDRESS, ...creditsWithEmptyWallet('150.000000') } })
+  alerts.outOfCredits(key)
+  await settle()
+  await alerts.tick()
+  release()
+  await settle()
+  assert.deepEqual(types(), ['balance.empty'])
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['balance.empty', 'balance.ok'])
+
+  // Never sent, and found over only much later: old news.
+  store.openAlertIncident(workspaceId(), 'balance.empty')
+  now += 24 * 60 * 60_000
+  await alerts.tick()
+  await settle()
+  assert.deepEqual(types(), ['balance.empty', 'balance.ok'])
+  assert.deepEqual(store.listAlertIncidents(workspaceId()), [])
+})
+
+test('a low-credits alert under $1 ends over its threshold, so the next drop alerts again', async () => {
+  destination(['balance'])
+  store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 0.5 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
+  for (const available of ['0.400000', '0.750000', '0.400000']) {
+    balance = creditsWithEmptyWallet(available)
+    await alerts.tick()
+    await settle()
+  }
+  assert.deepEqual(types(), ['balance.low', 'balance.ok', 'balance.low'])
+  balance = { available: '0.400000', wallet: '0.600000', stale: false }
+  await alerts.tick()
+  await settle()
+  assert.equal(topups()[3], '0.000000', 'a recovery asks for nothing')
 })
 
 test('without a threshold or a target, an out-of-credits alert is followed by one that says where to send USDC', async () => {
@@ -618,7 +681,7 @@ test('an out-of-credits alert that asked for nothing asks once when the wallet n
   await alerts.tick()
   await alerts.tick()
   await settle()
-  assert.deepEqual(topups(), ['0.000000', '70.000000'])
+  assert.deepEqual(topups(), ['0.000000', '70.050000'])
 })
 
 test('a top-up stays owed while no destination takes it', async () => {
@@ -670,7 +733,7 @@ test('an out-of-credits alert sent once credits can pay again does not say reque
   assert.deepEqual(types(), ['balance.empty', 'balance.empty'])
   const { title, message } = sent[1]!.event
   assert.match(title, /: credits ran out$/)
-  assert.match(message, /^Requests were refused because the workspace wallet had too few credits to pay sellers\. Top up \$40\.00\./)
+  assert.match(message, /^Requests were refused because the workspace wallet had too few credits to pay sellers\. Top up \$40\.05\./)
 })
 
 test('a stale or unread balance changes nothing', async () => {

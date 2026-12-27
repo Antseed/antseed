@@ -171,7 +171,8 @@ export class GatewayAlerts {
       // Opened before the read, which takes seconds: requests refused meanwhile don't read too, and the next check sends what a restart cuts short.
       this._store.openAlertIncident(workspace.id, BALANCE_EMPTY)
       const facts = await this._balanceFacts(workspace)
-      if (!this._store.getAlertIncident(workspace.id, BALANCE_EMPTY)) return // closed meanwhile: the credits are back
+      // Closed or alerted meanwhile, by a check with a newer read: that check asks for a top-up that is still owed.
+      if (this._store.getAlertIncident(workspace.id, BALANCE_EMPTY)?.lastSentAt !== (open?.lastSentAt ?? null)) return
       this._raiseEmpty(workspace, facts)
     })
   }
@@ -254,7 +255,8 @@ export class GatewayAlerts {
   }
 
   private async _checkBalance(workspace: WorkspaceRecord, settings: AlertSettingsRecord): Promise<void> {
-    const emptyOpen = this._store.getAlertIncident(workspace.id, BALANCE_EMPTY) !== null
+    const open = this._store.getAlertIncident(workspace.id, BALANCE_EMPTY)
+    const emptyOpen = open !== null
     const lowOpen = this._store.getAlertIncident(workspace.id, BALANCE_LOW) !== null
     if (settings.lowBalanceUsdc === null && !emptyOpen && !lowOpen) return
     const now = this._now()
@@ -275,8 +277,9 @@ export class GatewayAlerts {
     const emptyOver = facts.availableUsdc >= facts.holdUsdc && knownMinimum >= (threshold ?? facts.holdUsdc)
     // Refused during this read, which may be older: that request reads for itself.
     if (!emptyOpen && this._store.getAlertIncident(workspace.id, BALANCE_EMPTY)) return
-    if (emptyOpen && !emptyOver) {
+    if (open && (!emptyOver || (open.lastSentAt === null && now - open.openedAt < DEFAULT_BALANCE_INTERVAL_MS))) {
       // Still out: its reminder is due on schedule even with no request refused since; it says all low would.
+      // Over while the refused request still reads: the refusal is told first and the next check says it is over.
       this._raiseEmpty(workspace, facts)
       return
     }
@@ -285,7 +288,7 @@ export class GatewayAlerts {
       return
     }
     if (threshold === null) this._close(workspace.id, BALANCE_LOW) // turned off, not topped up
-    if (emptyOver) await this._resolve(workspace, [BALANCE_LOW, BALANCE_EMPTY], () => balanceOkEvent(workspace, facts, this._now()))
+    await this._resolve(workspace, [BALANCE_LOW, BALANCE_EMPTY], () => balanceOkEvent(workspace, facts, this._now()))
   }
 
   /** The wallet as the buyer reports it now, with the settings as they are after that read; null when it is unread or stale. */

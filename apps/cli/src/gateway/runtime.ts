@@ -332,7 +332,9 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
       policyProbe.stop()
       clearBuyerPortRecord()
       await server.stop()
-      await Promise.all([alerts.stop(), stopping.abort()])
+      const alertsStopped = alerts.stop()
+      stopping.abort() // a balance being read, which the alerts wait for
+      await alertsStopped
       await spendFeed.stop()
       accounting.dispose()
       store.setAuditObserver(null)

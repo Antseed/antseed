@@ -68,11 +68,18 @@ export function suggestedTopup(facts: Pick<BalanceFacts, 'availableUsdc' | 'wall
   return goal === null || fundsUsdc(facts) === null ? null : shortfallUsdc(facts)
 }
 
-/** What to add when the funds are under the threshold or a request's hold, up to the target if set; 0 while unread. */
+/** The relay fee of a sweep, and the least it takes: that fee and the contract's $1 minimum deposit (DepositWatcher reads both). */
+const SWEEP_FEE_USDC = 50_000
+const MIN_SWEEP_USDC = 1_000_000 + SWEEP_FEE_USDC
+
+/** What brings the funds to the threshold and a request's hold after the sweep's fee, or up to the target, and is enough to be swept; 0 while unread. */
 export function shortfallUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walletUsdc' | 'thresholdUsdc' | 'topupTargetUsdc' | 'holdUsdc'>): number {
-  const funds = fundsUsdc(facts) ?? Infinity
+  const funds = fundsUsdc(facts)
   const floor = Math.max(facts.thresholdUsdc ?? 0, facts.holdUsdc)
-  return funds < floor ? Math.max(floor, facts.topupTargetUsdc ?? 0) - funds : 0
+  const wallet = Math.max(0, facts.walletUsdc ?? 0)
+  if (funds === null || (funds >= floor && ((facts.availableUsdc ?? 0) >= facts.holdUsdc || wallet >= MIN_SWEEP_USDC))) return 0
+  const fees = wallet >= MIN_SWEEP_USDC ? 2 * SWEEP_FEE_USDC : SWEEP_FEE_USDC // what is there is swept on its own
+  return Math.max(floor + fees - funds, (facts.topupTargetUsdc ?? 0) - funds, MIN_SWEEP_USDC - wallet)
 }
 
 /** "$X" or, with USDC still in the wallet, "$X ($C in credits, $W in the wallet)". */
@@ -101,7 +108,7 @@ function topupSentence(facts: BalanceFacts): string {
   if (facts.walletUsdc === null) parts.push(`The ${facts.availableUsdc === null ? 'credits and the ' : ''}USDC in the wallet could not be confirmed, so check before you top up.`)
   const topup = suggestedTopup(facts)
   if (topup) {
-    const reach = facts.topupTargetUsdc === null ? '' : ` to reach ${formatUsdc(facts.topupTargetUsdc)}`
+    const reach = facts.topupTargetUsdc === null || topup !== facts.topupTargetUsdc - (fundsUsdc(facts) ?? 0) ? '' : ` to reach ${formatUsdc(facts.topupTargetUsdc)}`
     parts.push(`Top up ${formatUsdc(topup)}${reach}.`)
   }
   if (shortfallUsdc(facts) > 0) parts.push(facts.walletAddress ? `Send USDC on Base to ${facts.walletAddress}, or add funds in the console.` : 'Add funds in the console.')
@@ -133,7 +140,7 @@ export function balanceOkEvent(workspace: Workspace, facts: BalanceFacts, now: n
     ...base('balance.ok', 'balance', 'info', workspace, now),
     title: `${workspace.name}: credits topped up`,
     message: `${fundsPhrase(facts)} available again.`,
-    data: balanceData(facts),
+    data: { ...balanceData(facts), suggested_topup_usd: usd(suggestedTopup(facts) && 0) },
   }
 }
 
