@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): a buyer no longer signs for a stream that opened with a 200, reported usage and then failed, when the seller reports that it bills nothing for it: a provider that fails mid-stream, or an agent whose later tool round ends in a streamed 429. The buyer kept its own cost for the request and signed it when it closed the channel, and the seller refused that close. A failed stream the seller does bill is still paid.
 - Ant agents (`@antseed/ant-agent`, CLI) now preserve buyer-provided request fields in OpenAI Responses answers and streamed events, and deliver streams with echoed tool definitions correctly.
 - Ant agents (`@antseed/ant-agent`, CLI): when a later tool round of a streamed OpenAI Responses request gets a whole JSON answer or an error from the upstream, the buyer now receives it as Responses stream events.
 
