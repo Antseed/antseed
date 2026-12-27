@@ -662,11 +662,12 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
     contracts: Object.freeze({ ...(manifest.chain?.contracts ?? chainContracts(chain)) }),
     /**
      * Runs this worktree's `antseed` CLI once: `antseed --data-dir <buyer dir> --config <buyer config> ...args`, in the
-     * testbench's isolated environment. Options: { dataDir, configPath, home, env, timeoutMs = 60000, input, clock }.
+     * testbench's isolated environment. Options: { dataDir, configPath, home, env, timeoutMs = 60000, input, clock, secret }.
      * `clock: 'chain'` runs the command with its clock shifted to the chain's time, for commands that compare chain
      * timestamps with Date.now() after a tb.warp (e.g. `buyer channels withdraw` after the close grace).
      * Returns { code, signal, stdout, stderr, json, durationMs, timedOut } (`json` is stdout parsed, else null) and
-     * records a `cli` event with the first 2000 characters of each stream. Never throws for a failing command.
+     * records a `cli` event with the first 2000 characters of each stream; `secret: true` leaves stdout out of it, for a
+     * command that prints a secret (reports are shared). Never throws for a failing command.
      */
     cli: (args, options) => runner.cli(args, options),
     /** tb.cli on a seller's data dir and config.json. */

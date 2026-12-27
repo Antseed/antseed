@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -35,6 +36,7 @@ import {
   type NodeRequestOptions,
   type SellerSuccessSample,
   type ServiceApiProtocol,
+  FlaggedPeers,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
@@ -3064,6 +3066,38 @@ test('model-only request applies a cached-input pricing reputation penalty', asy
   assert.equal(selectedPeerId, priced.peerId)
 })
 
+test('model-only routing never picks a seller this buyer flagged', async () => {
+  const pricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'flag-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
+  const protocols: PeerInfo['providerServiceApiProtocols'] = { openai: { services: { 'flag-model': ['openai-chat-completions'] } } }
+  const cheat = makePeer('a', ['openai'])
+  cheat.providerPricing = { openai: { defaults: { inputUsdPerMillion: 0.01, outputUsdPerMillion: 0.01 }, services: { 'flag-model': { inputUsdPerMillion: 0.01, outputUsdPerMillion: 0.01 } } } }
+  cheat.providerServiceApiProtocols = protocols
+  const honest = makePeer('b', ['openai'])
+  honest.providerPricing = pricing
+  honest.providerServiceApiProtocols = protocols
+  const proxy = makeBuyerProxyWithPeers([cheat, honest], [cheat, honest], permissiveRouter())
+  const dir = mkdtempSync(join(tmpdir(), 'flagged-sellers-'))
+  try {
+    ;(proxy as any)._flaggedSellers = new FlaggedPeers(join(dir, 'flagged-sellers.json'))
+    ;(proxy as any)._flaggedSellers.flag(cheat.peerId, 'reported usage it could not have served')
+    let selectedPeerId = ''
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      selectedPeerId = peer.peerId
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+    }
+
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'flag-model', messages: [] } }))
+    assert.equal(res.statusCode, 200)
+    assert.equal(selectedPeerId, honest.peerId)
+    const preview = await (proxy as any)._routePreview('flag-model', null)
+    const excluded = preview.find((candidate: { peerId: string }) => candidate.peerId === cheat.peerId)
+    assert.equal(excluded?.eligible, false)
+    assert.ok(excluded?.reasons.includes('flagged: reported usage it could not have served'), JSON.stringify(excluded?.reasons))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('model-only routing cuts a live DIFF service to 10% and excludes it under the trust minimum', async () => {
   const pricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'diff-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
   const protocols: PeerInfo['providerServiceApiProtocols'] = { openai: { services: { 'diff-model': ['openai-chat-completions'] } } }
@@ -5012,6 +5046,45 @@ test('a Responses request to a chat seller returns reasoning only to the model t
 
   assert.deepEqual(reasoningOf(await bodySentToPeer(peer, 'model-a', REASONING_TURN)), ['Check the disk first.'])
   assert.deepEqual(reasoningOf(await bodySentToPeer(peer, 'model-b', REASONING_TURN)), [])
+})
+
+test('a translated request asks for structured output only when the routed service announces it', async () => {
+  const schema = { type: 'object', properties: {}, required: [], additionalProperties: false }
+  const answer = { name: 'answer', schema, strict: true }
+  const run = { name: 'run', parameters: schema, strict: true }
+  const responsesRequest = JSON.stringify({ model: 'model-a', input: 'Answer in JSON.', text: { format: { type: 'json_schema', ...answer } }, tools: [{ type: 'function', ...run }] })
+  const chatRequest = JSON.stringify({
+    model: 'model-a', messages: [{ role: 'user', content: 'Answer in JSON.' }],
+    response_format: { type: 'json_schema', json_schema: answer }, tools: [{ type: 'function', function: run }],
+  })
+  const failing: Partial<PeerInfo> = { providerServiceHealth: { openai: { services: { 'model-a': { status: 'failing', checkedAt: Date.now(), reason: 'upstream_error' } } } } }
+
+  // The last one: another service of the same seller says nothing about this one.
+  const unannounced: Array<Record<string, { structuredOutput?: boolean }>> = [{ 'model-a': { structuredOutput: false } }, { 'model-a': {} }, {}, { 'model-b': { structuredOutput: true } }]
+
+  for (const [protocol, path, request] of [
+    ['openai-chat-completions', '/v1/responses', responsesRequest],
+    ['openai-responses', '/v1/chat/completions', chatRequest],
+    ['anthropic-messages', '/v1/responses', responsesRequest],
+  ] as const) {
+    /** Whether the seller gets the output format and the strict tool. */
+    const asks = async (services: Record<string, { structuredOutput?: boolean }>, health: Partial<PeerInfo> = {}) => {
+      const body = JSON.parse(await bytesSentToPeer({
+        ...makePeer('a', ['openai']), ...health,
+        providerServiceApiProtocols: { openai: { services: { 'model-a': [protocol], 'model-b': [protocol] } } },
+        providerServiceCapabilities: { openai: { services } },
+      }, request, path))
+      assert.equal(body.tools.length, 1)
+      return [Boolean(body.response_format ?? body.text?.format ?? body.output_config?.format), (body.tools[0].function ?? body.tools[0]).strict === true]
+    }
+
+    assert.deepEqual(await asks({ 'model-a': { structuredOutput: true } }), [true, true], protocol)
+    // A pinned service that is failing its health check still announces it.
+    assert.deepEqual(await asks({ 'model-a': { structuredOutput: true } }, failing), [true, true], protocol)
+    for (const services of unannounced) {
+      assert.deepEqual(await asks(services), [false, false], `${protocol} ${JSON.stringify(services)}`)
+    }
+  }
 })
 
 test('a chat model\'s reasoning reaches a Responses client only when it asks for reasoning state', async () => {
