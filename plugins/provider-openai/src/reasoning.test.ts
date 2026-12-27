@@ -434,3 +434,38 @@ describe('reasoning efforts from the upstream model listing', () => {
     expect(modelEntryReasoning({ id: 'x', model_spec: { capabilities } })).toBeNull();
   });
 });
+
+it('serves chats and image edits on the slot taken for them, and has no slots without lanes', async () => {
+  const create = async () => new VeniceImageEditProvider(await plugin.createProvider({
+    OPENAI_API_KEY: 'sk-test-key', OPENAI_BASE_URL: 'https://upstream.example', ANTSEED_ALLOWED_SERVICES: 'edit-svc', ANTSEED_MAX_CONCURRENCY: '1',
+  }), { 'edit-svc': 'venice-edit' });
+  const plain = await create();
+  expect([plain.acquireSlot, plain.refusesNewBuyer, plain.stop]).toEqual([undefined, undefined, undefined]);
+  vi.stubEnv('ANTSEED_SELLER_LANES', 'on');
+  try {
+    const fetchMock = mockFetch(() => json({ ok: true }));
+    const provider = await create();
+    const form = new FormData();
+    form.append('model', 'edit-svc');
+    form.append('prompt', 'add sunglasses');
+    form.append('image', new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }), 'in.png');
+    const edit = new Response(form);
+    const requests = [
+      { path: '/v1/chat/completions', type: 'application/json', body: new TextEncoder().encode(JSON.stringify({ model: 'edit-svc', messages: [] })) },
+      { path: '/v1/images/edits', type: edit.headers.get('content-type')!, body: new Uint8Array(await edit.arrayBuffer()) },
+    ];
+    for (const { path, type, body } of requests) {
+      const request = { requestId: path, method: 'POST', path, headers: { 'content-type': type, 'x-antseed-buyer-peer-id': 'a', 'x-antseed-service': 'edit-svc' }, body };
+      const answer = await provider.acquireSlot!(request);
+      if (!('slot' in answer)) throw new Error('no slot');
+      answer.slot.bind(request);
+      await provider.handleRequest(request);
+      answer.slot.release();
+    }
+    // The only slot was taken each time: a rewrite that lost it would never reach the upstream.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(provider.getCapacity().current).toBe(0);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
