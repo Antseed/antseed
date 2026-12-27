@@ -120,4 +120,30 @@ curl https://gateway.example.com/v1/images/generations \
 
 `antseed gateway peers` lists the providers the running buyer knows, with trust, TEE, prices and this gateway's own 24-hour stats. `antseed gateway peers --model deepseek-v4-flash` narrows it to one model. See [Commands](/docs/commands).
 
+### Try one provider for free
+
+A pin applies to one request. To keep a conversation with the same provider, send the pinned model id on **every** turn. An agent can relay the replies while continuing to run on its own model.
+
+1. On the computer running your gateway, list the providers the buyer has discovered for your model. Replace `<model>` with the model id.
+
+   ```bash
+   antseed gateway peers --model "<model>" --json
+   ```
+
+   This list can include providers missing from the gateway's `GET /v1/models` results. If the buyer just started, give it time to discover providers and check again.
+
+   Check the provider's `peerId` against the id you expect. Display names can be ambiguous. In `services`, check the model id and prices. Only a successful request tells you the provider can serve that model with your key.
+
+2. Use a key with a **$0** [spend limit](/docs/gateway/budgets). If you manage your own gateway and need a separate key for this test, create one that expires in a day. Keep the secret out of chat.
+
+   ```bash
+   antseed gateway key create --label "Free chat" --total-limit 0 --expires-in-days 1
+   ```
+
+   A zero limit restricts the key to free offers. An empty limit leaves that cap unset. Each key has its own [routing policy](/docs/gateway/routing). A new key still follows the policies above it, but does not inherit restrictions set on another key. If your access is managed, use a free-only key from your administrator.
+
+3. [Send a short question](/docs/gateway/api) to the gateway with that key and `<peerId>@<model>`. Check for a successful response with a nonempty answer. Compare `x-antseed-peer-id` and `x-antseed-service` with the provider and model you chose. Check `x-antseed-estimated-cost-usd` for the cost estimate.
+
+If the provider is unavailable, the offer is no longer free or the gateway refuses the request, stop. Keep the same provider and limits. When you finish, revoke the temporary key with `antseed gateway key revoke <keyId>`.
+
 Next: [Chat](/docs/gateway/chat), or [call the API](/docs/gateway/api) from your own code.
