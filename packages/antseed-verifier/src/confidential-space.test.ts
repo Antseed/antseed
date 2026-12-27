@@ -109,23 +109,20 @@ describe('checkConfidentialSpaceClaims', () => {
 
   it('reads a gzipped config override and applies the same rules to it', () => {
     const gz = (text: string) => gzipSync(Buffer.from(text)).toString('base64')
-    const gzipped = (text: string) => {
-      const c = claims({}, { [CS_SELLER_CONFIG_GZ_ENV]: gz(text) })
+    /** Claims with only the gzipped config override, set to `value` as is. */
+    const gzClaims = (value: string) => {
+      const c = claims({}, { [CS_SELLER_CONFIG_GZ_ENV]: value })
       delete c.submods.container.env_override[CS_SELLER_CONFIG_ENV]
       return c
     }
-    expect(check(gzipped(JSON.stringify(CONFIG)))).toEqual(check(claims()))
+    expect(check(gzClaims(gz(JSON.stringify(CONFIG))))).toEqual(check(claims()))
     const http = { seller: { providers: { o: { plugin: 'openai', baseUrl: 'http://upstream.example', apiKeyEnv: 'VENICE_API_KEY', services: {} } } } }
-    expect(check(gzipped(JSON.stringify(http)))).toMatchObject({ error: expect.stringMatching(/https URL/) })
+    expect(check(gzClaims(gz(JSON.stringify(http))))).toMatchObject({ error: expect.stringMatching(/https URL/) })
     expect(check(claims({}, { [CS_SELLER_CONFIG_GZ_ENV]: gz(JSON.stringify(CONFIG)) }))).toMatchObject({ error: expect.stringMatching(/not both/) })
-    expect(check(gzipped('not json'))).toMatchObject({ error: 'seller config is not JSON' })
-    expect(check(gzipped(''))).toMatchObject({ error: 'seller config is not JSON' })
-    const notGzip = claims({}, { [CS_SELLER_CONFIG_GZ_ENV]: Buffer.from(JSON.stringify(CONFIG)).toString('base64') })
-    delete notGzip.submods.container.env_override[CS_SELLER_CONFIG_ENV]
-    expect(check(notGzip)).toMatchObject({ error: `${CS_SELLER_CONFIG_GZ_ENV} is not gzipped JSON` })
-    const notBase64 = claims({}, { [CS_SELLER_CONFIG_GZ_ENV]: 'not base64!' })
-    delete notBase64.submods.container.env_override[CS_SELLER_CONFIG_ENV]
-    expect(check(notBase64)).toMatchObject({ error: `${CS_SELLER_CONFIG_GZ_ENV} must be base64` })
+    expect(check(gzClaims(gz('not json')))).toMatchObject({ error: 'seller config is not JSON' })
+    expect(check(gzClaims(gz('')))).toMatchObject({ error: 'seller config is not JSON' })
+    expect(check(gzClaims(Buffer.from(JSON.stringify(CONFIG)).toString('base64')))).toMatchObject({ error: `${CS_SELLER_CONFIG_GZ_ENV} is not gzipped JSON` })
+    expect(check(gzClaims('not base64!'))).toMatchObject({ error: `${CS_SELLER_CONFIG_GZ_ENV} must be base64` })
   })
 
   it('refuses a gzipped config that expands past the limit', () => {
