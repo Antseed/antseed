@@ -7,6 +7,7 @@
 - `src/provider.ts` — the wrapper; picks an agent per request (exact service or model, then `'*'`).
 - `src/loader.ts` — `loadAntAgent(dir)` reads `agent.json`, persona, knowledge and manifest tools.
 - `src/system-prompt.ts`, `src/tools.ts`, `src/agent-loop.ts`, `src/sse-parser.ts` — prompt injection, tool handling, the buffered and streaming loops, SSE reassembly.
+- `src/buyer-request.ts`, `src/responses-events.ts` — OpenAI Responses only: give the buyer back their own request fields in echoed objects, and write a whole answer as stream events.
 - A new built-in tool is an `AntAgentTool` in `tools.ts`, added in `resolveTools` (`provider.ts`). Name it without the prefix; `antseed_` is added on injection and stripped on execution.
 
 | Rule | Enforced by |
@@ -30,7 +31,7 @@
 
 - Discovery fields were dropped twice (`serviceCapabilities`, `serviceUnitBillingModels`), so agent sellers announced no capabilities or unit billing. Forward every new `Provider` field.
 - After `maxIterations` the streaming loop makes one more call with the `antseed_*` tools still in the body and forwards every chunk unfiltered.
-- If `handleRequestStream` throws, the stream falls back to `inner.handleRequest` and sends the JSON body as one chunk, possibly after SSE went out.
+- If `handleRequestStream` throws, the stream falls back to `inner.handleRequest` and sends the JSON body as one chunk, possibly after SSE went out. Only Responses answers are then written as events (`src/responses-events.ts`).
 - Stream suppression is substring matching on chunk text; a tool name split across chunks leaks.
 - In OpenAI format the system `content` is assumed to be a string; a content-parts array becomes `[object Object]`.
 - Manifest tools run seller-supplied code in the seller process via `import()`.

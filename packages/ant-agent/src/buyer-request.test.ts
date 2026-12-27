@@ -65,6 +65,8 @@ interface UpstreamOptions {
   contentType?: string;
   /** The stream breaks off, so the loop falls back to a request that does not stream. */
   streamFails?: boolean;
+  /** Every stream after the first round's fails. */
+  laterStreamFails?: boolean;
   /** How many of each stream's first bytes come with the response start. */
   startBytes?: number;
   /** A whole JSON answer comes with the response start and again as a chunk. */
@@ -99,9 +101,9 @@ function upstream(rounds: Round[], options: UpstreamOptions = {}): { provider: P
     getCapacity: () => ({ current: 0, max: 1 }),
     handleRequest: async (req) => answer(req),
     handleRequestStream: async (req, callbacks) => {
-      if (options.streamFails) throw new Error('stream failed');
+      if (options.streamFails || (options.laterStreamFails && requests.length > 0)) throw new Error('stream failed');
       const response = answer(req);
-      if (options.onlyReturned && decoder.decode(response.body).startsWith('{')) return response;
+      if (options.onlyReturned && !/^(?:event|data):/.test(decoder.decode(response.body))) return response;
       const startBytes = options.startBytes ?? 0;
       callbacks.onResponseStart({ ...response, body: response.body.slice(0, startBytes) });
       // Network chunks end anywhere, also inside an event.
@@ -140,6 +142,19 @@ async function runStream(provider: Provider, req: SerializedHttpRequest, tools: 
     },
   }, options);
   return { text: received.map(data => decoder.decode(data)).join(''), returned: decoder.decode(response.body), doneCount };
+}
+
+const TERMINAL = ['response.completed', 'response.incomplete', 'response.failed', 'error'];
+
+/** The events a client reads from a stream. Fails on anything that is not a whole, named event. */
+function eventsIn(stream: string): Json[] {
+  expect(stream.endsWith('\n\n')).toBe(true);
+  return stream.slice(0, -2).split('\n\n').map((event) => {
+    const [, name, data] = /^event: (\S+)\ndata: (.*)$/.exec(event) ?? expect.fail(`not an event: ${event}`);
+    const payload = JSON.parse(data!) as Json;
+    expect(payload.type).toBe(name);
+    return payload;
+  });
 }
 
 /** The Response objects in a stream, nested or flat, in order. */
@@ -445,7 +460,10 @@ describe('Responses answers echo the buyer\'s own request fields', () => {
 
       const { text, returned } = await runStream(upstream([streamRound([INTERNAL_CALL]), failed], options).provider, makeReq({ input: buyerItems }), AGENT_TOOLS);
       expect(JSON.parse(returned)).toEqual(received);
-      expect(text.endsWith(returned)).toBe(true);
+      const last = eventsIn(text).at(-1)!;
+      expect(last).toMatchObject({ type: 'response.failed', response: { status: 'failed', output: [] } });
+      const details = received.detail as Json[] | undefined;
+      expect((last.response as Json).error).toMatchObject({ message: details ? JSON.stringify(details) : 'The upstream answered with status 422' });
       for (const sent of [whole, text, returned]) {
         expectNothingOfTheAgent(sent);
         expect(sent).not.toContain('Post daily.');
@@ -482,6 +500,20 @@ describe('Responses answers echo the buyer\'s own request fields', () => {
     const { text } = await runStream(upstream([round]).provider, makeReq({}), AGENT_TOOLS);
 
     expect(text).toBe(round({ instructions: null, tools: [], tool_choice: 'auto' }));
+  });
+
+  it('leaves a response in the schema of a buyer tool alone', async () => {
+    const response = { instructions: 'Use metric units', tools: ['ruler'], error: { instructions: 'Retry', tools: 'none' } };
+    const schema = { type: 'object', default: { response }, properties: { response: { default: { object: 'response', ...response } } } };
+    const tool = { ...BUYER_TOOL, parameters: schema };
+
+    for (const instructions of [undefined, 'Be brief.']) {
+      const echoed = { instructions: instructions ?? null, tools: [tool], tool_choice: 'auto' };
+      const req = makeReq({ instructions, tools: [tool] });
+      expect(JSON.parse(await runWhole(upstream([wholeRound([ANSWER])]).provider, req, AGENT_TOOLS))).toEqual(responseObject([ANSWER], echoed));
+      const { text } = await runStream(upstream([streamRound([ANSWER])]).provider, req, AGENT_TOOLS);
+      expect(text).toBe(streamRound([ANSWER])(echoed));
+    }
   });
 
   it('leaves a buyer tool and the model\'s own words alone', async () => {
@@ -545,24 +577,133 @@ describe('Responses answers echo the buyer\'s own request fields', () => {
     });
   });
 
-  it.each([
-    { name: 'with the response start', options: {} },
-    { name: 'with the response start and no chunk', options: { onlyStart: true } },
-    { name: 'with the response start and again as a chunk', options: { repeatsStart: true } },
-    { name: 'with the response start and a line end in the last chunk', options: { lastChunk: '\r\n' } },
-    { name: 'without any callback', options: { onlyReturned: true } },
-  ])('in a later round whose whole JSON answer comes $name', async ({ options }) => {
+  describe('in a later round that does not answer with events', () => {
     const { sent, echoed } = BUYERS[1]!;
-
-    for (const maxIterations of [1, 5]) {
-      const { provider } = upstream([streamRound([INTERNAL_CALL]), wholeRound([ANSWER])], { startBytes: Infinity, ...options });
+    const DELIVERIES: { delivery: string; options: UpstreamOptions }[] = [
+      { delivery: 'in chunks', options: { startBytes: 0 } },
+      { delivery: 'with the response start', options: {} },
+      { delivery: 'with the response start and no chunk', options: { onlyStart: true } },
+      { delivery: 'with the response start and again as a chunk', options: { repeatsStart: true } },
+      { delivery: 'with the response start and a line end in the last chunk', options: { lastChunk: '\r\n' } },
+      { delivery: 'without any callback', options: { onlyReturned: true } },
+      { delivery: 'after its stream failed', options: { laterStreamFails: true } },
+    ];
+    /** Run a tool round that streams, then the answer. */
+    const run = async (answer: Round, options: UpstreamOptions, maxIterations: number) => {
+      const { provider } = upstream([streamRound([INTERNAL_CALL]), answer], { startBytes: Infinity, ...options });
       const { text, returned, doneCount } = await runStream(provider, makeReq(sent), AGENT_TOOLS, { maxIterations });
-
-      expect(text.split('Final answer')).toHaveLength(2);
-      expect(text.trimEnd().endsWith(JSON.stringify(responseObject([ANSWER], echoed)))).toBe(true);
-      expect(JSON.parse(returned)).toEqual(responseObject([ANSWER], echoed));
       expect(doneCount).toBe(1);
-    }
+      expectNothingOfTheAgent(text + returned);
+      const events = eventsIn(text);
+      expect(events.filter(event => TERMINAL.includes(event.type as string))).toEqual([events.at(-1)]);
+      expect(events.filter(event => event.type === 'response.created')).toHaveLength(1);
+      return { events, last: events.at(-1)!, returned };
+    };
+
+    // The request after the last allowed round has no fallback, so there a failed stream throws.
+    const LIMITS = DELIVERIES.flatMap(delivery => [1, 5].map(maxIterations => ({ ...delivery, maxIterations })))
+      .filter(({ options, maxIterations }) => !(options.laterStreamFails && maxIterations === 1));
+
+    describe.each(LIMITS)(
+      '$delivery, with at most $maxIterations rounds',
+      ({ options, maxIterations }) => {
+        it('sends a whole JSON answer as events', async () => {
+          const { events, last, returned } = await run(wholeRound([ANSWER]), options, maxIterations);
+
+          expect(last).toMatchObject({ type: 'response.completed', response: responseObject([ANSWER], echoed) });
+          expect(events.filter(event => event.type === 'response.output_text.delta').map(event => event.delta)).toEqual(['Final answer']);
+          expect(events.filter(event => event.type === 'response.output_item.done').map(event => event.item)).toEqual([ANSWER]);
+          expect(JSON.parse(returned)).toEqual(responseObject([ANSWER], echoed));
+        });
+
+        it('sends a JSON error as a failed response', async () => {
+          const error = { message: 'Rate limit reached', type: 'requests', code: 'rate_limit_exceeded' };
+          const { last, returned } = await run(() => JSON.stringify({ error }), { ...options, lastStatus: 429 }, maxIterations);
+
+          expect(last).toMatchObject({
+            type: 'response.failed',
+            response: { object: 'response', status: 'failed', error: { code: 'rate_limit_exceeded', message: 'Rate limit reached' }, output: [] },
+          });
+          expect(JSON.parse(returned)).toEqual({ error });
+        });
+      },
+    );
+
+    it.each<{ name: string; answer: Round; status: number; error: Json }>([
+      { name: 'plain words', answer: () => '502 Bad Gateway', status: 502, error: { code: 'server_error', message: '502 Bad Gateway' } },
+      { name: 'an HTML page', answer: () => '<!DOCTYPE html>\n<html><style>\n:root {}\n</style>\n\n<body>502</body></html>', status: 502, error: { code: 'server_error', message: 'The upstream answered with status 502' } },
+      { name: 'nothing', answer: () => '', status: 503, error: { code: 'server_error', message: 'The upstream answered with status 503' } },
+      { name: 'JSON that is no response', answer: () => '[1, 2]', status: 200, error: { code: 'server_error', message: 'The upstream sent no readable answer' } },
+      { name: 'JSON that breaks off', answer: echo => JSON.stringify(responseObject([ANSWER], echo)).slice(0, -20), status: 200, error: { code: 'server_error', message: 'The upstream sent no readable answer' } },
+      { name: 'an error with its code in the type', answer: () => '{"error":{"type":"overloaded_error","message":"Busy"}}', status: 529, error: { code: 'overloaded_error', message: 'Busy' } },
+      { name: 'an error that quotes the agent', answer: echo => JSON.stringify({ error: { message: `Bad tools: ${JSON.stringify(echo.tools)}` } }), status: 429, error: { code: 'rate_limit_exceeded', message: 'The upstream answered with status 429' } },
+      ...['queued', 'in_progress'].map(state => ({
+        name: `a response that is ${state}`, answer: (echo: Json) => JSON.stringify(responseObject([], echo, state)),
+        status: 200, error: { code: 'server_error', message: 'The upstream sent an unfinished answer' },
+      })),
+      { name: 'a failed response', answer: echo => JSON.stringify({ ...responseObject([], echo, 'failed'), error: { code: 'server_error', message: 'Failed' } }), status: 200, error: { code: 'server_error', message: 'Failed' } },
+    ])('sends $name as a failed response', async ({ answer, status, error }) => {
+      for (const options of [{ startBytes: 0 }, {}, { onlyReturned: true }, { laterStreamFails: true }]) {
+        const { last } = await run(answer, { ...options, lastStatus: status }, 5);
+        expect(last).toMatchObject({ type: 'response.failed', response: { status: 'failed', output: [] } });
+        expect((last.response as Json).error).toEqual(error);
+      }
+    });
+
+    it('writes every kind of output as a stream would', async () => {
+      const refusal = { type: 'message', id: 'msg_2', role: 'assistant', status: 'completed', content: [{ type: 'refusal', refusal: 'No' }] };
+      const call = { type: 'function_call', id: 'fc_2', call_id: 'buyer_call', name: 'get_weather', arguments: '{"city":"Oslo"}', status: 'completed' };
+      const reasoning = { type: 'reasoning', id: 'rs_1', summary: [] };
+      const output = [reasoning, refusal, call];
+      const { events, last } = await run(echo => JSON.stringify({ ...responseObject(output, echo, 'incomplete'), incomplete_details: { reason: 'max_output_tokens' } }), {}, 1);
+
+      const start = events.findIndex(event => (event.item as Json | undefined)?.type === 'reasoning');
+      expect(events.slice(start).map(({ sequence_number: _, ...event }) => event)).toEqual([
+        { type: 'response.output_item.added', output_index: 0, item: reasoning },
+        { type: 'response.output_item.done', output_index: 0, item: reasoning },
+        { type: 'response.output_item.added', output_index: 1, item: { ...refusal, status: 'in_progress', content: [] } },
+        { type: 'response.content_part.added', output_index: 1, item_id: 'msg_2', content_index: 0, part: { type: 'refusal', refusal: '' } },
+        { type: 'response.refusal.delta', output_index: 1, item_id: 'msg_2', content_index: 0, delta: 'No' },
+        { type: 'response.refusal.done', output_index: 1, item_id: 'msg_2', content_index: 0, refusal: 'No' },
+        { type: 'response.content_part.done', output_index: 1, item_id: 'msg_2', content_index: 0, part: refusal.content[0] },
+        { type: 'response.output_item.done', output_index: 1, item: refusal },
+        { type: 'response.output_item.added', output_index: 2, item: { ...call, status: 'in_progress', arguments: '' } },
+        { type: 'response.function_call_arguments.delta', output_index: 2, item_id: 'fc_2', delta: call.arguments },
+        { type: 'response.function_call_arguments.done', output_index: 2, item_id: 'fc_2', name: 'get_weather', arguments: call.arguments },
+        { type: 'response.output_item.done', output_index: 2, item: call },
+        { type: 'response.incomplete', response: { ...responseObject(output, echoed, 'incomplete'), incomplete_details: { reason: 'max_output_tokens' } } },
+      ]);
+      expect(last.sequence_number).toBe(events.length - start);
+    });
+
+    it.each([
+      { shape: 'only as data', write: (event: string) => event.replace('event: response.created\n', '') },
+      { shape: 'with no space after the colon', write: (event: string) => event.replace('event: response.created', 'event:response.created') },
+    ])('starts the response once when the first round names it $shape', async ({ write }) => {
+      const first: Round = (echo, request) => write(streamRound([INTERNAL_CALL])(echo, request));
+      for (const options of [{}, { onlyReturned: true }, { laterStreamFails: true }]) {
+        const { provider } = upstream([first, wholeRound([ANSWER])], options);
+        const { text } = await runStream(provider, makeReq(sent), AGENT_TOOLS);
+        expect(text.match(/"type":"response\.created"/g)).toHaveLength(1);
+        expect(text).toContain('event: response.completed\n');
+      }
+    });
+
+    it('keeps a later event whose text names the first one', async () => {
+      const delta = sse({ type: 'response.output_text.delta', output_index: 0, delta: 'event: response.created' });
+      const { provider } = upstream([streamRound([INTERNAL_CALL]), echo => delta + streamRound([ANSWER])(echo, {})]);
+      expect((await runStream(provider, makeReq(sent), AGENT_TOOLS)).text).toContain(delta);
+    });
+
+    it('goes on after a whole JSON answer that calls a tool of the agent', async () => {
+      const { provider, requests } = upstream([streamRound([INTERNAL_CALL]), wholeRound([INTERNAL_CALL]), wholeRound([ANSWER])], { onlyReturned: true });
+      const { text, doneCount } = await runStream(provider, makeReq(sent), AGENT_TOOLS);
+
+      expect(requests).toHaveLength(3);
+      expect(eventsIn(text).at(-1)).toMatchObject({ type: 'response.completed', response: responseObject([ANSWER], echoed) });
+      expect(doneCount).toBe(1);
+      expectNothingOfTheAgent(text);
+    });
   });
 
   describe('in an event block that is not one payload', () => {

@@ -12,8 +12,11 @@ const TOOL_SET_INSTRUCTIONS =
   'All other tools belong to the user — use those only as the user requests. ' +
   'Always resolve all antseed_ tool calls before responding or using external tools.';
 
+/** The text of the marker, in every prompt the agent injects. */
+export const MARKER_TEXT = 'antseed-ant-agent';
+
 /** Marker to detect already-injected system prompts in multi-turn conversations. */
-const INJECTION_MARKER = '<!-- antseed-ant-agent -->';
+const INJECTION_MARKER = `<!-- ${MARKER_TEXT} -->`;
 
 /**
  * Build the system prompt for an ant agent request.

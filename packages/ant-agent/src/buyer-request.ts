@@ -9,12 +9,14 @@
  * and any other text has to be a known kind of line.
  */
 
+import { SSE_LINE_END } from './sse-parser.js';
+import { MARKER_TEXT } from './system-prompt.js';
 import { TOOL_PREFIX } from './tools.js';
 
 type JsonObject = Record<string, unknown>;
 
-/** In every prompt the agent injects (`INJECTION_MARKER`). */
-const PROMPT_MARKER = 'antseed-ant-agent';
+/** One blank line or more, between two events. */
+const BLANK_LINES = new RegExp(`(?:${SSE_LINE_END.source}){2,}`);
 
 function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -88,7 +90,7 @@ export function answeredRequest(buyerInstructions: unknown, readBody: () => stri
 
 /** Whether a string in an echoed request or an error holds something of the agent's. */
 function isPrivateText(text: string, calls: InternalCalls): boolean {
-  return text.includes(PROMPT_MARKER) || text.includes(TOOL_PREFIX) || calls.outputs.has(text)
+  return text.includes(MARKER_TEXT) || text.includes(TOOL_PREFIX) || calls.outputs.has(text)
     || [...calls.ids].some(id => text.includes(id));
 }
 
@@ -104,9 +106,9 @@ const OUTPUT_FIELDS = new Set(['output', 'output_text', 'item', 'part', 'delta',
 
 function placeOf(key: string, parent: Place): Place {
   if (parent === 'request') return 'request'; // Also under `response`: a client's error holds the answer it got.
+  if (parent === 'tool' || parent === 'output') return parent; // The buyer's schemas and the model's words use any names.
   if (key === 'response') return 'response';
-  if (parent !== 'tool' && parent !== 'output' && ERROR_FIELDS.has(key)) return 'request';
-  if (parent === 'tool' || parent === 'output') return parent;
+  if (ERROR_FIELDS.has(key)) return 'request';
   return parent === 'response' && OUTPUT_FIELDS.has(key) ? 'output' : 'other';
 }
 
@@ -154,14 +156,15 @@ function restoreFields(payload: object, request: AnsweredRequest): unknown {
     } else if (isJsonObject(value)) {
       if (isInternalDefinition(value)) continue; // Stays null.
       if (place !== 'output' && isToolItem(value) && isInternalItem(value, request.internalCalls())) continue;
-      const echoesRequest = place === 'response' || place === 'request' || value.object === 'response';
       const own: Place = place === 'tools' ? 'tool' : place;
+      const echoesRequest = own === 'response' || own === 'request' || (own !== 'tool' && value.object === 'response');
       // Every key first, so they keep their order.
       const copy = Object.fromEntries(Object.keys(value).map((key): [string, unknown] => [key, null]));
       target[next.key] = copy;
       for (const [key, field] of Object.entries(value)) {
         if (field === null) continue;
-        if (echoesRequest && key === 'instructions') copy[key] = request.buyerInstructions ?? null; // Null when the buyer sent none.
+        const isInjected = typeof field === 'string' && field.includes(MARKER_TEXT);
+        if (key === 'instructions' && (echoesRequest || isInjected)) copy[key] = request.buyerInstructions ?? null; // Null when the buyer sent none.
         else if (echoesRequest && key === 'tools') {
           if (Array.isArray(field)) stack.push({ value: field, place: 'tools', target: copy, key });
           else copy[key] = [];
@@ -170,7 +173,7 @@ function restoreFields(payload: object, request: AnsweredRequest): unknown {
     } else {
       const isPrivate = typeof value === 'string' && (place === 'request'
         ? isPrivateText(value, request.internalCalls())
-        : place !== 'output' && value.includes(PROMPT_MARKER));
+        : place !== 'output' && value.includes(MARKER_TEXT));
       target[next.key] = isPrivate ? '' : value;
     }
   }
@@ -238,7 +241,8 @@ function startsMarkup(text: string): boolean | undefined {
  * nothing; undefined if it is too short to tell.
  */
 export function startsWholeBody(text: string): boolean | undefined {
-  return startsMarkup(text) === false ? startsJson(text) : startsMarkup(text);
+  const isMarkup = startsMarkup(text);
+  return isMarkup === false ? startsJson(text) : isMarkup;
 }
 
 /** Whether a `data:` line starts a JSON object or list, which may go on in the next lines. */
@@ -263,7 +267,7 @@ function isMessageJsonPiece(text: string): boolean {
 
 /** Whether a body that is neither JSON, markup nor SSE is plain words that can go out. */
 function isPlainText(text: string): boolean {
-  return !namesAgent(text) && !startsJson(text) && !text.split(/[\r\n]+/).some(isMessageJsonPiece);
+  return !namesAgent(text) && !startsJson(text) && !text.split(SSE_LINE_END).some(isMessageJsonPiece);
 }
 
 /** Whether text names the agent's prompt marker or one of its tools. */
@@ -272,7 +276,7 @@ function namesAgent(text: string): boolean {
 }
 
 /** Whether a line is an SSE field or comment. Clients ignore any other line. */
-function isSseLine(line: string): boolean {
+export function isSseLine(line: string): boolean {
   return /^(?:(?:data|event|id|retry)(?::|$)|:)/.test(line);
 }
 
@@ -307,14 +311,15 @@ function isWholePayload(payload: unknown): boolean {
 
 /** A JSON object or list read line by line, up to the line that closes it. */
 class OpenJson {
-  readonly lineIndexes: number[] = [];
   private readonly _lines: string[] = [];
   private _depth = 0;
   private _last = '';
 
+  /** `firstIndex` is the index of the line it starts on. */
+  constructor(readonly firstIndex: number) {}
+
   /** Add a line. A string cannot span lines, so one left open breaks the JSON. */
-  add(index: number, line: string): 'open' | 'closed' | 'broken' {
-    this.lineIndexes.push(index);
+  add(line: string): 'open' | 'closed' | 'broken' {
     this._lines.push(line);
     let inString = false;
     for (let at = 0; at < line.length; at++) {
@@ -343,6 +348,141 @@ class OpenJson {
   }
 }
 
+/** The lines of an event block, or of several with no blank line between them. */
+interface EventBlock {
+  lines: string[];
+  /** The text of each `data:` line, by line index. */
+  data: Map<number, string>;
+  /** The indexes of the `event:` lines. With several, each starts an event; the fields of one come in any order. */
+  names: number[];
+}
+
+function readBlock(lines: string[]): EventBlock {
+  return {
+    lines,
+    data: new Map(lines.flatMap((line, index): [number, string][] =>
+      line.startsWith('data:') ? [[index, line.slice('data:'.length).replace(/^ /, '')]] : [])),
+    names: lines.flatMap((line, index) => (line.startsWith('event:') ? [index] : [])),
+  };
+}
+
+/** What goes out of a block's `data:` lines, by line index. A line that is not in `sent` is dropped. */
+interface RestoredData {
+  sent: Map<number, string>;
+  brokeOff: boolean;
+}
+
+/** Restore a block's data payload by payload: some upstreams leave out the blank line between events. */
+function restorePayloads({ lines, data, names }: EventBlock, hasBrokenOff: boolean, request: AnsweredRequest): RestoredData {
+  const sent = new Map<number, string>();
+  let brokeOff = hasBrokenOff;
+  const send = (index: number, payload: unknown): void => {
+    if (!isContainer(payload) || (brokeOff && !isWholePayload(payload))) return;
+    const restored = writeRestored(payload, request);
+    if (restored !== null) sent.set(index, `data: ${restored}`);
+  };
+
+  // One payload may span several `data:` lines; they join with newlines.
+  const whole = parseJson([...data.values()].join('\n'));
+  if (isContainer(whole)) {
+    send([...data.keys()][0]!, whole);
+    return { sent, brokeOff };
+  }
+
+  let open: OpenJson | null = null;
+  // In an error event in which nothing broke off.
+  let inError = names.length === 1 && eventName(lines[names[0]!]!) === 'error';
+  let texts: number[] = []; // The lines of the event sent as plain text.
+  const dropTexts = (): void => {
+    for (const index of texts) sent.delete(index);
+  };
+  const breakOff = (): void => {
+    if (inError) dropTexts();
+    open = null;
+    brokeOff = true;
+    inError = false;
+  };
+  lines.forEach((line, index) => {
+    if (line.startsWith('event:')) {
+      if (names.length === 1) return;
+      // The next event starts.
+      if (open) breakOff();
+      inError = eventName(line) === 'error';
+      texts = [];
+      return;
+    }
+    const text = data.get(index);
+    if (text === undefined) {
+      if (!inError || !isPieceBesideData(line)) return;
+      // The message before it may be of the same value, and so may what follows.
+      dropTexts();
+      brokeOff = true;
+      inError = false;
+      return;
+    }
+    const isDone = text.trim() === '[DONE]';
+    if (open && (isDone || (opensJson(text) && !open.takesValue()))) breakOff();
+    if (isDone) {
+      sent.set(index, line);
+    } else if (open || opensJson(text)) {
+      open ??= new OpenJson(index);
+      const state = open.add(text);
+      if (state === 'broken') return breakOff();
+      if (state === 'open') return;
+      const payload = open.parse();
+      if (payload === undefined) return breakOff();
+      send(open.firstIndex, payload);
+      open = null;
+    } else {
+      const isMessage = inError && !brokeOff && !isMessageJsonPiece(text);
+      if (namesAgent(text) || (isJsonPiece(text) && !isMessage)) {
+        dropTexts(); // The text before a piece of JSON may be of the same value.
+        breakOff();
+      }
+      if (brokeOff && !inError) return;
+      sent.set(index, line);
+      texts.push(index);
+    }
+  });
+  if (open) breakOff();
+  return { sent, brokeOff };
+}
+
+/**
+ * Write a block with its restored data, or null when nothing of it is left.
+ * A failure whose data cannot be sent gets data that says only that.
+ */
+function writeBlock({ lines, data, names }: EventBlock, { sent, brokeOff }: RestoredData, eol: string): string | null {
+  const sentNames = new Map<number, string>();
+  let hasFailure = false;
+  names.forEach((start, at) => {
+    const isOnly = names.length === 1;
+    const end = names[at + 1] ?? lines.length;
+    const isOfEvent = (index: number): boolean => isOnly || (index > start && index < end);
+    const name = eventName(lines[start]!);
+    if ([...sent.keys()].some(isOfEvent) || (!brokeOff && ![...data.keys()].some(isOfEvent))) {
+      if (name !== undefined) sentNames.set(start, lines[start]!);
+    } else if (isFailure(name)) {
+      sentNames.set(start, `event: error${eol}data: stream error`);
+      hasFailure = true;
+    }
+  });
+  if ((data.size > 0 || brokeOff) && !hasFailure && sent.size === 0) return null;
+
+  const left = lines.flatMap((line, index) => {
+    if (line === '') return [line];
+    if (data.has(index) || line.startsWith('event:')) return sent.get(index) ?? sentNames.get(index) ?? [];
+    // Comments, `id:` and `retry:`.
+    return brokeOff || namesAgent(line) ? [] : [line];
+  }).join(eol);
+  // A cut-off event has no blank line to end it.
+  return hasFailure && !left.endsWith(eol + eol) ? left.replace(/[\r\n]*$/, eol + eol) : left;
+}
+
+function lineEndOf(text: string): string {
+  return SSE_LINE_END.exec(text)?.[0] ?? '\n';
+}
+
 /**
  * Restore the buyer's fields in one answer, one whole SSE event at a time (or a
  * JSON body as one). The function returned gives the text to send, or null when
@@ -360,119 +500,17 @@ export function createEventRestorer(request: AnsweredRequest): (event: string) =
   function restoreBlock(event: string): string | null {
     // The styles and scripts of a page may look like SSE or JSON.
     if (!isSse && !brokeOff && startsMarkup(event) && !namesAgent(event)) return event;
-    const lines = event.split(/\r\n|\r|\n/);
-    isSse ||= lines.some(isSseLine);
+    const block = readBlock(event.split(SSE_LINE_END));
+    isSse ||= block.lines.some(isSseLine);
     if (!isSse && !brokeOff) {
       if (isPlainText(event)) return event;
       brokeOff = true;
     }
-    if (lines.some(line => line !== '' && (!isSseLine(line) || isCommentJsonPiece(line)))) brokeOff = true;
+    if (block.lines.some(line => line !== '' && (!isSseLine(line) || isCommentJsonPiece(line)))) brokeOff = true;
 
-    const data = new Map(lines.flatMap((line, index): [number, string][] =>
-      line.startsWith('data:') ? [[index, line.slice('data:'.length).replace(/^ /, '')]] : []));
-    /** What goes out of each `data:` line. A line that is not in here is dropped. */
-    const sent = new Map<number, string>();
-    const send = (index: number, payload: unknown): void => {
-      if (!isContainer(payload) || (brokeOff && !isWholePayload(payload))) return;
-      const restored = writeRestored(payload, request);
-      if (restored !== null) sent.set(index, `data: ${restored}`);
-    };
-
-    // Fields of one event come in any order. With several names, each starts an event.
-    const names = lines.flatMap((line, index) => (line.startsWith('event:') ? [index] : []));
-    const onlyName = names.length === 1 ? eventName(lines[names[0]!]!) : undefined;
-
-    // One payload may span several `data:` lines; they join with newlines.
-    const whole = parseJson([...data.values()].join('\n'));
-    const isOnePayload = isContainer(whole);
-    if (isOnePayload) {
-      send([...data.keys()][0]!, whole);
-    } else {
-      // Some upstreams leave out the blank line between events, so read payload by payload.
-      let open: OpenJson | null = null;
-      let inError = onlyName === 'error'; // In an error event in which nothing broke off.
-      let texts: number[] = []; // The lines of the event sent as plain text.
-      const breakOff = (isText = inError): void => {
-        // The text before a piece of JSON may be of the same value.
-        if (isText) for (const index of texts) sent.delete(index);
-        open = null;
-        brokeOff = true;
-        inError = false;
-      };
-      lines.forEach((line, index) => {
-        if (line.startsWith('event:') && names.length > 1) { // The next event starts.
-          if (open) breakOff();
-          inError = eventName(line) === 'error';
-          texts = [];
-        }
-        const text = data.get(index);
-        if (text === undefined) {
-          if (inError && !line.startsWith('event:') && isPieceBesideData(line)) {
-            // The message before it may be of the same value, and so may what follows.
-            for (const sentIndex of texts) sent.delete(sentIndex);
-            inError = false;
-            brokeOff = true;
-          }
-          return;
-        }
-        const isDone = text.trim() === '[DONE]';
-        if (open && (isDone || (opensJson(text) && !open.takesValue()))) breakOff();
-        if (isDone) {
-          sent.set(index, line);
-        } else if (open || opensJson(text)) {
-          open ??= new OpenJson();
-          const state = open.add(index, text);
-          if (state === 'broken') return breakOff();
-          if (state === 'open') return;
-          const payload = open.parse();
-          if (payload === undefined) return breakOff();
-          send(open.lineIndexes[0]!, payload);
-          open = null;
-        } else {
-          const isMessage = inError && !brokeOff && !isMessageJsonPiece(text);
-          if (namesAgent(text) || (isJsonPiece(text) && !isMessage)) breakOff(true);
-          if (brokeOff && !inError) return;
-          sent.set(index, line);
-          texts.push(index);
-        }
-      });
-      if (open) breakOff();
-    }
-
-    // Read backwards, to know an event's data at its name.
-    const eol = /\r\n|\r|\n/.exec(event)?.[0] ?? '\n';
-    let hasData = false;
-    let hasSent = false;
-    let failed = false;
-    for (let index = lines.length - 1; index >= 0; index--) {
-      hasData ||= data.has(index);
-      hasSent ||= sent.has(index);
-      const line = lines[index]!;
-      if (!line.startsWith('event:')) continue;
-      if (names.length === 1) {
-        hasData = data.size > 0;
-        hasSent = sent.size > 0;
-      }
-      const name = eventName(line);
-      if (hasSent || (!hasData && !brokeOff)) {
-        if (name !== undefined) sent.set(index, line);
-      } else if (isFailure(name)) {
-        sent.set(index, `event: error${eol}data: stream error`);
-        failed = true;
-      }
-      hasData = false;
-      hasSent = false;
-    }
-    if ((data.size > 0 || brokeOff) && !failed && ![...data.keys()].some(index => sent.has(index))) return null;
-
-    const left = lines.flatMap((line, index) => {
-      if (line === '') return [line];
-      if (data.has(index) || line.startsWith('event:')) return sent.has(index) ? [sent.get(index)!] : [];
-      // Comments, `id:` and `retry:`.
-      return brokeOff || namesAgent(line) ? [] : [line];
-    }).join(eol);
-    // A cut-off event has no blank line to end it.
-    return failed && !left.endsWith(eol + eol) ? left.replace(/[\r\n]*$/, eol + eol) : left;
+    const restored = restorePayloads(block, brokeOff, request);
+    brokeOff = restored.brokeOff;
+    return writeBlock(block, restored, lineEndOf(event));
   }
 
   return (event) => {
@@ -486,8 +524,8 @@ export function createEventRestorer(request: AnsweredRequest): (event: string) =
     if (!startsJson(event)) return restoreBlock(event);
     // Of a body that breaks off, only the events that follow it pass, each from its name on.
     brokeOff = true;
-    const eol = /\r\n|\r|\n/.exec(event)?.[0] ?? '\n';
-    return event.split(/(?:\r\n|\n|\r(?!\n)){2,}/)
+    const eol = lineEndOf(event);
+    return event.split(BLANK_LINES)
       .map(block => /^event:[^]*/m.exec(block)?.[0])
       .map(block => (block ? restoreBlock(block.replace(/[\r\n]*$/, eol + eol)) : null))
       .filter(block => block !== null).join('') || null;

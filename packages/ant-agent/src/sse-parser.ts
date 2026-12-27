@@ -7,6 +7,9 @@ import type { RequestFormat } from './tools.js';
 
 const decoder = new TextDecoder();
 
+/** Lines end in CRLF, LF or CR (SSE spec). A CR followed by LF is one CRLF ending, never two. */
+export const SSE_LINE_END = /\r\n|\n|\r(?!\n)/;
+
 /**
  * Parse OpenAI SSE format into a non-streaming response object.
  *

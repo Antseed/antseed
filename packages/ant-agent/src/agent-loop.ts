@@ -18,7 +18,8 @@ import {
   stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { parseSSEResponse } from './sse-parser.js';
+import { parseSSEResponse, SSE_LINE_END } from './sse-parser.js';
+import { answerEvents, isEventText, opensEventStream } from './responses-events.js';
 import { answeredRequest, createEventRestorer, restoreJson, startsWholeBody, type AnsweredRequest } from './buyer-request.js';
 import { TOOL_PREFIX } from './tools.js';
 
@@ -64,12 +65,8 @@ function debugLog(...args: unknown[]): void {
   if (DEBUG_ENABLED) console.log(...args);
 }
 
-/**
- * A blank line ends an SSE event. Lines end in CRLF, LF or CR (SSE spec), so
- * match two consecutive line endings in any mix. A CR followed by LF is one
- * CRLF ending, never two.
- */
-const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/g;
+/** A blank line ends an SSE event: two consecutive line endings in any mix. */
+const SSE_EVENT_DELIMITER = new RegExp(`(?:${SSE_LINE_END.source})(?:${SSE_LINE_END.source})`, 'g');
 
 /**
  * Re-frame raw network chunks into complete SSE events.
@@ -170,9 +167,18 @@ function eventHasMessageStart(event: string): boolean {
   return event.includes('event: message_start') || event.includes('"type":"message_start"') || event.includes('"type": "message_start"');
 }
 
-/** Check if an SSE event is a Responses API response.created event. */
+/** Check if an SSE event is a Responses API response.created event, by its name or by the type of its one payload. */
 function eventHasResponseCreated(event: string): boolean {
-  return event.includes('event: response.created');
+  if (!event.includes('response.created')) return false;
+  const lines = event.split(SSE_LINE_END);
+  if (lines.some(line => /^event:\s*response\.created\s*$/.test(line))) return true;
+  const data = lines.filter(line => line.startsWith('data:'));
+  if (data.length !== 1) return false;
+  try {
+    return (JSON.parse(data[0]!.slice('data:'.length)) as { type?: unknown } | null)?.type === 'response.created';
+  } catch {
+    return false;
+  }
 }
 
 
@@ -256,7 +262,8 @@ function withBuyerFields(inner: RequestHandlers, format: RequestFormat, buyerIns
 
   const answered = (req: SerializedHttpRequest): AnsweredRequest => answeredRequest(buyerInstructions, () => decoder.decode(req.body));
 
-  let hasStarted = false; // A round's start reached the loop, which passes on only the first one.
+  /** What the first round's start opened to the buyer. The loop passes on no later start. */
+  let opened: 'events' | 'json' | undefined;
 
   return {
     handleRequest: async (req) => restoreBody(await inner.handleRequest(req), answered(req)),
@@ -264,51 +271,71 @@ function withBuyerFields(inner: RequestHandlers, format: RequestFormat, buyerIns
       const eventBuffer = createSseEventBuffer(true);
       const request = answered(req);
       const restoreEvent = createEventRestorer(request);
+      const isFirst = opened === undefined;
+      const joinsEvents = opened === 'events';
+      let statusCode = 200;
+      let isStreamed = false;
+      let isDone = false;
+      let hasAnswer = false; // An event of the answer went out, not only comments.
+      /** A later round's answer that is not events. It joins the open stream when it is whole. */
+      let whole = '';
+      /** A later round's whole JSON body that came with its start, unless the chunks repeat it. */
+      let startBody = '';
+
+      const forward = (text: string, done = false): void => {
+        callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(text), done });
+      };
       const forwardEvent = (event: string): void => {
         const restored = restoreEvent(event);
         if (restored === null) return;
-        callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(restored), done: false });
+        if (joinsEvents && !hasAnswer && !isEventText(restored)) {
+          whole += restored;
+          return;
+        }
+        hasAnswer ||= /^(?:data|event):/m.test(restored);
+        forward(restored);
       };
-      const forward = (data: Uint8Array, done: boolean): void => {
-        callbacks.onResponseChunk({ requestId: req.requestId, data, done });
+      const forwardWhole = (text: string): void => {
+        if (joinsEvents) forward(isEventText(text) ? text : answerEvents(text, statusCode, req.requestId).join(''));
+        else if (text !== '') forward(text);
       };
-      // A later round's whole JSON body that came with its start. Sent as a chunk, unless the chunks repeat it.
-      let startBody: Uint8Array | null = null;
-      const forwardStartBody = (): void => {
-        if (startBody) forward(startBody, false);
-        startBody = null;
+      const finish = (): void => {
+        for (const event of eventBuffer.flush()) forwardEvent(event);
+        if (!hasAnswer) forwardWhole(whole.trim() === '' ? startBody : whole);
       };
-      const isFirst = !hasStarted;
-      let isStreamed = false;
-      let isDone = false;
+
       const response = restoreBody(await inner.handleRequestStream!(req, {
         ...callbacks,
         onResponseStart: (res) => {
           isStreamed = true;
-          hasStarted = true;
-          const whole = res.body?.length ? restoreJsonBody(res, request) : res;
-          if (whole && isFirst) return callbacks.onResponseStart(whole);
+          statusCode = res.statusCode;
+          if (isFirst) opened = opensEventStream(res.headers) ? 'events' : 'json';
+          const restored = res.body?.length ? restoreJsonBody(res, request) : res;
+          if (restored && isFirst) return callbacks.onResponseStart(restored);
           // The stream's first bytes go out as chunks, which the loop passes on in every round.
           callbacks.onResponseStart({ ...res, body: new Uint8Array(0) });
-          if (whole) startBody = whole.body?.length ? whole.body : null;
+          if (restored) startBody = decoder.decode(restored.body);
           else for (const event of eventBuffer.push(res.body)) forwardEvent(event);
         },
         onResponseChunk: (chunk) => {
           isStreamed = true;
           isDone ||= chunk.done;
-          if (startBody && decoder.decode(chunk.data).trim() !== '') startBody = null;
-          if (chunk.done) forwardStartBody();
-          forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => { callbacks.onResponseChunk(c); });
+          if (startBody && decoder.decode(chunk.data).trim() !== '') startBody = '';
+          for (const event of eventBuffer.push(chunk.data)) forwardEvent(event);
+          if (chunk.done) finish();
+          // An empty chunk keeps the stream alive or ends it.
+          if (chunk.done || chunk.data.length === 0) callbacks.onResponseChunk({ ...chunk, data: new Uint8Array(0) });
         },
       }), request);
       if (isStreamed && !isDone) {
         // The provider ended its stream without a last chunk.
-        forwardStartBody();
-        for (const event of eventBuffer.flush()) forwardEvent(event);
-        forward(new Uint8Array(0), true);
+        finish();
+        forward('', true);
       } else if (!isStreamed && !isFirst) {
         // The buyer already gets a stream, so an answer that did not come as one has to join it.
-        forward(response.body ?? new Uint8Array(0), true);
+        statusCode = response.statusCode;
+        forwardWhole(decoder.decode(response.body));
+        forward('', true);
       }
       return response;
     },
@@ -404,6 +431,7 @@ export async function runAgentLoopStream(
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let headersSent = false;
   let messageStartSent = false;
+  let joinsEvents = false; // The buyer reads a Responses event stream, which a whole answer has to join.
 
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
@@ -444,6 +472,7 @@ export async function runAgentLoopStream(
           if (!headersSent) {
             callbacks.onResponseStart(res);
             headersSent = true;
+            joinsEvents = format === 'openai-responses' && opensEventStream(res.headers);
           }
         },
         onResponseChunk: (chunk) => {
@@ -473,7 +502,12 @@ export async function runAgentLoopStream(
         callbacks.onResponseStart(cleanedResponse);
         headersSent = true;
       }
-      callbacks.onResponseChunk({ requestId: req.requestId, data: responseBody, done: true });
+      const answer = decoder.decode(responseBody);
+      const data = joinsEvents && !isEventText(answer)
+        ? encoder.encode(answerEvents(answer, response.statusCode, req.requestId)
+          .filter(event => !(messageStartSent && eventHasResponseCreated(event))).join(''))
+        : responseBody;
+      callbacks.onResponseChunk({ requestId: req.requestId, data, done: true });
       return cleanedResponse;
     }
 

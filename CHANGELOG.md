@@ -9,6 +9,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Ant agents (`@antseed/ant-agent`, CLI) now preserve buyer-provided request fields in OpenAI Responses answers and streamed events, and deliver streams with echoed tool definitions correctly.
+- Ant agents (`@antseed/ant-agent`, CLI): when a later tool round of a streamed OpenAI Responses request gets a whole JSON answer or an error from the upstream, the buyer now receives it as Responses stream events.
 
 ## 2026-12-27 — CLI 0.1.291, Node 0.2.213, Desktop 0.2.121
 
