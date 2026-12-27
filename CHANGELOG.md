@@ -13,7 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
-- Gateway: credits alerts no longer ask for a top-up the workspace already holds. They use only a balance that two new reads of the chain confirm: until then a low-credits alert waits, and an out-of-credits alert goes out with `suggested_topup_usd` and `funds_usd` set to `null`, then once more with the amount if a top-up is still needed. An alert says to send USDC only when the credits and the wallet hold too little. "Credits topped up" now goes out only once the credits cover a new payment channel ($1), so requests can be paid for again.
+- Gateway: credits alerts no longer ask for a top-up the workspace already holds. They use only a balance that two new reads of the chain confirm: until then a low-credits alert waits, and an out-of-credits alert goes out with `suggested_topup_usd` and `funds_usd` set to `null`, then once more with the amount if a top-up is still needed. An alert says to send USDC only when the credits and the wallet hold too little, and the amount it suggests is enough to be moved into the credits, fee included. After an out-of-credits alert, "credits topped up" now goes out only once the credits cover a new payment channel ($1), so requests can be paid for again.
 
 ## 2026-12-26 — CLI 0.1.290, Node 0.2.212, Desktop 0.2.120
 
