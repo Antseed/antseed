@@ -13,6 +13,8 @@ export type NetworkTotals = {
   tokens: number;
   /** USDC settled to sellers. */
   settledUsd: number;
+  /** What buyers saved against OpenRouter's list prices, USD; null when Antscan has no figure. */
+  savedUsd: number | null;
 };
 
 export type LaneModel = {

@@ -33,7 +33,7 @@ function ident(): Identity {
 const head = (requests: bigint) => AbiCoder.defaultAbiCoder().encode(
   ['uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256',
     'tuple(bytes32 serviceId,uint256 cumulativeAmount,uint256 cumulativeInputTokens,uint256 cumulativeCachedInputTokens,uint256 cumulativeOutputTokens,uint256 cumulativeRequestCount,uint256 cumulativeOutputImages,uint256 cumulativeVideoGenerations,uint256 cumulativeVideoSeconds)[]'],
-  [4n, 100n * requests, 50n * requests, requests, 0n, 0n, 0n, []],
+  [4n, 0n, 0n, requests, 0n, 0n, 0n, []],
 );
 
 describe('seller payment manager: worker attribution', () => {
