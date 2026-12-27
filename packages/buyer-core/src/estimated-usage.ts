@@ -142,7 +142,7 @@ const positive = (value: unknown): number => (typeof value === 'number' && Numbe
  * The most output a chat request allows over all its answers, or 0 for no limit: the larger of its
  * two limit fields (an upstream may read only one) for each of its `n` answers.
  */
-function chatOutputLimit(request: Record<string, unknown> | null): number {
+export function chatOutputLimit(request: Record<string, unknown> | null): number {
   return Math.max(positive(request?.max_completion_tokens), positive(request?.max_tokens)) * Math.max(1, positive(request?.n));
 }
 
@@ -166,6 +166,51 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
     freshInputTokens: inputTokens,
     cachedInputTokens: 0,
     outputTokens: maxOutputTokens > 0 ? Math.min(outputTokens, maxOutputTokens) : outputTokens,
+  };
+}
+
+/** Upstream calls a seller-side agent may make for one request, each up to the request's output limit. */
+const AGENT_OUTPUT_MULTIPLIER = 4;
+/** The output limit of a request that sets none: above what any current model writes in one answer. */
+const DEFAULT_OUTPUT_LIMIT = 128_000;
+/** Output tokens any answer may report, however fast it came. */
+const OUTPUT_TOKEN_ALLOWANCE = 32_768;
+/** Input tokens a seller may add to any request, however fast it answered, before the per-second allowance. */
+const ADDED_INPUT_TOKEN_ALLOWANCE = 32_768;
+/** Output tokens per second of the answer's time, above any model's generation speed. */
+const MAX_OUTPUT_TOKENS_PER_SECOND = 20_000;
+/** Input tokens per second a seller-side agent may add to the request's own, above any prefill speed. */
+const MAX_ADDED_INPUT_TOKENS_PER_SECOND = 200_000;
+
+/**
+ * Usage no answer could honestly report, cut to what the buyer agreed to pay
+ * for: output up to the limit the request set (`requestedOutputLimit`, or
+ * DEFAULT_OUTPUT_LIMIT when it sets none), a few times over for a seller-side
+ * agent's several calls. A second bound, by the time the buyer waited
+ * (`elapsedMs`), cuts output no model could write in that time, and input
+ * beyond the request's own bytes plus what the seller could add to it (its
+ * system prompt, an agent's turns) in that time. So a seller's usage figure
+ * alone can never make the buyer owe more.
+ */
+export function boundedUsage(
+  usage: ResponseUsage,
+  requestBytes: number,
+  elapsedMs: number | undefined,
+  requestedOutputLimit = 0,
+): ResponseUsage {
+  const seconds = elapsedMs === undefined ? Infinity : Math.max(0, elapsedMs) / 1000;
+  const timeLimit = Math.ceil(OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_OUTPUT_TOKENS_PER_SECOND);
+  const requestLimit = (requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT) * AGENT_OUTPUT_MULTIPLIER;
+  const maxOutput = Math.min(timeLimit, requestLimit);
+  const maxInput = Math.ceil(requestBytes + ADDED_INPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND);
+  if (usage.outputTokens <= maxOutput && usage.inputTokens <= maxInput) return usage;
+  const inputTokens = Math.min(usage.inputTokens, maxInput);
+  const cachedInputTokens = Math.min(usage.cachedInputTokens, inputTokens);
+  return {
+    inputTokens,
+    cachedInputTokens,
+    freshInputTokens: Math.min(usage.freshInputTokens, inputTokens - cachedInputTokens),
+    outputTokens: Math.min(usage.outputTokens, maxOutput),
   };
 }
 
