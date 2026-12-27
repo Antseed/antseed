@@ -2,9 +2,10 @@
 //
 //   - dstack (Phala): the app compose mounts the seller config at /etc/antseed/config.json and
 //     passes secrets as encrypted environment variables;
-//   - Google Confidential Space: the operator sets the seller config (ANTSEED_SELLER_CONFIG_JSON)
-//     and where the secrets live (ANTSEED_GCP_SECRETS) as env overrides, which Google's
-//     attestation token shows to buyers. Secret values must not appear there, so this fetches
+//   - Google Confidential Space: the operator sets the seller config (ANTSEED_SELLER_CONFIG_JSON,
+//     or ANTSEED_SELLER_CONFIG_JSON_GZ gzipped and base64 encoded, for a config past the 128 KiB
+//     one env variable may hold) and where the secrets live (ANTSEED_GCP_SECRETS) as env
+//     overrides, which Google's attestation token shows to buyers. Secret values must not appear there, so this fetches
 //     them from Secret Manager with the workload's own attestation (workload identity
 //     federation), which Google releases only to the attested image. Its VM keeps no data
 //     across a restart, so the operator must name a Cloud Storage location (ANTSEED_GCP_STATE):
@@ -23,7 +24,7 @@ const DATA_DIR = '/var/lib/antseed'
 const CS_SOCKET = '/run/container_launcher/teeserver.sock'
 const VERIFIER = `${PLUGINS}/@antseed/antseed-verifier/dist`
 const { checkHiddenSecrets, checkSellerConfig } = await import(`${VERIFIER}/seller-config-rules.js`)
-const { parseStateLocation } = await import(`${VERIFIER}/confidential-space.js`)
+const { parseStateLocation, sellerConfigText } = await import(`${VERIFIER}/confidential-space.js`)
 const { postUnix } = await import(`${VERIFIER}/collect/unix-http.js`)
 
 function fail(message) {
@@ -89,8 +90,11 @@ let seller = null
 try {
   if (existsSync(CS_SOCKET)) {
     process.env.ANTSEED_VERIFIER_NODE_TEE = 'confidential-space'
-    const configText = process.env.ANTSEED_SELLER_CONFIG_JSON
-    if (!configText) fail('set the seller config in ANTSEED_SELLER_CONFIG_JSON')
+    // The same reading buyers do: one of the two variables, the gzipped one bounded when inflated.
+    // A lock still on a verifier without it reads only the plain variable.
+    const configText = sellerConfigText
+      ? sellerConfigText(process.env)
+      : process.env.ANTSEED_SELLER_CONFIG_JSON || fail('set the seller config in ANTSEED_SELLER_CONFIG_JSON')
     const { apiKeyEnvs } = checkSellerConfig(JSON.parse(configText))
     const spec = process.env.ANTSEED_GCP_SECRETS ? JSON.parse(process.env.ANTSEED_GCP_SECRETS) : { secrets: {} }
     const secrets = spec.secrets ?? {}
