@@ -240,7 +240,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   const alerts = new GatewayAlerts({
     store,
     transport: alertTransport,
-    balance: (name) => keyWallet.balance(name),
+    balance: (name, read) => keyWallet.balance(name, read),
     walletAddress: identityAddress,
     spendFeedState: () => spendFeed.state,
     anyBudgets: () => {

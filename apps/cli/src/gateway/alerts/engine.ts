@@ -31,7 +31,8 @@ export interface AlertWalletBalance {
 export interface GatewayAlertsOptions {
   store: GatewayStore
   transport: AlertTransport
-  balance: (buyerIdentity: string) => Promise<AlertWalletBalance | null>
+  /** `fresh` skips the buyer's cached balance. */
+  balance: (buyerIdentity: string, options: { fresh: boolean }) => Promise<AlertWalletBalance | null>
   walletAddress: (buyerIdentity: string) => Promise<string | null>
   spendFeedState: () => SpendFeedState
   /** Whether any key, member or workspace is capped (spend tracking only matters then). */
@@ -285,7 +286,9 @@ export class GatewayAlerts {
 
   /** The wallet as the buyer reports it now; null when it is unread or stale. */
   private async _balanceFacts(workspace: WorkspaceRecord, settings: AlertSettingsRecord): Promise<ReadBalanceFacts | null> {
-    const balance = await this._options.balance(workspace.buyerIdentity).catch(() => null)
+    // While a top-up is owed, someone may have paid since the alert without an amount: read past the cache.
+    const fresh = this._store.getAlertIncident(workspace.id, TOPUP_OWED) !== null
+    const balance = await this._options.balance(workspace.buyerIdentity, { fresh }).catch(() => null)
     if (!balance || balance.stale) return null
     const available = decimalToUsdc(balance.available)
     if (available === null) return null
