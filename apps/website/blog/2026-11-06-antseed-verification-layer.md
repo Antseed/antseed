@@ -83,7 +83,7 @@ When you pay for a model, you should get that model. On Antseed, a provider's re
 - The ANTS staked behind it
 - Identities it has proven, such as a GitHub account or a domain
 
-The score decides who gets your requests. You set a minimum, and automatic routing sends each request to the cheapest provider at or above it.
+The score decides who gets your requests. You set a minimum, and automatic routing sends each request to a provider at or above it, at the best available price.
 
 Verification adds a check on the model itself. Once a flag is recorded, that model offer keeps only a tenth of its trust score, which puts it below the default minimum, so automatic routing stops sending it requests. The provider's other models keep their score, and the penalty lifts when the flag does.
 
