@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -35,6 +36,7 @@ import {
   type NodeRequestOptions,
   type SellerSuccessSample,
   type ServiceApiProtocol,
+  FlaggedPeers,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
@@ -3062,6 +3064,38 @@ test('model-only request applies a cached-input pricing reputation penalty', asy
 
   assert.equal(res.statusCode, 200)
   assert.equal(selectedPeerId, priced.peerId)
+})
+
+test('model-only routing never picks a seller this buyer flagged', async () => {
+  const pricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'flag-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
+  const protocols: PeerInfo['providerServiceApiProtocols'] = { openai: { services: { 'flag-model': ['openai-chat-completions'] } } }
+  const cheat = makePeer('a', ['openai'])
+  cheat.providerPricing = { openai: { defaults: { inputUsdPerMillion: 0.01, outputUsdPerMillion: 0.01 }, services: { 'flag-model': { inputUsdPerMillion: 0.01, outputUsdPerMillion: 0.01 } } } }
+  cheat.providerServiceApiProtocols = protocols
+  const honest = makePeer('b', ['openai'])
+  honest.providerPricing = pricing
+  honest.providerServiceApiProtocols = protocols
+  const proxy = makeBuyerProxyWithPeers([cheat, honest], [cheat, honest], permissiveRouter())
+  const dir = mkdtempSync(join(tmpdir(), 'flagged-sellers-'))
+  try {
+    ;(proxy as any)._flaggedSellers = new FlaggedPeers(join(dir, 'flagged-sellers.json'))
+    ;(proxy as any)._flaggedSellers.flag(cheat.peerId, 'reported usage it could not have served')
+    let selectedPeerId = ''
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      selectedPeerId = peer.peerId
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
+    }
+
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'flag-model', messages: [] } }))
+    assert.equal(res.statusCode, 200)
+    assert.equal(selectedPeerId, honest.peerId)
+    const preview = await (proxy as any)._routePreview('flag-model', null)
+    const excluded = preview.find((candidate: { peerId: string }) => candidate.peerId === cheat.peerId)
+    assert.equal(excluded?.eligible, false)
+    assert.ok(excluded?.reasons.includes('flagged: reported usage it could not have served'), JSON.stringify(excluded?.reasons))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('model-only routing cuts a live DIFF service to 10% and excludes it under the trust minimum', async () => {
