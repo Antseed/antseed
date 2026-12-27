@@ -103,26 +103,27 @@ async function serve(...answers: Stream[]) {
   return { stack, bodies };
 }
 
+/** Closes the channel: the seller accepts, and the buyer signed exactly `owed`. */
+async function expectClosedAt(stack: BuyerSellerStack, owed: bigint): Promise<void> {
+  const closed = await stack.close();
+  expect(stack.totalSigned(), 'the buyer signed something else than the seller billed').toBe(owed);
+  expect(closed).toMatchObject({ status: 'closed', finalAmount: owed.toString() });
+}
+
 describe('a stream that fails after it opened with a 200 and reported usage', () => {
   it('owes nothing when a later agent tool round gets a 429, and the channel still closes', async () => {
     const { stack, bodies } = await serve(agent([upstream(200, [...OPENING, ...TOOL_CALL]), upstream(429, [RATE_LIMITED])]));
     expect(bodies[0]).toContain('"input_tokens":20000');
     expect(bodies[0]).toContain('rate_limit_error');
     expect(stack.sellerBilled()).toBe(0n);
-
-    const closed = await stack.close();
-    expect(stack.totalSigned(), 'the buyer signed for a request the seller did not bill').toBe(0n);
-    expect(closed).toMatchObject({ status: 'closed' });
+    await expectClosedAt(stack, 0n);
   }, 30_000);
 
   it('owes nothing when the provider fails mid-stream, and the channel still closes', async () => {
     const { stack, bodies } = await serve(upstream(200, OPENING, new Error('connection reset')));
     expect(bodies[0]).toContain('"input_tokens":20000');
     expect(stack.sellerBilled()).toBe(0n);
-
-    const closed = await stack.close();
-    expect(stack.totalSigned(), 'the buyer signed for a request the seller did not bill').toBe(0n);
-    expect(closed).toMatchObject({ status: 'closed' });
+    await expectClosedAt(stack, 0n);
   }, 30_000);
 
   it('still pays a failed stream the seller does bill, and only that one', async () => {
@@ -130,9 +131,6 @@ describe('a stream that fails after it opened with a 200 and reported usage', ()
     const notBilled = agent([upstream(200, [...OPENING, ...TOOL_CALL]), upstream(429, [RATE_LIMITED])]);
     const { stack } = await serve(billed, notBilled);
     expect(stack.sellerBilled()).toBe(OPENING_COST);
-
-    const closed = await stack.close();
-    expect(stack.totalSigned()).toBe(OPENING_COST);
-    expect(closed).toMatchObject({ status: 'closed', finalAmount: OPENING_COST.toString() });
+    await expectClosedAt(stack, OPENING_COST);
   }, 30_000);
 });

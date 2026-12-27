@@ -2821,6 +2821,8 @@ export class BuyerPaymentManager {
           );
           if (!this._isLive(session!)) return;
         }
+        // The seller bills it after all, so a zero-cost frame that came first no
+        // longer keeps its usage out of what the close signs.
         ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true, sellerBilledNothing: false });
         this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
         this._commitWorkerCredit(sellerPeerId, credit.due, counted);
