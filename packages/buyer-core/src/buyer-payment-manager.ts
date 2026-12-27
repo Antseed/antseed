@@ -220,6 +220,12 @@ export interface DeliveredResponse {
   cutOff?: boolean;
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
   costCounted?: boolean;
+  /**
+   * The seller sent a zero-cost frame for it (its stream opened with a 200 and failed later, say).
+   * The buyer does not pay it on its own signing. A later claim that names it still counts, and a
+   * new delivery under the same request ID replaces the record.
+   */
+  sellerBilledNothing?: boolean;
   /** A received response's service and usage, attributed to it if the buyer's signing before a close pays it. */
   service?: string;
   usage?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint; unitUsage?: UnitBillingUsage };
@@ -923,13 +929,14 @@ export class BuyerPaymentManager {
 
   /**
    * Whether an open ledger record may be paid through another request's
-   * signing (post-response or catch-up). A worker request is paid only once
-   * its answer verified, so one still pending, failed, sent free or evicted
-   * unpaid (forgotten) is not: its cost would reach the pool without the
-   * worker's authenticated usage or attribution.
+   * signing (post-response or catch-up). One the seller billed nothing for is
+   * not. A worker request is paid only once its answer verified, so one still
+   * pending, failed, sent free or evicted unpaid (forgotten) is not: its cost
+   * would reach the pool without the worker's authenticated usage or
+   * attribution.
    */
   private _ledgerRecordPayable(sellerPeerId: string, requestId: string, record: DeliveredResponse): boolean {
-    if (record.cutOff) return false;
+    if (record.cutOff || record.sellerBilledNothing) return false;
     if (this._workerDeliveries.isForgotten(sellerPeerId, requestId)) return false;
     const delivery = this._workerDeliveries.get(sellerPeerId, requestId);
     if (!delivery) return true;
@@ -2552,7 +2559,12 @@ export class BuyerPaymentManager {
       // the attempt off with nothing it can price, or the frame is for an
       // earlier attempt (a retry keeps the request ID). Nothing counts as
       // verified and the record stays: the frame is answered as a prompt,
-      // signed only while it fits the overdraft window.
+      // signed only while it fits the overdraft window. A response the seller
+      // bills nothing for (its stream failed after a 200) is not paid by the
+      // buyer's own signing either; if the frame was an earlier attempt's, the
+      // retry's own cost frame or a prompt still pays it. A verified worker
+      // answer is not marked: its worker is owed whatever the pool says.
+      if (!hasPositiveCost(payload.lastRequestCost) && !workerDelivery) record.sellerBilledNothing = true;
       payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
       record = undefined;
     } else if (record?.costUsdc === 0n) {
@@ -2809,7 +2821,9 @@ export class BuyerPaymentManager {
           );
           if (!this._isLive(session!)) return;
         }
-        ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true });
+        // The seller bills it after all, so a zero-cost frame that came first no
+        // longer keeps its usage out of what the close signs.
+        ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true, sellerBilledNothing: false });
         this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
         this._commitWorkerCredit(sellerPeerId, credit.due, counted);
         return;
