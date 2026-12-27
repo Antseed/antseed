@@ -54,3 +54,58 @@ test('a failed channel read keeps the last pending spend, marked stale, instead 
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })
+
+test('a balance is confirmed by two new reads', async () => {
+  // [available, wallet, stale] per fresh read, in order.
+  type Read = [string, string | null, boolean?]
+  let reads: Read[] = []
+  let delayMs = 0
+  let address: string | null = '0x00000000000000000000000000000000000000aa'
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://x')
+    let body: unknown = { channels: [] }
+    if (url.pathname === '/_antseed/balances') {
+      assert.equal(url.searchParams.get('fresh'), '1')
+      assert.equal(url.searchParams.get('identity'), 'team', 'the wallet of the workspace asked about')
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+      const [available, walletUsdc, stale] = reads.shift()!
+      body = { address, available, reserved: '0.000000', walletUsdc, stale }
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const reader = createKeyWalletReader({
+    buyerPort: (server.address() as AddressInfo).port, secret: 's', configPath: '/nonexistent',
+    fetchRetailPrices: async () => null, readStates: async () => new Map(), confirmDelayMs: 1,
+  })
+  const confirm = async (first: Read, second: Read) => {
+    reads = [first, second]
+    const balance = await reader.confirmedBalance('team')
+    return balance && [balance.available, balance.wallet]
+  }
+  try {
+    assert.deepEqual(await confirm(['1.000000', '2.000000'], ['1.000000', '2.000000']), ['1.000000', '2.000000'])
+    assert.equal(await confirm(['0.000000', '0.000000'], ['100.000000', '0.000000']), null, 'the first read missed a sweep')
+    assert.equal(await confirm(['1.000000', '0.000000'], ['1.000000', '100.000000']), null, 'USDC just arrived')
+    assert.equal(await confirm(['0.000000', '100.000000'], ['100.000000', '100.000000']), null, 'the second read counts a sweep twice')
+    assert.deepEqual(await confirm(['90.000000', '0.000000'], ['85.000000', '0.000000']), ['85.000000', '0.000000'], 'credits are spent')
+    assert.deepEqual(await confirm(['1.000000', null], ['1.000000', null]), ['1.000000', null], 'the credits alone')
+    assert.equal(await confirm(['1.000000', '0.000000', true], ['1.000000', '0.000000']), null, 'the first read is an older one')
+
+    address = null
+    assert.equal(await confirm(['1.000000', '2.000000'], ['1.000000', '2.000000']), null, 'whose wallet is unknown')
+    address = '0x00000000000000000000000000000000000000aa'
+
+    const stop = new AbortController()
+    reads = [['1.000000', '2.000000']]
+    const stopped = reader.confirmedBalance('team', stop.signal)
+    stop.abort()
+    await assert.rejects(stopped)
+
+    delayMs = 3_200
+    assert.deepEqual(await confirm(['1.000000', '2.000000'], ['1.000000', '2.000000']), ['1.000000', '2.000000'], 'a slow chain is waited for')
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
+})

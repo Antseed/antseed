@@ -1,7 +1,6 @@
 import { resolveChainConfig } from '@antseed/node'
 import { Contract } from 'ethers'
 import { resolveBaseRpcUrlOverride } from '../cli/payment-utils.js'
-import { BuyerChainReads } from '../proxy/buyer-chain-reader.js'
 import { sharedChainProvider } from '../proxy/chain-rpc.js'
 import { loadConfig } from '../config/loader.js'
 import { DEFAULT_MAX_PER_REQUEST_USDC, GatewayAccounting } from './accounting.js'
@@ -103,7 +102,6 @@ function paymentChain(config: Awaited<ReturnType<typeof loadConfig>>): ReturnTyp
   return resolveChainConfig({
     chainId: crypto?.chainId,
     rpcUrl: resolveBaseRpcUrlOverride() ?? crypto?.rpcUrl,
-    depositsContractAddress: crypto?.depositsContractAddress,
     usdcContractAddress: crypto?.usdcContractAddress,
   })
 }
@@ -239,18 +237,11 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   store.setAuditObserver((record) => telemetry.observeAudit(record))
   // Workspace alerts (low credits, spend limits, spend tracking) to the destinations their admins set up.
   const alertTransport = createAlertTransport()
+  const stopping = new AbortController()
   const alerts = new GatewayAlerts({
     store,
     transport: alertTransport,
-    balance: (name) => keyWallet.balance(name),
-    chainBalance: async (address) => {
-      // The config as it is now: saving another endpoint restarts the buyer, not the gateway.
-      const current = paymentChain(await loadConfig(options.configPath))
-      const reads = new BuyerChainReads({ provider: sharedChainProvider(current), depositsAddress: current.depositsContractAddress, usdcAddress: current.usdcContractAddress })
-      const [credits, wallet] = await Promise.all([reads.getBuyerBalance(address), reads.getUSDCBalance(address)])
-      return { availableUsdc: Number(credits.available), walletUsdc: Number(wallet) }
-    },
-    walletAddress: identityAddress,
+    balance: (name) => keyWallet.confirmedBalance(name, stopping.signal),
     spendFeedState: () => spendFeed.state,
     anyBudgets: () => {
       // Each member and workspace is read once per check, not once per key.
@@ -262,7 +253,8 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
       }))
     },
     consoleUrl: () => readConsoleLocation(store)?.publicUrl ?? null,
-    emptyRecoveryUsdc: parseBaseUnits(config.payments?.maxPerRequestUsdc ?? DEFAULT_MAX_PER_REQUEST_USDC),
+    // A new payment channel reserves up to $1, the contract's cap; with less, the buyer can refuse the next request.
+    emptyRecoveryUsdc: 1_000_000,
     ...(options.onLog ? { log: options.onLog } : {}),
   })
   const consoleHandler = options.createConsole?.({
@@ -340,7 +332,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
       policyProbe.stop()
       clearBuyerPortRecord()
       await server.stop()
-      await alerts.stop()
+      await Promise.all([alerts.stop(), stopping.abort()])
       await spendFeed.stop()
       accounting.dispose()
       store.setAuditObserver(null)

@@ -78,7 +78,7 @@ export function runningGatewayBuyerPort(dataDir: string): number | null {
  * scoped to a routing policy and a buyer identity (`?identity=`).
  */
 export async function buyerFetch(
-  opts: { buyerPort: number; secret: string; timeoutMs?: number },
+  opts: { buyerPort: number; secret: string; timeoutMs?: number; signal?: AbortSignal },
   path: string,
   init: { method?: string; body?: unknown; policy?: RoutingPolicy; identity?: string } = {},
 ): Promise<Response> {
@@ -91,6 +91,6 @@ export async function buyerFetch(
     method: init.method ?? (init.body === undefined ? 'GET' : 'POST'),
     headers,
     ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-    signal: AbortSignal.timeout(opts.timeoutMs ?? BUYER_FETCH_TIMEOUT_MS),
+    signal: AbortSignal.any([AbortSignal.timeout(opts.timeoutMs ?? BUYER_FETCH_TIMEOUT_MS), ...(opts.signal ? [opts.signal] : [])]),
   })
 }

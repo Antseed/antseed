@@ -7,10 +7,13 @@
  * the chain or a buyer of its own.
  */
 import { createHash } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { formatAntsExact, resolveAntsChain, type AntsChainConfig } from '@antseed/ants'
 import { Contract } from 'ethers'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
+import type { AlertWalletBalance } from './alerts/engine.js'
+import { BALANCE_FRESH_FLOOR_MS } from '../proxy/buyer-proxy.js'
 import { buyerFetch } from './buyer-control.js'
 import { createRewardsReader, gatewayChainProvider, readChannelStates, REWARDS_TTL_MS } from './console-api/handlers/wallet-chain.js'
 import { baseUnitsToUsdc, mapBalances, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
@@ -66,6 +69,7 @@ export interface KeyWalletReaderOptions {
   readRewards?: ReturnType<typeof createRewardsReader>
   transfersEnabled?: (chain: AntsChainConfig) => Promise<boolean>
   now?: () => number
+  confirmDelayMs?: number
 }
 
 export function createKeyWalletReader(options: KeyWalletReaderOptions) {
@@ -84,8 +88,8 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
   const lastPending = new Map<string, bigint>()
   let prices: { at: number; value: RetailPriceMap | null } | null = null
 
-  async function buyerJson(path: string, identity: string): Promise<unknown | null> {
-    const response = await buyerFetch({ buyerPort: options.buyerPort, secret: options.secret, timeoutMs: 3_000 }, path, { identity })
+  async function buyerJson(path: string, identity: string, timeoutMs = 3_000, signal?: AbortSignal): Promise<unknown | null> {
+    const response = await buyerFetch({ buyerPort: options.buyerPort, secret: options.secret, timeoutMs, signal }, path, { identity })
     return response.ok ? response.json() : null
   }
 
@@ -134,6 +138,24 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
         operator: balances.operator,
         stale: raw['stale'] === true || pendingStale,
       }
+    },
+
+    /**
+     * The credits and the wallet when a second new read of the chain has as much in the wallet and no more
+     * credits, else null: a single read can miss USDC on its way into the credits, or count it twice. Each may take the chain's 10 s.
+     */
+    async confirmedBalance(identity: string, signal?: AbortSignal): Promise<AlertWalletBalance | null> {
+      const read = async (): Promise<AlertWalletBalance | null> => {
+        const body = record(await buyerJson('/_antseed/balances?fresh=1', identity, 15_000, signal))
+        if (!body['address']) return null
+        return { address: text(body['address']), available: text(body['available']), wallet: body['walletUsdc'] ? text(body['walletUsdc']) : null, stale: body['stale'] === true }
+      }
+      const first = await read()
+      if (!first || first.stale) return null
+      // Past the age up to which the buyer answers even `fresh` from its last read.
+      await sleep(options.confirmDelayMs ?? BALANCE_FRESH_FLOOR_MS + 1_000, null, { signal })
+      const second = await read()
+      return second && first.wallet === second.wallet && Number(second.available) <= Number(first.available) ? second : null
     },
 
     /** Buyer rewards for an address on the gateway's chain, cached five minutes. */
