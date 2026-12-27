@@ -111,7 +111,7 @@ function wireSellerConnection(conn: InstanceType<typeof ConnectionManager>['prot
         requestId: request.requestId,
         statusCode: 200,
         headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' },
-        body: new Uint8Array(0),
+        body: new TextEncoder().encode('data: {"delta":"oh "}\n\n'),
       });
       mux.sendProxyChunk({
         requestId: request.requestId,
@@ -273,8 +273,8 @@ describe('web-sdk ↔ unmodified seller stack', () => {
     );
     expect(response.statusCode).toBe(200);
     expect(sawDone).toBe(true);
-    expect(chunks.join('')).toContain('data: {"delta":"hel"}');
-    expect(chunks.join('')).toContain('[DONE]');
+    // The opening frame's bytes come first, once.
+    expect(chunks.join('')).toBe('data: {"delta":"oh "}\n\ndata: {"delta":"hel"}\n\ndata: {"delta":"lo"}\n\ndata: [DONE]\n\n');
     await waitFor(() => sellerState.spendingAuths.length >= 2);
     expect(sellerState.spendingAuths[1]!.cumulativeAmount).toBe('2400');
   }, 30_000);
