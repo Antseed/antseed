@@ -1,7 +1,7 @@
 import type {JSX} from 'react';
-import {Button} from '../../components';
 import {AUDIENCE_OFFER, FirstScreen} from '../../parts/FirstScreen';
-import {DownloadButton} from '../../parts/DownloadButton/DownloadButton';
+import {CommandChip} from '../../parts/CommandChip';
+import {AGENT_PROMPT} from '../home/hero/data';
 
 /** The first screen: keep your coding app, lose the limits. */
 export default function Top(): JSX.Element {
@@ -13,11 +13,8 @@ export default function Top(): JSX.Element {
       eyebrow="For coding apps"
       title={['Coding,', 'without the usage limits.']}
       sub="Keep Claude Code, Codex, Cursor, or OpenCode. Point it at your local endpoint and pay a fraction of the plan price, with no hourly, weekly, or monthly limits."
-      actions={<>
-        <DownloadButton size="page" />
-        <Button href="/docs/install/" variant="ghost" size="page">Install the CLI&nbsp;→</Button>
-      </>}
-      note="Free models to start. No account either way."
+      actions={<CommandChip command={AGENT_PROMPT} shell={false} />}
+      note="Paste this into your coding app and it sets Antseed up for you. Free models to start, no account."
       painting={{
         day: '/site/assets/colony/join-day.webp',
         night: '/site/assets/colony/join-night-2.webp',

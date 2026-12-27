@@ -3,6 +3,10 @@ import type {FaqItem} from '../../parts/Faq';
 /** Grounded in the integration guides, the docs FAQ and the Claude Code pricing post. */
 export const QUESTIONS: readonly FaqItem[] = [
   {
+    question: 'How do I set up Antseed for my coding app?',
+    answer: <>Paste <code>Set up Antseed for me: https://antseed.com/skill.md</code> into Claude Code, Codex, OpenCode or any coding agent. It installs the Antseed gateway on your machine, shows a free model answering when one is available, and connects your tool. No account to create. <a href="/integrations/">Setup guide for each tool →</a></>,
+  },
+  {
     question: 'Do I have to cancel my Claude or ChatGPT plan?',
     answer: 'No. Keep it if it earns its price. When the plan’s window runs out, launch the same tool through Antseed and keep working, then switch back whenever you like. Nothing about your projects or settings changes between the two.',
   },
