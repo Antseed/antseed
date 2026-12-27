@@ -43,6 +43,8 @@ interface SellerFreeUsageSession {
   openSig: string;
   /** Whether the channel is open on-chain; it is opened just before the first record. */
   openedOnChain: boolean;
+  /** The sequence of the first request the seller answered; until then there is nothing to put on-chain. */
+  firstServedSequence: bigint | null;
   pendingRecord: PendingFreeUsageRecord | null;
   recordsSinceFlush: number;
   flushTimer: ReturnType<typeof setTimeout> | null;
@@ -192,7 +194,7 @@ export class SellerFreeUsageManager {
   reportUsageRequest(
     buyerPeerId: string,
     paymentMux: PaymentMux,
-    usage: { requestId?: string; inputTokens: number; outputTokens: number; service?: string },
+    usage: { requestId?: string; inputTokens: number; outputTokens: number; service?: string; failed?: boolean },
   ): void {
     const session = this._sessions.get(buyerPeerId);
     if (!session) {
@@ -221,6 +223,7 @@ export class SellerFreeUsageManager {
       session.requestedInputTokens += inputTokens;
       session.requestedOutputTokens += outputTokens;
       session.requestedRequestCount += 1n;
+      if (!usage.failed) session.firstServedSequence ??= nextSequence;
       session.expectedUsageBySequence.set(nextSequence.toString(), {
         cumulativeInputTokens: session.requestedInputTokens,
         cumulativeOutputTokens: session.requestedOutputTokens,
@@ -292,6 +295,7 @@ export class SellerFreeUsageManager {
       expectedUsageBySequence: new Map(),
       openSig: payload.openSig,
       openedOnChain: false,
+      firstServedSequence: null,
       pendingRecord: null,
       recordsSinceFlush: 0,
       flushTimer: null,
@@ -478,6 +482,13 @@ export class SellerFreeUsageManager {
     if (!record) return true;
 
     this._clearFlushTimer(session);
+    if (!session.openedOnChain && (session.firstServedSequence === null || session.firstServedSequence > record.sequence)) {
+      // Every request so far failed, so nothing was served and it is not worth a channel on-chain.
+      // Usage is cumulative: the first served request's record opens the channel and carries these too.
+      session.pendingRecord = null;
+      session.recordsSinceFlush = 0;
+      return true;
+    }
     try {
       await this._ensureOpenedOnChain(session);
       // Usage accepted while the open was confirming is newer than the record read above.

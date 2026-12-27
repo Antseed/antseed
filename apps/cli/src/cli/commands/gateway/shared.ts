@@ -216,15 +216,22 @@ const FACILITATOR_PRESETS: Record<string, string> = {
 const CDP_HOST = 'api.cdp.coinbase.com'
 
 /**
- * x402 top-ups are on when a facilitator is configured, by flag or
- * ANTSEED_X402_FACILITATOR_URL: a URL, or `cdp` / `payai`. Credentials only
- * come from the environment: CDP_API_KEY_ID + CDP_API_KEY_SECRET for
- * Coinbase CDP, or ANTSEED_X402_FACILITATOR_AUTHORIZATION for a facilitator
- * with a static token.
+ * x402 top-ups are on by default, settled through the Antseed network: a
+ * seller submits the payer's transfer and sweeps it into the key's credits, so
+ * no facilitator or account is needed. `--x402-facilitator` (or
+ * ANTSEED_X402_FACILITATOR_URL) picks another settlement: `network`, `cdp`,
+ * `payai`, a facilitator URL, or `off`. Credentials only come from the
+ * environment: CDP_API_KEY_ID + CDP_API_KEY_SECRET for Coinbase CDP, or
+ * ANTSEED_X402_FACILITATOR_AUTHORIZATION for a facilitator with a static token.
  */
 export function topupConfig(options: { x402Facilitator?: string; topupMinUsd?: string; topupMaxUsd?: string } = {}): GatewayTopupConfig | undefined {
-  const requested = (options.x402Facilitator ?? process.env['ANTSEED_X402_FACILITATOR_URL'] ?? '').trim()
-  if (!requested) return undefined
+  const requested = (options.x402Facilitator ?? process.env['ANTSEED_X402_FACILITATOR_URL'] ?? '').trim() || 'network'
+  const bounds = {
+    ...(options.topupMinUsd ? { minUsd: options.topupMinUsd } : {}),
+    ...(options.topupMaxUsd ? { maxUsd: options.topupMaxUsd } : {}),
+  }
+  if (requested.toLowerCase() === 'off') return undefined
+  if (requested.toLowerCase() === 'network') return bounds
   const facilitatorUrl = FACILITATOR_PRESETS[requested.toLowerCase()] ?? requested
   const facilitatorAuthorization = process.env['ANTSEED_X402_FACILITATOR_AUTHORIZATION']?.trim()
   let cdp: GatewayTopupConfig['cdp']
@@ -238,8 +245,7 @@ export function topupConfig(options: { x402Facilitator?: string; topupMinUsd?: s
     facilitatorUrl,
     ...(cdp ? { cdp } : {}),
     ...(facilitatorAuthorization ? { facilitatorAuthorization } : {}),
-    ...(options.topupMinUsd ? { minUsd: options.topupMinUsd } : {}),
-    ...(options.topupMaxUsd ? { maxUsd: options.topupMaxUsd } : {}),
+    ...bounds,
   }
 }
 
