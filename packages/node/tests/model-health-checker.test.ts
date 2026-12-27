@@ -482,6 +482,7 @@ describe('ModelHealthChecker free media health checks', () => {
   const available = both({ status: 'available' });
   const funded = (balanceUsd?: number): UpstreamAccountStatus => ({ status: 'available', balanceUsd });
   const noCredits: UpstreamAccountStatus = { status: 'unavailable', reason: 'Venice balance $0.00 is at or below the $0 minimum' };
+  const keyRejected: UpstreamAccountStatus = { status: 'unavailable', reason: 'The API key was rejected (HTTP 401)' };
 
   it('calls the free check once per sweep with every media service and never sends a paid probe', async () => {
     const { provider, checkServiceHealth, checkUpstreamAccount, handleRequest } = makeCheckedProvider([available], [funded(5)]);
@@ -596,27 +597,29 @@ describe('ModelHealthChecker free media health checks', () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
-  it('recovers a service live out-of-credit answers failed once the account check reads a balance again', async () => {
-    const unconfirmed = both({ status: 'unknown', reason: 'model not in the public list' });
-    const { provider } = makeCheckedProvider([unconfirmed], [{ status: 'available' }, funded(20)]);
+  it('keeps a service failing on live out-of-credit answers while the account reports the same positive balance', async () => {
+    // The balance is above the minimum but does not cover the request, so the check passes before and after the 402s.
+    const { provider } = makeCheckedProvider([available, both({ status: 'unknown', reason: 'model not in the public list' })], [funded(0.5)]);
     const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
+    await checker.runSweep();
+    expect(statusOf(provider, 'wan-2.5')).toBe('healthy');
+
     for (let i = 0; i < 2; i++) checker.reportUpstreamResponse(provider, 402, '{"error":"Insufficient credits"}', true, 'wan-2.5');
-    expect(failingServices(provider)).toEqual(['wan-2.5']);
-
-    // An account answer without a balance is no proof of credit.
     await checker.runSweep();
     expect(failingServices(provider)).toEqual(['wan-2.5']);
 
-    await checker.runSweep();
+    checker.reportUpstreamResponse(provider, 200, '', true, 'wan-2.5');
     expect(failingServices(provider)).toEqual([]);
   });
 
-  it('keeps a service buyers also failed for another reason when the account has a balance again', async () => {
-    const { provider } = makeCheckedProvider([available], [funded(20)]);
+  it('keeps live out-of-credit answers below the threshold counting while the account has a balance', async () => {
+    const { provider } = makeCheckedProvider([available], [funded(0.5)]);
     const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
-    checker.reportUpstreamResponse(provider, 500, '', true, 'wan-2.5');
     checker.reportUpstreamResponse(provider, 402, '{"error":"Insufficient credits"}', true, 'wan-2.5');
     await checker.runSweep();
+    expect(failingServices(provider)).toEqual([]);
+
+    checker.reportUpstreamResponse(provider, 402, '{"error":"Insufficient credits"}', true, 'wan-2.5');
     expect(failingServices(provider)).toEqual(['wan-2.5']);
   });
 
@@ -647,9 +650,9 @@ describe('ModelHealthChecker free media health checks', () => {
     await checker.runSweep();
     expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
 
-    // The next sweep reads a balance nothing contradicts.
+    // The next sweep reads a balance nothing contradicts; the buyer's own failure still needs a success.
     await checker.runSweep();
-    expect(failingServices(provider)).toEqual([]);
+    expect(failingServices(provider)).toEqual(['wan-2.5']);
   });
 
   it('counts an out-of-credit account check for every service when a buyer request confirms it meanwhile', async () => {
@@ -676,19 +679,6 @@ describe('ModelHealthChecker free media health checks', () => {
     expect(failingServices(provider)).toEqual(['kling-2']);
   });
 
-  it('does not count forgiven out-of-credit answers toward a model failure', async () => {
-    const gone = both({ status: 'unavailable', reason: 'Venice no longer offers this model' });
-    const { provider } = makeCheckedProvider([gone], [funded(20)]);
-    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 3 });
-    for (let i = 0; i < 2; i++) checker.reportUpstreamResponse(provider, 402, '{"error":"Insufficient credits"}', true, 'wan-2.5');
-    await checker.runSweep();
-    await checker.runSweep();
-    expect(failingServices(provider)).toEqual([]);
-
-    await checker.runSweep();
-    expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
-  });
-
   it('drops only the account failures from a mixed streak once the account is funded', async () => {
     const gone = both({ status: 'unavailable', reason: 'Venice no longer offers this model' });
     const unsure = both({ status: 'unknown', reason: 'Venice model list timed out' });
@@ -702,16 +692,29 @@ describe('ModelHealthChecker free media health checks', () => {
     expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
   });
 
-  it('drops only the out-of-credit answers from mixed buyer failures once the account has a balance', async () => {
-    const { provider } = makeCheckedProvider([available], [funded(20)]);
+  it('drops only the failed key check from a mixed streak once the key passes again without a balance', async () => {
+    const { provider } = makeCheckedProvider([available], [keyRejected, funded()]);
     const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 3 });
-    checker.reportUpstreamResponse(provider, 500, '', true, 'wan-2.5');
-    checker.reportUpstreamResponse(provider, 402, '{"error":"Insufficient credits"}', true, 'wan-2.5');
     await checker.runSweep();
     checker.reportUpstreamResponse(provider, 500, '', true, 'wan-2.5');
-    expect(failingServices(provider)).toEqual([]);
+    await checker.runSweep();
 
+    // Two buyer failures are left, then three.
     checker.reportUpstreamResponse(provider, 500, '', true, 'wan-2.5');
+    expect(failingServices(provider)).toEqual([]);
+    checker.reportUpstreamResponse(provider, 500, '', true, 'wan-2.5');
+    expect(failingServices(provider)).toEqual(['wan-2.5']);
+  });
+
+  it('recovers the services a rejected key failed once the key passes, except one a buyer got an out-of-credit answer from', async () => {
+    const unconfirmed = both({ status: 'unknown', reason: 'model not in the public list' });
+    const { provider } = makeCheckedProvider([unconfirmed], [keyRejected, funded()]);
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+    await checker.runSweep();
+    checker.reportUpstreamResponse(provider, 402, '{"error":"Insufficient credits"}', true, 'wan-2.5');
+    expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
+
+    await checker.runSweep();
     expect(failingServices(provider)).toEqual(['wan-2.5']);
   });
 
