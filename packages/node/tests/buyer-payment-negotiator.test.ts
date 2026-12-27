@@ -8,6 +8,7 @@ import type { ChannelsClient, ChannelInfo } from '../src/payments/evm/channels-c
 import { CHANNEL_ROLE, CHANNEL_STATUS, type ChannelStore, type StoredChannel } from '../src/payments/channel-store.js';
 import type { Identity } from '../src/p2p/identity.js';
 import type { PeerConnection } from '../src/p2p/connection-manager.js';
+import { ConnectionState } from '../src/types/connection.js';
 import type { PaymentRequiredPayload } from '../src/types/protocol.js';
 import { estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
 
@@ -1781,32 +1782,120 @@ describe('BuyerPaymentNegotiator', () => {
           .toEqual({ first: 'rejected', other: expect.stringMatching(/already in flight/), sent: 1 });
       });
 
-      it.each(['the old one is sent first', 'the new one is sent first'])('answers both a close waiting on a dropped connection and one on the new connection when %s', async (order) => {
-        const build = (bpm as Record<string, unknown>).buildCloseChannelRequest as ReturnType<typeof vi.fn>;
-        const payload = await build();
-        let release!: () => void;
-        build.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve(payload); }));
-        const first = close();
-        await vi.waitFor(() => expect(release).toBeDefined());
+      describe('when the seller reconnected', () => {
+        type TestConn = PeerConnection & { state: ConnectionState };
+        let before: TestConn;
+        let after: TestConn;
 
-        negotiator.onPeerDisconnect(SELLER_PEER_ID);
-        (conn.send as ReturnType<typeof vi.fn>).mockImplementation(() => { throw new Error('Cannot send in state Closed'); });
-        const newConn = createMockConn();
-        if (order === 'the old one is sent first') release();
-        const second = close({}, newConn);
-        await vi.waitFor(() => expect(sent(newConn)).toBe(1));
-        release();
-        const firstOutcome = await first;
-        // The end of the old close leaves the new one shared.
-        const third = close({}, newConn);
-        conn = newConn;
-        replyWithResult(busy);
+        function openConn(): TestConn {
+          const opened = { state: ConnectionState.Open } as TestConn;
+          opened.send = vi.fn(() => {
+            if (opened.state !== ConnectionState.Open) throw new Error(`Cannot send in state ${opened.state}`);
+          });
+          return opened;
+        }
 
-        expect({ first: firstOutcome, second: await second, third: await third, sent: sent(newConn) }).toEqual({
-          first: expect.stringMatching(/Cannot send|already in flight/),
-          second: 'rejected',
-          third: 'rejected',
-          sent: 1,
+        function reconnect(state = ConnectionState.Closed): void {
+          before.state = state;
+          negotiator.onPeerDisconnect(SELLER_PEER_ID);
+          negotiator.getOrCreatePaymentMux(SELLER_PEER_ID, after);
+        }
+
+        /** Hold the next close at its signature. */
+        function holdSignature(): { held: () => Promise<void>; release: () => void } {
+          let release: (() => void) | undefined;
+          buildClose().mockImplementationOnce(() => new Promise((resolve) => {
+            release = () => resolve({ version: 1, channelId: CHANNEL_ID });
+          }));
+          return { held: () => vi.waitFor(() => expect(release).toBeDefined()), release: () => release!() };
+        }
+
+        const buildClose = () => (bpm as Record<string, unknown>).buildCloseChannelRequest as ReturnType<typeof vi.fn>;
+        const connectionGone = expect.stringMatching(/^Connection to .* closed before the channel close request was sent$/);
+
+        beforeEach(() => {
+          before = openConn();
+          after = openConn();
+          conn = after;
+          negotiator.getOrCreatePaymentMux(SELLER_PEER_ID, before);
+        });
+
+        it.each([ConnectionState.Closing, ConnectionState.Closed, ConnectionState.Failed])('a late close over the old connection (%s) leaves the new one shared', async (state) => {
+          reconnect(state);
+          const signature = holdSignature();
+          const first = close({}, after);
+          await signature.held();
+
+          // A recovery of a 402 from the old connection ends its chain read only now.
+          const late = close({ maxCumulative: 500_000n }, before);
+          const whileHeld = close({}, after);
+          await new Promise((resolve) => setImmediate(resolve));
+          signature.release();
+          await vi.waitFor(() => expect(sent(after)).toBe(1));
+          const afterSend = close({}, after);
+          await new Promise((resolve) => setImmediate(resolve));
+          replyWithResult(busy);
+
+          expect({
+            late: await late, first: await first, whileHeld: await whileHeld, afterSend: await afterSend,
+            sent: [sent(before), sent(after)], built: buildClose().mock.calls.length,
+          }).toEqual({
+            late: expect.stringMatching(new RegExp(`^Connection to .* ${state} before the channel close request was sent$`)),
+            first: 'rejected', whileHeld: 'rejected', afterSend: 'rejected',
+            sent: [0, 1], built: 1,
+          });
+        });
+
+        it('a close that waited on the old connection sends nothing over the new one', async () => {
+          // The close waits for an authorization being signed.
+          let release!: () => void;
+          (bpm.handleNeedAuth as ReturnType<typeof vi.fn>)
+            .mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
+          void negotiator.getOrCreatePaymentMux(SELLER_PEER_ID, before).handleFrame({
+            type: 0x58,
+            messageId: 1,
+            payload: enc.encode(JSON.stringify({
+              channelId: CHANNEL_ID, requiredCumulativeAmount: '1', currentAcceptedCumulative: '0', deposit: '1',
+            })),
+          });
+          expect(bpm.handleNeedAuth).toHaveBeenCalled();
+          const flushes = vi.spyOn(negotiator, 'sendPostResponseAuthTo');
+          const old = close({}, before);
+
+          reconnect();
+          const first = close({ includeAuth: false }, after);
+          release();
+          await vi.waitFor(() => expect(sent(after)).toBe(1));
+          const second = close({ includeAuth: false }, after);
+          await new Promise((resolve) => setImmediate(resolve));
+          replyWithResult(busy);
+
+          expect({
+            old: await old, first: await first, second: await second, sent: [sent(before), sent(after)],
+            built: buildClose().mock.calls.map(([, options]) => options.includeAuth),
+            flushedOver: flushes.mock.calls.map(([, over]) => over === after ? 'new' : 'old'),
+          }).toEqual({
+            old: connectionGone, first: 'rejected', second: 'rejected', sent: [0, 1], built: [false], flushedOver: ['new'],
+          });
+        });
+
+        it.each(['before', 'after'])('a close signed for the old connection %s the new one was sent leaves it shared', async (order) => {
+          const signature = holdSignature();
+          const old = close({}, before);
+          await signature.held();
+
+          reconnect();
+          if (order === 'before') signature.release();
+          const first = close({}, after);
+          await vi.waitFor(() => expect(sent(after)).toBe(1));
+          signature.release();
+          const oldOutcome = await old;
+          const second = close({}, after);
+          await new Promise((resolve) => setImmediate(resolve));
+          replyWithResult(busy);
+
+          expect({ old: oldOutcome, first: await first, second: await second, sent: [sent(before), sent(after)] })
+            .toEqual({ old: connectionGone, first: 'rejected', second: 'rejected', sent: [0, 1] });
         });
       });
     });

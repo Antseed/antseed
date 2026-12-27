@@ -181,8 +181,12 @@ interface CloseRequestOptions {
   maxCumulative: bigint | undefined;
 }
 
-function closeInFlightError(peerId: string): Error {
-  return new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
+function isConnectionDown(conn: BuyerConnection): boolean {
+  return conn.state === ConnectionState.Closing || conn.state === ConnectionState.Closed || conn.state === ConnectionState.Failed;
+}
+
+function assertUpForClose(peerId: string, conn: BuyerConnection): void {
+  if (isConnectionDown(conn)) throw new Error(`Connection to ${peerId.slice(0, 12)}... ${conn.state} before the channel close request was sent`);
 }
 
 /**
@@ -301,8 +305,7 @@ export class BuyerPaymentNegotiator {
     // Payment work still finishing on a connection that has since closed can
     // set the mux up on it again: every frame it sends would go into the dead
     // connection. A live connection to the peer replaces it.
-    const connDead = conn.state === ConnectionState.Closing || conn.state === ConnectionState.Closed || conn.state === ConnectionState.Failed;
-    if (existing && (existing.sendsOver(conn) || connDead)) {
+    if (existing && (existing.sendsOver(conn) || isConnectionDown(conn))) {
       return existing;
     }
 
@@ -707,7 +710,8 @@ export class BuyerPaymentNegotiator {
    * resolves rather than throws; only "we never got an answer" throws.
    *
    * A call identical to one still in flight sends nothing and gets its answer.
-   * Any other call throws until that one settles.
+   * Any other call throws until that one settles. A close whose connection
+   * dropped before it was sent no longer counts.
    */
   async requestChannelClose(
     peerId: PeerId,
@@ -733,18 +737,21 @@ export class BuyerPaymentNegotiator {
     }
 
     // Nothing is awaited up to the claim below, so parallel calls see each other.
-    // A close on another connection is not joined: that one may be gone.
-    const running = this._closesInFlight.get(peerId);
+    // A close whose connection dropped is not joined, and cannot send any more.
+    assertUpForClose(peerId, conn);
+    const latest = this._closesInFlight.get(peerId);
+    const running = latest && !isConnectionDown(latest.conn) ? latest : undefined;
     if (
-      running?.conn === conn
-      && running.channelId === session.sessionId
+      running?.channelId === session.sessionId
       && running.options.includeAuth === includeAuth
       && running.options.timeoutMs === timeoutMs
       && running.options.maxCumulative === maxCumulative
     ) {
       return running.result;
     }
-    if (running?.conn === conn || this._pendingCloseRequests.has(peerId)) throw closeInFlightError(peerId);
+    if (running || this._pendingCloseRequests.has(peerId)) {
+      throw new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
+    }
 
     const options = { includeAuth, timeoutMs, maxCumulative };
     const result = this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, session, options)).finally(() => {
@@ -763,6 +770,7 @@ export class BuyerPaymentNegotiator {
     // Flush any SpendingAuth the buyer still owes for the last response first —
     // otherwise the seller rejects with 'pending_auth' on the very first try.
     await this.drainPendingNeedAuth();
+    assertUpForClose(peerId, conn);
     // A close request can carry a claimable SpendingAuth. If persisting the
     // outstanding response authorization fails, abort rather than signing and
     // transmitting another authorization from non-durable in-memory state.
@@ -774,10 +782,10 @@ export class BuyerPaymentNegotiator {
       );
     }
 
-    const pmux = this.getOrCreatePaymentMux(peerId, conn);
     const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative, channelId: session.sessionId });
-    // A close on another connection may have been sent meanwhile: never take over its answer.
-    if (this._pendingCloseRequests.has(peerId)) throw closeInFlightError(peerId);
+    // After the last wait: a dropped connection would get its replacement's mux.
+    assertUpForClose(peerId, conn);
+    const pmux = this.getOrCreatePaymentMux(peerId, conn);
 
     const result = await new Promise<CloseChannelResultPayload>((resolve, reject) => {
       const timer = setTimeout(() => {
