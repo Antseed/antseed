@@ -434,6 +434,16 @@ test('an interrupted resumable upstream stream aborts the client transfer and is
   }
 })
 
+/** Ends a translated stream the way the buyer proxy does when it stops an answer that is too large. */
+function endWithBuyerStreamLimit(res: http.ServerResponse): void {
+  res.write('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Response exceeded local stream buffer limit"}}\n\n')
+  res.addTrailers({
+    [STREAM_ERROR_CODE_TRAILER]: 'buyer_stream_limit',
+    [STREAM_ERROR_MESSAGE_TRAILER]: 'Response exceeded local stream buffer limit',
+  })
+  res.end()
+}
+
 test('a translated stream error trailer over a complete HTTP 200 transfer is recorded as a failed gateway request', async () => {
   const { store, cleanup } = tempDataDir()
   const buyer = await fakeBuyer((res) => {
@@ -443,12 +453,7 @@ test('a translated stream error trailer over a complete HTTP 200 transfer is rec
       trailer: STREAM_ERROR_TRAILER_HEADER,
     })
     res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n')
-    res.write('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Response exceeded local stream buffer limit"}}\n\n')
-    res.addTrailers({
-      [STREAM_ERROR_CODE_TRAILER]: 'buyer_stream_limit',
-      [STREAM_ERROR_MESSAGE_TRAILER]: 'Response exceeded local stream buffer limit',
-    })
-    res.end()
+    endWithBuyerStreamLimit(res)
   })
   const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
   const gateway = new GatewayServer({
@@ -496,12 +501,7 @@ test('a translated stream error trailer on a resumable stream is recorded as a f
       trailer: STREAM_ERROR_TRAILER_HEADER,
     })
     res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}\n\n')
-    res.write('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Response exceeded local stream buffer limit"}}\n\n')
-    res.addTrailers({
-      [STREAM_ERROR_CODE_TRAILER]: 'buyer_stream_limit',
-      [STREAM_ERROR_MESSAGE_TRAILER]: 'Response exceeded local stream buffer limit',
-    })
-    res.end()
+    endWithBuyerStreamLimit(res)
   })
   const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
   const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
@@ -634,14 +634,7 @@ async function assertFailedStreamIsNotReplayed(errorCode: string, fail: (res: ht
 }
 
 test('a resumable stream that ends with an error trailer while waiting for retry is evicted so the retry starts fresh', () => (
-  assertFailedStreamIsNotReplayed('buyer_stream_limit', (res) => {
-    res.write('event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Response exceeded local stream buffer limit"}}\n\n')
-    res.addTrailers({
-      [STREAM_ERROR_CODE_TRAILER]: 'buyer_stream_limit',
-      [STREAM_ERROR_MESSAGE_TRAILER]: 'Response exceeded local stream buffer limit',
-    })
-    res.end()
-  })
+  assertFailedStreamIsNotReplayed('buyer_stream_limit', endWithBuyerStreamLimit)
 ))
 
 test('a resumable stream whose transfer is aborted while waiting for retry is evicted so the retry starts fresh', () => (

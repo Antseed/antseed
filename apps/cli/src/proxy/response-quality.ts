@@ -182,14 +182,13 @@ class AnswerContent {
 
 /**
  * True for an event that ends its protocol's stream: Anthropic's `message_stop` or stop reason, or the
- * Responses API's last event, or the last one of an image or speech stream. A chat stream ends choice by choice (`ChatChoices`).
+ * Responses API's last event. A chat stream ends choice by choice (`ChatChoices`).
  */
 function endsStream(event: Json): boolean {
   if (Array.isArray(event['choices'])) return false
   const type = event['type']
   if (type === 'message_stop') return true
   if (type === 'message_delta') return typeof asObject(event['delta'])?.['stop_reason'] === 'string'
-  if (typeof type === 'string' && MEDIA_STREAM_EVENT.exec(type)?.[1]) return true
   return type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed'
 }
 
@@ -221,16 +220,13 @@ class ChatChoices {
 /** Event types of an Anthropic message stream: one of them makes the stream recognised, even with no content block in it. */
 const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta', 'content_block_stop'])
 
-/** An event of an image or speech stream; it captures the end of the name of one that ends the stream. */
-const MEDIA_STREAM_EVENT = /^(?:image_generation|image_edit|speech\.audio)\.(completed$|done$)?/
-
 /**
  * The type an event has from its `event:` line, when its data leaves its own
  * out: only a name that is a stream event of a protocol this reads. `message`,
  * the name every SSE event has by default, says nothing of its data.
  */
 function typeFromEventName(name: string): string | null {
-  return name.startsWith('response.') || ANTHROPIC_STREAM_EVENTS.has(name) || MEDIA_STREAM_EVENT.test(name) || isStreamErrorType(name) ? name : null
+  return name.startsWith('response.') || ANTHROPIC_STREAM_EVENTS.has(name) || isStreamErrorType(name) ? name : null
 }
 
 /** Maps one provider reason onto the fixed set. */
@@ -330,14 +326,6 @@ export interface SseStreamSummary {
   /** What a client got from it (`StreamAnswerState`). For answer attribution; only `unfinished`, read on the seller's own stream, also counts against the seller. */
   readonly streamState: StreamAnswerState
   /**
-   * What came whole of what closes a stream: the seller's error, or else the end signal. Unlike for `streamState`,
-   * a last event with no blank line after it counts if its data is whole. Null for neither, or a format this
-   * does not know the end signal of.
-   */
-  readonly closing: 'error' | 'end' | null
-  /** The last event is whole, but has no blank line after it: a client may drop it. */
-  readonly lastEventOpen: boolean
-  /**
    * It carried no text, no refusal and no tool call in a shape this reads, and
    * was not cut at the output cap. Unlike an `empty` stream state, an
    * Anthropic stream with no content block at all is not judged, and all that
@@ -408,8 +396,6 @@ type LineReading = {
   hasNonJsonLine: boolean
   /** One of them was the `[DONE]` marker. */
   sawDone: boolean
-  /** One of them ended the stream, or a choice of it. */
-  sawEnd: boolean
   /** One of them reports a failure. */
   error: boolean
   /** One of them was too large to buffer: unread content counts as present. */
@@ -441,8 +427,6 @@ export class SseStreamTracker {
   private anthropicStream = false
   private ended = false
   private hasError = false
-  /** `SseStreamSummary.closing`, but for the end signal of an event on its own. */
-  private closing: SseStreamSummary['closing'] = null
   private finishReason: FinishReason | null = null
   private sawResponsesToolCall = false
   private lineState: 'start' | 'event' | 'data' | 'ignore' = 'start'
@@ -473,7 +457,7 @@ export class SseStreamTracker {
   /** Ends the stream and says what it amounted to; later calls return the same summary. */
   finish(): SseStreamSummary {
     if (this.summary) return this.summary
-    if (!this.sse) return (this.summary = { hasError: false, streamState: 'answered', closing: null, lastEventOpen: false, isEmpty: false, hasAnswer: false, finishReason: 'unknown' })
+    if (!this.sse) return (this.summary = { hasError: false, streamState: 'answered', isEmpty: false, hasAnswer: false, finishReason: 'unknown' })
     const rest = this.decoder.decode()
     if (rest.length > 0) this.feedText(rest)
     // A last event cut off before its blank line did not arrive whole, but what it carried did.
@@ -481,24 +465,19 @@ export class SseStreamTracker {
     if (isStreamErrorType(name)) this.hasError = true
     this.finishCurrentDataLine(false)
     this.consumePendingEvent(name, false)
+    this.data.reset()
+    this.line.reset()
+    this.lines = null
     const all = new AnswerContent()
     all.merge(this.content)
     all.merge(this.loose)
-    const summary = {
+    return (this.summary = {
       hasError: this.hasError,
       streamState: this.streamState(),
       isEmpty: all.empty,
       hasAnswer: all.answered,
       finishReason: this.finishReason ?? 'unknown',
-    }
-    // Read the last event once more, now as if its blank line had come, unless its data was cut off or is too large to tell.
-    const pending = this.readPendingData()
-    const lastEventOpen = pending?.kind === 'json' || pending?.kind === 'done'
-    if (lastEventOpen || (pending === null && (this.lines?.sawDone || this.lines?.sawEnd))) this.dispatch()
-    this.data.reset()
-    this.line.reset()
-    this.lines = null
-    return (this.summary = { ...summary, closing: this.closing ?? (this.ended || this.choices.ended ? 'end' : null), lastEventOpen })
+    })
   }
 
   private streamState(): StreamAnswerState {
@@ -566,7 +545,6 @@ export class SseStreamTracker {
           parsedAny: false,
           hasNonJsonLine: false,
           sawDone: false,
-          sawEnd: false,
           error: false,
           unread: false,
           content: new AnswerContent(),
@@ -608,9 +586,7 @@ export class SseStreamTracker {
 
   /** A blank line: the event read so far is complete. */
   private dispatch(): void {
-    const name = this.eventName.trim()
-    this.consumePendingEvent(name, true)
-    if (this.dataLineCount > 0 && isStreamErrorType(name)) this.closing = 'error'
+    this.consumePendingEvent(this.eventName.trim(), true)
     this.eventName = ''
     this.dataLineCount = 0
     this.readingLine = false
@@ -630,7 +606,6 @@ export class SseStreamTracker {
     if (pending?.kind === 'json') {
       if (isStreamError(pending.event)) this.hasError = true
       if (closed) {
-        if (isStreamError(pending.event)) this.closing = 'error'
         this.feedEvent(pending.event, name)
       } else {
         const event = typedEvent(pending.event, name)
@@ -646,12 +621,8 @@ export class SseStreamTracker {
     if (this.linesStandAlone(pending, name)) {
       const lines = this.lines
       if (!lines) return
-      if (lines.error) {
-        this.hasError = true
-        if (closed) this.closing = 'error'
-      }
+      if (lines.error) this.hasError = true
       if (closed && lines.sawDone) this.ended = true
-      if (closed && lines.sawEnd) this.closing ??= 'end'
       this.loose.merge(lines.content)
       if (lines.unread) this.loose.answered = true
       this.finishReason = lines.finishReason ?? this.finishReason
@@ -728,7 +699,6 @@ export class SseStreamTracker {
     if (isStreamError(event)) lines.error = true
     lines.content.feed(event)
     lines.finishReason = finishReasonOfEvent(event) ?? lines.finishReason
-    if (lines.finishReason || endsStream(event)) lines.sawEnd = true
     return true
   }
 
@@ -785,7 +755,6 @@ export class SseStreamTracker {
       return
     }
     if (type !== null) {
-      if (MEDIA_STREAM_EVENT.exec(type)?.[1]) this.ended = true
       if (ANTHROPIC_STREAM_EVENTS.has(type)) this.anthropicStream = true
       if (type.startsWith('response.')) this.content.recognised = true
       if (type !== 'response.created' && type !== 'response.in_progress' && type !== 'message_start') {

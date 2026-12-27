@@ -13,7 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
-- `@antseed/cli`: when a seller's streamed answer fails partway, the buyer proxy no longer ends it as if it were complete. An untranslated stream that breaks off, or that the seller ends unfinished, now breaks off for the client too. A stream that ends with an error, translated or not, now also tells the gateway that it failed. The gateway records both as failed and does not replay them to a retry.
+- `@antseed/cli`: when a seller's streamed answer fails partway, the buyer proxy no longer ends it as if it were complete. An untranslated stream that breaks off, or that the seller ends unfinished, now breaks off for the client too. A stream that ends with an error, translated or not, now also tells the gateway that it failed, and so does an untranslated one that ends with fewer images or choices than were asked for. The gateway records them all as failed and does not replay them to a retry. Whether an untranslated answer is whole is judged on all that its client got: one that stops before its protocol's own end counts as failed, and one that had finished before its connection broke no longer counts against its seller.
 
 ## 2026-12-26 — CLI 0.1.290, Node 0.2.212, Desktop 0.2.120
 

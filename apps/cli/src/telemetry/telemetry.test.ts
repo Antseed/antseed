@@ -751,6 +751,26 @@ test('a stream that ends with the seller\'s error, or unfinished, is logged as f
   }
 })
 
+test('a finished answer is logged as completed when its connection then breaks, or its last event has no blank line', async (t) => {
+  const usage = 'data: {"choices":[],"usage":{"total_tokens":3}}'
+  const breaks = () => { throw new Error('connection to the seller was lost') }
+  for (const [frames, fail, emptyAnswer] of [
+    [[chatEvent({ content: 'x' }), chatEvent({}, 'stop'), 'data: [DONE]\n\n'], breaks, false],
+    [[chatEvent({}, 'stop'), 'data: [DONE]\n\n'], breaks, true],
+    [[chatEvent({ content: 'x' }), chatEvent({}, 'stop').trimEnd()], undefined, false],
+    [[chatEvent({ content: 'x' }), `${chatEvent({}, 'stop').trimEnd()}\n${usage}`], undefined, false],
+  ] as const) {
+    const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200)
+    ;(proxy as any)._node.sendRequestStream = streamingSellerStub([...frames], undefined, { failAfterChunks: fail })
+    await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }), new FakeResponse('flushed'))
+    await telemetry.close()
+    const finished = events.find((event) => event.event === 'buyer_request_finished')!.properties
+    assert.equal(finished['outcome'], 'success', frames.at(-1))
+    assert.equal(finished['failure_reason'], 'none')
+    assert.equal(events.find((event) => event.event === 'buyer_seller_attempt')!.properties['empty_answer'], emptyAnswer)
+  }
+})
+
 test('a seller whose stream the adapter rewrites has its own unfinished stream counted against it', async (t) => {
   // A chat client, an Anthropic seller that sends text and then closes without message_stop: the
   // adapter ends the client's stream, but the seller's own stream never ended.

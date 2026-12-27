@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { connect, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { collectStreamingHttpOutcome, invokeProxy, makeProxyRequest, makeProxyResponse, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub, type StreamingHttpOutcome } from './proxy-test-support.js'
@@ -10564,16 +10564,21 @@ const PARTIAL_CHAT_FRAME = 'data: {"id":"chatcmpl-1","object":"chat.completion.c
 const FINISHED_CHAT_FRAME = 'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"example-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
 const SELLER_ERROR_FRAME = 'event: error\ndata: {"error":{"message":"provider went away"}}\n\n'
 
-/** What an HTTP client gets of a chat seller's stream, asked as Chat Completions (native) or as Anthropic Messages (translated). */
+/** An event of an image stream. */
+const mediaFrame = (type: string): string => `event: ${type}\ndata: ${JSON.stringify({ type, b64_json: 'aa' })}\n\n`
+
+/** What an HTTP client gets of a seller's stream, asked as Chat Completions (native), as Anthropic Messages (translated) or Responses, or for `images`. */
 async function streamOverHttp(
-  client: 'native' | 'translated',
+  client: 'native' | 'translated' | 'responses',
   frames: string[],
   fail?: () => never,
   start: { statusCode?: number; contentType?: string } = {},
+  images?: { n: number },
 ): Promise<StreamingHttpOutcome> {
   let received!: () => void
   const clientHasData = new Promise<void>((resolve) => { received = resolve })
   const peer = chatOnlySeller('b')
+  if (images) peer.providerServiceApiProtocols = { openai: { services: { 'example-model': ['openai-images'] } } }
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
   ;(proxy as any)._node.sendRequestStream = streamingSellerStub(
     frames,
@@ -10584,13 +10589,19 @@ async function streamOverHttp(
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as AddressInfo).port
   try {
+    if (images) {
+      return await collectStreamingHttpOutcome(
+        (onResponse) => httpRequest({ hostname: '127.0.0.1', port, path: '/v1/images/generations', method: 'POST', headers: { 'content-type': 'application/json' } }, onResponse),
+        { body: JSON.stringify({ model: 'example-model', prompt: 'A tree', stream: true, n: images.n }), onData: received },
+      )
+    }
     if (client === 'native') return await postStreamingChat(port, { onData: received })
     return await collectStreamingHttpOutcome(
       (onResponse) => httpRequest({
-        hostname: '127.0.0.1', port, path: '/v1/messages', method: 'POST',
+        hostname: '127.0.0.1', port, path: client === 'responses' ? '/v1/responses' : '/v1/messages', method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
       }, onResponse),
-      { body: JSON.stringify({ ...cachedMessagesBody(), stream: true }), onData: received },
+      { body: JSON.stringify(client === 'responses' ? { model: 'example-model', stream: true, input: 'hi' } : { ...cachedMessagesBody(), stream: true }), onData: received },
     )
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -10639,6 +10650,24 @@ test('a stream the seller ends without finishing the answer is a failure', async
   assert.equal(translated.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted')
 })
 
+test('an image stream that breaks is aborted, unless all the images asked for had arrived', async () => {
+  const [preview, image] = [mediaFrame('image_generation.partial_image'), mediaFrame('image_generation.completed')]
+  for (const [frames, fail, whole, message] of [
+    [[preview], connectionLost, false, undefined],
+    [[preview], undefined, false, undefined],
+    [[preview, image], connectionLost, false, undefined],
+    [[preview, image, image], connectionLost, true, undefined],
+    // The seller ended it with one missing: the client keeps the image it pays for, and is told.
+    [[preview, image], undefined, true, 'Seller sent fewer answers than were asked for'],
+  ] as const) {
+    const outcome = await streamOverHttp('native', [...frames], fail, {}, { n: 2 })
+    const label = `${frames.length} events, ${fail ? 'connection lost' : 'normal end'}`
+    assert.equal(outcome.body, frames.join(''))
+    assert.equal(outcome.endedCleanly, whole, label)
+    assert.equal(outcome.trailers[STREAM_ERROR_MESSAGE_TRAILER], message, label)
+  }
+})
+
 test('a finished answer ends cleanly with no failure trailer, also when the connection breaks after it', async () => {
   for (const client of ['native', 'translated'] as const) {
     for (const fail of [undefined, connectionLost]) {
@@ -10650,19 +10679,16 @@ test('a finished answer ends cleanly with no failure trailer, also when the conn
   }
 })
 
-test('a finished answer whose last event has no blank line after it still ends cleanly', async () => {
-  for (const ending of [FINISHED_CHAT_FRAME.trimEnd(), `${FINISHED_CHAT_FRAME.trimEnd()}\n`, `${FINISHED_CHAT_FRAME.trimEnd()}\ndata: [DONE]\n`]) {
+test('a finished answer whose last event has no blank line after it gets one', async () => {
+  for (const ending of [FINISHED_CHAT_FRAME.trimEnd(), `${FINISHED_CHAT_FRAME.trimEnd()}\n`]) {
     for (const fail of [undefined, connectionLost]) {
       const outcome = await streamOverHttp('native', [PARTIAL_CHAT_FRAME, ending], fail)
       const label = `${JSON.stringify(ending.slice(-20))}, ${fail ? 'connection lost' : 'normal end'}`
       assert.equal(outcome.endedCleanly, true, label)
       assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], undefined, label)
-      // Two events with no blank line between them are left as they are: a client can't read them as one.
-      if (!ending.includes('[DONE]')) assert.match(outcome.body, /\n\n$/, `${label}: the client gets the last event whole`)
+      assert.equal(outcome.body, `${PARTIAL_CHAT_FRAME}${ending}\n\n`, `${label}: a client drops an event with no blank line after it`)
     }
   }
-  const oneChoiceCutOff = FINISHED_CHAT_FRAME.trimEnd().replace('"index":0', '"index":1')
-  assert.equal((await streamOverHttp('native', [PARTIAL_CHAT_FRAME, oneChoiceCutOff], connectionLost)).endedCleanly, false)
 })
 
 test('an event cut off after the answer finished, or after the seller\'s error, is not passed off as whole', async () => {
@@ -10673,17 +10699,6 @@ test('an event cut off after the answer finished, or after the seller\'s error, 
     const failed = await streamOverHttp('native', [PARTIAL_CHAT_FRAME, SELLER_ERROR_FRAME, cut], connectionLost)
     assert.equal(failed.body, PARTIAL_CHAT_FRAME + SELLER_ERROR_FRAME + cut)
     assert.equal(failed.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted', cut)
-  }
-})
-
-test('a native stream cut inside the seller\'s error, or inside an event too large to read, is aborted', async () => {
-  const large = 'a'.repeat(5 * 1024 * 1024)
-  for (const frames of [
-    [PARTIAL_CHAT_FRAME, 'event: error\ndata: {"error":{"mess'],
-    [PARTIAL_CHAT_FRAME, `data: {"choices":[{"index":0,"delta":{"content":"${large}`],
-    [`event: image_generation.completed\ndata: {"type":"image_generation.completed","b64_json":"${large}`],
-  ]) {
-    assert.equal((await streamOverHttp('native', frames, connectionLost)).endedCleanly, false, frames.at(-1)!.slice(0, 40))
   }
 })
 
@@ -10718,24 +10733,6 @@ test('a slow client gets all that arrived before a native stream broke, and does
   }
 })
 
-test('an image or speech stream that breaks is aborted, unless its last event had arrived', async () => {
-  const frame = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`
-  const large = 'a'.repeat(5 * 1024 * 1024)
-  for (const [partial, last] of [
-    ['image_generation.partial_image', 'image_generation.completed'],
-    ['image_edit.partial_image', 'image_edit.completed'],
-    ['speech.audio.delta', 'speech.audio.done'],
-  ] as const) {
-    // The type can stand in the data or only on the event line, and an event can be too large to read.
-    for (const data of [(type: string) => ({ type, b64_json: 'aa' }), () => ({ b64_json: 'aa' }), (type: string) => ({ type, b64_json: large })]) {
-      const cut = await streamOverHttp('native', [frame(partial, data(partial))], connectionLost)
-      assert.equal(cut.endedCleanly, false, partial)
-      const finished = await streamOverHttp('native', [frame(partial, data(partial)), frame(last, data(last))], connectionLost)
-      assert.equal(finished.endedCleanly, true, last)
-    }
-  }
-})
-
 test('an error reply from the seller is delivered when the connection breaks after it', async () => {
   const body = '{"error":{"message":"slow down"}}'
   const outcome = await streamOverHttp('native', [body], connectionLost, { statusCode: 429, contentType: 'application/json' })
@@ -10745,17 +10742,77 @@ test('an error reply from the seller is delivered when the connection breaks aft
   const streamed = await streamOverHttp('native', [SELLER_ERROR_FRAME], connectionLost, { statusCode: 429 })
   assert.equal(streamed.body, SELLER_ERROR_FRAME)
   assert.equal(streamed.trailers[STREAM_ERROR_CODE_TRAILER], undefined, 'the trailer would replace the reason that the status gives')
+  const translated = await streamOverHttp('translated', [SELLER_ERROR_FRAME], undefined, { statusCode: 429 })
+  assert.equal(translated.statusCode, 429)
+  assert.equal(translated.trailers[STREAM_ERROR_CODE_TRAILER], undefined)
 })
 
-test('a HEAD reply has no answer in it to break off when the connection to the seller breaks', async () => {
+test('a reply that is no SSE stream breaks off for the client when the connection to the seller does', async () => {
+  const cut = await streamOverHttp('native', ['ID3 half of a sound file'], connectionLost, { contentType: 'audio/mpeg' })
+  assert.equal(cut.body, 'ID3 half of a sound file')
+  assert.equal(cut.endedCleanly, false)
+  assert.equal((await streamOverHttp('native', ['ID3 a sound file'], undefined, { contentType: 'audio/mpeg' })).endedCleanly, true)
+  assert.equal((await streamOverHttp('native', ['{"choices":[{"mess'], undefined, { contentType: 'application/json' })).endedCleanly, false, 'its JSON is not whole')
+  assert.equal((await streamOverHttp('native', ['{"choices":[]}'], connectionLost, { contentType: '' })).endedCleanly, true, 'its JSON is whole')
+  for (const contentType of ['', 'application/json']) {
+    assert.notEqual((await streamOverHttp('native', ['{"error":{"message":"boom"}}'], undefined, { contentType })).trailers[STREAM_ERROR_CODE_TRAILER], undefined, 'its JSON is an error')
+  }
+  assert.equal((await streamOverHttp('native', ['{ a sound that begins like JSON'], undefined, { contentType: 'audio/pcm' })).endedCleanly, true)
+})
+
+test('an HTTP/1.0 client, which can get no trailer, has its connection reset when the answer is not whole', async () => {
   const peer = chatOnlySeller('b')
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
-  ;(proxy as any)._node.sendRequestStream = streamingSellerStub([PARTIAL_CHAT_FRAME], { 'content-type': 'text/event-stream' }, { failAfterChunks: connectionLost })
-  const response = await invokeProxy(proxy, makeProxyRequest({ method: 'HEAD', body: { model: 'example-model', stream: true, messages: [] } }))
-  assert.equal(response.statusCode, 200)
-  assert.equal(response.headers['trailer'], undefined)
-  assert.equal(response.destroyed, false)
-  assert.equal(response.writableEnded, true)
+  const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    for (const [frames, whole] of [[[PARTIAL_CHAT_FRAME], false], [[PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME], true]] as const) {
+      ;(proxy as any)._node.sendRequestStream = streamingSellerStub([...frames], { 'content-type': 'text/event-stream' })
+      const { received, reset } = await new Promise<{ received: string; reset: boolean }>((resolve) => {
+        let received = ''
+        let reset = false
+        const socket = connect((server.address() as AddressInfo).port, '127.0.0.1')
+        socket.on('data', (chunk) => { received += chunk })
+        socket.on('error', () => { reset = true })
+        socket.on('close', () => resolve({ received, reset }))
+        const body = JSON.stringify({ model: 'example-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+        socket.write(`POST /v1/chat/completions HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`)
+      })
+      assert.ok(received.endsWith(frames.join('')))
+      assert.equal(reset, !whole)
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+test('a blank answer that the adapter ends as failed carries the failure trailer', async () => {
+  for (const fail of [undefined, connectionLost]) {
+    const outcome = await streamOverHttp('responses', [PARTIAL_CHAT_FRAME.replace('partial', ' '), FINISHED_CHAT_FRAME, 'data: [DONE]\n\n'], fail)
+    assert.match(outcome.body, /response\.failed/)
+    assert.equal(outcome.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted')
+    assert.equal(outcome.trailers[STREAM_ERROR_MESSAGE_TRAILER], 'The client got no answer')
+  }
+})
+
+test('a reply with no body, to HEAD or with status 204, is not broken off', async () => {
+  for (const [method, statusCode, frames, fail] of [['HEAD', 200, [PARTIAL_CHAT_FRAME], connectionLost], ['POST', 204, [], undefined]] as const) {
+    const peer = chatOnlySeller('b')
+    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+    ;(proxy as any)._node.sendRequestStream = streamingSellerStub([...frames], { 'content-type': 'text/event-stream' }, { statusCode, failAfterChunks: fail })
+    const response = await invokeProxy(proxy, makeProxyRequest({ method, body: { model: 'example-model', stream: true, messages: [] } }))
+    assert.equal(response.statusCode, statusCode)
+    assert.equal(response.headers['trailer'], undefined)
+    assert.equal(response.destroyed, false)
+    assert.equal(response.writableEnded, true)
+  }
+})
+
+test('a native stream that has begun is broken off when the seller\'s last word is an error reply', async () => {
+  const outcome = await streamOverHttp('native', [PARTIAL_CHAT_FRAME], (() => ({ requestId: 'r', statusCode: 502, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"boom"}}') })) as never)
+  assert.equal(outcome.statusCode, 200)
+  assert.equal(outcome.body, PARTIAL_CHAT_FRAME)
+  assert.equal(outcome.endedCleanly, false)
 })
 
 test('mid-stream buyer-stream-limit reports the local buffer limit on translated streams and aborts if already ended', async () => {
