@@ -282,13 +282,13 @@ test('with repeats on, the top-up is still sent as soon as the wallet is read, a
   assert.equal(sent.length, 3)
 })
 
-test('an amount that goes out without the wallet address leaves no top-up owed, and one after it is not sent early', async () => {
+test('a repeat with an amount and no wallet address leaves the top-up owed until an alert has both', async () => {
   destination(['balance'])
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100 * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
+  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
   let address: string | null = null
   alerts = makeAlerts({ walletAddress: async () => address })
-  const { key } = store.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
-  const amounts = () => sent.map((entry) => entry.event.data['suggested_topup_usd'])
+  const topups = () => sent.map((entry) => [entry.event.data['suggested_topup_usd'], entry.event.data['wallet_address']])
   const check = async (minutes: number) => {
     now += minutes * 60_000
     await alerts.tick()
@@ -299,20 +299,22 @@ test('an amount that goes out without the wallet address leaves no top-up owed, 
   await settle()
   balance = creditsWithEmptyWallet('0.010000')
   await check(10)
-  assert.deepEqual(amounts(), [null], 'no address to send it to yet')
+  assert.equal(sent.length, 1, 'no address to send it to yet')
   await check(20)
-  assert.deepEqual(amounts(), [null, '99.990000'], 'the repeat is due')
+  assert.deepEqual(topups(), [[null, null], ['99.990000', null]], 'the repeat is due')
   address = `0x${'11'.repeat(20)}`
   await check(2)
-  assert.equal(sent.length, 2)
+  assert.deepEqual(topups()[2], ['99.990000', address])
+  await check(2)
+  assert.equal(sent.length, 3, 'once')
 
-  // A repeat with the wallet unread owes nothing either: an amount already went out.
+  // A repeat with the wallet unread owes nothing: the top-up already went out.
   balance = { available: '0.010000', wallet: null, stale: false }
   await check(28)
-  assert.deepEqual(amounts(), [null, '99.990000', null])
+  assert.deepEqual(topups()[3], [null, address])
   balance = creditsWithEmptyWallet('0.010000')
   await check(2)
-  assert.equal(sent.length, 3)
+  assert.equal(sent.length, 4)
 })
 
 test('an out-of-credits alert that read the wallet owes no top-up', async () => {

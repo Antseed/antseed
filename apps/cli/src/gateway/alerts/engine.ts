@@ -60,7 +60,7 @@ export const DEFAULT_RETRY_DELAYS_MS = [30_000, 2 * 60_000, 10 * 60_000]
 
 const BALANCE_LOW = 'balance.low'
 const BALANCE_EMPTY = 'balance.empty'
-/** Kept beside an out-of-credits incident that opened with the wallet unread, until an alert carries its top-up. */
+/** Kept beside an out-of-credits incident that opened with the wallet unread, until an alert carries its top-up and the address. */
 const TOPUP_OWED = 'balance.empty:topup_owed'
 const SPEND_TRACKING = 'spend_tracking.down'
 
@@ -312,16 +312,15 @@ export class GatewayAlerts {
   }
 
   /**
-   * Raises out of credits. Opened with the wallet unread, its alert has no
-   * top-up to act on, so the first check that finds one sends it, once and
-   * whatever `repeatMinutes` says.
+   * Raises out of credits. Opened with the wallet unread, its alert has no top-up to act on,
+   * so the first check with an amount and an address sends them, whatever `repeatMinutes` says.
    */
   private _raiseEmpty(workspace: WorkspaceRecord, facts: BalanceFacts): void {
     const opening = this._store.getAlertIncident(workspace.id, BALANCE_EMPTY) === null
     const owed = this._store.getAlertIncident(workspace.id, TOPUP_OWED) !== null
-    const topup = (suggestedTopup(facts) ?? 0) > 0
-    if (!this._raise(workspace, BALANCE_EMPTY, balanceEmptyEvent(workspace, facts, this._now()), owed && topup && facts.walletAddress !== null)) return
-    if (topup) this._store.closeAlertIncident(workspace.id, TOPUP_OWED)
+    const payable = (suggestedTopup(facts) ?? 0) > 0 && facts.walletAddress !== null
+    if (!this._raise(workspace, BALANCE_EMPTY, balanceEmptyEvent(workspace, facts, this._now()), owed && payable)) return
+    if (payable) this._store.closeAlertIncident(workspace.id, TOPUP_OWED)
     else if (opening && facts.walletUsdc === null) this._store.openAlertIncident(workspace.id, TOPUP_OWED)
   }
 
