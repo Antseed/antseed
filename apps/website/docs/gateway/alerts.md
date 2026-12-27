@@ -13,19 +13,29 @@ Alerts tell you about a problem before your requests start failing: a workspace 
 
 | Alert | When | Resolves with |
 | --- | --- | --- |
-| Credits low (`balance.low`) | The workspace's funds drop below your threshold: its credits plus the USDC still in its wallet, which becomes credits as they free up. The gateway checks every few minutes. | Credits topped up (`balance.ok`) once they are back above it. |
-| Out of credits (`balance.empty`) | The buyer refused a request because the wallet has too few credits. This alert works without a threshold. | Credits topped up (`balance.ok`). |
+| Credits low (`balance.low`) | The workspace's funds drop below your threshold: its credits plus the USDC still in its wallet, which becomes credits as they free up. The gateway checks every few minutes. | Credits topped up (`balance.ok`) once they are back above it and the credits can pay for a request again. |
+| Out of credits (`balance.empty`) | The buyer refused a request because the wallet has too few credits. This alert works without a threshold. | Credits topped up (`balance.ok`) once the credits can pay for a request again ($1, the most a new payment channel reserves) and, with a threshold, the funds are above it. |
 | Spend limit near (`limit.near`) | A key, member or workspace spend limit reaches your warning percent for its period. | The next period, a raised limit or a removed key. No recovery alert is sent. |
 | Spend limit reached (`limit.reached`) | A spend limit is used up, so its requests are refused. | The next period, a raised limit or a removed key. No recovery alert is sent. |
 | Spend tracking down (`spend_tracking.down`) | For a few minutes the gateway cannot read spend from its buyer, so keys with a spend limit are refused. | Spend tracking recovered (`spend_tracking.ok`). |
 
-Each alert goes out once when its condition starts (an out-of-credits alert that had no top-up amount goes out once more with it, see [Thresholds](#thresholds)). Credits and spend tracking alerts get one recovery when the condition ends; spend limit alerts end quietly. To get reminders, set **Repeat an open alert**; the alert is then sent again on that schedule until it resolves.
+Each alert goes out once when its condition starts (an out-of-credits alert that asked for no top-up goes out once more when one is needed, see [When the balance cannot be confirmed](#when-the-balance-cannot-be-confirmed)). Credits and spend tracking alerts get one recovery when the condition ends; spend limit alerts end quietly. To get reminders, set **Repeat an open alert**; the alert is then sent again on that schedule until it resolves.
 
 ## Thresholds
 
 - **Low credits below (USD)**: the funds that trigger a low-credits alert, counting the credits and the USDC still in the workspace wallet. Credits are capped at the wallet's credit limit, so a larger top-up waits in the wallet and is swept in as credits are spent; the alert counts it. Leave it empty to turn the alert off.
-- **Top up to (USD)**: the funds (credits plus wallet) you want after a top-up. Alerts include the difference as `suggested_topup_usd`, so a webhook knows how much to send. When the wallet's USDC cannot be read, a low-credits alert waits for the next check that reads it. An out-of-credits alert is still sent at once, with `funds_usd`, `wallet_usd` and `suggested_topup_usd` set to `null`, because the wallet may already hold the difference. When the credits cannot be read either, `available_usd` is `null` too. If the alert is still open and a top-up is needed when the wallet is read, the alert goes out once more with the amount, even with **Repeat an open alert** off. A `balance.ok` alert can also have `funds_usd` set to `null` when the credits alone are enough and the wallet cannot be read.
+- **Top up to (USD)**: the funds (credits plus wallet) you want after a top-up. Alerts include the difference as `suggested_topup_usd`, so a webhook knows how much to send. Set it a little above the low-credits threshold: moving USDC into the credits costs a small fee, and an open alert ends only once the funds are back at the threshold. Until then, running out of credits again sends no new alert, unless **Repeat an open alert** is on.
 - **Warn at % of a spend limit**: for example `80`. Leave it empty to get alerts only when a limit is reached.
+
+### When the balance cannot be confirmed
+
+USDC on its way from the wallet to the credits can be missing from a read, or counted twice. So credits alerts use only a balance that two new reads of the chain, a few seconds apart, confirm. That takes about 10 seconds, or up to 40 when the chain is slow. While the buyer cannot confirm it:
+
+- **Low credits**: the alert waits for the next check.
+- **Out of credits**: the alert still goes out, with `null` for what is not known: `suggested_topup_usd`, `funds_usd`, `wallet_usd` and, when the credits are not confirmed either, `available_usd` and `wallet_address`. If the alert is still open and a top-up is needed once the balance is confirmed, it goes out once more with the wallet address and, with a threshold or a target, the amount, even with **Repeat an open alert** off.
+- **Credits topped up**: the alert waits, unless only the wallet cannot be read and the credits alone are enough. Then `funds_usd` is `null`.
+
+USDC that was sent but has not arrived cannot be seen, so check for a pending transfer before you pay a second alert. Workspaces that share a wallet each send their own alert for it: compare `wallet_address` before you pay both.
 
 ## Destinations
 
@@ -68,7 +78,7 @@ const valid = crypto.timingSafeEqual(Buffer.from(v1, 'hex'), Buffer.from(expecte
   && Math.abs(Date.now() / 1000 - Number(t)) < 300
 ```
 
-**Automatic top-ups.** Point a webhook at a script you run. On `balance.low` or `balance.empty`, the script sends `suggested_topup_usd` in USDC on Base to `wallet_address`, from your treasury wallet or an exchange account. With automatic sweeping on (the default), USDC that reaches the workspace wallet becomes credits on its own (see [Funding](/docs/gateway/funding)). The gateway never moves funds itself. The script decides what to send, so cap what it can spend, and send nothing when `suggested_topup_usd` is `null`.
+**Automatic top-ups.** Point a webhook at a script you run. On `balance.low` or `balance.empty`, the script sends `suggested_topup_usd` in USDC on Base to `wallet_address`, from your treasury wallet or an exchange account. With automatic sweeping on (the default), USDC that reaches the workspace wallet becomes credits on its own, once there is a little over $1 of it (see [Funding](/docs/gateway/funding)). The gateway never moves funds itself. The script decides what to send, so cap what it can spend, and send nothing when `suggested_topup_usd` is `null` or while its last transfer is still on its way: a low-credits and an out-of-credits alert can both ask for the same amount.
 
 The webhook URL is never shown in full after it is saved, because URLs often carry a token. Webhooks may point at a private or loopback address, such as a script on the same host. Link-local and cloud metadata addresses are refused.
 

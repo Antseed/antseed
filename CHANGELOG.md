@@ -13,7 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
-- Gateway: credits alerts no longer count a workspace wallet that could not be read as empty, which could suggest a top-up of thousands of dollars the wallet already held. A low-credits alert waits for the next check that reads the wallet. An out-of-credits alert is still sent at once, with `funds_usd` and `suggested_topup_usd` set to `null` and a message to check the wallet first (`available_usd` is `null` too when the credits could not be read), and goes out once more with the amount when the wallet is read and a top-up is still needed. It says that credits ran out and requests were refused, since it can be sent again after requests work. `funds_usd` can also be `null` in a credits topped up alert.
+- Gateway: credits alerts no longer ask for a top-up the workspace already holds. They use only a balance that two new reads of the chain confirm: until then a low-credits alert waits, and an out-of-credits alert goes out with `suggested_topup_usd` and `funds_usd` set to `null`, then once more with the amount if a top-up is still needed. An alert says to send USDC only when the credits and the wallet hold too little. "Credits topped up" now goes out only once the credits cover a new payment channel ($1), so requests can be paid for again.
 
 ## 2026-12-26 — CLI 0.1.290, Node 0.2.212, Desktop 0.2.120
 
