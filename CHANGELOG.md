@@ -14,6 +14,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
 - `@antseed/antseed-verifier`: a buyer accepts attestation responses up to 2 MiB instead of 512 KiB, so the genuine evidence of a seller in Google Confidential Space is no longer rejected as too large.
+- CLI buyer: when discovery finds no sellers and the last validly signed seller announcement it checked was rejected only for its timestamp, the `No sellers available` error adds a hint that a clock that is off, on this machine or on the sellers', can cause this. Acceptance is unchanged: freshness is still judged against the local clock only.
+- Node and CLI: a TCP dial to a seller that is closed or fails while its socket is still connecting now destroys that socket. Before, a socket that connected later still sent the signed intro, and the seller took it as a reconnect and closed the buyer's working replacement connection.
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): a paid live stream is now metered from its opening frame and its chunks together. Usage in the opening frame, such as the input and cache tokens of an Anthropic `message_start`, was left out, so the buyer recorded a lower cost than the seller billed for the same answer. The body returned to the caller is unchanged.
+- Web SDK: `onChunk` now also gets the bytes a stream carries in its opening frame, before its chunks. They were dropped.
 - Buyer proxy (CLI, desktop, gateway): a seller's translated, non-streamed reply that says it failed (a Responses `failed` or `cancelled` status, or a 200 whose body is an error) now counts as a failure when sellers are ranked, also when it holds partial output or comes from a pinned seller. It counted as a success, which cleared the seller's earlier failures and its cooldown. Which replies are asked of another seller is unchanged.
 
 ## 2026-12-26 — CLI 0.1.290, Node 0.2.212, Desktop 0.2.120
