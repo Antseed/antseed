@@ -96,6 +96,9 @@ export interface Provider {
    */
   checkRequest?(req: SerializedHttpRequest): ProviderRequestRefusal | null;
 
+  /** Optional: why this provider can't bill these token prices, or null when it can. The seller refuses to sell at them. */
+  pricingProblem?(pricing: ProviderPricing): string | null;
+
   /**
    * Optional streaming request handler. Implementations should call
    * `callbacks.onResponseStart` once, then `callbacks.onResponseChunk`

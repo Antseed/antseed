@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AntAgentProvider } from '../../ant-agent/src/provider.js';
 import { AntseedNode } from '../src/node.js';
 import type { PeerAnnouncer } from '../src/discovery/announcer.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
@@ -104,6 +105,14 @@ describe('seller providers', () => {
     expect(await announced()).toEqual(['openai']);
     services.push('qwen');
     expect(await announced()).toEqual(['openai', 'colony-pool']);
+  });
+
+  it('can\'t have context tiers on a service an agent serves', async () => {
+    const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    const agent = { name: 'advisor', persona: 'You are an advisor.', guardrails: [], knowledge: [] };
+    const assisted = (extra: object) => new AntAgentProvider(provider('p', { services: ['m'], pricing: { defaults: flat, services: { m: { ...flat, ...extra } } } }), agent);
+    await expect(startSeller([assisted({ contextTiers: [{ aboveInputTokens: 200_000, ...flat }] })])).rejects.toThrow('The agent "advisor" serves "m", which can\'t have contextTiers');
+    await startSeller([assisted({ cacheWriteUsdPerMillion: 2 })]);
   });
 
   it('are stopped when the node stops, and a failing stop does not block the others', async () => {

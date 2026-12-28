@@ -809,6 +809,8 @@ export class AntseedNode extends EventEmitter {
   }
 
   registerProvider(provider: Provider): void {
+    const problem = provider.pricingProblem?.(provider.pricing);
+    if (problem) throw new Error(problem);
     this._providers.push(provider);
   }
 

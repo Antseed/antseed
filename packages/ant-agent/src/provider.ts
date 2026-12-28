@@ -35,6 +35,19 @@ export class AntAgentProvider implements Provider {
   get serviceUnitBillingModels() { return this._inner.serviceUnitBillingModels; }
   get serviceCapabilities() { return this._inner.serviceCapabilities; }
   getCapacity() { return this._inner.getCapacity(); }
+
+  /** One stream can name the counts of several of the agent's model calls. */
+  pricingProblem(pricing: Provider['pricing']): string | null {
+    for (const [service, { contextTiers }] of Object.entries(pricing.services ?? {})) {
+      const agent = contextTiers !== undefined ? this._resolve({ model: service }) : undefined;
+      if (agent) {
+        return `The agent "${agent.definition.name}" serves "${service}", which can't have contextTiers: an agent can make several model calls for one request, and their counts together can reach a tier that none of them reached. `
+          + 'Remove contextTiers from the pricing of that service (cacheWriteUsdPerMillion can stay), or serve it without an agent.';
+      }
+    }
+    return this._inner.pricingProblem?.(pricing) ?? null;
+  }
+
   async init() { return this._inner.init?.(); }
 
   async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {
