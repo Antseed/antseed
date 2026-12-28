@@ -2,12 +2,11 @@ import type { VerifierCLIConfig } from '../config-schema.js'
 
 /** Public Nostr relays that ask for no account or payment. One that is down or refuses does no harm. */
 export const DEFAULT_CHANNEL_RELAYS = [
-  'wss://relay.primal.net',
-  'wss://relay.snort.social',
-  'wss://nostr.mom',
-  'wss://relay.nostr.net',
-  'wss://offchain.pub',
+  'wss://relay.damus.io',
   'wss://nos.lol',
+  'wss://relay.primal.net',
+  'wss://nostr.mom',
+  'wss://offchain.pub',
 ]
 
 /** The relays of the auditor channel, or null when `verifier.channel.enabled` is false. */
