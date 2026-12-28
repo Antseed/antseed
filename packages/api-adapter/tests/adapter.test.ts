@@ -1816,7 +1816,7 @@ describe('createStreamingAdapter chat to anthropic', () => {
     });
   });
 
-  it('reports cache reads in message_delta like the non-streamed answer when the prompt count is zero', () => {
+  it('caps cache reads at a zero prompt count in message_delta like the non-streamed answer', () => {
     const usage = { prompt_tokens: 0, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 50 } };
     const adapter = createStreamAdapterForTest('openai-chat-completions', 'anthropic-messages', '');
     const chunks = adapter.adaptChunk({
@@ -1842,9 +1842,12 @@ describe('createStreamingAdapter chat to anthropic', () => {
         usage,
       })),
     }, { streamRequested: false, fallbackModel: 'claude-sonnet' });
+    const whole = (JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: Record<string, unknown> }).usage;
 
-    expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50 });
-    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual(streamed);
+    // prompt_tokens includes its cache hits, so a zero prompt count has none.
+    expect(streamed).toEqual({ output_tokens: 7 });
+    expect(whole.cache_read_input_tokens ?? 0).toBe(0);
+    expect(whole.output_tokens).toBe(7);
   });
 
   it('does not invent input tokens in message_delta when the chat stream reports no usage', () => {
@@ -3824,7 +3827,7 @@ describe('createStreamingAdapter responses to anthropic', () => {
     expect((JSON.parse(messageDelta!.data) as { usage: unknown }).usage).toEqual({ output_tokens: 0 });
   });
 
-  it('reports cache reads from response.completed like the non-streamed answer when the input count is zero', () => {
+  it('caps cache reads at a zero input count from response.completed like the non-streamed answer', () => {
     const usage = { input_tokens: 0, input_tokens_details: { cached_tokens: 50 }, output_tokens: 7 };
     const output = [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Hi', annotations: [] }] }];
     const adapter = createStreamAdapterForTest('openai-responses', 'anthropic-messages', '');
@@ -3849,9 +3852,12 @@ describe('createStreamingAdapter responses to anthropic', () => {
       headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(JSON.stringify({ id: 'resp_co', model: 'gpt-4.1', status: 'completed', output, usage })),
     }, { streamRequested: false, fallbackModel: 'claude-sonnet' });
+    const whole = (JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: Record<string, unknown> }).usage;
 
-    expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50 });
-    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual(streamed);
+    // input_tokens includes its cache hits in the Responses shape, so a zero input count has none.
+    expect(streamed).toEqual({ output_tokens: 7 });
+    expect(whole.cache_read_input_tokens ?? 0).toBe(0);
+    expect(whole.output_tokens).toBe(7);
   });
 
   it('takes the input split from response.completed when response.created also carried usage', () => {
