@@ -52,7 +52,7 @@ These contracts will replace `AntseedVerificationPointsPolicy`, `AntseedVerifica
 | AntseedKbfAuditsV2 | Model audits: `SAME`, `DIFF` and `UNDETERMINED` |
 | AntseedBillingAudits | Billing audits: `CLEAN`, `FAULT` and `UNDETERMINED` |
 | AntseedEpochBoundaries | The first block of each epoch |
-| AntseedTeeAttestationAudits | Confirmed [TEE attestations](/docs/model-verification#tee-attestations) and their level. |
+| AntseedTeeAttestationAudits | Confirmed [TEE attestations](/docs/model-verification#tee-attestations) and their level |
 
 The last three are optional modules, deployed after the other four. For your own deployment, set them under `payments.crypto` as `billingAuditsAddress`, `epochBoundariesAddress` and `teeAttestationAuditsAddress`. Without them, the billing audits, the boundary records and the TEE attestations are off on-chain.
 
