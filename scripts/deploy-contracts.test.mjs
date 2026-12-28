@@ -2714,6 +2714,9 @@ test('M005 registers one deploy phase and validates its settings', () => {
 
 test('M005 activation adds the policy and keeps every earlier contract and setting', async () => {
   const baseline = JSON.parse(await readFile('packages/contracts/deployments/base-mainnet/current.json', 'utf8'));
+  // Mainnet's record already holds M005, so take it back to before that activation.
+  delete baseline.contracts.stakeBackedUsagePolicy;
+  delete baseline.verificationConfiguration.stakeBackedUsage;
   const original = structuredClone(baseline);
   const policy = '0x00000000000000000000000000000000000000f6';
   const checkpoint = {
