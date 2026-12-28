@@ -369,6 +369,18 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     expect(signedCounts()).toEqual(['2510', 10_000n, 10n]);
   });
 
+  it('signs the token counts of a request at the price of the provider that billed it, not of the seller\'s other one', async () => {
+    // The channel knows the model at its dearer provider; the request went to the flat one.
+    await openChannel({ ...FLAT, contextTiers: [{ aboveInputTokens: 10_000, inputUsdPerMillion: 5, outputUsdPerMillion: 10 }] });
+    buyer.trackRequestBilling('req-2', { context: { sellerPeerId: SELLER.peerId, provider: 'flat', service: SERVICE, serviceApiProtocol: 'anthropic-messages' }, tokenPricing: FLAT } as never);
+    const served = await serve(provider(FLAT, anthropicStream({ input_tokens: 15_000 }, 100)), [], channelId);
+    const { negotiator } = buying(() => {});
+    negotiator.estimateCostFromResponse({ peerId: SELLER.peerId } as never, served.response, SERVICE, 'req-2', REQUEST_BODY);
+    await negotiator.sendPostResponseAuthTo(SELLER.peerId, {} as never);
+    const { cumulativeInputTokens, cumulativeOutputTokens } = decodeSpendingAuthMetadata(sent.at(-1)!.metadata);
+    expect([sent.at(-1)!.cumulativeAmount, cumulativeInputTokens, cumulativeOutputTokens]).toEqual(['15100', 15_000n, 100n]);
+  });
+
   let others = 0;
   /** Requests to another seller, whose billing the buyer tracks too, up to a limit. */
   function startOthers(count: number): void {
