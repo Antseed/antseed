@@ -1,6 +1,7 @@
-import {useState, type JSX, type RefObject} from 'react';
+import {useEffect, useState, type JSX, type RefObject} from 'react';
 import Link from '@docusaurus/Link';
-import {AGENT_PROMPT, ASSETS} from '../data';
+import {ASSETS} from '../data';
+import {agentPrompt, skillTag} from './agentPrompt';
 import {UI_ATTR} from '../seed/hand';
 import {useCopy} from '../../../../lib/useCopy';
 import {GET_STARTED} from '../../../../lib/getStarted';
@@ -19,24 +20,28 @@ const SKILL_HREF = '/skill.md';
 function PromptRow(): JSX.Element {
   const {copied, copy} = useCopy();
   const [manual, setManual] = useState(false);
+  // An ad's tag, read after hydration: the static page renders the plain prompt
+  const [tag, setTag] = useState<string | null>(null);
+  useEffect(() => setTag(skillTag(window.location.search)), []);
+  const prompt = agentPrompt(tag);
   // cleared first, so a second failed try shows the field again, focused and selected
   const onCopy = async () => {
     setManual(false);
-    const ok = await copy(AGENT_PROMPT);
+    const ok = await copy(prompt);
     // copy_prompt: the homepage's main action, so ad and post traffic can be measured to it, not just to page views
-    track('copy_prompt', {prompt: 'skill', location: 'home_hero', copy_method: ok ? 'clipboard' : 'manual'});
+    track('copy_prompt', {prompt: 'skill', location: 'home_hero', copy_method: ok ? 'clipboard' : 'manual', skill_tag: tag ?? undefined});
     setManual(!ok);
   };
   return (
     <>
       <div className={styles.row}>
-        <code className={styles.command}>{AGENT_PROMPT}</code>
+        <code className={styles.command}>{prompt}</code>
         <button className={styles.copyLabel} type="button" onClick={onCopy} aria-label={copied ? 'Copied' : 'Copy the prompt'}>
           <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
           <span className={styles.copyWord} aria-hidden>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
-      {manual && <CopyField value={AGENT_PROMPT} label="Prompt to copy" />}
+      {manual && <CopyField value={prompt} label="Prompt to copy" />}
     </>
   );
 }
