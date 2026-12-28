@@ -14,7 +14,7 @@ export default function Top(): JSX.Element {
       title={['Coding,', 'without the usage limits.']}
       sub="Keep Claude Code, Codex, Cursor, or OpenCode. Point it at your local endpoint and pay a fraction of the plan price, with no hourly, weekly, or monthly limits."
       actions={<CommandChip command={AGENT_PROMPT} shell={false} />}
-      note="Paste this into your coding app and it sets Antseed up for you. Free models to start, no account."
+      note="Paste this into your coding app on your own computer and it sets Antseed up for you. Free models to start, no account."
       painting={{
         day: '/site/assets/colony/join-day.webp',
         night: '/site/assets/colony/join-night-2.webp',

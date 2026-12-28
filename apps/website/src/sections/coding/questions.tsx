@@ -4,7 +4,7 @@ import type {FaqItem} from '../../parts/Faq';
 export const QUESTIONS: readonly FaqItem[] = [
   {
     question: 'How do I set up Antseed for my coding app?',
-    answer: <>Paste <code>Set up Antseed for me: https://antseed.com/skill.md</code> into Claude Code, Codex, OpenCode or any coding agent. It installs the Antseed gateway on your machine, shows a free model answering when one is available, and connects your tool. No account to create. <a href="/integrations/">Setup guide for each tool →</a></>,
+    answer: <>Paste <code>Set up Antseed for me: https://antseed.com/skill.md</code> into Claude Code, Codex, OpenCode or another coding agent running on your computer or a server that stays on. It installs the Antseed gateway there, shows a free model answering when one is available, and connects your tool. No account to create. In a temporary cloud session the gateway would be deleted with the chat, so the agent installs nothing and tells you to paste the same line on your computer. <a href="/integrations/">Setup guide for each tool →</a></>,
   },
   {
     question: 'Do I have to cancel my Claude or ChatGPT plan?',
