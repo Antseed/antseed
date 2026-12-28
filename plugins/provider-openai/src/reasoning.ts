@@ -132,14 +132,15 @@ const TEXT_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
 
 /**
  * Whether the listing describes the weights that answer every `protocol` request: it is `/v1/models`,
- * and no rewrite takes the format's path elsewhere, with or without a query. The relay sends a query
- * that no rewrite names to `/v1`, so a listing under another prefix never covers all requests.
+ * and no rewrite takes the format's path elsewhere, also not with a query or a path under it
+ * (`/v1/responses/compact`). The relay sends a query that no rewrite names to `/v1`, so a listing
+ * under another prefix never covers all requests.
  */
 export function listingDescribesWeights(protocol: ServiceApiProtocol, pathRewrite: Record<string, string> | undefined): boolean {
   const path = TEXT_PATHS[protocol];
   return path !== undefined
     && modelsListingPath(pathRewrite) === '/v1/models'
-    && Object.entries(pathRewrite ?? {}).every(([from, to]) => from.split('?')[0] !== path || to === path || to === from);
+    && Object.entries(pathRewrite ?? {}).every(([from, to]) => !from.startsWith(path) || to === path || to === from);
 }
 
 /** The fixed label the log names for the listing, whatever path it was read from. */

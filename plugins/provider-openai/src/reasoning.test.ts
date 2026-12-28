@@ -504,22 +504,24 @@ describe('quantization from the upstream model listing', () => {
     expect(provider.serviceCapabilities?.['with-fallback']).toBeUndefined();
   });
 
-  it('skips inferred quantization when a service exposes Responses on a different path prefix from the listing', async () => {
+  it('skips inferred quantization when a service exposes Responses, or a path under it, on a different path prefix from the listing', async () => {
     mockFetch(() => json({
       object: 'list',
       data: [{ id: 'model-fp8', quantization: 'fp8' }],
     }));
-    const provider = await startedProvider({
-      OPENAI_BASE_URL: 'https://upstream.example',
-      OPENAI_PATH_REWRITE_JSON: '{"/v1/responses":"/v4/responses"}',
-      ANTSEED_ALLOWED_SERVICES: 'chat-only,split-responses,split-override',
-      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat-only":"model-fp8","split-responses":"model-fp8","split-override":"model-fp8"}',
-      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"split-responses":["openai-responses"],"split-override":["openai-responses"]}',
-      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"split-override":{"quantization":"bf16"}}',
-    });
-    expect(provider.serviceCapabilities?.['chat-only']).toEqual({ quantization: 'fp8' });
-    expect(provider.serviceCapabilities?.['split-responses']).toBeUndefined();
-    expect(provider.serviceCapabilities?.['split-override']).toEqual({ quantization: 'bf16' });
+    for (const rewrite of ['{"/v1/responses":"/v4/responses"}', '{"/v1/responses/compact":"/v4/responses/compact"}']) {
+      const provider = await startedProvider({
+        OPENAI_BASE_URL: 'https://upstream.example',
+        OPENAI_PATH_REWRITE_JSON: rewrite,
+        ANTSEED_ALLOWED_SERVICES: 'chat-only,split-responses,split-override',
+        ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat-only":"model-fp8","split-responses":"model-fp8","split-override":"model-fp8"}',
+        ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"split-responses":["openai-responses"],"split-override":["openai-responses"]}',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: '{"split-override":{"quantization":"bf16"}}',
+      });
+      expect(provider.serviceCapabilities?.['chat-only']).toEqual({ quantization: 'fp8' });
+      expect(provider.serviceCapabilities?.['split-responses'], rewrite).toBeUndefined();
+      expect(provider.serviceCapabilities?.['split-override']).toEqual({ quantization: 'bf16' });
+    }
   });
 
   it('leaves quantization unset when the listing is not /v1/models or a rewrite takes a text path elsewhere', async () => {
