@@ -88,6 +88,8 @@ export type PiChatEngine = {
   setConversationModel(conversationId: string, model: string): Promise<void>;
   sendMessageStream(conversationId: string, userMessage: string): Promise<{ ok: boolean; error?: string; stopReason?: ChatStreamStopReason }>;
   abort(conversationId?: string): Promise<void>;
+  /** For quitting: stops the chats being summarized, so their questions are saved. Replies on their way go on. */
+  stopSummaries(): void;
   /** Resolves a pending tool approval; false when the id is unknown (already decided). */
   resolveToolApproval(id: string, decision: ToolApprovalDecision): boolean;
   /** Chat models the gateway can route to right now, best first: free for everyone, then able to use tools. */

@@ -235,6 +235,7 @@ if (!IS_SAFE_STORAGE_EXPORT) {
 }
 
 async function stopDesktopServices(): Promise<void> {
+  piChatEngine.stopSummaries();
   await Promise.all([
     telegramBridge.stop(),
     // The gateway stops even if restoring the apps' configs failed.

@@ -119,9 +119,10 @@ export function needsSummary({ model, messages, sessionManager }: AgentSession, 
   // Replies from before the last summary count the chat as it was then.
   const summarizedAt = Date.parse(getLatestCompactionEntry(sessionManager.getBranch())?.timestamp ?? '') || 0;
   const replies = messages.filter((message) => message.role === 'assistant').filter((reply) => reply.timestamp > summarizedAt);
-  const last = replies.at(-1);
-  // Refused as too long by this model.
-  if (last && last.provider === model.provider && last.model === model.id && isContextOverflow(last)) return true;
+  // Refused as too long by this model, which has not answered since.
+  const last = replies.filter((reply) => reply.provider === model.provider && reply.model === model.id
+    && (isContextOverflow(reply) || !['error', 'aborted'].includes(reply.stopReason))).at(-1);
+  if (last && isContextOverflow(last)) return true;
   const counted = replies.filter((reply) => reply.stopReason !== 'error' && calculateContextTokens(reply.usage) > 0).at(-1);
   if (!counted) return false;
   const since = messages.slice(messages.indexOf(counted) + 1).reduce((sum, message) => sum + estimateTokens(message), 0);

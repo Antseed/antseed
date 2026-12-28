@@ -412,6 +412,8 @@ export function registerPiChatHandlers({
   });
 
   ipcMain.handle('chat:ai-delete-conversation', async (_event, id: string) => {
+    // First: a chat still running would go on sending, and write its file again.
+    await abortConversations(id);
     await store.delete(id);
     try {
       await organization.forget(id);
@@ -589,6 +591,10 @@ export function registerPiChatHandlers({
     getConversationModel: async (conversationId) => (await store.get(conversationId))?.service || null,
     sendMessageStream: async (conversationId, userMessage) => runStreamingPrompt(conversationId, userMessage),
     abort: abortConversations,
+    // Each chat set up to send: only its summary still listens for this.
+    stopSummaries: () => {
+      for (const conversationId of activeRunsByConversation.keys()) pendingRuns.abort(conversationId);
+    },
     resolveToolApproval,
     listModels: async () => {
       // Not the minute-long cache: the list narrows the moment Private turns on.

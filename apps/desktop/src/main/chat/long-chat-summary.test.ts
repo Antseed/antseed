@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,19 +9,19 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { SessionManager } from '@mariozechner/pi-coding-agent';
 
 import './testing/without-electron.js';
-import type { ActiveRun } from './engine-types.js';
-import { PendingRuns } from './pending-runs.js';
+import type { gateway as testGateway } from './testing/gateway-service.js';
+import type { RegisterPiChatHandlersOptions } from './engine-types.js';
 
 // Chats live under a temporary folder, never the user's own: set before the store's paths are read.
 const home = mkdtempSync(path.join(tmpdir(), 'long-chat-'));
 process.env.ANTSEED_DESKTOP_ATTACH_ONLY = '1';
 process.env.ANTSEED_DESKTOP_CONNECT_DATA_DIR = home;
+const { gateway } = await import('../gateway/service.js') as unknown as { gateway: typeof testGateway };
 const { CHAT_SESSIONS_DIR, PiConversationStore } = await import('./conversation-store.js');
-const { createStreamingRunner } = await import('./streaming-run.js');
+const { registerPiChatHandlers } = await import('./engine.js');
 assert.ok(CHAT_SESSIONS_DIR.startsWith(home));
 after(() => rmSync(home, { recursive: true, force: true }));
 
-const WINDOW = 200_000;
 type Seller = {
   /** Input tokens the seller counts for the whole chat; a summarized one counts 21,000. */
   used?: number;
@@ -31,18 +31,22 @@ type Seller = {
   summaryMs?: number[];
   titleMs?: number[];
   failSummaries?: boolean;
+  /** How long each reply takes in ms. */
+  replyMs?: number;
 };
 
 /**
  * A stored chat of 20 long questions with short replies, on a local server that
- * plays the seller, driven by the app's own send code and pi.
+ * plays the seller, driven by the app's own chat engine and pi. The model is
+ * unknown to the gateway, so its window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0 }: Seller) {
   const requests: string[] = [];
   const bodies: string[] = [];
   let summaries = 0;
   let titles = 0;
   const server = createServer(async (req, res) => {
+    if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
     const parts: Buffer[] = [];
     for await (const part of req) parts.push(part as Buffer);
     const raw = Buffer.concat(parts).toString();
@@ -61,6 +65,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       if (failSummaries) return json(400, { error: { message: 'no summary today', type: 'invalid_request_error' } });
     } else {
       bodies.push(raw);
+      await sleep(replyMs);
       if (long && used > limit) {
         return json(400, { error: { message: `This model's maximum context length is ${limit} tokens. However, you requested about ${used} tokens`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
       }
@@ -92,53 +97,35 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   }
   const id = manager.getSessionId();
 
-  const activeRuns = new Map<string, ActiveRun>();
-  const pendingRuns = new PendingRuns();
-  const clearActiveRun = (run: ActiveRun | null) => {
-    if (!run) return;
-    run.unsubscribe();
-    run.session.dispose();
-    if (activeRuns.get(run.conversationId) === run) activeRuns.delete(run.conversationId);
-  };
-  const abortAndClearActiveRun = async (run: ActiveRun | null) => {
-    await run?.session.abort();
-    clearActiveRun(run);
-  };
+  Object.assign(gateway, { origin, privacy: 'anonymous' });
+  const handlers = new Map<string, (event: null, ...args: unknown[]) => Promise<unknown>>();
   let replyShown = () => {};
-  const run = createStreamingRunner({
-    sellerName: () => null,
-    store: new PiConversationStore(),
-    activeRunsByConversation: activeRuns,
-    pendingRuns,
+  const engine = registerPiChatHandlers({
+    ipcMain: { handle: (channel: string, handler: (event: null, ...args: unknown[]) => Promise<unknown>) => handlers.set(channel, handler) } as unknown as RegisterPiChatHandlersOptions['ipcMain'],
     configPath: path.join(home, 'config.json'),
     sendToRenderer: (channel) => { if (channel === 'chat:ai-stream-done') replyShown(); },
     appendSystemLog: () => {},
-    getEndpoint: async () => ({ mode: 'local', origin, apiKey: 'k' }),
-    resolveModel: async () => ({
-      model: { id: 'm', label: 'm', type: 'text', protocol: 'openai-chat-completions', supportsImages: false, contextWindow: WINDOW, sellers: 1, free: false, minImageUsd: null, freeSellerId: null, freeForStakers: false, tee: false, toolUse: false, reasoning: false, inputUsdPerMillion: null, outputUsdPerMillion: null },
-      offers: [],
-      preferredPeerId: null,
-    }),
-    requestToolApproval: async () => 'deny',
-    emitChatStreamError: () => {},
-    clearActiveRun,
-    abortAndClearActiveRun,
   });
   return {
     requests,
     bodies,
-    send: (question: string) => run(id, question, 'm'),
+    engine,
+    file: manager.getSessionFile()!,
+    /** As the Telegram bridge sends: without the window's privacy options. */
+    send: (question: string) => engine.sendMessageStream(id, question),
     /** Resolves once the window shows the reply and can send again. */
     sendUntilShown: (question: string) => new Promise<void>((resolve, reject) => {
       replyShown = resolve;
-      run(id, question, 'm').catch(reject);
+      engine.sendMessageStream(id, question).catch(reject);
     }),
-    addImage: () => new PiConversationStore().appendImageGeneration(id, 'draw a cat', 'a cat', 'an-image-model'),
-    /** What the engine does for Stop. */
-    stop: async () => {
-      pendingRuns.abort(id);
-      await abortAndClearActiveRun(activeRuns.get(id) ?? null);
+    /** Draws an image, then goes back to the text model. */
+    addImage: async () => {
+      const store = new PiConversationStore();
+      await store.appendImageGeneration(id, 'draw a cat', 'a cat', 'an-image-model');
+      await store.setModel(id, 'm');
     },
+    stop: () => engine.abort(id),
+    remove: () => handlers.get('chat:ai-delete-conversation')!(null, id),
     /** The chat's new messages, read again as after a restart. */
     reopened: async () => (await new PiConversationStore().get(id))!.messages
       .map((message) => (typeof message.content === 'string' ? message.content : message.content.map((block) => ('text' in block ? block.text ?? '' : '')).join('')))
@@ -183,6 +170,53 @@ test('Stop during the summary sends nothing and keeps the question in the chat',
   assert.ok(chat.bodies.at(-1)!.includes('question B'));
 });
 
+test('a question stopped in Private during the summary keeps the chat out of Anonymous, one stopped in Anonymous does not', async (t) => {
+  for (const [mode, sent] of [['private', false], ['anonymous', true]] as const) {
+    const chat = await longChat(t, { summaryMs: [400, 0] });
+    await chat.send('question A');
+    gateway.privacy = mode;
+    const stopped = chat.send('question B');
+    await until(() => chat.requests.includes('summary'));
+    await chat.stop();
+    await stopped;
+    gateway.privacy = 'anonymous';
+    assert.equal((await chat.send('question C')).ok, sent, mode);
+    assert.equal(chat.requests.includes('question C'), sent, mode);
+  }
+});
+
+test('deleting a chat during its summary or a reply sends nothing more and leaves no file', async (t) => {
+  for (const [seller, last] of [[{ summaryMs: [400] }, 'summary'], [{ used: 100_000, replyMs: 200 }, 'question B']] satisfies Array<[Seller, string]>) {
+    const chat = await longChat(t, seller);
+    await chat.send('question A');
+    const deleted = chat.send('question B');
+    await until(() => chat.requests.includes(last));
+    await chat.remove();
+    await deleted;
+    await sleep(500);
+    assert.deepEqual(chat.requests, ['question A', last]);
+    assert.equal(existsSync(chat.file), false);
+  }
+});
+
+test('quitting during the summary keeps the question in the chat, and lets a reply on its way finish', async (t) => {
+  const summarizing = await longChat(t, { summaryMs: [400] });
+  await summarizing.send('question A');
+  const stopped = summarizing.send('question B');
+  await until(() => summarizing.requests.includes('summary'));
+  summarizing.engine.stopSummaries();
+  assert.deepEqual(await summarizing.reopened(), ['question A', 'reply to question A', 'question B']);
+  await stopped;
+  assert.deepEqual(summarizing.requests, ['question A', 'summary']);
+
+  const replying = await longChat(t, { replyMs: 200 });
+  const reply = replying.send('question A');
+  await until(() => replying.requests.includes('question A'));
+  replying.engine.stopSummaries();
+  assert.equal((await reply).ok, true);
+  assert.deepEqual(await replying.reopened(), ['question A', 'reply to question A']);
+});
+
 test('a message after a failed summary still carries the last reply', async (t) => {
   // The seller takes more than the window the chat counts with, so the reply itself is fine.
   const chat = await longChat(t, { used: 250_000, failSummaries: true });
@@ -204,6 +238,14 @@ test('a chat is summarized once its last reply passes the window minus the room 
 
 test('an image in between, which counts no tokens, does not hide how long the chat is', async (t) => {
   const chat = await longChat(t, {});
+  await chat.send('question A');
+  await chat.addImage();
+  await chat.send('question B');
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'question B']);
+});
+
+test('an image in between does not hide that the chat was refused as too long', async (t) => {
+  const chat = await longChat(t, { limit: 180_000 });
   await chat.send('question A');
   await chat.addImage();
   await chat.send('question B');

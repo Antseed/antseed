@@ -242,6 +242,8 @@ export function convertPiMessagesToUi(messages: Message[]): AiChatMessage[] {
         role: 'user',
         content: convertPiMessageToUiBlocks(message),
         createdAt: normalizeTokenCount(message.timestamp),
+        // Only on a question stopped before it was sent: its privacy mode.
+        ...('meta' in message ? { meta: message.meta as AiMessageMeta } : {}),
       });
       continue;
     }

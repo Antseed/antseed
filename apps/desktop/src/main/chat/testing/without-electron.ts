@@ -3,7 +3,8 @@ import module from 'node:module';
 /**
  * Import this first in a test of a module that imports `electron`, then import
  * that module with `await import()`: under plain Node the package has no
- * exports to import. Nothing here may be called. Test support only.
+ * exports to import. Nothing here may be called. Also replaces the app's
+ * gateway service with `gateway-service.ts`. Test support only.
  */
 const STUB = `data:text/javascript,${encodeURIComponent('export const app = undefined, BrowserWindow = undefined, safeStorage = undefined;')}`;
 
@@ -15,6 +16,8 @@ const { registerHooks } = module as unknown as {
 
 registerHooks({
   resolve: (specifier, context, nextResolve) => (
-    specifier === 'electron' ? { url: STUB, shortCircuit: true } : nextResolve(specifier, context)
+    specifier === 'electron' ? { url: STUB, shortCircuit: true }
+      : specifier === '../gateway/service.js' ? { url: new URL('./gateway-service.js', import.meta.url).href, shortCircuit: true }
+        : nextResolve(specifier, context)
   ),
 });

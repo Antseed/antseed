@@ -854,8 +854,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       if (needsSummary(session, compaction)) {
         const stop = () => {
           session.abortCompaction();
-          // The question stays in the chat, as after any Stop. Saved right away: later it could hide a newer message.
-          sessionManager.appendMessage({ role: 'user', content: [{ type: 'text', text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now() });
+          // The question stays in the chat, as after any Stop, with the privacy mode a stopped reply would name.
+          // Saved right away: later it could hide a newer message.
+          const question = { role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now(), meta: routeMeta() };
+          sessionManager.appendMessage(question);
         };
         signal.addEventListener('abort', stop, { once: true });
         await session.compact().catch((error: unknown) => {
