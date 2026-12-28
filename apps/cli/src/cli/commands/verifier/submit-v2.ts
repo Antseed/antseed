@@ -648,7 +648,6 @@ function sendBatch(input: SubmitV2Input, batch: Batch, uploads: Map<string, Prom
   )
 }
 
-/** Why nothing may be sent now, or null: an earlier transaction of `sender` is pending, or that cannot be read. */
 /** What each transaction would send: its results per verdict, then each seller agent with its verdict and check bits. */
 function printPrepared(batches: readonly Batch[]): void {
   for (const { label, items } of batches) {
@@ -662,6 +661,7 @@ function printPrepared(batches: readonly Batch[]): void {
   }
 }
 
+/** Why nothing may be sent now, or null: an earlier transaction of `sender` is pending, or that cannot be read. */
 async function pendingTransactionReason(suite: VerificationV2Suite, sender: string, settleMs?: number): Promise<string | null> {
   const pending = await pendingTransactionCount(suite, sender, settleMs)
   if (pending === 0) return null
