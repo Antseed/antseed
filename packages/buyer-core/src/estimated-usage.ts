@@ -1,6 +1,5 @@
 import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
-import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
-import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
+import { computeUsageCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled, type SentPricing } from './pricing.js';
 import { parseResponseUsage, readStreamEvents, type ResponseUsage } from './response-usage.js';
 
 const encoder = new TextEncoder();
@@ -248,9 +247,14 @@ export function boundedUsage(
 export function usageForBilling(
   requestBody: Uint8Array,
   response: { statusCode: number; body: Uint8Array },
-  pricing?: ServiceTokenPricing | null,
+  pricing?: SentPricing | null,
 ): { usage: ResponseUsage; estimated: boolean } {
-  const usage = parseResponseUsage(response.body, pricing);
+  let usage = parseResponseUsage(response.body, pricing);
+  if (pricing?.someFlat) {
+    // A flat price reads a split stream another way. Which provider served isn't known, so the dearer reading counts.
+    const flat = parseResponseUsage(response.body);
+    if (computeUsageCostUsdc(flat, pricing) > computeUsageCostUsdc(usage, pricing)) usage = flat;
+  }
   if (response.statusCode >= 400 || usage.inputTokens + usage.outputTokens > 0) return { usage, estimated: false };
   const estimate = estimateChatAnswerUsage(requestBody, response.body);
   return estimate ? { usage: estimate, estimated: true } : { usage, estimated: false };

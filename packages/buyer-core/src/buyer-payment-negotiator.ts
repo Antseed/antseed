@@ -38,7 +38,7 @@ import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage, type ResponseUsage } from './response-usage.js';
 import { boundedUsage, chatOutputLimit, estimateRequestPromptTokens, usageForBilling } from './estimated-usage.js';
-import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
+import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSampled, type SentPricing, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { hasExtendedTokenPricing, selectPricingLevel } from '@antseed/protocol/token-pricing';
@@ -137,7 +137,7 @@ export interface SelectedBillingRoute {
   videoOptions?: VideoOptions;
 }
 
-/** Every service price a peer announces: what a request without its own billing route is priced by. */
+/** Every service price a peer announces, for the session's price: used only when a request holds no price of its own. */
 function mergedServicePricing(peer: BuyerPeerView): Record<string, ServicePricing> {
   return Object.assign({}, ...Object.values(peer.providerPricing ?? {}).map((entry) => entry.services));
 }
@@ -1227,7 +1227,7 @@ export class BuyerPaymentNegotiator {
     partial: SerializedHttpResponse,
     service?: string,
     /** The price the request was sent for (see `estimateCostFromResponse`). */
-    sentPricing?: ServicePricing | null,
+    sentPricing?: SentPricing | null,
     /** How long the buyer waited until it gave up; bounds the input the answer may have reported (`boundedUsage`). */
     elapsedMs?: number,
   ): void {
@@ -1281,7 +1281,7 @@ export class BuyerPaymentNegotiator {
      * nothing it can verify is counted, and a charge is signed only within the overdraft window.
      * Undefined: the price the request's billing entry or the session holds.
      */
-    sentPricing?: ServicePricing | null,
+    sentPricing?: SentPricing | null,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeUsageCostUsdc; image unit billing is an optional surcharge.

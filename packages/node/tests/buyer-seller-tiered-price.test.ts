@@ -110,6 +110,23 @@ describe('the tiers and the cache-write price a request was sent for', () => {
     }, 60_000);
   }
 
+  it.each([['with its provider names', ['venice']], ['with no provider names', []]])('pays an answer at tiers the seller added while its channel was open, in a peer view %s', async (_name, providers) => {
+    const sellerPricing = { defaults: FLAT, services: { 'chat-model': FLAT as ServiceTokenPricing } };
+    const stack = stackFor({ sellerPricing, announced: { ...announced(FLAT), providers } }, LONG, 301_000);
+    expect((await stack.send(longChat(stack, 'flat'))).statusCode).toBe(200);
+    await stack.settle();
+    // 250,000 × $1 + 100 × $2.
+    expect(stack.buyerVerified()).toBe(250_200n);
+    sellerPricing.services['chat-model'] = TIERED;
+    Object.assign(stack.peer, announced(TIERED));
+    expect((await stack.send(longChat(stack, 'tiered'))).statusCode).toBe(200);
+    await stack.settle();
+    expect(stack.buyerVerified()).toBe(250_200n + LONG_COST);
+    await close(stack);
+    expect(stack.totalSigned()).toBe(250_200n + LONG_COST);
+    expect(stack.chain.size).toBe(1);
+  }, 60_000);
+
   it('pays the retry of a request whose channel was replaced in full', async () => {
     const stack = stackFor({ sellerAnswers: exhaustedOnce('second') });
     expect((await stack.send(longChat(stack, 'first'))).statusCode).toBe(200);
@@ -120,20 +137,55 @@ describe('the tiers and the cache-write price a request was sent for', () => {
   }, 60_000);
 });
 
-describe('an extended price where several providers may serve a request', () => {
-  // The buyer can't tell which one serves it. One has the lower tier, the other the dearer prices above it.
+describe('a price with tiers where several providers may serve a request', () => {
+  // The buyer can't tell which one serves it. One has the lower tier, the other dear cache writes above its own.
   const early: ServiceTokenPricing = { inputUsdPerMillion: 2, outputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 100_000, inputUsdPerMillion: 3, outputUsdPerMillion: 3 }] };
-  const view = (first: ServiceTokenPricing, second: ServiceTokenPricing) => ({
-    providers: undefined, providerPricing: { a: { defaults: FLAT, services: { 'chat-model': first } }, b: { defaults: FLAT, services: { 'chat-model': second } } },
-  });
-  for (const [name, serving, cost] of [['with the lower tier', early, 750_300n], ['with the cache-write price', TIERED, LONG_COST]] as const) {
-    for (const announcedView of [view(early, TIERED), view(TIERED, early)]) {
-      it(`pays the provider ${name} in full, listed ${announcedView.providerPricing.a.services['chat-model'] === serving ? 'first' : 'last'}`, async () => {
-        const stack = stackFor({ announced: announcedView, sellerPricing: { defaults: FLAT, services: { 'chat-model': serving } } });
-        expect((await stack.send(longChat(stack, 'either'))).statusCode).toBe(200);
-        await stack.settle();
+  const writes: ServiceTokenPricing = { ...TIERED, contextTiers: [{ ...TIERED.contextTiers![0]!, cacheWriteUsdPerMillion: 5 }] };
+  // 250,100 tokens at $3, and as LONG_COST with the writes at $5.
+  for (const [name, serving, other, cost] of [['with the lower tier', early, writes, 750_300n], ['with dear cache writes', writes, early, 710_400n]] as const) {
+    for (const [position, first, second] of [['first', serving, other], ['last', other, serving]] as const) {
+      it(`pays the provider ${name} in full, listed ${position}`, async () => {
+        const stack = stackFor({
+          announced: { providers: undefined, providerPricing: { a: { defaults: FLAT, services: { 'chat-model': first } }, b: { defaults: FLAT, services: { 'chat-model': second } } } },
+          sellerPricing: { defaults: FLAT, services: { 'chat-model': serving } },
+          maxReserveAmountUsdc: 5_000_000n,
+        });
+        for (const id of ['either-1', 'either-2']) {
+          expect((await stack.send(longChat(stack, id))).statusCode).toBe(200);
+          await stack.settle();
+        }
+        expect(stack.buyerVerified()).toBe(2n * cost);
         await close(stack);
-        expect(stack.totalSigned()).toBe(cost);
+        expect(stack.totalSigned()).toBe(2n * cost);
+      }, 60_000);
+    }
+  }
+
+  // A flat price counts the largest report of a split stream, the new prices its last one.
+  const usageEvent = (event: object) => `data: ${JSON.stringify(event)}\n\n`;
+  const split = usageEvent({ type: 'message_start', message: { usage: { input_tokens: 250_000, output_tokens: 1 } } })
+    + usageEvent({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 5, output_tokens: 100 } });
+  for (const [name, other] of [['a cache-write price', { ...FLAT, cacheWriteUsdPerMillion: 1.25 }], ['tiers', { ...FLAT, contextTiers: [{ aboveInputTokens: 400_000, inputUsdPerMillion: 2, outputUsdPerMillion: 4 }] }]] as const) {
+    for (const position of ['first', 'last']) {
+      it(`pays a flat provider's split stream in full beside one with ${name}, listed ${position}`, async () => {
+        const flat = { defaults: FLAT, services: { 'chat-model': FLAT } };
+        const extended = { defaults: FLAT, services: { 'chat-model': other as ServiceTokenPricing } };
+        const stack = stackFor({
+          announced: { providers: undefined, providerPricing: position === 'first' ? { a: flat, b: extended } : { b: extended, a: flat } },
+          sellerPricing: flat,
+          provider: {
+            serviceApiProtocols: { 'chat-model': ['anthropic-messages'] },
+            handleRequest: async ({ requestId }) => ({ requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(split) }),
+          },
+        });
+        for (const id of ['split-1', 'split-2']) {
+          expect((await stack.send({ ...longChat(stack, id), path: '/v1/messages' })).statusCode).toBe(200);
+          await stack.settle();
+        }
+        // 250,000 × $1 + 100 × $2, twice.
+        expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([500_400n, 500_400n]);
+        await close(stack);
+        expect(stack.totalSigned()).toBe(500_400n);
       }, 60_000);
     }
   }

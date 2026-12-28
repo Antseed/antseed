@@ -85,6 +85,8 @@ export interface BuyerSellerStack {
   buyerVerified(): bigint;
   /** The buyer's payment manager. */
   buyer: BuyerPaymentManager;
+  /** The buyer's view of the seller, which a test may change between requests. */
+  peer: PeerInfo;
   /** The buyer asks the seller to close the live channel, signing first for what it still owes. */
   close(): Promise<CloseChannelResultPayload>;
   cleanup(): void;
@@ -242,6 +244,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     sellerBilled: () => seller.getCumulativeSpend(buyer.getActiveSession(sellerIdentity.peerId)!.sessionId),
     buyerVerified: () => buyer.getVerifiedCost(sellerIdentity.peerId),
     buyer,
+    peer,
     close: () => negotiator.requestChannelClose(sellerIdentity.peerId, buyerSide),
     totalSigned: () => [...signedByChannel().values()].reduce((a, b) => a + b, 0n),
     cleanup: () => {

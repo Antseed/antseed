@@ -27,7 +27,8 @@ import { BoundedChunkBuffer } from './stream-buffer.js';
 import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request-codec';
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor, type PricingLevel } from '@antseed/protocol/peer-metadata';
-import { pricingLevels, selectPricingLevel } from '@antseed/protocol/token-pricing';
+import { hasExtendedTokenPricing, pricingLevels, selectPricingLevel } from '@antseed/protocol/token-pricing';
+import type { SentPricing } from './pricing.js';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -1055,7 +1056,7 @@ export class BuyerRequestHandler {
     response: SerializedHttpResponse,
     service: string | undefined,
     elapsedMs: number,
-    sentPricing: SelectedBillingRoute['tokenPricing'] | null,
+    sentPricing: SentPricing | null,
   ): void {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
@@ -1521,7 +1522,7 @@ function sentTokenPricing(
   request: SerializedHttpRequest,
   service: string | undefined,
   billingRoute: SelectedBillingRoute | null,
-): TokenPricing | null {
+): SentPricing | null {
   if (billingRoute?.tokenPricing) return billingRoute.tokenPricing;
   const entries = Object.entries(peer.providerPricing ?? {});
   const named = extractRequestedProvider(request);
@@ -1546,7 +1547,7 @@ function sentTokenPricing(
  * one of them has a tier, and holds the highest of what each of them asks from there on. The one price
  * itself when there is one.
  */
-function highestPricing(prices: TokenPricing[]): TokenPricing | undefined {
+function highestPricing(prices: TokenPricing[]): SentPricing | undefined {
   if (prices.length <= 1) return prices[0];
   const writesPriced = prices.some((price) => pricingLevels(price).some((level) => level.cacheWriteUsdPerMillion !== undefined));
   const highestAt = (inputTokens: number): PricingLevel => {
@@ -1563,11 +1564,12 @@ function highestPricing(prices: TokenPricing[]): TokenPricing | undefined {
   return {
     ...highestAt(0),
     ...(thresholds.length > 0 ? { contextTiers: thresholds.map((above) => ({ aboveInputTokens: above, ...highestAt(above + 1) })) } : {}),
+    ...(prices.some(hasExtendedTokenPricing) && !prices.every(hasExtendedTokenPricing) ? { someFlat: true } : {}),
   };
 }
 
 /** The token price `request` would be sent to `peer` for (see `sentTokenPricing`); null when the buyer holds none. */
-export function requestSentPricing(peer: BuyerPeerView, request: SerializedHttpRequest): TokenPricing | null {
+export function requestSentPricing(peer: BuyerPeerView, request: SerializedHttpRequest): SentPricing | null {
   const { routedService, billingRoute } = resolveRequestBilling(peer, request);
   return sentTokenPricing(peer, request, routedService, billingRoute);
 }
