@@ -143,10 +143,12 @@ export async function closeFinishedAuditWindows(input: {
   now?: () => number
   /** First looks still to be recovered (`auditWindowSellersLeft`): their window stays open. */
   recovering?: ReadonlySet<string>
+  /** Models in lower case a run is still working on: their windows stay as they are. */
+  skipModels?: ReadonlySet<string>
 }): Promise<AuditWindowV1[]> {
   const closed: AuditWindowV1[] = []
   for (const window of await listAuditWindows(input.evidenceDir, input.epoch)) {
-    if (window.state !== 'open') continue
+    if (window.state !== 'open' || input.skipModels?.has(window.model.toLowerCase())) continue
     const left = auditWindowSellersLeft(window, input.state, input.recovering)
     const givenUp = window.sellers.filter((peerId) => input.state.cells.get(epochCellKey(window.model, peerId))?.givenUp)
     const reason = left.length === 0

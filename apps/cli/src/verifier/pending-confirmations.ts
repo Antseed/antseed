@@ -12,6 +12,7 @@ import { isOwnAgent, type AgentOperator } from './own-agents.js'
 import { normalized } from './utils.js'
 import { mapConcurrently } from './audit-concurrency.js'
 import type { AuditCheckId } from './audit-checks.js'
+import { isChannelReport, isOnline } from './channel/reports.js'
 import { isFreshConfirmation } from './same-check.js'
 import type { TestTimingConfig } from './test-timing.js'
 
@@ -21,11 +22,14 @@ import type { TestTimingConfig } from './test-timing.js'
  *   The contract counts distinct payouts, so keys that share one are one voter (`voterOf`).
  * - `checkFlags`: the check bits a DIFF names (KBF V2 `checks`), 0 on any other verdict; absent on reports without
  *   per-check masks.
+ * - `reportedAt`: Unix seconds when the auditor channel showed the report, which was before its block. It counts as
+ *   reported from then on.
  */
 export type ReportEvent = Omit<ServiceAuditedEvent, 'round' | 'reporter' | 'checks'> & {
   round: number
   reporter?: string
   checkFlags?: number
+  reportedAt?: number
 }
 
 /** Who a report counts for, checksummed: its payout address, or the key that sent it when it names none. */
@@ -67,6 +71,8 @@ export interface EpochReport {
   checkFlags?: Map<string, number>
   /** Earliest block in this round where each check bit appeared. */
   firstCheckBlock?: Map<number, number>
+  /** Block to the earliest time a report in it was shared (`ReportEvent.reportedAt`), which stands for the block's own. */
+  sharedAt?: Map<number, number>
 }
 
 export interface VerdictTally {
@@ -193,6 +199,10 @@ export function epochReports(
       }
       reports.set(key, report)
     }
+    if (event.reportedAt !== undefined) {
+      report.sharedAt ??= new Map()
+      report.sharedAt.set(event.blockNumber, Math.min(event.reportedAt, report.sharedAt.get(event.blockNumber) ?? Infinity))
+    }
     const voter = voterOf(event)
     report.byAuditor.set(voter, event.verdict)
     // A later report replaces the voter's earlier one on chain, its check bits included.
@@ -266,6 +276,12 @@ export function waitingCheckFlags(report: EpochReport): number {
 
 function isWaiting(report: EpochReport): boolean {
   return waitingTallies(report).length > 0
+}
+
+/** Whether another auditor answered a DIFF that names `checks`: one of them has its reports, or a SAME disagrees. */
+export function isDiffAnswered(report: EpochReport, checks: number): boolean {
+  const required = report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
+  return isDisputed(report) || [...checkCounts(report)].some(([bit, count]) => (checks & (1 << bit)) !== 0 && count >= required)
 }
 
 /** Whether two auditors gave opposite opinions on this service and model this epoch, in any round. */
@@ -388,6 +404,11 @@ export function pendingConfirmations(input: {
   models?: readonly string[]
   /** A dry run's `verifier.testTiming`; without it, each confirmer has the rules' turn. */
   timing?: TestTimingConfig | null
+  /**
+   * Every auditor that posted in the auditor channel this epoch to its newest post. One that has gone quiet there
+   * (`isOnline`) is not asked, and a report only the channel has is asked of nobody who never posted.
+   */
+  lastPostAt?: ReadonlyMap<string, number>
 }): PendingConfirmation[] {
   const me = getAddress(input.auditor)
   const payoutOf = (auditor: string) => input.payoutByAuditor?.get(getAddress(auditor)) ?? getAddress(auditor)
@@ -418,12 +439,18 @@ export function pendingConfirmations(input: {
       })
       rotations.set(model, rotation)
     }
+    const since = waitingSinceBlock(report)
+    const onChannelOnly = isChannelReport({ blockNumber: since })
+    const isPresent = (auditor: string) => {
+      const lastPostAt = input.lastPostAt?.get(auditor)
+      return lastPostAt === undefined ? !onChannelOnly : isOnline(lastPostAt, input.now)
+    }
     const confirmer = disputed || twoOpinions ? null : confirmerOnTurn(
       keysByPayout(rotation.filter((auditor) => (
-        !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor)
+        !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor) && isPresent(auditor)
         && !isOwnAgent(input.agentOperators?.get(report.agentId), auditor, payoutOf(auditor))
       )), payoutOf),
-      input.blockTimestamps?.get(waitingSinceBlock(report)),
+      report.sharedAt?.get(since) ?? input.blockTimestamps?.get(since),
       input.now,
       input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS,
     )

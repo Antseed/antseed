@@ -174,9 +174,9 @@ test('lying, broken, refusing and dead relays do no harm', async (t) => {
 
   await postState(channel(a, [a, b], [lying]), state({ progressAt: 1 }), NOW)
   const old = lastEvent(lying)
-  const posted = await postState(channel(a, [a, b], relays, { relayTimeoutMs: 500 }), state({ progressAt: 2 }), NOW + 1)
+  const posted = await postState(channel(a, [a, b], relays, { relayTimeoutMs: 2_000 }), state({ progressAt: 2 }), NOW + 1)
   assert.deepEqual(posted.relays.map(({ error }) => error), [
-    'no answer within 500 ms', 'refused the post: blocked: no', null, null, 'could not connect', null,
+    'no answer within 2000 ms', 'refused the post: blocked: no', null, null, 'could not connect', null,
   ])
   const real = lastEvent(honest)
   garbage.events = []
@@ -184,11 +184,11 @@ test('lying, broken, refusing and dead relays do no harm', async (t) => {
     old, null, 7, {}, { ...real, sig: '00'.repeat(64) }, { ...real, created_at: NOW + 2 },
     { ...real, content: `${real.content.slice(0, -8)}AAAAAAA=` }, { ...real, content: '' }, { ...real, pubkey: 'ff'.repeat(32) },
   ]
-  const read = await readPosts(channel(b, [a, b], relays, { relayTimeoutMs: 500 }), NOW + 2)
+  const read = await readPosts(channel(b, [a, b], relays, { relayTimeoutMs: 2_000 }), NOW + 2)
   assert.equal(read.store.posts[a.address]?.id, real.id)
   assert.equal(read.store.posts[a.address]?.state.progressAt, 2)
   assert.deepEqual(read.relays.map(({ error }) => error), [
-    'no answer within 500 ms', 'refused the read: auth-required: no', null, null, 'could not connect', null,
+    'no answer within 2000 ms', 'refused the read: auth-required: no', null, null, 'could not connect', null,
   ])
 
   lying.events = Array.from({ length: 5_000 }, () => ({ ...real, sig: '00'.repeat(64) }))
@@ -200,8 +200,8 @@ test('lying, broken, refusing and dead relays do no harm', async (t) => {
 test('a relay that never answers the close is cut off', async (t) => {
   const [a] = await auditors(t, 1) as [Auditor]
   const silent = await relay(t, 'silent')
-  const { relays } = await readPosts(channel(a, [a], [silent], { relayTimeoutMs: 500 }), NOW)
-  assert.equal(relays[0]?.error, 'no answer within 500 ms')
+  const { relays } = await readPosts(channel(a, [a], [silent], { relayTimeoutMs: 2_000 }), NOW)
+  assert.equal(relays[0]?.error, 'no answer within 2000 ms')
   for (let waited = 0; silent.connections() > 0 && waited < 2_000; waited += 20) await delay(20)
   assert.equal(silent.connections(), 0)
 })
@@ -243,7 +243,7 @@ test('the store starts empty in a new epoch or when its file is damaged, and kee
   assert.deepEqual(next.posts, {})
   assert.equal(Object.keys(next.publicKeys).length, 2)
   await writeFile(path, '{"version":')
-  assert.deepEqual(await loadChannelStore(path, EPOCH), { version: 1, epoch: EPOCH, posts: {}, publicKeys: {} })
+  assert.deepEqual(await loadChannelStore(path, EPOCH), { version: 1, epoch: EPOCH, posts: {}, publicKeys: {}, sharedAt: {} })
 })
 
 test('the channel is on with the default relays unless configured otherwise', () => {

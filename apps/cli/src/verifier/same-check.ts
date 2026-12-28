@@ -2,6 +2,7 @@ import { posix } from 'node:path'
 import { getAddress } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { VERIFIER_VERDICT, modelHash, serviceHash as hashService, type ModelAuditedEvent } from '@antseed/node/payments'
+import { isChannelReport } from './channel/reports.js'
 import { epochReports, waitingCheckFlags, type ConfirmationTarget, type ReportEvent } from './pending-confirmations.js'
 import { sanitizeOutcomeSummary } from './outcome-reason.js'
 import {
@@ -41,10 +42,10 @@ import { normalized } from './utils.js'
 export interface SameCheckConfirmationV1 {
   /** The auditor whose waiting DIFF this result answers. */
   auditor: string
-  /** That auditor's model audit evidence, as its `ModelAudited` event names it. */
-  evidenceUri: string
+  /** That auditor's model audit evidence, as its `ModelAudited` event names it; absent when only the auditor channel had it. */
+  evidenceUri?: string
   evidenceHash: string
-  /** Unix seconds of the block of that auditor's report. */
+  /** Unix seconds of the block of that auditor's report, or of its sharing in the auditor channel. */
   reportedAt: number
   /** The checks that flagged the seller in that auditor's audit. */
   firstChecks: AuditCheckId[]
@@ -144,12 +145,12 @@ export function createPublishedFlagReader(chain: PublishedFlagChain, fetchText: 
   }
 }
 
-/** The first auditor's flag on one seller, read from its published evidence and checked. */
+/** The first auditor's flag on one seller, read from its published evidence and checked, or from its post in the auditor channel. */
 export interface FirstFlag {
   auditor: string
-  /** The seller address the first auditor's evidence is about (`target.peerId`), as published. */
-  peerId: string
-  evidenceUri: string
+  /** The seller address the first auditor's evidence is about (`target.peerId`), as published; null from the channel. */
+  peerId: string | null
+  evidenceUri?: string
   evidenceHash: string
   reportedAt: number
   checks: AuditCheckId[]
@@ -192,7 +193,7 @@ export function sameCheckFilter(input: {
       // The publication says which agent its evidence is about, and its signatures are bound to the seller address it
       // names. Which address is the agent's is not the publication's to say: it is the one this auditor's own buyer
       // bound to the agent on-chain and audited. Evidence about any other address is not evidence about this seller.
-      if (own === null || peerAddress(first.peerId) !== own) {
+      if (first.peerId !== null && (own === null || peerAddress(first.peerId) !== own)) {
         throw new Error(`its evidence for agent ${candidate.agentId} is about another seller address than the one this auditor audited as that agent`)
       }
       return { report, first }
@@ -290,7 +291,7 @@ export function decide(
   const decisions = firsts.map((first): SameCheckDecision => {
     const record = (sameCheck: AuditCheckId | null, passedCheck?: AuditCheckId, clearedBetween?: AuditCheckId[]): SameCheckConfirmationV1 => ({
       auditor: first.auditor,
-      evidenceUri: first.evidenceUri,
+      ...(first.evidenceUri !== undefined ? { evidenceUri: first.evidenceUri } : {}),
       evidenceHash: first.evidenceHash,
       reportedAt: first.reportedAt,
       firstChecks: [...first.checks],
@@ -443,6 +444,9 @@ export function waitingDiffs(
  * each flag is recomputed from what the evidence stores, never read from a label. Of those, only the checks the report
  * names on chain count (`ReportEvent.checkFlags`): no other flag is waiting for a confirmation. Throws when anything does
  * not hold; the caller treats that as unreadable.
+ *
+ * A report from the auditor channel has no published evidence yet, and auditors trust each other: its signed audit names
+ * the checks.
  */
 export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEvent, agentId: bigint, serviceHash: string) => Promise<FirstFlag> {
   const modelAuditReads = new Map<string, Promise<ModelAuditedEvent[]>>()
@@ -459,6 +463,15 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
   }
   return (report, agentId, serviceHash) => {
     const named = report.checkFlags ?? 0
+    if (isChannelReport(report)) {
+      return reader.blockTimestamp(report.blockNumber).then((reportedAt) => ({
+        auditor: getAddress(report.auditor),
+        peerId: null,
+        evidenceHash: report.transactionHash,
+        reportedAt,
+        checks: AUDIT_CHECK_IDS.filter((check) => (modelCheckFlag(check) & named) !== 0),
+      }))
+    }
     const flagKey = `${report.transactionHash.toLowerCase()}:${report.logIndex}:${agentId}:${normalized(serviceHash)}:${named}`
     let flag = flags.get(flagKey)
     if (!flag) {
@@ -483,7 +496,7 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
           peerId,
           evidenceUri: published.evidenceUri,
           evidenceHash: published.evidenceHash,
-          reportedAt: await reader.blockTimestamp(report.blockNumber),
+          reportedAt: report.reportedAt ?? await reader.blockTimestamp(report.blockNumber),
           checks,
         }
       })()

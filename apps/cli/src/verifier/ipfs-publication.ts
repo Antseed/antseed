@@ -259,13 +259,11 @@ function addPublicationFile(
   path: string,
   bytes: Uint8Array,
 ): void {
-  if (files.has(path)) return
-  files.set(path, {
-    path,
-    bytes,
-    size: bytes.byteLength,
-    sha256: `sha256:${sha256Hex(bytes)}`,
-  })
+  if (!files.has(path)) files.set(path, publicationFile(path, bytes))
+}
+
+export function publicationFile(path: string, bytes: Uint8Array): VerificationPublicationFile {
+  return { path, bytes, size: bytes.byteLength, sha256: `sha256:${sha256Hex(bytes)}` }
 }
 
 function mediaType(path: string): string {

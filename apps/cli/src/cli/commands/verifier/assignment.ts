@@ -10,6 +10,8 @@ import { requireVerificationSuite } from '../../payment-utils.js'
 import { auditEpochReader } from './run.js'
 import { v2ReportSource, v2Roster } from '../../../verifier/run-chain.js'
 import { auditHandovers, loadEpochModelAudits, type AuditHandover } from '../../../verifier/audit-handover.js'
+import { withChannelReports } from '../../../verifier/channel/reports.js'
+import { loadChannelView } from '../../../verifier/channel/view.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
 
 interface AssignmentOptions {
@@ -48,11 +50,12 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
       // The auditor registry keeps no past epochs: every epoch shown rotates over the auditors approved now, as `verifier run` does.
       const client = v2ReportSource(suite, BigInt(resolved.window.epoch), { dataDir: globalOptions.dataDir })
       const auditors = await v2Roster(suite, first)
+      const channel = await loadChannelView({ suite, config: config.verifier, dataDir: globalOptions.dataDir, epoch: BigInt(resolved.window.epoch) })
       // Stand-ins exist only in the current epoch: they follow this epoch's audits and how far it has come.
       const [now, audits] = await Promise.all([
         chainNow(client.provider),
         loadEpochModelAudits({
-          reader: client,
+          reader: channel ? withChannelReports(client, channel.reports, { epoch: BigInt(resolved.window.epoch), startedAt: resolved.window.startedAt }) : client,
           epoch: resolved.window.epoch,
           epochStartedAt: resolved.window.startedAt,
           deploymentBlock: client.deploymentBlock,
@@ -71,6 +74,7 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
             epochStartedAt: window.startedAt,
             epochEndsAt: window.endsAt,
             now,
+            ...(channel ? { progress: channel.progress } : {}),
           })
         return {
           epoch: window.epoch,
@@ -104,7 +108,7 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
         `Round robin: every model is audited every epoch, split across the approved auditors. ${availableModels.length} models, `
         + `model list ${auditModelListHash(availableModels).slice(0, 10)} (auditors on another CLI version may differ). `
         + 'A DIFF needs a second auditor: each model\'s confirmer (the next auditor in the rotation) audits the sellers whose DIFF waits for it. '
-        + 'A model its auditor has not audited by halfway through the epoch goes to the next active auditor in the rotation (stand-in).',
+        + 'A model its auditor has not audited by halfway through the epoch goes to the next active auditor in the rotation (stand-in), sooner when the auditor channel shows that it stopped working.',
       ))
       for (const entry of epochs) {
         console.log(entry.preview

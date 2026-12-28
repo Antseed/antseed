@@ -27,6 +27,9 @@ import { projectModel } from '../../../verifier/publish/projection.js'
 import type { DroppedRow, ModuleGuards } from '../../../verifier/publish/v2-common.js'
 import { v2ReportSource, type V2ReportSource } from '../../../verifier/run-chain.js'
 import { isLocalUrl } from '../../../verifier/test-publication.js'
+import { needsChannel } from '../../../verifier/channel/bundle.js'
+import { withChannelReports } from '../../../verifier/channel/reports.js'
+import type { ChannelView } from '../../../verifier/channel/view.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { requireCryptoConfig } from '../../payment-utils.js'
 import {
@@ -60,6 +63,8 @@ export interface SubmitV2Input {
   runId?: string
   /** Pre-resolved epoch window and submission source (when `submit.ts` checked for completed runs before unlocking credentials). */
   prefetched?: { window: EpochWindow; submission: V2SubmissionSource }
+  /** What the auditor channel says (`loadChannelView`); absent or null, everything goes out as if there were none. */
+  channel?: ChannelView | null
   /** Asked once with the number of transactions, right after they are listed and before any is sent; it throws to cancel. */
   confirm?: (count: number) => Promise<void>
   /** Delay between the two pending-nonce reads (`pendingTransactionCount`); tests override to 0. */
@@ -108,7 +113,7 @@ function deferredTally(unsent: readonly string[]): SendLoopTally {
 }
 
 /** A run that waited less than the rules is never submitted off a local fork, whatever the config says now. */
-function refuseShortenedRuns(manifest: VerifierRunManifestV1, input: Pick<SubmitV2Input, 'config' | 'rpcUrl' | 'testTiming'>): void {
+export function refuseShortenedRuns(manifest: VerifierRunManifestV1, input: Pick<SubmitV2Input, 'config' | 'rpcUrl' | 'testTiming'>): void {
   if (input.testTiming || !manifest.testTiming) return
   const { rpcUrl } = requireCryptoConfig(input.config, input.rpcUrl ? { rpcUrl: input.rpcUrl } : {})
   if (isLocalUrl(rpcUrl)) return
@@ -213,36 +218,62 @@ export function withLedgerKey(
   return key === audit.key ? audit : { ...audit, key, evidencePath: modelAuditEvidencePath(evidenceDir, runId, key) }
 }
 
-export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
+/** One prepared audit: as it goes out, as it was before its confirmations, and its on-chain results. */
+export interface PreparedItem {
+  audit: PreparedModelAudit
+  original: PreparedModelAudit
+  results: Awaited<ReturnType<typeof prepareKbfV2>>['results']
+}
+
+/** What `prepareV2Audits` found: the audits that can go out, and what they were decided on. */
+export interface V2Preparation {
+  manifest: VerifierRunManifestV1
+  /** The contract's reports alone, and with the auditor channel's. */
+  chain: V2ReportSource
+  source: V2ReportSource
+  /** The reports of `source` the preparation used, and how to read them again. */
+  reports: ModuleReports
+  readReports: (from?: V2ReportSource) => Promise<ModuleReports>
+  guardsOver: (reports: ModuleReports) => Promise<ModuleGuards>
+  prepared: PreparedModelAudit[]
+  decisions: PreparedRowDecisionV1[]
+  outcomes: ModelOutcome[]
+  items: PreparedItem[]
+  /** Models refused as a whole (the epoch moved on, or the KBF role is gone): each one fails the submit. */
+  refused: string[]
+  dropped: SubmitV2Result['dropped']
+  /** What stays unsent (`recordSubmitOutcome`). */
+  unsent: string[]
+  ledger: ModelAuditLedgerV1
+  ledgerPath: string
+}
+
+/**
+ * Prepares every audit of the epoch's runs that can go out now, for `submit` and `exchange` alike: closes finished audit
+ * windows, takes the rows through the guards and writes nothing else. `skipModels` (lower case) are left alone.
+ */
+export async function prepareV2Audits(
+  input: Omit<SubmitV2Input, 'prefetched' | 'signer' | 'confirm'>,
+  { window, submission }: { window: EpochWindow; submission: V2SubmissionSource },
+  skipModels: ReadonlySet<string> = new Set(),
+): Promise<V2Preparation> {
   const { suite, evidenceDir, banksDir, address } = input
-  const signer = input.dryRun ? null : input.signer
-  if (!input.dryRun && !signer) throw new Error('a signer is required to submit')
-  const result: SubmitV2Result = { tally: null, dropped: [] }
-  await suite.assertWiring()
-  await suite.refreshAuditorRegistry?.()
-
-  const { window, submission } = input.prefetched ?? await prepareV2Submission({
-    suite, evidenceDir, testTiming: input.testTiming, ...(input.runId ? { runId: input.runId } : {}),
-  })
   const { epoch, startedAt: epochStartedAt, endsAt: epochEndsAt } = window
-  if (!submission) {
-    console.log(chalk.dim('Nothing to submit: no verifier run completed this epoch yet.'))
-    return result
+  const { runIds } = submission
+  const isPrepared = (model: string) => !skipModels.has(model.toLowerCase())
+  const manifest: VerifierRunManifestV1 = {
+    ...submission.manifest,
+    modelOrder: submission.manifest.modelOrder.filter(isPrepared),
+    models: submission.manifest.models.filter(({ model }) => isPrepared(model)),
   }
-  const { manifest, runIds } = submission
-  refuseShortenedRuns(manifest, input)
-
-  // Live submissions require an approved KBF auditor; fail loudly before marking any runs covered.
-  if (!input.dryRun && !await suite.auditorRegistry.canActAt(address, epoch, AUDITOR_ROLE.KBF)) {
-    throw new Error(`${address} does not hold the KBF auditor role in epoch ${epoch}`)
-  }
-
-  // What this submit leaves unsent (`recordSubmitOutcome`).
   const unsent: string[] = [...submission.held]
+  const dropped: V2Preparation['dropped'] = []
 
-  const source = v2ReportSource(suite, epoch, { dataDir: input.dataDir ?? null })
+  const chain = v2ReportSource(suite, epoch, { dataDir: input.dataDir ?? null })
+  // As if the channel's reports were on-chain already: what is confirmed, held back or already reported follows from both.
+  const source = input.channel ? withChannelReports(chain, input.channel.reports, { epoch, startedAt: epochStartedAt }) : chain
   const secondsLeftInEpoch = epochEndsAt - await chainNow(suite.provider)
-  const readReports = async (): Promise<ModuleReports> => readModuleReports(source, {
+  const readReports = async (from = source): Promise<ModuleReports> => readModuleReports(from, {
     epoch, epochStartedAt, now: await chainNow(suite.provider), auditor: address,
     auditedModels: configuredVerifierModels(input.config.verifier), timing: input.testTiming,
   })
@@ -261,7 +292,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   // Close audit windows whose sellers are all finished (or that the end of the epoch closes).
   if (!input.dryRun) {
     for (const closed of await closeFinishedWindowsRecovering({
-      evidenceDir, epoch: manifest.epoch, state: epochState, secondsLeftInEpoch, timing: input.testTiming,
+      evidenceDir, epoch: manifest.epoch, state: epochState, secondsLeftInEpoch, timing: input.testTiming, skipModels,
     })) console.log(chalk.green(`${closed.model}: audit window closed (${closed.closeReason})`))
   }
   const holdsFor = (stillMine: Parameters<typeof confirmationsHoldingSubmit>[0]['stillMine']) => confirmationsHoldingSubmit({
@@ -308,13 +339,8 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   const contract = getAddress(suite.addresses.kbfAuditsV2)
   const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
   const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
-  const items: Array<{
-    audit: PreparedModelAudit
-    original: PreparedModelAudit
-    results: Awaited<ReturnType<typeof prepareKbfV2>>['results']
-  }> = []
+  const items: PreparedItem[] = []
   const outcomes: ModelOutcome[] = []
-  /** Models refused as a whole (the epoch moved on, or the KBF role is gone): each one fails the submit. */
   const refused: string[] = []
   const allowDiff = input.target !== null
   for (const audit of prepared) {
@@ -322,7 +348,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     for (const drop of kbf.dropped) {
       console.log(chalk.dim(`${audit.model} agent ${drop.agentId}: left out: ${drop.reason}`))
       if (drop.held) unsent.push(`${audit.model} ${drop.agentId}: ${drop.reason}`)
-      result.dropped.push({ ...drop, model: audit.model })
+      dropped.push({ ...drop, model: audit.model })
     }
     if (kbf.closed || kbf.noRole) refused.push(`${audit.key}: ${kbf.reason}`)
     outcomes.push({
@@ -339,6 +365,43 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   }
 
   unsent.push(...refused)
+  return { manifest, chain, source, reports, readReports, guardsOver, prepared, decisions, outcomes, items, refused, dropped, unsent, ledger, ledgerPath }
+}
+
+export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
+  const { suite, evidenceDir, banksDir, address } = input
+  const signer = input.dryRun ? null : input.signer
+  if (!input.dryRun && !signer) throw new Error('a signer is required to submit')
+  const result: SubmitV2Result = { tally: null, dropped: [] }
+  await suite.assertWiring()
+  await suite.refreshAuditorRegistry?.()
+
+  const { window, submission } = input.prefetched ?? await prepareV2Submission({
+    suite, evidenceDir, testTiming: input.testTiming, ...(input.runId ? { runId: input.runId } : {}),
+  })
+  const { epoch, startedAt: epochStartedAt, endsAt: epochEndsAt } = window
+  if (!submission) {
+    console.log(chalk.dim('Nothing to submit: no verifier run completed this epoch yet.'))
+    return result
+  }
+  const { manifest, runIds } = submission
+  refuseShortenedRuns(manifest, input)
+
+  // Live submissions require an approved KBF auditor; fail loudly before marking any runs covered.
+  if (!input.dryRun && !await suite.auditorRegistry.canActAt(address, epoch, AUDITOR_ROLE.KBF)) {
+    throw new Error(`${address} does not hold the KBF auditor role in epoch ${epoch}`)
+  }
+
+  const held = heldModels(input.channel)
+  const prepared = await prepareV2Audits(input, { window, submission }, held)
+  const { chain, reports, readReports, guardsOver, decisions, outcomes, refused, unsent, ledger, ledgerPath } = prepared
+  result.dropped = prepared.dropped
+  // A model with a DIFF, or with an answer to a report only the auditor channel has, goes to the other auditors first.
+  const { items, shared } = await splitForChannel(prepared.items, input.channel, epochEndsAt, suite)
+  for (const model of new Set([...held, ...shared.map(({ audit }) => audit.model)])) {
+    console.log(chalk.cyan(`${model}: goes to the other auditors first; \`antseed verifier exchange\` (every 10 minutes under \`verifier watch\`) sends it once it is answered, or within a day`))
+    unsent.push(`${model}: shared with the other auditors, not sent yet`)
+  }
 
   // Reconcile unfinished ledger entries that already mined on-chain even when all rows of that
   // model were filtered out as already-on-chain (otherwise `items` is empty and recovery never runs).
@@ -349,7 +412,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
       ([key, entry]) => !queuedKeys.has(key) && entry.status !== 'submitted' && Boolean(entry.evidenceHash),
     )
     if (unsubmitted.length > 0) {
-      const findAttempt = ownSubmissions({ source, reports, items: [], auditor: address, epoch, epochStartedAt })
+      const findAttempt = ownSubmissions({ source: chain, reports, items: [], auditor: address, epoch, epochStartedAt })
       let ledgerDirty = false
       for (const [key, entry] of unsubmitted) {
         const sent = await findAttempt({ modelHash: entry.modelHash, evidenceHash: entry.evidenceHash })
@@ -387,7 +450,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     const itemOf = new Map(items.map((item) => [item.audit.key, item]))
     result.tally = halted ? deferredTally([...itemOf.keys()].map((key) => `${key}: ${halted}`)) : await sendModelAudits(
       items.map(({ audit }) => ({ audit, previous: ledger.models[audit.key] ?? null })), ledger, {
-        findSubmission: ownSubmissions({ source, reports, items, auditor: address, epoch, epochStartedAt }),
+        findSubmission: ownSubmissions({ source: chain, reports, items, auditor: address, epoch, epochStartedAt }),
         writeEvidence: (audit) => writeModelAuditEvidence(audit),
         publish: input.target ? publishWhileOpen({ suite, epoch, evidenceDir, banksDir, manifest, target: input.target }) : null,
         writeLedger: (value) => writeModelAuditLedger(ledgerPath, value),
@@ -395,7 +458,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
         log: (kind, line) => console.log(kind === 'recovered' ? chalk.dim(line) : chalk.green(line)),
         submitAgain: input.runId ? `antseed verifier submit --run-id ${input.runId}` : 'antseed verifier submit',
         recheckBeforeSend: (audit) => recheckKbfV2(suite, address, audit, {
-          ...itemOf.get(audit.key)!, allowDiff, guards: async () => guardsOver(await readReports()),
+          ...itemOf.get(audit.key)!, allowDiff: input.target !== null, guards: async () => guardsOver(await readReports()),
         }),
         submit: (audit, evidenceUri) => sendKbfV2({ suite, signer: signer!, audit, results: itemOf.get(audit.key)!.results, evidenceUri }),
       },
@@ -413,7 +476,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
 
   if (!input.dryRun) {
     await recordSubmitOutcome(evidenceDir, manifest.epoch, runIds, unsent)
-    await printConfirmations(readReports, source, address, prepared)
+    await printConfirmations(() => readReports(chain), chain, address, prepared.prepared)
   }
   try {
     const path = await writeEpochOverview(evidenceDir, manifest.epoch, undefined, disputedSellers(reports.reports))
@@ -436,7 +499,22 @@ function printPrepared(items: ReadonlyArray<{ audit: PreparedModelAudit; results
   }
 }
 
-async function pendingTransactionReason(suite: VerificationV2Suite, sender: string, settleMs?: number): Promise<string | null> {
+/** The models (lower case) whose signed audits the auditor channel holds: nothing newer of them goes out before those. */
+export function heldModels(channel: ChannelView | null | undefined): Set<string> {
+  return new Set(channel?.usable ? channel.own.audits.map(({ model }) => model.toLowerCase()) : [])
+}
+
+/** `items` without the models that go through the auditor channel (`needsChannel`), and those; a model is never split. */
+export async function splitForChannel<T extends Pick<PreparedItem, 'audit'>>(
+  items: readonly T[], channel: ChannelView | null | undefined, epochEndsAt: number, suite: Pick<VerificationV2Suite, 'provider'>,
+): Promise<{ items: T[]; shared: T[] }> {
+  if (!channel?.usable) return { items: [...items], shared: [] }
+  const now = await chainNow(suite.provider)
+  const models = new Set(items.filter(({ audit }) => needsChannel(audit.evidence.results, now, epochEndsAt)).map(({ audit }) => audit.model))
+  return { items: items.filter(({ audit }) => !models.has(audit.model)), shared: items.filter(({ audit }) => models.has(audit.model)) }
+}
+
+export async function pendingTransactionReason(suite: VerificationV2Suite, sender: string, settleMs?: number): Promise<string | null> {
   const pending = await pendingTransactionCount(suite, sender, settleMs)
   if (pending === 0) return null
   console.warn(chalk.yellow(pending === null

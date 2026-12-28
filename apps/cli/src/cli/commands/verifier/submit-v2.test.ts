@@ -21,6 +21,7 @@ import {
   modelAuditLedgerPath, resultTimeKey, type ModelAuditLedgerEntryV1, type ModelAuditLedgerV1, type PreparedModelAudit, type PreparedRowDecisionV1,
 } from '../../../verifier/model-audit.js'
 import { epochQuestionSetPath } from '../../../verifier/probe-bank.js'
+import type { ChannelView } from '../../../verifier/channel/view.js'
 import { decisionsAfterGuards, submitV2, v2SubmissionSource, withLedgerKey, type SubmitV2Input } from './submit-v2.js'
 
 function manifest(runId: string, epoch: string, overrides: Partial<VerifierRunManifestV1> = {}): VerifierRunManifestV1 {
@@ -305,6 +306,44 @@ test('a DIFF names its check and goes out with its evidence published; without a
 })
 
 /** A built-in audited model: only their waiting reports have a confirmer. */
+const channelWith = (usable: boolean, heldModels: string[] = []): ChannelView => ({
+  usable, progress: new Map(), reports: { audits: [], answers: [], sharedAt: {}, lastPostAt: new Map() },
+  own: { version: 1, auditor: OTHER_AUDITOR, epoch: 7, startedAt: 0, answers: [], audits: heldModels.map((model) => ({ model })) as ChannelView['own']['audits'] },
+})
+const dayStart = Date.parse('2026-10-07T00:00:00.000Z') / 1_000
+/** An epoch of a week, so its last day is far away. */
+const longEpoch = async (evidenceDir: string) => {
+  const window = { epoch: 7n, startedAt: dayStart, endsAt: dayStart + 604_800 }
+  return { window, submission: (await v2SubmissionSource({ evidenceDir, window, testTiming: null }))! }
+}
+
+test('with the auditor channel working, a model with a DIFF stays unsent and unpublished as a whole', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7', { models: ['model-a', 'model-b'], verdicts: { 'model-a': 'DIFF' } })
+  const directory = join(fixture.evidenceDir, '..', 'published')
+  const submit = async (channel: ChannelView | null) => {
+    const { suite, calls } = mockV2Suite({ epoch: 7n })
+    const { lines } = await captured(async () => submitFixture(fixture, suite, {
+      target: { kind: 'local-test', directory }, channel, prefetched: await longEpoch(fixture.evidenceDir),
+    }))
+    return { sent: calls.flatMap(({ results }) => results.map((row) => row.verdict)), output: lines.join('\n') }
+  }
+  const held = await submit(channelWith(true))
+  assert.deepEqual(held.sent, [VERIFIER_VERDICT.SAME])
+  assert.match(held.output, /model-a: goes to the other auditors first/)
+  assert.equal((await readdir(directory)).length, 1, 'only the clean model is public')
+  assert.match((await unsentEpochRuns(fixture.evidenceDir, '7'))!.outstanding!.items.join(), /model-a: shared with the other auditors, not sent yet/)
+  // The signed audit waits: nothing newer of its model overtakes it, whatever its verdict.
+  assert.deepEqual((await submit(channelWith(true, ['model-b', 'model-a']))).sent, [])
+  assert.ok((await submit(channelWith(false))).sent.includes(VERIFIER_VERDICT.DIFF), 'a channel that does not work holds nothing')
+})
+
+test('in the last day of the epoch a DIFF is submitted at once, channel or not', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7', { verdict: 'DIFF' })
+  const { suite, calls } = mockV2Suite({ epoch: 7n })
+  await submitFixture(fixture, suite, { target: { kind: 'local-test', directory: join(fixture.evidenceDir, '..', 'published') }, channel: channelWith(true) })
+  assert.equal(calls[0]!.results[0]!.verdict, VERIFIER_VERDICT.DIFF)
+})
+
 const WAITING_MODEL = Object.keys(auditedModels()).sort()[0]!
 
 /** An epoch whose only result waits beside a confirmation of seller 2 that has started and is to be audited again. */

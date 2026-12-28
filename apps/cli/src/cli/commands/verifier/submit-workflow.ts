@@ -6,7 +6,7 @@ import { acquirePidFileLock, LockHeldError, type FileLock } from '../../../verif
 import type { VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
 import { markUnsentReported, unsentEpochRuns, unsentEpochRunsMessage } from '../../../verifier/epoch-submission-record.js'
-import { prepareAuditPublication, publishVerificationToPinata } from '../../../verifier/ipfs-publication.js'
+import { prepareAuditPublication, publishVerificationToPinata, type PreparedVerificationPublication } from '../../../verifier/ipfs-publication.js'
 import {
   canonicalEvidenceBytes,
   modelAuditUpstreams,
@@ -199,43 +199,56 @@ export async function publish(
   }
   try {
     await assertSubmittable()
-    const packaged = await prepareAuditPublication({
-      evidenceDir,
-      runId: manifest.runId,
-      model: audit.key,
-      evidenceHash: audit.evidenceHash,
-      evidencePath: audit.evidencePath,
-      evidenceBytes: canonicalEvidenceBytes(audit.evidence),
-      referencePaths: audit.references.map((reference) => reference.path),
-      auditEvidencePaths: audit.auditEvidencePaths,
-      referenceEvidencePaths: audit.referenceEvidence.map((entry) => entry.path),
-      upstreams: modelAuditUpstreams(audit),
-    })
+    const packaged = await packageAudit(evidenceDir, manifest.runId, audit)
     const { retired } = await retireEpochQuestionSet({
-      banksDir, model: audit.model, epoch: manifest.epoch, runId: manifest.runId,
-      published: {
-        referenceIds: audit.evidence.references.map((reference) => reference.referenceId),
-        exchanges: (audit.evidence.referenceEvidence ?? []).map(({ referenceId, sha256 }) => ({ referenceId, sha256 })),
-      },
+      banksDir, model: audit.model, epoch: manifest.epoch, runId: manifest.runId, published: publishedQuestions(audit),
     })
     if (retired) {
       console.log(chalk.dim(`${audit.key}: its epoch ${manifest.epoch} questions are published with it; a later audit of ${audit.model} this epoch gets new ones`))
     }
-    const published = target.kind === 'local-test'
-      ? await publishVerificationToDirectory(packaged, target.directory)
-      : await publishVerificationToPinata(packaged, target.jwt)
-    return {
-      provider: published.provider,
-      evidenceHash: published.evidenceHash,
-      cid: published.cid,
-      uri: published.uri,
-      pinSize: published.pinSize,
-      totalBytes: packaged.totalBytes,
-      fileCount: published.fileCount,
-      publishedAt: published.publishedAt,
-    }
+    return await upload(packaged, target)
   } finally {
     await runLock.release()
+  }
+}
+
+/** Everything of a written audit (`writeModelAuditEvidence`) that is published with it. */
+export function packageAudit(evidenceDir: string, runId: string, audit: PreparedModelAudit): Promise<PreparedVerificationPublication> {
+  return prepareAuditPublication({
+    evidenceDir,
+    runId,
+    model: audit.key,
+    evidenceHash: audit.evidenceHash,
+    evidencePath: audit.evidencePath,
+    evidenceBytes: canonicalEvidenceBytes(audit.evidence),
+    referencePaths: audit.references.map((reference) => reference.path),
+    auditEvidencePaths: audit.auditEvidencePaths,
+    referenceEvidencePaths: audit.referenceEvidence.map((entry) => entry.path),
+    upstreams: modelAuditUpstreams(audit),
+  })
+}
+
+/** The questions an audit's evidence shows, for `retireEpochQuestionSet`. */
+export function publishedQuestions(audit: PreparedModelAudit): Parameters<typeof retireEpochQuestionSet>[0]['published'] {
+  return {
+    referenceIds: audit.evidence.references.map((reference) => reference.referenceId),
+    exchanges: (audit.evidence.referenceEvidence ?? []).map(({ referenceId, sha256 }) => ({ referenceId, sha256 })),
+  }
+}
+
+export async function upload(packaged: PreparedVerificationPublication, target: PublicationTarget): Promise<AuditPublicationV1> {
+  const published = target.kind === 'local-test'
+    ? await publishVerificationToDirectory(packaged, target.directory)
+    : await publishVerificationToPinata(packaged, target.jwt)
+  return {
+    provider: published.provider,
+    evidenceHash: published.evidenceHash,
+    cid: published.cid,
+    uri: published.uri,
+    pinSize: published.pinSize,
+    totalBytes: packaged.totalBytes,
+    fileCount: published.fileCount,
+    publishedAt: published.publishedAt,
   }
 }
 

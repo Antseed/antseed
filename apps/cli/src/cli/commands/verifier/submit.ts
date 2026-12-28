@@ -6,6 +6,7 @@ import { requireCurrentVerifier } from '../../../verifier/release-check.js'
 import type { Command } from 'commander'
 import { getAddress } from 'ethers'
 import { loadConfig } from '../../../config/loader.js'
+import { loadChannelView } from '../../../verifier/channel/view.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
 import { verifierTestTiming } from './run.js'
 import { requireCryptoConfig, requireVerificationSuite } from '../../payment-utils.js'
@@ -117,6 +118,8 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const outcome = await submitV2({
         config, suite, evidenceDir, banksDir, dataDir: globalOptions.dataDir, address, signer, testTiming, target,
         prefetched: { window, submission },
+        // A run submitted by itself is sent as it is.
+        channel: options.runId ? null : await loadChannelView({ suite, config: config.verifier, dataDir: globalOptions.dataDir, epoch: window.epoch, auditor: address }),
         ...(rpcOverride ? { rpcUrl: rpcOverride } : {}),
         ...(testPublication ? { testGatewayUrl: testPublication.gatewayUrl } : {}),
         dryRun: options.dryRun === true,

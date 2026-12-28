@@ -3,7 +3,7 @@ import { getAddress } from 'ethers'
 import { z } from 'zod'
 
 /**
- * What an auditor tells the other auditors: its full current state, sent again every hour (`channel.ts`).
+ * What an auditor tells the other auditors: its full current state, in every exchange (`channel.ts`).
  *
  * Values are the contracts' own (verdict and level numbers, check masks), and `uint256` ids are decimal strings, so a
  * signed audit read from JSON goes into its EIP-712 message and its transaction as it is.
@@ -37,7 +37,7 @@ export const EvidenceFileSchema = z.object({
 /** What every signed audit carries next to the signed fields. */
 const unsigned = {
   signature: z.string().regex(/^0x[0-9a-fA-F]{130}$/),
-  /** Unix seconds when the audit was finished: its 24 hours in the channel count from here. */
+  /** Unix seconds when the audit was finished and shared: a confirmer's hour and the audit's 24 hours count from here. */
   finishedAt: count,
   evidence: EvidenceFileSchema.optional(),
 }

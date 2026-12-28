@@ -1,0 +1,76 @@
+import { VERIFIER_VERDICT } from '@antseed/node/payments'
+import type { ModelAuditSellerResultV1 } from '../model-audit.js'
+import { isDiffAnswered, reportKey, type EpochReport } from '../pending-confirmations.js'
+import { normalized } from '../utils.js'
+import type { SignedKbfAudit } from './reports.js'
+
+/**
+ * Which audits go through the auditor channel, and when they are sent. A model with a DIFF waits as a whole until another
+ * auditor has answered it, so that a seller learns of a DIFF only once both reports are on-chain together. After a day,
+ * or a day before the epoch ends, the first audit goes out alone and the confirmation takes place on-chain.
+ */
+export const ANSWER_SECONDS = 24 * 60 * 60
+
+/** How long each auditor has to send a bundle before the next one may too. */
+const SENDER_TURN_SECONDS = 60 * 60
+
+type Row = Pick<ModelAuditSellerResultV1, 'verdict' | 'confirmation'>
+
+/** Whether the result answers a report that only the channel has. */
+export function answersChannel(row: Pick<Row, 'confirmation'>): boolean {
+  return row.confirmation !== undefined && row.confirmation.evidenceUri === undefined
+}
+
+/** Whether a model with these results is held: one answers a channel report, or is a DIFF nobody else has reported yet. */
+export function needsChannel(rows: readonly Row[], now: number, epochEndsAt: number): boolean {
+  return rows.some(answersChannel)
+    || (now < epochEndsAt - ANSWER_SECONDS && rows.some((row) => row.verdict === 'DIFF' && !row.confirmation?.sameCheck))
+}
+
+/** When the audit has waited long enough for an answer. */
+function overdueAt(audit: SignedKbfAudit, epochEndsAt: number): number {
+  return Math.min(audit.finishedAt + ANSWER_SECONDS, epochEndsAt - ANSWER_SECONDS)
+}
+
+/** Signed audits of one model that go out together, oldest first, and since when they are ready. */
+export interface AuditBundle {
+  audits: SignedKbfAudit[]
+  readyAt: number
+}
+
+/**
+ * The signed audits to send now, one bundle per model: all of a model's once each of their DIFFs is answered by `reports`
+ * (the chain's and the channel's together); otherwise, once one is overdue, that one with every audit that waits for
+ * nothing.
+ */
+export function auditsToSend(
+  audits: readonly SignedKbfAudit[], reports: ReadonlyMap<string, EpochReport>, now: number, epochEndsAt: number,
+): AuditBundle[] {
+  const isAnswered = (audit: SignedKbfAudit) => audit.serviceResults.every((row) => {
+    if (row.verdict !== VERIFIER_VERDICT.DIFF) return true
+    const report = reports.get(reportKey(BigInt(row.agentId), row.serviceHash, audit.modelHash))
+    return report !== undefined && isDiffAnswered(report, row.checks)
+  })
+  const models = new Map<string, SignedKbfAudit[]>()
+  for (const audit of [...audits].sort((left, right) => left.finishedAt - right.finishedAt)) {
+    const model = normalized(audit.modelHash)
+    models.set(model, [...models.get(model) ?? [], audit])
+  }
+  return [...models.values()].flatMap((model) => {
+    if (model.every(isAnswered)) return [{ audits: model, readyAt: model.at(-1)!.finishedAt }]
+    const overdue = (audit: SignedKbfAudit) => now >= overdueAt(audit, epochEndsAt)
+    if (!model.some(overdue)) return []
+    return [{ audits: model.filter((audit) => overdue(audit) || isAnswered(audit)), readyAt: overdueAt(model[0]!, epochEndsAt) }]
+  })
+}
+
+/**
+ * Whether `auditor` sends the bundle now. The author of its newest audit does; every hour it stays unsent, one more of
+ * the others may: the other authors first, then the rest of `online` (the auditors in reach that hold the role).
+ */
+export function mayAuditorSend(bundle: AuditBundle, auditor: string, online: readonly string[], now: number): boolean {
+  const authors = bundle.audits.map((audit) => audit.auditor).reverse()
+  const order = [...new Set([...authors, ...online])].filter((entry) => online.includes(entry))
+  const place = order.indexOf(auditor)
+  return place === 0 || (place > 0 && now - bundle.readyAt >= place * SENDER_TURN_SECONDS)
+}

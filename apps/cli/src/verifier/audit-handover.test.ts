@@ -5,6 +5,7 @@ import { VERIFIER_VERDICT, serviceHash } from '@antseed/node/payments'
 import { auditorRotationForModel } from './audit-assignment.js'
 import { CONFIRMATION_WINDOW_SECONDS, epochReports, pendingConfirmations, type ReportEvent } from './pending-confirmations.js'
 import {
+  SILENT_AFTER_SECONDS,
   auditHandovers,
   countingModelAudits,
   describeHandover,
@@ -298,4 +299,20 @@ test('a stand-in\'s DIFF on a handed-over model is confirmed by the next auditor
   // Its turn runs out unanswered, and then the next auditor is asked, not every auditor.
   const later = now + CONFIRMATION_WINDOW_SECONDS
   assert.deepEqual([standIn, third, fourth].map((auditor) => pendingFor(auditor, later).mine), [false, true, false])
+})
+
+test('an auditor without progress in the channel for 12 hours loses its unfinished models at once', () => {
+  const now = START + LENGTH / 10
+  const [assigned, second, third] = rotationOf('model-a') as [string, string, string]
+  const progress = (entries: Array<[string, number]>) => input({ now, progress: new Map(entries), availableModels: MODELS })
+  const ofModelA = (overrides: HandoverInput) => auditHandovers(overrides).filter((entry) => entry.model === 'model-a')
+  assert.deepEqual(ofModelA(progress([[assigned, now - SILENT_AFTER_SECONDS + 1], [second, now]])), [])
+  const [moved] = ofModelA(progress([[assigned, now - SILENT_AFTER_SECONDS], [second, now], [third, now]]))
+  assert.deepEqual([moved?.standIn, moved?.silent, moved?.revoked], [second, true, false])
+  assert.match(describeHandover(moved!), /no progress for 12 hours/)
+  // One that never posted this epoch keeps its models until halfway, and a silent one is no stand-in.
+  assert.deepEqual(ofModelA(progress([[second, now]])), [])
+  assert.equal(ofModelA(progress([[assigned, 0], [second, 0], [third, now]]))[0]?.standIn, third)
+  // What it finished stays its own.
+  assert.deepEqual(ofModelA({ ...progress([[assigned, 0], [second, now]]), audits: [audit('model-a', assigned)] }), [])
 })
