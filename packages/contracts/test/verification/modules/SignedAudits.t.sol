@@ -607,7 +607,7 @@ contract SignedAuditsTest is ActivityTestBase {
         AntseedTeeAttestationAudits.SignedTeeAudit[] memory attestations = _jointTee(keyA, keyB, FULL);
         _send(attestations);
         assertTrue(tee.isTeeVerified(agentId));
-        // Each signer reports once per round, so the same bundle again is refused.
+        // The same report again in a round is refused, and with it the bundle.
         _refused(attestations, AntseedTeeAttestationAudits.AlreadyReported.selector);
 
         AntseedTeeAttestationAudits.SignedTeeAudit[] memory revocations = _jointTee(keyA, keyB, REVOKE);
