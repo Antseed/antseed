@@ -49,6 +49,8 @@ export const UNHEALTHY_SUCCESS_PROBABILITY = 0.5
 export const MIN_REPORTED_REQUESTS = 10
 /** Sellers grade themselves: a reported success rate never makes the prior better than this. */
 export const MAX_REPORTED_SUCCESS_PRIOR = 0.95
+/** Sellers grade themselves: a reported speed never counts as more than this many times the network's typical speed. */
+export const MAX_REPORTED_SPEED_FACTOR = 2
 
 /** Weight of a seller's record on its other models, for a model with no data of its own. */
 const SELLER_WIDE_WEIGHT = 0.5
@@ -444,7 +446,7 @@ export function scoreAdaptiveRoute(
   const firstTokenMs = ownFirstTokenMs ?? input.reported?.firstTokenMsP50 ?? network.firstTokenMs
   const reportedSpeed = input.reported?.tokensPerSecondP50
   const fallbackSpeed = reportedSpeed !== undefined
-  ? Math.min(reportedSpeed, network.tokensPerSecond * 2)
+  ? Math.min(reportedSpeed, network.tokensPerSecond * MAX_REPORTED_SPEED_FACTOR)
   : network.tokensPerSecond
   const ownTokensPerSecond = observedTokensPerSecond(stats, shape.streamed === true, fallbackSpeed)
   const tokensPerSecond = ownTokensPerSecond ?? fallbackSpeed
