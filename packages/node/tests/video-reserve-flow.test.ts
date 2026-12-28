@@ -22,7 +22,7 @@ import { toPeerId, type PeerInfo } from '../src/types/peer.js';
 import type { Identity } from '../src/p2p/identity.js';
 import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
-import type { SerializedHttpRequest } from '../src/types/http.js';
+import type { SerializedHttpRequest, SerializedHttpResponseChunk } from '../src/types/http.js';
 import type { NeedAuthPayload, SpendingAuthPayload } from '../src/types/protocol.js';
 
 
@@ -82,7 +82,7 @@ interface Harness {
   providerCreates: SerializedHttpRequest[];
   sentAuths: SpendingAuthPayload[];
   releaseTopUp(): void;
-  send(request: SerializedHttpRequest, stream?: { onResponseStart(): void; onResponseChunk(): void }): ReturnType<BuyerRequestHandler['sendRequest']>;
+  send(request: SerializedHttpRequest, stream?: { onResponseStart(): void; onResponseChunk(chunk: SerializedHttpResponseChunk): void | Promise<void> }): ReturnType<BuyerRequestHandler['sendRequest']>;
   videoRequest(requestId: string, duration?: string): SerializedHttpRequest;
   retrieveRequest(requestId: string, queueId: string): SerializedHttpRequest;
   chatRequest(requestId: string): SerializedHttpRequest;
@@ -113,7 +113,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     topUpBehavior?: 'land' | 'revert' | 'slow';
     videoPricing?: 'flat' | 'per-second' | 'resolution-tiered' | 'cheap';
     processingPolls?: number;
-    retrieveStatus?: 'FAILED' | 'REFUSED_400' | 'BUSY_429';
+    retrieveStatus?: 'FAILED' | 'REFUSED_400' | 'BUSY_429' | 'TOO_LARGE_PERMANENT' | 'TOO_LARGE_BUYER_ONLY';
     createResponse?: 'rejected';
     /** Hold each video create at the provider until releaseCreate(). */
     holdCreates?: boolean;
@@ -129,9 +129,15 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     chatBody?: (request: SerializedHttpRequest) => { statusCode: number; body: unknown } | null;
     maxPerRequestUsdc?: bigint;
     requestTimeoutMs?: number;
+    maxVideoDownloadBytes?: number;
     /** Deliver frames sent together as one chunk (see connectionPair). */
     coalesceFrames?: boolean;
+    /** The finished video the provider streams, in 64 KiB chunks (VIDEO_FILE when unset). */
+    videoFile?: Uint8Array;
+    /** The provider fails the download after sending this many of its chunks, before the end. */
+    failVideoAfterChunks?: number;
   } = {}): Harness {
+    const videoFile = options.videoFile ?? VIDEO_FILE;
     const buyerIdentity = identity();
     const sellerIdentity = identity();
     const buyerStore = new ChannelStore(join(directory, 'buyer'));
@@ -209,6 +215,27 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
           if (streamed) return streamed;
         }
         if (!request.path.endsWith('/video/retrieve')) return provider.handleRequest(request);
+        if (options.retrieveStatus === 'TOO_LARGE_PERMANENT' || options.retrieveStatus === 'TOO_LARGE_BUYER_ONLY') {
+          const permanent = options.retrieveStatus === 'TOO_LARGE_PERMANENT';
+          const sellerMaxBytes = 512 * 1024 * 1024;
+          const bytes = permanent ? sellerMaxBytes + 1024 : 80 * 1024 * 1024;
+          const maxBytes = permanent ? sellerMaxBytes : 64 * 1024 * 1024;
+          return {
+            requestId: request.requestId,
+            statusCode: 413,
+            headers: { 'content-type': 'application/json' },
+            body: Buffer.from(JSON.stringify({
+              error: {
+                code: 'video_too_large',
+                message: `Video file size (${bytes} bytes) exceeds ${permanent ? 'seller' : 'buyer'} download limit (${maxBytes} bytes)`,
+                bytes,
+                max_bytes: maxBytes,
+                seller_max_bytes: sellerMaxBytes,
+              },
+              retryable: false,
+            })),
+          };
+        }
         if (options.retrieveStatus === 'REFUSED_400' || options.retrieveStatus === 'BUSY_429') {
           const refused = options.retrieveStatus === 'REFUSED_400';
           return {
@@ -234,10 +261,14 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
         }
         const start = {
           requestId: request.requestId, statusCode: 200, body: new Uint8Array(0),
-          headers: { 'content-type': 'video/mp4', 'content-length': String(VIDEO_FILE.length), 'x-antseed-streaming': '1', 'x-antseed-video-download': 'video-stream-v1' },
+          headers: { 'content-type': 'video/mp4', 'content-length': String(videoFile.length), 'x-antseed-streaming': '1', 'x-antseed-video-download': 'video-stream-v1' },
         };
         callbacks.onResponseStart(start);
-        await callbacks.onResponseChunk({ requestId: request.requestId, data: VIDEO_FILE, done: false });
+        for (let offset = 0, sent = 0; offset < videoFile.length; offset += 64 * 1024, sent += 1) {
+          if (sent === options.failVideoAfterChunks) throw new Error('upstream read failed');
+          await callbacks.onResponseChunk({ requestId: request.requestId, data: videoFile.subarray(offset, offset + 64 * 1024), done: false });
+        }
+        if (options.failVideoAfterChunks !== undefined) throw new Error('upstream read failed');
         await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
         return start;
       },
@@ -295,7 +326,12 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     const buyerProxy = new ProxyMux(buyerSide);
     const buyerVerification = new VerificationMux(buyerSide);
     wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
-    const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: options.requestTimeoutMs ?? 120_000 }, {
+    const buyerHandler = new BuyerRequestHandler(
+      {
+        requestTimeoutMs: options.requestTimeoutMs ?? 120_000,
+        ...(options.maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes: options.maxVideoDownloadBytes } : {}),
+      },
+      {
       localPeerId: buyerIdentity.peerId,
       negotiator,
       verificationStorage: null,
@@ -562,6 +598,67 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(CHAT_DELIVERED);
   });
 
+  it('delivers a multi-chunk video over a download window to a slow consumer, in order, and charges it once', async () => {
+    const file = mp4Video(5_000, 20 * 64 * 1024 + 123);
+    const h = setup({ videoFile: file });
+    await openChannelWithChat(h);
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const received: Uint8Array[] = [];
+    const windowed = h.retrieveRequest('retrieve-1', 'job-1');
+    windowed.headers['x-antseed-download-window'] = '16';
+    const delivered = await h.send(windowed, {
+      onResponseStart() {},
+      // A consumer slower than the wire: chunks queue at the buyer, and the end must not overtake them.
+      async onResponseChunk(chunk) {
+        await new Promise(resolve => setTimeout(resolve, 2));
+        if (chunk.data.length) received.push(chunk.data.slice());
+      },
+    });
+    expect(delivered.statusCode).toBe(200);
+    expect(Buffer.concat(received)).toEqual(Buffer.from(file));
+    await h.settle();
+
+    expect(h.close).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls[0]![1]).toBe(channelId);
+    expect(h.close.mock.calls[0]![2]).toBe(VIDEO_PRICE);
+  }, 15_000);
+
+  it('delivers every chunk sent before a provider failure to the consumer before reporting the failure, and charges nothing', async () => {
+    const h = setup({ videoFile: mp4Video(5_000, 150_000), failVideoAfterChunks: 3 });
+    await openChannelWithChat(h);
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let started = 0;
+    let completed = 0;
+    const windowed = h.retrieveRequest('retrieve-1', 'job-1');
+    windowed.headers['x-antseed-download-window'] = '4';
+    const result = h.send(windowed, {
+      onResponseStart() {},
+      async onResponseChunk(chunk) {
+        if (!chunk.data.length) return;
+        started += 1;
+        // The first consumer is held: the seller's error must wait for the chunks already on their way.
+        if (started === 1) await held;
+        completed += 1;
+      },
+    }).then(() => null, (error: Error) => error);
+    await vi.waitFor(() => expect(started).toBe(1));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    release();
+    const error = await result;
+    expect(error?.message).toBe('Video download interrupted');
+    expect([started, completed]).toEqual([3, 3]);
+    await h.settle();
+    expect(h.close.mock.calls.find((call) => call[1] === channelId)).toBeUndefined();
+  });
+
   it('records a delivery whose request billing other requests evicted while it streamed', async () => {
     const h = setup();
     await h.send(h.videoRequest('video-1'));
@@ -768,6 +865,95 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.buyer.getOneOffChannelForRequest(h.peer.peerId, 'video-1')).toBeNull();
   });
 
+  it('closes at the serious fee and retires buyer tracking on permanent 413 video_too_large (> $1.00)', async () => {
+    const h = setup({ retrieveStatus: 'TOO_LARGE_PERMANENT' });
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const tooLarge = await h.send(h.retrieveRequest('retrieve-1', 'job-1'));
+    expect(tooLarge.statusCode).toBe(413);
+    expect(JSON.parse(Buffer.from(tooLarge.body).toString())).toMatchObject({
+      error: { code: 'video_too_large' },
+      retryable: false,
+    });
+    await h.settle();
+
+    expect(h.close).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls[0]![2]).toBe(SERIOUS_FEE);
+    expect(h.chain.get(channelId)).toMatchObject({ settled: SERIOUS_FEE, status: 2 });
+    expect(h.buyer.getOneOffChannelForRequest(h.peer.peerId, 'video-1')).toBeNull();
+  });
+
+  it('closes at 0 and retires buyer tracking on permanent 413 video_too_large (<= $1.00)', async () => {
+    const h = setup({ videoPricing: 'cheap', retrieveStatus: 'TOO_LARGE_PERMANENT' });
+    await h.send(h.videoRequest('video-cheap'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const tooLarge = await h.send(h.retrieveRequest('retrieve-1', 'job-1'));
+    expect(tooLarge.statusCode).toBe(413);
+    await h.settle();
+
+    expect(h.close).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls[0]![2]).toBe(0n);
+    expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
+    expect(h.buyer.getOneOffChannelForRequest(h.peer.peerId, 'video-cheap')).toBeNull();
+  });
+
+  it('keeps the one-off channel and buyer job open when 413 video_too_large is caused only by the buyer limit', async () => {
+    const h = setup({ retrieveStatus: 'TOO_LARGE_BUYER_ONLY' });
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    const tooLarge = await h.send(h.retrieveRequest('retrieve-1', 'job-1'));
+    expect(tooLarge.statusCode).toBe(413);
+    await h.settle();
+
+    expect(h.close).not.toHaveBeenCalled();
+    expect(h.chain.get(channelId)).toMatchObject({ settled: SERIOUS_FEE, status: 1 });
+    expect(h.buyer.getOneOffChannelForRequest(h.peer.peerId, 'video-1')).not.toBeNull();
+  });
+
+  it('enforces buyer maxVideoDownloadBytes without split-braining the seller hash cap', async () => {
+    const file = mp4Video(5_000, 128 * 1024);
+    const h = setup({ videoFile: file, maxVideoDownloadBytes: 64 * 1024 });
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+
+    await expect(h.send(h.retrieveRequest('retrieve-1', 'job-1'), {
+      onResponseStart() {},
+      onResponseChunk() {},
+    })).rejects.toThrow('Video exceeds content length');
+  });
+
+  it('delivers a finished video larger than 64 MiB end-to-end over a sliding window and charges it once', async () => {
+    const file = mp4Video(5_000, 65 * 1024 * 1024);
+    const h = setup({ videoFile: file });
+    await openChannelWithChat(h);
+    await h.send(h.videoRequest('video-1'));
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+
+    let receivedBytes = 0;
+    const windowed = h.retrieveRequest('retrieve-1', 'job-1');
+    windowed.headers['x-antseed-download-window'] = '16';
+    const delivered = await h.send(windowed, {
+      onResponseStart() {},
+      onResponseChunk(chunk) {
+        receivedBytes += chunk.data.length;
+      },
+    });
+    expect(delivered.statusCode).toBe(200);
+    expect(receivedBytes).toBe(file.length);
+    await h.settle();
+
+    expect(h.close).toHaveBeenCalledOnce();
+    expect(h.close.mock.calls[0]![1]).toBe(channelId);
+    expect(h.close.mock.calls[0]![2]).toBe(VIDEO_PRICE);
+  }, 15_000);
+
   it('keeps the job open when retrieve answers a JSON 400, so a bad retrieve cannot close a live job', async () => {
     const h = setup({ retrieveStatus: 'REFUSED_400' });
     await h.send(h.videoRequest('video-1'));
@@ -899,12 +1085,14 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.close).not.toHaveBeenCalled();
     expect(h.seller.videoJobHold(h.buyerIdentity.peerId, 'next')?.code).toBe('video_payment_pending');
 
-    // The TTL closes it at no more than the serious fee.
+    // The TTL closes it at no more than the serious fee. The chat channel, idle for as long, is past the
+    // 12-hour idle close and closes at its own signed amount.
+    const sessionId = h.sessionChannelId();
     advanceClock(24 * 60 * 60_000 + 1);
     await h.seller.checkTimeouts();
-    expect(h.close.mock.calls.map((call) => [call[1], call[2]])).toEqual([[channelId, SERIOUS_FEE]]);
+    expect(h.close.mock.calls.map((call) => [call[1], call[2]])).toEqual([[channelId, SERIOUS_FEE], [sessionId, CHAT_DELIVERED]]);
     expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: SERIOUS_FEE, status: 2 });
-    expect(h.chain.get(h.sessionChannelId())).toMatchObject({ status: 1 });
+    expect(h.chain.get(sessionId)).toMatchObject({ settled: CHAT_DELIVERED, status: 2 });
   });
 
   it('runs no more jobs whose topUp fails than the open-jobs limit allows', async () => {
@@ -2079,7 +2267,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
 });
 
 /** Minimal MP4 (ftyp, mvhd duration, small mdat) that passes the delivery check. */
-function mp4Video(durationMs: number): Uint8Array {
+function mp4Video(durationMs: number, minBytes = 0): Uint8Array {
   const box = (type: string, body: Uint8Array) => {
     const out = new Uint8Array(8 + body.length);
     new DataView(out.buffer).setUint32(0, out.length);
@@ -2090,7 +2278,7 @@ function mp4Video(durationMs: number): Uint8Array {
   const mvhd = new Uint8Array(20);
   new DataView(mvhd.buffer).setUint32(12, 1000);
   new DataView(mvhd.buffer).setUint32(16, durationMs);
-  const parts = [box('ftyp', new TextEncoder().encode('isom\0\0\0\0isom')), box('moov', box('mvhd', mvhd)), box('mdat', new Uint8Array(1024).fill(7))];
+  const parts = [box('ftyp', new TextEncoder().encode('isom\0\0\0\0isom')), box('moov', box('mvhd', mvhd)), box('mdat', new Uint8Array(Math.max(1024, minBytes - 64)).fill(7))];
   const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
   let offset = 0;
   for (const part of parts) { out.set(part, offset); offset += part.length; }

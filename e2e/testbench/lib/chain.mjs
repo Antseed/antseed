@@ -58,6 +58,50 @@ export async function selectedReservesReleased({ reader, buyer, selected, others
   return (await reader.buyerBalance(buyer)).reserved <= held;
 }
 
+/**
+ * Closes session channels for `sellerIds` cooperatively and verifies on-chain reserve release.
+ * One-off channels settle/close on their own (so `requestChannelClose` is sent only for session
+ * channels), but all active channels for each requested seller — including one-off channels —
+ * are included in `selected` for the scoped reserve check so a pending one-off reserve for that
+ * seller is never ignored as an unrelated "other" channel.
+ */
+export async function closeBuyerChannels({ sellerIds, sellers, buyer, isSellerOnline, reader, buyerAddress, scoped = false, waitFor }) {
+  const results = {};
+  const selected = [];
+  for (const id of sellerIds) {
+    const seller = sellers.find((entry) => entry.id === id);
+    if (!seller) throw Object.assign(new Error(`Unknown seller ${id}`), { statusCode: 404 });
+    if (!buyer) { results[id] = 'buyer-offline'; continue; }
+    const all = (await buyer.getActiveBuyerChannels()).filter((channel) => channel.peerId === seller.peerId);
+    const session = all.filter((channel) => channel.channelKind !== 'one_off');
+    if (all.length === 0) { results[id] = 'no-channel'; continue; }
+    if (session.length === 0) {
+      results[id] = 'no-channel';
+      selected.push(...all.map((channel) => channel.channelId));
+      continue;
+    }
+    if (!isSellerOnline(id)) { results[id] = 'seller-offline'; continue; }
+    await waitFor(async () => {
+      const closed = await buyer.requestChannelClose(seller.peerId, { timeoutMs: 60_000 });
+      if (closed.status === 'closed') return true;
+      if (!['busy', 'no_channel'].includes(closed.code)) throw new Error(`close ${id}: ${JSON.stringify(closed)}`);
+      return closed.code === 'no_channel';
+    }, `channel close for ${id}`, 180_000, 2000);
+    results[id] = 'closed';
+    selected.push(...all.map((channel) => channel.channelId));
+  }
+  if (!scoped) {
+    await waitFor(async () => (await reader.buyerBalance(buyerAddress)).reserved === 0n || Object.values(results).some((result) => result.endsWith('-offline')), 'reserves released', 120_000, 500);
+  } else if (selected.length) {
+    await waitFor(async () => {
+      const others = ((await buyer?.getActiveBuyerChannels()) ?? []).map((channel) => channel.channelId).filter((id) => !selected.includes(id));
+      return selectedReservesReleased({ reader, buyer: buyerAddress, selected, others });
+    }, 'the selected channels to close and release their reserves', 120_000, 500);
+  }
+  const balance = await reader.buyerBalance(buyerAddress);
+  return { results, buyer: { availableMicroUsdc: String(balance.available), reservedMicroUsdc: String(balance.reserved) } };
+}
+
 const ETH_BALANCE = '0x56BC75E2D63100000';
 const WEEK = 604_800;
 const USDC_ADMIN = ['function masterMinter() view returns(address)', 'function configureMinter(address,uint256) returns(bool)', 'function mint(address,uint256)', 'function transfer(address,uint256) returns(bool)'];
@@ -367,6 +411,8 @@ export function chainReader(rpcUrl, chain) {
   const usdc = new Contract(chain.usdcContractAddress, ['function balanceOf(address) view returns(uint256)'], provider);
   const channels = new Contract(chain.channelsContractAddress, [
     'event ChannelSettled(bytes32 indexed channelId,address indexed buyer,address indexed seller,uint128 cumulativeAmount,uint128 delta,uint128 totalSettled,uint256 platformFee,bytes metadata)',
+    'event ChannelClosed(bytes32 indexed channelId,address indexed buyer,address indexed seller,uint128 settledAmount,uint128 refund)',
+    'event ChannelTopUp(bytes32 indexed channelId,address indexed buyer,address indexed seller,uint128 additionalAmount,uint128 newDeposit)',
   ], provider);
   const depositsRegistry = new Contract(chain.depositsContractAddress, ['function registry() view returns(address)'], provider);
   let feeRecipient = null;
@@ -418,6 +464,14 @@ export function chainReader(rpcUrl, chain) {
     },
     async settledEvents(buyer, seller, fromBlock) {
       return channels.queryFilter(channels.filters.ChannelSettled(null, buyer, seller), fromBlock);
+    },
+    async channelEvents(channelId, fromBlock) {
+      const [settled, topUps, closed] = await Promise.all([
+        channels.queryFilter(channels.filters.ChannelSettled(channelId), fromBlock),
+        channels.queryFilter(channels.filters.ChannelTopUp(channelId), fromBlock),
+        channels.queryFilter(channels.filters.ChannelClosed(channelId), fromBlock),
+      ]);
+      return { settled, topUps, closed };
     },
     async warp(seconds) {
       await provider.send('evm_increaseTime', [seconds]);

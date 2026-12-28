@@ -107,7 +107,8 @@ This is the complete list from `packages/protocol/src/messages.ts`.
 | 0x5A | CloseChannelResult | Seller → buyer | Close transaction hash, or a rejection code |
 | 0x80 | VerificationResponseAuth | Seller → buyer | Seller-signed hash commitment for a completed response |
 | 0xA0 | SweepRequest | Buyer → peers | Signed gasless deposit sweep for a relayer to submit |
-| 0xA1 | SweepReceipt | Relayer → buyer | Optional sweep progress report |
+| 0xA1 | SweepReceipt | Relayer → buyer | Optional sweep or transfer progress report |
+| 0xA2 | TransferRequest | Buyer → peers | Signed USDC transfer into the buyer's wallet for a relayer to submit (x402 top-ups) |
 
 Types 0x01-0x02 (HandshakeInit/HandshakeAck), 0x60-0x61 (reports), 0x70-0x72 (ratings), and 0xF0/0xFF (Disconnect/Error) are defined in the enum but not sent; the handshake is the signed `intro` line above. The range 0x90-0x9F is reserved.
 
@@ -122,6 +123,7 @@ Peers announce capability strings in the handshake and in signed discovery metad
 | `transport.signed-sdp.v1` | Signs WebRTC SDP |
 | `payments.cooperative-close.v1` | Seller honours CloseChannelRequest (0x59/0x5A) |
 | `payments.relays-sweeps.v1` | Peer relays SweepRequest (0xA0) on-chain |
+| `payments.relays-transfers.v1` | Peer relays TransferRequest (0xA2) on-chain (x402 top-ups) |
 | `verification.response-auth.v1` | Seller sends VerificationResponseAuth (0x80) |
 | `seller.model-health.v1` | Seller self-checks its models and stops advertising ones that fail |
 

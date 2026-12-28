@@ -10,6 +10,7 @@ import {
   buildTcpEncAckPayload,
   buildTcpEncInitPayload,
   INTRO_AUTH_MAX_SKEW_MS,
+  NonceReplayGuard,
   type ConnectionAuthEnvelope,
   type InitialWireType,
   type TcpEncAckMessage,
@@ -17,7 +18,7 @@ import {
 } from '@antseed/protocol/connection-auth';
 import { sha256Hex, X25519_PUB_HEX_REGEX } from './secure-channel.js';
 
-export { INTRO_AUTH_MAX_SKEW_MS };
+export { INTRO_AUTH_MAX_SKEW_MS, NonceReplayGuard };
 export type { ConnectionAuthEnvelope, InitialWireType, TcpEncAckMessage, TcpEncOffer };
 
 export interface VerifyConnectionAuthOptions {
@@ -42,53 +43,6 @@ const NONCE_SIZE_BYTES = 16;
 const SIG_HEX_LEN = 130;
 const NONCE_HEX_REGEX = /^[0-9a-f]{32}$/;
 const SIG_HEX_REGEX = /^[0-9a-f]{130}$/;
-
-function buildReplayKey(peerId: PeerId, nonce: string): string {
-  return `${peerId}:${nonce}`;
-}
-
-/**
- * Tracks recently seen nonces to reject replayed intro messages.
- */
-export class NonceReplayGuard {
-  private readonly seen = new Map<string, number>();
-
-  constructor(
-    private readonly ttlMs = INTRO_AUTH_MAX_SKEW_MS * 2,
-    private readonly maxEntries = 20_000,
-  ) {}
-
-  checkAndRemember(peerId: PeerId, nonce: string, nowMs = Date.now()): boolean {
-    this.evictExpired(nowMs);
-    const key = buildReplayKey(peerId, nonce);
-    const existingExpiry = this.seen.get(key);
-    if (existingExpiry && existingExpiry > nowMs) {
-      return false;
-    }
-
-    this.seen.set(key, nowMs + this.ttlMs);
-    if (this.seen.size > this.maxEntries) {
-      const overflow = this.seen.size - this.maxEntries;
-      let removed = 0;
-      for (const oldestKey of this.seen.keys()) {
-        this.seen.delete(oldestKey);
-        removed++;
-        if (removed >= overflow) {
-          break;
-        }
-      }
-    }
-    return true;
-  }
-
-  private evictExpired(nowMs: number): void {
-    for (const [key, expiresAt] of this.seen) {
-      if (expiresAt <= nowMs) {
-        this.seen.delete(key);
-      }
-    }
-  }
-}
 
 /** Values the v2 envelope signature additionally covers. */
 export interface TransportBinding {
@@ -143,7 +97,7 @@ export function verifyConnectionAuthEnvelope(
     return { ok: false, reason: 'invalid signature format' };
   }
 
-  if (options.replayGuard && !options.replayGuard.checkAndRemember(peerId, auth.nonce, nowMs)) {
+  if (options.replayGuard?.has(peerId, auth.nonce, nowMs)) {
     return { ok: false, reason: 'replayed intro auth nonce' };
   }
 
@@ -172,6 +126,7 @@ export function verifyConnectionAuthEnvelope(
     return { ok: false, reason: 'signature verification failed' };
   }
 
+  options.replayGuard?.remember(peerId, auth.nonce, nowMs);
   return { ok: true, peerId };
 }
 
@@ -231,7 +186,7 @@ export function verifySdpAuthEnvelope(
   if (!SIG_HEX_REGEX.test(auth.sig) || auth.sig.length !== SIG_HEX_LEN) {
     return { ok: false, reason: 'invalid signature format' };
   }
-  if (options.replayGuard && !options.replayGuard.checkAndRemember(peerId, auth.nonce, nowMs)) {
+  if (options.replayGuard?.has(peerId, auth.nonce, nowMs)) {
     return { ok: false, reason: 'replayed sdp auth nonce' };
   }
 
@@ -246,6 +201,7 @@ export function verifySdpAuthEnvelope(
     return { ok: false, reason: 'sdp signature verification failed' };
   }
 
+  options.replayGuard?.remember(peerId, auth.nonce, nowMs);
   return { ok: true, peerId };
 }
 

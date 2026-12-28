@@ -4,27 +4,7 @@ pragma solidity ^0.8.24;
 import { Test } from "forge-std/Test.sol";
 import { IAntseedPointsModifier } from "../interfaces/IAntseedPointsModifier.sol";
 import { AntseedPointsPolicyRegistry } from "../policies/AntseedPointsPolicyRegistry.sol";
-
-contract MockPointsModifier is IAntseedPointsModifier {
-    uint256 internal immutable _sellerMultiplierBps;
-    uint256 internal immutable _buyerMultiplierBps;
-    bool internal immutable _reverts;
-
-    constructor(uint256 sellerMultiplierBps, uint256 buyerMultiplierBps, bool reverts_) {
-        _sellerMultiplierBps = sellerMultiplierBps;
-        _buyerMultiplierBps = buyerMultiplierBps;
-        _reverts = reverts_;
-    }
-
-    function points(bytes32, address, address, uint256 sellerPoints, uint256 buyerPoints)
-        external
-        view
-        returns (uint256, uint256)
-    {
-        if (_reverts) revert("policy failure");
-        return (sellerPoints * _sellerMultiplierBps / 10_000, buyerPoints * _buyerMultiplierBps / 10_000);
-    }
-}
+import { MockPointsModifier } from "./mocks/MockPointsModifier.sol";
 
 contract AddingPointsModifier is IAntseedPointsModifier {
     function points(bytes32, address, address, uint256 sellerPoints, uint256 buyerPoints)

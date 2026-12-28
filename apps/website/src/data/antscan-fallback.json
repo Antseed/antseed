@@ -5,7 +5,8 @@
     "providers": 294,
     "requests": 34006447,
     "tokens": 956151824833,
-    "settledUsd": 401502.958431
+    "settledUsd": 401502.958431,
+    "savedUsd": null
   },
   "market": {
     "models": 877,
@@ -425,5 +426,6 @@
     "epoch": 31,
     "epochEndsAt": 1795082061,
     "epochSeconds": 604800
-  }
+  },
+  "modelCount": 1329
 }

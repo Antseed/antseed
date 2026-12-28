@@ -356,6 +356,44 @@ it('limits concurrent video downloads to ANTSEED_MAX_VIDEO_DOWNLOADS', async () 
   expect((await second).statusCode).toBe(200);
 });
 
+it('enforces ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES and negotiates buyer x-antseed-video-max-bytes', async () => {
+  expect(plugin.configSchema?.some(field => field.key === 'ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES')).toBe(true);
+  expect(() => plugin.createProvider({ ...config, ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: '0' })).toThrow('ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES');
+
+  const bytes = 70 * 1024 * 1024;
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    if (url.endsWith('/status')) return Response.json({ status: 'COMPLETED' });
+    if (url.startsWith('https://queue.fal.run/')) return Response.json({ video: { url: 'https://v3.fal.media/files/out.mp4' } });
+    return new Response(new ReadableStream<Uint8Array>({}), {
+      status: 200,
+      headers: { 'content-type': 'video/mp4', 'content-length': String(bytes) },
+    });
+  }));
+  const provider = plugin.createProvider({ ...config, ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: String(100 * 1024 * 1024) }) as Provider;
+
+  // Legacy buyer without header is capped at 64 MiB.
+  const legacy = await stream(provider, retrieve());
+  expect(legacy.statusCode).toBe(413);
+  expect(parse(legacy.body)).toMatchObject({
+    error: { code: 'video_too_large', bytes, max_bytes: 64 * 1024 * 1024, seller_max_bytes: 100 * 1024 * 1024 },
+    retryable: false,
+  });
+
+  // Seller cap lower than buyer header returns 413 with seller_max_bytes < bytes.
+  const capped = plugin.createProvider({ ...config, ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: '100' }) as Provider;
+  const reqWithHeader = request('/fal/v1/video/retrieve', { model: MODEL, request_id: 'req-1' }, {
+    'x-antseed-service': MODEL,
+    'x-antseed-video-download': 'video-stream-v1',
+    'x-antseed-video-max-bytes': String(200 * 1024 * 1024),
+  });
+  const tooLarge = await stream(capped, reqWithHeader);
+  expect(tooLarge.statusCode).toBe(413);
+  expect(parse(tooLarge.body)).toMatchObject({
+    error: { code: 'video_too_large', bytes, max_bytes: 100, seller_max_bytes: 100 },
+    retryable: false,
+  });
+});
+
 it('refuses non-HTTPS result URLs', async () => {
   const fetchMock = vi.fn()
     .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))

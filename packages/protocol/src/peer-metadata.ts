@@ -754,9 +754,8 @@ export interface PeerMetadata {
   resolvedAtMs?: number;
   /**
    * Seller HTTP Date header observed during metadata fetch, in Unix ms. Not
-   * signed and not encoded in metadata. When present, buyers can judge the
-   * signed timestamp using the seller's wall clock instead of their own, which
-   * keeps discovery working for users whose local desktop clock is wrong.
+   * signed and not encoded in metadata; used only for diagnostic clock-skew
+   * telemetry and never overrides local staleness checks.
    */
   serverDateMs?: number;
   signature: string;

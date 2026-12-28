@@ -67,7 +67,7 @@ describe('seller DHT signaling port', () => {
         { port: node.dhtPort, protocol: 'UDP' },
       ]);
 
-      const metadata = await new HttpMetadataResolver().resolve({ host: '127.0.0.1', port: boundPort });
+      const metadata = await new HttpMetadataResolver({ allowPrivateAddresses: true }).resolve({ host: '127.0.0.1', port: boundPort });
       expect(metadata?.peerId).toBe(node.peerId);
       expect(metadata?.publicAddress).toBe(publicAddress);
     } finally {
@@ -109,7 +109,7 @@ describe('seller announced prices', () => {
 
     try {
       await node.start();
-      const metadata = await new HttpMetadataResolver().resolve({ host: '127.0.0.1', port: node.signalingPort });
+      const metadata = await new HttpMetadataResolver({ allowPrivateAddresses: true }).resolve({ host: '127.0.0.1', port: node.signalingPort });
       const announced = Object.fromEntries((metadata?.providers ?? []).map((entry) => [entry.provider, entry]));
       expect(announced['cached-priced']?.defaultPricing).toEqual({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0.75 });
       expect(announced['no-cached-price']?.defaultPricing).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 });

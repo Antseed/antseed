@@ -1,9 +1,11 @@
 import type {JSX} from 'react';
 import {Button} from '../../components';
+import {formatRounded, useModelCount} from '../../lib/antscan';
 import {AUDIENCE_OFFER, FirstScreen} from '../../parts/FirstScreen';
 
 /** The first screen: lower AI costs for your app, through your own gateway. */
 export default function Top(): JSX.Element {
+  const models = formatRounded(useModelCount());
   return (
     <FirstScreen
       cmp="apps/top"
@@ -11,7 +13,7 @@ export default function Top(): JSX.Element {
       {...AUDIENCE_OFFER}
       eyebrow="Antseed Gateway"
       title={['Lower AI costs', 'for your app']}
-      sub="Access 700+ AI models, with prices below the official APIs. Choose providers, set budgets, and track usage from one console."
+      sub={`Access ${models} AI models, with prices below the official APIs. Choose providers, set budgets, and track usage from one console.`}
       actions={<>
         <Button href="/docs/quickstart/" size="page">Set Up Gateway&nbsp;→</Button>
         <Button href="/docs/gateway/" variant="ghost" size="page">Read the docs</Button>

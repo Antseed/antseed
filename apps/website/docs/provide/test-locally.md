@@ -12,7 +12,7 @@ You need no ETH, no USDC and no on-chain registration for this test.
 
 ## What is and isn't isolated
 
-- **Discovery.** The seller and buyer find each other through a bootstrap node you run locally. `network.bootstrapNodes` adds nodes to the built-in public ones (`dht1.antseed.com` and `dht2.antseed.com`). It can't replace them, so a seller started with internet access still announces itself to the public network. Run this test only where there is no internet connection, for example in a Docker container with its network disconnected.
+- **Discovery.** The seller and buyer find each other through a bootstrap node you run locally. Setting `network.noOfficialBootstrap` to `true` keeps discovery off the built-in public bootstrap nodes (`dht1.antseed.com` and `dht2.antseed.com`), and `network.allowPrivateIPs` lets the isolated local network use loopback addresses. Still run this test with no internet connection (for example in a Docker container with its network disconnected) so a misconfigured node cannot announce itself publicly.
 - **Payments.** `ANTSEED_ENABLE_SETTLEMENT=false` turns payments off on both sides, and `seller start` skips its on-chain checks (registration and gas). Nothing is settled on chain and no USDC moves, although `seller logs` and `seller status` still count the requests and what they would have earned.
 - **Not tested.** Registration, gas, payments and settlement, and whether buyers on the internet can reach your ports. Steps 3 and 6 of [Become a provider](/docs/provide) cover those.
 
@@ -46,16 +46,19 @@ Start a bootstrap node on a port the seller doesn't use, with its own data direc
 antseed --data-dir ~/.antseed-test-bootstrap network bootstrap --port 16881
 ```
 
-Point the seller and buyer at it. They share `~/.antseed/config.json`:
+Copy your config to a separate test file, point it at the local bootstrap node, and opt the isolated network into loopback addresses so your normal `~/.antseed/config.json` stays untouched:
 
 ```bash
-antseed config set network.bootstrapNodes '["127.0.0.1:16881"]'
+cp ~/.antseed/config.json ~/.antseed-test-config.json
+antseed --config ~/.antseed-test-config.json config set network.bootstrapNodes '["127.0.0.1:16881"]'
+antseed --config ~/.antseed-test-config.json config set network.noOfficialBootstrap true
+antseed --config ~/.antseed-test-config.json config set network.allowPrivateIPs true
 ```
 
 Start the seller with payments off:
 
 ```bash
-ANTSEED_ENABLE_SETTLEMENT=false antseed seller start
+ANTSEED_ENABLE_SETTLEMENT=false antseed --config ~/.antseed-test-config.json seller start
 ```
 
 It prints `Seeding active` and your `Peer ID`. The warning that `seller.publicAddress` is empty is expected here.
@@ -63,7 +66,7 @@ It prints `Seeding active` and your `Peer ID`. The warning that `seller.publicAd
 Start the buyer with payments off, pinned to your seller:
 
 ```bash
-ANTSEED_ENABLE_SETTLEMENT=false antseed --data-dir ~/.antseed-test-buyer buyer start --peer <your-peer-id>
+ANTSEED_ENABLE_SETTLEMENT=false antseed --config ~/.antseed-test-config.json --data-dir ~/.antseed-test-buyer buyer start --peer <your-peer-id>
 ```
 
 `--peer` is needed because a new seller's trust score is below the buyer's default minimum of 60, so the buyer's own routing won't choose it. Without it, requests fail with `No policy-allowed peer currently serves model`.
@@ -92,11 +95,10 @@ antseed seller logs
 
 ## 4. Clean up
 
-Stop the buyer, seller and bootstrap node, then remove the local bootstrap entry from your config:
+Stop the buyer, seller and bootstrap node, then delete the temporary test config and data directories:
 
 ```bash
-antseed config set network.bootstrapNodes '[]'
-rm -rf ~/.antseed-test-buyer ~/.antseed-test-bootstrap
+rm -rf ~/.antseed-test-config.json ~/.antseed-test-config.json.bak ~/.antseed-test-buyer ~/.antseed-test-bootstrap
 ```
 
 Reconnect to the internet and continue with [step 3 of Become a provider](/docs/provide#3-fund-and-register).

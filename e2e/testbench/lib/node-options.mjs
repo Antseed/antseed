@@ -62,9 +62,10 @@ function cliCrypto(chain, payments) {
 /**
  * config.json of `antseed seller start`. Self-probing and gas checks stay off, as in the stress harness: they would
  * add requests to the mock's ledger and no testbench scenario needs them. `minBudgetPerRequest` is written only when
- * the topology sets it; otherwise the CLI's own default applies, which is what a real seller runs.
+ * the topology sets it; otherwise the CLI's own default applies, which is what a real seller runs. The deposit-sweep
+ * relayer stays off unless the topology sets `relaySweeps` (it would spend the seller's gas on the buyer's sweeps).
  */
-export function cliSellerConfig({ id, providers, chain, bootstrapNodes, payments, freeTier }) {
+export function cliSellerConfig({ id, providers, chain, bootstrapNodes, payments, freeTier, relaySweeps = false }) {
   return {
     identity: { displayName: `testbench-${id}` },
     seller: {
@@ -79,7 +80,7 @@ export function cliSellerConfig({ id, providers, chain, bootstrapNodes, payments
       defaultAuthDurationSecs: payments.defaultAuthDurationSecs,
       ...(payments.minBudgetPerRequest ? { minBudgetPerRequest: payments.minBudgetPerRequest } : {}),
     },
-    relayer: { enabled: false },
+    relayer: { enabled: relaySweeps },
     network: cliNetwork({ role: 'seller', bootstrapNodes, payments }),
   };
 }
@@ -88,12 +89,14 @@ export function cliSellerConfig({ id, providers, chain, bootstrapNodes, payments
 export const TESTBENCH_PEER_REFRESH_INTERVAL_MS = 60_000;
 
 /** config.json of `antseed buyer start`: the settings the in-process buyer gets, spelled as CLI config. */
-export function cliBuyerConfig({ proxyPort, routingPreferences, maxPricing, chain, bootstrapNodes, payments, peerRefreshIntervalMs = TESTBENCH_PEER_REFRESH_INTERVAL_MS }) {
+export function cliBuyerConfig({ proxyPort, routingPreferences, maxPricing, chain, bootstrapNodes, payments, peerRefreshIntervalMs = TESTBENCH_PEER_REFRESH_INTERVAL_MS, maxVideoDownloadBytes, maxVideoDownloads }) {
   return {
     identity: { displayName: 'testbench-buyer' },
     buyer: {
       proxyPort, minPeerReputation: 0, routingPreferences, peerRefreshIntervalMs, autoSweep: false,
       ...(maxPricing ? { maxPricing } : {}),
+      ...(maxVideoDownloadBytes !== undefined ? { maxVideoDownloadBytes } : {}),
+      ...(maxVideoDownloads !== undefined ? { maxVideoDownloads } : {}),
     },
     payments: {
       preferredMethod: 'crypto',

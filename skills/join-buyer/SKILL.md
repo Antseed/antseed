@@ -1,13 +1,48 @@
 ---
 name: join-buyer
-description: Set the user up with their own Antseed gateway, run as the Gateway Console at http://localhost:8379/console, and connect their tools to it with an Antseed API key. Use when the user asks to install Antseed, become an Antseed buyer, use Antseed from the CLI, route a tool or agent through Antseed, or fund Antseed.
+description: Set the user up with their own Antseed gateway and show it working on free models before they spend anything, then connect their coding tools and agents with an Antseed API key and help them fund it for every model. Use when the user asks to install Antseed, try Antseed, become an Antseed buyer, use Antseed from the CLI, route a tool or agent through Antseed, or fund Antseed.
 ---
 
 # Join Antseed with a Gateway
 
-Set the user up to consume AI models from the Antseed peer-to-peer network through their own **gateway**. This file is also served at https://antseed.com/skill.md. Per-tool setup pages live at https://antseed.com/integrations.
+Set the user up to use AI models from the Antseed peer-to-peer network through their own **gateway**. This file is also served at https://antseed.com/skill.md. Per-tool setup pages live at https://antseed.com/integrations.
 
-The result is an OpenAI- and Anthropic-compatible API at `http://localhost:8379/v1` (or `https://<domain>/v1` on a server), protected by Antseed API keys, plus a web console at `/console` where the user funds the wallet, creates keys, picks models and reads the request log.
+The result is an OpenAI- and Anthropic-compatible API at `http://localhost:8379/v1` (or `https://<domain>/v1` on a server), protected by Antseed API keys, plus a web console at `/console` for funding, keys, models and the request log.
+
+## How this setup feels to the user
+
+You do the work; the user watches it work. Keep to this order:
+
+1. **You install everything.** No browser, no account, no wallet.
+2. **The user sees a real answer, free.** A free model answers in this chat, with the seller and a cost of $0.00. If a free image model is up, they also get a picture.
+3. **The user sees what they have access to:** how many models and providers, and that images, videos and speech are there too.
+4. **You hand over the base URL, the key and a model, and set up the tools they use.**
+5. **Only then, the funding message (Step 7):** free now, many more models at discounted prices once they add funds. If you can pay x402 yourself, you top up; otherwise the user picks USDC on Base (a QR code in the chat) or card (the console).
+6. **After funding, you ask what matters most** (cost, quality or speed) and set routing to match.
+
+Steps 1–4 never wait on the user except for the tool question. Talk in short lines and lead with results.
+
+## Step 0: Check where you are running
+
+The gateway is a program that keeps running on a computer or server. Before Step 1, check that you can install it on one that stays up:
+
+- **You can run shell commands on a machine that stays up**: carry on with Step 1. This includes a coding agent on the user's computer, a session the user drives from their phone while it runs on their computer (remote control), and an agent with its own server, such as Hermes or OpenClaw. Run `uname -s` to confirm: `Darwin` or `Linux` is fine. With no desktop session (a server), use `where: server`.
+- **You can run commands, but in a temporary sandbox** (a cloud session that is deleted when the chat ends, which its own instructions or environment usually say): the gateway, its wallet and the key would be lost with it. Do not install there; treat it as the next case.
+- **You cannot run commands at all**: a chat app on a phone, or a chat on the web with no computer behind it. Do not pretend to install anything and do not print the steps for the user to type. Say it in one short message:
+
+  > Antseed runs your own gateway on a computer or server that stays on, and I can't reach one from here. Two ways to go on:
+  > 1. **Later, on your computer:** open your coding agent there (Claude Code, Codex, Cursor…) and paste: `Set up Antseed for me: https://antseed.com/skill.md`
+  > 2. **Now, on a small server:** I'll guide you through renting one and setting it up from your phone, and you then use it from anywhere.
+
+  If they pick 1, stop there. If they pick 2, guide them one step at a time, waiting for each to be done:
+  1. Rent a small Linux server (1 vCPU and 1–2 GB of RAM are enough) with Ubuntu, from any cloud provider they like. Never pick a provider, a plan or a price for them.
+  2. Point a hostname at the server's IP address (an `A` record at their domain's DNS), so the gateway can serve HTTPS. Without a hostname it is reachable only on the server itself, which is no use from a phone.
+  3. Open inbound TCP ports 80 and 443 in the provider's firewall (and the server's own, if it has one), so the certificate can be issued and the phone can reach it. Keep every other port closed, 8379 and 8377 included.
+  4. Open the provider's web console (in the browser) or an SSH app on the phone, and run the server installer for HTTPS at a hostname from Step 1.
+  5. Ask only whether it finished, and have them open `https://<host>/console` on the phone to check it loads (they don't sign in yet). Never ask for the installer's summary: it holds the `admin` API key and can hold a one-time console setup link, and both stay with the user, out of the chat. If a setup link was pasted anyway, have them make a fresh one later (`sudo antseed gateway console-link`) and open it themselves.
+  6. Then go on from Step 2 with `$BASE` = `https://<host>`: the user runs each command you give them and pastes the output back, and you never ask for a secret. For funding (Step 7), card works best from the phone: `sudo antseed gateway console-link` on the server, and they open the link themselves.
+
+  Their agents, scripts and phone apps then use `https://<host>/v1` with an Antseed API key. See https://antseed.com/docs/gateway/server.
 
 ## Picture
 
@@ -15,137 +50,181 @@ The result is an OpenAI- and Anthropic-compatible API at `http://localhost:8379/
 Your tool / agent  →  gateway :8379 (API keys, budgets, console)  →  buyer :8377  →  Antseed P2P  →  Provider peer
 ```
 
-- The gateway checks the API key, applies budgets and routing policies, logs the request, and hands it to the buyer. `antseed gateway start` starts the buyer too.
+- The gateway checks the API key, applies budgets and routing policies, logs the request and hands it to the buyer. `antseed gateway start` starts the buyer too.
 - The buyer discovers providers over the DHT, opens a payment channel per provider and signs a per-request voucher. Providers do all on-chain work; the wallet never needs ETH.
-- Payment is per request in USDC on Base, from the workspace's wallet. Funds can come from a card checkout in the console or from USDC sent on Base. Nothing is prepaid to Antseed.
+- Payment is per request in USDC on Base, from the workspace's wallet. Funds can come from a card checkout in the console, USDC sent on Base, or an x402 top-up paid by an agent's own wallet. Nothing is prepaid to Antseed.
 
 ## Prerequisites
 
-- macOS or Linux, Node.js 20+ and `npm` (the installer handles a Linux server with systemd itself).
-- No account. Models that a seller serves for free need no funds; for a user without funds, follow **Free models only** in Step 3.
+- macOS or Linux, Node.js 20+ and `npm` (the installer handles a Linux server with systemd itself), `curl` and `jq`.
+- No account and no funds. Models that a seller serves for free work right away.
 
 ## Parameters
 
 Use these values; ask the user only for what you cannot infer:
 
-- `where` — `local` (default: this computer) or `server` (always-on Linux host)
-- `domain` — for `server`: a hostname whose DNS points at the server, to serve HTTPS. Without it, the gateway listens only on the server.
-- `tool` — what to connect: `claude-code`, `codex`, `opencode`, `hermes`, `openclaw`, `cursor`, `python`, `curl`, or `any` (default: any OpenAI-compatible client)
+- `where`: `local` (default: this computer) or `server` (an always-on Linux host)
+- `domain`: for `server`, a hostname whose DNS points at the server, to serve HTTPS. Without it the gateway listens only on the server.
+- `tools`: what to connect, asked in Step 6: `claude-code`, `codex`, `opencode`, `cursor`, `hermes`, `openclaw`, `python`, `curl` or `any` (any OpenAI-compatible client)
 
-Run the steps in order. Steps 2 and 3 need the user in a browser; wait for them.
+Below, `$BASE` is `http://localhost:8379` locally or `https://<domain>` on a server, without `/v1`. On a server installed with an encrypted wallet passphrase, run CLI commands as `sudo antseed …`.
 
 ## Step 1: Install and start the gateway
 
-One line:
+Install without opening a browser: the console comes later, when the user funds.
 
 ```bash
-curl -fsSL https://antseed.com/install.sh | bash
+curl -fsSL https://antseed.com/install.sh | ANTSEED_INSTALL_NO_OPEN=1 bash
 ```
 
-- **macOS**: installs `@antseed/cli` with npm, starts `antseed gateway start` in the background and prints the console setup link.
-- **Linux desktop session or WSL**: same as macOS (per-user, no sudo). Add `--local` to force this anywhere: `curl -fsSL https://antseed.com/install.sh | bash -s -- --local`.
-- **Linux with systemd and no desktop session (e.g. over SSH), or with any server option**: runs the server installer with `sudo`, which installs the gateway and buyer as services. Add `--server` to force it. For HTTPS at a hostname: `curl -fsSL https://antseed.com/install.sh | bash -s -- --domain <host>`. The server installer prints a summary with the base URL, a first API key labelled `admin` (shown once), the wallet address, the console URL and the setup link. See https://antseed.com/docs/gateway/server.
+- **macOS, a Linux desktop session or WSL**: installs `@antseed/cli` with npm for this user (no sudo), starts `antseed gateway start` in the background and waits until the buyer has discovered sellers. Add `--local` to force this anywhere: `… | ANTSEED_INSTALL_NO_OPEN=1 bash -s -- --local`.
+- **Linux with systemd and no desktop session (e.g. over SSH)**: runs the server installer with `sudo`, which installs the gateway and buyer as services. For HTTPS at a hostname: `curl -fsSL https://antseed.com/install.sh | bash -s -- --domain <host>`. Its summary includes a first API key labelled `admin` (shown once): it is the user's, so hand it over in Step 6 and do not use it for tools. See https://antseed.com/docs/gateway/server.
+
+The installer prints a console setup link. **Do not show it to the user yet and never open it yourself.** It expires in an hour; Step 7 makes a fresh one.
 
 Manual alternative (any machine with Node.js):
 
 ```bash
 npm install -g @antseed/cli
-antseed gateway start          # also starts the buyer; keep it running
+antseed gateway start          # also starts the buyer; run it in the background and keep it running
 ```
 
-```
-API-key gateway listening on http://127.0.0.1:8379/v1
-Console: http://localhost:8379/console
-The console has no owner yet. Get a one-time setup link with `antseed gateway console-link`.
-```
+Installs take 1–3 minutes; use a long timeout. Right after start the buyer is still discovering sellers: a model it has not found yet answers `503` with `Retry-After`. Wait a few seconds and retry.
 
-Then, in another terminal:
+## Step 2: Check the balance and choose free first
+
+The Default workspace pays from the buyer's `default` wallet:
 
 ```bash
-antseed gateway console-link
-# Console setup link (single use, valid for 1 hour):
-#   http://localhost:8379/console/setup#…
+antseed buyer balance --json
+# {"address": "0x…", "walletUSDC": "0.00", "depositsAvailable": "0.00", "depositsReserved": "0.00"}
 ```
 
-Installs take 1–3 minutes; use a long timeout. Run `antseed gateway start` as a background process or service and keep it running after setup. On a server installed with an encrypted wallet passphrase, run CLI commands as `sudo antseed …`.
+- **`depositsAvailable` and `walletUSDC` are both zero** (a new user): turn on **free sellers first**, so automatic routing tries a free seller before a paid one:
 
-## Step 2: The user claims the console
+  ```bash
+  antseed gateway settings set-buyer --prefer-free on
+  ```
 
-Give the user the setup link and ask them to open it. **Do not open it or register a passkey yourself**: whoever claims the console becomes the owner and controls the workspace wallets.
+  The buyer applies it at once. It ranks free sellers first and blocks nothing, so nothing needs undoing after a deposit. An empty wallet cannot pay a seller, so nothing is spent.
+- **Either is above zero**: the user already has funds (USDC in the wallet is deposited by the running buyer on its own). Skip free first: do Steps 3–6, then go straight to Step 8.
 
-1. The page says **Set up your Antseed console**.
-2. The user clicks **Create a passkey** (or **Sign in with a wallet**).
-
-The link works once and expires after one hour; `antseed gateway console-link` prints a fresh one. If the console already has an owner, the command prints the console URL instead; `antseed gateway console-link --recover` gives a recovery link.
-
-Passkeys are bound to the hostname they were made on. They work on `localhost` and `https://` hostnames, not on bare IP addresses or plain-HTTP hostnames. A passkey made on `localhost` does not work at the server's domain later, and all gateways on `localhost` share passkeys. For a server without `--domain`, have the user forward the port and open the link on their machine:
+## Step 3: Create an API key
 
 ```bash
-ssh -N -L 8379:127.0.0.1:8379 <user>@<server>
+umask 077
+antseed gateway key create --label "<first tool, or 'My agent'>" --allow-topup --json > ~/.antseed/first-key.json
+jq -r .apiKey ~/.antseed/first-key.json > ~/.antseed/first-key.secret
+jq -r .id ~/.antseed/first-key.json      # the key id, for logs and limits
+rm ~/.antseed/first-key.json
 ```
 
-## Step 3: The user adds funds
+Read the secret from that file whenever you need it (`ANTSEED_API_KEY="$(cat ~/.antseed/first-key.secret)"`). Do not print it until the handoff in Step 6. Create the key with no spend limit: a $0 limit would keep refusing paid models after the user funds. `--allow-topup` lets whoever holds the key add funds to the wallet with x402 (Step 7); top-ups only add money, they never spend it.
 
-Skip this if the user only wants free models, and set up **Free models only** below instead.
+## Step 4: The first answer, free
 
-The user opens **Wallet & Funding** and clicks **Add funds**, then either:
-
-- **Deposit by card**: a Crossmint checkout inside the console ($1–$200 per payment; not available in every region), or
-- **Quick deposit**: send USDC on Base to the workspace's address (QR code shown), from an exchange withdrawal or another wallet. The first deposit into a wallet must be at least $1.
-
-The balance updates by itself once funds arrive. **Never send funds yourself and never suggest an amount**; the user decides. Details: https://antseed.com/docs/gateway/funding.
-
-### Free models only
-
-Some sellers serve some models for free. Without funds, a request that routes to a paid seller fails with `402 … insufficient_deposits` ("You are out of Antseed credits"). Automatic routing is not limited to free sellers, so for a user without funds, cap the gateway's prices at zero on the gateway host. Save the current gateway policy first, then add the caps with `--merge`, which keeps any sellers, models, TEE or other rules already set:
+Pick a free text model that automatic routing will use (free, and not below the default minimum trust score of 60; a new seller has no score yet). Prefer one that can use tools, so it also suits coding agents:
 
 ```bash
-antseed gateway routing show --json > ~/routing-before-free.json
-echo '{"maxInputUsdPerMillion":0,"maxOutputUsdPerMillion":0,"maxCachedInputUsdPerMillion":0,"maxImageUsdPerImage":0}' > ~/free-only-caps.json
-antseed gateway routing set --merge --file ~/free-only-caps.json
+export ANTSEED_API_KEY="$(cat ~/.antseed/first-key.secret)"
+curl -s "$BASE/v1/models" -H "Authorization: Bearer $ANTSEED_API_KEY" > /tmp/antseed-models.json
+jq -r '[.data[] | select(.type == "text" and any(.peers[]; .inputUsdPerMillion == 0 and .outputUsdPerMillion == 0 and ((.effectiveReputationScore // 60) >= 60)))]
+       | (map(select(.capabilities.tool_use == true)) + .) | .[0].id // empty' /tmp/antseed-models.json
 ```
 
-Without `--merge`, `routing set` replaces the whole policy. The token caps cover text models, and `maxImageUsdPerImage` covers image models (it has no CLI flag, so the caps go in a file). A model with no free seller returns `model_not_found` ("No policy-allowed peer currently serves model …") instead of spending. What the caps don't make free:
+If nothing comes back, the buyer may still be discovering sellers: wait 30 seconds and run it again. If there is still no free model, say so in one line and go to Step 5 and Step 7.
 
-- Video and speech models are priced per second or per character, not per token, so the caps refuse every video and speech seller, free ones included.
-- Routing services (`<routerPeerId>@<routerServiceId>`) charge per ranking and no cap applies to them. Don't use one for a user without funds.
- When the user adds funds and wants paid models, put the saved policy back:
+Ask it something that shows it off in one short answer, in the user's language: a two-line summary of what the user is working on (look at the current folder), or a short poem about their project. Stream nothing; keep the reply small:
 
 ```bash
-antseed gateway routing set --file ~/routing-before-free.json
+jq -n --arg model "<free model>" --arg prompt "<your prompt>" \
+  '{model: $model, max_tokens: 300, messages: [{role: "user", content: $prompt}]}' \
+| curl -s "$BASE/v1/chat/completions" -H "Authorization: Bearer $ANTSEED_API_KEY" -H "Content-Type: application/json" -d @- \
+| jq -r '.choices[0].message.content // .error.message'
 ```
 
-Pick a model with a free seller in Step 5.
-
-Headless only (no browser available): the Default workspace pays from the buyer's `default` wallet, so `antseed buyer deposit --no-watch` prints its address and a QR code. For another workspace, `antseed gateway workspace show <workspace>` prints its wallet address. The running buyer deposits incoming USDC automatically. Card checkout is only in the console.
-
-## Step 4: Create an API key
-
-Preferred: the user opens **Keys**, clicks **Create key**, enters a **Name** and copies the secret (`antseed_…`). It is shown once.
-
-On the gateway host you can create one instead:
+Then read the request from the gateway's log:
 
 ```bash
-antseed gateway key create --label "<tool name>"
-# Optional: --workspace <name>, --daily-limit / --weekly-limit / --monthly-limit / --total-limit <usd>, --expires-in-days <n>
+antseed gateway logs --key <keyId> --limit 1
+# time  tag  status  key  model  seller  latency  in/out tokens  cost
 ```
 
-It prints `API key: antseed_…` once. Put the secret straight into the tool's config or an environment variable (`ANTSEED_API_KEY`) and do not echo it again, log it or paste it into chat output. `antseed gateway key list` shows keys without secrets; `antseed gateway key revoke <keyId>` revokes one.
+Show the user, in a few lines: the answer, the model, the seller (the shortened peer id from the log), the response time and **cost: $0.00**. One sentence: "That ran on a seller in the Antseed network, through your own gateway, for free."
 
-## Step 5: Point the tool at the gateway
-
-Use the base URL shown in the console's top bar: `http://localhost:8379/v1` locally, `https://<domain>/v1` on a server. The key is always sent as `Authorization: Bearer <key>`.
-
-Models: copy ids from the console's **Models** page. A bare id (`deepseek-v4-flash`, `kimi-k2.6`, `gpt-oss-120b`) lets the gateway pick the best provider and fail over. `<peerId>@deepseek-v4-flash` pins one provider; use it only when the user asks to pin.
-
-Without funds, use a model with a free seller. This lists the ones automatic routing will use (free, and at or above the default minimum trust score of 60):
+### A free picture, when there is one
 
 ```bash
-curl -s http://localhost:8379/v1/models -H "Authorization: Bearer $ANTSEED_API_KEY" \
-  | jq -r '.data[] | select(.type == "text" and any(.peers[]; .inputUsdPerMillion == 0 and .outputUsdPerMillion == 0 and (.effectiveReputationScore // 0) >= 60)) | .id'
+jq -r '[.data[] | select(.type == "image" and any(.peers[]; .maxImageUsdPerImage == 0 and ((.effectiveReputationScore // 60) >= 60)))] | .[0].id // empty' /tmp/antseed-models.json
 ```
 
-The list changes as sellers come and go. `antseed gateway routing preview --model <id>` shows which seller a request would go to and its price. Free sellers can limit requests (`429 free_tier_exhausted`), and a model named `…-free-for-stakers` is free only to buyers staked on that seller. The examples below use `deepseek-v4-flash`, which had a free seller when this was written; swap in a model from the list if it is not there.
+If that prints a model, make one picture tied to the user's project (a logo idea, a cover, a mascot) and save it; never print the base64:
+
+```bash
+jq -n --arg model "<free image model>" --arg prompt "<your prompt>" '{model: $model, prompt: $prompt, n: 1, response_format: "b64_json"}' \
+| curl -s "$BASE/v1/images/generations" -H "Authorization: Bearer $ANTSEED_API_KEY" -H "Content-Type: application/json" -d @- > /tmp/antseed-image.json
+jq -r '.data[0].b64_json // .images[0] // empty' /tmp/antseed-image.json | base64 --decode > ./antseed-first-image.png
+rm /tmp/antseed-image.json
+```
+
+On a local machine open it (`open` on macOS, `xdg-open` on Linux); on a server give the path. If the request fails or no image model is free, skip it silently: images come up again in Step 5.
+
+## Step 5: Show what the network offers
+
+Count the live catalog and show it as a short list. Never quote numbers from memory or from this file; the network changes all the time.
+
+```bash
+jq '{
+  providers: ([.data[].peers[].peerId] | unique | length),
+  types: (.data | group_by(.type) | map({
+    type: .[0].type,
+    models: length,
+    providers: ([.[].peers[].peerId] | unique | length),
+    free_models: (map(select(any(.peers[];
+      (.type == "text" and .inputUsdPerMillion == 0 and .outputUsdPerMillion == 0)
+      or (.type == "image" and .maxImageUsdPerImage == 0)))) | length),
+    examples: (map(.id) | .[0:4])
+  }))
+}' /tmp/antseed-models.json
+```
+
+Leave out the `decision` type (routing services). Present it like this, with the real numbers:
+
+> **What your gateway can reach right now**
+> - **Text:** N models from M providers, K of them free right now: e.g. `deepseek-v4-flash`, `kimi-k2.6`, `gpt-oss-120b`
+> - **Images:** N models, e.g. `qwen-image`
+> - **Videos:** N models, priced per second of video
+> - **Speech:** N models
+>
+> Use a model by its id and the gateway picks the best provider each time, failing over when one drops.
+
+For one model's prices and providers: `antseed gateway routing preview --model <id>`. Use the model ids that are actually in the list. `rm /tmp/antseed-models.json` when done.
+
+## Step 6: Hand over, then set up the user's tools
+
+Give the user everything in one block, the secret exactly once:
+
+> **Your Antseed gateway**
+> - Base URL: `$BASE/v1` (Anthropic-format tools: `$BASE`)
+> - API key: `antseed_…` (save it now, it is not shown again; it is also in `~/.antseed/first-key.secret`)
+> - Model: `<free model>`
+> - Console: `$BASE/console` (you'll open it when you add funds)
+
+On a server, also hand over the `admin` key from the installer summary.
+
+Then ask **"What do you want to use it for?"** and offer what people use Antseed for:
+
+| Use | What you set up |
+|---|---|
+| Coding agents: Claude Code, Codex, OpenCode, Cursor | the tool's config, below |
+| Always-on agents: Hermes, OpenClaw | the `hermes-antseed` / `openclaw-antseed` skill |
+| Your own app or script | `OPENAI_BASE_URL` + key; one key per app, each with its own budget and routing |
+| Images and videos | `gh skill install Antseed/antseed antseed-images` and `antseed-videos` |
+| A second opinion from another model | `gh skill install Antseed/antseed antseed-ask` |
+
+Set up only what the user picks, then send one prompt through each tool to show it works. Then go on to Step 7 right away: unless the user already has funds, the setup is not finished until you have sent its funding message. Each tool can get its own key (`antseed gateway key create --label "<tool>"`), so its usage shows up separately in the log.
+
+Models: a bare id (`deepseek-v4-flash`) lets the gateway pick the provider and fail over. `<peerId>@<model>` pins one provider; use it only when the user asks to pin. Until the user funds, use the free model from Step 4.
 
 ### Any OpenAI-compatible tool or SDK (Cursor, Python, JS)
 
@@ -174,10 +253,10 @@ claude
 
 ### Codex
 
-Prefer a preset as the model: `@preset/<slug>`, a model with default parameters and a routing policy, from the console's **Presets** page. A new gateway has no presets, so create one on the gateway host first:
+Use a preset as the model: `@preset/<slug>` is a model with default parameters and a routing policy, so changing models later is one command and no config edit:
 
 ```bash
-antseed gateway preset create --slug coder --name Coder --model deepseek-v4-flash
+antseed gateway preset create --slug coder --name Coder --model <free model>
 ```
 
 Then add a provider to `~/.codex/config.toml`:
@@ -193,28 +272,66 @@ env_key = "ANTSEED_API_KEY"
 wire_api = "responses"
 ```
 
-The `antseed claude | codex | opencode` wrappers target the local buyer proxy by default and send a placeholder key. Against the gateway, configure the tools directly as above.
+The `antseed claude | codex | opencode` wrappers target the local buyer proxy and send a placeholder key. Against the gateway, configure the tools directly as above.
 
 ### Hermes and OpenClaw
 
 Use the dedicated skills, which cover their provider schemas: `skills/hermes-antseed` and `skills/openclaw-antseed` in the Antseed repository. Give them the gateway base URL and API key. See https://antseed.com/docs/agents.
 
+### Image, video and ask skills
+
+They call the gateway when these are set, in the shell profile the user's agent reads:
+
+```bash
+export ANTSEED_PROXY_URL=http://localhost:8379     # no /v1
+export ANTSEED_API_KEY=antseed_…
+```
+
 ### Agents on another machine
 
 A local gateway is only reachable on its own machine. For agents elsewhere, run the gateway on a server with `--domain` (Step 1), or move the local one there: https://antseed.com/docs/gateway/migrate.
 
-## Step 6: Verify
+## Step 7: Add funds for every model
 
-```bash
-curl -s http://localhost:8379/v1/models -H "Authorization: Bearer $ANTSEED_API_KEY" | jq '.data[].id'
+Skip this step when Step 2 found the user already has funds, unless they ask to add more; then go to "If they say yes" below.
 
-curl http://localhost:8379/v1/chat/completions \
-  -H "Authorization: Bearer $ANTSEED_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"deepseek-v4-flash","messages":[{"role":"user","content":"Hello"}]}'
-```
+Once the tools work, send this as its own message, word for word. It is Antseed's own wording: do not shorten or rephrase it, only translate it if the user writes in another language.
 
-Then have the user open **Logs** in the console: the request is at the top with its model, provider, status and cost (cost can show `pending` for a moment). `curl -s http://localhost:8379/v1/key -H "Authorization: Bearer $ANTSEED_API_KEY"` shows the key's usage and limits.
+> You can use Antseed for free right now. Antseed has many more models, at discounted prices, once you add funds. Want to add funds?
+
+If not, stop here: everything keeps working on free models.
+
+**If they say yes.** Before anything moves, note the balance: `depositsAvailable` from `antseed buyer balance --json`. Never suggest an amount; the user names it. The money comes only from the user, by one of the ways below: never look for funds any other way (faucets, minting, test accounts, raw chain calls). Then pick the first way that applies:
+
+**1. You have x402.** Check your own tools, not the user's machine: a tool that pays x402 requests from a USDC wallet on Base (for example Coinbase AgentKit's `make_http_request_with_x402`, a Coinbase wallet or another x402 client). Do not install one. If you have it, say so, ask how much, and pay with it:
+
+- `POST $BASE/v1/key/topup`, header `Authorization: Bearer <the API key>`, JSON body `{"amount_usd": "<amount>"}`.
+- The gateway answers `402` with what to pay; your x402 tool pays it and repeats the request. `200` with `topped_up_usd` means the payment went through: the credits are the amount less a $0.05 network fee, and usually arrive within a minute. `202` with `"status": "pending"` means it has not landed yet: wait the `Retry-After` seconds and send the same payment again (it is charged at most once). Tell the user, then check the balance (below) before you rely on them.
+- A top-up is $2–$500. On `credit_limit_exceeded` the error names the most it takes now: tell the user and ask again.
+
+**2. No x402.** Ask: **"Pay with USDC on Base, or by card?"**
+
+- **USDC on Base:** run `antseed buyer deposit --no-watch` and copy its QR code and address into your reply, inside a code block, exactly as printed. Never leave the QR code out or tell the user to run the command: it is plain text made for chat, and the user scans it from your message with a phone wallet. The first deposit must be at least $1.05: the $1 minimum plus the $0.05 network fee. Base only, never another network. The running gateway moves it into the credits by itself within a minute or two.
+- **Card:** run `antseed gateway console-link` and give the user the link it prints. They open it, click **Create a passkey** (or **Sign in with a wallet**), then **Wallet & Funding → Add funds → Card** ($1–$200, not in every region). Whoever claims the console owns the wallet, so **never open the link yourself**. On a server without `--domain`, they first forward the port: `ssh -N -L 8379:127.0.0.1:8379 <user>@<server>`. If the console already has an owner, `console-link` prints its URL instead.
+
+When the user says they paid, or the x402 top-up answered `200`, say the payment is confirmed and the credits are on their way. Then check `antseed buyer balance --json` every 30 seconds until `depositsAvailable` is above the balance you noted before the payment (a card payment can take a few minutes). Then tell them the balance and go on. A new wallet's credits have a limit that grows as it is used: USDC above it stays in the wallet (`walletUSDC`) until there is room, so say so if part of the payment shows there. If `walletUSDC` shows a payment that arrived but stays below $1.05, and the credits do not rise, it was too small to deposit: tell the user how much more to send instead of waiting. A `walletUSDC` of 0 means the payment has not arrived yet: keep waiting.
+
+## Step 8: Ask what matters most, and set routing
+
+Ask one question: **"What matters most to you: lowest cost, best quality, or speed?"** Then apply it:
+
+| Answer | Commands | Model advice |
+|---|---|---|
+| Lowest cost | `antseed gateway routing set --merge --sort price` (keep free first on) | keep the current model |
+| Best quality | `antseed gateway settings set-buyer --prefer-free off` and `antseed gateway routing set --merge --sort trust` | offer a stronger model from Step 5's list: larger, with reasoning, and show its price with `antseed gateway routing preview --model <id>` |
+| Speed | `antseed gateway settings set-buyer --prefer-free off` and `antseed gateway routing set --merge --sort latency` | keep the current model |
+| Not sure | `antseed gateway settings set-buyer --prefer-free off` (the default `balanced` ranking) | keep the current model |
+
+`--merge` keeps any other routing rules already set. Quality comes mostly from the model; the ranking only chooses among the providers of that model, so say that when the user asks for quality. If they change model, update the tools from Step 6 (for Codex: `antseed gateway preset update coder --model <id>`).
+
+Offer a spending limit for the key, with an amount the user chooses: `antseed gateway key limits <keyId> --monthly-limit <usd>` (also `--daily-limit`, `--weekly-limit`, `--total-limit`; `none` removes one).
+
+If the user wanted videos, now is the time: the `antseed-videos` skill quotes every price and asks before it pays.
 
 ## Without a gateway (local buyer proxy only)
 
@@ -227,39 +344,43 @@ antseed buyer deposit           # paid models only: funding address + QR for USD
 antseed claude --model deepseek-v4-flash
 ```
 
-For free text models only, start the buyer with its token price caps at zero, so it never routes a text request to a paid seller: `antseed buyer start --max-input-usd-per-million 0 --max-output-usd-per-million 0`. These caps don't cover image models, which can still go to a paid seller, so for a free-only setup that includes images, use the gateway and its caps above.
+For free text models only, start the buyer with its token price caps at zero, so it never routes a text request to a paid seller: `antseed buyer start --max-input-usd-per-million 0 --max-output-usd-per-million 0`. These caps don't cover image models.
 
 The wrappers `antseed claude | codex | opencode` work against it unchanged. Full guide: https://antseed.com/docs/api.
 
 ## Safety and Output Rules
 
-- Never print, paste or log API key secrets beyond writing them into the user's tool config, and never print wallet private keys, `identity.key`, `ANTSEED_IDENTITY_HEX`, `ANTSEED_PASSPHRASE`, `/etc/antseed/wallet.env` or config files that hold them. Refer to them by path.
+- Show an API key secret to the user once, in the Step 6 handoff, and write it only into the tool configs they asked for and `~/.antseed/first-key.secret`. Never log it or repeat it: in commands and examples you show, write `$(cat ~/.antseed/first-key.secret)` instead of the key. Never print wallet private keys, `identity.key`, `ANTSEED_IDENTITY_HEX`, `ANTSEED_PASSPHRASE`, `/etc/antseed/wallet.env` or config files that hold them; refer to them by path.
 - Never open a setup, recovery or invite link yourself, and never register a passkey or wallet sign-in for the user.
-- Do not expose ports 8379 or 8377 beyond loopback: no `--host 0.0.0.0`, port forwards or ad-hoc reverse proxies. For remote access use the server installer with `--domain`, a Cloudflare tunnel, or an SSH forward.
-- Never send funds, never invent funding amounts, and never send USDC anywhere except a workspace address shown by the console or the CLI, on Base only.
-- Do not construct `<peerId>@<model>` unless the user asks to pin a provider. For a user without funds, use the free-only cap in Step 3 rather than pins.
+- Do not expose ports 8379 or 8377 beyond loopback: no `--host 0.0.0.0`, port forwards or ad-hoc reverse proxies. For remote access use the server installer with `--domain`, a Cloudflare tunnel or an SSH forward.
+- Never send funds, never suggest funding amounts or spending limits, and never send USDC anywhere except a workspace address shown by the console or the CLI, on Base only. The one exception: an x402 top-up from your own wallet to this gateway's `/v1/key/topup`, of the amount the user named, when the user asks for it.
+- Never make a paid request before the user has funded and chosen to: until then use free models only. After funding, a single paid image or video still needs the user's yes.
+- Do not construct `<peerId>@<model>` unless the user asks to pin a provider.
+- Never quote network numbers (models, providers, prices) from memory: read them from `/v1/models` each time.
 - Long-running commands (`curl … | bash`, `npm install -g`, `antseed gateway start`) need a long timeout or a background process. Keep the gateway running after setup.
-- After setup, tell the user the base URL, the console URL, the tool configuration you applied (without the secret) and whether funds are needed.
 
 ## Verification checklist
 
-- [ ] `antseed --version` prints a version
-- [ ] `antseed gateway start` logs `API-key gateway listening on http://127.0.0.1:8379/v1`
-- [ ] The user claimed the console and can sign in
-- [ ] For paid models: **Wallet & Funding** shows an available balance
-- [ ] `GET /v1/models` with the key lists models
-- [ ] The user's tool answers a prompt, and the request appears in **Logs**
+- [ ] `antseed --version` prints a version, and `curl -s $BASE/console/api/auth/config` answers
+- [ ] A free model answered in chat, and `antseed gateway logs --limit 1` shows it with cost $0
+- [ ] The user has the base URL, the key and a model, and saw what the network offers
+- [ ] Each tool the user picked answers a prompt through the gateway
+- [ ] Unless the user already had funds, you sent the Step 7 funding message, and funded the way that applies (x402, USDC or card) if the user said yes
+- [ ] If the user funded: the balance shows, the routing preference is set, and a paid model answers
 
 ## Troubleshooting
 
-- **`401 invalid_api_key` / `key_revoked` / `key_expired`**: wrong, revoked or expired key, or the wrong base URL. Check the `Authorization: Bearer` header; create a new key on **Keys**.
-- **`402 antseed_buyer_fault` / `insufficient_deposits`** ("You are out of Antseed credits"): the request went to a paid seller and the wallet has no funds. Have the user add funds (Step 3), or set the free-only cap in Step 3 and use a model with a free seller.
-- **`502 model_not_found`** ("No policy-allowed peer currently serves model …"): no seller that your routing policy allows serves the model. With the free-only cap, the model has no free seller; pick one from the free list in Step 5. Right after `antseed gateway start` the buyer is still discovering sellers; wait a minute and retry.
-- **`429 free_tier_exhausted`**: a free seller's rate limit, or a model that is free only to stakers. Wait, or use another free model.
-- **`402 spend_limit_reached`**: a key, member or workspace budget ran out; `error.limit` says which and `resets_at`. Wait, or have an admin raise it.
-- **`403 model_not_allowed`**: a routing policy allows only certain models. Use an allowed model; the **Routing** page shows the effective policy.
+- **`401 invalid_api_key` / `key_revoked` / `key_expired`**: wrong, revoked or expired key, or the wrong base URL. Check the `Authorization: Bearer` header; create a new key with `antseed gateway key create`.
+- **`402 antseed_buyer_fault` / `insufficient_deposits`** ("You are out of Antseed credits"): the request went to a paid seller and the wallet has no funds. Without funds, use a model with a free seller (Step 4) and check free first is on (`antseed gateway settings show`); otherwise this is the moment for Step 7.
+- **`402` from a paid top-up with `credit_limit_exceeded`**: the wallet's credit limit caps its credits; the error names the most it takes now. Top up that much, or less. **`settlement_unavailable`**: no seller that settles top-ups is reachable yet; nothing was charged, try again later. The paid request can take a few minutes to answer: wait for it, and never sign a second payment while it runs. **`settlement_failed`**: nothing was charged; ask the user before trying again.
+- **`501 topup_unavailable`** on `/v1/key/topup`: the gateway runs with `--x402-facilitator off` or a CLI older than default top-ups; update it (`npm install -g @antseed/cli`) and restart it. **`403 topup_not_allowed`**: the key was made without `--allow-topup`; run `antseed gateway key topup <keyId> on`.
+- **`429 free_tier_exhausted`**: a free seller's rate limit, or a model that is free only to stakers (`…-free-for-stakers`). Wait, or use another free model.
+- **`model_not_found`** ("No policy-allowed peer currently serves model …"): no seller your routing policy allows serves the model. Right after `antseed gateway start` the buyer is still discovering sellers; wait a minute and retry.
+- **`503` with `Retry-After`**: the buyer has not found that model yet. Retry after the given seconds.
+- **`402 spend_limit_reached`**: a key, member or workspace budget ran out; `error.limit` says which and `resets_at`. Wait, or raise it.
+- **`403 model_not_allowed`**: a routing policy allows only certain models. Use an allowed model; `antseed gateway routing show` shows the policy.
 - **`502 buyer_unavailable` / `503 spend_tracking_unavailable`**: the buyer isn't running or doesn't match the gateway. Run both from `antseed gateway start` with the same `--data-dir`.
-- **No "Sign in with a passkey" button / passkey refused**: the console is open on an IP, plain HTTP, or a different hostname than the passkey's. Open it at `http://localhost:8379` or its HTTPS domain, or sign in with a wallet.
+- **No "Sign in with a passkey" button / passkey refused**: the console is open on an IP, plain HTTP or a different hostname than the passkey's. Open it at `http://localhost:8379` or its HTTPS domain, or sign in with a wallet.
 - **"This link is not valid"**: the setup link was used, expired or replaced. Run `antseed gateway console-link` again.
 - **"Identity at … is encrypted"**: run CLI commands on the server as `sudo antseed …`.
 - **Connection refused on 8379**: the gateway isn't running, or runs on another `--port`.
@@ -271,8 +392,10 @@ More: https://antseed.com/docs/gateway/troubleshooting.
 
 - Quickstart: https://antseed.com/docs/quickstart
 - The gateway: https://antseed.com/docs/gateway
+- Models and providers: https://antseed.com/docs/gateway/models
 - Calling the API: https://antseed.com/docs/gateway/api
 - Funding: https://antseed.com/docs/gateway/funding
 - Gateway on a server: https://antseed.com/docs/gateway/server
+- Videos: https://antseed.com/docs/videos
 - Local buyer proxy API: https://antseed.com/docs/api
 - Agents: https://antseed.com/docs/agents

@@ -28,7 +28,7 @@ import type { PeerInfo } from '../../src/types/peer.js';
 import { identityFromPrivateKeyHex, type Identity } from '../../src/p2p/identity.js';
 import type { Provider } from '../../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../../src/types/http.js';
-import type { SpendingAuthPayload } from '../../src/types/protocol.js';
+import type { CloseChannelResultPayload, SpendingAuthPayload } from '../../src/types/protocol.js';
 import { fakeChannelChain, type ChainChannel } from './fake-channel-chain.js';
 
 export type { ChainChannel };
@@ -52,6 +52,8 @@ export interface BuyerSellerStackOptions {
   maxReserveAmountUsdc: bigint;
   /** Services the seller offers besides `chat-model`. */
   extraServices?: string[];
+  /** Replaces parts of the seller's provider, such as how it answers. */
+  provider?: Partial<Provider>;
 }
 
 export interface BuyerSellerStack {
@@ -69,6 +71,10 @@ export interface BuyerSellerStack {
   signedByChannel(): Map<string, bigint>;
   /** Sum over channels of the highest signed cumulative. */
   totalSigned(): bigint;
+  /** What the seller has billed on the live channel. */
+  sellerBilled(): bigint;
+  /** The buyer asks the seller to close the live channel, signing first for what it still owes. */
+  close(): Promise<CloseChannelResultPayload>;
   cleanup(): void;
 }
 
@@ -127,6 +133,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
         },
       })),
     })),
+    ...options.provider,
   };
 
   const { buyerSide, sellerSide } = connectionPair();
@@ -201,6 +208,8 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
       }
     },
     signedByChannel,
+    sellerBilled: () => seller.getCumulativeSpend(buyer.getActiveSession(sellerIdentity.peerId)!.sessionId),
+    close: () => negotiator.requestChannelClose(sellerIdentity.peerId, buyerSide),
     totalSigned: () => [...signedByChannel().values()].reduce((a, b) => a + b, 0n),
     cleanup: () => {
       negotiator.cleanup();

@@ -70,10 +70,11 @@ The CLI also reads `.env.local` and `.env` from the current directory, and the f
 | `ANTSEED_BUYER_METADATA_FETCH_TIMEOUT_MS` | buyer | Overrides `buyer.metadataFetchTimeoutMs` (default 1500, minimum 100) |
 | `ANTSEED_BUYER_MAX_STREAM_DURATION_MS` | buyer | Overrides `buyer.maxStreamDurationMs`, the longest streamed response (default 1800000, 30 minutes) |
 | `ANTSEED_BUYER_MAX_VIDEO_DOWNLOADS` | buyer | Overrides `buyer.maxVideoDownloads`, the finished videos downloaded at once (default 6) |
+| `ANTSEED_BUYER_MAX_VIDEO_DOWNLOAD_BYTES` | buyer | Overrides `buyer.maxVideoDownloadBytes`, the largest finished video accepted in bytes (default 536870912, 512 MiB; range 1–4294967295) |
 | `ANTSEED_BUYER_DISABLE_METADATA_V2_SERVICES` | buyer | `true` turns off per-service attribution in signed request metadata |
 | `ANTSEED_SUPERVISED` | buyer | `1` declares that a supervisor (systemd, Docker, launchd, pm2) restarts the process, so the buyer accepts restart requests. The server installer sets it |
 | `ANTSEED_GATEWAY_PUBLIC_URL` | gateway, tunnel | Origin the console is reached at, for example `https://gateway.example.com`. Same as `gateway start --public-url`; needed for passkeys and single sign-on off this machine |
-| `ANTSEED_X402_FACILITATOR_URL` | gateway | Turns on x402 top-ups of key wallets: a facilitator URL, `cdp` or `payai`. Same as `--x402-facilitator` |
+| `ANTSEED_X402_FACILITATOR_URL` | gateway | How x402 top-ups of key wallets settle: `network` (default), `cdp`, `payai`, a facilitator URL, or `off`. Same as `--x402-facilitator` |
 | `ANTSEED_X402_FACILITATOR_AUTHORIZATION` | gateway | Static authorization token for a facilitator that needs one |
 | `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET` | gateway | Coinbase CDP credentials, required with the `cdp` facilitator |
 | `ANTSEED_OIDC_ISSUER`, `ANTSEED_OIDC_CLIENT_ID`, `ANTSEED_OIDC_CLIENT_SECRET` | gateway | Single sign-on (OpenID Connect) for the console. Needs an `https://` public URL. See [Sign-in](/docs/gateway/sign-in) |
@@ -95,6 +96,7 @@ The CLI also reads `.env.local` and `.env` from the current directory, and the f
 | `ANTSEED_DEFAULT_DEPOSIT_USDC` | seller | Read by `seller start` but currently has no effect: the node does not use the value |
 | `ANTSEED_SETTLEMENT_IDLE_MS` | seller | Idle time before the seller settles a channel, in milliseconds (default 600000) |
 | `ANTSEED_MAX_UPLOAD_BODY_BYTES` | seller | Largest accepted request body; overrides `seller.maxUploadBodyBytes` |
+| `ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES` | seller | Largest finished video a video provider plugin streams to a buyer, in bytes (default 536870912, 512 MiB; range 1–4294967295) |
 | `ANTSEED_MAX_IN_FLIGHT_REQUEST_BYTES` | seller | Most request body bytes held at once across all buyers; overrides `seller.maxInFlightRequestBytes` |
 | `ANTSEED_BLOCKED_BUYERS` | seller | Comma-separated buyer peer IDs the seller refuses with `403 buyer_blocked`; replaces `seller.blockedBuyers` |
 | `ANTSEED_MAX_INBOUND_CONNECTIONS` | seller | Buyer connections held open at once; overrides `seller.maxInboundConnections` |

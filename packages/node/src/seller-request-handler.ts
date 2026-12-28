@@ -62,7 +62,13 @@ import {
 } from './types/protocol.js';
 import { VerificationMux } from './verification/verification-mux.js';
 import { createResponseAuthPayload, createStreamingResponseHash, hashRequest } from './verification/response-auth.js';
-import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION } from '@antseed/protocol/http';
+import {
+  ANTSEED_STREAMING_RESPONSE_HEADER,
+  VIDEO_DOWNLOAD_HARD_MAX_BYTES,
+  VIDEO_DOWNLOAD_STREAM_HEADER,
+  VIDEO_DOWNLOAD_STREAM_VERSION,
+  isPermanentVideoTooLargeResponse,
+} from '@antseed/protocol/http';
 import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '@antseed/protocol/peer-metadata';
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
@@ -82,6 +88,7 @@ import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.j
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
 import { usageForBilling } from '@antseed/buyer-core';
+import { OUTPUT_IMAGE_TOKEN_EQUIVALENT } from '@antseed/protocol/signatures';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
 import { FreeRouteLimiter } from './free-route-limiter.js';
@@ -254,6 +261,30 @@ export interface SellerRequestHandlerDeps {
   /** Records how each service served buyers, for the seller to announce. */
   servicePerformance?: ServicePerformanceTracker | null;
   emit: (event: string, ...args: unknown[]) => boolean;
+}
+
+/**
+ * The token counts a buyer signs for an answer, which the payment manager
+ * checks its SpendingAuths against; undefined when they cannot be known. As the buyer counts them, each output
+ * image adds OUTPUT_IMAGE_TOKEN_EQUIVALENT output tokens, and an image answer
+ * with no input count counts its prompt's estimated tokens.
+ */
+function signableUsage(
+  usage: { inputTokens: number; outputTokens: number },
+  report: UnitBillingUsageReportV1 | null,
+  facts: BillingRequestFacts | undefined,
+): { inputTokens: number; outputTokens: number } | undefined {
+  const images = Math.max(0, Math.floor(Number(report?.units.output_images ?? 0)));
+  // A unit-billed answer with no tokens of its own (speech, a completed
+  // request): a buyer without its billing context counts it by byte estimate,
+  // so it leaves the channel's counts unmetered rather than metered at zero.
+  if (report && images === 0 && usage.inputTokens === 0 && usage.outputTokens === 0) return undefined;
+  if (images === 0) return { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens };
+  const promptTokens = facts?.kind === 'image' ? facts.image.promptTokens ?? 0 : 0;
+  return {
+    inputTokens: usage.inputTokens > 0 ? usage.inputTokens : promptTokens,
+    outputTokens: usage.outputTokens + images * Number(OUTPUT_IMAGE_TOKEN_EQUIVALENT),
+  };
 }
 
 interface SellerBillingContext {
@@ -878,7 +909,7 @@ export class SellerRequestHandler {
                 channelId: session.sessionId,
                 requiredCumulativeAmount: spent.toString(),
                 currentAcceptedCumulative: accepted.toString(),
-                deposit: session.authMax ?? '0',
+                deposit: spm.getReserveMax(session.sessionId).toString(),
               }, buyerPeerId, 'catch-up-before-wait');
             }
             // Other requests can finish while this one is parked: re-read the
@@ -1000,9 +1031,12 @@ export class SellerRequestHandler {
             // for work the seller has not delivered. The preflight reserve
             // check also returns target=spent: it is a hard stop before routing
             // work that cannot fit inside the currently locked reserve.
-            const target = spent;
-            const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || target > reserveMax);
-            const isFullyExhausted = isBlocked || estimatedCostExceedsLockedReserve || isAlreadyExhausted;
+            // A restarted seller asks before it closes (askAfterRestart). The target is capped at the
+            // deposit: the buyer treats a higher one as exhausted even without the code.
+            const askAgain = !isBlocked && spm.askAfterRestart(session.sessionId);
+            const target = askAgain ? reserveMax : spent;
+            const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || spent > reserveMax);
+            const isFullyExhausted = !askAgain && (isBlocked || estimatedCostExceedsLockedReserve || isAlreadyExhausted);
             const requirements = {
               ...baseRequirements,
               requiredCumulativeAmount: target.toString(),
@@ -1020,14 +1054,12 @@ export class SellerRequestHandler {
                 reason = 'insufficient locked reserve for estimated request';
               }
               debugLog(`[SellerHandler] Session ${reason} for ${buyerPeerId.slice(0, 12)}... (spent=${spent} accepted=${accepted} target=${target} reserveMax=${reserveMax} remainingLockedReserve=${remainingLockedReserve} reserveEstimateOverdraft=${reserveEstimateOverdraft ?? 'disabled'} effectiveEstimateLimit=${effectiveEstimateLimit ?? 'disabled'} estimatedRequestCost=${estimatedRequestCost} estimatedInputTokens=${requestCostEstimate?.inputTokens ?? 0} estimatedMaxOutputTokens=${requestCostEstimate?.maxOutputTokens ?? 0}) — returning 402`);
-              if (isBlocked || isAlreadyExhausted || estimatedCostExceedsLockedReserve) {
-                // Default settleSession() performs final close(); do not use
-                // settleOnly here because exhausted channels must release the
-                // buyer's unused reserve before the buyer opens a replacement.
-                void spm.closeSessionWhenIdle(buyerPeerId).catch((err) => {
-                  debugWarn(`[SellerHandler] Failed to close exhausted session: ${err instanceof Error ? err.message : err}`);
-                });
-              }
+              // Default settleSession() performs final close(); do not use
+              // settleOnly here because exhausted channels must release the
+              // buyer's unused reserve before the buyer opens a replacement.
+              void spm.closeSessionWhenIdle(buyerPeerId).catch((err) => {
+                debugWarn(`[SellerHandler] Failed to close exhausted session: ${err instanceof Error ? err.message : err}`);
+              });
             } else {
               const comparator = spent > accepted ? '>' : '==';
               debugLog(`[SellerHandler] Budget exhausted for ${buyerPeerId.slice(0, 12)}... (spent=${spent} ${comparator} accepted=${accepted}) — returning 402 with requiredCumulativeAmount=${target}, awaiting higher SpendingAuth`);
@@ -1065,7 +1097,7 @@ export class SellerRequestHandler {
                 channelId: session.sessionId,
                 requiredCumulativeAmount: target.toString(),
                 currentAcceptedCumulative: accepted.toString(),
-                deposit: session.authMax ?? '0',
+                deposit: spm.getReserveMax(session.sessionId).toString(),
                 requestId: request.requestId,
               }, buyerPeerId, 'budget-catch-up');
             }
@@ -1192,7 +1224,7 @@ export class SellerRequestHandler {
             signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
-              if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart);
+              if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
               streamedResponseStarted = true;
               responseStartedAt = Date.now();
               statusCode = streamResponseStart.statusCode;
@@ -1210,7 +1242,8 @@ export class SellerRequestHandler {
               // Hold the done chunk — send it after usage is parsed so we can append cost trailer
               if (chunk.done) {
                 heldDoneChunkData = chunk.data;
-                return;
+                // A download's end waits until the buyer acknowledged every chunk it was sent.
+                return isDownload ? mux.drainDownload(request.requestId) : undefined;
               }
               if (chunk.data.byteLength > 0) streamTail = [...streamTail, ...chunk.data.subarray(-2)].slice(-2);
               mux.sendProxyChunk(chunk);
@@ -1293,6 +1326,8 @@ export class SellerRequestHandler {
           if (!streamedResponseStarted) {
             reportDelivery(mux.sendProxyResponse(response));
           } else if (heldDoneChunkData !== null) {
+            // A download's end never overtakes chunks the buyer has not acknowledged yet.
+            if (isDownload) await mux.drainDownload(request.requestId);
             // Streaming: send the held done chunk as-is (no trailer).
             // Cost data is sent via NeedAuth on the PaymentMux.
             reportDelivery(mux.sendProxyChunk({
@@ -1313,6 +1348,10 @@ export class SellerRequestHandler {
           if (streamedResponseStarted && isDownload) {
             statusCode = 502;
             responseForAuth = null;
+            // Like the end, the error waits for the chunks already sent while the download is healthy, so the
+            // buyer consumes them first. A cancelled, failed or timed-out download does not wait (it rejects at once),
+            // and a buyer that stops acknowledging fails it within the acknowledgement timeout.
+            await mux.drainDownload(request.requestId).catch(() => {});
             mux.sendProxyError(request.requestId);
           } else if (streamedResponseStarted) {
             // A stream cut mid-line or mid-event is closed first, so the error frame reads as an event of its own.
@@ -1418,7 +1457,7 @@ export class SellerRequestHandler {
             // response never reached the buyer, so it is not billed.
             debugLog(`[SellerHandler] Not billed (connections closed during stop): buyer=${buyerPeerId.slice(0, 12)}... cost=${costUsdc}`);
           } else if (session) {
-            spm.recordSpend(session.sessionId, costUsdc);
+            spm.recordSpend(session.sessionId, costUsdc, signableUsage(usage, billingUsageReport, requestBilling?.requestFacts));
             try {
               provider.onRequestCharged?.({
                 requestId: request.requestId,
@@ -1443,7 +1482,7 @@ export class SellerRequestHandler {
               channelId: session.sessionId,
               requiredCumulativeAmount: requiredAmount.toString(),
               currentAcceptedCumulative: accepted.toString(),
-              deposit: session.authMax ?? '0',
+              deposit: spm.getReserveMax(session.sessionId).toString(),
               requestId: request.requestId,
               lastRequestCost: costUsdc.toString(),
               inputTokens: String(usage.inputTokens),
@@ -1460,6 +1499,13 @@ export class SellerRequestHandler {
             inputTokens: responseUsage.inputTokens,
             outputTokens: responseUsage.outputTokens,
             service: this._extractRequestedService(request) ?? undefined,
+            // A stream keeps its 200 when it errors later; one that errored before any output and
+            // reported no tokens served nothing worth a channel on-chain until a later request does.
+            failed: statusCode >= 400 || (
+              (failureMessage !== null || streamOutcome.failed)
+              && streamOutcome.firstTokenAt === null
+              && responseUsage.inputTokens === 0 && responseUsage.outputTokens === 0
+            ),
           });
         }
 
@@ -1657,17 +1703,26 @@ export class SellerRequestHandler {
   }
 
   /**
-   * Close the one-off channel of a video job that failed upstream, so the
-   * buyer's reserve is released without waiting for the channel TTL.
+   * Close the one-off channel of a video job that failed upstream or exceeded
+   * the seller's own download size limit, so the buyer's reserve is released
+   * without waiting for the channel TTL.
    */
   private _closeFailedVideoJob(route: NativeVideoRoute, response: SerializedHttpResponse, buyerPeerId: string): void {
     if (!route.resourceId || response.streamedBody) return;
-    const body = tryParseJsonObject(response.body);
-    const status = typeof body?.status === 'string' ? body.status.toUpperCase() : '';
-    if (status !== 'FAILED' && status !== 'ERROR' && status !== 'CANCELLED') return;
+    let reason: string | null = null;
+    if (isPermanentVideoTooLargeResponse(response)) {
+      reason = 'video too large';
+    } else {
+      const body = tryParseJsonObject(response.body);
+      const status = typeof body?.status === 'string' ? body.status.toUpperCase() : '';
+      if (status === 'FAILED' || status === 'ERROR' || status === 'CANCELLED') {
+        reason = `video job ${status.toLowerCase()}`;
+      }
+    }
+    if (!reason) return;
     try {
       const charge = this._deps.resourceOwnershipStore?.getPendingCharge(route.protocol, route.resourceId, buyerPeerId.toLowerCase());
-      if (charge) this._closeOneOffBestEffort(charge.channelId, `video job ${status.toLowerCase()}`);
+      if (charge) this._closeOneOffBestEffort(charge.channelId, reason);
     } catch (err) {
       debugWarn(`[SellerHandler] Failed to look up failed video job ${route.resourceId}: ${err instanceof Error ? err.message : err}`);
     }

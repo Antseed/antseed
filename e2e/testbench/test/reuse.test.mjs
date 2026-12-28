@@ -12,6 +12,7 @@ import { testbenchName, testbenchPaths, worktreeRoot } from '../lib/paths.mjs';
 import { applyCheckVerdict } from '../lib/report.mjs';
 import { stressTopology } from '../lib/stress.mjs';
 import { normalizeTopology } from '../lib/topology.mjs';
+import { videoTopology } from '../lib/video.mjs';
 import { fakeTree } from './fake-tree.mjs';
 
 // A "running" testbench here is only a manifest and a lock held by this test process: the CLI sees it as running,
@@ -103,6 +104,39 @@ describe('reusing a running testbench', () => {
     const report = await lastReport(paths);
     assert.equal(report.result, 'blocked');
     assert.match(report.error, /does not match scenario stress-smallreserve .*differs in buyer\.maxPerRequestMicros, buyer\.maxReserveMicros; run pnpm testbench down first or use --slot/);
+  });
+
+  it('refuses to reuse a fresh slot whose buyer was restarted with different video download limits', async () => {
+    const initialTopology = normalizeTopology(
+      videoTopology({
+        sellerEnv: { ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES: String(4 * 1024 * 1024) },
+        buyer: { maxVideoDownloadBytes: 1 * 1024 * 1024 },
+      }),
+      source,
+    );
+    // Raised from 1 MiB to 8 MiB on restart: a scenario requiring 1 MiB must refuse to attach.
+    const raised = await fakeTestbench({
+      mode: 'cli',
+      topology: initialTopology,
+      effectiveBuyerLimits: { maxVideoDownloadBytes: 8 * 1024 * 1024, maxVideoDownloads: null },
+    });
+    const runRaised = cliRun(raised.home, 'run', 'video-size-limits-413', '--chain', 'local');
+    assert.equal(runRaised.status, 2, runRaised.stdout + runRaised.stderr);
+    const reportRaised = await lastReport(raised.paths);
+    assert.equal(reportRaised.result, 'blocked');
+    assert.match(reportRaised.error, /does not match scenario video-size-limits-413 .*differs in buyer\.maxVideoDownloadBytes; run pnpm testbench down first or use --slot/);
+
+    // Reset to default (null) on restart: must also refuse to attach to a scenario requiring 1 MiB.
+    const reset = await fakeTestbench({
+      mode: 'cli',
+      topology: initialTopology,
+      effectiveBuyerLimits: { maxVideoDownloadBytes: null, maxVideoDownloads: null },
+    });
+    const runReset = cliRun(reset.home, 'run', 'video-size-limits-413', '--chain', 'local');
+    assert.equal(runReset.status, 2, runReset.stdout + runReset.stderr);
+    const reportReset = await lastReport(reset.paths);
+    assert.equal(reportReset.result, 'blocked');
+    assert.match(reportReset.error, /does not match scenario video-size-limits-413 .*differs in buyer\.maxVideoDownloadBytes; run pnpm testbench down first or use --slot/);
   });
 });
 

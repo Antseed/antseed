@@ -3,8 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 
 /**
  * Auth tables share the gateway database but track their own schema version.
- * Append-only once shipped; v1 has not shipped yet, so columns still go
- * straight into it.
+ * Append-only: v1 has shipped, so a change is a new entry.
  */
 const MIGRATIONS: readonly string[] = [
   `
@@ -83,7 +82,18 @@ const MIGRATIONS: readonly string[] = [
     value TEXT NOT NULL
   );
   `,
+  // The invite a sign-up came from (its token hash), so finishing the sign-up uses that invite and no other:
+  // once the invite is replaced or cancelled, a sign-up started from it fails.
+  `
+  ALTER TABLE auth_enrollments ADD COLUMN invite_hash TEXT;
+  `,
 ]
+
+/** A used-up sign-up ticket: whose it was, and the invite it came from (null for other sign-ups). */
+export interface Enrolled {
+  memberId: string
+  inviteHash: string | null
+}
 
 export const SESSION_IDLE_MS = 12 * 60 * 60 * 1000
 export const SESSION_ABSOLUTE_MS = 14 * 24 * 60 * 60 * 1000
@@ -321,13 +331,19 @@ export class AuthDb {
     }
   }
 
+  /** Members that have at least one sign-in method. */
+  memberIdsWithCredentials(): string[] {
+    return (this._db.prepare('SELECT DISTINCT member_id FROM auth_credentials').all() as Array<{ member_id: string }>).map((row) => row.member_id)
+  }
+
   // ── Enrollments ─────────────────────────────────────────────────────────
 
-  createEnrollment(memberId: string): string {
+  /** A sign-up ticket for a member; `inviteHash` names the invite it came from, which finishing it consumes. */
+  createEnrollment(memberId: string, inviteHash: string | null = null): string {
     const secret = randomToken(32)
     const now = this._now()
-    this._db.prepare('INSERT INTO auth_enrollments (token_hash, member_id, created_at, expires_at) VALUES (?, ?, ?, ?)')
-      .run(sha256Hex(secret), memberId, now, now + ENROLLMENT_TTL_MS)
+    this._db.prepare('INSERT INTO auth_enrollments (token_hash, member_id, invite_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
+      .run(sha256Hex(secret), memberId, inviteHash, now, now + ENROLLMENT_TTL_MS)
     return secret
   }
 
@@ -338,10 +354,8 @@ export class AuthDb {
     return row && row.expires_at > this._now() ? row.member_id : null
   }
 
-  consumeEnrollment(secret: string): string | null {
-    const memberId = this.peekEnrollment(secret)
-    if (memberId) this._db.prepare('DELETE FROM auth_enrollments WHERE token_hash = ?').run(sha256Hex(secret))
-    return memberId
+  consumeEnrollment(secret: string): Enrolled | null {
+    return this.consumeEnrollmentHash(sha256Hex(secret))
   }
 
   // ── Setup tokens ────────────────────────────────────────────────────────
@@ -425,13 +439,13 @@ export class AuthDb {
     return row.expires_at > this._now() ? { nonce: row.nonce, codeVerifier: row.code_verifier, enrollmentHash: row.enrollment_hash } : null
   }
 
-  /** Consumes an enrollment by its stored hash (the OIDC state carries the hash, not the secret). */
-  consumeEnrollmentHash(hash: string): string | null {
-    const row = this._db.prepare('SELECT member_id, expires_at FROM auth_enrollments WHERE token_hash = ?').get(hash) as
-      { member_id: string; expires_at: number } | undefined
+  /** Consumes an enrollment by its stored hash (the OIDC state carries the hash, not the secret); null when unknown or expired. */
+  consumeEnrollmentHash(hash: string): Enrolled | null {
+    const row = this._db.prepare('SELECT member_id, invite_hash, expires_at FROM auth_enrollments WHERE token_hash = ?').get(hash) as
+      { member_id: string; invite_hash: string | null; expires_at: number } | undefined
     if (!row) return null
     this._db.prepare('DELETE FROM auth_enrollments WHERE token_hash = ?').run(hash)
-    return row.expires_at > this._now() ? row.member_id : null
+    return row.expires_at > this._now() ? { memberId: row.member_id, inviteHash: row.invite_hash } : null
   }
 }
 

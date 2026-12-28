@@ -24,6 +24,7 @@ The CLI turns the seller config into these plugin settings; set the first three 
 - `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON`: `fal-video` pricing using `video_seconds` (and `video_generations` for reference videos), from each service's `unitBillingModels`, or the seller's environment
 - `ANTSEED_SERVICE_CAPABILITIES_JSON`: optional video options to advertise, from each service's `capabilities`
 - `ANTSEED_MAX_VIDEO_DOWNLOADS`: optional, default `6`. Finished videos streamed to buyers at the same time; a download past the limit gets HTTP 429 `video_download_busy` with `Retry-After`, and the buyer tries again
+- `ANTSEED_MAX_VIDEO_DOWNLOAD_BYTES`: optional, default `536870912` (512 MiB; allowed range `1` to `4294967295`). Maximum finished video file size in bytes streamed to a buyer; larger files answer HTTP 413 `video_too_large`
 
 Each service must map to one of these Runware models, or the seller refuses to start:
 

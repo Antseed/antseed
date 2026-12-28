@@ -10,7 +10,8 @@ import {
   AntseedNode,
   type PeerInfo,
 } from '@antseed/node';
-import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery';
+import { buildBuyerBootstrapNodes } from '../../../config/buyer-network.js';
+import { networkNodeOptions } from '../../../config/network.js';
 import { parsePersistedPeers } from '../../../proxy/buyer-proxy.js';
 import { buildPaymentsConfig } from './chain-config-helper.js';
 import { resolveEffectiveBuyerConfig } from '../../../config/effective.js';
@@ -341,15 +342,13 @@ export function registerNetworkPeerCommand(networkCmd: Command): void {
       // over scanning the wildcard — the wildcard is saturated on a busy
       // network and routinely omits individual peers.
       if (!match) {
-        const bootstrapNodes = config.network.bootstrapNodes.length > 0
-          ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes))
-          : undefined;
         const paymentsConfig = buildPaymentsConfig(config.payments?.crypto);
         const spinner = ora(`Looking up peer ${normalized.slice(0, 12)}...`).start();
         const node = new AntseedNode({
           role: 'buyer',
-          ...(bootstrapNodes ? { bootstrapNodes } : {}),
+          bootstrapNodes: buildBuyerBootstrapNodes(config.network),
           dhtOperationTimeoutMs: 30_000,
+          ...networkNodeOptions(config.network, { dhtPort: 0 }),
           metadataFetchTimeoutMs: effectiveBuyerConfig.metadataFetchTimeoutMs,
           ...(paymentsConfig ? { payments: paymentsConfig } : {}),
           autoReconcileBuyerChannels: false,
