@@ -1500,10 +1500,22 @@ describe('free usage while the seller stops', () => {
   });
 
   it.each(['before the wait', 'during the wait'])('does not wait for a buyer that left %s', async (when) => {
-    const leavesAt = Date.now() + (when === 'before the wait' ? 0 : 100);
-    const { node } = await stoppingSeller({ signAfterMs: null, connected: () => Date.now() < leavesAt });
-    const startedAt = Date.now();
-    await node.stop();
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    let connected = when === 'during the wait';
+    const { node } = await stoppingSeller({ signAfterMs: null, connected: () => connected });
+    vi.useFakeTimers();
+    try {
+      let stopped = false;
+      const stopping = node.stop().then(() => { stopped = true; });
+      if (connected) {
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(stopped).toBe(false);
+        connected = false;
+      }
+      await vi.advanceTimersByTimeAsync(100);
+      expect(stopped).toBe(true);
+      await stopping;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
