@@ -1,7 +1,8 @@
 import type { DomainVerificationMethod, PeerMetadata } from "./peer-metadata.js";
-import { isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_HEALTH_METADATA_VERSION, SERVICE_HEALTH_REASONS, SERVICE_HEALTH_SOURCES, SERVICE_HEALTH_STATUSES, SERVICE_PERFORMANCE_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, WELL_KNOWN_SERVICE_API_PROTOCOLS, validateServiceCapabilityFields, parseServicePerformance, type ServiceHealth } from "./peer-metadata.js";
+import { isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, EXTENDED_TOKEN_PRICING_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_HEALTH_METADATA_VERSION, SERVICE_HEALTH_REASONS, SERVICE_HEALTH_SOURCES, SERVICE_HEALTH_STATUSES, SERVICE_PERFORMANCE_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, WELL_KNOWN_SERVICE_API_PROTOCOLS, validateServiceCapabilityFields, parseServicePerformance, type ServiceHealth } from "./peer-metadata.js";
 import { encodeMetadata, getMetadataCodec, metadataVersionIntroducing, type MetadataVocabulary, type MetadataVocabularyNameKind } from "./metadata-codec.js";
 import { MAX_PUBLIC_ADDRESS_LENGTH, parsePublicAddress } from "./public-address.js";
+import { extendedTokenPricingProblems, hasExtendedTokenPricing } from "@antseed/protocol/token-pricing";
 import { isUnitBilledProtocol, validateUnitBillingModelForProtocolV1, validateUnitBillingModelV1 } from "../billing/unit.js";
 
 // Metadata is fetched from an untrusted HTTP endpoint. Keep the signed binary
@@ -422,6 +423,14 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
       });
     }
 
+    // Not signed there in any version, so a document that has one was altered.
+    if (hasExtendedTokenPricing(p.defaultPricing)) {
+      errors.push({
+        field: `providers[${i}].defaultPricing`,
+        message: "A default price must not have a cache-write price or context tiers; they belong to a service",
+      });
+    }
+
     // service pricing (optional)
     if (p.servicePricing !== undefined) {
       for (const [serviceName, servicePricing] of Object.entries(p.servicePricing)) {
@@ -442,6 +451,16 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
             field: `providers[${i}].servicePricing.${serviceName}.outputUsdPerMillion`,
             message: "Service output price must be a non-negative finite number",
           });
+        }
+        if (hasExtendedTokenPricing(servicePricing)) {
+          const field = `providers[${i}].servicePricing.${serviceName}`;
+          if (metadata.version < EXTENDED_TOKEN_PRICING_METADATA_VERSION) {
+            errors.push({ field, message: `A cache-write price or context tiers require metadata version ${EXTENDED_TOKEN_PRICING_METADATA_VERSION}` });
+          }
+          if (!p.services.includes(serviceName)) {
+            errors.push({ field, message: "A cache-write price or context tiers must belong to a service listed in providers[].services" });
+          }
+          for (const message of extendedTokenPricingProblems(servicePricing, field)) errors.push({ field, message });
         }
       }
     }

@@ -37,6 +37,8 @@ export interface HttpMetadataResolverConfig {
   allowPrivateAddresses?: boolean;
   /** Injectable DNS lookup for address guard validation. */
   lookupFn?: DialAddressLookup;
+  /** Newest metadata version to ask for. Default: the newest this build understands. */
+  metadataVersion?: number;
 }
 
 type FailedEndpointState = {
@@ -99,6 +101,7 @@ export class HttpMetadataResolver implements MetadataResolver {
   private readonly maxResponseBytes: number;
   private readonly allowPrivateAddresses: boolean;
   private readonly lookupFn: DialAddressLookup | undefined;
+  private readonly metadataVersion: number;
   private readonly failedEndpoints: Map<string, FailedEndpointState>;
   private activeCount = 0;
   private readonly waiters: Array<() => void> = [];
@@ -116,6 +119,7 @@ export class HttpMetadataResolver implements MetadataResolver {
     this.maxResponseBytes = Math.max(1, config?.maxResponseBytes ?? MAX_METADATA_HTTP_RESPONSE_SIZE);
     this.allowPrivateAddresses = config?.allowPrivateAddresses ?? false;
     this.lookupFn = config?.lookupFn;
+    this.metadataVersion = config?.metadataVersion ?? METADATA_VERSION;
     this.failedEndpoints = new Map<string, FailedEndpointState>();
   }
 
@@ -205,12 +209,12 @@ export class HttpMetadataResolver implements MetadataResolver {
         throw timeoutError;
       }
 
-      // Ask for the newest metadata version this build understands; sellers
+      // Ask for the newest metadata version the caller reads; sellers
       // that predate negotiation ignore the header and send v12.
       const response = await raceWithAbort(
         fetch(fetchUrl, {
           method: 'GET',
-          headers: { [METADATA_VERSION_HEADER]: String(METADATA_VERSION) },
+          headers: { [METADATA_VERSION_HEADER]: String(this.metadataVersion) },
           redirect: 'manual',
           signal: controller.signal,
         }),

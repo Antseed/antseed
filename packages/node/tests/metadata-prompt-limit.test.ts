@@ -130,11 +130,11 @@ describe('per-service prompt limit and quantization in peer metadata (v21)', () 
   });
 
   it('rejects v21 capability value bits (6 and 7) when decoding a v20 document', () => {
-    const promptBytes = encodeMetadata(v21CapabilitiesMetadata({ 'free-chat': { maxPromptTokens: 4_000 } }));
+    const promptBytes = encodeMetadata({ ...v21CapabilitiesMetadata({ 'free-chat': { maxPromptTokens: 4_000 } }), version: 21 });
     promptBytes[0] = 20;
     expect(() => decodeMetadata(promptBytes)).toThrow('Unknown service capability value bits 0x40');
 
-    const quantBytes = encodeMetadata(v21CapabilitiesMetadata({ 'free-chat': { quantization: 'fp8' } }));
+    const quantBytes = encodeMetadata({ ...v21CapabilitiesMetadata({ 'free-chat': { quantization: 'fp8' } }), version: 21 });
     quantBytes[0] = 20;
     expect(() => decodeMetadata(quantBytes)).toThrow('Unknown service capability value bits 0x80');
   });

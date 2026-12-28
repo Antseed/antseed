@@ -78,7 +78,7 @@ Any entry can carry `max_pricing` (USD per 1M tokens: `input`, `cache_read`, `ou
 - `candidates` contains only destinations allowed by the buyer's trust, price, pin, and model filters. The same model from two sellers is two candidates.
 - `id` is `provider:model@peer`, or a `sha256:` hash when that would exceed 128 characters.
 - `model` uses the router's model name. The buyer still sends the seller's own service ID with the inference request.
-- `pricing` is in USD per 1M tokens. `expected_usage.cache_read_tokens` is present when the buyer has observed cache reads for that destination earlier in the conversation.
+- `pricing` is in USD per 1M tokens. When a seller charges more for cache writes than for input, `input` is its cache-write price. `expected_usage.cache_read_tokens` is present when the buyer has observed cache reads for that destination earlier in the conversation.
 
 ## Rank response
 

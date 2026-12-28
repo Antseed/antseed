@@ -20,6 +20,8 @@ export interface TrustedPlugin {
   version?: string
   /** A provider that refuses to start unless every service has unit pricing for this protocol. */
   unitBillingProtocol?: ServiceApiProtocol
+  /** A provider that sells rankings, not tokens (IRP). */
+  routingService?: true
   /**
    * The only upstream models a provider serves (its plugin's `KNOWN_UPSTREAM_MODELS`): it refuses to start on another,
    * so the CLI and the seller dashboard refuse to save a service mapped to one.
@@ -99,12 +101,14 @@ export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
     type: 'provider',
     description: 'IRP routing service backed by any Inference Routing Protocol router (URL + optional key)',
     package: '@antseed/provider-irp-router',
+    routingService: true,
   },
   {
     name: 'free-model-router',
     type: 'provider',
     description: 'IRP routing service that ranks the best free models among a buyer\'s candidates',
     package: '@antseed/provider-free-model-router',
+    routingService: true,
   },
 ]
 
@@ -160,6 +164,17 @@ export function requiresHttpsBaseUrl(nameOrPackage: string): boolean {
 export function videoProviderName(nameOrPackage: string): string | undefined {
   const plugin = trustedPlugin(nameOrPackage)
   return plugin && isNativeVideoProtocol(plugin.unitBillingProtocol) ? plugin.name : undefined
+}
+
+/** Whether a plugin serves buyers from a pool of workers, which it pays by flat prices. */
+export function isColonyPool(nameOrPackage: string): boolean {
+  return trustedPlugin(nameOrPackage)?.name === 'colony-pool'
+}
+
+/** Whether a trusted plugin is known to have no token prices per service (`ANTSEED_SERVICE_PRICING_JSON`). */
+export function lacksServiceTokenPrices(nameOrPackage: string): boolean {
+  const plugin = trustedPlugin(nameOrPackage)
+  return plugin?.unitBillingProtocol !== undefined || plugin?.routingService === true
 }
 
 function trustedPlugin(nameOrPackage: string): TrustedPlugin | undefined {

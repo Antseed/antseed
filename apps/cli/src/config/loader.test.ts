@@ -14,6 +14,7 @@ import { configFromObject, loadConfig, saveConfig } from './loader.js';
 import type { SellerProviderConfig } from './types.js';
 import { createDefaultConfig } from './defaults.js';
 import { deriveDisplayNameFromPeerId, shouldDeriveDisplayName } from './identity-display-name.js';
+import { buildRouterRuntimeEnvFromBuyerConfig } from '../cli/commands/buyer/start.js';
 
 async function withTempConfig(contents: string, fn: (configPath: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-cli-config-'));
@@ -1778,4 +1779,31 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
   } finally {
     if (previous !== undefined) process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = previous;
   }
+});
+
+test('loadConfig keeps a service\'s cache-write price and context tiers, and refuses them where only flat prices belong', async () => {
+  const flat = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
+  const extended = { ...flat, cacheWriteUsdPerMillion: 3.75, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }] };
+  const load = async (config: object) => {
+    let loaded: Awaited<ReturnType<typeof loadConfig>> | undefined;
+    await withTempConfig(JSON.stringify(config), async (configPath) => { loaded = await loadConfig(configPath); });
+    return loaded!;
+  };
+  const seller = (provider: object) => ({ seller: { providers: { openai: { plugin: 'openai', services: {}, ...provider } } } });
+  const loaded = await load(seller({ services: { 'example-model': { pricing: extended } } }));
+  assert.deepEqual(loaded.seller.providers['openai']!.services['example-model']!.pricing, extended);
+  await assert.rejects(load(seller({ defaults: extended })), /seller\.providers\.openai\.defaults can't have cacheWriteUsdPerMillion or contextTiers/);
+  await assert.rejects(load({ buyer: { maxPricing: { defaults: extended } } }), /buyer\.maxPricing\.defaults can't have cacheWriteUsdPerMillion or contextTiers/);
+  await assert.rejects(load(seller({ services: { 'example-model': { pricing: { ...extended, contextTiers: 'none' } } } })), /contextTiers must be a list of 1 to 4 tiers/);
+});
+
+test('buyer.maxPricing is one cap for every seller: a provider or service entry in it reaches neither the proxy nor the router plugin', async () => {
+  const cap = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
+  const dear = { inputUsdPerMillion: 30, outputUsdPerMillion: 150 };
+  const maxPricing = { defaults: cap, providers: { openai: { defaults: dear, services: { 'example-model': dear } } }, services: { 'example-model': dear } };
+  await withTempConfig(JSON.stringify({ buyer: { maxPricing } }), async (configPath) => {
+    const { buyer } = await loadConfig(configPath);
+    assert.deepEqual(buyer.maxPricing, { defaults: cap });
+    assert.deepEqual(JSON.parse(buildRouterRuntimeEnvFromBuyerConfig(buyer)['ANTSEED_MAX_PRICING_JSON']!), { defaults: cap });
+  });
 });

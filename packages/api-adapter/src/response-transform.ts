@@ -9,6 +9,7 @@ import {
   type CanonicalLlmResponse,
 } from './canonical.js';
 import {
+  anthropicUsage,
   encodeJson,
   encodeText,
   endedWithoutAnswer,
@@ -17,6 +18,7 @@ import {
   isNonEmptyString,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
+  openAIChatUsage,
   parseJsonObject,
   parseSseBlock,
   reasoningUsageFields,
@@ -345,7 +347,7 @@ function buildAnthropicMessagesStream(
       ...body,
       content: [],
       stop_reason: null,
-      usage: { input_tokens: usage.inputTokens, output_tokens: 0 },
+      usage: anthropicUsage({ ...usage, outputTokens: 0, reasoningTokens: undefined }),
     },
   });
 
@@ -418,12 +420,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
     });
   }
 
-  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, response.output.some((item) => item.type === 'function_call')), {
-    prompt_tokens: response.usage.inputTokens,
-    completion_tokens: response.usage.outputTokens,
-    total_tokens: response.usage.inputTokens + response.usage.outputTokens,
-    ...reasoningUsageFields(response.usage, 'openai-chat-completions'),
-  });
+  pushChunk({}, openAIChatFinishReason(response.stopReason, response.incomplete === true, response.output.some((item) => item.type === 'function_call')), openAIChatUsage(response.usage));
   chunks.push('data: [DONE]\n\n');
   return encodeText(chunks.join(''));
 }

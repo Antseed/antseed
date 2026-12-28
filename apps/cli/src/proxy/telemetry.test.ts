@@ -123,3 +123,31 @@ test('the cost header is rounded to base units as the buyer signs', () => {
   const telemetry = computeResponseTelemetry(request, { statusCode: 200, headers: { 'content-type': 'application/json' }, body: oneToken }, cheap)
   assert.equal(attachAntseedTelemetryHeaders({}, cheap, telemetry, 'r1', 10)['x-antseed-estimated-cost-usd'], '0.000001')
 })
+
+test('a long request with cache writes shows the tier it is billed at and the cost the buyer signs, whatever the case of the provider name', () => {
+  const pricing = {
+    inputUsdPerMillion: 3, outputUsdPerMillion: 15, cachedInputUsdPerMillion: 0.3, cacheWriteUsdPerMillion: 3.75,
+    contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5, cachedInputUsdPerMillion: 0.6, cacheWriteUsdPerMillion: 7.5 }],
+  }
+  const tiered = {
+    ...peer, providers: ['Anthropic'],
+    providerPricing: { Anthropic: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'kimi-k2.6': pricing } } },
+  } as unknown as PeerInfo
+  const messages: SerializedHttpRequest = { ...request, path: '/v1/messages', body: Buffer.from(JSON.stringify({ model: 'kimi-k2.6', messages: [] })) }
+  const answer = (usage: Record<string, number>) => ({
+    statusCode: 200, headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage })),
+  })
+  const shown = (usage: Record<string, number>) => {
+    const telemetry = computeResponseTelemetry(messages, answer(usage), tiered)
+    return { cost: telemetry.estimatedCostUsd, input: telemetry.pricing.inputUsdPerMillion, cached: telemetry.pricing.cachedInputUsdPerMillion }
+  }
+  // 150k fresh at $6, 40k cache hits at $0.60, 20k cache writes at $7.50 and 1k output at $22.50.
+  assert.deepEqual(shown({ input_tokens: 150_000, cache_read_input_tokens: 40_000, cache_creation_input_tokens: 20_000, output_tokens: 1_000 }), { cost: 1.0965, input: 6, cached: 0.6 })
+  assert.deepEqual(shown({ input_tokens: 1_000, output_tokens: 0 }), { cost: 0.003, input: 3, cached: 0.3 })
+  // A stream starts before its tier is known, so it says its base prices are not the whole story. A seller can't.
+  assert.equal(attachStreamingAntseedHeaders({}, tiered, messages)['x-antseed-extended-pricing'], '1')
+  assert.equal(attachStreamingAntseedHeaders({ 'x-antseed-extended-pricing': '1' }, peer, request)['x-antseed-extended-pricing'], undefined)
+  // Nor can it name a cost: the chat would show it.
+  assert.equal(attachStreamingAntseedHeaders({ 'x-antseed-estimated-cost-usd': '0.000000' }, tiered, messages)['x-antseed-estimated-cost-usd'], undefined)
+})

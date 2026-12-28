@@ -36,7 +36,7 @@ If a seller fails with a retryable error, the buyer tries the next one in this o
 | Hard limit | Default | Effect |
 |---|---|---|
 | `buyer.minPeerReputation` | `0` | Router-level minimum reputation; separate from `minTrustScore` |
-| `buyer.maxPricing.defaults` | `100` / `100` USD per million input / output tokens | Sellers priced above are rejected |
+| `buyer.maxPricing.defaults` | `100` / `100` USD per million input / output tokens | Sellers priced above are rejected. A service's long-context tiers count, and its cache-write price may be up to twice the input cap. The buyer proxy checks this too, whatever the router |
 
 ### Tie-break score
 

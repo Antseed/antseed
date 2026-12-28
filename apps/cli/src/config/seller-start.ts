@@ -3,9 +3,9 @@
  * registry's `knownModels`, `httpsOnly` and video plugins) and, where known, the seller's environment. Schema validation
  * (`validation.ts`) answers only whether the config itself is valid.
  */
-import { MAX_SERVICE_NAME_LENGTH, type ServiceUnitBillingModelsV1 } from '@antseed/node';
+import { hasExtendedTokenPricing, MAX_SERVICE_NAME_LENGTH, type ServiceUnitBillingModelsV1 } from '@antseed/node';
 import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, serviceAliasGroups, serviceAliasKey, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
-import { knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, upstreamModelFormat, videoProviderName } from '../plugins/registry.js';
+import { isColonyPool, knownUpstreamModels, lacksServiceTokenPrices, requiredUnitBillingProtocol, requiresHttpsBaseUrl, upstreamModelFormat, videoProviderName } from '../plugins/registry.js';
 import type { SellerProviderConfig, SellerServiceConfig } from './types.js';
 
 /**
@@ -183,6 +183,20 @@ export function sellerStartProblems(providers: Record<string, SellerProviderConf
     });
   }
   return problems;
+}
+
+/**
+ * The enabled services with a cache-write price or context tiers whose plugin can't sell them, one line each: the seller
+ * refuses to start with one.
+ */
+export function extendedPricingProblems(providers: Record<string, SellerProviderConfig>): string[] {
+  return Object.entries(providers).flatMap(([provider, providerCfg]) => {
+    const plugin = providerCfg.plugin?.trim() ?? '';
+    if (!isColonyPool(plugin) && !lacksServiceTokenPrices(plugin)) return [];
+    const why = isColonyPool(plugin) ? "a colony pool can't sell, since its workers are paid by flat prices" : "its plugin can't bill, since it has no token prices per service";
+    return Object.entries(enabledServices(providerCfg)).filter(([, { pricing }]) => hasExtendedTokenPricing(pricing)).map(([service]) =>
+      `${provider}/${service} has a cache-write price or context tiers, which ${why}: the seller refuses to start with it. Remove cacheWriteUsdPerMillion and contextTiers from its pricing.`);
+  });
 }
 
 /**

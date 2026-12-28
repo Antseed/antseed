@@ -1,4 +1,5 @@
 import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
+import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 import { parseResponseUsage, readStreamEvents, type ResponseUsage } from './response-usage.js';
 
@@ -136,6 +137,14 @@ export function estimatePromptTokensForChecks(request: Record<string, unknown>, 
   return estimateTokensFromBytesSampled(encoder.encode(text)) + images.size * ATTACHMENT_TOKENS;
 }
 
+/** `estimatePromptTokensForChecks` of a request as sent: by its bytes alone when it is not a JSON object, or nested too deeply to write again. */
+export function estimateRequestPromptTokens(body: Uint8Array, parsed = parseJsonObject(body)): number {
+  try {
+    if (parsed) return estimatePromptTokensForChecks(parsed, body);
+  } catch { /* by its bytes */ }
+  return estimateTokensFromBytesSampled(body);
+}
+
 const positive = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
 
 /**
@@ -206,11 +215,13 @@ export function boundedUsage(
   if (usage.outputTokens <= maxOutput && usage.inputTokens <= maxInput) return usage;
   const inputTokens = Math.min(usage.inputTokens, maxInput);
   const cachedInputTokens = Math.min(usage.cachedInputTokens, inputTokens);
+  const freshInputTokens = Math.min(usage.freshInputTokens, inputTokens - cachedInputTokens);
   return {
     inputTokens,
     cachedInputTokens,
-    freshInputTokens: Math.min(usage.freshInputTokens, inputTokens - cachedInputTokens),
+    freshInputTokens,
     outputTokens: Math.min(usage.outputTokens, maxOutput),
+    ...(usage.cacheWriteInputTokens !== undefined ? { cacheWriteInputTokens: Math.min(usage.cacheWriteInputTokens, freshInputTokens) } : {}),
   };
 }
 
@@ -223,8 +234,9 @@ export function boundedUsage(
 export function usageForBilling(
   requestBody: Uint8Array,
   response: { statusCode: number; body: Uint8Array },
+  pricing?: ServiceTokenPricing | null,
 ): { usage: ResponseUsage; estimated: boolean } {
-  const usage = parseResponseUsage(response.body);
+  const usage = parseResponseUsage(response.body, pricing);
   if (response.statusCode >= 400 || usage.inputTokens + usage.outputTokens > 0) return { usage, estimated: false };
   const estimate = estimateChatAnswerUsage(requestBody, response.body);
   return estimate ? { usage: estimate, estimated: true } : { usage, estimated: false };

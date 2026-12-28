@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 
 const encoder = new TextEncoder();
@@ -108,5 +108,17 @@ describe('usageForBilling of an answer with no usage figure and encrypted reason
     const limits = { max_completion_tokens: 1, max_tokens: answerTokens, n: 2 };
     const { usage } = usageForBilling(encoder.encode(JSON.stringify({ model: 'test-model', ...limits, messages: [] })), { statusCode: 200, body });
     expect(usage.outputTokens).toBe(estimateTokensFromBytes(encoder.encode(answerText + answerText)));
+  });
+});
+
+describe('boundedUsage', () => {
+  it('keeps the cache writes of a figure it cuts, up to the fresh input that is left', () => {
+    const usage = { inputTokens: 1_000_000, freshInputTokens: 900_000, cachedInputTokens: 100_000, cacheWriteInputTokens: 900_000, outputTokens: 10 };
+    const cut = boundedUsage(usage, 1_000, 0);
+    expect(cut.inputTokens).toBeLessThan(100_000);
+    expect(cut.cacheWriteInputTokens).toBe(cut.freshInputTokens);
+    expect(boundedUsage({ ...usage, cachedInputTokens: 0, freshInputTokens: 1_000_000, cacheWriteInputTokens: 500 }, 1_000, 0)).toMatchObject({ freshInputTokens: 33_768, cacheWriteInputTokens: 500 });
+    const { cacheWriteInputTokens: _none, ...plain } = usage;
+    expect(boundedUsage(plain, 1_000, 0)).not.toHaveProperty('cacheWriteInputTokens');
   });
 });

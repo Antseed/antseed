@@ -436,7 +436,7 @@ describe('buyer requests to colony pools', () => {
         latestSpendingAuth: () => null,
         creditableWorkers: (_seller: string, assigned: string[]) => (slotsFull ? [] : assigned),
         workerSlotsFull: () => slotsFull,
-        trackRequestBilling: (requestId: string, entry: { context: Record<string, unknown> }) => billing.set(requestId, entry),
+        keepRequestBilling: (requestId: string, entry: { context: Record<string, unknown> }) => billing.set(requestId, billing.get(requestId) ?? entry),
         // What NeedAuth validation prices the request's charge by.
         getRequestBilling: (requestId: string) => billing.get(requestId),
       },
@@ -946,13 +946,9 @@ describe('buyer requests to colony pools', () => {
     expect(pool.wire.map((req) => req.path)).toEqual(['/v1/chat/completions']);
     expect(dec(pool.wire[0]!.body)).toContain(PROMPT);
 
-    // The named provider does not offer qwen, so the seller would serve it through another provider, possibly its pool.
-    const fallback = fakePool();
-    await fallback.handler.sendRequest(mixedPeer, naming('y2', 'openai', 'qwen'));
-    expect(fallback.wire.some((req) => dec(req.body).includes(PROMPT))).toBe(false);
-    // The assignment is left to the seller to place rather than asked of the ordinary provider.
-    expect(fallback.wire[0]!.path).toBe(WORKER_ASSIGN_PATH);
-    expect(fallback.wire[0]!.headers['x-antseed-provider']).toBeUndefined();
+    // The named provider does not offer qwen, so the seller would serve it through another provider: refused, and nothing is sent.
+    await expect(pool.handler.sendRequest(mixedPeer, naming('y2', 'openai', 'qwen'))).rejects.toThrow('Provider "openai"');
+    expect(pool.wire).toHaveLength(1);
     const noHook = fakePool({ noHook: true });
     await expect(noHook.handler.sendRequest(mixedPeer, naming('y3', 'openai', 'qwen'))).rejects.toThrow(/needs worker encryption/);
     // A pin the seller does not announce is replaced by the ordinary provider offering the model, so that route decides.

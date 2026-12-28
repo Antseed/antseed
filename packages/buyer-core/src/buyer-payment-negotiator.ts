@@ -37,10 +37,11 @@ import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
-import { boundedUsage, chatOutputLimit, usageForBilling } from './estimated-usage.js';
-import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
+import { boundedUsage, chatOutputLimit, estimateRequestPromptTokens, usageForBilling } from './estimated-usage.js';
+import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
+import { selectPricingLevel } from '@antseed/protocol/token-pricing';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -115,6 +116,7 @@ interface LastResponseCost {
   inputTokens: bigint;
   outputTokens: bigint;
   cachedInputTokens: bigint;
+  cacheWriteInputTokens: bigint;
   unitUsage?: UnitBillingUsage;
   cumulativeCost: bigint;
   inputContent: Uint8Array;
@@ -135,17 +137,21 @@ export interface SelectedBillingRoute {
   videoOptions?: VideoOptions;
 }
 
+/** Every service price a peer announces: what a request without its own billing route is priced by. */
+export function mergedServicePricing(peer: BuyerPeerView): Record<string, ServicePricing> {
+  return Object.assign({}, ...Object.values(peer.providerPricing ?? {}).map((entry) => entry.services));
+}
+
 /** Reported usage this many times its bound gets the seller flagged. */
 const FLAG_USAGE_FACTOR = 10;
 
 /** The output limit a chat, messages or responses request sets for itself, or 0. */
-function requestedMaxOutputTokens(body: Uint8Array): number {
-  const parsed = tryParseJsonObject(body);
+function requestedMaxOutputTokens(parsed: Record<string, unknown> | null): number {
   const responsesLimit = parsed?.max_output_tokens;
   if (typeof responsesLimit === 'number' && Number.isFinite(responsesLimit) && responsesLimit >= 1) {
     return Math.floor(responsesLimit);
   }
-  return chatOutputLimit(parsed ?? null);
+  return chatOutputLimit(parsed);
 }
 
 function parsePaymentRequiredBody(body: Uint8Array): Record<string, unknown> | null {
@@ -677,13 +683,14 @@ export class BuyerPaymentNegotiator {
     const reportedInputTokens = lastCost?.inputTokens;
     const reportedOutputTokens = lastCost?.outputTokens;
     const reportedCachedInputTokens = lastCost?.cachedInputTokens;
+    const reportedCacheWriteInputTokens = lastCost?.cacheWriteInputTokens;
     const unitUsage = lastCost?.unitUsage;
     const service = lastCost?.service;
     const requestId = lastCost?.requestId;
     try {
       const { payload, topUpNeeded } = await this._bpm.signPerRequestAuth(
         peer.peerId,
-        { inputBytes, outputBytes, sellerClaimedCost, reportedInputTokens, reportedOutputTokens, reportedCachedInputTokens, unitUsage, service, requestId },
+        { inputBytes, outputBytes, sellerClaimedCost, reportedInputTokens, reportedOutputTokens, reportedCachedInputTokens, reportedCacheWriteInputTokens, unitUsage, service, requestId },
       );
       pmux.sendSpendingAuth(payload);
       // Release held content to free memory — no longer needed after signing
@@ -1197,8 +1204,8 @@ export class BuyerPaymentNegotiator {
   /**
    * The caller aborted a paid attempt after it was sent. The seller is not
    * told, so it may finish the generation and bill it. Record the most it can
-   * honestly bill: the prompt plus the output the request allows or, without
-   * an output limit, what had arrived. Unit-billed and video requests are
+   * honestly bill: the prompt at the dearest price it could fall under plus the
+   * output the request allows or, without an output limit, what had arrived. Unit-billed and video requests are
    * priced only on delivery.
    */
   estimateCostFromPartialResponse(
@@ -1212,8 +1219,13 @@ export class BuyerPaymentNegotiator {
       ?? this._bpm.getSessionPricing(peer.peerId, service)
         ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
-    const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
-    const costUsdc = computeCostUsdc(estimateTokensFromBytesSampled(request.body), outputTokens, pricing);
+    const parsed = tryParseJsonObject(request.body);
+    const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(parsed));
+    const promptTokens = estimateRequestPromptTokens(request.body, parsed);
+    // An upstream may count a large inline image higher than the estimate does, so allow for all its bytes. Not with
+    // context tiers: those bytes would reach a tier the prompt never does.
+    const mostPromptTokens = pricing.contextTiers ? promptTokens : Math.max(promptTokens, estimateTokensFromBytesSampled(request.body));
+    const costUsdc = computeMaxCostUsdc(mostPromptTokens, outputTokens, pricing);
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,
@@ -1232,7 +1244,7 @@ export class BuyerPaymentNegotiator {
     elapsedMs?: number,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
-    // stays on computeCostUsdc; image unit billing is an optional surcharge.
+    // stays on computeUsageCostUsdc; image unit billing is an optional surcharge.
     const billingEntry = requestId ? this._bpm.getRequestBilling(requestId) : undefined;
     const requestFacts = billingEntry?.requestFacts;
     // Prefer session pricing (from PaymentRequired negotiation, includes service-specific rates)
@@ -1286,10 +1298,13 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
+    const pricing = billingEntry?.tokenPricing
+      ?? this._bpm.getSessionPricing(peer.peerId, service)
+        ?? this._peerDefaultPricing(peer);
     const reportedUsage = unitBilling?.tokenUsage
-      ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
+      ?? (requestBody ? usageForBilling(requestBody, response, pricing).usage : parseResponseUsage(response.body, pricing));
     const usage = requestBody
-      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, requestedMaxOutputTokens(requestBody))
+      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, requestedMaxOutputTokens(tryParseJsonObject(requestBody)))
       : reportedUsage;
     if (usage !== reportedUsage) {
       debugWarn(
@@ -1304,12 +1319,15 @@ export class BuyerPaymentNegotiator {
         });
       }
     }
-    const pricing = billingEntry?.tokenPricing
-      ?? this._bpm.getSessionPricing(peer.peerId, service)
-        ?? this._peerDefaultPricing(peer);
-    const tokenCostUsdc = pricing
-      ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
+    let tokenCostUsdc = pricing
+      ? computeUsageCostUsdc(usage, pricing)
       : 0n;
+    if (pricing?.contextTiers && usage !== reportedUsage) {
+      // A cut never raises the cost: input cut back under the threshold of a cheaper tier still counts at that tier's prices.
+      const reportedLevel = selectPricingLevel(pricing, reportedUsage.freshInputTokens + reportedUsage.cachedInputTokens);
+      const atReportedLevel = computeUsageCostUsdc(usage, { ...reportedLevel, contextTiers: undefined });
+      if (atReportedLevel < tokenCostUsdc) tokenCostUsdc = atReportedLevel;
+    }
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
@@ -1332,6 +1350,7 @@ export class BuyerPaymentNegotiator {
       inputTokens: BigInt(usage.inputTokens),
       outputTokens: BigInt(usage.outputTokens),
       cachedInputTokens: BigInt(usage.cachedInputTokens),
+      cacheWriteInputTokens: BigInt(usage.cacheWriteInputTokens ?? 0),
       ...(unitBilling ? { unitUsage: unitBilling.usage } : {}),
       cumulativeCost: 0n,
       inputContent: new Uint8Array(0),
@@ -1643,22 +1662,7 @@ export class BuyerPaymentNegotiator {
       return undefined;
     }
 
-    const services: Record<string, ServicePricing> = {};
-    if (peer.providerPricing) {
-      for (const entry of Object.values(peer.providerPricing)) {
-        if (entry.services) {
-          for (const [serviceName, sp] of Object.entries(entry.services)) {
-            services[serviceName] = {
-              inputUsdPerMillion: sp.inputUsdPerMillion,
-              outputUsdPerMillion: sp.outputUsdPerMillion,
-              cachedInputUsdPerMillion: sp.cachedInputUsdPerMillion,
-            };
-          }
-        }
-      }
-    }
-
-    return { defaults, services };
+    return { defaults, services: mergedServicePricing(peer) };
   }
 
   private async _negotiatePayment(peer: BuyerPeerView, conn: BuyerConnection): Promise<void> {

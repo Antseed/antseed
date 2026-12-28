@@ -1,4 +1,4 @@
-import { computeCostUsdc, isExposedResponseHeader, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
+import { billedTokenPricing, computeUsageCostUsdc, hasExtendedTokenPricing, isExposedResponseHeader, selectPricingLevel, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -18,6 +18,8 @@ export type TokenUsageSummary = {
   freshInputTokens: number
   /** Input tokens served from the provider's prompt cache. */
   cachedInputTokens: number
+  /** The part of `freshInputTokens` written to the provider's prompt cache; absent when none was. */
+  cacheWriteInputTokens?: number
   outputTokens: number
   totalTokens: number
   source: 'usage' | 'estimated'
@@ -86,28 +88,12 @@ function setUnitPricedHeader(headers: Record<string, string>, peer: PeerInfo, pr
   headers['x-antseed-unit-priced'] = priced ? '1' : '0'
 }
 
-function resolvePeerPricing(peer: PeerInfo, provider: string, service: string | null): ResolvedPricing {
-  const providerPricing = peer.providerPricing?.[provider]
-  if (providerPricing) {
-    const servicePricing = service ? providerPricing.services?.[service] : undefined
-    if (servicePricing) {
-      return {
-        inputUsdPerMillion: toFiniteNumberOrNull(servicePricing.inputUsdPerMillion),
-        outputUsdPerMillion: toFiniteNumberOrNull(servicePricing.outputUsdPerMillion),
-        cachedInputUsdPerMillion: toFiniteNumberOrNull(servicePricing.cachedInputUsdPerMillion),
-      }
-    }
-    return {
-      inputUsdPerMillion: toFiniteNumberOrNull(providerPricing.defaults.inputUsdPerMillion),
-      outputUsdPerMillion: toFiniteNumberOrNull(providerPricing.defaults.outputUsdPerMillion),
-      cachedInputUsdPerMillion: toFiniteNumberOrNull(providerPricing.defaults.cachedInputUsdPerMillion),
-    }
-  }
-
+/** Price headers: the given prices, or null for what the seller advertises no usable value of. */
+function resolvedPricing(pricing: TokenPricingUsdPerMillion | undefined): ResolvedPricing {
   return {
-    inputUsdPerMillion: toFiniteNumberOrNull(peer.defaultInputUsdPerMillion),
-    outputUsdPerMillion: toFiniteNumberOrNull(peer.defaultOutputUsdPerMillion),
-    cachedInputUsdPerMillion: toFiniteNumberOrNull(peer.defaultCachedInputUsdPerMillion),
+    inputUsdPerMillion: toFiniteNumberOrNull(pricing?.inputUsdPerMillion),
+    outputUsdPerMillion: toFiniteNumberOrNull(pricing?.outputUsdPerMillion),
+    cachedInputUsdPerMillion: toFiniteNumberOrNull(pricing?.cachedInputUsdPerMillion),
   }
 }
 
@@ -122,30 +108,22 @@ export function computeResponseTelemetry(
 ): ResponseTelemetry {
   const provider = pickProviderForPeer(selectedPeer, request)
   const service = extractRequestedService(request)
-  const pricing = resolvePeerPricing(selectedPeer, provider, service)
+  const advertised = billedTokenPricing(selectedPeer, request)
   // The seller bills the same figure from the same bytes.
-  const { usage: billed, estimated } = usageForBilling(request.body, response)
+  const { usage: billed, estimated } = usageForBilling(request.body, response, advertised)
   const totalTokens = billed.inputTokens + billed.outputTokens
+  // The prices this request is billed at: those of its context tier, when it reaches one.
+  const pricing = resolvedPricing(advertised && selectPricingLevel(advertised, billed.inputTokens))
   const usage: TokenUsageSummary = { ...billed, totalTokens, source: estimated || totalTokens === 0 ? 'estimated' : 'usage' }
 
   let estimatedCostUsd: number | null = null
   if (response.statusCode >= 400 || coveredByFreeAllowance(response.headers)) {
     // Nothing is signed for an error reply, nor charged for one the seller's free allowance covered.
     estimatedCostUsd = 0
-  } else if (
-    pricing.inputUsdPerMillion !== null &&
-    pricing.outputUsdPerMillion !== null &&
-    Number.isFinite(pricing.inputUsdPerMillion) &&
-    Number.isFinite(pricing.outputUsdPerMillion)
-  ) {
+  } else if (advertised && pricing.inputUsdPerMillion !== null && pricing.outputUsdPerMillion !== null) {
     // Priced and rounded to base units as the buyer signs: a seller that advertises
     // no cached rate charges cache hits as fresh input.
-    const prices = {
-      inputUsdPerMillion: pricing.inputUsdPerMillion,
-      outputUsdPerMillion: pricing.outputUsdPerMillion,
-      ...(pricing.cachedInputUsdPerMillion !== null ? { cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion } : {}),
-    }
-    estimatedCostUsd = Number(computeCostUsdc(usage.freshInputTokens, usage.outputTokens, prices, usage.cachedInputTokens)) / 1_000_000
+    estimatedCostUsd = Number(computeUsageCostUsdc(billed, advertised)) / 1_000_000
   }
 
   return {
@@ -171,8 +149,17 @@ export const ROUTER_PEER_ID_HEADER = 'x-antseed-router-peer-id'
 export const ROUTER_SERVICE_HEADER = 'x-antseed-router-service'
 export const ROUTER_RANK_HEADER = 'x-antseed-router-rank'
 
-/** Headers only the buyer sets: which router ranked a request, and why routing picked its seller. */
-const BUYER_ROUTING_HEADERS = new Set([ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER])
+/** What a whole answer cost, as the buyer signs for it. */
+export const COST_HEADER = 'x-antseed-estimated-cost-usd'
+
+/**
+ * On a streamed answer of a service with cache-write or long-context prices: the price headers are its base prices,
+ * and what the answer costs can't be worked out from them. A whole answer carries its cost instead.
+ */
+export const EXTENDED_PRICING_HEADER = 'x-antseed-extended-pricing'
+
+/** Headers only the buyer sets: which router ranked a request, why routing picked its seller, and how it is priced and what it cost. */
+const BUYER_ROUTING_HEADERS = new Set([COST_HEADER, EXTENDED_PRICING_HEADER, ROUTER_PEER_ID_HEADER, ROUTER_SERVICE_HEADER, ROUTER_RANK_HEADER, ROUTE_SELECTION_HEADER])
 
 /**
  * The seller's headers a buyer passes on to its client: Antseed's own and the
@@ -214,7 +201,7 @@ export function attachAntseedTelemetryHeaders(
   headers['x-antseed-output-tokens'] = String(telemetry.usage.outputTokens)
   headers['x-antseed-total-tokens'] = String(telemetry.usage.totalTokens)
   if (telemetry.estimatedCostUsd !== null && Number.isFinite(telemetry.estimatedCostUsd)) {
-    headers['x-antseed-estimated-cost-usd'] = telemetry.estimatedCostUsd.toFixed(6)
+    headers[COST_HEADER] = telemetry.estimatedCostUsd.toFixed(6)
   }
   return headers
 }
@@ -236,7 +223,9 @@ export function attachStreamingAntseedHeaders(
   const service = extractRequestedService(request)
   if (service) headers['x-antseed-service'] = service
   const provider = pickProviderForPeer(selectedPeer, request)
-  setPricingHeaders(headers, resolvePeerPricing(selectedPeer, provider, service))
+  const advertised = billedTokenPricing(selectedPeer, request)
+  setPricingHeaders(headers, resolvedPricing(advertised))
+  if (hasExtendedTokenPricing(advertised)) headers[EXTENDED_PRICING_HEADER] = '1'
   setUnitPricedHeader(headers, selectedPeer, provider, service)
   return headers
 }

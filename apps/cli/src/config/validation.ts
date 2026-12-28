@@ -8,12 +8,12 @@ import type {
   SellerProviderConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
-import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
+import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, extendedTokenPricingProblems, hasExtendedTokenPricing, validateFreeTierStakeTiers, VIDEO_DOWNLOAD_HARD_MAX_BYTES } from '@antseed/node';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
-import { ALIAS_MAP_KEY, configUnitPricingProblems, environmentUnitPricing, startProblemsAdded, unpricedServices, type UnpricedService } from './seller-start.js';
+import { ALIAS_MAP_KEY, configUnitPricingProblems, environmentUnitPricing, extendedPricingProblems, startProblemsAdded, unpricedServices, type UnpricedService } from './seller-start.js';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -52,6 +52,13 @@ function validatePricingLeaf(
   }
   if (value.cachedInputUsdPerMillion != null && (!Number.isFinite(value.cachedInputUsdPerMillion) || value.cachedInputUsdPerMillion < 0)) {
     errors.push(`${path}.cachedInputUsdPerMillion must be a non-negative finite number`);
+  }
+}
+
+/** Refuses a cache-write price or context tiers where only flat prices belong, instead of dropping them unseen. */
+function refuseExtendedPricing(path: string, value: TokenPricingUsdPerMillion, errors: string[]): void {
+  if (hasExtendedTokenPricing(value)) {
+    errors.push(`${path} can't have cacheWriteUsdPerMillion or contextTiers; set them in the pricing of a seller service`);
   }
 }
 
@@ -105,7 +112,7 @@ function addedEntries<T>(before: readonly T[], after: readonly T[], key: (entry:
 /**
  * Refuses a CLI seller config edit that adds a price buyers would skip, a service the config itself leaves unpriced
  * (its other services' prices replace the environment's), or anything else the seller would refuse to start on
- * (`sellerStartProblems`).
+ * (`sellerStartProblems`, `extendedPricingProblems`).
  * A service priced by neither the config nor this shell's environment may still be priced in the seller's own
  * environment, and two providers sharing a video service may each be started alone (`--provider`), so those are only
  * warnings; the returned lines are the warnings.
@@ -117,6 +124,7 @@ export function assertNoNewSellerServiceProblems(before: Record<string, SellerPr
   const lines = [
     ...unserved,
     ...problemsAdded(sellerCachedPriceProblems, before, after),
+    ...problemsAdded(extendedPricingProblems, before, after),
     ...unpriced,
     ...(unpriced.length > 0 ? ['Set it with `antseed config seller add-service --unit-billing-models`, or as `unitBillingModels` on the service.'] : []),
   ];
@@ -143,6 +151,7 @@ function validateHierarchicalPricing(
   errors: string[]
 ): void {
   validatePricingLeaf(`${path}.defaults`, pricing.defaults, errors);
+  refuseExtendedPricing(`${path}.defaults`, pricing.defaults, errors);
 }
 
 function validateCategoryList(
@@ -232,6 +241,7 @@ function validateSellerProviders(
     }
     if (providerCfg.defaults) {
       validatePricingLeaf(`${providerPath}.defaults`, providerCfg.defaults, errors);
+      refuseExtendedPricing(`${providerPath}.defaults`, providerCfg.defaults, errors);
     }
     if (providerCfg.baseUrl !== undefined) {
       try {
@@ -257,6 +267,7 @@ function validateSellerProviders(
       }
       if (serviceCfg.pricing) {
         validatePricingLeaf(`${servicePath}.pricing`, serviceCfg.pricing, errors);
+        errors.push(...extendedTokenPricingProblems(serviceCfg.pricing, `${servicePath}.pricing`));
       }
       validateCategoryList(`${servicePath}.categories`, serviceCfg.categories, errors);
       errors.push(...validateServiceMetadata(servicePath, serviceCfg));

@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
-import type { ModelRoutingPreferences } from '@antseed/node'
+import { CACHE_WRITE_CAP_INPUT_MULTIPLE, type ModelRoutingPreferences } from '@antseed/node'
+import { formatUsd } from '../format-usd.js'
 import {
   findModelRoute,
   isFreeOnlyPolicy,
@@ -98,6 +99,8 @@ export interface PolicyPeerFacts {
   inputUsdPerMillion: number | null
   outputUsdPerMillion: number | null
   cachedInputUsdPerMillion: number | null
+  /** Null or absent when cache writes bill at the input price. */
+  cacheWriteUsdPerMillion?: number | null
   /** Highest per-image price the offer can charge (null for non-image offers). */
   imageUsdPerImage: number | null
   /**
@@ -112,12 +115,6 @@ export interface PolicyPeerFacts {
   teeCapable: boolean
   /** Why its TEE attestation failed, when it advertises one that did. */
   teeFailure?: string
-}
-
-/** Up to 4 decimals; a sub-cent price keeps two significant digits so it never reads $0. */
-function formatUsd(value: number): string {
-  if (value > 0 && value < 0.01) return `$${value.toLocaleString('en-US', { maximumSignificantDigits: 2 })}`
-  return `$${Math.round(value * 10_000) / 10_000}`
 }
 
 /** "trust 40", or "trust 40 (halved from 80: …)" when a penalty lowered it. */
@@ -163,12 +160,16 @@ function pricingExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerFacts):
     reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, requireKnownTokenPrices))
     reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, requireKnownTokenPrices))
     // Cached input is input: without its own cap, the input cap bounds it. A
-    // seller without a cached-input price never charges a cached rate, so the
-    // cap only bites when one is advertised.
+    // flat price without a cached one never charges a cached rate, so the cap
+    // doesn't bite; with cache-write or tier prices the input price counts.
     if (policy.maxCachedInputUsdPerMillion !== undefined) {
       reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxCachedInputUsdPerMillion, false))
     } else {
       reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxInputUsdPerMillion, false, requireKnownTokenPrices ? 'input cap' : 'cap'))
+    }
+    if (policy.maxInputUsdPerMillion !== undefined) {
+      reasons.push(...priceCapReasons('cache-write', facts.cacheWriteUsdPerMillion ?? null, CACHE_WRITE_CAP_INPUT_MULTIPLE * policy.maxInputUsdPerMillion, false,
+        `${CACHE_WRITE_CAP_INPUT_MULTIPLE}x input cap`))
     }
   }
   if (freeOnly && facts.freeBillingRoute === false && reasons.length === 0) {

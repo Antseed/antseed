@@ -28,8 +28,11 @@ import {
 } from '@antseed/fingerprints'
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
+  buildNetworkServiceOffers,
+  canonicalModelKey,
   decodeHttpRequest,
   decodeHttpResponse,
+  hasExtendedTokenPricing,
   trustScore,
   type PeerInfo,
   type StoredResponseAuth,
@@ -46,6 +49,8 @@ import { AuditNotStarted, type MethodScreen, type SellerAudit, type SellerAuditS
 import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, requestApiOf, requestCarries, resolveThinking, type ThinkingSetting } from './audit-thinking.js'
 import { settleAuditVerdict } from './close-call.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
+import { hasTokenPrices } from '../proxy/offer-pricing.js'
+import { isRequestedServiceMatch } from '../proxy/routing.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -505,7 +510,7 @@ export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProx
     throw new Error('buyer proxy state has an invalid port')
   }
   const peers = parsePersistedPeers(parsed)
-  if (peers.length === 0) throw new Error('buyer proxy has no live discovered peers')
+  if (peers.length === 0) throw new Error('buyer proxy has no live discovered peers; if it runs an older version, restart it, else try again in a minute')
   return {
     baseUrl: `http://127.0.0.1:${String(parsed.port)}`,
     statePath,
@@ -564,7 +569,14 @@ export function classifyVerificationTarget(
   }
   const offer = advertised.offer
 
-  const priceRejection = auditPriceRejection(offer, policy.priceCap)
+  // Audit requests pin the seller, not this offer. With cache-write prices or context tiers, the proxy may send a
+  // long one to any offer of the model, so each must fit the cap at its highest prices.
+  const offers = buildNetworkServiceOffers([peer], {
+    includeFailing: true,
+    modelKey: canonicalModelKey(service),
+    only: (_provider, serviceId) => isRequestedServiceMatch(serviceId, service),
+  }).filter(hasTokenPrices)
+  const priceRejection = [offer, ...(offers.some(hasExtendedTokenPricing) ? offers : [])].map((price) => auditPriceRejection(price, policy.priceCap)).find((reason) => reason !== null)
   if (priceRejection) {
     return { eligible: false, code: 'price_above_reference', service, reason: priceRejection }
   }

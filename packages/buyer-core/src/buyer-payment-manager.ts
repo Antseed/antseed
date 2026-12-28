@@ -201,6 +201,8 @@ export type PerRequestResponseStats = {
   reportedInputTokens?: bigint;
   reportedOutputTokens?: bigint;
   reportedCachedInputTokens?: bigint;
+  /** The part of the reported fresh input the upstream wrote to its cache. */
+  reportedCacheWriteInputTokens?: bigint;
   unitUsage?: UnitBillingUsage;
   service?: string;
   requestId?: string;
@@ -2192,6 +2194,7 @@ export class BuyerPaymentManager {
       ? this.getRequestBilling(responseStats.requestId)
       : undefined;
 
+    const cacheWriteInputTokens = Number(responseStats.reportedCacheWriteInputTokens ?? 0n);
     const unitBillingModel = requestBilling?.unitModel;
     if (responseStats.unitUsage && unitBillingModel && requestBilling) {
       // Hybrid image path: token cost is still computed from the token
@@ -2204,7 +2207,7 @@ export class BuyerPaymentManager {
         : estimatedInputTokens;
       const pricing = requestBilling.tokenPricing ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       const tokenCost = pricing
-        ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens))
+        ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens), cacheWriteInputTokens)
         : 0n;
       const unitCost = validateUnitNormalizedCost(unitBillingModel, requestBilling.context, responseStats.unitUsage);
       buyerEstimatedRequestCost = tokenCost + unitCost;
@@ -2226,7 +2229,7 @@ export class BuyerPaymentManager {
       const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
         ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       if (pricing) {
-        const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
+        const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens), cacheWriteInputTokens);
         buyerEstimatedRequestCost = cost;
       } else if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
         // No local pricing available (e.g. after buyer restart before session pricing is restored).
@@ -2245,7 +2248,7 @@ export class BuyerPaymentManager {
         !workerUsage
         && responseStats.sellerClaimedCost != null
         && !this._reportedTokensPaidFor(
-          { inputTokens: estimatedInputTokens, cachedInputTokens, outputTokens: estimatedOutputTokens },
+          { inputTokens: estimatedInputTokens, cachedInputTokens, outputTokens: estimatedOutputTokens, cacheWriteInputTokens },
           responseStats.sellerClaimedCost,
           pricing,
           requestBilling,
@@ -2613,6 +2616,7 @@ export class BuyerPaymentManager {
     let verifiedCostDelta = 0n;
     const reportedInputTokens = BigInt(payload.inputTokens ?? '0');
     const reportedCachedInputTokens = BigInt(payload.cachedInputTokens ?? '0');
+    const reportedCacheWriteInputTokens = BigInt(payload.cacheWriteInputTokens ?? '0');
     const reportedOutputTokens = BigInt(payload.outputTokens ?? '0');
 
     const unitBillingModel = requestBilling?.unitModel;
@@ -2631,7 +2635,7 @@ export class BuyerPaymentManager {
           : reportedInputTokens);
         const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
         const tokenEstimate = pricing
-          ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens))
+          ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens), Number(reportedCacheWriteInputTokens))
           : 0n;
         let acceptedUnitCost = 0n;
         if (!requestBilling || !unitBillingModel) {
@@ -2711,7 +2715,7 @@ export class BuyerPaymentManager {
         const freshIn = sellerFreshExplicit ?? (sellerCached > 0n
           ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
           : sellerIn);
-        const buyerEstimate = computeCostUsdc(Number(freshIn), Number(sellerOut), pricing, Number(sellerCached));
+        const buyerEstimate = computeCostUsdc(Number(freshIn), Number(sellerOut), pricing, Number(sellerCached), Number(reportedCacheWriteInputTokens));
         const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * this._costTolerance));
         if (buyerEstimate <= 0n && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
           debugWarn(
@@ -2779,7 +2783,7 @@ export class BuyerPaymentManager {
     // any cap at the buyer's own record, covers them, priced as signed: total
     // input with its cached share, and output.
     const countsPaidFor = this._reportedTokensPaidFor(
-      { inputTokens: reportedInputTokens, cachedInputTokens: reportedCachedInputTokens, outputTokens: reportedOutputTokens },
+      { inputTokens: reportedInputTokens, cachedInputTokens: reportedCachedInputTokens, outputTokens: reportedOutputTokens, cacheWriteInputTokens: reportedCacheWriteInputTokens },
       acceptedServiceCost,
       requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService),
       requestBilling,
@@ -3519,11 +3523,18 @@ export class BuyerPaymentManager {
   trackRequestBilling(requestId: string, entry: BuyerRequestBillingEntry): void {
     this._cleanupRequestBillingCache();
     this._requestService.track(requestId, entry.context.service);
+    // Last again if it was tracked before: the oldest is trimmed first.
+    this._requestBillingEntries.delete(requestId);
     this._requestBillingEntries.set(requestId, {
       ...entry,
       createdAtMs: Date.now(),
     });
     this._trimRequestBillingCache();
+  }
+
+  /** Track `entry` again if the request's billing was dropped while it ran, and let it expire only from now. */
+  keepRequestBilling(requestId: string, entry: BuyerRequestBillingEntry): void {
+    this.trackRequestBilling(requestId, this._requestBillingEntries.get(requestId) ?? entry);
   }
 
   /** Record unit usage extracted from the response the buyer received, so
