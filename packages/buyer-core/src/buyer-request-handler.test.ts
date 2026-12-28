@@ -1823,6 +1823,14 @@ describe('requestSentPricing', () => {
       .toEqual({ inputUsdPerMillion: 5, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 1 });
   });
 
+  it('takes a price announced for the service before any provider\'s defaults', () => {
+    const pricing = { other: { defaults: one }, venice: { defaults: one, services: { 'test-model': five } } };
+    // The named provider does not offer the model, or the view names no providers: venice serves it.
+    expect(requestSentPricing({ peerId, providers: ['other', 'venice'], providerPricing: pricing }, chat('other'))).toEqual(five);
+    expect(requestSentPricing({ peerId, providerPricing: pricing }, chat('other'))).toEqual(five);
+    expect(requestSentPricing({ peerId, providerPricing: pricing, defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 2 }, chat())).toEqual(five);
+  });
+
   it('holds no price for a peer that announces none', () => {
     expect(requestSentPricing({ peerId }, chat())).toBeNull();
     expect(requestSentPricing({ peerId, providers: [] }, chat('openai'))).toBeNull();

@@ -1493,12 +1493,13 @@ export function isRouteFreeByPrice(
 type TokenPricing = NonNullable<SelectedBillingRoute['tokenPricing']>;
 
 /**
- * The token price a request to `peer` is sent for, from the prices the buyer holds for the peer:
- * its billing route's; else that of the provider it names, in any letter case; else the peer's
- * defaults; else, naming none, the highest any provider gives the service (per field, so the
- * seller, whichever provider serves it, is paid at least its own price, and the buyer never more
- * than a price it holds for the peer). Null when the buyer holds no price for the peer: then
- * nothing it can verify is owed for the answer. Never a price from the seller's 402.
+ * The token price a request to `peer` is sent for, from the prices the buyer holds for the peer.
+ * A price announced for the request's service comes before any default: its billing route's; the
+ * named provider's (in any letter case) for the service; the highest any provider gives the
+ * service; then the named provider's defaults, the peer's, the highest defaults. Where several
+ * apply, the highest of each kind: the seller, whichever provider serves the request, is paid up
+ * to its own price, and the buyer never pays more than a price it holds for the peer. Null when the
+ * buyer holds none. Never a price from the seller's 402.
  */
 function sentTokenPricing(
   peer: BuyerPeerView,
@@ -1507,16 +1508,24 @@ function sentTokenPricing(
   billingRoute: SelectedBillingRoute | null,
 ): TokenPricing | null {
   if (billingRoute?.tokenPricing) return billingRoute.tokenPricing;
-  const priceOf = (entry: { defaults?: TokenPricing; services?: Record<string, TokenPricing> } | undefined) =>
-    (service ? entry?.services?.[service] : undefined) ?? entry?.defaults;
   const entries = Object.entries(peer.providerPricing ?? {});
   const named = extractRequestedProvider(request);
-  const namedPrice = named ? priceOf(entries.find(([provider]) => provider.toLowerCase() === named)?.[1]) : undefined;
-  if (namedPrice) return namedPrice;
-  const peerDefault = peerDefaultPricing(peer);
-  if (peerDefault) return peerDefault;
-  const prices = entries.map(([, entry]) => priceOf(entry)).filter((price): price is TokenPricing => Boolean(price));
-  if (prices.length <= 1) return prices[0] ?? null;
+  const namedEntry = named ? entries.find(([provider]) => provider.toLowerCase() === named)?.[1] : undefined;
+  const servicePrices = service
+    ? entries.map(([, entry]) => entry.services?.[service]).filter((price): price is TokenPricing => Boolean(price))
+    : [];
+  const defaults = entries.map(([, entry]) => entry.defaults).filter((price): price is TokenPricing => Boolean(price));
+  return (service ? namedEntry?.services?.[service] : undefined)
+    ?? highestPricing(servicePrices)
+    ?? namedEntry?.defaults
+    ?? peerDefaultPricing(peer)
+    ?? highestPricing(defaults)
+    ?? null;
+}
+
+/** The highest of each kind of price among `prices`; the one price itself when there is one. */
+function highestPricing(prices: TokenPricing[]): TokenPricing | undefined {
+  if (prices.length <= 1) return prices[0];
   const highest = (field: (price: TokenPricing) => number): number => Math.max(...prices.map(field));
   return {
     inputUsdPerMillion: highest((price) => price.inputUsdPerMillion),
