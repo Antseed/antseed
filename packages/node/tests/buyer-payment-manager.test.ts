@@ -1712,6 +1712,18 @@ describe('BuyerPaymentManager', () => {
       expect(manager.getCumulativeAmount(sellerPeerId)).toBe(before);
     });
 
+    it('still owes a verified worker its answer when the pool bills it at zero', async () => {
+      const { needAuth, sellerPeerId, answered } = await setup('seller-pool-zero-billed-answer');
+      answered();
+      const before = manager.getCumulativeAmount(sellerPeerId);
+      await needAuth({ inputTokens: '0', outputTokens: '0', lastRequestCost: '0', requiredCumulativeAmount: '0' });
+      const { payload } = await manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'req-pool', service: 'qwen',
+      });
+      expect(manager.getCumulativeAmount(sellerPeerId) - before).toBe(9000n);
+      expect(decodeWorkerTail(payload.metadata)).toEqual([{ worker, cumulativeAmount: 9000n }]);
+    });
+
     it('refuses a second claim for a worker request already paid by the buyer', async () => {
       const { needAuth, sellerPeerId } = await setup('seller-pool-buyer-first');
       manager.recordWorkerDelivery(sellerPeerId, 'req-pool', usage);

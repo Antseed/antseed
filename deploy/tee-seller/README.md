@@ -232,6 +232,12 @@ its listed env variables and never replace its command. Its logs may go to Cloud
    gcloud compute firewall-rules create antseed-tee-seller --allow=tcp:6882,udp:6881
    ```
 
+   One env variable holds at most 128 KiB. For a larger config, set it gzipped and base64
+   encoded in `ANTSEED_SELLER_CONFIG_JSON_GZ` instead (`gzip -c config.json | base64 | tr -d '\n' > config.gz.b64`,
+   then `tee-env-ANTSEED_SELLER_CONFIG_JSON_GZ=config.gz.b64`); set one of the two, never both. Buyers
+   decode it and check it against the same rules; it may expand to at most 4 MiB. Only buyers on a
+   verifier that knows this variable accept it, so keep the plain one while your config fits.
+
    `c3-standard-4` (4 vCPUs, 16 GiB) is the size to use: the seller's payment and metering
    databases live in the VM's memory here, next to the requests it is serving.
 
