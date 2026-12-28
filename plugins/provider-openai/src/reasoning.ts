@@ -97,36 +97,6 @@ function injectsThinkingOff(bodyInject: Record<string, unknown>): boolean {
     || kwargs?.thinking === false;
 }
 
-/** Where the relay sends each text format, under its version prefix. */
-const TEXT_ENDPOINTS: Partial<Record<ServiceApiProtocol, string>> = {
-  'openai-chat-completions': '/chat/completions',
-  'openai-responses': '/responses',
-  'anthropic-messages': '/messages',
-};
-
-/** Whether the relay sends `protocol` to the path next to the listing (`/v3/models` with `/v3/responses`), so the same deployment answers both. */
-export function nextToListing(protocol: ServiceApiProtocol, listing: string, pathRewrite: Record<string, string> | undefined): boolean {
-  const endpoint = TEXT_ENDPOINTS[protocol];
-  if (!endpoint || !listing.endsWith('/models')) return false;
-  const rewritten: unknown = pathRewrite?.[`/v1${endpoint}`];
-  const path = typeof rewritten === 'string' ? rewritten : `/v1${endpoint}`;
-  return path === `${listing.slice(0, -'/models'.length)}${endpoint}`;
-}
-
-/**
- * Whether the listing describes the weights that answer `protocol`: {@link nextToListing}, and every
- * rewrite of its path with a query, which the relay looks up on its own, goes to that endpoint too,
- * without a query or with the same one. A query that no rewrite names keeps its `/v1` path, whatever
- * the bare path is rewritten to; the README says so.
- */
-export function listingDescribesWeights(protocol: ServiceApiProtocol, listing: string, pathRewrite: Record<string, string> | undefined): boolean {
-  if (!nextToListing(protocol, listing, pathRewrite)) return false;
-  const path = `/v1${TEXT_ENDPOINTS[protocol]}`;
-  const endpoint = `${listing.slice(0, -'/models'.length)}${TEXT_ENDPOINTS[protocol]}`;
-  return Object.entries(pathRewrite ?? {}).every(([from, to]) =>
-    !from.startsWith(`${path}?`) || to === endpoint || to === `${endpoint}${from.slice(path.length)}`);
-}
-
 /**
  * The formats the listing describes as the relay serves them. None when there is
  * no listing to read ({@link modelsListingPath}), or when the body injection sets
@@ -141,12 +111,35 @@ export function listingDescribesWeights(protocol: ServiceApiProtocol, listing: s
 export function describedProtocols(pathRewrite: Record<string, string> | undefined, bodyInject: Record<string, unknown>): ServiceApiProtocol[] {
   const listing = modelsListingPath(pathRewrite);
   if (listing === null || Object.hasOwn(bodyInject, 'model') || injectsThinkingOff(bodyInject)) return [];
+  const rewrittenResponses: unknown = pathRewrite?.['/v1/responses'];
+  const responses = typeof rewrittenResponses === 'string' ? rewrittenResponses : '/v1/responses';
   const reasoning = asJsonObject(bodyInject.reasoning);
   const injectsResponsesEffort = Object.hasOwn(bodyInject, 'reasoning') && (!reasoning || Object.hasOwn(reasoning, 'effort'));
   const disablesVeniceThinking = asJsonObject(bodyInject.venice_parameters)?.disable_thinking === true;
+  const responsesNextToListing = listing.endsWith('/models')
+    && responses === `${listing.slice(0, -'/models'.length)}/responses`;
   return OPENAI_LISTING_PROTOCOLS.filter((protocol) => (protocol === 'openai-responses'
-    ? nextToListing(protocol, listing, pathRewrite) && !injectsResponsesEffort
+    ? responsesNextToListing && !injectsResponsesEffort
     : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesVeniceThinking));
+}
+
+/** Each text format's request path. */
+const TEXT_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
+  'openai-chat-completions': '/v1/chat/completions',
+  'openai-responses': '/v1/responses',
+  'anthropic-messages': '/v1/messages',
+};
+
+/**
+ * Whether the listing describes the weights that answer every `protocol` request: it is `/v1/models`,
+ * and no rewrite takes the format's path elsewhere, with or without a query. The relay sends a query
+ * that no rewrite names to `/v1`, so a listing under another prefix never covers all requests.
+ */
+export function listingDescribesWeights(protocol: ServiceApiProtocol, pathRewrite: Record<string, string> | undefined): boolean {
+  const path = TEXT_PATHS[protocol];
+  return path !== undefined
+    && modelsListingPath(pathRewrite) === '/v1/models'
+    && Object.entries(pathRewrite ?? {}).every(([from, to]) => from.split('?')[0] !== path || to === path || to === from);
 }
 
 /** The fixed label the log names for the listing, whatever path it was read from. */

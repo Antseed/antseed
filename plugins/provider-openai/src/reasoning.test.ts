@@ -511,7 +511,7 @@ describe('quantization from the upstream model listing', () => {
     }));
     const provider = await startedProvider({
       OPENAI_BASE_URL: 'https://upstream.example',
-      OPENAI_PATH_REWRITE_JSON: '{"/v1/chat/completions":"/v3/chat/completions","/v1/responses":"/v4/responses"}',
+      OPENAI_PATH_REWRITE_JSON: '{"/v1/responses":"/v4/responses"}',
       ANTSEED_ALLOWED_SERVICES: 'chat-only,split-responses,split-override',
       ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat-only":"model-fp8","split-responses":"model-fp8","split-override":"model-fp8"}',
       ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"split-responses":["openai-responses"],"split-override":["openai-responses"]}',
@@ -522,7 +522,7 @@ describe('quantization from the upstream model listing', () => {
     expect(provider.serviceCapabilities?.['split-override']).toEqual({ quantization: 'bf16' });
   });
 
-  it('leaves quantization unset when a text endpoint is not next to the listing', async () => {
+  it('leaves quantization unset when the listing is not /v1/models or a rewrite takes a text path elsewhere', async () => {
     mockFetch(() => json({ object: 'list', data: [{ id: 'model-fp8', quantization: 'fp8' }] }));
     const start = (rewrite: Record<string, string>) => startedProvider({
       OPENAI_BASE_URL: 'https://upstream.example',
@@ -541,20 +541,21 @@ describe('quantization from the upstream model listing', () => {
       .toEqual([undefined, undefined, 'bf16']);
     // Only Messages goes elsewhere.
     expect(await quantization({ '/v1/messages': '/b/messages' })).toEqual(['fp8', undefined, 'bf16']);
-    // Same prefix for all of them.
+    // The same other prefix for all of them: the relay still sends a query that no rewrite names to /v1.
+    expect(await quantization({ '/v1/chat/completions': '/a/chat/completions', '/v1/messages': '/a/messages' }))
+      .toEqual([undefined, undefined, 'bf16']);
     expect(await quantization({ '/v1/models': '/a/models', '/v1/chat/completions': '/a/chat/completions', '/v1/messages': '/a/messages' }))
-      .toEqual(['fp8', 'fp8', 'bf16']);
-    // The bare path stays next to the listing, and the relay sends the path with a query elsewhere.
+      .toEqual([undefined, undefined, 'bf16']);
+    // The bare path stays on /v1, and the relay sends the path with a query elsewhere.
     expect(await quantization({ '/v1/chat/completions?variant=alternate': '/b/chat/completions' }))
       .toEqual([undefined, undefined, 'bf16']);
     expect(await quantization({ '/v1/messages?beta=true': '/b/messages' })).toEqual(['fp8', undefined, 'bf16']);
-    // A rewrite with a query that goes to the same endpoint, or a path no service offers, changes nothing.
-    expect(await quantization({ '/v1/messages?beta=true': '/v1/messages', '/v1/embeddings?variant=alternate': '/b/embeddings' }))
+    // Another query may pick another deployment.
+    expect(await quantization({ '/v1/messages?beta=true': '/v1/messages?variant=alternate' })).toEqual(['fp8', undefined, 'bf16']);
+    // A rewrite that stays on its path, or one of a path no service offers, changes nothing.
+    expect(await quantization({ '/v1/chat/completions': '/v1/chat/completions', '/v1/messages?beta=true': '/v1/messages', '/v1/embeddings': '/b/embeddings' }))
       .toEqual(['fp8', 'fp8', 'bf16']);
-    // Nor does one that goes there and keeps its query; another query may pick another deployment.
-    const onA = { '/v1/chat/completions': '/a/chat/completions', '/v1/messages': '/a/messages' };
-    expect(await quantization({ ...onA, '/v1/messages?beta=true': '/a/messages?beta=true' })).toEqual(['fp8', 'fp8', 'bf16']);
-    expect(await quantization({ ...onA, '/v1/messages?beta=true': '/a/messages?variant=alternate' })).toEqual(['fp8', undefined, 'bf16']);
+    expect(await quantization({ '/v1/messages?beta=true': '/v1/messages?beta=true' })).toEqual(['fp8', 'fp8', 'bf16']);
   });
 
   it('logs a quantization warning (not reasoning efforts) when only quantization was pending and the listing fails', async () => {
