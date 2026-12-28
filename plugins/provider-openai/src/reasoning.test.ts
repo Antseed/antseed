@@ -544,6 +544,13 @@ describe('quantization from the upstream model listing', () => {
     // Same prefix for all of them.
     expect(await quantization({ '/v1/models': '/a/models', '/v1/chat/completions': '/a/chat/completions', '/v1/messages': '/a/messages' }))
       .toEqual(['fp8', 'fp8', 'bf16']);
+    // The bare path stays next to the listing, and the relay sends the path with a query elsewhere.
+    expect(await quantization({ '/v1/chat/completions?variant=alternate': '/b/chat/completions' }))
+      .toEqual([undefined, undefined, 'bf16']);
+    expect(await quantization({ '/v1/messages?beta=true': '/b/messages' })).toEqual(['fp8', undefined, 'bf16']);
+    // A rewrite with a query that goes to the same endpoint, or a path no service offers, changes nothing.
+    expect(await quantization({ '/v1/messages?beta=true': '/v1/messages', '/v1/embeddings?variant=alternate': '/b/embeddings' }))
+      .toEqual(['fp8', 'fp8', 'bf16']);
   });
 
   it('logs a quantization warning (not reasoning efforts) when only quantization was pending and the listing fails', async () => {

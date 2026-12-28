@@ -23,7 +23,7 @@ import {
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 import { announceVeniceSpeechVoices, withSpeechServiceCapabilityDefaults } from './speech.js';
-import { announceUpstreamReasoning, describedProtocols, modelsListingPath, nextToListing } from './reasoning.js';
+import { announceUpstreamReasoning, describedProtocols, listingDescribesWeights, modelsListingPath } from './reasoning.js';
 
 const SPECIAL_OPENAI_COMPAT_PROVIDERS = ['openrouter', 'venice'] as const;
 type OpenAiCompatFlavor = 'generic' | (typeof SPECIAL_OPENAI_COMPAT_PROVIDERS)[number];
@@ -319,7 +319,7 @@ const plugin: AntseedProviderPlugin = {
     const listingPath = Object.hasOwn(bodyInject, 'model') ? null : modelsListingPath(pathRewrite);
     const quantizationServices = listingPath === null
       ? []
-      : primaryOnlyServices.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => nextToListing(protocol, listingPath, pathRewrite)));
+      : primaryOnlyServices.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => listingDescribesWeights(protocol, listingPath, pathRewrite)));
     // Venice lists reasoning and quantization in `model_spec`. OpenRouter lists per model but not per host,
     // so its catalogue is not read.
     const readsListing = flavor === 'generic' || flavor === 'venice';

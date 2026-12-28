@@ -114,6 +114,18 @@ export function nextToListing(protocol: ServiceApiProtocol, listing: string, pat
 }
 
 /**
+ * Whether the listing describes the weights that answer `protocol`: {@link nextToListing}, and so
+ * does every rewrite of its path with a query, which the relay looks up on its own. A query that no
+ * rewrite names keeps its `/v1` path, whatever the bare path is rewritten to; the README says so.
+ */
+export function listingDescribesWeights(protocol: ServiceApiProtocol, listing: string, pathRewrite: Record<string, string> | undefined): boolean {
+  const endpoint = TEXT_ENDPOINTS[protocol];
+  return nextToListing(protocol, listing, pathRewrite)
+    && Object.entries(pathRewrite ?? {}).every(([from, to]) =>
+      !from.startsWith(`/v1${endpoint}?`) || to === `${listing.slice(0, -'/models'.length)}${endpoint}`);
+}
+
+/**
  * The formats the listing describes as the relay serves them. None when there is
  * no listing to read ({@link modelsListingPath}), or when the body injection sets
  * `model`, since the listing's entry is for another model; not a format whose
