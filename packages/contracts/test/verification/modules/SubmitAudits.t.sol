@@ -535,6 +535,12 @@ contract SubmitAuditsTest is ActivityTestBase {
         vm.expectRevert(invalid);
         vm.prank(auditorA);
         kbf.submitModelAudits(audits);
+        // A shared payout address does not replace the signature.
+        audits[1].auditor = auditorA2;
+        audits[1].signature = "";
+        vm.expectRevert(invalid);
+        vm.prank(auditorA);
+        kbf.submitModelAudits(audits);
         assertEq(kbf.creditedAudits(EPOCH, auditorA, MODEL), 0);
     }
 
@@ -680,6 +686,12 @@ contract SubmitAuditsTest is ActivityTestBase {
         vm.prank(auditorA);
         billing.submitBillingAudits(audits);
         _signBilling(keyA, address(billing), audits[1]);
+        vm.expectRevert(invalid);
+        vm.prank(auditorA);
+        billing.submitBillingAudits(audits);
+        // A shared payout address does not replace the signature.
+        audits[1].auditor = auditorA2;
+        audits[1].signature = "";
         vm.expectRevert(invalid);
         vm.prank(auditorA);
         billing.submitBillingAudits(audits);
@@ -832,6 +844,12 @@ contract SubmitAuditsTest is ActivityTestBase {
         vm.prank(auditorA);
         tee.submitTeeAttestations(audits);
         _signTee(keyA, address(tee), audits[1]);
+        vm.expectRevert(invalid);
+        vm.prank(auditorA);
+        tee.submitTeeAttestations(audits);
+        // A shared payout address does not replace the signature.
+        audits[1].auditor = auditorA2;
+        audits[1].signature = "";
         vm.expectRevert(invalid);
         vm.prank(auditorA);
         tee.submitTeeAttestations(audits);
