@@ -159,6 +159,9 @@ describe('cache counts of a translated answer', () => {
   it('shows a client the cache hits a stream ends with, also when its last prompt count is 0', () => {
     const stream = chatStream(plain, { prompt_tokens: 0, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 50 } });
     expect(clientUsage(translateStream(CHAT, MESSAGES, stream))).toMatchObject({ input_tokens: 0, cache_read_input_tokens: 50 });
+    // Nor does a report of the output alone take them away.
+    const outputLast = chatStream({ prompt_tokens: 0, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 50 } }, { completion_tokens: 7 });
+    expect(clientUsage(translateStream(CHAT, MESSAGES, outputLast))).toMatchObject({ input_tokens: 0, cache_read_input_tokens: 50, output_tokens: 7 });
   });
 
   it.each([
