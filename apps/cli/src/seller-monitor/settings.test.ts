@@ -507,6 +507,19 @@ test('the dashboard lets an edit take a provider out of a video service several 
   assert.throws(() => applySellerSettingsPatch(two, { pricing: [{ provider: 'c', service: 'seedance', enabled: true }] }, null, sellerEnv), /a\/seedance, b\/seedance and c\/seedance all offer the video service seedance/)
 })
 
+test('the dashboard does not turn on a model whose cache-write price or context tiers the seller would refuse at start', () => {
+  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  const contextTiers = [{ aboveInputTokens: 200_000, ...flat }]
+  const raw = (plugin: string, extra: object, enabled = false) => ({ seller: { providers: { a: { plugin, services: { m: { pricing: flat }, off: { enabled, pricing: { ...flat, ...extra } } } } } } })
+  const turnOn = { pricing: [{ provider: 'a', service: 'off', enabled: true }] }
+  assert.throws(() => applySellerSettingsPatch(raw('colony-pool', { cacheWriteUsdPerMillion: 2 }), turnOn), /a\/off has a cache-write price or context tiers, which a colony pool can't sell/)
+  for (const plugin of ['fal-image', '@antseed/provider-irp-router']) assert.throws(() => applySellerSettingsPatch(raw(plugin, { contextTiers }), turnOn), /a\/off has a cache-write price or context tiers, which its plugin can't bill/)
+  for (const plugin of ['openai', '@example/provider-own']) assert.deepEqual(applySellerSettingsPatch(raw(plugin, { contextTiers }), turnOn), ['services', 'pricing'])
+  // What is off, or a problem saved earlier, blocks no other edit.
+  const cut = { pricing: [{ provider: 'a', service: 'm', inputUsdPerMillion: 0.5 }] }
+  for (const enabled of [false, true]) assert.deepEqual(applySellerSettingsPatch(raw('colony-pool', { cacheWriteUsdPerMillion: 2 }, enabled), cut), ['pricing'])
+})
+
 test('the dashboard neither adds nor turns on a Runware model the plugin would refuse at start', () => {
   const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
   const raw = () => ({ seller: { providers: {

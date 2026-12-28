@@ -13,7 +13,7 @@ import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
-import { ALIAS_MAP_KEY, configUnitPricingProblems, environmentUnitPricing, startProblemsAdded, unpricedServices, type UnpricedService } from './seller-start.js';
+import { ALIAS_MAP_KEY, configUnitPricingProblems, environmentUnitPricing, extendedPricingProblems, startProblemsAdded, unpricedServices, type UnpricedService } from './seller-start.js';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -112,7 +112,7 @@ function addedEntries<T>(before: readonly T[], after: readonly T[], key: (entry:
 /**
  * Refuses a CLI seller config edit that adds a price buyers would skip, a service the config itself leaves unpriced
  * (its other services' prices replace the environment's), or anything else the seller would refuse to start on
- * (`sellerStartProblems`).
+ * (`sellerStartProblems`, `extendedPricingProblems`).
  * A service priced by neither the config nor this shell's environment may still be priced in the seller's own
  * environment, and two providers sharing a video service may each be started alone (`--provider`), so those are only
  * warnings; the returned lines are the warnings.
@@ -124,6 +124,7 @@ export function assertNoNewSellerServiceProblems(before: Record<string, SellerPr
   const lines = [
     ...unserved,
     ...problemsAdded(sellerCachedPriceProblems, before, after),
+    ...problemsAdded(extendedPricingProblems, before, after),
     ...unpriced,
     ...(unpriced.length > 0 ? ['Set it with `antseed config seller add-service --unit-billing-models`, or as `unitBillingModels` on the service.'] : []),
   ];

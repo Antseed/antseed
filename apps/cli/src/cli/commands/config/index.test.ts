@@ -278,3 +278,12 @@ test('config seller can price a service\'s cache writes and context tiers, keeps
   await assert.rejects(set(path, 'seller.providers.inference.defaults.cacheWriteUsdPerMillion', '1'), /"cacheWriteUsdPerMillion" is not a field/);
   assert.deepEqual(readServices(path)['kimi-k2.6']!['pricing'], expected);
 });
+
+test('config set refuses to turn on a service whose cache-write price or context tiers the seller would refuse at start', () => {
+  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+  const raw = (plugin: string) => ({ seller: { providers: { a: { plugin, services: { m: { pricing: flat }, off: { enabled: false, pricing: { ...flat, cacheWriteUsdPerMillion: 2 } } } } } } });
+  const turnOn = (plugin: string) => setValidatedConfigValue(raw(plugin), 'seller.providers.a.services.off.enabled', 'true');
+  assert.throws(() => turnOn('colony-pool'), /a\/off has a cache-write price or context tiers, which a colony pool can't sell/);
+  assert.throws(() => turnOn('free-model-router'), /a\/off has a cache-write price or context tiers, which its plugin can't bill/);
+  for (const plugin of ['openai', '@example/provider-own']) assert.deepEqual(turnOn(plugin), []);
+});
