@@ -1,0 +1,47 @@
+import { join } from 'node:path'
+import { z } from 'zod'
+import { readJsonIfExists, writeJsonAtomic } from '../atomic-files.js'
+import { AuditorStateSchema } from './messages.js'
+import { isNewer } from './nostr.js'
+
+const StoredPostSchema = z.object({
+  /** Nostr event id. */
+  id: z.string(),
+  /** Unix seconds when the auditor posted it. */
+  createdAt: z.number(),
+  state: AuditorStateSchema,
+})
+
+const ChannelStoreSchema = z.object({
+  version: z.literal(1),
+  epoch: z.number(),
+  /** Auditor to the newest post read from it this epoch, this auditor's own among them. */
+  posts: z.record(z.string(), StoredPostSchema),
+  /** Auditor to its public key, learned from its posts. A post can only be encrypted for auditors in here. */
+  publicKeys: z.record(z.string(), z.string()),
+})
+
+export type ChannelPost = z.infer<typeof StoredPostSchema>
+/** What this machine has read from the channel, kept on disk for `verifier run` and `submit`. */
+export type ChannelStore = z.infer<typeof ChannelStoreSchema>
+
+export function channelStorePath(dataDir: string, chainId: number, registry: string): string {
+  return join(dataDir, 'verifier', 'channel', `${chainId}-${registry.toLowerCase()}.json`)
+}
+
+/** The stored posts of `epoch`; empty without a readable file. Public keys carry over from earlier epochs. */
+export async function loadChannelStore(path: string, epoch: number): Promise<ChannelStore> {
+  const stored = await readJsonIfExists(path).catch(() => null)
+  const { data } = ChannelStoreSchema.safeParse(stored)
+  return { version: 1, epoch, posts: data?.epoch === epoch ? data.posts : {}, publicKeys: data?.publicKeys ?? {} }
+}
+
+export async function saveChannelStore(path: string, store: ChannelStore): Promise<void> {
+  await writeJsonAtomic(path, store)
+}
+
+/** Takes a post over unless the one stored for this auditor is as new or newer. */
+export function keepNewest(store: ChannelStore, auditor: string, post: ChannelPost): void {
+  const current = store.posts[auditor]
+  if (!current || isNewer(post, current)) store.posts[auditor] = post
+}

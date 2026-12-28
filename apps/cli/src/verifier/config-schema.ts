@@ -4,6 +4,7 @@ import {
   type CanonicalKbfDomainKey,
 } from './canonical-kbf-domains.js'
 import { findAuditedModelKey } from './audited-models.js'
+import { isLocalUrl } from './test-publication.js'
 
 const PEER_ID_PATTERN = /^[0-9a-fA-F]{40}$/
 const canonicalDomainKeys = new Set<string>(CANONICAL_KBF_DOMAINS.map((domain) => domain.key))
@@ -169,6 +170,12 @@ export const VerifierReferenceEndpointSchema = strictObject({
 
 const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/
 
+const relayUrlSchema = z.string().refine((value) => {
+  if (!URL.canParse(value)) return false
+  const { protocol } = new URL(value)
+  return protocol === 'wss:' || (protocol === 'ws:' && isLocalUrl(value))
+}, 'must be a wss:// URL')
+
 export const VerifierConfigSchema = strictObject({
   /** Auditor address used by `verifier run` for model assignment and by `submit`/`rewards`. */
   auditor: z.string().trim().regex(ADDRESS_PATTERN, 'must be a 0x-prefixed 20-byte address').optional(),
@@ -236,6 +243,15 @@ export const VerifierConfigSchema = strictObject({
    */
   auditPriceRatio: z.number().finite().positive('must be a finite number > 0').optional(),
   contrastSelection: VerifierContrastSelectionSchema.optional(),
+  /**
+   * The encrypted channel between the auditors (`channel/`): each one's state, on public Nostr relays. On by default, on
+   * the relays in `channel/settings.ts`. Auditors only find each other on a relay they have in common.
+   */
+  channel: strictObject({
+    enabled: z.boolean().optional(),
+    relays: z.array(relayUrlSchema).min(1, 'must list at least one relay').max(10, 'must list at most 10 relays')
+      .refine((relays) => new Set(relays).size === relays.length, 'must not contain duplicates').optional(),
+  }).optional(),
   upstreams: z.record(z.string(), VerifierUpstreamSchema).optional(),
   referenceEndpoint: VerifierReferenceEndpointSchema.optional(),
   models: z.record(z.string(), VerifierModelSettingsSchema).optional(),
