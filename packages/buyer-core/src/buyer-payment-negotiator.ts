@@ -1218,7 +1218,8 @@ export class BuyerPaymentNegotiator {
    * told, so it may finish the generation and bill it. Record the most it can
    * honestly bill: the prompt at the dearest price it could fall under plus the
    * output the request allows or, without an output limit, what had arrived. Beside a cache-write price or context
-   * tiers, input the answer had already reported counts too when it costs more, bounded as a whole answer's is.
+   * tiers, input the answer had already reported counts too when it costs more, and both are bounded as a whole
+   * answer's are.
    * Unit-billed and video requests are priced only on delivery.
    */
   estimateCostFromPartialResponse(
@@ -1226,7 +1227,7 @@ export class BuyerPaymentNegotiator {
     request: { requestId: string; body: Uint8Array },
     partial: SerializedHttpResponse,
     service?: string,
-    /** How long the buyer waited until it gave up; bounds the usage the answer may have reported (`boundedUsage`). */
+    /** How long the buyer waited until it gave up; bounds the input the answer may have reported (`boundedUsage`). */
     elapsedMs?: number,
   ): void {
     const billingEntry = this._bpm.getRequestBilling(request.requestId);
@@ -1235,19 +1236,18 @@ export class BuyerPaymentNegotiator {
         ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
     const parsed = tryParseJsonObject(request.body);
-    const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(parsed));
+    const reported = hasExtendedTokenPricing(pricing) ? parseResponseUsage(partial.body, pricing) : null;
+    const maxOutputTokens = requestedMaxOutputTokens(parsed);
+    let outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), maxOutputTokens, reported?.outputTokens ?? 0);
+    // As a whole answer's, but not by the time waited: not told of the cancel, the seller may honestly go on.
+    if (reported) outputTokens = boundedUsage({ ...reported, outputTokens }, 0, undefined, maxOutputTokens).outputTokens;
     const promptTokens = estimateRequestPromptTokens(request.body, parsed);
     // An upstream may count a large inline image higher than the estimate does, so allow for all its bytes. Not with
     // context tiers: those bytes would reach a tier the prompt never does.
     const mostPromptTokens = pricing.contextTiers ? promptTokens : Math.max(promptTokens, estimateTokensFromBytesSampled(request.body));
     let costUsdc = computeMaxCostUsdc(mostPromptTokens, outputTokens, pricing);
-    if (hasExtendedTokenPricing(pricing)) {
-      const reported = parseResponseUsage(partial.body, pricing);
-      const arrived = { ...reported, outputTokens: Math.max(reported.outputTokens, estimateTokensFromBytesSampled(partial.body)) };
-      const maxOutputTokens = requestedMaxOutputTokens(parsed);
-      const usage = boundedUsage(arrived, request.body.length, elapsedMs, maxOutputTokens);
-      // The time waited bounds only what had arrived: not told of the cancel, the seller may honestly go on to the request's limit.
-      const reportedCost = boundedUsageCostUsdc({ ...usage, outputTokens: Math.max(usage.outputTokens, maxOutputTokens) }, reported, pricing);
+    if (reported) {
+      const reportedCost = boundedUsageCostUsdc({ ...boundedUsage(reported, request.body.length, elapsedMs), outputTokens }, reported, pricing);
       if (reportedCost > costUsdc) costUsdc = reportedCost;
     }
     debugLog(

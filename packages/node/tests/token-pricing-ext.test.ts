@@ -17,7 +17,7 @@ import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { computeUsageCostUsdc, estimateTokensFromBytesSampled } from '../src/payments/pricing.js';
 import { createStreamingAdapter } from '@antseed/api-adapter';
-import { billedTokenPricing, boundedUsage, parseResponseUsage } from '@antseed/buyer-core';
+import { billedTokenPricing, boundedUsage, estimateRequestPromptTokens, parseResponseUsage } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
@@ -563,7 +563,9 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     buyer.endPaidRequest(SELLER.peerId, 'req-1');
     return deliver.mock.calls[0]![2].costUsdc;
   };
-  const inlineImage = encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: 100, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${'A'.repeat(400_000)}` } }] }] }));
+  const request = (content: unknown, maxTokens?: number) => encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: maxTokens, messages: [{ role: 'user', content }] }));
+  const image = [{ type: 'image_url', image_url: { url: `data:image/png;base64,${'A'.repeat(400_000)}` } }];
+  const inlineImage = request(image, 100);
   /** An image the upstream counts as 5,000 tokens, not the 1,290 of the estimate, reaches it. */
   const steep: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 80, outputUsdPerMillion: 1 }] };
 
@@ -588,24 +590,51 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
 
   /** 5,000 input tokens reported reach the tier, where output costs $100 instead of $1. */
   const dearOutput: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 80, outputUsdPerMillion: 100 }] };
-  const noLimit = encoder.encode(JSON.stringify({ model: SERVICE, messages: [{ role: 'user', content: 'hi' }] }));
+  const noLimit = request('hi');
+  /** A stream comment of about this many tokens, which shows the client nothing. */
+  const padding = (tokens: number) => `: ${'a '.repeat(tokens)}\n\n`;
 
-  // 1,000 output tokens allowed, four times over for a seller-side agent; without a limit, what fits in the second.
-  it.each(reports5000.flatMap(([name, partial]) => [[name, 'an output limit', partial, REQUEST_BODY, 4_000], [name, 'no output limit', partial, noLimit, 52_768]] as const))(
-    'never counts the output of a cancelled %s answer with %s for more than a whole answer could cost', async (_name, _limit, partial, body, mostOutput) => {
+  // The 1,000 output tokens the request allows, or 128,000 without a limit, four times over for a seller-side agent.
+  it.each(reports5000.flatMap(([name, partial]) => [[name, 'an output limit', partial, REQUEST_BODY, 1_000], [name, 'no output limit', partial, noLimit, 128_000]] as const))(
+    'never counts the output of a cancelled %s answer with %s for more than a whole answer could cost', async (_name, _limit, partial, body, limit) => {
       await openChannel(dearOutput);
-      const whole = computeUsageCostUsdc(boundedUsage({ inputTokens: 5_000, freshInputTokens: 5_000, cachedInputTokens: 0, outputTokens: 900_000_000 }, body.length, 1_000, body === noLimit ? 0 : 1_000), dearOutput);
-      expect(whole).toBe(BigInt(5_000 * 80 + mostOutput * 100));
-      // 400 KB that show the client nothing.
-      expect(cancelled(body, `${partial}: ${'a '.repeat(200_000)}\n\n`, 1_000)).toBe(whole);
+      const whole = computeUsageCostUsdc(boundedUsage({ inputTokens: 5_000, freshInputTokens: 5_000, cachedInputTokens: 0, outputTokens: 900_000_000 }, body.length, undefined, limit), dearOutput);
+      expect(whole).toBe(BigInt(5_000 * 80 + limit * 4 * 100));
+      expect(cancelled(body, partial + padding(1_000_000), 1_000)).toBe(whole);
     });
+
+  it('never counts it for more either when only the estimate of the prompt reaches a tier', async () => {
+    await openChannel(dearOutput);
+    const body = request('word '.repeat(2_500), 1_000);
+    const prompt = estimateRequestPromptTokens(body, JSON.parse(new TextDecoder().decode(body)));
+    expect(prompt).toBeGreaterThan(2_000);
+    expect(prompt).toBeLessThan(4_000);
+    // Twice the estimate at the tier, and four times the output limit.
+    expect(cancelled(body, padding(200_000), 1_000)).toBe(BigInt(prompt * 2 * 80 + 4_000 * 100));
+  });
+
+  // [the request, its prices, input reported, tokens arrived, the seller's bill for [input, output], what the buyer signs]
+  const cancels: Array<[string, Uint8Array, ServiceTokenPricing, number, number, [number, number], bigint, bigint]> = [
+    // A whole answer has at most 400 output tokens: 32,100, then 1.4 times that and the $0.30 window.
+    ['at most what a whole answer allows, for output that is mostly stream framing', request('Hi', 100),
+      { ...FLAT, contextTiers: [{ aboveInputTokens: 1, inputUsdPerMillion: 1, outputUsdPerMillion: 80 }] }, 100, 5_000, [100, 5_000], 400_100n, 344_940n],
+    ['the whole bill of a seller that went on after the cancel, without an output limit', request(image),
+      { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 1, outputUsdPerMillion: 8 }] }, 5_000, 70_000, [5_000, 120_000], 965_000n, 965_000n],
+  ];
+  it.each(cancels)('signs %s', async (_name, body, pricing, input, arrived, [billedInput, billedOutput], bill, signed) => {
+    (buyer as unknown as { _config: { maxPerRequestUsdc: bigint } })._config.maxPerRequestUsdc = 300_000n;
+    await openChannel(pricing);
+    cancelled(body, anthropicStream({ input_tokens: input }, 1)[0]! + padding(arrived), 1_000);
+    await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: String(bill), requiredCumulativeAmount: String(bill), currentAcceptedCumulative: '0', deposit: String(RESERVE), inputTokens: String(billedInput), outputTokens: String(billedOutput) }, mux);
+    expect(BigInt(sent.at(-1)!.cumulativeAmount)).toBe(signed);
+  });
 
   it.each([
     ['an output limit', 20_000, 20_000],
     ['no output limit', undefined, undefined],
   ])('counts a long cancelled answer with %s in full', async (_limit, maxTokens, allowed) => {
     await openChannel(dearOutput);
-    const body = encoder.encode(JSON.stringify({ model: SERVICE, ...(maxTokens ? { max_tokens: maxTokens } : {}), messages: [{ role: 'user', content: 'hi' }] }));
+    const body = request('hi', maxTokens);
     const deltas = Array.from({ length: 1_000 }, () => `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'The quick brown fox jumps over the lazy dog. ' } })}\n\n`).join('');
     const partial = reports5000[0]![1] + deltas;
     // About 10,000 tokens of text written in a minute; the bytes around them count too.
