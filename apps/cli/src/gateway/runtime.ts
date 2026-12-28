@@ -2,7 +2,6 @@ import { resolveChainConfig } from '@antseed/node'
 import { Contract } from 'ethers'
 import { resolveBaseRpcUrlOverride } from '../cli/payment-utils.js'
 import { sharedChainProvider } from '../proxy/chain-rpc.js'
-import { reserveBaseUnits } from '../proxy/deposit-watcher.js'
 import { loadConfig } from '../config/loader.js'
 import { DEFAULT_MAX_PER_REQUEST_USDC, GatewayAccounting } from './accounting.js'
 import { loadOrCreateControlSecret, recordGatewayBuyerPort } from './buyer-control.js'
@@ -238,11 +237,11 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
   store.setAuditObserver((record) => telemetry.observeAudit(record))
   // Workspace alerts (low credits, spend limits, spend tracking) to the destinations their admins set up.
   const alertTransport = createAlertTransport()
-  const stopping = new AbortController()
   const alerts = new GatewayAlerts({
     store,
     transport: alertTransport,
-    balance: (name) => keyWallet.confirmedBalance(name, stopping.signal),
+    balance: (name) => keyWallet.balance(name),
+    walletAddress: identityAddress,
     spendFeedState: () => spendFeed.state,
     anyBudgets: () => {
       // Each member and workspace is read once per check, not once per key.
@@ -254,8 +253,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
       }))
     },
     consoleUrl: () => readConsoleLocation(store)?.publicUrl ?? null,
-    // A new payment channel reserves up to $1, the contract's cap, or the buyer's own limit if that is lower; with less, the buyer can refuse the next request.
-    emptyRecoveryUsdc: Math.min(1_000_000, Number(reserveBaseUnits(config.payments?.maxReserveAmountUsdc) ?? 1_000_000n)),
+    emptyRecoveryUsdc: parseBaseUnits(config.payments?.maxPerRequestUsdc ?? DEFAULT_MAX_PER_REQUEST_USDC),
     ...(options.onLog ? { log: options.onLog } : {}),
   })
   const consoleHandler = options.createConsole?.({
@@ -333,9 +331,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
       policyProbe.stop()
       clearBuyerPortRecord()
       await server.stop()
-      const alertsStopped = alerts.stop()
-      stopping.abort() // a balance being read, which the alerts wait for
-      await alertsStopped
+      await alerts.stop()
       await spendFeed.stop()
       accounting.dispose()
       store.setAuditObserver(null)

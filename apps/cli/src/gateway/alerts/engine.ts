@@ -1,7 +1,7 @@
 /**
  * The gateway's alerts. Each condition is an incident, kept in the store:
  * alerted once when it opens (and again every `repeatMinutes` while it stays
- * open, when set), with a recovery alert when it closes after one was sent, unless its setting was turned off.
+ * open, when set), with a recovery alert when it closes after one was sent.
  * Conditions are found by a poll (credits, spend limits, spend tracking) and
  * by the request path (a cap refusing a request, the buyer out of credits).
  * A failed delivery is retried a few times, unless its incident has closed,
@@ -17,13 +17,12 @@ import type { AlertDestinationRecord, AlertEventGroup, AlertIncidentRecord, Aler
 import type { AlertTransport } from './channels.js'
 import {
   balanceEmptyEvent, balanceLowEvent, balanceOkEvent, fundsUsdc, limitNearEvent, limitReachedEvent,
-  shortfallUsdc, spendTrackingDownEvent, spendTrackingOkEvent, testEvent,
-  type AlertEvent, type BalanceFacts, type LimitFacts,
+  spendTrackingDownEvent, spendTrackingOkEvent, testEvent,
+  suggestedTopup, type AlertEvent, type BalanceFacts, type LimitFacts,
 } from './events.js'
 
 /** What the engine reads about a workspace wallet; USD amounts as the buyer's decimal strings. */
 export interface AlertWalletBalance {
-  address: string
   available: string
   wallet: string | null
   stale: boolean
@@ -32,14 +31,14 @@ export interface AlertWalletBalance {
 export interface GatewayAlertsOptions {
   store: GatewayStore
   transport: AlertTransport
-  /** Confirmed by two new reads of the chain, so it takes seconds; null when it can't be. */
   balance: (buyerIdentity: string) => Promise<AlertWalletBalance | null>
+  walletAddress: (buyerIdentity: string) => Promise<string | null>
   spendFeedState: () => SpendFeedState
   /** Whether any key, member or workspace is capped (spend tracking only matters then). */
   anyBudgets?: () => boolean
   /** The console's public origin, for links in alerts; null leaves them out. */
   consoleUrl?: () => string | null
-  /** Credits that are enough to pay for a request; an out-of-credits incident stays open below them. */
+  /** Credits that close an out-of-credits incident in a workspace without a low-balance threshold (one request's hold). */
   emptyRecoveryUsdc: number
   now?: () => number
   log?: (line: string) => void
@@ -60,8 +59,8 @@ export const DEFAULT_RETRY_DELAYS_MS = [30_000, 2 * 60_000, 10 * 60_000]
 
 const BALANCE_LOW = 'balance.low'
 const BALANCE_EMPTY = 'balance.empty'
-/** Kept beside an out-of-credits incident that opened without asking for a top-up, until an alert does. */
-const TOPUP_OWED = 'balance.empty:topup_owed'
+/** Kept open while the amount of an out-of-credits incident is owed (see `_raiseEmpty`). */
+const BALANCE_OWED = 'balance.empty.owed'
 const SPEND_TRACKING = 'spend_tracking.down'
 
 /** `limit.<near|reached>:<level>:<id>:<period>:<period start>`: a new period is a new incident. */
@@ -155,7 +154,7 @@ export class GatewayAlerts {
         limitUsdc: breach.limitUsdc, spentUsdc: breach.spentUsdc, resetsAt: breach.resetsAt, consoleUrl: this._link('/keys'),
       }
       const now = this._now()
-      await this._raise(workspace, limitIncident('reached', level, scope.id, breach.period, now), limitReachedEvent(workspace, facts, now))
+      this._raise(workspace, limitIncident('reached', level, scope.id, breach.period, now), limitReachedEvent(workspace, facts, now))
     })
   }
 
@@ -167,13 +166,9 @@ export class GatewayAlerts {
       // Open already: only a reminder can be due, and the balance is read only then.
       const open = this._store.getAlertIncident(workspace.id, BALANCE_EMPTY)
       if (open && !this._reminderDue(workspace.id, open.lastSentAt)) return
-      if (this._destinations(workspace.id, 'balance').length === 0) return
-      // Opened before the read, which takes seconds: requests refused meanwhile don't read too, and the next check sends what a restart cuts short.
-      this._store.openAlertIncident(workspace.id, BALANCE_EMPTY)
-      const facts = await this._balanceFacts(workspace)
-      // Closed or alerted meanwhile, by a check with a newer read: that check asks for a top-up that is still owed.
-      if (this._store.getAlertIncident(workspace.id, BALANCE_EMPTY)?.lastSentAt !== (open?.lastSentAt ?? null)) return
-      this._raiseEmpty(workspace, facts)
+      const settings = this._store.getAlertSettings(workspace.id)
+      // Unread, the alert still goes out: requests are failing either way.
+      this._raiseEmpty(workspace, await this._balanceFacts(workspace, settings, true))
     })
   }
 
@@ -187,15 +182,15 @@ export class GatewayAlerts {
   private async _tick(): Promise<void> {
     const workspaces = this._store.listWorkspaces()
     await this._checkSpendTracking(workspaces)
-    await Promise.all(workspaces.map(async (workspace) => { // side by side: confirming a balance takes seconds
+    for (const workspace of workspaces) {
       if (this._stopped) return
       const destinations = this._destinations(workspace.id)
-      if (destinations.length === 0) return
+      if (destinations.length === 0) continue
       const settings = this._store.getAlertSettings(workspace.id)
       const groups = new Set(destinations.flatMap((destination) => destination.events))
       if (groups.has('limits')) await this._safely(() => this._checkLimits(workspace, settings))
       if (groups.has('balance')) await this._safely(() => this._checkBalance(workspace, settings))
-    }))
+    }
   }
 
   private async _checkSpendTracking(workspaces: WorkspaceRecord[]): Promise<void> {
@@ -241,11 +236,11 @@ export class GatewayAlerts {
         const incident = limitIncident('reached', row.level, row.id, row.period, now)
         // Reached says everything near would: a near incident of the same period is left out of `open`, so it closes quietly.
         open.add(incident)
-        await this._raise(workspace, incident, limitReachedEvent(workspace, facts, this._now()))
+        this._raise(workspace, incident, limitReachedEvent(workspace, facts, this._now()))
       } else if (settings.limitWarnPercent !== null && row.spent * 100 >= row.limit * settings.limitWarnPercent) {
         const incident = limitIncident('near', row.level, row.id, row.period, now)
         open.add(incident)
-        await this._raise(workspace, incident, limitNearEvent(workspace, facts, settings.limitWarnPercent, this._now()))
+        this._raise(workspace, incident, limitNearEvent(workspace, facts, settings.limitWarnPercent, this._now()))
       }
     }
     // A limit incident of a past period, a raised cap or a removed key is over; limits have no recovery alert.
@@ -255,54 +250,53 @@ export class GatewayAlerts {
   }
 
   private async _checkBalance(workspace: WorkspaceRecord, settings: AlertSettingsRecord): Promise<void> {
-    const open = this._store.getAlertIncident(workspace.id, BALANCE_EMPTY)
-    const emptyOpen = open !== null
+    const emptyOpen = this._store.getAlertIncident(workspace.id, BALANCE_EMPTY) !== null
     const lowOpen = this._store.getAlertIncident(workspace.id, BALANCE_LOW) !== null
     if (settings.lowBalanceUsdc === null && !emptyOpen && !lowOpen) return
     const now = this._now()
     const last = this._lastBalanceRead.get(workspace.id)
     if (last !== undefined && now - last < (this._options.balanceIntervalMs ?? DEFAULT_BALANCE_INTERVAL_MS)) return
     this._lastBalanceRead.set(workspace.id, now)
-    const facts = await this._balanceFacts(workspace)
-    if (!facts && emptyOpen) this._raiseEmpty(workspace, null)
-    // An unread or stale balance changes nothing else: an alert says only what the buyer reports now.
-    if (!facts) return
-    const threshold = facts.thresholdUsdc
+    const facts = await this._balanceFacts(workspace, settings)
+    const credits = facts.availableUsdc
+    // An alert says only what the buyer reports now: unread or stale credits prove nothing.
+    if (credits === null) return
+    const threshold = settings.lowBalanceUsdc
+    const hold = this._options.emptyRecoveryUsdc
     // The threshold is about everything the workspace can still spend: credits plus the USDC in its wallet
     // (deposits are capped at the buyer's credit limit, so a large top-up waits there until credits free up).
-    const funds = fundsUsdc(facts)
-    const knownMinimum = funds ?? Math.max(0, facts.availableUsdc)
-    // Out of credits is over once requests can pay again (`holdUsdc` in the credits) and the funds
-    // are above the threshold or, without one, that same hold.
-    const emptyOver = facts.availableUsdc >= facts.holdUsdc && knownMinimum >= (threshold ?? facts.holdUsdc)
-    // Refused during this read, which may be older: that request reads for itself.
-    if (!emptyOpen && this._store.getAlertIncident(workspace.id, BALANCE_EMPTY)) return
-    if (open && (!emptyOver || (open.lastSentAt === null && now - open.openedAt < DEFAULT_BALANCE_INTERVAL_MS))) {
+    // With the wallet unread, the funds are at least the credits, and no more is known.
+    const walletRead = facts.walletUsdc !== null
+    const funds = fundsUsdc(facts) ?? Math.max(0, credits)
+    // Out of credits is over once requests can pay again (one request's hold in the credits) and the funds
+    // are above the threshold or, without one, that same hold. Null: not known until the wallet is read.
+    const emptyOver = credits >= hold && funds >= (threshold ?? hold) ? true : walletRead || credits < hold ? false : null
+    const low = threshold === null || funds >= threshold ? false : walletRead ? true : null
+    if (emptyOpen && emptyOver !== true) {
       // Still out: its reminder is due on schedule even with no request refused since; it says all low would.
-      // Over while the refused request still reads: the refusal is told first and the next check says it is over.
-      this._raiseEmpty(workspace, facts)
+      // Not known: a due reminder waits, still due, for a reading that proves it.
+      if (emptyOver === false) this._raiseEmpty(workspace, facts)
       return
     }
-    if (threshold !== null && knownMinimum < threshold) { // unread, the wallet may hold the rest: a later poll alerts
-      if (funds !== null) this._raise(workspace, BALANCE_LOW, balanceLowEvent(workspace, { ...facts, thresholdUsdc: threshold }, this._now()))
+    if (low === null) return
+    if (low && threshold !== null) {
+      this._raise(workspace, BALANCE_LOW, balanceLowEvent(workspace, { ...facts, thresholdUsdc: threshold }, this._now()))
       return
     }
-    if (threshold === null) this._close(workspace.id, BALANCE_LOW) // turned off, not topped up
-    await this._resolve(workspace, [BALANCE_LOW, BALANCE_EMPTY], () => balanceOkEvent(workspace, facts, this._now()))
+    await this._resolve(workspace, emptyOver ? [BALANCE_LOW, BALANCE_EMPTY, BALANCE_OWED] : [BALANCE_LOW], () => balanceOkEvent(workspace, facts, this._now()))
   }
 
-  /** The wallet as the buyer reports it now, with the settings as they are after that read; null when it is unread or stale. */
-  private async _balanceFacts(workspace: WorkspaceRecord): Promise<BalanceFacts & { availableUsdc: number } | null> {
+  /** The wallet as the buyer reports it now, each value null when unread or stale. With the credits unread, the deposit address is read only for a `refused` request: a check stops there. */
+  private async _balanceFacts(workspace: WorkspaceRecord, settings: AlertSettingsRecord, refused = false): Promise<BalanceFacts> {
     const balance = await this._options.balance(workspace.buyerIdentity).catch(() => null)
-    if (!balance || balance.stale || this._stopped) return null
-    const available = decimalToUsdc(balance.available)
-    if (available === null) return null
-    return { ...this._settingsFacts(workspace), walletAddress: balance.address, availableUsdc: available, walletUsdc: decimalToUsdc(balance.wallet) }
+    const fresh = balance && !balance.stale ? balance : null
+    const availableUsdc = decimalToUsdc(fresh?.available ?? null)
+    const walletAddress = availableUsdc !== null || refused ? await this._options.walletAddress(workspace.buyerIdentity).catch(() => null) : null
+    return { ...this._settingsFacts(settings), walletAddress, availableUsdc, walletUsdc: decimalToUsdc(fresh?.wallet ?? null) }
   }
 
-  private _settingsFacts(workspace: WorkspaceRecord): Pick<BalanceFacts, 'thresholdUsdc' | 'topupTargetUsdc' | 'holdUsdc' | 'consoleUrl'> {
-    const settings = this._store.getAlertSettings(workspace.id)
-    return { thresholdUsdc: settings.lowBalanceUsdc, topupTargetUsdc: settings.topupTargetUsdc, holdUsdc: this._options.emptyRecoveryUsdc, consoleUrl: this._link('/wallet') }
+  private _settingsFacts(settings: AlertSettingsRecord): Pick<BalanceFacts, 'thresholdUsdc' | 'topupTargetUsdc' | 'consoleUrl'> {
+    return { thresholdUsdc: settings.lowBalanceUsdc, topupTargetUsdc: settings.topupTargetUsdc, consoleUrl: this._link('/wallet') }
   }
 
   private _scope(level: BudgetLevel, key: ApiKeyRecord, workspace: WorkspaceRecord): { id: string; label: string } | null {
@@ -316,29 +310,37 @@ export class GatewayAlerts {
     return this._store.listAlertDestinations(workspaceId).filter((destination) => takes(destination, group))
   }
 
-  /** Raises out of credits, also with the balance unread. The first alert that asks for a top-up goes out whatever `repeatMinutes` says. */
-  private _raiseEmpty(workspace: WorkspaceRecord, read: BalanceFacts | null): void {
-    const facts = read ?? { ...this._settingsFacts(workspace), walletAddress: null, availableUsdc: null, walletUsdc: null }
-    const asks = shortfallUsdc(facts) > 0
-    const raised = this._raise(workspace, BALANCE_EMPTY, balanceEmptyEvent(workspace, facts, this._now()), asks && this._store.getAlertIncident(workspace.id, TOPUP_OWED) !== null)
-    if (raised && asks) this._store.closeAlertIncident(workspace.id, TOPUP_OWED)
-    if (raised === 'first' && !asks) this._store.openAlertIncident(workspace.id, TOPUP_OWED)
+  /**
+   * Opens `incident` and alerts it, or, while it stays open, alerts it again
+   * once `repeatMinutes` have passed, or at once with `now`. Nothing opens without
+   * a destination for it, so one added later still hears of a condition that is
+   * still there. True when it was sent.
+   */
+  private _raise(workspace: WorkspaceRecord, incident: string, event: AlertEvent, now = false): boolean {
+    const destinations = this._destinations(workspace.id, event.group ?? undefined)
+    if (destinations.length === 0) return false
+    if (!this._store.openAlertIncident(workspace.id, incident) && !now) {
+      const open = this._store.getAlertIncident(workspace.id, incident)
+      if (!open || !this._reminderDue(workspace.id, open.lastSentAt)) return false
+    }
+    this._store.touchAlertIncident(workspace.id, incident)
+    this._dispatch(destinations, event, [incident])
+    return true
   }
 
   /**
-   * Opens `incident` and alerts it, or, while it stays open, alerts it again
-   * once `repeatMinutes` have passed. Nothing opens without a destination for
-   * it, so one added later still hears of a condition that is still there.
+   * Opens or reminds out of credits. While every alert of it went out with a balance unread, its amount
+   * is owed: the first check that reads both and finds an amount above $0 sends one more, and any alert
+   * sent with both read settles it. The debt is kept in the store, so it outlives a restart, and it
+   * closes with out of credits. Nothing here waits, so two refusals at once cannot both send the amount.
    */
-  private _raise(workspace: WorkspaceRecord, incident: string, event: AlertEvent, again = false): 'first' | 'repeated' | null {
-    const destinations = this._destinations(workspace.id, event.group ?? undefined)
-    if (destinations.length === 0 || this._stopped || !this._store.getWorkspace(workspace.id)) return null
-    this._store.openAlertIncident(workspace.id, incident)
-    const lastSentAt = this._store.getAlertIncident(workspace.id, incident)?.lastSentAt ?? null
-    if (lastSentAt !== null && !again && !this._reminderDue(workspace.id, lastSentAt)) return null
-    this._store.touchAlertIncident(workspace.id, incident)
-    this._dispatch(destinations, event, [incident])
-    return lastSentAt === null ? 'first' : 'repeated'
+  private _raiseEmpty(workspace: WorkspaceRecord, facts: BalanceFacts): void {
+    const read = facts.availableUsdc !== null && facts.walletUsdc !== null
+    const opening = this._store.getAlertIncident(workspace.id, BALANCE_EMPTY) === null
+    const owed = read && !opening && this._store.getAlertIncident(workspace.id, BALANCE_OWED) !== null && (suggestedTopup(facts) ?? 0) > 0
+    if (!this._raise(workspace, BALANCE_EMPTY, balanceEmptyEvent(workspace, facts, this._now()), owed)) return
+    if (read) this._store.closeAlertIncident(workspace.id, BALANCE_OWED)
+    else if (opening) this._store.openAlertIncident(workspace.id, BALANCE_OWED)
   }
 
   /** Whether an open incident last alerted at `lastSentAt` is due its `repeatMinutes` reminder. */
@@ -366,7 +368,6 @@ export class GatewayAlerts {
   private _close(workspaceId: string, incident: string): AlertIncidentRecord | null {
     const closed = this._store.closeAlertIncident(workspaceId, incident)
     if (!closed) return null
-    if (incident === BALANCE_EMPTY) this._store.closeAlertIncident(workspaceId, TOPUP_OWED)
     const key = incidentKey(workspaceId, incident)
     const previous = this._dispatches.get(key)
     if (previous) previous.current = false

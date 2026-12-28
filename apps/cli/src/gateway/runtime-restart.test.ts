@@ -1,10 +1,6 @@
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
@@ -102,73 +98,4 @@ test('the startup sweep reads only unfinished requests, not the whole request lo
     store.close()
     rmSync(dataDir, { recursive: true, force: true })
   }
-})
-
-test('a restarted gateway confirms an owed top-up with new reads on a slow chain, and stops without waiting for one', { timeout: 40_000 }, async (t) => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'antseed-gateway-restart-'))
-  t.after(() => rmSync(dataDir, { recursive: true, force: true }))
-  const serve = async (answer: (url: URL, body: any) => unknown) => {
-    const server = createServer(async (req, res) => {
-      const chunks: Buffer[] = []
-      for await (const chunk of req) chunks.push(chunk as Buffer)
-      const body = Buffer.concat(chunks).toString()
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(await answer(new URL(req.url ?? '/', 'http://buyer'), body ? JSON.parse(body) : null)))
-    }).listen(0, '127.0.0.1')
-    await once(server, 'listening')
-    t.after(() => { server.closeAllConnections(); server.close() })
-    return (server.address() as AddressInfo).port
-  }
-  const address = `0x${'1'.repeat(40)}`
-  let chain = sleep(3_200)
-  let asked = () => {}
-  const reads: number[] = []
-  let credits = '0.000000'
-  const buyerPort = await serve(async (url) => {
-    if (url.pathname === '/_antseed/balances') {
-      reads.push(Date.now())
-      asked()
-      await chain
-    }
-    return ({
-      '/_antseed/balances': { address, available: credits, reserved: '0.000000', walletUsdc: '0.300000' },
-      '/_antseed/channels': { channels: [] },
-      '/_antseed/buyer-identities': { identities: [{ name: DEFAULT_BUYER_IDENTITY, address }] },
-    })[url.pathname] ?? {}
-  })
-  let received = (_alert: unknown) => {}
-  const nextAlert = () => new Promise((resolve) => { received = resolve })
-  const hook = await serve((_url, body) => { received([body.type, body.data.suggested_topup_usd]); return {} })
-
-  // Out of credits an hour ago with the wallet unread; a repeat is due.
-  const seed = new GatewayStore(dataDir, () => Date.now() - 60 * 60_000)
-  seed.createKey({ label: 'App', limits: { daily: null, monthly: null, total: null }, expiresAt: null })
-  const workspaceId = seed.defaultWorkspace().id
-  seed.createAlertDestination({ workspaceId, kind: 'webhook', label: 'Ops', target: `http://127.0.0.1:${hook}`, secret: 'whsec_test', events: ['balance'], enabled: true })
-  seed.setAlertSettings(workspaceId, { lowBalanceUsdc: 100_000, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: 30 })
-  for (const incident of ['balance.empty', 'balance.empty:topup_owed']) seed.openAlertIncident(workspaceId, incident)
-  seed.touchAlertIncident(workspaceId, 'balance.empty')
-  seed.close()
-
-  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ payments: { maxReserveAmountUsdc: '5000000' } }))
-  const owed = nextAlert()
-  const runtime = await startGatewayRuntime({ ...runtimeOptions(dataDir), buyerPort })
-  assert.deepEqual(await owed, ['balance.empty', '0.750000'], 'enough to be swept, up to what a new channel can reserve, however high the setting')
-  assert.ok(reads[1]! - reads[0]! > 3_200 + 5_000, 'the buyer answers from a read up to 5 s old')
-  await runtime.stop()
-
-  // A buyer that reserves less for a new channel can pay for one sooner.
-  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ payments: { maxReserveAmountUsdc: '250000' } }))
-  credits = '0.250000'
-  const over = nextAlert()
-  const lower = await startGatewayRuntime({ ...runtimeOptions(dataDir), buyerPort })
-  assert.deepEqual(await over, ['balance.ok', '0.000000'])
-  await lower.stop()
-
-  chain = sleep(10_000, undefined, { ref: false })
-  const reading = new Promise<void>((resolve) => { asked = resolve })
-  const second = await startGatewayRuntime({ ...runtimeOptions(dataDir), buyerPort })
-  await reading
-  const stoppedAt = Date.now()
-  await second.stop()
-  assert.ok(Date.now() - stoppedAt < 2_000, 'the read is cancelled')
 })

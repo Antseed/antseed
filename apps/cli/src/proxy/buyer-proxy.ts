@@ -363,7 +363,7 @@ const BALANCE_CACHE_TTL_MS = 15_000
 /** A balance up to this much past its TTL is answered at once while it refreshes. */
 const BALANCE_REVALIDATE_MS = 45_000
 /** `fresh=1` re-reads the chain at most this often per address. */
-export const BALANCE_FRESH_FLOOR_MS = 5_000
+const BALANCE_FRESH_FLOOR_MS = 5_000
 const CONTROL_SECRET_RECHECK_MS = 1_000
 /** Floor between forced re-reads on a secret mismatch, so a stream of bad secrets can't hammer the disk. */
 const CONTROL_SECRET_FORCED_RECHECK_MS = 100

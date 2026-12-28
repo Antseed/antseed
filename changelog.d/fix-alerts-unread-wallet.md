@@ -1,3 +1,6 @@
 ### Fixed
 
-- Gateway: credits alerts no longer ask for a top-up the workspace already holds. They use only a balance that two new reads of the chain confirm: until then a low-credits alert waits, and an out-of-credits alert goes out with `suggested_topup_usd` and `funds_usd` set to `null`, then once more with the amount if a top-up is still needed. An alert says to send USDC only when the credits and the wallet hold too little, and the amount it suggests is enough to be moved into the credits, fee included. After an out-of-credits alert, "credits topped up" now goes out only once the credits cover a new payment channel (up to $1), so requests can be paid for again.
+- Gateway: credit alerts no longer count a wallet balance that can't be read as $0, so they no longer warn of low credits that are there, or ask a top-up script for funds already in the wallet.
+  - With the wallet unread, the credits alone count: they can end an alert or keep out of credits open, but never start a low-credits alert. A due reminder waits until a reading shows the condition still holds.
+  - An unread value, and every number that needs it, is `null` in the webhook data (`wallet_usd`, `funds_usd`, `suggested_topup_usd`, and `available_usd` with the credits unread) and left out of the message, which says what couldn't be read.
+  - An out-of-credits alert sent without an amount is followed by one more, with the amount, at the first check that reads both balances and finds something to add. It is sent once, also across a restart.
