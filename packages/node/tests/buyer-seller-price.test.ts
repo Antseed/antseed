@@ -236,26 +236,29 @@ describe('the price of a request with no billing route', () => {
 });
 
 describe('what the buyer signs over many requests', () => {
-  async function sendAll(stack: BuyerSellerStack, count: number): Promise<void> {
+  /** Sends `count` requests one after another and closes; the number of answers delivered. */
+  async function sendAll(stack: BuyerSellerStack, count: number): Promise<number> {
+    let delivered = 0;
     for (let i = 0; i < count; i += 1) {
-      await stack.send(stack.chat(`many-${i}`)).catch(() => undefined);
+      if ((await stack.send(stack.chat(`many-${i}`))).statusCode === 200) delivered += 1;
       await stack.settle();
     }
-    await stack.close().catch(() => undefined);
+    await stack.close();
     await stack.settle();
+    return delivered;
   }
 
   it('signs one overdraft window and what is owed at the announced price, with no top-up', async () => {
     // 21 answers of 20 input tokens at $1 per million owe 420.
     const stack = stackFor({ providerPricing: { venice: { defaults: ANNOUNCED } } }, 20, 0);
-    await sendAll(stack, 21);
+    expect(await sendAll(stack, 21)).toBe(21);
     expect(stack.totalSigned()).toBeLessThanOrEqual(MAX_PER_REQUEST + 420n);
     expect(stack.topUp).not.toHaveBeenCalled();
   }, 120_000);
 
   it('signs at most one overdraft window to a peer that announces no price, with no top-up', async () => {
     const stack = stackFor({}, 10, 0);
-    await sendAll(stack, 21);
+    expect(await sendAll(stack, 21)).toBe(21);
     expect(stack.totalSigned()).toBeLessThanOrEqual(MAX_PER_REQUEST);
     expect(stack.topUp).not.toHaveBeenCalled();
   }, 120_000);
