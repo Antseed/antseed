@@ -4342,9 +4342,7 @@ describe('BuyerPaymentManager', () => {
     expect(manager.getVerifiedCost(sellerPeerId)).toBe(5_000n);
   });
 
-  it('extendCurrentSpendingAuth allows one per-request window per in-flight request for a catch-up', async () => {
-    // Several parallel requests to one seller can leave its spend more than
-    // one per-request window ahead of what the buyer signed.
+  it('extendCurrentSpendingAuth signs a catch-up one per-request window past verified cost, however many requests are in flight', async () => {
     const sellerPeerId = fakePeerId('seller-parallel-catch-up');
     const tightConfig = makeConfig(tempDir, {
       maxPerRequestUsdc: 10_000n,
@@ -4370,11 +4368,10 @@ describe('BuyerPaymentManager', () => {
     }, mux);
     mux.sentSpendingAuths.length = 0;
 
-    // Three requests in flight: the signable window grows to 3 × 10_000, and
-    // an inflated target is still capped at verifiedCost + 3 × maxPerRequestUsdc.
-    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 1_000_000n, undefined, 3);
+    // An inflated target is capped at verifiedCost + maxPerRequestUsdc.
+    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 1_000_000n);
     expect(mux.sentSpendingAuths).toHaveLength(1);
-    expect(BigInt((mux.sentSpendingAuths[0] as Record<string, string>).cumulativeAmount)).toBe(35_000n);
+    expect(BigInt((mux.sentSpendingAuths[0] as Record<string, string>).cumulativeAmount)).toBe(15_000n);
     expect(manager.getVerifiedCost(sellerPeerId)).toBe(5_000n);
   });
 

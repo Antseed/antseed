@@ -972,7 +972,7 @@ export class BuyerRequestHandler {
           options.onPaymentWait();
           if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
         }
-        const result = await negotiator.handle402(paymentResponse, peer, conn, req, mux.activeRequestCount() + 1);
+        const result = await negotiator.handle402(paymentResponse, peer, conn, req);
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);
         }

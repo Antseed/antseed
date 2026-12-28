@@ -1100,10 +1100,9 @@ export class BuyerPaymentManager {
     paymentMux: PaymentMux,
     targetCumulative?: bigint,
     requestId?: string,
-    inFlightRequests = 1,
   ): Promise<string> {
     const { sessionId, topUp } = await this._withSellerLock(sellerPeerId, () => this._extendCurrentSpendingAuth(
-      sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId, inFlightRequests,
+      sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId,
     ));
     // Sent after the SpendingAuth so the seller processes the higher cumulative
     // first, meeting the on-chain settle threshold for topUp.
@@ -1117,7 +1116,6 @@ export class BuyerPaymentManager {
     paymentMux: PaymentMux,
     targetCumulative: bigint | undefined,
     requestId: string | undefined,
-    inFlightRequests: number,
   ): Promise<{ sessionId: string; topUp: boolean }> {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
@@ -1136,14 +1134,6 @@ export class BuyerPaymentManager {
     maxSignable = reopened.maxSignable;
 
     const ceiling = this._getCeiling(sellerPeerId);
-    // A seller catch-up target covers every request served on the channel, so
-    // with several requests in flight allow one per-request window for each,
-    // still capped at the reserve ceiling.
-    if (targetCumulative != null && inFlightRequests > 1) {
-      const catchUpMax = reopened.verifiedCost
-        + this._config.maxPerRequestUsdc * BigInt(Math.floor(inFlightRequests));
-      maxSignable = catchUpMax < ceiling ? catchUpMax : ceiling;
-    }
     // The seller's target is what it has delivered. Signing more would make
     // undelivered work claimable on-chain, and signing less than the target
     // would leave the seller rejecting us in a 402 loop.

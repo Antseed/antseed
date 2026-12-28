@@ -856,9 +856,8 @@ export class BuyerPaymentNegotiator {
     peer: BuyerPeerView,
     conn: BuyerConnection,
     req: SerializedHttpRequest,
-    inFlightRequests = 1,
   ): Promise<Handle402Result> {
-    return this._withPaymentWork(peer.peerId, () => this._handle402(response, peer, conn, req, inFlightRequests));
+    return this._withPaymentWork(peer.peerId, () => this._handle402(response, peer, conn, req));
   }
 
   private async _handle402(
@@ -866,7 +865,6 @@ export class BuyerPaymentNegotiator {
     peer: BuyerPeerView,
     conn: BuyerConnection,
     req: SerializedHttpRequest,
-    inFlightRequests = 1,
   ): Promise<Handle402Result> {
     const hadLockedSession = this._lockedPeers.has(peer.peerId);
     const directPaymentBody = parsePaymentRequiredBody(response.body);
@@ -1098,7 +1096,6 @@ export class BuyerPaymentNegotiator {
           liveTarget,
           liveTarget == null,
           req.requestId,
-          inFlightRequests,
         );
       } catch (err) {
         if (!(err instanceof SessionReplacedError)) throw err;
@@ -1894,7 +1891,6 @@ export class BuyerPaymentNegotiator {
     targetCumulative: bigint | null = null,
     requireFreshAck = false,
     requestId?: string,
-    inFlightRequests = 1,
   ): Promise<boolean> {
     if (!session) {
       return false;
@@ -2031,7 +2027,6 @@ export class BuyerPaymentNegotiator {
         pmux,
         targetCumulative,
         requestId,
-        inFlightRequests,
       );
       // A higher SpendingAuth committed while the catch-up was signed counts
       // too, though its writer may not have adopted it in memory yet.

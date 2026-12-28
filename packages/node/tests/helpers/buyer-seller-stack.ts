@@ -27,7 +27,7 @@ import { connectionPair, wireFrames } from './framed-connection.js';
 import type { PeerInfo } from '../../src/types/peer.js';
 import { identityFromPrivateKeyHex, type Identity } from '../../src/p2p/identity.js';
 import type { Provider } from '../../src/interfaces/seller-provider.js';
-import type { SerializedHttpRequest } from '../../src/types/http.js';
+import type { SerializedHttpRequest, SerializedHttpResponse } from '../../src/types/http.js';
 import type { CloseChannelResultPayload, SpendingAuthPayload } from '../../src/types/protocol.js';
 import { fakeChannelChain, type ChainChannel } from './fake-channel-chain.js';
 
@@ -54,6 +54,8 @@ export interface BuyerSellerStackOptions {
   extraServices?: string[];
   /** Replaces parts of the seller's provider, such as how it answers. */
   provider?: Partial<Provider>;
+  /** Changes what the seller sends as an answer, as a seller's own code could. */
+  sellerAnswers?: (response: SerializedHttpResponse) => SerializedHttpResponse;
   /** The buyer's deposit: what its channels on the fake chain may hold in all. Default: $50, never used up. */
   depositUsdc?: bigint;
 }
@@ -171,6 +173,11 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     channelsClient: seller.channelsClient, announcer: null, emit: () => false, resourceOwnershipStore: ownership,
   });
   const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, buyerIdentity.peerId, sellerPayment, sellerVerification);
+  const { sellerAnswers } = options;
+  if (sellerAnswers) {
+    const sendAnswer = sellerProxy.sendProxyResponse.bind(sellerProxy);
+    sellerProxy.sendProxyResponse = (response) => sendAnswer(sellerAnswers(response));
+  }
   wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
 
   const flags: unknown[] = [];
