@@ -17,7 +17,7 @@ export function restoreCapabilities({ provider, before }: InitializedProvider): 
   const capabilities = provider.serviceCapabilities
   if (!capabilities) return
   for (const service of new Set([...Object.keys(capabilities), ...Object.keys(before ?? {})])) {
-    if (!isDeepStrictEqual(ownCapabilities(capabilities, service), ownCapabilities(before, service))) writeService(capabilities, service, ownCapabilities(before, service))
+    if (!isDeepStrictEqual(ownCapabilities(capabilities, service), ownCapabilities(before, service))) writeService(capabilities, service, structuredClone(ownCapabilities(before, service)))
   }
 }
 
@@ -26,16 +26,31 @@ function ownCapabilities(map: CapabilityMap | undefined, service: string): Servi
   return map && Object.hasOwn(map, service) ? map[service] : undefined
 }
 
-function writeService(capabilities: CapabilityMap, service: string, value: ServiceCapabilities | undefined): void {
-  if (value === undefined) delete capabilities[service]
+function writeService(capabilities: CapabilityMap, service: string, entry: ServiceCapabilities | undefined): void {
+  if (entry === undefined) delete capabilities[service]
   // Defined, not assigned, so a service named `__proto__` is an entry and not the map's prototype.
-  else Object.defineProperty(capabilities, service, { value: structuredClone(value), writable: true, enumerable: true, configurable: true })
+  else Object.defineProperty(capabilities, service, { value: entry, writable: true, enumerable: true, configurable: true })
 }
 
-/** An entry's token limits (`limits` true), or everything else in it (`limits` false). */
-function partOf(capabilities: ServiceCapabilities | undefined, limits: boolean): ServiceCapabilities {
-  return Object.fromEntries(Object.entries(capabilities ?? {})
-    .filter(([field]) => (field === 'contextWindow' || field === 'maxOutputTokens') === limits)) as ServiceCapabilities
+/** The fields the entries disagree on. A field only some of them have is one. */
+function differingFields(entries: readonly (ServiceCapabilities | undefined)[]): (keyof ServiceCapabilities)[] {
+  const fields = new Set(entries.flatMap((caps) => Object.keys(caps ?? {}) as (keyof ServiceCapabilities)[]))
+  return [...fields].filter((field) =>
+    new Set(entries.map((caps) => caps && Object.hasOwn(caps, field) ? sameNameCapabilitiesKey({ [field]: caps[field] }) : null)).size > 1)
+}
+
+/** `current` with `fields` as they were in `prior`; no entry when nothing is left and there was none before. */
+function withPriorFields(
+  current: ServiceCapabilities | undefined,
+  prior: ServiceCapabilities | undefined,
+  fields: readonly (keyof ServiceCapabilities)[],
+): ServiceCapabilities | undefined {
+  const next: ServiceCapabilities = { ...current }
+  for (const field of fields) {
+    if (prior && Object.hasOwn(prior, field)) Object.assign(next, { [field]: structuredClone(prior[field]) })
+    else delete next[field]
+  }
+  return prior || Object.keys(next).length > 0 ? next : undefined
 }
 
 /**
@@ -43,13 +58,11 @@ function partOf(capabilities: ServiceCapabilities | undefined, limits: boolean):
  * same capabilities, or the node refuses to start. A plugin can fill
  * capabilities from its upstream at start (`fillCapabilities()`), and two upstreams
  * can answer differently (one publishes a list, the other fails or publishes none).
- * For each shared service this compares the token limits and the rest of the entry
- * separately, and where only the fill made a part differ, puts back in that part what
- * every provider involved had before, in place. So upstreams that state different
- * windows still announce the reasoning efforts they agree on. It never
- * throws: an entry that can't be written (a map the plugin froze) is left as filled
- * and named in the warning, and the node's own check refuses the start if they
- * still differ.
+ * For each shared service this puts back, in place, the fields that differ after the fill,
+ * and keeps the ones that agree. When one of those fields differed before the fill too, the
+ * service is left for the node's own check, which refuses the start. It never throws: an
+ * entry that can't be written (a map the plugin froze) is left as filled and named in the
+ * warning, and the node refuses the start if they still differ.
  *
  * Returns one warning line per provider name it changed.
  */
@@ -67,22 +80,22 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
   const restored = new Map<string, { name: string; services: string[]; failed: string[] }>()
   for (const { name, service, members } of shared.values()) {
     if (members.length < 2) continue
-    const agree = (of: (member: InitializedProvider) => CapabilityMap | undefined, limits: boolean) =>
-      new Set(members.map((member) => sameNameCapabilitiesKey(partOf(ownCapabilities(of(member), service), limits)))).size === 1
-    const diverged = [true, false].filter((limits) => !agree((member) => member.provider.serviceCapabilities, limits))
-    // A part that already differed before the fill can't be put right here: the node refuses that start.
-    if (diverged.length === 0 || diverged.some((limits) => !agree((member) => member.before, limits))) continue
+    const after = members.map(({ provider }) => ownCapabilities(provider.serviceCapabilities, service))
+    if (new Set(after.map(sameNameCapabilitiesKey)).size === 1) continue
+    const fields = differingFields(after)
+    const differedBefore = differingFields(members.map(({ before }) => ownCapabilities(before, service)))
+    if (fields.some((field) => differedBefore.includes(field))) continue
     const key = name.toLowerCase()
     const entry = restored.get(key) ?? { name, services: [], failed: [] }
-    restored.set(key, entry)
+    let changed = false
     for (const member of members) {
       const capabilities = member.provider.serviceCapabilities
+      if (!capabilities) continue
       const current = ownCapabilities(capabilities, service)
-      const prior = ownCapabilities(member.before, service)
-      const merged = Object.assign({}, ...[true, false].map((limits) => partOf(diverged.includes(limits) ? prior : current, limits))) as ServiceCapabilities
-      const next = prior === undefined && Object.keys(merged).length === 0 ? undefined : merged
-      // Only a member whose entry changes is written, so one that did not fill is left untouched.
-      if (!capabilities || sameNameCapabilitiesKey(current) === sameNameCapabilitiesKey(next)) continue
+      const next = withPriorFields(current, ownCapabilities(member.before, service), fields)
+      // Only an entry that changes is written, so a member that did not fill is left untouched.
+      if (sameNameCapabilitiesKey(next) === sameNameCapabilitiesKey(current)) continue
+      changed = true
       try {
         writeService(capabilities, service, next)
       } catch (err) {
@@ -90,11 +103,13 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
         entry.failed.push(`${service} (${err instanceof Error ? err.message : String(err)})`)
       }
     }
+    if (!changed) continue
     entry.services.push(service)
+    restored.set(key, entry)
   }
 
   return [...restored.values()].map(({ name, services, failed }) => failed.length === 0
-    ? `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}; announcing the configured values where they differ`
+    ? `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}; announcing the configured values of the fields that differ`
     : `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}, and could not put back the configured capabilities for ${failed.join(', ')}`,
   )
 }

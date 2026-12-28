@@ -91,7 +91,6 @@ export {
   type UpstreamReasoning,
 } from './upstream-reasoning.js';
 export {
-  TOKEN_LIMIT_PROTOCOLS,
   fillTokenLimitCapabilities,
   indexOpenAiModels,
   openAiModelEntryTokenLimits,
@@ -99,3 +98,8 @@ export {
   smallestTokenCount,
   type UpstreamTokenLimits,
 } from './upstream-token-limits.js';
+export {
+  fillQuantizationCapability,
+  normalizeQuantizationLabel,
+  servicesAwaitingQuantization,
+} from './upstream-quantization.js';

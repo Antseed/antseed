@@ -2,12 +2,15 @@ import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import {
   asJsonObject,
   fetchUpstreamJson,
+  fillQuantizationCapability,
   fillReasoningCapabilities,
   fillTokenLimitCapabilities,
   indexOpenAiModels,
   namesReasoningLevel,
+  normalizeQuantizationLabel,
   OPENAI_LISTING_PROTOCOLS,
   openAiModelEntryTokenLimits,
+  servicesAwaitingQuantization,
   servicesAwaitingReasoning,
   servicesAwaitingTokenLimits,
   type UpstreamReasoning,
@@ -26,6 +29,14 @@ export function ollamaReasoning(show: unknown): UpstreamReasoning | null {
   const values: unknown[] = thinking.values;
   if (!values.some((value) => value === true || (typeof value === 'string' && value !== 'none'))) return null;
   return { efforts: values.filter((value) => typeof value !== 'boolean'), reasons: true };
+}
+
+/**
+ * Quantization label of an Ollama `/api/show` answer (`details.quantization_level`,
+ * e.g. `"Q4_K_M"` → `"q4_k_m"`). Null when absent, `"unknown"`, or invalid.
+ */
+export function ollamaQuantization(show: unknown): string | null {
+  return normalizeQuantizationLabel(asJsonObject(asJsonObject(show)?.details)?.quantization_level);
 }
 
 /**
@@ -75,14 +86,16 @@ const MISSING_ENDPOINT_STATUSES = new Set([404, 405]);
 
 /** What a server says about one model. */
 interface LocalModelInfo {
-  reasoning: UpstreamReasoning | null;
-  tokenLimits: UpstreamTokenLimits | null;
+  reasoning?: UpstreamReasoning | null;
+  quantization?: string | null;
+  tokenLimits?: UpstreamTokenLimits | null;
 }
 
 /**
- * The server's reasoning levels and token limits for one model; `missing` when both
- * endpoints are missing (a 404 or 405, as on vLLM or SGLang, which publish no levels);
- * `unread` when neither endpoint answered otherwise.
+ * What the server says about one model; `missing` when it is neither llama.cpp nor Ollama (no such
+ * endpoint, a 404 or 405, as on vLLM or SGLang, or a `/props` with other JSON); `unread` when an
+ * endpoint failed otherwise and the other did not answer for it. `withProps` false asks Ollama's
+ * endpoint only: llama.cpp's `/props` holds no quantization.
  */
 async function upstreamModelInfo(
   base: string,
@@ -90,6 +103,7 @@ async function upstreamModelInfo(
   headers: Record<string, string>,
   fetchImpl: typeof fetch,
   signal: AbortSignal,
+  withProps: boolean,
 ): Promise<LocalModelInfo | 'missing' | 'unread'> {
   let missing = 0;
   const noteMissing: typeof fetch = async (input, init) => {
@@ -97,27 +111,34 @@ async function upstreamModelInfo(
     if (MISSING_ENDPOINT_STATUSES.has(response.status)) missing += 1;
     return response;
   };
-  // llama.cpp: one model per server, or `?model=` in router mode; `autoload=false` never loads a model to answer.
-  const props = await fetchUpstreamJson(
-    `${base}/props?${new URLSearchParams({ model, autoload: 'false' })}`,
-    { headers, signal },
-    noteMissing,
-  );
-  const llamaCpp = asJsonObject(props);
-  if (asJsonObject(llamaCpp?.chat_template_caps) || asJsonObject(llamaCpp?.default_generation_settings)) {
-    return { reasoning: llamaCppReasoning(props), tokenLimits: llamaCppTokenLimits(props) };
+  let props: unknown;
+  if (withProps) {
+    // llama.cpp: one model per server, or `?model=` in router mode; `autoload=false` never loads a model to answer.
+    props = await fetchUpstreamJson(
+      `${base}/props?${new URLSearchParams({ model, autoload: 'false' })}`,
+      { headers, signal },
+      noteMissing,
+    );
+    const llamaCpp = asJsonObject(props);
+    if (asJsonObject(llamaCpp?.chat_template_caps) || asJsonObject(llamaCpp?.default_generation_settings)) {
+      return { reasoning: llamaCppReasoning(props), tokenLimits: llamaCppTokenLimits(props) };
+    }
   }
   const show = await fetchUpstreamJson(
     `${base}/api/show`,
     { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ model }), signal },
     noteMissing,
   );
-  if (props === undefined && show === undefined) return missing === 2 ? 'missing' : 'unread';
-  return { reasoning: ollamaReasoning(show), tokenLimits: ollamaTokenLimits(show) };
+  if (show === undefined) {
+    // Not a failure: an endpoint the server doesn't have, or a `/props` with another JSON answer.
+    const settled = missing + (props === undefined ? 0 : 1);
+    return settled === (withProps ? 2 : 1) ? 'missing' : 'unread';
+  }
+  return { reasoning: ollamaReasoning(show), quantization: ollamaQuantization(show), tokenLimits: ollamaTokenLimits(show) };
 }
 
 /**
- * The entries of the models a server without `/props` or `/api/show` lists at
+ * The entries of the models a server that is neither llama.cpp nor Ollama lists at
  * `/v1/models` (`max_model_len` on vLLM and SGLang), by model id; `missing` when
  * that endpoint is missing too, `unread` when it failed.
  */
@@ -143,11 +164,11 @@ const PROBE_CONCURRENCY = 4;
 export const LOCAL_PROBE_DEADLINE_MS = 30_000;
 
 /**
- * Announce the reasoning efforts and token limits of services the seller did not set itself, from the local
- * server's own model metadata, read at start with the relay's base URL and key, a few models at a time. The
- * server is recognised by the shape of its answer. A server with neither endpoint (vLLM, SGLang) is asked once
- * for its `/v1/models` listing, for token limits only. The whole read ends after `deadlineMs`. A model without
- * an answer leaves its services unchanged, and one line is logged when the server could not be read.
+ * Announce the reasoning efforts, quantization and token limits of services the seller did not set itself, from
+ * the local server's own model metadata, read at start with the relay's base URL and key, a few models at a time.
+ * The server is recognised by the shape of its answer. One that is neither llama.cpp nor Ollama (vLLM, SGLang) is
+ * asked once for its `/v1/models` listing, for token limits only. The whole read ends after `deadlineMs`. A model
+ * without an answer leaves its services unchanged, and one line is logged when the server could not be read.
  */
 export async function announceLocalReasoning(
   baseUrl: string,
@@ -160,41 +181,42 @@ export async function announceLocalReasoning(
   deadlineMs = LOCAL_PROBE_DEADLINE_MS,
 ): Promise<void> {
   const awaitingReasoning = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
+  const awaitingQuantization = servicesAwaitingQuantization(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
   const awaitingLimits = servicesAwaitingTokenLimits(services, serviceApiProtocols, serviceCapabilities);
-  if (awaitingReasoning.length === 0 && awaitingLimits.length === 0) return;
   const base = baseUrl.replace(/\/+$/, '');
   const signal = AbortSignal.timeout(deadlineMs);
-  const models = [...new Set([...awaitingReasoning, ...awaitingLimits].map(upstreamModelOf))];
-  // One probe outcome per model: what the server said, `missing` for a server with neither endpoint, or `unread`.
+  const propsModels = new Set([...awaitingReasoning, ...awaitingLimits].map(upstreamModelOf));
+  const models = [...new Set([...propsModels, ...awaitingQuantization.map(upstreamModelOf)])];
+  if (models.length === 0) return;
+  // One probe outcome per model: what the server said, `missing`, or `unread`.
   const probed = new Map<string, LocalModelInfo | 'missing' | 'unread'>();
   const probe = async () => {
     for (let model = models.shift(); model !== undefined; model = models.shift()) {
-      probed.set(model, signal.aborted ? 'unread' : await upstreamModelInfo(base, model, headers, fetchImpl, signal).catch(() => 'unread' as const));
+      probed.set(model, signal.aborted
+        ? 'unread'
+        : await upstreamModelInfo(base, model, headers, fetchImpl, signal, propsModels.has(model)).catch(() => 'unread' as const));
     }
   };
   await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, models.length) }, probe));
-  const unread = new Set<string>(); // fixed labels of the endpoints that failed
-  if ([...probed.values()].includes('unread')) unread.add('/props or /api/show');
-  const infoOf = (model: string) => {
-    const info = probed.get(model);
-    return typeof info === 'object' ? info : undefined;
-  };
+  const unread: string[] = []; // fixed labels of the endpoints that failed
+  const failed = [...probed.keys()].filter((model) => probed.get(model) === 'unread');
+  if (failed.length > 0) unread.push(failed.some((model) => propsModels.has(model)) ? '/props or /api/show' : '/api/show');
   let listed: Map<string, unknown> | undefined;
   if (awaitingLimits.some((service) => probed.get(upstreamModelOf(service)) === 'missing') && !signal.aborted) {
     const answer = await listedModels(base, headers, fetchImpl, signal).catch(() => 'unread' as const);
-    if (answer === 'unread') unread.add('/v1/models (read for token limits, as the server has neither /props nor /api/show)');
+    if (answer === 'unread') unread.push('/v1/models (read for token limits, as the server has neither /props nor /api/show)');
     else if (answer !== 'missing') listed = answer;
   }
-  for (const service of awaitingReasoning) fillReasoningCapabilities(serviceCapabilities, service, infoOf(upstreamModelOf(service))?.reasoning);
-  for (const service of awaitingLimits) {
+  // The listing speaks only for a model whose server has neither endpoint, never for one whose probe failed.
+  const infoOf = (service: string): LocalModelInfo | undefined => {
     const model = upstreamModelOf(service);
     const info = probed.get(model);
-    // The listing speaks only for a model whose server has neither endpoint, never for one whose probe failed.
-    const limits = typeof info === 'object' ? info.tokenLimits
-      : info === 'missing' && listed ? openAiModelEntryTokenLimits(listed.get(model))
-        : undefined;
-    fillTokenLimitCapabilities(serviceCapabilities, service, limits);
-  }
+    if (info === 'missing') return listed && { tokenLimits: openAiModelEntryTokenLimits(listed.get(model)) };
+    return info === 'unread' ? undefined : info;
+  };
+  for (const service of awaitingReasoning) fillReasoningCapabilities(serviceCapabilities, service, infoOf(service)?.reasoning);
+  for (const service of awaitingQuantization) fillQuantizationCapability(serviceCapabilities, service, infoOf(service)?.quantization);
+  for (const service of awaitingLimits) fillTokenLimitCapabilities(serviceCapabilities, service, infoOf(service)?.tokenLimits);
   // One line for the server, however many models it could not answer for.
-  if (unread.size > 0) warnUnreadListing(base, [...unread].join(' and '));
+  if (unread.length > 0) warnUnreadListing(base, unread.join(' and '));
 }

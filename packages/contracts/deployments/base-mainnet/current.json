@@ -2,61 +2,33 @@
   "$schema": "../schema.json",
   "network": "base-mainnet",
   "chainId": 8453,
-  "release": "004-legacy-emissions-lock",
+  "release": "005-stake-backed-usage",
   "status": "active",
-  "sourceCommit": "311583a62574c575764144988d36832bd8c27f6b",
+  "sourceCommit": "e9e7aed18bb9c286368faea0fe4a8846cf3b4d3e",
   "transactions": [
     {
-      "action": "deploy AntseedLegacyEmissionsRegistry",
-      "hash": "0xa2224378ba88cd36d61f8974a3e30f85b35a1eecee6b8df90c8f28f7aebea24e",
-      "blockNumber": 62464035,
+      "action": "deploy AntseedStakeBackedUsagePolicy",
+      "hash": "0x4681b6def05baeee293ccf3c0819de99ccff1172120f63f11136159d1fc8f34e",
+      "blockNumber": 73761068,
       "from": "0x48f4142f4abf7b77a03f0cdffcd511edd9b6d54a",
       "to": null
     },
     {
-      "action": "setRegistry(address)",
-      "hash": "0xd421610f82561e299ebaaf65e8335810f77fd9d5bdebf440b66a06f10fc9f60f",
-      "blockNumber": 62464044,
+      "action": "setPointsPerAnts(uint256)",
+      "hash": "0xa0b460d7aa0c2a5eba326555445e30a32526dc70fde866ba193fed0b3cadaf04",
+      "blockNumber": 73761072,
       "from": "0x48f4142f4abf7b77a03f0cdffcd511edd9b6d54a",
-      "to": "0xf13be52c4a3afc6ae29536f073588d01a0564088"
+      "to": "0x560f15ec873863923f3e5fa17dc89e5a835b46a9"
     },
     {
-      "action": "renounceOwnership()",
-      "hash": "0xcae877e53ff71d8fc93eecfed50e7eb2ffe78179b63c43c75bcac8c9e3faae42",
-      "blockNumber": 62464056,
+      "action": "setBuyerBpsAboveCap(uint256)",
+      "hash": "0xd9f0469668d7fbda51e2bf781401af11dd9ad8edc52afaa04ae0826516f4d985",
+      "blockNumber": 73761085,
       "from": "0x48f4142f4abf7b77a03f0cdffcd511edd9b6d54a",
-      "to": "0x0bc8c5751d640d619cdb64ddd3d93db24a5da484"
-    },
-    {
-      "action": "renounceOwnership()",
-      "hash": "0x3b79fdd4f1a86230ea291344656ad6e5d52dc442830c6deb2c1bb0a698a4bc16",
-      "blockNumber": 62464062,
-      "from": "0x48f4142f4abf7b77a03f0cdffcd511edd9b6d54a",
-      "to": "0xa065c0de80dbd3d824f7b584e231b76b9fefb261"
-    },
-    {
-      "action": "renounceOwnership()",
-      "hash": "0x8dbefe497259053f0d8d25a594bf3931a7ba174ef65f6d0db529625fa0c2513b",
-      "blockNumber": 62464068,
-      "from": "0x48f4142f4abf7b77a03f0cdffcd511edd9b6d54a",
-      "to": "0xf13be52c4a3afc6ae29536f073588d01a0564088"
-    },
-    {
-      "action": "renounceOwnership()",
-      "hash": "0x9e5af7ed1881d1f1bf1235934e19a3db38729e5010737aec6dcf0b2495e28044",
-      "blockNumber": 62464073,
-      "from": "0x48f4142f4abf7b77a03f0cdffcd511edd9b6d54a",
-      "to": "0x36877fba8fa333aa46a1c57b66d132e4995c86b5"
-    },
-    {
-      "action": "renounceOwnership()",
-      "hash": "0xcfa131c120fef859e107c31ab4b79a2a3c47109b53e15275b71b455ce694ca6e",
-      "blockNumber": 62464079,
-      "from": "0x48f4142f4abf7b77a03f0cdffcd511edd9b6d54a",
-      "to": "0x4d0fc3c0bbb5233af6c4ce33223e5330c34db9ab"
+      "to": "0x560f15ec873863923f3e5fa17dc89e5a835b46a9"
     }
   ],
-  "notes": "Replaces only the verification points policy: the redeployed AntseedVerificationPointsPolicy applies one multiplier, from the seller agent's live verdicts, to both seller and buyer points, with a penalty that grows with the square of the DIFF count. The owner set penaltyBps 400 and bonusBps 200, accepted ownership of the results layer and the KBF audit, and registered the policy in the points policy registry. The earlier policy 0x4B586d4361783e9798881DC32c78Cf595a923095 was never registered and is retired.",
+  "notes": "M005 deploys the AIP-7 stake-backed usage policy and sets pointsPerAnts, buyerBpsAboveCap and commitmentEpochs. It does not register the policy in the points policy registry; the registry owner appends it as the last modifier separately, so no points change until then.",
   "contracts": {
     "usdc": {
       "address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
@@ -476,12 +448,26 @@
       "runtimeCodeHash": "0xe801b80cd385666665624dcdcdc0eb8ec9d834f83b21e6229b180d141aeea3c7",
       "version": "1",
       "external": false,
-      "deployedInRelease": true,
+      "deployedInRelease": false,
       "constructorArguments": [
         "0x4d0fC3C0BBb5233Af6c4Ce33223e5330c34db9ab",
         "0x0F7a3a8f4Da01637d1202bb5443fcF7F88F99fD2"
       ],
       "owner": null
+    },
+    "stakeBackedUsagePolicy": {
+      "address": "0x560f15ec873863923f3e5fa17dc89e5a835b46a9",
+      "deploymentBlock": 73761068,
+      "transactionHash": "0x4681b6def05baeee293ccf3c0819de99ccff1172120f63f11136159d1fc8f34e",
+      "runtimeCodeHash": "0x665574a6ac0b6e5004ea59f6f992587f3faed27ed9a9a27f3554ac8211a2e242",
+      "version": "1",
+      "external": false,
+      "deployedInRelease": true,
+      "constructorArguments": [
+        "0xAdd2D85316153D7bfaF7921EE9Bf1Bb6c7A1cBc9",
+        "0x48F4142F4AbF7b77a03f0cDffcd511eDD9B6d54a"
+      ],
+      "owner": "0x48F4142F4AbF7b77a03f0cDffcd511eDD9B6d54a"
     }
   },
   "effectiveEpoch": 22,
@@ -502,7 +488,17 @@
     "sellerUnlockPolicyOwner": "0x0000000000000000000000000000000000000000",
     "legacyEmissionsV1": "0x36877fBa8Fa333aa46a1c57b66D132E4995C86b5",
     "legacyEmissionsV1Owner": "0x0000000000000000000000000000000000000000",
-    "escrowOwner": "0x0000000000000000000000000000000000000000"
+    "escrowOwner": "0x0000000000000000000000000000000000000000",
+    "stakeBackedUsage": {
+      "usageAccounting": "0xadd2d85316153d7bfaf7921ee9bf1bb6c7a1cbc9",
+      "pointsPolicyRegistry": "0x212d2c1058b84507de248a147aafeb08fb19e3b6",
+      "owner": "0x48F4142F4AbF7b77a03f0cDffcd511eDD9B6d54a",
+      "deploymentNonce": 221,
+      "policyAddress": "0x560f15EC873863923f3e5fa17DC89E5A835B46a9",
+      "pointsPerAnts": 45000,
+      "buyerBpsAboveCap": 1000,
+      "commitmentEpochs": 10
+    }
   },
   "registryBefore": {
     "emissions": "0xF13bE52c4A3afC6AE29536f073588d01A0564088",

@@ -14,6 +14,7 @@ import {
   endedWithoutAnswer,
   extractErrorMessage,
   headerValue,
+  isNonEmptyString,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
@@ -37,7 +38,8 @@ export interface ServiceApiResponseTransformResult {
   response: SerializedHttpResponse;
   /**
    * Present for any translated 2xx JSON answer: true when the model stopped with no text
-   * and no tool call under a normal finish reason (`endedWithoutAnswer`).
+   * and no tool call under a normal finish reason (`endedWithoutAnswer`). With an error response, it
+   * says this of the 2xx the seller sent, which it may have charged for.
    */
   noAnswer?: boolean;
 }
@@ -93,11 +95,14 @@ export function transformResponseWithOutcome(
   });
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
-  const body = render(canonical);
   const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
+  if (noAnswer !== undefined && saysItFailed(parsed, options.from)) {
+    return { response: transformErrorResponse({ ...response, statusCode: 424 }, FAILED_ANSWER_ERROR, options), noAnswer };
+  }
 
+  const body = render(canonical);
   const rendered = options.streamRequested
     ? {
         headers: streamHeaders(response.headers),
@@ -112,6 +117,22 @@ export function transformResponseWithOutcome(
     response: { ...response, ...rendered },
     ...(noAnswer !== undefined ? { noAnswer } : {}),
   };
+}
+
+/**
+ * What a client is told, with status 424, when a seller's 2xx says it failed. Nothing of the seller's is in it:
+ * that could hold its key or name its account. Clients repeat a 5xx, 408, 409 or 429 by themselves, some also on
+ * words such as "rate limit", and the seller may charge for each 2xx.
+ */
+const FAILED_ANSWER_ERROR = { error: { type: 'api_error', message: 'The seller could not complete this request' } };
+
+function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol): boolean {
+  if (from === 'openai-responses' && (parsed.status === 'failed' || parsed.status === 'cancelled')) return true;
+  // A bare `{"code":...,"message":...}` sent in place of an answer.
+  const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
+    && !['choices', 'output', 'content'].some((field) => field in parsed);
+  const { code, type, message } = frameErrorOf(parsed, null) ?? (flat ? parsed : {});
+  return [code, type, message].some(isNonEmptyString);
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
@@ -154,6 +175,7 @@ function anthropicErrorType(statusCode: number): string {
     case 404: return 'not_found_error';
     case 409: return 'conflict_error';
     case 413: return 'request_too_large';
+    case 424: return 'api_error';
     case 429: return 'rate_limit_error';
     case 504: return 'timeout_error';
     case 529: return 'overloaded_error';

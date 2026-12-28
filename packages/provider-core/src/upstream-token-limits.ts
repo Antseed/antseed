@@ -1,6 +1,7 @@
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { validateServiceCapabilityFields } from '@antseed/node';
 import { asJsonObject } from './bounded-read.js';
+import { ownEntry, servicesMatching, setEntry } from './upstream-reasoning.js';
 
 /** The text formats a model's token limits describe: the limits belong to the model, not to the format. */
 export const TOKEN_LIMIT_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses', 'anthropic-messages'];
@@ -24,12 +25,8 @@ export function servicesAwaitingTokenLimits(
   serviceCapabilities: Record<string, ServiceCapabilities> | undefined,
   described: readonly ServiceApiProtocol[] = TOKEN_LIMIT_PROTOCOLS,
 ): string[] {
-  return services.filter((service) => {
-    const protocols = serviceApiProtocols && Object.hasOwn(serviceApiProtocols, service) ? serviceApiProtocols[service] : undefined;
-    if (!protocols?.length || !protocols.every((protocol) => described.includes(protocol))) return false;
-    const caps = serviceCapabilities && Object.hasOwn(serviceCapabilities, service) ? serviceCapabilities[service] : undefined;
-    return caps?.contextWindow === undefined || caps.maxOutputTokens === undefined;
-  });
+  return servicesMatching(services, serviceApiProtocols, serviceCapabilities, (protocols, caps) =>
+    protocols.every((protocol) => described.includes(protocol)) && (caps.contextWindow === undefined || caps.maxOutputTokens === undefined));
 }
 
 /** The value as a token count the announce path accepts, else undefined. */
@@ -46,8 +43,8 @@ export function smallestTokenCount(...values: unknown[]): number | undefined {
 /**
  * Fill one service's token limits from its upstream, in place. A limit the
  * seller configured wins, and a value that is not a valid token count fills
- * nothing. A window below the configured output cap, or an output cap above the
- * upstream's or the service's window, is left out, never clamped.
+ * nothing. A window below the configured output cap, or an output cap above
+ * the upstream's or the service's window, is left out, never clamped.
  */
 export function fillTokenLimitCapabilities(
   serviceCapabilities: Record<string, ServiceCapabilities>,
@@ -55,7 +52,7 @@ export function fillTokenLimitCapabilities(
   upstream: UpstreamTokenLimits | null | undefined,
 ): void {
   if (!upstream) return;
-  const configured: ServiceCapabilities = (Object.hasOwn(serviceCapabilities, service) ? serviceCapabilities[service] : undefined) ?? {};
+  const configured = ownEntry(serviceCapabilities, service) ?? {};
   const upstreamWindow = tokenCount(upstream.contextWindow);
   const upstreamOutput = tokenCount(upstream.maxOutputTokens);
   const next: ServiceCapabilities = { ...configured };
@@ -67,8 +64,7 @@ export function fillTokenLimitCapabilities(
     next.maxOutputTokens = upstreamOutput;
   }
   if (next.contextWindow === configured.contextWindow && next.maxOutputTokens === configured.maxOutputTokens) return;
-  // Defined, not assigned, so a service named `__proto__` is an entry and not the map's prototype.
-  Object.defineProperty(serviceCapabilities, service, { value: next, writable: true, enumerable: true, configurable: true });
+  setEntry(serviceCapabilities, service, next);
 }
 
 /**

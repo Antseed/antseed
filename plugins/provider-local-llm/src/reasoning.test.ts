@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import plugin from './index.js';
-import { announceLocalReasoning, llamaCppReasoning, llamaCppTokenLimits, ollamaReasoning, ollamaTokenLimits } from './reasoning.js';
+import { announceLocalReasoning, llamaCppReasoning, llamaCppTokenLimits, ollamaQuantization, ollamaReasoning, ollamaTokenLimits } from './reasoning.js';
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -138,7 +138,7 @@ describe('a local server that does not answer', () => {
         expect(provider.serviceCapabilities?.example).toEqual({ contextWindow: 32000 });
         // One line for the server however many models failed, with the host only.
         const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('model capabilities:'));
-        expect(lines).toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing no reasoning efforts or token limits for the services it would have filled']);
+        expect(lines).toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing only the configured values for the services it would have filled']);
         expect(lines[0]).not.toContain('local-key');
       }
     } finally {
@@ -152,7 +152,7 @@ describe('a local server that does not answer', () => {
       // Every request under the base path fails, so the read is reported.
       globalThis.fetch = vi.fn().mockImplementation(async () => json({ error: 'boom' }, 500)) as unknown as typeof fetch;
       await startedProvider({ LOCAL_LLM_BASE_URL: 'http://localhost:8080/key-sk-path-secret', ANTSEED_ALLOWED_SERVICES: 'example' });
-      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['model capabilities: could not read /props or /api/show on localhost:8080; announcing no reasoning efforts or token limits for the services it would have filled']);
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['model capabilities: could not read /props or /api/show on localhost:8080; announcing only the configured values for the services it would have filled']);
     } finally {
       warn.mockRestore();
     }
@@ -192,7 +192,26 @@ describe('a local server that does not answer', () => {
       mockServer({ props: notFound, show: () => json({ error: 'boom' }, 500) });
       await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
       expect(warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('model capabilities:')))
-        .toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing no reasoning efforts or token limits for the services it would have filled']);
+        .toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing only the configured values for the services it would have filled']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('logs a failed /api/show also when /props answers with JSON that is not llama.cpp\'s', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const lines = async (show: () => Response) => {
+        warn.mockClear();
+        mockServer({ props: () => json({ status: 'ok' }), show });
+        const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
+        expect(provider.serviceCapabilities?.example).toBeUndefined();
+        return warn.mock.calls.map((call) => String(call[0]));
+      };
+      expect(await lines(() => json({ error: 'boom' }, 500)))
+        .toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing only the configured values for the services it would have filled']);
+      // The server has no /api/show, so nothing failed.
+      expect(await lines(notFound)).toEqual([]);
     } finally {
       warn.mockRestore();
     }
@@ -278,6 +297,66 @@ describe('a local server that does not answer', () => {
     expect(ollamaReasoning({ thinking: { values: 'low' } })).toBeNull();
     expect(llamaCppReasoning({ chat_template_caps: { reasoning_effort_levels: 'low' } })).toBeNull();
     expect(llamaCppReasoning({ default_generation_settings: {} })).toBeNull();
+    expect(ollamaQuantization(null)).toBeNull();
+    expect(ollamaQuantization({ details: { quantization_level: 'unknown' } })).toBeNull();
+    expect(ollamaQuantization({ details: { quantization_level: 'Q4_K_M' } })).toBe('q4_k_m');
+  });
+});
+
+describe('quantization from Ollama /api/show', () => {
+  it('fills quantization alongside reasoning efforts in the same probe and normalizes case', async () => {
+    const fetchMock = mockServer({
+      show: () => json({ ...ollamaShow, details: { quantization_level: 'Q4_K_M' } }),
+    });
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
+    expect(provider.serviceCapabilities?.example).toEqual({
+      reasoning: true,
+      reasoningEfforts: ['low', 'medium', 'high'],
+      quantization: 'q4_k_m',
+    });
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/api/show'))).toHaveLength(1);
+  });
+
+  it('probes only /api/show (skips /props) when only quantization is unset', async () => {
+    const limits = { contextWindow: 2048, maxOutputTokens: 512 };
+    const fetchMock = mockServer({
+      show: () => json({ details: { quantization_level: 'Q8_0' } }),
+    });
+    const provider = await startedProvider({
+      ANTSEED_ALLOWED_SERVICES: 'off,configured',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({
+        off: { reasoning: false, ...limits },
+        configured: { reasoning: false, quantization: 'bf16', ...limits },
+      }),
+    });
+    expect(provider.serviceCapabilities?.off).toEqual({ reasoning: false, quantization: 'q8_0', ...limits });
+    expect(provider.serviceCapabilities?.configured).toEqual({ reasoning: false, quantization: 'bf16', ...limits });
+    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/api/show']);
+  });
+
+  it('ignores unknown or invalid Ollama quantization_level values', async () => {
+    mockServer({
+      show: (model) => json({ details: { quantization_level: model === 'unk' ? 'unknown' : 'bad quant' } }),
+    });
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'unk,bad' });
+    expect(provider.serviceCapabilities?.unk).toBeUndefined();
+    expect(provider.serviceCapabilities?.bad).toBeUndefined();
+  });
+
+  it('logs one line naming /api/show when only quantization was pending and the read fails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mockServer({ show: () => json({ error: 'boom' }, 500) });
+      await startedProvider({
+        ANTSEED_ALLOWED_SERVICES: 'example',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: '{"example":{"reasoning":false,"contextWindow":2048,"maxOutputTokens":512}}',
+      });
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
+        'model capabilities: could not read /api/show on localhost:11434; announcing only the configured values for the services it would have filled',
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -344,13 +423,10 @@ describe('token limits from a local server', () => {
   });
 
   it('fills from the listing only a model whose endpoints are both missing, never one whose probe failed', async () => {
-    const fetchMock = vi.fn().mockImplementation(async (input: string, init?: RequestInit) => {
-      const url = new URL(input);
-      if (url.pathname === '/v1/models') return json({ data: [{ id: 'missing', max_model_len: 32768 }, { id: 'failed', max_model_len: 65536 }] });
-      if (url.pathname === '/api/show' && (JSON.parse(String(init?.body)) as { model: string }).model === 'failed') return json({ error: 'boom' }, 500);
-      return notFound();
+    mockServer({
+      show: (model) => (model === 'failed' ? json({ error: 'boom' }, 500) : notFound()),
+      models: () => json({ data: [{ id: 'missing', max_model_len: 32768 }, { id: 'failed', max_model_len: 65536 }] }),
     });
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const provider = await startedProvider({
@@ -359,7 +435,7 @@ describe('token limits from a local server', () => {
       });
       expect(provider.serviceCapabilities).toEqual({ missing: { contextWindow: 32768 }, failed: { toolUse: true } });
       expect(warn.mock.calls.map((call) => String(call[0])))
-        .toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing no reasoning efforts or token limits for the services it would have filled']);
+        .toEqual(['model capabilities: could not read /props or /api/show on localhost:11434; announcing only the configured values for the services it would have filled']);
     } finally {
       warn.mockRestore();
     }
@@ -388,7 +464,7 @@ describe('token limits from a local server', () => {
     expect(fetchMock).toHaveBeenCalledTimes(7);
   });
 
-  it('reads no listing for Ollama or llama.cpp, nor when every limit is configured', async () => {
+  it('reads no listing for Ollama or llama.cpp, nor when everything is configured', async () => {
     const fetchMock = mockServer({ show: () => json(ollamaShowWith('num_ctx 4096')), models: () => json({ data: [{ id: 'example', max_model_len: 1 }] }) });
     await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
     expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/props', '/api/show']);
@@ -396,7 +472,7 @@ describe('token limits from a local server', () => {
     fetchMock.mockClear();
     const configured = await startedProvider({
       ANTSEED_ALLOWED_SERVICES: 'example',
-      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"example":{"contextWindow":2048,"maxOutputTokens":512,"reasoningEfforts":[]}}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"example":{"contextWindow":2048,"maxOutputTokens":512,"reasoningEfforts":[],"quantization":"q8_0"}}',
     });
     expect(configured.fillCapabilities).toBeUndefined();
     expect(fetchMock).not.toHaveBeenCalled();
@@ -422,7 +498,7 @@ describe('token limits from a local server', () => {
       mockServer({ models: () => json({ error: 'boom' }, 500) });
       await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
       expect(warn.mock.calls.map((call) => String(call[0])))
-        .toEqual(['model capabilities: could not read /v1/models (read for token limits, as the server has neither /props nor /api/show) on localhost:11434; announcing no reasoning efforts or token limits for the services it would have filled']);
+        .toEqual(['model capabilities: could not read /v1/models (read for token limits, as the server has neither /props nor /api/show) on localhost:11434; announcing only the configured values for the services it would have filled']);
       warn.mockClear();
       mockServer({});
       await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });

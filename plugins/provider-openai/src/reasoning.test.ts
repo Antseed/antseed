@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider } from '@antseed/node';
 import plugin from './index.js';
-import { modelEntryReasoning, modelsListingPath, modelsListingUrl, veniceModelTokenLimits } from './reasoning.js';
+import { modelEntryQuantization, modelEntryReasoning, modelsListingPath, modelsListingUrl, veniceModelTokenLimits } from './reasoning.js';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 
 // The node's own start check, which refuses same-name providers that disagree on a shared service.
@@ -36,14 +36,15 @@ const effortListing = {
   object: 'list',
   data: [{ id: 'reasoner-c', object: 'model', owned_by: 'example', effort: { supported_levels: ['low', 'high', 'max'], default_level: 'high' } }],
 };
-// Entries of Venice's text listing, trimmed to the reasoning fields: levels, reasoning without levels, no reasoning.
+// Entries of Venice's text listing, trimmed to the reasoning and quantization fields:
+// levels + fp8, reasoning without levels + not-available, no reasoning + fp16.
 const veniceListing = {
   object: 'list',
   type: 'text',
   data: [
-    { id: 'qwen3-5-397b-a17b', object: 'model', type: 'text', model_spec: { capabilities: { supportsFunctionCalling: true, supportsReasoning: true, supportsReasoningEffort: true, reasoningEffortOptions: ['none', 'low', 'medium', 'high'], defaultReasoningEffort: 'low' } } },
-    { id: 'z-ai-glm-5-3', object: 'model', type: 'text', model_spec: { capabilities: { supportsFunctionCalling: true, supportsReasoning: true, supportsReasoningEffort: false } } },
-    { id: 'venice-uncensored-1-2', object: 'model', type: 'text', model_spec: { capabilities: { supportsFunctionCalling: true, supportsReasoning: false, supportsReasoningEffort: false } } },
+    { id: 'qwen3-5-397b-a17b', object: 'model', type: 'text', model_spec: { capabilities: { quantization: 'fp8', supportsFunctionCalling: true, supportsReasoning: true, supportsReasoningEffort: true, reasoningEffortOptions: ['none', 'low', 'medium', 'high'], defaultReasoningEffort: 'low' } } },
+    { id: 'z-ai-glm-5-3', object: 'model', type: 'text', model_spec: { capabilities: { quantization: 'not-available', supportsFunctionCalling: true, supportsReasoning: true, supportsReasoningEffort: false } } },
+    { id: 'venice-uncensored-1-2', object: 'model', type: 'text', model_spec: { capabilities: { quantization: 'fp16', supportsFunctionCalling: true, supportsReasoning: false, supportsReasoningEffort: false } } },
   ],
 };
 
@@ -150,7 +151,7 @@ describe('reasoning efforts from the upstream model listing', () => {
         expect(fetchMock).not.toHaveBeenCalled();
         expect(provider.serviceCapabilities?.['reasoner-c']).toBeUndefined();
         expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
-          'model capabilities: could not read the model listing (its path rewrite is not a path on the base URL) on upstream.example; announcing no reasoning efforts or token limits for the services it would have filled',
+          'model capabilities: could not read the model listing (its path rewrite is not a path on the base URL) on upstream.example; announcing only the configured values for the services it would have filled',
         ]);
       }
     } finally {
@@ -166,7 +167,7 @@ describe('reasoning efforts from the upstream model listing', () => {
       mockFetch(() => json({ error: 'unauthorized' }, 401));
       await startedProvider({ OPENAI_BASE_URL: 'https://upstream.example/key-sk-path-secret', ANTSEED_ALLOWED_SERVICES: 'reasoner-c' });
       const lines = warn.mock.calls.map((call) => String(call[0]));
-      expect(lines).toEqual(['model capabilities: could not read the model listing on upstream.example; announcing no reasoning efforts or token limits for the services it would have filled']);
+      expect(lines).toEqual(['model capabilities: could not read the model listing on upstream.example; announcing only the configured values for the services it would have filled']);
     } finally {
       warn.mockRestore();
     }
@@ -275,13 +276,13 @@ describe('reasoning efforts from the upstream model listing', () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('https://api.venice.ai/api/v1/models');
     expect((init.headers as Record<string, string>).authorization).toBe('Bearer sk-test-key');
-    expect(provider.serviceCapabilities?.qwen).toEqual({ reasoning: true, reasoningEfforts: ['none', 'low', 'medium', 'high'] });
+    expect(provider.serviceCapabilities?.qwen).toEqual({ reasoning: true, reasoningEfforts: ['none', 'low', 'medium', 'high'], quantization: 'fp8' });
     expect(provider.serviceCapabilities?.['z-ai-glm-5-3']).toBeUndefined();
-    expect(provider.serviceCapabilities?.['venice-uncensored-1-2']).toBeUndefined();
+    expect(provider.serviceCapabilities?.['venice-uncensored-1-2']).toEqual({ quantization: 'fp16' });
     expect(provider.serviceCapabilities?.['venice-sd35']).toEqual(image);
   });
 
-  it('fills only Chat Completions on Venice: a service that also offers Responses is left alone', async () => {
+  it('fills only Chat Completions reasoning on Venice: a service that also offers Responses gets quantization only', async () => {
     mockFetch(() => json(veniceListing));
     const provider = await startedProvider({
       OPENAI_PROVIDER_FLAVOR: 'venice',
@@ -290,43 +291,54 @@ describe('reasoning efforts from the upstream model listing', () => {
       ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"with-responses":["openai-responses"]}',
     });
     expect(provider.serviceCapabilities?.['qwen3-5-397b-a17b']?.reasoningEfforts).toEqual(['none', 'low', 'medium', 'high']);
-    expect(provider.serviceCapabilities?.['with-responses']).toBeUndefined();
+    expect(provider.serviceCapabilities?.['with-responses']?.reasoningEfforts).toBeUndefined();
+    expect(provider.serviceCapabilities?.['with-responses']?.quantization).toBe('fp8');
   });
 
-  it('fills no levels for Chat Completions when the body injection turns Venice\'s thinking off, and still reads token limits', async () => {
+  it('fills no levels for Chat Completions when the body injection turns Venice\'s thinking off, and still reads the rest', async () => {
     const fetchMock = mockFetch(() => json(veniceListing));
-    const start = (inject: unknown) => startedProvider({
+    const start = (inject: unknown, capabilities?: Record<string, unknown>) => startedProvider({
       OPENAI_PROVIDER_FLAVOR: 'venice',
       ANTSEED_ALLOWED_SERVICES: 'qwen3-5-397b-a17b',
       OPENAI_BODY_INJECT_JSON: JSON.stringify(inject),
+      ...(capabilities ? { ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify(capabilities) } : {}),
     });
     const off = await start({ venice_parameters: { disable_thinking: true } });
-    // The listing is read for the model's window and output cap, which thinking does not change.
+    // The listing is read for the model's weights and token limits, which thinking does not change.
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(off.serviceCapabilities?.['qwen3-5-397b-a17b']).toBeUndefined();
+    expect(off.serviceCapabilities?.['qwen3-5-397b-a17b']?.reasoningEfforts).toBeUndefined();
+    expect(off.serviceCapabilities?.['qwen3-5-397b-a17b']?.reasoning).toBeUndefined();
+    // When those are configured too, nothing needs the listing and it is not read.
+    fetchMock.mockClear();
+    const settled = await start({ venice_parameters: { disable_thinking: true } }, { 'qwen3-5-397b-a17b': { quantization: 'fp8', contextWindow: 1000, maxOutputTokens: 500 } });
+    expect(settled.fillCapabilities).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
     const on = await start({ venice_parameters: { disable_thinking: false, include_venice_system_prompt: false } });
     expect(on.serviceCapabilities?.['qwen3-5-397b-a17b']?.reasoningEfforts).toEqual(['none', 'low', 'medium', 'high']);
   });
 
   it('fills no levels when the body injection turns thinking off the way other upstreams do', async () => {
     const fetchMock = mockFetch(() => json(effortListing));
-    const start = (inject: unknown) => startedProvider({
+    const start = (inject: unknown, capabilities?: Record<string, unknown>) => startedProvider({
       OPENAI_BASE_URL: 'https://upstream.example',
       ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
       OPENAI_BODY_INJECT_JSON: JSON.stringify(inject),
+      ...(capabilities ? { ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify(capabilities) } : {}),
     });
-    const offs = [
+    for (const off of [
       { thinking: { type: 'disabled' } },
       { enable_thinking: false },
       { chat_template_kwargs: { enable_thinking: false } },
       { chat_template_kwargs: { thinking: false } },
-    ];
-    for (const off of offs) {
+    ]) {
       const provider = await start(off);
-      expect(provider.serviceCapabilities?.['reasoner-c'], JSON.stringify(off)).toBeUndefined();
+      expect(provider.serviceCapabilities?.['reasoner-c']?.reasoningEfforts, JSON.stringify(off)).toBeUndefined();
+      // When the weights and token limits are configured too, no listing read is scheduled.
+      fetchMock.mockClear();
+      const settled = await start(off, { 'reasoner-c': { quantization: 'bf16', contextWindow: 1000, maxOutputTokens: 500 } });
+      expect(settled.fillCapabilities, JSON.stringify(off)).toBeUndefined();
+      expect(fetchMock).not.toHaveBeenCalled();
     }
-    // Read once each for token limits, which thinking does not change; the listing names none here.
-    expect(fetchMock).toHaveBeenCalledTimes(offs.length);
     const on = await start({ thinking: { type: 'enabled' }, enable_thinking: true, chat_template_kwargs: { enable_thinking: true } });
     expect(on.serviceCapabilities?.['reasoner-c']?.reasoningEfforts).toEqual(['low', 'high', 'max']);
   });
@@ -381,7 +393,7 @@ describe('reasoning efforts from the upstream model listing', () => {
         expect(provider.serviceCapabilities?.['reasoner-c']).toEqual({ contextWindow: 64000 });
         // A read that failed says so in one line, with the host only; an answer without levels is not a failure.
         const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('model capabilities:'));
-        expect(lines).toEqual(index < 4 ? ['model capabilities: could not read the model listing on upstream.example; announcing no reasoning efforts or token limits for the services it would have filled'] : []);
+        expect(lines).toEqual(index < 4 ? ['model capabilities: could not read the model listing on upstream.example; announcing only the configured values for the services it would have filled'] : []);
         expect(lines.join('\n')).not.toContain('sk-test-key');
       }
     } finally {
@@ -509,12 +521,12 @@ describe('token limits from the upstream model listing', () => {
     expect(provider.serviceCapabilities?.both).toEqual({ contextWindow: 64000, maxOutputTokens: 4000, reasoning: false });
   });
 
-  it('makes no call when every limit and list is configured', async () => {
+  it('makes no call when every limit, list and label is configured', async () => {
     const fetchMock = mockFetch(() => json(limitsListing));
     const provider = await startedProvider({
       ...generic,
       ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
-      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"reasoner-c":{"contextWindow":1000,"maxOutputTokens":500,"reasoning":false}}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"reasoner-c":{"contextWindow":1000,"maxOutputTokens":500,"reasoning":false,"quantization":"fp8"}}',
     });
     expect(provider.fillCapabilities).toBeUndefined();
     expect(fetchMock).not.toHaveBeenCalled();
@@ -546,8 +558,8 @@ describe('token limits from the upstream model listing', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('fills limits only for a service whose every format, and every rewritten query, is sent next to the listing', async () => {
-    const fetchMock = mockFetch(() => json(limitsListing));
+  it('fills limits only from /v1/models, and only for a service none of whose formats a rewrite takes elsewhere', async () => {
+    mockFetch(() => json(limitsListing));
     const limits = { contextWindow: 131072, maxOutputTokens: 32768 };
     const start = async (rewrite: Record<string, string>) => (await startedProvider({
       ...generic,
@@ -559,27 +571,23 @@ describe('token limits from the upstream model listing', () => {
     })).serviceCapabilities;
     const configured = { contextWindow: 64000 };
 
-    // Every format rewritten to one prefix, whose listing is read: all fill.
+    // The relay sends a query no rewrite names to /v1, whose window may be smaller than the one another prefix lists.
     const both = { '/v1/chat/completions': '/v3/chat/completions', '/v1/responses': '/v3/responses' };
-    for (const rewrite of [both, { ...both, '/v1/responses?compat=1': '/v3/responses' }]) {
-      expect(await start(rewrite), JSON.stringify(rewrite)).toEqual({ chat: limits, mixed: limits, configured: { ...configured, maxOutputTokens: 32768 } });
-      expect(String(fetchMock.mock.lastCall![0])).toBe('https://upstream.example/v3/models');
-    }
-
-    // Responses goes elsewhere, for every request or for one query: only Chat Completions alone fills.
     for (const rewrite of [
-      { '/v1/responses': '/beta/responses' },
       { '/v1/chat/completions': '/v3/chat/completions' },
-      { '/v1/responses?preview=1': '/beta/responses' },
-      { '/v1/responses?preview=1': '/v1/responses?deployment=preview' },
-      { ...both, '/v1/responses?preview=1': '/v1/responses' },
-    ]) expect(await start(rewrite), JSON.stringify(rewrite)).toEqual({ chat: limits, configured });
-
-    // Chat Completions goes elsewhere for one query, or the listing is another endpoint's: nothing fills.
-    for (const rewrite of [
+      both,
+      { ...both, '/v1/responses?compat=1': '/v3/responses' },
       { '/v1/chat/completions?api-version=1': '/v4/chat/completions' },
       { '/v1/models': '/catalog/models' },
     ]) expect(await start(rewrite), JSON.stringify(rewrite)).toEqual({ configured });
+
+    // Responses goes elsewhere, for every request, one query or a path under it: only Chat Completions alone fills.
+    for (const rewrite of [
+      { '/v1/responses': '/beta/responses' },
+      { '/v1/responses?preview=1': '/beta/responses' },
+      { '/v1/responses?preview=1': '/v1/responses?deployment=preview' },
+      { '/v1/responses/compact': '/beta/responses/compact' },
+    ]) expect(await start(rewrite), JSON.stringify(rewrite)).toEqual({ chat: limits, configured });
   });
 
   it('keeps levels and limits when a rewrite only strips a query', async () => {
@@ -625,7 +633,7 @@ describe('token limits from the upstream model listing', () => {
     const provider = await startedProvider({
       ...generic,
       ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
-      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"reasoner-c":{"contextWindow":100000,"reasoning":false}}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"reasoner-c":{"contextWindow":100000,"reasoning":false,"quantization":"fp8"}}',
       OPENAI_BODY_INJECT_JSON: '{"max_tokens":512}',
     });
     expect(provider.fillCapabilities).toBeUndefined();
@@ -668,9 +676,149 @@ describe('token limits from the upstream model listing', () => {
       const provider = await startedProvider({ ...generic, ANTSEED_ALLOWED_SERVICES: 'groq-style', ANTSEED_SERVICE_CAPABILITIES_JSON: '{"groq-style":{"reasoning":false}}' });
       expect(provider.serviceCapabilities?.['groq-style']).toEqual({ reasoning: false });
       expect(warn.mock.calls.map((call) => String(call[0])))
-        .toEqual(['model capabilities: could not read the model listing on upstream.example; announcing no reasoning efforts or token limits for the services it would have filled']);
+        .toEqual(['model capabilities: could not read the model listing on upstream.example; announcing only the configured values for the services it would have filled']);
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('quantization from the upstream model listing', () => {
+  it('fills top-level quantization and Venice model_spec.capabilities.quantization in the same listing read', async () => {
+    const fetchMock = mockFetch(() => json({
+      object: 'list',
+      data: [
+        { id: 'model-fp8', quantization: 'FP8', effort: { supported_levels: ['low', 'high'] } },
+        { id: 'model-unknown', quantization: 'unknown' },
+      ],
+    }));
+    const generic = await startedProvider({
+      OPENAI_BASE_URL: 'https://upstream.example',
+      ANTSEED_ALLOWED_SERVICES: 'model-fp8,model-unknown,override',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"override":"model-fp8"}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"override":{"quantization":"bf16"}}',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(generic.serviceCapabilities?.['model-fp8']).toEqual({
+      reasoning: true,
+      reasoningEfforts: ['low', 'high'],
+      quantization: 'fp8',
+    });
+    expect(generic.serviceCapabilities?.['model-unknown']).toBeUndefined();
+    expect(generic.serviceCapabilities?.override).toEqual({
+      quantization: 'bf16',
+      reasoning: true,
+      reasoningEfforts: ['low', 'high'],
+    });
+
+    // Venice's real-shaped listing: fp8 kept, not-available ignored, fp16 kept.
+    mockFetch(() => json(veniceListing));
+    const venice = await startedProvider({
+      OPENAI_PROVIDER_FLAVOR: 'venice',
+      ANTSEED_ALLOWED_SERVICES: 'qwen3-5-397b-a17b,z-ai-glm-5-3,venice-uncensored-1-2',
+    });
+    expect(venice.serviceCapabilities?.['qwen3-5-397b-a17b']?.quantization).toBe('fp8');
+    expect(venice.serviceCapabilities?.['z-ai-glm-5-3']).toBeUndefined();
+    expect(venice.serviceCapabilities?.['venice-uncensored-1-2']).toEqual({ quantization: 'fp16' });
+  });
+
+  it('fills quantization for mixed-protocol text services and when thinking is disabled, while skipping fallback-served services', async () => {
+    mockFetch(() => json({
+      object: 'list',
+      data: [{ id: 'model-fp8', quantization: 'fp8', effort: { supported_levels: ['low', 'high'] } }],
+    }));
+    const provider = await startedProvider({
+      OPENAI_BASE_URL: 'https://upstream.example',
+      ANTSEED_ALLOWED_SERVICES: 'primary-only,mixed,with-fallback',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"primary-only":"model-fp8","mixed":"model-fp8","with-fallback":"model-fp8"}',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"mixed":["anthropic-messages"]}',
+      OPENAI_BODY_INJECT_JSON: '{"enable_thinking":false}',
+      ANTSEED_FALLBACK_UPSTREAMS_JSON: JSON.stringify([{ baseUrl: 'https://backup.example', services: ['with-fallback'] }]),
+    });
+    expect(provider.serviceCapabilities?.['primary-only']).toEqual({ quantization: 'fp8' });
+    expect(provider.serviceCapabilities?.mixed).toEqual({ quantization: 'fp8' });
+    expect(provider.serviceCapabilities?.['with-fallback']).toBeUndefined();
+  });
+
+  it('skips inferred quantization when a service exposes Responses, or a path under it, on a different path prefix from the listing', async () => {
+    mockFetch(() => json({
+      object: 'list',
+      data: [{ id: 'model-fp8', quantization: 'fp8' }],
+    }));
+    for (const rewrite of ['{"/v1/responses":"/v4/responses"}', '{"/v1/responses/compact":"/v4/responses/compact"}']) {
+      const provider = await startedProvider({
+        OPENAI_BASE_URL: 'https://upstream.example',
+        OPENAI_PATH_REWRITE_JSON: rewrite,
+        ANTSEED_ALLOWED_SERVICES: 'chat-only,split-responses,split-override',
+        ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat-only":"model-fp8","split-responses":"model-fp8","split-override":"model-fp8"}',
+        ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"split-responses":["openai-responses"],"split-override":["openai-responses"]}',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: '{"split-override":{"quantization":"bf16"}}',
+      });
+      expect(provider.serviceCapabilities?.['chat-only']).toEqual({ quantization: 'fp8' });
+      expect(provider.serviceCapabilities?.['split-responses'], rewrite).toBeUndefined();
+      expect(provider.serviceCapabilities?.['split-override']).toEqual({ quantization: 'bf16' });
+    }
+  });
+
+  it('leaves quantization unset when the listing is not /v1/models or a rewrite takes a text path elsewhere', async () => {
+    mockFetch(() => json({ object: 'list', data: [{ id: 'model-fp8', quantization: 'fp8' }] }));
+    const start = (rewrite: Record<string, string>) => startedProvider({
+      OPENAI_BASE_URL: 'https://upstream.example',
+      OPENAI_PATH_REWRITE_JSON: JSON.stringify(rewrite),
+      ANTSEED_ALLOWED_SERVICES: 'chat,messages,configured',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat":"model-fp8","messages":"model-fp8","configured":"model-fp8"}',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"messages":["anthropic-messages"]}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"configured":{"quantization":"bf16"}}',
+    });
+    const quantization = async (rewrite: Record<string, string>) => {
+      const { serviceCapabilities } = await start(rewrite);
+      return ['chat', 'messages', 'configured'].map((service) => serviceCapabilities?.[service]?.quantization);
+    };
+    // The listing is read from /a, and every chat request goes to /b.
+    expect(await quantization({ '/v1/models': '/a/models', '/v1/chat/completions': '/b/chat/completions' }))
+      .toEqual([undefined, undefined, 'bf16']);
+    // Only Messages goes elsewhere.
+    expect(await quantization({ '/v1/messages': '/b/messages' })).toEqual(['fp8', undefined, 'bf16']);
+    // The same other prefix for all of them: the relay still sends a query that no rewrite names to /v1.
+    expect(await quantization({ '/v1/chat/completions': '/a/chat/completions', '/v1/messages': '/a/messages' }))
+      .toEqual([undefined, undefined, 'bf16']);
+    expect(await quantization({ '/v1/models': '/a/models', '/v1/chat/completions': '/a/chat/completions', '/v1/messages': '/a/messages' }))
+      .toEqual([undefined, undefined, 'bf16']);
+    // The bare path stays on /v1, and the relay sends the path with a query elsewhere.
+    expect(await quantization({ '/v1/chat/completions?variant=alternate': '/b/chat/completions' }))
+      .toEqual([undefined, undefined, 'bf16']);
+    expect(await quantization({ '/v1/messages?beta=true': '/b/messages' })).toEqual(['fp8', undefined, 'bf16']);
+    // Another query may pick another deployment.
+    expect(await quantization({ '/v1/messages?beta=true': '/v1/messages?variant=alternate' })).toEqual(['fp8', undefined, 'bf16']);
+    // A rewrite that stays on its path, or one of a path no service offers, changes nothing.
+    expect(await quantization({ '/v1/chat/completions': '/v1/chat/completions', '/v1/messages?beta=true': '/v1/messages', '/v1/embeddings': '/b/embeddings' }))
+      .toEqual(['fp8', 'fp8', 'bf16']);
+    expect(await quantization({ '/v1/messages?beta=true': '/v1/messages?beta=true' })).toEqual(['fp8', 'fp8', 'bf16']);
+  });
+
+  it('logs one line when only quantization was pending and the listing fails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mockFetch(() => json({ error: 'unavailable' }, 503));
+      await startedProvider({
+        OPENAI_BASE_URL: 'https://upstream.example',
+        ANTSEED_ALLOWED_SERVICES: 'model-a',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: '{"model-a":{"reasoning":false,"contextWindow":1000,"maxOutputTokens":500}}',
+      });
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
+        'model capabilities: could not read the model listing on upstream.example; announcing only the configured values for the services it would have filled',
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('recognises only valid quantization labels', () => {
+    expect(modelEntryQuantization(null)).toBeNull();
+    expect(modelEntryQuantization({ id: 'x', quantization: 'unknown' })).toBeNull();
+    expect(modelEntryQuantization({ id: 'x', quantization: 'fp 8' })).toBeNull();
+    expect(modelEntryQuantization({ id: 'x', quantization: 'BF16' })).toBe('bf16');
+    expect(modelEntryQuantization({ id: 'x', model_spec: { capabilities: { quantization: 'FP8' } } })).toBe('fp8');
+    expect(modelEntryQuantization({ id: 'x', model_spec: { capabilities: { quantization: 'not-available' } } })).toBeNull();
   });
 });

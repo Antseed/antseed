@@ -23,6 +23,7 @@ import {
   parseJsoncObject,
   pickModel,
   pickModels,
+  readConfigText,
   readJsoncFile,
   readSelection,
   rememberSelection,
@@ -39,6 +40,7 @@ import {
   GOOSE_CUSTOM_PROVIDER,
   applyGooseProviderToFile,
   isLoopbackHost,
+  readGooseConfigLines,
   readGooseCustomProvider,
   readGoosePatchState,
   readYamlTopLevelString,
@@ -2408,13 +2410,13 @@ function nativeConfigPatchConnected(patch: ConfigPatchDef): boolean {
   if (patch.format === 'claude-code') return existsSync(claudeCodePatchStatePath(filePath));
   if (patch.format === 'codex') {
     if (!existsSync(filePath)) return false;
-    const lines = readFileSync(filePath, 'utf8').split('\n');
+    const lines = readConfigText(filePath).split('\n');
     return lines.some((line) => isCodexProviderTableHeader(line, patch.providerKey))
       || readTomlTopLevelString(lines, 'model_provider') === patch.providerKey;
   }
   if (patch.format === 'goose') {
     if (!existsSync(filePath)) return false;
-    const lines = readFileSync(filePath, 'utf8').split('\n');
+    const lines = readGooseConfigLines(filePath);
     if (readYamlTopLevelString(lines, 'GOOSE_PROVIDER') === GOOSE_CUSTOM_PROVIDER) return readGooseCustomProvider(filePath).ours;
     if (readYamlTopLevelString(lines, 'GOOSE_PROVIDER') !== patch.providerKey) return false;
     if (readYamlTopLevelString(lines, 'GOOSE_MODEL') === ROUTED_MODEL_ALIAS) return true;

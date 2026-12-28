@@ -54,9 +54,13 @@ The same answers fill each service's `capabilities.contextWindow`, unless the se
 
 - **llama.cpp server:** `default_generation_settings.n_ctx` from `/props`, the context of the slot a request runs in.
 - **Ollama:** only a `num_ctx` the model's parameters set (`PARAMETER num_ctx` in its Modelfile), or the length the model was trained for when that is smaller, as Ollama runs it. Nothing is filled without a `num_ctx`, since Ollama then runs its own default context, or when `/api/show` does not give the trained length.
-- **vLLM, SGLang:** they have neither endpoint above, so the provider reads `GET /v1/models` once at start. The smallest of `context_length`, `context_window` and `max_model_len` fills the window, and the smaller of `max_completion_tokens` and `max_output_tokens` fills `capabilities.maxOutputTokens`.
+- **vLLM, SGLang:** they are neither of the two above, so the provider reads `GET /v1/models` once at start. The smallest of `context_length`, `context_window` and `max_model_len` fills the window, and the smaller of `max_completion_tokens` and `max_output_tokens` fills `capabilities.maxOutputTokens`.
 
 An output cap larger than the model's window or the service's is left out, and so is a window smaller than a configured `maxOutputTokens`. Set `contextWindow` yourself when the server runs with a context it does not publish.
+
+### Quantization
+
+In the same startup probe, Ollama's `POST /api/show` answer (`details.quantization_level`, lowercased — for example `Q4_K_M` → `q4_k_m`) fills `capabilities.quantization` for any service that does not configure `quantization` itself (placeholders such as `unknown` are ignored). When a service leaves only `quantization` unset, only `/api/show` is asked. Set `capabilities.quantization` on the service to override it.
 
 ## How It Works
 

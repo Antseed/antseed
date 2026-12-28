@@ -2,13 +2,14 @@ import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import {
   asJsonObject,
   fetchUpstreamJson,
+  fillQuantizationCapability,
   fillReasoningCapabilities,
   fillTokenLimitCapabilities,
   indexOpenAiModels,
   namesReasoningLevel,
+  normalizeQuantizationLabel,
   OPENAI_LISTING_PROTOCOLS,
   smallestTokenCount,
-  TOKEN_LIMIT_PROTOCOLS,
   type UpstreamReasoning,
   type UpstreamTokenLimits,
   warnUnreadListing,
@@ -37,6 +38,18 @@ export function modelEntryReasoning(entry: unknown): UpstreamReasoning | null {
     return { efforts: spec.reasoningEffortOptions, reasons: spec.supportsReasoning === true };
   }
   return null;
+}
+
+/**
+ * Quantization label of one model entry from an OpenAI-compatible `/models`
+ * listing: top-level `quantization` or Venice's `model_spec.capabilities.quantization`.
+ * Null when absent, a placeholder like `"unknown"` / `"not-available"`, or invalid.
+ */
+export function modelEntryQuantization(entry: unknown): string | null {
+  const model = asJsonObject(entry);
+  if (!model) return null;
+  return normalizeQuantizationLabel(model.quantization)
+    ?? normalizeQuantizationLabel(asJsonObject(asJsonObject(model.model_spec)?.capabilities)?.quantization);
 }
 
 /**
@@ -132,21 +145,16 @@ const TEXT_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
 };
 
 /**
- * The text formats whose token limits the listing describes: those sent to the endpoint
- * next to it (`/v3/responses` with `/v3/models`), also by every rewrite of the format's
- * path with a query. Another endpoint may be another deployment, with a smaller window.
- * None without a listing, or when the body injection replaces the model.
+ * Whether the listing describes the deployment, so the weights and token limits, that answers every
+ * `protocol` request: it is `/v1/models`, and no rewrite takes the format's path elsewhere, also not
+ * with a query or a path under it (`/v1/responses/compact`). The relay sends a query that no rewrite
+ * names to `/v1`, so a listing under another prefix never covers all requests.
  */
-export function tokenLimitProtocols(pathRewrite: Record<string, string> | undefined, bodyInject: Record<string, unknown>): ServiceApiProtocol[] {
-  const listing = modelsListingPath(pathRewrite);
-  if (!listing?.endsWith('/models') || Object.hasOwn(bodyInject, 'model')) return [];
-  return TOKEN_LIMIT_PROTOCOLS.filter((protocol) => {
-    const path = TEXT_PATHS[protocol];
-    if (!path) return false;
-    const endpoint = `${listing.slice(0, -'/models'.length)}${path.slice('/v1'.length)}`;
-    return (pathRewrite?.[path] ?? path) === endpoint
-      && Object.entries(pathRewrite ?? {}).every(([from, to]) => !from.startsWith(`${path}?`) || to === endpoint);
-  });
+export function listingDescribesDeployment(protocol: ServiceApiProtocol, pathRewrite: Record<string, string> | undefined): boolean {
+  const path = TEXT_PATHS[protocol];
+  return path !== undefined
+    && modelsListingPath(pathRewrite) === '/v1/models'
+    && Object.entries(pathRewrite ?? {}).every(([from, to]) => !from.startsWith(path) || to === path || to === from);
 }
 
 /** Whether the body injection sets an output cap, which replaces the buyer's, so the model's own is not announced. */
@@ -165,6 +173,8 @@ export interface UpstreamListingFill {
   headers: Record<string, string>;
   /** Services whose effort list the listing may fill. */
   reasoningServices: string[];
+  /** Services whose quantization the listing may fill. */
+  quantizationServices: string[];
   /** Services whose token limits the listing may fill. */
   tokenLimitServices: string[];
   /** How this upstream's listing states a model's token limits. */
@@ -174,8 +184,8 @@ export interface UpstreamListingFill {
 }
 
 /**
- * Announce the reasoning efforts and token limits of chat services that the
- * seller did not set itself, from the upstream's own model listing, read once at
+ * Announce the reasoning efforts, quantization and token limits of chat services
+ * that the seller did not set itself, from the upstream's own model listing, read once at
  * start with the relay's base URL, key and extra headers. Leaves capabilities
  * unchanged when the listing can't be read (and logs one line) or names nothing,
  * and makes no request when the listing's path would leave the base URL's origin.
@@ -198,6 +208,9 @@ export async function announceUpstreamCapabilities(fill: UpstreamListingFill, fe
   const byId = indexOpenAiModels(listing);
   for (const service of fill.reasoningServices) {
     fillReasoningCapabilities(serviceCapabilities, service, modelEntryReasoning(byId.get(upstreamModelOf(service))));
+  }
+  for (const service of fill.quantizationServices) {
+    fillQuantizationCapability(serviceCapabilities, service, modelEntryQuantization(byId.get(upstreamModelOf(service))));
   }
   for (const service of fill.tokenLimitServices) {
     fillTokenLimitCapabilities(serviceCapabilities, service, fill.tokenLimitsOf(byId.get(upstreamModelOf(service))));

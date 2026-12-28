@@ -60,7 +60,7 @@ export function seed() {
     { id: 'mem_ali', label: 'Ali Admin', email: 'ali@example.com', orgRole: 'admin', status: 'active', credentials: [{ id: 'cred_2', kind: 'wallet', label: fakeAddress(9), createdAt: now - 20 * DAY, lastUsedAt: now - DAY }], limits: limits('500.000000'), routingPolicy: null, maxKeys: 10, createdAt: now - 20 * DAY },
     { id: 'mem_sam', label: 'Sam Member', email: 'sam@example.com', orgRole: 'member', status: 'active', credentials: [], limits: limits('50.000000', '5.000000'), routingPolicy: { requireVerified: true }, maxKeys: 3, createdAt: now - 7 * DAY },
     { id: 'mem_wade', label: 'Wade Workspace-Admin', email: 'wade@example.com', orgRole: 'member', status: 'active', credentials: [], limits: limits(), routingPolicy: null, maxKeys: 5, createdAt: now - 6 * DAY },
-    { id: 'mem_robin', label: 'Robin Contractor', email: null, orgRole: 'member', status: 'invited', credentials: [], limits: limits(), routingPolicy: null, maxKeys: 2, createdAt: now - DAY },
+    { id: 'mem_robin', label: 'Robin Contractor', email: null, orgRole: 'member', status: 'invited', credentials: [], limits: limits(), routingPolicy: null, maxKeys: 2, createdAt: now - DAY, neverJoined: true },
   ]
   const workspaces: Workspace[] = [
     { id: 'ws_default', name: 'Default', isDefault: true, buyerIdentity: 'default', walletAddress: fakeAddress(1), limits: limits('1000.000000', '80.000000'), routingPolicy: null, orgRoutingPolicy: { blockedPeerIds: [fakePeerId(5)] }, memberCount: 3, keyCount: 3, createdAt: now - 40 * DAY },
@@ -196,8 +196,9 @@ export function seed() {
   const presets: Preset[] = [
     { id: 'pre_1', slug: 'code-review', name: 'Code review', workspaceId: 'ws_default', model: 'qwen3-coder-480b', routingPolicy: { requireVerified: true }, systemPrompt: 'You are a careful code reviewer.', params: { temperature: 0.2 }, createdAt: now - 3 * DAY },
   ]
-  const invites: Invite[] = [
-    { id: 'inv_1', label: 'Robin Contractor', email: null, orgRole: 'member', expiresAt: now + 2 * DAY, createdAt: now - DAY },
+  // memberId and createdBy are mock-only, like the gateway's own columns: list responses leave them out.
+  const invites: Array<Invite & { memberId?: string; createdBy?: string }> = [
+    { id: 'inv_1', label: 'Robin Contractor', email: null, orgRole: 'member', expiresAt: now + 2 * DAY, createdAt: now - DAY, memberId: 'mem_robin' },
   ]
   const adminTokens: AdminToken[] = [
     { id: 'tok_1', label: 'Terraform', hint: 'antseed_admin_…9f2c', scope: 'admin', createdByMemberId: 'mem_owner', expiresAt: now + 75 * DAY, createdAt: now - 15 * DAY, lastUsedAt: now - 2 * DAY },

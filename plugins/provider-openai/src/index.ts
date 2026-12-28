@@ -14,7 +14,9 @@ import {
   parseServiceUnitBillingModelsJson,
   parseServiceAliasMap,
   parseServicePricingJson,
+  OPENAI_LISTING_PROTOCOLS,
   openAiModelEntryTokenLimits,
+  servicesAwaitingQuantization,
   servicesAwaitingReasoning,
   servicesAwaitingTokenLimits,
   stripRelayRequestHeaders,
@@ -23,7 +25,7 @@ import {
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 import { announceVeniceSpeechVoices, withSpeechServiceCapabilityDefaults } from './speech.js';
-import { announceUpstreamCapabilities, describedProtocols, injectsOutputCap, tokenLimitProtocols, veniceModelTokenLimits } from './reasoning.js';
+import { announceUpstreamCapabilities, describedProtocols, injectsOutputCap, listingDescribesDeployment, veniceModelTokenLimits } from './reasoning.js';
 
 const SPECIAL_OPENAI_COMPAT_PROVIDERS = ['openrouter', 'venice'] as const;
 type OpenAiCompatFlavor = 'generic' | (typeof SPECIAL_OPENAI_COMPAT_PROVIDERS)[number];
@@ -237,7 +239,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ANTSEED_CACHED_INPUT_USD_PER_MILLION', label: 'Cached Input Price', type: 'number', required: false, description: 'Cached input price in USD per 1M tokens (defaults to input price)' },
     { key: 'ANTSEED_SERVICE_PRICING_JSON', label: 'Service Pricing JSON', type: 'string', required: false, description: 'Per-service pricing JSON' },
     { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Service Unit Billing Models JSON', type: 'string', required: false, description: 'Per-service/protocol unit billing model JSON' },
-    { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Service Capabilities JSON', type: 'string', required: false, description: 'Per-service model capability JSON (contextWindow, maxOutputTokens, inputs, outputs, reasoning, toolUse, structuredOutput, supportedParameters)' },
+    { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Service Capabilities JSON', type: 'string', required: false, description: 'Per-service model capability JSON (contextWindow, maxPromptTokens, maxOutputTokens, quantization, inputs, outputs, reasoning, reasoningEfforts, toolUse, structuredOutput, supportedParameters)' },
     { key: 'ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON', label: 'Service Extra Protocols JSON', type: 'string', required: false, description: 'Per-text-service extra protocols: openai-responses and anthropic-messages (in addition to openai-chat-completions)' },
     { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Max Concurrency', type: 'number', required: false, default: 10, description: 'Max concurrent requests' },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Allowed Services', type: 'string[]', required: false, description: 'Service allow-list' },
@@ -314,25 +316,29 @@ const plugin: AntseedProviderPlugin = {
     const described = describedProtocols(pathRewrite, bodyInject)
       .filter((protocol) => flavor !== 'venice' || protocol === 'openai-chat-completions');
     const primaryOnly = allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
-    // Venice lists them in `model_spec.capabilities`. OpenRouter lists levels and windows per model but not per
+    // Venice lists them in `model_spec`. OpenRouter lists levels, weights and windows per model but not per
     // host, and the host that serves a request may accept others or less, so its catalogue is not read.
     const readsListing = flavor === 'generic' || flavor === 'venice';
     const reasoningServices = readsListing
       ? servicesAwaitingReasoning(primaryOnly, serviceApiProtocols, configuredCapabilities, described)
       : [];
-    // A model's window and output cap hold whatever the effort or thinking switch, and for every text format.
-    const tokenLimitServices = readsListing
-      ? servicesAwaitingTokenLimits(primaryOnly, serviceApiProtocols, configuredCapabilities, tokenLimitProtocols(pathRewrite, bodyInject))
-        // With an injected output cap only a window is filled.
-        .filter((service) => !injectsOutputCap(bodyInject) || configuredCapabilities?.[service]?.contextWindow === undefined)
+    // Weights and token limits belong to a deployment, whatever the effort or thinking switch: they are filled only
+    // when the listing's own deployment answers every format of the service.
+    const listedServices = readsListing && !Object.hasOwn(bodyInject, 'model')
+      ? primaryOnly.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => listingDescribesDeployment(protocol, pathRewrite)))
       : [];
-    const fills = reasoningServices.length > 0 || tokenLimitServices.length > 0;
+    const quantizationServices = servicesAwaitingQuantization(listedServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS);
+    // An injected output cap replaces the buyer's, so then only a window is filled.
+    const outputCapInjected = injectsOutputCap(bodyInject);
+    const tokenLimitServices = servicesAwaitingTokenLimits(listedServices, serviceApiProtocols, configuredCapabilities)
+      .filter((service) => !outputCapInjected || configuredCapabilities?.[service]?.contextWindow === undefined);
+    const fills = reasoningServices.length > 0 || quantizationServices.length > 0 || tokenLimitServices.length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
     const serviceCapabilities = configuredCapabilities ?? (fills ? {} : undefined);
 
     const modelOf = upstreamModelOf(serviceRewriteMap);
     const listedLimits = flavor === 'venice' ? veniceModelTokenLimits : openAiModelEntryTokenLimits;
-    // Upstreams that list each model's reasoning levels or token limits (by response shape) fill what the seller left unset.
+    // Upstreams that list each model's reasoning levels, quantization or token limits (by response shape) fill what the seller left unset.
     const fillFromListing = fills && serviceCapabilities
       ? () => announceUpstreamCapabilities({
           baseUrl,
@@ -340,10 +346,11 @@ const plugin: AntseedProviderPlugin = {
           // The headers a chat request carries, in the relay's order (extra headers after the key), filtered as the relay filters them.
           headers: stripRelayRequestHeaders({ authorization: `Bearer ${apiKey}`, ...extraHeaders }, { stripHeaderPrefixes: effectiveStripHeaderPrefixes }),
           reasoningServices,
+          quantizationServices,
           tokenLimitServices,
           tokenLimitsOf: (entry) => {
             const limits = listedLimits(entry);
-            return limits && injectsOutputCap(bodyInject) ? { contextWindow: limits.contextWindow } : limits;
+            return limits && outputCapInjected ? { contextWindow: limits.contextWindow } : limits;
           },
           serviceCapabilities,
           upstreamModelOf: modelOf,
