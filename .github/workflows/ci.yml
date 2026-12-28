@@ -228,7 +228,7 @@ jobs:
 
       - name: Run V2 verification Solidity tests and check ABI fixtures
         run: |
-          (cd packages/contracts && forge test --match-path 'test/verification/**/*.t.sol' && forge test --match-path 'test/migrations/M006VerificationModules.t.sol')
+          (cd packages/contracts && forge test --match-path 'test/verification/**/*.t.sol' && forge test --match-path 'test/migrations/{M006VerificationModules,M007TeeAttestation}.t.sol')
           node scripts/export-verification-abis.mjs --check
           node --test scripts/deploy-contracts.test.mjs
 

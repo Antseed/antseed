@@ -205,6 +205,8 @@ export const contractFields = {
   verificationRegistry: 'verificationRegistryAddress',
   verificationRewards: 'verificationRewardsAddress',
   kbfAuditsV2: 'kbfAuditsV2Address',
+  // TEE attestation audits (M007), on top of M006.
+  teeAttestationAudits: 'teeAttestationAuditsAddress',
   // Billing audits (M008), on top of M006.
   epochBoundaries: 'epochBoundariesAddress',
   billingAudits: 'billingAuditsAddress',
