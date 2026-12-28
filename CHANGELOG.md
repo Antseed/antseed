@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Website: the setup skill is also served at `antseed.com/r/<tag>/skill.md`. A visitor who reaches the homepage from a link with `utm_campaign` (and optionally `utm_content`) copies a prompt with that tag in the skill link, for example `https://antseed.com/r/free-pie/skill.md`, so skill fetches can be counted per campaign. Each fetch of a tagged link is sent to Google Analytics as a `skill_fetch` event with its `skill_tag`, when the site's host has a GA4 measurement id and API secret set. Everyone else still copies `https://antseed.com/skill.md`.
+- Website: the setup skill is also served at `antseed.com/r/<tag>/skill.md`. A visitor who reaches the homepage from a link with `utm_campaign` (and optionally `utm_content`) copies a prompt with that tag in the skill link, for example `https://antseed.com/r/free-pie/skill.md`, so skill fetches can be counted per campaign. Each fetch of a tagged link is sent to Google Analytics as a `skill_fetch` event with its `skill_tag`, when the site's host has a GA4 measurement id and API secret set, with the tag also as the `ad_tag` user property, so GA4's Realtime report can show fetches per ad. Everyone else still copies `https://antseed.com/skill.md`.
 
 ### Changed
 
