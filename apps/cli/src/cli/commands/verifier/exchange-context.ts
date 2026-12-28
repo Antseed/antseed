@@ -1,0 +1,55 @@
+import { rm } from 'node:fs/promises'
+import type { AbstractSigner } from 'ethers'
+import type { VerificationV2Suite } from '@antseed/node/payments'
+import type { AntseedConfig } from '../../../config/types.js'
+import type { OwnState } from '../../../verifier/channel/own-state.js'
+import type { ChannelView } from '../../../verifier/channel/view.js'
+import type { TestTimingConfig } from '../../../verifier/test-timing.js'
+import type { EpochWindow, PublicationTarget } from './submit-workflow.js'
+
+/** What one `verifier exchange` works with. */
+export interface ExchangeContext {
+  config: AntseedConfig
+  suite: VerificationV2Suite
+  signer: AbstractSigner
+  auditor: string
+  window: EpochWindow
+  /** Unix seconds on the chain's clock. */
+  now: () => Promise<number>
+  dataDir: string
+  evidenceDir: string
+  banksDir: string
+  target: PublicationTarget | null
+  testGatewayUrl?: string
+  rpcUrl?: string
+  testTiming: TestTimingConfig | null
+  /** What this auditor holds. A module changes it in place and calls `save`. */
+  own: OwnState
+  ownDirectory: string
+  save: () => Promise<void>
+  /** What the channel says now, this auditor's own state included. */
+  view: () => Promise<ChannelView>
+  /** Reads the others' posts again. */
+  read: () => Promise<void>
+  /** The models (lower case) a run is working on, or null while that is unknown. */
+  workingModels: () => Promise<Set<string> | null>
+}
+
+/** One verification module's part of an exchange. */
+export interface ExchangeModule {
+  /** Drops what is on-chain by now, after noting it in this auditor's records. */
+  settle(context: ExchangeContext): Promise<void>
+  /** Signs finished audits that go to the other auditors first and adds them to `own`. */
+  hold(context: ExchangeContext): Promise<void>
+  /** Sends every audit that is ready, this auditor's and the others'. */
+  send(context: ExchangeContext): Promise<void>
+}
+
+/** Stops holding the audits `which` names, evidence packages included. */
+export async function dropHeld(context: Pick<ExchangeContext, 'own' | 'save'>, which: (held: OwnState['audits'][number]) => boolean): Promise<void> {
+  const dropped = context.own.audits.filter(which)
+  if (dropped.length === 0) return
+  context.own.audits = context.own.audits.filter((held) => !which(held))
+  await context.save()
+  for (const { packagePath } of dropped) if (packagePath) await rm(packagePath, { force: true })
+}
