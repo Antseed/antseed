@@ -13,7 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Changed
 
 - Docs: Install and Quickstart open with the fastest setup, the line to paste into a coding agent, `Set up Antseed for me: https://antseed.com/skill.md`, before the manual steps.
-- Setup skill (`join-buyer`, `antseed.com/skill.md`): the first free request, the first picture and the check of each tool use fixed prompts, so setup no longer sends details of the user's project to a seller. API keys stay out of the agent's chat: the agent says where the key is saved, and masks the server installer's `admin` key.
+- Setup skill (`join-buyer`, `antseed.com/skill.md`): the first free request, the first picture and the check of each tool send fixed prompts straight to the gateway, so setup no longer sends details of the user's project to a seller. API keys stay out of the agent's chat: the agent says where the key is saved, and masks the server installer's `admin` key.
 
 ### Fixed
 

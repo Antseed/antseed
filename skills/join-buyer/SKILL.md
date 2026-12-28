@@ -81,12 +81,14 @@ curl -fsSL https://antseed.com/install.sh | ANTSEED_INSTALL_NO_OPEN=1 bash
 - **Linux with systemd and no desktop session (e.g. over SSH)**: runs the server installer with `sudo`, which installs the gateway and buyer as services. Use the commands below instead of the one above. The installer's summary includes a first API key labelled `admin`, shown once. That key is the user's: do not use it for tools, and keep it out of the chat by sending the output to a private file and reading it with the secrets masked:
 
   ```bash
-  (umask 077; : > ~/antseed-install.log)
-  curl -fsSL https://antseed.com/install.sh | bash -s -- --domain <host> >> ~/antseed-install.log 2>&1   # without a hostname: --server
-  sed -E 's/antseed_[A-Za-z0-9_-]+/antseed_…/g; s|(/setup#)[^[:space:]]+|\1…|g' ~/antseed-install.log
+  LOG="$(mktemp ~/antseed-install.XXXXXX)" && {      # a new file each run, readable only by this user
+    curl -fsSL https://antseed.com/install.sh | bash -s -- --domain <host> > "$LOG" 2>&1   # without a hostname: --server
+    sed -E 's/antseed_[A-Za-z0-9_-]+/antseed_…/g; s|(/setup#)[^[:space:]]+|\1…|g' "$LOG"
+    echo "Full output: $LOG"
+  }
   ```
 
-  Never read that file unmasked. See https://antseed.com/docs/gateway/server.
+  Never read that file unmasked, and never delete or overwrite one from an earlier run: it can hold the only copy of the `admin` key. See https://antseed.com/docs/gateway/server.
 
 The local installer prints a console setup link. **Do not show it to the user yet and never open it yourself.** It expires in an hour; Step 7 makes a fresh one.
 
@@ -218,7 +220,7 @@ Give the user everything in one block. Say where the key is, never the key itsel
 > - Model: `<free model>`
 > - Console: `$BASE/console` (you'll open it when you add funds)
 
-If the server installer ran, tell the user that the `admin` key is in `~/antseed-install.log` on the server: they open the file in their own terminal, save the key in their password manager and delete the file. Never read the key out or ask for it.
+If the server installer's masked summary has an `API key:` line, tell the user that their `admin` key is in the file it named after `Full output:`, on the server: they open the file in their own terminal, save the key in their password manager and delete the file. Never read the key out or ask for it.
 
 Then ask **"What do you want to use it for?"** and offer what people use Antseed for:
 
@@ -230,7 +232,30 @@ Then ask **"What do you want to use it for?"** and offer what people use Antseed
 | Images and videos | `gh skill install Antseed/antseed antseed-images` and `antseed-videos` |
 | A second opinion from another model | `gh skill install Antseed/antseed antseed-ask` |
 
-Set up only what the user picks, then send `Reply with OK.` through each tool to show it works. Run that check from a new empty folder, so the tool does not send the user's project to a seller. Then go on to Step 7 right away: unless the user already has funds, the setup is not finished until you have sent its funding message. Each tool can get its own key, so its usage shows up separately in the log: create it as in Step 3, with `--json` into a private file, saved as `~/.antseed/<tool>-key.secret`. Without that, the command prints the secret.
+Set up only what the user picks. For each tool, in this order:
+
+1. **Give it a key.** Use the one from Step 3, or make the tool its own, so its usage shows up separately in the log. This saves the secret without printing it:
+
+   ```bash
+   ( umask 077 && antseed gateway key create --label "<tool>" | sed -n 's/^API key: //p' > ~/.antseed/<tool>-key.secret )
+   test -s ~/.antseed/<tool>-key.secret && echo KEY-SAVED || echo KEY-FAILED
+   ```
+
+2. **Write its config**, below, with that key and the model.
+3. **Check it with a minimal request in the tool's API format, not by running the tool.** A coding tool adds the user's own instructions, memory and project to its requests, and those would go to a seller. Use the key file and model you gave the tool; `200` means it works:
+
+   ```bash
+   KEY_FILE=~/.antseed/first-key.secret; MODEL="<the tool's model>"
+   check() { printf 'header = "Authorization: Bearer %s"\n' "$(cat "$KEY_FILE")" | curl -s -K - -o /dev/null -w '%{http_code}\n' "$BASE/v1/$1" -H "Content-Type: application/json" -d "$2"; }
+   CHAT="$(jq -n --arg model "$MODEL" '{model: $model, max_tokens: 64, messages: [{role: "user", content: "Reply with OK."}]}')"
+   check chat/completions "$CHAT"      # OpenAI-compatible tools: Cursor, OpenCode, OpenClaw, SDKs
+   check messages "$CHAT"              # Claude Code, Anthropic SDK
+   check responses "$(jq -n --arg model "$MODEL" '{model: $model, max_output_tokens: 64, input: "Reply with OK."}')"   # Codex
+   ```
+
+   Run only the line for that tool. Then tell the user the tool is ready, and let them send its first message.
+
+Then go on to Step 7 right away: unless the user already has funds, the setup is not finished until you have sent its funding message.
 
 Models: a bare id (`deepseek-v4-flash`) lets the gateway pick the provider and fail over. `<peerId>@<model>` pins one provider; use it only when the user asks to pin. Until the user funds, use the free model from Step 4.
 
@@ -284,7 +309,16 @@ The `antseed claude | codex | opencode` wrappers target the local buyer proxy an
 
 ### Hermes and OpenClaw
 
-Use the dedicated skills, which cover their provider schemas: `skills/hermes-antseed` and `skills/openclaw-antseed` in the Antseed repository. Give them the gateway base URL and API key. See https://antseed.com/docs/agents.
+Use the dedicated skills, which cover their provider schemas: `skills/hermes-antseed` and `skills/openclaw-antseed` in the Antseed repository. They keep the base URL and key in files, so hand both over there and never ask the user for a key, paste one or type one into a command:
+
+```bash
+AGENT=openclaw      # or hermes
+mkdir -p ~/.antseed/$AGENT && chmod 700 ~/.antseed/$AGENT
+printf '%s\n' "$BASE/v1" > ~/.antseed/$AGENT/base-url
+( umask 077 && cat ~/.antseed/first-key.secret > ~/.antseed/$AGENT/api-key )      # or the agent's own key file
+```
+
+Then skip the parts of those skills that ask for a key or set up a gateway: in `openclaw-antseed` start at Step 3, in `hermes-antseed` do Step 1 and go on from Step 4. Both end by sending a real request through the agent, which carries the agent's own instructions and memory to a seller. For OpenClaw, use the minimal request above instead. For Hermes that test keeps the user from ending up with an agent that can't reply, so don't skip it: say what it sends and wait for their yes first. See https://antseed.com/docs/agents.
 
 ### Image, video and ask skills
 
@@ -359,7 +393,7 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 ## Safety and Output Rules
 
 - Never show an API key secret in the chat, the server's `admin` key included, and never print one in a command's output. Write it only into the tool configs the user asked for and the `~/.antseed/*-key.secret` files. In commands and examples you show, write `$(cat ~/.antseed/first-key.secret)` instead of the key. Never print wallet private keys, `identity.key`, `ANTSEED_IDENTITY_HEX`, `ANTSEED_PASSPHRASE`, `/etc/antseed/wallet.env` or config files that hold them; refer to them by path.
-- In the requests you send to try things out (Steps 4 and 6), never include details of the user, their files or their project. Use the fixed prompts.
+- In the requests you send to try things out (Steps 4 and 6), never include details of the user, their files or their project. Use the fixed prompts, sent straight to the gateway, not through the user's tools. The one exception is the Hermes test in Step 6, after the user's yes.
 - Never open a setup, recovery or invite link yourself, and never register a passkey or wallet sign-in for the user.
 - Do not expose ports 8379 or 8377 beyond loopback: no `--host 0.0.0.0`, port forwards or ad-hoc reverse proxies. For remote access use the server installer with `--domain`, a Cloudflare tunnel or an SSH forward.
 - Never send funds, never suggest funding amounts or spending limits, and never send USDC anywhere except a workspace address shown by the console or the CLI, on Base only. The one exception: an x402 top-up from your own wallet to this gateway's `/v1/key/topup`, of the amount the user named, when the user asks for it.
@@ -374,7 +408,7 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 - [ ] A free model answered in chat, and `antseed gateway logs --limit 1` shows it with cost $0
 - [ ] The user has the base URL, knows where the key is saved, has a model, and saw what the network offers
 - [ ] No API key appears in the chat, and no trial request held details of the user's project
-- [ ] Each tool the user picked answers a prompt through the gateway
+- [ ] Each tool the user picked is configured, and a minimal request in its API format answered `200`
 - [ ] Unless the user already had funds, you sent the Step 7 funding message, and funded the way that applies (x402, USDC or card) if the user said yes
 - [ ] If the user funded: the balance shows, the routing preference is set, and a paid model answers
 

@@ -1,8 +1,9 @@
 import CodeBlock from '@theme/CodeBlock';
-import {agentPrompt} from '@site/src/sections/home/hero/install/agentPrompt';
+import Link from '@docusaurus/Link';
+import {agentPrompt, SKILL_URL} from '@site/src/sections/home/hero/install/agentPrompt';
 
 Paste this into Claude Code, Codex, Cursor or another coding agent:
 
 <CodeBlock>{agentPrompt(null)}</CodeBlock>
 
-The agent follows the [setup skill](https://antseed.com/skill.md): it installs the gateway, tries a free model when one is available, creates an API key for your tools and tells you how to add funds only when you want paid models. No account to create. To do it by hand, follow the steps below.
+The agent follows the <Link href={SKILL_URL}>setup skill</Link>: it installs the gateway, tries a free model when one is available, creates an API key for your tools and tells you how to add funds only when you want paid models. No account to create. To do it by hand, follow the steps below.
