@@ -445,13 +445,13 @@ export function scoreAdaptiveRoute(
   const ownFirstTokenMs = observedFirstTokenMs(stats, shape.streamed)
   const reportedFirstTokenMs = input.reported?.firstTokenMsP50
   const fallbackFirstTokenMs = reportedFirstTokenMs !== undefined
-  ? Math.max(reportedFirstTokenMs, network.firstTokenMs / MAX_REPORTED_SPEED_FACTOR )
-  : network.firstTokenMs
+    ? Math.max(reportedFirstTokenMs, network.firstTokenMs / MAX_REPORTED_SPEED_FACTOR)
+    : network.firstTokenMs
   const firstTokenMs = ownFirstTokenMs ?? fallbackFirstTokenMs
   const reportedSpeed = input.reported?.tokensPerSecondP50
   const fallbackSpeed = reportedSpeed !== undefined
-  ? Math.min(reportedSpeed, network.tokensPerSecond * MAX_REPORTED_SPEED_FACTOR)
-  : network.tokensPerSecond
+    ? Math.min(reportedSpeed, network.tokensPerSecond * MAX_REPORTED_SPEED_FACTOR)
+    : network.tokensPerSecond
   const ownTokensPerSecond = observedTokensPerSecond(stats, shape.streamed === true, fallbackSpeed)
   const tokensPerSecond = ownTokensPerSecond ?? fallbackSpeed
   const expectedSeconds = firstTokenMs / 1000 + shape.outputTokens / Math.max(1, tokensPerSecond)
