@@ -2,7 +2,7 @@
 export const SKILL_URL = 'https://antseed.com/skill.md';
 
 /** What the hero copies for the user's coding agent: the setup skill, which installs a gateway and runs a free model first.
- *  With a tag, the link is the same skill at /r/<tag>/skill.md (functions/r/[tag]/[file].ts, which counts each fetch in GA4),
+ *  With a tag, the link is the same skill at /r/<tag>/skill.md (the Pages Function in src/lib/skillFetchFunction.ts, which counts each fetch in GA4),
  *  so fetches of it can be counted per ad. */
 export function agentPrompt(tag: string | null): string {
   const url = tag ? `https://antseed.com/r/${tag}/skill.md` : SKILL_URL;
