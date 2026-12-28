@@ -63,12 +63,18 @@ export async function callAuditor(socket: Socket, pair: Pair): Promise<Session> 
   return session
 }
 
-/** Answers a caller that is one of `pairs`. For anyone else it stays silent until the socket is closed, then throws. */
-export async function answerAuditor(socket: Socket, pairs: () => readonly Pair[], replays: NonceReplayGuard): Promise<Session> {
+/**
+ * Answers a caller that is one of `pairs`. For anyone else it stays silent until the socket is closed, then throws.
+ * `helloOpened` is called once an auditor's hello arrived, which someone in between can only have passed on.
+ */
+export async function answerAuditor(
+  socket: Socket, pairs: () => readonly Pair[], replays: NonceReplayGuard, helloOpened: () => void,
+): Promise<Session> {
   const incoming = new Incoming(socket)
   const hello = await incoming.take(HELLO_BYTES)
   const caller = openHello(hello, pairs(), replays)
   if (!caller) return incoming.discard()
+  helloOpened()
   const { pair, theirKey } = caller
   const ephemeral = generateEphemeralKeyPair()
   const answer = encrypt(pair.handshakeKey, Buffer.from(ephemeral.publicKeyHex, 'hex'), answerTo(hello))

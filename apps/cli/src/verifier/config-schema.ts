@@ -239,6 +239,7 @@ export const VerifierConfigSchema = strictObject({
   /**
    * The encrypted channel between the auditors (`channel/`), who find each other in the DHT and connect directly. On by
    * default. `port` is the TCP port the others call; without it, one derived from the auditor's key.
+   * Sellers can find out from the DHT that this IP address belongs to an auditor, so audit from another one.
    */
   channel: strictObject({
     enabled: z.boolean().optional(),

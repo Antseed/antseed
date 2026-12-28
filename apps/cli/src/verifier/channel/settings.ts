@@ -39,7 +39,7 @@ export function channelNetworkOptions(input: {
   }
 }
 
-/** The same port at every start, but another one for every auditor: a common one would show the DHT who is an auditor. */
+/** The same port at every start, but another one for every auditor: a common one could be scanned for. */
 export function defaultChannelPort(key: SigningKey): number {
   const derived = Buffer.from(hkdfSync('sha256', Buffer.from(key.privateKey.slice(2), 'hex'), '', 'antseed-auditor-channel/v1:port', 4))
   // Below the ports that systems hand out by themselves.

@@ -20,6 +20,8 @@ const ChannelStoreSchema = z.object({
   posts: z.record(z.string(), StoredPostSchema),
   /** Auditor to its public key, learned from its posts or the chain. A post can only be encrypted for auditors in here. */
   publicKeys: z.record(z.string(), z.string()),
+  /** Auditor to the address where posts were last swapped with it. */
+  addresses: z.record(z.string(), z.object({ host: z.string(), port: z.number() })),
   /** Auditor to its newest post this epoch as it is passed on, also one that does not open here. */
   sealed: z.record(z.string(), SealedPostSchema),
 })
@@ -32,12 +34,14 @@ export function channelStorePath(dataDir: string, chainId: number, registry: str
   return join(dataDir, 'verifier', 'channel', `${chainId}-${registry.toLowerCase()}.json`)
 }
 
-/** The stored posts of `epoch`; empty without a readable file. Public keys carry over from earlier epochs. */
+/** The stored posts of `epoch`; empty without a readable file. Public keys and addresses carry over from earlier epochs. */
 export async function loadChannelStore(path: string, epoch: number): Promise<ChannelStore> {
   const stored = await readJsonIfExists(path).catch(() => null)
   const { data } = ChannelStoreSchema.safeParse(stored)
   const current = data?.epoch === epoch ? data : null
-  return { version: 1, epoch, posts: current?.posts ?? {}, publicKeys: data?.publicKeys ?? {}, sealed: current?.sealed ?? {} }
+  return {
+    version: 1, epoch, posts: current?.posts ?? {}, publicKeys: data?.publicKeys ?? {}, addresses: data?.addresses ?? {}, sealed: current?.sealed ?? {},
+  }
 }
 
 /** Far longer than one change takes. */

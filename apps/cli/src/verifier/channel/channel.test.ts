@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
-import { connect, createServer, type AddressInfo, type Socket } from 'node:net'
+import { connect, createServer, Server, type AddressInfo, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { toPeerId } from '@antseed/node'
-import { DEFAULT_DHT_CONFIG, DHTNode } from '@antseed/node/discovery'
+import { DEFAULT_DHT_CONFIG, DHTNode, type DHTPeerEndpoint } from '@antseed/node/discovery'
+import { NatTraversal } from '@antseed/node/p2p'
 import { SigningKey, Wallet } from 'ethers'
 import { postState, readPosts, type AuditorChannel } from './channel.js'
-import { ChannelNetwork, type ChannelNetworkOptions } from './network.js'
+import { callOrder, ChannelNetwork, type ChannelNetworkOptions } from './network.js'
 import { postId, signPost, type SealedPost } from './post.js'
 import { sealBox } from './seal.js'
 import { callAuditor, pairWith, type Pair, type Session } from './session.js'
@@ -281,6 +282,104 @@ test('wrong and dead DHT entries do not keep auditors apart', async (t) => {
   }
 })
 
+/** Someone in between, who passes everything on to `port`, but the answers only once `ready` and at most `answerBytes`. */
+async function between(t: TestContext, port: number, ready: () => Promise<unknown>, answerBytes = Infinity): Promise<DHTPeerEndpoint> {
+  const server = createServer((from) => {
+    const to = connect(port, LOCALHOST)
+    let answered = 0
+    from.on('error', () => {}).on('close', () => to.destroy()).on('data', (data) => to.write(data))
+    to.on('error', () => {}).on('close', () => { void ready().then(() => from.destroySoon()) }).on('data', (data) => {
+      const passed = data.subarray(0, Math.max(0, answerBytes - answered))
+      answered += data.length
+      void ready().then(() => { if (passed.length > 0 && !from.destroyed) from.write(passed) })
+    })
+  })
+  await new Promise<void>((resolve) => { server.listen(0, LOCALHOST, resolve) })
+  t.after(() => server.close())
+  return { host: LOCALHOST, port: (server.address() as AddressInfo).port }
+}
+
+test('hundreds of wrong DHT entries do not keep an auditor from another it never met', async (t) => {
+  const dht = await localDht(t)
+  const [a, b] = [await auditor(t, dht), await auditor(t, dht, false)]
+  await postState(channel(a, [a, b]), state(), NOW)
+  const wrong = Array.from({ length: 500 }, (_, index) => ({ host: LOCALHOST, port: index + 1 }))
+  t.mock.method(DHTNode.prototype, 'lookupEach', async (topics: Buffer[]) => topics.map(() => [...wrong, { host: LOCALHOST, port: a.network.port! }]))
+  for (let start = 0; start < 3; start += 1) {
+    const fresh = await auditor(t, dht, false)
+    assert.deepEqual((await readPosts(channel({ ...b, dataDir: fresh.dataDir }, [a, b]), NOW)).peers, [{ auditor: a.address, error: null }])
+  }
+
+  const ports = Array.from({ length: 5_000 }, (_, index) => ({ host: '198.51.100.1', port: index + 1 }))
+  const real = { host: '198.51.100.2', port: 7_000 }
+  assert.ok(callOrder([], [...ports, real]).slice(0, 2).some(({ host }) => host === real.host), 'one host with many ports does not come first')
+  assert.deepEqual(callOrder([real], ports)[0], real)
+})
+
+test('someone in between who passes the handshake on and then nothing more does not keep auditors apart', async (t) => {
+  const dht = await localDht(t)
+  const [a, b] = [await auditor(t, dht), await auditor(t, dht, false)]
+  await postState(channel(a, [a, b]), state(), NOW)
+  const stalling = await between(t, a.network.port!, async () => {}, 60)
+  const real = await between(t, a.network.port!, () => delay(100))
+  let found = [stalling, real]
+  t.mock.method(DHTNode.prototype, 'lookupEach', async (topics: Buffer[]) => topics.map(() => found))
+  const { peers, store } = await readPosts(channel(b, [a, b]), NOW)
+  assert.deepEqual(peers, [{ auditor: a.address, error: null }])
+  assert.equal(store.posts[a.address]?.createdAt, NOW)
+  assert.deepEqual(store.addresses, { [a.address]: real }, 'only an address where posts were swapped is remembered')
+
+  // After a restart, when the DHT only has the wrong one.
+  found = [stalling]
+  const network = await open(dht, false)
+  t.after(() => network.close())
+  assert.deepEqual((await readPosts(channel({ ...b, network }, [a, b]), NOW)).peers, [{ auditor: a.address, error: null }])
+})
+
+/** What `hostOf` returns is the IP address each caller of `port` seems to have, in the order they connect. */
+function pretendHosts(t: TestContext, port: number, hostOf: (index: number) => string): void {
+  const emit = Server.prototype.emit as (this: Server, event: string, ...values: unknown[]) => boolean
+  let count = 0
+  t.mock.method(Server.prototype, 'emit', function (this: Server, event: string, ...values: unknown[]) {
+    if (event === 'connection' && (this.address() as AddressInfo).port === port) {
+      Object.defineProperty(values[0], 'remoteAddress', { value: hostOf(count++) })
+    }
+    return emit.call(this, event, ...values)
+  })
+}
+
+async function flood(t: TestContext, port: number): Promise<void> {
+  const sockets = Array.from({ length: 200 }, () => connect(port, LOCALHOST).on('error', () => {}))
+  t.after(() => sockets.forEach((socket) => socket.destroy()))
+  await Promise.all(sockets.map((socket) => new Promise((resolve) => { socket.on('connect', resolve).on('close', resolve) })))
+  await delay(100)
+}
+
+test('many connections from one address do not push out a caller from another', async (t) => {
+  const dht = await localDht(t)
+  const [a, b] = [await auditor(t, dht, true, { connectTimeoutMs: 5_000 }), await auditor(t, dht, false)]
+  await postState(channel(a, [a, b]), state(), NOW)
+  pretendHosts(t, a.network.port!, (index) => (index === 0 ? '198.51.100.1' : '198.51.100.2'))
+  const socket = connect(a.network.port!, LOCALHOST)
+  t.after(() => socket.destroy())
+  await new Promise((resolve) => { socket.on('connect', resolve) })
+  await delay(50)
+  await flood(t, a.network.port!)
+  await callAuditor(socket, pair(b, a)).then((session) => tell(session, []))
+})
+
+test('connections from many addresses do not push out an auditor whose hello arrived', async (t) => {
+  const dht = await localDht(t)
+  const [a, b] = [await auditor(t, dht, true, { connectTimeoutMs: 5_000 }), await auditor(t, dht, false)]
+  await postState(channel(a, [a, b]), state(), NOW)
+  pretendHosts(t, a.network.port!, (index) => `198.51.100.${index}`)
+  let flooded: Promise<void> | undefined
+  const slow = await between(t, a.network.port!, () => (flooded ??= flood(t, a.network.port!)))
+  const socket = connect(slow.port, LOCALHOST)
+  t.after(() => socket.destroy())
+  await callAuditor(socket, pair(b, a)).then((session) => tell(session, []))
+})
+
 test('private addresses from the DHT are not called', async (t) => {
   const dht = await localDht(t)
   const a = await auditor(t, dht)
@@ -307,6 +406,33 @@ test('without a port and a DHT everything ends quickly and empty', async (t) => 
   assert.deepEqual(store.posts, {})
   assert.deepEqual((await readPosts(channel(a, [a]), NOW)).peers, [])
   assert.ok(Date.now() - started < 15_000)
+
+  // Once the port is free, the next meeting listens on it.
+  const { port } = taken.address() as AddressInfo
+  await new Promise((resolve) => { taken.close(resolve) })
+  await readPosts(channel(a, [a, b]), NOW)
+  assert.equal(a.network.port, port)
+  assert.deepEqual(a.network.warnings, [])
+})
+
+test('the router is asked again after it failed, and in time before it closes the port', async (t) => {
+  const dht = await localDht(t)
+  const answers = [false, false, true, true]
+  const mapPorts = t.mock.method(NatTraversal.prototype, 'mapPorts', async () => ({ success: answers.shift()!, externalIp: null, mappings: [] }))
+  const a = await auditor(t, dht, true, { natTraversal: true })
+  const meet = () => readPosts(channel(a, [a]), NOW)
+  assert.match(a.network.warnings.join(), /the router did not open TCP port/)
+  await meet()
+  assert.equal(a.network.warnings.length, 1)
+  await meet()
+  assert.deepEqual(a.network.warnings, [])
+  await meet()
+  assert.equal(mapPorts.mock.callCount(), 3)
+  assert.deepEqual(mapPorts.mock.calls[2]!.arguments, [[{ port: a.network.port, protocol: 'TCP' }]])
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 61 * 60_000 })
+  await meet()
+  await meet()
+  assert.equal(mapPorts.mock.callCount(), 4)
 })
 
 test('every pair of auditors has its own topic in every epoch, chain and registry, which takes one of their keys', async (t) => {
@@ -402,7 +528,7 @@ test('the store starts empty in a new epoch or when its file is damaged, and kee
   const next = await storeOf(a, { ...SCOPE, epoch: EPOCH + 1 })
   assert.deepEqual([next.posts, next.sealed, Object.keys(next.publicKeys)], [{}, {}, [b.address]])
   await writeFile(channelStorePath(a.dataDir, SCOPE.chainId, SCOPE.registry), '{"version":')
-  assert.deepEqual(await storeOf(a), { version: 1, epoch: EPOCH, posts: {}, publicKeys: {}, sealed: {} })
+  assert.deepEqual(await storeOf(a), { version: 1, epoch: EPOCH, posts: {}, publicKeys: {}, addresses: {}, sealed: {} })
 })
 
 test('the channel is on with a port of its own per auditor unless configured otherwise', () => {

@@ -83,14 +83,21 @@ async function prepareStore(channel: AuditorChannel): Promise<ChannelStore> {
 }
 
 async function swapPosts(channel: AuditorChannel, now: number): Promise<MeetResult[]> {
-  const { publicKeys } = await loadChannelStore(storePath(channel), channel.epoch)
+  const { publicKeys, addresses } = await loadChannelStore(storePath(channel), channel.epoch)
   const pairs = othersOf(channel).flatMap((auditor) => {
     const publicKey = publicKeys[auditor]
     return publicKey ? [pairWith(channel.key, selfOf(channel), { auditor, publicKey }, channel)] : []
   })
   // The same handler answers those who call later, when `now` has moved on.
   const ahead = now - Date.now() / 1_000
-  return channel.network.meet(pairs, (session) => swapWith(channel, session, () => Date.now() / 1_000 + ahead))
+  return channel.network.meet(pairs, (session) => swapWith(channel, session, () => Date.now() / 1_000 + ahead), {
+    last: addresses,
+    reached: async (auditor, address) => {
+      const last = addresses[auditor]
+      if (last?.host === address.host && last.port === address.port) return
+      await updateChannelStore(storePath(channel), channel.epoch, (store) => { store.addresses[auditor] = address })
+    },
+  })
 }
 
 /** Both sides do the same: say which posts they hold, send the ones the other lacks, and say again which they hold. */

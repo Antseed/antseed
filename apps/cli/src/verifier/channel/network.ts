@@ -5,12 +5,17 @@ import { NatTraversal } from '@antseed/node/p2p'
 import { toPeerId } from '@antseed/node'
 import { answerAuditor, callAuditor, newReplayGuard, type Pair, type Session } from './session.js'
 
-/** Connections that have not proven an auditor's key yet; one more closes the oldest. */
+/** Connections without an auditor's hello yet; one more closes the oldest. A real caller's hello comes right away. */
 const MAX_STRANGERS = 64
-/** Together with the strangers. */
+/** Connections from one IP address; one more closes its oldest, those without a hello first. */
+const MAX_CONNECTIONS_PER_HOST = 16
 const MAX_CONNECTIONS = 512
-/** Addresses called for one auditor. Anyone who stores DHT entries can add wrong ones to a topic. */
-const MAX_ADDRESSES = 16
+/** Addresses called for one auditor in one meeting. Anyone who stores DHT entries can add wrong ones to a topic. */
+const MAX_ADDRESSES = 1_024
+/** How many of them at the same time. */
+const MAX_CALLS = 64
+/** Half of the time the router keeps the port open. */
+const PORT_RENEWAL_MS = 60 * 60_000
 
 export interface ChannelNetworkOptions {
   /** TCP port the other auditors reach this one on; null only calls them. */
@@ -33,21 +38,35 @@ export interface MeetResult {
   error: string | null
 }
 
+/** Where auditors were reached before, kept by the caller, so that wrong DHT entries only matter for a first contact. */
+export interface KnownAddresses {
+  last: Readonly<Record<string, DHTPeerEndpoint>>
+  /** Called after posts were swapped with an auditor at this address. */
+  reached: (auditor: string, address: DHTPeerEndpoint) => Promise<void>
+}
+
 /**
  * How auditors reach each other: they look each other up in Antseed's DHT and connect directly. Opening, meeting and
- * closing never throw. What did not start is in `warnings`, and the rest works without it.
+ * closing never throw. What does not work right now is in `warnings`; the rest works without it, and every meeting tries
+ * it again.
+ *
+ * The DHT does not hide an auditor's IP address from someone who looks for it: nobody else uses topics that cannot be
+ * computed. Which auditor it is stays hidden. Whoever audits from the same IP address can be recognised by sellers.
  */
 export class ChannelNetwork {
-  readonly warnings: string[] = []
+  private readonly problems = new Map<'dht' | 'port' | 'router', string>()
   private readonly dht: DHTNode
   private readonly sockets = new Set<Socket>()
-  /** The oldest first. */
+  /** Those who called, the oldest first. */
+  private readonly callers = new Set<Socket>()
+  /** The callers without an auditor's hello yet, the oldest first. */
   private readonly strangers = new Set<Socket>()
   private readonly replays = newReplayGuard()
-  /** Where an auditor was reached last. */
-  private readonly lastAddress = new Map<string, DHTPeerEndpoint>()
   private server: Server | null = null
-  private nat: NatTraversal | null = null
+  /** The library's own renewal does not work. */
+  private readonly nat = new NatTraversal({ autoUpdate: false })
+  private routerOpenedAt = -Infinity
+  private opening: Promise<void> | null = null
   private closed = false
   private pairs: readonly Pair[] = []
   private talk: (session: Session) => Promise<void> = async () => {}
@@ -60,10 +79,14 @@ export class ChannelNetwork {
   static async open(options: ChannelNetworkOptions): Promise<ChannelNetwork> {
     const network = new ChannelNetwork(options)
     await Promise.all([
-      network.dht.start().catch((error: Error) => { network.warnings.push(`the DHT did not start: ${error.message}`) }),
-      network.listen(),
+      network.dht.start().catch((error: Error) => { network.problems.set('dht', `the DHT did not start: ${error.message}`) }),
+      network.openPort(),
     ])
     return network
+  }
+
+  get warnings(): string[] {
+    return [...this.problems.values()]
   }
 
   /** The TCP port this auditor listens on, or null. */
@@ -72,17 +95,16 @@ export class ChannelNetwork {
   }
 
   /** Calls the auditor of every pair and has `talk` swap posts with it. From now on, only these auditors are answered. */
-  async meet(pairs: readonly Pair[], talk: (session: Session) => Promise<void>): Promise<MeetResult[]> {
+  async meet(pairs: readonly Pair[], talk: (session: Session) => Promise<void>, known: KnownAddresses): Promise<MeetResult[]> {
     this.pairs = pairs
     this.talk = talk
     if (this.closed) return pairs.map(({ auditor }) => ({ auditor, error: 'the channel is closed' }))
+    const opening = this.openPort()
     const topics = pairs.map(({ topic }) => topic)
     const found = await this.dht.lookupEach(topics).catch(() => topics.map(() => []))
-    const { port } = this
     const [results] = await Promise.all([
-      Promise.all(pairs.map(async (pair, index) => ({ auditor: pair.auditor, error: await this.call(pair, found[index]!) }))),
-      // Fails when no DHT node answers; the next meeting tries again.
-      port === null ? null : Promise.allSettled(topics.map((topic) => this.dht.announce(topic, port))),
+      Promise.all(pairs.map(async (pair, index) => ({ auditor: pair.auditor, error: await this.call(pair, found[index]!, known) }))),
+      opening.then(() => this.announce(topics)),
     ])
     return results
   }
@@ -92,11 +114,23 @@ export class ChannelNetwork {
     const { server } = this
     const stopped = server ? new Promise((resolve) => { server.close(resolve) }) : null
     for (const socket of this.sockets) socket.destroy()
-    await Promise.all([stopped, this.nat?.cleanup(), this.dht.stop().catch(() => {})])
+    await Promise.all([stopped, this.nat.cleanup(), this.dht.stop().catch(() => {})])
+  }
+
+  /** Announcing fails when no DHT node answers; the next meeting tries again. */
+  private async announce(topics: readonly Buffer[]): Promise<void> {
+    const { port } = this
+    if (port !== null) await Promise.allSettled(topics.map((topic) => this.dht.announce(topic, port)))
+  }
+
+  /** Listens and has the router open the port, as far as that is not done or has to be renewed. Never throws. */
+  private openPort(): Promise<void> {
+    this.opening ??= this.listen().then(() => this.askRouter()).finally(() => { this.opening = null })
+    return this.opening
   }
 
   private async listen(): Promise<void> {
-    if (this.options.port === null) return
+    if (this.options.port === null || this.server || this.closed) return
     const server = createServer({ noDelay: true }, (socket) => { void this.answer(socket) })
     server.maxConnections = MAX_CONNECTIONS
     const error = await new Promise<Error | null>((resolve) => {
@@ -104,70 +138,84 @@ export class ChannelNetwork {
       server.listen(this.options.port!, this.options.bindHost ?? '0.0.0.0', () => resolve(null))
     })
     if (error) {
-      this.warnings.push(`other auditors cannot call this one: ${error.message}`)
+      this.problems.set('port', `other auditors cannot call this one: ${error.message}`)
       return
     }
-    this.server = server
-    if (this.options.natTraversal === false) return
-    this.nat = new NatTraversal()
-    const { success } = await this.nat.mapPorts([{ port: this.port!, protocol: 'TCP' }])
-    if (!success) this.warnings.push(`the router did not open TCP port ${this.port}; unless it is reachable already, this auditor only calls the others`)
+    this.problems.delete('port')
+    if (this.closed) server.close()
+    else this.server = server
+  }
+
+  private async askRouter(): Promise<void> {
+    const { port } = this
+    if (port === null || this.closed || this.options.natTraversal === false || Date.now() - this.routerOpenedAt < PORT_RENEWAL_MS) return
+    const { success } = await this.nat.mapPorts([{ port, protocol: 'TCP' }])
+    this.routerOpenedAt = success ? Date.now() : -Infinity
+    if (success) this.problems.delete('router')
+    else this.problems.set('router', `the router did not open TCP port ${port}; unless it is reachable already, this auditor only calls the others`)
   }
 
   private async answer(socket: Socket): Promise<void> {
+    const sameHost = [...this.callers].filter(({ remoteAddress }) => remoteAddress === socket.remoteAddress)
+    if (sameHost.length >= MAX_CONNECTIONS_PER_HOST) this.dropCaller(sameHost.find((caller) => this.strangers.has(caller)) ?? sameHost[0]!)
+    if (this.strangers.size >= MAX_STRANGERS) this.dropCaller([...this.strangers][0]!)
     this.track(socket)
+    this.callers.add(socket)
     this.strangers.add(socket)
-    if (this.strangers.size > MAX_STRANGERS) {
-      const [oldest] = this.strangers
-      this.strangers.delete(oldest!)
-      oldest!.destroy()
-    }
     try {
-      const session = await this.within(this.options.connectTimeoutMs ?? 10_000, socket, answerAuditor(socket, () => this.pairs, this.replays))
-      this.strangers.delete(socket)
-      await this.swap(session)
+      const answered = answerAuditor(socket, () => this.pairs, this.replays, () => this.strangers.delete(socket))
+      await this.swap(await this.within(this.options.connectTimeoutMs ?? 10_000, socket, answered))
     } catch {
       // A stranger, or an auditor whose connection broke: it calls again.
     } finally {
+      this.callers.delete(socket)
       this.strangers.delete(socket)
       socket.destroySoon()
     }
   }
 
-  /** Swaps posts at the first address where the auditor itself answers. Returns why that failed, or null. */
-  private async call(pair: Pair, found: readonly DHTPeerEndpoint[]): Promise<string | null> {
-    const addresses = this.addressesOf(pair.auditor, found)
-    if (addresses.length === 0) return 'not found in the DHT'
-    if (this.closed) return 'the channel is closed'
-    const calls = addresses.map((address) => {
-      const socket = this.track(connect({ ...address, noDelay: true }))
-      return { address, socket, session: this.within(this.options.connectTimeoutMs ?? 10_000, socket, callAuditor(socket, pair)) }
-    })
-    let session: Session
-    try {
-      session = await Promise.any(calls.map((call) => call.session))
-    } catch {
-      return 'did not answer'
-    } finally {
-      for (const { socket } of calls) if (socket !== session!?.socket) socket.destroy()
-    }
-    this.lastAddress.set(pair.auditor, calls.find(({ socket }) => socket === session.socket)!.address)
-    try {
-      await this.swap(session)
-      return null
-    } catch (error) {
-      return (error as Error).message
-    } finally {
-      session.socket.destroySoon()
-    }
+  private dropCaller(socket: Socket): void {
+    this.callers.delete(socket)
+    this.strangers.delete(socket)
+    socket.destroy()
   }
 
-  private addressesOf(auditor: string, found: readonly DHTPeerEndpoint[]): DHTPeerEndpoint[] {
-    const last = this.lastAddress.get(auditor)
-    const addresses = new Map([...(last ? [last] : []), ...shuffled(found)]
-      .filter(({ host }) => this.options.dht.allowPrivateIPs || !isForbiddenIp(host))
-      .map((address) => [`${address.host}:${address.port}`, address]))
-    return [...addresses.values()].slice(0, MAX_ADDRESSES)
+  /**
+   * Calls the addresses until posts were swapped at one of them. Returns why that failed, or null. That the auditor itself
+   * answers is not enough: someone in between can pass its answer on and then nothing more.
+   */
+  private async call(pair: Pair, found: readonly DHTPeerEndpoint[], known: KnownAddresses): Promise<string | null> {
+    const last = known.last[pair.auditor]
+    const addresses = callOrder(last ? [last] : [], found.filter(({ host }) => this.options.dht.allowPrivateIPs || !isForbiddenIp(host)))
+    if (addresses.length === 0) return 'not found in the DHT'
+    if (this.closed) return 'the channel is closed'
+    const sockets = new Set<Socket>()
+    let swapped = false
+    let error = 'did not answer'
+    const callNext = async (): Promise<void> => {
+      while (!swapped && !this.closed) {
+        const address = addresses.shift()
+        if (!address) return
+        const socket = this.track(connect({ ...address, noDelay: true }))
+        sockets.add(socket)
+        const session = await this.within(this.options.connectTimeoutMs ?? 10_000, socket, callAuditor(socket, pair)).catch(() => null)
+        try {
+          if (!session) continue
+          await this.swap(session)
+          if (swapped) return
+          swapped = true
+          for (const other of sockets) if (other !== socket) other.destroy()
+          await known.reached(pair.auditor, address)
+        } catch (cause) {
+          error = (cause as Error).message
+        } finally {
+          sockets.delete(socket)
+          socket.destroySoon()
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(MAX_CALLS, addresses.length) }, callNext))
+    return swapped ? null : error
   }
 
   private swap(session: Session): Promise<void> {
@@ -195,6 +243,21 @@ export class ChannelNetwork {
     if (this.closed) socket.destroy()
     return socket
   }
+}
+
+/**
+ * The addresses to call: `last` first, then every host's first port before any host's second. So one host that announces
+ * many ports does not hide the others.
+ */
+export function callOrder(last: readonly DHTPeerEndpoint[], found: readonly DHTPeerEndpoint[]): DHTPeerEndpoint[] {
+  const unique = new Map([...last, ...shuffled(found)].map((address) => [`${address.host}:${address.port}`, address]))
+  const ports = new Map<string, number>()
+  const ranked = [...unique.values()].map((address) => {
+    const rank = ports.get(address.host) ?? 0
+    ports.set(address.host, rank + 1)
+    return { address, rank }
+  })
+  return ranked.sort((left, right) => left.rank - right.rank).slice(0, MAX_ADDRESSES).map(({ address }) => address)
 }
 
 function shuffled<T>(values: readonly T[]): T[] {
