@@ -79,6 +79,12 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     ///         Bounds `liveEffect` to at most this many counter reads.
     uint8 public constant MAX_VALIDITY_EPOCHS = 4;
     uint8 public constant MAX_REQUIRED_REPORTS = 5;
+    bytes32 public constant BILLING_AUDIT_TYPEHASH = keccak256(
+        "BillingAudit(address auditor,uint256 epoch,bytes32 modelHash,bytes32 evidenceHash,ServiceBillingResult[] serviceResults)"
+        "ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
+    );
+    bytes32 private constant SERVICE_BILLING_RESULT_TYPEHASH =
+        keccak256("ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)");
 
     enum BillingVerdict {
         NONE,
@@ -102,6 +108,19 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         bytes32 serviceHash;
         BillingVerdict verdict;
         uint16 faultFlags;
+    }
+
+    /// @notice An audit with the EIP-712 signature of its `auditor` (ERC-1271 for a contract wallet).
+    /// @param evidenceUri Not signed: it exists only after the upload, so the sender fills it in. `evidenceHash`
+    ///        fixes the content.
+    struct SignedBillingAudit {
+        address auditor;
+        uint256 epoch;
+        bytes32 modelHash;
+        bytes32 evidenceHash;
+        string evidenceUri;
+        ServiceBillingResult[] serviceResults;
+        bytes signature;
     }
 
     /// @dev Two storage slots: `modelHash`, then everything else (31 bytes).
@@ -328,9 +347,53 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         string calldata evidenceUri,
         ServiceBillingResult[] calldata serviceResults
     ) external {
+        _submit(msg.sender, expectedEpoch, modelHash, evidenceHash, evidenceUri, serviceResults);
+    }
+
+    /// @notice Takes audits their auditors signed, all or none, each as if its auditor had sent it. The sender
+    ///         must be an auditor of this module too; sending earns no credit.
+    function submitSignedBillingAudits(SignedBillingAudit[] calldata audits) external {
+        _checkSignedBatch(audits.length);
+        for (uint256 i; i < audits.length; ++i) {
+            SignedBillingAudit calldata a = audits[i];
+            bytes32 structHash = keccak256(
+                abi.encode(
+                    BILLING_AUDIT_TYPEHASH,
+                    a.auditor,
+                    a.epoch,
+                    a.modelHash,
+                    a.evidenceHash,
+                    _hashResults(a.serviceResults)
+                )
+            );
+            _checkSignature(a.auditor, structHash, a.signature);
+            _submit(a.auditor, a.epoch, a.modelHash, a.evidenceHash, a.evidenceUri, a.serviceResults);
+        }
+    }
+
+    /// @dev The EIP-712 hash of `results`.
+    function _hashResults(ServiceBillingResult[] calldata results) private pure returns (bytes32) {
+        bytes32[] memory rows = new bytes32[](results.length);
+        for (uint256 i; i < rows.length; ++i) {
+            ServiceBillingResult calldata r = results[i];
+            rows[i] = keccak256(
+                abi.encode(SERVICE_BILLING_RESULT_TYPEHASH, r.agentId, r.serviceHash, r.verdict, r.faultFlags)
+            );
+        }
+        return keccak256(abi.encodePacked(rows));
+    }
+
+    function _submit(
+        address auditor,
+        uint256 expectedEpoch,
+        bytes32 modelHash,
+        bytes32 evidenceHash,
+        string calldata evidenceUri,
+        ServiceBillingResult[] calldata serviceResults
+    ) private {
         uint256 epoch = currentEpoch();
         if (epoch != expectedEpoch) revert EpochChanged();
-        address reporter = _requireAuditor(epoch);
+        address reporter = _requireAuditor(auditor, epoch);
         if (modelHash == bytes32(0) || evidenceHash == bytes32(0)) revert InvalidValue();
         VerificationLib.validateUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
         uint256 count = serviceResults.length;
@@ -363,16 +426,16 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
                 revert InvalidResults();
             }
             if (i == 0 || result.agentId != previousAgent) {
-                (skipAgent, stakedAgent) = _checkBatchAgent(result.agentId, epoch, modelHash, reporter);
+                (skipAgent, stakedAgent) = _checkBatchAgent(auditor, result.agentId, epoch, modelHash, reporter);
                 if (stakedAgent) anyStaked = true;
                 previousAgent = result.agentId;
             }
             previousService = result.serviceHash;
             if (skipAgent) continue;
-            _report(result, reporter, epoch, modelHash, nonce, observe);
+            _report(auditor, result, reporter, epoch, modelHash, nonce, observe);
         }
 
-        emit BillingModelAudited(modelHash, msg.sender, epoch, evidenceHash, evidenceUri, count);
+        emit BillingModelAudited(modelHash, auditor, epoch, evidenceHash, evidenceUri, count);
         if (anyStaked) _creditAudit(epoch, modelHash, reporter);
     }
 
@@ -474,6 +537,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     }
 
     function _report(
+        address auditor,
         ServiceBillingResult calldata result,
         address reporter,
         uint256 epoch,
@@ -505,7 +569,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
             emit ServiceBillingAudited(
                 agentId,
                 serviceHash,
-                msg.sender,
+                auditor,
                 reporter,
                 modelHash,
                 verdict,
@@ -533,7 +597,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint256 reports = r.counts[verdict];
         uint256 required = _requiredNonFault(verdict, agentId, serviceHash, epoch);
         emit ServiceBillingAudited(
-            agentId, serviceHash, msg.sender, reporter, modelHash, verdict, flags, roundNo, reports, required
+            agentId, serviceHash, auditor, reporter, modelHash, verdict, flags, roundNo, reports, required
         );
         uint8 bit = uint8(1) << uint8(verdict);
         uint8 recorded = r.recordedVerdicts;

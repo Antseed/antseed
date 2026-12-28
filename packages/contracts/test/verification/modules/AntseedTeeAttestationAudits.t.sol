@@ -1119,11 +1119,11 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     }
 
     function test_storageLayoutIsPacked() public {
-        // Slot 8, after the base's two owners, auditor registry, seller pools, round offset, credit caps and two
-        // credit mappings:
+        // Slot 10, after the base's two owners, two EIP-712 name fallbacks, auditor registry, seller pools, round
+        // offset, credit caps and two credit mappings:
         // bonuses (2 + 2), validity, quorum, quorumRound (6).
         tee.setParams(1_234, 4_321, 7, 3);
-        uint256 word = uint256(vm.load(address(tee), bytes32(uint256(8))));
+        uint256 word = uint256(vm.load(address(tee), bytes32(uint256(10))));
         assertEq(uint16(word), 1_234);
         assertEq(uint16(word >> 16), 4_321);
         assertEq(uint8(word >> 32), 7);

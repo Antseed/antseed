@@ -57,6 +57,9 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     uint8 public constant MAX_QUORUM = 5;
     /// @notice Maximum TEE bonus in bps (50%), the same for seller and buyer points.
     uint16 public constant MAX_BONUS_BPS = 5_000;
+    bytes32 public constant TEE_AUDIT_TYPEHASH = keccak256(
+        "TeeAudit(address auditor,uint256 epoch,uint256 round,uint256 agentId,address owner,uint8 level,bytes32 imageDigest,bytes32 evidenceHash)"
+    );
 
     enum TeeLevel {
         NONE,
@@ -70,6 +73,19 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         TeeLevel level;
         uint40 auditedEpoch;
         uint40 validUntilEpoch;
+    }
+
+    /// @notice A report with the EIP-712 signature of its `auditor` (ERC-1271 for a contract wallet).
+    struct SignedTeeAudit {
+        address auditor;
+        uint256 epoch;
+        uint256 round;
+        uint256 agentId;
+        address owner;
+        TeeLevel level;
+        bytes32 imageDigest;
+        bytes32 evidenceHash;
+        bytes signature;
     }
 
     // One storage slot.
@@ -179,6 +195,43 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         bytes32 imageDigest,
         bytes32 evidenceHash
     ) external {
+        _submit(msg.sender, expectedEpoch, expectedRound, agentId, expectedOwner, level, imageDigest, evidenceHash);
+    }
+
+    /// @notice Takes reports their auditors signed, all or none, each as if its auditor had sent it. The sender
+    ///         must be an auditor of this module too.
+    function submitSignedTeeAttestations(SignedTeeAudit[] calldata audits) external {
+        _checkSignedBatch(audits.length);
+        for (uint256 i; i < audits.length; ++i) {
+            SignedTeeAudit calldata a = audits[i];
+            bytes32 structHash = keccak256(
+                abi.encode(
+                    TEE_AUDIT_TYPEHASH,
+                    a.auditor,
+                    a.epoch,
+                    a.round,
+                    a.agentId,
+                    a.owner,
+                    a.level,
+                    a.imageDigest,
+                    a.evidenceHash
+                )
+            );
+            _checkSignature(a.auditor, structHash, a.signature);
+            _submit(a.auditor, a.epoch, a.round, a.agentId, a.owner, a.level, a.imageDigest, a.evidenceHash);
+        }
+    }
+
+    function _submit(
+        address auditor,
+        uint256 expectedEpoch,
+        uint256 expectedRound,
+        uint256 agentId,
+        address expectedOwner,
+        TeeLevel level,
+        bytes32 imageDigest,
+        bytes32 evidenceHash
+    ) private {
         if (agentId == 0) revert VerificationLib.UnknownAgent();
         if (evidenceHash == bytes32(0)) revert InvalidValue();
         bool revoke = level == TeeLevel.NONE;
@@ -186,13 +239,13 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
 
         uint256 epoch = currentEpoch();
         if (expectedEpoch != epoch) revert StaleEpoch();
-        address reporter = _requireAuditor(epoch);
+        address reporter = _requireAuditor(auditor, epoch);
         (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
         if (!known) revert VerificationLib.UnknownAgent();
         address targetOwner = revoke ? _revokeTargetOwner(agentId, epoch, owner) : owner;
         if (targetOwner != expectedOwner) revert StaleOwner();
-        if (_isOwnAgent(owner, epoch, reporter)) revert SelfAudit();
-        if (targetOwner != owner && _isOwnAgent(targetOwner, epoch, reporter)) revert SelfAudit();
+        if (_isOwnAgent(auditor, owner, epoch, reporter)) revert SelfAudit();
+        if (targetOwner != owner && _isOwnAgent(auditor, targetOwner, epoch, reporter)) revert SelfAudit();
 
         uint256 round = currentRound(agentId);
         if (expectedRound != round) revert StaleRound();
@@ -203,7 +256,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         bytes32 key = reportKey(epoch, agentId, targetOwner, level, imageDigest, round);
         uint256 reports = ++reportCount[key];
         emit TeeAttestationSubmitted(
-            epoch, agentId, msg.sender, reporter, round, level, imageDigest, evidenceHash, reports
+            epoch, agentId, auditor, reporter, round, level, imageDigest, evidenceHash, reports
         );
         if (reports < quorum || confirmed[key]) return;
         confirmed[key] = true;

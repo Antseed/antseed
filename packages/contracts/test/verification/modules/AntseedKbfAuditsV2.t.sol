@@ -62,8 +62,8 @@ contract MockNonCreditedModule is AntseedVerificationModuleBase {
         external
         returns (bool skip, bool staked, address reporter)
     {
-        reporter = _requireAuditor(epoch);
-        (skip, staked) = _checkBatchAgent(agentId, epoch, modelHash, reporter);
+        reporter = _requireAuditor(msg.sender, epoch);
+        (skip, staked) = _checkBatchAgent(msg.sender, agentId, epoch, modelHash, reporter);
     }
 }
 
