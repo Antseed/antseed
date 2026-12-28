@@ -3228,3 +3228,102 @@ describe('speech seller payments', () => {
     expect(harness.spm.recordSpend).toHaveBeenCalledWith('session-1', 0n, undefined);
   });
 });
+
+describe('requests in flight on a session channel', () => {
+  // $10 per million tokens each way: a request that asks for at most 40k
+  // output tokens is estimated at a little over 400_000 (0.40 USDC).
+  const reserve = 1_000_000n;
+  function setup(options: { maxTokens?: number } = {}) {
+    let spent = 0n;
+    let accepted = 0n;
+    const provider = makeProvider(10, 10, { name: 'openai', services: ['test-model'] });
+    let release!: () => void;
+    let gate = new Promise<void>(resolve => { release = resolve; });
+    const handleRequest = vi.fn(async (request: SerializedHttpRequest) => {
+      await gate;
+      return {
+        requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 10, completion_tokens: 10 } })),
+      };
+    });
+    provider.handleRequest = handleRequest;
+    const spm = makeSpmMock({
+      getReserveMax: () => reserve,
+      getCumulativeSpend: () => spent,
+      getAcceptedCumulative: () => accepted,
+      recordSpend: vi.fn((_channel: string, amount: bigint) => { spent += amount; }),
+    });
+    const frames: Uint8Array[] = [];
+    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
+    const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+    let messageId = 0;
+    const send = async (requestId: string) => {
+      messageId += 1;
+      const body = { model: 'test-model', messages: [{ role: 'user', content: 'hi' }], ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}) };
+      await mux.handleFrame({ type: MessageType.HttpRequest, messageId, payload: encodeHttpRequest({
+        requestId, method: 'POST', path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify(body)),
+      }) });
+      return frames.map(frame => decodeFrame(frame).message!).filter(message => message.type === MessageType.HttpResponse)
+        .map(message => decodeHttpResponse(message.payload)).find(response => response.requestId === requestId)!;
+    };
+    return {
+      spm, handleRequest, send,
+      /** The buyer signs everything served so far. */
+      signAll: () => { accepted = spent; },
+      openGate: () => release(),
+      closeGate: () => { gate = new Promise<void>(resolve => { release = resolve; }); },
+    };
+  }
+
+  it('admits concurrent requests on a fresh channel only while their estimates fit the reserve', async () => {
+    const harness = setup({ maxTokens: 40_000 });
+    const pending = ['a', 'b', 'c', 'd', 'e'].map(id => harness.send(id));
+    // Two estimates fit in the reserve; the rest are refused before any reaches the provider.
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(2));
+    harness.openGate();
+    const responses = await Promise.all(pending);
+    expect(responses.map(response => response.statusCode).sort()).toEqual([200, 200, 429, 429, 429]);
+    const refused = responses.find(response => response.statusCode === 429)!;
+    expect(refused.headers['retry-after']).toBeDefined();
+    expect(JSON.parse(new TextDecoder().decode(refused.body))).toMatchObject({ error: { code: 'channel_reserve_in_flight' } });
+    expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+    // A refusal never closes the channel: the buyer retries once the work in flight ends.
+    expect(harness.spm.settleSession).not.toHaveBeenCalled();
+
+    // The finished requests released what they held: the next batch fits again.
+    harness.signAll();
+    harness.closeGate();
+    const next = ['f', 'g', 'h'].map(id => harness.send(id));
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(4));
+    harness.openGate();
+    expect((await Promise.all(next)).map(response => response.statusCode).sort()).toEqual([200, 200, 429]);
+  });
+
+  it('holds a request that names no output limit at the default output reservation', async () => {
+    // 8_192 output tokens at $10 per million: about 82_000 each, so a 1 USDC reserve holds twelve.
+    const harness = setup();
+    const pending = Array.from({ length: 16 }, (_, index) => harness.send(`r-${index}`));
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(12));
+    harness.openGate();
+    const statuses = (await Promise.all(pending)).map(response => response.statusCode);
+    expect(statuses.filter(status => status === 200)).toHaveLength(12);
+    expect(statuses.filter(status => status === 429)).toHaveLength(4);
+  });
+
+  it('serves one request at a time as before, each paid before the next', async () => {
+    const harness = setup({ maxTokens: 40_000 });
+    harness.openGate();
+    for (const id of ['one', 'two', 'three']) {
+      expect((await harness.send(id)).statusCode).toBe(200);
+      harness.signAll();
+    }
+    expect(harness.handleRequest).toHaveBeenCalledTimes(3);
+  });
+
+  it('still admits a single request whose estimate is above the reserve when nothing else is in flight', async () => {
+    const harness = setup({ maxTokens: 200_000 });
+    harness.openGate();
+    expect((await harness.send('large')).statusCode).toBe(200);
+  });
+});

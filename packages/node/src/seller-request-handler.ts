@@ -314,6 +314,8 @@ interface BuyerUsageHold {
   reservation: BuyerUsageReservation | null;
   estimate: number;
   tokens: number;
+  /** Releases the request's estimated cost held against its channel's reserve; safe to call more than once. */
+  releaseChannelEstimate: (() => void) | null;
 }
 
 /** Output reserved against buyer limits for a running request that sets no output maximum. */
@@ -338,6 +340,11 @@ export class SellerRequestHandler {
   private readonly _requestedServices = new WeakMap<SerializedHttpRequest, RequestedService>();
   /** Per channel: the highest spend a catch-up NeedAuth was already sent for, so parked requests ask once. */
   private readonly _catchUpPrompted = new Map<string, bigint>();
+  /**
+   * Per channel: the estimated cost of the paid requests admitted on it whose spend is not recorded yet.
+   * Admission counts it with the recorded spend, so concurrent requests never together outgrow the reserve.
+   */
+  private readonly _inFlightEstimates = new Map<string, bigint>();
   private readonly _attestLimiter = new FreeRouteLimiter({ maxPerPeer: ATTEST_RATE_MAX_PER_WINDOW });
   private readonly _controlLimiter = new FreeRouteLimiter({ maxPerPeer: CONTROL_RATE_MAX_PER_WINDOW });
   /** The provider and service pairs already reported as sending no usage figure; each is reported once. */
@@ -620,6 +627,11 @@ export class SellerRequestHandler {
         return;
       }
       const estimatedRequestCost = requestCostEstimate?.cost ?? 0n;
+      // Held against the channel's reserve while the request runs. One that names no output
+      // limit is held at the default output reservation, as the buyer limits hold it.
+      const inFlightHoldCost = requestCostEstimate && requestCostEstimate.maxOutputTokens === 0 && !isZeroTokenPricing(requestPricing)
+        ? estimatedRequestCost + computeCostUsdc(0, DEFAULT_OUTPUT_RESERVATION_TOKENS, requestPricing)
+        : estimatedRequestCost;
       const requestedService = this._extractRequestedService(request);
       // Buyer limits: a request is admitted, with its estimated size held against them until it ends, before any payment step.
       // They count tokens, so requests billed by other units (video, speech, images) are outside them.
@@ -1111,6 +1123,36 @@ export class SellerRequestHandler {
             sendSessionExpired('the admission checks');
             return;
           }
+
+          // A request is paid for only after it is served, so requests still
+          // running count against the reserve with their estimates: concurrent
+          // requests on one channel never together go beyond what it can pay.
+          // With nothing in flight a request is admitted as before. Over the
+          // limit is a short retry, never a closing answer: an honest buyer's
+          // work in flight ends and is paid.
+          const channelId = session.sessionId;
+          const inFlightEstimate = this._inFlightEstimates.get(channelId) ?? 0n;
+          const inFlightCeiling = reserveMax + (reserveEstimateOverdraft ?? 0n);
+          if (inFlightEstimate > 0n && reserveMax > 0n
+            && spm.getCumulativeSpend(channelId) + inFlightEstimate + inFlightHoldCost > inFlightCeiling) {
+            debugLog(`[SellerHandler] Requests in flight hold the reserve for ${buyerPeerId.slice(0, 12)}... (spent=${spm.getCumulativeSpend(channelId)} inFlight=${inFlightEstimate} estimate=${inFlightHoldCost} reserveMax=${reserveMax}) — returning 429`);
+            this._sendJsonError(
+              mux, request.requestId, 429, 'channel_reserve_in_flight',
+              'Requests in flight already use this payment channel\'s reserve; retry shortly', { 'retry-after': '1' },
+            );
+            return;
+          }
+          if (inFlightHoldCost > 0n) {
+            this._inFlightEstimates.set(channelId, inFlightEstimate + inFlightHoldCost);
+            let held = true;
+            usageHold.releaseChannelEstimate = () => {
+              if (!held) return;
+              held = false;
+              const left = (this._inFlightEstimates.get(channelId) ?? 0n) - inFlightHoldCost;
+              if (left > 0n) this._inFlightEstimates.set(channelId, left);
+              else this._inFlightEstimates.delete(channelId);
+            };
+          }
         }
       }
 
@@ -1457,6 +1499,8 @@ export class SellerRequestHandler {
             // response never reached the buyer, so it is not billed.
             debugLog(`[SellerHandler] Not billed (connections closed during stop): buyer=${buyerPeerId.slice(0, 12)}... cost=${costUsdc}`);
           } else if (session) {
+            // The estimate held at admission gives way to the recorded spend.
+            usageHold.releaseChannelEstimate?.();
             spm.recordSpend(session.sessionId, costUsdc, signableUsage(usage, billingUsageReport, requestBilling?.requestFacts));
             try {
               provider.onRequestCharged?.({
@@ -1551,10 +1595,11 @@ export class SellerRequestHandler {
         );
         return;
       }
-      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0 };
+      const usageHold: BuyerUsageHold = { reservation: null, estimate: 0, tokens: 0, releaseChannelEstimate: null };
       try {
         await handleProxyRequest(request, usageHold);
       } finally {
+        usageHold.releaseChannelEstimate?.();
         usageHold.reservation?.finish(usageHold.tokens);
         this._inFlightRequestBytes.release(bodyBytes);
       }
