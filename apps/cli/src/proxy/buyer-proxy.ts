@@ -64,7 +64,7 @@ import {
   type SellerSuccessSample,
   type RouteRequestShape,
   type PeerInfo,
-  billedTokenPricing,
+  requestSentPricing,
   EXTENDED_TOKEN_PRICING_METADATA_VERSION,
   hasExtendedTokenPricing,
   METADATA_VERSION,
@@ -2063,7 +2063,7 @@ export class BuyerProxy {
   /** Why `buyer.maxPricing` refuses what this request can cost at this peer, or null. */
   private _maxPricingRejection(request: SerializedHttpRequest, peer: PeerInfo): string | null {
     if (!this._maxPricing) return null
-    const pricing = billedTokenPricing(peer, request)
+    const pricing = requestSentPricing(peer, request)
     return pricing ? maxPricingRejection(pricing, this._maxPricing) : null
   }
 

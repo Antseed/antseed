@@ -1,4 +1,4 @@
-import { billedTokenPricing, computeUsageCostUsdc, hasExtendedTokenPricing, isExposedResponseHeader, selectPricingLevel, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { computeUsageCostUsdc, hasExtendedTokenPricing, isExposedResponseHeader, requestSentPricing, selectPricingLevel, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -89,7 +89,7 @@ function setUnitPricedHeader(headers: Record<string, string>, peer: PeerInfo, pr
 }
 
 /** Price headers: the given prices, or null for what the seller advertises no usable value of. */
-function resolvedPricing(pricing: TokenPricingUsdPerMillion | undefined): ResolvedPricing {
+function resolvedPricing(pricing: TokenPricingUsdPerMillion | null): ResolvedPricing {
   return {
     inputUsdPerMillion: toFiniteNumberOrNull(pricing?.inputUsdPerMillion),
     outputUsdPerMillion: toFiniteNumberOrNull(pricing?.outputUsdPerMillion),
@@ -108,7 +108,7 @@ export function computeResponseTelemetry(
 ): ResponseTelemetry {
   const provider = pickProviderForPeer(selectedPeer, request)
   const service = extractRequestedService(request)
-  const advertised = billedTokenPricing(selectedPeer, request)
+  const advertised = requestSentPricing(selectedPeer, request)
   // The seller bills the same figure from the same bytes.
   const { usage: billed, estimated } = usageForBilling(request.body, response, advertised)
   const totalTokens = billed.inputTokens + billed.outputTokens
@@ -223,7 +223,7 @@ export function attachStreamingAntseedHeaders(
   const service = extractRequestedService(request)
   if (service) headers['x-antseed-service'] = service
   const provider = pickProviderForPeer(selectedPeer, request)
-  const advertised = billedTokenPricing(selectedPeer, request)
+  const advertised = requestSentPricing(selectedPeer, request)
   setPricingHeaders(headers, resolvedPricing(advertised))
   if (hasExtendedTokenPricing(advertised)) headers[EXTENDED_PRICING_HEADER] = '1'
   setUnitPricedHeader(headers, selectedPeer, provider, service)

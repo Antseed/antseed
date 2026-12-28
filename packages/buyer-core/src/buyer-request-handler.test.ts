@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, billedTokenPricing, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, requestSentPricing, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { createResponseAuthPayload, hashRequest } from './response-auth.js';
 import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
-import { estimateTokensFromBytesSampled } from './pricing.js';
+import { computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
@@ -195,7 +195,7 @@ describe('BuyerRequestHandler payment negotiation', () => {
       await expect(pending).rejects.toThrow();
       expect(estimateCostFromPartialResponse, ending).toHaveBeenCalledTimes(ending === 'caller abort' ? 1 : 0);
       // How long the buyer waited bounds what the answer may have reported.
-      if (ending === 'caller abort') expect(estimateCostFromPartialResponse.mock.calls[0]![4]).toEqual(expect.any(Number));
+      if (ending === 'caller abort') expect(estimateCostFromPartialResponse.mock.calls[0]![5]).toEqual(expect.any(Number));
       // Sent, then ended with no answer.
       expect(negotiator.bpm.endPaidRequest, ending).toHaveBeenCalledWith(makePeer().peerId, request.requestId, false, true);
     }
@@ -222,7 +222,7 @@ describe('BuyerRequestHandler payment negotiation', () => {
     const pending = handler.sendRequest(chatPeer(), { ...chatRequest(), body }, undefined, { signal: abort.signal });
     setTimeout(() => abort.abort(), 5);
     await expect(pending).rejects.toThrow(/aborted/);
-    expect(recordDeliveredResponse.mock.calls[0]![2]).toEqual({ costUsdc: BigInt(estimateTokensFromBytesSampled(body)), cutOff: true });
+    expect(recordDeliveredResponse.mock.calls[0]![2]).toEqual({ costUsdc: BigInt(estimateTokensFromBytesSampled(body)), cutOff: true, sentPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } });
   });
 
   it('refuses a request that names a provider without the model while another provider of the seller has it', async () => {
@@ -303,8 +303,6 @@ describe('BuyerRequestHandler payment negotiation', () => {
 
     expect((await handler.sendRequest(makePeer(), makeRequest())).statusCode).toBe(200);
     expect(handle402).toHaveBeenCalledTimes(2);
-    // Counts the in-flight requests to the seller, including this one.
-    expect(handle402).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), expect.anything(), expect.anything(), 3);
     expect(sendProxyRequest).toHaveBeenCalledTimes(3);
   });
 
@@ -559,7 +557,7 @@ describe('stripPeerControlledResponseHeaders', () => {
   });
 });
 
-describe('billedTokenPricing', () => {
+describe('requestSentPricing of a request with a billing route', () => {
   const flat = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
   const peer = {
     ...makePeer(), providers: ['OpenAI', 'openai', 'b'], defaultInputUsdPerMillion: 7, defaultOutputUsdPerMillion: 7,
@@ -569,7 +567,7 @@ describe('billedTokenPricing', () => {
       b: { defaults: flat(1) },
     },
   } as BuyerPeerView;
-  const price = (model: string, headers: Record<string, string> = {}) => billedTokenPricing(peer, {
+  const price = (model: string, headers: Record<string, string> = {}) => requestSentPricing(peer, {
     requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers, body: new TextEncoder().encode(JSON.stringify({ model })),
   })?.inputUsdPerMillion;
 
@@ -581,11 +579,11 @@ describe('billedTokenPricing', () => {
 
   it('is that of the spelling of a named provider that has the service', () => {
     const variants = { ...peer, providers: ['B', 'openai', 'b'], providerPricing: { ...peer.providerPricing, B: { defaults: flat(1) }, b: { defaults: flat(1), services: { m: flat(4) } } } } as BuyerPeerView;
-    expect(billedTokenPricing(variants, { requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'x-antseed-provider': 'b' }, body: new TextEncoder().encode('{"model":"m"}') })?.inputUsdPerMillion).toBe(4);
+    expect(requestSentPricing(variants, { requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'x-antseed-provider': 'b' }, body: new TextEncoder().encode('{"model":"m"}') })?.inputUsdPerMillion).toBe(4);
   });
 
-  it('is what the session is priced by when no provider can be billed for the service', () => {
-    expect(price('unknown', { 'x-antseed-provider': 'b' })).toBe(7);
+  it('is that of the named provider, by its defaults, when no provider can be billed for the service', () => {
+    expect(price('unknown', { 'x-antseed-provider': 'b' })).toBe(1);
   });
 });
 
@@ -1905,5 +1903,97 @@ describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
       expect(faultCodeOf(failure), `limit ${maxStreamBufferBytes}`).toBe('buyer-stream-limit');
       expect(receipts).toHaveLength(0);
     }
+  });
+});
+
+describe('requestSentPricing', () => {
+  const peerId = toPeerId('ab'.repeat(20));
+  const one = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+  const five = { inputUsdPerMillion: 5, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.5 };
+  const chat = (provider?: string): SerializedHttpRequest => ({
+    requestId: 'r', method: 'POST', path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json', ...(provider ? { 'x-antseed-provider': provider } : {}) },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [] })),
+  });
+
+  it('takes the price the buyer holds for the peer without the providers it serves', () => {
+    expect(requestSentPricing({ peerId, providerPricing: { openai: { defaults: one } } }, chat())).toEqual(one);
+    expect(requestSentPricing({ peerId, providers: [], providerPricing: { openai: { defaults: one } } }, chat('openai'))).toEqual(one);
+  });
+
+  it('takes the named provider\'s price in any letter case', () => {
+    const peer: BuyerPeerView = { peerId, providers: ['other', 'openai'], providerPricing: { other: { defaults: five }, OpenAI: { defaults: one } } };
+    expect(requestSentPricing(peer, chat('openai'))).toEqual(one);
+  });
+
+  it('takes the highest price of each kind when several providers apply and none is named', () => {
+    expect(requestSentPricing({ peerId, providerPricing: { a: { defaults: one }, b: { defaults: five } } }, chat()))
+      .toEqual({ inputUsdPerMillion: 5, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 1 });
+  });
+
+  it('keeps tiers and cache-write prices where several providers apply: at any input, the highest of what each asks', () => {
+    const early = { inputUsdPerMillion: 2, outputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 100, inputUsdPerMillion: 3, outputUsdPerMillion: 3 }] };
+    const writes = {
+      ...one, cachedInputUsdPerMillion: 0.1, cacheWriteUsdPerMillion: 1.25,
+      contextTiers: [{ aboveInputTokens: 200, inputUsdPerMillion: 2, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 5 }],
+    };
+    const sent = (...prices: object[]) => requestSentPricing({
+      peerId, providerPricing: Object.fromEntries(prices.map((price, i) => [`p${i}`, { defaults: one, services: { 'test-model': price } }])),
+    } as BuyerPeerView, chat());
+    const highest = {
+      inputUsdPerMillion: 2, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 2, cacheWriteUsdPerMillion: 2,
+      contextTiers: [
+        { aboveInputTokens: 100, inputUsdPerMillion: 3, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 3, cacheWriteUsdPerMillion: 3 },
+        { aboveInputTokens: 200, inputUsdPerMillion: 3, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 3, cacheWriteUsdPerMillion: 5 },
+      ],
+    };
+    expect(sent(early, writes)).toEqual(highest);
+    expect(sent(writes, early)).toEqual(highest);
+    expect(sent(writes)).toBe(writes);
+    // Beside a flat price only the flat ones count.
+    expect(sent(early, one, writes)).toBe(one);
+    expect(sent(one, { ...one, outputUsdPerMillion: 3 })).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 1 });
+    // Whichever provider serves the request, and whatever it reports, its own price is covered.
+    for (const input of [1, 100, 101, 200, 201, 5_000]) {
+      for (const [cached, cacheWrite] of [[0, 0], [input, 0], [0, input], [Math.floor(input / 3), Math.floor(input / 3)]] as const) {
+        const usage = { inputTokens: input * 1_000, cachedInputTokens: cached * 1_000, cacheWriteInputTokens: cacheWrite * 1_000, outputTokens: 7_000 };
+        // Thresholds in thousands of tokens, so that no price rounds away.
+        const scaled = (price: ServicePricing) => ({ ...price, contextTiers: price.contextTiers?.map((tier) => ({ ...tier, aboveInputTokens: tier.aboveInputTokens * 1_000 })) });
+        for (const own of [early, writes]) {
+          expect(computeUsageCostUsdc(usage, scaled(highest)), `${input} ${cached} ${cacheWrite}`).toBeGreaterThanOrEqual(computeUsageCostUsdc(usage, scaled(own)));
+        }
+      }
+    }
+  });
+
+  it('takes a price announced for the service before any provider\'s defaults', () => {
+    const pricing = { other: { defaults: one }, venice: { defaults: one, services: { 'test-model': five } } };
+    // The named provider does not offer the model, or the view names no providers: venice serves it.
+    expect(requestSentPricing({ peerId, providers: ['other', 'venice'], providerPricing: pricing }, chat('other'))).toEqual(five);
+    expect(requestSentPricing({ peerId, providerPricing: pricing }, chat('other'))).toEqual(five);
+    expect(requestSentPricing({ peerId, providerPricing: pricing, defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 2 }, chat())).toEqual(five);
+  });
+
+  it('takes the price of each provider that offers the service, by its defaults when it has no price for it', () => {
+    const offers = (...providers: string[]) => Object.fromEntries(providers.map((provider) => [provider, { services: { 'test-model': ['openai-chat-completions'] } }]));
+    // The named provider does not offer the model; venice serves it, priced by its defaults.
+    expect(requestSentPricing({
+      peerId, providers: ['other', 'venice'], providerPricing: { other: { defaults: one }, venice: { defaults: five } },
+      providerServiceApiProtocols: offers('venice'),
+    }, chat('other'))).toEqual(five);
+    // The named provider offers the model by its defaults: the request is routed to it at that price.
+    expect(requestSentPricing({
+      peerId, providers: ['other', 'venice'], providerPricing: { other: { defaults: one }, venice: { defaults: one, services: { 'test-model': five } } },
+      providerServiceApiProtocols: offers('other'),
+    }, chat('other'))).toEqual(one);
+    // A view that says no provider offers the model: the named provider's defaults.
+    expect(requestSentPricing({
+      peerId, providers: ['other', 'venice'], providerPricing: { other: { defaults: one }, venice: { defaults: five } },
+    }, chat('other'))).toEqual(one);
+  });
+
+  it('holds no price for a peer that announces none', () => {
+    expect(requestSentPricing({ peerId }, chat())).toBeNull();
+    expect(requestSentPricing({ peerId, providers: [] }, chat('openai'))).toBeNull();
   });
 });

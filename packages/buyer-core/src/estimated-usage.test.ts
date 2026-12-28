@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { boundedUsage, estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
-import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
+import { computeUsageCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 
 const encoder = new TextEncoder();
 const IMAGE_DATA = 'A'.repeat(500_000);
@@ -120,5 +120,76 @@ describe('boundedUsage', () => {
     expect(boundedUsage({ ...usage, cachedInputTokens: 0, freshInputTokens: 1_000_000, cacheWriteInputTokens: 500 }, 1_000, 0)).toMatchObject({ freshInputTokens: 33_768, cacheWriteInputTokens: 500 });
     const { cacheWriteInputTokens: _none, ...plain } = usage;
     expect(boundedUsage(plain, 1_000, 0)).not.toHaveProperty('cacheWriteInputTokens');
+  });
+
+  it('never counts more cache writes than fresh input, even within the input bound', () => {
+    const usage = { inputTokens: 100, freshInputTokens: 60, cachedInputTokens: 40, cacheWriteInputTokens: 60, outputTokens: 5 };
+    expect(boundedUsage(usage, 1_000, 1_000)).toBe(usage);
+    expect(boundedUsage({ ...usage, cacheWriteInputTokens: 500 }, 1_000, 1_000)).toEqual(usage);
+  });
+
+  const reported = (inputTokens: number) => ({ inputTokens, freshInputTokens: inputTokens, cachedInputTokens: 0, outputTokens: 10 });
+
+  it('counts the input added to a request up to 2,000,000 tokens, however long the answer took', () => {
+    for (const elapsedMs of [20_000, 300_000, 1_800_000, undefined]) {
+      const usage = boundedUsage(reported(4_000_000), 100, elapsedMs);
+      expect(usage.inputTokens, `after ${elapsedMs} ms`).toBe(100 + 2_000_000);
+      expect(usage.freshInputTokens).toBe(100 + 2_000_000);
+    }
+  });
+
+  it('counts a stored conversation the size of a 1M context window in full once the time allows it', () => {
+    expect(boundedUsage(reported(1_000_000), 100, 5_000)).toEqual(reported(1_000_000));
+    expect(boundedUsage(reported(1_900_000), 100, 60_000)).toEqual(reported(1_900_000));
+  });
+
+  it('still counts added input by the time the buyer waited before the cap', () => {
+    // 2 s: 32,768 + 2 × 200,000.
+    expect(boundedUsage(reported(4_000_000), 100, 2_000).inputTokens).toBe(100 + 32_768 + 400_000);
+  });
+});
+
+describe('boundedUsage of cached input', () => {
+  const pricing = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+  const requestBody = encoder.encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] }));
+  const answer = (usage: Record<string, unknown>) => ({
+    statusCode: 200,
+    body: encoder.encode(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'Hello' } }], usage })),
+  });
+  const billed = (usage: Record<string, unknown>) =>
+    boundedUsage(usageForBilling(requestBody, answer(usage)).usage, requestBody.length, 1_000);
+
+  it('never counts more cached tokens than input tokens, even within the input bound', () => {
+    const usage = boundedUsage({ inputTokens: 100, freshInputTokens: 0, cachedInputTokens: 10_000_000, outputTokens: 5 }, 1_000, 1_000);
+    expect(usage.cachedInputTokens).toBe(100);
+    expect(usage.freshInputTokens + usage.cachedInputTokens).toBeLessThanOrEqual(usage.inputTokens);
+  });
+
+  it('never counts fresh and cached tokens above the input tokens', () => {
+    const usage = boundedUsage({ inputTokens: 100, freshInputTokens: 100, cachedInputTokens: 100, outputTokens: 5 }, 1_000, 1_000);
+    expect(usage).toEqual({ inputTokens: 100, freshInputTokens: 0, cachedInputTokens: 100, outputTokens: 5 });
+  });
+
+  it('returns the usage unchanged when it is consistent and within bounds', () => {
+    const usage = { inputTokens: 100, freshInputTokens: 40, cachedInputTokens: 60, outputTokens: 5 };
+    expect(boundedUsage(usage, 1_000, 1_000)).toBe(usage);
+  });
+
+  it.each([
+    ['prompt_tokens_details.cached_tokens', { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 10_000_000 } }],
+    ['prompt_cache_hit_tokens beside prompt_tokens', { prompt_tokens: 100, completion_tokens: 5, prompt_cache_hit_tokens: 10_000_000 }],
+    ['input_tokens_details.cached_tokens beside input_tokens', { input_tokens: 100, output_tokens: 5, input_tokens_details: { cached_tokens: 10_000_000 } }],
+  ])('prices cached tokens no higher than the prompt size (%s)', (_shape, usage) => {
+    const counted = billed(usage);
+    expect(counted.cachedInputTokens).toBeLessThanOrEqual(100);
+    expect(computeUsageCostUsdc(counted, pricing)).toBe(computeUsageCostUsdc({ inputTokens: 100, cachedInputTokens: 100, outputTokens: 5 }, pricing));
+  });
+
+  it('bounds an inflated cache read in the separate shape by the input limit', () => {
+    const counted = billed({ input_tokens: 100, output_tokens: 5, cache_read_input_tokens: 10_000_000 });
+    const maxInput = Math.ceil(requestBody.length + 32_768 + 200_000);
+    expect(counted.inputTokens).toBe(maxInput);
+    expect(counted.cachedInputTokens).toBeLessThanOrEqual(counted.inputTokens);
+    expect(counted.freshInputTokens + counted.cachedInputTokens).toBeLessThanOrEqual(counted.inputTokens);
   });
 });

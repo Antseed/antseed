@@ -137,8 +137,8 @@ export interface SelectedBillingRoute {
   videoOptions?: VideoOptions;
 }
 
-/** Every service price a peer announces: what a request without its own billing route is priced by. */
-export function mergedServicePricing(peer: BuyerPeerView): Record<string, ServicePricing> {
+/** Every service price a peer announces, for the session's price: used only when a request holds no price of its own. */
+function mergedServicePricing(peer: BuyerPeerView): Record<string, ServicePricing> {
   return Object.assign({}, ...Object.values(peer.providerPricing ?? {}).map((entry) => entry.services));
 }
 
@@ -875,9 +875,8 @@ export class BuyerPaymentNegotiator {
     peer: BuyerPeerView,
     conn: BuyerConnection,
     req: SerializedHttpRequest,
-    inFlightRequests = 1,
   ): Promise<Handle402Result> {
-    return this._withPaymentWork(peer.peerId, () => this._handle402(response, peer, conn, req, inFlightRequests));
+    return this._withPaymentWork(peer.peerId, () => this._handle402(response, peer, conn, req));
   }
 
   private async _handle402(
@@ -885,7 +884,6 @@ export class BuyerPaymentNegotiator {
     peer: BuyerPeerView,
     conn: BuyerConnection,
     req: SerializedHttpRequest,
-    inFlightRequests = 1,
   ): Promise<Handle402Result> {
     const hadLockedSession = this._lockedPeers.has(peer.peerId);
     const directPaymentBody = parsePaymentRequiredBody(response.body);
@@ -1117,7 +1115,6 @@ export class BuyerPaymentNegotiator {
           liveTarget,
           liveTarget == null,
           req.requestId,
-          inFlightRequests,
         );
       } catch (err) {
         if (!(err instanceof SessionReplacedError)) throw err;
@@ -1217,9 +1214,11 @@ export class BuyerPaymentNegotiator {
    * The caller aborted a paid attempt after it was sent. The seller is not
    * told, so it may finish the generation and bill it. Record the most it can
    * honestly bill: the prompt at the dearest price it could fall under plus the
-   * output the request allows or, without an output limit, what had arrived. Beside a cache-write price or context
-   * tiers, input the answer had already reported counts too when it costs more, and both are bounded as a whole
-   * answer's are.
+   * output the request allows or, without an output limit, what had arrived, within
+   * the bound of a full answer (`boundedUsage`). The time to the abort is no bound:
+   * the generation may go on after it. Beside a cache-write price or context tiers,
+   * input the answer had already reported counts too when it costs more, and that is
+   * bounded as a whole answer's is.
    * Unit-billed and video requests are priced only on delivery.
    */
   estimateCostFromPartialResponse(
@@ -1227,25 +1226,30 @@ export class BuyerPaymentNegotiator {
     request: { requestId: string; body: Uint8Array },
     partial: SerializedHttpResponse,
     service?: string,
+    /** The price the request was sent for (see `estimateCostFromResponse`). */
+    sentPricing?: ServicePricing | null,
     /** How long the buyer waited until it gave up; bounds the input the answer may have reported (`boundedUsage`). */
     elapsedMs?: number,
   ): void {
     const billingEntry = this._bpm.getRequestBilling(request.requestId);
-    const pricing = billingEntry?.tokenPricing
-      ?? this._bpm.getSessionPricing(peer.peerId, service)
-        ?? this._peerDefaultPricing(peer);
+    const pricing = sentPricing !== undefined
+      ? sentPricing
+      : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
     const parsed = tryParseJsonObject(request.body);
+    const outputLimit = requestedMaxOutputTokens(parsed);
     const reported = hasExtendedTokenPricing(pricing) ? parseResponseUsage(partial.body, pricing) : null;
-    const maxOutputTokens = requestedMaxOutputTokens(parsed);
-    let outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), maxOutputTokens, reported?.outputTokens ?? 0);
-    // As a whole answer's, but not by the time waited: not told of the cancel, the seller may honestly go on.
-    if (reported) outputTokens = boundedUsage({ ...reported, outputTokens }, 0, undefined, maxOutputTokens).outputTokens;
     const promptTokens = estimateRequestPromptTokens(request.body, parsed);
     // An upstream may count a large inline image higher than the estimate does, so allow for all its bytes. Not with
     // context tiers: those bytes would reach a tier the prompt never does.
     const mostPromptTokens = pricing.contextTiers ? promptTokens : Math.max(promptTokens, estimateTokensFromBytesSampled(request.body));
-    let costUsdc = computeMaxCostUsdc(mostPromptTokens, outputTokens, pricing);
+    const { inputTokens, outputTokens } = boundedUsage({
+      inputTokens: mostPromptTokens,
+      freshInputTokens: mostPromptTokens,
+      cachedInputTokens: 0,
+      outputTokens: Math.max(estimateTokensFromBytesSampled(partial.body), outputLimit, reported?.outputTokens ?? 0),
+    }, request.body.length, undefined, outputLimit);
+    let costUsdc = computeMaxCostUsdc(inputTokens, outputTokens, pricing);
     if (reported) {
       const reportedCost = boundedUsageCostUsdc({ ...boundedUsage(reported, request.body.length, elapsedMs), outputTokens }, reported, pricing);
       if (reportedCost > costUsdc) costUsdc = reportedCost;
@@ -1254,7 +1258,11 @@ export class BuyerPaymentNegotiator {
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,
     );
-    this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, { costUsdc, cutOff: true });
+    this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, {
+      costUsdc,
+      cutOff: true,
+      ...(sentPricing !== undefined ? { sentPricing } : {}),
+    });
   }
 
   estimateCostFromResponse(
@@ -1266,13 +1274,19 @@ export class BuyerPaymentNegotiator {
     requestBody?: Uint8Array,
     /** How long the buyer waited for the answer; bounds the usage it may report (`boundedUsage`). */
     elapsedMs?: number,
+    /**
+     * The price the request was sent for: its route's announced price, kept for as long as the
+     * request runs, so its answer is priced, and the seller's charge for it judged, at that price
+     * and never at one the seller named later. Null when the buyer knows no price for the peer:
+     * nothing it can verify is counted, and a charge is signed only within the overdraft window.
+     * Undefined: the price the request's billing entry or the session holds.
+     */
+    sentPricing?: ServicePricing | null,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeUsageCostUsdc; image unit billing is an optional surcharge.
     const billingEntry = requestId ? this._bpm.getRequestBilling(requestId) : undefined;
     const requestFacts = billingEntry?.requestFacts;
-    // Prefer session pricing (from PaymentRequired negotiation, includes service-specific rates)
-    // over peer-level defaults which may be different from the actual service pricing.
     const unitModel = billingEntry?.unitModel;
     if (requestFacts?.kind === 'video' && billingEntry) {
       const { video } = requestFacts;
@@ -1322,9 +1336,9 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
-    const pricing = billingEntry?.tokenPricing
-      ?? this._bpm.getSessionPricing(peer.peerId, service)
-        ?? this._peerDefaultPricing(peer);
+    const pricing = sentPricing !== undefined
+      ? sentPricing
+      : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
     const reportedUsage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response, pricing).usage : parseResponseUsage(response.body, pricing));
     const usage = requestBody
@@ -1356,6 +1370,7 @@ export class BuyerPaymentNegotiator {
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
       service,
+      ...(sentPricing !== undefined ? { sentPricing } : {}),
       usage: {
         inputTokens: BigInt(usage.inputTokens),
         cachedInputTokens: BigInt(usage.cachedInputTokens),
@@ -1892,7 +1907,6 @@ export class BuyerPaymentNegotiator {
     targetCumulative: bigint | null = null,
     requireFreshAck = false,
     requestId?: string,
-    inFlightRequests = 1,
   ): Promise<boolean> {
     if (!session) {
       return false;
@@ -2029,7 +2043,6 @@ export class BuyerPaymentNegotiator {
         pmux,
         targetCumulative,
         requestId,
-        inFlightRequests,
       );
       // A higher SpendingAuth committed while the catch-up was signed counts
       // too, though its writer may not have adopted it in memory yet.
