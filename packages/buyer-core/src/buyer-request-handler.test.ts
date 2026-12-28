@@ -1829,6 +1829,24 @@ describe('requestSentPricing', () => {
     expect(requestSentPricing({ peerId, providerPricing: pricing, defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 2 }, chat())).toEqual(five);
   });
 
+  it('takes the price of each provider that offers the service, by its defaults when it has no price for it', () => {
+    const offers = (...providers: string[]) => Object.fromEntries(providers.map((provider) => [provider, { services: { 'test-model': ['openai-chat-completions'] } }]));
+    // The named provider does not offer the model; venice serves it, priced by its defaults.
+    expect(requestSentPricing({
+      peerId, providers: ['other', 'venice'], providerPricing: { other: { defaults: one }, venice: { defaults: five } },
+      providerServiceApiProtocols: offers('venice'),
+    }, chat('other'))).toEqual(five);
+    // The named provider offers the model by its defaults: the request is routed to it at that price.
+    expect(requestSentPricing({
+      peerId, providers: ['other', 'venice'], providerPricing: { other: { defaults: one }, venice: { defaults: one, services: { 'test-model': five } } },
+      providerServiceApiProtocols: offers('other'),
+    }, chat('other'))).toEqual(one);
+    // A view that says no provider offers the model: the named provider's defaults.
+    expect(requestSentPricing({
+      peerId, providers: ['other', 'venice'], providerPricing: { other: { defaults: one }, venice: { defaults: five } },
+    }, chat('other'))).toEqual(one);
+  });
+
   it('holds no price for a peer that announces none', () => {
     expect(requestSentPricing({ peerId }, chat())).toBeNull();
     expect(requestSentPricing({ peerId, providers: [] }, chat('openai'))).toBeNull();
