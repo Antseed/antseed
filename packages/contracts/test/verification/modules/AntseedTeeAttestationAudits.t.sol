@@ -324,6 +324,27 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertFalse(tee.isTeeVerified(agentId));
     }
 
+    /// @dev An attestation replaces only an attestation: the reporter's revocation still counts.
+    function test_attestationLeavesTheRevocationStanding() public {
+        _confirm(FULL);
+        _attest(auditors[0], NONE, bytes32(0));
+        _attest(auditors[0], NODE, IMAGE);
+        assertEq(_bonus(), 2_500);
+        _attest(auditors[1], NONE, bytes32(0));
+        assertEq(_bonus(), 0, "two reporters revoked");
+        assertEq(tee.revocationRound(agentId), 1);
+    }
+
+    function test_reportsEndWithTheirEpoch() public {
+        _attest(auditors[0], FULL, IMAGE);
+        _enterEpoch(EPOCH + 1, 0);
+        assertFalse(tee.hasReported(agentId, false, auditors[0]));
+        _attest(auditors[1], FULL, IMAGE);
+        assertEq(_bonus(), 0, "one reporter in each epoch");
+        _attest(auditors[0], FULL, IMAGE);
+        assertEq(_bonus(), 2_500);
+    }
+
     /// @dev Any order of reports: each count is the reporters who stand behind that report now, and a level is
     ///      confirmed only when two of them stood behind the same report at once.
     function testFuzz_countsMatchTheCurrentReports(uint256 seed) public {
