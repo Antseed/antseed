@@ -159,7 +159,7 @@ An API can drop the login form entirely and still not give you that property, be
 
 - **Prototyping and throwaway scripts** — Pollinations or LLM7. Zero setup, and the rate limits won't bother a script you run twice.
 - **CI, where you can't store a secret** — LLM7's `unused` key.
-- **CI, where you can store one** — an Antseed gateway you already run. Create a key under **Keys** in its console, or with `antseed gateway key create --label "CI"` on the machine that gateway runs on: a gateway only accepts keys from its own store. Save it as a CI secret such as `ANTSEED_API_KEY` and send it in an `Authorization: Bearer $ANTSEED_API_KEY` header. The job never needs the wallet key. Only a job that runs a gateway itself needs a wallet, and `ANTSEED_IDENTITY_HEX` is one way to pass it an existing one.
+- **CI, where you can store one** — an Antseed gateway you already run. Create a key under **Keys** in that gateway's own console, because a gateway only accepts keys it issued. Save it as a CI secret such as `ANTSEED_API_KEY` and send it in an `Authorization: Bearer $ANTSEED_API_KEY` header. A hosted runner can't reach `localhost`, so use the gateway's [HTTPS address](/docs/gateway/server/). The job never needs the wallet key. Only a job that runs a gateway itself needs a wallet, and `ANTSEED_IDENTITY_HEX` is one way to pass it an existing one.
 - **Work you don't want tied to a corporate identity** — Antseed, because the wallet is pseudonymous by default and isn't linked to a company Google Workspace or GitHub org.
 - **Production traffic** — honestly, most of this list is the wrong tool. Keyless gateways don't publish SLAs, and free tiers from the big providers throttle exactly when you need them not to. Pay someone, one way or another.
 
