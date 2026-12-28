@@ -17,6 +17,9 @@ import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { AntseedVerificationRegistry } from "../verification/AntseedVerificationRegistry.sol";
 import { AntseedVerificationRewards } from "../verification/AntseedVerificationRewards.sol";
+import { AntseedKbfAuditsV2 } from "../verification/modules/AntseedKbfAuditsV2.sol";
+import { AntseedTeeAttestationAudits } from "../verification/modules/AntseedTeeAttestationAudits.sol";
+import { M008DeployBillingAudits } from "./migrations/M008BillingAudits/DeployBillingAudits.s.sol";
 import {
     WashTradingDevelopmentBlockhashStore,
     WashTradingDevelopmentVerifier
@@ -72,6 +75,8 @@ contract DeployLocalFull is Script {
     bytes32 public constant SELLER_POOLS_MINTER_ID = keccak256("antseed.emissions.seller-pools.v1");
     bytes32 public constant USAGE_MINTER_ID = keccak256("antseed.emissions.usage.v1");
     bytes32 public constant DEVELOPMENT_PROGRAM_VKEY = keccak256("antseed.local.wash-trading.vkey");
+    /// @dev The TEE attestation module's slot, as in M007.
+    uint8 internal constant TEE_SLOT = 1;
     uint256 internal constant ANVIL_ACCOUNT_0_KEY = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
     address internal constant ANVIL_ACCOUNT_8 = 0x23618e81E3f5cdF7f54C3d65f7FBc0aBf5B21E8f;
     address internal constant ANVIL_ACCOUNT_9 = 0xa0Ee7A142d267C1f36714E4a8F75612F20a79720;
@@ -367,6 +372,89 @@ contract DeployLocalFull is Script {
         for (uint256 i; i < count; ++i) {
             list[i] = registry.policyAt(i);
         }
+    }
+
+    /**
+     * @notice What M007 does (script/migrations/M007TeeAttestation), for a local chain that already has M006's
+     *         contracts; not part of run(). Deploys the TEE attestation module and puts it in slot 1 with the
+     *         same bonus-only guardrails. A slot 1 that already holds a module is left as it is.
+     *
+     * Env: DEPLOYER_PRIVATE_KEY (optional), AUDITOR_REGISTRY, VERIFICATION_REGISTRY, IDENTITY_REGISTRY.
+     */
+    function deployTeeAttestation() external returns (AntseedTeeAttestationAudits) {
+        return deployTeeAttestationWith(
+            vm.envOr("DEPLOYER_PRIVATE_KEY", ANVIL_ACCOUNT_0_KEY),
+            vm.envAddress("AUDITOR_REGISTRY"),
+            vm.envAddress("VERIFICATION_REGISTRY"),
+            vm.envAddress("IDENTITY_REGISTRY")
+        );
+    }
+
+    /// @notice `deployTeeAttestation()` with its settings passed in.
+    function deployTeeAttestationWith(
+        uint256 deployerKey,
+        address auditorRegistry,
+        address verificationRegistry_,
+        address identityRegistry
+    ) public returns (AntseedTeeAttestationAudits tee) {
+        require(block.chainid == 31337, "DeployLocalFull: local Anvil (31337) only");
+        AntseedVerificationRegistry verificationRegistry = AntseedVerificationRegistry(verificationRegistry_);
+        address deployer = vm.addr(deployerKey);
+        require(verificationRegistry.owner() == deployer, "deployer must own the V2 verification registry");
+        address held = verificationRegistry.moduleSlot(TEE_SLOT).module;
+        if (held != address(0)) return AntseedTeeAttestationAudits(held);
+        vm.startBroadcast(deployerKey);
+        tee = new AntseedTeeAttestationAudits(auditorRegistry, identityRegistry, deployer);
+        verificationRegistry.setModule(
+            TEE_SLOT,
+            address(tee),
+            AntseedVerificationRegistry.ModuleGuardrails({
+                enabled: true,
+                minSellerCapBps: 10_000,
+                minBuyerCapBps: 10_000,
+                maxSellerBonusBps: 2_500,
+                maxBuyerBonusBps: 2_500,
+                canRevokeBonuses: false
+            })
+        );
+        vm.stopBroadcast();
+        console.log("TeeAttestationAudits:    ", address(tee));
+    }
+
+    /**
+     * @notice M008 (script/migrations/M008BillingAudits/README.md) on top of a local M006, not part of run():
+     *         epoch boundaries, and billing audits in slot 2, allowed to credit the shared rewards pool. The
+     *         core's other addresses are read from the verification registry and the KBF module in slot 0.
+     *
+     * Env: DEPLOYER_PRIVATE_KEY (optional; must own the V2 core), VERIFICATION_REGISTRY (V2),
+     *      BILLING_DEPLOYMENT_NONCE (optional, to resume; default: the deployer's next nonce), and M008's
+     *      own optional settings.
+     */
+    function deployBillingAudits() external returns (M008DeployBillingAudits.Deployment memory) {
+        uint256 key = vm.envOr("DEPLOYER_PRIVATE_KEY", ANVIL_ACCOUNT_0_KEY);
+        M008DeployBillingAudits.Config memory config;
+        config.verificationRegistry = vm.envAddress("VERIFICATION_REGISTRY");
+        config.deploymentNonce = vm.envOr("BILLING_DEPLOYMENT_NONCE", uint256(vm.getNonce(vm.addr(key))));
+        return deployBillingAuditsWith(key, new M008DeployBillingAudits().withEnvOptions(config));
+    }
+
+    /// @notice `deployBillingAudits()` with its settings passed in. Of `config`, the chain, the owner and the
+    ///         core's addresses other than `verificationRegistry` are filled in here.
+    function deployBillingAuditsWith(uint256 deployerKey, M008DeployBillingAudits.Config memory config)
+        public
+        returns (M008DeployBillingAudits.Deployment memory)
+    {
+        require(block.chainid == 31337, "DeployLocalFull: local Anvil (31337) only");
+        AntseedVerificationRegistry verificationRegistry = AntseedVerificationRegistry(config.verificationRegistry);
+        address kbf = verificationRegistry.moduleSlot(0).module;
+        require(kbf != address(0), "no KBF module in slot 0");
+        config.chainId = block.chainid;
+        config.auditorRegistry = address(AntseedKbfAuditsV2(kbf).auditorRegistry());
+        config.rewards = address(AntseedKbfAuditsV2(kbf).rewards());
+        config.sellerPools = address(verificationRegistry.sellerPools());
+        config.identityRegistry = address(AntseedKbfAuditsV2(kbf).identityRegistry());
+        config.owner = vm.rememberKey(deployerKey);
+        return new M008DeployBillingAudits().runWith(config);
     }
 
     function _containsAddress(address[] memory list, address target) private pure returns (bool) {
