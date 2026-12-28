@@ -25,11 +25,18 @@ export function normalizeQuantizationLabel(raw: unknown): string | null {
 }
 
 /**
+ * Whether the installed `@antseed/node` knows `quantization`: an older validator ignores the field.
+ * Beside an older CLI the field would never be signed, but two providers sharing a name that read
+ * different labels would lose their other fills, or not start.
+ */
+const NODE_KNOWS_QUANTIZATION = validateServiceCapabilityFields({ quantization: '!' }).length > 0;
+
+/**
  * Services whose quantization an upstream listing may fill: a service with no
  * seller-configured `quantization` that offers at least one format in `described`
  * (quantization is a property of the model weights, so a text service that also
  * exposes another format such as `anthropic-messages` still qualifies, while
- * media-only services are skipped).
+ * media-only services are skipped). None beside an `@antseed/node` that does not know the field.
  */
 export function servicesAwaitingQuantization(
   services: readonly string[],
@@ -37,6 +44,7 @@ export function servicesAwaitingQuantization(
   serviceCapabilities: Record<string, ServiceCapabilities> | undefined,
   described: readonly ServiceApiProtocol[],
 ): string[] {
+  if (!NODE_KNOWS_QUANTIZATION) return [];
   return services.filter((service) => {
     const protocols = serviceApiProtocols && Object.hasOwn(serviceApiProtocols, service) ? serviceApiProtocols[service] : undefined;
     if (!protocols?.length || !protocols.some((protocol) => described.includes(protocol))) return false;

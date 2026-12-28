@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CAPABILITY_QUANTIZATION_PATTERN, isServiceQuantization, type ServiceCapabilities } from '@antseed/node';
 import {
   fillQuantizationCapability,
@@ -66,5 +66,28 @@ describe('servicesAwaitingQuantization and fillQuantizationCapability', () => {
     expect(Object.hasOwn(capabilities, '__proto__')).toBe(true);
     expect(Object.getOwnPropertyDescriptor(capabilities, '__proto__')?.value).toEqual({ quantization: 'fp8' });
     expect(({} as Record<string, unknown>).quantization).toBeUndefined();
+  });
+});
+
+describe('beside an @antseed/node that does not know quantization (an older CLI)', () => {
+  afterEach(() => {
+    vi.doUnmock('@antseed/node');
+    vi.resetModules();
+  });
+
+  it('awaits no quantization, and still awaits reasoning efforts', async () => {
+    vi.resetModules();
+    vi.doMock('@antseed/node', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('@antseed/node')>();
+      return {
+        ...actual,
+        // Its validator reads only the fields it knows.
+        validateServiceCapabilityFields: ({ quantization: _quantization, ...known }: ServiceCapabilities) => actual.validateServiceCapabilityFields(known),
+      };
+    });
+    const older = await import('./index.js');
+    const protocols = { chat: ['openai-chat-completions' as const] };
+    expect(older.servicesAwaitingQuantization(['chat'], protocols, {}, OPENAI_LISTING_PROTOCOLS)).toEqual([]);
+    expect(older.servicesAwaitingReasoning(['chat'], protocols, {}, OPENAI_LISTING_PROTOCOLS)).toEqual(['chat']);
   });
 });

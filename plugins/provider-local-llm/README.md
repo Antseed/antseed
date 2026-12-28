@@ -50,7 +50,7 @@ When `antseed seller start` starts the provider, it asks the local server which 
 
 ### Quantization
 
-In the same startup probe, Ollama's `POST /api/show` answer (`details.quantization_level`, lowercased — for example `Q4_K_M` → `q4_k_m`) fills `capabilities.quantization` for any service that does not configure `quantization` itself (placeholders such as `unknown` are ignored). When the service sets `reasoningEfforts` or `reasoning: false`, only `/api/show` is checked. The startup probe always runs when any service leaves `quantization` unset; set `capabilities.quantization` on the service to override it.
+In the same startup probe, Ollama's `POST /api/show` answer (`details.quantization_level`, lowercased — for example `Q4_K_M` → `q4_k_m`) fills `capabilities.quantization` for any service that does not configure `quantization` itself (placeholders such as `unknown` are ignored). When the service sets `reasoningEfforts` or `reasoning: false`, only `/api/show` is checked. The startup probe always runs when any service leaves `quantization` unset; set `capabilities.quantization` on the service to override it. Beside a CLI from before metadata v21, which can't announce the label, it is not read.
 
 ## How It Works
 
