@@ -1,0 +1,113 @@
+# Every image runs by digest. In .env, set the seller and local inference engine image names
+# (ANTSEED_SELLER_IMAGE, LOCAL_LLM_IMAGE), their 64-hex digests (ANTSEED_SELLER_IMAGE_SHA256,
+# LOCAL_LLM_IMAGE_SHA256), and WEIGHTS_DIR.
+# This file writes "@sha256:" itself, because Compose can require a variable but cannot check what it
+# holds: an image variable alone could carry a tag, and a tag can be moved to other code.
+services:
+  vpn:
+    image: "${VPN_IMAGE:-qmcgaw/gluetun:v3.40.0}@sha256:${VPN_IMAGE_SHA256:-2b42bfa046757145a5155acece417b65b4443c8033fb88661a8e9dcf7fda5a00}"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_BIND_SERVICE]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # Gluetun defaults to PUID/PGID 1000 (which writes /etc/passwd and fails under read_only)
+      # and PUBLICIP_FILE=/tmp/gluetun/ip (creating /tmp/gluetun with mode 0644, which fails DAC
+      # traversal under cap_drop: [ALL]). UID 0 + /tmp/ip + NET_BIND_SERVICE lets DOT bind :53
+      # and keeps rootfs read-only.
+      PUID: "0"
+      PGID: "0"
+      PUBLICIP_FILE: /tmp/ip
+      VPN_SERVICE_PROVIDER: "${VPN_SERVICE_PROVIDER:-custom}"
+      VPN_TYPE: wireguard
+      FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT: "on"
+      DOT: "on"
+      STORAGE_FILEPATH: /tmp/servers.json
+      # Optional: only needed for a direct inbound P2P seller on a WireGuard provider that supports
+      # port forwarding (Mullvad discontinued port forwarding in 2023). Omit for outbound colony pool
+      # workers or sellers fronted by `antseed seller forward`.
+      # FIREWALL_VPN_INPUT_PORTS: "6881,6882"
+    # Resolves "engine" on engine_net even while Gluetun's DOT server owns /etc/resolv.conf.
+    extra_hosts:
+      - "engine:${ENGINE_IPV4:-172.30.0.10}"
+    networks:
+      - default
+      - engine_net
+    healthcheck:
+      test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    volumes:
+      - ./wg0.conf:/gluetun/wireguard/wg0.conf:ro
+    # /run tmpfs lets userspace wireguard-go (/var/run/wireguard) and iptables-legacy (/run/xtables.lock) run under read_only.
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=16m"
+      - "/run:rw,noexec,nosuid,size=4m"
+    ulimits: { core: 0 }
+    logging: { driver: none }
+    restart: unless-stopped
+
+  seller:
+    image: "${ANTSEED_SELLER_IMAGE:?Set ANTSEED_SELLER_IMAGE to your Antseed seller image}@sha256:${ANTSEED_SELLER_IMAGE_SHA256:?Set ANTSEED_SELLER_IMAGE_SHA256 to the 64-hex digest of the Antseed seller image, because a tag can be moved to other code}"
+    # Expects an image whose entrypoint runs the `antseed` CLI; override in a local compose file if needed.
+    command: ["seller", "start", "--no-dashboard"]
+    depends_on:
+      vpn:
+        condition: service_healthy
+    network_mode: "service:vpn"
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # Keep HOME (immutable image plugins in $HOME/.antseed/plugins) separate from the persistent
+      # ANTSEED_DATA_DIR volume so image upgrades are never shadowed by stale plugins on antseed_data.
+      HOME: /home/antseed
+      ANTSEED_CONFIG: /etc/antseed/config.json
+      ANTSEED_DATA_DIR: /var/lib/antseed
+      ANTSEED_CONTENT_FREE_LOGS: "1"
+      ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: "1"
+      ANTSEED_NO_UPDATE_CHECK: "1"
+      ANTSEED_TELEMETRY: "0"
+      DO_NOT_TRACK: "1"
+      LOCAL_LLM_BASE_URL: "http://engine:8080"
+    volumes:
+      # Persistent volume: never mount ANTSEED_DATA_DIR on tmpfs, or restarts wipe identity.key and unsettled payments/sessions.db channels.
+      - antseed_data:/var/lib/antseed
+      - ./config.json:/etc/antseed/config.json:ro
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+    ulimits: { core: 0 }
+    logging: { driver: none }
+    restart: unless-stopped
+
+  engine:
+    image: "${LOCAL_LLM_IMAGE:?Set LOCAL_LLM_IMAGE to your local inference engine image}@sha256:${LOCAL_LLM_IMAGE_SHA256:?Set LOCAL_LLM_IMAGE_SHA256 to the 64-hex digest of the local inference engine image, because a tag can be moved to other code}"
+    # Configure the engine image to listen on port 8080 and read model weights from /weights.
+    networks:
+      engine_net:
+        ipv4_address: "${ENGINE_IPV4:-172.30.0.10}"
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - "${WEIGHTS_DIR:?Set WEIGHTS_DIR to the host path containing model weights}:/weights:ro"
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+    ulimits: { core: 0 }
+    logging: { driver: none }
+    restart: unless-stopped
+
+networks:
+  engine_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${ENGINE_SUBNET:-172.30.0.0/24}"
+
+volumes:
+  antseed_data:

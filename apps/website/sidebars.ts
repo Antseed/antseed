@@ -88,6 +88,7 @@ const sidebars: SidebarsConfig = {
         'provide/media',
         'provide/verified-identity',
         'provide/tee',
+        'provide/operator-hardening',
         'provide/payments',
         'provide/staking',
         'provide/monitoring',

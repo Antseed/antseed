@@ -1,0 +1,406 @@
+// Structural checks for deploy/operator-hardening/docker-compose.vpn.yml and its guide.
+// Uses only Node.js built-ins so it runs in any checkout without installing dependencies:
+//
+//   node --test deploy/operator-hardening/compose.test.mjs
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const COMPOSE_URL = new URL('./docker-compose.vpn.yml', import.meta.url);
+const GUIDE_URL = new URL('../../apps/website/docs/provide/operator-hardening.md', import.meta.url);
+const DOCS_DIR = new URL('../../apps/website/docs/', import.meta.url);
+
+const composeText = readFileSync(COMPOSE_URL, 'utf8');
+const guideText = readFileSync(GUIDE_URL, 'utf8');
+
+/** Strip YAML comments outside quotes while preserving '#' inside quoted strings. */
+function stripComment(line) {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inDouble) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'" && line[i + 1] === "'") { i += 1; continue; }
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line.trimEnd();
+}
+
+/** Index of the first YAML mapping ':' (outside quotes and followed by space or EOL), or -1. */
+function findMappingColon(text) {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inDouble) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'" && text[i + 1] === "'") { i += 1; continue; }
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === ':' && (i + 1 === text.length || text[i + 1] === ' ')) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** Split a flow collection body on top-level commas, respecting quotes and nested brackets/braces. */
+function splitFlowItems(body) {
+  const items = [];
+  let start = 0;
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (inDouble) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'" && body[i + 1] === "'") { i += 1; continue; }
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '[' || ch === '{') {
+      depth += 1;
+    } else if (ch === ']' || ch === '}') {
+      depth -= 1;
+    } else if (ch === ',' && depth === 0) {
+      items.push(body.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (inSingle || inDouble || depth !== 0) {
+    throw new SyntaxError(`Unclosed quote or bracket in flow collection: "${body}"`);
+  }
+  const tail = body.slice(start).trim();
+  if (tail.length > 0) items.push(tail);
+  return items;
+}
+
+function unquote(raw) {
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    return raw.slice(1, -1).replace(/\\(["\\nt])/g, (_, ch) => ({ '"': '"', '\\': '\\', n: '\n', t: '\t' }[ch]));
+  }
+  if (raw.length >= 2 && raw.startsWith("'") && raw.endsWith("'")) {
+    return raw.slice(1, -1).replace(/''/g, "'");
+  }
+  return raw;
+}
+
+function parseScalar(raw, lineNo) {
+  if (raw.startsWith('[') && raw.endsWith(']')) {
+    const body = raw.slice(1, -1).trim();
+    return body ? splitFlowItems(body).map((item) => parseScalar(item, lineNo)) : [];
+  }
+  if (raw.startsWith('{') && raw.endsWith('}')) {
+    const body = raw.slice(1, -1).trim();
+    const obj = {};
+    if (!body) return obj;
+    for (const entry of splitFlowItems(body)) {
+      const colon = findMappingColon(entry);
+      if (colon === -1) throw new SyntaxError(`Line ${lineNo}: invalid flow mapping entry "${entry}"`);
+      const key = unquote(entry.slice(0, colon).trim());
+      if (Object.hasOwn(obj, key)) throw new SyntaxError(`Line ${lineNo}: duplicate key "${key}"`);
+      obj[key] = parseScalar(entry.slice(colon + 1).trim(), lineNo);
+    }
+    return obj;
+  }
+  if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+    return unquote(raw);
+  }
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  if (raw === 'null' || raw === '~') return null;
+  if (/^-?\d+$/.test(raw)) return Number(raw);
+  return raw;
+}
+
+/** Strict zero-dependency parser for block/flow YAML mappings, sequences, and scalars. */
+function parseYaml(source) {
+  const tokens = [];
+  for (const [idx, rawLine] of source.split(/\r?\n/).entries()) {
+    const lineNo = idx + 1;
+    const stripped = stripComment(rawLine);
+    if (!stripped.trim()) continue;
+    const leading = stripped.match(/^[ \t]*/)[0];
+    if (leading.includes('\t')) throw new SyntaxError(`Line ${lineNo}: tabs are not allowed in indentation`);
+    tokens.push({ lineNo, indent: leading.length, text: stripped.slice(leading.length) });
+  }
+
+  function isSeqLine(token) {
+    return token.text === '-' || token.text.startsWith('- ');
+  }
+
+  function parseNode(pos, indent) {
+    return isSeqLine(tokens[pos]) ? parseSequence(pos, indent) : parseMapping(pos, indent);
+  }
+
+  function parseSequence(pos, indent) {
+    const arr = [];
+    while (pos < tokens.length && tokens[pos].indent === indent && isSeqLine(tokens[pos])) {
+      const { lineNo, text } = tokens[pos];
+      const rest = text.slice(1).trimStart();
+      pos += 1;
+      if (!rest) {
+        if (pos < tokens.length && tokens[pos].indent > indent) {
+          const child = parseNode(pos, tokens[pos].indent);
+          arr.push(child.value);
+          pos = child.nextPos;
+        } else {
+          arr.push(null);
+        }
+        continue;
+      }
+      const colon = findMappingColon(rest);
+      if (colon !== -1 && !rest.startsWith('"') && !rest.startsWith("'")) {
+        const item = {};
+        const key = unquote(rest.slice(0, colon).trim());
+        const rawVal = rest.slice(colon + 1).trim();
+        const itemIndent = indent + 2;
+        if (rawVal) {
+          item[key] = parseScalar(rawVal, lineNo);
+        } else if (pos < tokens.length && tokens[pos].indent > itemIndent) {
+          const child = parseNode(pos, tokens[pos].indent);
+          item[key] = child.value;
+          pos = child.nextPos;
+        } else {
+          item[key] = null;
+        }
+        if (pos < tokens.length && tokens[pos].indent === itemIndent && !isSeqLine(tokens[pos])) {
+          const extra = parseMapping(pos, itemIndent);
+          for (const [k, v] of Object.entries(extra.value)) {
+            if (Object.hasOwn(item, k)) throw new SyntaxError(`Line ${lineNo}: duplicate key "${k}"`);
+            item[k] = v;
+          }
+          pos = extra.nextPos;
+        }
+        arr.push(item);
+      } else {
+        arr.push(parseScalar(rest, lineNo));
+      }
+    }
+    return { value: arr, nextPos: pos };
+  }
+
+  function parseMapping(pos, indent) {
+    const obj = {};
+    while (pos < tokens.length && tokens[pos].indent === indent) {
+      const { lineNo, text } = tokens[pos];
+      if (isSeqLine(tokens[pos])) throw new SyntaxError(`Line ${lineNo}: unexpected sequence item`);
+      const colon = findMappingColon(text);
+      if (colon === -1) throw new SyntaxError(`Line ${lineNo}: expected "key: value", got "${text}"`);
+      const key = unquote(text.slice(0, colon).trim());
+      if (Object.hasOwn(obj, key)) throw new SyntaxError(`Line ${lineNo}: duplicate key "${key}"`);
+      const rawVal = text.slice(colon + 1).trim();
+      pos += 1;
+      if (rawVal) {
+        obj[key] = parseScalar(rawVal, lineNo);
+      } else if (pos < tokens.length && tokens[pos].indent > indent) {
+        const child = parseNode(pos, tokens[pos].indent);
+        obj[key] = child.value;
+        pos = child.nextPos;
+      } else if (pos < tokens.length && tokens[pos].indent === indent && isSeqLine(tokens[pos])) {
+        const child = parseSequence(pos, indent);
+        obj[key] = child.value;
+        pos = child.nextPos;
+      } else {
+        obj[key] = null;
+      }
+    }
+    return { value: obj, nextPos: pos };
+  }
+
+  if (tokens.length === 0) return {};
+  const result = parseNode(0, tokens[0].indent);
+  if (result.nextPos !== tokens.length) {
+    throw new SyntaxError(`Line ${tokens[result.nextPos].lineNo}: unexpected indentation`);
+  }
+  return result.value;
+}
+
+const compose = parseYaml(composeText);
+
+// Compose can test that a variable is set, not what it holds. So the template writes "@sha256:"
+// itself, and what follows is a digest, a variable Compose requires, or one that defaults to a digest.
+const DIGEST = /@sha256:(?:[0-9a-f]{64}|\$\{[A-Z0-9_]+:\?[^}]+\}|\$\{[A-Z0-9_]+:-[0-9a-f]{64}\})$/;
+
+function collectRequiredVariables(value, out = []) {
+  if (typeof value === 'string') {
+    for (const match of value.matchAll(/\$\{([A-Z0-9_]+):\?([^}]+)\}/g)) {
+      out.push({ name: match[1], message: match[2] });
+    }
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectRequiredVariables(item, out);
+  } else if (value && typeof value === 'object') {
+    for (const child of Object.values(value)) collectRequiredVariables(child, out);
+  }
+  return out;
+}
+
+test('every service image is pinned by @sha256 digest and publishes no host ports', () => {
+  const serviceNames = Object.keys(compose.services ?? {});
+  assert.deepEqual(serviceNames, ['vpn', 'seller', 'engine']);
+
+  for (const [name, service] of Object.entries(compose.services)) {
+    assert.equal(typeof service.image, 'string', `${name}: image must be a string`);
+    assert.match(service.image, DIGEST, `${name}: "${service.image}" must enforce @sha256 digest syntax`);
+    assert.equal(service.ports, undefined, `${name}: must not publish host ports directly`);
+  }
+
+  for (const name of ['seller', 'engine']) {
+    const img = compose.services[name].image;
+    assert.match(img, /^\$\{[A-Z0-9_]+:\?[^}]+\}@sha256:\$\{[A-Z0-9_]+:\?[^}]+\}$/, `${name}: must require explicit operator image and digest`);
+  }
+});
+
+test('missing required image, digest, and weights variables fail fast and are documented in the guide', () => {
+  const required = collectRequiredVariables(compose);
+
+  assert.deepEqual(
+    required.map((variable) => variable.name),
+    [
+      'ANTSEED_SELLER_IMAGE',
+      'ANTSEED_SELLER_IMAGE_SHA256',
+      'LOCAL_LLM_IMAGE',
+      'LOCAL_LLM_IMAGE_SHA256',
+      'WEIGHTS_DIR',
+    ],
+  );
+
+  for (const { name, message } of required.filter((variable) => variable.name.endsWith('_SHA256'))) {
+    assert.match(message, /digest/, `${name}: failure message must ask for a digest`);
+    assert.match(message, /tag/, `${name}: failure message must explain why a tag is not enough`);
+  }
+
+  for (const { name } of required) {
+    assert.match(guideText, new RegExp(`^${name}=`, 'm'), `guide .env example must set ${name}`);
+  }
+});
+
+test('vpn service enforces read-only Gluetun firewall kill-switch, DoT port binding, healthcheck, and engine_net bridge access', () => {
+  const { vpn } = compose.services;
+  assert.equal(vpn.environment.PUID, '0');
+  assert.equal(vpn.environment.PGID, '0');
+  assert.equal(vpn.environment.PUBLICIP_FILE, '/tmp/ip');
+  assert.equal(vpn.environment.FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT, 'on');
+  assert.equal(vpn.environment.DOT, 'on');
+  assert.equal(vpn.environment.STORAGE_FILEPATH, '/tmp/servers.json');
+  assert.equal(vpn.environment.VPN_TYPE, 'wireguard');
+  assert.equal(vpn.read_only, true);
+  assert.deepEqual(vpn.cap_drop, ['ALL']);
+  assert.deepEqual(vpn.cap_add, ['NET_ADMIN', 'NET_BIND_SERVICE']);
+  assert.deepEqual(vpn.devices, ['/dev/net/tun:/dev/net/tun']);
+  assert.ok(vpn.volumes.includes('./wg0.conf:/gluetun/wireguard/wg0.conf:ro'));
+  assert.ok(vpn.tmpfs.some((mount) => mount.startsWith('/tmp:') && mount.includes('noexec') && mount.includes('nosuid')));
+  assert.ok(vpn.tmpfs.some((mount) => mount.startsWith('/run:') && mount.includes('noexec') && mount.includes('nosuid')));
+  assert.ok(vpn.security_opt.includes('no-new-privileges:true'));
+  assert.equal(vpn.ulimits.core, 0);
+  assert.equal(vpn.logging.driver, 'none');
+  assert.deepEqual(vpn.networks, ['default', 'engine_net']);
+  assert.deepEqual(vpn.extra_hosts, ['engine:${ENGINE_IPV4:-172.30.0.10}']);
+  assert.deepEqual(vpn.healthcheck.test, ['CMD', '/gluetun-entrypoint', 'healthcheck']);
+});
+
+test('seller shares vpn namespace, waits for vpn health, separates HOME from persistent ANTSEED_DATA_DIR, and disables telemetry/updates', () => {
+  const { seller } = compose.services;
+  assert.equal(seller.network_mode, 'service:vpn');
+  assert.equal(seller.depends_on?.vpn?.condition, 'service_healthy');
+  assert.deepEqual(seller.command, ['seller', 'start', '--no-dashboard']);
+  assert.equal(seller.user, '10001:10001');
+  assert.equal(seller.read_only, true);
+  assert.deepEqual(seller.cap_drop, ['ALL']);
+  assert.ok(seller.security_opt.includes('no-new-privileges:true'));
+  assert.equal(seller.ulimits.core, 0);
+  assert.equal(seller.logging.driver, 'none');
+
+  assert.equal(seller.environment.HOME, '/home/antseed');
+  assert.equal(seller.environment.ANTSEED_DATA_DIR, '/var/lib/antseed');
+  assert.notEqual(seller.environment.HOME, seller.environment.ANTSEED_DATA_DIR, 'HOME plugins must stay separate from persistent ANTSEED_DATA_DIR');
+  assert.equal(seller.environment.ANTSEED_CONFIG, '/etc/antseed/config.json');
+  assert.equal(seller.environment.ANTSEED_CONTENT_FREE_LOGS, '1');
+  assert.equal(seller.environment.ANTSEED_SKIP_PLUGIN_UPDATE_CHECK, '1');
+  assert.equal(seller.environment.ANTSEED_NO_UPDATE_CHECK, '1');
+  assert.equal(seller.environment.ANTSEED_TELEMETRY, '0');
+  assert.equal(seller.environment.DO_NOT_TRACK, '1');
+  assert.equal(seller.environment.LOCAL_LLM_BASE_URL, 'http://engine:8080');
+
+  assert.ok(Object.hasOwn(compose.volumes, 'antseed_data'), 'antseed_data must be a declared persistent volume');
+  assert.ok(seller.volumes.includes('antseed_data:/var/lib/antseed'), 'seller must mount persistent antseed_data at /var/lib/antseed');
+  assert.ok(seller.volumes.includes('./config.json:/etc/antseed/config.json:ro'), 'seller config must be mounted read-only');
+  assert.equal(
+    seller.tmpfs.some((mount) => mount.startsWith('/var/lib/antseed')),
+    false,
+    'ANTSEED_DATA_DIR must never be mounted on tmpfs',
+  );
+  assert.ok(seller.tmpfs.some((mount) => mount.startsWith('/tmp:') && mount.includes('noexec') && mount.includes('nosuid')));
+});
+
+test('engine is isolated on internal-only engine_net with read-only rootfs and distroless compatibility', () => {
+  const { engine } = compose.services;
+  const engineNetworkNames = Array.isArray(engine.networks) ? engine.networks : Object.keys(engine.networks ?? {});
+  assert.deepEqual(engineNetworkNames, ['engine_net']);
+  assert.equal(engine.network_mode, undefined);
+  assert.equal(engine.networks.engine_net.ipv4_address, '${ENGINE_IPV4:-172.30.0.10}');
+
+  const engineNet = compose.networks?.engine_net;
+  assert.equal(engineNet?.internal, true, 'engine_net must have internal: true so engine has zero egress');
+  assert.equal(engineNet?.ipam?.config?.[0]?.subnet, '${ENGINE_SUBNET:-172.30.0.0/24}');
+
+  assert.equal(engine.user, '10001:10001');
+  assert.equal(engine.read_only, true);
+  assert.deepEqual(engine.cap_drop, ['ALL']);
+  assert.ok(engine.security_opt.includes('no-new-privileges:true'));
+  assert.equal(engine.environment.HF_HUB_OFFLINE, '1');
+  assert.equal(engine.ulimits.core, 0);
+  assert.equal(engine.logging.driver, 'none');
+  assert.equal(engine.entrypoint, undefined, 'engine must not hardcode a /bin/sh entrypoint');
+  assert.ok(
+    engine.volumes.some((mount) => mount.includes('${WEIGHTS_DIR:?') && mount.endsWith(':/weights:ro')),
+    'engine must mount WEIGHTS_DIR read-only at /weights',
+  );
+  assert.ok(engine.tmpfs.some((mount) => mount.startsWith('/tmp:') && mount.includes('noexec') && mount.includes('nosuid')));
+});
+
+test('operator hardening guide links only to real Antseed doc slugs with trailing slashes', () => {
+  const docsRoot = fileURLToPath(DOCS_DIR);
+  const knownSlugs = new Set();
+  for (const entry of readdirSync(docsRoot, { recursive: true })) {
+    const rel = String(entry);
+    if (!/\.(md|mdx)$/.test(rel)) continue;
+    const text = readFileSync(join(docsRoot, rel), 'utf8');
+    const frontmatter = text.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? '';
+    const slug = frontmatter.match(/^slug:\s*(.+?)\s*$/m)?.[1]?.replace(/^["']|["']$/g, '');
+    if (slug) {
+      const normalized = slug.startsWith('/') ? slug : `/${slug}`;
+      knownSlugs.add(`/docs${normalized.endsWith('/') ? normalized : `${normalized}/`}`);
+    }
+  }
+
+  const docLinks = [...guideText.matchAll(/\]\((\/docs\/[^)]+)\)/g)].map((match) => match[1]);
+  assert.ok(docLinks.length >= 3, 'guide should link to related Antseed docs');
+  for (const link of docLinks) {
+    const [pathOnly] = link.split('#');
+    assert.ok(pathOnly.endsWith('/'), `internal doc link "${link}" must use a trailing slash`);
+    assert.ok(knownSlugs.has(pathOnly), `internal doc link "${link}" does not match any doc slug`);
+  }
+});
