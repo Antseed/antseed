@@ -1292,7 +1292,7 @@ describe('BuyerPaymentNegotiator', () => {
       expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
     });
 
-    it('counts cached input within the input bound, even above the input count', () => {
+    it('counts cached input within the input bound', () => {
       (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.25 });
       const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
       negotiator.estimateCostFromResponse(peer, {
@@ -1306,11 +1306,11 @@ describe('BuyerPaymentNegotiator', () => {
         costUsdc: BigInt(Math.round(inputTokens * 0.25 + 1)),
         usage: expect.objectContaining({ inputTokens: BigInt(inputTokens), cachedInputTokens: BigInt(inputTokens) }),
       }));
-      // 4,000,001 input tokens is far over the bound: flagged.
+      // 4,000,000 input tokens is far over the bound: flagged.
       expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
     });
 
-    it('pays cached input reported above the input count in full within the bound', () => {
+    it('pays cached input in full within the input bound', () => {
       (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.25 });
       const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
       negotiator.estimateCostFromResponse(peer, {

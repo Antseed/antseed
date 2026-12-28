@@ -116,7 +116,7 @@ describe('boundedUsage', () => {
   // 1 second: input up to 100 request bytes + 32,768 + 200,000.
   const maxInput = 100 + 32_768 + 200_000;
 
-  it('counts cached input within the input bound, even above the input count', () => {
+  it('counts cached input within the input bound', () => {
     expect(boundedUsage(usage(1, 0, 4_000_000), 100, 1_000)).toEqual({ ...usage(maxInput, 0, maxInput) });
   });
 

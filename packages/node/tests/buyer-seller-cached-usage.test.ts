@@ -1,7 +1,7 @@
 /**
- * What the buyer signs for an answer whose usage reports more cached input than input: the real buyer
- * stack (request handler, negotiator, payment manager, sqlite store) against the real seller stack;
- * only the chain is faked. Cached input is input, so it counts within the same bound as the rest.
+ * What the buyer signs for an answer's cached input: the real buyer stack (request handler,
+ * negotiator, payment manager, sqlite store) against the real seller stack; only the chain is faked.
+ * Cached input is input, so it counts within the same bound as the rest.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupBuyerSellerStack, type BuyerSellerStack } from './helpers/buyer-seller-stack.js';
@@ -30,9 +30,10 @@ function stackFor(usage: { promptTokens: number; cachedTokens: number; completio
 
 describe('cached input with the real payment manager', () => {
   it('counts cached input within the input bound of a small, fast request', async () => {
-    // A one-word request answered at once, reporting 1 prompt token with 4,000,000 cached: $1.00 at
-    // $0.25 per million.
+    // A one-word request answered at once: 4,000,000 cached tokens are $1.00 at $0.25 per million.
     const stack = stackFor({ promptTokens: 1, cachedTokens: 4_000_000, completionTokens: 1 });
+    // The answer takes no time at all, however slow the runner: the bound is the one for 0 ms.
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     expect((await stack.send(stack.chat('cached'))).statusCode).toBe(200);
     await stack.settle();
     await stack.close();

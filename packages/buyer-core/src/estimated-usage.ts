@@ -183,8 +183,8 @@ const MAX_OUTPUT_TOKENS_PER_SECOND = 20_000;
 const MAX_ADDED_INPUT_TOKENS_PER_SECOND = 200_000;
 
 /**
- * All the input a usage figure prices: its input count, or its fresh and cached counts together when
- * those come to more (a report whose cache hits exceed its input count is priced by both).
+ * All the input a usage figure prices: the larger of its input count and its fresh and cached counts
+ * together.
  */
 export function totalInputTokens(usage: ResponseUsage): number {
   return Math.max(usage.inputTokens, usage.freshInputTokens + usage.cachedInputTokens);
