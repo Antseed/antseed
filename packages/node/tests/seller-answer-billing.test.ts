@@ -67,6 +67,7 @@ function paymentManager(session: boolean) {
     getAcceptedCumulative: () => spent,
     getCumulativeSpend: () => spent,
     getEffectiveReserveMax: () => 1_000_000_000n,
+    getReserveMax: () => 1_000_000_000n,
     isChannelBlocked: () => false,
     beginBillableRequest: () => {},
     endBillableRequest: () => {},

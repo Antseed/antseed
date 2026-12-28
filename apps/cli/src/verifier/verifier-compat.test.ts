@@ -25,7 +25,7 @@ const RULES_BY_COMPAT: Readonly<Record<number, string>> = {
   3: '0x25344c731acc4781b8f3d207794922f1596a7bf842958ea91111fd575aa7a1e5',
   4: '0xc0ebca1ce20148076c6ed5db82d89e1b28c2fc87aa3fd02ba20899150e1b8a0b',
   5: '0x7d398e37a7f41c62efcd5ecb26b9269028d4ff6e4a6d87d39d4317d894a6af8e',
-  6: '0xbbb41478dad14e5584fa1cd53c73c3594d76652c98529390208e044ec3aaa9c9',
+  6: '0xabf7f36926d5acd7eab10062b62c4b099e5ddb0e294726fcb9f942a5d32155b0',
 }
 
 test('the audit rules match the hash pinned for this verifier compat', () => {
@@ -34,6 +34,88 @@ test('the audit rules match the hash pinned for this verifier compat', () => {
     RULES_BY_COMPAT[VERIFIER_COMPAT],
     `the audit rules changed: bump antseedVerifier.compat in apps/cli/package.json to ${VERIFIER_COMPAT + 1} `
     + `and pin ${VERIFIER_COMPAT + 1}: '${verifierRulesHash()}' in verifier-compat.test.ts`,
+  )
+})
+
+test('the fingerprint holds the input overhead check: its rule, its line on both sides, the reference\'s count and the crowd', () => {
+  const block = (verifierRulesFingerprint() as Record<string, unknown>)['inputOverhead'] as Record<string, unknown>
+  assert.deepEqual(block['rule'], {
+    id: 'input-overhead-v1', percent: 1, tokens: 160, textChars: 20_000, referenceAsks: 2, sellerAsks: 2, outvoteSellers: 2, corroboratingSellers: 1, maxTokens: 64,
+  })
+  // [5,000 5,125 5,210 5,211 4,790 4,789 11,501 3,775] against 5,000, then short texts of 46 and 149 tokens.
+  assert.deepEqual(block['overLine'], [false, false, false, true, false, false, true, false, false, true, false, true, false])
+  assert.deepEqual(block['withinLine'], [true, true, true, false, true, false, false, false, true, false, true, false, true])
+  assert.deepEqual(block['referenceCounts'], [5_000, 5_040, null, null, null, null])
+  assert.deepEqual(block['crowds'], [
+    [true, false, true], [false, false, false], [false, false, false], [true, true, false], [true, true, false], [true, false, true],
+    [true, false, false], [true, false, true], [true, false, false],
+  ])
+  assert.equal(typeof block['text'], 'string')
+})
+
+test('the fingerprint samples the input overhead check\'s retry carry and what fixed sequences of asks decide', () => {
+  const fingerprint = verifierRulesFingerprint() as Record<string, unknown>
+  // A retry carries a corroborated clean or inflated record, and asks a crowdless clean or inconclusive one again.
+  assert.deepEqual((fingerprint['carry'] as string[][]).slice(-7, -3), [
+    ['inputOverhead', 'tokenizerPrecheck'], ['tokenizerPrecheck'], ['inputOverhead', 'tokenizerPrecheck'], ['tokenizerPrecheck'],
+  ])
+  // Signed counts in ask order against a reference of 5,000: clean on the first ask within the line; the crowd decides
+  // only when no ask is within and one is over; an ask under the line clears nothing; an unread count ends the check.
+  assert.deepEqual((fingerprint['inputOverhead'] as Record<string, unknown>)['judged'], [
+    ['clean', 1], ['clean', 2], ['over', 2], ['over', 2], ['under', 2], ['unread', 2], ['clean', 2], ['ask-again', 1],
+  ])
+  // Free-allowance-covered asks neither establish nor clear a paid finding against a reference of 5,000.
+  assert.deepEqual((fingerprint['inputOverhead'] as Record<string, unknown>)['freeAllowanceJudged'], [
+    ['free-allowance', 2], ['free-allowance', 2], ['over', 2], ['clean', 2], ['over', 2], ['under', 2],
+  ])
+})
+
+test('the fingerprint holds the billing check: its rule, the judge\'s samples, the plan and the variants', () => {
+  const fingerprint = verifierRulesFingerprint() as Record<string, unknown>
+  const block = fingerprint['billing'] as Record<string, unknown>
+  assert.ok(block, 'the rules fingerprint has a billing block')
+  const rule = block['rule'] as Record<string, unknown>
+  assert.equal(rule['id'], 'billing-v1')
+  assert.deepEqual([rule['growingSessions'], rule['turnsPerSession'], rule['editSessionCalls']], [2, 8, 7])
+  assert.deepEqual(rule['promptTolerance'], { percent: 1, tokens: 160 })
+  assert.deepEqual([rule['costTolerancePercent'], rule['paidMinExcessMicroUsd'], rule['paidMinFlagCalls']], [2, 2, 2])
+  assert.ok(block['judge'], 'the judge\'s own samples are in the block')
+  const judgeBlock = block['judge'] as Record<string, unknown>
+  const freeAllowance = judgeBlock['freeAllowance'] as Array<[string, string, string[], Array<[string, string[]]>, { inputMicroUsd: number; outputMicroUsd: number }]>
+  assert.equal(freeAllowance.length, 5)
+  assert.deepEqual(freeAllowance.map(([mode, outcome, diff]) => [mode, outcome, diff]), [
+    ['paid-input', 'flag', ['INFLATED_INPUT', 'UNSTABLE_OVERHEAD']],
+    ['free-input', 'clean', []],
+    ['paid-output', 'flag', ['OUTPUT_INFLATED']],
+    ['free-output', 'clean', []],
+    ['mixed-output', 'clean', []],
+  ])
+  assert.equal(freeAllowance[1]![4].inputMicroUsd, 0)
+  assert.ok(freeAllowance[1]![3].some(([code]) => code === 'INFLATED_INPUT'))
+  assert.equal(freeAllowance[3]![4].outputMicroUsd, 0)
+  assert.ok(freeAllowance[3]![3].some(([code]) => code === 'OUTPUT_INFLATED'))
+  const zeroFairBill = judgeBlock['zeroFairBill'] as Array<[string, string, string[], { inputMicroUsd: number; fairInputMicroUsd: number; inputOverbilled: boolean }]>
+  assert.deepEqual(zeroFairBill.map(([mode, outcome, diff, bill]) => [mode, outcome, diff, bill.fairInputMicroUsd, bill.inputOverbilled]), [
+    ['overcharged', 'flag', ['INFLATED_INPUT', 'UNSTABLE_OVERHEAD'], 0, true],
+    ['zero-vs-zero', 'clean', [], 0, false],
+  ])
+  assert.equal(typeof block['skeleton'], 'string')
+  assert.deepEqual((block['sessions'] as unknown[][]).map((session) => [session[0], session[1], (session[2] as unknown[]).length]), [['g1', 'growing', 8], ['g2', 'growing', 8], ['x1', 'edit', 7]])
+  assert.deepEqual(block['variants'], ['messages+cc', 'messages+cc', 'chat', 'responses+key', 'chat+cc', 'chat', 'chat'])
+  assert.deepEqual(block['fallback'], [null, null, 'chat', null])
+  assert.deepEqual(block['paths'], ['/v1/messages', '/v1/responses', '/v1/chat/completions', '/v1/chat/completions'])
+  // A retry carries a clean or flagged billing record, and asks an undecided one again.
+  assert.deepEqual((fingerprint['carry'] as string[][]).slice(-3), [
+    ['billing', 'tokenizerPrecheck'], ['billing', 'tokenizerPrecheck'], ['tokenizerPrecheck'],
+  ])
+})
+
+test('the billing check is pinned on: verifier.billing false judges by other rules and is named', () => {
+  assert.deepEqual(verifierRuleOverrides({ billing: true }), [])
+  assert.deepEqual(verifierRuleOverrides({ billing: false }), ['verifier.billing is false; these rules use true'])
+  assert.deepEqual(
+    verifierRuleOverrides({ flips: false, billing: false, referenceSelfTestRuns: KBF_DEFAULT_SELF_TEST_RUNS + 1 }).map((line) => line.split(' ')[0]),
+    ['verifier.flips', 'verifier.billing', 'verifier.referenceSelfTestRuns'],
   )
 })
 

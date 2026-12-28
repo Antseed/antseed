@@ -551,6 +551,10 @@ export class AntseedWebClient {
     await this.negotiator.recoverPendingReserveBeforeRequest(peer, session.conn);
     const streamCallbacks = callbacks?.onChunk
       ? {
+          // A stream can open with bytes of its own, which come before its chunks and only here.
+          onResponseStart: (start: SerializedHttpResponse, { streaming }: { streaming: boolean }) => {
+            if (streaming && start.body.length > 0) callbacks.onChunk!(start.body, false);
+          },
           onResponseChunk: (chunk: { data: Uint8Array; done: boolean }) =>
             callbacks.onChunk!(chunk.data, chunk.done),
         }
@@ -598,10 +602,17 @@ export class AntseedWebClient {
 
   /** Release the remaining reserve after the contract grace period has elapsed. */
   async withdrawTimedOutChannel(channelId: string, operatorSigner: AbstractSigner): Promise<string> {
-    this.assertOwnedActiveChannel(channelId);
+    const { peerId } = this.assertOwnedActiveChannel(channelId);
     if (!this.channelsClient) throw new Error('channels client unavailable');
     const txHash = await this.channelsClient.withdraw(operatorSigner, channelId);
-    this.store.updateChannelStatus(channelId, CHANNEL_STATUS.TIMEOUT);
+    // Checked after the wait: another channel may have replaced this one meanwhile, and the
+    // payment state kept per seller, such as a pending reserve, belongs to the live one.
+    const { bpm } = this.negotiator;
+    if (bpm.getActiveSession(peerId)?.sessionId === channelId) {
+      bpm.retireSession(peerId, CHANNEL_STATUS.TIMEOUT);
+    } else {
+      this.store.updateChannelStatus(channelId, CHANNEL_STATUS.TIMEOUT);
+    }
     await this.store.flush?.();
     return txHash;
   }

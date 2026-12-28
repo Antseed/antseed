@@ -6,6 +6,7 @@ import {
   renderCanonicalRequestToAnthropicMessagesBody,
   renderCanonicalRequestToOpenAIChatBody,
   renderCanonicalRequestToOpenAIResponsesBody,
+  withoutToolResultImages,
   type CanonicalLlmRequest,
 } from './canonical.js';
 import {
@@ -48,6 +49,17 @@ export interface ServiceApiRequestTransformOptions {
    * retry without them.
    */
   chatCacheControl?: boolean;
+  /**
+   * Whether the target is known to take structured output. Unless `true`, the client's JSON output format and
+   * `strict` on its tools are left out: a model without structured outputs refuses both.
+   */
+  structuredOutput?: boolean;
+  /**
+   * Off by default: a translated request keeps only the text of tool results. Set it for an `openai-responses` or
+   * `anthropic-messages` target known to take images: one it rejects would fail this request and every later one
+   * that repeats the history. Chat Completions tool messages take text only, so there it changes nothing.
+   */
+  toolResultImages?: boolean;
 }
 
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
@@ -120,10 +132,17 @@ export function transformRequest(
 
   const render = REQUEST_RENDERERS[options.to];
   if (!render) return null;
+  if (options.structuredOutput !== true) {
+    delete normalized.responseFormat;
+    for (const tool of normalized.tools ?? []) delete tool.strict;
+  }
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
-  const transformedBody = render(requestForRender, options);
+  const transformedBody = render(
+    options.toolResultImages === true ? requestForRender : withoutToolResultImages(requestForRender),
+    options,
+  );
   const transformedHeaders = headersForTargetProtocol(request.headers, options.to);
   if (options.to === 'openai-responses') {
     transformedBody.stream = true;

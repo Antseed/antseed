@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import type { AuditCheckId } from './audit-checks.js'
 import type { ModelAuditSummaryV1, VerifierRunManifestV1 } from './audit-artifacts.js'
+import { settleAuditVerdict } from './close-call.js'
 import {
   AUDITOR_FAILURE_ATTEMPTS,
   CONFIRMATION_ATTEMPTS,
@@ -23,6 +24,7 @@ import {
   CONFIRMATION_RECHECK_SPACING_SECONDS,
   reportCellKey,
   reportKey,
+  sharedConfirmationCell,
   splitEpochRuns,
   type EpochCell,
   type RetryGiveUpV1,
@@ -465,6 +467,14 @@ test('a confirmation whose close-call extension failed is retried; a decided or 
   const tie = cell(result('a', 'UNDETERMINED', { confirmsDiff: true, extension: extension() }))
   assert.equal(tie.action, 'done')
   assert.equal(heldForConfirmationRecheck(tie), false)
+  // One for both contracts: only the billing test open is final, the questions open are asked again.
+  const both = { confirmsDiff: true, confirming: ['kbf', 'billing'] as AuditCheckId[], confirmingReportedAt: 1 }
+  const pooledDiff = extension({ pooled: { ...extension().pooled, verdict: 'DIFF' } })
+  const billing = (outcome: 'flag' | 'no-result') => ({ billing: { outcome } }) as unknown as Partial<ModelVerificationTargetResult>
+  const billingOpen = cell(settleAuditVerdict(result('a', 'UNDETERMINED', { ...both, ...billing('no-result'), extension: pooledDiff })))
+  assert.deepEqual([billingOpen.state, billingOpen.action, heldForConfirmationRecheck(billingOpen)], ['undetermined', 'done', false])
+  const questionsOpen = cell(settleAuditVerdict(result('a', 'UNDETERMINED', { ...both, ...billing('flag'), questionsOutcomeReason: sellerDown, extension: extension() })))
+  assert.deepEqual([questionsOpen.state, questionsOpen.action, heldForConfirmationRecheck(questionsOpen)], ['undetermined', 'retry', true])
   // Not a confirmation: no waiting DIFF depends on it, so a failed extension is not audited again.
   assert.equal(cell(result('a', 'UNDETERMINED', { outcomeReason: sellerDown, extension: extension() })).action, 'done')
 })
@@ -505,6 +515,26 @@ test('the submission leaves out a held confirmation UNDETERMINED and says why', 
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('a confirmation made for two contracts still answers the one report left once the other is settled', () => {
+  const confirmed = (auditId: string, confirming: AuditCheckId[], reportedAt: number) => result('a', 'SAME', {
+    auditId, confirmsDiff: true, confirming, confirmingReportedAt: reportedAt,
+  } as Partial<ModelVerificationTargetResult>)
+  const cellsOf = (entry: ModelVerificationTargetResult) => ({
+    reportCells: splitEpochRuns(EPOCH, [run('r1', '2026-10-28T20:00:00.000Z', [{ model: 'm', results: [entry] }])]).reports,
+  })
+  const service = confirmed('x', ['kbf'], 1).service
+  const answered = (entry: ModelVerificationTargetResult, firstChecks: AuditCheckId[], firstReportedAt: number) => (
+    sharedConfirmationCell(cellsOf(entry), 'm', 'a', { service, firstChecks, firstReportedAt })?.result?.auditId
+  )
+  const both = confirmed('both', ['kbf', 'tokens'], 200)
+  assert.equal(answered(both, ['tokens'], 200), 'both')
+  assert.equal(answered(both, ['kbf'], 100), 'both', 'the KBF V2 report was the earlier one')
+  assert.equal(answered(both, ['kbf'], 201), undefined, 'a newer report is another one')
+  assert.equal(answered(both, ['billing'], 200), undefined, 'and so is one of other checks')
+  // Two checks of one contract are one report: it never answers one of them alone.
+  assert.equal(answered(confirmed('flips', ['kbf', 'flips'], 200), ['kbf'], 200), undefined)
 })
 
 test('the submission offers each report\'s own decided result after the seller\'s latest, so the one for the report waiting now can be sent', async () => {

@@ -40,6 +40,7 @@ import {
   computeCostUsdc,
   computeUsageCostUsdc,
   type ServicePricing,
+  type UsageCounts,
 } from './pricing.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { BillingRequestFacts } from './unit-billing.js';
@@ -219,6 +220,12 @@ export interface DeliveredResponse {
   cutOff?: boolean;
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
   costCounted?: boolean;
+  /**
+   * The seller sent a zero-cost frame for it (its stream opened with a 200 and failed later, say).
+   * The buyer does not pay it on its own signing. A later claim that names it still counts, and a
+   * new delivery under the same request ID replaces the record.
+   */
+  sellerBilledNothing?: boolean;
   /** A received response's service and usage, attributed to it if the buyer's signing before a close pays it. */
   service?: string;
   usage?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint; unitUsage?: UnitBillingUsage };
@@ -657,6 +664,29 @@ export class BuyerPaymentManager {
     return billing?.requestFacts?.kind === 'video' ? 1 : this._costTolerance;
   }
 
+  /** The most a cost may come to, rounded up, at this request's cost tolerance. */
+  private _costCeilingWithTolerance(amount: bigint, billing: BuyerRequestBillingEntry | undefined | null): bigint {
+    return BigInt(Math.ceil(Number(amount) * this._costToleranceFor(billing)));
+  }
+
+  /**
+   * Whether a seller's reported token counts are paid for: priced at the
+   * service's own price, they cost no more than the seller charged, within
+   * the cost tolerance. The buyer signs the counts into the metadata the stats
+   * contract records, so counts the charge does not cover are left out of it.
+   * With no price yet (a buyer restored before its session pricing), they stay.
+   */
+  private _reportedTokensPaidFor(
+    usage: UsageCounts,
+    charged: bigint,
+    pricing: ServicePricing | null | undefined,
+    billing: BuyerRequestBillingEntry | undefined,
+  ): boolean {
+    if (!pricing) return true;
+    const tokenCost = computeUsageCostUsdc(usage, pricing);
+    return tokenCost <= this._costCeilingWithTolerance(charged, billing);
+  }
+
   private get _disableMetadataV2Services(): boolean {
     return this._config.disableMetadataV2Services === true;
   }
@@ -899,13 +929,14 @@ export class BuyerPaymentManager {
 
   /**
    * Whether an open ledger record may be paid through another request's
-   * signing (post-response or catch-up). A worker request is paid only once
-   * its answer verified, so one still pending, failed, sent free or evicted
-   * unpaid (forgotten) is not: its cost would reach the pool without the
-   * worker's authenticated usage or attribution.
+   * signing (post-response or catch-up). One the seller billed nothing for is
+   * not. A worker request is paid only once its answer verified, so one still
+   * pending, failed, sent free or evicted unpaid (forgotten) is not: its cost
+   * would reach the pool without the worker's authenticated usage or
+   * attribution.
    */
   private _ledgerRecordPayable(sellerPeerId: string, requestId: string, record: DeliveredResponse): boolean {
-    if (record.cutOff) return false;
+    if (record.cutOff || record.sellerBilledNothing) return false;
     if (this._workerDeliveries.isForgotten(sellerPeerId, requestId)) return false;
     const delivery = this._workerDeliveries.get(sellerPeerId, requestId);
     if (!delivery) return true;
@@ -1183,11 +1214,12 @@ export class BuyerPaymentManager {
    * amount owed. Signing costs nothing extra: the cumulative is unchanged, so
    * this authorizes no more than the seller could already claim. Pass
    * `includeAuth: false` to send a bare request and let the seller close using
-   * whatever auth it already holds.
+   * whatever auth it already holds. With `channelId`, fails without signing
+   * when another channel is live once it is this call's turn.
    */
   buildCloseChannelRequest(
     sellerPeerId: string,
-    options: { includeAuth?: boolean; maxCumulative?: bigint } = {},
+    options: { includeAuth?: boolean; maxCumulative?: bigint; channelId?: string } = {},
   ): Promise<CloseChannelRequestPayload> {
     // Under the seller lock, like every other signing step: a worker credit committed while the
     // close is signed (at the same amount, at the reserve ceiling) would otherwise be overwritten
@@ -1197,11 +1229,17 @@ export class BuyerPaymentManager {
 
   private async _buildCloseChannelRequest(
     sellerPeerId: string,
-    { includeAuth = true, maxCumulative }: { includeAuth?: boolean; maxCumulative?: bigint },
+    { includeAuth = true, maxCumulative, channelId }: { includeAuth?: boolean; maxCumulative?: bigint; channelId?: string },
   ): Promise<CloseChannelRequestPayload> {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
       throw buyerFault(`[BuyerPayment] No active session for seller ${sellerPeerId.slice(0, 12)}...`, 'buyer-session-state');
+    }
+    if (channelId && session.sessionId !== channelId) {
+      throw buyerFault(
+        `[BuyerPayment] Channel ${channelId.slice(0, 18)}... with seller ${sellerPeerId.slice(0, 12)}... was replaced before it could be closed`,
+        'buyer-session-state',
+      );
     }
 
     const signedCumulative = this._cumulativeAmount.get(sellerPeerId) ?? BigInt(session.authMax);
@@ -2201,6 +2239,23 @@ export class BuyerPaymentManager {
       debugLog(
         `[BuyerPayment] Using reported tokens: in=${estimatedInputTokens} cached=${cachedInputTokens} out=${estimatedOutputTokens} cost=${buyerEstimatedRequestCost}`,
       );
+      // Counts the seller's own charge does not cover are not signed. A worker's
+      // counts are authenticated and checked against its charge already.
+      if (
+        !workerUsage
+        && responseStats.sellerClaimedCost != null
+        && !this._reportedTokensPaidFor(
+          { inputTokens: estimatedInputTokens, cachedInputTokens, outputTokens: estimatedOutputTokens },
+          responseStats.sellerClaimedCost,
+          pricing,
+          requestBilling,
+        )
+      ) {
+        debugWarn(`[BuyerPayment] Reported tokens cost more than the seller's charge ${responseStats.sellerClaimedCost} — not counted`);
+        estimatedInputTokens = 0n;
+        estimatedOutputTokens = 0n;
+        estimatedCachedInputTokens = 0n;
+      }
     } else {
       // Fall back to byte-based estimation
       byteEstimatedTokens = true;
@@ -2240,7 +2295,7 @@ export class BuyerPaymentManager {
     let acceptedCost: bigint;
     if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
       if (buyerEstimatedRequestCost > 0n) {
-        const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimatedRequestCost) * this._costToleranceFor(requestBilling)));
+        const maxAcceptable = this._costCeilingWithTolerance(buyerEstimatedRequestCost, requestBilling);
         if (responseStats.sellerClaimedCost > maxAcceptable) {
           debugWarn(
             `[BuyerPayment] Seller claimed ${responseStats.sellerClaimedCost} exceeds ${this._costTolerance}x buyer estimate ${buyerEstimatedRequestCost} — capping at ${maxAcceptable}`,
@@ -2511,7 +2566,12 @@ export class BuyerPaymentManager {
       // the attempt off with nothing it can price, or the frame is for an
       // earlier attempt (a retry keeps the request ID). Nothing counts as
       // verified and the record stays: the frame is answered as a prompt,
-      // signed only while it fits the overdraft window.
+      // signed only while it fits the overdraft window. A response the seller
+      // bills nothing for (its stream failed after a 200) is not paid by the
+      // buyer's own signing either; if the frame was an earlier attempt's, the
+      // retry's own cost frame or a prompt still pays it. A verified worker
+      // answer is not marked: its worker is owed whatever the pool says.
+      if (!hasPositiveCost(payload.lastRequestCost) && !workerDelivery) record.sellerBilledNothing = true;
       payload = { ...payload, lastRequestCost: undefined, billingUsage: undefined };
       record = undefined;
     } else if (record?.costUsdc === 0n) {
@@ -2611,7 +2671,7 @@ export class BuyerPaymentManager {
         if (sellerTotalCost > 0n && buyerEstimate <= 0n) {
           throw new Error("Positive NeedAuth total cost recomputed to zero");
         }
-        const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * this._costToleranceFor(requestBilling)));
+        const maxAcceptable = this._costCeilingWithTolerance(buyerEstimate, requestBilling);
         if (sellerTotalCost > maxAcceptable) {
           throw new Error(`Seller total cost ${sellerTotalCost} exceeds buyer estimate ${buyerEstimate}`);
         }
@@ -2683,7 +2743,7 @@ export class BuyerPaymentManager {
     // different usage report), so the frame is not refused: the rest is signed
     // only while it fits the overdraft window, like any prompt.
     const verifiableCost = record
-      ? BigInt(Math.ceil(Number(record.costUsdc) * this._costToleranceFor(requestBilling)))
+      ? this._costCeilingWithTolerance(record.costUsdc, requestBilling)
       : 0n;
     if (verifiedCostDelta > verifiableCost) {
       debugWarn(
@@ -2715,6 +2775,25 @@ export class BuyerPaymentManager {
     // the signature of a close at, an amount already settled.
     // Counted, attributed and credited as soon as an authorization is committed, before it is
     // sent: a send that fails leaves nothing to count again when the seller asks once more.
+    // The reported counts are signed only when the cost accepted for them, after
+    // any cap at the buyer's own record, covers them, priced as signed: total
+    // input with its cached share, and output.
+    const countsPaidFor = this._reportedTokensPaidFor(
+      { inputTokens: reportedInputTokens, cachedInputTokens: reportedCachedInputTokens, outputTokens: reportedOutputTokens },
+      acceptedServiceCost,
+      requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService),
+      requestBilling,
+    );
+    if (!countsPaidFor) {
+      debugWarn(`[BuyerPayment] NeedAuth: reported tokens in=${reportedInputTokens} out=${reportedOutputTokens} cost more than the accepted charge ${acceptedServiceCost} — not counted`);
+    }
+    // And never more than the buyer itself counted for the response it received.
+    const observed = record?.usage;
+    const atMostObserved = (reported: bigint, seen: bigint | undefined): bigint => (seen !== undefined && seen < reported ? seen : reported);
+    const paidInputTokens = countsPaidFor ? atMostObserved(reportedInputTokens, observed?.inputTokens) : 0n;
+    const paidCachedInputTokens = countsPaidFor ? atMostObserved(reportedCachedInputTokens, observed?.cachedInputTokens) : 0n;
+    const paidOutputTokens = countsPaidFor ? atMostObserved(reportedOutputTokens, observed?.outputTokens) : 0n;
+
     const recordCommittedNeedAuth = (
       credit: { metadata: SpendingAuthMetadata; due: WorkerCreditDue },
       countedCosts: Iterable<readonly [string, bigint]>,
@@ -2728,9 +2807,9 @@ export class BuyerPaymentManager {
       if (!record) return;
       const counted = [[payload.requestId!, verifiedCostDelta] as const];
       const usage = record.usage ?? {
-        inputTokens: reportedInputTokens,
-        cachedInputTokens: reportedCachedInputTokens,
-        outputTokens: reportedOutputTokens,
+        inputTokens: paidInputTokens,
+        cachedInputTokens: paidCachedInputTokens,
+        outputTokens: paidOutputTokens,
         ...(payload.billingUsage ? { unitUsage: unitUsageFromReport(payload.billingUsage) } : {}),
       };
       const usageMeta = this._advanceByResponse(this._metadata.get(sellerPeerId), record.service ?? buyerService, usage, verifiedCostDelta);
@@ -2749,7 +2828,9 @@ export class BuyerPaymentManager {
           );
           if (!this._isLive(session!)) return;
         }
-        ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true });
+        // The seller bills it after all, so a zero-cost frame that came first no
+        // longer keeps its usage out of what the close signs.
+        ledger!.set(payload.requestId!, { ...record, costUsdc: 0n, costCounted: true, sellerBilledNothing: false });
         this._verifiedCost.set(sellerPeerId, nextVerifiedCost);
         this._commitWorkerCredit(sellerPeerId, credit.due, counted);
         return;
@@ -2835,8 +2916,8 @@ export class BuyerPaymentManager {
       ? (acceptedServiceCost < signedDelta ? acceptedServiceCost : signedDelta)
       : 0n;
     // Attribution only — never cost; mirrors signPerRequestAuth.
-    let attributedInputTokens = reportedInputTokens;
-    let attributedOutputTokens = reportedOutputTokens;
+    let attributedInputTokens = paidInputTokens;
+    let attributedOutputTokens = paidOutputTokens;
     if (acceptedOutputImages > 0n) {
       attributedOutputTokens += acceptedOutputImages * OUTPUT_IMAGE_TOKEN_EQUIVALENT;
       if (attributedInputTokens <= 0n) {
@@ -2849,7 +2930,7 @@ export class BuyerPaymentManager {
       normalizeRequestUsageDelta({
         amount: serviceAmountDelta,
         inputTokens: attributedInputTokens,
-        cachedInputTokens: reportedCachedInputTokens,
+        cachedInputTokens: paidCachedInputTokens,
         outputTokens: attributedOutputTokens,
         requests: 1n,
         outputImages: acceptedOutputImages,
@@ -2879,7 +2960,7 @@ export class BuyerPaymentManager {
       requestId: payload.requestId ?? null,
       amountUsdc: signedDelta.toString(),
       inputTokens: (deliveredResponse ? attributedInputTokens : 0n).toString(),
-      cachedInputTokens: (deliveredResponse ? reportedCachedInputTokens : 0n).toString(),
+      cachedInputTokens: (deliveredResponse ? paidCachedInputTokens : 0n).toString(),
       outputTokens: (deliveredResponse ? attributedOutputTokens : 0n).toString(),
       outputImages: (deliveredResponse ? acceptedOutputImages : 0n).toString(),
     });
@@ -3694,12 +3775,16 @@ export class BuyerPaymentManager {
     return this._responseTokenTotals.get(sellerPeerId) ?? null;
   }
 
-  /** Get the session pricing for a seller+service. Resolves service-specific pricing first, then defaults. */
+  /**
+   * Get the session pricing for a seller+service. Resolves service-specific pricing first, then defaults. The seller
+   * trims a request's model name, so it is trimmed here too: a padded name must not be priced at the defaults.
+   */
   getSessionPricing(sellerPeerId: string, service?: string): ServicePricing | null {
     const map = this._sessionPricing.get(sellerPeerId);
     if (!map) return null;
-    if (service) {
-      const servicePricing = map.services[service];
+    const name = service?.trim();
+    if (name) {
+      const servicePricing = map.services[name];
       if (servicePricing) return servicePricing;
     }
     return map.defaults;

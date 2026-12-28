@@ -10,7 +10,7 @@ test('watch runs then submits every tick, keeps going after a failed step, and s
   const controller = new AbortController()
   const steps: string[] = []
   const sleeps: number[] = []
-  const codes: Record<WatchStep, number[]> = { run: [1, 0, 0], submit: [0, 1, 0], tee: [] }
+  const codes: Record<WatchStep, number[]> = { 'epoch record': [], run: [1, 0, 0], submit: [0, 1, 0], tee: [] }
   const logs: string[] = []
   const { ticks } = await runWatchLoop({
     intervalMs: 600_000,
@@ -64,7 +64,7 @@ test('watch --once reports a failed submit, so the command exits non-zero', asyn
 
 test('a continuous watch reports only the last tick\'s failures', async () => {
   const controller = new AbortController()
-  const codes: Record<WatchStep, number[]> = { run: [0, 0], submit: [1, 0], tee: [] }
+  const codes: Record<WatchStep, number[]> = { 'epoch record': [], run: [0, 0], submit: [1, 0], tee: [] }
   const { ticks, failed } = await runWatchLoop({
     intervalMs: 60_000,
     once: false,
@@ -117,6 +117,14 @@ test('each step forwards the global options and only its own flags', () => {
   assert.deepEqual(watchStepArgs('submit', GLOBALS, { interval: '10' }), [
     '--data-dir', '/data', '--config', '/cfg/config.json', 'verifier', 'submit', '--yes',
   ])
+  assert.deepEqual(watchStepArgs('epoch record', GLOBALS, options), [
+    '--data-dir', '/data', '--config', '/cfg/config.json', 'verifier', 'epoch', 'record', '--keystore', '~/ks', '--rpc-url', 'http://rpc',
+  ])
+})
+
+test('with the epoch boundaries configured, a tick that submits records the boundary first, and one that signs nothing never does', () => {
+  assert.deepEqual(watchSteps({}, { boundaries: true }), ['epoch record', 'run', 'submit'])
+  assert.deepEqual(watchSteps({ submit: false }, { boundaries: true }), ['run'])
 })
 
 test('watch unlocks the keystore at start: a wrong password or another auditor stops it at once', async () => {
@@ -250,8 +258,9 @@ test('watch --no-submit refuses --keystore without --auditor instead of unlockin
 })
 
 test('a submitting watch ends each tick with the TEE attestations only when their module is configured', () => {
-  assert.deepEqual(watchSteps({}, true), ['run', 'submit', 'tee'])
-  assert.deepEqual(watchSteps({ submit: false }, true), ['run'], 'nothing is signed with --no-submit')
+  assert.deepEqual(watchSteps({}, { tee: true }), ['run', 'submit', 'tee'])
+  assert.deepEqual(watchSteps({}, { boundaries: true, tee: true }), ['epoch record', 'run', 'submit', 'tee'])
+  assert.deepEqual(watchSteps({ submit: false }, { tee: true }), ['run'], 'nothing is signed with --no-submit')
   const address = (digit: string) => `0x${digit.repeat(40)}`
   const core = {
     auditorRegistryAddress: address('1'), verificationRegistryAddress: address('2'), verificationRewardsAddress: address('3'), kbfAuditsV2Address: address('4'),
@@ -268,7 +277,7 @@ test('a TEE module without its core is reported, and watch goes on without eithe
   const warn = t.mock.method(console, 'warn', () => undefined)
   const config = { payments: { crypto: { chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', teeAttestationAuditsAddress: `0x${'5'.repeat(40)}` } } }
   assert.deepEqual(configuredWatchSteps({}, config as unknown as AntseedConfig), ['run', 'submit'])
-  assert.match(String(warn.mock.calls[0]?.arguments[0]), /verifier tee is off: .*partly configured; missing auditorRegistryAddress/)
+  assert.match(String(warn.mock.calls[0]?.arguments[0]), /verifier tee are off: .*partly configured; missing auditorRegistryAddress/)
 })
 
 test('the TEE step is `tee attest --all` with the signing options and nothing else', () => {

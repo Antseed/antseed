@@ -10,7 +10,7 @@ import {
   type NodePaymentsConfig,
 } from '@antseed/node';
 
-/** The V2 verification fields of `payments.crypto`: the four addresses, the optional modules and their deployment block. */
+/** The V2 verification fields of `payments.crypto`: the four core addresses, the optional modules and their deployment block. */
 export type VerificationV2Overrides = VerificationV2ConfigFields;
 
 /**
@@ -52,7 +52,7 @@ export interface ChainCryptoOverrides extends VerificationV2Overrides {
 }
 
 /**
- * The V2 verification fields set in the config. The four addresses are one deployment: any of them replaces the built-in
+ * The V2 verification fields set in the config. The four core addresses are one deployment: any of them replaces the built-in
  * set, optional modules included. A module address alone is added to the built-in deployment.
  */
 export function verificationV2Overrides(crypto: VerificationV2Overrides | undefined): VerificationV2Overrides {
@@ -66,7 +66,7 @@ export function verificationV2Overrides(crypto: VerificationV2Overrides | undefi
 }
 
 /**
- * The chain's V2 verification deployment, with all four addresses validated and checksummed; null,
+ * The chain's V2 verification deployment, with every address that is set validated and checksummed; null,
  * after a `warn`, when only some addresses are set or any address is malformed.
  */
 export function usableVerificationV2(
@@ -82,9 +82,11 @@ export function usableVerificationV2(
   }
   if (!raw) return null;
   const validated: Partial<VerificationV2Addresses> = {};
-  for (const key of VERIFICATION_V2_ADDRESS_KEYS) {
+  for (const key of [...VERIFICATION_V2_ADDRESS_KEYS, ...VERIFICATION_V2_MODULE_KEYS]) {
+    const address = raw[key];
+    if (address === undefined) continue; // An optional module; the four core ones are set here.
     try {
-      validated[key] = getAddress(raw[key]);
+      validated[key] = getAddress(address);
     } catch {
       warn(`V2 verification signals are off: invalid ${key}Address`);
       return null;

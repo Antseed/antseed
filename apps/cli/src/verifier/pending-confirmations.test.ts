@@ -24,9 +24,13 @@ import {
   pendingConfirmations,
   verdictTallies,
   waitingReportBlocks,
+  auditableConfirmation,
+  firstLookAnswersConfirmation,
+  mergeConfirmationTargets,
+  type ConfirmationTarget,
   type ReportEvent,
 } from './pending-confirmations.js'
-import { localConfirmationDecision } from './audit-checks.js'
+import { localConfirmationDecision, type AuditCheckId } from './audit-checks.js'
 
 const A = getAddress('0x00000000000000000000000000000000000000a1')
 const B = getAddress('0x00000000000000000000000000000000000000b2')
@@ -741,4 +745,40 @@ test('an operator with two keys gets one confirmation turn per cycle, rotating t
   const turn1 = pendingFor(secondKey, soleEvents, { auditors: [A, B, C], payoutByAuditor: SHARED, now: LATE })[0]!
   assert.deepEqual([turn0.confirmer, turn0.mine], [firstKey, true])
   assert.deepEqual([turn1.confirmer, turn1.mine], [secondKey, true])
+})
+
+test('a seller both contracts wait for is confirmed once for both; on two services the second follows the first', () => {
+  const target = (service: string, checks: AuditCheckId[], firstReportedAt: number, ownReportedAt: number | null = null): ConfirmationTarget => ({
+    agentId: 5n, service, waiting: [{ verdict: 'DIFF', reports: 1, required: 2 }], ownReportedAt, firstChecks: checks, firstReportedAt,
+  })
+  const of = (entry: ConfirmationTarget) => new Map([['model-a', new Map([['5', entry]])]])
+  const merged = (kbf: ConfirmationTarget, billing: ConfirmationTarget) => mergeConfirmationTargets([of(kbf), of(billing)]).get('model-a')!.get('5')!
+
+  const both = merged(target('model-a', ['kbf'], 1_000), target('Model-A', ['tokens', 'billing'], 2_000, 1_500))
+  assert.deepEqual([...both.firstChecks!].sort(), ['billing', 'kbf', 'tokens'], 'every check either report names is repeated')
+  assert.deepEqual([both.firstReportedAt, both.ownReportedAt, both.waiting.length, both.next], [2_000, 1_500, 2, undefined], 'fresh for the later report')
+
+  const [model, billing] = [target('model-a', ['kbf'], 1_000), target('model-a-fast', ['tokens'], 2_000)]
+  assert.deepEqual(merged(model, billing), { ...model, next: billing })
+  // The second goes first when only its service can be audited now, and the first waits behind it.
+  const pair = merged(model, billing)
+  const with_ = (...services: string[]) => auditableConfirmation(pair, (service) => services.includes(service))
+  assert.deepEqual(with_('model-a-fast'), { ...billing, next: model })
+  assert.deepEqual([with_('model-a', 'model-a-fast'), with_('model-a'), with_()], [pair, pair, pair])
+  assert.deepEqual(auditableConfirmation(model, () => false), model)
+
+  // A seller only one contract waits for stays as it is.
+  assert.deepEqual(mergeConfirmationTargets([new Map(), of(billing)]).get('model-a')!.get('5'), billing)
+})
+
+test('a finished first look answers a waiting SAME, so its seller is not paid for again before it is submitted', () => {
+  const target = { service: 'Model-A', ownReportedAt: null }
+  const done = { action: 'done', result: { service: 'model-a' } }
+  assert.equal(firstLookAnswersConfirmation(target, done, undefined), true)
+  assert.equal(firstLookAnswersConfirmation(target, { action: 'done', result: null }, undefined), true, 'its attempts are used up')
+  assert.equal(firstLookAnswersConfirmation(target, undefined, undefined), false, 'not audited yet')
+  assert.equal(firstLookAnswersConfirmation(target, { ...done, action: 'retry' }, undefined), false)
+  assert.equal(firstLookAnswersConfirmation(target, { ...done, result: { service: 'model-b' } }, undefined), false, 'another service')
+  assert.equal(firstLookAnswersConfirmation({ ...target, ownReportedAt: 100 }, done, 90), false, 'already reported, in an earlier round')
+  assert.equal(firstLookAnswersConfirmation({ ...target, ownReportedAt: 100 }, done, 110), true)
 })

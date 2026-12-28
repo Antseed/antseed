@@ -46,7 +46,7 @@ Serve the buyer API to many users with API keys, spend limits, routing policies 
 
 | Command | Purpose | Key flags |
 |---|---|---|
-| `antseed gateway start` | Run the gateway and its console locally; also starts a buyer | `--port` (8379), `--host` (127.0.0.1), `--public-url <url>`, `--no-buyer`, `--buyer-port`, `--no-console`, `--x402-facilitator <url\|cdp\|payai>`, `--topup-min-usd` (2), `--topup-max-usd` (500) |
+| `antseed gateway start` | Run the gateway and its console locally; also starts a buyer | `--port` (8379), `--host` (127.0.0.1), `--public-url <url>`, `--no-buyer`, `--buyer-port`, `--no-console`, `--x402-facilitator <network\|cdp\|payai\|url\|off>` (network), `--topup-min-usd` (2), `--topup-max-usd` (500) |
 | `antseed gateway service install` | Run `gateway start` as a background service that starts at login and restarts if it exits: a launchd agent on macOS, a systemd user service on Linux; no root. Run it again to update the service | `--port` (8379), `--wait <seconds>` (120; 0 to not wait) |
 | `antseed gateway service status` | Whether the service is installed, running and answering; exits 1 when it isn't answering | `--port` (8379) |
 | `antseed gateway service uninstall` | Stop the service and remove it; keys, wallets and settings stay | |
@@ -371,7 +371,7 @@ Browse sellers and run network infrastructure. Guides: [Routing and catalog](/do
 
 ## Verifier
 
-Run KBF audits of sellers' model claims (one of the first of many [verification methods](/docs/model-verification#one-method-among-many)), submit results on-chain and claim auditor rewards. Guides: [Become a verifier](/docs/verify), [How audits run](/docs/verify/audits).
+Audit sellers' model claims (KBF) and billing, two of the first of many [verification methods](/docs/model-verification#one-method-among-many), submit results on-chain and claim auditor rewards. Guides: [Become a verifier](/docs/verify), [How audits run](/docs/verify/audits).
 
 <CommandTable>
 
@@ -384,12 +384,14 @@ Run KBF audits of sellers' model claims (one of the first of many [verification 
 | `antseed verifier status` | Progress of the latest run | `--json` |
 | `antseed verifier logs` | List this auditor's automatic daily logs (kept 14 days), or pack them, with secrets removed, into one `.log.gz` file to share | `--bundle`, `--days <n>` (7, newest daily logs to bundle), `--out <path>` |
 | `antseed verifier overview` | Write the seller × model overview page of an epoch from all its runs, with the reason for every inconclusive or skipped result | `--epoch <n>`, `--run <ids...>` |
-| `antseed verifier submit` | Publish evidence and submit one audit per model for the whole current epoch (approved auditors); only results not already on-chain are sent, and a model with nothing new is skipped | `--run-id <id>` (one run only), `--dry-run`, `--auditor <address>` (with `--dry-run`), `--no-publish-ipfs`, `--keystore <path>`, `--yes`, `--rpc-url`, `--skip-version-check` |
-| `antseed verifier rewards` | Credits and pending ANTS per epoch; claim claimable epochs to your payout address | `--epochs <list>`, `--claim`, `--yes`, `--auditor <address>`, `--recipient <address>`, `--keystore <path>`, `--rpc-url` |
+| `antseed verifier submit` | Publish evidence and submit each model's results for the whole current epoch (approved auditors): the model verdicts to the model audits and the billing results to the billing audits; only results not already on-chain are sent, and a model with nothing new is skipped | `--run-id <id>` (one run only), `--dry-run`, `--auditor <address>` (with `--dry-run`), `--no-publish-ipfs`, `--keystore <path>`, `--yes`, `--rpc-url`, `--skip-version-check` |
+| `antseed verifier rewards` | Credits and pending ANTS per epoch, from model and billing audits alike; claim claimable epochs to your payout address | `--epochs <list>`, `--claim`, `--yes`, `--auditor <address>`, `--recipient <address>`, `--keystore <path>`, `--rpc-url` |
+| `antseed verifier epoch record` | Record an epoch's first block on the epoch boundaries contract, when it is your turn | `--epoch <n>`, `--force`, `--keystore <path>`, `--rpc-url` |
+| `antseed verifier epoch show` | Show an epoch's start time and its recorded first block | `--epoch <n>`, `--rpc-url` |
 | `antseed verifier tee attest` | Check the TEE of one seller, or of every discovered seller that advertises one, through your running buyer, and report the level it proves. `--all` skips sellers without an on-chain agent and those you already attested in the current round. A check that could not judge the seller reports nothing | `--peer <peerId>` or `--all`, `--agent <id>` (with `--peer`: refuse any other agent, except one the seller moved to another wallet with a live attestation, which the check can then only revoke), `--keystore <path>`, `--rpc-url` |
 | `antseed verifier tee submit` | Report an agent's TEE level from a verification result file, which must name the `agentId`, `owner`, `epoch` and `round` it was checked for | `--agent <id>`, `--result <file>`, `--keystore <path>`, `--rpc-url` |
 | `antseed verifier tee status` | The TEE attestation settings and, per agent, its attestation and what you reported; signs nothing | `--agent <ids>`, `--auditor <address>`, `--rpc-url` |
-| `antseed verifier v2-status` | Your auditor roles, payout address, the epoch and the contracts' settings, including how the TEE attestation contract is set (`not configured` without one) | `--auditor <address>`, `--rpc-url` |
+| `antseed verifier v2-status` | Your auditor roles, payout address, the epoch, the contracts' settings, each billing check (disabled, observe-only or its penalty) and how the TEE attestation contract is set (`not configured` without one) | `--auditor <address>`, `--rpc-url` |
 | `antseed verifier profile` | Show or set your public auditor profile | `--name <name>`, `--icon <uri>`, `--url <uri>`, `--auditor <address>`, `--json`, `--rpc-url` |
 | `antseed verifier check <model>` | Re-run the latest published audit against any endpoint. Exit code 0 `SAME`, 2 `DIFF`, 3 `UNDETERMINED` | `--base-url <url>`, `--target-model <id>`, `--protocol openai\|anthropic`, `--api-key-env` (`VERIFY_API_KEY`), `--audit <ipfs://cid>`, `--ipfs-gateway`, `--rpc-url`, `--from-block <number>`, `--out <file>`, `--json` |
 

@@ -51,6 +51,7 @@ unchanged.
 |------|--------------|------------------|---------|
 | 0xA0 | SweepRequest | Buyer -> Relay-capable peers | Broadcast a signed sweep for relayers to submit |
 | 0xA1 | SweepReceipt | Relayer -> Buyer | Optional progress report, correlated by the 3009 nonce |
+| 0xA2 | TransferRequest | Buyer -> Transfer-relaying peers | A third party's signed USDC transfer into the buyer's wallet (see Relayed transfers) |
 
 Payloads are UTF-8 JSON (like the payment protocol), capped at **8 KiB**.
 uint256 values are decimal strings; addresses, bytes32 values, and signatures
@@ -123,6 +124,57 @@ On `SweepRequest`, in order:
 Losing the submission race (3009 nonce already consumed by another relayer) is
 normal: log and move on. The relayer is enabled by default for sellers and
 disabled with `relayer.enabled: false`.
+
+## Relayed transfers
+
+A relayed transfer lands a third party's payment in the buyer's wallet. The gateway uses it to settle
+x402 top-ups of an API key without a facilitator: the payer signs a standard x402 `exact` payment
+(an EIP-3009 `transferWithAuthorization` to the buyer's wallet), and a seller submits it. The buyer's
+ordinary sweep then moves the USDC into its credits; the sweep's relay fee is the only fee.
+
+### TransferRequest (0xA2)
+
+| Field       | Type   | Description |
+|-------------|--------|-------------|
+| version     | number | 1 |
+| evmChainId  | number | Chain id |
+| token       | string | USDC address |
+| from        | string | The payer |
+| to          | string | The buyer's wallet |
+| value       | string | USDC base units |
+| validAfter  | number | EIP-3009 window start, unix seconds (exclusive) |
+| validBefore | number | EIP-3009 window end, unix seconds (exclusive) |
+| nonce       | string | The payer's EIP-3009 nonce (bytes32 hex) |
+| signature   | string | 65-byte ECDSA, or 1 byte to 2 KiB that a smart account approves (ERC-1271) |
+
+Receipts are SweepReceipts (0xA1) whose `authNonce` is the transfer's `nonce`. The signature fixes
+every field, so whoever submits the transfer, a front-runner included, can only move the payer's
+USDC into the buyer's wallet.
+
+Sellers that relay transfers MUST also announce `payments.relays-transfers.v1`, and buyers MUST send
+a TransferRequest only to peers that announce it. A relayer adds the capability only when its
+capability list has room. A relayer:
+
+1. Drops a request for another chain or token, a nonce it has seen from the same payer, or one past
+   its rate limits, like a sweep.
+2. Rejects a transfer whose window has not opened or closes within 30 seconds.
+3. Simulates the transfer (USDC's `transferWithAuthorization` with a `bytes` signature) and rejects it
+   when USDC would refuse it, or when its gas costs more than one sweep relay fee.
+4. Reports `submitted`, sends it, and reports `confirmed` with `txHash` once it mined.
+
+A relayer is not paid for the transfer itself; it relays it so the buyer's next sweep, whose fee it
+may earn, has something to move.
+
+A receipt is never proof the payment landed, and neither is the payer's consumed nonce alone (a
+cancelled authorization consumes it too). A payment counts as landed only for a transaction in which
+USDC emitted `AuthorizationUsed(payer, nonce)` and, as the very next log, `Transfer(payer, buyer,
+value)`: USDC emits both in one call. It never landed when the nonce is still unused at a block whose
+timestamp is at or past `validBefore`, read at that same block. Until either holds, its outcome is
+open, whatever relayers reported.
+
+So that the ordinary sweep can always take what a relayed transfer brings, a buyer relays a transfer
+only when `value` covers the sweep's `FEE` plus the deposits contract's minimum first deposit, and
+only when it keeps the wallet within its credit limit.
 
 ## Buyer dispatch strategy (sequential offers)
 

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getAddress } from 'ethers';
 import { VERIFICATION_V2_ADDRESS_KEYS, type NodePaymentsConfig } from '@antseed/node';
 import type { AntseedConfig } from '../config/types.js';
 import { buildPaymentsConfig } from './commands/network/chain-config-helper.js';
@@ -41,6 +42,29 @@ test('a command that needs the verification contracts says which addresses to se
   const { auditorRegistryAddress, ...partial } = v2Addresses;
   assert.throws(() => requireVerificationSuite(configWith(partial)), /partly configured; missing auditorRegistryAddress/);
   assert.equal(requireVerificationSuite(configWith(v2Addresses)).addresses.auditorRegistry, auditorRegistryAddress);
+});
+
+test('the epoch boundary and billing modules are optional, and join the suite when configured', () => {
+  const core = requireVerificationSuite(configWith(v2Addresses));
+  assert.equal(core.boundaries, null);
+  assert.equal(core.billing, null);
+
+  // The suite reports checksummed addresses.
+  const epochBoundariesAddress = getAddress(`0x${'a'.repeat(40)}`);
+  const billingAuditsAddress = getAddress(`0x${'b'.repeat(40)}`);
+  const config = configWith({ ...v2Addresses, epochBoundariesAddress, billingAuditsAddress });
+  assert.equal(requireCryptoConfig(config).epochBoundariesAddress, epochBoundariesAddress);
+  assert.equal(requireCryptoConfig(config).billingAuditsAddress, billingAuditsAddress);
+  const suite = requireVerificationSuite(config);
+  assert.equal(suite.addresses.epochBoundaries, epochBoundariesAddress);
+  assert.equal(suite.addresses.billingAudits, billingAuditsAddress);
+  assert.ok(suite.boundaries && suite.billing);
+  assert.equal(
+    buildPaymentsConfig({ ...config.payments!.crypto!, chainId: 'base-local' })?.verificationV2?.billingAudits,
+    billingAuditsAddress,
+  );
+
+  assert.throws(() => requireVerificationSuite(configWith({ billingAuditsAddress })), /partly configured/);
 });
 
 test('the TEE module is optional: only a command that needs it refuses to run without its address', () => {

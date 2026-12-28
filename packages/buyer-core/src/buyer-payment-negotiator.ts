@@ -33,11 +33,12 @@ import {
 import { classifyOnChainChannel, type OnChainChannelState } from './channel-session-state.js';
 import { closedOnChain, reconcileStoredChannels, type ChannelReconcileResult } from './channel-reconcile.js';
 import { peerIdToAddress } from '@antseed/protocol/peer-id';
+import { advertisedPeerDefaultPricing, buildAdvertisedServicePricingMap } from './advertised-pricing.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
-import { usageForBilling } from './estimated-usage.js';
+import { boundedUsage, chatOutputLimit, usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
@@ -135,14 +136,17 @@ export interface SelectedBillingRoute {
   videoOptions?: VideoOptions;
 }
 
+/** Reported usage this many times its bound gets the seller flagged. */
+const FLAG_USAGE_FACTOR = 10;
+
 /** The output limit a chat, messages or responses request sets for itself, or 0. */
 function requestedMaxOutputTokens(body: Uint8Array): number {
   const parsed = tryParseJsonObject(body);
-  for (const field of ['max_completion_tokens', 'max_tokens', 'max_output_tokens']) {
-    const value = parsed?.[field];
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.floor(value);
+  const responsesLimit = parsed?.max_output_tokens;
+  if (typeof responsesLimit === 'number' && Number.isFinite(responsesLimit) && responsesLimit >= 1) {
+    return Math.floor(responsesLimit);
   }
-  return 0;
+  return chatOutputLimit(parsed ?? null);
 }
 
 function parsePaymentRequiredBody(body: Uint8Array): Record<string, unknown> | null {
@@ -170,6 +174,20 @@ function sameOneOffPlan(a: OneOffChannelPlan, b: OneOffChannelPlan): boolean {
   return a.openingReserveAmount === b.openingReserveAmount
     && a.requiredCumulativeAmount === b.requiredCumulativeAmount
     && a.requestCost === b.requestCost;
+}
+
+interface CloseRequestOptions {
+  includeAuth: boolean;
+  timeoutMs: number;
+  maxCumulative: bigint | undefined;
+}
+
+function isConnectionDown(conn: BuyerConnection): boolean {
+  return conn.state === ConnectionState.Closing || conn.state === ConnectionState.Closed || conn.state === ConnectionState.Failed;
+}
+
+function assertUpForClose(peerId: string, conn: BuyerConnection): void {
+  if (isConnectionDown(conn)) throw new Error(`Connection to ${peerId.slice(0, 12)}... ${conn.state} before the channel close request was sent`);
 }
 
 /**
@@ -230,6 +248,13 @@ export class BuyerPaymentNegotiator {
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   }>();
+  /** Per seller peerId: the latest close call, from the call until it settles, for identical calls to share. */
+  private readonly _closesInFlight = new Map<string, {
+    conn: BuyerConnection;
+    channelId: string;
+    options: CloseRequestOptions;
+    result: Promise<CloseChannelResultPayload>;
+  }>();
   /** Payment calls in flight per seller peerId, counted by `_withPaymentWork`. */
   private readonly _paymentWork = new Map<string, number>();
   private _reconciling: Promise<ChannelReconcileResult> | null = null;
@@ -281,8 +306,7 @@ export class BuyerPaymentNegotiator {
     // Payment work still finishing on a connection that has since closed can
     // set the mux up on it again: every frame it sends would go into the dead
     // connection. A live connection to the peer replaces it.
-    const connDead = conn.state === ConnectionState.Closing || conn.state === ConnectionState.Closed || conn.state === ConnectionState.Failed;
-    if (existing && (existing.sendsOver(conn) || connDead)) {
+    if (existing && (existing.sendsOver(conn) || isConnectionDown(conn))) {
       return existing;
     }
 
@@ -685,11 +709,15 @@ export class BuyerPaymentNegotiator {
    * transaction hash. A rejection is a normal outcome (the seller may still be
    * serving requests, or be owed for work the buyer hasn't signed for), so it
    * resolves rather than throws; only "we never got an answer" throws.
+   *
+   * A call identical to one still in flight sends nothing and gets its answer.
+   * Any other call throws until that one settles. A close whose connection
+   * dropped before it was sent no longer counts.
    */
-  requestChannelClose(
+  async requestChannelClose(
     peerId: PeerId,
     conn: BuyerConnection,
-    options: {
+    { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, channelId }: {
       includeAuth?: boolean;
       timeoutMs?: number;
       /** Cap the attached authorization (e.g. at the on-chain deposit). */
@@ -698,18 +726,6 @@ export class BuyerPaymentNegotiator {
       channelId?: string;
     } = {},
   ): Promise<CloseChannelResultPayload> {
-    return this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, options));
-  }
-
-  private async _requestChannelClose(
-    peerId: PeerId,
-    conn: BuyerConnection,
-    { includeAuth = true, timeoutMs = CLOSE_REQUEST_TIMEOUT_MS, maxCumulative, channelId }: Parameters<BuyerPaymentNegotiator['requestChannelClose']>[2] = {},
-  ): Promise<CloseChannelResultPayload> {
-    if (this._pendingCloseRequests.has(peerId)) {
-      throw new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
-    }
-
     const session = this._bpm.getActiveSession(peerId);
     if (!session) {
       throw new Error(`No active payment channel with seller ${peerId.slice(0, 12)}...`);
@@ -721,9 +737,41 @@ export class BuyerPaymentNegotiator {
       );
     }
 
+    // Nothing is awaited up to the claim below, so parallel calls see each other.
+    // A close whose connection dropped is not joined, and cannot send any more.
+    assertUpForClose(peerId, conn);
+    const latest = this._closesInFlight.get(peerId);
+    const running = latest && !isConnectionDown(latest.conn) ? latest : undefined;
+    if (
+      running?.channelId === session.sessionId
+      && running.options.includeAuth === includeAuth
+      && running.options.timeoutMs === timeoutMs
+      && running.options.maxCumulative === maxCumulative
+    ) {
+      return running.result;
+    }
+    if (running || this._pendingCloseRequests.has(peerId)) {
+      throw new Error(`A channel close request is already in flight for ${peerId.slice(0, 12)}...`);
+    }
+
+    const options = { includeAuth, timeoutMs, maxCumulative };
+    const result = this._withPaymentWork(peerId, () => this._requestChannelClose(peerId, conn, session, options)).finally(() => {
+      if (this._closesInFlight.get(peerId)?.result === result) this._closesInFlight.delete(peerId);
+    });
+    this._closesInFlight.set(peerId, { conn, channelId: session.sessionId, options, result });
+    return result;
+  }
+
+  private async _requestChannelClose(
+    peerId: PeerId,
+    conn: BuyerConnection,
+    session: StoredChannel,
+    { includeAuth, timeoutMs, maxCumulative }: CloseRequestOptions,
+  ): Promise<CloseChannelResultPayload> {
     // Flush any SpendingAuth the buyer still owes for the last response first —
     // otherwise the seller rejects with 'pending_auth' on the very first try.
     await this.drainPendingNeedAuth();
+    assertUpForClose(peerId, conn);
     // A close request can carry a claimable SpendingAuth. If persisting the
     // outstanding response authorization fails, abort rather than signing and
     // transmitting another authorization from non-durable in-memory state.
@@ -735,8 +783,10 @@ export class BuyerPaymentNegotiator {
       );
     }
 
+    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative, channelId: session.sessionId });
+    // After the last wait: a dropped connection would get its replacement's mux.
+    assertUpForClose(peerId, conn);
     const pmux = this.getOrCreatePaymentMux(peerId, conn);
-    const payload = await this._bpm.buildCloseChannelRequest(peerId, { includeAuth, maxCumulative });
 
     const result = await new Promise<CloseChannelResultPayload>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1161,7 +1211,7 @@ export class BuyerPaymentNegotiator {
     const billingEntry = this._bpm.getRequestBilling(request.requestId);
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
-        ?? this._peerDefaultPricing(peer);
+        ?? advertisedPeerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
     const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
     const costUsdc = computeCostUsdc(estimateTokensFromBytesSampled(request.body), outputTokens, pricing);
@@ -1179,6 +1229,8 @@ export class BuyerPaymentNegotiator {
     requestId?: string,
     /** The body the request was sent with: a chat answer with no usage figure is priced by the same estimate the seller bills. */
     requestBody?: Uint8Array,
+    /** How long the buyer waited for the answer; bounds the usage it may report (`boundedUsage`). */
+    elapsedMs?: number,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
@@ -1235,11 +1287,27 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
-    const usage = unitBilling?.tokenUsage
+    const reportedUsage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
+    const usage = requestBody
+      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, requestedMaxOutputTokens(requestBody))
+      : reportedUsage;
+    if (usage !== reportedUsage) {
+      debugWarn(
+        `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... reported in=${reportedUsage.inputTokens} out=${reportedUsage.outputTokens} ` +
+        `in ${elapsedMs}ms: counting in=${usage.inputTokens} out=${usage.outputTokens}`,
+      );
+      // Far over what the request allowed is no counting difference: the seller is flagged.
+      if (reportedUsage.inputTokens > usage.inputTokens * FLAG_USAGE_FACTOR || reportedUsage.outputTokens > usage.outputTokens * FLAG_USAGE_FACTOR) {
+        this._emit.emit('seller:flagged', {
+          sellerPeerId: peer.peerId,
+          reason: `reported ${reportedUsage.inputTokens} in / ${reportedUsage.outputTokens} out tokens; at most ${usage.inputTokens} / ${usage.outputTokens} possible`,
+        });
+      }
+    }
     const pricing = billingEntry?.tokenPricing
       ?? this._bpm.getSessionPricing(peer.peerId, service)
-        ?? this._peerDefaultPricing(peer);
+        ?? advertisedPeerDefaultPricing(peer);
     const tokenCostUsdc = pricing
       ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
       : 0n;
@@ -1550,48 +1618,22 @@ export class BuyerPaymentNegotiator {
     this._pendingCloseRequests.clear();
   }
 
-  private _peerDefaultPricing(peer: BuyerPeerView): ServicePricing | undefined {
-    if (peer.defaultInputUsdPerMillion == null && peer.defaultOutputUsdPerMillion == null) {
-      return undefined;
-    }
-    return {
-      inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
-      outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
-      cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
-    };
-  }
-
   /**
    * Build the full pricing map from peer metadata (defaults + all per-service overrides).
    * This ensures the buyer knows pricing for every service the seller offers,
    * not just the one that triggered the 402.
    */
   private _buildPricingMap(peer: BuyerPeerView): { defaults: ServicePricing; services: Record<string, ServicePricing> } | undefined {
-    const defaults: ServicePricing = {
-      inputUsdPerMillion: peer.defaultInputUsdPerMillion ?? 0,
-      outputUsdPerMillion: peer.defaultOutputUsdPerMillion ?? 0,
+    const defaults: ServicePricing = advertisedPeerDefaultPricing(peer) ?? {
+      inputUsdPerMillion: 0,
+      outputUsdPerMillion: 0,
       cachedInputUsdPerMillion: peer.defaultCachedInputUsdPerMillion,
     };
     if (defaults.inputUsdPerMillion === 0 && defaults.outputUsdPerMillion === 0 && !peer.providerPricing) {
       return undefined;
     }
 
-    const services: Record<string, ServicePricing> = {};
-    if (peer.providerPricing) {
-      for (const entry of Object.values(peer.providerPricing)) {
-        if (entry.services) {
-          for (const [serviceName, sp] of Object.entries(entry.services)) {
-            services[serviceName] = {
-              inputUsdPerMillion: sp.inputUsdPerMillion,
-              outputUsdPerMillion: sp.outputUsdPerMillion,
-              cachedInputUsdPerMillion: sp.cachedInputUsdPerMillion,
-            };
-          }
-        }
-      }
-    }
-
-    return { defaults, services };
+    return { defaults, services: buildAdvertisedServicePricingMap(peer.providerPricing) };
   }
 
   private async _negotiatePayment(peer: BuyerPeerView, conn: BuyerConnection): Promise<void> {

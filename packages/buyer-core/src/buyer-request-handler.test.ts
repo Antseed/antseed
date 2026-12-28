@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { BuyerRequestHandler, extractRequestedService, isRequestFreeByPrice, isRouteFreeByPrice, normalizeRoutedService, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
@@ -524,6 +524,35 @@ describe('selectBillingRoute', () => {
     expect(route?.unitModel).toEqual(VIDEO_MODEL);
   });
 
+  it('bills a pinned provider, in any case, only when it offers the service', () => {
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('5'.repeat(40)),
+      providers: ['one', 'Two'],
+      defaultOutputUsdPerMillion: 9,
+      providerPricing: {
+        one: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 }, services: { 'video-model': { inputUsdPerMillion: 1, outputUsdPerMillion: 4 } } },
+        Two: { defaults: { inputUsdPerMillion: 6, outputUsdPerMillion: 24 }, services: { 'video-model': { inputUsdPerMillion: 2, outputUsdPerMillion: 8 }, other: {} } },
+      },
+    };
+    const pinned = (provider: string) => ({ ...chatRequest(), headers: { 'X-Antseed-Provider': provider } });
+    expect(selectBillingRoute(peer, pinned('TWO'), 'video-model')).toMatchObject({ provider: 'Two', tokenPricing: { inputUsdPerMillion: 2 } });
+    expect(selectBillingRoute(peer, pinned('one'), 'other')).toBeNull();
+    expect(selectBillingRoute(peer, pinned('three'), 'video-model')?.provider).toBe('one');
+    expect(selectBillingRoute({ ...peer, providers: [] }, chatRequest(), 'video-model')).toBeNull();
+  });
+});
+
+describe('extractRequestedService', () => {
+  const request = (body: unknown): SerializedHttpRequest => ({
+    requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body)),
+  });
+
+  it('reads service, else model, as the body has it', () => {
+    expect(extractRequestedService(makePeer(), request({ model: 'model-a' }))).toBe('model-a');
+    expect(extractRequestedService(makePeer(), request({ service: 'model-b', model: 'model-a' }))).toBe('model-b');
+    expect(extractRequestedService(makePeer(), request({ model: ' model-a ' }))).toBe(' model-a ');
+    expect(extractRequestedService(makePeer(), request({ messages: [] }))).toBeUndefined();
+  });
 });
 
 describe('isRouteFreeByPrice and isRequestFreeByPrice', () => {
@@ -806,6 +835,16 @@ describe('BuyerRequestHandler seller timing', () => {
   });
 });
 
+describe('normalizeRoutedService', () => {
+  it('trims a padded service and leaves a blank or missing one as it is', () => {
+    expect(normalizeRoutedService('  example-model ')).toBe('example-model');
+    expect(normalizeRoutedService('example-model')).toBe('example-model');
+    expect(normalizeRoutedService('   ')).toBe('   ');
+    expect(normalizeRoutedService('')).toBe('');
+    expect(normalizeRoutedService(undefined)).toBeUndefined();
+  });
+});
+
 describe('video download limits and permanent video_too_large retirement', () => {
   const retrieveRequest = (): SerializedHttpRequest => ({
     requestId: 'retrieve-1',
@@ -948,6 +987,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     verificationStorage?: { insertResponseAuth: (record: StoredResponseAuth, context?: ResponseAuthContext) => void } | null;
     waitForResponseAuth?: () => Promise<StoredResponseAuth>;
     workerE2E?: WorkerE2EClient | null;
+    negotiator?: unknown;
   }) {
     let onResponse: ProxyAnswer | null = null;
     let onChunk: ((chunk: SerializedHttpResponseChunk) => void | Promise<void>) | null = null;
@@ -969,7 +1009,7 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
       { maxStreamBufferBytes: options.maxStreamBufferBytes, maxStreamDurationMs: 60_000 },
       {
         localPeerId: toPeerId('4'.repeat(40)),
-        negotiator: null,
+        negotiator: (options.negotiator ?? null) as never,
         verificationStorage: options.verificationStorage ?? null,
         verificationSampler: null,
         getConnection: async () => connection as never,
@@ -1165,6 +1205,32 @@ describe('BuyerRequestHandler streaming buffer accumulation and limits', () => {
     expect(seenChunks).toEqual([chunkBody]);
     expect(res.body).toEqual(chunkBody);
     expect(cancelProxyRequest).not.toHaveBeenCalled();
+  });
+
+  it('meters a paid live stream from its opening bytes and chunks, and still returns only the chunks', async () => {
+    const { negotiator } = makeHandler([]);
+    const { handler, waitUntilRegistered, emitStart, emitChunk } = makeStreamingHarness({ negotiator });
+    const encoder = new TextEncoder();
+    // Anthropic reports input and cache usage in message_start, output usage in a later message_delta.
+    const startBody = encoder.encode(
+      'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":4000,"output_tokens":1}}}\n\n',
+    );
+    const chunkBody = encoder.encode(
+      'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":20}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
+    );
+    const wholeStream = Buffer.concat([startBody, chunkBody]).toString('utf8');
+    const req = chatRequest('live-paid-metering');
+    // The caller may reuse or transfer the opening bytes it got: metering must not read its copy.
+    const pending = handler.sendRequest(chatPeer(), req, { onResponseStart: (start) => { start.body.fill(0); }, onResponseChunk: () => {} });
+    await waitUntilRegistered();
+    emitStart(req.requestId, 200, { 'content-type': 'text/event-stream' }, startBody);
+    await emitChunk({ requestId: req.requestId, data: chunkBody, done: true });
+
+    const res = await pending;
+    expect(res.body).toEqual(chunkBody);
+    expect(negotiator.estimateCostFromResponse).toHaveBeenCalledOnce();
+    const metered = negotiator.estimateCostFromResponse.mock.calls[0]![1] as SerializedHttpResponse;
+    expect(Buffer.from(metered.body).toString('utf8')).toBe(wholeStream);
   });
 
   const makeSealedWorkerPeer = (): BuyerPeerView => {

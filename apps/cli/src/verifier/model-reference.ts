@@ -3232,6 +3232,12 @@ function routeWithThinkingStrategy(route: ReferenceRequestRoute, strategy: Think
   }
 }
 
+/** The least reply limit a bank's reference was measured with, when it needed more than the default one. */
+export function recordedReplyFloor(bank: Pick<KbfReferenceV1, 'queryProfile'>): number | undefined {
+  const { maxTokensPerRequest } = bank.queryProfile
+  return maxTokensPerRequest > MAX_TOKENS ? maxTokensPerRequest : undefined
+}
+
 /** Applies the request settings a bank recorded, so a top-up measures probes the same way. */
 function withRecordedEndpointRequest(
   route: ReferenceRequestRoute,
@@ -3245,13 +3251,14 @@ function withRecordedEndpointRequest(
     reasoningStrategy: _strategy,
     ...base
   } = route
+  const floor = recordedReplyFloor(initial)
   return {
     ...base,
     requestOverrides: recorded.requestOverrides ?? route.requestOverrides,
     requestOmissions: recorded.requestOmissions ?? route.requestOmissions,
     ...(recorded.reasoningStrategy ? { reasoningStrategy: recorded.reasoningStrategy } : {}),
     ...(recorded.assistantPrefill ? { assistantPrefill: recorded.assistantPrefill } : {}),
-    ...(initial.queryProfile.maxTokensPerRequest > MAX_TOKENS ? { minMaxTokens: initial.queryProfile.maxTokensPerRequest } : {}),
+    ...(floor !== undefined ? { minMaxTokens: floor } : {}),
   }
 }
 

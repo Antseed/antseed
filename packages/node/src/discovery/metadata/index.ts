@@ -79,8 +79,8 @@ export function encodeMetadataForSigning(metadata: PeerMetadata, options?: Metad
   return getMetadataCodec(metadata.version).encodeBody(metadata, options);
 }
 
-export function encodeMetadata(metadata: PeerMetadata): Uint8Array {
-  const body = encodeMetadataForSigning(metadata);
+export function encodeMetadata(metadata: PeerMetadata, options?: MetadataEncodeOptions): Uint8Array {
+  const body = encodeMetadataForSigning(metadata, options);
   const signature = hexToBytes(metadata.signature);
   const result = new Uint8Array(body.length + signature.length);
   result.set(body, 0);

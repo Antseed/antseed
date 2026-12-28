@@ -699,7 +699,8 @@ export class BuyerRequestHandler {
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
             if (acceptedStream) {
-              callbacks?.onResponseStart?.(start, { streaming: true });
+              // Its own copy of the bytes: receipts and metering read these when the stream ends.
+              callbacks?.onResponseStart?.({ ...start, body: new Uint8Array(start.body) }, { streaming: true });
             }
             return;
           }
@@ -908,7 +909,10 @@ export class BuyerRequestHandler {
           // for it is the next frame, travels on another mux, and is judged
           // against this. A 402 the buyer retries leaves nothing to charge.
           if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-            this._estimatePaidCost(negotiator, peer, plainReq, answer, requestedService);
+            // A live stream's answer keeps only the chunks, but usage the seller bills (an Anthropic
+            // message_start's input and cache tokens) can sit in its opening frame: read the full wire
+            // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
+            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime);
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
@@ -1039,6 +1043,7 @@ export class BuyerRequestHandler {
     request: SerializedHttpRequest,
     response: SerializedHttpResponse,
     service: string | undefined,
+    elapsedMs: number,
   ): void {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
@@ -1046,7 +1051,7 @@ export class BuyerRequestHandler {
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;
     }
-    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body);
+    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {
@@ -1144,7 +1149,7 @@ export class BuyerRequestHandler {
  * The requested service: on a routing protocol whose paths name no service, the peer's single
  * service of that protocol; else `service`/`model` from a JSON or multipart body.
  */
-function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpRequest): string | undefined {
+export function extractRequestedService(peer: BuyerPeerView, request: SerializedHttpRequest): string | undefined {
   const routingProtocol = routingProtocolForPath(request.path);
   if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
     return findRoutingService(peer.providerServiceApiProtocols, routingProtocol)?.serviceId;
@@ -1481,13 +1486,21 @@ export function isRouteFreeByPrice(
   return isBillingRouteFree(pricing);
 }
 
+/**
+ * The service a request is routed by: the seller trims the model name, so it is
+ * trimmed here too. A blank name is returned unchanged.
+ */
+export function normalizeRoutedService(service: string | undefined): string | undefined {
+  return service?.trim() || service;
+}
+
 function resolveRequestBilling(
   peer: BuyerPeerView,
   request: SerializedHttpRequest,
   controlPlane = false,
 ): {
   requestedService: string | undefined;
-  /** The service the request is routed by: the seller trims the model name, so it is trimmed here too. */
+  /** `requestedService` after `normalizeRoutedService`. */
   routedService: string | undefined;
   billingRoute: SelectedBillingRoute | null;
   videoRoute: ReturnType<typeof nativeVideoRoute>;
@@ -1495,7 +1508,7 @@ function resolveRequestBilling(
 } {
   const requestedService = controlPlane ? undefined : extractRequestedService(peer, request);
   // Untrimmed, a padded pool-only model would fall back to another provider and be sent in the clear.
-  const routedService = requestedService?.trim() || requestedService;
+  const routedService = normalizeRoutedService(requestedService);
   const billingRoute = routedService ? selectBillingRoute(peer, request, routedService) : null;
   const videoRoute = nativeVideoRoute(request);
   const freeByPrice = requestedService ? isResolvedServiceFree(peer, requestedService, billingRoute) : false;
