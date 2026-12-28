@@ -189,6 +189,14 @@ const MAX_ADDED_INPUT_TOKENS_PER_SECOND = 200_000;
 const MAX_ADDED_INPUT_TOKENS = 2_000_000;
 
 /**
+ * All the input a usage figure prices: the larger of its input count and its fresh and cached counts
+ * together.
+ */
+export function totalInputTokens(usage: ResponseUsage): number {
+  return Math.max(usage.inputTokens, usage.freshInputTokens + usage.cachedInputTokens);
+}
+
+/**
  * Usage no answer could honestly report, cut to what the buyer agreed to pay
  * for: output up to the limit the request set (`requestedOutputLimit`, or
  * DEFAULT_OUTPUT_LIMIT when it sets none), a few times over for a seller-side
@@ -196,8 +204,9 @@ const MAX_ADDED_INPUT_TOKENS = 2_000_000;
  * (`elapsedMs`), cuts output no model could write in that time, and input
  * beyond the request's own bytes plus what the seller could add to it (its
  * system prompt, an agent's turns) in that time, never more than
- * MAX_ADDED_INPUT_TOKENS. So a seller's usage figure alone can never make the
- * buyer owe more.
+ * MAX_ADDED_INPUT_TOKENS. Cached input is input: the fresh and cached counts
+ * together stay within that bound. So a seller's usage figure alone can never
+ * make the buyer owe more.
  */
 export function boundedUsage(
   usage: ResponseUsage,
@@ -210,8 +219,9 @@ export function boundedUsage(
   const requestLimit = (requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT) * AGENT_OUTPUT_MULTIPLIER;
   const maxOutput = Math.min(timeLimit, requestLimit);
   const maxInput = Math.ceil(requestBytes + Math.min(ADDED_INPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND, MAX_ADDED_INPUT_TOKENS));
-  if (usage.outputTokens <= maxOutput && usage.inputTokens <= maxInput) return usage;
-  const inputTokens = Math.min(usage.inputTokens, maxInput);
+  const input = totalInputTokens(usage);
+  if (usage.outputTokens <= maxOutput && input <= maxInput) return usage;
+  const inputTokens = Math.min(input, maxInput);
   const cachedInputTokens = Math.min(usage.cachedInputTokens, inputTokens);
   return {
     inputTokens,

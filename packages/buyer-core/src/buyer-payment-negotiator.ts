@@ -37,7 +37,7 @@ import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage } from './response-usage.js';
-import { boundedUsage, chatOutputLimit, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, chatOutputLimit, totalInputTokens, usageForBilling } from './estimated-usage.js';
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
@@ -1292,15 +1292,16 @@ export class BuyerPaymentNegotiator {
       ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, requestedMaxOutputTokens(requestBody))
       : reportedUsage;
     if (usage !== reportedUsage) {
+      const reportedInput = totalInputTokens(reportedUsage);
       debugWarn(
-        `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... reported in=${reportedUsage.inputTokens} out=${reportedUsage.outputTokens} ` +
+        `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... reported in=${reportedInput} out=${reportedUsage.outputTokens} ` +
         `in ${elapsedMs}ms: counting in=${usage.inputTokens} out=${usage.outputTokens}`,
       );
       // Far over what the request allowed is no counting difference: the seller is flagged.
-      if (reportedUsage.inputTokens > usage.inputTokens * FLAG_USAGE_FACTOR || reportedUsage.outputTokens > usage.outputTokens * FLAG_USAGE_FACTOR) {
+      if (reportedInput > usage.inputTokens * FLAG_USAGE_FACTOR || reportedUsage.outputTokens > usage.outputTokens * FLAG_USAGE_FACTOR) {
         this._emit.emit('seller:flagged', {
           sellerPeerId: peer.peerId,
-          reason: `reported ${reportedUsage.inputTokens} in / ${reportedUsage.outputTokens} out tokens; at most ${usage.inputTokens} / ${usage.outputTokens} possible`,
+          reason: `reported ${reportedInput} in / ${reportedUsage.outputTokens} out tokens; at most ${usage.inputTokens} / ${usage.outputTokens} possible`,
         });
       }
     }
