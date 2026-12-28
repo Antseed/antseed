@@ -15,7 +15,7 @@ Published to npm. Every buyer runs it (the CLI buyer, and so the desktop and gat
 | Rule | Enforced by |
 | --- | --- |
 | Depends only on `protocol`, `api-adapter`, `ethers`, `tokenx`, `@noble/hashes` and `hash-wasm`. No Node-only APIs. | review only |
-| On a session channel, `maxPerRequestUsdc` limits one signing step, a catch-up allows one step per request in flight, and the reserve ceiling stops signing. `maxReserveAmountUsdc` limits the opening reserve and sets the top-up step, which grows under load. | `packages/node/tests/buyer-payment-manager.test.ts` |
+| On a session channel, `maxPerRequestUsdc` limits one signing step (for a catch-up too, past what the buyer received), and the reserve ceiling stops signing. `maxReserveAmountUsdc` limits the opening reserve and sets the top-up step, which grows under load. | `packages/node/tests/buyer-payment-manager.test.ts` |
 | Normal signing never lowers `cumulativeAmount`. A close capped at the channel's deposit signs lower and is not persisted. A catch-up signs the seller's required amount and nothing on top, or less when a limit above stops it. | `packages/node/tests/buyer-payment-*.test.ts`, `src/buyer-payment-manager.test.ts` |
 | Environment-free means no `node:*` or built-in imports, no `Buffer`, native modules, files or sockets (storage is a `BuyerChannelStore`, transport a `BuyerConnection`). `process` is read only through `readEnv` in `debug.ts`. | review only |
 | A signed authorization is persisted, and the store's `flush()` awaited, before it is sent (`_commitAuthorization`). A crash after sending never loses a signature the seller holds. | review only |
