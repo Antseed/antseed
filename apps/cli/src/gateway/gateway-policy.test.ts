@@ -49,6 +49,8 @@ function sendToGateway(
 }
 
 interface FakeBuyerOptions {
+  /** Added to a streamed answer's headers, and its events in place of the default ones. */
+  streamed?: { headers: Record<string, string>; events: object[] }
   costUsdc?: number
   capabilities?: string[]
   closeOnSpendFeed?: boolean
@@ -97,6 +99,11 @@ async function fakeBuyer(options: FakeBuyerOptions = {}) {
           requestId, buyerIdentity: (req.headers[BUYER_IDENTITY_HEADER] as string | undefined) ?? 'default', sellerPeerId: 'f00d',
           amountUsdc: String(options.costUsdc), inputTokens: '10', cachedInputTokens: '0', outputTokens: '5', outputImages: '0',
         })
+      }
+      if (options.streamed) {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-request-id': requestId, ...options.streamed.headers })
+        res.end(options.streamed.events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''))
+        return
       }
       if (Buffer.concat(chunks).toString('utf8').includes('"stream":true')) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-request-id': requestId, 'x-antseed-peer-id': 'f00d', 'x-antseed-first-token-ms': '150' })
@@ -162,6 +169,24 @@ async function setup(options: FakeBuyerOptions & {
     },
   }
 }
+
+test('a streamed answer that splits its input is logged with the tokens it is billed for, by the buyer\'s mark of cache-write or long-context prices', async () => {
+  const events = [
+    { type: 'message_start', message: { usage: { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 1 } } },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { cache_creation_input_tokens: 30, output_tokens: 10 } },
+  ]
+  for (const [headers, inputTokens] of [[{ 'x-antseed-extended-pricing': '1' }, 180], [{}, 150]] as Array<[Record<string, string>, number]>) {
+    const ctx = await setup({ streamed: { headers, events } })
+    try {
+      const { secret, key } = ctx.store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+      assert.equal((await ctx.send(secret, '/v1/messages', { model: 'm', stream: true })).status, 200)
+      const [row] = ctx.store.listRequests({ keyId: key.id })
+      assert.deepEqual([row!.inputTokens, row!.cachedInputTokens, row!.outputTokens], [inputTokens, 50, 10])
+    } finally {
+      await ctx.close()
+    }
+  }
+})
 
 test('a streamed answer logs the buyer\'s time to first token and the output speed', async () => {
   const ctx = await setup()
