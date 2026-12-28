@@ -472,6 +472,21 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
   }
 
+  for (const [name, pricing] of [['a flat price', FLAT], ['a cache-write price', { ...FLAT, cacheWriteUsdPerMillion: 1.25 }]] as const) {
+    it(`covers the bill for a cancelled request at ${name} whose inline image the upstream counts higher than the estimate`, async () => {
+      await openChannel(pricing);
+      const body = encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: 1_000, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${'A'.repeat(400_000)}` } }] }] }));
+      const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
+      Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
+      buyer.beginPaidRequest(SELLER.peerId);
+      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE);
+      buyer.endPaidRequest(SELLER.peerId, 'req-1');
+      // 5,000 tokens for a large image and 1,000 out.
+      await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: '6000', requiredCumulativeAmount: '6000', currentAcceptedCumulative: '0', deposit: String(RESERVE), inputTokens: '5000', outputTokens: '1000' }, mux);
+      expect(buyer.getVerifiedCost(SELLER.peerId)).toBe(6_000n);
+    });
+  }
+
   it('bills half a base unit up, and the buyer prices and signs the same', async () => {
     // Exactly 984.5 base units, which is 984.4999999999999 after a round trip through USD.
     const pricing: ServiceTokenPricing = { inputUsdPerMillion: 0.6, outputUsdPerMillion: 2.5, cacheWriteUsdPerMillion: 0.75 };

@@ -1220,7 +1220,11 @@ export class BuyerPaymentNegotiator {
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
     const parsed = tryParseJsonObject(request.body);
     const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(parsed));
-    const costUsdc = computeMaxCostUsdc(estimateRequestPromptTokens(request.body, parsed), outputTokens, pricing);
+    const promptTokens = estimateRequestPromptTokens(request.body, parsed);
+    // An upstream may count a large inline image higher than the estimate does, so allow for all its bytes. Not with
+    // context tiers: those bytes would reach a tier the prompt never does.
+    const mostPromptTokens = pricing.contextTiers ? promptTokens : Math.max(promptTokens, estimateTokensFromBytesSampled(request.body));
+    const costUsdc = computeMaxCostUsdc(mostPromptTokens, outputTokens, pricing);
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,
