@@ -11,13 +11,14 @@ export function skillFetchEvent(tag: string, env: Ga4Env, clientId: string): {ur
   const query = new URLSearchParams({measurement_id: env.GA4_MEASUREMENT_ID, api_secret: env.GA4_API_SECRET});
   return {
     url: `https://www.google-analytics.com/mp/collect?${query}`,
-    body: JSON.stringify({client_id: clientId, events: [{name: 'skill_fetch', params: {skill_tag: tag}}, {name: liveEventName(tag), params: {skill_tag: tag}}]}),
+    // ad_tag, a user property: GA4's Realtime report can't break an event down by a parameter, but it can by a user-scoped
+    // dimension, and with a new clientId per fetch, users by ad_tag are fetches per ad. One event name whatever the tag, so a
+    // made-up /r/<tag>/ adds a value, never a new event to the property. GA4 keeps user property values to 36 characters;
+    // skill_tag keeps the whole tag.
+    body: JSON.stringify({
+      client_id: clientId,
+      user_properties: {ad_tag: {value: tag.slice(0, 36)}},
+      events: [{name: 'skill_fetch', params: {skill_tag: tag}}],
+    }),
   };
-}
-
-/** The same fetch under an event name that carries the tag (`sf_free_pie`). GA4's Realtime report can't break an event down by
- *  a custom parameter, only by event name, so this is what lets ads be compared within minutes instead of the next day.
- *  Event names allow letters, digits and underscores, at most 40 characters. */
-export function liveEventName(tag: string): string {
-  return `sf_${tag.replace(/-/g, '_')}`.slice(0, 40);
 }

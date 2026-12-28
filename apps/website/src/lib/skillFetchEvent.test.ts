@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {liveEventName, skillFetchEvent} from './skillFetchEvent.ts';
+import {skillFetchEvent} from './skillFetchEvent.ts';
 
 const env = {GA4_MEASUREMENT_ID: 'G-TEST', GA4_API_SECRET: 'secret'};
 
-test('a tagged fetch becomes one skill_fetch event with its tag', () => {
+test('a tagged fetch becomes one skill_fetch event, with its tag as a parameter and as the ad_tag user property', () => {
   const call = skillFetchEvent('tee-fog', env, 'client-1')!;
   const url = new URL(call.url);
   assert.equal(url.origin + url.pathname, 'https://www.google-analytics.com/mp/collect');
   assert.equal(url.searchParams.get('measurement_id'), 'G-TEST');
   assert.equal(url.searchParams.get('api_secret'), 'secret');
-  assert.deepEqual(JSON.parse(call.body), {client_id: 'client-1', events: [
-    {name: 'skill_fetch', params: {skill_tag: 'tee-fog'}},
-    {name: 'sf_tee_fog', params: {skill_tag: 'tee-fog'}},
-  ]});
+  assert.deepEqual(JSON.parse(call.body), {
+    client_id: 'client-1',
+    user_properties: {ad_tag: {value: 'tee-fog'}},
+    events: [{name: 'skill_fetch', params: {skill_tag: 'tee-fog'}}],
+  });
 });
 
 test('nothing is sent without GA4 configured', () => {
@@ -27,9 +28,9 @@ test('nothing is sent for a tag the homepage never makes', () => {
   }
 });
 
-test('the live event name carries the tag and fits GA4', () => {
-  assert.equal(liveEventName('free-pie-post'), 'sf_free_pie_post');
-  const long = liveEventName('a'.repeat(40));
-  assert.equal(long.length, 40);
-  assert.match(long, /^[a-z0-9_]+$/);
+test('ad_tag fits GA4\'s 36-character user property value, skill_tag keeps the whole tag', () => {
+  const tag = 'a'.repeat(40);
+  const body = JSON.parse(skillFetchEvent(tag, env, 'c')!.body);
+  assert.equal(body.user_properties.ad_tag.value, 'a'.repeat(36));
+  assert.equal(body.events[0].params.skill_tag, tag);
 });
