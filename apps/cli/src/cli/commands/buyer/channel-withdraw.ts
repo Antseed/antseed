@@ -199,7 +199,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
 
   channelsCmd
     .command('request-close <channelId>')
-    .description('Request timeout close for an active buyer payment channel so reserved funds can be withdrawn after the grace period')
+    .description('Request timeout close for a buyer payment channel that is still open on-chain so reserved funds can be withdrawn after the grace period')
     .option('--json', 'output as JSON', false)
     .action(async (channelId: string, options) => {
       const json = channelsJsonRequested(options, channelsCmd);
@@ -219,20 +219,16 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
         store.close();
       }
 
-      if (localChannel.status !== CHANNEL_STATUS.ACTIVE) {
-        console.error(chalk.red(`Error: Local channel ${shortId(localChannel.sessionId, 18)} is ${localChannel.status}, not active.`));
-        console.error(chalk.dim('Only active channels can be timeout closed.'));
-        process.exit(1);
-      }
-
       const spinner = ora(`Requesting timeout close for channel ${shortId(localChannel.sessionId, 18)}...`).start();
       try {
         const onChain = await channelsClient.getSession(localChannel.sessionId);
-        if (onChain.buyer.toLowerCase() !== address.toLowerCase()) {
-          throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);
-        }
+        // The chain decides, not the stored status, which can say settled before the seller's close lands.
+        // The status comes first: a channel the chain does not know has no buyer to compare.
         if (onChain.status !== ON_CHAIN_STATUS_ACTIVE) {
           throw new Error(`On-chain channel is ${CHANNEL_STATUS_LABELS[onChain.status] ?? `status ${onChain.status}`}, not active.`);
+        }
+        if (onChain.buyer.toLowerCase() !== address.toLowerCase()) {
+          throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);
         }
         if (onChain.closeRequestedAt > 0n) {
           const waitSeconds = secondsUntilChannelWithdrawReady(
