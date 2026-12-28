@@ -23,7 +23,7 @@ const MAX_JSON_CHARS = 4 * 1024 * 1024
 /** A longer string is an image or text: that it is there is all that matters. */
 const MAX_STRING_CHARS = 1024
 /** `delta` and `partial_*` events come before an image, a group of images, a speech or a transcript is finished. */
-const MEDIA_EVENT = /^(?:image_generation|image_edit|speech\.audio|transcript\.text)\.(?:(completed|done)|delta|partial_\w+)$/
+const MEDIA_EVENT = /^(?:image_generation|image_edit|speech\.audio|transcript\.text)\.(?:(completed|done)|delta|segment|partial_\w+)$/
 
 const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value)
 const hasAny = (value: unknown): boolean => (typeof value === 'string' || Array.isArray(value)) && value.length > 0
@@ -31,6 +31,9 @@ const hasAny = (value: unknown): boolean => (typeof value === 'string' || Array.
 const isReason = (value: unknown): boolean => typeof value === 'string' && value !== '' && value !== 'null'
 /** Sellers write an error as an object, a text, a number, a list or `true`. */
 const isError = (event: unknown): boolean => isObject(event) && (isStreamError(event) || (Array.isArray(event['error']) ? event['error'].length > 0 : Boolean(event['error'])))
+/** One failed image of a group is no failed stream. */
+const isFailure = (event: unknown, name = ''): boolean => [event].flat().some((value) => isError(value) && !String((value as Json)['type'] ?? (value === event ? name : '')).endsWith('.partial_failed'))
+const isKnownType = (name: string): boolean => PROTOCOL.test(`"type":"${name}"`)
 const startsAsJson = (text: string): boolean => text.startsWith('{') || text.startsWith('[')
 /** The JSON object or list that `text` is; undefined if it is none. */
 const parse = (text: string): unknown => {
@@ -58,6 +61,8 @@ function shorten(json: string): { text: string; open: number } {
   }
   return { text: text + json.slice(taken), open }
 }
+/** The data of an event of a known protocol, though it is no JSON. */
+const PROTOCOL = /"choices"\s*:|"object"\s*:\s*"response"|"type"\s*:\s*"(?:message|content_block|response\.|image_|speech\.|transcript\.)/
 /** JSON that says nothing. */
 const OTHER_JSON = /^(?:null|true|false|-?\d[\d.]*|"[^]*")$/
 
@@ -65,10 +70,11 @@ const OTHER_JSON = /^(?:null|true|false|-?\d[\d.]*|"[^]*")$/
 const ANSWER_FIELDS = ['content', 'text', 'reasoning_content', 'reasoning', 'refusal', 'tool_calls', 'function_call']
 /** One of them with something in it, in JSON that was cut off. */
 const ANSWER_FIELD = new RegExp(`"(?:${ANSWER_FIELDS.join('|')})"\\s*:\\s*(?:"[^"]|[[{]\\s*[^\\s\\]}])`)
+const showsAnswer = (text: string): boolean => text.includes('"choices"') && ANSWER_FIELD.test(text.slice(text.indexOf('"choices"')))
 const IMAGE_FIELD = /"b64_json"\s*:\s*"[^"]|"type"\s*:\s*"image_(?:generation|edit)\./
 
 /** Such as `application/json` or `application/problem+json`, but not lines of JSON: `x-ndjson` or `stream+json`. */
-export function isJsonContentType(contentType: string | undefined): boolean {
+function isJsonContentType(contentType: string | undefined): boolean {
   return /(?:\/|(?<!stream)\+)json\s*(?:;|$)/i.test(contentType ?? '')
 }
 
@@ -85,8 +91,8 @@ export class NativeStreamEnding {
   // The event being read: its current line, the lines of its data, its name, and how long it is.
   private line = ''
   private data: string[] = []
-  private name = ''
-  private nameIsLast = false
+  /** The name right before each line of its data. The last one counts for the whole event, but none replaces an error's. */
+  private names: string[] = []
   private size = 0
   /** How many objects and lists its data leaves open. */
   private open = 0
@@ -96,6 +102,8 @@ export class NativeStreamEnding {
   private failed = false
   /** Of a protocol whose end is known. */
   private known = false
+  /** Of Anthropic or Responses: `[DONE]` does not end those. */
+  private ownEnd = false
   /** An event was too long to read: it may have been the end. */
   private unread = false
   /** The end of the whole answer came, as for Anthropic, Responses and a group of images. */
@@ -105,8 +113,11 @@ export class NativeStreamEnding {
   private mediaFinished = 0
   /** The type of its last event, if that did not finish what it is of. */
   private openMedia = ''
-  /** How many images came in a group: as `partial_succeeded` or `partial_failed`, and `completed` once after them all. */
-  private groupImages: number | null = null
+  /** How many images of a group came, and with the failed ones: as `partial_succeeded` or `partial_failed`, and `completed` once after them all. */
+  private groupImages = 0
+  private groupShown = 0
+  /** An event that no client can read came before the end: events that only a line break separates, or one whose type a later name replaced. */
+  private lost = false
   /** An event that was cut off, or may have been, had more of the answer in it. */
   private moreCame = false
   /** Text came in place of an event, such as an error, and no event after it. */
@@ -114,7 +125,7 @@ export class NativeStreamEnding {
 
   private readonly sse: boolean
   /** Only a stream labeled as SSE or JSON can carry the failure trailer. */
-  private readonly hasTrailer: boolean
+  readonly hasTrailer: boolean
 
   /** `answers`: how many images or chat choices the request asked for, read only when that matters. */
   constructor(private readonly answers: () => number, private readonly contentType = 'text/event-stream') {
@@ -143,29 +154,33 @@ export class NativeStreamEnding {
 
   /** Of a reply that is no SSE stream, only JSON shows whether it is whole. Lines of JSON or a sound can begin like it. */
   private bodyEnding(broke: boolean): NativeEnding {
-    const { text, open } = shorten(this.body ?? '')
     if (this.body !== null && this.body.length >= MAX_CHARS) return broke ? 'cut' : 'unknown'
+    const { text, open } = shorten(this.body ?? '')
     const json = open > 0 || text.length > MAX_JSON_CHARS ? undefined : parse(text)
     if ([json].flat().some(isError)) return this.hasTrailer ? 'failed' : 'cut'
-    if (json === undefined && this.hasTrailer && open > 0) return 'cut'
-    if (!broke) return 'unknown'
+    if (!broke) return json === undefined && this.hasTrailer && open > 0 ? 'cut' : 'unknown'
     return json !== undefined && (this.hasTrailer || /^text\//i.test(this.contentType)) ? 'whole' : 'cut'
   }
 
+  /** How many answers have finished: none if one that came has not. */
+  private finished(): number {
+    if (this.openMedia !== '' || this.moreCame || [...this.choices.values()].includes('open')) return 0
+    return this.choices.size || this.mediaFinished
+  }
+
   private ending(broke: boolean, cutInside: boolean): NativeEnding {
-    if (this.failed) return this.hasTrailer ? 'failed' : 'cut'
-    const choices = [...this.choices.values()]
-    const finished = choices.length > 0 ? choices.filter((state) => state !== 'open').length : this.mediaFinished
-    const allFinished = finished > 0 && finished >= this.choices.size && this.openMedia === '' && !this.moreCame
-    // `[DONE]` alone is enough, but not after a preview, a group with no image, or, in a known format, text in place of an event.
-    const doneIsEnd = !this.openMedia.endsWith('.partial_image') && this.groupImages !== 0 && !(this.strayText && this.known)
-    if (this.ended || allFinished || (this.done && doneIsEnd)) {
-      if (this.ended || this.done) return 'whole'
+    if (this.failed || this.lost) return this.failed && this.hasTrailer ? 'failed' : 'cut'
+    const finished = this.finished()
+    // `[DONE]` is enough, but not after a preview, a group with no image, a part of the answer that was cut off, or, in a known format, a text.
+    const doneIsEnd = !this.moreCame && !this.ownEnd && !this.openMedia.endsWith('.partial_image') && (this.groupShown === 0 || this.groupImages > 0) && !(this.strayText && this.known)
+    if (this.ended || finished > 0 || (this.done && doneIsEnd)) {
+      // The seller says that this is all. A group counts its images, and the failed ones too.
+      const came = this.choices.size || this.groupShown || this.mediaFinished
+      if (this.ended || this.done) return came > 0 && came < this.answers() && !this.unread ? 'short' : 'whole'
       if (!(broke || cutInside)) return finished >= this.answers() ? 'whole' : this.unread ? 'unknown' : 'short'
-      if (finished >= this.answers() && !choices.includes('perhaps')) return 'whole'
+      if (finished >= this.answers() && ![...this.choices.values()].includes('perhaps')) return 'whole'
     }
-    if (broke) return 'cut'
-    return cutInside || (this.known && !this.unread) ? 'cut' : 'unknown'
+    return broke || cutInside || (this.known && !this.unread) ? 'cut' : 'unknown'
   }
 
   private feedText(text: string, isLast: boolean): void {
@@ -177,9 +192,9 @@ export class NativeStreamEnding {
       this.isStream = this.sse || /^(?:data|event|id|retry)?:/.test(text)
     }
     if (this.body !== null && this.body.length < MAX_CHARS) this.body += text
-    if (!this.isStream) return
+    // A client stops reading at `[DONE]`.
+    if (!this.isStream || this.done) return
     this.lines.push(text, (start, end, endsLine) => {
-      // A client stops reading at `[DONE]`.
       if (this.done) return
       this.size += end - start
       if (this.size <= MAX_CHARS) this.line += text.slice(start, end)
@@ -196,20 +211,8 @@ export class NativeStreamEnding {
     if (!isName && !line.startsWith('data:')) return
     this.sawEvent = true
     const value = line.slice(line.indexOf(':') + 1).trim()
-    if (isName) {
-      if (this.name !== '' && this.data.length > 0) this.endEvent()
-      this.name = value
-      this.nameIsLast = this.data.length > 0
-      return
-    }
-    if (value === '') return
-    // Lines of one event join, but some sellers put no blank line between events: data with nothing left open was one.
-    if (this.data.length > 0 && this.open <= 0) {
-      const next = this.nameIsLast ? this.name : ''
-      if (this.nameIsLast) this.name = ''
-      this.endEvent()
-      this.name = next
-    }
+    if (isName && !isStreamErrorType(this.names[this.data.length])) this.names[this.data.length] = value
+    if (isName || value === '') return
     const { text, open } = this.open > 0 || startsAsJson(value) ? shorten(value) : { text: value, open: 0 }
     this.open += open
     this.data.push(text)
@@ -217,37 +220,37 @@ export class NativeStreamEnding {
 
   /** Reads the event that ends here, and says whether a client can if the stream ends here too: null if there is none, or it is no JSON. */
   private endEvent(isLast = false): 'whole' | 'cut' | null {
-    const { name, size, open } = this
-    const text = this.data.join('\n').trim()
-    this.data = []
-    this.name = ''
-    this.nameIsLast = false
-    this.size = 0
-    this.open = 0
-    if (text === '[DONE]') {
-      this.done = true
-      return 'whole'
-    }
+    const { data, names, size, open } = this
+    const [text, name] = [data.join('\n').trim(), names.at(-1) ?? '']
+    ;[this.data, this.names, this.size, this.open] = [[], [], 0, 0]
+    // Clients look at how the event begins.
+    if ((this.done = text.startsWith('[DONE]'))) return 'whole'
+    const isLarge = text.length > MAX_JSON_CHARS
+    const json = open > 0 || isLarge ? undefined : parse(text)
+    // The seller's error is the whole event, or, if its lines are not one piece of JSON, one of them. Its name is enough, unless the stream stopped inside its JSON.
+    if (json !== undefined || isLarge ? isFailure(json, names[0] ?? name) : data.length > 1 && data.some((line, i) => /error|failed/.test(line) && isFailure(parse(line), names[i]))) this.failed = true
+    if (text !== '' && names.some((n, i) => isStreamErrorType(n) && !(isLast && open > 0 && i === names.length - 1 && shorten(data[i] ?? '').open > 0))) this.failed = true
     // An event that came whole can be a text that begins with `[`.
     if (text === '' ? name !== '' : open > 0 && (isLast || (text.startsWith('{') && size <= MAX_CHARS))) {
       // JSON that never closed, or an error with no data: a client cannot read it, but the answer has not ended.
       if (this.sse && (text !== '' || isStreamErrorType(name))) this.known = true
-      if (!isLast && text !== '' && isStreamErrorType(name)) this.failed = true
-      const choices = text.indexOf('"choices"')
-      if (/^image_(?:generation|edit)\./.test(name) || IMAGE_FIELD.test(text) || (choices >= 0 && ANSWER_FIELD.test(text.slice(choices)))) this.moreCame = true
+      if (!isLast && (text !== '' || isStreamErrorType(name)) && this.known && !this.ended && this.finished() < this.answers()) this.lost = true
+      if (/^image_(?:generation|edit)\./.test(name) || IMAGE_FIELD.test(text) || showsAnswer(text)) this.moreCame = true
       return 'cut'
     }
     if (text === '') return null
-    if (startsAsJson(text) && (size > MAX_CHARS || text.length > MAX_JSON_CHARS)) {
+    if (startsAsJson(text) && (size > MAX_CHARS || isLarge)) {
       this.unread = true
-      // Over the first limit it may also have been cut off.
       if (size > MAX_CHARS) this.moreCame = true
       else this.event({}, name)
       return 'whole'
     }
-    const json = open > 0 ? undefined : parse(text)
+    if ((json === undefined && data.length > 1 && data.some(startsAsJson)) || (isObject(json) && !('type' in json || 'choices' in json) && names.some((n) => n !== name && isKnownType(n)))) {
+      this.known ||= PROTOCOL.test(text) || names.some(isKnownType)
+      if (this.known && ((!this.ended && this.finished() < this.answers()) || showsAnswer(text))) this.lost = true
+      return null
+    }
     this.strayText = json === undefined && !OTHER_JSON.test(text)
-    if (Array.isArray(json) && json.some(isError)) this.failed = true
     this.event(isObject(json) ? json : {}, name)
     return json === undefined ? null : 'whole'
   }
@@ -256,29 +259,26 @@ export class NativeStreamEnding {
   private event(event: Json, name: string): void {
     const type = typeof event['type'] === 'string' ? event['type'] : name
     event = { ...event, type }
-    // One failed image of a group is no failed stream.
-    if (isStreamErrorType(name) || (!type.endsWith('.partial_failed') && isError(event))) this.failed = true
     const media = MEDIA_EVENT.exec(type)
     if (Array.isArray(event['choices'])) {
       this.known = true
       for (const choice of event['choices']) if (isObject(choice)) this.choice(choice)
     } else if (media) {
       this.known = true
-      if (type.endsWith('.partial_succeeded')) this.groupImages = (this.groupImages ?? 0) + 1
-      if (type.endsWith('.partial_failed')) this.groupImages ??= 0
+      if (type.endsWith('.partial_succeeded')) this.groupImages += 1
+      if (/\.partial_(?:succeeded|failed)$/.test(type)) this.groupShown += 1
       this.openMedia = media[1] ? '' : type
       if (media[1]) this.mediaFinished += 1
-      if (media[1] && this.groupImages !== null) {
+      if (media[1] && this.groupShown > 0) {
         // All of them failed, unless the last event has one.
         if (this.groupImages > 0 || hasAny(event['b64_json']) || hasAny(event['url'])) this.ended = true
-        else this.failed = true
+        else this.failed ||= !this.lost
       }
     } else {
-      const response = isObject(event['response']) ? event['response'] : event
-      const delta = isObject(event['delta']) ? event['delta'] : event
-      if (/^(response\.|message_|content_block_)/.test(type) || (type === 'message' && Array.isArray(event['content']))) this.known = true
+      const response = isObject(event['response']) ? event['response'] : event['object'] === 'response' ? event : {}
+      if (/^(response\.|message_|content_block_)/.test(type) || event['object'] === 'response' || (type === 'message' && Array.isArray(event['content']))) this.known = this.ownEnd = true
       if (type === 'message_stop' || type === 'response.completed' || type === 'response.incomplete'
-        || isReason(delta['stop_reason']) || response['status'] === 'completed' || response['status'] === 'incomplete') this.ended = true
+        || isReason(event['stop_reason']) || response['status'] === 'completed' || response['status'] === 'incomplete') this.ended = true
     }
   }
 
@@ -299,7 +299,8 @@ export class NativeStreamEnding {
  */
 export function withNativeEnding(summary: SseStreamSummary, ending: NativeEnding): SseStreamSummary {
   let { streamState } = summary
-  if (ending === 'cut') streamState = 'unfinished'
+  // An answer with nothing in it stays empty when its events run together.
+  if (ending === 'cut') streamState = summary.isEmpty && summary.finishReason !== 'unknown' ? 'empty' : 'unfinished'
   else if (streamState === 'unfinished' || ((ending === 'whole' || ending === 'short') && (summary.hasAnswer || summary.isEmpty))) streamState = summary.isEmpty ? 'empty' : 'answered'
   return { ...summary, hasError: ending === 'failed', streamState }
 }
@@ -307,6 +308,5 @@ export function withNativeEnding(summary: SseStreamSummary, ending: NativeEnding
 /** How many images or chat choices a request asks for; 1 if it does not say. Speech has no `n`. */
 export function requestedAnswers(request: { path: string; headers: Record<string, string>; body: Uint8Array }): number {
   if (/\/audio\//i.test(request.path)) return 1
-  const body = extractRequestBodyFields(request.headers, request.body) ?? undefined
-  return extractImageRequestFacts({ path: request.path, body }).requestedImages ?? 1
+  return extractImageRequestFacts({ path: request.path, body: extractRequestBodyFields(request.headers, request.body) ?? undefined }).requestedImages ?? 1
 }

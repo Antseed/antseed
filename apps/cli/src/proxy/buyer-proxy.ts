@@ -189,8 +189,8 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, isSseContentType, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
-import { isJsonContentType, NativeStreamEnding, requestedAnswers, withNativeEnding } from './native-stream-ending.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
+import { NativeStreamEnding, requestedAnswers, withNativeEnding } from './native-stream-ending.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -6677,9 +6677,8 @@ export class BuyerProxy {
       this._brokenOff.add(res)
       const { socket } = res
       if (!socket) res.destroy()
-      else if (res.chunkedEncoding || res.hasHeader('content-length')) socket.destroySoon()
       // An HTTP/1.0 client takes a closed connection for the end, but not a reset one.
-      else socket.write('', () => socket.resetAndDestroy())
+      else res.write('', () => (res.useChunkedEncodingByDefault ? socket.destroySoon() : socket.resetAndDestroy()))
     }
     /** Ends a native answer; `reason` says how it failed, if it did. */
     const endNativeStream = ({ ending, needsBlankLine }: ReturnType<NativeStreamEnding['finish']>, reason: string | null): void => {
@@ -6723,9 +6722,9 @@ export class BuyerProxy {
             if (failedReply && adaptedStartResponse.statusCode >= 400) streamingHeaders['x-should-retry'] = 'false'
             const nativeAnswer = !streamResponseAdapter && requestForPeer.method !== 'HEAD'
               && adaptedStartResponse.statusCode >= 200 && adaptedStartResponse.statusCode < 300
-            const contentType = streamingHeaders['content-type']
-            if (nativeAnswer) nativeStream = { ending: new NativeStreamEnding(() => requestedAnswers(requestForPeer), contentType), tracker }
-            if (streamResponseAdapter || (nativeAnswer && (isSseContentType(contentType) || isJsonContentType(contentType)))) {
+            const ending = nativeAnswer ? new NativeStreamEnding(() => requestedAnswers(requestForPeer), streamingHeaders['content-type']) : null
+            if (ending) nativeStream = { ending, tracker }
+            if (streamResponseAdapter || ending?.hasTrailer) {
               if (
                 adaptedStartResponse.statusCode >= 200
                 && adaptedStartResponse.statusCode !== 204
@@ -6769,6 +6768,7 @@ export class BuyerProxy {
 
         const started = stream.start
         const streamed = started !== null
+        if (streamed && streamedStatusCode < 300 && response.statusCode >= 300) throw new Error(`Seller gave up on its stream with status ${response.statusCode}`)
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
@@ -7043,7 +7043,7 @@ export class BuyerProxy {
             : (streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []))
           : []
         const nativeEnd = nativeStream?.ending.finish(true) ?? null
-        const nativeOutcome = nativeEnd?.ending !== 'whole' ? null : nativeStream?.tracker.finish().isEmpty ? 'no_answer' : 'completed'
+        const nativeOutcome = nativeEnd?.ending !== 'whole' && nativeEnd?.ending !== 'short' ? null : nativeStream?.tracker.finish().isEmpty ? 'no_answer' : 'completed'
         // A transport fault after a native stream or the adapter already delivered a terminal answer (`completed`,
         // `incomplete`, or `no_answer`) did not interrupt what the client received: skip
         // transport-failure bookkeeping and judge the outcome that was delivered. Usage and
@@ -7068,7 +7068,7 @@ export class BuyerProxy {
             // Native streams (and adapters that already closed) have no in-band failure signal
             // once HTTP 200 headers are sent: abort the HTTP transfer instead of terminating
             // cleanly with a chunked EOF.
-            res.destroy()
+            breakOff()
           } else if (nativeEnd) {
             endNativeStream(nativeEnd, message)
           } else {

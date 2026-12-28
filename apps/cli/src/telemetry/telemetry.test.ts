@@ -739,7 +739,7 @@ test('a stream that ends with the seller\'s error, or unfinished, is logged as f
         if (clientLeaves) setTimeout(() => res.destroy(), 100)
         else res.resume()
       })
-      req.on('error', () => {})
+      req.on('error', () => resolve())
       req.end(body)
     })
     await handled
@@ -754,15 +754,18 @@ test('a stream that ends with the seller\'s error, or unfinished, is logged as f
 test('a finished answer is logged as completed when its connection then breaks, or its last event has no blank line', async (t) => {
   const usage = 'data: {"choices":[],"usage":{"total_tokens":3}}'
   const breaks = () => { throw new Error('connection to the seller was lost') }
-  for (const [frames, fail, emptyAnswer] of [
+  for (const [frames, fail, emptyAnswer, n] of [
     [[chatEvent({ content: 'x' }), chatEvent({}, 'stop'), 'data: [DONE]\n\n'], breaks, false],
+    [[chatEvent({ content: 'x' }), chatEvent({}, 'stop'), 'data: [DONE]\n\n'], breaks, false, 2],
     [[chatEvent({}, 'stop'), 'data: [DONE]\n\n'], breaks, true],
     [[chatEvent({ content: 'x' }), chatEvent({}, 'stop').trimEnd()], undefined, false],
-    [[chatEvent({ content: 'x' }), `${chatEvent({}, 'stop').trimEnd()}\n${usage}`], undefined, false],
+    [[chatEvent({ content: 'x' }, 'stop').trimEnd()], undefined, false],
+    [[chatEvent({ content: 'x' }, 'stop').trimEnd()], breaks, false],
+    [[chatEvent({ content: 'x' }), `${chatEvent({}, 'stop')}${usage}`], undefined, false],
   ] as const) {
     const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200)
     ;(proxy as any)._node.sendRequestStream = streamingSellerStub([...frames], undefined, { failAfterChunks: fail })
-    await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }), new FakeResponse('flushed'))
+    await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }], ...(n ? { n } : {}) }), new FakeResponse('flushed'))
     await telemetry.close()
     const finished = events.find((event) => event.event === 'buyer_request_finished')!.properties
     assert.equal(finished['outcome'], 'success', frames.at(-1))

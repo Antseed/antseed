@@ -7,7 +7,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import { connect, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { collectStreamingHttpOutcome, invokeProxy, makeProxyRequest, makeProxyResponse, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub, type StreamingHttpOutcome } from './proxy-test-support.js'
+import { collectStreamingHttpOutcome, invokeProxy, makeProxyRequest, makeProxyResponse, postStreamingChat, repeatSseFrameBeyondInspectionLimit, streamingSellerStub, type SellerReply, type StreamingHttpOutcome } from './proxy-test-support.js'
 import {
   STREAM_ERROR_CODE_TRAILER,
   STREAM_ERROR_MESSAGE_TRAILER,
@@ -10598,7 +10598,7 @@ const mediaFrame = (type: string): string => `event: ${type}\ndata: ${JSON.strin
 async function streamOverHttp(
   client: 'native' | 'translated' | 'responses',
   frames: string[],
-  fail?: () => never,
+  fail?: () => SellerReply,
   start: { statusCode?: number; contentType?: string } = {},
   images?: { n: number },
 ): Promise<StreamingHttpOutcome> {
@@ -10793,8 +10793,8 @@ test('an HTTP/1.0 client, which can get no trailer, has its connection reset whe
   const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   try {
-    for (const [frames, whole] of [[[PARTIAL_CHAT_FRAME], false], [[PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME], true]] as const) {
-      ;(proxy as any)._node.sendRequestStream = streamingSellerStub([...frames], { 'content-type': 'text/event-stream' })
+    for (const [frames, whole, fail] of [[[PARTIAL_CHAT_FRAME], false, undefined], [[PARTIAL_CHAT_FRAME], false, streamLimitFault], [[PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME], true, undefined]] as const) {
+      ;(proxy as any)._node.sendRequestStream = streamingSellerStub([...frames], { 'content-type': 'text/event-stream' }, { failAfterChunks: fail })
       const { received, reset } = await new Promise<{ received: string; reset: boolean }>((resolve) => {
         let received = ''
         let reset = false
@@ -10835,11 +10835,19 @@ test('a reply with no body, to HEAD or with status 204, is not broken off', asyn
   }
 })
 
-test('a native stream that has begun is broken off when the seller\'s last word is an error reply', async () => {
-  const outcome = await streamOverHttp('native', [PARTIAL_CHAT_FRAME], (() => ({ requestId: 'r', statusCode: 502, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"boom"}}') })) as never)
-  assert.equal(outcome.statusCode, 200)
-  assert.equal(outcome.body, PARTIAL_CHAT_FRAME)
-  assert.equal(outcome.endedCleanly, false)
+test('a stream that has begun is a failure when the seller\'s last word is an error reply', async () => {
+  const errorReply = () => ({ requestId: 'r', statusCode: 502, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"boom"}}') })
+  const native = await streamOverHttp('native', [PARTIAL_CHAT_FRAME], errorReply)
+  assert.equal(native.statusCode, 200)
+  assert.equal(native.body, PARTIAL_CHAT_FRAME)
+  assert.equal(native.endedCleanly, false)
+  assert.equal((await streamOverHttp('native', ['ID3 half of a sound file'], errorReply, { contentType: 'audio/mpeg' })).endedCleanly, false)
+  for (const client of ['translated', 'responses'] as const) {
+    const translated = await streamOverHttp(client, [PARTIAL_CHAT_FRAME], errorReply)
+    assert.equal(translated.trailers[STREAM_ERROR_CODE_TRAILER], 'upstream_stream_interrupted', client)
+    const finished = await streamOverHttp(client, [PARTIAL_CHAT_FRAME, FINISHED_CHAT_FRAME, 'data: [DONE]\n\n'], errorReply)
+    assert.equal(finished.trailers[STREAM_ERROR_CODE_TRAILER], undefined, `${client}, finished`)
+  }
 })
 
 test('mid-stream buyer-stream-limit reports the local buffer limit on translated streams and aborts if already ended', async () => {

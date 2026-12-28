@@ -4,14 +4,16 @@ import { Readable } from 'node:stream'
 import type { AntseedNode } from '@antseed/node'
 import type { BuyerProxy } from './buyer-proxy.js'
 
+export type SellerReply = Awaited<ReturnType<AntseedNode['sendRequestStream']>>
+
 /**
  * A seller's `sendRequestStream` that streams `chunks` as its whole answer, with
- * `headers`; the last chunk ends the wire.
+ * `headers`; the last chunk ends the wire, unless `failAfterChunks` throws or has another last word.
  */
 export function streamingSellerStub(
   chunks: string[],
   headers: Record<string, string> = { 'content-type': 'text/event-stream' },
-  options?: { statusCode?: number; failAfterChunks?: (requestId: string) => Promise<never> | never },
+  options?: { statusCode?: number; failAfterChunks?: (requestId: string) => SellerReply | Promise<SellerReply> },
 ): AntseedNode['sendRequestStream'] {
   return async (_peer, sent, callbacks) => {
     const start = { requestId: sent.requestId, statusCode: options?.statusCode ?? 200, headers, body: new Uint8Array() }

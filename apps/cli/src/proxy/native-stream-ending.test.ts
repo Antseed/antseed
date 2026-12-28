@@ -42,7 +42,7 @@ function streams(typed: Typed, big = ''): Record<string, Stream> {
     'chat, tool call': [[chat({ tool_calls: [{ index: 0, function: { arguments: '{"a":"}' } }] }, null), chat({}, 'tool_calls')], 1],
     'chat, two choices': [[chat({ content: 'a' }, null), chat({ content: 'b' }, null, 1), chat({}, 'stop'), chat({}, 'stop', 1), DONE], 3, 2],
     'completion': [[json({ choices: [{ index: 0, text: 'Hel', finish_reason: null }] }), json({ choices: [{ index: 0, text: 'lo', finish_reason: 'stop' }] })], 1],
-    'Anthropic': [[typed('message_start', { message: { content: [] } }), typed('content_block_delta', { delta: { type: 'text_delta', text: 'Hello' } }), typed('message_delta', { delta: { stop_reason: 'end_turn' } }), typed('message_stop')], 2],
+    'Anthropic': [[typed('message_start', { message: { content: [] } }), typed('content_block_delta', { delta: { type: 'text_delta', text: 'Hello' } }), typed('message_delta', { delta: { stop_reason: 'end_turn' } }), typed('message_stop')], 3],
     'Anthropic, no reason': [[typed('content_block_delta', { delta: { type: 'text_delta', text: 'Hello' } }), typed('message_stop')], 1],
     'Anthropic, in one event': [[json({ type: 'message', content: message, stop_reason: 'end_turn' })], 0],
     'Responses': [[typed('response.created', { response: { status: 'in_progress' } }), typed('response.output_text.delta', { delta: 'Hello' }), typed('response.completed', { response: { status: 'completed', output } })], 2],
@@ -60,8 +60,8 @@ function streams(typed: Typed, big = ''): Record<string, Stream> {
   }
 }
 
-/** What stands between two events and after the last; some sellers put no blank line between them. */
-const FRAMINGS: Array<[between: string, after: string]> = [['\n\n', '\n\n'], ['\n\n', '\n'], ['\n\n', ''], ['\n', '\n\n'], ['\n', ''], ['\r\n\r\n', '\r\n\r\n'], ['\nid: 1\n\n: ping\n\n', '\n\n']]
+/** What stands between two events and after the last. */
+const FRAMINGS: Array<[between: string, after: string]> = [['\n\n', '\n\n'], ['\n\n', '\n'], ['\n\n', ''], ['\r\n\r\n', '\r\n\r\n'], ['\nid: 1\n\n: ping\n\n', '\n\n']]
 
 test('a stream is whole from the end of its answer on, and cut anywhere before that', () => {
   for (const [place, typed] of Object.entries(TYPED)) {
@@ -109,7 +109,7 @@ test('an event with a large image or text in it is read like any other', () => {
   const many = json({ choices: Array.from({ length: 200 }, (_, index) => ({ index, delta: { content: 'a' }, finish_reason: 'stop' })) })
   assert.deepEqual([200, 2].map((answers) => read(many, false, answers).ending), ['whole', 'whole'])
   assert.equal(read(chat({ content: 'a' }, 'stop'), false, 2).ending, 'short')
-  assert.equal(read(`${chat({ content: 'a' }, 'stop')}\n\n${DONE}`, false, 2).ending, 'whole', 'the seller says that it is done')
+  assert.equal(read(`${chat({ content: 'a' }, 'stop')}\n\n${DONE}`, false, 2).ending, 'short', 'the seller says that it is done')
   for (const size of [7, 65_536, 1e7]) assert.equal(read(json({ choices: [{ index: 0, delta: { content: BIG.repeat(size === 7 ? 1 : 50) }, finish_reason: 'stop' }] }), true, 1, size).ending, 'whole')
   for (const start of ['', 'x']) {
     const escapes = start + '"'.repeat(100_000)
@@ -183,13 +183,13 @@ test('an event that was cut off, and shows more of the answer, takes back the en
     [`event: image_generation.completed\n${image.trimEnd()}\n`, 'da', 'whole'],
     [image, 'event: image_generation.completed\ndata: {', 'cut'],
     [image, 'event: image_generation.comp', 'cut'],
-    [`event: image_generation.completed\n${image.trimEnd()}\n`, 'event: image_generation.completed\n', 'cut'],
-    [`event: image_generation.completed\n${image.trimEnd()}\n`, 'data: [', 'whole'],
+    [`event: image_generation.completed\n${image.trimEnd()}\n`, 'event: image_generation.completed\n', 'whole'],
+    [`event: image_generation.completed\n${image.trimEnd()}\n`, 'data: [', 'cut'],
     [image, 'data: {"type":"image_generation.completed","b64', 'cut'],
   ] as const) {
     assert.equal(read(before + cut, true).ending, ending, before + cut)
-    // Another relay can close the event that it was cut in. Then one of the two asked for is missing.
-    if (cut !== 'da') assert.equal(read(`${before}${cut}\n\n`, false, 2).ending, ending === 'whole' ? 'short' : ending, before + cut)
+    // Another relay can close the event that it was cut in. With two asked for, the answer had not ended before it.
+    if (cut !== 'da') assert.equal(read(`${before}${cut}\n\n`, false, 2).ending, ending === 'whole' ? (cut.includes('{') ? 'cut' : 'short') : ending, before + cut)
   }
 })
 
@@ -316,9 +316,66 @@ test('an event spread over lines is read as one, and nothing inside it as an eve
   assert.deepEqual(read(body, true), { ending: 'whole', needsBlankLine: true })
   assert.deepEqual(read(`${chat({ content: 'hi' }, null)}\n\n${DONE}`, true), { ending: 'whole', needsBlankLine: true })
   assert.deepEqual(read(`${body}\n\n`, true), { ending: 'whole', needsBlankLine: false })
-  assert.equal(read(body.slice(0, -1), true).ending, 'cut')
-  assert.equal(read(`${body}\n${DONE}\n\n`, true).ending, 'whole')
-  assert.equal(read(`${body.replaceAll('stop', '')}\n${chat({}, 'stop')}\n\n`, true).ending, 'whole')
+  assert.equal(read(body.slice(0, -1), true).ending, 'failed', 'not one piece of JSON, so each line counts')
+  const unreadable = body.replace('error', 'note')
+  assert.equal(read(unreadable.slice(0, -1), true).ending, 'cut')
+  assert.equal(read(`${unreadable}\n${DONE}\n\n`, true).ending, 'cut', 'no client can read it')
+  assert.equal(read(`${unreadable.replaceAll('stop', '')}\n${chat({}, 'stop')}\n\n`, true).ending, 'cut')
+})
+
+test('only what its protocol ends with ends an answer', () => {
+  const typed = TYPED['both']!
+  const [text, stop] = [chat({ content: 'Hel' }, null), chat({}, 'stop')]
+  const responses = typed('response.output_text.delta', { delta: 'Hel' })
+  const anthropic = typed('content_block_delta', { delta: { type: 'text_delta', text: 'Hel' } })
+  for (const [events, ending, answers] of [
+    // A step of the answer that completed is not the answer.
+    [[responses, json({ type: 'response.web_search_call.completed', status: 'completed' })], 'cut'],
+    [[responses, json({ type: 'response.output_item.done', status: 'completed', item: {} })], 'cut'],
+    ...['failed', 'cancelled', 'in_progress'].map((status) => [[json({ object: 'response', status, error: null })], 'cut'] as const),
+    // Neither `[DONE]` nor a part of a transcript ends what has an end of its own.
+    [[responses, DONE], 'cut'],
+    [[anthropic, DONE], 'cut'],
+    [[typed('transcript.text.segment', { text: 'Hel' })], 'cut'],
+    // A client cannot read past an event that was cut off, unless the answer had finished.
+    [[text, 'data: {"choices":[{"index":0,"delta":{"content":"lo', DONE], 'cut'],
+    [[text, 'data: {"choices":[{"ind', DONE], 'cut'],
+    [[text, stop, 'data: {"choices":[],"usage":{"tot', DONE], 'whole'],
+    // Named keep-alive events with no data do not break a stream; an error event with no data does.
+    [[text, 'event: ping\ndata:', stop, DONE], 'whole'],
+    [[text, 'event: ping', stop, DONE], 'whole'],
+    [[anthropic, 'event: ping\ndata:', typed('message_stop', {})], 'whole'],
+    [[text, 'event: error', stop, DONE], 'cut'],
+    [[chat({ content: 'a' }, 'stop'), 'data: {"choices":[{"ind', chat({ content: 'b' }, 'stop', 1), DONE], 'cut', 2],
+    [[typed('image_generation.partial_succeeded', { b64_json: 'aa' }), typed('image_generation.completed', {})], 'short', 2],
+  ] as const) {
+    for (const broke of [false, true]) assert.equal(read(`${events.join('\n\n')}\n\n`, broke, answers).ending, ending, events.join('\n'))
+  }
+})
+
+test('events with no blank line between them are one that no client can read', () => {
+  for (const typed of Object.values(TYPED)) {
+    for (const [name, [events, last, answers]] of Object.entries(streams(typed))) {
+      for (let at = 0; at < last; at += 1) {
+        const body = `${events.slice(0, at + 1).join('\n\n')}\n${events.slice(at + 1).join('\n\n')}\n\n`
+        for (const broke of [false, true]) assert.equal(read(body, broke, answers).ending, 'cut', `${name}: ${body}`)
+      }
+    }
+  }
+  // One of its lines can be the seller's error. One failed image of a group is none.
+  const [came, no] = [TYPED['both']!('image_generation.partial_succeeded', { b64_json: 'aa' }), json({ error: { message: 'boom' } })]
+  const [said, delta, stop] = [chat({ content: 'hi' }, 'stop'), TYPED['line']!('content_block_delta', { delta: { text: 'Hel' } }), TYPED['line']!('message_stop', {})]
+  const [failed, end] = [`event: image_generation.partial_failed\n${no}`, TYPED['both']!('image_generation.completed', {})]
+  for (const [events, ending] of [[[came, `${came}\n${no}`, end], 'failed'], [[came, `${no}\n${end}`], 'failed'], [[`${failed}\n${came}`, end], 'cut'], [[failed, `${came}\n${end}`], 'cut'],
+    [[`${no}\n${DONE}`], 'failed'], [[said, `data: ping\n${no}`], 'failed'], [[said, `${no}\ndata: {"id":"c","ob`], 'failed'],
+    // The type of an event can be only in its name.
+    [[`${delta}\nevent: ping\ndata: {}`, stop], 'cut'],
+    [[`${delta}\nevent: ping`, stop], 'cut'],
+    ...['event: ping\ndata: {}', 'event: ping', 'event: ping\ndata:'].map((ping) => [[said, `event: error\ndata: boom\n${ping}`], 'failed'] as const),
+    [[said, 'data: {"id":"c","ob\nevent: error\ndata: boom'], 'failed'],
+    ...['{note}', '[note]', '{"id":"c","ob', '{'].map((line) => [[`data: ${line}\n${no}`, said], 'failed'] as const)] as const) {
+    for (const broke of [false, true]) assert.equal(read(`${events.join('\n\n')}\n\n`, broke, 2).ending, ending, events.join('\n'))
+  }
 })
 
 test('a native stream\'s summary takes its ending from what the client got', () => {
