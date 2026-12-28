@@ -578,6 +578,7 @@ describe('token limits from the upstream model listing', () => {
       both,
       { ...both, '/v1/responses?compat=1': '/v3/responses' },
       { '/v1/chat/completions?api-version=1': '/v4/chat/completions' },
+      { '/V1/chat/completions': '/v3/chat/completions' },
       { '/v1/models': '/catalog/models' },
     ]) expect(await start(rewrite), JSON.stringify(rewrite)).toEqual({ configured });
 
