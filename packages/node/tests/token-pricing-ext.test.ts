@@ -6,6 +6,7 @@ import { Wallet } from 'ethers';
 import { CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1, type NeedAuthPayload, type SpendingAuthPayload } from '@antseed/protocol/messages';
 import { mergeProviderAnnouncements, type PeerMetadata, type ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
 import { decodeNeedAuth, encodeNeedAuth } from '@antseed/protocol/payment-codec';
+import { decodeSpendingAuthMetadata } from '@antseed/protocol/signatures';
 import { PeerAnnouncer } from '../src/discovery/announcer.js';
 import { encodeMetadataForSigning } from '../src/discovery/metadata-codec.js';
 import { hexToBytes, identityFromPrivateKeyHex, verifySignature } from '../src/p2p/identity.js';
@@ -106,6 +107,7 @@ async function serve(p: Provider | Provider[], capabilities: string[], channelId
     waitForPendingAuths: async () => {},
     getAcceptedCumulative: () => spent,
     getCumulativeSpend: () => spent,
+    getReserveMax: () => 1_000_000_000n,
     getEffectiveReserveMax: () => 1_000_000_000n,
     isChannelBlocked: () => false,
     beginBillableRequest: () => {},
@@ -285,6 +287,37 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     expect(metered[1]).toEqual(metered[0]);
   });
 
+  it('bills a split flat-price stream to a buyer and a seller of any age by its first counts', async () => {
+    // An older buyer reads 150 in; the 30 writes named at the end are in neither the bill nor the check.
+    const events = anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50 }, 10, { cache_creation_input_tokens: 30 });
+    await openChannel(FLAT);
+    const served = await serve(provider(FLAT, events), [], channelId);
+    // An older seller's bill has no cache-write count.
+    delete served.needAuth!.cacheWriteInputTokens;
+    expect(await settle(FLAT, served)).toEqual({ owed: 160n, verified: 160n, signed: 160n });
+  });
+
+  it('signs the token counts of a request whose cache writes cost less than its input, on both ways to sign for it', async () => {
+    const pricing: ServiceTokenPricing = { ...FLAT, cacheWriteUsdPerMillion: 0.25 };
+    const signedCounts = () => {
+      const { cumulativeInputTokens, cumulativeOutputTokens } = decodeSpendingAuthMetadata(sent.at(-1)!.metadata);
+      return [sent.at(-1)!.cumulativeAmount, cumulativeInputTokens, cumulativeOutputTokens];
+    };
+    const answer = () => serve(provider(pricing, anthropicStream({ input_tokens: 0, cache_creation_input_tokens: 10_000 }, 10)), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
+    // 10,000 writes × $0.25 + 10 out × $1: at the input price the counts would cost four times the bill.
+    await openChannel(pricing);
+    expect(await settle(pricing, await answer())).toEqual({ owed: 2_510n, verified: 2_510n, signed: 2_510n });
+    expect(signedCounts()).toEqual(['2510', 10_000n, 10n]);
+
+    buyer.retireSession(SELLER.peerId, 'ghost');
+    await openChannel(pricing);
+    const served = await answer();
+    const { negotiator } = buying(() => {});
+    negotiator.estimateCostFromResponse({ peerId: SELLER.peerId } as never, served.response, SERVICE, 'req-2', REQUEST_BODY);
+    await negotiator.sendPostResponseAuthTo(SELLER.peerId, {} as never);
+    expect(signedCounts()).toEqual(['2510', 10_000n, 10n]);
+  });
+
   let others = 0;
   /** Requests to another seller, whose billing the buyer tracks too, up to a limit. */
   function startOthers(count: number): void {
@@ -316,14 +349,16 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
     return { handler, negotiator };
   }
-  const messagesRequest = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' }, body: REQUEST_BODY };
+  // As long as the input its answers report: the buyer counts no more than a request of its size could have.
+  const longBody = encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: 1_000, stream: true, messages: [{ role: 'user', content: 'Hi '.repeat(80_000) }] }));
+  const messagesRequest = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' }, body: longBody };
 
   /** Sends one paid request, lets the buyer judge the seller's bill for it, and signs what it still owes, as before a close. */
-  async function buy(pricing: ServiceTokenPricing, served: Awaited<ReturnType<typeof serve>>, answer: Answer): Promise<bigint[]> {
+  async function buy(pricing: ServiceTokenPricing, served: Awaited<ReturnType<typeof serve>>, answer: Answer, live?: { onResponseStart: () => void; onResponseChunk: () => void }): Promise<bigint[]> {
     const prices = { defaults: FLAT, services: { [SERVICE]: pricing } };
     const { handler, negotiator } = buying(answer);
     const peer = { peerId: SELLER.peerId, providers: ['p'], providerPricing: { p: prices } } as unknown as PeerInfo;
-    const response = await handler.sendRequest(peer, messagesRequest);
+    const response = await handler.sendRequest(peer, messagesRequest, live);
     expect(response.statusCode).toBe(200);
     startOthers(1);
     await buyer.handleNeedAuth(SELLER.peerId, { ...served.needAuth!, channelId, requestId: 'req-1' }, mux);
@@ -351,6 +386,22 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       expect(await buy(TIERED, served, (attempt, respond) => { if (!lose(respond, attempt)) respond(served.response, { streamingStart: false }); })).toEqual([424_000n, 424_000n, 424_000n]);
     });
   }
+
+  it('prices a live stream whose opening frame carries its input at the tier it reaches, as a buffered one', async () => {
+    const events = anthropicStream({ input_tokens: 210_000 }, 1_000);
+    for (const live of [undefined, { onResponseStart: () => {}, onResponseChunk: () => {} }]) {
+      await openChannel(TIERED);
+      const served = await serve(provider(TIERED, events), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
+      const whole = served.response.body.toString();
+      const opening = whole.indexOf('\n\n') + 2;
+      expect(whole.slice(0, opening)).toContain('"input_tokens":210000');
+      expect(await buy(TIERED, served, (_attempt, respond, chunk) => {
+        respond({ ...served.response, body: encoder.encode(whole.slice(0, opening)) }, { streamingStart: true });
+        void chunk({ requestId: 'req-1', data: encoder.encode(whole.slice(opening)), done: true });
+      }, live)).toEqual([424_000n, 424_000n, 424_000n]);
+      buyer.retireSession(SELLER.peerId, 'ghost');
+    }
+  });
 
   it("doesn't check a seller's bill at the price of another seller whose free allowance covered a cancelled attempt", async () => {
     const dear: ServiceTokenPricing = { inputUsdPerMillion: 4, outputUsdPerMillion: 4 };
