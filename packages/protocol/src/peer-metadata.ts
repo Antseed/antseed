@@ -17,7 +17,7 @@ import {
 } from './service-api.js';
 
 /** Newest metadata version this build signs and understands. */
-export const METADATA_VERSION = 21;
+export const METADATA_VERSION = 22;
 /** Oldest announced metadata version buyers still accept from sellers. */
 export const MIN_SUPPORTED_METADATA_VERSION = 10;
 /**
@@ -72,7 +72,7 @@ export const FREE_CACHED_INPUT_METADATA_VERSION = 20;
  * tiers. Older documents leave such services out: their buyers would price the
  * answer lower than the seller bills it.
  */
-export const EXTENDED_TOKEN_PRICING_METADATA_VERSION = 21;
+export const EXTENDED_TOKEN_PRICING_METADATA_VERSION = 22;
 export const WELL_KNOWN_SERVICE_CATEGORIES = [
   "privacy",
   "legal",
@@ -102,7 +102,7 @@ export interface ContextPricingTier extends PricingLevel {
   aboveInputTokens: number;
 }
 
-/** One service's prices. Only a service carries the two extended ones (metadata v21+), never a provider's defaults. */
+/** One service's prices. Only a service carries the two extended ones (metadata v22+), never a provider's defaults. */
 export interface ServiceTokenPricing extends PricingLevel {
   /** Long-context price levels, thresholds ascending. */
   contextTiers?: readonly ContextPricingTier[];

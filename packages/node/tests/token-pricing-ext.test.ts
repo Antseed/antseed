@@ -92,7 +92,7 @@ async function readByBuyers(providers: Provider[], version: number): Promise<Pee
 }
 
 /** The price a buyer reads for the service. */
-async function priceBuyersRead(p: Provider, version = 21): Promise<ServiceTokenPricing> {
+async function priceBuyersRead(p: Provider, version = 22): Promise<ServiceTokenPricing> {
   return (await readByBuyers([p], version)).providerPricing![p.name]!.services![SERVICE]!;
 }
 
@@ -445,7 +445,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     metadata.mockRestore();
     expect((await serve(p, capable, undefined, {}, announcer)).response.statusCode).toBe(200);
     // A later version carries them too.
-    vi.spyOn(announcer, 'getMetadataForVersion').mockReturnValue({ version: 22 } as PeerMetadata);
+    vi.spyOn(announcer, 'getMetadataForVersion').mockReturnValue({ version: 23 } as PeerMetadata);
     expect((await serve(p, capable, undefined, {}, announcer)).response.statusCode).toBe(200);
   });
 
@@ -486,7 +486,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   const dearTier: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
   // The seller's upstreams in its order, as [name, prices]; the buyer names "a" and sees "b" at the flat price.
   const placements: Array<[string, number, Array<[string, Record<string, ServiceTokenPricing>]>]> = [
-    ['the seller would fall back to a dearer one', 21, [['a', other], ['c', { [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
+    ['the seller would fall back to a dearer one', 22, [['a', other], ['c', { [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
     ['its own offer is missing from a list saved before the upgrade', 20, [['a', { ...other, [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
   ];
   for (const [name, version, upstreams] of placements) {
@@ -532,7 +532,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
 
   it('announces a flat price as configured, whatever metadata version a buyer asks for', async () => {
     const flat = { inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 0.0049999999 };
-    for (const version of [20, 21]) expect(await priceBuyersRead(provider(flat, []), version)).toEqual(flat);
+    for (const version of [20, 22]) expect(await priceBuyersRead(provider(flat, []), version)).toEqual(flat);
   });
 
   it('announces a price of up to 6 significant digits as configured', async () => {

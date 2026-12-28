@@ -17,7 +17,7 @@ const EXTENDED: ServiceTokenPricing = {
   ],
 };
 
-function seller(version = 21): PeerMetadata {
+function seller(version = 22): PeerMetadata {
   return {
     peerId: 'a'.repeat(40) as PeerMetadata['peerId'], version, region: 'us', timestamp: 1_700_000_000_000, signature: 'b'.repeat(130),
     providers: [{
@@ -29,7 +29,7 @@ function seller(version = 21): PeerMetadata {
 
 const fieldsOf = (metadata: PeerMetadata) => validateMetadata(metadata).map((error) => error.field);
 
-describe('metadata v21: cache-write prices and context tiers', () => {
+describe('metadata v22: cache-write prices and context tiers', () => {
   it('round-trips every price, a tier price of 0 apart from none', () => {
     expect(validateMetadata(seller())).toEqual([]);
     const decoded = decodeMetadata(encodeMetadata(seller()));
@@ -109,7 +109,7 @@ describe('metadata v21: cache-write prices and context tiers', () => {
 
   it('serves each buyer the version it asks for, signed', async () => {
     const announcer = await announce(['flat', 'long'], { flat: FLAT, long: EXTENDED });
-    for (const [requested, version, services] of [[21, 21, ['flat', 'long']], [20, 20, ['flat']], [undefined, 12, ['flat']]] as const) {
+    for (const [requested, version, services] of [[22, 22, ['flat', 'long']], [21, 20, ['flat']], [20, 20, ['flat']], [undefined, 12, ['flat']]] as const) {
       const received = JSON.parse(JSON.stringify(announcer.getMetadataForVersion(requested))) as PeerMetadata;
       expect(received.version).toBe(version);
       expect(received.providers[0]!.services).toEqual(services);
@@ -119,8 +119,8 @@ describe('metadata v21: cache-write prices and context tiers', () => {
 
   it('announces the services a provider lists when it keeps the price of one it does not', async () => {
     const announcer = await announce(['long'], { long: EXTENDED, paused: EXTENDED });
-    const served = announcer.getMetadataForVersion(21)!;
-    expect(served.version).toBe(21);
+    const served = announcer.getMetadataForVersion(22)!;
+    expect(served.version).toBe(22);
     expect(served.providers[0]!.servicePricing).toEqual({ long: EXTENDED });
   });
 
@@ -129,10 +129,10 @@ describe('metadata v21: cache-write prices and context tiers', () => {
     const four = { ...EXTENDED, contextTiers: [1, 2, 3, 4].map((n) => ({ ...EXTENDED.contextTiers![0]!, aboveInputTokens: n * 100_000 })) };
     const names = Array.from({ length: 450 }, (_, i) => `model-${i}`);
     const announcer = await announce(['flat', ...names], { flat: FLAT, ...Object.fromEntries(names.map((name) => [name, four])) });
-    const served = announcer.getMetadataForVersion(21)!;
+    const served = announcer.getMetadataForVersion(22)!;
     expect(served.version).toBe(20);
     expect(served.providers[0]!.services).toEqual(['flat']);
-    expect(warn.mock.calls.flat().join()).toMatch(/v21: .*JSON/);
+    expect(warn.mock.calls.flat().join()).toMatch(/v22: .*JSON/);
     // A busy seller builds a new document several times a second: it is warned once.
     await announcer.refreshMetadata();
     expect(warn).toHaveBeenCalledTimes(1);

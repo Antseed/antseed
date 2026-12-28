@@ -427,7 +427,7 @@ describe('SellerCache discovery', () => {
     vi.spyOn(DHTNode.prototype, 'stop').mockResolvedValue();
     vi.spyOn(PeerLookup.prototype, 'findAllExhaustive').mockImplementation(async function (this: unknown) {
       await (this as { config: { metadataResolver: HttpMetadataResolver } }).config.metadataResolver.resolve({ host: '1.1.1.1', port: 6882 });
-      return [20, 21].map((version) => ({ metadata: { peerId: String(version).repeat(20), version } })) as never;
+      return [20, 22].map((version) => ({ metadata: { peerId: String(version).repeat(20), version } })) as never;
     });
     const fetchMock = vi.fn().mockRejectedValue(new Error('offline'));
     vi.stubGlobal('fetch', fetchMock);
