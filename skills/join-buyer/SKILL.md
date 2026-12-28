@@ -84,14 +84,16 @@ curl -fsSL https://antseed.com/install.sh | ANTSEED_INSTALL_NO_OPEN=1 bash
   LOG="$(mktemp ~/antseed-install.XXXXXX)" && (      # a new file each run, readable only by this user
     set -o pipefail
     curl -fsSL https://antseed.com/install.sh | bash -s -- --domain <host> > "$LOG" 2>&1   # without a hostname: --server
-    status=$?
+    rc=$?      # not "status", which zsh reserves
     sed -E 's/antseed_[A-Za-z0-9_-]+/antseed_…/g; s|(/setup#)[^[:space:]]+|\1…|g' "$LOG"
-    echo "Full output: $LOG (installer exit status $status)"
-    exit "$status"
+    echo "Full output: $LOG (installer exit status $rc)"
+    exit "$rc"
   )
   ```
 
   If the status is not 0, the gateway is not ready: tell the user what the masked output says went wrong and fix that before Step 2.
+
+  If the masked summary has an `API key:` line, tell the user now that their `admin` key is in the file named after `Full output:`, on the server: they open the file in their own terminal, save the key in their password manager and delete the file. Never read the key out or ask for it.
 
   Never read that file unmasked, and never delete or overwrite one from an earlier run: it can hold the only copy of the `admin` key. See https://antseed.com/docs/gateway/server.
 
@@ -127,27 +129,35 @@ antseed buyer balance --json
 ## Step 3: Create an API key
 
 ```bash
-umask 077
-antseed gateway key create --label "<first tool, or 'My agent'>" --allow-topup --json > ~/.antseed/first-key.json
-jq -r .apiKey ~/.antseed/first-key.json > ~/.antseed/first-key.secret
-jq -r .id ~/.antseed/first-key.json      # the key id, for logs and limits
-rm ~/.antseed/first-key.json
+save_key() (      # save_key <name> <label> [options]: saves a new key in ~/.antseed/<name>-key.secret, never over one that is there
+  set -o pipefail; umask 077; F=~/.antseed/"$1"-key.secret; LABEL="$2"; shift 2; mkdir -p ~/.antseed
+  [ ! -e "$F" ] || { echo KEY-EXISTS; exit 0; }
+  antseed gateway key create --label "$LABEL" "$@" --json | jq -er .apiKey > "$F.new" && mv "$F.new" "$F" && echo KEY-SAVED || { rm -f "$F.new"; echo KEY-FAILED; }
+)
+check_key() {      # check_key <key file>: prints the key's id and limits, or the gateway's error code; free, and reaches no seller
+  printf 'header = "Authorization: Bearer %s"\n' "$(cat "$1")" | curl -s -K - "$BASE/v1/key" \
+  | jq -c 'if .data then (.data | {id, label, limits: (.limits | map_values(.limit_usd))}) else .error.code end'
+}
+save_key first "<first tool, or 'My agent'>" --allow-topup
+check_key ~/.antseed/first-key.secret      # note the id, for limits
 ```
 
-Read the secret from that file whenever you need it (`ANTSEED_API_KEY="$(cat ~/.antseed/first-key.secret)"`). Never print it, in the chat or in a command's output. Create the key with no spend limit: a $0 limit would keep refusing paid models after the user funds. `--allow-topup` lets whoever holds the key add funds to the wallet with x402 (Step 7); top-ups only add money, they never spend it.
+`KEY-EXISTS` means an earlier setup saved a key there, and tools may still read that file. If `check_key` prints its details, use that key and leave its limits as they are. If it prints an error code, the key belongs to another gateway or no longer works: leave the file alone, save a new key under another name (`save_key second …`) and use that name wherever this skill says `first-key`. If it prints nothing, no gateway answers at `$BASE`: fix that first.
+
+Read the secret from that file whenever you need it (`ANTSEED_API_KEY="$(cat ~/.antseed/first-key.secret)"`). Never print it, in the chat or in a command's output. Give a new key no spend limit: a $0 limit would keep refusing paid models after the user funds. `--allow-topup` lets whoever holds the key add funds to the wallet with x402 (Step 7); top-ups only add money, they never spend it.
 
 ## Step 4: The first answer, free
 
-Pick a free text model that automatic routing will use (free, and not below the default minimum trust score of 60; a new seller has no score yet). Prefer one that can use tools, so it also suits coding agents:
+Pick a free text model that automatic routing will use (free, and with a trust score of at least 60, the default minimum; automatic routing also skips a new seller that has no score yet). Prefer one that can use tools, so it also suits coding agents:
 
 ```bash
 export ANTSEED_API_KEY="$(cat ~/.antseed/first-key.secret)"
 curl -s "$BASE/v1/models" -H "Authorization: Bearer $ANTSEED_API_KEY" > /tmp/antseed-models.json
-jq -r '[.data[] | select(.type == "text" and any(.peers[]; .inputUsdPerMillion == 0 and .outputUsdPerMillion == 0 and ((.effectiveReputationScore // 60) >= 60)))]
+jq -r '[.data[] | select(.type == "text" and any(.peers[]; .inputUsdPerMillion == 0 and .outputUsdPerMillion == 0 and ((.effectiveReputationScore // 0) >= 60)))]
        | (map(select(.capabilities.tool_use == true)) + .) | .[0].id // empty' /tmp/antseed-models.json
 ```
 
-If nothing comes back, the buyer may still be discovering sellers: wait 30 seconds and run it again. If there is still no free model, say so in one line and go to Step 5 and Step 7.
+If nothing comes back, the buyer may still be discovering sellers: wait 30 seconds and run it again. If there is still no free model, say so in one line and skip the rest of this step. Still do Steps 5 and 6, without the test requests: the user picks a model from Step 5's list for their tools, and it works once they have added funds.
 
 Make a second key for the test requests, with a $0 spend limit. The gateway sends such a key to free sellers only, for text and images, and refuses the request when there is none. The key from Step 3 has no limit, and a model with a free seller can have paid ones too, so a test with that key could cost money:
 
@@ -181,7 +191,7 @@ Show the user, in a few lines: the answer, the model, the seller (the shortened 
 ### A free picture, when there is one
 
 ```bash
-jq -r '[.data[] | select(.type == "image" and any(.peers[]; .maxImageUsdPerImage == 0 and ((.effectiveReputationScore // 60) >= 60)))] | .[0].id // empty' /tmp/antseed-models.json
+jq -r '[.data[] | select(.type == "image" and any(.peers[]; .maxImageUsdPerImage == 0 and ((.effectiveReputationScore // 0) >= 60)))] | .[0].id // empty' /tmp/antseed-models.json
 ```
 
 If that prints a model, make one picture with this fixed prompt, again with nothing about the user or their project in it, and save it; never print the base64:
@@ -189,11 +199,13 @@ If that prints a model, make one picture with this fixed prompt, again with noth
 ```bash
 jq -n --arg model "<free image model>" --arg prompt "A friendly ant carrying a glowing seed, flat illustration" '{model: $model, prompt: $prompt, n: 1, response_format: "b64_json"}' \
 | curl -s "$BASE/v1/images/generations" -H "Authorization: Bearer $(cat ~/.antseed/check-key.secret)" -H "Content-Type: application/json" -d @- > /tmp/antseed-image.json
-jq -r '.data[0].b64_json // .images[0] // empty' /tmp/antseed-image.json | base64 --decode > ./antseed-first-image.png
+PICTURE="$(mktemp -d)/antseed-first-image.png"      # outside the user's project
+jq -r '.data[0].b64_json // .images[0] // empty' /tmp/antseed-image.json | base64 --decode > "$PICTURE"
+[ -s "$PICTURE" ] && echo "$PICTURE" || echo NO-PICTURE
 rm /tmp/antseed-image.json
 ```
 
-On a local machine open it (`open` on macOS, `xdg-open` on Linux); on a server give the path. If the request fails or no image model is free, skip it silently: images come up again in Step 5.
+On a local machine open it (`open` on macOS, `xdg-open` on Linux); on a server give the path. If it prints `NO-PICTURE` or no image model is free, skip it silently: images come up again in Step 5.
 
 ## Step 5: Show what the network offers
 
@@ -233,10 +245,8 @@ Give the user everything in one block. Say where the key is, never the key itsel
 > **Your Antseed gateway**
 > - Base URL: `$BASE/v1` (Anthropic-format tools: `$BASE`)
 > - API key: "<label>", saved in `~/.antseed/first-key.secret`. To see it, run `cat ~/.antseed/first-key.secret` in your own terminal, not in this chat.
-> - Model: `<free model>`
+> - Model: `<free model>` (with no free model: the one they pick, "once you add funds")
 > - Console: `$BASE/console` (you'll open it when you add funds)
-
-If the server installer's masked summary has an `API key:` line, tell the user that their `admin` key is in the file it named after `Full output:`, on the server: they open the file in their own terminal, save the key in their password manager and delete the file. Never read the key out or ask for it.
 
 Then ask **"What do you want to use it for?"** and offer what people use Antseed for:
 
@@ -250,44 +260,41 @@ Then ask **"What do you want to use it for?"** and offer what people use Antseed
 
 Set up only what the user picks. For each tool, start with its key:
 
-1. **Give it a key.** Use the one from Step 3, or make the tool its own, so its usage shows up separately in the log. This saves the secret without printing it, and keeps an older key file if it fails:
+1. **Give it a key.** Use the one from Step 3, or make the tool its own, so its usage shows up separately in the log. Use the two commands from Step 3, with what it says about `KEY-EXISTS`:
 
    ```bash
-   ( set -o pipefail; umask 077; F=~/.antseed/<tool>-key.secret
-     antseed gateway key create --label "<tool>" --json | jq -er .apiKey > "$F.new" && mv "$F.new" "$F" && echo KEY-SAVED || echo KEY-FAILED )
+   save_key <tool> "<tool>"
+   check_key ~/.antseed/<tool>-key.secret
    ```
 
    Cursor, Hermes and OpenClaw: go to their own sections now. For every other tool, carry on:
 
 2. **Write its config**, below, with that key file and the model. Where an example says `http://localhost:8379`, write the value of `$BASE`.
-3. **Ask the gateway, not the tool.** A coding tool adds the user's own instructions, memory and project to its requests, and those would go to a seller. Send two fixed requests yourself instead:
+3. **Ask the gateway, not the tool.** A coding tool adds the user's own instructions, memory and project to its requests, and those would go to a seller. Send one fixed request yourself instead, with the $0 key from Step 4:
 
    ```bash
-   ask() {      # ask <path> <key file> [curl options]: prints the status and, on a failure, the gateway's error code and Retry-After
-     OUT="$(mktemp -d)"; URL="$BASE/v1/$1"; KEY_FILE="$2"; shift 2
-     STATUS="$(printf 'header = "Authorization: Bearer %s"\n' "$(cat "$KEY_FILE")" | curl -s -K - -D "$OUT/headers" -o "$OUT/body" -w '%{http_code}' "$URL" -H "Content-Type: application/json" "$@")"
+   ask() (      # ask <path> <JSON body>: prints the status and, on a failure, the gateway's error code and Retry-After
+     OUT="$(mktemp -d)"
+     STATUS="$(printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.antseed/check-key.secret)" | curl -s -K - -D "$OUT/headers" -o "$OUT/body" -w '%{http_code}' "$BASE/v1/$1" -H "Content-Type: application/json" -d "$2")"
      echo "$STATUS"
      if [ "$STATUS" != 200 ]; then
        jq -c '.error | {type, code, limit, resets_at} | with_entries(select(.value != null))' "$OUT/body" 2>/dev/null
        grep -i '^retry-after:' "$OUT/headers" 2>/dev/null
      fi
      rm -rf "$OUT"
-   }
-   CHECK=~/.antseed/check-key.secret
+   )
    CHAT="$(jq -n --arg model "<free model>" '{model: $model, max_tokens: 64, messages: [{role: "user", content: "Reply with OK."}]}')"
    ```
 
-   First, the tool's own key. This asks for the key's details, which costs nothing and reaches no seller: `ask key <the tool's key file>`
+   Run only the one for the API format the tool uses:
 
-   Then the API format the tool uses, always with the $0 key from Step 4:
+   - OpenAI-compatible tools and SDKs: `ask chat/completions "$CHAT"`
+   - Claude Code and the Anthropic SDK: `ask messages "$CHAT"`
+   - Codex: `ask responses "$(jq -n --arg model "<free model>" '{model: $model, max_output_tokens: 64, input: "Reply with OK."}')"`
 
-   - OpenAI-compatible tools and SDKs: `ask chat/completions "$CHECK" -d "$CHAT"`
-   - Claude Code and the Anthropic SDK: `ask messages "$CHECK" -d "$CHAT"`
-   - Codex: `ask responses "$CHECK" -d "$(jq -n --arg model "<free model>" '{model: $model, max_output_tokens: 64, input: "Reply with OK."}')"`
+4. **Say what that shows, and no more.** `check_key` showed that the gateway accepts the tool's key, and `200` that it answers in the tool's format. It does not show that the tool read its config or that the tool's own model answers, so don't call the tool ready: tell the user it is set up, that their first message in a new session of the tool is the real test, and that the message shows up in `antseed gateway logs --limit 1`. If the wallet has funds, also tell them that messages from the tool can cost money, even with a model that has a free seller. On any other status, look up the error code it printed under Troubleshooting (`000`: nothing answers at `$BASE`), fix it and ask again before you hand the tool over. If Step 4 found no free model, or no free seller answers now, skip this request and say that the setup is not fully checked yet.
 
-4. **Say what that shows, and no more.** `200` twice means the gateway accepts the tool's key and answers in its format. It does not show that the tool read its config or that the tool's own model answers, so don't call the tool ready: tell the user it is set up, that their first message in a new session of the tool is the real test, and that the message shows up in `antseed gateway logs --limit 1`. On any other status, look up the error code it printed under Troubleshooting (`000`: nothing answers at `$BASE`), fix it and ask again before you hand the tool over. If Step 4 found no free model, or no free seller answers now, skip the second request and say that the setup is not fully checked yet.
-
-When every tool is done, remove the test key: `antseed gateway key revoke "$(cat ~/.antseed/check-key.id)" && rm ~/.antseed/check-key.id ~/.antseed/check-key.secret`. To set up another tool later, make a new one as in Step 4.
+When the tools are done, or the user wants none, remove the test key if you made one: `antseed gateway key revoke "$(cat ~/.antseed/check-key.id)" && rm ~/.antseed/check-key.id ~/.antseed/check-key.secret`. To set up another tool later, make a new one as in Step 4.
 
 Then go on to Step 7 right away: unless the user already has funds, the setup is not finished until you have sent its funding message.
 
@@ -317,13 +324,15 @@ With one, the user enters the settings themselves, as https://antseed.com/docs/t
 
 The base URL has **no** `/v1`. Use a bearer token (`ANTHROPIC_AUTH_TOKEN` / `authToken`), not `ANTHROPIC_API_KEY`, which is sent as `x-api-key` and rejected by the gateway.
 
-For Claude Code, add a command to the user's shell profile (`~/.zshrc` or `~/.bashrc`). It reads the key file each time, and plain `claude` stays as it was:
+For Claude Code, add a command to the user's shell profile (`~/.zshrc` or `~/.bashrc`). It reads the key file each time, and plain `claude` stays as it was. Set the tool's model in all three places, or Claude Code sends background tasks and subagents to other models:
 
 ```bash
 claude-antseed() {
   ANTHROPIC_BASE_URL=http://localhost:8379 \
   ANTHROPIC_AUTH_TOKEN="$(cat ~/.antseed/first-key.secret)" \
   ANTHROPIC_MODEL=deepseek-v4-flash \
+  ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek-v4-flash \
+  CLAUDE_CODE_SUBAGENT_MODEL=deepseek-v4-flash \
   claude "$@"
 }
 ```
@@ -336,49 +345,58 @@ Use a preset as the model: `@preset/<slug>` is a model with default parameters a
 antseed gateway preset create --slug coder --name Coder --model <free model>
 ```
 
-Then add a provider to `~/.codex/config.toml`:
+If it answers that the preset exists, look at it with `antseed gateway preset show coder`. Use it as it is only if an earlier setup made it (name `Coder`, no system prompt); otherwise create one with another slug and leave that one alone.
 
-```toml
-model = "@preset/coder"
-model_provider = "antseed"
-
-[model_providers.antseed]
-name = "Antseed gateway"
-base_url = "http://localhost:8379/v1"
-env_key = "ANTSEED_CODEX_API_KEY"
-wire_api = "responses"
-```
-
-Codex reads the key from the environment it starts in, so add this to the user's shell profile (`~/.zshrc` or `~/.bashrc`), with the key file you gave Codex, and tell them to start Codex from a new terminal. The variable is Codex's own, because the image, video and ask skills read `ANTSEED_API_KEY` and may have a different key:
+Then add a command to the user's shell profile (`~/.zshrc` or `~/.bashrc`), with the key file you gave Codex. Plain `codex` and `~/.codex/config.toml` stay as they were. The key's variable is Codex's own, because the image, video and ask skills read `ANTSEED_API_KEY` and may have a different key:
 
 ```bash
-export ANTSEED_CODEX_API_KEY="$(cat ~/.antseed/first-key.secret)"
+codex-antseed() {
+  ANTSEED_CODEX_API_KEY="$(cat ~/.antseed/first-key.secret)" \
+  codex -c 'model="@preset/coder"' -c 'model_provider="antseed"' \
+    -c 'model_providers.antseed.name="Antseed gateway"' \
+    -c 'model_providers.antseed.base_url="http://localhost:8379/v1"' \
+    -c 'model_providers.antseed.wire_api="responses"' \
+    -c 'model_providers.antseed.env_key="ANTSEED_CODEX_API_KEY"' "$@"
+}
 ```
 
-The `antseed claude | codex | opencode` wrappers target the local buyer proxy and send a placeholder key. Against the gateway, configure the tools directly as above.
+Tell them to open a new terminal and start it with `codex-antseed`. If they want plain `codex` or the Codex app on Antseed too, that changes their default: ask first, copy `~/.codex/config.toml` to a new backup file, and follow https://antseed.com/integrations/codex.
+
+### OpenCode
+
+Follow https://antseed.com/integrations/opencode, with `$BASE/v1` as the `baseURL` and the key read from the file you gave OpenCode. If the user already has an `opencode.json`, copy it to a new backup file and add the `antseed` provider to it; change nothing else in it.
+
+The `antseed claude | codex | opencode` wrappers target the local buyer proxy and send a placeholder key. Against the gateway, configure the tools as described here.
 
 ### Hermes and OpenClaw
 
 Use the dedicated skills, which cover their provider schemas: `skills/hermes-antseed` and `skills/openclaw-antseed` in the Antseed repository. **Ask before you start either one**, and tell the user what it does:
 
 - It changes the agent's model provider to Antseed.
-- It sends real requests through the agent, which carry the agent's own instructions and memory to a seller.
-- Hermes only: it first tries a few models with a fixed prompt, which can cost a little on a funded wallet. Then it tests the agent on Antseed before the switch and again after it. If the switch fails, it puts the old settings back and tests the previous provider once.
+- It sends real requests through the agent, which carry the agent's own instructions and memory to a seller. They use the agent's normal key, so **on a wallet with funds they can cost money**, also with a model that has a free seller.
+- Hermes only: it first tries a few models with a fixed prompt, which can cost money too. Then it tests the agent on Antseed before the switch and again after it. If the switch fails, it puts the old settings back and tests the previous provider once.
 
 If they say no, do not start the skill and change nothing: the agent stays as it is.
 
 If they say yes, hand the base URL and key over as files. Never ask the user for a key, paste one or type one into a command:
 
 ```bash
-DIR=~/.antseed/openclaw      # or ~/.antseed/hermes
-mkdir -p "$DIR" && chmod 700 "$DIR"
-for f in base-url api-key; do [ ! -e "$DIR/$f" ] || cp -p "$DIR/$f" "$DIR/$f.before"; done      # an earlier setup
-printf '%s\n' "$BASE/v1" > "$DIR/base-url"
-( umask 077 && cat ~/.antseed/first-key.secret > "$DIR/api-key" )      # or the agent's own key file
-chmod 600 "$DIR"/api-key*
+(
+  DIR=~/.antseed/openclaw      # or ~/.antseed/hermes
+  : "${BASE:?set BASE first}"
+  [ -n "$(check_key ~/.antseed/first-key.secret)" ] || { echo "stop: define check_key again (Step 3), or no gateway answers at $BASE"; exit 1; }
+  mkdir -p "$DIR" && chmod 700 "$DIR"
+  NOW="$(date +%Y%m%d%H%M%S)"      # each earlier setup keeps its own copy
+  for f in base-url api-key; do [ ! -e "$DIR/$f" ] || cp -p "$DIR/$f" "$DIR/$f.before-$NOW" || exit 1; done
+  printf '%s\n' "$BASE/v1" > "$DIR/base-url"
+  [ -s "$DIR/api-key" ] && check_key "$DIR/api-key" | grep -q '"id"' \
+  || ( umask 077 && cat ~/.antseed/first-key.secret > "$DIR/api-key" )      # or the agent's own key file; a key that works stays, with its limits
+  chmod 600 "$DIR"/api-key*
+  echo "saved in $DIR; earlier files, if any, end in .before-$NOW"
+)
 ```
 
-Then skip the parts that ask for a key or set up a gateway: in `openclaw-antseed`, copy OpenClaw's config file to `<file>.before-antseed` and start at "Configure OpenClaw service provider"; in `hermes-antseed`, do "Snapshot and note the current model" and go on from "Pick models that actually answer". If the agent already had an `antseed` provider and the setup fails, put back the copy or the snapshot and the `.before` files instead of removing the provider. See https://antseed.com/docs/agents.
+Then skip the parts that ask for a key or set up a gateway: in `openclaw-antseed`, copy OpenClaw's config file to a new `<file>.before-antseed-<date and time>` and start at "Configure OpenClaw service provider"; in `hermes-antseed`, do "Snapshot and note the current model" and go on from "Pick models that actually answer". If the agent already had an `antseed` provider and the setup fails, put back the copy or the snapshot and this run's `.before-…` files instead of removing the provider. See https://antseed.com/docs/agents.
 
 ### Image, video and ask skills
 
@@ -420,14 +438,14 @@ When the user says they paid, or the x402 top-up answered `200`, say the payment
 
 ## Step 8: Ask what matters most, and set routing
 
-Ask one question: **"What matters most to you: lowest cost, best quality, or speed?"** Then apply it:
+Ask one question: **"What matters most to you: lowest cost, best quality, or speed?"** Before you apply the answer, run `antseed gateway routing show` and `antseed gateway settings show`: these settings hold for every key and tool on the gateway. If a sort order or free first was already set before this setup, show the user what would change and ask. Then apply it:
 
 | Answer | Commands | Model advice |
 |---|---|---|
 | Lowest cost | `antseed gateway routing set --merge --sort price` (keep free first on) | keep the current model |
 | Best quality | `antseed gateway settings set-buyer --prefer-free off` and `antseed gateway routing set --merge --sort trust` | offer a stronger model from Step 5's list: larger, with reasoning, and show its price with `antseed gateway routing preview --model <id>` |
 | Speed | `antseed gateway settings set-buyer --prefer-free off` and `antseed gateway routing set --merge --sort latency` | keep the current model |
-| Not sure | `antseed gateway settings set-buyer --prefer-free off` (the default `balanced` ranking) | keep the current model |
+| Not sure | `antseed gateway settings set-buyer --prefer-free off` and `antseed gateway routing set --merge --sort balanced` (the default ranking) | keep the current model |
 
 `--merge` keeps any other routing rules already set. Quality comes mostly from the model; the ranking only chooses among the providers of that model, so say that when the user asks for quality. If they change model, update the tools from Step 6 (for Codex: `antseed gateway preset update coder --model <id>`).
 
@@ -457,7 +475,7 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 - Never open a setup, recovery or invite link yourself, and never register a passkey or wallet sign-in for the user.
 - Do not expose ports 8379 or 8377 beyond loopback: no `--host 0.0.0.0`, port forwards or ad-hoc reverse proxies. For remote access use the server installer with `--domain`, a Cloudflare tunnel or an SSH forward.
 - Never send funds, never suggest funding amounts or spending limits, and never send USDC anywhere except a workspace address shown by the console or the CLI, on Base only. The one exception: an x402 top-up from your own wallet to this gateway's `/v1/key/topup`, of the amount the user named, when the user asks for it.
-- Never make a paid request before the user has funded and chosen to: until then use free models only. The test requests you send yourself (Steps 4 and 6) always use the $0 key from Step 4, also on a wallet that already has funds. After funding, a single paid image or video still needs the user's yes.
+- Never make a paid request before the user has funded and chosen to: until then use free models only. The model requests you send yourself to test (Steps 4 and 6) always use the $0 key from Step 4, also on a wallet that already has funds. The one exception is the Hermes and OpenClaw setup, after the user's yes to its possible cost. After funding, a single paid image or video still needs the user's yes.
 - Do not construct `<peerId>@<model>` unless the user asks to pin a provider.
 - Never quote network numbers (models, providers, prices) from memory: read them from `/v1/models` each time.
 - Long-running commands (`curl … | bash`, `npm install -g`, `antseed gateway start`) need a long timeout or a background process. Keep the gateway running after setup.
@@ -471,7 +489,7 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 - [ ] No API key appears in the chat, and no trial request held details of the user's project
 - [ ] Each tool the user picked is configured, a minimal request in its API format answered `200`, and the user knows their first message in the tool is the real test (Cursor, Hermes and OpenClaw: as their sections say)
 - [ ] Unless the user already had funds, you sent the Step 7 funding message, and funded the way that applies (x402, USDC or card) if the user said yes
-- [ ] If the user funded: the balance shows, the routing preference is set, and a paid model answers
+- [ ] If the user funded: the balance shows, the routing preference is set, and the user knows that messages from their tools now can cost money (don't send a paid request yourself to check)
 
 ## Troubleshooting
 
