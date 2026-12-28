@@ -1243,8 +1243,11 @@ export class BuyerPaymentNegotiator {
     let costUsdc = computeMaxCostUsdc(mostPromptTokens, outputTokens, pricing);
     if (hasExtendedTokenPricing(pricing)) {
       const reported = parseResponseUsage(partial.body, pricing);
-      const usage = boundedUsage(reported, request.body.length, elapsedMs, requestedMaxOutputTokens(parsed));
-      const reportedCost = boundedUsageCostUsdc({ ...usage, outputTokens: Math.max(usage.outputTokens, outputTokens) }, reported, pricing);
+      const arrived = { ...reported, outputTokens: Math.max(reported.outputTokens, estimateTokensFromBytesSampled(partial.body)) };
+      const maxOutputTokens = requestedMaxOutputTokens(parsed);
+      const usage = boundedUsage(arrived, request.body.length, elapsedMs, maxOutputTokens);
+      // The time waited bounds only what had arrived: not told of the cancel, the seller may honestly go on to the request's limit.
+      const reportedCost = boundedUsageCostUsdc({ ...usage, outputTokens: Math.max(usage.outputTokens, maxOutputTokens) }, reported, pricing);
       if (reportedCost > costUsdc) costUsdc = reportedCost;
     }
     debugLog(
