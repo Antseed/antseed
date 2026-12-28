@@ -24,6 +24,7 @@ import { auditorRotationForModel } from './audit-assignment.js'
 import { readPosts, type AuditorChannel } from './channel/channel.js'
 import { ChannelNetwork } from './channel/network.js'
 import { loadOwnState, ownStateDirectory } from './channel/own-state.js'
+import { channelStorePath, loadChannelStore } from './channel/store.js'
 import { configuredVerifierModels } from './model-config.js'
 import { readModuleReports } from './module-reports.js'
 import { v2ReportSource } from './run-chain.js'
@@ -153,6 +154,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await channelScenario('without an answer the first audit goes out alone after a day and is confirmed on-chain', nobodyAnswersScenario)
     await channelScenario('an audit whose auditor went offline is sent by another one', senderOfflineScenario)
     await channelScenario('with nobody in reach every audit is sent as without a channel', channelDownScenario)
+    await channelScenario('another auditor reaches a running watch on its port, and the watch stops cleanly', watchScenario)
     await scenario('rewards are claimed to the payout address once the claim delay is over', rewardsScenario)
   } finally {
     provider.destroy()
@@ -613,6 +615,42 @@ async function channelDownScenario(world: World, disconnect: () => Promise<void>
   assert.match(output, /no other auditor heard from this one/)
   submit(world, auditor)
   assert.deepEqual(await waitingReports(world, swapped), [[auditor.wallet.address, 1, 2]])
+}
+
+async function watchScenario(world: World): Promise<void> {
+  const [watching, other] = world.auditors as [Auditor, Auditor]
+  const port = await availablePort()
+  const config = JSON.parse(await readFile(watching.configPath, 'utf8')) as { buyer?: unknown; verifier: Record<string, unknown> }
+  config.verifier['channel'] = { port }
+  // Nothing answers there, so the tick's `run` fails; the exchanges and the submit do not need it.
+  config.buyer = { proxyPort: await availablePort() }
+  await writeFile(watching.configPath, JSON.stringify(config))
+
+  await world.listen()
+  const child = spawn(process.execPath, cliArgs(world, watching, ['watch', '--interval', '60', '--skip-version-check']), cliOptions(world))
+  const closed = once(child, 'close') as Promise<[number | null]>
+  let output = ''
+  for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', (text: string) => { output += text })
+  const timer = setTimeout(() => child.kill('SIGKILL'), CLI_TIMEOUT_MS)
+  try {
+    while (!output.includes('Next tick in')) {
+      assert.equal(child.exitCode ?? child.signalCode, null, output)
+      await sleep(50)
+    }
+    assert.match(output, new RegExp(`reach this one on TCP port ${port}`))
+    await exchange(world, other)
+    const store = (auditor: Auditor) => loadChannelStore(
+      channelStorePath(auditor.dataDir, 31337, world.suite.auditorRegistry.contractAddress), Number(EPOCH),
+    )
+    assert.deepEqual((await store(other)).addresses[watching.wallet.address], { host: LOCALHOST, port })
+    assert.ok((await store(other)).posts[watching.wallet.address], 'the caller has the post of the watch')
+    assert.ok((await store(watching)).posts[other.wallet.address], 'and the watch the caller\'s, between its own exchanges')
+    child.kill('SIGTERM')
+    assert.deepEqual(await closed, [0, null], output)
+  } finally {
+    clearTimeout(timer)
+    child.kill('SIGKILL')
+  }
 }
 
 async function rewardsScenario(world: World): Promise<void> {

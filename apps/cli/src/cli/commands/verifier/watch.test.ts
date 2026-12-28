@@ -253,18 +253,11 @@ test('the exchange has its own timer, goes on after a failure and ends with the 
   const sleeps: number[] = []
   let exchanges = 0
   await runExchangeLoop({
-    intervalMs: 600_000,
+    delayMs: async () => (sleeps.length === 1 ? 150_000 : 600_000),
     signal: controller.signal,
     exchange: async () => { exchanges += 1; return 1 },
     sleep: async (ms) => { sleeps.push(ms); if (sleeps.length === 3) controller.abort() },
   })
-  assert.deepEqual(sleeps, [600_000, 600_000, 600_000])
+  assert.deepEqual(sleeps, [600_000, 150_000, 600_000], 'the wait is worked out anew each time: an epoch may end before')
   assert.equal(exchanges, 2)
-})
-
-test('the exchange step gets the submit options but asks for no confirmation', () => {
-  assert.deepEqual(watchStepArgs('exchange', GLOBALS, { interval: '10', keystore: '~/ks', rpcUrl: 'http://rpc', publishIpfs: false }), [
-    '--data-dir', '/data', '--config', '/cfg/config.json', 'verifier', 'exchange',
-    '--no-publish-ipfs', '--keystore', '~/ks', '--rpc-url', 'http://rpc',
-  ])
 })

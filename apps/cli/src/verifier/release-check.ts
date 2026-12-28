@@ -54,7 +54,7 @@ export async function checkVerifierRelease(options: {
  * (and `submit --dry-run`) only warn, while a real submit stops; `--skip-version-check` skips it.
  */
 export async function requireCurrentVerifier(input: {
-  command: 'run' | 'submit' | 'exchange'
+  command: 'run' | 'submit' | 'exchange' | 'watch'
   currentVersion: string
   skip: boolean
   strictWhenUnavailable: boolean

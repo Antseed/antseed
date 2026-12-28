@@ -800,7 +800,15 @@ antseed verifier exchange
 audits that have a DIFF and shares them, and submits the audits that are ready.
 `verifier watch` runs it every 10 minutes, also while a long `verifier run` goes
 on. The auditors find each other in the DHT and connect directly; what they send
-is encrypted for the auditors approved now. The whole model is held, its evidence
+is encrypted for the auditors approved now. `watch` listens on TCP port 6883
+(`verifier.channel.port`) while it runs and asks your router to open it. If the
+port stays closed, your auditor still calls the others, and one auditor with an
+open port is enough for all. `exchange` by itself only calls the others.
+The IP address `watch` runs on is public: anyone can look it up under your auditor
+address. A seller that knows it can recognise your audits, so audits must reach
+sellers from another IP address and another wallet.
+
+The whole model is held, its evidence
 is uploaded encrypted, and its question set is retired. The next auditor in the
 rotation that was heard from in the last hour audits the seller, at least an hour
 after the DIFF was shared. If it flags the same check or finds SAME, both audits go

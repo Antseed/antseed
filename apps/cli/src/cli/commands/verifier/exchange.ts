@@ -85,7 +85,8 @@ export class Exchanger {
     const { options, globals: { dataDir }, mode: { signal } } = this
     const config = await loadConfig(this.globals.config)
     await requireCurrentVerifier({
-      command: 'exchange',
+      // A running watch keeps this version until it is started again; its other steps are new processes.
+      command: this.mode.listen ? 'watch' : 'exchange',
       currentVersion: pkg.version,
       skip: options.skipVersionCheck === true,
       strictWhenUnavailable: true,

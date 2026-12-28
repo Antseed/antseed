@@ -8,9 +8,11 @@ import { channelEnabled } from '../../../verifier/channel/settings.js'
 import { promptHidden } from '../../prompt-hidden.js'
 import { getAddress } from 'ethers'
 import { keystoreAddress, loadKeystoreSigner } from './auditor-identity.js'
+import { Exchanger } from './exchange.js'
 import { RUN_TUNING_OPTIONS, auditEpochReader, chainClock, runTuningArgs, validateRunTuningOptions, verifierTestTiming, type RunOptions } from './run.js'
 import { describeTestTiming } from '../../../verifier/test-timing.js'
 import { resolveAuditEpochWindow } from '../../../verifier/audit-epoch.js'
+import { asError } from '../../../verifier/utils.js'
 import { getGlobalOptions, type GlobalOptions } from '../types.js'
 
 /** Besides its own options, `watch` takes `run`'s tuning options (`RUN_TUNING_OPTIONS`) for every tick's run. */
@@ -32,7 +34,7 @@ export const DEFAULT_WATCH_INTERVAL_MINUTES = 10
 
 export type WatchStep = 'run' | 'exchange' | 'submit'
 
-/** Time between two exchanges with the other auditors, whatever the ticks do. */
+/** Longest time between two exchanges with the other auditors, whatever the ticks do. */
 const EXCHANGE_INTERVAL_MS = 10 * 60_000
 
 /**
@@ -44,26 +46,26 @@ export function watchSteps(options: Pick<WatchOptions, 'submit'>, channel: boole
   return channel ? ['run', 'exchange', 'submit'] : ['run', 'submit']
 }
 
-/** Runs `exchange` every `intervalMs` until `signal` aborts. A failed one says so itself, and the next one tries again. */
+/** Runs `exchange` after every `delayMs` until `signal` aborts. A failed one says so itself, and the next one tries again. */
 export async function runExchangeLoop(input: {
-  intervalMs: number
+  delayMs: () => Promise<number>
   signal: AbortSignal
   exchange: () => Promise<unknown>
   sleep: (ms: number, signal: AbortSignal) => Promise<void>
 }): Promise<void> {
   for (;;) {
-    await input.sleep(input.intervalMs, input.signal)
+    await input.sleep(await input.delayMs(), input.signal)
     if (input.signal.aborted) return
     await input.exchange()
   }
 }
 
 /**
- * One `verifier` subcommand per step, in a child process of this CLI: `run` audits this auditor's
- * assigned models and the reports waiting for its confirmation, `exchange` shares findings with the other auditors,
- * and `submit` sends whatever this epoch's runs produced that is not on-chain yet.
+ * The steps that are a `verifier` subcommand in a child process of this CLI: `run` audits this auditor's
+ * assigned models and the reports waiting for its confirmation, and `submit` sends whatever this epoch's runs
+ * produced that is not on-chain yet. `exchange` runs in this process, which the other auditors reach (`Exchanger`).
  */
-export function watchStepArgs(step: WatchStep, globals: Pick<GlobalOptions, 'config' | 'dataDir' | 'verbose'>, options: WatchOptions): string[] {
+export function watchStepArgs(step: Exclude<WatchStep, 'exchange'>, globals: Pick<GlobalOptions, 'config' | 'dataDir' | 'verbose'>, options: WatchOptions): string[] {
   const args = ['--data-dir', globals.dataDir, '--config', globals.config, ...(globals.verbose ? ['--verbose'] : []), 'verifier', step]
   if (options.skipVersionCheck) args.push('--skip-version-check')
   if (step === 'run') {
@@ -72,7 +74,7 @@ export function watchStepArgs(step: WatchStep, globals: Pick<GlobalOptions, 'con
     args.push(...runTuningArgs(options))
     return args
   }
-  if (step === 'submit') args.push('--yes')
+  args.push('--yes')
   if (options.publishIpfs === false) args.push('--no-publish-ipfs')
   if (options.keystore) args.push('--keystore', options.keystore)
   if (options.rpcUrl) args.push('--rpc-url', options.rpcUrl)
@@ -209,7 +211,7 @@ export function parseWatchInterval(value: string): number {
 export function registerVerifierWatchCommand(verifier: Command): void {
   const watch = verifier
     .command('watch')
-    .description('keep auditing: every interval, run this auditor\'s assigned models and the reports from other auditors waiting for its confirmation, then submit the results (unless --no-submit); findings are exchanged with the other auditors every 10 minutes meanwhile')
+    .description('keep auditing: every interval, run this auditor\'s assigned models and the reports from other auditors waiting for its confirmation, then submit the results (unless --no-submit); findings are exchanged with the other auditors every 10 minutes meanwhile. The others connect to this computer on TCP port 6883 (verifier.channel.port), which watch asks the router to open; its IP address is public and known as this auditor\'s')
     .option('--interval <minutes>', 'minutes between ticks', String(DEFAULT_WATCH_INTERVAL_MINUTES))
     .option('--once', 'run one tick (run, exchange, then submit) and exit, e.g. from cron')
     .option('--no-submit', 'only audit: every tick runs run and nothing is signed or submitted, so no keystore password is needed; send the results with `antseed verifier submit` before the epoch ends')
@@ -253,14 +255,17 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       const evidenceDir = config.verifier?.evidenceDir ?? join(globals.dataDir, 'verifier', 'evidence')
       const lock = await acquirePidFileLock(join(evidenceDir, '.watch.lock'))
       const controller = new AbortController()
+      const exchanger = new Exchanger(stepOptions, globals, { listen: true, signal: controller.signal })
       const children = new Set<ReturnType<typeof spawn>>()
       const stop = (signal: NodeJS.Signals) => {
-        if (controller.signal.aborted) return
+        // An exchange that sends an audit ends only once the transaction is mined: a second signal does not wait for it.
+        if (controller.signal.aborted) process.exit(1)
         console.log(chalk.yellow(`\n${signal}: stopping after the current step`))
         controller.abort()
+        void exchanger.close()
         for (const child of children) child.kill(signal)
       }
-      const spawnStep = (step: WatchStep) => new Promise<number>((resolve) => {
+      const spawnStep = (step: Exclude<WatchStep, 'exchange'>) => new Promise<number>((resolve) => {
         console.log(chalk.cyan(`$ antseed verifier ${step}`))
         const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, ...watchStepArgs(step, globals, stepOptions)], {
           env,
@@ -277,11 +282,20 @@ export function registerVerifierWatchCommand(verifier: Command): void {
           resolve(code ?? (signal ? 1 : 0))
         })
       })
+      const exchange = async (): Promise<number> => {
+        console.log(chalk.cyan('verifier exchange'))
+        try {
+          return await exchanger.round() ? 0 : 1
+        } catch (error) {
+          console.warn(chalk.yellow(`Exchange failed: ${asError(error).message}`))
+          return 1
+        }
+      }
       // `submit` and `exchange` send the same auditor's audits, so they take turns; a long `run` holds up neither.
       let sending: Promise<number> = Promise.resolve(0)
       const step = (name: WatchStep): Promise<number> => {
         if (name === 'run') return spawnStep(name)
-        sending = sending.then(() => (controller.signal.aborted ? 0 : spawnStep(name)))
+        sending = sending.then(() => (controller.signal.aborted ? 0 : name === 'exchange' ? exchange() : spawnStep(name)))
         return sending
       }
       process.on('SIGINT', stop)
@@ -297,10 +311,19 @@ export function registerVerifierWatchCommand(verifier: Command): void {
             `The results wait in ${evidenceDir}: send them with \`antseed verifier submit\` in the same epoch, since results not submitted before the epoch ends are not recorded.`,
           ))
         }
+        /** At most `longestMs`, and less when the epoch ends before. */
+        const untilNext = async (longestMs: number): Promise<number> => {
+          try {
+            const { window } = await resolveAuditEpochWindow(() => auditEpochReader(config))
+            return nextWatchTickDelayMs(longestMs, window.endsAt, await chainClock(config)())
+          } catch {
+            return longestMs
+          }
+        }
         // Before the first tick: until this auditor has posted, `submit` sends everything as if there were no channel.
         if (channel) await step('exchange')
         const exchanges = channel && options.once !== true
-          ? runExchangeLoop({ intervalMs: EXCHANGE_INTERVAL_MS, signal: controller.signal, sleep: abortableSleep, exchange: () => step('exchange') })
+          ? runExchangeLoop({ delayMs: () => untilNext(EXCHANGE_INTERVAL_MS), signal: controller.signal, sleep: abortableSleep, exchange: () => step('exchange') })
           : null
         const { failed } = await runWatchLoop({
           intervalMs,
@@ -309,14 +332,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
           signal: controller.signal,
           log: (line) => console.log(line),
           sleep: abortableSleep,
-          nextDelayMs: async () => {
-            try {
-              const { window } = await resolveAuditEpochWindow(() => auditEpochReader(config))
-              return nextWatchTickDelayMs(intervalMs, window.endsAt, await chainClock(config)())
-            } catch {
-              return intervalMs
-            }
-          },
+          nextDelayMs: () => untilNext(intervalMs),
           step,
         })
         await exchanges
@@ -329,6 +345,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       } finally {
         process.off('SIGINT', stop)
         process.off('SIGTERM', stop)
+        await exchanger.close()
         await lock.release()
       }
     })

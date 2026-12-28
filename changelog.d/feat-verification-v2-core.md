@@ -3,7 +3,7 @@
 - Verifier (`@antseed/cli`): `verifier v2-status` shows your auditor roles, payout address, the epoch and how the contracts are set, and `verifier rewards --recipient <address>` lets an auditor view or claim credits earned under a previous payout address.
 - Verifier (`@antseed/cli`): `verifier run` leaves an auditor's own sellers out, so it doesn't pay for an audit the contract skips. When it can't check a model's sellers on-chain, it skips that model until the next try and still audits the others.
 - Node: `signModelAudit` signs a KBF V2 model audit, and `submitSignedModelAudits` on `KbfAuditsV2Client` sends audits that several auditors signed in one transaction.
-- Verifier (`@antseed/cli`): `verifier exchange` shares finished audits that have a `DIFF` with the other auditors, reads theirs, and submits the ones that are answered. The auditors connect directly and encrypted; there is nothing to set up. `verifier watch` runs it every 10 minutes, also while a long run goes on. `verifier.channel.enabled: false` turns it off.
+- Verifier (`@antseed/cli`): `verifier exchange` shares finished audits that have a `DIFF` with the other auditors, reads theirs, and submits the ones that are answered. The auditors find each other in the DHT and connect directly and encrypted. `verifier watch` runs it every 10 minutes, also while a long run goes on, and listens for the others on TCP port 6883 (`verifier.channel.port`), which it asks your router to open. The IP address it runs on is public and known as your auditor's, so audits must reach sellers from another IP address and another wallet. `verifier.channel.enabled: false` turns it off.
 
 ### Changed
 
