@@ -444,7 +444,7 @@ describe('AntseedWebClient.create', () => {
 
 describe('connect by seller ID', () => {
   const listedPeerId = '5a'.repeat(20);
-  const relayList = (peerIds = [listedPeerId]): Response => new Response(JSON.stringify({
+  const relayList = (peerIds = [listedPeerId], inputUsdPerMillion = 3): Response => new Response(JSON.stringify({
     peers: peerIds.map((peerId) => ({
       peerId,
       version: 12,
@@ -455,7 +455,7 @@ describe('connect by seller ID', () => {
       providers: [{
         provider: 'openai',
         services: ['test-model'],
-        defaultPricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+        defaultPricing: { inputUsdPerMillion, outputUsdPerMillion: 15 },
         maxConcurrency: 2,
         currentLoad: 0,
       }],
@@ -508,6 +508,34 @@ describe('connect by seller ID', () => {
     expect(priced.peer.defaultInputUsdPerMillion).toBe(1);
     expect(fetch).toHaveBeenCalledOnce();
     expect(console.warn).not.toHaveBeenCalled();
+    await client.close();
+  });
+
+  it('forgets a seller the relay no longer lists, and takes its price when it is listed again', async () => {
+    let reply = (): Response | Promise<Response> => relayList();
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => reply());
+    vi.spyOn(SellerConnection, 'connect').mockImplementation(async () => mockConnection(true).connection);
+    const client = ephemeralClient();
+
+    await client.sellers();
+    // A list that cannot be read keeps the last one.
+    reply = () => new Response('', { status: 500 });
+    await expect(client.sellers()).rejects.toThrow();
+    expect((await client.connect(listedPeerId)).peer.defaultInputUsdPerMillion).toBe(3);
+    // So does one whose discovered sellers are stale: it lists only the static ones.
+    reply = async () => new Response(JSON.stringify({
+      ...(await relayList().json()), static: [{ peerId: '5d'.repeat(20), host: '127.0.0.1', port: 1 }], updatedAt: new Date(0).toISOString(),
+    }));
+    expect(await client.sellers()).toHaveLength(1);
+    expect((await client.connect(listedPeerId)).peer.defaultInputUsdPerMillion).toBe(3);
+    expect(fetch).toHaveBeenCalledTimes(3);
+
+    reply = () => relayList([]);
+    expect(await client.sellers()).toEqual([]);
+    reply = () => relayList([listedPeerId], 5);
+    const session = await client.connect(listedPeerId);
+    expect(fetch).toHaveBeenCalledTimes(5);
+    expect(session.peer.defaultInputUsdPerMillion).toBe(5);
     await client.close();
   });
 

@@ -369,6 +369,8 @@ export class AntseedWebClient {
         byId.set(peer.peerId, peer);
       }
     }
+    // The list read replaces the last one, unless its discovered sellers were dropped as stale.
+    if (useDiscoveredPeers || body.peers.length === 0) this.listedSellers.clear();
     for (const [peerId, summary] of byId) this.listedSellers.set(peerId, summary);
     return [...byId.values()];
   }
