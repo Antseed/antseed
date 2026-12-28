@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -1096,6 +1096,41 @@ describe('provider-openai-responses plugin', () => {
     const saved = readAuthFile(authFile);
     expect(saved.OPENAI_API_KEY).toBe('legacy');
     rmSync(dirname(authFile), { recursive: true, force: true });
+  });
+
+  it('writes refreshed auth.json readable by the owner only, through its own temp file', async () => {
+    const expiredToken = makeJwt({
+      exp: Math.floor((Date.now() - 60_000) / 1000),
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-old' },
+    });
+    const freshToken = makeJwt({
+      exp: Math.floor((Date.now() + 3600_000) / 1000),
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-new' },
+    });
+    const authFile = writeAuthFile({
+      tokens: { access_token: expiredToken, refresh_token: 'refresh-1', account_id: 'acct-old' },
+    });
+    // A file an earlier write left readable by other users ends up owner-only after the next write.
+    chmodSync(authFile, 0o644);
+    globalThis.fetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify({
+      access_token: freshToken,
+      refresh_token: 'refresh-2',
+      expires_in: 3600,
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+
+    try {
+      // Two refreshes at once: neither may reuse the other's temp file.
+      await Promise.all([refreshAuthContext(authFile), refreshAuthContext(authFile)]);
+
+      const saved = readAuthFile(authFile);
+      expect((saved.tokens as Record<string, unknown>).access_token).toBe(freshToken);
+      if (process.platform !== 'win32') {
+        expect(statSync(authFile).mode & 0o777).toBe(0o600);
+      }
+      expect(readdirSync(dirname(authFile))).toEqual(['auth.json']);
+    } finally {
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    }
   });
 
   it('times out token refresh requests', async () => {
