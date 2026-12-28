@@ -68,7 +68,7 @@ const plugin: AntseedProviderPlugin = {
     const serviceCapabilities = configuredCapabilities ?? (fillsCapabilities ? {} : undefined);
 
     const tokenProvider = apiKey ? new StaticTokenProvider(apiKey) : undefined;
-    // Ollama and llama.cpp list each model's reasoning levels and quantization; fill the ones the seller left unset.
+    // Ollama and llama.cpp list each model's reasoning levels, and Ollama its quantization; fill the ones the seller left unset.
     const fillCapabilities = fillsCapabilities && serviceCapabilities
       ? () => announceLocalReasoning(
           baseUrl,

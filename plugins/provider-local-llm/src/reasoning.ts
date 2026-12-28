@@ -56,9 +56,9 @@ interface LocalModelMetadata {
 }
 
 /**
- * The server's reasoning levels and quantization for one model; null when the
- * probed endpoints are missing (404/405, as on vLLM or SGLang); `unread` when
- * an endpoint failed otherwise.
+ * The server's reasoning levels and quantization for one model; null when it has
+ * neither llama.cpp's `/props` nor `/api/show` (404/405, as on vLLM or SGLang);
+ * `unread` when neither answered with them and one failed otherwise.
  */
 async function upstreamLocalMetadata(
   base: string,
@@ -91,8 +91,10 @@ async function upstreamLocalMetadata(
     { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ model }), signal },
     noteMissing,
   );
-  if (props === undefined && show === undefined) {
-    return missing === (probeReasoning ? 2 : 1) ? null : 'unread';
+  if (show === undefined) {
+    // Not a failure: an endpoint the server doesn't have, or a `/props` with another JSON answer.
+    const settled = missing + (props === undefined ? 0 : 1);
+    return settled === (probeReasoning ? 2 : 1) ? null : 'unread';
   }
   return { reasoning: ollamaReasoning(show), quantization: ollamaQuantization(show) };
 }

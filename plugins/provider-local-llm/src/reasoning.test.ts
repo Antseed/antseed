@@ -193,6 +193,25 @@ describe('a local server that does not answer', () => {
     }
   });
 
+  it('logs a failed /api/show also when /props answers with JSON that is not llama.cpp\'s', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const lines = async (show: () => Response) => {
+        warn.mockClear();
+        mockServer({ props: () => json({ status: 'ok' }), show });
+        const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
+        expect(provider.serviceCapabilities?.example).toBeUndefined();
+        return warn.mock.calls.map((call) => String(call[0]));
+      };
+      expect(await lines(() => json({ error: 'boom' }, 500)))
+        .toEqual(['reasoning efforts: could not read /props or /api/show on localhost:11434; announcing no list for the services it would have filled']);
+      // The server has no /api/show, so nothing failed.
+      expect(await lines(notFound)).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('logs nothing when the server answers without levels', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
