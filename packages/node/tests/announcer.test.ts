@@ -507,6 +507,36 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
     expect(warnings()).toHaveLength(1);
   });
 
+  it('publishes that every service is failing, although a failing entry is longer and the healthy listing just fits', async () => {
+    const names = Array.from({ length: MAX_SERVICES_PER_PROVIDER }, (_, index) => `service-${index}`.padEnd(49, 'x'));
+    const each = <T>(value: T) => Object.fromEntries(names.map((name) => [name, value]));
+    const checked = { status: 'healthy' as const, checkedAt: 1_700_000_000_000, source: 'probe' as const };
+    const failing = { ...checked, status: 'failing' as const, failingSince: 1_700_000_000_000, consecutiveFailures: 3, reason: 'upstream_error' as const, httpStatus: 503 };
+    const window = each<ServiceCapabilities>({ contextWindow: 200_000 });
+    for (const [configuredCapabilities, version] of [[{}, METADATA_VERSION], [window, 12]] as const) {
+      let health: typeof checked | typeof failing = checked;
+      const { announcer } = setUp({
+        services: names,
+        serviceCategories: each(['x'.repeat(32)]),
+        serviceCapabilities: window,
+        configuredCapabilities,
+        serviceHealth: () => each(health),
+      });
+      await announcer.announce();
+      expect(announcer.getMetadataForVersion(METADATA_VERSION)?.version).toBe(METADATA_VERSION);
+      expect(announcer.getMetadataForVersion(METADATA_VERSION)?.providers[0]?.serviceCapabilities).toEqual(window);
+
+      health = failing;
+      await announcer.refreshMetadata();
+      const received = await readAsBuyer(announcer, METADATA_VERSION);
+      expect(received?.version).toBe(version);
+      expect(await verifiesAsBuyer(received!)).toBe(true);
+      // Without the filled windows it fits. Where nothing can go, v12 is left: it has no health and lists no failing service.
+      expect(received?.providers.map((provider) => [provider.serviceHealth, provider.serviceCapabilities]))
+        .toEqual(version === 12 ? [] : [[each(failing), undefined]]);
+    }
+  });
+
   it('serves the older version a buyer can read when a trimmed one is too large as JSON', async () => {
     const offer = (first: number) => {
       const names = Array.from({ length: MAX_SERVICES_PER_PROVIDER }, (_, index) => `model-${first + index}`.padEnd(18, 'x'));
