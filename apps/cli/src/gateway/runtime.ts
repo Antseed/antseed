@@ -2,6 +2,7 @@ import { resolveChainConfig } from '@antseed/node'
 import { Contract } from 'ethers'
 import { resolveBaseRpcUrlOverride } from '../cli/payment-utils.js'
 import { sharedChainProvider } from '../proxy/chain-rpc.js'
+import { reserveBaseUnits } from '../proxy/deposit-watcher.js'
 import { loadConfig } from '../config/loader.js'
 import { DEFAULT_MAX_PER_REQUEST_USDC, GatewayAccounting } from './accounting.js'
 import { loadOrCreateControlSecret, recordGatewayBuyerPort } from './buyer-control.js'
@@ -253,8 +254,8 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
       }))
     },
     consoleUrl: () => readConsoleLocation(store)?.publicUrl ?? null,
-    // A new payment channel reserves up to $1, the contract's cap; with less, the buyer can refuse the next request.
-    emptyRecoveryUsdc: 1_000_000,
+    // A new payment channel reserves up to $1, the contract's cap, or the buyer's own limit if that is lower; with less, the buyer can refuse the next request.
+    emptyRecoveryUsdc: Math.min(1_000_000, Number(reserveBaseUnits(config.payments?.maxReserveAmountUsdc) ?? 1_000_000n)),
     ...(options.onLog ? { log: options.onLog } : {}),
   })
   const consoleHandler = options.createConsole?.({

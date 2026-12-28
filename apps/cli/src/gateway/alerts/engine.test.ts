@@ -480,11 +480,16 @@ test('a refused request is told although a check that began before it finds enou
 test('no alert asks for the target while the funds are over the threshold', async () => {
   const key = outOfCreditsSetup()
   store.setAlertSettings(workspaceId(), { lowBalanceUsdc: 100_000_000, topupTargetUsdc: 500_000_000, limitWarnPercent: null, repeatMinutes: null })
-  balance = { available: '0.400000', wallet: '150.000000', stale: false }
-  alerts.outOfCredits(key)
-  await settle()
-  assert.equal(sent[0]!.event.data['suggested_topup_usd'], '0.000000')
-  assert.doesNotMatch(sent[0]!.event.message, /Top up|Send USDC/)
+  // The second is over at the next check, although the fee of its sweep is still to come.
+  for (const [available, wallet] of [['0.400000', '150.000000'], ['2.000000', '98.020000']] as const) {
+    sent = []
+    balance = { available, wallet, stale: false }
+    alerts.outOfCredits(key)
+    await settle()
+    assert.equal(sent[0]!.event.data['suggested_topup_usd'], '0.000000')
+    assert.doesNotMatch(sent[0]!.event.message, /Top up|Send USDC/)
+    store.closeAlertIncident(workspaceId(), 'balance.empty')
+  }
 })
 
 test('a check that ends while a refused request reads the balance leaves the alert to that request', async () => {
@@ -536,24 +541,31 @@ test('out of credits is over only once the credits can pay for a request, not wh
   assert.deepEqual(types(), ['balance.empty', 'balance.ok'])
 })
 
-test('paying exactly what an alert asks is enough to be swept, and ends the alert', async () => {
+test('paying what an alert asks, in its data or in its message, is swept in full and ends the alert', async () => {
   const key = outOfCreditsSetup()
   alerts = makeAlerts({ emptyRecoveryUsdc: 1 * USD })
-  const sweep = (credits: number, wallet: number) => (wallet >= 1.05 ? [credits + wallet - 0.05, 0] : [credits, wallet]) as [number, number]
-  const read = ([credits, wallet]: [number, number]) => ({ available: credits.toFixed(6), wallet: wallet.toFixed(6), stale: false })
-  for (const [lowBalanceUsdc, credits, wallet] of [[0.5, 0, 0.3], [0.5, 0, 1], [0.5, 0.6, 0.6], [1, 0.9, 0], [10, 0, 0], [10, 9.97, 0], [100, 0, 40]] as const) {
-    sent = []
-    store.setAlertSettings(workspaceId(), { lowBalanceUsdc: lowBalanceUsdc * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
-    balance = read([credits, wallet])
-    alerts.outOfCredits(key)
-    await settle()
-    const paid = Number(topups()[0])
-    // What the wallet held is swept first, if it is enough on its own.
-    const [left, waiting] = sweep(credits, wallet)
-    balance = read(sweep(left, waiting + paid))
-    await alerts.tick()
-    await settle()
-    assert.deepEqual(types(), ['balance.empty', 'balance.ok'], `$${credits} in credits, $${wallet} in the wallet, paid $${paid}`)
+  const sweep = ([credits, wallet]: [number, number]): [number, number] => (wallet >= 1.05 * USD ? [credits + wallet - 0.05 * USD, 0] : [credits, wallet])
+  const read = ([credits, wallet]: [number, number]) => ({ available: (credits / USD).toFixed(6), wallet: (wallet / USD).toFixed(6), stale: false })
+  const cases = [[0.5, 0, 0.3], [0.5, 0, 1], [0.5, 0, 0.006], [0.5, 0.6, 0.6], [1, 0.9, 0], [10, 0, 0], [10, 9.97, 0], [10, 3.333333, 0], [10, 0, 9.9], [2, 0.7, 1.34], [100, 0, 40]] as const
+  for (const [lowBalance, credits, wallet] of cases) {
+    for (const amount of [() => topups()[0], () => /Top up \$(\d+\.\d\d)/.exec(sent[0]!.event.message)?.[1]]) {
+      sent = []
+      store.setAlertSettings(workspaceId(), { lowBalanceUsdc: lowBalance * USD, topupTargetUsdc: null, limitWarnPercent: null, repeatMinutes: null })
+      const held: [number, number] = [Math.round(credits * USD), Math.round(wallet * USD)]
+      balance = read(held)
+      alerts.outOfCredits(key)
+      await settle()
+      const paid = Math.round(Number(amount()) * USD)
+      // What the wallet held is swept first, if it is enough on its own.
+      const [left, waiting] = sweep(held)
+      const after = sweep([left, waiting + paid])
+      balance = read(after)
+      await alerts.tick()
+      await settle()
+      const setup = `$${credits} in credits, $${wallet} in the wallet, paid ${paid}`
+      assert.equal(after[1], 0, `${setup}: nothing waits in the wallet`)
+      assert.deepEqual(types(), ['balance.empty', 'balance.ok'], setup)
+    }
   }
 })
 

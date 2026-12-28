@@ -77,9 +77,11 @@ export function shortfallUsdc(facts: Pick<BalanceFacts, 'availableUsdc' | 'walle
   const funds = fundsUsdc(facts)
   const floor = Math.max(facts.thresholdUsdc ?? 0, facts.holdUsdc)
   const wallet = Math.max(0, facts.walletUsdc ?? 0)
-  if (funds === null || (funds >= floor && ((facts.availableUsdc ?? 0) >= facts.holdUsdc || wallet >= MIN_SWEEP_USDC))) return 0
-  const fees = wallet >= MIN_SWEEP_USDC ? 2 * SWEEP_FEE_USDC : SWEEP_FEE_USDC // what is there is swept on its own
-  return Math.max(floor + fees - funds, (facts.topupTargetUsdc ?? 0) - funds, MIN_SWEEP_USDC - wallet)
+  if (funds === null) return 0
+  const alone = wallet >= MIN_SWEEP_USDC // what is there is swept first, for its own fee; a top-up after it must be enough on its own
+  const left = alone ? funds - SWEEP_FEE_USDC : funds
+  if (funds >= floor && ((facts.availableUsdc ?? 0) >= facts.holdUsdc || (alone && left >= floor))) return 0 // the first ends the alert as it is
+  return Math.max(floor + SWEEP_FEE_USDC - left, (facts.topupTargetUsdc ?? 0) - funds, MIN_SWEEP_USDC - (alone ? 0 : wallet))
 }
 
 /** "$X" or, with USDC still in the wallet, "$X ($C in credits, $W in the wallet)". */
@@ -109,7 +111,7 @@ function topupSentence(facts: BalanceFacts): string {
   const topup = suggestedTopup(facts)
   if (topup) {
     const reach = facts.topupTargetUsdc === null || topup !== facts.topupTargetUsdc - (fundsUsdc(facts) ?? 0) ? '' : ` to reach ${formatUsdc(facts.topupTargetUsdc)}`
-    parts.push(`Top up ${formatUsdc(topup)}${reach}.`)
+    parts.push(`Top up ${formatUsdc(Math.ceil(topup / 10_000) * 10_000)}${reach}.`) // whole cents, rounded up: less may not be enough
   }
   if (shortfallUsdc(facts) > 0) parts.push(facts.walletAddress ? `Send USDC on Base to ${facts.walletAddress}, or add funds in the console.` : 'Add funds in the console.')
   else if (facts.walletUsdc !== null) parts.push(`It holds ${fundsPhrase(facts)} now. If requests are still refused, add funds in the console.`)
