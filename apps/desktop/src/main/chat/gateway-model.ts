@@ -6,8 +6,8 @@
  */
 
 import type { ChatModel, ChatServiceProtocol } from '../../shared/chat-gateway-types.js';
-import type { Model } from '@mariozechner/pi-ai';
-import type { AgentSession } from '@mariozechner/pi-coding-agent';
+import { isContextOverflow, type Model } from '@mariozechner/pi-ai';
+import { calculateContextTokens, estimateTokens, getLatestCompactionEntry, shouldCompact, type AgentSession } from '@mariozechner/pi-coding-agent';
 import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/node/types';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { gatewayRequestHeaders } from '../gateway/request-headers.js';
@@ -108,6 +108,24 @@ export async function setChatModel(session: AgentSession, model: GatewayChatMode
   await session.setModel(model);
   const settings = session.settingsManager;
   settings.applyOverrides({ compaction: chatCompaction(model, settings.getCompactionSettings()) });
+}
+
+/**
+ * Whether the chat is summarized before its next message. It is pi's own check, except that the length comes
+ * from the last reply with a token count: an image, or a reply stopped early, has none.
+ */
+export function needsSummary({ model, messages, sessionManager }: AgentSession, settings: Parameters<typeof shouldCompact>[2]): boolean {
+  if (!model || !settings.enabled) return false;
+  // Replies from before the last summary count the chat as it was then.
+  const summarizedAt = Date.parse(getLatestCompactionEntry(sessionManager.getBranch())?.timestamp ?? '') || 0;
+  const replies = messages.filter((message) => message.role === 'assistant').filter((reply) => reply.timestamp > summarizedAt);
+  const last = replies.at(-1);
+  // Refused as too long by this model.
+  if (last && last.provider === model.provider && last.model === model.id && isContextOverflow(last)) return true;
+  const counted = replies.filter((reply) => reply.stopReason !== 'error' && calculateContextTokens(reply.usage) > 0).at(-1);
+  if (!counted) return false;
+  const since = messages.slice(messages.indexOf(counted) + 1).reduce((sum, message) => sum + estimateTokens(message), 0);
+  return shouldCompact(calculateContextTokens(counted.usage) + since, model.contextWindow, settings);
 }
 
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */

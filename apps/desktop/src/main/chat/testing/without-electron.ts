@@ -1,0 +1,20 @@
+import module from 'node:module';
+
+/**
+ * Import this first in a test of a module that imports `electron`, then import
+ * that module with `await import()`: under plain Node the package has no
+ * exports to import. Nothing here may be called. Test support only.
+ */
+const STUB = `data:text/javascript,${encodeURIComponent('export const app = undefined, BrowserWindow = undefined, safeStorage = undefined;')}`;
+
+type Resolve = (specifier: string, context: unknown) => { url: string; shortCircuit?: boolean };
+// Node 24 has it; the installed Node types don't know it yet.
+const { registerHooks } = module as unknown as {
+  registerHooks: (hooks: { resolve: (specifier: string, context: unknown, next: Resolve) => ReturnType<Resolve> }) => void;
+};
+
+registerHooks({
+  resolve: (specifier, context, nextResolve) => (
+    specifier === 'electron' ? { url: STUB, shortCircuit: true } : nextResolve(specifier, context)
+  ),
+});

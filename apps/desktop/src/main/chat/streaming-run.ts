@@ -68,6 +68,7 @@ import {
   GATEWAY_PROVIDER_ID,
   chatTokenLimits,
   makeGatewayModel,
+  needsSummary,
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
@@ -446,6 +447,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     ]);
 
     await setChatModel(session, gatewayModel);
+    // pi also checks the chat's length after a reply, when this run has let go of the chat: Stop can't reach
+    // that summary, and written late it hides newer messages. So pi's check is off, and `needsSummary` replaces it.
+    const compaction = settingsManager.getCompactionSettings();
+    settingsManager.applyOverrides({ compaction: { enabled: false } });
     session.agent.sessionId = conversationId;
 
     const firstUserMessageText = getMessageText(session.messages.find((message) => message.role === 'user')) || trimmedMessage;
@@ -845,12 +850,26 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       // during session setup lands here.
       if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
       const promptText = [trimmedMessage, attachmentPromptText].filter((part) => part.length > 0).join('\n\n');
+      const images = effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined;
+      if (needsSummary(session, compaction)) {
+        const stop = () => {
+          session.abortCompaction();
+          // The question stays in the chat, as after any Stop. Saved right away: later it could hide a newer message.
+          sessionManager.appendMessage({ role: 'user', content: [{ type: 'text', text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now() });
+        };
+        signal.addEventListener('abort', stop, { once: true });
+        await session.compact().catch((error: unknown) => {
+          if (!signal.aborted) appendSystemLog(`Could not summarize the chat, sending all of it: ${asErrorMessage(error)}`);
+        });
+        signal.removeEventListener('abort', stop);
+        if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+      }
       const chatRun = trackChatRun((peerId, servedModel) => {
         const peerName = sellerName(peerId);
         servedPeer = { peerId, ...(peerName ? { peerName } : {}), ...(servedModel ? { servedModel } : {}) };
         answeringPeerId = peerId;
         emitRunEvent('chat:ai-reply-meta', { conversationId, meta: { service: replyModel, ...routeMeta() } });
-      }, () => session.prompt(promptText || ' ', { images: effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined }));
+      }, () => session.prompt(promptText || ' ', { images }));
       await chatRun.result;
       // No tokens counted is the sign, but some sellers never report them, so the stream decides.
       const candidate = replyEnd.candidate;
@@ -906,7 +925,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
             protocol,
             userMessage: firstUserMessageText,
           });
-          if (title) {
+          // A newer message took over the chat: a title saved now would hide it.
+          if (title && activeRunsByConversation.get(conversationId) === run) {
             session.setSessionName(title);
             emitRunEvent('chat:conversation-title-updated', { conversationId, title });
           }
