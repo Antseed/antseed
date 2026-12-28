@@ -43,8 +43,11 @@ export const isStart = (event: string): boolean => [fields(event, 'event').pop()
 /** Whether a payload's type, or an event's name, is that of a failure. */
 const isFailureType = (type: unknown): boolean => /^(error|response\.(failed|cancelled))$/.test(String(type));
 
+/** Whether a chat choice finishes with an error, which some upstreams send in place of an error event. */
+const hasFailedChoice = (payload: Json | undefined): boolean => Array.isArray(payload?.choices) && payload.choices.some((choice) => isObject(choice) && choice.finish_reason === 'error');
+
 /** Whether a stream event's payload reports a failure. */
-const isFailure = (payload: Json | undefined): boolean => Boolean(payload?.error) || isFailureType(payload?.type);
+const isFailure = (payload: Json | undefined): boolean => Boolean(payload?.error) || isFailureType(payload?.type) || hasFailedChoice(payload);
 
 /** Whether a Responses result is final. One that names no status counts as final. */
 const isFinal = (result: Json): boolean => /^(completed|incomplete)$/.test(String(result.status ?? 'completed'));
@@ -74,7 +77,7 @@ function reportsTokens(payload: Json | undefined): boolean {
 function completedCall(statusCode: number, text: string, format: RequestFormat): Json[] | undefined {
   const json = parseObject(text);
   if (statusCode >= 400 || /\r(?!\n)/.test(text)) return undefined;
-  if (json) return !isFailureType(json.type) && !saysItFailed(json, PROTOCOLS[format]) && reportsTokens(json) && (format !== 'openai-responses' || isFinal(json)) ? [json] : undefined;
+  if (json) return !isFailureType(json.type) && !hasFailedChoice(json) && !saysItFailed(json, PROTOCOLS[format]) && reportsTokens(json) && (format !== 'openai-responses' || isFinal(json)) ? [json] : undefined;
   const events = text.split(SSE_EVENT_DELIMITER);
   const payloads: Json[] = [];
   let isDone = false;

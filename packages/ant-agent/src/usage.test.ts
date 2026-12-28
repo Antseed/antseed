@@ -578,6 +578,15 @@ describe('agent loop usage of an irregular loop', () => {
     expect(cost(received, 'chat')).toBe(1000 * 3 + 1 * 15);
   });
 
+  it.each(['stream', 'JSON'])('a chat answer (%s) that finishes with "error" costs its own call only', async (kind) => {
+    const [first, last] = [{ prompt_tokens: 1000, completion_tokens: 20 }, { prompt_tokens: 100, completion_tokens: 2 }];
+    const failed = kind === 'stream' ? chatSse(true, last).replace('"finish_reason":"stop"', '"finish_reason":"error"')
+      : JSON.stringify({ object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: ANSWER }, finish_reason: 'error' }], usage: last });
+    expect(failed).toContain('"finish_reason":"error"');
+    const { returned } = await stream(scriptedProvider([chatSse(false, first), failed]), 'chat');
+    expect(cost(returned, 'chat')).toBe(100 * 3 + 2 * 15);
+  });
+
   it('an error after the closing usage report leaves that report as it was', async () => {
     const last = STREAMS.anthropic[2]!.replace(/event: message_stop[^]*/, ERROR);
     const { received, text, ends } = await stream(scriptedProvider([STREAMS.anthropic[0]!, STREAMS.anthropic[1]!, last]), 'anthropic');
