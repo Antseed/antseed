@@ -92,7 +92,10 @@ window.runPaidAntseedAcceptance = async (config) => {
     } as never,
   });
   try {
-    const session = await client.connect(config.sellerPeerId);
+    // A static seller announces no price: give the client the price this seller charges.
+    const session = await client.connect(config.sellerPeerId, {
+      providerPricing: { 'browser-paid': { defaults: { inputUsdPerMillion: 3000, outputUsdPerMillion: 15000 } } },
+    });
     const response = await session.request({
       path: '/v1/messages',
       headers: { 'x-browser-paid': '1' },
