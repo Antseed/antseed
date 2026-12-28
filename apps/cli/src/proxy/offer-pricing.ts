@@ -5,12 +5,14 @@ import {
   pricingLevels,
   selectPricingLevel,
   type PricingLevel,
+  type NetworkServiceOffer,
   type SerializedHttpRequest,
+  type ServiceApiProtocol,
   type ServiceTokenPricing,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
 import { formatUsd } from '../format-usd.js'
-import { rewriteRoutedServiceInBody } from './request-utils.js'
+import { detectRequestServiceApiProtocol, takesToolResultImages, transformRequest, withoutAdapterReasoning } from './service-api-adapter.js'
 
 /**
  * The most an offer can charge for each kind of token, over its base prices and every context tier:
@@ -46,19 +48,38 @@ export function hasTokenPrices<T extends Partial<ServiceTokenPricing>>(offer: T)
   return offer.inputUsdPerMillion !== undefined && offer.outputUsdPerMillion !== undefined
 }
 
+/** What decides the body an offer is sent, besides its protocol. */
+type OfferCapabilities = Pick<NonNullable<NetworkServiceOffer['capabilities']>, 'inputs' | 'structuredOutput'>
+
+/** The body `request` goes out with to a seller of `target`: the same steps as `_dispatchToPeer` in `buyer-proxy.ts`. */
+function bodySentTo(request: SerializedHttpRequest, target: ServiceApiProtocol | null, capabilities: OfferCapabilities): Uint8Array {
+  const from = detectRequestServiceApiProtocol(request)
+  try {
+    if (!from || !target || target === from) return withoutAdapterReasoning(request, from).body
+    return transformRequest(request, { from, to: target, structuredOutput: capabilities.structuredOutput, toolResultImages: takesToolResultImages(capabilities.inputs) })?.request.body ?? request.body
+  } catch {
+    // Nested too deeply to write again.
+    return request.body
+  }
+}
+
 /**
  * Reads the prices of `request` at each offer: those it is billed at and those it is compared by. Tiers go
- * by the buyer's own estimate of the input tokens in the body sent for the offer's service, made once per
- * service, when an offer has tiers. `routedBody` is that body, when the caller already has it.
+ * by the buyer's own estimate of the input tokens in the body the offer would be sent on `targetProtocol`
+ * (null: the request's own), made once per such body, when an offer has tiers.
  */
-export function requestPricer(request: Pick<SerializedHttpRequest, 'body' | 'headers'>) {
+export function requestPricer(request: SerializedHttpRequest) {
   const estimates = new Map<string, number>()
-  return (offer: ServiceTokenPricing & { serviceId: string }, routedBody?: Uint8Array) => {
+  return (offer: ServiceTokenPricing & Pick<NetworkServiceOffer, 'capabilities'>, targetProtocol: ServiceApiProtocol | null) => {
     let billed: PricingLevel = offer
     if (offer.contextTiers) {
-      const inputTokens = estimates.get(offer.serviceId)
-        ?? estimateRequestPromptTokens(routedBody ?? rewriteRoutedServiceInBody(request.body, request.headers, offer.serviceId).body)
-      estimates.set(offer.serviceId, inputTokens)
+      const capabilities = offer.capabilities ?? {}
+      const key = `${targetProtocol} ${capabilities.structuredOutput} ${takesToolResultImages(capabilities.inputs)}`
+      let inputTokens = estimates.get(key)
+      if (inputTokens === undefined) {
+        inputTokens = estimateRequestPromptTokens(bodySentTo(request, targetProtocol, capabilities))
+        estimates.set(key, inputTokens)
+      }
       billed = selectPricingLevel(offer, inputTokens)
     }
     return { billed, compared: comparedPricing(billed) }

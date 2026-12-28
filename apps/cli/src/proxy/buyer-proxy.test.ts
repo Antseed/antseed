@@ -11249,6 +11249,20 @@ test('a provider over the price cap does not hide the seller\'s other one in a r
   assert.deepEqual([candidate!.eligible, candidate!.inputUsdPerMillion], [true, 1])
 })
 
+test('a gateway\'s price cap judges the provider that bills, not one whose name differs only in case', async () => {
+  const dear = { inputUsdPerMillion: 9, outputUsdPerMillion: 1 }
+  const cheap = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }
+  // The seller lists its prices in one order and its providers in another: the first provider bills.
+  const preview = async (providers: string[]) => {
+    const { proxy, peers } = sellersOfKimi({ a: { openai: cheap, OpenAI: dear } })
+    peers[0]!.providers = providers
+    const [candidate] = await (proxy as any)._routePreview('kimi-k3', { maxInputUsdPerMillion: 5 }) as Array<{ eligible: boolean; inputUsdPerMillion: number }>
+    return [candidate!.eligible, candidate!.inputUsdPerMillion]
+  }
+  assert.deepEqual(await preview(['OpenAI', 'openai']), [false, 9])
+  assert.deepEqual(await preview(['openai', 'OpenAI']), [true, 1])
+})
+
 test('a router\'s pick is sent under the name it picked, not the seller\'s cheaper name over the router\'s price limit', async () => {
   const { proxy, peers, calls, client } = makeRankedRoutingFixture([])
   const seller = peers[0]!

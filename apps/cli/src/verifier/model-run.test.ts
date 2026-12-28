@@ -699,7 +699,7 @@ test('a seller with a long-context or cache-write offer is audited only if every
   // The proxy sends a long request to the tiered offer: $9 + $1 is less than $3 + $20, but $9 is over the $5 input cap.
   const dear: [string, object] = [service, tiered(9)]
   const long = new TextEncoder().encode(JSON.stringify({ model: service, messages: [{ role: 'user', content: 'Hello there. '.repeat(2_000) }] }))
-  const pricesOf = requestPricer({ body: long, headers: { 'content-type': 'application/json' } })
+  const pricesOf = requestPricer({ requestId: 'r', method: 'POST', path: '/v1/chat/completions', body: long, headers: { 'content-type': 'application/json' } })
   assert.equal(resolvePeerRoutePlan(seller([service, flat], dear), 'openai-chat-completions', service, null, { serviceFilterMode: 'lenient', pricesOf })?.provider, 'provider-1')
   assert.equal(judged([service, flat], dear), 'price_above_reference')
   assert.equal(judged(dear, [service, flat]), 'price_above_reference')

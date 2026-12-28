@@ -1,10 +1,11 @@
 import {
   buildNetworkServiceOffers,
+  compareNetworkServiceOfferPrice,
   isRouteFreeByPrice,
   isServiceHealthFailing,
+  namedProviderFor,
   providerServiceHealthFor,
   resolveServiceProtocol,
-  selectLowestPricedNetworkServiceOffer,
   serviceOfferType,
   speechVoiceProblem,
   type NetworkServiceOffer,
@@ -191,6 +192,14 @@ export function isRequestedServiceMatch(advertisedService: string, requestedServ
   return !CODING_ONLY_SERVICE_ID.test(advertisedService)
 }
 
+/**
+ * Whether a request sent to this offer is billed at it. Of two provider names that differ only in case, the
+ * buyer is billed by the first that has the service, so the other's price must pass no cap and win no ranking.
+ */
+export function isBilledOffer(peer: PeerInfo, { provider, serviceId }: Pick<NetworkServiceOffer, 'provider' | 'serviceId'>): boolean {
+  return (namedProviderFor(peer, provider, serviceId) ?? provider) === provider
+}
+
 function findAdvertisedServiceOffers(
   peer: PeerInfo,
   provider: string,
@@ -207,7 +216,8 @@ function findAdvertisedServiceOffers(
     includeFailing,
     modelKey: requestedKey,
     only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
-      && (routerTakes ? serviceId === requestedService : isRequestedServiceMatch(serviceId, requestedService)),
+      && (routerTakes ? serviceId === requestedService : isRequestedServiceMatch(serviceId, requestedService))
+      && isBilledOffer(peer, { provider: offerProvider, serviceId }),
   })
   if (!routerTakes) return offers
   return offers.filter((offer) => {
@@ -217,11 +227,17 @@ function findAdvertisedServiceOffers(
   })
 }
 
-/** The offer that asks the least, for the request `pricesOf` prices when there is one. */
-function cheapestOffer(offers: NetworkServiceOffer[], pricesOf: RoutePlanOptions['pricesOf']): NetworkServiceOffer | null {
-  if (!pricesOf || offers.length < 2) return selectLowestPricedNetworkServiceOffer(offers)
-  const priced = new Map(offers.map((offer) => [hasTokenPrices(offer) ? { ...offer, ...pricesOf(offer).compared } : offer, offer]))
-  return priced.get(selectLowestPricedNetworkServiceOffer([...priced.keys()])!) ?? null
+/** The candidate whose offer asks the least, for the request `pricesOf` prices when there is one. */
+function cheapestCandidate<T extends { offer: NetworkServiceOffer; plan?: CompatiblePlan }>(candidates: T[], pricesOf: RoutePlanOptions['pricesOf']): T | null {
+  const priced = candidates.map((candidate) => {
+    const { offer, plan } = candidate
+    const comparable = pricesOf && candidates.length > 1 && hasTokenPrices(offer)
+      ? { ...offer, ...pricesOf(offer, plan?.selection.targetProtocol ?? null).compared }
+      : offer
+    return { candidate, comparable }
+  })
+  priced.sort((a, b) => compareNetworkServiceOfferPrice(a.comparable, b.comparable))
+  return priced[0]?.candidate ?? null
 }
 
 function pickAdvertisedServiceOffer(
@@ -232,7 +248,7 @@ function pickAdvertisedServiceOffer(
   if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
     return offers[0] ?? null
   }
-  return cheapestOffer(offers, pricesOf)
+  return cheapestCandidate(offers.map((offer) => ({ offer })), pricesOf)?.offer ?? null
 }
 
 export function findAdvertisedServiceOffer(
@@ -264,7 +280,8 @@ export function findExactAdvertisedServiceOffer(
     includeFailing,
     modelKey,
     only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
-      && advertisedService.trim().toLowerCase() === wantedService,
+      && advertisedService.trim().toLowerCase() === wantedService
+      && isBilledOffer(peer, { provider: offerProvider, serviceId: advertisedService }),
   })
   // Two services can differ only in case: the exact one is sent and billed.
   return offers.find((offer) => offer.serviceId === serviceId) ?? offers[0] ?? null
@@ -530,8 +547,7 @@ function selectAdvertisedServiceByProtocol(
     ))
     if (free.length > 0) pool = free
   }
-  const selectedOffer = cheapestOffer(pool.map((candidate) => candidate.offer), pricesOf)
-  return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
+  return cheapestCandidate(pool, pricesOf)?.plan ?? null
 }
 
 export function resolvePeerRoutePlan(

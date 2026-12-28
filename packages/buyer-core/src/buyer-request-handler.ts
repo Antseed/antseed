@@ -1210,10 +1210,8 @@ function selectProviderForService(
   request: SerializedHttpRequest,
 ): string | null {
   const providers = peer.providers ?? [];
-  // Two names can differ only in case, with different services: take the one that has it.
-  const named = providers.filter((candidate) => candidate.toLowerCase() === requestedProvider);
-  if (named.length > 0) {
-    return named.find((candidate) => providerOffersService(peer, candidate, service)) ?? null;
+  if (requestedProvider && providers.some((candidate) => candidate.toLowerCase() === requestedProvider)) {
+    return namedProviderFor(peer, requestedProvider, service);
   }
   // No provider named, or one the peer does not announce (a pin from before
   // sellers announced provider IDs, or a plugin name): choose one.
@@ -1234,6 +1232,15 @@ function selectProviderForService(
     providerOffersService(peer, provider, service),
   );
   return match ?? providers[0] ?? null;
+}
+
+/**
+ * The provider that bills `service` for a request naming `provider` in any case, or null when none of that
+ * name has it. Two names can differ only in case, with other services or prices: the first that has it counts.
+ */
+export function namedProviderFor(peer: BuyerPeerView, provider: string, service: string): string | null {
+  const wanted = provider.toLowerCase();
+  return peer.providers?.find((candidate) => candidate.toLowerCase() === wanted && providerOffersService(peer, candidate, service)) ?? null;
 }
 
 function providerOffersService(peer: BuyerPeerView, provider: string, service: string): boolean {

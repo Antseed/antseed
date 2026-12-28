@@ -22,15 +22,17 @@ test('a level that names no cached price is judged by its input price, but not i
   assert.equal(highestTokenPrices(BASE).cachedInputUsdPerMillion, undefined)
 })
 
-test('an image counts as an image when a request\'s tier is picked, and each service is estimated once', () => {
-  const offer = { serviceId: 'a', ...BASE, contextTiers: [tier({ aboveInputTokens: 1_000 }), tier({ aboveInputTokens: 50_000, inputUsdPerMillion: 9 })] }
+test('an image counts as an image when a request\'s tier is picked, and each body is estimated once', () => {
+  const offer = { ...BASE, contextTiers: [tier({ aboveInputTokens: 1_000 }), tier({ aboveInputTokens: 50_000, inputUsdPerMillion: 9 })] }
   for (const url of ['https://example.com/seed.png', `data:image/png;base64,${'A'.repeat(400_000)}`]) {
     const body = new TextEncoder().encode(JSON.stringify({ model: 'a', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url } }] }] }))
-    const pricesOf = requestPricer({ headers: { 'content-type': 'application/json' }, body })
-    const short = new TextEncoder().encode('{}')
-    assert.equal(pricesOf(offer).billed.inputUsdPerMillion, 4)
-    assert.equal(pricesOf({ ...offer, contextTiers: undefined, serviceId: 'flat' }).billed.inputUsdPerMillion, 3)
-    assert.equal(pricesOf(offer, short).billed.inputUsdPerMillion, 4)
-    assert.equal(pricesOf({ ...offer, serviceId: 'b' }, short).billed.inputUsdPerMillion, 3)
+    let reads = 0
+    const pricesOf = requestPricer({ requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, get body() { reads += 1; return body } })
+    assert.equal(pricesOf({ ...offer, contextTiers: undefined }, null).billed.inputUsdPerMillion, 3)
+    assert.equal(reads, 0)
+    assert.equal(pricesOf(offer, 'openai-chat-completions').billed.inputUsdPerMillion, 4)
+    const once = reads
+    assert.equal(pricesOf({ ...offer }, 'openai-chat-completions').billed.inputUsdPerMillion, 4)
+    assert.equal(reads, once)
   }
 })
