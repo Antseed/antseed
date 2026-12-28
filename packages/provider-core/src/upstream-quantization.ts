@@ -27,10 +27,11 @@ export function normalizeQuantizationLabel(raw: unknown): string | null {
 
 /**
  * Whether the installed `@antseed/node` knows `quantization`: an older validator ignores the field.
- * Beside an older CLI the field would never be signed, but two providers sharing a name that read
- * different labels would lose their other fills, or not start.
+ * It stands for a CLI that puts back only the fields two providers sharing a name disagree on, which
+ * came with that field. Beside an older one, upstreams that state different labels or token limits
+ * would lose their other fills, or not start, so neither is filled.
  */
-const NODE_KNOWS_QUANTIZATION = validateServiceCapabilityFields({ quantization: '!' }).length > 0;
+export const NODE_KNOWS_QUANTIZATION = validateServiceCapabilityFields({ quantization: '!' }).length > 0;
 
 /**
  * Services whose quantization an upstream listing may fill: a service with no

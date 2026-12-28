@@ -18,18 +18,22 @@ describe('servicesAwaitingTokenLimits', () => {
       speech: ['openai-audio-speech' as const],
       textAndImages: ['openai-chat-completions' as const, 'openai-images' as const],
       windowOnly: ['openai-chat-completions' as const],
+      promptLimit: ['openai-chat-completions' as const],
+      promptLimitAndOutput: ['openai-chat-completions' as const],
       both: ['openai-chat-completions' as const],
       off: ['openai-chat-completions' as const],
       listed: ['openai-chat-completions' as const],
     };
     const caps: Record<string, ServiceCapabilities> = {
       windowOnly: { contextWindow: 272000 },
+      promptLimit: { maxPromptTokens: 8000 },
+      promptLimitAndOutput: { maxPromptTokens: 8000, maxOutputTokens: 16000 },
       both: { contextWindow: 128000, maxOutputTokens: 16000 },
       off: { reasoning: false },
       listed: { reasoningEfforts: ['high'] },
     };
     expect(servicesAwaitingTokenLimits([...Object.keys(protocols), 'unknown'], protocols, caps))
-      .toEqual(['chat', 'mixed', 'messages', 'windowOnly', 'off', 'listed']);
+      .toEqual(['chat', 'mixed', 'messages', 'windowOnly', 'promptLimit', 'off', 'listed']);
     expect(servicesAwaitingTokenLimits(['chat'], undefined, undefined)).toEqual([]);
     expect(TOKEN_LIMIT_PROTOCOLS).toEqual(['openai-chat-completions', 'openai-responses', 'anthropic-messages']);
   });
@@ -92,6 +96,18 @@ describe('fillTokenLimitCapabilities', () => {
     expect(caps.tier).toEqual({ contextWindow: 272000, maxOutputTokens: 128000 });
     expect(caps.capped).toEqual({ maxOutputTokens: 4096, contextWindow: 1_000_000 });
     expect(caps.both).toEqual({ contextWindow: 64000, maxOutputTokens: 8000 });
+  });
+
+  it('fills no window beside the prompt limit the seller set, above or below it, and still fills the output cap', () => {
+    // Buyers size prompts by the window: next to a 300,000 limit, a 1M window would bring prompts the seller refuses.
+    for (const window of [1_000_000, 200_000]) {
+      const caps: Record<string, ServiceCapabilities> = { m: { maxPromptTokens: 300_000 } };
+      fillTokenLimitCapabilities(caps, 'm', { contextWindow: window, maxOutputTokens: 64_000 });
+      expect(caps.m, String(window)).toEqual({ maxPromptTokens: 300_000, maxOutputTokens: 64_000 });
+    }
+    const own: Record<string, ServiceCapabilities> = { m: { maxPromptTokens: 8_000, contextWindow: 128_000 } };
+    fillTokenLimitCapabilities(own, 'm', { contextWindow: 1_000_000 });
+    expect(own.m).toEqual({ maxPromptTokens: 8_000, contextWindow: 128_000 });
   });
 
   it('drops an output cap larger than the window the service announces, rather than clamping it', () => {

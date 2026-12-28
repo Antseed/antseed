@@ -130,9 +130,9 @@ Capabilities tell buyers what a service can do. They are hints, not enforced lim
 
 | Field | Type | Meaning |
 |---|---|---|
-| `contextWindow` | number | Total context window in tokens. When unset, the `openai`, `anthropic` and `local-llm` plugins fill it at seller start from the upstream, when it states one. `openai` fills nothing for a service a fallback upstream may serve, when `OPENAI_BODY_INJECT_JSON` sets `model`, or when `pathRewrite` moves the model listing or a text endpoint the service offers off `/v1`: set it yourself there. An explicit value always wins |
+| `contextWindow` | number | Total context window in tokens. When unset, the `openai`, `anthropic` and `local-llm` plugins fill it at seller start from the upstream, when it states one. `openai` fills nothing for a service a fallback upstream may serve, when `OPENAI_BODY_INJECT_JSON` sets `model`, or when `pathRewrite` moves the model listing or a text endpoint the service offers off `/v1`: set it yourself there, and when you set `maxPromptTokens`. An explicit value always wins |
 | `maxPromptTokens` | number | Largest prompt (input tokens) the seller accepts for the service — a seller policy distinct from `contextWindow` (for example on a free or size-limited tier). Advisory hint; the seller or upstream remains the authority. Buyers on metadata before v21 see the service without it |
-| `maxOutputTokens` | number | Maximum output tokens per response. When unset, filled the same way as `contextWindow` |
+| `maxOutputTokens` | number | Maximum output tokens per response. When unset, filled the same way as `contextWindow`, also next to `maxPromptTokens` |
 | `quantization` | string | Opaque lowercase weight precision or quantization label of the served model (for example `bf16`, `fp8`, `int4`, `q4_k_m`, `f16`); 1 to 32 lowercase letters, digits, `.`, `_` or `-`, starting with a letter or digit. Buyers on metadata before v21 see the service without it. When unset, `local-llm` (Ollama) and `openai` (generic and Venice upstreams) fill it the same way as `contextWindow` |
 | `inputs` | string[] | Accepted input modalities: `text`, `image`, `audio`, `video`, `pdf` |
 | `outputs` | string[] | Produced output modalities, same values |

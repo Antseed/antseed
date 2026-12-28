@@ -51,7 +51,7 @@ When `antseed seller start` starts the provider, it reads Anthropic's Models API
 
 ### Token limits
 
-The same read fills each service's `capabilities.contextWindow` from its model entry's `max_input_tokens` and `capabilities.maxOutputTokens` from `max_tokens`, unless the service config sets them. An output cap larger than the model's window or the service's is left out, and so is a window smaller than a configured `maxOutputTokens`.
+The same read fills each service's `capabilities.contextWindow` from its model entry's `max_input_tokens` and `capabilities.maxOutputTokens` from `max_tokens`, unless the service config sets them. An output cap larger than the model's window or the service's is left out, and so is a window smaller than a configured `maxOutputTokens`. No window is filled beside your own `maxPromptTokens`, since buyers size their prompts by the window: set `contextWindow` too if you want to announce both. No limit is filled beside a CLI from before metadata v21: it resets every filled value, or refuses to start, when two providers with one name fill different ones.
 
 ## How It Works
 

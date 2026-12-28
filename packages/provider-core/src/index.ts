@@ -91,6 +91,7 @@ export {
   type UpstreamReasoning,
 } from './upstream-reasoning.js';
 export {
+  awaitsContextWindow,
   fillTokenLimitCapabilities,
   indexOpenAiModels,
   openAiModelEntryTokenLimits,

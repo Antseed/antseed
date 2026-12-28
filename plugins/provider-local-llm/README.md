@@ -56,7 +56,7 @@ The same answers fill each service's `capabilities.contextWindow`, unless the se
 - **Ollama:** only a `num_ctx` the model's parameters set (`PARAMETER num_ctx` in its Modelfile), or the length the model was trained for when that is smaller, as Ollama runs it. Nothing is filled without a `num_ctx`, since Ollama then runs its own default context, or when `/api/show` does not give the trained length.
 - **vLLM, SGLang:** they are neither of the two above, so the provider reads `GET /v1/models` once at start. The smallest of `context_length`, `context_window` and `max_model_len` fills the window, and the smaller of `max_completion_tokens` and `max_output_tokens` fills `capabilities.maxOutputTokens`.
 
-An output cap larger than the model's window or the service's is left out, and so is a window smaller than a configured `maxOutputTokens`. Set `contextWindow` yourself when the server runs with a context it does not publish.
+An output cap larger than the model's window or the service's is left out, and so is a window smaller than a configured `maxOutputTokens`. No window is filled beside your own `maxPromptTokens`, since buyers size their prompts by the window: set `contextWindow` too if you want to announce both, or when the server runs with a context it does not publish. No limit or quantization is filled beside a CLI from before metadata v21: it resets every filled value, or refuses to start, when two providers with one name fill different ones.
 
 ### Quantization
 

@@ -2,6 +2,7 @@ import type { AntseedProviderPlugin, Provider } from '@antseed/node';
 import {
   BaseProvider,
   StaticTokenProvider,
+  awaitsContextWindow,
   fallbackServesService,
   isImageModelId,
   isSpeechModelId,
@@ -331,7 +332,7 @@ const plugin: AntseedProviderPlugin = {
     // An injected output cap replaces the buyer's, so then only a window is filled.
     const outputCapInjected = injectsOutputCap(bodyInject);
     const tokenLimitServices = servicesAwaitingTokenLimits(listedServices, serviceApiProtocols, configuredCapabilities)
-      .filter((service) => !outputCapInjected || configuredCapabilities?.[service]?.contextWindow === undefined);
+      .filter((service) => !outputCapInjected || awaitsContextWindow(configuredCapabilities?.[service] ?? {}));
     const fills = reasoningServices.length > 0 || quantizationServices.length > 0 || tokenLimitServices.length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
     const serviceCapabilities = configuredCapabilities ?? (fills ? {} : undefined);

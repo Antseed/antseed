@@ -75,7 +75,7 @@ describe('beside an @antseed/node that does not know quantization (an older CLI)
     vi.resetModules();
   });
 
-  it('awaits no quantization, and still awaits reasoning efforts', async () => {
+  it('awaits no quantization or token limits, and still awaits reasoning efforts', async () => {
     vi.resetModules();
     vi.doMock('@antseed/node', async (importOriginal) => {
       const actual = await importOriginal<typeof import('@antseed/node')>();
@@ -88,6 +88,8 @@ describe('beside an @antseed/node that does not know quantization (an older CLI)
     const older = await import('./index.js');
     const protocols = { chat: ['openai-chat-completions' as const] };
     expect(older.servicesAwaitingQuantization(['chat'], protocols, {}, OPENAI_LISTING_PROTOCOLS)).toEqual([]);
+    // It knows token limits, but its CLI resets a whole entry, or refuses the start, when same-name upstreams state different ones.
+    expect(older.servicesAwaitingTokenLimits(['chat'], protocols, {})).toEqual([]);
     expect(older.servicesAwaitingReasoning(['chat'], protocols, {}, OPENAI_LISTING_PROTOCOLS)).toEqual(['chat']);
   });
 });

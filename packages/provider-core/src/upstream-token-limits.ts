@@ -1,6 +1,7 @@
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { validateServiceCapabilityFields } from '@antseed/node';
 import { asJsonObject } from './bounded-read.js';
+import { NODE_KNOWS_QUANTIZATION } from './upstream-quantization.js';
 import { ownEntry, servicesMatching, setEntry } from './upstream-reasoning.js';
 
 /** The text formats a model's token limits describe: the limits belong to the model, not to the format. */
@@ -15,9 +16,18 @@ export interface UpstreamTokenLimits {
 }
 
 /**
+ * Whether the upstream's window may be filled: the seller set neither a window nor its own prompt limit.
+ * Buyers size their prompts by the window, so one above `maxPromptTokens` would bring prompts the seller refuses.
+ */
+export function awaitsContextWindow({ contextWindow, maxPromptTokens }: ServiceCapabilities): boolean {
+  return contextWindow === undefined && maxPromptTokens === undefined;
+}
+
+/**
  * Services whose token limits an upstream's model metadata may fill: every API
  * format they offer is one the metadata describes (`described`), and the seller
- * left `contextWindow` or `maxOutputTokens` unset.
+ * left the window ({@link awaitsContextWindow}) or `maxOutputTokens` open. None beside
+ * an older CLI ({@link NODE_KNOWS_QUANTIZATION}).
  */
 export function servicesAwaitingTokenLimits(
   services: readonly string[],
@@ -25,8 +35,9 @@ export function servicesAwaitingTokenLimits(
   serviceCapabilities: Record<string, ServiceCapabilities> | undefined,
   described: readonly ServiceApiProtocol[] = TOKEN_LIMIT_PROTOCOLS,
 ): string[] {
+  if (!NODE_KNOWS_QUANTIZATION) return [];
   return servicesMatching(services, serviceApiProtocols, serviceCapabilities, (protocols, caps) =>
-    protocols.every((protocol) => described.includes(protocol)) && (caps.contextWindow === undefined || caps.maxOutputTokens === undefined));
+    protocols.every((protocol) => described.includes(protocol)) && (awaitsContextWindow(caps) || caps.maxOutputTokens === undefined));
 }
 
 /** The value as a token count the announce path accepts, else undefined. */
@@ -42,8 +53,9 @@ export function smallestTokenCount(...values: unknown[]): number | undefined {
 
 /**
  * Fill one service's token limits from its upstream, in place. A limit the
- * seller configured wins, and a value that is not a valid token count fills
- * nothing. A window below the configured output cap, or an output cap above
+ * seller configured wins, no window is filled beside the seller's own prompt
+ * limit ({@link awaitsContextWindow}), and a value that is not a valid token count
+ * fills nothing. A window below the configured output cap, or an output cap above
  * the upstream's or the service's window, is left out, never clamped.
  */
 export function fillTokenLimitCapabilities(
@@ -56,7 +68,7 @@ export function fillTokenLimitCapabilities(
   const upstreamWindow = tokenCount(upstream.contextWindow);
   const upstreamOutput = tokenCount(upstream.maxOutputTokens);
   const next: ServiceCapabilities = { ...configured };
-  if (configured.contextWindow === undefined && upstreamWindow !== undefined && upstreamWindow >= (configured.maxOutputTokens ?? 0)) {
+  if (awaitsContextWindow(configured) && upstreamWindow !== undefined && upstreamWindow >= (configured.maxOutputTokens ?? 0)) {
     next.contextWindow = upstreamWindow;
   }
   if (configured.maxOutputTokens === undefined && upstreamOutput !== undefined
