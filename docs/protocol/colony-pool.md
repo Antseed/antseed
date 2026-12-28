@@ -474,6 +474,12 @@ seal under its response key.
   and attest the new one. The pool logs each witness a worker attests; it
   doesn't route on it yet. The witness is the engine's report, signed by
   the app, so it is only as trustworthy as the attestation.
+- The Node.js worker attests with `--attest`: it reads the engine's witness
+  (`GET /v1/execution/witness`, schema 1) at every attestation and, when its
+  `state` is `known`, signs each service's `models` entry with that witness
+  and `engine` set to the witness's `binary` (it hashes no executable of its
+  own). While the witness is anything else it signs no `models`. It reports
+  no signed app, SIP or app-bound key, so a pool never counts it as hardened.
 - The Mac app serves OpenAI chat completions with tools: `tools`,
   `tool_choice`, `parallel_tool_calls`, assistant `tool_calls` and `tool`
   messages reach the engine, and tool-call deltas and the engine's

@@ -40,6 +40,9 @@ On first run the worker creates its key in `~/.antseed-worker/key`. That key's a
 | `--models <list>` | The model each service runs, as `service=repo@revision` with a pinned revision. Pools that pin a model route a service only to workers that report it |
 | `--base-url <url>` | Your local model server (default `http://127.0.0.1:8080`). A server on another machine needs `https`, since it receives decrypted prompts |
 | `--concurrency <n>` | Requests to run at once (default 1) |
+| `--engine-key-file <path>` | A file holding the API key your local model server requires (TensorFold's `--api-key-file`): its first line, the bare key or an `Authorization: Bearer <key>` line. The worker sends it with every request to that server and nowhere else |
+| `--attest` | Sign an attestation of each service's checkpoint files and the execution witness your local TensorFold engine reports (start it with `--execution-witness`). Needs `--models` and `--model-dirs` for every service. The signing key is kept next to the worker key as `<path>.attest.pem` |
+| `--model-dirs <list>` | With `--attest`: the checkpoint directory of each service, as `service=/path`. Its files are hashed at startup (the digests are cached in `<path>.digests.json`, so only changed files are read again) |
 | `--key-file <path>` | Worker key (default `~/.antseed-worker/key`). The encryption key is kept next to it as `<path>.p256`, and each channel's account as `<path>.payments.json` |
 | `--rpc-url <url>` | RPC the worker checks each request's channel on (default: the chain's public RPC). Requests whose channel can't be checked are refused |
 | `--chain-id <id>` | `base-mainnet` (default), `base-sepolia` or `base-local` |
@@ -63,5 +66,22 @@ antseed-pool-worker --link-payout 0xYourWallet --pool-contract 0xPoolContract
 It prints an `antseed-link:…` code, valid for 7 days. In the ANTS dashboard (`antseed ants`), connect that wallet, open **Rewards**, choose **Link a Mac** and paste the code. The wallet submits the link, which also moves the worker's unclaimed USDC and its recent ANTS. From then on the worker's earnings go to that wallet, and you claim them from the dashboard's colony pool card.
 
 ANTS the worker earned more than 32 epochs before you linked stay with the worker's address. The dashboard remembers the worker you linked there, shows those ANTS on the pool's card and claims them to your wallet with the pool contract's `claimAntsFor(worker, emissions, epochs)`. Anyone may call it, and the pool never pays them anywhere but your wallet.
+
+## Attest the model and the engine
+
+A pool that pins a model with `#<sha256>` routes it only to workers that attest those files. With `--attest`, the worker hashes each checkpoint directory you give in `--model-dirs` and signs the digest, and, while your local TensorFold engine runs with `--execution-witness`, adds the engine's execution witness: its path and the digests of the weights as loaded, its executable and its tokenizer files. It reads the witness again at every attestation the pool asks for. While the engine's witness isn't `known` (still loading, or a path it can't attest), the worker attests no model, so a pool that pins one doesn't route it there.
+
+```bash
+antseed-pool-worker \
+  --pool wss://pool.example.com:8790 \
+  --services example-model=Example-Model \
+  --models example-model=org/Example-Model@<40-character commit> \
+  --model-dirs example-model=/path/to/checkpoint \
+  --base-url http://127.0.0.1:8888 \
+  --engine-key-file /path/to/api-key \
+  --attest
+```
+
+Everything in it is this machine's own report, signed with a key this machine keeps: its owner can change it. It catches a wrong revision or drifting files, not a modified worker.
 
 The Node.js worker attests no hardening, so buyers that require an Apple-verified bound Mac never route to it. See [Privacy and verification](/docs/local-ai/privacy).

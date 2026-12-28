@@ -9,6 +9,7 @@ import { generateWorkerEncryptionKey, type WorkerEncryptionKey } from '@antseed/
 import { parseWorkerModels, PoolWorker, queryWorkerStats } from './worker.js';
 import { workerChannelsDomain, workerChannelVerifier, workerPoolClient, workerPoolCodeReader, workerPoolCreditReader } from './worker-chain.js';
 import { fileLedgerStore } from './worker-ledger-store.js';
+import { checkpointFilesDigest, engineWitnessAttester, loadOrCreateAttestationKey, parseModelDirs, readEngineKey } from './worker-attester.js';
 
 const USAGE = `Usage: antseed-pool-worker --pool <wss://url> --services <service[=localModel],...> [options]
        antseed-pool-worker --link-payout <wallet> --pool-contract <address> [--key-file, --chain-id, --rpc-url]
@@ -25,6 +26,18 @@ Options:
   --base-url <url>      Local model server (default http://127.0.0.1:8080); one on
                         another machine needs https, since it gets decrypted prompts
   --concurrency <n>     Requests to run at once (default 1)
+  --engine-key-file <path>
+                        File holding the API key the local model server requires
+                        (TensorFold's --api-key-file): its first line, the bare key or
+                        an "Authorization: Bearer <key>" line. Sent on every request to
+                        that server and nowhere else
+  --attest              Sign an attestation of each service's checkpoint files and the
+                        local TensorFold engine's execution witness (serve
+                        --execution-witness), with a P-256 key kept as <key-file>.attest.pem.
+                        Needs --models and --model-dirs for every service. Self-reported:
+                        this machine's owner can change it
+  --model-dirs <list>   With --attest: service=/path/to/checkpoint,... whose files are
+                        hashed (cached in <key-file>.digests.json) and attested
   --key-file <path>     Worker key; created on first run (default ~/.antseed-worker/key).
                         The encryption key is kept next to it as <path>.p256, and
                         what each channel paid this worker as <path>.payments.json.
@@ -85,6 +98,9 @@ async function main(): Promise<void> {
       models: { type: 'string' },
       'base-url': { type: 'string', default: 'http://127.0.0.1:8080' },
       concurrency: { type: 'string', default: '1' },
+      'engine-key-file': { type: 'string' },
+      attest: { type: 'boolean', default: false },
+      'model-dirs': { type: 'string' },
       'key-file': { type: 'string', default: join(homedir(), '.antseed-worker', 'key') },
       'rpc-url': { type: 'string' },
       'chain-id': { type: 'string', default: 'base-mainnet' },
@@ -131,11 +147,38 @@ async function main(): Promise<void> {
 
   const services = parseServices(values.services!);
   const models = parseWorkerModels(values.models, Object.keys(services));
+  const keyFile = values['key-file']!;
+  const engineApiKey = values['engine-key-file'] !== undefined ? readEngineKey(values['engine-key-file']) : undefined;
+  let attester;
+  if (values.attest) {
+    const dirs = parseModelDirs(values['model-dirs']);
+    for (const service of Object.keys(dirs)) if (!(service in services)) throw new Error(`--model-dirs: ${service} is not one of --services`);
+    const attested: Record<string, { model: string; sha256: string }> = {};
+    for (const service of Object.keys(services)) {
+      const model = models[service];
+      const dir = dirs[service];
+      if (!model || !dir) throw new Error(`--attest needs --models and --model-dirs for ${service}`);
+      console.log(`digesting the files of ${model} for ${service} in ${dir}`);
+      attested[service] = { model, sha256: await checkpointFilesDigest(dir, `${keyFile}.digests.json`, (line) => console.log(line)) };
+      console.log(`${service}: ${model}, files sha256 ${attested[service].sha256}`);
+    }
+    attester = engineWitnessAttester({
+      baseUrl: values['base-url']!,
+      ...(engineApiKey ? { apiKey: engineApiKey } : {}),
+      models: attested,
+      key: loadOrCreateAttestationKey(`${keyFile}.attest.pem`),
+      log: (line) => console.log(line),
+    });
+  } else if (values['model-dirs'] !== undefined) {
+    throw new Error('--model-dirs is only read with --attest');
+  }
   const worker = new PoolWorker({
     poolUrl: values.pool,
     baseUrl: values['base-url']!,
     services,
     ...(Object.keys(models).length > 0 ? { models } : {}),
+    ...(attester ? { attester } : {}),
+    ...(engineApiKey ? { engineApiKey } : {}),
     privateKey: loadOrCreateKey(values['key-file']!),
     encryptionKey: loadOrCreateEncryptionKey(`${values['key-file']!}.p256`),
     channelVerifier: workerChannelVerifier(values['chain-id']!, values['rpc-url'], values['channels-address']),
