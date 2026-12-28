@@ -4,9 +4,10 @@ import { Wallet } from 'ethers';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   ConnectionState,
+  toPeerId,
   type PeerMetadata,
 } from '@antseed/protocol';
-import { CHANNEL_ROLE, CHANNEL_STATUS } from '@antseed/buyer-core';
+import { BuyerRequestHandler, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from '@antseed/buyer-core';
 import { AntseedWebClient, SellerSession, sellerSummaryFromMetadata } from './client.js';
 import { SellerConnection } from './connection.js';
 import { MemoryChannelStore } from './channel-store.js';
@@ -307,6 +308,72 @@ describe('AntseedWebClient.create', () => {
     await client.close();
   });
 
+  describe('withdrawTimedOutChannel', () => {
+    it.each([
+      ['a top-up is pending', '1000000'],
+      ['the opening reserve is unconfirmed', '0'],
+    ])('lets the next request to the seller out when %s', async (_label, confirmedReserveAmount) => {
+      const { client, store, channels: [channel] } = withdrawFixture([{ confirmedReserveAmount }]);
+      const { bpm } = client.negotiator;
+      expect(bpm.hasPendingReserveAuth(channel!.peerId)).toBe(true);
+      vi.spyOn(SellerConnection, 'connect').mockResolvedValue(mockConnection(true).connection);
+      const response = { requestId: 'req', statusCode: 200, headers: {}, body: new Uint8Array() };
+      const send = vi.spyOn(BuyerRequestHandler.prototype, 'sendRequest').mockResolvedValue(response);
+
+      await expect(client.withdrawTimedOutChannel(channel!.sessionId, Wallet.createRandom()))
+        .resolves.toBe('0xwithdraw');
+
+      const request = { requestId: 'req', method: 'POST', path: '/v1/chat/completions', headers: {}, body: new Uint8Array() };
+      await expect(client.sendRequest({ peerId: toPeerId(channel!.peerId) }, request)).resolves.toBe(response);
+      expect(send).toHaveBeenCalledOnce();
+      expect(store.getChannel(channel!.sessionId)?.status).toBe(CHANNEL_STATUS.TIMEOUT);
+      expect(bpm.hasPendingReserveAuth(channel!.peerId)).toBe(false);
+      await client.close();
+    });
+
+    it('keeps the live channel and its pending reserve when an older channel is withdrawn', async () => {
+      const { client, store, channels: [older, live] } = withdrawFixture([
+        { confirmedReserveAmount: '1000000' },
+        { confirmedReserveAmount: '1000000', authMax: '700000' },
+      ]);
+
+      await client.withdrawTimedOutChannel(older!.sessionId, Wallet.createRandom());
+
+      expect(store.getChannel(older!.sessionId)?.status).toBe(CHANNEL_STATUS.TIMEOUT);
+      expectLiveWithPendingReserve(client, live!);
+      await client.close();
+    });
+
+    it('keeps a channel that replaced the withdrawn one while the transaction was mined', async () => {
+      const { client, store, channels: [withdrawn], withdraw } = withdrawFixture([{ confirmedReserveAmount: '1000000' }]);
+      const replacement = pendingReserveChannel(withdrawn!.buyerEvmAddr, 1, { confirmedReserveAmount: '1000000', authMax: '700000' });
+      withdraw.mockImplementation(async () => {
+        store.upsertChannel(replacement);
+        client.negotiator.bpm.adoptPersistedAuthorization(replacement);
+        return '0xwithdraw';
+      });
+
+      await client.withdrawTimedOutChannel(withdrawn!.sessionId, Wallet.createRandom());
+
+      expect(store.getChannel(withdrawn!.sessionId)?.status).toBe(CHANNEL_STATUS.TIMEOUT);
+      expectLiveWithPendingReserve(client, replacement);
+      await client.close();
+    });
+
+    it('changes nothing when the withdraw transaction fails', async () => {
+      const { client, store, channels: [channel], withdraw } = withdrawFixture([
+        { confirmedReserveAmount: '1000000', authMax: '700000' },
+      ]);
+      withdraw.mockRejectedValue(new Error('CloseNotReady'));
+
+      await expect(client.withdrawTimedOutChannel(channel!.sessionId, Wallet.createRandom())).rejects.toThrow('CloseNotReady');
+
+      expect(store.getChannel(channel!.sessionId)).toEqual(channel);
+      expectLiveWithPendingReserve(client, channel!);
+      await client.close();
+    });
+  });
+
   it('targets the latest active channel for seller-level lifecycle actions', async () => {
     const wallet = Wallet.createRandom();
     const store = new MemoryChannelStore();
@@ -452,6 +519,71 @@ function deleteDatabase(name: string): Promise<void> {
     request.onsuccess = () => resolve();
     request.onerror = () => reject(request.error);
   });
+}
+
+/** A stored paid channel whose latest ReserveAuth (2 USDC) was signed but never confirmed; a higher `index` is newer. */
+function pendingReserveChannel(buyerEvmAddr: string, index: number, overrides: Partial<StoredChannel>): StoredChannel {
+  const peerId = '97'.repeat(20);
+  const createdAt = Date.now() + index;
+  const deadline = Math.floor(createdAt / 1000) + 900;
+  return {
+    sessionId: `0x${`3${index}`.repeat(32)}`,
+    peerId,
+    role: CHANNEL_ROLE.BUYER,
+    sellerEvmAddr: `0x${peerId}`,
+    buyerEvmAddr,
+    nonce: 0,
+    authMax: '0',
+    deadline,
+    previousSessionId: `0x${'00'.repeat(32)}`,
+    previousConsumption: '0',
+    tokensDelivered: '0',
+    requestCount: 0,
+    reservedAt: createdAt,
+    settledAt: null,
+    settledAmount: null,
+    status: CHANNEL_STATUS.ACTIVE,
+    latestBuyerSig: '0x01',
+    latestSpendingAuthSig: null,
+    latestMetadata: null,
+    reserveSalt: `0x${'44'.repeat(32)}`,
+    reserveMaxAmount: '2000000',
+    latestReserveAuthSig: '0x02',
+    latestReserveDeadline: deadline,
+    reserveAuthPending: true,
+    createdAt,
+    updatedAt: createdAt,
+    ...overrides,
+  };
+}
+
+/** A client that restored these channels with one seller, oldest first, and whose on-chain withdraw succeeds. */
+function withdrawFixture(overrides: Array<Partial<StoredChannel>>) {
+  const wallet = Wallet.createRandom();
+  const store = new MemoryChannelStore();
+  const channels = overrides.map((fields, index) => pendingReserveChannel(wallet.address, index, fields));
+  for (const channel of channels) store.upsertChannel(channel);
+  const withdraw = vi.fn().mockResolvedValue('0xwithdraw');
+  const client = AntseedWebClient.ephemeral({
+    relayUrl: 'http://relay.invalid',
+    wallet,
+    payment: { rpcUrl: '' },
+    channelStore: store,
+    channelsClient: { withdraw } as never,
+    env: {
+      RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+      WebSocket: class {} as never,
+    },
+  });
+  return { client, store, channels, withdraw };
+}
+
+function expectLiveWithPendingReserve(client: AntseedWebClient, channel: StoredChannel): void {
+  const { bpm } = client.negotiator;
+  expect(bpm.getActiveSession(channel.peerId)?.sessionId).toBe(channel.sessionId);
+  expect(bpm.hasPendingReserveAuth(channel.peerId)).toBe(true);
+  expect(bpm.canReplayReserveAuth(channel.peerId)).toBe(true);
+  expect(bpm.getCumulativeAmount(channel.peerId)).toBe(BigInt(channel.authMax));
 }
 
 function mockConnection(initiallyOpen: boolean): {
