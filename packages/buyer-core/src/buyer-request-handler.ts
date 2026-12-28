@@ -16,7 +16,7 @@ import type { BuyerConnection } from './interfaces.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
-import { mergedServicePricing, type BuyerPaymentNegotiator, type SelectedBillingRoute } from './buyer-payment-negotiator.js';
+import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -26,7 +26,8 @@ import { verifyResponseAuth, createStreamingResponseHash } from './response-auth
 import { BoundedChunkBuffer } from './stream-buffer.js';
 import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request-codec';
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
-import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
+import { isServiceHealthFailing, providerServiceHealthFor, type PricingLevel } from '@antseed/protocol/peer-metadata';
+import { hasExtendedTokenPricing, pricingLevels, selectPricingLevel } from '@antseed/protocol/token-pricing';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -268,6 +269,9 @@ export class BuyerRequestHandler {
     // Track which service the buyer requested so auth validation uses buyer's own pricing.
     const requestProtocol = options?.controlPlane ? null : detectRequestServiceApiProtocol(req);
     const { requestedService, routedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, req, options?.controlPlane === true);
+    // The announced price the request is sent for, kept until it ends: what its answer is priced by,
+    // whatever happens to its billing entry or the session meanwhile.
+    const sentPricing = sentTokenPricing(peer, req, routedService, billingRoute);
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
     // The first frame's body of an error the seller streamed: the response keeps only the chunks after
@@ -456,8 +460,8 @@ export class BuyerRequestHandler {
     let attemptSent = false;
     // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest) and flags unconfirmed opening reserves.
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
-    // The answer is billed at the route the request was priced on, not at the session's pricing, which may hold
-    // another rate: also after its channel was replaced for a retry, and however long it runs.
+    // The request's service and its price per unit are read from its billing entry, so that lasts as long as the
+    // request: also after its channel was replaced for a retry. Its token price is `sentPricing`.
     const billing = billingRoute && !videoRoute ? bpm?.getRequestBilling(req.requestId) : undefined;
     // An answer that owes nothing leaves no price behind for a retry with another seller.
     const keepBilling = (answer?: SerializedHttpResponse): void => {
@@ -542,7 +546,7 @@ export class BuyerRequestHandler {
               : new Uint8Array(0),
           };
           keepBilling(partial);
-          if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService, Date.now() - startTime);
+          if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService, sentPricing, Date.now() - startTime);
         }
         releaseBuffers();
         reject(new Error(`Request ${req.requestId} aborted`));
@@ -919,7 +923,7 @@ export class BuyerRequestHandler {
             // A live stream's answer keeps only the chunks, but usage the seller bills (an Anthropic
             // message_start's input and cache tokens) can sit in its opening frame: read the full wire
             // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
-            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime);
+            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime, sentPricing);
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
@@ -976,7 +980,7 @@ export class BuyerRequestHandler {
           options.onPaymentWait();
           if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
         }
-        const result = await negotiator.handle402(paymentResponse, peer, conn, req, mux.activeRequestCount() + 1);
+        const result = await negotiator.handle402(paymentResponse, peer, conn, req);
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);
         }
@@ -1051,6 +1055,7 @@ export class BuyerRequestHandler {
     response: SerializedHttpResponse,
     service: string | undefined,
     elapsedMs: number,
+    sentPricing: SelectedBillingRoute['tokenPricing'] | null,
   ): void {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
@@ -1058,7 +1063,7 @@ export class BuyerRequestHandler {
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;
     }
-    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs);
+    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs, sentPricing);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {
@@ -1499,6 +1504,81 @@ export function isRouteFreeByPrice(
   return isBillingRouteFree(pricing);
 }
 
+type TokenPricing = NonNullable<SelectedBillingRoute['tokenPricing']>;
+
+/**
+ * The token price a request to `peer` is sent for, from the prices the buyer holds for the peer.
+ * A price announced for the request's service comes before any default: its billing route's; the
+ * named provider's (in any letter case) for the service; the highest of the providers that price or
+ * offer the service, each at its price for it or else its defaults; then the named provider's
+ * defaults, the peer's, the highest defaults. Where several apply, the highest of each kind, so
+ * the seller, whichever provider serves the request, is paid up to its own price (but see the limit
+ * of `highestPricing`). Each kind is then
+ * at most the highest the peer announced for it, though together they can come to more than any one
+ * provider's price. Null when the buyer holds none. Never a price from the seller's 402.
+ */
+function sentTokenPricing(
+  peer: BuyerPeerView,
+  request: SerializedHttpRequest,
+  service: string | undefined,
+  billingRoute: SelectedBillingRoute | null,
+): TokenPricing | null {
+  if (billingRoute?.tokenPricing) return billingRoute.tokenPricing;
+  const entries = Object.entries(peer.providerPricing ?? {});
+  const named = extractRequestedProvider(request);
+  const namedEntry = named ? entries.find(([provider]) => provider.toLowerCase() === named)?.[1] : undefined;
+  const servicePrices = service
+    ? entries
+      .filter(([provider, entry]) => entry.services?.[service] || providerOffersService(peer, provider, service))
+      .map(([, entry]) => entry.services?.[service] ?? entry.defaults)
+      .filter((price): price is TokenPricing => Boolean(price))
+    : [];
+  const defaults = entries.map(([, entry]) => entry.defaults).filter((price): price is TokenPricing => Boolean(price));
+  return (service ? namedEntry?.services?.[service] : undefined)
+    ?? highestPricing(servicePrices)
+    ?? namedEntry?.defaults
+    ?? peerDefaultPricing(peer)
+    ?? highestPricing(defaults)
+    ?? null;
+}
+
+/**
+ * The highest of each kind of price among `announced`, whatever the request's input: a tier starts wherever
+ * one of them has a tier, and holds the highest of what each of them asks from there on. The one price
+ * itself when there is one. Flat prices and those with tiers or a cache-write price read a split stream
+ * differently, so beside a flat price only the flat ones count.
+ *
+ * Known limit: beside a flat price, what a provider with tiers or a cache-write price bills beyond the flat prices is
+ * paid only within the overdraft window.
+ */
+function highestPricing(announced: TokenPricing[]): TokenPricing | undefined {
+  const flat = announced.filter((price) => !hasExtendedTokenPricing(price));
+  const prices = flat.length > 0 ? flat : announced;
+  if (prices.length <= 1) return prices[0];
+  const writesPriced = prices.some((price) => pricingLevels(price).some((level) => level.cacheWriteUsdPerMillion !== undefined));
+  const highestAt = (inputTokens: number): PricingLevel => {
+    const levels = prices.map((price) => selectPricingLevel(price, inputTokens));
+    const highest = (field: (level: PricingLevel) => number): number => Math.max(...levels.map(field));
+    return {
+      inputUsdPerMillion: highest((level) => level.inputUsdPerMillion),
+      outputUsdPerMillion: highest((level) => level.outputUsdPerMillion),
+      cachedInputUsdPerMillion: highest((level) => level.cachedInputUsdPerMillion ?? level.inputUsdPerMillion),
+      ...(writesPriced ? { cacheWriteUsdPerMillion: highest((level) => level.cacheWriteUsdPerMillion ?? level.inputUsdPerMillion) } : {}),
+    };
+  };
+  const thresholds = [...new Set(prices.flatMap((price) => (price.contextTiers ?? []).map((tier) => tier.aboveInputTokens)))].sort((a, b) => a - b);
+  return {
+    ...highestAt(0),
+    ...(thresholds.length > 0 ? { contextTiers: thresholds.map((above) => ({ aboveInputTokens: above, ...highestAt(above + 1) })) } : {}),
+  };
+}
+
+/** The token price `request` would be sent to `peer` for (see `sentTokenPricing`); null when the buyer holds none. */
+export function requestSentPricing(peer: BuyerPeerView, request: SerializedHttpRequest): TokenPricing | null {
+  const { routedService, billingRoute } = resolveRequestBilling(peer, request);
+  return sentTokenPricing(peer, request, routedService, billingRoute);
+}
+
 function resolveRequestBilling(
   peer: BuyerPeerView,
   request: SerializedHttpRequest,
@@ -1518,12 +1598,6 @@ function resolveRequestBilling(
   const videoRoute = nativeVideoRoute(request);
   const freeByPrice = requestedService ? isResolvedServiceFree(peer, requestedService, billingRoute) : false;
   return { requestedService, routedService, billingRoute, videoRoute, freeByPrice };
-}
-
-/** The token prices `request` is billed at when it is sent to `peer`. */
-export function billedTokenPricing(peer: BuyerPeerView, request: SerializedHttpRequest): SelectedBillingRoute["tokenPricing"] {
-  const { requestedService = '', billingRoute } = resolveRequestBilling(peer, request);
-  return billingRoute?.tokenPricing ?? mergedServicePricing(peer)[requestedService] ?? peerDefaultPricing(peer);
 }
 
 /**

@@ -27,7 +27,7 @@ import {
   computeTrustScore,
   requestBodyService,
   METADATA_VERSION,
-  billedTokenPricing,
+  requestSentPricing,
   estimateRequestPromptTokens,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
@@ -1854,7 +1854,7 @@ test('a pinned JSON request sent as text/plain goes through the provider with it
     // The proxy reads no model, so it names no provider of its own: the buyer picks and names the one it bills.
     assert.equal(sent[0]!.headers['x-antseed-provider'], named)
     assert.deepEqual(JSON.parse(Buffer.from(sent[0]!.body).toString()), body)
-    if (!named) assert.equal(billedTokenPricing(seller, sent[0]!)?.inputUsdPerMillion, 4)
+    if (!named) assert.equal(requestSentPricing(seller, sent[0]!)?.inputUsdPerMillion, 4)
   }
 
   // Two providers have it: the one that speaks the request's protocol is named, not the first.

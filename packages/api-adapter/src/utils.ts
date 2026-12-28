@@ -345,10 +345,13 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
   const separateCached = toNonNegativeInt(usage.cache_read_input_tokens ?? usage.prompt_cache_hit_tokens);
 
   const isSubsetShape = hasPromptTokens || inputDetails.cached_tokens !== undefined;
-  const cachedInputTokens = Math.max(subsetCached, separateCached);
+  const reportedCached = Math.max(subsetCached, separateCached);
   const rawInput = isSubsetShape ? baseInput : baseInput + cacheCreationInputTokens;
+  // In the subset shape the cache hits are part of the input count, so they
+  // can never exceed it: fresh + cached always equals the input.
+  const cachedInputTokens = isSubsetShape ? Math.min(reportedCached, rawInput) : reportedCached;
   const freshInputTokens = isSubsetShape
-    ? Math.max(0, rawInput - cachedInputTokens)
+    ? rawInput - cachedInputTokens
     : rawInput;
   const inputTokens = isSubsetShape
     ? rawInput
@@ -401,8 +404,7 @@ export class UsageTally {
     const fields = estimated ? this.estimatedFields : this.finalFields;
     const named = Object.entries(reported).filter(([, count]) => count != null);
     const usage = extractUsage(merge ? { usage: { ...fields, ...Object.fromEntries(named) } } : value);
-    // A cache hit can come with a zero prompt count: shown, but never billed.
-    const hasInput = usage.inputTokens > 0 || (this.lastInput && usage.cachedInputTokens > 0);
+    const hasInput = usage.inputTokens > 0;
     if (!hasInput && usage.outputTokens <= 0) return;
     const total = estimated ? this.estimated : this.final;
     if (merge && hasInput) for (const [name, count] of named) fields[name] = count;
@@ -437,8 +439,7 @@ export class UsageTally {
  */
 export function withBilledInput(usage: ReportedUsage, tally: UsageTally): ReportedUsage {
   const { outputTokens: _last, ...input } = tally.usage;
-  // No input either way, though a cache hit can come with a zero prompt count.
-  if (input.inputTokens === 0 && input.cachedInputTokens === 0 && usage.inputTokens === 0) return usage;
+  if (input.inputTokens === 0 && usage.inputTokens === 0) return usage;
   const { cacheWriteInputTokens: _replaced, ...reported } = usage;
   return { ...reported, ...input };
 }

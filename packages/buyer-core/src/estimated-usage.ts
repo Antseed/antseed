@@ -190,6 +190,12 @@ const ADDED_INPUT_TOKEN_ALLOWANCE = 32_768;
 const MAX_OUTPUT_TOKENS_PER_SECOND = 20_000;
 /** Input tokens per second a seller-side agent may add to the request's own, above any prefill speed. */
 const MAX_ADDED_INPUT_TOKENS_PER_SECOND = 200_000;
+/**
+ * The most input tokens the buyer counts on top of a request's own: a
+ * conversation stored upstream the size of a 1M-token context window, with an
+ * agent's turns on top.
+ */
+const MAX_ADDED_INPUT_TOKENS = 2_000_000;
 
 /**
  * Usage no answer could honestly report, cut to what the buyer agreed to pay
@@ -198,8 +204,11 @@ const MAX_ADDED_INPUT_TOKENS_PER_SECOND = 200_000;
  * agent's several calls. A second bound, by the time the buyer waited
  * (`elapsedMs`), cuts output no model could write in that time, and input
  * beyond the request's own bytes plus what the seller could add to it (its
- * system prompt, an agent's turns) in that time. So a seller's usage figure
- * alone can never make the buyer owe more.
+ * system prompt, an agent's turns) in that time, never more than
+ * MAX_ADDED_INPUT_TOKENS. Cached and fresh input are always parts of the
+ * input, never more than it, and cache writes a part of the fresh input. So a seller's usage figure alone can never make
+ * the buyer owe more. Usage already within every bound comes back as the same
+ * object.
  */
 export function boundedUsage(
   usage: ResponseUsage,
@@ -211,8 +220,13 @@ export function boundedUsage(
   const timeLimit = Math.ceil(OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_OUTPUT_TOKENS_PER_SECOND);
   const requestLimit = (requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT) * AGENT_OUTPUT_MULTIPLIER;
   const maxOutput = Math.min(timeLimit, requestLimit);
-  const maxInput = Math.ceil(requestBytes + ADDED_INPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND);
-  if (usage.outputTokens <= maxOutput && usage.inputTokens <= maxInput) return usage;
+  const maxInput = Math.ceil(requestBytes + Math.min(ADDED_INPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND, MAX_ADDED_INPUT_TOKENS));
+  const withinBounds = usage.outputTokens <= maxOutput
+    && usage.inputTokens <= maxInput
+    && usage.cachedInputTokens <= usage.inputTokens
+    && usage.freshInputTokens + usage.cachedInputTokens <= usage.inputTokens
+    && (usage.cacheWriteInputTokens ?? 0) <= usage.freshInputTokens;
+  if (withinBounds) return usage;
   const inputTokens = Math.min(usage.inputTokens, maxInput);
   const cachedInputTokens = Math.min(usage.cachedInputTokens, inputTokens);
   const freshInputTokens = Math.min(usage.freshInputTokens, inputTokens - cachedInputTokens);

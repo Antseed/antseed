@@ -19,6 +19,7 @@ import {
   ProxyMux,
   SellerAddressResolver,
   VerificationMux,
+  requestSentPricing,
   type BuyerConnection,
   type BuyerChannelStore,
   type BuyerIdentity,
@@ -167,6 +168,10 @@ export class AntseedWebClient {
   private readonly sessionsByConn = new WeakMap<BuyerConnection, SessionWiring>();
   private readonly sessionPromises = new Map<PeerId, PendingSession>();
   private readonly signedSdpPeers = new Set<PeerId>();
+  /** What the relay's list last said of each seller: connect() by ID prices requests by it. */
+  private readonly listedSellers = new Map<PeerId, SellerSummary>();
+  private listRead: Promise<void> | null = null;
+  private readonly unpricedSellersWarned = new Set<PeerId>();
   private readonly sdpReplayGuard = createSdpReplayGuard();
   private closed = false;
 
@@ -353,7 +358,7 @@ export class AntseedWebClient {
         useDiscoveredPeers = false;
       }
     }
-    const byId = new Map<string, SellerSummary>();
+    const byId = new Map<PeerId, SellerSummary>();
     for (const entry of body.static) {
       const peerId = toPeerId(entry.peerId.toLowerCase());
       byId.set(peerId, { peerId, providers: [], publicAddress: `${entry.host}:${entry.port}` });
@@ -364,7 +369,25 @@ export class AntseedWebClient {
         byId.set(peer.peerId, peer);
       }
     }
+    // The list read replaces the last one, unless its discovered sellers were dropped as stale.
+    if (useDiscoveredPeers || body.peers.length === 0) this.listedSellers.clear();
+    for (const [peerId, summary] of byId) this.listedSellers.set(peerId, summary);
     return [...byId.values()];
+  }
+
+  /**
+   * The relay's entry for a seller connected by ID: the one sellers() last returned, or the
+   * relay's list read for it. Connects waiting at the same time share one read. A list that
+   * cannot be read leaves the seller unknown.
+   */
+  private async listedSeller(peerId: PeerId): Promise<SellerSummary | undefined> {
+    if (!this.listedSellers.has(peerId)) {
+      this.listRead ??= this.sellers()
+        .then(() => undefined, () => undefined)
+        .finally(() => { this.listRead = null; });
+      await this.listRead;
+    }
+    return this.listedSellers.get(peerId);
   }
 
   /** Connect to a seller. `peer` extras (pricing, metadata) improve cost validation. */
@@ -378,17 +401,25 @@ export class AntseedWebClient {
     const sellerView = typeof seller === 'string'
       ? {}
       : seller as unknown as Partial<BuyerPeerView>;
+    // A request is priced at the price the seller announced (its signed metadata from the relay, or the
+    // caller's `peer` extras), never at one the seller names later. Read alongside the connection.
+    const listed = typeof seller === 'string' && !hasAnnouncedPrice(peer) ? this.listedSeller(peerId) : undefined;
     const mergedCapabilities = mergeSellerCapabilities(
       peerCapabilitiesOf(sellerView),
       peerCapabilitiesOf(peer),
     );
+    await this.requireSession(peerId, mergedCapabilities);
+    // The listed entry prices and routes requests; the session's capabilities, its metadata's
+    // included, stay those it was opened with.
+    const { capabilities: _listedCapabilities, metadata: listedMetadata, ...listedView } = ((await listed) ?? {}) as Partial<SellerSummary>;
     const peerView: BuyerPeerView = {
+      ...listedView,
+      ...(listedMetadata ? { metadata: { ...listedMetadata, capabilities: [] } } : {}),
       ...sellerView,
       ...peer,
       peerId,
       ...(mergedCapabilities ? { capabilities: mergedCapabilities } : {}),
     };
-    await this.requireSession(peerId, mergedCapabilities);
     return new SellerSession(this, peerView);
   }
 
@@ -548,6 +579,13 @@ export class AntseedWebClient {
     callbacks?: { onChunk?: (data: Uint8Array, done: boolean) => void },
   ): Promise<SerializedHttpResponse> {
     const session = await this.requireSession(peer.peerId, peerCapabilitiesOf(peer));
+    if (requestSentPricing(peer, req) === null && !this.unpricedSellersWarned.has(peer.peerId)) {
+      this.unpricedSellersWarned.add(peer.peerId);
+      console.warn(
+        `[antseed] No price is known for seller ${peer.peerId}: its paid answers are paid only within ` +
+        'the overdraft window (maxPerRequestUsdc) of each channel. Pass its pricing to connect() to pay it in full.',
+      );
+    }
     await this.negotiator.recoverPendingReserveBeforeRequest(peer, session.conn);
     const streamCallbacks = callbacks?.onChunk
       ? {
@@ -692,6 +730,13 @@ export class AntseedWebClient {
     }
     return channel;
   }
+}
+
+/** The view names a token price for the seller: a provider's or the peer's default. */
+function hasAnnouncedPrice(view: Partial<BuyerPeerView>): boolean {
+  return Object.keys(view.providerPricing ?? {}).length > 0
+    || view.defaultInputUsdPerMillion != null
+    || view.defaultOutputUsdPerMillion != null;
 }
 
 export function sellerSummaryFromMetadata(metadata: PeerMetadata): SellerSummary {

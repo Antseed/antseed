@@ -17,7 +17,7 @@ import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { computeUsageCostUsdc, estimateTokensFromBytesSampled } from '../src/payments/pricing.js';
 import { createStreamingAdapter } from '@antseed/api-adapter';
-import { billedTokenPricing, boundedUsage, estimateRequestPromptTokens, parseResponseUsage } from '@antseed/buyer-core';
+import { boundedUsage, estimateRequestPromptTokens, parseResponseUsage, requestSentPricing } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
@@ -525,7 +525,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
       const request = { requestId: 'req-1', method: 'POST', path: '/v1/chat/completions', headers: {}, body };
       buyer.beginPaidRequest(SELLER.peerId);
-      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, request, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE, 1_000);
+      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, request, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE, undefined, 1_000);
       buyer.endPaidRequest(SELLER.peerId, 'req-1');
       await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: '900000', requiredCumulativeAmount: '900000', currentAcceptedCumulative: '0', deposit: String(RESERVE) }, mux);
       // Twice the 1,290 or more input tokens at $2 and 1,000 output tokens at $4, with the 1.4 a claim may exceed an estimate by.
@@ -542,7 +542,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
       Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
       buyer.beginPaidRequest(SELLER.peerId);
-      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE, 1_000);
+      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE, undefined, 1_000);
       buyer.endPaidRequest(SELLER.peerId, 'req-1');
       // 5,000 tokens for a large image and 1,000 out.
       await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: '6000', requiredCumulativeAmount: '6000', currentAcceptedCumulative: '0', deposit: String(RESERVE), inputTokens: '5000', outputTokens: '1000' }, mux);
@@ -559,7 +559,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
     const deliver = vi.spyOn(buyer, 'recordDeliveredResponse');
     buyer.beginPaidRequest(SELLER.peerId);
-    negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: encoder.encode(partial) }, SERVICE, elapsedMs);
+    negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: encoder.encode(partial) }, SERVICE, undefined, elapsedMs);
     buyer.endPaidRequest(SELLER.peerId, 'req-1');
     return deliver.mock.calls[0]![2].costUsdc;
   };
@@ -777,7 +777,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     // Naming none, it gets the first it can use.
     for (const [header, cost] of [[{}, 18_900n], [{ 'x-antseed-provider': 'b' }, 18_900n], [{ 'x-antseed-provider': 'c' }, 2_100n]] as const) {
       const headers = { 'content-type': 'application/json', ...header };
-      const checked = billedTokenPricing(peer, { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers, body: REQUEST_BODY })!;
+      const checked = requestSentPricing(peer, { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers, body: REQUEST_BODY })!;
       expect(computeUsageCostUsdc({ inputTokens: 2_000, cachedInputTokens: 0, outputTokens: 100 }, checked)).toBe(cost);
       expect((await serve(providers, [], undefined, header)).spent).toBe(cost);
     }
