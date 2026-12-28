@@ -382,12 +382,21 @@ describe('seller request paths', () => {
   it.each([
     ['its own protocol', '/v1/chat/completions', ['openai-chat-completions']],
     ['a protocol the buyer can translate to it', '/v1/messages', ['openai-chat-completions']],
-    ['a path no protocol claims', '/v1/embeddings', ['openai-chat-completions']],
   ] as const)('serves a request on %s', async (_shape, path, protocols) => {
     const provider = { ...plainProvider(200, chatAnswer), serviceApiProtocols: { 'test-model': [...protocols] } };
     const { response } = await serve(provider, { path });
     expect(response.statusCode).toBe(200);
     expect(provider.handleRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a request on a path no protocol claims before billing or reaching the provider', async () => {
+    const provider = { ...plainProvider(200, chatAnswer), serviceApiProtocols: { 'test-model': ['openai-chat-completions' as const] } };
+    const { response, spent, needAuth } = await serve(provider, { path: '/v1/embeddings' });
+    expect(response.statusCode).toBe(404);
+    expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('endpoint_not_served');
+    expect(provider.handleRequest).not.toHaveBeenCalled();
+    expect(needAuth).toBeUndefined();
+    expect(spent).toBe(0n);
   });
 
   it.each([
@@ -419,13 +428,23 @@ describe('seller request paths', () => {
   it.each([
     ['the plain path', '/v1/chat/completions'],
     ['a query string, whatever it holds', '/v1/messages?beta=true&next=/a/../b%2F'],
-    ['a colon in a segment', '/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse'],
-    ['a dot inside a segment', '/v1/models.v2/chat.completions'],
-    ['a resource id', '/v1/responses/resp_1-a~b/cancel'],
   ])('serves %s', async (_shape, path) => {
     const provider = plainProvider(200, chatAnswer);
     const { response } = await serve(provider, { path });
     expect(response.statusCode).toBe(200);
     expect(provider.handleRequest).toHaveBeenCalledTimes(1);
+  });
+
+  // In normal form, so not refused as a path, but no endpoint of a protocol the service offers.
+  it.each([
+    ['a colon in a segment', '/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse'],
+    ['a dot inside a segment', '/v1/models.v2/chat.completions'],
+    ['a resource id', '/v1/responses/resp_1-a~b/cancel'],
+  ])('refuses %s as no endpoint of the service, not as a path', async (_shape, path) => {
+    const provider = plainProvider(200, chatAnswer);
+    const { response } = await serve(provider, { path });
+    expect(response.statusCode).toBe(404);
+    expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('endpoint_not_served');
+    expect(provider.handleRequest).not.toHaveBeenCalled();
   });
 });

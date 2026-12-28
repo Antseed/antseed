@@ -78,11 +78,13 @@ import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
 import { announcedProviderId } from './discovery/provider-id.js';
-import { isNativeVideoProtocol } from '@antseed/protocol/service-api';
+import { isNativeVideoProtocol, WELL_KNOWN_SERVICE_API_PROTOCOLS } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
   detectRequestServiceApiProtocol,
+  inferProviderDefaultServiceApiProtocols,
   selectTargetProtocolForRequest,
+  serviceApiEndpointProtocol,
 } from '@antseed/api-adapter';
 import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
@@ -589,6 +591,13 @@ export class SellerRequestHandler {
         if (requestBilling && priceUpFront && unitBillingModel) this._estimateUnitRequestCostUsdc(requestBilling, unitBillingModel);
       } catch (error) {
         this._sendJsonError(mux, request.requestId, 400, 'invalid_billing_request', error instanceof Error ? error.message : String(error));
+        return;
+      }
+      // The provider forwards to its upstream with the seller's credentials: only the endpoints of
+      // the protocols the service is billed as reach it, never the rest of the upstream account's API.
+      if (requestBilling && !this._isServiceEndpoint(provider, requestBilling.context.service, request)) {
+        debugWarn(`[SellerHandler] Rejecting ${request.method} on a path that is not an endpoint of "${requestBilling.context.service}"`);
+        this._sendJsonError(mux, request.requestId, 404, 'endpoint_not_served', `Service "${requestBilling.context.service}" is not served on this endpoint.`);
         return;
       }
       const speechFacts = requestBilling?.requestFacts.kind === 'speech' ? requestBilling.requestFacts.speech : null;
@@ -2054,6 +2063,21 @@ export class SellerRequestHandler {
       .filter((value) => value.length > 0);
 
     return providers[0] ?? null;
+  }
+
+  /**
+   * Whether the request's method and path are an endpoint of a protocol the service is offered
+   * through, or of one billing accepts as translatable to it (as `_selectSellerProtocolForService`).
+   * A service that names no protocol is taken as buyers take it: the protocols its provider's
+   * name implies, else any protocol Antseed carries, so still only their endpoints.
+   */
+  private _isServiceEndpoint(provider: Provider, service: string, request: SerializedHttpRequest): boolean {
+    const endpointProtocol = serviceApiEndpointProtocol(request.method, request.path);
+    if (!endpointProtocol) return false;
+    const declared = provider.serviceApiProtocols?.[service];
+    const inferred = inferProviderDefaultServiceApiProtocols(provider.name);
+    const protocols = declared?.length ? declared : inferred.length > 0 ? inferred : [...WELL_KNOWN_SERVICE_API_PROTOCOLS];
+    return selectTargetProtocolForRequest(endpointProtocol, protocols) !== null;
   }
 
   private _captureSellerBillingContext(provider: Provider, request: SerializedHttpRequest): SellerBillingContext | null {

@@ -1,0 +1,46 @@
+import { IRP_MODELS_PATH, IRP_RANK_PATH } from '@antseed/protocol/irp';
+import type { ServiceApiProtocol } from './types.js';
+import { FAL_CREATE_PATH, FAL_DOWNLOAD_PATH, VENICE_CREATE_PATH, VENICE_DOWNLOAD_PATH } from './native-video.js';
+
+export interface ServiceApiEndpoint {
+  method: string;
+  /** The exact path, without a query string. */
+  path: string;
+}
+
+const post = (path: string): ServiceApiEndpoint => ({ method: 'POST', path });
+
+/**
+ * The endpoints each protocol is served through: the requests a buyer sends for
+ * it, after any translation. A seller forwards nothing else, so a buyer cannot
+ * reach the rest of an upstream account's API (files, batches, fine-tuning,
+ * stored objects) with the seller's credentials. A new protocol must list its
+ * endpoints here before it typechecks.
+ */
+export const SERVICE_API_ENDPOINTS: Readonly<Record<ServiceApiProtocol, readonly ServiceApiEndpoint[]>> = {
+  'anthropic-messages': [post('/v1/messages')],
+  'openai-chat-completions': [post('/v1/chat/completions')],
+  'openai-completions': [post('/v1/completions')],
+  'openai-responses': [post('/v1/responses')],
+  'openai-images': [post('/v1/images/generations'), post('/v1/images/edits')],
+  'typesafe-systemone': [post('/v1/systemone')],
+  'venice-video': [post(VENICE_CREATE_PATH), post(VENICE_DOWNLOAD_PATH)],
+  'fal-video': [post(FAL_CREATE_PATH), post(FAL_DOWNLOAD_PATH)],
+  'irp-suggest': [{ method: 'GET', path: IRP_MODELS_PATH }, post(IRP_RANK_PATH)],
+  'openai-audio-speech': [post('/v1/audio/speech')],
+};
+
+const ENDPOINT_PROTOCOLS = new Map<string, ServiceApiProtocol>(
+  (Object.entries(SERVICE_API_ENDPOINTS) as Array<[ServiceApiProtocol, readonly ServiceApiEndpoint[]]>)
+    .flatMap(([protocol, endpoints]) => endpoints.map((endpoint) => [`${endpoint.method} ${endpoint.path.toLowerCase()}`, protocol] as const)),
+);
+
+/**
+ * The protocol whose endpoint `method` and `path` are, or null when they are no
+ * endpoint of any. The query string is ignored and the path matched whole, in
+ * any letter case (a plugin may read it in any); the method must be as listed.
+ */
+export function serviceApiEndpointProtocol(method: string, path: string): ServiceApiProtocol | null {
+  const pathname = path.split('?', 1)[0]!.toLowerCase();
+  return ENDPOINT_PROTOCOLS.get(`${method} ${pathname}`) ?? null;
+}

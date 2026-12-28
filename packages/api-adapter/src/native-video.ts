@@ -14,8 +14,8 @@ export interface NativeVideoRoute {
 
 type JsonObject = Record<string, unknown>;
 
-const VENICE_CREATE_PATH = '/api/v1/video/queue';
-const VENICE_DOWNLOAD_PATH = '/api/v1/video/retrieve';
+export const VENICE_CREATE_PATH = '/api/v1/video/queue';
+export const VENICE_DOWNLOAD_PATH = '/api/v1/video/retrieve';
 const VENICE_QUEUE_ID = /^[A-Za-z0-9_-]{1,256}$/;
 const VENICE_AUTO_DURATIONS = new Set(['auto', 'Auto', '-1', '1 gen']);
 
@@ -24,8 +24,8 @@ const VENICE_AUTO_DURATIONS = new Set(['auto', 'Auto', '-1', '1 gen']);
  * so fal video uses fixed paths with the fal endpoint ID as `model`; the
  * seller rebuilds fal's queue URLs from it.
  */
-const FAL_CREATE_PATH = '/fal/v1/video/queue';
-const FAL_DOWNLOAD_PATH = '/fal/v1/video/retrieve';
+export const FAL_CREATE_PATH = '/fal/v1/video/queue';
+export const FAL_DOWNLOAD_PATH = '/fal/v1/video/retrieve';
 const FAL_REQUEST_ID = /^[A-Za-z0-9-]{1,128}$/;
 
 const ROUTES: Record<string, NativeVideoRoute> = {
