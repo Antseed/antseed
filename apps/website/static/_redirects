@@ -10,4 +10,6 @@
 /ants-token/    /ants/  301
 # The setup skill under an ad's tag (/r/free-pie/skill.md): the homepage copies this link when the visitor came from a
 # tagged ad, so fetches of the skill can be counted per tag. A rewrite, not a redirect: the agent gets the file itself.
+# functions/r/[tag]/[file].ts serves this path and counts the fetch; a Function wins over _redirects, so this rule only
+# answers when the Function isn't deployed.
 /r/:tag/skill.md  /skill.md  200
