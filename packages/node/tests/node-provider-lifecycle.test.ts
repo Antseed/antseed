@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AntseedNode } from '../src/node.js';
 import type { PeerAnnouncer } from '../src/discovery/announcer.js';
-import { ModelHealthChecker } from '../src/health/model-health-checker.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
+import { ModelHealthChecker } from '../src/health/model-health-checker.js';
 import { peerServiceUsesWorkerE2E, WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/buyer-core/worker-e2e';
 
 // No UPnP on the test machine's router.
@@ -47,6 +47,20 @@ async function startSeller(providers: Provider[], announceProviderIds = false): 
 }
 
 describe('seller providers', () => {
+  it('publish valid metadata when two providers contribute the same capability', async () => {
+    const shared = ['colony-pool-e2e.v2', 'colony-pool-e2e.v2.pool-a'];
+    const node = await startSeller([
+      provider('pool-a', { peerCapabilities: shared }),
+      provider('pool-b', { peerCapabilities: ['colony-pool-e2e.v2', 'colony-pool-e2e.v2.pool-b'] }),
+    ]);
+    const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
+    await announcer.refreshMetadata();
+    const capabilities = announcer.getLatestMetadata()?.capabilities ?? [];
+    expect(capabilities.filter((c) => c === 'colony-pool-e2e.v2')).toHaveLength(1);
+    expect(capabilities).toEqual(expect.arrayContaining(['colony-pool-e2e.v2.pool-a', 'colony-pool-e2e.v2.pool-b']));
+    expect(new Set(capabilities).size).toBe(capabilities.length);
+  });
+
   it('sign the listing once when an account runs dry and all its services fail together, and at once for a single change', async () => {
     const services = Array.from({ length: 40 }, (_, i) => `image-${i}`);
     let funded = true;
@@ -76,20 +90,6 @@ describe('seller providers', () => {
     expect(refresh).toHaveBeenCalledTimes(3);
     await Promise.all([earlier, ...refresh.mock.results.map((result) => result.value)]);
     expect(published().filter((status) => status === 'healthy')).toHaveLength(1);
-  });
-
-  it('publish valid metadata when two providers contribute the same capability', async () => {
-    const shared = ['colony-pool-e2e.v2', 'colony-pool-e2e.v2.pool-a'];
-    const node = await startSeller([
-      provider('pool-a', { peerCapabilities: shared }),
-      provider('pool-b', { peerCapabilities: ['colony-pool-e2e.v2', 'colony-pool-e2e.v2.pool-b'] }),
-    ]);
-    const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
-    await announcer.refreshMetadata();
-    const capabilities = announcer.getLatestMetadata()?.capabilities ?? [];
-    expect(capabilities.filter((c) => c === 'colony-pool-e2e.v2')).toHaveLength(1);
-    expect(capabilities).toEqual(expect.arrayContaining(['colony-pool-e2e.v2.pool-a', 'colony-pool-e2e.v2.pool-b']));
-    expect(new Set(capabilities).size).toBe(capabilities.length);
   });
 
   it('name a colony pool by its announced ID in its encryption capability, so buyers still encrypt to its workers', async () => {
