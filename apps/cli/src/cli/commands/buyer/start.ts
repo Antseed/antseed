@@ -9,11 +9,12 @@ import { getGlobalOptions } from '../types.js'
 import pkg from '../../../../package.json' with { type: 'json' }
 import { watchForUpdates } from '../../../update/watch.js'
 import { loadConfig } from '../../../config/loader.js'
+import { buildBuyerBootstrapNodes } from '../../../config/buyer-network.js'
 import { networkNodeOptions } from '../../../config/network.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES, DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../../../config/defaults.js'
-import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, peerRelaysSweeps, resolveChainConfig } from '@antseed/node'
+import { AntseedNode, DepositRelayClient, DepositsClient, getInstance, resolveChainConfig } from '@antseed/node'
+import { connectDepositRelayers } from './deposit-relayers.js'
 import type { Identity, NodePaymentsConfig } from '@antseed/node'
-import { OFFICIAL_BOOTSTRAP_NODES, parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery'
 import { setupShutdownHandler } from '../../shutdown.js'
 import { walletPassphraseForStart } from '../../wallet-passphrase.js'
 import { loadRouterPlugin, loadVerifierPlugin, buildPluginConfig, getPackageVersions } from '../../../plugins/loader.js'
@@ -106,29 +107,6 @@ export function buyerToolHintLines(proxyUrl: string, toolHints: ToolHint[]): str
 
 export function resolveBuyerRouterName(options: { router?: string }): string {
   return (options.router as string | undefined) ?? 'local'
-}
-
-export function buildBuyerBootstrapEntries(
-  configuredBootstrapNodes: string[] | undefined,
-  localSeederDhtPort?: number,
-  noOfficialBootstrap = false,
-): string[] {
-  const configured = Array.isArray(configuredBootstrapNodes)
-    ? configuredBootstrapNodes.filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
-    : []
-  const baseEntries = configured.length > 0 || noOfficialBootstrap
-    ? configured
-    : OFFICIAL_BOOTSTRAP_NODES.map((node) => `${node.host}:${node.port}`)
-  const entries = [...baseEntries]
-
-  if (Number.isFinite(localSeederDhtPort) && (localSeederDhtPort ?? 0) > 0) {
-    const localBootstrap = `127.0.0.1:${Math.floor(localSeederDhtPort as number)}`
-    if (!entries.includes(localBootstrap)) {
-      entries.unshift(localBootstrap)
-    }
-  }
-
-  return entries
 }
 
 function parseOptionalBoolEnv(value: string | undefined): boolean | null {
@@ -333,8 +311,7 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
       }
 
       const seederInfo = await getLocalSeederInfo(globalOpts.dataDir)
-      const allBootstrapEntries = buildBuyerBootstrapEntries(config.network?.bootstrapNodes, seederInfo?.dhtPort, config.network?.noOfficialBootstrap)
-      const bootstrapNodes = toBootstrapConfig(parseBootstrapList(allBootstrapEntries))
+      const bootstrapNodes = buildBuyerBootstrapNodes(config.network, seederInfo?.dhtPort)
 
       const nodeSpinner = ora('Connecting to P2P network...').start()
 
@@ -736,10 +713,8 @@ export function registerBuyerStartCommand(buyerCmd: Command): void {
           evmChainId: chainConfig.evmChainId,
           depositRelayAddress,
           dispatch: (payload) => node.dispatchSweepRequest(payload),
-          connectRelayers: async () => {
-            const relayers = (await node.discoverPeers()).filter(peerRelaysSweeps)
-            await Promise.allSettled(relayers.slice(0, 4).map((peer) => node.connectToPeer(peer)))
-          },
+          dispatchTransfer: (payload) => node.dispatchTransferRequest(payload),
+          connectRelayers: async (options) => { await connectDepositRelayers(node, options) },
           getReceipt: async (authNonce) => proxy.getSweepReceipt(authNonce),
         })
         depositWatcher = createDepositWatcher(node.identity!)

@@ -9,7 +9,7 @@ sidebar_label: Run on a server
 
 A [gateway](/docs/gateway) is most useful when it is always on. The gateway installer sets one up on a Linux server with a single command.
 
-**Prerequisites:** a Linux server with systemd (Ubuntu, Debian, Fedora, RHEL and similar) on x64 or arm64, root access, and, for HTTPS on your own domain, a DNS record pointing at the server with ports 80 and 443 open.
+**Prerequisites:** a Linux server with systemd (Ubuntu, Debian, Fedora, RHEL and similar) on x64 or arm64, root access, and, for HTTPS on your own domain, a DNS record pointing at the server with ports 80 and 443 open. To run it in a container instead, see [Run with Docker](/docs/gateway/docker).
 
 ## Install
 
@@ -100,7 +100,7 @@ These configure how people sign in to the console. They need an `https` console 
 | `--port <n>` | `8379`, the gateway port |
 | `--host <addr>` | `127.0.0.1`. Ignored with `--domain` or a tunnel, which always listen on `127.0.0.1` behind the proxy. |
 | `--key-label <name>` | `admin`, the label of the first key |
-| `--x402-facilitator <cdp\|payai\|url>` | Off. Turns on x402 top-ups (see [API keys](/docs/gateway/api)). For `cdp`, pass `CDP_API_KEY_ID` and `CDP_API_KEY_SECRET` in the environment. |
+| `--x402-facilitator <network\|cdp\|payai\|url\|off>` | `network`: sellers on the Antseed network settle x402 top-ups of keys that allow them, with no account (see [API keys](/docs/gateway/api)). `cdp` needs `CDP_API_KEY_ID` and `CDP_API_KEY_SECRET` in the environment; `off` turns top-ups off. |
 | `--cli-version <version>` | `latest` |
 | `--dry-run` | Validates the options and prints what would be installed, without changing anything |
 | `--verbose` | Prints every command and npm's output |

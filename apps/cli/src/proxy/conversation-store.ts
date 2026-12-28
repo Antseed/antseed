@@ -54,7 +54,8 @@ export type StoredConversation = {
 /** What older versions kept in the buyer data dir: the store, and the temp file of its writes. */
 const LEGACY_FILES = ['conversations.json', 'conversations.json.tmp']
 /** LRU cap — oldest by lastActiveAt beyond this are pruned. */
-const MAX_CONVERSATIONS = 50
+const MAX_CONVERSATIONS = 10_000
+const MAX_LISTED = 50
 /** Conversations idle longer than this are pruned. */
 const MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_LABEL_CHARS = 120
@@ -185,7 +186,7 @@ export class ConversationStore {
   /** Newest-activity first (stable sort over reversed insertion order keeps
       same-millisecond ties in true recency order). */
   list(): StoredConversation[] {
-    return [...this._byId.values()].reverse().sort((a, b) => b.lastActiveAt - a.lastActiveAt)
+    return [...this._byId.values()].reverse().sort((a, b) => b.lastActiveAt - a.lastActiveAt).slice(0, MAX_LISTED)
   }
 
   get(id: string): StoredConversation | null {

@@ -43,7 +43,7 @@ const CHANNELS_ADDRESS = '0xa513E6E4b8f2a923D98304ec87F64353C4D5C853';
 test.beforeAll(async () => {
   const sellerWallet = Wallet.createRandom();
   sellerPeerId = sellerWallet.address.slice(2).toLowerCase();
-  manager = await ConnectionManager.init();
+  manager = await ConnectionManager.init(undefined, { allowPrivateAddresses: true });
   manager.setLocalIdentity({ peerId: toPeerId(sellerPeerId), wallet: sellerWallet as never });
   manager.on('connection', (connection) => wireSeller(connection));
   await manager.startListening({ peerId: toPeerId(sellerPeerId), host: '127.0.0.1', port: 0 });

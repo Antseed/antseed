@@ -186,7 +186,7 @@ agent ID, with a 10 USDC minimum. After cutover, `AntseedSellerRegistry` supplie
 seller eligibility, with legacy USDC stake accepted while its fallback is enabled.
 New reward points additionally require sufficient ANTS pool power. See
 [staking and exit terms](../../../apps/website/docs/protocol/recognized-usage.md)
-and [legacy USDC staking](../../../apps/website/docs/protocol/legacy-emissions.md#legacy-usdc-staking).
+and [legacy USDC staking](../../../apps/website/docs/archive/legacy-emissions.md#legacy-usdc-staking).
 
 ## 7. Stats and Identity
 
@@ -269,7 +269,7 @@ explicit registry-pointer operation; operational sequencing remains in the M001 
 ### Pre-Migration Emissions
 
 **Looking for legacy emissions or historical claims?** See
-[Legacy emissions and claims](../../../apps/website/docs/protocol/legacy-emissions.md).
+[Legacy emissions and claims](../../../apps/website/docs/archive/legacy-emissions.md).
 The pre-migration V2 configuration is **65% sellers, 5% buyers, 15% reserve,
 15% team**, with per-epoch snapshots governing historical rewards. Legacy V2
 continues paying historical claims and owner-triggered team/reserve flushes

@@ -266,7 +266,7 @@ describe('transport security', () => {
   describe('encrypted tcp transport (integration)', () => {
     it('encrypts all payload traffic when the peer advertises support', async () => {
       const seller = trackManager(new ConnectionManager());
-      const buyer = trackManager(new ConnectionManager());
+      const buyer = trackManager(new ConnectionManager(undefined, { allowPrivateAddresses: true }));
       seller.setLocalIdentity(sellerIdentity);
       buyer.setLocalIdentity(buyerIdentity);
       await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
@@ -306,7 +306,7 @@ describe('transport security', () => {
 
     it('falls back to plaintext for legacy peers (no capability advertised)', async () => {
       const seller = trackManager(new ConnectionManager());
-      const buyer = trackManager(new ConnectionManager());
+      const buyer = trackManager(new ConnectionManager(undefined, { allowPrivateAddresses: true }));
       seller.setLocalIdentity(sellerIdentity);
       buyer.setLocalIdentity(buyerIdentity);
       await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
@@ -332,7 +332,7 @@ describe('transport security', () => {
 
     it('strict mode rejects inbound plaintext intros', async () => {
       const seller = trackManager(new ConnectionManager(undefined, { requireSecureTransport: true }));
-      const buyer = trackManager(new ConnectionManager());
+      const buyer = trackManager(new ConnectionManager(undefined, { allowPrivateAddresses: true }));
       seller.setLocalIdentity(sellerIdentity);
       buyer.setLocalIdentity(buyerIdentity);
       await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
@@ -352,7 +352,7 @@ describe('transport security', () => {
 
     it('strict mode still connects encrypted', async () => {
       const seller = trackManager(new ConnectionManager(undefined, { requireSecureTransport: true }));
-      const buyer = trackManager(new ConnectionManager(undefined, { requireSecureTransport: true }));
+      const buyer = trackManager(new ConnectionManager(undefined, { requireSecureTransport: true, allowPrivateAddresses: true }));
       seller.setLocalIdentity(sellerIdentity);
       buyer.setLocalIdentity(buyerIdentity);
       await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
@@ -383,7 +383,7 @@ describe('transport security', () => {
       const address = impostor.address();
       if (!address || typeof address === 'string') throw new Error('no port');
 
-      const buyer = trackManager(new ConnectionManager());
+      const buyer = trackManager(new ConnectionManager(undefined, { allowPrivateAddresses: true }));
       buyer.setLocalIdentity(buyerIdentity);
       const outbound = buyer.createConnection({
         remotePeerId: sellerIdentity.peerId,
@@ -398,7 +398,7 @@ describe('transport security', () => {
 
     it('rejects an intro whose enc offer and capabilities were stripped in transit', async () => {
       const seller = trackManager(new ConnectionManager());
-      const buyer = trackManager(new ConnectionManager());
+      const buyer = trackManager(new ConnectionManager(undefined, { allowPrivateAddresses: true }));
       seller.setLocalIdentity(sellerIdentity);
       buyer.setLocalIdentity(buyerIdentity);
       await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
@@ -477,7 +477,7 @@ describe('transport security', () => {
       const address = responder.address();
       if (!address || typeof address === 'string') throw new Error('no port');
 
-      const buyer = trackManager(new ConnectionManager());
+      const buyer = trackManager(new ConnectionManager(undefined, { allowPrivateAddresses: true }));
       buyer.setLocalIdentity(buyerIdentity);
       const outbound = buyer.createConnection({
         remotePeerId: sellerIdentity.peerId,
@@ -522,7 +522,7 @@ describe('transport security', () => {
       const address = silent.address();
       if (!address || typeof address === 'string') throw new Error('no port');
 
-      const buyer = trackManager(new ConnectionManager());
+      const buyer = trackManager(new ConnectionManager(undefined, { allowPrivateAddresses: true }));
       buyer.setLocalIdentity(buyerIdentity);
       const outbound = buyer.createConnection({
         remotePeerId: sellerIdentity.peerId,

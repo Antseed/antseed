@@ -109,6 +109,8 @@ export function preferFreshestResultPerPeer(results: LookupResult[]): LookupResu
 export class PeerLookup {
   private readonly config: LookupConfig;
   private nextSubnetStart = 0;
+  /** The last validly signed announcement checked was dropped only for its timestamp: a clock may be off. */
+  clockSkewSuspected = false;
 
   constructor(config: LookupConfig) {
     this.config = config;
@@ -411,6 +413,7 @@ export class PeerLookup {
           + `clientServerSkewMs=${freshness.clientServerSkewMs ?? 'unknown'} `
           + `peerId=${metadata.peerId?.slice(0, 12) ?? 'unknown'}...`,
         );
+        this.clockSkewSuspected = this.config.requireValidSignature;
         return null;
       }
       if (freshness.clockSkewSuspected) {
@@ -430,6 +433,7 @@ export class PeerLookup {
       + `displayName=${JSON.stringify(metadata.displayName ?? null)} `
       + `providers=${metadata.providers.length}`,
     );
+    this.clockSkewSuspected = false;
     return { metadata, host: peer.host, port: peer.port };
   }
 

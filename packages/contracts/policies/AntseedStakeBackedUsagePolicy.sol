@@ -19,12 +19,12 @@ import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.s
 ///         above it are scaled by `buyerBpsAboveCap` (0 means none).
 ///
 ///         - Committed stake is stake active in the pool in the current epoch with more than
-///           `COMMITMENT_EPOCHS` epochs of lock left, as far as the pool's totals can show it.
+///           `commitmentEpochs` epochs of lock left, as far as the pool's totals can show it.
 ///           Every position has 1 to `MAX_STAKE_EPOCHS` epochs left, so from the pool's power P
 ///           (stake x epochs left) and active stake S, that stake is at least
-///           (P - S x COMMITMENT_EPOCHS) / (MAX_STAKE_EPOCHS - COMMITMENT_EPOCHS). The policy uses
+///           (P - S x commitmentEpochs) / (MAX_STAKE_EPOCHS - commitmentEpochs). The policy uses
 ///           this pool-wide lower bound: stake at max lock counts in full, shorter locks count
-///           less, and stake with `COMMITMENT_EPOCHS` or fewer epochs left counts nothing and
+///           less, and stake with `commitmentEpochs` or fewer epochs left counts nothing and
 ///           lowers the figure.
 ///         - It is read for the current epoch only, so it needs no loop. New stake and moves take
 ///           effect from a later epoch (the seller pools' activation delay, or the next epoch for
@@ -43,15 +43,16 @@ import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.s
 ///         accounting's points policy registry. Anywhere else it passes points through unchanged,
 ///         as if off, until it is moved back to the end; a wrong order never stops points.
 ///
-/// @dev    `pointsPerAnts` applies to the next settlement. Stake figures are position weights, so
+/// @dev    `pointsPerAnts`, `buyerBpsAboveCap` and `commitmentEpochs` apply to the next
+///         settlement. Stake figures are position weights, so
 ///         a restaked reward's weight bonus counts. Committed stake can still be withdrawn early,
 ///         at the seller pools' early-exit slash. Anyone staking a short lock in a pool lowers
-///         its figure, by at most `COMMITMENT_EPOCHS / (MAX_STAKE_EPOCHS - COMMITMENT_EPOCHS)` of
+///         its figure, by at most `commitmentEpochs / (MAX_STAKE_EPOCHS - commitmentEpochs)` of
 ///         that stake. If an earlier modifier's factor for a seller changes within an epoch, the
 ///         cap follows it for the rest of the epoch.
 contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
-    /// @notice Stake must have more than this many epochs of lock left to count.
-    uint256 public constant COMMITMENT_EPOCHS = 10;
+    /// @notice `commitmentEpochs` when the policy is deployed.
+    uint256 public constant DEFAULT_COMMITMENT_EPOCHS = 10;
     uint256 internal constant ONE_ANTS = 1e18;
 
     IAntseedUsageAccounting public immutable usageAccounting;
@@ -68,12 +69,17 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     /// @notice Share of buyer points kept above the pool's cap, in basis points. Seller points
     ///         above the cap are always 0.
     uint256 public buyerBpsAboveCap;
+    /// @notice Stake must have more than this many epochs of lock left to count. Always below the
+    ///         seller pools' `MAX_STAKE_EPOCHS` when set; 0 counts every active stake by its lock.
+    uint256 public commitmentEpochs = DEFAULT_COMMITMENT_EPOCHS;
 
     event PointsPerAntsSet(uint256 pointsPerAnts);
     event BuyerBpsAboveCapSet(uint256 buyerBpsAboveCap);
+    event CommitmentEpochsSet(uint256 commitmentEpochs);
 
     error InvalidAddress();
     error InvalidBps();
+    error InvalidCommitmentEpochs();
 
     constructor(address usageAccounting_, address initialOwner) Ownable(initialOwner) {
         if (usageAccounting_.code.length == 0) revert InvalidAddress();
@@ -93,6 +99,14 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         if (buyerBpsAboveCap_ > BPS) revert InvalidBps();
         buyerBpsAboveCap = buyerBpsAboveCap_;
         emit BuyerBpsAboveCapSet(buyerBpsAboveCap_);
+    }
+
+    /// @notice Set how many epochs of lock stake must have beyond to count, below the seller
+    ///         pools' `MAX_STAKE_EPOCHS`. Applies to the next settlement.
+    function setCommitmentEpochs(uint256 commitmentEpochs_) external onlyOwner {
+        if (commitmentEpochs_ >= usageAccounting.sellerPools().MAX_STAKE_EPOCHS()) revert InvalidCommitmentEpochs();
+        commitmentEpochs = commitmentEpochs_;
+        emit CommitmentEpochsSet(commitmentEpochs_);
     }
 
     /// @inheritdoc IAntseedPointsModifier
@@ -183,12 +197,16 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         return _committedStake(usageAccounting.sellerPools(), agentId, epoch);
     }
 
-    /// @dev The pool's power is at most COMMITMENT_EPOCHS x the stake with that many epochs left or
+    /// @dev The pool's power is at most `commitmentEpochs` x the stake with that many epochs left or
     ///      fewer, plus MAX_STAKE_EPOCHS x the rest, which gives the bound. The accounting has just
-    ///      read the same power, so the pool's storage is warm.
+    ///      read the same power, so the pool's storage is warm. If the accounting moves to seller
+    ///      pools whose MAX_STAKE_EPOCHS is not above the window, nothing counts.
     function _committedStake(IAntseedSellerPools pools, uint256 agentId, uint256 epoch) private view returns (uint256) {
+        uint256 window = commitmentEpochs;
+        uint256 maxEpochs = pools.MAX_STAKE_EPOCHS();
+        if (window >= maxEpochs) return 0;
         uint256 power = pools.poolWeightAtEpoch(agentId, epoch);
         uint256 stake = pools.poolActiveStakeAtEpoch(agentId, epoch);
-        return Math.saturatingSub(power, stake * COMMITMENT_EPOCHS) / (pools.MAX_STAKE_EPOCHS() - COMMITMENT_EPOCHS);
+        return Math.saturatingSub(power, stake * window) / (maxEpochs - window);
     }
 }

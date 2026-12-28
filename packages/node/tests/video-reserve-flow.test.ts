@@ -1085,12 +1085,14 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.close).not.toHaveBeenCalled();
     expect(h.seller.videoJobHold(h.buyerIdentity.peerId, 'next')?.code).toBe('video_payment_pending');
 
-    // The TTL closes it at no more than the serious fee.
+    // The TTL closes it at no more than the serious fee. The chat channel, idle for as long, is past the
+    // 12-hour idle close and closes at its own signed amount.
+    const sessionId = h.sessionChannelId();
     advanceClock(24 * 60 * 60_000 + 1);
     await h.seller.checkTimeouts();
-    expect(h.close.mock.calls.map((call) => [call[1], call[2]])).toEqual([[channelId, SERIOUS_FEE]]);
+    expect(h.close.mock.calls.map((call) => [call[1], call[2]])).toEqual([[channelId, SERIOUS_FEE], [sessionId, CHAT_DELIVERED]]);
     expect(h.chain.get(channelId)).toMatchObject({ deposit: FIRST_RESERVE, settled: SERIOUS_FEE, status: 2 });
-    expect(h.chain.get(h.sessionChannelId())).toMatchObject({ status: 1 });
+    expect(h.chain.get(sessionId)).toMatchObject({ settled: CHAT_DELIVERED, status: 2 });
   });
 
   it('runs no more jobs whose topUp fails than the open-jobs limit allows', async () => {

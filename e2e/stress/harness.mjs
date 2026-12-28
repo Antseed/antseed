@@ -105,7 +105,7 @@ function writeSellerConfig(dir, rpc, mockPort, sc) {
     },
     payments: { preferredMethod: 'crypto', crypto: cryptoConfig(rpc) },
     relayer: { enabled: false },
-    network: { bootstrapNodes: [`127.0.0.1:${PORTS.bootstrap}`] },
+    network: { bootstrapNodes: [`127.0.0.1:${PORTS.bootstrap}`], noOfficialBootstrap: true, allowPrivateIPs: true },
   };
   writeFileSync(join(dir, 'config.json'), JSON.stringify(cfg, null, 2));
   writeFileSync(join(dir, 'identity.key'), KEYS.seller.slice(2));
@@ -123,7 +123,7 @@ function writeBuyerConfig(dir, rpc, sc) {
       maxReserveAmountUsdc: sc.maxReserveUsdc,
       ...(sc.maxPerRequestUsdc ? { maxPerRequestUsdc: sc.maxPerRequestUsdc } : {}),
     },
-    network: { bootstrapNodes: [`127.0.0.1:${PORTS.bootstrap}`] },
+    network: { bootstrapNodes: [`127.0.0.1:${PORTS.bootstrap}`], noOfficialBootstrap: true, allowPrivateIPs: true },
   };
   writeFileSync(join(dir, 'config.json'), JSON.stringify(cfg, null, 2));
   writeFileSync(join(dir, 'identity.key'), KEYS.buyer.slice(2));
