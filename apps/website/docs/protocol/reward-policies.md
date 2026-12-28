@@ -187,7 +187,7 @@ TEE attestations can only add to that:
 
 Bonuses add up, so the seller with 6 verified models gets 137% with Full TEE, and with 1 DIFF 96% of
 that, about 131.5%. If the owner lets KBF's slot revoke bonuses, a DIFF turns the TEE bonus off too,
-and that seller stays at 96%. A live billing FAULT always turns the TEE bonus off. See [TEE attestations](/docs/model-verification#tee-attestations).
+and that seller stays at 96%. With the default settings, a live billing FAULT turns the TEE bonus off too. See [TEE attestations](/docs/model-verification#tee-attestations).
 
 A few rules hold for all modules:
 
