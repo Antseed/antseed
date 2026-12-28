@@ -1358,6 +1358,43 @@ describe('BuyerPaymentNegotiator', () => {
       expect(emitter.emit).not.toHaveBeenCalledWith('seller:flagged', expect.anything());
     });
 
+    describe('an answer the caller gave up', () => {
+      const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+      const stream = (text: string) => enc.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text } }] })}\n\n`);
+      const outputCost = (requestId: string, body: Record<string, unknown>, partial: Uint8Array): bigint => {
+        const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }], ...body }));
+        negotiator.estimateCostFromPartialResponse(peer, { requestId, body: requestBody }, {
+          requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: partial,
+        }, 'm', pricing);
+        const call = (bpm.recordDeliveredResponse as ReturnType<typeof vi.fn>).mock.calls.find((c) => c[1] === requestId);
+        expect(call?.[2]).toMatchObject({ cutOff: true });
+        // What is left after the request's input, at $1 per million: the output's cost.
+        return (call![2].costUsdc as bigint) - BigInt(estimateTokensFromBytesSampled(requestBody));
+      };
+      const longText = 'Seeds store a young plant, its food and a coat. '.repeat(90_000);
+
+      it('counts no more output than a few times the limit the request set, however much arrived', () => {
+        // max_tokens 10 allows 4 turns of 10 tokens, at $2 per million: 80.
+        expect(outputCost('cut-limited', { max_tokens: 10 }, stream(longText))).toBe(80n);
+      });
+
+      it('counts no more output than the bound of a request without a limit', () => {
+        const arrived = stream(longText);
+        expect(estimateTokensFromBytesSampled(arrived)).toBeGreaterThan(512_000);
+        // 4 turns of 128,000 tokens at $2 per million.
+        expect(outputCost('cut-unlimited', {}, arrived)).toBe(1_024_000n);
+      });
+
+      it('counts an honest answer cut off as before: its limit, or what arrived without one', () => {
+        const arrived = stream('Seeds grow. '.repeat(200));
+        expect(outputCost('cut-honest-limited', { max_tokens: 1_000 }, arrived)).toBe(2_000n);
+        expect(outputCost('cut-honest', {}, arrived)).toBe(BigInt(estimateTokensFromBytesSampled(arrived) * 2));
+        const reasoning = enc.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: 'Think about seeds. '.repeat(300) } }] })}\n\n`);
+        expect(outputCost('cut-reasoning', { max_completion_tokens: 4_000 }, reasoning)).toBe(8_000n);
+        expect(outputCost('cut-reasoning-unlimited', {}, reasoning)).toBe(BigInt(estimateTokensFromBytesSampled(reasoning) * 2));
+      });
+    });
+
     it('counts no more output than a few times the default limit when the request sets none, however long it took', () => {
       (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
       const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));

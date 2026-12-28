@@ -1198,8 +1198,9 @@ export class BuyerPaymentNegotiator {
    * The caller aborted a paid attempt after it was sent. The seller is not
    * told, so it may finish the generation and bill it. Record the most it can
    * honestly bill: the prompt plus the output the request allows or, without
-   * an output limit, what had arrived. Unit-billed and video requests are
-   * priced only on delivery.
+   * an output limit, what had arrived, within the bound of a full answer
+   * (`boundedUsage`). The time to the abort is no bound: the generation may
+   * go on after it. Unit-billed and video requests are priced only on delivery.
    */
   estimateCostFromPartialResponse(
     peer: BuyerPeerView,
@@ -1214,8 +1215,15 @@ export class BuyerPaymentNegotiator {
       ? sentPricing
       : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
-    const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
-    const costUsdc = computeCostUsdc(estimateTokensFromBytesSampled(request.body), outputTokens, pricing);
+    const inputTokens = estimateTokensFromBytesSampled(request.body);
+    const outputLimit = requestedMaxOutputTokens(request.body);
+    const usage = boundedUsage({
+      inputTokens,
+      freshInputTokens: inputTokens,
+      cachedInputTokens: 0,
+      outputTokens: Math.max(estimateTokensFromBytesSampled(partial.body), outputLimit),
+    }, request.body.length, undefined, outputLimit);
+    const costUsdc = computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing);
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,
