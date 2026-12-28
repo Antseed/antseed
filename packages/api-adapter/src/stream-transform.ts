@@ -940,6 +940,7 @@ const RESPONSES_ERROR_CODES = new Map([
 function createResponsesStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let sequenceNumber = 0;
   let responseCreated = false;
+  let startUsage: ReportedUsage = ZERO_USAGE;
   let outputStarted = false;
   let textBuffer = '';
   // Reasoning the model writes before its answer: the first output item, streamed as it comes
@@ -1030,6 +1031,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     }
     if (responseCreated) return;
     responseCreated = true;
+    startUsage = event?.usage ?? ZERO_USAGE;
     pushEvent(emitted, 'response.created', {
       response: {
         id: getResponseId(),
@@ -1039,9 +1041,16 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         created_at: createdAt,
         output: [],
         output_text: '',
-        usage: openAIResponsesUsage(event?.usage ?? ZERO_USAGE),
+        usage: openAIResponsesUsage(startUsage),
       },
     });
+  };
+
+  // A write count `response.created` showed is written even at 0, so it can't outlive the final one.
+  const finalUsage = (usage: ReportedUsage): ReturnType<typeof openAIResponsesUsage> => {
+    const written = openAIResponsesUsage(usage);
+    if (!startUsage.cacheWriteInputTokens || usage.cacheWriteInputTokens) return written;
+    return { ...written, input_tokens_details: { ...written.input_tokens_details as object | undefined, cache_write_tokens: 0 } };
   };
 
   // A failed response lists no output: the client retries it whole.
@@ -1198,7 +1207,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           // done, while `failed` lets the client retry, as it does any upstream failure. Items already
           // streamed are left unfinished, as for any failure: the client retries the response whole.
           if (outcome === 'no_answer') {
-            pushFailed(emitted, NO_ANSWER_ERROR, openAIResponsesUsage(event.usage));
+            pushFailed(emitted, NO_ANSWER_ERROR, finalUsage(event.usage));
             continue;
           }
           const ending = openAIResponsesEnding(event.finishReason);
@@ -1247,7 +1256,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               ],
               output_text: textBuffer,
               ...(event.endTurn !== undefined ? { end_turn: event.endTurn } : {}),
-              usage: openAIResponsesUsage(event.usage),
+              usage: finalUsage(event.usage),
             },
           });
           emitted.push({ data: '[DONE]' });

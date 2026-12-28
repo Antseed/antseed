@@ -124,6 +124,19 @@ describe('cache counts of a translated answer', () => {
     event('response.created', { response: { id: 'resp_1', model: 'example-model', usage: first } })
     + event('response.output_text.delta', { delta: 'Done.' })
     + event('response.completed', { response: { ...sellerJson(RESPONSES), usage: second } });
+  it.each(PROTOCOLS.filter((to) => to !== MESSAGES))('reads writes a Messages stream corrects to 0 as 0 after a translation to %s, like the stream itself', (to) => {
+    const read = (stream: string) => {
+      const tally = new UsageTally(true);
+      for (const line of stream.split('\n')) if (line.startsWith('data: {')) tally.add(JSON.parse(line.slice(6)));
+      return tally.usage;
+    };
+    // The input stays 150, so only the write count changes.
+    const stream = messagesStream({ input_tokens: 100, cache_creation_input_tokens: 50, output_tokens: 1 }, { input_tokens: 150, cache_creation_input_tokens: 0, output_tokens: 7 });
+    const counts = { inputTokens: 150, outputTokens: 7, freshInputTokens: 150, cachedInputTokens: 0 };
+    expect(read(stream)).toEqual(counts);
+    expect(read(translateStream(MESSAGES, to, stream))).toEqual(counts);
+  });
+
   const start = { input_tokens: 100, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 1 };
   const [plain, reads] = [{ prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 10 } }, { cached_tokens: 10, cache_write_tokens: 30 }];
   const reports: Array<[string, ServiceApiProtocol, string, [input: number, cached: number, writes: number]]> = [
