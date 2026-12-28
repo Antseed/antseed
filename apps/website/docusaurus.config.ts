@@ -88,6 +88,9 @@ const config: Config = {
           {from: ['/lightpaper', '/docs/lightpaper'], to: '/docs/overview'},
           // The $ANTS page moved with the site redesign (a 301 in static/_redirects too).
           {from: '/ants-token', to: '/ants'},
+          // The AI VPN post was removed (301s in static/_redirects too); so were the two tags only it had.
+          {from: '/blog/virtual-private-router-vpr', to: '/blog/anonymous-vs-private-ai'},
+          {from: ['/blog/tags/ai-vpn', '/blog/tags/vpn-for-ai'], to: '/blog'},
           // Docs restructure: the apps, CLI and older posts link to these.
           {from: '/docs/guides/gateway-console', to: '/docs/gateway'},
           {from: '/docs/guides/gateway-server', to: '/docs/gateway/server'},

@@ -230,6 +230,11 @@ export interface DeliveredResponse {
   sellerBilledNothing?: boolean;
   /** A received response's service and usage, attributed to it if the buyer's signing before a close pays it. */
   service?: string;
+  /**
+   * The price the request was sent for (null: the buyer knew none). The seller's charge for the
+   * response is judged at it, whatever price the session holds by then.
+   */
+  sentPricing?: ServicePricing | null;
   usage?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint; unitUsage?: UnitBillingUsage };
 }
 
@@ -959,7 +964,7 @@ export class BuyerPaymentManager {
     if (!record || record.cutOff || record.costCounted || record.usage?.unitUsage || !delivery?.usage
       || delivery.state !== 'verified') return;
     const usage = delivery.usage;
-    const pricing = this.getRequestBilling(requestId)?.tokenPricing ?? this.getSessionPricing(sellerPeerId, record.service);
+    const pricing = this._requestPricing(sellerPeerId, requestId, record.service, this.getRequestBilling(requestId));
     const authenticated = pricing
       ? computeUsageCostUsdc(usage, pricing)
       : usage.inputTokens + usage.outputTokens + usage.cachedInputTokens > 0n ? record.costUsdc : 0n;
@@ -1097,10 +1102,9 @@ export class BuyerPaymentManager {
     paymentMux: PaymentMux,
     targetCumulative?: bigint,
     requestId?: string,
-    inFlightRequests = 1,
   ): Promise<string> {
     const { sessionId, topUp } = await this._withSellerLock(sellerPeerId, () => this._extendCurrentSpendingAuth(
-      sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId, inFlightRequests,
+      sellerPeerId, minBudgetPerRequest, paymentMux, targetCumulative, requestId,
     ));
     // Sent after the SpendingAuth so the seller processes the higher cumulative
     // first, meeting the on-chain settle threshold for topUp.
@@ -1114,7 +1118,6 @@ export class BuyerPaymentManager {
     paymentMux: PaymentMux,
     targetCumulative: bigint | undefined,
     requestId: string | undefined,
-    inFlightRequests: number,
   ): Promise<{ sessionId: string; topUp: boolean }> {
     const session = this.getActiveSession(sellerPeerId);
     if (!session) {
@@ -1133,14 +1136,6 @@ export class BuyerPaymentManager {
     maxSignable = reopened.maxSignable;
 
     const ceiling = this._getCeiling(sellerPeerId);
-    // A seller catch-up target covers every request served on the channel, so
-    // with several requests in flight allow one per-request window for each,
-    // still capped at the reserve ceiling.
-    if (targetCumulative != null && inFlightRequests > 1) {
-      const catchUpMax = reopened.verifiedCost
-        + this._config.maxPerRequestUsdc * BigInt(Math.floor(inFlightRequests));
-      maxSignable = catchUpMax < ceiling ? catchUpMax : ceiling;
-    }
     // The seller's target is what it has delivered. Signing more would make
     // undelivered work claimable on-chain, and signing less than the target
     // would leave the seller rejecting us in a 402 loop.
@@ -2205,7 +2200,7 @@ export class BuyerPaymentManager {
       const freshInputTokens = estimatedCachedInputTokens > 0n
         ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(estimatedCachedInputTokens)))
         : estimatedInputTokens;
-      const pricing = requestBilling.tokenPricing ?? this.getSessionPricing(sellerPeerId, responseStats.service);
+      const pricing = this._requestPricing(sellerPeerId, responseStats.requestId, responseStats.service, requestBilling);
       const tokenCost = pricing
         ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens), cacheWriteInputTokens)
         : 0n;
@@ -2225,8 +2220,7 @@ export class BuyerPaymentManager {
         ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(cachedInputTokens)))
         : estimatedInputTokens;
       // Compute cost from reported tokens at the request's own pricing, as NeedAuth checks it.
-      const pricing = requestBilling?.tokenPricing
-        ?? this.getSessionPricing(sellerPeerId, responseStats.service);
+      const pricing = this._requestPricing(sellerPeerId, responseStats.requestId, responseStats.service, requestBilling);
       if (pricing) {
         const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens), cacheWriteInputTokens);
         buyerEstimatedRequestCost = cost;
@@ -2537,7 +2531,7 @@ export class BuyerPaymentManager {
       return false;
     }
     if (workerDelivery) {
-      const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
+      const pricing = this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling);
       const problem = workerDeliveryProblem(workerDelivery, payload, pricing, Boolean(requestBilling?.unitModel));
       if (problem) {
         debugWarn(`[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId}: ${problem}`);
@@ -2555,6 +2549,7 @@ export class BuyerPaymentManager {
     // that failed, was never sent, or was already paid.
     const ledger = this._requestLedgers.get(sellerPeerId);
     let record = payload.lastRequestCost != null && payload.requestId ? ledger?.get(payload.requestId) : undefined;
+    let settledAtNoCost: DeliveredResponse | undefined;
     if (record?.costCounted) record = undefined;
     if (hasPositiveCost(payload.lastRequestCost) && !record) {
       debugWarn(
@@ -2578,7 +2573,9 @@ export class BuyerPaymentManager {
       record = undefined;
     } else if (record?.costUsdc === 0n) {
       // Both sides put no cost on it: nothing is owed for it, and a worker
-      // answer priced at zero is done (it holds no worker slot).
+      // answer priced at zero is done (it holds no worker slot). Its price and
+      // usage still bound the counts signed for it.
+      settledAtNoCost = record;
       ledger!.delete(payload.requestId!);
       this._retireWorkerDeliveryIfPaid(sellerPeerId, payload.requestId);
       record = undefined;
@@ -2632,7 +2629,7 @@ export class BuyerPaymentManager {
         const freshIn = sellerFreshExplicit ?? (reportedCachedInputTokens > 0n
           ? BigInt(Math.max(0, Number(reportedInputTokens) - Number(reportedCachedInputTokens)))
           : reportedInputTokens);
-        const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
+        const pricing = this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling);
         const tokenEstimate = pricing
           ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens), Number(reportedCacheWriteInputTokens))
           : 0n;
@@ -2709,7 +2706,7 @@ export class BuyerPaymentManager {
 
       // Use the buyer's own knowledge of which service it requested, not the seller's claim.
       // A malicious seller could set service to a more expensive model to inflate the ceiling.
-      const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
+      const pricing = this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling);
       if (pricing && sellerCost > 0n) {
         const freshIn = sellerFreshExplicit ?? (sellerCached > 0n
           ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
@@ -2784,14 +2781,14 @@ export class BuyerPaymentManager {
     const countsPaidFor = this._reportedTokensPaidFor(
       { inputTokens: reportedInputTokens, cachedInputTokens: reportedCachedInputTokens, outputTokens: reportedOutputTokens, cacheWriteInputTokens: reportedCacheWriteInputTokens },
       acceptedServiceCost,
-      requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService),
+      this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling, settledAtNoCost),
       requestBilling,
     );
     if (!countsPaidFor) {
       debugWarn(`[BuyerPayment] NeedAuth: reported tokens in=${reportedInputTokens} out=${reportedOutputTokens} cost more than the accepted charge ${acceptedServiceCost} — not counted`);
     }
     // And never more than the buyer itself counted for the response it received.
-    const observed = record?.usage;
+    const observed = (record ?? settledAtNoCost)?.usage;
     const atMostObserved = (reported: bigint, seen: bigint | undefined): bigint => (seen !== undefined && seen < reported ? seen : reported);
     const paidInputTokens = countsPaidFor ? atMostObserved(reportedInputTokens, observed?.inputTokens) : 0n;
     const paidCachedInputTokens = countsPaidFor ? atMostObserved(reportedCachedInputTokens, observed?.cachedInputTokens) : 0n;
@@ -3783,6 +3780,23 @@ export class BuyerPaymentManager {
   /** Get the live response token totals for a seller, or null if none recorded this session. */
   getResponseTokenTotals(sellerPeerId: string): { input: number; output: number; requests: number } | null {
     return this._responseTokenTotals.get(sellerPeerId) ?? null;
+  }
+
+  /**
+   * The price a request's charge is judged at: the price it was sent for, when the buyer recorded
+   * its response with one; otherwise its billing entry's, then the session's.
+   */
+  private _requestPricing(
+    sellerPeerId: string,
+    requestId: string | undefined,
+    service: string | undefined,
+    requestBilling: BuyerRequestBillingEntry | undefined,
+    /** The request's record when it is no longer in the ledger. */
+    removed?: DeliveredResponse,
+  ): ServicePricing | null {
+    const record = removed ?? (requestId ? this._requestLedgers.get(sellerPeerId)?.get(requestId) : undefined);
+    if (record?.sentPricing !== undefined) return record.sentPricing;
+    return requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, service);
   }
 
   /** Get the session pricing for a seller+service. Resolves service-specific pricing first, then defaults. */

@@ -245,7 +245,10 @@ beforeAll(async () => {
 
   const sellers = await client.sellers();
   expect(sellers.map((s) => s.peerId)).toContain(sellerPeerId);
-  session = await client.connect(sellerPeerId);
+  // A static seller announces no price: the buyer is given the one this seller charges.
+  session = await client.connect(sellerPeerId, {
+    providerPricing: { 'test-provider': { defaults: { inputUsdPerMillion: 3000, outputUsdPerMillion: 15000 } } },
+  });
 }, 60_000);
 
 afterAll(async () => {
