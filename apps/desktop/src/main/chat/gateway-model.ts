@@ -110,20 +110,25 @@ export async function setChatModel(session: AgentSession, model: GatewayChatMode
   settings.applyOverrides({ compaction: chatCompaction(model, settings.getCompactionSettings()) });
 }
 
-/**
- * Whether the chat is summarized before its next message. It is pi's own check, except that the length comes
- * from the last reply with a token count: an image, or a reply stopped early, has none.
- */
-export function needsSummary({ model, messages, sessionManager }: AgentSession, settings: Parameters<typeof shouldCompact>[2]): boolean {
-  if (!model || !settings.enabled) return false;
-  // Replies from before the last summary count the chat as it was then.
+/** The replies since the last summary: older ones count the chat as it was then. */
+const repliesSinceSummary = ({ messages, sessionManager }: AgentSession) => {
   const summarizedAt = Date.parse(getLatestCompactionEntry(sessionManager.getBranch())?.timestamp ?? '') || 0;
-  const replies = messages.filter((message) => message.role === 'assistant').filter((reply) => reply.timestamp > summarizedAt);
+  return messages.filter((message) => message.role === 'assistant').filter((reply) => reply.timestamp > summarizedAt);
+};
+
+/** The last reply with a token count: an image, or a reply stopped early, has none. */
+export const lastCountedReply = (session: AgentSession) => repliesSinceSummary(session)
+  .filter((reply) => reply.stopReason !== 'error' && calculateContextTokens(reply.usage) > 0).at(-1);
+
+/** Whether the chat is summarized before its next message. It is pi's own check, except that the length comes from `lastCountedReply`. */
+export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2]): boolean {
+  const { model, messages } = session;
+  if (!model || !settings.enabled) return false;
   // Refused as too long by this model, which has not answered since.
-  const last = replies.filter((reply) => reply.provider === model.provider && reply.model === model.id
+  const last = repliesSinceSummary(session).filter((reply) => reply.provider === model.provider && reply.model === model.id
     && (isContextOverflow(reply) || !['error', 'aborted'].includes(reply.stopReason))).at(-1);
   if (last && isContextOverflow(last)) return true;
-  const counted = replies.filter((reply) => reply.stopReason !== 'error' && calculateContextTokens(reply.usage) > 0).at(-1);
+  const counted = lastCountedReply(session);
   if (!counted) return false;
   const since = messages.slice(messages.indexOf(counted) + 1).reduce((sum, message) => sum + estimateTokens(message), 0);
   return shouldCompact(calculateContextTokens(counted.usage) + since, model.contextWindow, settings);

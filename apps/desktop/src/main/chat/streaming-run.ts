@@ -20,6 +20,7 @@ import {
   DefaultResourceLoader,
   ModelRegistry,
   SettingsManager,
+  calculateContextTokens,
 } from '@mariozechner/pi-coding-agent';
 import type { AssistantMessage, AssistantMessageEvent, Message } from '@mariozechner/pi-ai';
 import { createBrowserPreviewTool, createStartDevServerTool } from './dev-tools.js';
@@ -67,12 +68,13 @@ import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
   chatTokenLimits,
+  lastCountedReply,
   makeGatewayModel,
   needsSummary,
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
-import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
+import { joinPinnedModel, modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
@@ -859,11 +861,30 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           const question = { role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now(), meta: routeMeta() };
           sessionManager.appendMessage(question);
         };
+        // Who writes the summary: the model chosen now, or, if the chat is too long for it, the one that gave the last reply.
+        const summaryModel = async () => {
+          const reply = lastCountedReply(session) as (AssistantMessage & { meta?: AiMessageMeta }) | undefined;
+          if (!reply || reply.model === serviceId || calculateContextTokens(reply.usage) <= gatewayModel.contextWindow) return gatewayModel;
+          // With a pinned seller, no third one may get the chat: the one that gave the reply already has it.
+          const pinned = splitPinnedModel(serviceId).peerId;
+          const modelId = pinned && !splitPinnedModel(reply.model).peerId ? joinPinnedModel(reply.model, reply.meta?.peerId ?? pinned) : reply.model;
+          const { model, preferredPeerId: preferred } = await resolveModel(endpoint, modelId, reply.meta?.peerId ?? null);
+          if (!model?.protocol) return gatewayModel;
+          const previous = makeGatewayModel({ modelId, endpoint, protocol: model.protocol, supportsImages: false, reasoning: modelReasons(model, modelId), conversationId, preferredPeerId: preferred, ...chatTokenLimits(model, modelId) });
+          registerGatewayProvider(modelRegistry, previous.api);
+          return previous;
+        };
         signal.addEventListener('abort', stop, { once: true });
-        await session.compact().catch((error: unknown) => {
+        try {
+          // On the agent only: the session's own `setModel` would save it as the chat's model.
+          session.agent.setModel(await summaryModel().catch(() => gatewayModel));
+          if (!signal.aborted) await session.compact();
+        } catch (error) {
           if (!signal.aborted) appendSystemLog(`Could not summarize the chat, sending all of it: ${asErrorMessage(error)}`);
-        });
-        signal.removeEventListener('abort', stop);
+        } finally {
+          session.agent.setModel(gatewayModel);
+          signal.removeEventListener('abort', stop);
+        }
         if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
       }
       const chatRun = trackChatRun((peerId, servedModel) => {
