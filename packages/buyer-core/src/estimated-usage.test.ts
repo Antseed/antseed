@@ -111,8 +111,11 @@ describe('usageForBilling of an answer with no usage figure and encrypted reason
   });
 });
 
-describe('boundedUsage of the input a seller reports', () => {
+describe('boundedUsage', () => {
   const reported = (inputTokens: number) => ({ inputTokens, freshInputTokens: inputTokens, cachedInputTokens: 0, outputTokens: 10 });
+  const usage = (inputTokens: number, freshInputTokens: number, cachedInputTokens: number) => ({ inputTokens, freshInputTokens, cachedInputTokens, outputTokens: 1 });
+  // 1 second: input up to 100 request bytes + 32,768 + 200,000.
+  const maxInput = 100 + 32_768 + 200_000;
 
   it('counts the input added to a request up to 2,000,000 tokens, however long the answer took', () => {
     for (const elapsedMs of [20_000, 300_000, 1_800_000, undefined]) {
@@ -131,19 +134,13 @@ describe('boundedUsage of the input a seller reports', () => {
     // 2 s: 32,768 + 2 × 200,000.
     expect(boundedUsage(reported(4_000_000), 100, 2_000).inputTokens).toBe(100 + 32_768 + 400_000);
   });
-});
-
-describe('boundedUsage', () => {
-  const usage = (inputTokens: number, freshInputTokens: number, cachedInputTokens: number) => ({ inputTokens, freshInputTokens, cachedInputTokens, outputTokens: 1 });
-  // 1 second: input up to 100 request bytes + 32,768 + 200,000.
-  const maxInput = 100 + 32_768 + 200_000;
 
   it('counts cached input within the input bound', () => {
-    expect(boundedUsage(usage(1, 0, 4_000_000), 100, 1_000)).toEqual({ ...usage(maxInput, 0, maxInput) });
+    expect(boundedUsage(usage(1, 0, 4_000_000), 100, 1_000)).toEqual(usage(maxInput, 0, maxInput));
   });
 
   it('keeps fresh and cached input together within the bound', () => {
-    expect(boundedUsage(usage(1, 200_000, 200_000), 100, 1_000)).toEqual({ ...usage(maxInput, maxInput - 200_000, 200_000) });
+    expect(boundedUsage(usage(1, 200_000, 200_000), 100, 1_000)).toEqual(usage(maxInput, maxInput - 200_000, 200_000));
   });
 
   it('leaves usage within the bound as reported', () => {

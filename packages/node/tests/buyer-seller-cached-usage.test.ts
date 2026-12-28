@@ -44,7 +44,7 @@ describe('cached input with the real payment manager', () => {
     await stack.close();
     await stack.settle();
 
-    // A request this small and fast may count well under 100,000 input tokens ($0.025 cached).
+    // At 0 ms the buyer counts 32,849 input tokens (about $0.008 cached, $0.012 at the 1.4 tolerance).
     // Beyond that, only the overdraft window any seller's claim may use is signed.
     expect(stack.totalSigned()).toBeLessThanOrEqual(MAX_PER_REQUEST + 25_000n);
   }, 60_000);
