@@ -30,6 +30,8 @@ export interface VerifierStatusV1 {
   queuedAudits: number
   /** Every model of the run; those it finished are in its manifest. */
   models?: string[]
+  /** Those of `models` it audits only for the sellers awaiting a confirmation. */
+  confirmationOnly?: string[]
   modelsCompleted: number
   modelsTotal: number
   auditsCompleted: number

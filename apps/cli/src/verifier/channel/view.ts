@@ -1,6 +1,7 @@
 import { getAddress } from 'ethers'
 import type { VerificationV2Suite } from '@antseed/node/payments'
 import type { VerifierCLIConfig } from '../config-schema.js'
+import { SILENT_AFTER_SECONDS } from '../audit-handover.js'
 import { chainNow } from '../chain-clock.js'
 import type { AuditorState } from './messages.js'
 import { loadOwnState, ownStateDirectory, type OwnState } from './own-state.js'
@@ -19,25 +20,35 @@ export interface ChannelView {
   reports: ChannelReports
   /** Every posting auditor to its last progress; empty unless `usable`. */
   progress: Map<string, number>
+  /** Hashes of the models that another auditor, in reach and making progress, is auditing. */
+  workedOn: Set<string>
 }
 
 export function channelView(own: OwnState, store: ChannelStore, now: number): ChannelView {
   const usable = isOnline(store.posts[own.auditor]?.createdAt, now)
-  const states: Array<readonly [string, Pick<AuditorState, 'audits' | 'answers' | 'progressAt'>]> = Object.entries(store.posts)
-    .map(([auditor, post]) => [auditor, post.state])
-  const others = states.filter(([auditor]) => auditor !== own.auditor)
-  const mine = { audits: own.audits.map(({ audit }) => audit), answers: own.answers }
-  const all = [...others, [own.auditor, mine] as const]
+  const posts = usable ? Object.entries(store.posts) : []
+  const others = posts.filter(([auditor]) => auditor !== own.auditor)
+  type Reported = Pick<AuditorState, 'audits' | 'answers' | 'confirming'>
+  const mine: Reported = { audits: own.audits.map(({ audit }) => audit), answers: own.answers, confirming: own.confirming }
+  const all: Array<[string, Reported]> = usable ? [...others.map(([auditor, { state }]): [string, Reported] => [auditor, state]), [own.auditor, mine]] : []
+  /** Everyone's KBF entries of one kind, each with its auditor. */
+  const kbf = <T extends { kind: string }>(entriesOf: (state: Reported) => readonly T[]) => all.flatMap(([auditor, state]) => (
+    entriesOf(state).filter((entry): entry is Extract<T, { kind: 'kbf' }> & { kind: 'kbf' } => entry.kind === 'kbf').map((entry) => ({ ...entry, auditor }))
+  ))
   return {
     usable,
     own,
     reports: {
-      audits: usable ? all.flatMap(([, state]) => state.audits.filter((audit): audit is SignedKbfAudit => audit.kind === 'kbf')) : [],
-      answers: usable ? all.flatMap(([auditor, state]) => state.answers.flatMap((answer) => (answer.kind === 'kbf' ? [{ ...answer, kind: answer.kind, auditor }] : []))) : [],
+      audits: all.flatMap(([, state]) => state.audits.filter((audit): audit is SignedKbfAudit => audit.kind === 'kbf')),
+      answers: kbf((state) => state.answers),
+      turns: kbf((state) => state.confirming),
       sharedAt: store.sharedAt,
-      lastPostAt: new Map(usable ? Object.entries(store.posts).map(([auditor, post]) => [auditor, post.createdAt]) : []),
+      lastPostAt: new Map(posts.map(([auditor, { createdAt }]) => [auditor, createdAt])),
     },
-    progress: new Map(usable ? states.map(([auditor, state]) => [auditor, state.progressAt]) : []),
+    progress: new Map(posts.map(([auditor, { state }]) => [auditor, state.progressAt])),
+    workedOn: new Set(others.flatMap(([, { createdAt, state }]) => (
+      isOnline(createdAt, now) && now - state.progressAt < SILENT_AFTER_SECONDS ? state.working : []
+    ))),
   }
 }
 

@@ -2,6 +2,7 @@ import { VERIFIER_VERDICT } from '@antseed/node/payments'
 import type { ModelAuditSellerResultV1 } from '../model-audit.js'
 import { isDiffAnswered, reportKey, type EpochReport } from '../pending-confirmations.js'
 import { normalized } from '../utils.js'
+import type { SignedAudit } from './messages.js'
 import type { SignedKbfAudit } from './reports.js'
 
 /**
@@ -28,7 +29,7 @@ export function needsChannel(rows: readonly Row[], now: number, epochEndsAt: num
 }
 
 /** When the audit has waited long enough for an answer. */
-function overdueAt(audit: SignedKbfAudit, epochEndsAt: number): number {
+export function overdueAt(audit: Pick<SignedAudit, 'finishedAt'>, epochEndsAt: number): number {
   return Math.min(audit.finishedAt + ANSWER_SECONDS, epochEndsAt - ANSWER_SECONDS)
 }
 

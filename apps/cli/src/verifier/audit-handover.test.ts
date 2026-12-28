@@ -313,6 +313,10 @@ test('an auditor without progress in the channel for 12 hours loses its unfinish
   // One that never posted this epoch keeps its models until halfway, and a silent one is no stand-in.
   assert.deepEqual(ofModelA(progress([[second, now]])), [])
   assert.equal(ofModelA(progress([[assigned, 0], [second, 0], [third, now]]))[0]?.standIn, third)
+  // Nor is one that is offline now, however recent its progress; one that never posted may be active on-chain.
+  const lastPostAt = new Map([[second, now - 3_600], [third, now]])
+  assert.equal(ofModelA({ ...progress([[assigned, 0], [second, now - 3_600], [third, now]]), lastPostAt })[0]?.standIn, third)
+  assert.equal(ofModelA({ ...progress([[assigned, 0], [third, now]]), audits: [audit('model-b', second)], lastPostAt: new Map([[third, now]]) })[0]?.standIn, second)
   // What it finished stays its own.
   assert.deepEqual(ofModelA({ ...progress([[assigned, 0], [second, now]]), audits: [audit('model-a', assigned)] }), [])
 })

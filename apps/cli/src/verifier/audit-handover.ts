@@ -1,6 +1,7 @@
 import { getAddress } from 'ethers'
 import { VERIFIER_VERDICT, modelHash, type ModelAuditedEvent } from '@antseed/node/payments'
 import { auditorRotationForModel, type RoundRobinAssignmentInput } from './audit-assignment.js'
+import { isOnline } from './channel/reports.js'
 import type { ReportEvent } from './pending-confirmations.js'
 import { normalized } from './utils.js'
 
@@ -15,7 +16,8 @@ import { normalized } from './utils.js'
  * auditor would have earned.
  *
  * The auditor channel shows it sooner (`progress`): the unfinished models of an auditor that posted this epoch and made
- * no progress for `SILENT_AFTER_SECONDS` move at once, and every auditor that did make progress is active.
+ * no progress for `SILENT_AFTER_SECONDS` move at once, every auditor that did make progress is active, and one that is
+ * offline now is not.
  *
  * Deterministic from public inputs (approved auditors, epoch, model list, this epoch's
  * `ModelAudited` events, chain time), so every auditor computes the same stand-ins without talking
@@ -41,6 +43,8 @@ export interface HandoverInput extends RoundRobinAssignmentInput {
   revoked?: ReadonlySet<string>
   /** Every auditor that posted in the channel this epoch to its last progress (`ChannelView.progress`), in Unix seconds. */
   progress?: ReadonlyMap<string, number>
+  /** The same auditors to their newest post: one that is offline now is no stand-in. */
+  lastPostAt?: ReadonlyMap<string, number>
   epochStartedAt: number
   epochEndsAt: number
   /** Unix seconds, from `chainNow` so a fork's time moves it. */
@@ -78,6 +82,7 @@ export function auditHandovers(input: HandoverInput): AuditHandover[] {
   const silent = new Set(posting.filter(isSilent).map(([auditor]) => getAddress(auditor)))
   if (stage === 0 && revoked.size === 0 && silent.size === 0) return []
   const audited = new Set(input.audits.map((entry) => normalized(entry.modelHash)))
+  const isOffline = (auditor: string) => input.lastPostAt?.has(auditor) === true && !isOnline(input.lastPostAt.get(auditor), input.now)
   const active = new Set([...input.audits.map((entry) => entry.auditor), ...posting.map(([auditor]) => auditor)].map((auditor) => getAddress(auditor)))
   const handovers: AuditHandover[] = []
   const seen = new Set<string>()
@@ -94,7 +99,7 @@ export function auditHandovers(input: HandoverInput): AuditHandover[] {
     // Done once anyone audited it this epoch: its auditor, a stand-in, or an auditor approved after the
     // epoch started (the contract only takes approved auditors' audits, so every event counts).
     if (audited.has(normalized(modelHash(model)))) continue
-    const candidates = rotation.slice(1).filter((auditor) => active.has(auditor) && !revoked.has(auditor) && !silent.has(auditor))
+    const candidates = rotation.slice(1).filter((auditor) => active.has(auditor) && !revoked.has(auditor) && !silent.has(auditor) && !isOffline(auditor))
     if (candidates.length === 0) continue
     const handoverStep = stage === 2 ? 2 : 1
     const standIn = candidates[Math.min(handoverStep - 1, candidates.length - 1)]!

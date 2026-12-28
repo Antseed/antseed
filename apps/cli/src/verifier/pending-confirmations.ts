@@ -371,6 +371,18 @@ export interface PendingConfirmation {
   confirmer: string | null
   /** True when `auditor` is to audit this seller now. */
   mine: boolean
+  /** Unix seconds when the confirmer took this on (`TakenTurn`), while that keeps its turn. */
+  turnSince?: number
+}
+
+/** A confirmation an auditor took on when it was asked, as it told the others in the auditor channel. */
+export interface TakenTurn {
+  auditor: string
+  modelHash: string
+  agentId: string
+  serviceHash: string
+  /** Unix seconds. */
+  since: number
 }
 
 /**
@@ -409,6 +421,11 @@ export function pendingConfirmations(input: {
    * (`isOnline`) is not asked, and a report only the channel has is asked of nobody who never posted.
    */
   lastPostAt?: ReadonlyMap<string, number>
+  /**
+   * The confirmations auditors took on. While it can still be asked, the last one to take a report on keeps it for a whole
+   * window: an auditor that was passed over and comes back does not get the turn back in the middle of the other's audit.
+   */
+  turns?: readonly TakenTurn[]
 }): PendingConfirmation[] {
   const me = getAddress(input.auditor)
   const payoutOf = (auditor: string) => input.payoutByAuditor?.get(getAddress(auditor)) ?? getAddress(auditor)
@@ -445,15 +462,18 @@ export function pendingConfirmations(input: {
       const lastPostAt = input.lastPostAt?.get(auditor)
       return lastPostAt === undefined ? !onChannelOnly : isOnline(lastPostAt, input.now)
     }
-    const confirmer = disputed || twoOpinions ? null : confirmerOnTurn(
-      keysByPayout(rotation.filter((auditor) => (
-        !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor) && isPresent(auditor)
-        && !isOwnAgent(input.agentOperators?.get(report.agentId), auditor, payoutOf(auditor))
-      )), payoutOf),
-      report.sharedAt?.get(since) ?? input.blockTimestamps?.get(since),
-      input.now,
-      input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS,
-    )
+    const eligible = disputed || twoOpinions ? [] : rotation.filter((auditor) => (
+      !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor) && isPresent(auditor)
+      && !isOwnAgent(input.agentOperators?.get(report.agentId), auditor, payoutOf(auditor))
+    ))
+    const windowSeconds = input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS
+    const key = reportKey(report.agentId, report.serviceHash, report.modelHash)
+    const taken = (input.turns ?? [])
+      .filter((turn) => reportKey(BigInt(turn.agentId), turn.serviceHash, turn.modelHash) === key
+        && eligible.includes(turn.auditor) && input.now - turn.since < windowSeconds)
+      .sort((left, right) => right.since - left.since || left.auditor.localeCompare(right.auditor))[0]
+    const confirmer = taken?.auditor
+      ?? confirmerOnTurn(keysByPayout(eligible, payoutOf), report.sharedAt?.get(since) ?? input.blockTimestamps?.get(since), input.now, windowSeconds)
     pending.push({
       model,
       modelHash: report.modelHash,
@@ -466,6 +486,7 @@ export function pendingConfirmations(input: {
       disputed,
       confirmer,
       mine: confirmer === me,
+      ...(taken ? { turnSince: taken.since } : {}),
     })
   }
   return pending.sort((left, right) => (

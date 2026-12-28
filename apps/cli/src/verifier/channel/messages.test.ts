@@ -25,9 +25,9 @@ function fullState(): AuditorState {
         imageDigest: `0x${'0'.repeat(64)}`, evidenceHash, signature, finishedAt: 12,
       },
     ],
-    requests: [
-      { kind: 'kbf', modelHash: randomHash(), agentId: '12', serviceHash: randomHash(), checks: 1, askedAt: 13 },
-      { kind: 'tee', agentId: '12', owner: other, round: 3, askedAt: 14 },
+    confirming: [
+      { kind: 'kbf', modelHash: randomHash(), agentId: '12', serviceHash: randomHash(), since: 13 },
+      { kind: 'tee', agentId: '12', owner: other, round: 3, since: 14 },
     ],
     answers: [
       { kind: 'billing', modelHash: randomHash(), agentId: '12', serviceHash: randomHash(), to: other, verdict: 1, checks: 0, answeredAt: 15 },
@@ -77,22 +77,22 @@ test('an oversize state loses its newest audits first and keeps everything small
   const { bytes, dropped } = encodeState({ ...small, audits })
   assert.ok(bytes.length <= STATE_BYTES)
   const read = decodeState(bytes, auditor, EPOCH)
-  assert.deepEqual([read.working, read.requests, read.answers], [small.working, small.requests, small.answers])
+  assert.deepEqual([read.working, read.confirming, read.answers], [small.working, small.confirming, small.answers])
   assert.ok(read.audits.length > 0 && read.audits.length < 30)
   assert.equal(dropped, 30 - read.audits.length)
   assert.deepEqual(read.audits, [...audits].reverse().slice(0, read.audits.length))
 })
 
-test('without audits to drop, the newest requests go next, then answers, then working models', () => {
-  const requests = Array.from({ length: 256 }, (_, askedAt) => (
-    { kind: 'kbf' as const, modelHash: randomHash(), agentId: '1', serviceHash: randomHash(), checks: 1, askedAt }))
+test('without audits to drop, the confirmations taken on last go next, then answers, then working models', () => {
+  const confirming = Array.from({ length: 256 }, (_, since) => (
+    { kind: 'kbf' as const, modelHash: randomHash(), agentId: '1', serviceHash: randomHash(), since }))
   const answers = Array.from({ length: 256 }, (_, answeredAt) => (
     { kind: 'kbf' as const, modelHash: randomHash(), agentId: '1', serviceHash: randomHash(), to: other, verdict: 2, checks: 1, answeredAt }))
   const working = Array.from({ length: 64 }, randomHash)
-  const read = decodeState(encodeState(state({ audits: [kbfAudit(auditor, 1)], requests, answers, working })).bytes, auditor, EPOCH)
+  const read = decodeState(encodeState(state({ audits: [kbfAudit(auditor, 1)], confirming, answers, working })).bytes, auditor, EPOCH)
   assert.equal(read.audits.length, 0)
-  assert.ok(read.requests.length > 0 && read.requests.length < 256)
-  assert.deepEqual(read.requests, requests.slice(0, read.requests.length))
+  assert.ok(read.confirming.length > 0 && read.confirming.length < 256)
+  assert.deepEqual(read.confirming, confirming.slice(0, read.confirming.length))
   assert.equal(read.answers.length, 256)
   assert.equal(read.working.length, 64)
 })
@@ -101,9 +101,9 @@ test('no amount of entries makes encoding throw', () => {
   const huge = state({
     working: Array.from({ length: 5_000 }, randomHash),
     audits: Array.from({ length: 200 }, (_, index) => kbfAudit(auditor, index, 256)),
-    requests: Array.from({ length: 5_000 }, (_, askedAt) => ({ kind: 'tee' as const, agentId: '9'.repeat(78), owner: other, round: 1, askedAt })),
+    confirming: Array.from({ length: 5_000 }, (_, since) => ({ kind: 'tee' as const, agentId: '9'.repeat(78), owner: other, round: 1, since })),
   })
   const { bytes, dropped } = encodeState(huge)
   const read = decodeState(bytes, auditor, EPOCH)
-  assert.equal(dropped, 10_200 - read.working.length - read.audits.length - read.requests.length)
+  assert.equal(dropped, 10_200 - read.working.length - read.audits.length - read.confirming.length)
 })

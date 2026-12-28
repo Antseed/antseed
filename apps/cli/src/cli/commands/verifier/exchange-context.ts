@@ -31,8 +31,13 @@ export interface ExchangeContext {
   save: () => Promise<void>
   /** What the channel says now, this auditor's own state included. */
   view: () => Promise<ChannelView>
-  /** Reads the others' posts again. */
-  read: () => Promise<void>
+  /**
+   * Posts this auditor's state and reads the others' again. After every change of `own`, and after every upload: those take
+   * minutes, and an auditor without a post for an hour counts as offline, to itself too.
+   */
+  share: () => Promise<void>
+  /** Audits signed earlier that no other auditor got. `hold` prepares them again, and takes one from here if it is still the same. */
+  unshared: readonly OwnState['audits'][number][]
   /** The models (lower case) a run is working on, or null while that is unknown. */
   workingModels: () => Promise<Set<string> | null>
 }
@@ -41,7 +46,7 @@ export interface ExchangeContext {
 export interface ExchangeModule {
   /** Drops what is on-chain by now, after noting it in this auditor's records. */
   settle(context: ExchangeContext): Promise<void>
-  /** Signs finished audits that go to the other auditors first and adds them to `own`. */
+  /** Takes on the confirmations this auditor is asked for, and signs and shares finished audits that go to the others first. */
   hold(context: ExchangeContext): Promise<void>
   /** Sends every audit that is ready, this auditor's and the others'. */
   send(context: ExchangeContext): Promise<void>

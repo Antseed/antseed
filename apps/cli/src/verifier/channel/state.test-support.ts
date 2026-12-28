@@ -16,5 +16,5 @@ export function kbfAudit(auditor: string, finishedAt: number, rows = 1): SignedA
 }
 
 export function state(overrides: Partial<AuditorState> = {}): AuditorState {
-  return { progressAt: 1, working: [], audits: [], requests: [], answers: [], ...overrides }
+  return { progressAt: 1, working: [], audits: [], confirming: [], answers: [], ...overrides }
 }

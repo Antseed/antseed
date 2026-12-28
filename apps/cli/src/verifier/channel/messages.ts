@@ -11,7 +11,7 @@ import { z } from 'zod'
 
 export const MAX_RESULTS_PER_AUDIT = 256
 /** Most entries of each list in one post. `encodeState` drops the rest, a reader refuses them. */
-export const STATE_LIMITS = { working: 64, audits: 32, requests: 256, answers: 256 } as const
+export const STATE_LIMITS = { working: 64, audits: 32, confirming: 256, answers: 256 } as const
 /** Most bytes of one compressed state. */
 export const STATE_BYTES = 32 * 1024
 /** Most JSON a compressed state may unpack to. */
@@ -80,13 +80,13 @@ export const SignedAuditSchema = z.discriminatedUnion('kind', [
 const serviceSubject = { kind: z.enum(['kbf', 'billing']), modelHash: bytes32, agentId: uint256, serviceHash: bytes32 }
 const teeSubject = { kind: z.literal('tee'), agentId: uint256, owner: address, round: count }
 
-/** Asks the next auditor to check a seller the sender flagged. `checks` is the mask of the checks that flagged it. */
-export const ConfirmRequestSchema = z.discriminatedUnion('kind', [
-  z.object({ ...serviceSubject, checks: uint16, askedAt: count }).strict(),
-  z.object({ ...teeSubject, askedAt: count }).strict(),
+/** A confirmation the sender is asked for and has taken on: it keeps its turn, whoever comes back meanwhile. */
+export const ConfirmTurnSchema = z.discriminatedUnion('kind', [
+  z.object({ ...serviceSubject, since: count }).strict(),
+  z.object({ ...teeSubject, since: count }).strict(),
 ])
 
-/** What the sender found on a seller that auditor `to` asked about. */
+/** What the sender found on a seller that auditor `to` flagged. */
 export const ConfirmAnswerSchema = z.discriminatedUnion('kind', [
   z.object({ ...serviceSubject, to: address, verdict, checks: uint16, answeredAt: count }).strict(),
   z.object({ ...teeSubject, to: address, level: teeLevel, answeredAt: count }).strict(),
@@ -95,17 +95,17 @@ export const ConfirmAnswerSchema = z.discriminatedUnion('kind', [
 export const AuditorStateSchema = z.object({
   /** Unix seconds of the auditor's last progress. */
   progressAt: count,
-  /** Model hashes it is working on. */
+  /** Hashes of the models it is auditing; not those it only confirms a DIFF on. */
   working: z.array(bytes32).max(STATE_LIMITS.working),
   /** Its finished audits that are not on-chain yet. */
   audits: z.array(SignedAuditSchema).max(STATE_LIMITS.audits),
-  requests: z.array(ConfirmRequestSchema).max(STATE_LIMITS.requests),
+  confirming: z.array(ConfirmTurnSchema).max(STATE_LIMITS.confirming),
   answers: z.array(ConfirmAnswerSchema).max(STATE_LIMITS.answers),
 }).strict()
 
 export type EvidenceFile = z.infer<typeof EvidenceFileSchema>
 export type SignedAudit = z.infer<typeof SignedAuditSchema>
-export type ConfirmRequest = z.infer<typeof ConfirmRequestSchema>
+export type ConfirmTurn = z.infer<typeof ConfirmTurnSchema>
 export type ConfirmAnswer = z.infer<typeof ConfirmAnswerSchema>
 export type AuditorState = z.infer<typeof AuditorStateSchema>
 
@@ -126,7 +126,7 @@ export interface EncodedState {
 
 /**
  * The state as compressed JSON of at most `STATE_BYTES`. What does not fit is dropped, never an error: first audits (by
- * far the largest, and their auditor can still send them itself), then requests, answers and working models, each list
+ * far the largest, and their auditor can still send them itself), then confirmations taken on, answers and working models, each list
  * from its newest entry on, so that what the others already saw stays.
  */
 export function encodeState(state: AuditorState): EncodedState {
@@ -137,12 +137,12 @@ export function encodeState(state: AuditorState): EncodedState {
     progressAt: state.progressAt,
     working: state.working.slice(0, STATE_LIMITS.working),
     audits: newestLast(state.audits, (audit) => audit.finishedAt, STATE_LIMITS.audits),
-    requests: newestLast(state.requests, (request) => request.askedAt, STATE_LIMITS.requests),
+    confirming: newestLast(state.confirming, (turn) => turn.since, STATE_LIMITS.confirming),
     answers: newestLast(state.answers, (answer) => answer.answeredAt, STATE_LIMITS.answers),
   }
   let bytes = pack(kept)
   while (!bytes) {
-    const list = [kept.audits, kept.requests, kept.answers, kept.working].find((entries) => entries.length > 0)
+    const list = [kept.audits, kept.confirming, kept.answers, kept.working].find((entries) => entries.length > 0)
     if (!list) throw new Error('an empty state does not fit')
     list.pop()
     bytes = pack(kept)
@@ -163,5 +163,5 @@ function pack(state: AuditorState): Buffer | null {
 }
 
 function entryCount(state: AuditorState): number {
-  return state.working.length + state.audits.length + state.requests.length + state.answers.length
+  return state.working.length + state.audits.length + state.confirming.length + state.answers.length
 }

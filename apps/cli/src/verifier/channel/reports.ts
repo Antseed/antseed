@@ -3,7 +3,7 @@ import { VERIFIER_VERDICT, type ModelAuditedEvent, type VerifierVerdict } from '
 import type { ReportEvent } from '../pending-confirmations.js'
 import type { V2ReportSource } from '../run-chain.js'
 import { normalized } from '../utils.js'
-import type { ConfirmAnswer, SignedAudit } from './messages.js'
+import type { ConfirmAnswer, ConfirmTurn, SignedAudit } from './messages.js'
 
 /**
  * Makes the auditor channel's reports look like the contract's, so everything that plans, confirms and submits reads
@@ -28,6 +28,7 @@ export function isOnline(lastPostAt: number | undefined, now: number): boolean {
 
 export type SignedKbfAudit = Extract<SignedAudit, { kind: 'kbf' }>
 export type KbfAnswer = Extract<ConfirmAnswer, { serviceHash: string }> & { kind: 'kbf' }
+export type KbfTurn = Extract<ConfirmTurn, { serviceHash: string }> & { kind: 'kbf' }
 
 /** What the channel says about KBF this epoch. */
 export interface ChannelReports {
@@ -35,6 +36,8 @@ export interface ChannelReports {
   audits: readonly SignedKbfAudit[]
   /** Confirmations that decided nothing, each with the auditor that gave it. */
   answers: ReadonlyArray<KbfAnswer & { auditor: string }>
+  /** Confirmations taken on, each with the auditor that did. */
+  turns: ReadonlyArray<KbfTurn & { auditor: string }>
   /** Evidence hash of each audit the channel ever showed this epoch, to when it was shared. */
   sharedAt: Readonly<Record<string, number>>
   /** Every auditor that posted this epoch to its newest post; empty while the channel does not work. */
@@ -81,6 +84,7 @@ export function withChannelReports(source: V2ReportSource, channel: ChannelRepor
   return {
     ...source,
     lastPostAt: channel.lastPostAt,
+    turns: channel.turns,
     provider: {
       getNetwork: () => source.provider.getNetwork(),
       getBlock: async (block) => (

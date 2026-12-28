@@ -10,7 +10,7 @@ import {
 } from '@antseed/node/payments'
 import { eventCachePath, sharedEventCache } from './event-cache.js'
 import { agentOperators, type AgentOperator } from './own-agents.js'
-import type { ReportEvent } from './pending-confirmations.js'
+import type { ReportEvent, TakenTurn } from './pending-confirmations.js'
 import { asServiceAudited } from './publish/v2-common.js'
 import type { RecordedStatus } from './submission-delta.js'
 
@@ -65,6 +65,8 @@ export interface V2ReportSource {
   revokedAuditors(auditors: readonly string[]): Promise<Set<string>>
   /** Every auditor that posted in the auditor channel this epoch to its newest post (`withChannelReports`). */
   lastPostAt?: ReadonlyMap<string, number>
+  /** The confirmations auditors took on in the auditor channel (`withChannelReports`). */
+  turns?: readonly TakenTurn[]
 }
 
 async function firstBlock(suite: VerificationV2Suite, timestamp: number, floor = 0): Promise<number> {

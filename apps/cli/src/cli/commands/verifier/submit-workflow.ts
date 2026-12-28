@@ -100,6 +100,22 @@ export async function acquireSubmitLock(evidenceDir: string): Promise<FileLock |
   }
 }
 
+const LOCK_WAIT_MS = 10 * 60_000
+
+/** `acquireSubmitLock`, waiting for a `submit` or `exchange` that goes on. Null once that takes too long, or `signal` aborts. */
+export async function waitForSubmitLock(evidenceDir: string, signal?: AbortSignal, waitMs = LOCK_WAIT_MS): Promise<FileLock | null> {
+  for (let until = 0; ;) {
+    const lock = await acquireSubmitLock(evidenceDir)
+    if (lock || signal?.aborted) return lock
+    if (until === 0) {
+      until = Date.now() + waitMs
+      console.log(chalk.dim('Waiting for the `verifier submit` or `exchange` that is running on this data dir.'))
+    }
+    if (Date.now() >= until) return null
+    await new Promise((resolve) => setTimeout(resolve, 2_000))
+  }
+}
+
 /**
  * Says once, in the first submit of an epoch, when the previous epoch ended with runs no submit covered
  * (`epoch-submission-record.ts`): their results can no longer be sent. Never fails a submit.

@@ -49,6 +49,13 @@ test('the first run opens a model\'s window with its sellers; a later run keeps 
   assert.equal(await readAuditWindow(evidenceDir, '8', 'model-a'), null)
 }))
 
+test('the window of a model a run is still working on stays open', () => withDir(async (evidenceDir) => {
+  await openAuditWindow({ evidenceDir, epoch: '7', model: 'model-a', runId: 'run-1', sellers: [A] })
+  const finished = { evidenceDir, epoch: '7', state: state([cell(A, 'done')]), secondsLeftInEpoch: 86_400 }
+  assert.deepEqual(await closeFinishedAuditWindows({ ...finished, skipModels: new Set(['model-a']) }), [])
+  assert.equal((await closeFinishedAuditWindows(finished)).length, 1)
+}))
+
 test('a run that skipped the model does not end its window, also when that run opened it', () => withDir(async (evidenceDir) => {
   const window = await openAuditWindow({ evidenceDir, epoch: '7', model: 'model-a', runId: 'run-1', sellers: [A] })
   const otherModelOnly = {

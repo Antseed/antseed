@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import { verifierVerdict } from '@antseed/node/payments'
 import type { AuditPublicationV1, ModelAuditLedgerEntryV1, ModelAuditLedgerV1, PreparedModelAudit } from '../../../verifier/model-audit.js'
 import { modelAuditEvidencePath } from '../../../verifier/model-audit.js'
 import { earlierAttemptToCheck, sendModelAudits, type SendLoopDeps } from './submit.js'
+import { acquireSubmitLock, waitForSubmitLock } from './submit-workflow.js'
 
 const audit = (evidenceHash: string): PreparedModelAudit => ({
   key: 'model-a',
@@ -73,10 +77,6 @@ test('a wallet with a transaction still pending is told apart from one whose las
 })
 
 test('one submit per data dir: a second one gets no lock until the first releases it', async () => {
-  const { mkdtemp, rm } = await import('node:fs/promises')
-  const { tmpdir } = await import('node:os')
-  const { join } = await import('node:path')
-  const { acquireSubmitLock } = await import('./submit.js')
   const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-lock-'))
   try {
     const first = await acquireSubmitLock(dir)
@@ -89,6 +89,16 @@ test('one submit per data dir: a second one gets no lock until the first release
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('a submit waits for an exchange that goes on, and gives up when that takes too long or is stopped', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-submit-wait-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const held = (await acquireSubmitLock(dir))!
+  assert.equal(await waitForSubmitLock(dir, undefined, 0), null)
+  assert.equal(await waitForSubmitLock(dir, AbortSignal.abort()), null)
+  setTimeout(() => held.releaseSync(), 100)
+  await (await waitForSubmitLock(dir))!.release()
 })
 
 // The send loop (`sendModelAudits`) with the chain, files and publisher stood in.

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import test, { type TestContext } from 'node:test'
 import {
   Contract, ContractFactory, Interface, JsonRpcProvider, TypedDataEncoder, Wallet, getAddress, id, keccak256, toUtf8Bytes,
@@ -18,15 +18,25 @@ import {
   AUDITOR_ROLE, KBF_V2_CHECK, MODEL_AUDIT_TYPES, VERIFIER_VERDICT, VerificationV2Suite, modelHash, serviceHash,
   signModelAudit, type SignedModelAuditSubmission,
 } from '@antseed/node/payments'
+import type { ExchangeContext, ExchangeModule } from '../cli/commands/verifier/exchange-context.js'
+import { kbfExchange } from '../cli/commands/verifier/exchange-kbf.js'
+import { loadRunConfirmations } from '../cli/commands/verifier/run.js'
+import { acquireSubmitLock } from '../cli/commands/verifier/submit-workflow.js'
+import { loadConfig } from '../config/loader.js'
 import { FIXTURE_CONFIG, referenceFixture, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
+import { acquirePidFileLock } from './atomic-files.js'
+import { noteProgress, readVerifierRunManifest, writeVerifierRunManifest, writeVerifierStatus, type VerifierStatusV1 } from './audit-artifacts.js'
 import type { AuditCheckId } from './audit-checks.js'
 import { auditorRotationForModel } from './audit-assignment.js'
 import { readPosts, type AuditorChannel } from './channel/channel.js'
 import { ChannelNetwork } from './channel/network.js'
-import { loadOwnState, ownStateDirectory } from './channel/own-state.js'
-import { channelStorePath, loadChannelStore } from './channel/store.js'
+import { loadOwnState, ownStateDirectory, type OwnState } from './channel/own-state.js'
+import { channelStorePath, loadChannelStore, type ChannelStore } from './channel/store.js'
+import { channelView } from './channel/view.js'
+import { modelAuditLedgerPath, readModelAuditLedger } from './model-audit.js'
 import { configuredVerifierModels } from './model-config.js'
 import { readModuleReports } from './module-reports.js'
+import { epochQuestionSetPath } from './probe-bank.js'
 import { v2ReportSource } from './run-chain.js'
 
 /**
@@ -139,7 +149,18 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await scenario('v2-status shows the settings and a dry run sends nothing', readOnlyScenario)
     await scenario('two keys with one payout address are one vote, and their credits go to that address', sharedPayoutScenario)
     await scenario('two signed DIFFs that a third auditor sends in one transaction are recorded at once, for their signers', signedAuditsScenario)
-    const channelScenario = (name: string, body: (world: World, disconnect: () => Promise<void>) => Promise<void>) => scenario(`auditor channel: ${name}`, async (current) => {
+    const localScenario = (name: string, body: (channel: LocalChannel) => Promise<void>) => scenario(`exchange: ${name}`, async (current) => {
+      // This process counts the nonces it used, also when a scenario starts from the older chain again.
+      for (const { address } of current.auditorWallets) await provider.send('anvil_setNonce', [address, `0x${(count * 1_000).toString(16)}`])
+      await withMockIpfs(current, () => body(localChannel(current)))
+    })
+    await localScenario('evidence out of reach holds the other audits up until the first one is overdue', evidenceGoneScenario)
+    await localScenario('a second auditor answers one DIFF after the other, and all its audits go out with the first', oneByOneScenario)
+    await localScenario('what is not to be shared or sent stays here', refusedScenario)
+    await localScenario('an audit whose auditor was removed is never sent', removedScenario)
+    await localScenario('a signed SAME never clears a DIFF recorded after it', lateSameScenario)
+    await localScenario('audits that others sent meanwhile are not sent again', meanwhileScenario)
+    const channelScenario = (name: string, body: (world: World, disconnect: Disconnect) => Promise<void>) => scenario(`auditor channel: ${name}`, async (current) => {
       const disconnect = await connectAuditors(current)
       try {
         await body(current, disconnect)
@@ -153,6 +174,11 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await channelScenario('a second auditor that goes offline is passed over, and the third one confirms', secondOfflineScenario)
     await channelScenario('without an answer the first audit goes out alone after a day and is confirmed on-chain', nobodyAnswersScenario)
     await channelScenario('an audit whose auditor went offline is sent by another one', senderOfflineScenario)
+    await channelScenario('an audit nobody got before a crash is decided again, or shared as it is', crashScenario)
+    await channelScenario('a third auditor that took a confirmation on keeps it when the second one comes back', backOnlineScenario)
+    await channelScenario('a model a stand-in audits is left to it', takenOverScenario)
+    await channelScenario('alone in the channel every audit is sent as without one', aloneScenario)
+    await channelScenario('a run submitted by its id is sent as it is', oneRunScenario)
     await channelScenario('with nobody in reach every audit is sent as without a channel', channelDownScenario)
     await channelScenario('another auditor reaches a running watch on its port, and the watch stops cleanly', watchScenario)
     await scenario('rewards are claimed to the payout address once the claim delay is over', rewardsScenario)
@@ -484,10 +510,7 @@ async function signedAuditsScenario(world: World): Promise<void> {
 /** The first auditor shares a DIFF; the others know each other's keys from an exchange before it. */
 async function shareDiff(world: World): Promise<{ first: Auditor; second: Auditor; third: Auditor; honest: Seller; swapped: Seller; sharedAt: number }> {
   const [honest, swapped] = world.sellers as [Seller, Seller]
-  const rotation = auditorRotationForModel(MODEL, {
-    auditors: world.auditors.map((auditor) => auditor.wallet.address), epoch: EPOCH, availableModels: configuredVerifierModels(undefined),
-  })
-  const [first, second, third] = rotation.map((address) => world.auditors.find((auditor) => auditor.wallet.address === address)!) as [Auditor, Auditor, Auditor]
+  const [first, second, third] = rotationOf(world)
   for (const auditor of [first, second, third, first, second]) await exchange(world, auditor)
 
   await writeRun(world, first, 'first', { SAME: [honest], DIFF: [swapped] })
@@ -576,6 +599,8 @@ async function nobodyAnswersScenario(world: World): Promise<void> {
   const { first, second, swapped, sharedAt } = await shareDiff(world)
   await exchange(world, second)
   await warpTo(world.provider, sharedAt + 23 * 3_600)
+  // Its last post is hours old, so the channel does not work now; the audit is known to the others all the same.
+  submit(world, first)
   await exchange(world, first)
   assert.equal((await eventsOf(world, MODEL_AUDITED)).length, 0, 'still waiting for an answer')
   await warpTo(world.provider, sharedAt + 24 * 3_600 + 60)
@@ -606,7 +631,258 @@ async function senderOfflineScenario(world: World): Promise<void> {
   assert.deepEqual(await waitingReports(world, swapped), [[first.wallet.address, 1, 2]])
 }
 
-async function channelDownScenario(world: World, disconnect: () => Promise<void>): Promise<void> {
+async function crashScenario(world: World): Promise<void> {
+  const { first, second, third, swapped } = await shareDiff(world)
+  await exchange(world, second)
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeRun(world, second, 'second', { SAME: [swapped] })
+  await crashBeforeSharing(world, second)
+
+  await warpBy(world, 2 * 3_600)
+  await exchange(world, third)
+  await writeRun(world, third, 'third', { DIFF: [swapped] })
+  await crashBeforeSharing(world, third)
+  const encrypted = async () => (await uploadsOf(world)).filter(({ files }) => files.includes('evidence.bin')).length
+  const before = await encrypted()
+  await exchange(world, third)
+  assert.equal(await encrypted(), before, 'the same audit is not signed and uploaded a second time')
+  await assertSentTogether(world, [first, third])
+
+  await warpBy(world, 600)
+  await exchange(world, second)
+  submit(world, second)
+  assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF, 'the SAME nobody got is a third opinion by now')
+}
+
+/** An exchange killed once it has signed an audit, before any other auditor gets it. */
+async function crashBeforeSharing(world: World, auditor: Auditor): Promise<void> {
+  const { output } = await exchange(world, auditor, { status: null, env: { E2E_KILL_AT: 'signed; the other auditors get it' } })
+  assert.match(output, /signed; the other auditors get it/)
+}
+
+async function backOnlineScenario(world: World): Promise<void> {
+  const { first, second, third, swapped } = await shareDiff(world)
+  await exchange(world, third)
+  await warpBy(world, CONFIRMATION_SECONDS + 300)
+  await exchange(world, first)
+  await exchange(world, third)
+  assert.deepEqual(await askedToConfirm(world, third), [String(swapped.agentId)], 'the second one was not heard for an hour')
+  await exchange(world, second)
+  await exchange(world, third)
+  assert.deepEqual(await askedToConfirm(world, second), [])
+  assert.deepEqual(await askedToConfirm(world, third), [String(swapped.agentId)])
+  await writeRun(world, third, 'third', { DIFF: [swapped] })
+  await exchange(world, third)
+  await assertSentTogether(world, [first, third])
+}
+
+async function takenOverScenario(world: World): Promise<void> {
+  const [assigned, standIn] = rotationOf(world)
+  for (const auditor of [assigned, standIn, assigned]) await exchange(world, auditor)
+  await warpBy(world, 13 * 3_600)
+  await noteProgress(standIn.evidenceDir)
+  const lock = await acquirePidFileLock(join(standIn.evidenceDir, '.run.lock'))
+  await writeVerifierStatus(standIn.evidenceDir, {
+    state: 'running', runId: 'takeover', auditsCompleted: 0, models: [MODEL, 'glm-5.2'], confirmationOnly: ['glm-5.2'],
+  } as VerifierStatusV1)
+  try {
+    await exchange(world, standIn)
+    await exchange(world, assigned)
+  } finally {
+    await lock.release()
+  }
+  const { state } = (await storeOf(world, assigned)).posts[standIn.wallet.address]!
+  assert.deepEqual(state.working, [modelHash(MODEL)])
+  assert.ok(await chainTime(world.provider) - state.progressAt < 600, 'its progress is not that of its first exchange')
+  // No buyer runs there, so the run ends after its plan.
+  const { output } = runCli(world, assigned, ['run', '--skip-version-check'])
+  assert.match(output, new RegExp(`Leaving ${MODEL} out: another auditor took it over`))
+}
+
+async function aloneScenario(world: World, disconnect: Disconnect): Promise<void> {
+  const [auditor] = world.auditors as [Auditor]
+  const [honest, swapped] = world.sellers as [Seller, Seller]
+  await disconnect({ dht: false })
+  await exchange(world, auditor, { env: { PINATA_JWT: '' } })
+  await writeRun(world, auditor, 'alone', { SAME: [honest], DIFF: [swapped] })
+  await exchange(world, auditor)
+  // An exchange of a running watch, say: `submit` waits for it.
+  const lock = (await acquireSubmitLock(auditor.evidenceDir))!
+  setTimeout(() => lock.releaseSync(), 3_000)
+  const { status, output } = await spawnCli(world, auditor, ['submit', '--yes', '--skip-version-check'])
+  assert.equal(status, 0, output)
+  assert.deepEqual(await waitingReports(world, swapped), [[auditor.wallet.address, 1, 2]])
+}
+
+async function oneRunScenario(world: World): Promise<void> {
+  const [auditor] = world.auditors as [Auditor]
+  const swapped = world.sellers[1]!
+  await exchange(world, auditor)
+  await writeRun(world, auditor, 'one-run', { DIFF: [swapped] })
+  submit(world, auditor)
+  assert.deepEqual(await waitingReports(world, swapped), [])
+  const { status, output } = runCli(world, auditor, ['submit', '--yes', '--skip-version-check', '--run-id', 'one-run'])
+  assert.equal(status, 0, output)
+  assert.deepEqual(await waitingReports(world, swapped), [[auditor.wallet.address, 1, 2]])
+}
+
+async function evidenceGoneScenario(channel: LocalChannel): Promise<void> {
+  const { world, step } = channel
+  const [first, second] = rotationOf(world)
+  const swapped = world.sellers[1]!
+  const sharedAt = await writeRun(world, first, 'first', { DIFF: [swapped] })
+  await step(first, 'hold')
+  const store = join(world.directory, 'ipfs-store')
+  for (const { cid } of await uploadsOf(world)) await rm(join(store, cid, 'evidence.bin'))
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeRun(world, second, 'second', { DIFF: [swapped] })
+  await step(second, 'hold')
+  await assert.rejects(step(second, 'send'), /not sent: .*evidence\.bin/s)
+  assert.ok((await uploadsOf(world)).every(({ files }) => files.includes('evidence.bin')), 'nothing is published before all of it is at hand')
+
+  await warpTo(world.provider, sharedAt + 24 * 3_600 + 60)
+  await step(second, 'send')
+  await assertSentTogether(world, [second])
+  await step(first, 'send')
+  assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF, 'the author has the evidence itself')
+}
+
+async function oneByOneScenario(channel: LocalChannel): Promise<void> {
+  const { world, step, own } = channel
+  const [first, second] = rotationOf(world)
+  const [one, two] = world.sellers as [Seller, Seller]
+  const setPath = epochQuestionSetPath(first.banksDir, MODEL, String(EPOCH))
+  await writeRun(world, first, 'first', { DIFF: [one, two] })
+  const [fixtureSet] = await readdir(join(dirname(setPath), 'fixture-sets'))
+  await copyFile(join(dirname(setPath), 'fixture-sets', fixtureSet!), setPath)
+  await step(first, 'hold')
+  assert.ok((await readdir(dirname(setPath))).includes('set.published-1.json'), 'its questions are asked no more')
+  await assert.rejects(readFile(setPath), /ENOENT/)
+
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeRun(world, second, 'second-1', { DIFF: [one] })
+  await step(second, 'hold')
+  await step(second, 'send')
+  assert.equal((await eventsOf(world, MODEL_AUDITED)).length, 0, 'the other DIFF has no answer yet')
+  await warpBy(world, 2 * 3_600)
+  await writeRun(world, second, 'second-2', { DIFF: [two] })
+  await step(second, 'hold')
+  const held = own(second).audits
+  assert.deepEqual(held.map(({ key }) => key), [MODEL, `${MODEL}~2`])
+  assert.deepEqual(held.map(({ audit }) => audit.kind === 'kbf' && audit.serviceResults.map((row) => row.agentId)), [[String(one.agentId)], [String(two.agentId)]])
+
+  const before = (await uploadsOf(world)).length
+  const uploads: number[] = []
+  await step(second, 'send', { onShare: async () => { uploads.push((await uploadsOf(world)).length - before) } })
+  assert.deepEqual(uploads, [1, 2, 3], 'it posts after every upload, so that it stays online')
+  await assertSentTogether(world, [first, second, second])
+  assert.deepEqual([await verdictOf(world, one), await verdictOf(world, two)], [VERIFIER_VERDICT.DIFF, VERIFIER_VERDICT.DIFF])
+  for (const { key, runId, audit } of held) {
+    const contract = world.suite.addresses.kbfAuditsV2
+    const ledger = await readModelAuditLedger(modelAuditLedgerPath(second.evidenceDir, runId, 31337n, contract), {
+      runId, epoch: String(EPOCH), auditor: second.wallet.address, chainId: 31337n, contract,
+    })
+    assert.deepEqual([ledger.models[key]?.status, ledger.models[key]?.evidenceHash], ['submitted', audit.evidenceHash])
+  }
+}
+
+async function refusedScenario(channel: LocalChannel): Promise<void> {
+  const { world, step, own } = channel
+  const { provider } = world
+  const [first, second] = rotationOf(world)
+  const swapped = world.sellers[1]!
+  await writeRun(world, first, 'first', { DIFF: [swapped] })
+  for (const working of [new Set([MODEL]), null]) await step(first, 'hold', { workingModels: async () => working })
+  assert.deepEqual(own(first).audits, [], 'a run may still be auditing the model')
+  const manifest = await readVerifierRunManifest(first.evidenceDir, 'first')
+  await writeVerifierRunManifest(first.evidenceDir, { ...manifest, testTiming: { confirmationWindowSeconds: 60 } as NonNullable<typeof manifest.testTiming> })
+  await assert.rejects(step(first, 'hold', { rpcUrl: 'https://chain.example' }), /waited less than the audit rules/)
+  await writeVerifierRunManifest(first.evidenceDir, manifest)
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeRun(world, second, 'second', { DIFF: [swapped] })
+  await step(second, 'hold')
+
+  await assert.rejects(step(second, 'send', { target: null }), /a DIFF goes out only with its evidence published/)
+  await provider.send('evm_setAutomine', [false])
+  await second.wallet.sendTransaction({ to: second.wallet.address })
+  await assert.rejects(step(second, 'send'), /pending/)
+  await provider.send('evm_setAutomine', [true])
+  await provider.send('evm_mine', [])
+  await owned(world, 'gate', 'setCurrentEpoch', EPOCH + 1n)
+  await assert.rejects(step(second, 'send'), /the epoch is over/)
+  await owned(world, 'gate', 'setCurrentEpoch', EPOCH)
+  assert.deepEqual(await world.suite.kbf.queryModelAudits({}, world.deployBlock), [])
+  await step(second, 'send')
+  await assertSentTogether(world, [first, second])
+}
+
+async function removedScenario(channel: LocalChannel): Promise<void> {
+  const { world, step, own } = channel
+  const [first, second, third] = rotationOf(world)
+  const swapped = world.sellers[1]!
+  await writeRun(world, first, 'first', { DIFF: [swapped] })
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeRun(world, second, 'second', { SAME: [swapped] })
+  await step(second, 'hold')
+  await world.suite.kbf.submitSignedModelAudits(first.wallet, [{ ...own(first).audits[0]!.audit, evidenceUri: 'ipfs://bafyfirst' } as SignedModelAuditSubmission])
+  await owned(world, 'auditorRegistry', 'setAuditorRoles', second.wallet.address, 0)
+  await warpBy(world, 3 * 3_600)
+  await step(third, 'send')
+  await assertSentTogether(world, [first])
+}
+
+async function lateSameScenario(channel: LocalChannel): Promise<void> {
+  const { world, step, own } = channel
+  const [first, second, third] = rotationOf(world)
+  const [honest, swapped] = world.sellers as [Seller, Seller]
+  await writeRun(world, first, 'first', { DIFF: [swapped] })
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  // Its DIFF on the other seller has no answer, so its SAME waits with it.
+  const at = await writeRun(world, second, 'second', { SAME: [swapped], DIFF: [honest] })
+  await step(second, 'hold')
+  await warpBy(world, 60)
+  const domain = await world.suite.kbf.signingDomain()
+  const diffs = await Promise.all([first, third].map(async ({ wallet }): Promise<SignedModelAuditSubmission> => ({
+    ...await signModelAudit(wallet, domain, {
+      expectedEpoch: EPOCH, modelHash: modelHash(MODEL), evidenceHash: id(`later evidence of ${wallet.address}`),
+      results: [{ agentId: swapped.agentId, serviceHash: serviceHash(MODEL), verdict: VERIFIER_VERDICT.DIFF, checks: 1 << KBF_V2_CHECK.QUESTIONS }],
+    }), evidenceUri: 'ipfs://bafylater',
+  })))
+  await world.suite.kbf.submitSignedModelAudits(third.wallet, diffs)
+  assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
+
+  await warpTo(world.provider, at + 24 * 3_600 + 120)
+  await assert.rejects(step(second, 'send'), /which its SAME would clear/)
+  assert.deepEqual(own(second).audits, [], 'it is prepared again')
+  await step(second, 'hold')
+  await step(second, 'send')
+  assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
+}
+
+async function meanwhileScenario(channel: LocalChannel): Promise<void> {
+  const { world, step, own } = channel
+  const [first, second, third] = rotationOf(world)
+  const swapped = world.sellers[1]!
+  await writeRun(world, first, 'first', { DIFF: [swapped] })
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeRun(world, second, 'second', { DIFF: [swapped] })
+  await step(second, 'hold')
+  let sent = false
+  await assert.rejects(step(second, 'send', { onShare: async () => {
+    if (sent) return
+    sent = true
+    await world.suite.kbf.submitSignedModelAudits(third.wallet, [first, second].map((auditor) => (
+      { ...own(auditor).audits[0]!.audit, evidenceUri: 'ipfs://bafyother' } as SignedModelAuditSubmission
+    )))
+  } }), /the audits to send changed meanwhile/)
+  await assertSentTogether(world, [first, second])
+}
+
+async function channelDownScenario(world: World, disconnect: Disconnect): Promise<void> {
   const [auditor] = world.auditors as [Auditor]
   const [honest, swapped] = world.sellers as [Seller, Seller]
   await disconnect()
@@ -639,12 +915,9 @@ async function watchScenario(world: World): Promise<void> {
     }
     assert.match(output, new RegExp(`reach this one on TCP port ${port}`))
     await exchange(world, other)
-    const store = (auditor: Auditor) => loadChannelStore(
-      channelStorePath(auditor.dataDir, 31337, world.suite.auditorRegistry.contractAddress), Number(EPOCH),
-    )
-    assert.deepEqual((await store(other)).addresses[watching.wallet.address], { host: LOCALHOST, port })
-    assert.ok((await store(other)).posts[watching.wallet.address], 'the caller has the post of the watch')
-    assert.ok((await store(watching)).posts[other.wallet.address], 'and the watch the caller\'s, between its own exchanges')
+    assert.deepEqual((await storeOf(world, other)).addresses[watching.wallet.address], { host: LOCALHOST, port })
+    assert.ok((await storeOf(world, other)).posts[watching.wallet.address], 'the caller has the post of the watch')
+    assert.ok((await storeOf(world, watching)).posts[other.wallet.address], 'and the watch the caller\'s, between its own exchanges')
     child.kill('SIGTERM')
     assert.deepEqual(await closed, [0, null], output)
   } finally {
@@ -699,23 +972,112 @@ async function rewardsScenario(world: World): Promise<void> {
 type Seller = World['sellers'][number]
 
 /** One exchange of the auditor over the channel. Not `runCli`: the listener is in this process (`connectAuditors`). */
-async function exchange(world: World, auditor: Auditor): Promise<CommandResult> {
+async function exchange(
+  world: World, auditor: Auditor, { status: expected = 0, env = {} }: { status?: number | null; env?: Record<string, string> } = {},
+): Promise<{ output: string }> {
   await world.listen()
-  const child = spawn(process.execPath, cliArgs(world, auditor, ['exchange', '--skip-version-check']), cliOptions(world))
+  const { status, output } = await spawnCli(world, auditor, ['exchange', '--skip-version-check'], env)
+  assert.equal(status, expected, output)
+  return { output }
+}
+
+/** `runCli` that leaves this process free meanwhile. */
+async function spawnCli(world: World, auditor: Auditor, args: string[], env: Record<string, string> = {}): Promise<{ status: number | null; output: string }> {
+  const options = cliOptions(world)
+  const child = spawn(process.execPath, cliArgs(world, auditor, args), { ...options, env: { ...options.env, ...env } })
   let output = ''
   for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', (text: string) => { output += text })
   const timer = setTimeout(() => child.kill('SIGKILL'), CLI_TIMEOUT_MS)
   const [status] = await once(child, 'close') as [number | null]
   clearTimeout(timer)
-  assert.equal(status, 0, output)
-  return { status: 0, output }
+  return { status, output }
 }
+
+/** The scenario's auditors in the order they are asked about `MODEL`; the first one is assigned to it. */
+function rotationOf(world: World): [Auditor, Auditor, Auditor] {
+  const rotation = auditorRotationForModel(MODEL, {
+    auditors: world.auditors.map((auditor) => auditor.wallet.address), epoch: EPOCH, availableModels: configuredVerifierModels(undefined),
+  })
+  return rotation.map((address) => world.auditors.find((auditor) => auditor.wallet.address === address)!) as [Auditor, Auditor, Auditor]
+}
+
+/** The sellers of `MODEL` that `verifier run` of this auditor would audit as confirmations now. */
+async function askedToConfirm(world: World, auditor: Auditor): Promise<string[]> {
+  const confirmations = await loadRunConfirmations({
+    config: await loadConfig(auditor.configPath), dataDir: auditor.dataDir, models: [MODEL], now: await chainTime(world.provider),
+    epochWindow: { source: 'onchain', epoch: String(EPOCH), startedAt: epochStart(EPOCH), endsAt: epochStart(EPOCH + 1n) },
+  })
+  return [...confirmations.get(MODEL)?.keys() ?? []]
+}
+
+function storeOf(world: World, auditor: Auditor): Promise<ChannelStore> {
+  return loadChannelStore(channelStorePath(auditor.dataDir, 31337, world.suite.auditorRegistry.contractAddress), Number(EPOCH))
+}
+
+/** KBF's part of an exchange in this process, on the real contracts: every auditor's state reaches the others at once. */
+interface LocalChannel {
+  world: World
+  own: (auditor: Auditor) => OwnState
+  /** `onShare` runs each time the auditor posts. */
+  step: (auditor: Auditor, step: keyof ExchangeModule, overrides?: Partial<ExchangeContext> & { onShare?: () => Promise<void> }) => Promise<void>
+}
+
+function localChannel(world: World): LocalChannel {
+  const now = () => chainTime(world.provider)
+  const owns = new Map(world.auditors.map(({ wallet }): [string, OwnState] => [
+    wallet.address, { version: 1, auditor: wallet.address, epoch: Number(EPOCH), startedAt: epochStart(EPOCH), audits: [], confirming: [], answers: [] },
+  ]))
+  const own = ({ wallet }: Auditor) => owns.get(wallet.address)!
+  const step: LocalChannel['step'] = async (auditor, name, { onShare, ...overrides } = {}) => {
+    const ownDirectory = ownStateDirectory(auditor.dataDir, 31337, world.suite.auditorRegistry.contractAddress)
+    await mkdir(ownDirectory, { recursive: true })
+    await kbfExchange[name]({
+      config: await loadConfig(auditor.configPath), suite: world.suite, signer: auditor.wallet, auditor: auditor.wallet.address, now,
+      window: { epoch: EPOCH, startedAt: epochStart(EPOCH), endsAt: epochStart(EPOCH + 1n) },
+      dataDir: auditor.dataDir, evidenceDir: auditor.evidenceDir, banksDir: auditor.banksDir,
+      target: { kind: 'pinata', jwt: 'test-pinata-jwt' }, testTiming: null, own: own(auditor), ownDirectory, save: async () => {},
+      share: async () => {
+        const at = await now()
+        for (const held of own(auditor).audits) if (!held.shared) Object.assign(held, { shared: true, audit: { ...held.audit, finishedAt: at } })
+        await onShare?.()
+      },
+      view: async () => {
+        const at = await now()
+        const posts = Object.fromEntries([...owns].map(([address, state]) => [address, {
+          id: address, createdAt: at,
+          state: { progressAt: at, working: [], audits: state.audits.map(({ audit }) => audit), confirming: state.confirming, answers: state.answers },
+        }]))
+        const sharedAt = Object.fromEntries([...owns.values()].flatMap(({ audits }) => audits.map(({ audit }) => [audit.evidenceHash, audit.finishedAt])))
+        return channelView(own(auditor), { version: 1, epoch: Number(EPOCH), posts, publicKeys: {}, addresses: {}, sealed: {}, sharedAt }, at)
+      },
+      unshared: [], workingModels: async () => new Set(),
+      ...overrides,
+    })
+  }
+  return { world, own, step }
+}
+
+/** The CLI's stand-in for Pinata and the IPFS gateway (`writeMockPinataPreload`), in this process. */
+async function withMockIpfs(world: World, body: () => Promise<void>): Promise<void> {
+  const { fetch } = globalThis
+  process.env['E2E_TAG'] = world.tag
+  await import(`${pathToFileURL(world.ipfs.importPath).href}?${world.tag}`)
+  try {
+    await body()
+  } finally {
+    globalThis.fetch = fetch
+    delete process.env['E2E_TAG']
+  }
+}
+
+/** Ends the listener and, unless `dht` is false, the DHT. */
+type Disconnect = (options?: { dht?: boolean }) => Promise<void>
 
 /**
  * Lets the auditors reach each other: a DHT of their own on this machine and, in this process, the listener. The others
- * only call it, like auditors without an open port. The result ends both.
+ * only call it, like auditors without an open port.
  */
-async function connectAuditors(world: World): Promise<() => Promise<void>> {
+async function connectAuditors(world: World): Promise<Disconnect> {
   const dht = new DHTNode({ ...DEFAULT_DHT_CONFIG, ...LOCAL_DHT, peerId: toPeerId('1'.repeat(40)), port: 0, bootstrapNodes: [] })
   await dht.start()
   await owned(world, 'auditorRegistry', 'setAuditorRoles', world.listener.address, AUDITOR_ROLE.TEE_ATTESTATION)
@@ -736,9 +1098,10 @@ async function connectAuditors(world: World): Promise<() => Promise<void>> {
     auditors: [...world.auditors.map(({ wallet }) => wallet.address), world.listener.address], dataDir: join(world.directory, world.tag, 'listener'),
   }
   world.listen = async () => readPosts(channel, await chainTime(world.provider))
-  return async () => {
+  return async (options) => {
     world.listen = async () => {}
-    await Promise.all([network.close(), dht.stop()])
+    await network.close()
+    if (options?.dht !== false) await dht.stop()
   }
 }
 
@@ -883,7 +1246,8 @@ async function revert(provider: JsonRpcProvider, id: string): Promise<void> {
 function cliArgs(world: World, auditor: Auditor, args: string[]): string[] {
   return [
     '--import', world.ipfs.importPath, cliEntry, '--data-dir', auditor.dataDir, '--config', auditor.configPath,
-    'verifier', ...args, '--rpc-url', world.rpcUrl,
+    // `run` takes the RPC from the config.
+    'verifier', ...args, ...(args[0] === 'run' ? [] : ['--rpc-url', world.rpcUrl]),
   ]
 }
 
@@ -916,6 +1280,14 @@ const logPath = ${JSON.stringify(logPath)}
 // reads the published evidence as it would from IPFS.
 const store = ${JSON.stringify(storeDir)}
 const gateway = 'https://ipfs.io/ipfs/'
+
+if (process.env.E2E_KILL_AT) {
+  const { log } = console
+  console.log = (...args) => {
+    log(...args)
+    if (args.join(' ').includes(process.env.E2E_KILL_AT)) process.kill(process.pid, 'SIGKILL')
+  }
+}
 
 globalThis.fetch = async (input, init) => {
   const url = String(input)

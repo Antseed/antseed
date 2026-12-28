@@ -63,13 +63,14 @@ async function withRun(
     auditWindow?: Parameters<typeof prepareModelAudits>[0]['auditWindow']
     sameCheck?: Parameters<typeof prepareModelAudits>[0]['sameCheck']
     projectCandidate?: Parameters<typeof prepareModelAudits>[0]['projectCandidate']
+    failures?: Parameters<typeof writeSignedAuditRun>[0]['failures']
   } = {},
 ): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-model-audit-'))
   try {
     const evidenceDir = join(directory, 'evidence')
     const banksDir = join(directory, 'banks')
-    const manifest = await writeSignedAuditRun({ evidenceDir, banksDir, runId: 'run-1', epoch: '7', auditor, audits })
+    const manifest = await writeSignedAuditRun({ evidenceDir, banksDir, runId: 'run-1', epoch: '7', auditor, audits, failures: options.failures })
     await options.tamper?.(evidenceDir)
     await options.beforePrepare?.(banksDir)
     const prepared = await prepareModelAudits({
@@ -288,6 +289,21 @@ test('a seller held after a recent DIFF is left out with its reason, and a model
       ['model-b', 'its DIFF from epoch 6 stands until epoch 8, so the seller is not audited or cleared before then'],
     ])
   }, { diffHold: holds.filter })
+})
+
+test('the published evidence names no seller left out as a confirmation: its DIFF may be known to the auditors alone', async () => {
+  const seller = (agentId: string, reason: string, more: object = {}) => ({
+    peerId: peerIdOf(randomWallet()), agentId, displayName: null, service: 'model-a', status: 'FAILED' as const, reason, ...more,
+  })
+  const undecided = { ...audit('4', sellers[2]!, 'model-a', 'UNDETERMINED'), agentId: 'none', confirmsDiff: true }
+  await withRun([audit('1', sellers[0]!, 'model-a'), undecided], async ({ prepared }) => {
+    assert.deepEqual(prepared.audits[0]!.evidence.excluded.map((entry) => entry.reason), ['connection reset'])
+    assert.equal(prepared.excluded.length, 4, 'this auditor still sees them all')
+  }, { failures: { 'model-a': [
+    seller('2', 'connection reset'),
+    seller('3', 'held: UNDETERMINED on a DIFF waiting for this auditor\'s confirmation', { confirmationHeld: true }),
+    seller('5', 'connection reset', { confirming: ['kbf'] }),
+  ] } })
 })
 
 test('parts are cut from the results left to send', async () => {

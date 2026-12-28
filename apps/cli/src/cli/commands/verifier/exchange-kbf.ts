@@ -5,21 +5,22 @@ import { getAddress, isError } from 'ethers'
 import { AUDITOR_ROLE, VERIFIER_VERDICT, signModelAudit, signedAuditBatches, type SignedModelAuditSubmission } from '@antseed/node/payments'
 import { fetchIpfsBytes } from '@antseed/model-verifier'
 import { acquirePidFileLock, LockHeldError, writeBytesAtomic } from '../../../verifier/atomic-files.js'
-import { answersChannel, auditsToSend, mayAuditorSend, type AuditBundle } from '../../../verifier/channel/bundle.js'
+import { answersChannel, auditsToSend, mayAuditorSend, overdueAt, type AuditBundle } from '../../../verifier/channel/bundle.js'
 import { EVIDENCE_FILE_NAME, decryptEvidence, encryptEvidence, encryptedPublication, packEvidence, unpackEvidence } from '../../../verifier/channel/evidence.js'
 import { SignedAuditSchema } from '../../../verifier/channel/messages.js'
 import type { HeldAudit } from '../../../verifier/channel/own-state.js'
 import { isOnline, openKbfAudits, withChannelReports, type SignedKbfAudit } from '../../../verifier/channel/reports.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
-import { modelAuditLedgerPath, readModelAuditLedger, writeModelAuditEvidence, writeModelAuditLedger } from '../../../verifier/model-audit.js'
+import { modelAuditLedgerPath, readModelAuditLedger, resultTimeKey, writeModelAuditEvidence, writeModelAuditLedger } from '../../../verifier/model-audit.js'
 import { configuredVerifierModels } from '../../../verifier/model-config.js'
-import { readModuleReports } from '../../../verifier/module-reports.js'
+import { readModuleReports, type ModuleReports } from '../../../verifier/module-reports.js'
+import type { PreparedVerificationPublication } from '../../../verifier/ipfs-publication.js'
 import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { revertReason } from '../../../verifier/publish/outcome.js'
 import { v2ReportSource, v2Roster, type V2ReportSource } from '../../../verifier/run-chain.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { dropHeld, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
-import { heldModels, pendingTransactionReason, prepareV2Audits, prepareV2Submission, refuseShortenedRuns, splitForChannel, type PreparedItem } from './submit-v2.js'
+import { pendingTransactionReason, prepareV2Audits, prepareV2Submission, refuseShortenedRuns, splitForChannel, type PreparedItem } from './submit-v2.js'
 import { packageAudit, publishedQuestions, upload } from './submit-workflow.js'
 
 /** KBF's part of `verifier exchange`: model audits with a DIFF, or with an answer to another auditor's. */
@@ -67,15 +68,32 @@ async function settle(context: ExchangeContext): Promise<void> {
 }
 
 async function hold(context: ExchangeContext): Promise<void> {
+  await takeTurns(context)
   // Answers first: the rest of their model is then prepared without them.
   const { runId, items } = await itemsToShare(context)
   const answers = items.flatMap((item) => undecidedAnswers(item))
   if (answers.length === 0) return holdItems(context, runId, items)
   const answeredAt = await context.now()
   context.own.answers.push(...answers.map((answer) => ({ ...answer, answeredAt })))
-  await context.save()
+  await context.share()
   const again = await itemsToShare(context)
   await holdItems(context, again.runId, again.items)
+}
+
+/** Tells the others which confirmations this auditor is asked for, so that it keeps them (`TakenTurn`). */
+async function takeTurns(context: ExchangeContext): Promise<void> {
+  const { own } = context
+  const { pending } = await reportsOf(context, await context.view())
+  const now = await context.now()
+  const confirming = [
+    ...own.confirming.filter(({ kind }) => kind !== 'kbf'),
+    ...pending.filter(({ mine }) => mine).map(({ modelHash, agentId, serviceHash, turnSince }) => (
+      { kind: 'kbf' as const, modelHash: normalized(modelHash), agentId: String(agentId), serviceHash: normalized(serviceHash), since: turnSince ?? now }
+    )),
+  ]
+  if (JSON.stringify(confirming) === JSON.stringify(own.confirming)) return
+  own.confirming = confirming
+  await context.share()
 }
 
 /** This auditor's finished audits that go to the others first, of the models no run is working on. */
@@ -89,10 +107,13 @@ async function itemsToShare(context: ExchangeContext): Promise<{ runId: string; 
   refuseShortenedRuns(submission.manifest, context)
   const channel = await context.view()
   const prepared = await prepareV2Audits(
-    { ...context, address, dryRun: false, channel }, { window, submission }, new Set([...heldModels(channel), ...working]),
+    { ...context, address, dryRun: false, channel }, { window, submission }, working,
   )
   const { shared } = await splitForChannel(prepared.items, channel, window.endsAt, suite)
-  return { runId: submission.manifest.runId, items: shared }
+  // A newer result on a seller of a signed audit waits until that audit is sent, so the older one never follows it.
+  const signed = new Set(heldAudits(context).flatMap(({ audit }) => audit.serviceResults.map((row) => `${audit.modelHash}:${resultTimeKey(BigInt(row.agentId), row.serviceHash)}`)))
+  const isSigned = ({ audit, results }: PreparedItem) => results.some((row) => signed.has(`${normalized(audit.modelHash)}:${resultTimeKey(row.agentId, row.serviceHash)}`))
+  return { runId: submission.manifest.runId, items: shared.filter((item) => !isSigned(item)) }
 }
 
 /** The results that decide nothing about a DIFF only the channel has: they stay there, and the next auditor is asked. */
@@ -114,6 +135,7 @@ async function holdItems(context: ExchangeContext, runId: string, items: readonl
     try {
       await holdItem(context, runId, item)
       console.log(chalk.cyan(`${item.audit.key}: signed; the other auditors get it before it is submitted`))
+      await context.share()
     } catch (error) {
       failures.push(`${item.audit.key}: ${asError(error).message}`)
     }
@@ -127,6 +149,11 @@ async function holdItems(context: ExchangeContext, runId: string, items: readonl
  */
 async function holdItem(context: ExchangeContext, runId: string, { audit, results }: PreparedItem): Promise<void> {
   const { suite, signer, target, evidenceDir, ownDirectory } = context
+  const earlier = context.unshared.find((held) => held.audit.evidenceHash === normalized(audit.evidenceHash))
+  if (earlier) {
+    context.own.audits.push(earlier)
+    return context.save()
+  }
   await writeModelAuditEvidence(audit)
   const packed = target ? packEvidence(await packageAudit(evidenceDir, runId, audit)) : null
   const packagePath = packed ? join(ownDirectory, `${normalized(audit.evidenceHash)}.json.gz`) : null
@@ -194,6 +221,15 @@ async function send(context: ExchangeContext): Promise<void> {
   if (failures.length > 0) throw new Error(failures.join('; '))
 }
 
+/** Every KBF report of the epoch, the channel's (`view`) included. */
+async function reportsOf(context: ExchangeContext, view: ChannelView): Promise<ModuleReports> {
+  const { window } = context
+  return readModuleReports(withChannelReports(chainReports(context), view.reports, window), {
+    epoch: window.epoch, epochStartedAt: window.startedAt, now: await context.now(), auditor: context.auditor,
+    auditedModels: configuredVerifierModels(context.config.verifier), timing: context.testTiming,
+  })
+}
+
 /** The bundles this auditor may send now. Audits of an auditor that lost its role are never sent. */
 async function readyBundles(context: ExchangeContext, view: ChannelView): Promise<AuditBundle[]> {
   const { suite, window, auditor } = context
@@ -201,10 +237,7 @@ async function readyBundles(context: ExchangeContext, view: ChannelView): Promis
   if (await suite.registry.currentEpoch() !== window.epoch) throw new Error('the epoch is over')
   const chain = chainReports(context)
   const now = await context.now()
-  const { reports } = await readModuleReports(withChannelReports(chain, view.reports, window), {
-    epoch: window.epoch, epochStartedAt: window.startedAt, now, auditor,
-    auditedModels: configuredVerifierModels(context.config.verifier), timing: context.testTiming,
-  })
+  const { reports } = await reportsOf(context, view)
   const online = (await v2Roster(suite, window.epoch)).filter((entry) => isOnline(view.reports.lastPostAt.get(entry), now))
   const audits: SignedKbfAudit[] = []
   for (const audit of await openKbfAudits(chain, view.reports.audits, await epochStartBlock(context, chain))) {
@@ -216,29 +249,49 @@ async function readyBundles(context: ExchangeContext, view: ChannelView): Promis
 /** Has the shape of a link: an audit is simulated before its evidence becomes public. */
 const PLACEHOLDER_URI = `ipfs://b${'a'.repeat(58)}`
 
+/** Sends the audits of a bundle in one transaction. Once the first one is overdue, those that can't be sent hold up no other. */
 async function sendBundle(context: ExchangeContext, bundle: AuditBundle): Promise<void> {
   const { suite, auditor } = context
-  const refused: string[] = []
+  const failed = new Map<string, string>()
+  const fail = (audit: SignedKbfAudit, reason: string) => failed.set(audit.evidenceHash, `${audit.modelHash} of ${audit.auditor}: ${reason}`)
+  const reasons = () => [...failed.values()].join('; ')
+  const isBlocked = async () => failed.size === bundle.audits.length
+    || (failed.size > 0 && await context.now() < overdueAt(bundle.audits[0]!, context.window.endsAt))
   for (const audit of bundle.audits) {
     const reason = await refusal(context, audit)
-    if (!reason) continue
-    refused.push(`${audit.modelHash} of ${audit.auditor}: ${reason}`)
-    // Signed audits never change: this auditor's own is prepared again from its results.
-    if (audit.auditor === auditor) await dropHeld(context, (held) => held.audit.evidenceHash === audit.evidenceHash)
+    if (reason) fail(audit, reason)
   }
-  if (refused.length > 0) throw new Error(`not sent: ${refused.join('; ')}`)
+  // Signed audits never change: this auditor's own are prepared again from their results.
+  const refused = bundle.audits.filter((audit) => audit.auditor === auditor && failed.has(audit.evidenceHash)).map(({ evidenceHash }) => evidenceHash)
+  await dropHeld(context, ({ audit }) => refused.includes(audit.evidenceHash))
+  if (refused.length > 0 || await isBlocked()) throw new Error(`not sent: ${reasons()}`)
+  // All evidence is at hand before any of it is published.
+  const evidence = new Map<string, PreparedVerificationPublication | null>()
+  for (const audit of bundle.audits) {
+    if (failed.has(audit.evidenceHash)) continue
+    try {
+      evidence.set(audit.evidenceHash, await evidenceOf(context, audit))
+    } catch (error) {
+      fail(audit, asError(error).message)
+    }
+  }
+  if (await isBlocked()) throw new Error(`not sent: ${reasons()}`)
+  if (failed.size > 0) console.warn(chalk.yellow(`Sending the overdue audits without ${reasons()}`))
 
   const links = new Map<string, string>()
-  for (const audit of bundle.audits) links.set(audit.evidenceHash, await publishEvidence(context, audit))
+  for (const [hash, packaged] of evidence) {
+    links.set(hash, packaged ? (await upload(packaged, context.target!)).uri : '')
+    await context.share()
+  }
   // Whether the same audits are still the ones to send is read last, after the uploads.
-  await context.read()
   const hashes = ({ audits }: AuditBundle) => audits.map((audit) => audit.evidenceHash).join()
   const current = await readyBundles(context, await context.view())
   if (!current.some((entry) => hashes(entry) === hashes(bundle))) throw new Error('the audits to send changed meanwhile')
-  for (const batch of signedAuditBatches(bundle.audits.map((audit): SignedModelAuditSubmission => ({ ...audit, evidenceUri: links.get(audit.evidenceHash)! })))) {
+  const sent = bundle.audits.filter(({ evidenceHash }) => links.has(evidenceHash))
+  for (const batch of signedAuditBatches(sent.map((audit): SignedModelAuditSubmission => ({ ...audit, evidenceUri: links.get(audit.evidenceHash)! })))) {
     await suite.kbf.simulateSubmitSigned(auditor, batch)
-    const sent = await suite.kbf.submitSignedModelAudits(context.signer, batch)
-    console.log(chalk.green(`Submitted ${batch.length} signed audit(s) of ${new Set(batch.map((audit) => audit.auditor)).size} auditor(s) (${sent.hash})`))
+    const { hash } = await suite.kbf.submitSignedModelAudits(context.signer, batch)
+    console.log(chalk.green(`Submitted ${batch.length} signed audit(s) of ${new Set(batch.map((audit) => audit.auditor)).size} auditor(s) (${hash})`))
   }
 }
 
@@ -261,15 +314,15 @@ async function refusal(context: ExchangeContext, audit: SignedKbfAudit): Promise
   }
 }
 
-/** Publishes the evidence of an audit about to be sent, from this machine or its auditor's encrypted file, and returns its link. */
-async function publishEvidence(context: ExchangeContext, audit: SignedKbfAudit): Promise<string> {
+/** The evidence of an audit about to be sent, from this machine or its auditor's encrypted file; null when it is not published. */
+async function evidenceOf(context: ExchangeContext, audit: SignedKbfAudit): Promise<PreparedVerificationPublication | null> {
   const held = heldAudits(context).find((entry) => entry.audit.evidenceHash === audit.evidenceHash)
   if (!context.target || (held ? !held.packagePath : !audit.evidence)) {
     if (audit.serviceResults.some((row) => row.verdict === VERIFIER_VERDICT.DIFF)) throw new Error('a DIFF goes out only with its evidence published')
-    return ''
+    return null
   }
   const packed = held ? await readFile(held.packagePath!) : decryptEvidence(Buffer.from(await fetchIpfsBytes(audit.evidence!.uri.slice('ipfs://'.length), {
     timeoutMs: 5 * 60_000, ...(context.testGatewayUrl ? { ipfsGateway: context.testGatewayUrl } : {}),
   })), audit.evidence!)
-  return (await upload(unpackEvidence(packed, audit.evidenceHash), context.target)).uri
+  return unpackEvidence(packed, audit.evidenceHash)
 }

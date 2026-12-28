@@ -51,7 +51,7 @@ function chain(sent: ReadonlyArray<{ audit: SignedKbfAudit; at: number }> = []):
 const channel = (overrides: Partial<ChannelReports> = {}): ChannelReports => {
   const audits = overrides.audits ?? []
   return {
-    audits, answers: [], sharedAt: Object.fromEntries(audits.map((entry) => [entry.evidenceHash, entry.finishedAt])),
+    audits, answers: [], turns: [], sharedAt: Object.fromEntries(audits.map((entry) => [entry.evidenceHash, entry.finishedAt])),
     lastPostAt: new Map([[A, NOW], [B, NOW], [C, NOW]]), ...overrides,
   }
 }
@@ -111,6 +111,21 @@ test('the confirmer is an auditor in reach: an undecided or silent one is passed
   // On-chain everybody can see the DIFF, so one without the channel is asked as before.
   const onChain = chain([{ audit: shared, at: shared.finishedAt }])
   assert.equal(await confirmer(withChannel(onChain, channel({ lastPostAt: unknown }))), first)
+})
+
+test('a confirmer that took a report on keeps it when the one it stands in for comes back, for its whole window', async () => {
+  const shared = audit(A, NOW - 7_200)
+  const row = { modelHash: modelHash(MODEL), agentId: '1', serviceHash: serviceHash(MODEL) }
+  const turn = (auditor: string, since: number) => ({ kind: 'kbf' as const, ...row, auditor, since })
+  const asked = async (overrides: Partial<ChannelReports>, now = NOW) => confirmer(withChannel(chain(), channel({ audits: [shared], ...overrides })), now)
+  const first = (await asked({}))!
+  const other = first === B ? C : B
+  const turns = [turn(first, NOW - 7_000), turn(other, NOW - 3_000)]
+  assert.equal(await asked({ turns }), other, 'the last one to take it on')
+  assert.equal(await asked({ turns, lastPostAt: new Map([[A, NOW], [first, NOW], [other, NOW - 3_600]]) }), first, 'unless it went offline')
+  assert.equal(await asked({ turns, answers: [answer(other, NOW)] }), first, 'or stayed undecided')
+  assert.equal(await asked({ turns: [turn(other, NOW - 12 * 3_600)] }), first, 'or its time is up')
+  assert.equal(await asked({ turns: [{ ...turn(other, NOW), agentId: '2' }] }), first, 'another seller\'s turn')
 })
 
 test('both opinions of a channel DIFF end the asking, whichever way the second one goes', async () => {

@@ -9,7 +9,7 @@ import { loadEpochState } from '../../../verifier/epoch-plan.js'
 import { closeFinishedWindowsRecovering } from '../../../verifier/first-look-recovery.js'
 import {
   modelAuditEvidencePath, modelAuditLedgerPath, prepareModelAudits, readModelAuditLedger, resultTimeKey, writeModelAuditEvidence, writeModelAuditLedger,
-  type AuditPublicationV1, type ModelAuditLedgerV1, type PreparedModelAudit, type PreparedRowDecisionV1,
+  type AuditPublicationV1, type ModelAuditLedgerEntryV1, type ModelAuditLedgerV1, type PreparedModelAudit, type PreparedRowDecisionV1,
 } from '../../../verifier/model-audit.js'
 import { confirmationHoldReason, confirmationTurnKey, confirmationsHoldingSubmit } from '../../../verifier/confirmation-hold.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
@@ -27,7 +27,8 @@ import { projectModel } from '../../../verifier/publish/projection.js'
 import type { DroppedRow, ModuleGuards } from '../../../verifier/publish/v2-common.js'
 import { v2ReportSource, type V2ReportSource } from '../../../verifier/run-chain.js'
 import { isLocalUrl } from '../../../verifier/test-publication.js'
-import { needsChannel } from '../../../verifier/channel/bundle.js'
+import { needsChannel, overdueAt } from '../../../verifier/channel/bundle.js'
+import type { HeldAudit } from '../../../verifier/channel/own-state.js'
 import { withChannelReports } from '../../../verifier/channel/reports.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
 import { asError, normalized } from '../../../verifier/utils.js'
@@ -207,7 +208,8 @@ export function decisionsAfterGuards(
  * An unfinished attempt keeps its key, and `earlierAttemptToCheck` looks for it on the chain first.
  */
 export function withLedgerKey(
-  audit: PreparedModelAudit, ledger: Pick<ModelAuditLedgerV1, 'models'>, evidenceDir: string, runId: string,
+  audit: PreparedModelAudit, ledger: { models: Readonly<Record<string, Pick<ModelAuditLedgerEntryV1, 'status' | 'evidenceHash'>>> },
+  evidenceDir: string, runId: string,
 ): PreparedModelAudit {
   let key = audit.key
   for (let attempt = 2; ; attempt += 1) {
@@ -227,11 +229,9 @@ export interface PreparedItem {
 
 /** What `prepareV2Audits` found: the audits that can go out, and what they were decided on. */
 export interface V2Preparation {
-  manifest: VerifierRunManifestV1
-  /** The contract's reports alone, and with the auditor channel's. */
+  /** The contract's reports alone. */
   chain: V2ReportSource
-  source: V2ReportSource
-  /** The reports of `source` the preparation used, and how to read them again. */
+  /** The reports the preparation used, the auditor channel's included, and how to read them again. */
   reports: ModuleReports
   readReports: (from?: V2ReportSource) => Promise<ModuleReports>
   guardsOver: (reports: ModuleReports) => Promise<ModuleGuards>
@@ -339,6 +339,10 @@ export async function prepareV2Audits(
   const contract = getAddress(suite.addresses.kbfAuditsV2)
   const ledgerPath = modelAuditLedgerPath(evidenceDir, manifest.runId, chainId, contract)
   const ledger = await readModelAuditLedger(ledgerPath, { runId: manifest.runId, epoch: manifest.epoch, auditor: address, chainId, contract })
+  // An audit that waits in the auditor channel keeps its key like a submitted one.
+  const taken = { models: { ...ledger.models, ...Object.fromEntries((input.channel?.own.audits ?? []).map(({ key, audit }) => (
+    [key, { status: 'submitted' as const, evidenceHash: audit.evidenceHash }]
+  ))) } }
   const items: PreparedItem[] = []
   const outcomes: ModelOutcome[] = []
   const refused: string[] = []
@@ -357,7 +361,7 @@ export async function prepareV2Audits(
     })
     if (kbf.audit) {
       items.push({
-        audit: withLedgerKey(kbf.audit, ledger, evidenceDir, manifest.runId),
+        audit: withLedgerKey(kbf.audit, taken, evidenceDir, manifest.runId),
         original: audit,
         results: kbf.results,
       })
@@ -365,7 +369,7 @@ export async function prepareV2Audits(
   }
 
   unsent.push(...refused)
-  return { manifest, chain, source, reports, readReports, guardsOver, prepared, decisions, outcomes, items, refused, dropped, unsent, ledger, ledgerPath }
+  return { chain, reports, readReports, guardsOver, prepared, decisions, outcomes, items, refused, dropped, unsent, ledger, ledgerPath }
 }
 
 export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
@@ -392,7 +396,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     throw new Error(`${address} does not hold the KBF auditor role in epoch ${epoch}`)
   }
 
-  const held = heldModels(input.channel)
+  const held = heldModels(input.channel, await chainNow(suite.provider), epochEndsAt)
   const prepared = await prepareV2Audits(input, { window, submission }, held)
   const { chain, reports, readReports, guardsOver, decisions, outcomes, refused, unsent, ledger, ledgerPath } = prepared
   result.dropped = prepared.dropped
@@ -499,9 +503,14 @@ function printPrepared(items: ReadonlyArray<{ audit: PreparedModelAudit; results
   }
 }
 
-/** The models (lower case) whose signed audits the auditor channel holds: nothing newer of them goes out before those. */
-export function heldModels(channel: ChannelView | null | undefined): Set<string> {
-  return new Set(channel?.usable ? channel.own.audits.map(({ model }) => model.toLowerCase()) : [])
+/**
+ * The models (lower case) whose signed audits wait in the auditor channel: nothing newer of them goes out before those. While
+ * the channel does not work, only `submit` can send them: at once what no other auditor got, the rest once it is overdue.
+ */
+export function heldModels(channel: ChannelView | null | undefined, now: number, epochEndsAt: number): Set<string> {
+  const waits = ({ audit }: HeldAudit) => channel!.usable
+    || (channel!.reports.sharedAt[audit.evidenceHash] !== undefined && now < overdueAt(audit, epochEndsAt))
+  return new Set(channel?.own.audits.filter((held) => held.audit.kind === 'kbf' && waits(held)).map(({ model }) => model.toLowerCase()))
 }
 
 /** `items` without the models that go through the auditor channel (`needsChannel`), and those; a model is never split. */

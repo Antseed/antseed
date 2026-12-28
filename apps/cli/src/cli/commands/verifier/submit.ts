@@ -14,7 +14,7 @@ import { prepareV2Submission, submitV2 } from './submit-v2.js'
 import { resolveAuditorSigner } from './auditor-identity.js'
 import { getGlobalOptions } from '../types.js'
 import {
-  acquireSubmitLock,
+  waitForSubmitLock,
   type PublicationTarget,
 } from './submit-workflow.js'
 
@@ -75,13 +75,13 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const testTiming = verifierTestTiming(config, rpcOverride)
       const evidenceDir = config.verifier?.evidenceDir ?? join(globalOptions.dataDir, 'verifier', 'evidence')
       const banksDir = config.verifier?.banksDir ?? join(globalOptions.dataDir, 'verifier', 'banks')
-      // One submit per data dir at a time: the ledger is read once and rewritten after every model, so a
+      // One submit or exchange per data dir at a time: the ledger is read once and rewritten after every model, so a
       // submit by hand next to `verifier watch`'s would lose updates and could send a model twice.
       if (!options.dryRun) {
-        const lock = await acquireSubmitLock(evidenceDir)
+        const lock = await waitForSubmitLock(evidenceDir)
         if (!lock) {
           console.warn(chalk.yellow(
-            'Another `verifier submit` is running on this data dir, so this one sends nothing. '
+            'Another `verifier submit` or `exchange` is still running on this data dir, so this one sends nothing. '
             + 'The next `antseed verifier submit` or watch tick tries again.',
           ))
           process.exitCode = 1

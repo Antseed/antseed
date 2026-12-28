@@ -233,6 +233,7 @@ export interface ModelAuditEvidenceV1 {
   /** Every close-call rule a result in this evidence was decided by. */
   extensionRules?: KbfExtensionRule[]
   results: ModelAuditSellerResultV1[]
+  /** Not the confirmations left out: the DIFF they answer may not be on-chain yet. */
   excluded: ExcludedSellerAuditV1[]
   /**
    * A dry run's shortened waits (`verifier.testTiming`) from its run manifest, so a reader tells its timing from the
@@ -480,15 +481,14 @@ export async function prepareModelAudits(input: {
     // A confirmation held to be audited again (`heldForConfirmationRecheck`) is a hold for its report, not a failure.
     for (const entry of summary.failures) decide(model, entry, entry.confirmationHeld ? 'held' : 'excluded', entry.confirmationHeld ? 'confirmation-reaudit' : 'failed')
     for (const entry of summary.skipped) decide(model, entry, 'excluded', 'skipped')
-    for (const entry of [...summary.failures, ...summary.skipped]) {
-      excluded.push({
-        peerId: entry.peerId,
-        agentId: entry.agentId,
-        service: entry.service,
-        auditId: 'auditId' in entry ? entry.auditId : null,
-        reason: entry.reason,
-      })
+    const leaveOut = (entry: { peerId: string; agentId: string | null; service: string; confirming?: readonly string[] }, auditId: string | null, reason: string, confirmation = false): void => {
+      const row = { peerId: entry.peerId, agentId: entry.agentId, service: entry.service, auditId, reason }
+      allExcluded.push({ ...row, model })
+      // The evidence is public, and that another auditor flagged this seller may be known to the auditors alone.
+      if (!confirmation && !entry.confirming?.length) excluded.push(row)
     }
+    for (const entry of summary.failures) leaveOut(entry, null, entry.reason, entry.confirmationHeld)
+    for (const entry of summary.skipped) leaveOut(entry, entry.auditId, entry.reason)
 
     const accepted: Array<{
       agentId: bigint
@@ -505,7 +505,7 @@ export async function prepareModelAudits(input: {
     let referenceModel: string | null = null
     for (let result of summary.results) {
       const exclude = (reason: string, code: string): void => {
-        excluded.push({ peerId: result.peerId, agentId: result.agentId, service: result.service, auditId: result.auditId, reason })
+        leaveOut(result, result.auditId, reason, result.confirmsDiff)
         decide(model, result, 'excluded', code)
       }
       const agentId = parseAgentId(result.agentId)
@@ -656,7 +656,6 @@ export async function prepareModelAudits(input: {
       accepted.push({ agentId, result, evidence, extensionEvidence, extension2Evidence, ...(alternate ? { alternate: true as const } : {}) })
     }
 
-    allExcluded.push(...excluded.map((entry) => ({ ...entry, model })))
     if (accepted.length === 0 || referenceModel === null) continue
     const candidatesOf = (): SubmissionCandidate[] => accepted.map((entry) => ({
       agentId: entry.agentId,

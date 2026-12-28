@@ -8,12 +8,13 @@ import pkg from '../../../../package.json' with { type: 'json' }
 import { loadConfig } from '../../../config/loader.js'
 import type { AntseedConfig } from '../../../config/types.js'
 import { readVerifierRunManifest, readVerifierStatus, secondsSinceProgress } from '../../../verifier/audit-artifacts.js'
-import { isPidFileLocked, type FileLock } from '../../../verifier/atomic-files.js'
+import { isPidFileLocked } from '../../../verifier/atomic-files.js'
+import { listAuditWindows } from '../../../verifier/audit-window.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
-import { postState, readPosts, type AuditorChannel } from '../../../verifier/channel/channel.js'
+import { postState, type AuditorChannel } from '../../../verifier/channel/channel.js'
 import type { AuditorState } from '../../../verifier/channel/messages.js'
 import { ChannelNetwork } from '../../../verifier/channel/network.js'
-import { loadOwnState, ownStateDirectory, saveOwnState, type OwnState } from '../../../verifier/channel/own-state.js'
+import { loadOwnState, ownStateDirectory, saveOwnState, type HeldAudit, type OwnState } from '../../../verifier/channel/own-state.js'
 import { channelEnabled, channelNetworkOptions } from '../../../verifier/channel/settings.js'
 import { channelStorePath, loadChannelStore } from '../../../verifier/channel/store.js'
 import { channelView } from '../../../verifier/channel/view.js'
@@ -23,10 +24,10 @@ import { asError } from '../../../verifier/utils.js'
 import { requireCryptoConfig, requireVerificationSuite } from '../../payment-utils.js'
 import { getGlobalOptions, type GlobalOptions } from '../types.js'
 import { resolveAuditorSigner, type AuditorSigner } from './auditor-identity.js'
-import { dropHeld, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
+import { type ExchangeContext, type ExchangeModule } from './exchange-context.js'
 import { kbfExchange } from './exchange-kbf.js'
 import { verifierTestTiming } from './run.js'
-import { acquireSubmitLock } from './submit-workflow.js'
+import { waitForSubmitLock } from './submit-workflow.js'
 
 /**
  * `verifier exchange`: one round with the other auditors over the auditor channel. It reads their posts, signs and holds
@@ -99,10 +100,6 @@ export class Exchanger {
     const testPublication = config.verifier?.testPublication
       ? testPublicationFor(config.verifier.testPublication, requireCryptoConfig(config, overrides).rpcUrl)
       : null
-    const jwt = process.env['PINATA_JWT']?.trim()
-    if (options.publishIpfs !== false && !testPublication && !jwt) {
-      throw new Error('PINATA_JWT is required to publish audit evidence to IPFS; set it, or pass --no-publish-ipfs')
-    }
     const network = await this.open(config)
     // `submit` and `exchange` prepare and send the same audits: one at a time.
     const lock = await waitForSubmitLock(evidenceDir, signal)
@@ -116,7 +113,7 @@ export class Exchanger {
         banksDir: config.verifier?.banksDir ?? join(dataDir, 'verifier', 'banks'),
         suite: requireVerificationSuite(config, overrides),
         target: options.publishIpfs === false ? null
-          : testPublication ? { kind: 'local-test', directory: testPublication.directory } : { kind: 'pinata', jwt: jwt! },
+          : testPublication ? { kind: 'local-test', directory: testPublication.directory } : { kind: 'pinata', jwt: process.env['PINATA_JWT']?.trim() ?? '' },
         ...(testPublication ? { testGatewayUrl: testPublication.gatewayUrl } : {}),
         ...(options.rpcUrl ? { rpcUrl: options.rpcUrl } : {}),
         ...(signal ? { signal } : {}),
@@ -145,16 +142,6 @@ export class Exchanger {
     if (warnings && warnings !== this.warned) console.warn(chalk.yellow(`Auditor channel: ${warnings}`))
     this.warned = warnings
     return network
-  }
-}
-
-const LOCK_WAIT_MS = 10 * 60_000
-
-async function waitForSubmitLock(evidenceDir: string, signal?: AbortSignal): Promise<FileLock | null> {
-  for (const until = Date.now() + LOCK_WAIT_MS; ;) {
-    const lock = await acquireSubmitLock(evidenceDir)
-    if (lock || signal?.aborted || Date.now() >= until) return lock
-    await new Promise((resolve) => setTimeout(resolve, 2_000))
   }
 }
 
@@ -195,24 +182,22 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
     for (const held of own.audits) if (back.has(held.audit.evidenceHash)) held.shared = true
     await save()
   }
-  const read = async () => {
-    await readPosts(channel, await now())
-    await noteShared()
-  }
-  const context: ExchangeContext = {
-    ...input, window: { epoch, startedAt, endsAt }, now, own, ownDirectory, save, read,
-    view: async () => channelView(own, await stored(), await now()),
-    workingModels: () => workingModels(evidenceDir),
-  }
+  let unshared: HeldAudit[] = []
   /** Swaps posts with everyone in reach, this auditor's newest among them. That another auditor then has the post is what shows that the channel works. */
   const share = async () => {
     const at = await now()
     for (const held of own.audits) if (!held.shared) held.audit.finishedAt = at
     await save()
-    const posted = await postState(channel, await currentState(context, at), at)
+    const posted = await postState(channel, await currentState(own, evidenceDir, at), at)
     if (posted.dropped > 0) console.warn(chalk.yellow(`${posted.dropped} entries did not fit into this post; the next one carries them.`))
     if (posted.unreached.length > 0) console.log(chalk.dim(`${posted.unreached.length} auditor(s) cannot read this auditor's posts yet: they were never in reach.`))
     await noteShared()
+  }
+  const context: ExchangeContext = {
+    ...input, window: { epoch, startedAt, endsAt }, now, own, ownDirectory, save, share,
+    get unshared() { return unshared },
+    view: async () => channelView(own, await stored(), await now()),
+    workingModels: () => workingModels(evidenceDir),
   }
 
   let failed = false
@@ -227,25 +212,23 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   }
   await noteShared()
   for (const module of MODULES) await attempt('check which of the held audits are on-chain', () => module.settle(context))
+  // What no other auditor got is decided again on what the channel says now: another one may have answered in the meantime.
+  unshared = own.audits.filter((held) => !held.shared)
+  own.audits = own.audits.filter((held) => held.shared)
   await attempt('post', share)
   if (input.signal?.aborted) return failed
   if ((await context.view()).usable) {
-    const before = heldCount(own)
-    for (const module of MODULES) await attempt('prepare finished audits', () => module.hold(context))
-    if (heldCount(own) !== before) await attempt('post', share)
+    for (const module of MODULES) await attempt('share finished audits', () => module.hold(context))
     for (const module of MODULES) await attempt('send the audits that are ready', () => module.send(context))
   } else {
-    console.log(chalk.dim('Auditor channel: no other auditor heard from this one in the last hour, so `verifier submit` sends every audit as it is.'))
-    // Nobody was told about these: `submit` prepares and sends them itself.
-    await dropHeld(context, (held) => !held.shared)
+    console.log(chalk.dim('Auditor channel: no other auditor heard from this one in the last hour, so `verifier submit` sends every audit that was not shared yet as it is.'))
+  }
+  for (const { packagePath } of unshared) {
+    if (packagePath && !own.audits.some((held) => held.packagePath === packagePath)) await rm(packagePath, { force: true })
   }
   const { progress } = await context.view()
   console.log(chalk.dim(`Auditor channel: ${progress.size} of ${channel.auditors.length} auditor(s) posted this epoch; ${own.audits.length} of this auditor's audits wait there.`))
   return failed
-}
-
-function heldCount(own: OwnState): number {
-  return own.audits.length + own.answers.length
 }
 
 async function openOwnState(directory: string, auditor: string, epoch: number, now: number): Promise<OwnState> {
@@ -253,27 +236,29 @@ async function openOwnState(directory: string, auditor: string, epoch: number, n
   if (own?.auditor === auditor) return own
   // Another epoch's or auditor's: nothing of it can still be sent from here.
   await rm(directory, { recursive: true, force: true })
-  return { version: 1, auditor, epoch, startedAt: now, audits: [], answers: [] }
+  return { version: 1, auditor, epoch, startedAt: now, audits: [], confirming: [], answers: [] }
 }
 
-async function currentState(context: ExchangeContext, now: number): Promise<AuditorState> {
-  const idle = await secondsSinceProgress(context.evidenceDir)
+async function currentState(own: OwnState, evidenceDir: string, now: number): Promise<AuditorState> {
+  const idle = await secondsSinceProgress(evidenceDir)
+  // Between two runs a model with sellers left still has its audit window open.
+  const unfinished = (await listAuditWindows(evidenceDir, String(own.epoch))).filter(({ state }) => state === 'open').map(({ model }) => model.toLowerCase())
   return {
-    progressAt: Math.max(context.own.startedAt, idle === null ? 0 : now - idle),
-    working: [...await context.workingModels() ?? []].map(modelHash),
-    audits: context.own.audits.map(({ audit }) => audit),
-    // A DIFF in `audits` asks for its confirmation by itself.
-    requests: [],
-    answers: context.own.answers,
+    progressAt: Math.max(own.startedAt, idle === null ? 0 : now - idle),
+    working: [...new Set([...unfinished, ...await workingModels(evidenceDir, { confirmations: false }) ?? []])].map(modelHash),
+    audits: own.audits.map(({ audit }) => audit),
+    confirming: own.confirming,
+    answers: own.answers,
   }
 }
 
-async function workingModels(evidenceDir: string): Promise<Set<string> | null> {
+/** `ExchangeContext.workingModels`; without `confirmations`, those the run audits as a whole. */
+async function workingModels(evidenceDir: string, { confirmations = true } = {}): Promise<Set<string> | null> {
   if (!await isPidFileLocked(join(evidenceDir, '.run.lock'))) return new Set()
   const status = await readVerifierStatus(evidenceDir).catch(() => null)
   // A run that is still planning has not named its models yet.
   if (status?.state !== 'running' || !status.models) return null
   const manifest = await readVerifierRunManifest(evidenceDir, status.runId).catch(() => null)
-  const finished = new Set(manifest?.models.map(({ model }) => model.toLowerCase()))
+  const finished = new Set([...manifest?.models.map(({ model }) => model) ?? [], ...confirmations ? [] : status.confirmationOnly ?? []].map((model) => model.toLowerCase()))
   return new Set(status.models.map((model) => model.toLowerCase()).filter((model) => !finished.has(model)))
 }

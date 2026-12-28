@@ -365,12 +365,19 @@ export async function loadRunHandovers(input: {
       epochStartedAt: input.epochWindow.startedAt,
       epochEndsAt: input.epochWindow.endsAt,
       now: input.now,
-      ...(channel ? { progress: channel.progress } : {}),
+      ...(channel ? { progress: channel.progress, lastPostAt: channel.reports.lastPostAt } : {}),
     })
   } catch (error) {
     console.warn(chalk.yellow(`Could not read this epoch's model audits for the auditor handover: ${asError(error).message}`))
     return []
   }
+}
+
+/** Those of this auditor's `models` that a stand-in took over and is auditing now (`ChannelView.workedOn`). */
+async function takenOverModels(input: Parameters<typeof sharedReportReader>[0], models: readonly string[]): Promise<string[]> {
+  if (input.epochWindow.source !== 'onchain') return []
+  const { channel } = await sharedReportReader(input)
+  return models.filter((model) => channel?.workedOn.has(normalized(modelHash(model))))
 }
 
 const runSuites = new WeakMap<AntseedConfig, VerificationV2Suite | null>()
@@ -883,6 +890,7 @@ export async function runVerifierRound(
       const clock = chainClock(config)
       let assignedModels: string[] | null = null
       let approvedAuditors: string[] | undefined
+      let takenOver: string[] = []
       // Whether the owner has removed this auditor since the epoch started (auditor-approval.ts). Only
       // asked in assigned mode: `verifier run <model>` and `--all` are how an unapproved auditor tries an audit.
       let auditorRemoved: () => Promise<boolean> = async () => false
@@ -934,8 +942,10 @@ export async function runVerifierRound(
           config, auditor: auditor.address, epochWindow, approvedAuditors, now: await clock(), dataDir: globalOptions.dataDir,
         })
         for (const entry of handovers) console.log(chalk.cyan(`Stand-in: ${describeHandover(entry)}`))
+        takenOver = await takenOverModels({ config, auditor: auditor.address, epochWindow, dataDir: globalOptions.dataDir }, assignment.models)
+        for (const model of takenOver) console.log(chalk.cyan(`Leaving ${model} out: another auditor took it over and is auditing it`))
         const own = new Set(assignment.models.map((model) => model.toLowerCase()))
-        assignedModels = [...assignment.models, ...handovers.map((entry) => entry.model).filter((model) => !own.has(model.toLowerCase()))]
+        assignedModels = [...assignment.models.filter((model) => !takenOver.includes(model)), ...handovers.map((entry) => entry.model).filter((model) => !own.has(model.toLowerCase()))]
       }
       const selectedPeerId = options.peer ? normalizeVerifierPeerId(options.peer) : null
       const banksDir = config.verifier?.banksDir ?? join(globalOptions.dataDir, 'verifier', 'banks')
@@ -948,7 +958,7 @@ export async function runVerifierRound(
         // A stand-in keeps a model while its audit window is open, also after the 75 % stage names the
         // next stand-in: its sellers' retries finish and the window is submitted instead of stranded.
         for (const window of await listAuditWindows(evidenceDir, epochWindow.epoch)) {
-          if (window.state !== 'open' || requestedModels.some((model) => model.toLowerCase() === window.model.toLowerCase())) continue
+          if (window.state !== 'open' || [...requestedModels, ...takenOver].some((model) => model.toLowerCase() === window.model.toLowerCase())) continue
           requestedModels.push(window.model)
           console.log(chalk.cyan(`Keeping ${window.model}: its audit window from an earlier hand-over is still open`))
         }
@@ -1393,6 +1403,7 @@ export async function runVerifierRound(
           domain: 'antseed-verifier-epoch-run-v1',
           epoch,
           models: runModels.map((model) => model.toLowerCase()),
+          confirmationOnly: [...confirmationOnly.keys()].map((model) => model.toLowerCase()),
           peerIds: selectedPeerId ? [selectedPeerId] : undefined,
           buyerProxy: proxy.baseUrl,
           startedAt: startedAtMs,

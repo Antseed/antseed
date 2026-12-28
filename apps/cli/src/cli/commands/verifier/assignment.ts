@@ -74,7 +74,7 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
             epochStartedAt: window.startedAt,
             epochEndsAt: window.endsAt,
             now,
-            ...(channel ? { progress: channel.progress } : {}),
+            ...(channel ? { progress: channel.progress, lastPostAt: channel.reports.lastPostAt } : {}),
           })
         return {
           epoch: window.epoch,

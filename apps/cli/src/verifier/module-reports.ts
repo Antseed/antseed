@@ -227,7 +227,8 @@ export async function readModuleReports(source: V2ReportSource, input: {
   ])
   const pending = pendingConfirmations({
     reports, epoch: input.epoch, blockTimestamps, now: input.now, auditor: input.auditor, auditors, payoutByAuditor, agentOperators,
-    auditedModels: input.auditedModels, ...(input.models ? { models: input.models } : {}), timing: input.timing, lastPostAt: source.lastPostAt,
+    auditedModels: input.auditedModels, ...(input.models ? { models: input.models } : {}), timing: input.timing,
+    lastPostAt: source.lastPostAt, turns: source.turns,
   })
   return { events, opinionEvents, reports, auditors, payoutByAuditor, revoked, revocations, registrySwaps, required, blockTimestamps, pending }
 }

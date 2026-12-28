@@ -22,7 +22,7 @@ import {
 } from '../../../verifier/model-audit.js'
 import { epochQuestionSetPath } from '../../../verifier/probe-bank.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
-import { decisionsAfterGuards, submitV2, v2SubmissionSource, withLedgerKey, type SubmitV2Input } from './submit-v2.js'
+import { decisionsAfterGuards, heldModels, submitV2, v2SubmissionSource, withLedgerKey, type SubmitV2Input } from './submit-v2.js'
 
 function manifest(runId: string, epoch: string, overrides: Partial<VerifierRunManifestV1> = {}): VerifierRunManifestV1 {
   return {
@@ -306,9 +306,13 @@ test('a DIFF names its check and goes out with its evidence published; without a
 })
 
 /** A built-in audited model: only their waiting reports have a confirmer. */
-const channelWith = (usable: boolean, heldModels: string[] = []): ChannelView => ({
-  usable, progress: new Map(), reports: { audits: [], answers: [], sharedAt: {}, lastPostAt: new Map() },
-  own: { version: 1, auditor: OTHER_AUDITOR, epoch: 7, startedAt: 0, answers: [], audits: heldModels.map((model) => ({ model })) as ChannelView['own']['audits'] },
+const channelWith = (usable: boolean, heldModels: string[] = [], sharedAt: number | null = null): ChannelView => ({
+  usable, progress: new Map(), workedOn: new Set(),
+  reports: { audits: [], answers: [], turns: [], sharedAt: sharedAt === null ? {} : Object.fromEntries(heldModels.map((model) => [model, sharedAt])), lastPostAt: new Map() },
+  own: {
+    version: 1, auditor: OTHER_AUDITOR, epoch: 7, startedAt: 0, confirming: [], answers: [],
+    audits: heldModels.map((model) => ({ model, key: model, audit: { kind: 'kbf', evidenceHash: model, finishedAt: sharedAt } })) as ChannelView['own']['audits'],
+  },
 })
 const dayStart = Date.parse('2026-10-07T00:00:00.000Z') / 1_000
 /** An epoch of a week, so its last day is far away. */
@@ -335,6 +339,16 @@ test('with the auditor channel working, a model with a DIFF stays unsent and unp
   // The signed audit waits: nothing newer of its model overtakes it, whatever its verdict.
   assert.deepEqual((await submit(channelWith(true, ['model-b', 'model-a']))).sent, [])
   assert.ok((await submit(channelWith(false))).sent.includes(VERIFIER_VERDICT.DIFF), 'a channel that does not work holds nothing')
+})
+
+test('a shared audit waits for its own day also while the channel does not work; one nobody got does not', () => {
+  const [now, end] = [1_000_000, 1_400_000]
+  const held = (view: ChannelView, at = now) => [...heldModels(view, at, end)]
+  assert.deepEqual(held(channelWith(false, ['Model-a'], now - 3_700)), ['model-a'])
+  assert.deepEqual(held(channelWith(false, ['model-a'], now - 86_400)), [], 'overdue')
+  assert.deepEqual(held(channelWith(false, ['model-a'], end - 86_500), end - 86_400), [], 'the epoch\'s last day')
+  assert.deepEqual(held(channelWith(false, ['model-a'])), [], 'nobody got it')
+  assert.deepEqual(held(channelWith(true, ['model-a'], now - 86_400)), ['model-a'], 'the exchange sends it')
 })
 
 test('in the last day of the epoch a DIFF is submitted at once, channel or not', async (t) => {
