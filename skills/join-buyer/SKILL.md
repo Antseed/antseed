@@ -251,20 +251,22 @@ Set up only what the user picks. For each tool, in this order:
 
    ```bash
    KEY_FILE=~/.antseed/first-key.secret; MODEL="<the tool's model>"
-   ask() { printf 'header = "Authorization: Bearer %s"\n' "$(cat "$KEY_FILE")" | curl -s -K - -o /dev/null -w '%{http_code}\n' "$BASE/v1/$1" -H "Content-Type: application/json" -d "$2"; }
+   CHAT="$(jq -n --arg model "$MODEL" '{model: $model, max_tokens: 64, messages: [{role: "user", content: "Reply with OK."}]}')"
+   ask() {      # prints the status and, on a failure, the gateway's error code and Retry-After
+     OUT="$(mktemp -d)"
+     STATUS="$(printf 'header = "Authorization: Bearer %s"\n' "$(cat "$KEY_FILE")" | curl -s -K - -D "$OUT/headers" -o "$OUT/body" -w '%{http_code}' "$BASE/v1/$1" -H "Content-Type: application/json" -d "$2")"
+     echo "$STATUS"
+     if [ "$STATUS" != 200 ]; then
+       jq -c '.error | {type, code, limit, resets_at} | with_entries(select(.value != null))' "$OUT/body" 2>/dev/null
+       grep -i '^retry-after:' "$OUT/headers" 2>/dev/null
+     fi
+     rm -rf "$OUT"
+   }
    ```
 
-   OpenAI-compatible tools and SDKs:
+   OpenAI-compatible tools and SDKs: `ask chat/completions "$CHAT"`
 
-   ```bash
-   ask chat/completions "$(jq -n --arg model "$MODEL" '{model: $model, max_tokens: 64, messages: [{role: "user", content: "Reply with OK."}]}')"
-   ```
-
-   Claude Code and the Anthropic SDK:
-
-   ```bash
-   ask messages "$(jq -n --arg model "$MODEL" '{model: $model, max_tokens: 64, messages: [{role: "user", content: "Reply with OK."}]}')"
-   ```
+   Claude Code and the Anthropic SDK: `ask messages "$CHAT"`
 
    Codex:
 
@@ -272,7 +274,7 @@ Set up only what the user picks. For each tool, in this order:
    ask responses "$(jq -n --arg model "$MODEL" '{model: $model, max_output_tokens: 64, input: "Reply with OK."}')"
    ```
 
-4. **Say what that shows, and no more.** `200` means the gateway accepts this key and model in this format. It does not show that the tool read its config, so don't call the tool ready: tell the user it is set up, that their first message in a new session of the tool is the real test, and that the message shows up in `antseed gateway logs --limit 1`. On any other status, look it up under Troubleshooting (`000`: nothing answers at `$BASE`), fix it and ask again before you hand the tool over.
+4. **Say what that shows, and no more.** `200` means the gateway accepts this key and model in this format. It does not show that the tool read its config, so don't call the tool ready: tell the user it is set up, that their first message in a new session of the tool is the real test, and that the message shows up in `antseed gateway logs --limit 1`. On any other status, look up the error code it printed under Troubleshooting (`000`: nothing answers at `$BASE`), fix it and ask again before you hand the tool over.
 
 Then go on to Step 7 right away: unless the user already has funds, the setup is not finished until you have sent its funding message.
 
@@ -331,14 +333,14 @@ model_provider = "antseed"
 [model_providers.antseed]
 name = "Antseed gateway"
 base_url = "http://localhost:8379/v1"
-env_key = "ANTSEED_API_KEY"
+env_key = "ANTSEED_CODEX_API_KEY"
 wire_api = "responses"
 ```
 
-Codex reads the key from the environment it starts in, so add this to the user's shell profile (`~/.zshrc` or `~/.bashrc`), with the key file you gave Codex, and tell them to start Codex from a new terminal:
+Codex reads the key from the environment it starts in, so add this to the user's shell profile (`~/.zshrc` or `~/.bashrc`), with the key file you gave Codex, and tell them to start Codex from a new terminal. The variable is Codex's own, because the image, video and ask skills read `ANTSEED_API_KEY` and may have a different key:
 
 ```bash
-export ANTSEED_API_KEY="$(cat ~/.antseed/first-key.secret)"
+export ANTSEED_CODEX_API_KEY="$(cat ~/.antseed/first-key.secret)"
 ```
 
 The `antseed claude | codex | opencode` wrappers target the local buyer proxy and send a placeholder key. Against the gateway, configure the tools directly as above.
@@ -356,12 +358,12 @@ If they say no, do not start the skill and change nothing: the agent stays as it
 If they say yes, hand the base URL and key over as files. Never ask the user for a key, paste one or type one into a command:
 
 ```bash
-AGENT=openclaw      # or hermes
-mkdir -p ~/.antseed/$AGENT && chmod 700 ~/.antseed/$AGENT
-for f in base-url api-key; do [ ! -e ~/.antseed/$AGENT/$f ] || cp -p ~/.antseed/$AGENT/$f ~/.antseed/$AGENT/$f.before; done      # an earlier setup
-printf '%s\n' "$BASE/v1" > ~/.antseed/$AGENT/base-url
-( umask 077 && cat ~/.antseed/first-key.secret > ~/.antseed/$AGENT/api-key )      # or the agent's own key file
-chmod 600 ~/.antseed/$AGENT/api-key*
+DIR=~/.antseed/openclaw      # or ~/.antseed/hermes
+mkdir -p "$DIR" && chmod 700 "$DIR"
+for f in base-url api-key; do [ ! -e "$DIR/$f" ] || cp -p "$DIR/$f" "$DIR/$f.before"; done      # an earlier setup
+printf '%s\n' "$BASE/v1" > "$DIR/base-url"
+( umask 077 && cat ~/.antseed/first-key.secret > "$DIR/api-key" )      # or the agent's own key file
+chmod 600 "$DIR"/api-key*
 ```
 
 Then skip the parts that ask for a key or set up a gateway: in `openclaw-antseed`, copy OpenClaw's config file to `<file>.before-antseed` and start at Step 3; in `hermes-antseed`, do Step 1, which takes a snapshot, and go on from Step 4. If the agent already had an `antseed` provider and the setup fails, put back the copy or the snapshot and the `.before` files instead of removing the provider. See https://antseed.com/docs/agents.
