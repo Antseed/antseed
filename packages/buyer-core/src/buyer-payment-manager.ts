@@ -1923,9 +1923,8 @@ export class BuyerPaymentManager {
     inputBytes: Uint8Array,
     outputBytes: Uint8Array,
     service?: string,
-    requestId?: string,
   ): { cost: bigint; inputTokens: number; outputTokens: number } | null {
-    const pricing = this._requestPricing(sellerPeerId, requestId, service, undefined);
+    const pricing = this.getSessionPricing(sellerPeerId, service);
     if (!pricing) return null;
     return estimateCostFromBytes(inputBytes, outputBytes, pricing);
   }
@@ -2259,13 +2258,7 @@ export class BuyerPaymentManager {
     } else {
       // Fall back to byte-based estimation
       byteEstimatedTokens = true;
-      const estimate = this._estimateResponseCost(
-        sellerPeerId,
-        responseStats.inputBytes,
-        responseStats.outputBytes,
-        responseStats.service,
-        responseStats.requestId,
-      );
+      const estimate = this._estimateResponseCost(sellerPeerId, responseStats.inputBytes, responseStats.outputBytes, responseStats.service);
       estimatedInputTokens = estimate ? BigInt(estimate.inputTokens) : 0n;
       estimatedOutputTokens = estimate ? BigInt(estimate.outputTokens) : 0n;
       buyerEstimatedRequestCost = estimate ? estimate.cost : 0n;

@@ -204,3 +204,56 @@ describe('a seller priced by the peer view the web SDK builds', () => {
     }, 60_000);
   }
 });
+
+describe('the price of a request with no billing route', () => {
+  // One provider prices the model at $5 per million; the request names another, priced only by its
+  // $1 default, that does not offer the model. The seller serves it through the first and bills $5:
+  // 6 answers of 20,000 input tokens, each after five minutes, owe 600,000.
+  const FIVE = { inputUsdPerMillion: 5, outputUsdPerMillion: 2 };
+  const pricing = { other: { defaults: ANNOUNCED }, venice: { defaults: ANNOUNCED, services: { 'chat-model': FIVE } } };
+  const views: Array<[string, Partial<PeerInfo>]> = [
+    ['the named provider does not offer the model', { providers: ['other', 'venice'], providerPricing: pricing }],
+    ['the peer view names no providers', { providers: undefined, providerPricing: pricing }],
+  ];
+  for (const [name, view] of views) {
+    it(`counts an answer at the price announced for its service: ${name}`, async () => {
+      const stack = stackFor(view, 20_000, 301_000, undefined, { defaults: FIVE });
+      for (let i = 0; i < 6; i += 1) {
+        const request = stack.chat(`named-${i}`);
+        expect((await stack.send({ ...request, headers: { ...request.headers, 'x-antseed-provider': 'other' } })).statusCode).toBe(200);
+        await stack.settle();
+      }
+      expect(stack.buyerVerified()).toBe(600_000n);
+      await stack.close();
+      await stack.settle();
+      expect(stack.totalSigned()).toBe(600_000n);
+      expect(stack.chain.size).toBe(1);
+    }, 60_000);
+  }
+});
+
+describe('what the buyer signs over many requests', () => {
+  async function sendAll(stack: BuyerSellerStack, count: number): Promise<void> {
+    for (let i = 0; i < count; i += 1) {
+      await stack.send(stack.chat(`many-${i}`)).catch(() => undefined);
+      await stack.settle();
+    }
+    await stack.close().catch(() => undefined);
+    await stack.settle();
+  }
+
+  it('signs one overdraft window and what is owed at the announced price, with no top-up', async () => {
+    // 21 answers of 20 input tokens at $1 per million owe 420.
+    const stack = stackFor({ providerPricing: { venice: { defaults: ANNOUNCED } } }, 20, 0);
+    await sendAll(stack, 21);
+    expect(stack.totalSigned()).toBeLessThanOrEqual(MAX_PER_REQUEST + 420n);
+    expect(stack.topUp).not.toHaveBeenCalled();
+  }, 120_000);
+
+  it('signs at most one overdraft window to a peer that announces no price, with no top-up', async () => {
+    const stack = stackFor({}, 10, 0);
+    await sendAll(stack, 21);
+    expect(stack.totalSigned()).toBeLessThanOrEqual(MAX_PER_REQUEST);
+    expect(stack.topUp).not.toHaveBeenCalled();
+  }, 120_000);
+});

@@ -581,7 +581,7 @@ export class AntseedWebClient {
       this.unpricedSellersWarned.add(peer.peerId);
       console.warn(
         `[antseed] No price is known for seller ${peer.peerId}: its paid answers are paid only within ` +
-        'the overdraft window (maxPerRequestUsdc). Pass its pricing to connect() to pay it in full.',
+        'the overdraft window (maxPerRequestUsdc) of each channel. Pass its pricing to connect() to pay it in full.',
       );
     }
     await this.negotiator.recoverPendingReserveBeforeRequest(peer, session.conn);
