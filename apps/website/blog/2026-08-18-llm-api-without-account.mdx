@@ -11,6 +11,8 @@ last_update:
 ---
 
 import Head from '@docusaurus/Head';
+import CodeBlock from '@theme/CodeBlock';
+import {agentPrompt} from '@site/src/lib/agentPrompt';
 
 export const llmApiFaqLd = {
   '@context': 'https://schema.org',
@@ -129,9 +131,7 @@ This is where the honesty has to be sharper, because it's our product. Antseed d
 
 The quickest way in is to paste one line into your coding agent (Claude Code, Codex, Cursor and the like):
 
-```
-Set up Antseed for me: https://antseed.com/skill.md
-```
+<CodeBlock>{agentPrompt(null)}</CodeBlock>
 
 The agent installs the gateway, tries a free model if one is available and shows you the answer at $0.00, creates an API key for your tools and only then tells you how to add funds. There's no signup screen anywhere in this flow: the gateway runs on your machine, serves an OpenAI- and Anthropic-compatible API, and your identity is a key generated locally, so nothing about you is registered anywhere. OpenAI clients use `http://localhost:8379/v1` as the base URL. Anthropic clients use `http://localhost:8379`, because they add `/v1/messages` themselves. Give Anthropic clients the key as a bearer token (`authToken` in the SDK, `ANTHROPIC_AUTH_TOKEN` for Claude Code), not as `apiKey`, which the gateway rejects. [Calling the API](/docs/gateway/api/) has full examples.
 
@@ -191,8 +191,6 @@ It varies by provider and is rarely spelled out for free tiers. Absence of a log
 
 Nobody on this list is giving you anonymity for free. Every option, including ours, has you hand something over — an IP address, a rate-limit bucket, a browser session, or a funded wallet. The honest way to pick one is to decide which of those you'd rather give up, not to keep searching for the option that asks for nothing, because it doesn't exist. If no login, free models first and a wallet for the rest is the trade you'd take, paste this into your coding agent:
 
-```
-Set up Antseed for me: https://antseed.com/skill.md
-```
+<CodeBlock>{agentPrompt(null)}</CodeBlock>
 
 Or set it up yourself with the [Quickstart](/docs/quickstart/).
