@@ -331,7 +331,7 @@ async function readOnlyScenario(world: World): Promise<void> {
   const block = await provider.getBlockNumber()
   const dry = runCli(world, auditor, ['submit', '--dry-run', '--skip-version-check'])
   assert.equal(dry.status, 0, dry.output)
-  assert.match(dry.output, /2 result\(s\): /)
+  assert.match(dry.output, /2 result\(s\), 1 SAME, 1 DIFF: /)
   assert.match(dry.output, /Dry run complete; nothing was published or sent/)
   assert.equal(await provider.getBlockNumber(), block, 'no transaction')
 }
