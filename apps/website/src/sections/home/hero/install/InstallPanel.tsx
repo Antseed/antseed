@@ -5,6 +5,7 @@ import {UI_ATTR} from '../seed/hand';
 import {useCopy} from '../../../../lib/useCopy';
 import {GET_STARTED} from '../../../../lib/getStarted';
 import {CopyField} from '../../../../parts/CopyField';
+import {track} from '../../../../lib/analytics';
 import styles from './InstallPanel.module.css';
 
 const CHECK_ICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M2.9 7.4l2.7 2.7 5.5-5.9" stroke="#E9F1EC" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>')}`;
@@ -21,7 +22,10 @@ function PromptRow(): JSX.Element {
   // cleared first, so a second failed try shows the field again, focused and selected
   const onCopy = async () => {
     setManual(false);
-    setManual(!(await copy(AGENT_PROMPT)));
+    const ok = await copy(AGENT_PROMPT);
+    // copy_prompt: the homepage's main action, so ad and post traffic can be measured to it, not just to page views
+    track('copy_prompt', {prompt: 'skill', location: 'home_hero', copy_method: ok ? 'clipboard' : 'manual'});
+    setManual(!ok);
   };
   return (
     <>
