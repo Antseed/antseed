@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 
 const encoder = new TextEncoder();
@@ -108,5 +108,24 @@ describe('usageForBilling of an answer with no usage figure and encrypted reason
     const limits = { max_completion_tokens: 1, max_tokens: answerTokens, n: 2 };
     const { usage } = usageForBilling(encoder.encode(JSON.stringify({ model: 'test-model', ...limits, messages: [] })), { statusCode: 200, body });
     expect(usage.outputTokens).toBe(estimateTokensFromBytes(encoder.encode(answerText + answerText)));
+  });
+});
+
+describe('boundedUsage', () => {
+  const usage = (inputTokens: number, freshInputTokens: number, cachedInputTokens: number) => ({ inputTokens, freshInputTokens, cachedInputTokens, outputTokens: 1 });
+  // 1 second: input up to 100 request bytes + 32,768 + 200,000.
+  const maxInput = 100 + 32_768 + 200_000;
+
+  it('counts cached input within the input bound, even above the input count', () => {
+    expect(boundedUsage(usage(1, 0, 4_000_000), 100, 1_000)).toEqual({ ...usage(maxInput, 0, maxInput) });
+  });
+
+  it('keeps fresh and cached input together within the bound', () => {
+    expect(boundedUsage(usage(1, 200_000, 200_000), 100, 1_000)).toEqual({ ...usage(maxInput, maxInput - 200_000, 200_000) });
+  });
+
+  it('leaves usage within the bound as reported', () => {
+    const inBound = usage(100, 0, 8_000);
+    expect(boundedUsage(inBound, 100, 1_000)).toBe(inBound);
   });
 });

@@ -1292,6 +1292,37 @@ describe('BuyerPaymentNegotiator', () => {
       expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
     });
 
+    it('counts cached input within the input bound, even above the input count', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.25 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-cached', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 1, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 4_000_000 } } })),
+      }, 'm', 'req-cached', requestBody, 100);
+
+      // 100 ms: input, cached included, up to the request's bytes + 32,768 + 0.1 s × 200,000.
+      const inputTokens = requestBody.length + 32_768 + 20_000;
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-cached', expect.objectContaining({
+        costUsdc: BigInt(Math.round(inputTokens * 0.25 + 1)),
+        usage: expect.objectContaining({ inputTokens: BigInt(inputTokens), cachedInputTokens: BigInt(inputTokens) }),
+      }));
+      // 4,000,001 input tokens is far over the bound: flagged.
+      expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
+    });
+
+    it('pays cached input reported above the input count in full within the bound', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.25 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-cached-in-bound', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 100, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 8_000 } } })),
+      }, 'm', 'req-cached-in-bound', requestBody, 100);
+
+      // 8,000 cached at $0.25 and 10 output at $1 per million: priced as reported.
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-cached-in-bound', expect.objectContaining({ costUsdc: 2_010n }));
+      expect(emitter.emit).not.toHaveBeenCalledWith('seller:flagged', expect.anything());
+    });
+
     it('counts no more output than a few times the limit the request set', () => {
       (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
       const requestBody = enc.encode(JSON.stringify({ model: 'm', max_tokens: 1_000, messages: [{ role: 'user', content: 'Hi' }] }));

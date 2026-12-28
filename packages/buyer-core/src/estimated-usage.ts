@@ -183,13 +183,22 @@ const MAX_OUTPUT_TOKENS_PER_SECOND = 20_000;
 const MAX_ADDED_INPUT_TOKENS_PER_SECOND = 200_000;
 
 /**
+ * All the input a usage figure prices: its input count, or its fresh and cached counts together when
+ * those come to more (a report whose cache hits exceed its input count is priced by both).
+ */
+export function totalInputTokens(usage: ResponseUsage): number {
+  return Math.max(usage.inputTokens, usage.freshInputTokens + usage.cachedInputTokens);
+}
+
+/**
  * Usage no answer could honestly report, cut to what the buyer agreed to pay
  * for: output up to the limit the request set (`requestedOutputLimit`, or
  * DEFAULT_OUTPUT_LIMIT when it sets none), a few times over for a seller-side
  * agent's several calls. A second bound, by the time the buyer waited
  * (`elapsedMs`), cuts output no model could write in that time, and input
  * beyond the request's own bytes plus what the seller could add to it (its
- * system prompt, an agent's turns) in that time. So a seller's usage figure
+ * system prompt, an agent's turns) in that time. Cached input is input: the
+ * fresh and cached counts together stay within that bound. So a seller's usage figure
  * alone can never make the buyer owe more.
  */
 export function boundedUsage(
@@ -203,8 +212,9 @@ export function boundedUsage(
   const requestLimit = (requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT) * AGENT_OUTPUT_MULTIPLIER;
   const maxOutput = Math.min(timeLimit, requestLimit);
   const maxInput = Math.ceil(requestBytes + ADDED_INPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND);
-  if (usage.outputTokens <= maxOutput && usage.inputTokens <= maxInput) return usage;
-  const inputTokens = Math.min(usage.inputTokens, maxInput);
+  const input = totalInputTokens(usage);
+  if (usage.outputTokens <= maxOutput && input <= maxInput) return usage;
+  const inputTokens = Math.min(input, maxInput);
   const cachedInputTokens = Math.min(usage.cachedInputTokens, inputTokens);
   return {
     inputTokens,
