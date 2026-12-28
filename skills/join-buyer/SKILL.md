@@ -67,7 +67,7 @@ Use these values; ask the user only for what you cannot infer:
 - `domain`: for `server`, a hostname whose DNS points at the server, to serve HTTPS. Without it the gateway listens only on the server.
 - `tools`: what to connect, asked in Step 6: `claude-code`, `codex`, `opencode`, `cursor`, `hermes`, `openclaw`, `python`, `curl` or `any` (any OpenAI-compatible client)
 
-Below, `$BASE` is `http://localhost:8379` locally or `https://<domain>` on a server, without `/v1`. On a server installed with an encrypted wallet passphrase, run CLI commands as `sudo antseed …`.
+Below, `$BASE` is the gateway's address without `/v1`: `http://localhost:8379` locally, and on a server the `Base URL:` from the installer's summary with its `/v1` taken off. That is `https://<domain>` with a domain. Without one it is a loopback address that only tools on that server can use; for others, see "Agents on another machine" in Step 6. On a server installed with an encrypted wallet passphrase, run CLI commands as `sudo antseed …`.
 
 ## Step 1: Install and start the gateway
 
@@ -246,36 +246,45 @@ Set up only what the user picks. For each tool, in this order:
      antseed gateway key create --label "<tool>" --json | jq -er .apiKey > "$F.new" && mv "$F.new" "$F" && echo KEY-SAVED || echo KEY-FAILED )
    ```
 
-2. **Write its config**, below, with that key file and the model. The examples use the local address: on a server, write `https://<domain>` in place of `http://localhost:8379`.
-3. **Check what you wrote, not by running the tool.** A coding tool adds the user's own instructions, memory and project to its requests, and those would go to a seller. Send a fixed minimal request yourself, with the base URL and model copied back out of the tool's config and the key from where the tool reads it:
+2. **Write its config**, below, with that key file and the model. Where an example says `http://localhost:8379`, write the value of `$BASE`. Cursor, Hermes and OpenClaw have their own sections: follow those instead of steps 2 and 3.
+3. **Ask the gateway, not the tool.** A coding tool adds the user's own instructions, memory and project to its requests, and those would go to a seller. Send one fixed request yourself, in the API format the tool uses. Set the first line to the tool's key file and model, then run only the request for its format:
 
    ```bash
-   URL="<base URL, as it stands in the tool's config>"; MODEL="<model, as it stands in the tool's config>"
-   key() { cat ~/.antseed/first-key.secret; }                                        # the config reads or holds this key file (or the tool's own)
-   key() { "$SHELL" -ic 'printf "\n%s" "$ANTSEED_API_KEY"' 2>/dev/null | tail -n 1; }   # the tool reads a variable (Codex): a new shell must have it
-   check() { printf 'header = "Authorization: Bearer %s"\n' "$(key)" | curl -s -K - -o /dev/null -w '%{http_code}\n' "$1" -H "Content-Type: application/json" -d "$2"; }
-   CHAT="$(jq -n --arg model "$MODEL" '{model: $model, max_tokens: 64, messages: [{role: "user", content: "Reply with OK."}]}')"
-   check "$URL/chat/completions" "$CHAT"      # OpenAI-compatible tools: Cursor, OpenCode, OpenClaw, SDKs
-   check "$URL/v1/messages" "$CHAT"           # Claude Code, Anthropic SDK
-   check "$URL/responses" "$(jq -n --arg model "$MODEL" '{model: $model, max_output_tokens: 64, input: "Reply with OK."}')"   # Codex
+   KEY_FILE=~/.antseed/first-key.secret; MODEL="<the tool's model>"
+   ask() { printf 'header = "Authorization: Bearer %s"\n' "$(cat "$KEY_FILE")" | curl -s -K - -o /dev/null -w '%{http_code}\n' "$BASE/v1/$1" -H "Content-Type: application/json" -d "$2"; }
    ```
 
-   Run only the `key` line and the `check` line for that tool.
-   - `200`: tell the user the tool is ready, and let them send its first message.
-   - Anything else: do not call it ready. `000` means the base URL is wrong or the gateway is down, `401` that the key is missing or wrong, and the rest is under Troubleshooting. Fix the config and check again. If it still fails, tell the user which tool and what it answered.
+   OpenAI-compatible tools and SDKs:
+
+   ```bash
+   ask chat/completions "$(jq -n --arg model "$MODEL" '{model: $model, max_tokens: 64, messages: [{role: "user", content: "Reply with OK."}]}')"
+   ```
+
+   Claude Code and the Anthropic SDK:
+
+   ```bash
+   ask messages "$(jq -n --arg model "$MODEL" '{model: $model, max_tokens: 64, messages: [{role: "user", content: "Reply with OK."}]}')"
+   ```
+
+   Codex:
+
+   ```bash
+   ask responses "$(jq -n --arg model "$MODEL" '{model: $model, max_output_tokens: 64, input: "Reply with OK."}')"
+   ```
+
+4. **Say what that shows, and no more.** `200` means the gateway accepts this key and model in this format. It does not show that the tool read its config, so don't call the tool ready: tell the user it is set up, that their first message in a new session of the tool is the real test, and that the message shows up in `antseed gateway logs --limit 1`. On any other status, look it up under Troubleshooting (`000`: nothing answers at `$BASE`), fix it and ask again before you hand the tool over.
 
 Then go on to Step 7 right away: unless the user already has funds, the setup is not finished until you have sent its funding message.
 
 Models: a bare id (`deepseek-v4-flash`) lets the gateway pick the provider and fail over. `<peerId>@<model>` pins one provider; use it only when the user asks to pin. Until the user funds, use the free model from Step 4.
 
-### Any OpenAI-compatible tool or SDK (Cursor, Python, JS)
+### Any OpenAI-compatible tool or SDK (Python, JS)
 
 ```bash
 export OPENAI_BASE_URL=http://localhost:8379/v1
 export OPENAI_API_KEY="$ANTSEED_API_KEY"
 ```
 
-Cursor keeps the key in its own settings: the user copies it there from the key file, in their own terminal, never through this chat.
 
 ```python
 import os
@@ -283,6 +292,12 @@ from openai import OpenAI
 client = OpenAI(base_url="http://localhost:8379/v1", api_key=os.environ["ANTSEED_API_KEY"])
 r = client.chat.completions.create(model="deepseek-v4-flash", messages=[{"role": "user", "content": "Hello"}])
 ```
+
+### Cursor
+
+Cursor sends some requests from its own servers, so it cannot reach `localhost`. It needs a gateway with a public HTTPS address: a server with `--domain` (Step 1), or a tunnel to this computer. Without one, say so in one line and set up their other tools.
+
+With one, the user enters the settings themselves, as https://antseed.com/docs/tunnels#use-it-with-cursor shows: the public base URL ending in `/v1`, the model id, and the key, which they copy from the key file in their own terminal, never through this chat. A request from this machine says nothing about Cursor, so leave it as not yet checked until the user has sent a message from Cursor and it shows in `antseed gateway logs --limit 1`.
 
 ### Anthropic-format clients (Claude Code, Anthropic SDK)
 
@@ -330,24 +345,26 @@ The `antseed claude | codex | opencode` wrappers target the local buyer proxy an
 
 ### Hermes and OpenClaw
 
-Use the dedicated skills, which cover their provider schemas: `skills/hermes-antseed` and `skills/openclaw-antseed` in the Antseed repository. They keep the base URL and key in files, so hand both over there and never ask the user for a key, paste one or type one into a command:
+Use the dedicated skills, which cover their provider schemas: `skills/hermes-antseed` and `skills/openclaw-antseed` in the Antseed repository. **Ask before you start either one**, and tell the user what it does:
+
+- It changes the agent's model provider to Antseed.
+- It sends real requests through the agent, which carry the agent's own instructions and memory to a seller.
+- Hermes only: it first tries a few models with a fixed prompt, which can cost a little on a funded wallet. Then it tests the agent on Antseed before the switch and again after it. If the switch fails, it puts the old settings back and tests the previous provider once.
+
+If they say no, do not start the skill and change nothing: the agent stays as it is.
+
+If they say yes, hand the base URL and key over as files. Never ask the user for a key, paste one or type one into a command:
 
 ```bash
 AGENT=openclaw      # or hermes
 mkdir -p ~/.antseed/$AGENT && chmod 700 ~/.antseed/$AGENT
+for f in base-url api-key; do [ ! -e ~/.antseed/$AGENT/$f ] || cp -p ~/.antseed/$AGENT/$f ~/.antseed/$AGENT/$f.before; done      # an earlier setup
 printf '%s\n' "$BASE/v1" > ~/.antseed/$AGENT/base-url
 ( umask 077 && cat ~/.antseed/first-key.secret > ~/.antseed/$AGENT/api-key )      # or the agent's own key file
+chmod 600 ~/.antseed/$AGENT/api-key*
 ```
 
-Then skip the parts of those skills that ask for a key or set up a gateway: in `openclaw-antseed` start at Step 3, in `hermes-antseed` do Step 1 and go on from Step 4. Both send real requests through the agent, which carry the agent's own instructions and memory. For OpenClaw, use the minimal request above instead.
-
-For Hermes these tests keep the user from ending up with an agent that can't reply, so they are not optional, but the user decides first. Before the `hermes -z` test in its Step 5, tell them about all of them and ask once:
-
-- one request to an Antseed seller before the switch (Step 5);
-- one to an Antseed seller after the switch (Step 6);
-- only if the switch fails, one to their previous provider, after its settings are put back (Step 6).
-
-Each re-test after a fix sends one more to the same place. If they say no, stop there: run `hermes config unset providers.antseed`, change nothing else, and tell them Hermes stays on its current provider. See https://antseed.com/docs/agents.
+Then skip the parts that ask for a key or set up a gateway: in `openclaw-antseed`, copy OpenClaw's config file to `<file>.before-antseed` and start at Step 3; in `hermes-antseed`, do Step 1, which takes a snapshot, and go on from Step 4. If the agent already had an `antseed` provider and the setup fails, put back the copy or the snapshot and the `.before` files instead of removing the provider. See https://antseed.com/docs/agents.
 
 ### Image, video and ask skills
 
@@ -422,7 +439,7 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 ## Safety and Output Rules
 
 - Never show an API key secret in the chat, the server's `admin` key included, and never print one in a command's output. Write it only into the tool configs the user asked for and the `~/.antseed/*-key.secret` files. In commands and examples you show, write `$(cat ~/.antseed/first-key.secret)` instead of the key. Never print wallet private keys, `identity.key`, `ANTSEED_IDENTITY_HEX`, `ANTSEED_PASSPHRASE`, `/etc/antseed/wallet.env` or config files that hold them; refer to them by path.
-- In the requests you send to try things out (Steps 4 and 6), never include details of the user, their files or their project. Use the fixed prompts, sent straight to the gateway, not through the user's tools. The one exception is the Hermes tests in Step 6, after the user's yes to all of them.
+- In the requests you send to try things out (Steps 4 and 6), never include details of the user, their files or their project. Use the fixed prompts, sent straight to the gateway, not through the user's tools. The one exception is the Hermes and OpenClaw setup in Step 6, after the user's yes.
 - Never open a setup, recovery or invite link yourself, and never register a passkey or wallet sign-in for the user.
 - Do not expose ports 8379 or 8377 beyond loopback: no `--host 0.0.0.0`, port forwards or ad-hoc reverse proxies. For remote access use the server installer with `--domain`, a Cloudflare tunnel or an SSH forward.
 - Never send funds, never suggest funding amounts or spending limits, and never send USDC anywhere except a workspace address shown by the console or the CLI, on Base only. The one exception: an x402 top-up from your own wallet to this gateway's `/v1/key/topup`, of the amount the user named, when the user asks for it.
@@ -437,7 +454,7 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 - [ ] A free model answered in chat, and `antseed gateway logs --limit 1` shows it with cost $0
 - [ ] The user has the base URL, knows where the key is saved, has a model, and saw what the network offers
 - [ ] No API key appears in the chat, and no trial request held details of the user's project
-- [ ] Each tool the user picked is configured, and a minimal request in its API format answered `200`
+- [ ] Each tool the user picked is configured, a minimal request in its API format answered `200`, and the user knows their first message in the tool is the real test (Cursor, Hermes and OpenClaw: as their sections say)
 - [ ] Unless the user already had funds, you sent the Step 7 funding message, and funded the way that applies (x402, USDC or card) if the user said yes
 - [ ] If the user funded: the balance shows, the routing preference is set, and a paid model answers
 
