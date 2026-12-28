@@ -6,10 +6,6 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-### Fixed
-
-- `@antseed/node` (through the CLI and the desktop app): adaptive routing no longer takes a seller's own reported speed ... (your bullet)
-
 ## 2026-12-28 — CLI 0.1.292, Node 0.2.214
 
 ### Packages
