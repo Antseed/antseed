@@ -8,13 +8,44 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- `@antseed/node` (through the CLI and the desktop app): adaptive routing no longer takes a seller's own reported speed ... (your bullet)
+
+## 2026-12-28 — CLI 0.1.292, Node 0.2.214
+...
+
+## 2026-12-28 — CLI 0.1.292, Node 0.2.214
+
+### Packages
+
+- `@antseed/cli@0.1.292`
+- `@antseed/node@0.2.214`
+- `@antseed/ants@0.1.100`
+- `@antseed/buyer-core@0.1.75`
+- `@antseed/payments@0.1.141`
+- `@antseed/relay@0.1.4`
+- `@antseed/web-sdk@0.1.69`
+
+### Added
+
+- Website: the setup skill is also served at `antseed.com/r/<tag>/skill.md`. A visitor who reaches the homepage from a link with `utm_campaign` (and optionally `utm_content`) copies a prompt with that tag in the skill link, for example `https://antseed.com/r/free-pie/skill.md`, so skill fetches can be counted per campaign. Each fetch of a tagged link is sent to Google Analytics as a `skill_fetch` event with its `skill_tag`, when the site's host has a GA4 measurement id and API secret set, with the tag also as the `ad_tag` user property, so GA4's Realtime report can show fetches per ad. Everyone else still copies `https://antseed.com/skill.md`.
+
+### Changed
+
+- Website: blog posts call the app Antseed Desktop. The August post "What Is an AI VPN?" is removed, and its address redirects to "Anonymous AI vs Private AI".
+
+### Fixed
+
 - Buyer core (through `@antseed/node`, the CLI and the web SDK): a buyer no longer signs for a stream that opened with a 200, reported usage and then failed, when the seller reports that it bills nothing for it: a provider that fails mid-stream, or an agent whose later tool round ends in a streamed 429. The buyer kept its own cost for the request and signed it when it closed the channel, and the seller refused that close. A failed stream the seller does bill is still paid.
 - CLI: `antseed buyer channels request-close` now goes by the channel's status on-chain instead of the one stored locally. A channel stored as settled whose close never landed, as can happen after a provider refuses a video, was refused, so its reserve stayed locked.
 - `@antseed/relay`: `RELAY_STATIC_SELLERS` accepts IPv6 sellers, as `peerId@[2001:db8::1]:7000` or, on the default port, `peerId@2001:db8::1`. Before, the relay refused to start with a `bad port` error.
 - Buyer core (through `@antseed/node`, the CLI and the web SDK): a request to close a payment channel closes only the channel that was live when buyer-core got the call. If it waited behind another signature for the same seller, it could close the channel opened in its place meanwhile. It now fails and sends nothing, as it already did when the channel was replaced earlier in the wait.
 - Buyer core (through `@antseed/node`, the CLI and the web SDK): while the connection to a seller stays up, parallel calls to close the same channel in the same way send one request and all get its answer. Each sent its own, and all but the last got no answer and failed 60 seconds after sending. A parallel call that differs, for example in whether it attaches an authorization, fails at once with `A channel close request is already in flight`. A close whose connection dropped before it was sent fails, and no longer goes out over the connection that replaced it.
 - Web SDK: after `withdrawTimedOutChannel`, the browser buyer can send that seller requests again. When the channel's opening reserve or a top-up was still unconfirmed, every later request to the seller failed with `Unable to reconcile pending reserve` until the page was reloaded.
+<<<<<<< HEAD
 - `@antseed/node` (through the CLI and the desktop app): adaptive routing no longer takes a seller's own reported speed or first-token time as-is for a seller the buyer has not measured. A reported speed now counts as at most twice the network's typical speed, and a reported first-token time as at least half of it, as the reported success rate was already capped. A seller announcing inflated figures no longer wins a buyer's first requests on its report alone.
+=======
+- Verifier: a question set pinned to OpenRouter's `google-vertex` provider builds again. OpenRouter reports that provider as `Google`, which the CLI took for a different provider, so every build failed and the model was not audited. `claude-on-aws`, `mancer` and `sakana`, whose reported names also differ from their tags, are recognised too.
+>>>>>>> upstream/main
 
 ## 2026-12-27 — CLI 0.1.291, Node 0.2.213, Desktop 0.2.121
 
