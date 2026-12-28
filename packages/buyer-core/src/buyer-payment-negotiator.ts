@@ -36,12 +36,12 @@ import { peerIdToAddress } from '@antseed/protocol/peer-id';
 import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
-import { parseResponseUsage } from './response-usage.js';
+import { parseResponseUsage, type ResponseUsage } from './response-usage.js';
 import { boundedUsage, chatOutputLimit, estimateRequestPromptTokens, usageForBilling } from './estimated-usage.js';
 import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
-import { selectPricingLevel } from '@antseed/protocol/token-pricing';
+import { hasExtendedTokenPricing, selectPricingLevel } from '@antseed/protocol/token-pricing';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -152,6 +152,18 @@ function requestedMaxOutputTokens(parsed: Record<string, unknown> | null): numbe
     return Math.floor(responsesLimit);
   }
   return chatOutputLimit(parsed);
+}
+
+/**
+ * What `usage`, the `reported` usage held to its bound, costs. A cut never raises the cost: input cut back under the
+ * threshold of a cheaper tier still counts at that tier's prices.
+ */
+function boundedUsageCostUsdc(usage: ResponseUsage, reported: ResponseUsage, pricing: ServicePricing): bigint {
+  const cost = computeUsageCostUsdc(usage, pricing);
+  if (!pricing.contextTiers) return cost;
+  const reportedLevel = selectPricingLevel(pricing, reported.freshInputTokens + reported.cachedInputTokens);
+  const atReportedLevel = computeUsageCostUsdc(usage, { ...reportedLevel, contextTiers: undefined });
+  return atReportedLevel < cost ? atReportedLevel : cost;
 }
 
 function parsePaymentRequiredBody(body: Uint8Array): Record<string, unknown> | null {
@@ -1205,14 +1217,18 @@ export class BuyerPaymentNegotiator {
    * The caller aborted a paid attempt after it was sent. The seller is not
    * told, so it may finish the generation and bill it. Record the most it can
    * honestly bill: the prompt at the dearest price it could fall under plus the
-   * output the request allows or, without an output limit, what had arrived. Unit-billed and video requests are
-   * priced only on delivery.
+   * output the request allows or, without an output limit, what had arrived. Beside a cache-write price or context
+   * tiers, input the answer had already reported counts too when it costs more, and both are bounded as a whole
+   * answer's are.
+   * Unit-billed and video requests are priced only on delivery.
    */
   estimateCostFromPartialResponse(
     peer: BuyerPeerView,
     request: { requestId: string; body: Uint8Array },
     partial: SerializedHttpResponse,
     service?: string,
+    /** How long the buyer waited until it gave up; bounds the input the answer may have reported (`boundedUsage`). */
+    elapsedMs?: number,
   ): void {
     const billingEntry = this._bpm.getRequestBilling(request.requestId);
     const pricing = billingEntry?.tokenPricing
@@ -1220,12 +1236,20 @@ export class BuyerPaymentNegotiator {
         ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
     const parsed = tryParseJsonObject(request.body);
-    const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(parsed));
+    const reported = hasExtendedTokenPricing(pricing) ? parseResponseUsage(partial.body, pricing) : null;
+    const maxOutputTokens = requestedMaxOutputTokens(parsed);
+    let outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), maxOutputTokens, reported?.outputTokens ?? 0);
+    // As a whole answer's, but not by the time waited: not told of the cancel, the seller may honestly go on.
+    if (reported) outputTokens = boundedUsage({ ...reported, outputTokens }, 0, undefined, maxOutputTokens).outputTokens;
     const promptTokens = estimateRequestPromptTokens(request.body, parsed);
     // An upstream may count a large inline image higher than the estimate does, so allow for all its bytes. Not with
     // context tiers: those bytes would reach a tier the prompt never does.
     const mostPromptTokens = pricing.contextTiers ? promptTokens : Math.max(promptTokens, estimateTokensFromBytesSampled(request.body));
-    const costUsdc = computeMaxCostUsdc(mostPromptTokens, outputTokens, pricing);
+    let costUsdc = computeMaxCostUsdc(mostPromptTokens, outputTokens, pricing);
+    if (reported) {
+      const reportedCost = boundedUsageCostUsdc({ ...boundedUsage(reported, request.body.length, elapsedMs), outputTokens }, reported, pricing);
+      if (reportedCost > costUsdc) costUsdc = reportedCost;
+    }
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,
@@ -1319,15 +1343,9 @@ export class BuyerPaymentNegotiator {
         });
       }
     }
-    let tokenCostUsdc = pricing
-      ? computeUsageCostUsdc(usage, pricing)
+    const tokenCostUsdc = pricing
+      ? boundedUsageCostUsdc(usage, reportedUsage, pricing)
       : 0n;
-    if (pricing?.contextTiers && usage !== reportedUsage) {
-      // A cut never raises the cost: input cut back under the threshold of a cheaper tier still counts at that tier's prices.
-      const reportedLevel = selectPricingLevel(pricing, reportedUsage.freshInputTokens + reportedUsage.cachedInputTokens);
-      const atReportedLevel = computeUsageCostUsdc(usage, { ...reportedLevel, contextTiers: undefined });
-      if (atReportedLevel < tokenCostUsdc) tokenCostUsdc = atReportedLevel;
-    }
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;

@@ -12,6 +12,7 @@ import {
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
 import { formatUsd } from '../format-usd.js'
+import { requestWantsStreaming } from './request-utils.js'
 import { detectRequestServiceApiProtocol, takesToolResultImages, transformRequest, withoutAdapterReasoning } from './service-api-adapter.js'
 
 /**
@@ -56,7 +57,14 @@ function bodySentTo(request: SerializedHttpRequest, target: ServiceApiProtocol |
   const from = detectRequestServiceApiProtocol(request)
   try {
     if (!from || !target || target === from) return withoutAdapterReasoning(request, from).body
-    return transformRequest(request, { from, to: target, structuredOutput: capabilities.structuredOutput, toolResultImages: takesToolResultImages(capabilities.inputs) })?.request.body ?? request.body
+    return transformRequest(request, {
+      from,
+      to: target,
+      streamRequested: requestWantsStreaming(request.headers, request.body),
+      chatCacheControl: from === 'anthropic-messages',
+      structuredOutput: capabilities.structuredOutput,
+      toolResultImages: takesToolResultImages(capabilities.inputs),
+    })?.request.body ?? request.body
   } catch {
     // Nested too deeply to write again.
     return request.body
