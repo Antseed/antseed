@@ -35,8 +35,9 @@ function stackFor(
 
 describe('cached input with the real payment manager', () => {
   it('counts cached input within the input bound of a small, fast request', async () => {
-    // A one-word request answered at once: 4,000,000 cached tokens are $1.00 at $0.25 per million.
-    const stack = stackFor({ promptTokens: 1, cachedTokens: 4_000_000, completionTokens: 1 });
+    // A one-word request answered at once: a prompt of 4,000,001 tokens, 4,000,000 of them cached, is
+    // about $1.00 at $0.25 per million.
+    const stack = stackFor({ promptTokens: 4_000_001, cachedTokens: 4_000_000, completionTokens: 1 });
     // The answer takes no time at all, however slow the runner: the bound is the one for 0 ms.
     vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     expect((await stack.send(stack.chat('cached'))).statusCode).toBe(200);
@@ -53,7 +54,7 @@ describe('cached input with the real payment manager', () => {
     // The clock stands still except while the upstream answers, which takes 20 minutes.
     let now = Date.now();
     vi.spyOn(Date, 'now').mockImplementation(() => now);
-    const usage = { promptTokens: 1, cachedTokens: 100_000_000, completionTokens: 1 };
+    const usage = { promptTokens: 100_000_001, cachedTokens: 100_000_000, completionTokens: 1 };
     const stack = stackFor(usage, {
       // A reserve large enough that the reserve does not decide what is signed.
       maxReserveAmountUsdc: 20_000_000n,
@@ -67,7 +68,10 @@ describe('cached input with the real payment manager', () => {
             body: Buffer.from(JSON.stringify({
               id: 'chat', object: 'chat.completion',
               choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
-              usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, prompt_tokens_details: { cached_tokens: usage.cachedTokens } },
+              usage: {
+                prompt_tokens: usage.promptTokens, completion_tokens: usage.completionTokens,
+                total_tokens: usage.promptTokens + usage.completionTokens, prompt_tokens_details: { cached_tokens: usage.cachedTokens },
+              },
             })),
           };
         },
