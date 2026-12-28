@@ -542,7 +542,7 @@ export class BuyerRequestHandler {
               : new Uint8Array(0),
           };
           keepBilling(partial);
-          if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
+          if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService, Date.now() - startTime);
         }
         releaseBuffers();
         reject(new Error(`Request ${req.requestId} aborted`));

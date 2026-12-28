@@ -15,7 +15,7 @@ import type { PaymentMux } from '../src/p2p/payment-mux.js';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { ChannelStore } from '../src/payments/channel-store.js';
-import { computeUsageCostUsdc } from '../src/payments/pricing.js';
+import { computeUsageCostUsdc, estimateTokensFromBytesSampled } from '../src/payments/pricing.js';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { billedTokenPricing, parseResponseUsage } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
@@ -525,7 +525,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
       const request = { requestId: 'req-1', method: 'POST', path: '/v1/chat/completions', headers: {}, body };
       buyer.beginPaidRequest(SELLER.peerId);
-      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, request, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE);
+      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, request, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE, 1_000);
       buyer.endPaidRequest(SELLER.peerId, 'req-1');
       await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: '900000', requiredCumulativeAmount: '900000', currentAcceptedCumulative: '0', deposit: String(RESERVE) }, mux);
       // Twice the 1,290 or more input tokens at $2 and 1,000 output tokens at $4, with the 1.4 a claim may exceed an estimate by.
@@ -542,13 +542,55 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
       Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
       buyer.beginPaidRequest(SELLER.peerId);
-      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE);
+      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE, 1_000);
       buyer.endPaidRequest(SELLER.peerId, 'req-1');
       // 5,000 tokens for a large image and 1,000 out.
       await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: '6000', requiredCumulativeAmount: '6000', currentAcceptedCumulative: '0', deposit: String(RESERVE), inputTokens: '5000', outputTokens: '1000' }, mux);
       expect(buyer.getVerifiedCost(SELLER.peerId)).toBe(6_000n);
     });
   }
+
+  const reports5000: Array<[string, string]> = [
+    ['Messages', anthropicStream({ input_tokens: 5_000 }, 10)[0]!],
+    ['Chat', `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Hello' } }], usage: { prompt_tokens: 5_000, completion_tokens: 1 } })}\n\n`],
+  ];
+  const cancelled = (body: Uint8Array, partial: string, elapsedMs: number) => {
+    const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
+    Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
+    const deliver = vi.spyOn(buyer, 'recordDeliveredResponse');
+    buyer.beginPaidRequest(SELLER.peerId);
+    negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: encoder.encode(partial) }, SERVICE, elapsedMs);
+    buyer.endPaidRequest(SELLER.peerId, 'req-1');
+    return deliver.mock.calls[0]![2].costUsdc;
+  };
+  const inlineImage = encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: 100, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${'A'.repeat(400_000)}` } }] }] }));
+  /** An image the upstream counts as 5,000 tokens, not the 1,290 of the estimate, reaches it. */
+  const steep: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 80, outputUsdPerMillion: 1 }] };
+
+  it.each(reports5000)('signs the whole bill of a cancelled %s answer that had already reported the input that reaches a tier', async (_name, partial) => {
+    // The default window: a bill above what the buyer allowed for would stay unpaid past it.
+    (buyer as unknown as { _config: { maxPerRequestUsdc: bigint } })._config.maxPerRequestUsdc = 300_000n;
+    await openChannel(steep);
+    cancelled(inlineImage, partial, 1_000);
+    await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: '400010', requiredCumulativeAmount: '400010', currentAcceptedCumulative: '0', deposit: String(RESERVE), inputTokens: '5000', outputTokens: '10' }, mux);
+    expect([buyer.getVerifiedCost(SELLER.peerId), BigInt(sent.at(-1)!.cumulativeAmount)]).toEqual([400_010n, 400_010n]);
+  });
+
+  it.each([
+    ['at once', 0, 32_768],
+    ['after a second', 1_000, 232_768],
+  ])('holds the input a cancelled answer reported to what a whole answer may report, cancelled %s', async (_name, elapsedMs, added) => {
+    await openChannel(steep);
+    const cost = cancelled(REQUEST_BODY, anthropicStream({ input_tokens: 900_000_000 }, 1)[0]!, elapsedMs);
+    // Each byte of the request and what a seller may add to it in that time, at the tier, and the 1,000 tokens of output the request allows.
+    expect(cost).toBe(BigInt((REQUEST_BODY.length + added) * 80 + 1_000));
+  });
+
+  it.each(reports5000.flatMap(([name, partial]) => [[name, 'an inline image', partial, inlineImage, 100], [name, 'text', partial, REQUEST_BODY, 1_000]] as const))(
+    'counts a cancelled %s answer to %s at a flat price by its bytes and output limit, whatever it reported', async (_name, _prompt, partial, body, outputTokens) => {
+      await openChannel(FLAT);
+      expect(cancelled(body, partial, 1_000)).toBe(BigInt(estimateTokensFromBytesSampled(body) + outputTokens));
+    });
 
   it('bills half a base unit up, and the buyer prices and signs the same', async () => {
     // Exactly 984.5 base units, which is 984.4999999999999 after a round trip through USD.
