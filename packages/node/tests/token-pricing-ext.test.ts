@@ -247,6 +247,57 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
   }
 
+  describe('an answer cut to what the request and its time allow, at a price with a cheaper tier for long input', () => {
+    const cheaper = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    const CHEAPER_ABOVE = { inputUsdPerMillion: 4, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 55_000, ...cheaper }] };
+    /** 232 bytes answered in 100 ms: at most 232 + 32,768 + 20,000 = 53,000 input tokens count, which the base price covers. */
+    const BODY = encoder.encode(JSON.stringify({ model: SERVICE, messages: [], max_tokens: 100 }).padEnd(232));
+
+    /** The buyer prices an answer with this usage. Returns the negotiator, for the signing before a close. */
+    const receive = (pricing: ServiceTokenPricing, usage: Record<string, unknown>): BuyerPaymentNegotiator => {
+      const negotiator = new BuyerPaymentNegotiator(identityFromPrivateKeyHex('33'.repeat(32)), buyer, null, null, store, {}, { emit: vi.fn() });
+      vi.spyOn(buyer, 'getSessionPricing').mockReturnValue(pricing);
+      buyer.beginPaidRequest(SELLER.peerId);
+      negotiator.estimateCostFromResponse(
+        { peerId: SELLER.peerId } as never,
+        { requestId: 'long', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify({ usage })) },
+        SERVICE, 'long', BODY, 100,
+      );
+      buyer.endPaidRequest(SELLER.peerId, 'long', true);
+      return negotiator;
+    };
+
+    const cuts: Array<[string, ServiceTokenPricing, Record<string, unknown>, bigint, bigint]> = [
+      ['fresh input', CHEAPER_ABOVE, { prompt_tokens: 60_000, completion_tokens: 10 }, 60_010n, 53_010n],
+      ['cache writes', { ...CHEAPER_ABOVE, cacheWriteUsdPerMillion: 5, contextTiers: [{ ...CHEAPER_ABOVE.contextTiers[0]!, cacheWriteUsdPerMillion: 2 }] },
+        { prompt_tokens: 60_000, completion_tokens: 10, prompt_tokens_details: { cache_write_tokens: 20_000 } }, 80_010n, 73_010n],
+      ['cache hits', { ...CHEAPER_ABOVE, cachedInputUsdPerMillion: 2, contextTiers: [{ ...CHEAPER_ABOVE.contextTiers[0]!, cachedInputUsdPerMillion: 0.5 }] },
+        { prompt_tokens: 60_000, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 40_000 } }, 40_010n, 33_010n],
+      // 600 output tokens count, for the 100 the request allows.
+      ['output cut too', CHEAPER_ABOVE, { prompt_tokens: 60_000, completion_tokens: 1_000_000 }, 1_060_000n, 53_400n],
+    ];
+
+    it.each(cuts)('costs no more than its bill on a close that goes out before the claim: %s', async (_name, pricing, usage, bill, counted) => {
+      expect(computeUsageCostUsdc(parseResponseUsage(encoder.encode(JSON.stringify({ usage }))), pricing), 'what the seller bills').toBe(bill);
+      await openChannel(pricing);
+      const negotiator = receive(pricing, usage);
+      (negotiator as unknown as { _lockedPeers: Set<string> })._lockedPeers.add(SELLER.peerId);
+      await negotiator.sendPostResponseAuthTo(SELLER.peerId, { send: vi.fn(), state: ConnectionState.Connected } as never);
+      expect(BigInt((await buyer.buildCloseChannelRequest(SELLER.peerId)).cumulativeAmount!)).toBe(counted);
+    });
+
+    it.each(cuts)('counts a claim at the base price only up to the tolerance above that cost: %s', async (_name, pricing, usage, _bill, counted) => {
+      await openChannel(pricing);
+      receive(pricing, usage);
+      // The cut counts fall back to the base price, which is what the claim's own counts price to.
+      await buyer.handleNeedAuth(SELLER.peerId, {
+        channelId, requestId: 'long', lastRequestCost: '212010', inputTokens: '53000', freshInputTokens: '53000', cachedInputTokens: '0', outputTokens: '10',
+        requiredCumulativeAmount: '212010', currentAcceptedCumulative: '0', deposit: String(RESERVE),
+      }, mux);
+      expect(buyer.getVerifiedCost(SELLER.peerId)).toBe(BigInt(Math.ceil(Number(counted) * 1.4)));
+    });
+  });
+
   it('counts a split Messages stream whole at its context tier, in the bill, the buyer\'s check and the translation, and a flat price as every buyer reads it', async () => {
     // 100 + 50 when it starts and 30 writes when it ends: only the whole 180 reach the tier.
     const events = anthropicStream({ input_tokens: 100, cache_read_input_tokens: 50 }, 10, { cache_creation_input_tokens: 30 });

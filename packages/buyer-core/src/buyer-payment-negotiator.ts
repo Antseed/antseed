@@ -41,6 +41,7 @@ import { boundedUsage, chatOutputLimit, estimateRequestPromptTokens, usageForBil
 import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
+import { selectPricingLevel } from '@antseed/protocol/token-pricing';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -1318,9 +1319,15 @@ export class BuyerPaymentNegotiator {
         });
       }
     }
-    const tokenCostUsdc = pricing
+    let tokenCostUsdc = pricing
       ? computeUsageCostUsdc(usage, pricing)
       : 0n;
+    if (pricing?.contextTiers && usage !== reportedUsage) {
+      // A cut never raises the cost: input cut back under the threshold of a cheaper tier still counts at that tier's prices.
+      const reportedLevel = selectPricingLevel(pricing, reportedUsage.freshInputTokens + reportedUsage.cachedInputTokens);
+      const atReportedLevel = computeUsageCostUsdc(usage, { ...reportedLevel, contextTiers: undefined });
+      if (atReportedLevel < tokenCostUsdc) tokenCostUsdc = atReportedLevel;
+    }
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
