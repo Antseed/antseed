@@ -103,6 +103,20 @@ describe('LocalRouter', () => {
     expect(router.allowsPeerForPolicy(named('B'), peer)).toBe(false);
   });
 
+  it('selects a peer by the prices of the provider a request names, not of its other one', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } });
+    const price = (usd: number, extra: object = {}) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd }, services: { 'model-x': { inputUsdPerMillion: usd, outputUsdPerMillion: usd, ...extra } } });
+    const peer = makePeer({
+      providers: ['tiered', 'flat'],
+      providerPricing: { tiered: price(1, { contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] }), flat: price(2) },
+    });
+    const named = (provider: string): SerializedHttpRequest => ({ ...makeRequest('model-x'), headers: { 'content-type': 'application/json', 'x-antseed-provider': provider } });
+    expect(router.selectPeer(named('flat'), [peer])).toBe(peer);
+    expect(router.selectPeer(named('Tiered'), [peer])).toBeNull();
+    // A name the seller doesn't announce states no preference, as when the request is priced for policy.
+    expect(router.selectPeer(named('other'), [peer])).toBeNull();
+  });
+
   it('caps the prices of every context tier, and cache writes at a multiple of the input cap', () => {
     expect(CACHE_WRITE_CAP_INPUT_MULTIPLE).toBe(NODE_CACHE_WRITE_CAP_INPUT_MULTIPLE);
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 1 } } });

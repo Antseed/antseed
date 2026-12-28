@@ -97,7 +97,7 @@ export class LocalRouter implements Router {
       }
 
       // Provider availability filter (automatic selection skips failing services)
-      const provider = this._selectProviderForPeer(peer, requestedService, { protocol: routeProtocol });
+      const provider = this._selectProviderForPeer(peer, requestedService, { protocol: routeProtocol, named: this._namedProvider(req, peer) });
       if (!provider) {
         continue;
       }
@@ -222,16 +222,17 @@ export class LocalRouter implements Router {
    * seller's own health check reports failing on every provider that can
    * serve it (for a native video request, every provider serving its
    * protocol), so pricing and policy checks still allow a pinned request to
-   * reach it.
+   * reach it. A provider the request names (`named`) is the only one that bills it.
    */
   private _selectProviderForPeer(
     peer: PeerInfo,
     requestedService: string | null,
-    automatic?: { protocol?: ServiceApiProtocol },
+    automatic?: { protocol?: ServiceApiProtocol; named?: string | null },
   ): string | null {
+    const named = automatic?.named?.toLowerCase();
     const availableProviders = peer.providers
       .map((provider) => provider.trim())
-      .filter((provider) => provider.length > 0);
+      .filter((provider) => provider.length > 0 && (!named || provider.toLowerCase() === named));
 
     // The seller's own health check says this provider cannot serve it right now.
     const isFailing = (provider: string): boolean => requestedService !== null
