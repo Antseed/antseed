@@ -12,6 +12,7 @@
 ### Fixed
 
 - Buyer proxy: responses show the price and cost of a seller whose provider name isn't all lowercase.
+- Node: the cost a seller writes into its answers (`usage.estimated_cost`) is exactly what it bills, in whole millionths of a USDC. Before, it wasn't rounded, and in some Messages streams it was higher than the bill.
 - Routing: a seller without a cached-input price is marked down only when another seller this request may go to has one, not because of one that a price cap, the block list, a gateway policy, a strict model route or the routing service refuses.
 - Local router plugin (`@antseed/router-local`): sellers are scored at the context tier a request reaches, and by a cache-write price above the input price. An image counts as an image, not by the size of its base64 or of its link. A request that names a provider goes by that provider's prices, not by those of the seller's other ones.
 - Buyer proxy: a routing service's price limit and a gateway's price caps judge the prices of the provider that bills the request. Of two provider names that differ only in case, they could judge the one that doesn't.
