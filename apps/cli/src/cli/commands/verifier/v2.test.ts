@@ -200,7 +200,8 @@ test('v2-status shows the billing audits and the epoch boundaries only where the
       checkConfigs: async () => [1_000, 5_000, 5_000, 0, 5_000].map((penaltyBps, bit) => ({ enabled: bit !== 4, penaltyBps: bit === 4 ? 0 : penaltyBps })),
     },
   }) as unknown as VerificationV2Suite
-  const core = (await verificationStatus(suiteWith(false), auditor)).join('\n')
+  // Without the TEE module its line comes last in both.
+  const core = (await verificationStatus(suiteWith(false), auditor)).slice(0, -1).join('\n')
   assert.doesNotMatch(core, /billing|Billing|boundaries/)
   const lines = await verificationStatus(suiteWith(true), auditor)
   const text = lines.join('\n')

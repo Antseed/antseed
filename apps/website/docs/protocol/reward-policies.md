@@ -173,7 +173,8 @@ seller gets 96%.
 Billing audits can only lower points. Each service with a live billing FAULT cuts the seller's and
 the buyers' points by the highest penalty among its confirmed checks: 10% for input overbilling, and
 50% for output overbilling, impossible cache use or a tokenizer mismatch. The cuts of several
-services add up, to at most 100%, and any live FAULT turns the SAME bonus off. For example, a seller
+services add up, to at most 100%, and any live FAULT turns every
+bonus off, the SAME and TEE bonuses included. For example, a seller
 with a live SAME on 6 models and one input overbilling FAULT gets 90% of its points instead of 112%. With a
 DIFF as well, the two cuts multiply: 96% × 90% = 86.4%.
 
@@ -186,7 +187,7 @@ TEE attestations can only add to that:
 
 Bonuses add up, so the seller with 6 verified models gets 137% with Full TEE, and with 1 DIFF 96% of
 that, about 131.5%. If the owner lets KBF's slot revoke bonuses, a DIFF turns the TEE bonus off too,
-and that seller stays at 96%. See [TEE attestations](/docs/model-verification#tee-attestations).
+and that seller stays at 96%. A live billing FAULT always turns the TEE bonus off. See [TEE attestations](/docs/model-verification#tee-attestations).
 
 A few rules hold for all modules:
 

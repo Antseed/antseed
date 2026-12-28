@@ -78,10 +78,10 @@ test('the TEE module is optional: only a command that needs it refuses to run wi
   assert.equal(requireCryptoConfig(configured).teeAttestationAuditsAddress, teeAttestationAuditsAddress);
   assert.equal(requireTeeVerificationSuite(configured).tee.contractAddress.toLowerCase(), teeAttestationAuditsAddress);
   assert.throws(() => createVerificationSuite(configWith({ teeAttestationAuditsAddress })), /partly configured; missing auditorRegistryAddress/);
+  const buyer = (crypto: Record<string, string>) => buildPaymentsConfig({ chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...v2Addresses, ...crypto })?.verificationV2;
   assert.deepEqual(
-    buildPaymentsConfig({ chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...v2Addresses, teeAttestationAuditsAddress })?.verificationV2,
-    buildPaymentsConfig({ chainId: 'base-local', rpcUrl: 'http://127.0.0.1:1', ...v2Addresses })?.verificationV2,
-    'a buyer reads the four core contracts only',
+    buyer({ teeAttestationAuditsAddress }), { ...buyer({}), teeAttestationAudits: getAddress(teeAttestationAuditsAddress) },
+    'a buyer gets the module address like that of any other optional module, and the core ones stay the same',
   );
 });
 
