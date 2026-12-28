@@ -8,3 +8,6 @@
 # The $ANTS page moved from /ants-token/ to /ants/ with the site redesign.
 /ants-token     /ants/  301
 /ants-token/    /ants/  301
+# The setup skill under an ad's tag (/r/free-pie/skill.md): the homepage copies this link when the visitor came from a
+# tagged ad, so fetches of the skill can be counted per tag. A rewrite, not a redirect: the agent gets the file itself.
+/r/:tag/skill.md  /skill.md  200
