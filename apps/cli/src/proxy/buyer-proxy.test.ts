@@ -28,6 +28,7 @@ import {
   requestBodyService,
   METADATA_VERSION,
   billedTokenPricing,
+  estimateRequestPromptTokens,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
   type RouteRecommendation,
@@ -10676,6 +10677,35 @@ test('a translated tool-result image follows the routed service, not one whose i
     } } }
     const sent = await bytesSentToPeer(peer, TOOL_IMAGE_BODY, '/v1/messages')
     assert.equal(sent.includes('aW1hZ2U='), routed !== undefined, `routed ${JSON.stringify(routed)}: ${sent}`)
+  }
+})
+
+test('a seller\'s offers are compared at the tier of the body the translation sends, cache breakpoints and stream options included', async () => {
+  const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const route = async (aboveInputTokens: number, headers: Record<string, string>) => {
+    const seller = makePeer('a', ['tiered', 'flat'])
+    const chat = { services: { 'example-model': ['openai-chat-completions'] } }
+    seller.providerServiceApiProtocols = { tiered: chat, flat: chat } as PeerInfo['providerServiceApiProtocols']
+    seller.providerPricing = {
+      tiered: { defaults: price(1), services: { 'example-model': { ...price(1), contextTiers: [{ aboveInputTokens, ...price(9) }] } } },
+      flat: { defaults: price(3), services: { 'example-model': price(3) } },
+    }
+    const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter())
+    const sent: SerializedHttpRequest[] = []
+    const answer = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent.push(request)
+      return chatAnswer(request.requestId)
+    }
+    ;(proxy as any)._node.sendRequest = answer
+    ;(proxy as any)._node.sendRequestStream = answer
+    await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', body: cachedMessagesBody(), headers }))
+    return { provider: sent[0]!.headers['x-antseed-provider'], inputTokens: estimateRequestPromptTokens(sent[0]!.body) }
+  }
+  // The second asks for a stream only in its header, so the translation writes `stream` into the body.
+  for (const headers of [{}, { accept: 'text/event-stream' }] as Array<Record<string, string>>) {
+    const { inputTokens } = await route(1_000_000, headers)
+    assert.equal((await route(inputTokens, headers)).provider, 'tiered', `at the threshold, ${JSON.stringify(headers)}`)
+    assert.equal((await route(inputTokens - 1, headers)).provider, 'flat', `above it, ${JSON.stringify(headers)}`)
   }
 })
 
