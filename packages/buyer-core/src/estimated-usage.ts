@@ -189,8 +189,10 @@ const MAX_ADDED_INPUT_TOKENS_PER_SECOND = 200_000;
  * agent's several calls. A second bound, by the time the buyer waited
  * (`elapsedMs`), cuts output no model could write in that time, and input
  * beyond the request's own bytes plus what the seller could add to it (its
- * system prompt, an agent's turns) in that time. So a seller's usage figure
- * alone can never make the buyer owe more.
+ * system prompt, an agent's turns) in that time. Cached and fresh input are
+ * always parts of the input, never more than it. So a seller's usage figure
+ * alone can never make the buyer owe more. Usage already within every bound
+ * comes back as the same object.
  */
 export function boundedUsage(
   usage: ResponseUsage,
@@ -203,7 +205,11 @@ export function boundedUsage(
   const requestLimit = (requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT) * AGENT_OUTPUT_MULTIPLIER;
   const maxOutput = Math.min(timeLimit, requestLimit);
   const maxInput = Math.ceil(requestBytes + ADDED_INPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND);
-  if (usage.outputTokens <= maxOutput && usage.inputTokens <= maxInput) return usage;
+  const withinBounds = usage.outputTokens <= maxOutput
+    && usage.inputTokens <= maxInput
+    && usage.cachedInputTokens <= usage.inputTokens
+    && usage.freshInputTokens + usage.cachedInputTokens <= usage.inputTokens;
+  if (withinBounds) return usage;
   const inputTokens = Math.min(usage.inputTokens, maxInput);
   const cachedInputTokens = Math.min(usage.cachedInputTokens, inputTokens);
   return {
