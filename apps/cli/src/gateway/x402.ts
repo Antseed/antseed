@@ -1,4 +1,5 @@
 import { Contract, TypedDataEncoder, getAddress, isError, isHexString, recoverAddress, type ContractRunner } from 'ethers'
+import { MAX_TRANSFER_SIGNATURE_BYTES } from '@antseed/node'
 
 /**
  * x402 v2 over HTTP, `exact` scheme with EIP-3009 USDC transfers: the
@@ -11,7 +12,10 @@ export const PAYMENT_REQUIRED_HEADER = 'payment-required'
 export const PAYMENT_SIGNATURE_HEADER = 'payment-signature'
 export const PAYMENT_RESPONSE_HEADER = 'payment-response'
 
-const DEFAULT_MAX_TIMEOUT_SECONDS = 300
+/** The 402's `maxTimeoutSeconds`: how long a payment may stay valid, which x402 clients sign for. */
+export const DEFAULT_MAX_TIMEOUT_SECONDS = 300
+/** The least validity a payment must have left for a facilitator to land it. */
+export const MIN_REMAINING_VALIDITY_SECS = 6
 
 export interface X402Asset {
   /** CAIP-2 network id, e.g. `eip155:8453` for Base. */
@@ -63,6 +67,25 @@ export interface SettlementResponse {
   network: string
   payer: string
   errorReason?: string
+}
+
+/**
+ * Whether decoded JSON has the shape of an x402 `exact` payment: every field the gateway reads, of
+ * the type it reads it as. The values themselves are checked by {@link checkPaymentPayload}.
+ */
+export function isPaymentPayload(value: unknown): value is PaymentPayload {
+  if (!isObject(value) || typeof value.x402Version !== 'number' || !isObject(value.accepted) || !isObject(value.payload)) return false
+  const { accepted, payload } = value
+  if (!['scheme', 'network', 'asset', 'payTo'].every((field) => typeof accepted[field] === 'string')) return false
+  const authorization = payload.authorization
+  return typeof payload.signature === 'string'
+    && isObject(authorization)
+    && ['from', 'to', 'value', 'nonce'].every((field) => typeof authorization[field] === 'string')
+    && ['validAfter', 'validBefore'].every((field) => typeof authorization[field] === 'string' || typeof authorization[field] === 'number')
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 export function encodeHeaderJson(value: unknown): string {
@@ -127,10 +150,11 @@ function sameAddress(a: string, b: string): boolean {
 }
 
 /**
- * Checks the gateway can make before asking a facilitator: the payment pays
- * exactly what was asked, to the key's wallet, inside its validity window,
- * and is signed by the payer it names. Balance and nonce use are left to the
- * facilitator's on-chain simulation. Returns an x402 error reason, or null.
+ * Checks the gateway can make before settling: the payment pays exactly what
+ * was asked, to the key's wallet, has opened, and is signed by the payer it
+ * names. How much validity it has left is {@link checkRemainingValidity}'s, so
+ * a payment already handed on can be recognized after it expired. Balance and
+ * nonce use are left to the settlement. Returns an x402 error reason, or null.
  *
  * The signature is accepted as USDC accepts it: an ECDSA signature by the
  * payer, or, through `checkContractSignature`, one the contract at the payer's
@@ -144,24 +168,24 @@ export async function checkPaymentPayload(
   nowSeconds: number,
   checkContractSignature?: ContractSignatureCheck,
 ): Promise<string | null> {
+  if (!isPaymentPayload(payment)) return 'invalid_payload'
   if (payment.x402Version !== X402_VERSION) return 'invalid_x402_version'
-  const accepted = payment.accepted
-  if (!accepted || accepted.scheme !== 'exact') return 'unsupported_scheme'
+  const { accepted, payload: { authorization, signature } } = payment
+  if (accepted.scheme !== 'exact') return 'unsupported_scheme'
   if (accepted.network !== required.network) return 'invalid_network'
   if (!sameAddress(accepted.asset, required.asset) || !sameAddress(accepted.payTo, required.payTo)) {
     return 'invalid_payment_requirements'
   }
-  const authorization = payment.payload?.authorization
-  const signature = payment.payload?.signature
-  if (!authorization || typeof signature !== 'string') return 'invalid_payload'
+  // Bytes USDC can check: ECDSA, or a smart account's, up to the size a relayed transfer carries.
+  if (!isHexString(signature, true) || signature.length < 4 || (signature.length - 2) / 2 > MAX_TRANSFER_SIGNATURE_BYTES) {
+    return 'invalid_exact_evm_payload_signature'
+  }
   if (!sameAddress(authorization.to, required.payTo)) return 'invalid_exact_evm_payload_recipient_mismatch'
   if (authorization.value !== required.amount) return 'invalid_exact_evm_payload_authorization_value_mismatch'
   if (!/^\d+$/.test(String(authorization.validAfter)) || !/^\d+$/.test(String(authorization.validBefore))) {
     return 'invalid_payload'
   }
   if (Number(authorization.validAfter) > nowSeconds) return 'invalid_exact_evm_payload_authorization_valid_after'
-  // Leave the facilitator enough time to land the transaction.
-  if (Number(authorization.validBefore) < nowSeconds + 6) return 'invalid_exact_evm_payload_authorization_valid_before'
   let digest: string
   try {
     digest = TypedDataEncoder.hash(
@@ -173,8 +197,21 @@ export async function checkPaymentPayload(
     return 'invalid_exact_evm_payload_signature'
   }
   if (recoversTo(digest, signature, authorization.from)) return null
-  if (!checkContractSignature || !isHexString(signature, true)) return 'invalid_exact_evm_payload_signature'
+  if (!checkContractSignature) return 'invalid_exact_evm_payload_signature'
   return await checkContractSignature(authorization.from, digest, signature) ? null : 'invalid_exact_evm_payload_signature'
+}
+
+/**
+ * Whether a payment not yet settled has enough validity left for the settlement to land it (at least
+ * `minSecs`), and no more than the settlement waits for (`maxSecs`). An x402 error reason, or null.
+ */
+export function checkRemainingValidity(
+  authorization: { validBefore: string | number },
+  nowSeconds: number,
+  { minSecs = MIN_REMAINING_VALIDITY_SECS, maxSecs = Number.POSITIVE_INFINITY }: { minSecs?: number; maxSecs?: number } = {},
+): string | null {
+  const remainingSecs = Number(authorization.validBefore) - nowSeconds
+  return remainingSecs < minSecs || remainingSecs > maxSecs ? 'invalid_exact_evm_payload_authorization_valid_before' : null
 }
 
 function recoversTo(digest: string, signature: string, address: string): boolean {

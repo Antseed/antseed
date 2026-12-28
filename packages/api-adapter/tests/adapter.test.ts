@@ -1476,6 +1476,7 @@ describe('transformRequest anthropic to responses', () => {
         },
         required: ['path'],
       },
+      strict: false,
     }]);
 
     // The system prompt opens the input as a developer message, not `instructions`, which some

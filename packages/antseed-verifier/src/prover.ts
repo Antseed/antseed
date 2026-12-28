@@ -1,6 +1,6 @@
 import type { Prover, SellerRequest, SellerResponse } from './antseed-node-types.js'
 import './caps/index.js' // side-effect: register the capability menu
-import { getCapability, listCapabilities } from './capability.js'
+import { listCapabilities } from './capability.js'
 import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
 import { NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, encodeTeeTdxEvidence, tdxConfigKey } from './caps/tee-tdx.js'
 import { GPU_CAP_ID, gpuConfigKey } from './caps/gpu-nvidia.js'
@@ -53,6 +53,30 @@ function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+/** The lines last written for each request shape (see `logOutcome`). */
+const loggedOutcomes = new Map<string, string>()
+
+/**
+ * Buyers attest every few seconds, so an unchanged outcome is written once, not on every request.
+ * Outcomes are kept per request shape (the capabilities asked for, and whether the node quote was
+ * ruled out because the connection could not be bound), so buyers that ask for different things do
+ * not make each other's look new.
+ */
+function logOutcome(shape: string, lines: string[]): void {
+  // Compare without what differs on every round: the reply quoted after an HTTP status, the JSON
+  // parser's error (it quotes the reply too), configfs's random entry name or the nonce in a URL, and
+  // the size of a reply that is too large.
+  const outcome = lines
+    .map((line) => line
+      .replace(/(not offered: [^"]*?HTTP \d{3}).*/s, '$1')
+      .replace(/(not offered: (?:[\w ]+: )?).*\b(?:valid|in|after|of) JSON\b.*/s, '$1JSON')
+      .replace(/[0-9a-f]{16,}|\(\d+ bytes\)/g, '*'))
+    .join('\n')
+  if (loggedOutcomes.get(shape) === outcome) return
+  loggedOutcomes.set(shape, outcome)
+  for (const line of lines) process.stderr.write(line)
+}
+
 /**
  * Provider adapter path: when ANTSEED_VERIFIER_PROVIDER_ADAPTER names an adapter, fetch the
  * provider's evidence in-process (the adapter handles that provider's auth and response shape)
@@ -65,6 +89,7 @@ async function collectViaAdapter(
   caps: string[],
   evidence: Record<string, Uint8Array>,
   config: Record<string, string>,
+  log: string[],
 ): Promise<void> {
   const id = process.env[PROVIDER_ADAPTER]?.trim()
   if (!id) return
@@ -83,7 +108,7 @@ async function collectViaAdapter(
       put(GPU_CAP_ID, new TextEncoder().encode(JSON.stringify(ev.gpuEvidence)))
     }
   } catch (err) {
-    process.stderr.write(`[${VERIFIER_ID}] provider adapter "${id}" not offered: ${msg(err)}\n`)
+    log.push(`[${VERIFIER_ID}] provider adapter "${id}" not offered: ${msg(err)}\n`)
   }
 }
 
@@ -142,17 +167,17 @@ function baseConfig(): Record<string, string> {
  * no key is set (cap not offered) or the key's address does not match this node's peer id
  * (a mismatch would only fail on the buyer, so the prover disables it and logs instead).
  */
-function buildSigner(peerId: string): ((m: Uint8Array) => Promise<Uint8Array>) | undefined {
+function buildSigner(peerId: string, log: string[]): ((m: Uint8Array) => Promise<Uint8Array>) | undefined {
   const key = process.env[SIGNING_KEY]?.trim()
   if (!key) return undefined
   try {
     if (evmAddressFromPrivateKey(key) !== peerId) {
-      process.stderr.write(`[${VERIFIER_ID}] ${SIGNING_KEY} address != ${PEER_ID_KEY}; seller-bound disabled\n`)
+      log.push(`[${VERIFIER_ID}] ${SIGNING_KEY} address != ${PEER_ID_KEY}; seller-bound disabled\n`)
       return undefined
     }
     return signerFromPrivateKey(key)
   } catch (err) {
-    process.stderr.write(`[${VERIFIER_ID}] invalid ${SIGNING_KEY}; seller-bound disabled: ${msg(err)}\n`)
+    log.push(`[${VERIFIER_ID}] invalid ${SIGNING_KEY}; seller-bound disabled: ${msg(err)}\n`)
     return undefined
   }
 }
@@ -188,6 +213,7 @@ const prover: Prover = {
     }
 
     const config = baseConfig()
+    const log: string[] = []
     // A buyer that asks for it gets the node quote bound to its connection. The seller node sets
     // the header from the connection the request arrived on; without it the node cap is omitted
     // rather than minted unbound.
@@ -199,14 +225,17 @@ const prover: Prover = {
         config[tdxConfigKey(NODE_TEE_CAP_ID, 'source')] = 'unavailable'
       }
     }
-    const sign = buildSigner(peerId)
+    const sign = buildSigner(peerId, log)
 
     const evidence: Record<string, Uint8Array> = {}
+    const skipped: string[] = []
+    let shape = caps.includes(NODE_TEE_CAP_ID) ? `${config[tdxConfigKey(NODE_TEE_CAP_ID, 'source')]}` : ''
     // A selected provider adapter pre-fills the provider caps in-process, before the collect loop.
-    await collectViaAdapter(nonce, caps, evidence, config)
+    await collectViaAdapter(nonce, caps, evidence, config, log)
     // Registry order guarantees a dependency (tee-tdx) is collected before its dependents.
     for (const cap of listCapabilities()) {
       if (!caps.includes(cap.id) || !cap.collect) continue
+      shape += ` ${cap.id}`
       if (evidence[cap.id]) continue // already provided by the adapter
       try {
         const bytes = await cap.collect({ nonce, peerId, config, sign })
@@ -215,17 +244,18 @@ const prover: Prover = {
         config[evidenceConfigKey(cap.id)] = Buffer.from(bytes).toString('base64')
       } catch (err) {
         // Unsupported by this seller's infra (or a dependency was missing) — omit the cap.
-        process.stderr.write(`[${VERIFIER_ID}] capability "${cap.id}" not offered: ${msg(err)}\n`)
+        skipped.push(cap.id)
+        log.push(`[${VERIFIER_ID}] capability "${cap.id}" not offered: ${msg(err)}\n`)
       }
     }
 
     // One-line collection summary, so the seller sees which caps produced evidence this round.
     const collected = Object.keys(evidence)
-    const skipped = caps.filter((id) => !evidence[id] && getCapability(id)?.collect)
-    process.stderr.write(
+    log.push(
       `[${VERIFIER_ID}] attest: collected [${collected.join(', ')}]`
       + (skipped.length ? `; skipped [${skipped.join(', ')}]` : '') + '\n',
     )
+    logOutcome(shape, log)
 
     return { statusCode: 200, headers: { 'content-type': 'application/json' }, body: encodeAttestResponse(evidence) }
   },
