@@ -11,9 +11,6 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/node` (through the CLI and the desktop app): adaptive routing no longer takes a seller's own reported speed ... (your bullet)
 
 ## 2026-12-28 — CLI 0.1.292, Node 0.2.214
-...
-
-## 2026-12-28 — CLI 0.1.292, Node 0.2.214
 
 ### Packages
 
@@ -41,11 +38,7 @@ This project uses selective package publishing. Each release entry lists the pub
 - Buyer core (through `@antseed/node`, the CLI and the web SDK): a request to close a payment channel closes only the channel that was live when buyer-core got the call. If it waited behind another signature for the same seller, it could close the channel opened in its place meanwhile. It now fails and sends nothing, as it already did when the channel was replaced earlier in the wait.
 - Buyer core (through `@antseed/node`, the CLI and the web SDK): while the connection to a seller stays up, parallel calls to close the same channel in the same way send one request and all get its answer. Each sent its own, and all but the last got no answer and failed 60 seconds after sending. A parallel call that differs, for example in whether it attaches an authorization, fails at once with `A channel close request is already in flight`. A close whose connection dropped before it was sent fails, and no longer goes out over the connection that replaced it.
 - Web SDK: after `withdrawTimedOutChannel`, the browser buyer can send that seller requests again. When the channel's opening reserve or a top-up was still unconfirmed, every later request to the seller failed with `Unable to reconcile pending reserve` until the page was reloaded.
-<<<<<<< HEAD
-- `@antseed/node` (through the CLI and the desktop app): adaptive routing no longer takes a seller's own reported speed or first-token time as-is for a seller the buyer has not measured. A reported speed now counts as at most twice the network's typical speed, and a reported first-token time as at least half of it, as the reported success rate was already capped. A seller announcing inflated figures no longer wins a buyer's first requests on its report alone.
-=======
 - Verifier: a question set pinned to OpenRouter's `google-vertex` provider builds again. OpenRouter reports that provider as `Google`, which the CLI took for a different provider, so every build failed and the model was not audited. `claude-on-aws`, `mancer` and `sakana`, whose reported names also differ from their tags, are recognised too.
->>>>>>> upstream/main
 
 ## 2026-12-27 — CLI 0.1.291, Node 0.2.213, Desktop 0.2.121
 
