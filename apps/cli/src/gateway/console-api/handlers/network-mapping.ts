@@ -111,6 +111,13 @@ function capPricesField(pricing: Partial<ServiceTokenPricing>): Pick<Peer['servi
   } }
 }
 
+/** Whether a policy's image cap, not its token caps, judges a service, as `pricingExclusionReasons` in `route-policy.ts` does. */
+function hasImagePrice(apis: unknown, billing: unknown): boolean {
+  return strings(apis).includes('openai-images')
+    && Object.values(asRecord(billing)).some((model) => rows(asRecord(model)['components'])
+      .some((component) => component['unit'] === 'output_images' && num(component['priceUsd']) !== null))
+}
+
 /** One entry per advertised service, priced from the service's own entry or the provider default. */
 export function peerServices(row: Row): Peer['services'] {
   const pricing = asRecord(row['providerPricing'])
@@ -153,7 +160,7 @@ export function peerServices(row: Row): Peer['services'] {
         inputUsdPerMillion: num(price['inputUsdPerMillion']),
         outputUsdPerMillion: num(price['outputUsdPerMillion']),
         cachedInputUsdPerMillion: num(price['cachedInputUsdPerMillion']),
-        ...capPricesField(asRecord(priced[service])),
+        ...(hasImagePrice(apis, billing) ? {} : capPricesField(asRecord(priced[service]))),
         categories: Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string') : [],
         ...(Array.isArray(apis) ? { apiProtocols: apis.filter((api): api is string => typeof api === 'string') } : {}),
         paid,
