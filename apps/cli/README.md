@@ -726,7 +726,8 @@ epoch, a model with no audit that counts yet (at least 20% of its sellers got a
 SAME or DIFF) goes to the next auditor in its rotation with such an audit this
 epoch (from three quarters on, to the one after that), who audits it like its
 own; an auditor that shares findings with the others (see below) and then makes no
-progress for 12 hours loses its models without an audit at once; `verifier assignment` shows these
+progress for 12 hours loses its models without an audit at once, and leaves one that its
+stand-in is still auditing when it comes back; `verifier assignment` shows these
 stand-ins and `verifier run` prints `Stand-in: …`. How far the epoch has come is
 read from the chain's latest block. `--auditor` cannot be
 combined with `<model>`, `--all`, or `--resume-run`.
@@ -816,7 +817,8 @@ out in one transaction; if it stays undecided, the next auditor is asked. With n
 answer after 24 hours, or with less than 24 hours left in the epoch, the first
 audit goes out alone. Any auditor can send the audits of one that went offline;
 each audit is credited to the auditor that signed it. When no other auditor can be
-reached, `verifier submit` sends every audit as it is.
+reached, `verifier submit` sends every audit as it is, except one the others already
+have, which still waits for its answer.
 `verifier.channel.enabled: false` turns the sharing off.
 
 A DIFF sent alone is one auditor's report, and the contract records it only once a
