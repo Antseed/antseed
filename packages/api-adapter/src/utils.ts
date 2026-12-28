@@ -340,10 +340,13 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
   const separateCached = toNonNegativeInt(usage.cache_read_input_tokens ?? usage.prompt_cache_hit_tokens);
 
   const isSubsetShape = hasPromptTokens || inputDetails.cached_tokens !== undefined;
-  const cachedInputTokens = Math.max(subsetCached, separateCached);
+  const reportedCached = Math.max(subsetCached, separateCached);
   const rawInput = isSubsetShape ? baseInput : baseInput + cacheCreationInputTokens;
+  // In the subset shape the cache hits are part of the input count, so they
+  // can never exceed it: fresh + cached always equals the input.
+  const cachedInputTokens = isSubsetShape ? Math.min(reportedCached, rawInput) : reportedCached;
   const freshInputTokens = isSubsetShape
-    ? Math.max(0, rawInput - cachedInputTokens)
+    ? rawInput - cachedInputTokens
     : rawInput;
   const inputTokens = isSubsetShape
     ? rawInput
@@ -741,6 +744,8 @@ export function openAIResponsesEnding(finishReason: string | null): {
 } {
   if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
   if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
+  // Messages gave up matching the client's schema: no finished answer, and Responses has no reason for it.
+  if (finishReason === 'schema_enforcement_failed') return { status: 'incomplete' };
   return { status: 'completed' };
 }
 
@@ -815,6 +820,7 @@ export function openAIChatFinishReason(
   hasToolCalls = false,
 ): string | null {
   if (incomplete) return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
+  if (finishReason === 'schema_enforcement_failed') return 'length';
   return finishReason ?? (hasToolCalls ? 'tool_calls' : 'stop');
 }
 

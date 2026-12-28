@@ -977,6 +977,8 @@ export class ConnectionManager extends EventEmitter {
     endpoint: PeerEndpoint,
   ): void {
     const socket = this._connectOutboundSocket(endpoint);
+    // Lets close() and fail() destroy the socket before attachRawSocket takes over.
+    conn.attachSignalingSocket(socket);
 
     // Once offered, the handshake fails closed on timeout — never a plaintext downgrade.
     const useEncryption =

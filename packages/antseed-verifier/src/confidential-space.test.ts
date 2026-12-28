@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import { randomBytes } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify, type JWTPayload } from 'jose'
-import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, CS_STATE_ENV, checkConfidentialSpaceClaims, confidentialSpaceNonce, parseStateLocation } from './confidential-space.js'
+import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, CS_SELLER_CONFIG_GZ_ENV, CS_STATE_ENV, MAX_SELLER_CONFIG_BYTES, checkConfidentialSpaceClaims, confidentialSpaceNonce, parseStateLocation, sellerConfigText } from './confidential-space.js'
 import { NODE_TEE_CAP_ID, NODE_UPSTREAMS_CLAIM, encodeConfidentialSpaceEvidence, nodeTeeCapability, providerTeeCapability, verifyTdxEvidence } from './caps/tee-tdx.js'
 import { claimId, computeReportData } from './shared.js'
 import { TEST_IMAGE } from './dstack-build.fixture.js'
@@ -122,6 +123,32 @@ describe('checkConfidentialSpaceClaims', () => {
     const withoutConfig = claims()
     delete withoutConfig.submods.container.env_override[CS_SELLER_CONFIG_ENV]
     expect(check(withoutConfig)).toMatchObject({ error: expect.stringMatching(/seller config must be set/) })
+  })
+
+  it('reads a gzipped config override and applies the same rules to it', () => {
+    const gz = (text: string) => gzipSync(Buffer.from(text)).toString('base64')
+    /** Claims with only the gzipped config override, set to `value` as is. */
+    const gzClaims = (value: string) => {
+      const c = claims({}, { [CS_SELLER_CONFIG_GZ_ENV]: value })
+      delete c.submods.container.env_override[CS_SELLER_CONFIG_ENV]
+      return c
+    }
+    expect(check(gzClaims(gz(JSON.stringify(CONFIG))))).toEqual(check(claims()))
+    const http = { seller: { providers: { o: { plugin: 'openai', baseUrl: 'http://upstream.example', apiKeyEnv: 'VENICE_API_KEY', services: {} } } } }
+    expect(check(gzClaims(gz(JSON.stringify(http))))).toMatchObject({ error: expect.stringMatching(/https URL/) })
+    expect(check(claims({}, { [CS_SELLER_CONFIG_GZ_ENV]: gz(JSON.stringify(CONFIG)) }))).toMatchObject({ error: expect.stringMatching(/not both/) })
+    expect(check(gzClaims(gz('not json')))).toMatchObject({ error: 'seller config is not JSON' })
+    expect(check(gzClaims(gz('')))).toMatchObject({ error: 'seller config is not JSON' })
+    expect(check(gzClaims(Buffer.from(JSON.stringify(CONFIG)).toString('base64')))).toMatchObject({ error: `${CS_SELLER_CONFIG_GZ_ENV} is not gzipped JSON` })
+    expect(check(gzClaims('not base64!'))).toMatchObject({ error: `${CS_SELLER_CONFIG_GZ_ENV} must be base64` })
+  })
+
+  it('refuses a gzipped config that expands past the limit', () => {
+    const bomb = gzipSync(Buffer.alloc(MAX_SELLER_CONFIG_BYTES + 1, 0x20)).toString('base64')
+    expect(bomb.length).toBeLessThan(64 * 1024)
+    expect(() => sellerConfigText({ [CS_SELLER_CONFIG_GZ_ENV]: bomb })).toThrow(`${CS_SELLER_CONFIG_GZ_ENV} expands past ${MAX_SELLER_CONFIG_BYTES} bytes`)
+    const fits = gzipSync(Buffer.alloc(MAX_SELLER_CONFIG_BYTES, 0x20)).toString('base64')
+    expect(sellerConfigText({ [CS_SELLER_CONFIG_GZ_ENV]: fits })).toHaveLength(MAX_SELLER_CONFIG_BYTES)
   })
 
   it('only fetches secrets the config names as API keys, or the node identity, RPC URLs and alerts token', () => {
