@@ -97,13 +97,43 @@ function isReadOnlySegment(segment: string): boolean {
     && !/\bawk\b[^\n]*(?:\bsystem\s*\(|\bgetline\b|\{[^}]*(?:\|\s*["']|["']\s*\|))/.test(segment);
 }
 
+function pipeStages(command: string): string[] {
+  return command.split('|').map((segment) => segment.trim()).filter(Boolean);
+}
+
 function isReadOnlyShellCommand(command: string): boolean {
   if (hasUnsafeShellComposition(command)) return false;
   // Pipes are allowed only when every stage is itself read-only (e.g.
   // `grep foo file | wc -l`), so a pipe into `sh`/`node`/etc. cannot auto-allow.
-  const segments = command.split('|').map((segment) => segment.trim()).filter(Boolean);
+  const segments = pipeStages(command);
   if (segments.length === 0) return false;
   return segments.every(isReadOnlySegment);
+}
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'ls-files', 'remote', 'config']);
+const GIT_CONFIG_READS = /^git\s+config\s+(?:get|list)(?:\s|$)|\s(?:--get(?:-all|-regexp|-urlmatch)?|--list|-l)(?:\s|$)/;
+const GIT_CONFIG_WRITES = /\s(?:--add|--unset(?:-all)?|--replace-all|--edit|-e|--rename-section|--remove-section)(?:\s|$)/;
+
+// A plain `git <read-only subcommand>`: no env or `-c` before it (those can set
+// a pager, an external diff or another program git runs), no shell redirect, no
+// option that writes a file (`--output`) or runs a configured diff program
+// (`--ext-diff`), and `git config` only in a form that reads.
+function isReadOnlyGitSegment(segment: string): boolean {
+  if (!/^git\s/.test(segment)) return false;
+  const subcommand = firstGitSubcommand(segment);
+  if (!READ_ONLY_GIT_SUBCOMMANDS.has(subcommand)) return false;
+  if (hasShellWriteOperator(segment) || /\s--(?:output|ext-diff)(?:[\s=]|$)/.test(segment)) return false;
+  if (subcommand === 'config') return GIT_CONFIG_READS.test(segment) && !GIT_CONFIG_WRITES.test(segment);
+  return true;
+}
+
+// The first pipe stage is a read-only git command and every later stage passes
+// the same check as the plain read path, so `git log | head` auto-allows and
+// `git log | sh` does not.
+function isReadOnlyGitCommand(command: string): boolean {
+  if (hasUnsafeShellComposition(command)) return false;
+  const [first, ...rest] = pipeStages(command);
+  return first !== undefined && isReadOnlyGitSegment(first) && rest.every(isReadOnlySegment);
 }
 
 function isFileChangingShellCommand(command: string): boolean {
@@ -114,7 +144,6 @@ function isFileChangingShellCommand(command: string): boolean {
 function classifyBashCommand(command: string, scopeId?: string | null): BashPermissionClass {
   const normalized = command.trim().toLowerCase();
   const word = firstShellWord(command);
-  const gitSubcommand = firstGitSubcommand(command);
   const canAlwaysAllow = hasScope(scopeId);
 
   if (isSensitiveShellCommand(normalized)) {
@@ -138,8 +167,7 @@ function classifyBashCommand(command: string, scopeId?: string | null): BashPerm
   }
 
   if (word === 'git') {
-    const readOnlyGit = new Set(['status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'ls-files', 'remote', 'config']);
-    if (readOnlyGit.has(gitSubcommand) && !hasUnsafeShellComposition(normalized)) {
+    if (isReadOnlyGitCommand(normalized)) {
       return {
         key: 'bash:git-read',
         label: 'read-only git commands',

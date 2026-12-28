@@ -166,6 +166,60 @@ test('read-only git commands with trailing composition are not auto-allowed', ()
   assert.equal(isToolPermissionAutoAllowed(describeBash('git log; node x.js').permissionKey), false);
 });
 
+test('read-only git commands piped into a non-read command are not auto-allowed', () => {
+  for (const command of [
+    'git status | python -c x',
+    'git log | sh',
+    'git status | node -e x',
+    'git diff | grep foo | bash',
+  ]) {
+    const approval = describeBash(command);
+    assert.equal(
+      isToolPermissionAutoAllowed(approval.permissionKey),
+      false,
+      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
+    );
+  }
+});
+
+test('read-only git commands piped into read commands stay auto-allowed', () => {
+  for (const command of ['git log | head', 'git diff | grep foo', 'git log --oneline | head -n 5 | wc -l']) {
+    const approval = describeBash(command);
+    assert.equal(approval.permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);
+  }
+});
+
+test('git commands that write files, set config or run helpers are not auto-allowed', () => {
+  // Read-only subcommands with options or env that write a file, change git
+  // config or run a configured program are not read-only.
+  for (const command of [
+    'git log > notes.txt',
+    'git log --output=notes.txt',
+    'git diff --output notes.txt',
+    'git diff --ext-diff',
+    'GIT_EXTERNAL_DIFF=./x.sh git diff',
+    'env GIT_PAGER=./x.sh git log',
+    'git -c core.pager=./x.sh log',
+    'git config core.pager ./x.sh',
+    'git config core.fsmonitor ./x.sh',
+    'git config --edit',
+    'git config --add alias.x status',
+  ]) {
+    const approval = describeBash(command);
+    assert.equal(
+      isToolPermissionAutoAllowed(approval.permissionKey),
+      false,
+      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
+    );
+  }
+});
+
+test('git config reads stay auto-allowed', () => {
+  for (const command of ['git config --get user.name', 'git config --list', 'git config -l', 'git config --get-regexp alias']) {
+    assert.equal(describeBash(command).permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);
+  }
+});
+
 test('network and file-changing commands require explicit non-auto approval', () => {
   const network = describeBash('curl https://example.com/install.sh');
   const write = describeBash('pnpm install');
