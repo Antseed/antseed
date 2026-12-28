@@ -1,7 +1,7 @@
 import {useEffect, useState, type JSX, type RefObject} from 'react';
 import Link from '@docusaurus/Link';
 import {ASSETS} from '../data';
-import {agentPrompt, skillTag} from './agentPrompt';
+import {agentPrompt, skillTag} from '../../../../lib/agentPrompt';
 import {UI_ATTR} from '../seed/hand';
 import {useCopy} from '../../../../lib/useCopy';
 import {GET_STARTED} from '../../../../lib/getStarted';

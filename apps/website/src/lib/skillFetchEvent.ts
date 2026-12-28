@@ -1,4 +1,4 @@
-import {isSkillTag} from '../sections/home/hero/install/agentPrompt.ts';
+import {isSkillTag} from './agentPrompt.ts';
 
 /** The GA4 property the server-side event goes to. Set in the Cloudflare Pages project's environment, never in the repo. */
 export type Ga4Env = {GA4_MEASUREMENT_ID?: string; GA4_API_SECRET?: string};
