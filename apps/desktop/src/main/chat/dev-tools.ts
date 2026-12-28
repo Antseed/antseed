@@ -132,8 +132,6 @@ export function createStartDevServerTool(sendToRenderer?: SendToRenderer): ToolD
       'The tool waits for the server to be ready, returns the URL, and opens it in the preview panel.',
     parameters: StartDevServerParams,
     async execute(_toolCallId, params, signal) {
-      // Allowed, then stopped while another tool of the same reply waited for its approval.
-      if (signal?.aborted) throw new Error('Stopped by the user.');
       const { command, cwd, port: expectedPort } = params as Static<typeof StartDevServerParams>;
 
       if (!existsSync(cwd)) {

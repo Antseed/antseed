@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -57,6 +57,8 @@ type Seller = {
   unanswered?: number;
   /** Tokens the last old reply counted. */
   counted?: number;
+  /** Question B's reply breaks off after its first words, as it fails or waits for Stop, or question B is refused. */
+  broken?: 'error' | 'aborted' | 'refused';
   /** The tools question A is answered with. */
   tools?: Array<{ name: string; arguments: object }>;
 };
@@ -68,12 +70,14 @@ const OTHER_SELLER = 'b'.repeat(40);
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [], anthropic, outputs, strict, uncounted, unnamed, replyLength = 0, unanswered = 0, counted = 1_010, tools }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [], anthropic, outputs, strict, uncounted, unnamed, replyLength = 0, unanswered = 0, counted = 1_010, broken, tools }: Seller) {
   const requests: string[] = [];
   /** Each request with its model and whether it asks for Private sellers. */
   const sent: string[] = [];
   const previews: string[] = [];
   const approvals: string[] = [];
+  /** Everything sent to the window. */
+  const shown: string[] = [];
   const bodies: string[] = [];
   /** Everything each request carried, in the order of `sent`. */
   const carried: string[] = [];
@@ -138,6 +142,11 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
         { type: 'message_stop' },
       ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
     }
+    if (broken && !summary && question === 'question B') {
+      if (broken === 'refused') return res.end('data: {"error":{"message":"it broke","type":"invalid_request_error"}}\n\n');
+      res.write(chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: 'half a reply' } }] }));
+      return broken === 'error' ? res.end('data: {"error":{"message":"it broke","type":"invalid_request_error"}}\n\n') : undefined;
+    }
     const calls = question === 'question A' ? tools : undefined;
     res.end([
       chunk({ choices: [{ index: 0, delta: calls
@@ -172,10 +181,13 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   Object.assign(gateway, { origin, privacy: 'anonymous' });
   const handlers = new Map<string, (event: null, ...args: unknown[]) => Promise<unknown>>();
   let replyShown = () => {};
+  let onShown: ((channel: string) => void) | undefined;
   const engine = registerPiChatHandlers({
     ipcMain: { handle: (channel: string, handler: (event: null, ...args: unknown[]) => Promise<unknown>) => handlers.set(channel, handler) } as unknown as RegisterPiChatHandlersOptions['ipcMain'],
     configPath: path.join(home, 'config.json'),
     sendToRenderer: (channel, payload) => {
+      shown.push(`${channel} ${JSON.stringify(payload)}`);
+      onShown?.(channel);
       if (channel === 'chat:ai-stream-done') replyShown();
       if (channel === 'chat:tool-approval-requested') approvals.push((payload as { id: string }).id);
     },
@@ -186,6 +198,13 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     sent,
     previews,
     approvals,
+    shown,
+    whenShown: (listener: typeof onShown) => { onShown = listener; },
+    /** What the tools answered, as saved in the chat. */
+    results: () => readFileSync(manager.getSessionFile()!, 'utf8').trim().split('\n').map((line) => (JSON.parse(line) as { message?: { role: string; content: Array<{ text: string }> } }).message)
+      .filter((message) => message?.role === 'toolResult').map((message) => message!.content.map((block) => block.text).join('')),
+    /** The media files saved for the chat. */
+    media: () => { const folder = path.join(CHAT_SESSIONS_DIR, '..', 'attachments', id); return existsSync(folder) ? readdirSync(folder) : []; },
     bodies,
     carried,
     engine,
@@ -480,6 +499,33 @@ test('what the person added after the last reply goes to no other seller than th
   }
 });
 
+test('with a pinned seller, an interrupted reply goes to no other seller either, as a summary includes it and a message does not', async (t) => {
+  const small = `${OTHER_SELLER}@small`;
+  for (const [broken, next, by] of [
+    ['error', small, small], ['error', 'small', 'm'], ['aborted', small, small], ['aborted', 'small', 'm'],
+    // Without any text there is nothing to pass on.
+    ['refused', small, `${SELLER}@m`],
+  ] as const) {
+    const name = `${broken}, ${next}`;
+    const chat = await longChat(t, { old: 12, windows: { m: 200_000, b: 200_000, small: 64_000 }, broken });
+    await chat.choose(`${OTHER_SELLER}@b`);
+    const interrupted = chat.send('question B');
+    if (broken !== 'refused') await until(() => chat.shown.some((event) => event.includes('half a reply')));
+    if (broken === 'aborted') await chat.stop();
+    assert.equal((await ended(interrupted)).ok, false, name);
+    await chat.choose('m');
+    // Long enough that the summary keeps nothing from before it.
+    assert.equal((await chat.send('question C '.padEnd(80_000, 'c'))).ok, true, name);
+    await chat.choose(next);
+    // The pinned seller's small model can't take the chat, as without this summary.
+    assert.equal((await chat.send('question D')).ok, by !== small, name);
+    // The summary takes two requests here: the older messages, and the turn it cuts through.
+    assert.deepEqual(chat.sent, [`question B on ${OTHER_SELLER}@b`, 'question C on m', `summary on ${by}`, `summary on ${by}`, `question D on ${next}`], name);
+    const half = chat.carried.map((body) => body.includes('half a reply'));
+    assert.deepEqual([half[1], half[2] || half[3]], [false, broken !== 'refused'], name);
+  }
+});
+
 test('the old model is asked over its own API, within its own output limit', async (t) => {
   // As after a restart: nothing was sent to the old model yet.
   const chat = await longChat(t, { windows: { m: 200_000, small: 64_000 }, anthropic: 'm', outputs: { m: 8_000 }, counted: 184_000 });
@@ -506,20 +552,65 @@ test('a chat waiting for a tool approval is freed by Delete, Stop and a new mess
   }
 });
 
-test('Stop while a second approval is open does not start what the first one allowed', async (t) => {
-  const started = path.join(home, 'started');
-  const chat = await longChat(t, {
-    used: 100_000,
-    tools: [{ name: 'start_dev_server', arguments: { command: `touch ${started}`, cwd: home } }, { name: 'bash', arguments: { command: 'touch never' } }],
-  });
-  const waiting = chat.send('question A');
+const PICTURE = path.join(home, 'shot.png');
+writeFileSync(PICTURE, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+const tool = (name: string, args: object) => ({ name, arguments: args });
+const PREVIEW = tool('open_browser_preview', { url: 'http://localhost:3000' });
+const MEDIA = tool('show_media', { path: PICTURE });
+
+test('Delete, Stop and a new message during an open approval also skip the other tools of that reply', async (t) => {
+  const marker = path.join(home, 'marker');
+  const touch = tool('bash', { command: `touch ${marker}` });
+  const read = tool('read', { path: PICTURE });
+  const tools = [PREVIEW, MEDIA, read, tool('start_dev_server', { command: `touch ${marker}`, cwd: home }), touch, touch, PREVIEW, MEDIA, read, tool('bash', { command: 'ls' })];
+  for (const how of ['Delete', 'Stop', 'a new message']) {
+    const chat = await longChat(t, { used: 100_000, tools });
+    const waiting = chat.send('question A');
+    for (const allowed of [0, 1]) {
+      await until(() => chat.approvals.length > allowed);
+      chat.engine.resolveToolApproval(chat.approvals[allowed]!, 'allow_once');
+    }
+    await until(() => chat.approvals.length === 3);
+    await ended(how === 'Delete' ? chat.remove() : how === 'Stop' ? chat.stop() : chat.send('question B'));
+    await ended(waiting);
+    await sleep(300);
+    assert.deepEqual(chat.shown.filter((event) => event.startsWith('browser-preview:open')), [], how);
+    assert.deepEqual(chat.media(), [], how);
+    assert.equal(existsSync(marker), false, how);
+    // bash is not even started, and pi's own tools refuse by themselves.
+    if (how !== 'Delete') assert.deepEqual(chat.results().sort(), ['Operation aborted', ...Array<string>(8).fill('Stopped by the user.'), 'Tool execution was denied by the user.'], how);
+  }
+});
+
+test('without a Stop, the tools of a reply run as before, also after a denied one', async (t) => {
+  const ran = (n: number) => path.join(home, `ran-on-${n}`);
+  const chat = await longChat(t, { used: 100_000, tools: [PREVIEW, MEDIA, ...[1, 2].map((n) => tool('bash', { command: `touch ${ran(n)}` })), PREVIEW, tool('bash', { command: `ls ${PICTURE}` })] });
+  const reply = chat.send('question A');
   await until(() => chat.approvals.length === 1);
   chat.engine.resolveToolApproval(chat.approvals[0]!, 'allow_once');
   await until(() => chat.approvals.length === 2);
-  await ended(chat.stop());
-  await ended(waiting);
-  await sleep(500);
-  assert.equal(existsSync(started), false);
+  chat.engine.resolveToolApproval(chat.approvals[1]!, 'deny');
+  assert.equal((await ended(reply)).ok, true);
+  assert.equal(chat.shown.filter((event) => event.startsWith('browser-preview:open')).length, 2);
+  assert.equal(chat.media().length, 1);
+  assert.deepEqual([existsSync(ran(1)), existsSync(ran(2))], [true, false]);
+  const results = chat.results();
+  assert.equal(results.length, 6);
+  assert.equal(results.filter((result) => result === 'Tool execution was denied by the user.').length, 1);
+  assert.ok(results.some((result) => result.includes(PICTURE)));
+});
+
+test('Stop at any moment before an approval is asked for leaves none open', async (t) => {
+  for (let steps = 0; steps < 40; steps++) {
+    const chat = await longChat(t, { old: 1, tools: [tool('bash', { command: 'touch never' })] });
+    let stopped: Promise<unknown> | undefined;
+    chat.whenShown((channel) => {
+      if (channel !== 'chat:ai-tool-executing') return;
+      stopped = (async () => { for (let step = 0; step < steps; step++) await null; await chat.stop(); })();
+    });
+    await ended(chat.send('question A'));
+    await ended(stopped!);
+  }
 });
 
 test('Stop while the old model is looked up sends nothing, keeps the question, and the chat goes on', async (t) => {

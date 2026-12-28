@@ -13,7 +13,7 @@ import { lastServingSeller } from './auto-seller.js';
 import { PendingRuns, registerActiveRun } from './pending-runs.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import type { AgentSessionEvent, ExtensionAPI } from '@mariozechner/pi-coding-agent';
+import type { AgentSessionEvent, ExtensionAPI, ToolDefinition } from '@mariozechner/pi-coding-agent';
 import {
   AuthStorage,
   createAgentSession,
@@ -120,6 +120,9 @@ import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
 import type { ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
+
+/** What a stopped run's tools answer instead of running. */
+const STOPPED = 'Stopped by the user.';
 
 /** What the engine knows about a gateway model, for one send. */
 export type ResolvedChatModel = {
@@ -358,6 +361,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         // Before approval: the user is never asked about a call whose arguments are cut off.
         const cut = cutReplies.toolCall();
         if (cut) return cut;
+        // A stopped run still goes through the other tools of its reply: none runs, and nobody is asked about them.
+        if (stopped?.aborted) return { block: true, reason: STOPPED };
         if (!requiresToolApproval(permissionMode, event.toolName)) {
           return undefined;
         }
@@ -372,8 +377,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           return undefined;
         }
 
-        // A stopped run still goes through the other tools of its reply: nobody is asked about them.
-        if (stopped?.aborted) return { block: true, reason: 'Stopped by the user.' };
+        // Again: a Stop during that lookup found no approval to cancel.
+        if (stopped?.aborted) return { block: true, reason: STOPPED };
         const decision = await requestToolApproval({
           id: randomUUID(),
           conversationId,
@@ -438,7 +443,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         createShowMediaTool(conversationId, chatWorkspaceDir),
         createChatImagePathTool(conversationId),
         createChatVideoPathTool(conversationId),
-      ],
+      ].map((tool): ToolDefinition => ({
+        ...tool,
+        // Let through, then stopped while another tool of the same reply waited for its approval. pi's own tools check this too.
+        execute: async (id, params, stopped, ...rest) => {
+          if (stopped?.aborted) throw new Error(STOPPED);
+          return tool.execute(id, params, stopped, ...rest);
+        },
+      })),
       resourceLoader,
     });
 
@@ -870,8 +882,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           if (!reply || reply.model === serviceId) return gatewayModel;
           const pinned = splitPinnedModel(serviceId).peerId;
           const seller = splitPinnedModel(reply.model).peerId ?? reply.meta?.peerId;
-          // With a pinned seller, another one gets only what it already has: the chat up to its own reply.
-          if (pinned && seller !== pinned && !(seller && session.messages.at(-1) === reply)) return gatewayModel;
+          // With a pinned seller, another one gets only what it already has: the chat up to its own reply,
+          // and no interrupted reply, which a summary includes and a message leaves out.
+          const interrupted = session.messages.some((message) => message.role === 'assistant' && ['error', 'aborted'].includes(message.stopReason) && message.content.length > 0);
+          if (pinned && seller !== pinned && !(seller && session.messages.at(-1) === reply && !interrupted)) return gatewayModel;
           const modelId = pinned ? joinPinnedModel(reply.model, seller) : reply.model;
           const { model, preferredPeerId: preferred } = await resolveModel(endpoint, modelId, reply.meta?.peerId ?? null);
           if (!model?.protocol) return gatewayModel;
