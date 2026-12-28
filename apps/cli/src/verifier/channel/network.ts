@@ -1,16 +1,16 @@
-import { randomInt } from 'node:crypto'
 import { connect, createServer, type AddressInfo, type Server, type Socket } from 'node:net'
 import { DEFAULT_DHT_CONFIG, DHTNode, isForbiddenIp, type DHTNodeConfig, type DHTPeerEndpoint } from '@antseed/node/discovery'
 import { NatTraversal } from '@antseed/node/p2p'
 import { toPeerId } from '@antseed/node'
-import { answerAuditor, callAuditor, newReplayGuard, type Pair, type Session } from './session.js'
+import type { Wallet } from 'ethers'
+import { answerAuditor, callAuditor, newReplayGuard, type Session } from './session.js'
 
 /** Connections without an auditor's hello yet; one more closes the oldest. A real caller's hello comes right away. */
 const MAX_STRANGERS = 64
 /** Connections from one IP address; one more closes its oldest, those without a hello first. */
 const MAX_CONNECTIONS_PER_HOST = 16
 const MAX_CONNECTIONS = 512
-/** Addresses called for one auditor in one meeting. Anyone who stores DHT entries can add wrong ones to a topic. */
+/** Addresses called for one auditor in one meeting. Anyone can add wrong ones to an auditor's topic. */
 const MAX_ADDRESSES = 1_024
 /** How many of them at the same time. */
 const MAX_CALLS = 64
@@ -38,20 +38,27 @@ export interface MeetResult {
   error: string | null
 }
 
-/** Where auditors were reached before, kept by the caller, so that wrong DHT entries only matter for a first contact. */
-export interface KnownAddresses {
-  last: Readonly<Record<string, DHTPeerEndpoint>>
+export interface Meeting {
+  /** This auditor's. */
+  wallet: Wallet
+  /** The other current auditors. */
+  auditors: readonly string[]
+  /** Where an auditor announces its address in the DHT. */
+  topicOf: (auditor: string) => Buffer
+  swap: (session: Session) => Promise<void>
+  /** Where auditors were reached before, so that wrong DHT entries only matter for a first contact. */
+  addresses: Readonly<Record<string, DHTPeerEndpoint>>
   /** Called after posts were swapped with an auditor at this address. */
   reached: (auditor: string, address: DHTPeerEndpoint) => Promise<void>
 }
 
 /**
- * How auditors reach each other: they look each other up in Antseed's DHT and connect directly. Opening, meeting and
- * closing never throw. What does not work right now is in `warnings`; the rest works without it, and every meeting tries
- * it again.
+ * How auditors reach each other: each one with an open port announces it in Antseed's DHT under its public address, and
+ * the others connect directly. Opening, meeting and closing never throw. What does not work right now is in `warnings`;
+ * the rest works without it, and every meeting tries it again.
  *
- * The DHT does not hide an auditor's IP address from someone who looks for it: nobody else uses topics that cannot be
- * computed. Which auditor it is stays hidden. Whoever audits from the same IP address can be recognised by sellers.
+ * The IP address is public: anyone can look up which one belongs to which auditor. Audits must reach sellers from another
+ * IP address and wallet.
  */
 export class ChannelNetwork {
   private readonly problems = new Map<'dht' | 'port' | 'router', string>()
@@ -68,11 +75,10 @@ export class ChannelNetwork {
   private routerOpenedAt = -Infinity
   private opening: Promise<void> | null = null
   private closed = false
-  private pairs: readonly Pair[] = []
-  private talk: (session: Session) => Promise<void> = async () => {}
+  private meeting: Meeting | null = null
 
   private constructor(private readonly options: ChannelNetworkOptions) {
-    // The DHT never shows this id to anyone, so it says nothing about the auditor.
+    // The DHT never uses this id.
     this.dht = new DHTNode({ ...DEFAULT_DHT_CONFIG, ...options.dht, peerId: toPeerId('0'.repeat(40)), port: 0 })
   }
 
@@ -94,17 +100,16 @@ export class ChannelNetwork {
     return (this.server?.address() as AddressInfo | null)?.port ?? null
   }
 
-  /** Calls the auditor of every pair and has `talk` swap posts with it. From now on, only these auditors are answered. */
-  async meet(pairs: readonly Pair[], talk: (session: Session) => Promise<void>, known: KnownAddresses): Promise<MeetResult[]> {
-    this.pairs = pairs
-    this.talk = talk
-    if (this.closed) return pairs.map(({ auditor }) => ({ auditor, error: 'the channel is closed' }))
+  /** Calls every other auditor and swaps posts with it. From now on, only these auditors are answered. */
+  async meet(meeting: Meeting): Promise<MeetResult[]> {
+    this.meeting = meeting
+    const { wallet, auditors, topicOf } = meeting
+    if (this.closed) return auditors.map((auditor) => ({ auditor, error: 'the channel is closed' }))
     const opening = this.openPort()
-    const topics = pairs.map(({ topic }) => topic)
-    const found = await this.dht.lookupEach(topics).catch(() => topics.map(() => []))
+    const found = await this.dht.lookupEach(auditors.map(topicOf)).catch(() => [])
     const [results] = await Promise.all([
-      Promise.all(pairs.map(async (pair, index) => ({ auditor: pair.auditor, error: await this.call(pair, found[index]!, known) }))),
-      opening.then(() => this.announce(topics)),
+      Promise.all(auditors.map(async (auditor, index) => ({ auditor, error: await this.call(meeting, auditor, found[index] ?? []) }))),
+      opening.then(() => this.announce(topicOf(wallet.address))),
     ])
     return results
   }
@@ -118,9 +123,8 @@ export class ChannelNetwork {
   }
 
   /** Announcing fails when no DHT node answers; the next meeting tries again. */
-  private async announce(topics: readonly Buffer[]): Promise<void> {
-    const { port } = this
-    if (port !== null) await Promise.allSettled(topics.map((topic) => this.dht.announce(topic, port)))
+  private async announce(topic: Buffer): Promise<void> {
+    if (this.port !== null) await this.dht.announce(topic, this.port).catch(() => {})
   }
 
   /** Listens and has the router open the port, as far as that is not done or has to be renewed. Never throws. */
@@ -163,8 +167,14 @@ export class ChannelNetwork {
     this.callers.add(socket)
     this.strangers.add(socket)
     try {
-      const answered = answerAuditor(socket, () => this.pairs, this.replays, () => this.strangers.delete(socket))
-      await this.swap(await this.within(this.options.connectTimeoutMs ?? 10_000, socket, answered))
+      const { meeting } = this
+      if (!meeting) return
+      const connectTimeoutMs = this.options.connectTimeoutMs ?? 10_000
+      const session = await this.within(connectTimeoutMs, socket, answerAuditor(socket, meeting.wallet, meeting.auditors, this.replays))
+      this.strangers.delete(socket)
+      // Someone in between could have passed the hello on. Only the auditor itself has the keys for a first message.
+      await this.within(connectTimeoutMs, socket, session.receive())
+      await this.swap(meeting, session)
     } catch {
       // A stranger, or an auditor whose connection broke: it calls again.
     } finally {
@@ -184,8 +194,8 @@ export class ChannelNetwork {
    * Calls the addresses until posts were swapped at one of them. Returns why that failed, or null. That the auditor itself
    * answers is not enough: someone in between can pass its answer on and then nothing more.
    */
-  private async call(pair: Pair, found: readonly DHTPeerEndpoint[], known: KnownAddresses): Promise<string | null> {
-    const last = known.last[pair.auditor]
+  private async call(meeting: Meeting, auditor: string, found: readonly DHTPeerEndpoint[]): Promise<string | null> {
+    const last = meeting.addresses[auditor]
     const addresses = callOrder(last ? [last] : [], found.filter(({ host }) => this.options.dht.allowPrivateIPs || !isForbiddenIp(host)))
     if (addresses.length === 0) return 'not found in the DHT'
     if (this.closed) return 'the channel is closed'
@@ -198,14 +208,14 @@ export class ChannelNetwork {
         if (!address) return
         const socket = this.track(connect({ ...address, noDelay: true }))
         sockets.add(socket)
-        const session = await this.within(this.options.connectTimeoutMs ?? 10_000, socket, callAuditor(socket, pair)).catch(() => null)
+        const session = await this.within(this.options.connectTimeoutMs ?? 10_000, socket, callAuditor(socket, meeting.wallet, auditor)).catch(() => null)
         try {
           if (!session) continue
-          await this.swap(session)
+          await this.swap(meeting, session)
           if (swapped) return
           swapped = true
           for (const other of sockets) if (other !== socket) other.destroy()
-          await known.reached(pair.auditor, address)
+          await meeting.reached(auditor, address)
         } catch (cause) {
           error = (cause as Error).message
         } finally {
@@ -218,8 +228,8 @@ export class ChannelNetwork {
     return swapped ? null : error
   }
 
-  private swap(session: Session): Promise<void> {
-    return this.within(this.options.swapTimeoutMs ?? 60_000, session.socket, this.talk(session))
+  private swap(meeting: Meeting, session: Session): Promise<void> {
+    return this.within(this.options.swapTimeoutMs ?? 60_000, session.socket, meeting.swap(session))
   }
 
   /** `work` on a socket that is cut off after `ms`, which ends the work. */
@@ -250,7 +260,8 @@ export class ChannelNetwork {
  * many ports does not hide the others.
  */
 export function callOrder(last: readonly DHTPeerEndpoint[], found: readonly DHTPeerEndpoint[]): DHTPeerEndpoint[] {
-  const unique = new Map([...last, ...shuffled(found)].map((address) => [`${address.host}:${address.port}`, address]))
+  const shuffled = found.map((address) => ({ address, at: Math.random() })).sort((left, right) => left.at - right.at).map(({ address }) => address)
+  const unique = new Map([...last, ...shuffled].map((address) => [`${address.host}:${address.port}`, address]))
   const ports = new Map<string, number>()
   const ranked = [...unique.values()].map((address) => {
     const rank = ports.get(address.host) ?? 0
@@ -258,13 +269,4 @@ export function callOrder(last: readonly DHTPeerEndpoint[], found: readonly DHTP
     return { address, rank }
   })
   return ranked.sort((left, right) => left.rank - right.rank).slice(0, MAX_ADDRESSES).map(({ address }) => address)
-}
-
-function shuffled<T>(values: readonly T[]): T[] {
-  const result = [...values]
-  for (let index = result.length - 1; index > 0; index -= 1) {
-    const other = randomInt(index + 1)
-    ;[result[index], result[other]] = [result[other]!, result[index]!]
-  }
-  return result
 }

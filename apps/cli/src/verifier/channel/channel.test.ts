@@ -8,14 +8,14 @@ import test, { type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { toPeerId } from '@antseed/node'
 import { DEFAULT_DHT_CONFIG, DHTNode, type DHTPeerEndpoint } from '@antseed/node/discovery'
-import { NatTraversal } from '@antseed/node/p2p'
-import { SigningKey, Wallet } from 'ethers'
-import { postState, readPosts, type AuditorChannel } from './channel.js'
+import { buildConnectionAuthEnvelope, generateEphemeralKeyPair, NatTraversal } from '@antseed/node/p2p'
+import { Wallet, type SigningKey } from 'ethers'
+import { auditorTopic, postState, readPosts, type AuditorChannel } from './channel.js'
 import { callOrder, ChannelNetwork, type ChannelNetworkOptions } from './network.js'
 import { postId, signPost, type SealedPost } from './post.js'
 import { sealBox } from './seal.js'
-import { callAuditor, pairWith, type Pair, type Session } from './session.js'
-import { channelEnabled, channelNetworkOptions, defaultChannelPort } from './settings.js'
+import { callAuditor, type Session } from './session.js'
+import { channelEnabled, channelNetworkOptions } from './settings.js'
 import { encodeState } from './messages.js'
 import { EPOCH, kbfAudit, state } from './state.test-support.js'
 import { channelStorePath, loadChannelStore } from './store.js'
@@ -53,18 +53,16 @@ async function auditor(t: TestContext, dht: DHTNode, listens = true, overrides?:
   return { address: wallet.address, key: wallet.signingKey, dataDir, network }
 }
 
-/** `known`: whose public key the chain shows. */
-function channel(me: Auditor, current: Auditor[], overrides: Partial<AuditorChannel> = {}, known = current): AuditorChannel {
-  return {
-    ...SCOPE, key: me.key, auditors: current.map(({ address }) => address), dataDir: me.dataDir, network: me.network,
-    publicKeyOf: async (address) => known.find((one) => one.address === address)?.key.compressedPublicKey ?? null, ...overrides,
-  }
+function channel(me: Auditor, current: Auditor[]): AuditorChannel {
+  return { ...SCOPE, key: me.key, auditors: current.map(({ address }) => address), dataDir: me.dataDir, network: me.network }
+}
+
+/** Two rounds in which everyone learns everyone's key, also of those who only reach each other over a third one. */
+async function introduce(all: Auditor[]): Promise<void> {
+  for (const createdAt of [NOW - 100, NOW - 90]) for (const one of all) await postState(channel(one, all), state(), createdAt)
 }
 
 const storeOf = (me: Auditor, scope = SCOPE) => loadChannelStore(channelStorePath(me.dataDir, scope.chainId, scope.registry), scope.epoch)
-const pair = (from: Auditor, to: Auditor, scope = SCOPE): Pair => (
-  pairWith(from.key, from.address, { auditor: to.address, publicKey: to.key.compressedPublicKey }, scope))
-
 /** A post of `from` that `readers` can open. */
 function sealed(from: Auditor, readers: Auditor[], createdAt: number, progressAt: number, scope = SCOPE): SealedPost {
   const recipients = [from, ...readers].map(({ key }) => key.compressedPublicKey)
@@ -80,10 +78,10 @@ async function received(socket: Socket): Promise<Buffer> {
   return Buffer.concat(chunks)
 }
 
-async function call(t: TestContext, from: Auditor, to: Auditor, scope = SCOPE): Promise<Session> {
-  const socket = connect(to.network.port!, LOCALHOST)
+async function call(t: TestContext, from: Auditor, to: Auditor, port = to.network.port!): Promise<Session> {
+  const socket = connect(port, LOCALHOST)
   t.after(() => socket.destroy())
-  return callAuditor(socket, pair(from, to, scope))
+  return callAuditor(socket, new Wallet(from.key), to.address)
 }
 
 test('two auditors find each other in the DHT and swap their posts', async (t) => {
@@ -91,7 +89,7 @@ test('two auditors find each other in the DHT and swap their posts', async (t) =
   const both = [await auditor(t, dht), await auditor(t, dht)] as const
   const [a, b] = both
   const first = await postState(channel(a, [...both]), state(), NOW)
-  assert.deepEqual(first, { peers: [{ auditor: b.address, error: 'not found in the DHT' }], dropped: 0, unreached: [] })
+  assert.deepEqual(first, { peers: [{ auditor: b.address, error: 'not found in the DHT' }], dropped: 0, unreached: [b.address] })
   assert.equal((await storeOf(a)).posts[a.address], undefined, 'nobody holds its post yet')
 
   const audits = [kbfAudit(b.address, NOW - 60)]
@@ -100,10 +98,13 @@ test('two auditors find each other in the DHT and swap their posts', async (t) =
   const { store, peers } = await readPosts(channel(a, [...both]), NOW + 2)
   assert.deepEqual(peers, [{ auditor: b.address, error: null }])
   assert.deepEqual(store.posts[b.address]?.state.audits, audits)
-  assert.equal(store.posts[b.address]?.createdAt, NOW + 1)
-  assert.equal((await storeOf(b)).posts[a.address]?.createdAt, NOW)
-  assert.equal(store.posts[a.address]?.createdAt, NOW, 'b holds its post')
+  // Both posted before they knew the other's key, so each encrypted its post again when they met, with a newer time.
+  assert.ok(store.posts[a.address]!.createdAt > NOW && store.posts[b.address]!.createdAt > NOW + 1)
+  assert.deepEqual((await storeOf(b)).posts, store.posts, 'each knows that the other holds its post')
   assert.deepEqual(await storeOf(a), store)
+
+  await readPosts(channel(b, [...both]), NOW + 60)
+  assert.deepEqual((await storeOf(a)).posts, store.posts, 'only the first contact does that')
 })
 
 test('one auditor with a reachable port is enough for the others to get each other\'s posts', async (t) => {
@@ -112,6 +113,7 @@ test('one auditor with a reachable port is enough for the others to get each oth
   const b = await auditor(t, dht, false)
   const c = await auditor(t, dht, false)
   const all = [reachable, b, c]
+  await introduce(all)
   await postState(channel(reachable, all), state(), NOW)
   const posted = await postState(channel(b, all), state({ progressAt: 2 }), NOW)
   assert.deepEqual(posted.peers.map(({ error }) => error), [null, 'not found in the DHT'])
@@ -126,7 +128,7 @@ test('an auditor that was offline catches up from a third one after the author i
   const third = await auditor(t, dht)
   const late = await auditor(t, dht)
   const all = [author, third, late]
-  await readPosts(channel(third, all), NOW)
+  await introduce(all)
   await postState(channel(author, all), state({ progressAt: 9 }), NOW)
   await author.network.close()
   const { store, peers } = await readPosts(channel(late, all), NOW + 60)
@@ -136,33 +138,38 @@ test('an auditor that was offline catches up from a third one after the author i
 
 test('a stranger who finds the port gets no answer and cannot keep auditors out', async (t) => {
   const dht = await localDht(t)
-  const a = await auditor(t, dht)
-  const b = await auditor(t, dht)
-  const stranger = await auditor(t, dht)
+  const [a, b, stranger] = [await auditor(t, dht, true, { swapTimeoutMs: 60_000 }), await auditor(t, dht), await auditor(t, dht)]
   await postState(channel(a, [a, b]), state(), NOW)
-  const otherEpoch = { ...SCOPE, epoch: EPOCH + 1 }
-
-  // What an auditor sends first, recorded by someone in between.
-  let hello = Buffer.alloc(0)
-  const recorder = createServer((socket) => socket.once('data', (data) => { hello = data; socket.destroy() }))
-  await new Promise<void>((resolve) => { recorder.listen(0, LOCALHOST, resolve) })
-  await assert.rejects(callAuditor(connect((recorder.address() as AddressInfo).port, LOCALHOST), pair(b, a)))
-  recorder.close()
-  const real = connect(a.network.port!, LOCALHOST)
-  real.write(hello)
-  assert.equal((await received(real)).length, 60, 'a recorded hello is answered once, with random bytes only')
-
-  const attempts = ['', 'GET / HTTP/1.1\r\n\r\n', randomBytes(68), randomBytes(5_000), hello]
-  const silent = attempts.map((data) => {
+  const answerTo = (data: string | Buffer) => {
     const socket = connect(a.network.port!, LOCALHOST)
     if (data.length > 0) socket.write(data)
     return received(socket)
-  })
-  for (const data of await Promise.all(silent)) assert.equal(data.length, 0)
-  await assert.rejects(call(t, stranger, a))
-  await assert.rejects(call(t, b, a, otherEpoch))
+  }
+
+  // What an auditor sends first, recorded by someone in between.
+  const recordHello = async (to: Auditor): Promise<Buffer> => {
+    let hello = Buffer.alloc(0)
+    const recorder = createServer((socket) => socket.once('data', (data) => { hello = data; socket.destroy() }))
+    await new Promise<void>((resolve) => { recorder.listen(0, LOCALHOST, resolve) })
+    await assert.rejects(call(t, b, to, (recorder.address() as AddressInfo).port))
+    recorder.close()
+    return hello
+  }
+  const hello = await recordHello(a)
+  const started = Date.now()
+  const answer = await answerTo(hello)
+  assert.ok(answer.length > 0 && !answer.includes('held'), 'only an auditor can read what follows the handshake')
+  assert.ok(Date.now() - started < 30_000, 'and whoever cannot is not given the time of a swap')
+
   // Under another auditor's address.
-  await assert.rejects(call(t, { ...stranger, address: b.address }, a))
+  const { publicKeyHex: encPub } = generateEphemeralKeyPair()
+  const [asB, toA] = [b, a].map(({ address }) => toPeerId(address.slice(2).toLowerCase())) as [ReturnType<typeof toPeerId>, string]
+  const forged = JSON.stringify({
+    auth: buildConnectionAuthEnvelope('intro', asB, new Wallet(stranger.key), Date.now(), { capabilities: ['antseed-auditor-channel/v1', toA], encPub }), encPub,
+  })
+  const attempts = ['', '\n', 'null\n', 'GET / HTTP/1.1\r\n\r\n', randomBytes(68), randomBytes(5_000), hello, await recordHello(stranger), `${forged}\n`]
+  for (const data of await Promise.all(attempts.map(answerTo))) assert.equal(data.length, 0)
+  await assert.rejects(call(t, stranger, a))
 
   const crowd = Array.from({ length: 200 }, () => connect(a.network.port!, LOCALHOST).on('error', () => {}))
   t.after(() => crowd.forEach((socket) => socket.destroy()))
@@ -184,14 +191,14 @@ test('a removed auditor gets nothing new, and its posts are dropped', async (t) 
   // Not even when a post reaches it.
   assert.equal((await storeOf(b)).posts[a.address]?.state.progressAt, 2)
   const leaked = (await storeOf(a)).sealed[a.address]!
-  await tell(await call(t, b, removed), [leaked])
+  await tell(b, await call(t, b, removed), [leaked])
   assert.equal((await storeOf(removed)).posts[a.address]?.state.progressAt, 1)
   for (const one of [a, b]) assert.deepEqual(Object.keys((await storeOf(one)).sealed), [a.address])
 })
 
 /** Passes `posts` on as an auditor would, and returns what the other side then says it holds. */
-async function tell(session: Session, posts: unknown[]): Promise<string[]> {
-  session.send({ held: [] })
+async function tell(from: Auditor, session: Session, posts: unknown[]): Promise<string[]> {
+  session.send({ publicKey: from.key.compressedPublicKey, held: [] })
   await session.receive()
   for (const post of posts) session.send({ post })
   session.send({ end: true })
@@ -213,9 +220,9 @@ test('a lying auditor that passes on altered, old or foreign posts does no harm'
   const id = postId(SCOPE, good)
   const box = Buffer.from(good.box, 'base64')
   box[box.length - 20]! ^= 1
-  assert.deepEqual(await tell(await call(t, liar, reader), [good]), [id])
+  assert.deepEqual(await tell(liar, await call(t, liar, reader), [good]), [id])
 
-  const held = await tell(await call(t, liar, reader), [
+  const held = await tell(liar, await call(t, liar, reader), [
     old,
     { ...good, createdAt: NOW + 20 },
     { ...good, box: box.toString('base64') },
@@ -236,11 +243,15 @@ test('a lying auditor that passes on altered, old or foreign posts does no harm'
   assert.equal(store.publicKeys[outsider.address], undefined)
 
   // A newest post that opens for nobody leaves the one before it readable.
-  await tell(await call(t, liar, reader), [signPost(author.key, SCOPE, NOW + 40, randomBytes(100))])
+  await tell(liar, await call(t, liar, reader), [signPost(author.key, SCOPE, NOW + 40, randomBytes(100))])
   assert.equal((await storeOf(reader)).posts[author.address]?.state.progressAt, 2)
 
-  // Messages that are none, too many posts, and silence only end the connection.
-  for (const messages of [[{ held: 'all' }], [{ held: [] }, { post: 7 }], [{ held: [] }, ...Array.from({ length: 300 }, () => ({ post: old }))], []]) {
+  // Messages that are none, another's key, too many posts, and silence only end the connection.
+  const { compressedPublicKey: publicKey } = liar.key
+  for (const messages of [
+    [{ publicKey, held: 'all' }], [{ publicKey: author.key.compressedPublicKey, held: [] }], [{ publicKey, held: [] }, { post: 7 }],
+    [{ publicKey, held: [] }, ...Array.from({ length: 300 }, () => ({ post: old }))], [],
+  ]) {
     const session = await call(t, liar, reader)
     for (const message of messages) session.send(message)
     await assert.rejects(async () => { for (;;) await session.receive() })
@@ -253,9 +264,8 @@ test('a lying auditor that passes on altered, old or foreign posts does no harm'
 test('wrong and dead DHT entries do not keep auditors apart', async (t) => {
   const dht = await localDht(t)
   const [a, b] = [await auditor(t, dht), await auditor(t, dht)]
-  const heard: Buffer[] = []
   const fakes = [
-    createServer((socket) => { socket.on('data', (data) => heard.push(data)).on('error', () => {}) }),
+    createServer((socket) => { socket.on('error', () => {}).resume() }),
     createServer((socket) => { socket.on('error', () => {}).resume().end('HTTP/1.1 400 Bad Request\r\n\r\n') }),
     createServer((socket) => { socket.on('error', () => {}).resume().write(randomBytes(500)) }),
     createServer((socket) => { socket.destroy() }),
@@ -264,22 +274,17 @@ test('wrong and dead DHT entries do not keep auditors apart', async (t) => {
     server.listen(0, LOCALHOST, () => resolve((server.address() as AddressInfo).port))
   })))
   t.after(() => fakes.forEach((server) => server.close()))
-  const { topic } = pair(a, b)
   const attacker = new DHTNode({
     ...DEFAULT_DHT_CONFIG, ...LOCAL_DHT, peerId: toPeerId('2'.repeat(40)), port: 0, bootstrapNodes: [{ host: LOCALHOST, port: dht.getPort() }],
   })
   await attacker.start()
   t.after(() => attacker.stop())
-  for (const port of [...ports, 1]) await attacker.announce(topic, port)
+  for (const port of [...ports, 1]) await attacker.announce(auditorTopic(SCOPE, a.address), port)
 
-  await postState(channel(a, [a, b]), state(), NOW)
+  await postState(channel(a, [a, b]), state({ progressAt: 5 }), NOW)
   const { peers, store } = await readPosts(channel(b, [a, b]), NOW)
   assert.deepEqual(peers, [{ auditor: a.address, error: null }])
-  assert.equal(store.posts[a.address]?.createdAt, NOW)
-  assert.ok(heard.length > 0)
-  for (const { address, key } of [a, b]) {
-    for (const secret of [address.slice(2), key.compressedPublicKey.slice(2)]) assert.ok(!Buffer.concat(heard).includes(Buffer.from(secret, 'hex')))
-  }
+  assert.equal(store.posts[a.address]?.state.progressAt, 5)
 })
 
 /** Someone in between, who passes everything on to `port`, but the answers only once `ready` and at most `answerBytes`. */
@@ -319,14 +324,14 @@ test('hundreds of wrong DHT entries do not keep an auditor from another it never
 test('someone in between who passes the handshake on and then nothing more does not keep auditors apart', async (t) => {
   const dht = await localDht(t)
   const [a, b] = [await auditor(t, dht), await auditor(t, dht, false)]
-  await postState(channel(a, [a, b]), state(), NOW)
-  const stalling = await between(t, a.network.port!, async () => {}, 60)
+  await postState(channel(a, [a, b]), state({ progressAt: 5 }), NOW)
+  const stalling = await between(t, a.network.port!, async () => {}, 400)
   const real = await between(t, a.network.port!, () => delay(100))
   let found = [stalling, real]
   t.mock.method(DHTNode.prototype, 'lookupEach', async (topics: Buffer[]) => topics.map(() => found))
   const { peers, store } = await readPosts(channel(b, [a, b]), NOW)
   assert.deepEqual(peers, [{ auditor: a.address, error: null }])
-  assert.equal(store.posts[a.address]?.createdAt, NOW)
+  assert.equal(store.posts[a.address]?.state.progressAt, 5)
   assert.deepEqual(store.addresses, { [a.address]: real }, 'only an address where posts were swapped is remembered')
 
   // After a restart, when the DHT only has the wrong one.
@@ -365,7 +370,21 @@ test('many connections from one address do not push out a caller from another', 
   await new Promise((resolve) => { socket.on('connect', resolve) })
   await delay(50)
   await flood(t, a.network.port!)
-  await callAuditor(socket, pair(b, a)).then((session) => tell(session, []))
+  await callAuditor(socket, new Wallet(b.key), a.address).then((session) => tell(b, session, []))
+})
+
+test('one address cannot hold many connections, even with the hellos of auditors', async (t) => {
+  const dht = await localDht(t)
+  const [a, b] = [await auditor(t, dht, true, { swapTimeoutMs: 60_000 }), await auditor(t, dht, false)]
+  await readPosts(channel(a, [a, b]), NOW)
+  let open = 0
+  for (let count = 0; count < 40; count += 1) {
+    const session = await call(t, b, a)
+    open += 1
+    void (async () => { for (;;) await session.receive() })().catch(() => { open -= 1 })
+  }
+  await delay(100)
+  assert.equal(open, 16)
 })
 
 test('connections from many addresses do not push out an auditor whose hello arrived', async (t) => {
@@ -377,7 +396,7 @@ test('connections from many addresses do not push out an auditor whose hello arr
   const slow = await between(t, a.network.port!, () => (flooded ??= flood(t, a.network.port!)))
   const socket = connect(slow.port, LOCALHOST)
   t.after(() => socket.destroy())
-  await callAuditor(socket, pair(b, a)).then((session) => tell(session, []))
+  await callAuditor(socket, new Wallet(b.key), a.address).then((session) => tell(b, session, []))
 })
 
 test('private addresses from the DHT are not called', async (t) => {
@@ -435,40 +454,34 @@ test('the router is asked again after it failed, and in time before it closes th
   assert.equal(mapPorts.mock.callCount(), 4)
 })
 
-test('every pair of auditors has its own topic in every epoch, chain and registry, which takes one of their keys', async (t) => {
-  const dht = await localDht(t)
-  const [a, b, c] = [await auditor(t, dht, false), await auditor(t, dht, false), await auditor(t, dht, false)]
-  assert.deepEqual(pair(a, b).topic, pair(b, a).topic)
-  assert.deepEqual(pair(a, b).handshakeKey, pair(b, a).handshakeKey)
-  const topics = [
-    pair(a, b), pair(a, c), pair(b, c), pair(a, b, { ...SCOPE, epoch: EPOCH + 1 }), pair(a, b, { ...SCOPE, chainId: 1 }),
-    pair(a, b, { ...SCOPE, registry: `0x${'cd'.repeat(20)}` }),
-    // What someone else can compute about a and b.
-    { topic: pairWith(c.key, a.address, { auditor: b.address, publicKey: b.key.compressedPublicKey }, SCOPE).topic },
-  ].map(({ topic }) => topic.toString('hex'))
-  assert.ok(topics.every((topic) => topic.length === 40))
-  assert.equal(new Set(topics).size, topics.length - 1, 'c only gets the topic it shares with b')
-  assert.equal(topics.at(-1), pair(b, c).topic.toString('hex'))
+test('anyone can compute an auditor\'s topic, which differs by chain and registry', () => {
+  const [address, other] = [`0x${'aB'.repeat(20)}`, `0x${'cd'.repeat(20)}`]
+  assert.deepEqual(auditorTopic(SCOPE, address), auditorTopic({ ...SCOPE, registry: SCOPE.registry.toUpperCase().replace('0X', '0x') }, address.toLowerCase()))
+  const topics = [auditorTopic(SCOPE, address), auditorTopic(SCOPE, other), auditorTopic({ ...SCOPE, chainId: 1 }, address), auditorTopic({ ...SCOPE, registry: other }, address)]
+  assert.equal(new Set(topics.map((topic) => topic.toString('hex'))).size, topics.length)
 })
 
-test('an auditor whose key the chain does not show is named, and is learned from a post someone passes on', async (t) => {
+test('an auditor nobody has met yet is named, and reads the others\' posts once they know its key', async (t) => {
   const dht = await localDht(t)
-  const [a, b, newcomer] = [await auditor(t, dht), await auditor(t, dht), await auditor(t, dht)]
+  const [a, b, newcomer] = [await auditor(t, dht), await auditor(t, dht, false), await auditor(t, dht, false)]
   const all = [a, b, newcomer]
-  await readPosts(channel(b, all), NOW)
-  await postState(channel(newcomer, all), state(), NOW)
-  const posted = await postState(channel(a, all, {}, [a, b]), state(), NOW)
+  await postState(channel(a, all), state({ progressAt: 1 }), NOW)
+  const posted = await postState(channel(b, all), state({ progressAt: 2 }), NOW)
   assert.deepEqual(posted.unreached, [newcomer.address])
-  assert.deepEqual((await postState(channel(a, all, {}, [a, b]), state(), NOW + 1)).unreached, [])
-  // A chain that does not answer changes nothing for the keys known already.
-  const { peers } = await readPosts(channel(a, all, { publicKeyOf: async () => { throw new Error('RPC down') } }), NOW + 1)
-  assert.deepEqual(peers.map(({ error }) => error), [null, null])
+  // The connection itself shows the key, so a post from before it opens right away.
+  await postState(channel(newcomer, all), state(), NOW)
+  assert.equal((await storeOf(newcomer)).posts[a.address]?.state.progressAt, 1)
+  assert.equal((await storeOf(newcomer)).posts[b.address], undefined, 'b does not know it yet')
+  // The newcomer's post, passed on by a, shows it to b, which seals its own again.
+  await readPosts(channel(b, all), NOW + 1)
+  await readPosts(channel(b, all), NOW + 2)
+  assert.equal((await readPosts(channel(newcomer, all), NOW + 3)).store.posts[b.address]?.state.progressAt, 2)
 })
 
 test('two posts in one second and swaps at the same time lose nothing', async (t) => {
   const dht = await localDht(t)
   const all = [await auditor(t, dht), await auditor(t, dht), await auditor(t, dht), await auditor(t, dht)]
-  for (const one of all) await readPosts(channel(one, all), NOW)
+  await introduce(all)
   await Promise.all(all.map((one, index) => postState(channel(one, all), state({ progressAt: index }), NOW)))
   await Promise.all(all.map((one, index) => postState(channel(one, all), state({ progressAt: 10 + index }), NOW)))
   for (const one of all) {
@@ -522,7 +535,8 @@ test('only this user can read the stored posts', { skip: process.platform === 'w
 
 test('the store starts empty in a new epoch or when its file is damaged, and keeps the keys', async (t) => {
   const dht = await localDht(t)
-  const [a, b] = [await auditor(t, dht, false), await auditor(t, dht, false)]
+  const [a, b] = [await auditor(t, dht, false), await auditor(t, dht)]
+  await readPosts(channel(b, [a, b]), NOW)
   await postState(channel(a, [a, b]), state(), NOW)
   assert.deepEqual(Object.keys((await storeOf(a)).sealed), [a.address])
   const next = await storeOf(a, { ...SCOPE, epoch: EPOCH + 1 })
@@ -531,18 +545,15 @@ test('the store starts empty in a new epoch or when its file is damaged, and kee
   assert.deepEqual(await storeOf(a), { version: 1, epoch: EPOCH, posts: {}, publicKeys: {}, addresses: {}, sealed: {} })
 })
 
-test('the channel is on with a port of its own per auditor unless configured otherwise', () => {
+test('the channel is on with the default port unless configured otherwise', () => {
   assert.equal(channelEnabled(undefined), true)
   assert.equal(channelEnabled({ channel: { enabled: false } }), false)
-  const [key, other] = [new SigningKey(`0x${'11'.repeat(32)}`), new SigningKey(`0x${'22'.repeat(32)}`)]
-  assert.equal(defaultChannelPort(key), defaultChannelPort(key))
-  assert.notEqual(defaultChannelPort(key), defaultChannelPort(other))
-  const defaults = channelNetworkOptions({ config: undefined, network: undefined, key, dataDir: '/data' })
-  assert.equal(defaults.port, defaultChannelPort(key))
+  const defaults = channelNetworkOptions({ config: undefined, network: undefined, dataDir: '/data' })
+  assert.equal(defaults.port, 6883)
   assert.equal(defaults.dht.allowPrivateIPs, false)
   assert.ok(defaults.dht.bootstrapNodes.length > 0)
   const isolated = channelNetworkOptions({
-    config: { channel: { port: 7_777 } }, key, dataDir: '/data',
+    config: { channel: { port: 7_777 } }, dataDir: '/data',
     network: { bootstrapNodes: ['127.0.0.1:6881'], noOfficialBootstrap: true, allowPrivateIPs: true, natTraversal: false },
   })
   assert.deepEqual(isolated, {

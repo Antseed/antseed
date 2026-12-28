@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomInt } from 'node:crypto'
+import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto'
 import type { SigningKey } from 'ethers'
 
 /**
@@ -14,8 +14,6 @@ const KEY_BYTES = 32
 const IV_BYTES = 12
 const TAG_BYTES = 16
 const SLOT_BYTES = IV_BYTES + KEY_BYTES + TAG_BYTES
-/** Slots come in steps of 16, unused ones random, so a post does not show how many auditors can read it. */
-const SLOT_STEP = 16
 /** The auditor registry's own limit. */
 const MAX_SLOTS = 256
 
@@ -38,9 +36,7 @@ export function sealBox(plaintext: Buffer, key: SigningKey, recipients: readonly
   const salt = randomBytes(SALT_BYTES)
   const contentKey = randomBytes(KEY_BYTES)
   const slots = recipients.map((recipient) => encrypt(wrappingKey(key, recipient, salt, bound), contentKey, bound))
-  const slotCount = Math.max(1, Math.ceil(slots.length / SLOT_STEP)) * SLOT_STEP
-  while (slots.length < slotCount) slots.splice(randomInt(slots.length + 1), 0, randomBytes(SLOT_BYTES))
-  return Buffer.concat([Buffer.from([VERSION]), salt, Buffer.from([slotCount - 1]), ...slots, encrypt(contentKey, plaintext, bound)])
+  return Buffer.concat([Buffer.from([VERSION]), salt, Buffer.from([slots.length - 1]), ...slots, encrypt(contentKey, plaintext, bound)])
 }
 
 /** Throws unless `key` is one of the recipients and the box is from `senderPublicKey`, untouched and for this binding. */
@@ -69,12 +65,9 @@ function bindingBytes(binding: SealBinding): Buffer {
 }
 
 function wrappingKey(key: SigningKey, publicKey: string, salt: Buffer, info: Buffer): Buffer {
-  return Buffer.from(hkdfSync('sha256', sharedSecret(key, publicKey), salt, info, KEY_BYTES))
-}
-
-/** What only the owners of the two keys can compute (ECDH): the x coordinate of the shared point, without the 0x04 prefix and y. */
-export function sharedSecret(key: SigningKey, publicKey: string): Buffer {
-  return Buffer.from(key.computeSharedSecret(publicKey).slice(4, 68), 'hex')
+  // The x coordinate of the shared point, without the 0x04 prefix and y.
+  const shared = Buffer.from(key.computeSharedSecret(publicKey).slice(4, 68), 'hex')
+  return Buffer.from(hkdfSync('sha256', shared, salt, info, KEY_BYTES))
 }
 
 /** AES-256-GCM: IV | ciphertext | tag. */

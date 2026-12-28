@@ -18,7 +18,7 @@ const ChannelStoreSchema = z.object({
   epoch: z.number(),
   /** Auditor to its newest post this epoch that opened. This auditor's own is the newest that another auditor holds. */
   posts: z.record(z.string(), StoredPostSchema),
-  /** Auditor to its public key, learned from its posts or the chain. A post can only be encrypted for auditors in here. */
+  /** Auditor to its public key, learned when they connect or from its posts. A post can only be encrypted for auditors in here. */
   publicKeys: z.record(z.string(), z.string()),
   /** Auditor to the address where posts were last swapped with it. */
   addresses: z.record(z.string(), z.object({ host: z.string(), port: z.number() })),

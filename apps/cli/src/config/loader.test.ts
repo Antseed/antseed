@@ -592,7 +592,7 @@ test('loadConfig validates the auditor channel settings', async () => {
     [{ port: 0 }, /verifier\.channel\.port must be a port from 1 to 65535/],
     [{ port: 65_536 }, /verifier\.channel\.port must be a port from 1 to 65535/],
     [{ port: 80.5 }, /verifier\.channel\.port must be a port from 1 to 65535/],
-    [{ relays: ['wss://relay.example.com'] }, /verifier\.channel\.relays is not supported/],
+    [{ ports: [7_777] }, /verifier\.channel\.ports is not supported/],
   ] as const) {
     await withTempConfig(JSON.stringify({ verifier: { channel } }), async (configPath) => {
       await assert.rejects(loadConfig(configPath), error);

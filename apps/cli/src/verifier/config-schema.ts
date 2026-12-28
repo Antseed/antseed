@@ -238,8 +238,8 @@ export const VerifierConfigSchema = strictObject({
   contrastSelection: VerifierContrastSelectionSchema.optional(),
   /**
    * The encrypted channel between the auditors (`channel/`), who find each other in the DHT and connect directly. On by
-   * default. `port` is the TCP port the others call; without it, one derived from the auditor's key.
-   * Sellers can find out from the DHT that this IP address belongs to an auditor, so audit from another one.
+   * default. `port` is the TCP port the others call (default: 6883). The IP address of the channel is public: anyone can
+   * look it up under the auditor's address, so audits must reach sellers from another IP address and wallet.
    */
   channel: strictObject({
     enabled: z.boolean().optional(),

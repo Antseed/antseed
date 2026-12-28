@@ -26,21 +26,19 @@ test('a box opens only for its chain, registry, sender, epoch and time', () => {
 })
 
 test('a changed or cut box never opens to something else', () => {
-  // Version, salt, slot count, content IV, content and tag: every part but the slots of others.
-  const contentStart = 34 + 16 * 60
+  // Version, salt, slot count, content IV, content and tag: every part but the slot of the other.
+  const contentStart = 34 + 2 * 60
   for (const position of [0, 1, 33, contentStart, contentStart + 100, box.length - 1]) {
     const changed = Buffer.from(box)
     changed[position]! ^= 1
     assert.throws(() => openBox(changed, reader, sender.compressedPublicKey, binding), `byte ${position}`)
   }
-  for (const length of [0, 1, 33, 34, 500, contentStart, box.length - 1]) {
+  for (const length of [0, 1, 33, 34, 100, contentStart, box.length - 1]) {
     assert.throws(() => openBox(box.subarray(0, length), reader, sender.compressedPublicKey, binding), `length ${length}`)
   }
 })
 
-test('the size of a box does not show how many auditors can read it', () => {
-  const sizes = [1, 2, 16].map((count) => sealBox(plaintext, sender, Array.from({ length: count }, () => newKey().compressedPublicKey), binding).length)
-  assert.deepEqual(new Set(sizes), new Set([box.length]))
+test('a box has room for every auditor the registry allows', () => {
   const many = Array.from({ length: 255 }, () => newKey().compressedPublicKey)
   assert.deepEqual(openBox(sealBox(plaintext, sender, [...many, reader.compressedPublicKey], binding), reader, sender.compressedPublicKey, binding), plaintext)
 })

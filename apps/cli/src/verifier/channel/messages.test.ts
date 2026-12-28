@@ -43,11 +43,6 @@ test('a state with every kind of entry reads back as it was written', () => {
   assert.deepEqual(decodeState(bytes, auditor, EPOCH), written)
 })
 
-test('every state takes the same number of bytes', () => {
-  const large = state({ audits: Array.from({ length: 40 }, (_, index) => kbfAudit(auditor, index, 100)) })
-  for (const value of [state(), fullState(), large]) assert.equal(encodeState(value).bytes.length, STATE_BYTES)
-})
-
 test('strict parsing refuses unknown fields, wrong values and lists that are too long', () => {
   const audit = kbfAudit(auditor, 1) as Extract<SignedAudit, { kind: 'kbf' }>
   const row = audit.serviceResults[0]!
@@ -80,6 +75,7 @@ test('an oversize state loses its newest audits first and keeps everything small
   const small = fullState()
   const audits = Array.from({ length: 30 }, (_, index) => kbfAudit(auditor, 1_000 - index, 100))
   const { bytes, dropped } = encodeState({ ...small, audits })
+  assert.ok(bytes.length <= STATE_BYTES)
   const read = decodeState(bytes, auditor, EPOCH)
   assert.deepEqual([read.working, read.requests, read.answers], [small.working, small.requests, small.answers])
   assert.ok(read.audits.length > 0 && read.audits.length < 30)

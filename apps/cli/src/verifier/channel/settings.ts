@@ -1,12 +1,13 @@
-import { hkdfSync } from 'node:crypto'
 import { join } from 'node:path'
 import {
   isPrivateDiscoveryNetwork, mergeBootstrapNodes, OFFICIAL_BOOTSTRAP_NODES, parseBootstrapList, PUBLIC_FALLBACK_BOOTSTRAP_NODES, toBootstrapConfig,
 } from '@antseed/node/discovery'
-import type { SigningKey } from 'ethers'
 import type { NetworkCLIConfig } from '../../config/types.js'
 import type { VerifierCLIConfig } from '../config-schema.js'
 import type { ChannelNetworkOptions } from './network.js'
+
+/** TCP port of the channel, next to the 6881 (DHT) and 6882 of Antseed's nodes. */
+export const DEFAULT_CHANNEL_PORT = 6883
 
 export function channelEnabled(config: Pick<VerifierCLIConfig, 'channel'> | undefined): boolean {
   return config?.channel?.enabled !== false
@@ -16,14 +17,13 @@ export function channelEnabled(config: Pick<VerifierCLIConfig, 'channel'> | unde
 export function channelNetworkOptions(input: {
   config: Pick<VerifierCLIConfig, 'channel'> | undefined
   network: NetworkCLIConfig | undefined
-  key: SigningKey
   dataDir: string
 }): ChannelNetworkOptions {
   const { network } = input
   const custom = parseBootstrapList(network?.bootstrapNodes ?? [])
   const isolated = network?.noOfficialBootstrap === true
   return {
-    port: input.config?.channel?.port ?? defaultChannelPort(input.key),
+    port: input.config?.channel?.port ?? DEFAULT_CHANNEL_PORT,
     ...(network?.natTraversal !== undefined ? { natTraversal: network.natTraversal } : {}),
     ...(network?.bindHost !== undefined ? { bindHost: network.bindHost } : {}),
     dht: {
@@ -37,11 +37,4 @@ export function channelNetworkOptions(input: {
       }),
     },
   }
-}
-
-/** The same port at every start, but another one for every auditor: a common one could be scanned for. */
-export function defaultChannelPort(key: SigningKey): number {
-  const derived = Buffer.from(hkdfSync('sha256', Buffer.from(key.privateKey.slice(2), 'hex'), '', 'antseed-auditor-channel/v1:port', 4))
-  // Below the ports that systems hand out by themselves.
-  return 10_000 + derived.readUInt32BE() % 22_000
 }
