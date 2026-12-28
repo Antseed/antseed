@@ -65,10 +65,6 @@ export interface BuyerSellerStack {
   sentAuths: SpendingAuthPayload[];
   /** The seller's `reserve()` on the fake chain: one call per channel opened. */
   reserve: ReturnType<typeof vi.fn>;
-  /** The seller's `topUp()` on the fake chain. */
-  topUp: ReturnType<typeof vi.fn>;
-  /** Every `seller:flagged` the buyer emitted. */
-  flags: unknown[];
   chat(requestId: string, service?: string): SerializedHttpRequest;
   send(request: SerializedHttpRequest, options?: RequestExecutionOptions): ReturnType<BuyerRequestHandler['sendRequest']>;
   /** Lets the seller's NeedAuth prompts and the buyer's answers finish. */
@@ -114,7 +110,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   buyer.setSigner(buyerIdentity.wallet);
   const seller = new SellerPaymentManager(sellerIdentity, { ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' }, sellerStore);
 
-  const { chain, reserve, topUp } = fakeChannelChain(seller.channelsClient, {
+  const { chain, reserve } = fakeChannelChain(seller.channelsClient, {
     buyerAddress: buyerIdentity.wallet.address,
     sellerAddress: sellerIdentity.wallet.address,
     firstSignCap: FIRST_SIGN_CAP,
@@ -173,10 +169,9 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, buyerIdentity.peerId, sellerPayment, sellerVerification);
   wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
 
-  const flags: unknown[] = [];
   const negotiator = new BuyerPaymentNegotiator(buyerIdentity, buyer, new DepositsClient({
     rpcUrl: common.rpcUrl, contractAddress: '0x' + 'dd'.repeat(20), usdcAddress: '0x' + 'ee'.repeat(20), evmChainId: 31337,
-  }), seller.channelsClient, buyerStore, {}, { emit: vi.fn((name: string, payload: unknown) => { if (name === 'seller:flagged') flags.push(payload); return true; }) });
+  }), seller.channelsClient, buyerStore, {}, { emit: vi.fn() });
   const buyerPayment = negotiator.getOrCreatePaymentMux(sellerIdentity.peerId, buyerSide);
   const sentAuths: SpendingAuthPayload[] = [];
   const originalSend = buyerPayment.sendSpendingAuth.bind(buyerPayment);
@@ -223,7 +218,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   };
 
   return {
-    chain, sentAuths, reserve, topUp, flags, chat,
+    chain, sentAuths, reserve, chat,
     send: (request, requestOptions) => buyerHandler.sendRequest(peer, request, undefined, requestOptions),
     settle: async () => {
       for (let round = 0; round < 4; round += 1) {
