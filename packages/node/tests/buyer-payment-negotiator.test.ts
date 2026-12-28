@@ -1292,6 +1292,21 @@ describe('BuyerPaymentNegotiator', () => {
       expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
     });
 
+    it('counts no more than 2,000,000 tokens added to the request\'s input, however long the answer took', () => {
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Hi' }] }));
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'req-slow', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 4_000_000, completion_tokens: 6 } })),
+      }, 'm', 'req-slow', requestBody, 20_000);
+
+      const inputTokens = requestBody.length + 2_000_000;
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, inputTokens, 6);
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-slow', expect.objectContaining({
+        costUsdc: BigInt(inputTokens + 6),
+      }));
+    });
+
     it('counts no more output than a few times the limit the request set', () => {
       (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
       const requestBody = enc.encode(JSON.stringify({ model: 'm', max_tokens: 1_000, messages: [{ role: 'user', content: 'Hi' }] }));

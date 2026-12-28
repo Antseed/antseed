@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 
 const encoder = new TextEncoder();
@@ -108,5 +108,27 @@ describe('usageForBilling of an answer with no usage figure and encrypted reason
     const limits = { max_completion_tokens: 1, max_tokens: answerTokens, n: 2 };
     const { usage } = usageForBilling(encoder.encode(JSON.stringify({ model: 'test-model', ...limits, messages: [] })), { statusCode: 200, body });
     expect(usage.outputTokens).toBe(estimateTokensFromBytes(encoder.encode(answerText + answerText)));
+  });
+});
+
+describe('boundedUsage of the input a seller reports', () => {
+  const reported = (inputTokens: number) => ({ inputTokens, freshInputTokens: inputTokens, cachedInputTokens: 0, outputTokens: 10 });
+
+  it('counts the input added to a request up to 2,000,000 tokens, however long the answer took', () => {
+    for (const elapsedMs of [20_000, 300_000, 1_800_000, undefined]) {
+      const usage = boundedUsage(reported(4_000_000), 100, elapsedMs);
+      expect(usage.inputTokens, `after ${elapsedMs} ms`).toBe(100 + 2_000_000);
+      expect(usage.freshInputTokens).toBe(100 + 2_000_000);
+    }
+  });
+
+  it('counts a stored conversation the size of a 1M context window in full once the time allows it', () => {
+    expect(boundedUsage(reported(1_000_000), 100, 5_000)).toEqual(reported(1_000_000));
+    expect(boundedUsage(reported(1_900_000), 100, 60_000)).toEqual(reported(1_900_000));
+  });
+
+  it('still counts added input by the time the buyer waited before the cap', () => {
+    // 2 s: 32,768 + 2 × 200,000.
+    expect(boundedUsage(reported(4_000_000), 100, 2_000).inputTokens).toBe(100 + 32_768 + 400_000);
   });
 });
