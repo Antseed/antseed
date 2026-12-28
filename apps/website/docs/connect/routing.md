@@ -167,6 +167,13 @@ Each entry includes:
 
 Each item in `peers` has the seller's `peerId`, `provider`, `serviceId`, protocols, prices (`inputUsdPerMillion`, `outputUsdPerMillion`, `cachedInputUsdPerMillion`, or image prices), `reputationScore`, `effectiveReputationScore` (the model-specific score used for ranking), its own capabilities, `performance` (the seller's figures for its last hour of buyer traffic, for example `{ "requests": 312, "successRate": 0.97, "firstTokenMsP50": 420, "tokensPerSecondP50": 78 }`) and `health`: the seller's last self health check for the model, for example `{ "status": "healthy", "checkedAt": 1793328100000, "source": "traffic" }` when a paid buyer request last succeeded (`"probe"` when the seller's own check passed). Offers the seller reports failing are left out, and a model whose every seller reports it failing is not listed. See [discovery](/docs/discovery) for every field. To pin one offer, send `<peerId>@<serviceId>` from the same item.
 
+An item can also have two more prices, which are left out when the seller doesn't set them:
+
+- `cacheWriteUsdPerMillion`: the price of input tokens written to the upstream's prompt cache. Without it they cost the input price.
+- `contextTiers`: prices for long requests, such as `[{ "aboveInputTokens": 200000, "inputUsdPerMillion": 1.2, "outputUsdPerMillion": 5 }]`. A request with more input than `aboveInputTokens` pays the prices of the highest such tier for every token, output included. A cached-input or cache-write price a tier leaves out is that tier's input price.
+
+[Cache-write and long-context prices](/docs/provide/config#cache-write-and-long-context-prices) has the details.
+
 Through a gateway API key, `/v1/models` lists only the models that key may use.
 
 ## Live prices: `antseed network browse`

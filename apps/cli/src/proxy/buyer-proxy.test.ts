@@ -28,6 +28,7 @@ import {
   requestBodyService,
   METADATA_VERSION,
   billedTokenPricing,
+  estimateRequestPromptTokens,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
   type RouteRecommendation,
@@ -3628,6 +3629,27 @@ test('/v1/models lists the reference price the proxy holds, in the list and for 
   assert.deepEqual((await listed('/v1/models/kimi-k3')).reference_price, expected)
   const all = (await listed('/v1/models')).data as Array<{ id: string; reference_price?: unknown }>
   assert.deepEqual(all.find((model) => model.id === 'kimi-k3')?.reference_price, expected)
+})
+
+test('/v1/models lists a seller\'s cache-write price and context tiers as announced, in the list and for one model', async () => {
+  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.1 }
+  const extended = { cacheWriteUsdPerMillion: 1.5, contextTiers: [{ aboveInputTokens: 64_000, inputUsdPerMillion: 2, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 0 }] }
+  const seller = (id: string, prices: object) => {
+    const peer = makePeer(id, ['openai'])
+    peer.providerPricing = { openai: { defaults: flat, services: { 'kimi-k3': { ...flat, ...prices } } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
+    return peer
+  }
+  const sellers = [seller('a', {}), seller('b', extended), seller('c', { cacheWriteUsdPerMillion: 0 })]
+  const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter())
+  const listed = async (path: string) => JSON.parse((await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path }))).body)
+  const all = (await listed('/v1/models')).data as Array<{ id: string }>
+  for (const model of [all.find((entry) => entry.id === 'kimi-k3'), await listed('/v1/models/kimi-k3')]) {
+    const prices = sellers.map(({ peerId }) => Object.fromEntries(Object.entries(model.peers.find((offer: { peerId: string }) => offer.peerId === peerId))
+      .filter(([field]) => field.endsWith('UsdPerMillion') || field === 'contextTiers')))
+    // A flat offer names neither field, and a cache-write price of 0 is a price.
+    assert.deepEqual(prices, [flat, { ...flat, ...extended }, { ...flat, cacheWriteUsdPerMillion: 0 }])
+  }
 })
 
 test('Price + Trust routing falls back after the preferred cheaper peer fails', async () => {
@@ -10655,6 +10677,35 @@ test('a translated tool-result image follows the routed service, not one whose i
     } } }
     const sent = await bytesSentToPeer(peer, TOOL_IMAGE_BODY, '/v1/messages')
     assert.equal(sent.includes('aW1hZ2U='), routed !== undefined, `routed ${JSON.stringify(routed)}: ${sent}`)
+  }
+})
+
+test('a seller\'s offers are compared at the tier of the body the translation sends, cache breakpoints and stream options included', async () => {
+  const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd })
+  const route = async (aboveInputTokens: number, headers: Record<string, string>) => {
+    const seller = makePeer('a', ['tiered', 'flat'])
+    const chat = { services: { 'example-model': ['openai-chat-completions'] } }
+    seller.providerServiceApiProtocols = { tiered: chat, flat: chat } as PeerInfo['providerServiceApiProtocols']
+    seller.providerPricing = {
+      tiered: { defaults: price(1), services: { 'example-model': { ...price(1), contextTiers: [{ aboveInputTokens, ...price(9) }] } } },
+      flat: { defaults: price(3), services: { 'example-model': price(3) } },
+    }
+    const proxy = makeBuyerProxyWithPeers([seller], [seller], permissiveRouter())
+    const sent: SerializedHttpRequest[] = []
+    const answer = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      sent.push(request)
+      return chatAnswer(request.requestId)
+    }
+    ;(proxy as any)._node.sendRequest = answer
+    ;(proxy as any)._node.sendRequestStream = answer
+    await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', body: cachedMessagesBody(), headers }))
+    return { provider: sent[0]!.headers['x-antseed-provider'], inputTokens: estimateRequestPromptTokens(sent[0]!.body) }
+  }
+  // The second asks for a stream only in its header, so the translation writes `stream` into the body.
+  for (const headers of [{}, { accept: 'text/event-stream' }] as Array<Record<string, string>>) {
+    const { inputTokens } = await route(1_000_000, headers)
+    assert.equal((await route(inputTokens, headers)).provider, 'tiered', `at the threshold, ${JSON.stringify(headers)}`)
+    assert.equal((await route(inputTokens - 1, headers)).provider, 'flat', `above it, ${JSON.stringify(headers)}`)
   }
 })
 

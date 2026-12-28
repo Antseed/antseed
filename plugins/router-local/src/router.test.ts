@@ -117,6 +117,25 @@ describe('LocalRouter', () => {
     expect(router.selectPeer(named('other'), [peer])).toBeNull();
   });
 
+  it('judges a named provider with two spellings by the one that has the model, which bills it', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } } });
+    const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+    const named = { ...makeRequest('model-x'), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' } };
+    const seller = (defaults: number, model: object, extra: Partial<PeerInfo> = {}) => makePeer({
+      providers: ['OpenAI', 'openai'],
+      providerPricing: { OpenAI: { defaults: price(defaults) }, openai: { defaults: price(1), services: { 'model-x': { ...price(1), ...model } } } },
+      ...extra,
+    });
+    const dearTier = { contextTiers: [{ aboveInputTokens: 1_000, ...price(50) }] };
+    const judged = (peer: PeerInfo) => [router.allowsPeerForPolicy(named, peer), router.selectPeer(named, [peer]) !== null];
+    expect(judged(seller(50, { cacheWriteUsdPerMillion: 1.25 }))).toEqual([true, true]);
+    expect(judged(seller(1, dearTier))).toEqual([false, false]);
+    // When both have the model, the first bills it, also while it reports the model failing.
+    const both = { providerServiceApiProtocols: { OpenAI: { services: { 'model-x': ['openai-chat-completions' as const] } } } };
+    expect(judged(seller(50, {}, both))).toEqual([false, false]);
+    expect(router.allowsPeerForPolicy(named, seller(50, {}, { ...both, providerServiceHealth: { OpenAI: { services: { 'model-x': { status: 'failing', reason: 'timeout' } } } } }))).toBe(false);
+  });
+
   it('caps the prices of every context tier, and cache writes at a multiple of the input cap', () => {
     expect(CACHE_WRITE_CAP_INPUT_MULTIPLE).toBe(NODE_CACHE_WRITE_CAP_INPUT_MULTIPLE);
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 1 } } });

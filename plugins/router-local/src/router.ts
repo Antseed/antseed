@@ -97,7 +97,7 @@ export class LocalRouter implements Router {
       }
 
       // Provider availability filter (automatic selection skips failing services)
-      const provider = this._selectProviderForPeer(peer, requestedService, { protocol: routeProtocol, named: this._namedProvider(req, peer) });
+      const provider = this._selectProviderForPeer(peer, requestedService, { protocol: routeProtocol, named: this._namedProvider(req, peer, requestedService) });
       if (!provider) {
         continue;
       }
@@ -181,17 +181,22 @@ export class LocalRouter implements Router {
   private _pricingRejection(req: SerializedHttpRequest, peer: PeerInfo): string | null {
     const requestedService = this._extractRequestedService(req);
     // A request naming its provider is priced through that provider.
-    const provider = this._namedProvider(req, peer) ?? this._selectProviderForPeer(peer, requestedService);
+    const provider = this._namedProvider(req, peer, requestedService) ?? this._selectProviderForPeer(peer, requestedService);
     if (!provider) return 'no provider for this model';
     const offer = this._resolvePeerOfferPrice(peer, provider, requestedService);
     if (!offer) return 'no valid price advertised';
     return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService));
   }
 
-  private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo): string | null {
+  /** The provider the request names. Of two spellings of it, the first that has the service bills the request. */
+  private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo, requestedService: string | null): string | null {
     const named = Object.entries(req.headers).find(([name]) => name.toLowerCase() === 'x-antseed-provider')?.[1]?.trim().toLowerCase();
     if (!named) return null;
-    return peer.providers.map((provider) => provider.trim()).find((provider) => provider.toLowerCase() === named) ?? null;
+    const spellings = peer.providers.map((provider) => provider.trim()).filter((provider) => provider.toLowerCase() === named);
+    const hasService = (provider: string): boolean => requestedService !== null && [
+      peer.providerPricing, peer.providerServiceUnitBillingModels, peer.providerServiceApiProtocols, peer.providerServiceCategories,
+    ].some((matrix) => Boolean(matrix?.[provider]?.services?.[requestedService]));
+    return spellings.find(hasService) ?? spellings[0] ?? null;
   }
 
   private _effectiveReputation(p: PeerInfo): number {
@@ -229,10 +234,10 @@ export class LocalRouter implements Router {
     requestedService: string | null,
     automatic?: { protocol?: ServiceApiProtocol; named?: string | null },
   ): string | null {
-    const named = automatic?.named?.toLowerCase();
+    const named = automatic?.named;
     const availableProviders = peer.providers
       .map((provider) => provider.trim())
-      .filter((provider) => provider.length > 0 && (!named || provider.toLowerCase() === named));
+      .filter((provider) => provider.length > 0 && (!named || provider === named));
 
     // The seller's own health check says this provider cannot serve it right now.
     const isFailing = (provider: string): boolean => requestedService !== null

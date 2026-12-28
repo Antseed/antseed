@@ -33,8 +33,10 @@ import {
   decodeHttpRequest,
   decodeHttpResponse,
   hasExtendedTokenPricing,
+  selectTargetProtocolForRequest,
   trustScore,
   type PeerInfo,
+  type ServiceApiProtocol,
   type StoredResponseAuth,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
@@ -50,7 +52,7 @@ import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, reques
 import { settleAuditVerdict } from './close-call.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
 import { hasTokenPrices } from '../proxy/offer-pricing.js'
-import { isRequestedServiceMatch } from '../proxy/routing.js'
+import { isBilledOffer, isRequestedServiceMatch } from '../proxy/routing.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
@@ -567,16 +569,19 @@ export function classifyVerificationTarget(
         : `could not read a valid advertised price for ${service}`,
     }
   }
-  const offer = advertised.offer
 
-  // Audit requests pin the seller, not this offer. With cache-write prices or context tiers, the proxy may send a
-  // long one to any offer of the model, so each must fit the cap at its highest prices.
+  // Audit requests pin the seller, not this offer. If any offer of the model has a cache-write price or context tiers,
+  // the proxy may send a request to each one a chat request reaches, so those must fit the cap at their highest prices.
+  // If it reaches none, the advertised offer is judged, as without such prices.
   const offers = buildNetworkServiceOffers([peer], {
     includeFailing: true,
     modelKey: canonicalModelKey(service),
     only: (_provider, serviceId) => isRequestedServiceMatch(serviceId, service),
   }).filter(hasTokenPrices)
-  const priceRejection = [offer, ...(offers.some(hasExtendedTokenPricing) ? offers : [])].map((price) => auditPriceRejection(price, policy.priceCap)).find((reason) => reason !== null)
+  const reached = (offer: (typeof offers)[number]): boolean => isBilledOffer(peer, offer)
+    && selectTargetProtocolForRequest('openai-chat-completions', (offer.protocols.length > 0 ? offer.protocols : [offer.protocol]) as ServiceApiProtocol[]) !== null
+  const judged = offers.some(hasExtendedTokenPricing) ? offers.filter(reached) : []
+  const priceRejection = (judged.length > 0 ? judged : [advertised.offer]).map((price) => auditPriceRejection(price, policy.priceCap)).find((reason) => reason !== null)
   if (priceRejection) {
     return { eligible: false, code: 'price_above_reference', service, reason: priceRejection }
   }

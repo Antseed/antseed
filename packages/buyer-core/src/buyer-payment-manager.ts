@@ -2224,9 +2224,8 @@ export class BuyerPaymentManager {
       const freshInputTokens = cachedInputTokens > 0n
         ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(cachedInputTokens)))
         : estimatedInputTokens;
-      // Compute cost from reported tokens using service-specific pricing
-      // (a worker's at the request's own pricing, as NeedAuth checks it).
-      const pricing = (workerUsage ? requestBilling?.tokenPricing : undefined)
+      // Compute cost from reported tokens at the request's own pricing, as NeedAuth checks it.
+      const pricing = requestBilling?.tokenPricing
         ?? this.getSessionPricing(sellerPeerId, responseStats.service);
       if (pricing) {
         const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens), cacheWriteInputTokens);

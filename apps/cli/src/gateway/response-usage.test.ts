@@ -3,8 +3,8 @@ import { test } from 'node:test'
 import { ResponseUsageReader } from './response-usage.js'
 
 /** Feeds `body` in chunks of `size` bytes (splitting lines and multi-byte characters). */
-function read(contentType: string | undefined, body: string, size = 7) {
-  const reader = new ResponseUsageReader(contentType)
+function read(contentType: string | undefined, body: string, size = 7, extendedPricing = false) {
+  const reader = new ResponseUsageReader(contentType, extendedPricing)
   const bytes = Buffer.from(body, 'utf8')
   for (let offset = 0; offset < bytes.length; offset += size) reader.push(bytes.subarray(offset, offset + size))
   return reader.result()
@@ -77,6 +77,18 @@ test('Anthropic messages SSE with cumulative input in both message_start and mes
     { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 32, output_tokens: 7, cache_read_input_tokens: 10 } } },
   ])
   assert.deepEqual(read('text/event-stream', body), { inputTokens: 42, cachedInputTokens: 10, outputTokens: 7 })
+})
+
+test('Anthropic messages SSE that splits its input counts them all where the service has cache-write or long-context prices', () => {
+  const body = sse([
+    { event: 'message_start', data: { type: 'message_start', message: { id: 'msg_1', usage: { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 1 } } } },
+    { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { cache_creation_input_tokens: 30, output_tokens: 10 } } },
+  ])
+  assert.deepEqual(read('text/event-stream', body, 7, true), { inputTokens: 180, cachedInputTokens: 50, outputTokens: 10 })
+  // Flat prices are billed by the largest single report.
+  assert.deepEqual(read('text/event-stream', body), { inputTokens: 150, cachedInputTokens: 50, outputTokens: 10 })
+  const unreported = sse([{ data: { choices: [{ delta: { content: 'hi' } }] } }, { data: '[DONE]' }])
+  assert.equal(read('text/event-stream', unreported, 7, true), null)
 })
 
 test('Anthropic messages JSON', () => {
