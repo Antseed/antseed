@@ -732,6 +732,10 @@ test('a seller with a long-context or cache-write offer is audited only if every
   for (const offers of [[[service, flat], dearFlat, decision], [decision, [service, flat], dearFlat], [dearFlat, decision, [service, flat]]] as Offer[][]) {
     assert.equal(judged(...offers), 'price_above_reference')
   }
+  // With no offer a chat request reaches, the advertised one is judged, and another name of the model can still be audited.
+  assert.equal(judged(decision), 'price_above_reference')
+  assert.equal(judged([service, tiered(5), ['typesafe-systemone']]), true)
+  assert.deepEqual(classifyVerificationTargetServices(seller(decision, ['sol-alias', flat]), [service, 'sol-alias'], targetPolicy), { eligible: true, service: 'sol-alias' })
   // Of two provider names that differ only in case, the first is billed.
   const twice = seller(cheap, [service, { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }])
   twice.providers = ['openai', 'OpenAI']

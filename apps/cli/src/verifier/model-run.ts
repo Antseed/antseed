@@ -572,6 +572,7 @@ export function classifyVerificationTarget(
 
   // Audit requests pin the seller, not this offer. If any offer of the model has a cache-write price or context tiers,
   // the proxy may send a request to each one a chat request reaches, so those must fit the cap at their highest prices.
+  // If it reaches none, the advertised offer is judged, as without such prices.
   const offers = buildNetworkServiceOffers([peer], {
     includeFailing: true,
     modelKey: canonicalModelKey(service),
@@ -579,8 +580,8 @@ export function classifyVerificationTarget(
   }).filter(hasTokenPrices)
   const reached = (offer: (typeof offers)[number]): boolean => isBilledOffer(peer, offer)
     && selectTargetProtocolForRequest('openai-chat-completions', (offer.protocols.length > 0 ? offer.protocols : [offer.protocol]) as ServiceApiProtocol[]) !== null
-  const judged = offers.some(hasExtendedTokenPricing) ? offers.filter(reached) : [advertised.offer]
-  const priceRejection = judged.map((price) => auditPriceRejection(price, policy.priceCap)).find((reason) => reason !== null)
+  const judged = offers.some(hasExtendedTokenPricing) ? offers.filter(reached) : []
+  const priceRejection = (judged.length > 0 ? judged : [advertised.offer]).map((price) => auditPriceRejection(price, policy.priceCap)).find((reason) => reason !== null)
   if (priceRejection) {
     return { eligible: false, code: 'price_above_reference', service, reason: priceRejection }
   }
