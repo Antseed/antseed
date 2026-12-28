@@ -21,8 +21,7 @@ export * from './worker-attribution.js';
 export * from './colony-pool.js';
 export * from './reasoning.js';
 export { canonicalModelKey, findModelById, sameCanonicalModel } from './model-identity.js';
-// Both signatures (SpendingAuth metadata, 2n) and peer-metadata (discovery
-// records, 10) define METADATA_VERSION. The root export keeps the payments
-// one, matching @antseed/node's public API; use the ./peer-metadata subpath
-// for the discovery constant.
+// Both signatures (SpendingAuth metadata) and peer-metadata (discovery records)
+// define METADATA_VERSION. The root export is the payments one; the discovery one
+// is in the ./peer-metadata subpath. @antseed/node's root exports the discovery one.
 export { METADATA_VERSION } from './signatures.js';
