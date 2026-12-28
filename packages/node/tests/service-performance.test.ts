@@ -359,13 +359,13 @@ describe('routing with seller-reported performance', () => {
   });
 
   it('caps a reported speed', () => {
-  const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.9, tokensPerSecondP50: 380 } }, null, shape, network, NOW);
-  expect(score.expectedSeconds).toBeCloseTo(4 + 500 / 100);
+    const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.9, tokensPerSecondP50: 380 } }, null, shape, network, NOW);
+    expect(score.expectedSeconds).toBeCloseTo(4 + 500 / 100);
   });
 
   it('floors a reported first-token time', () => {
-  const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.9, firstTokenMsP50: 125 } }, null, shape, network, NOW);
-  expect(score.expectedSeconds).toBeCloseTo(2 + 500 / 50);
+    const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.9, firstTokenMsP50: 125 } }, null, shape, network, NOW);
+    expect(score.expectedSeconds).toBeCloseTo(2 + 500 / 50);
   });
 
   it('caps a reported rate (sellers grade themselves) and ignores one from too few requests', () => {

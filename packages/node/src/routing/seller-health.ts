@@ -18,8 +18,10 @@
  * A seller also announces how each model served all its buyers in the last
  * hour. Until this buyer has its own record of the seller on a model, those
  * figures stand in for the defaults: the reported success rate replaces the
- * prior (capped, since sellers grade themselves) and the reported speed
- * replaces the network typical. The buyer's own requests outweigh it quickly.
+ * prior (capped, since sellers grade themselves) and the reported speed and
+ * first-token time replace the network typical (bounded to at most
+ * MAX_REPORTED_SPEED_FACTOR times better, for the same reason). The buyer's
+ * own requests outweigh it quickly.
  *
  * Nothing here talks to anyone: it is local state plus public metadata.
  */
