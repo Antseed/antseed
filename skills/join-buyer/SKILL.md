@@ -121,7 +121,7 @@ antseed buyer balance --json
   antseed gateway settings set-buyer --prefer-free on
   ```
 
-  The buyer applies it at once. It ranks free sellers first and blocks nothing, so nothing needs undoing after a deposit. An empty wallet cannot pay a seller, so nothing is spent.
+  The buyer applies it at once. It ranks free sellers first and blocks nothing, so nothing needs undoing after a deposit. The test requests below use a key that cannot spend at all (Step 4).
 - **Either is above zero**: the user already has funds (USDC in the wallet is deposited by the running buyer on its own). Skip free first: do Steps 3–6, then go straight to Step 8.
 
 ## Step 3: Create an API key
@@ -149,37 +149,36 @@ jq -r '[.data[] | select(.type == "text" and any(.peers[]; .inputUsdPerMillion =
 
 If nothing comes back, the buyer may still be discovering sellers: wait 30 seconds and run it again. If there is still no free model, say so in one line and go to Step 5 and Step 7.
 
-Set up a preset that only free sellers can serve, and send every test request in this skill through it. A model with a free seller can have paid ones too, and free sellers first only changes the order, so on a wallet with funds a plain model id could cost money:
+Make a second key for the test requests, with a $0 spend limit. The gateway sends such a key to free sellers only, for text and images, and refuses the request when there is none. The key from Step 3 has no limit, and a model with a free seller can have paid ones too, so a test with that key could cost money:
 
 ```bash
-FREE_MODEL="<free model>"
-antseed gateway preset update setup-check --model "$FREE_MODEL" --max-input-price 0 --max-output-price 0 --max-cached-input-price 0 2>/dev/null \
-|| antseed gateway preset create --slug setup-check --name "Setup check (free sellers only)" --model "$FREE_MODEL" --max-input-price 0 --max-output-price 0 --max-cached-input-price 0
+( set -o pipefail; umask 077; F=~/.antseed/check-key
+  antseed gateway key create --label "Setup check (free only)" --total-limit 0 --expires-in-days 1 --json > "$F.json" \
+  && jq -er .id "$F.json" > "$F.id" && jq -er .apiKey "$F.json" > "$F.secret" && echo CHECK-KEY-SAVED || { rm -f "$F.id" "$F.secret"; echo CHECK-KEY-FAILED; }
+  rm -f "$F.json" )
 ```
 
-If a request through `@preset/setup-check` finds no seller, wait and try it again, or point the preset at another free model. Never retry it with a plain model id.
+On `CHECK-KEY-FAILED`, send no test request until it is fixed. If a test request finds no seller, wait and try again, or use another free model. Never repeat it with another key.
 
 The request goes to a seller on the network, so send this fixed prompt, translated if the user writes in another language. Never put anything about the user, their files or the current folder in it. Stream nothing; keep the reply small:
 
 ```bash
-jq -n --arg model "@preset/setup-check" --arg prompt "Write a four-line poem about ants carrying seeds." \
+jq -n --arg model "<free model>" --arg prompt "Write a four-line poem about ants carrying seeds." \
   '{model: $model, max_tokens: 300, messages: [{role: "user", content: $prompt}]}' \
-| curl -s "$BASE/v1/chat/completions" -H "Authorization: Bearer $ANTSEED_API_KEY" -H "Content-Type: application/json" -d @- \
+| curl -s "$BASE/v1/chat/completions" -H "Authorization: Bearer $(cat ~/.antseed/check-key.secret)" -H "Content-Type: application/json" -d @- \
 | jq -r '.choices[0].message.content // .error.message'
 ```
 
 Then read the request from the gateway's log:
 
 ```bash
-antseed gateway logs --key <keyId> --limit 1
+antseed gateway logs --key "$(cat ~/.antseed/check-key.id)" --limit 1
 # time  tag  status  key  model  seller  latency  in/out tokens  cost
 ```
 
 Show the user, in a few lines: the answer, the model, the seller (the shortened peer id from the log), the response time and **cost: $0.00**. One sentence: "That ran on a seller in the Antseed network, through your own gateway, for free."
 
 ### A free picture, when there is one
-
-Only when Step 2 found no funds: an empty wallet cannot pay, but the preset's price caps don't cover images. With funds, skip this.
 
 ```bash
 jq -r '[.data[] | select(.type == "image" and any(.peers[]; .maxImageUsdPerImage == 0 and ((.effectiveReputationScore // 60) >= 60)))] | .[0].id // empty' /tmp/antseed-models.json
@@ -189,7 +188,7 @@ If that prints a model, make one picture with this fixed prompt, again with noth
 
 ```bash
 jq -n --arg model "<free image model>" --arg prompt "A friendly ant carrying a glowing seed, flat illustration" '{model: $model, prompt: $prompt, n: 1, response_format: "b64_json"}' \
-| curl -s "$BASE/v1/images/generations" -H "Authorization: Bearer $ANTSEED_API_KEY" -H "Content-Type: application/json" -d @- > /tmp/antseed-image.json
+| curl -s "$BASE/v1/images/generations" -H "Authorization: Bearer $(cat ~/.antseed/check-key.secret)" -H "Content-Type: application/json" -d @- > /tmp/antseed-image.json
 jq -r '.data[0].b64_json // .images[0] // empty' /tmp/antseed-image.json | base64 --decode > ./antseed-first-image.png
 rm /tmp/antseed-image.json
 ```
@@ -261,14 +260,12 @@ Set up only what the user picks. For each tool, start with its key:
    Cursor, Hermes and OpenClaw: go to their own sections now. For every other tool, carry on:
 
 2. **Write its config**, below, with that key file and the model. Where an example says `http://localhost:8379`, write the value of `$BASE`.
-3. **Ask the gateway, not the tool.** A coding tool adds the user's own instructions, memory and project to its requests, and those would go to a seller. Send one fixed request yourself, in the API format the tool uses, through the free-only preset from Step 4. Set the first line to the tool's key file, then run only the request for its format:
+3. **Ask the gateway, not the tool.** A coding tool adds the user's own instructions, memory and project to its requests, and those would go to a seller. Send two fixed requests yourself instead:
 
    ```bash
-   KEY_FILE=~/.antseed/first-key.secret; MODEL="@preset/setup-check"
-   CHAT="$(jq -n --arg model "$MODEL" '{model: $model, max_tokens: 64, messages: [{role: "user", content: "Reply with OK."}]}')"
-   ask() {      # prints the status and, on a failure, the gateway's error code and Retry-After
-     OUT="$(mktemp -d)"
-     STATUS="$(printf 'header = "Authorization: Bearer %s"\n' "$(cat "$KEY_FILE")" | curl -s -K - -D "$OUT/headers" -o "$OUT/body" -w '%{http_code}' "$BASE/v1/$1" -H "Content-Type: application/json" -d "$2")"
+   ask() {      # ask <path> <key file> [curl options]: prints the status and, on a failure, the gateway's error code and Retry-After
+     OUT="$(mktemp -d)"; URL="$BASE/v1/$1"; KEY_FILE="$2"; shift 2
+     STATUS="$(printf 'header = "Authorization: Bearer %s"\n' "$(cat "$KEY_FILE")" | curl -s -K - -D "$OUT/headers" -o "$OUT/body" -w '%{http_code}' "$URL" -H "Content-Type: application/json" "$@")"
      echo "$STATUS"
      if [ "$STATUS" != 200 ]; then
        jq -c '.error | {type, code, limit, resets_at} | with_entries(select(.value != null))' "$OUT/body" 2>/dev/null
@@ -276,19 +273,21 @@ Set up only what the user picks. For each tool, start with its key:
      fi
      rm -rf "$OUT"
    }
+   CHECK=~/.antseed/check-key.secret
+   CHAT="$(jq -n --arg model "<free model>" '{model: $model, max_tokens: 64, messages: [{role: "user", content: "Reply with OK."}]}')"
    ```
 
-   OpenAI-compatible tools and SDKs: `ask chat/completions "$CHAT"`
+   First, the tool's own key. This asks for the key's details, which costs nothing and reaches no seller: `ask key <the tool's key file>`
 
-   Claude Code and the Anthropic SDK: `ask messages "$CHAT"`
+   Then the API format the tool uses, always with the $0 key from Step 4:
 
-   Codex:
+   - OpenAI-compatible tools and SDKs: `ask chat/completions "$CHECK" -d "$CHAT"`
+   - Claude Code and the Anthropic SDK: `ask messages "$CHECK" -d "$CHAT"`
+   - Codex: `ask responses "$CHECK" -d "$(jq -n --arg model "<free model>" '{model: $model, max_output_tokens: 64, input: "Reply with OK."}')"`
 
-   ```bash
-   ask responses "$(jq -n --arg model "$MODEL" '{model: $model, max_output_tokens: 64, input: "Reply with OK."}')"
-   ```
+4. **Say what that shows, and no more.** `200` twice means the gateway accepts the tool's key and answers in its format. It does not show that the tool read its config or that the tool's own model answers, so don't call the tool ready: tell the user it is set up, that their first message in a new session of the tool is the real test, and that the message shows up in `antseed gateway logs --limit 1`. On any other status, look up the error code it printed under Troubleshooting (`000`: nothing answers at `$BASE`), fix it and ask again before you hand the tool over. If Step 4 found no free model, or no free seller answers now, skip the second request and say that the setup is not fully checked yet.
 
-4. **Say what that shows, and no more.** `200` means the gateway accepts this key in this format. It does not show that the tool read its config or that the tool's own model answers, so don't call the tool ready: tell the user it is set up, that their first message in a new session of the tool is the real test, and that the message shows up in `antseed gateway logs --limit 1`. On any other status, look up the error code it printed under Troubleshooting (`000`: nothing answers at `$BASE`), fix it and ask again before you hand the tool over. If Step 4 found no free model, or no free seller answers now, skip the request and say that the setup is not checked yet.
+When every tool is done, remove the test key: `antseed gateway key revoke "$(cat ~/.antseed/check-key.id)" && rm ~/.antseed/check-key.id ~/.antseed/check-key.secret`. To set up another tool later, make a new one as in Step 4.
 
 Then go on to Step 7 right away: unless the user already has funds, the setup is not finished until you have sent its funding message.
 
@@ -458,7 +457,7 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 - Never open a setup, recovery or invite link yourself, and never register a passkey or wallet sign-in for the user.
 - Do not expose ports 8379 or 8377 beyond loopback: no `--host 0.0.0.0`, port forwards or ad-hoc reverse proxies. For remote access use the server installer with `--domain`, a Cloudflare tunnel or an SSH forward.
 - Never send funds, never suggest funding amounts or spending limits, and never send USDC anywhere except a workspace address shown by the console or the CLI, on Base only. The one exception: an x402 top-up from your own wallet to this gateway's `/v1/key/topup`, of the amount the user named, when the user asks for it.
-- Never make a paid request before the user has funded and chosen to: until then use free models only. Test requests always go through `@preset/setup-check`, also on a wallet that already has funds. After funding, a single paid image or video still needs the user's yes.
+- Never make a paid request before the user has funded and chosen to: until then use free models only. The test requests you send yourself (Steps 4 and 6) always use the $0 key from Step 4, also on a wallet that already has funds. After funding, a single paid image or video still needs the user's yes.
 - Do not construct `<peerId>@<model>` unless the user asks to pin a provider.
 - Never quote network numbers (models, providers, prices) from memory: read them from `/v1/models` each time.
 - Long-running commands (`curl … | bash`, `npm install -g`, `antseed gateway start`) need a long timeout or a background process. Keep the gateway running after setup.
@@ -466,7 +465,8 @@ The wrappers `antseed claude | codex | opencode` work against it unchanged. Full
 ## Verification checklist
 
 - [ ] `antseed --version` prints a version, and `curl -s $BASE/console/api/auth/config` answers
-- [ ] A free model answered in chat, and `antseed gateway logs --limit 1` shows it with cost $0
+- [ ] A free model answered in chat, and `antseed gateway logs` shows it with cost $0
+- [ ] The $0 test key is revoked and its files are gone
 - [ ] The user has the base URL, knows where the key is saved, has a model, and saw what the network offers
 - [ ] No API key appears in the chat, and no trial request held details of the user's project
 - [ ] Each tool the user picked is configured, a minimal request in its API format answered `200`, and the user knows their first message in the tool is the real test (Cursor, Hermes and OpenClaw: as their sections say)
