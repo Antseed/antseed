@@ -242,6 +242,8 @@ export interface PoolWorkerOptions {
   models?: Record<string, string>;
   /** Attests hello and every `attest` frame; without it the worker joins unattested. */
   attester?: WorkerAttester;
+  /** API key the local model server requires (`--engine-key-file`), sent as a bearer token on every request to it and nowhere else. */
+  engineApiKey?: string;
   /**
    * Checks on-chain that a request's channel is an active channel of its buyer
    * with this pool. Without it the worker refuses every paid buyer request
@@ -1133,7 +1135,11 @@ export class PoolWorker {
       const upstream = await fetch(this.upstreamUrl, {
         method: WORKER_CHAT_ROUTE.method,
         redirect: 'error',
-        headers: { 'content-type': 'application/json', accept: headers['accept'] ?? 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          accept: headers['accept'] ?? 'application/json',
+          ...(this.opts.engineApiKey ? { authorization: `Bearer ${this.opts.engineApiKey}` } : {}),
+        },
         body: JSON.stringify(body),
         signal: upstreamAbort.signal,
       });

@@ -136,7 +136,7 @@ const dec = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 interface FakeUpstream {
   url: string;
   server: Server;
-  requests: Array<{ path: string; body: Record<string, unknown> }>;
+  requests: Array<{ path: string; body: Record<string, unknown>; authorization?: string }>;
 }
 
 /** A stand-in for mlx_lm.server: JSON completions, or SSE when stream=true. */
@@ -147,7 +147,7 @@ async function startUpstream(): Promise<FakeUpstream> {
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
-      requests.push({ path: req.url ?? '', body });
+      requests.push({ path: req.url ?? '', body, ...(req.headers.authorization ? { authorization: req.headers.authorization } : {}) });
       const usage = { prompt_tokens: 1000, completion_tokens: 500, total_tokens: 1500 };
       if (body['stream'] === true) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -240,7 +240,7 @@ describe('colony pool', () => {
     poolUrl = `ws://127.0.0.1:${port}`;
   }
 
-  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; freePerHour?: number; services?: Record<string, string> } = {}): PoolWorker {
+  function startWorker(opts: { key?: string; encryptionKey?: WorkerEncryptionKey; channelVerifier?: ChannelVerifier; channelWaitMs?: number; attester?: WorkerAttester; models?: Record<string, string>; paused?: boolean; bind?: boolean; ledgerStore?: WorkerLedgerStore; checksPerHour?: number; serveFree?: boolean; freePerHour?: number; services?: Record<string, string>; engineApiKey?: string; log?: (line: string) => void } = {}): PoolWorker {
     const worker = new PoolWorker({
       poolUrl,
       baseUrl: upstream.url,
@@ -257,6 +257,8 @@ describe('colony pool', () => {
       ...(opts.checksPerHour !== undefined ? { checksPerHour: opts.checksPerHour } : {}),
       ...(opts.serveFree !== undefined ? { serveFree: opts.serveFree } : {}),
       ...(opts.freePerHour !== undefined ? { freePerHour: opts.freePerHour } : {}),
+      ...(opts.engineApiKey ? { engineApiKey: opts.engineApiKey } : {}),
+      ...(opts.log ? { log: opts.log } : {}),
     });
     workers.push(worker);
     // Each test Mac is bound to the latest worker started, unless a test says otherwise.
@@ -321,6 +323,22 @@ describe('colony pool', () => {
       path: '/v1/chat/completions',
       body: { model: LOCAL_MODEL, max_tokens: 16, reasoning_effort: 'none', chat_template_kwargs: { enable_thinking: false } },
     });
+  });
+
+  it('sends the engine key to the local model server, and only there', async () => {
+    await setup();
+    const workerLogs: string[] = [];
+    startWorker({ engineApiKey: 'engine-secret', log: (line) => workerLogs.push(line) });
+    await waitFor(() => provider.services.includes(SERVICE));
+    expect(upstream.requests[0]).toMatchObject({ path: '/v1/chat/completions', authorization: 'Bearer engine-secret' });
+    expect([...logs, ...workerLogs].join('\n')).not.toContain('engine-secret');
+  });
+
+  it('sends no authorization to a local model server that needs none', async () => {
+    await setup();
+    startWorker();
+    await waitFor(() => provider.services.includes(SERVICE));
+    expect(upstream.requests[0]!.authorization).toBeUndefined();
   });
 
   it('does not route a service whose join check answers something other than "ready"', async () => {
