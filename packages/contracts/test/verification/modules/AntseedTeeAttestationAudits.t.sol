@@ -285,12 +285,74 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertTrue(tee.isTeeVerified(agentId));
         assertEq(_bonus(), 0);
 
-        _attestReverts(auditors[0], FULL, IMAGE, AntseedTeeAttestationAudits.AlreadyReported.selector);
-
-        _attest(auditors[2], FULL, IMAGE);
-        _attest(auditors[3], FULL, IMAGE);
+        // The same two auditors follow the upgrade.
+        _attest(auditors[0], FULL, IMAGE);
+        assertEq(_bonus(), 0, "one of two");
+        assertTrue(tee.isTeeVerified(agentId), "the confirmed level stays meanwhile");
+        _attest(auditors[1], FULL, IMAGE);
         assertEq(_bonus(), 2_500);
         assertEq(uint8(tee.latestAttestation(agentId).level), uint8(FULL));
+        assertEq(tee.reportCount(_key(NODE, IMAGE)), 0);
+        assertEq(tee.reportCount(_key(FULL, IMAGE)), 2);
+        assertTrue(tee.confirmed(_key(NODE, IMAGE)));
+    }
+
+    function test_reporterCorrectsItsReport() public {
+        _attest(auditors[0], FULL, OTHER_IMAGE);
+        _attest(auditors[1], FULL, IMAGE);
+        assertEq(_bonus(), 0, "they disagree on the image");
+        _attest(auditors[0], FULL, IMAGE);
+        assertEq(_bonus(), 2_500);
+        assertEq(tee.reportCount(_key(FULL, OTHER_IMAGE)), 0);
+        _attestReverts(auditors[0], FULL, IMAGE, AntseedTeeAttestationAudits.AlreadyReported.selector);
+    }
+
+    function test_replacedReportNoLongerCounts() public {
+        _attest(auditors[0], FULL, IMAGE);
+        _attest(auditors[0], FULL, OTHER_IMAGE);
+        _attest(auditors[1], FULL, IMAGE);
+        assertFalse(tee.isTeeVerified(agentId), "one reporter behind each image");
+
+        // A second key of the same operator moves that operator's one vote.
+        address cold = address(0x0FE7);
+        _payoutNow(auditors[2], cold);
+        _payoutNow(auditors[3], cold);
+        _attest(auditors[2], NODE, IMAGE);
+        _attest(auditors[3], NODE, OTHER_IMAGE);
+        assertEq(tee.reportCount(_key(NODE, IMAGE)), 0);
+        assertEq(tee.reportCount(_key(NODE, OTHER_IMAGE)), 1);
+        assertFalse(tee.isTeeVerified(agentId));
+    }
+
+    /// @dev Any order of reports: each count is the reporters who stand behind that report now, and a level is
+    ///      confirmed only when two of them stood behind the same report at once.
+    function testFuzz_countsMatchTheCurrentReports(uint256 seed) public {
+        AntseedTeeAttestationAudits.TeeLevel[3] memory levels = [NODE, FULL, FULL];
+        bytes32[3] memory images = [IMAGE, IMAGE, OTHER_IMAGE];
+        uint256[4] memory current; // 1 + the report a reporter stands behind; 0 for none
+        uint8 expectedLevel;
+        for (uint256 step; step < 24; ++step) {
+            seed = uint256(keccak256(abi.encode(seed)));
+            uint256 who = seed % 4;
+            uint256 what = (seed >> 8) % 3;
+            if (current[who] == what + 1) {
+                _attestReverts(
+                    auditors[who], levels[what], images[what], AntseedTeeAttestationAudits.AlreadyReported.selector
+                );
+                continue;
+            }
+            _attest(auditors[who], levels[what], images[what]);
+            current[who] = what + 1;
+            for (uint256 k; k < 3; ++k) {
+                uint256 behind;
+                for (uint256 a; a < 4; ++a) {
+                    if (current[a] == k + 1) ++behind;
+                }
+                assertEq(tee.reportCount(_key(levels[k], images[k])), behind);
+                if (behind >= 2 && uint8(levels[k]) > expectedLevel) expectedLevel = uint8(levels[k]);
+            }
+            assertEq(uint8(tee.latestAttestation(agentId).level), expectedLevel);
+        }
     }
 
     function test_nextEpochDowngradesFullStackToNode() public {

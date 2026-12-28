@@ -20,7 +20,9 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         payout address in that epoch. A report names the epoch, round and owner it observed and
 ///         reverts when any of them moved on, so a report prepared for one owner never lands on the
 ///         next. Reports are deduplicated by payout address, so several keys of one operator count as one reporter: per (epoch, agent, owner,
-///         round) each reporter makes one attestation and one revocation. An attestation is confirmed
+///         round) each reporter has one attestation and one revocation. Reporting another level or image
+///         replaces the reporter's attestation, so it can correct itself or follow a seller that upgrades
+///         within the epoch; what is already confirmed stays confirmed. An attestation is confirmed
 ///         once `quorum` reporters agree on (level, image); a revocation once `quorum` report NONE. A
 ///         confirmed revocation, an owner clear, a quorum change, any role an auditor loses
 ///         (`revocationNonce`) or a swap of the auditor registry starts a new round, so pending reports of
@@ -98,14 +100,15 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
 
     /// @notice Bumped by every confirmed revocation and owner clear; reports of older rounds stop counting.
     mapping(uint256 agentId => uint256 round) public revocationRound;
-    /// @notice Distinct reporters per report key; see `reportKey`.
+    /// @notice Distinct reporters whose current report is this key; see `reportKey`. It drops when a reporter
+    ///         replaces its report, also below the quorum of a key that is already `confirmed`.
     mapping(bytes32 reportKey => uint256 reports) public reportCount;
     /// @notice Whether a report key reached its quorum. A quorum that changes nothing (the same or a
     ///         lower level of this epoch and owner) is recorded here too, but emits no
     ///         `TeeAttestationConfirmed`, which marks only applied live-state updates.
     mapping(bytes32 reportKey => bool confirmed) public confirmed;
-    // Per position (epoch, agent, owner, round, revoke): whether a reporter (payout address) has reported.
-    mapping(bytes32 position => mapping(address reporter => bool reported)) private _reportedBy;
+    // Per position (epoch, agent, owner, round, revoke): the report key a reporter (payout address) stands behind.
+    mapping(bytes32 position => mapping(address reporter => bytes32 reportKey)) private _reportOf;
     mapping(uint256 agentId => TeeAttestation attestation) private _latest;
 
     event ParamsSet(uint16 nodeSellerBonusBps, uint16 fullStackSellerBonusBps, uint8 validityEpochs, uint8 quorum);
@@ -185,7 +188,8 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     ///         reports that it no longer runs in a TEE. Reverts unless `expectedEpoch`,
     ///         `expectedRound` and `expectedOwner` match `currentEpoch()`, `currentRound(agentId)`
     ///         and the target owner (the agent's current owner for attestations, or the unexpired
-    ///         stored attestation's owner for revocations when one exists).
+    ///         stored attestation's owner for revocations when one exists). Another level or image replaces
+    ///         the reporter's earlier attestation of this round; the same one again reverts.
     function submitTeeAttestation(
         uint256 expectedEpoch,
         uint256 expectedRound,
@@ -250,10 +254,12 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         uint256 round = currentRound(agentId);
         if (expectedRound != round) revert StaleRound();
         bytes32 position = _position(epoch, agentId, targetOwner, round, revoke);
-        if (_reportedBy[position][reporter]) revert AlreadyReported();
-        _reportedBy[position][reporter] = true;
-
         bytes32 key = reportKey(epoch, agentId, targetOwner, level, imageDigest, round);
+        bytes32 replaced = _reportOf[position][reporter];
+        if (replaced == key) revert AlreadyReported();
+        if (replaced != bytes32(0)) reportCount[replaced] -= 1;
+        _reportOf[position][reporter] = key;
+
         uint256 reports = ++reportCount[key];
         emit TeeAttestationSubmitted(
             epoch, agentId, auditor, reporter, round, level, imageDigest, evidenceHash, reports
@@ -323,7 +329,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         if (!known) return false;
         uint256 epoch = currentEpoch();
         address targetOwner = revoke ? _revokeTargetOwner(agentId, epoch, owner) : owner;
-        return _reportedBy[_position(epoch, agentId, targetOwner, currentRound(agentId), revoke)][reporter];
+        return _reportOf[_position(epoch, agentId, targetOwner, currentRound(agentId), revoke)][reporter] != bytes32(0);
     }
 
     /// @notice The stored attestation, live or not; see `isTeeVerified`.
