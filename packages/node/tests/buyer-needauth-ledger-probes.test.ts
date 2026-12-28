@@ -468,7 +468,7 @@ describe('review probes: the buyer\'s record of what it has paid', () => {
     deliver('r2', 3_000n);
     send('r3');
     deliver('r3', 5_000n);
-    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 108_000n, 'r4', 1);
+    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, 108_000n, 'r4');
     expect(signed()).toBe(108_000n);
 
     // The late cost frames ask for nothing new. A close the seller refuses follows each: the buyer's own signing

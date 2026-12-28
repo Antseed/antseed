@@ -50,10 +50,11 @@ It expects a reachable relay (`node apps/relay/dist/index.js`, default port
 seller) and works unfunded against sellers that accept free requests.
 
 Paid requests are priced at the seller's announced price. `connect(peerId)`
-takes it from the relay's seller list (`sellers()`, or one read of the list
-when the client has none for that ID). A static seller has no announced price:
-pass its pricing to `connect(peerId, { providerPricing })`, or its paid answers
-are paid only within the overdraft window (`maxPerRequestUsdc`) of each channel.
+takes it from the relay's seller list (`sellers()`, or one bounded read of
+the list when the client has no fresh entry for that ID). A static seller has
+no announced price: pass its pricing to `connect(peerId, { providerPricing })`,
+or the buyer refuses its per-request cost claims and signs catch-ups only up
+to the overdraft window (`maxPerRequestUsdc`) before retiring the channel.
 
 ## Durable channel state and multiple tabs
 
