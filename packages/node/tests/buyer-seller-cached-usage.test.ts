@@ -79,9 +79,11 @@ describe('cached input with the real payment manager', () => {
     await stack.close();
     await stack.settle();
 
-    // The request's bytes and 2,000,000 more, all cached at $0.25 per million, 1 output token at $2,
-    // within the 1.4 cost tolerance; then the overdraft window.
-    const bound = BigInt(Math.ceil(1.4 * ((request.body.length + 2_000_000) * 0.25 + 2)));
+    // The request's bytes and 2,000,000 more, all cached at $0.25 per million, and 1 output token at
+    // $2, rounded to base units as the buyer prices them; within the 1.4 cost tolerance, then the
+    // overdraft window.
+    const tokenCost = Math.round((request.body.length + 2_000_000) * 0.25 + 2);
+    const bound = BigInt(Math.ceil(1.4 * tokenCost));
     expect(stack.totalSigned()).toBeLessThanOrEqual(bound + MAX_PER_REQUEST);
   }, 60_000);
 
