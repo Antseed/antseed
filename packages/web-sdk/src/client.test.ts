@@ -443,9 +443,9 @@ describe('AntseedWebClient.create', () => {
 
 describe('connect by seller ID', () => {
   const listedPeerId = '5a'.repeat(20);
-  const relayList = (): Response => new Response(JSON.stringify({
-    peers: [{
-      peerId: listedPeerId,
+  const relayList = (peerIds = [listedPeerId]): Response => new Response(JSON.stringify({
+    peers: peerIds.map((peerId) => ({
+      peerId,
       version: 12,
       region: 'global',
       timestamp: Date.now(),
@@ -458,7 +458,7 @@ describe('connect by seller ID', () => {
         maxConcurrency: 2,
         currentLoad: 0,
       }],
-    }],
+    })),
     static: [],
     updatedAt: new Date().toISOString(),
   }), { status: 200 });
@@ -472,19 +472,25 @@ describe('connect by seller ID', () => {
     },
   });
 
-  it('prices requests at the price the relay lists for the seller, reading the list once', async () => {
-    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => relayList());
+  it('prices requests at the price the relay lists for the seller, reading the list when it does not list it yet', async () => {
+    const joinedPeerId = '5b'.repeat(20);
+    let joined = false;
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => relayList(joined ? [listedPeerId, joinedPeerId] : [listedPeerId]));
     vi.spyOn(SellerConnection, 'connect').mockImplementation(async () => mockConnection(true).connection);
     const client = ephemeralClient();
 
-    const session = await client.connect(listedPeerId);
-    await client.connect('5b'.repeat(20));
-    await client.connect(listedPeerId);
-
+    // Two connects at once share one read.
+    const [session] = await Promise.all([client.connect(listedPeerId), client.connect('5c'.repeat(20))]);
+    expect(fetch).toHaveBeenCalledOnce();
     expect(session.peer.defaultInputUsdPerMillion).toBe(3);
     expect(session.peer.providerPricing?.openai?.defaults).toMatchObject({ inputUsdPerMillion: 3, outputUsdPerMillion: 15 });
-    // The second seller is not listed: the list just read is not read again for it.
-    expect(fetch).toHaveBeenCalledOnce();
+
+    // A seller the relay lists later is found by the next read; a listed one needs none.
+    joined = true;
+    const later = await client.connect(joinedPeerId);
+    await client.connect(listedPeerId);
+    expect(later.peer.defaultInputUsdPerMillion).toBe(3);
+    expect(fetch).toHaveBeenCalledTimes(2);
     await client.close();
   });
 

@@ -109,6 +109,26 @@ describe('the price the buyer counts an answer at', () => {
     expect(stack.totalSigned()).toBeLessThanOrEqual(MAX_PER_REQUEST + 28n);
   }, 60_000);
 
+  for (const delayMs of [0, 301_000]) {
+    it(`counts an answer at the announced price of the provider the request names (${delayMs / 1000} s)`, async () => {
+      // Two providers with their own defaults and no per-service price; the request names the second.
+      // The seller bills at the first one's price.
+      const stack = stackFor(
+        {
+          providers: ['other', 'venice'],
+          providerPricing: { other: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 } }, venice: { defaults: ANNOUNCED } },
+        },
+        20,
+        delayMs,
+        undefined,
+        { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 } },
+      );
+      // 20 input tokens at venice's $1 per million (28 with the tolerance); at the first provider's $5 it would be 100.
+      expect(await run(stack)).toBeLessThanOrEqual(28n);
+      expect(stack.totalSigned()).toBeLessThanOrEqual(MAX_PER_REQUEST + 28n);
+    }, 60_000);
+  }
+
   it('counts an answer from a peer that announces no price within the overdraft window', async () => {
     const stack = stackFor({}, 10, 0);
     expect(await run(stack)).toBe(0n);

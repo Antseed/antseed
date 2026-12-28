@@ -374,12 +374,14 @@ export class AntseedWebClient {
 
   /**
    * The relay's entry for a seller connected by ID: the one sellers() last returned, or the
-   * relay's list read once for it. A list that cannot be read leaves the seller unknown, and a
-   * later connect() reads it again.
+   * relay's list read for it. Connects waiting at the same time share one read. A list that
+   * cannot be read leaves the seller unknown.
    */
   private async listedSeller(peerId: PeerId): Promise<SellerSummary | undefined> {
     if (!this.listedSellers.has(peerId)) {
-      this.listRead ??= this.sellers().then(() => undefined, () => { this.listRead = null; });
+      this.listRead ??= this.sellers()
+        .then(() => undefined, () => undefined)
+        .finally(() => { this.listRead = null; });
       await this.listRead;
     }
     return this.listedSellers.get(peerId);
