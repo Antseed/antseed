@@ -206,18 +206,21 @@ describe('a seller priced by the peer view the web SDK builds', () => {
 });
 
 describe('the price of a request with no billing route', () => {
-  // One provider prices the model at $5 per million; the request names another, priced only by its
-  // $1 default, that does not offer the model. The seller serves it through the first and bills $5:
-  // 6 answers of 20,000 input tokens, each after five minutes, owe 600,000.
+  // The request names a provider priced at $1 that does not offer the model. The seller serves it
+  // through another provider and bills $5: 6 answers of 20,000 input tokens owe 600,000.
   const FIVE = { inputUsdPerMillion: 5, outputUsdPerMillion: 2 };
   const pricing = { other: { defaults: ANNOUNCED }, venice: { defaults: ANNOUNCED, services: { 'chat-model': FIVE } } };
-  const views: Array<[string, Partial<PeerInfo>]> = [
-    ['the named provider does not offer the model', { providers: ['other', 'venice'], providerPricing: pricing }],
-    ['the peer view names no providers', { providers: undefined, providerPricing: pricing }],
+  const byDefaults = { other: { defaults: ANNOUNCED }, venice: { defaults: FIVE } };
+  const views: Array<[string, Partial<PeerInfo>, number]> = [
+    ['the named provider does not offer the model', { providers: ['other', 'venice'], providerPricing: pricing }, 301_000],
+    ['the peer view names no providers', { providers: undefined, providerPricing: pricing }, 301_000],
+    ['the serving provider is priced by its defaults only', { providers: ['other', 'venice'], providerPricing: byDefaults }, 0],
+    ['the same, answers after five minutes', { providers: ['other', 'venice'], providerPricing: byDefaults }, 301_000],
+    ['the same, the peer view names no providers', { providers: undefined, providerPricing: byDefaults }, 301_000],
   ];
-  for (const [name, view] of views) {
-    it(`counts an answer at the price announced for its service: ${name}`, async () => {
-      const stack = stackFor(view, 20_000, 301_000, undefined, { defaults: FIVE });
+  for (const [name, view, delayMs] of views) {
+    it(`counts an answer at the price of the provider that serves it: ${name}`, async () => {
+      const stack = stackFor(view, 20_000, delayMs, undefined, { defaults: FIVE });
       for (let i = 0; i < 6; i += 1) {
         const request = stack.chat(`named-${i}`);
         expect((await stack.send({ ...request, headers: { ...request.headers, 'x-antseed-provider': 'other' } })).statusCode).toBe(200);
@@ -233,26 +236,29 @@ describe('the price of a request with no billing route', () => {
 });
 
 describe('what the buyer signs over many requests', () => {
-  async function sendAll(stack: BuyerSellerStack, count: number): Promise<void> {
+  /** Sends `count` requests one after another and closes; the number of answers delivered. */
+  async function sendAll(stack: BuyerSellerStack, count: number): Promise<number> {
+    let delivered = 0;
     for (let i = 0; i < count; i += 1) {
-      await stack.send(stack.chat(`many-${i}`)).catch(() => undefined);
+      if ((await stack.send(stack.chat(`many-${i}`))).statusCode === 200) delivered += 1;
       await stack.settle();
     }
-    await stack.close().catch(() => undefined);
+    await stack.close();
     await stack.settle();
+    return delivered;
   }
 
   it('signs one overdraft window and what is owed at the announced price, with no top-up', async () => {
     // 21 answers of 20 input tokens at $1 per million owe 420.
     const stack = stackFor({ providerPricing: { venice: { defaults: ANNOUNCED } } }, 20, 0);
-    await sendAll(stack, 21);
+    expect(await sendAll(stack, 21)).toBe(21);
     expect(stack.totalSigned()).toBeLessThanOrEqual(MAX_PER_REQUEST + 420n);
     expect(stack.topUp).not.toHaveBeenCalled();
   }, 120_000);
 
   it('signs at most one overdraft window to a peer that announces no price, with no top-up', async () => {
     const stack = stackFor({}, 10, 0);
-    await sendAll(stack, 21);
+    expect(await sendAll(stack, 21)).toBe(21);
     expect(stack.totalSigned()).toBeLessThanOrEqual(MAX_PER_REQUEST);
     expect(stack.topUp).not.toHaveBeenCalled();
   }, 120_000);

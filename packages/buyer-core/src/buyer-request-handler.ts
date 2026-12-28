@@ -1495,11 +1495,12 @@ type TokenPricing = NonNullable<SelectedBillingRoute['tokenPricing']>;
 /**
  * The token price a request to `peer` is sent for, from the prices the buyer holds for the peer.
  * A price announced for the request's service comes before any default: its billing route's; the
- * named provider's (in any letter case) for the service; the highest any provider gives the
- * service; then the named provider's defaults, the peer's, the highest defaults. Where several
- * apply, the highest of each kind: the seller, whichever provider serves the request, is paid up
- * to its own price, and the buyer never pays more than a price it holds for the peer. Null when the
- * buyer holds none. Never a price from the seller's 402.
+ * named provider's (in any letter case) for the service; the highest of the providers that price or
+ * offer the service, each at its price for it or else its defaults; then the named provider's
+ * defaults, the peer's, the highest defaults. Where several apply, the highest of each kind, so
+ * the seller, whichever provider serves the request, is paid up to its own price. Each kind is then
+ * at most the highest the peer announced for it, though together they can come to more than any one
+ * provider's price. Null when the buyer holds none. Never a price from the seller's 402.
  */
 function sentTokenPricing(
   peer: BuyerPeerView,
@@ -1512,7 +1513,10 @@ function sentTokenPricing(
   const named = extractRequestedProvider(request);
   const namedEntry = named ? entries.find(([provider]) => provider.toLowerCase() === named)?.[1] : undefined;
   const servicePrices = service
-    ? entries.map(([, entry]) => entry.services?.[service]).filter((price): price is TokenPricing => Boolean(price))
+    ? entries
+      .filter(([provider, entry]) => entry.services?.[service] || providerOffersService(peer, provider, service))
+      .map(([, entry]) => entry.services?.[service] ?? entry.defaults)
+      .filter((price): price is TokenPricing => Boolean(price))
     : [];
   const defaults = entries.map(([, entry]) => entry.defaults).filter((price): price is TokenPricing => Boolean(price));
   return (service ? namedEntry?.services?.[service] : undefined)

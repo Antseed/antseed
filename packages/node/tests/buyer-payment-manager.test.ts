@@ -4342,7 +4342,7 @@ describe('BuyerPaymentManager', () => {
     expect(manager.getVerifiedCost(sellerPeerId)).toBe(5_000n);
   });
 
-  it('extendCurrentSpendingAuth signs a catch-up one per-request window past verified cost, however many requests are in flight', async () => {
+  it('extendCurrentSpendingAuth signs a catch-up one per-request window past verified cost', async () => {
     const sellerPeerId = fakePeerId('seller-parallel-catch-up');
     const tightConfig = makeConfig(tempDir, {
       maxPerRequestUsdc: 10_000n,
