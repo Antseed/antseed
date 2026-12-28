@@ -4240,9 +4240,8 @@ export class SellerPaymentManager {
 
       for (const event of events) {
         // Only handle channels this seller is actively tracking
-        if (this._acceptedCumulative.has(event.channelId) || this._channelStore.getChannel(event.channelId)?.status === CHANNEL_STATUS.ACTIVE) {
-          await this.handleCloseRequested(event.channelId);
-        }
+        const channelId = this._trackedChannelId(event.channelId);
+        if (channelId) await this.handleCloseRequested(channelId);
       }
 
       return latestBlock + 1;
@@ -4250,6 +4249,21 @@ export class SellerPaymentManager {
       debugWarn(`[SellerPayment] Failed to poll CloseRequested events: ${this._formatError(err)}`);
       return fromBlock; // Retry from same block on next poll
     }
+  }
+
+  /**
+   * The spelling this seller tracks a chain-reported channel id under, or
+   * null when it does not track the channel. The chain reports ids in
+   * lowercase hex, while a channel is stored as the buyer first named it, and
+   * a bytes32 in any hex case is the same channel on-chain.
+   */
+  private _trackedChannelId(chainChannelId: string): string | null {
+    if (this._acceptedCumulative.has(chainChannelId)) return chainChannelId;
+    const stored = this._channelStore.getChannelIgnoringCase(chainChannelId);
+    if (!stored) return null;
+    return this._acceptedCumulative.has(stored.sessionId) || stored.status === CHANNEL_STATUS.ACTIVE
+      ? stored.sessionId
+      : null;
   }
 
   // ── Lifecycle ─────────────────────────────────────────────────
