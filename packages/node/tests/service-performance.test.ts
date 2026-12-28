@@ -352,10 +352,10 @@ describe('routing with seller-reported performance', () => {
   const base = { peerId: 'a'.repeat(40), serviceId: 'm1', inputUsdPerMillion: 1, outputUsdPerMillion: 2, coolingDown: false };
 
   it('starts from the reported success rate and speed when the buyer has no record', () => {
-    const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.3, firstTokenMsP50: 500, tokensPerSecondP50: 100 } }, null, shape, network, NOW);
+    const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.3, firstTokenMsP50: 2500, tokensPerSecondP50: 80 } }, null, shape, network, NOW);
     expect(score.successProbability).toBeCloseTo(0.3);
     expect(score.unhealthy).toBe(true);
-    expect(score.expectedSeconds).toBeCloseTo(0.5 + 500 / 100);
+    expect(score.expectedSeconds).toBeCloseTo(2.5 + 500 / 80);
   });
 
   it('caps a reported speed', () => {

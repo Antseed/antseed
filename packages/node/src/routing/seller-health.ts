@@ -443,7 +443,11 @@ export function scoreAdaptiveRoute(
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
   const ownFirstTokenMs = observedFirstTokenMs(stats, shape.streamed)
-  const firstTokenMs = ownFirstTokenMs ?? input.reported?.firstTokenMsP50 ?? network.firstTokenMs
+  const reportedFirstTokenMs = input.reported?.firstTokenMsP50
+  const fallbackFirstTokenMs = reportedFirstTokenMs !== undefined
+  ? Math.max(reportedFirstTokenMs, network.firstTokenMs / MAX_REPORTED_SPEED_FACTOR )
+  : network.firstTokenMs
+  const firstTokenMs = ownFirstTokenMs ?? fallbackFirstTokenMs
   const reportedSpeed = input.reported?.tokensPerSecondP50
   const fallbackSpeed = reportedSpeed !== undefined
   ? Math.min(reportedSpeed, network.tokensPerSecond * MAX_REPORTED_SPEED_FACTOR)
