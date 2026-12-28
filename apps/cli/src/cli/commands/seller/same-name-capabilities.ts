@@ -32,12 +32,11 @@ function writeService(capabilities: CapabilityMap, service: string, entry: Servi
   else Object.defineProperty(capabilities, service, { value: entry, writable: true, enumerable: true, configurable: true })
 }
 
-/** The fields of `service` the members disagree on. A field only some of them have is one. */
-function divergedFields(members: readonly InitializedProvider[], service: string): (keyof ServiceCapabilities)[] {
-  const current = members.map(({ provider }) => ownCapabilities(provider.serviceCapabilities, service) ?? {})
-  const fields = new Set(current.flatMap((caps) => Object.keys(caps) as (keyof ServiceCapabilities)[]))
+/** The fields the entries disagree on. A field only some of them have is one. */
+function differingFields(entries: readonly (ServiceCapabilities | undefined)[]): (keyof ServiceCapabilities)[] {
+  const fields = new Set(entries.flatMap((caps) => Object.keys(caps ?? {}) as (keyof ServiceCapabilities)[]))
   return [...fields].filter((field) =>
-    new Set(current.map((caps) => Object.hasOwn(caps, field) ? sameNameCapabilitiesKey({ [field]: caps[field] }) : null)).size > 1)
+    new Set(entries.map((caps) => caps && Object.hasOwn(caps, field) ? sameNameCapabilitiesKey({ [field]: caps[field] }) : null)).size > 1)
 }
 
 /** `current` with `fields` as they were in `prior`; no entry when nothing is left and there was none before. */
@@ -59,11 +58,11 @@ function withPriorFields(
  * same capabilities, or the node refuses to start. A plugin can fill
  * capabilities from its upstream at start (`fillCapabilities()`), and two upstreams
  * can answer differently (one publishes a list, the other fails or publishes none).
- * For each shared service whose capabilities agreed before the fill and differ after it,
- * this puts back, in place, the fields that differ, and keeps the ones every upstream
- * filled alike. It never throws: an entry that can't be written (a map the plugin
- * froze) is left as filled and named in the warning, and the node's own check refuses
- * the start if they still differ.
+ * For each shared service this puts back, in place, the fields that differ after the fill,
+ * and keeps the ones that agree. When one of those fields differed before the fill too, the
+ * service is left for the node's own check, which refuses the start. It never throws: an
+ * entry that can't be written (a map the plugin froze) is left as filled and named in the
+ * warning, and the node refuses the start if they still differ.
  *
  * Returns one warning line per provider name it changed.
  */
@@ -81,13 +80,14 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
   const restored = new Map<string, { name: string; services: string[]; failed: string[] }>()
   for (const { name, service, members } of shared.values()) {
     if (members.length < 2) continue
-    const before = new Set(members.map((member) => sameNameCapabilitiesKey(ownCapabilities(member.before, service))))
-    const after = new Set(members.map((member) => sameNameCapabilitiesKey(ownCapabilities(member.provider.serviceCapabilities, service))))
-    if (before.size !== 1 || after.size === 1) continue
+    const after = members.map(({ provider }) => ownCapabilities(provider.serviceCapabilities, service))
+    if (new Set(after.map(sameNameCapabilitiesKey)).size === 1) continue
+    const fields = differingFields(after)
+    const differedBefore = differingFields(members.map(({ before }) => ownCapabilities(before, service)))
+    if (fields.some((field) => differedBefore.includes(field))) continue
     const key = name.toLowerCase()
     const entry = restored.get(key) ?? { name, services: [], failed: [] }
-    restored.set(key, entry)
-    const fields = divergedFields(members, service)
+    let changed = false
     for (const member of members) {
       const capabilities = member.provider.serviceCapabilities
       if (!capabilities) continue
@@ -95,6 +95,7 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
       const next = withPriorFields(current, ownCapabilities(member.before, service), fields)
       // Only an entry that changes is written, so a member that did not fill is left untouched.
       if (sameNameCapabilitiesKey(next) === sameNameCapabilitiesKey(current)) continue
+      changed = true
       try {
         writeService(capabilities, service, next)
       } catch (err) {
@@ -102,7 +103,9 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
         entry.failed.push(`${service} (${err instanceof Error ? err.message : String(err)})`)
       }
     }
+    if (!changed) continue
     entry.services.push(service)
+    restored.set(key, entry)
   }
 
   return [...restored.values()].map(({ name, services, failed }) => failed.length === 0

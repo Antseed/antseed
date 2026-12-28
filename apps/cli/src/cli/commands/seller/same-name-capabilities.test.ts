@@ -178,6 +178,21 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.deepEqual(oneB.serviceCapabilities?.m, filled)
   })
 
+  it('drops a disagreeing quantization fill when one provider lists by hand the efforts the other reads from its upstream', async () => {
+    const byHand = makeProvider('openai', { m: { ...filled } }, () => {})
+    const fromUpstream = makeProvider('openai', undefined, (caps) => { caps.m = { ...filled, quantization: 'fp8' } })
+    const { warnings } = await startProviders([byHand, fromUpstream])
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([byHand, fromUpstream]))
+    assert.deepEqual(byHand.serviceCapabilities?.m, filled)
+    assert.deepEqual(fromUpstream.serviceCapabilities?.m, filled)
+    assert.equal(warnings.length, 1)
+  })
+
+  it('says nothing about an empty entry next to none, which no fill made', async () => {
+    const { warnings } = await startProviders([makeProvider('openai', { m: {} }, () => {}), makeProvider('openai', undefined, () => {})])
+    assert.deepEqual(warnings, [])
+  })
+
   it('preserves an explicit empty prior entry, and an agreed fill next to an explicit undefined key', async () => {
     const emptyA = makeProvider('openai', { m: {} }, (caps) => { caps.m = { quantization: 'fp8' } })
     const emptyB = makeProvider('openai', { m: {} }, () => {})
