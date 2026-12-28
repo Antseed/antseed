@@ -135,9 +135,10 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** The versions, with the newest one's reason: the others nearly always share it. */
+/** The versions, with the newest one's reason: the others nearly always fail for the same one. */
 function describeVersions(reasons: Map<number, string>): string {
-  return `${[...reasons.keys()].map((version) => `v${version}`).join(", ")}: ${[...reasons.values()].at(-1)}.`;
+  const versions = [...reasons.keys()].map((version) => `v${version}`);
+  return `${versions.join(", ")}: ${[...reasons.values()].at(-1)}${versions.length > 1 ? ` (${versions.at(-1)})` : ""}.`;
 }
 
 export class PeerAnnouncer {
@@ -152,8 +153,8 @@ export class PeerAnnouncer {
   private _signedByVersion = new Map<number, PeerMetadata>();
   /** Order in which snapshots were taken, and the one served. */
   private _snapshotSeq = 0;
-  /** The versions the last warning named: a snapshot is built many times a minute. */
-  private _warnedVersions = "";
+  /** The versions warned about since all were last served in full. A busy seller goes over a limit and back many times a minute. */
+  private readonly _warnedVersions = new Map<number, "cut" | "not served">();
   private _storedSeq = 0;
 
   constructor(config: AnnouncerConfig) {
@@ -361,7 +362,8 @@ export class PeerAnnouncer {
         };
         const providerAnnouncement: ProviderAnnouncement = {
           provider: p.provider,
-          services: p.services,
+          // A copy: a provider may change its list in place, and buyers would get the new one under the old signature.
+          services: [...p.services],
           defaultPricing: pricing.defaults,
           maxConcurrency: p.maxConcurrency,
           currentLoad: this.loadMap.get(p.provider) ?? 0,
@@ -459,25 +461,30 @@ export class PeerAnnouncer {
         }
       }
     }
-    this._warnOnChange(trimmed, failures, signed.size === 0);
+    this._warnOnNews(trimmed, failures, signed.size === 0);
     if (signed.size === 0) throw new Error(`Invalid metadata snapshot: ${describeVersions(failures)}`);
     return { seq, signed };
   }
 
-  /** Tells the seller what its announcement lacks and what to do, once for each change in the versions concerned. */
-  private _warnOnChange(trimmed: Map<number, string>, failures: Map<number, string>, nothingSigned: boolean): void {
-    const versions = trimmed.size + failures.size > 0 ? `${[...trimmed.keys()].join()}|${[...failures.keys()].join()}` : "";
-    if (versions === this._warnedVersions) return;
-    this._warnedVersions = versions;
-    if (!versions) return;
+  /** Tells the seller what its announcement lacks and what to do, when a version is newly cut or newly not served. */
+  private _warnOnNews(trimmed: Map<number, string>, failures: Map<number, string>, nothingSigned: boolean): void {
+    if (trimmed.size + failures.size === 0) this._warnedVersions.clear();
+    const newlyCut = [...trimmed.keys()].filter((version) => !this._warnedVersions.has(version));
+    const newlyNotServed = [...failures.keys()].filter((version) => this._warnedVersions.get(version) !== "not served");
+    if (newlyCut.length + newlyNotServed.length === 0) return;
+    for (const version of newlyCut) this._warnedVersions.set(version, "cut");
+    for (const version of newlyNotServed) this._warnedVersions.set(version, "not served");
     const parts: string[] = [];
-    if (nothingSigned) {
+    if (nothingSigned && this._signedByVersion.size > 0) {
+      // Buyers drop a document of that age, and only a new one renews it.
+      parts.push(`This seller's listing couldn't be updated, so buyers get the last valid one until it is 30 minutes old, then no longer find the seller. Metadata ${describeVersions(failures)}`);
+    } else if (nothingSigned) {
       parts.push(`This seller can't be announced, so new buyers don't find it. Metadata ${describeVersions(failures)}`);
     } else if (failures.size > 0) {
       parts.push(`Metadata not served, so buyers get an older version, without the services, prices and details only a newer one carries: ${describeVersions(failures)}`);
     }
     if (trimmed.size > 0) {
-      parts.push(`Announced without the capabilities read from the upstreams at start, to make it fit: ${describeVersions(trimmed)}`);
+      parts.push(`Announced without the capabilities filled in from the upstreams at start, because buyers would refuse the full listing: ${describeVersions(trimmed)}`);
     }
     if ([...trimmed.values(), ...failures.values()].some((reason) => /size \d+ exceeds max/.test(reason))) {
       parts.push("Offer fewer services, or set fewer categories, capabilities and context tiers for them.");

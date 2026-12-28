@@ -133,7 +133,9 @@ buyer downloads. The node leaves the filled fields out of a version that is over
 versions that fit keep them. What the seller configured, prices included, is never dropped to
 make a version fit. When one provider of a name configured a field, all providers of that name
 keep it. A version that is still too large is not served, and buyers get the newest older one
-that is. The seller log says once per change which versions are concerned, and what to do.
+that is. When no version can be signed, buyers keep getting the last valid documents, which they
+accept until those are 30 minutes old. The seller log says what to do when a version is newly cut
+or newly not served, once each until everything fits again.
 
 ## Wire format
 

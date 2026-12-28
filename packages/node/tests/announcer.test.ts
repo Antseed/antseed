@@ -430,7 +430,7 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
       expect(capabilities(version)).toEqual({ contextWindow: 8192 });
     }
     expect(warnings()).toHaveLength(1);
-    expect(warnings()[0]).toMatch(/without the capabilities read from the upstreams.*v12, .*v22: .*Encoded size \d+ exceeds max 131072.* Offer fewer services/);
+    expect(warnings()[0]).toMatch(/without the capabilities filled in from the upstreams.*v12, .*v22: .*Encoded size \d+ exceeds max 131072.* Offer fewer services/);
   });
 
   it('does not count a field or service without a value as configured', async () => {
@@ -559,7 +559,7 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
       expect(received!.providers[0]!.serviceCapabilities!['a-000007']).toMatchObject({ toolUse: true });
     }
     expect(warnings()).toHaveLength(1);
-    expect(warnings()[0]).toMatch(/read from the upstreams.*v21, v22: JSON size \d+ exceeds max 262144\. Offer fewer services/);
+    expect(warnings()[0]).toMatch(/filled in from the upstreams.*v21, v22: JSON size \d+ exceeds max 262144 \(v22\)\. Offer fewer services/);
   });
 
   it('signs each served version once per refresh, and nothing that is too large', async () => {
@@ -592,6 +592,64 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
     expect(announcer.getLatestMetadata()).toBeNull();
     expect(warnings()).toHaveLength(1);
     expect(warnings()[0]).toMatch(/can't be announced.* Offer fewer services/);
+  });
+
+  it('keeps serving the last valid listing when a longer one can no longer be announced', async () => {
+    // A colony pool changes its list in place when workers join or leave.
+    const live = services.slice(0, 50);
+    const { announcer, warnings } = setUp({ services: live, serviceCapabilities: forAll(largeInAll) });
+    await announcer.announce();
+    live.push(...services.slice(50));
+    await expect(announcer.refreshMetadata()).rejects.toThrow(/Encoded size/);
+    for (const version of [12, METADATA_VERSION]) {
+      const received = await readAsBuyer(announcer, version);
+      expect(received?.version).toBe(version);
+      expect(received?.providers[0]?.services).toEqual(services.slice(0, 50));
+      expect(await verifiesAsBuyer(received!)).toBe(true);
+    }
+    expect(warnings()).toHaveLength(1);
+    expect(warnings()[0]).toMatch(/listing couldn't be updated.*last valid one until it is 30 minutes old.*v12, .*v22: .* Offer fewer services/);
+    expect(warnings()[0]).not.toMatch(/can't be announced/);
+
+    live.splice(60);
+    await announcer.refreshMetadata();
+    expect((await readAsBuyer(announcer, METADATA_VERSION))?.providers[0]?.services).toHaveLength(60);
+  });
+
+  it('does not warn again while versions come and go, only when one is newly cut or newly not served', async () => {
+    const live = forAll(largeFromV19);
+    const configured: Record<string, ServiceCapabilities> = {};
+    const { announcer, warnings } = setUp({ serviceCapabilities: live, configuredCapabilities: configured });
+    const warningsWith = async (caps: ServiceCapabilities) => {
+      Object.assign(live, forAll(caps));
+      await announcer.refreshMetadata();
+      return warnings().length;
+    };
+    expect(await warningsWith(largeFromV19)).toBe(1);
+    expect(await warningsWith(largeInAll)).toBe(2);
+    expect(await warningsWith(largeFromV19)).toBe(2);
+    expect(await warningsWith(largeInAll)).toBe(2);
+    // The same versions, now not served at all.
+    Object.assign(configured, forAll(largeFromV19));
+    expect(await warningsWith(largeFromV19)).toBe(3);
+    expect(warnings()[2]).toMatch(/not served, so buyers get an older version.*: v19, v20, v21, v22: /);
+    expect(await warningsWith(largeInAll)).toBe(3);
+    // Everything fits again: the next time is news.
+    expect(await warningsWith({ reasoning: true })).toBe(3);
+    expect(await warningsWith(largeInAll)).toBe(4);
+  });
+
+  it('does not speak of size when a filled value is the problem', async () => {
+    const { announcer, capabilities, warnings } = setUp({
+      serviceCapabilities: { ...forAll({ maxOutputTokens: 1024 }), 'service-8': { contextWindow: -1 } },
+      configuredCapabilities: {},
+    });
+    await announcer.announce();
+    expect(announcer.getLatestMetadata()?.version).toBe(METADATA_VERSION);
+    expect(capabilities(METADATA_VERSION)).toBeUndefined();
+    expect(warnings()).toHaveLength(1);
+    expect(warnings()[0]).toMatch(/without the capabilities filled in from the upstreams.*contextWindow/);
+    expect(warnings()[0]).not.toMatch(/fit|size|Offer fewer/);
   });
 
   it('gives no advice about size when something else is wrong', async () => {
@@ -635,7 +693,7 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
       // The older versions have room: they carry the flat service alone, with everything.
       expect(announcer.getMetadataForVersion(21)!.providers[0]!.serviceCapabilities!['flat']).toMatchObject({ contextWindow: 262_144, quantization: 'fp8' });
       expect(warnings()).toHaveLength(1);
-      expect(warnings()[0]).toMatch(/without the capabilities read from the upstreams.*: v22: .* Offer fewer services/);
+      expect(warnings()[0]).toMatch(/without the capabilities filled in from the upstreams.*: v22: .* Offer fewer services/);
     });
 
     it('warns once, in one line, when they do not fit without them either', async () => {
@@ -645,7 +703,7 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
       expect(announcer.getMetadataForVersion(METADATA_VERSION)!.providers[0]!.services).toEqual(['flat']);
       expect(warnings()).toHaveLength(1);
       expect(warnings()[0]).toMatch(/not served, so buyers get an older version.*: v22: .*exceeds max.* Offer fewer services/);
-      expect(warnings()[0]).not.toMatch(/read from the upstreams|\n/);
+      expect(warnings()[0]).not.toMatch(/filled in from the upstreams|\n/);
     });
 
     it('warns in one line when some versions are cut and others not served', async () => {
@@ -658,7 +716,7 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
       await announcer.refreshMetadata();
       expect(announcer.getMetadataForVersion(METADATA_VERSION)!.version).toBe(21);
       expect(warnings()).toHaveLength(1);
-      expect(warnings()[0]).toMatch(/not served, so buyers get an older version.*: v22: .*read from the upstreams.*: v12, .*v21: /);
+      expect(warnings()[0]).toMatch(/not served, so buyers get an older version.*: v22: .*filled in from the upstreams.*: v12, .*v21: /);
       expect(warnings()[0]!.match(/Offer fewer services/g)).toHaveLength(1);
     });
   });
