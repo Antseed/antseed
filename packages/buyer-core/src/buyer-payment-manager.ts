@@ -2559,6 +2559,7 @@ export class BuyerPaymentManager {
     // that failed, was never sent, or was already paid.
     const ledger = this._requestLedgers.get(sellerPeerId);
     let record = payload.lastRequestCost != null && payload.requestId ? ledger?.get(payload.requestId) : undefined;
+    let settledAtNoCost: DeliveredResponse | undefined;
     if (record?.costCounted) record = undefined;
     if (hasPositiveCost(payload.lastRequestCost) && !record) {
       debugWarn(
@@ -2582,7 +2583,9 @@ export class BuyerPaymentManager {
       record = undefined;
     } else if (record?.costUsdc === 0n) {
       // Both sides put no cost on it: nothing is owed for it, and a worker
-      // answer priced at zero is done (it holds no worker slot).
+      // answer priced at zero is done (it holds no worker slot). Its price and
+      // usage still bound the counts signed for it.
+      settledAtNoCost = record;
       ledger!.delete(payload.requestId!);
       this._retireWorkerDeliveryIfPaid(sellerPeerId, payload.requestId);
       record = undefined;
@@ -2787,14 +2790,14 @@ export class BuyerPaymentManager {
     const countsPaidFor = this._reportedTokensPaidFor(
       { inputTokens: reportedInputTokens, cachedInputTokens: reportedCachedInputTokens, outputTokens: reportedOutputTokens },
       acceptedServiceCost,
-      this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling),
+      this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling, settledAtNoCost),
       requestBilling,
     );
     if (!countsPaidFor) {
       debugWarn(`[BuyerPayment] NeedAuth: reported tokens in=${reportedInputTokens} out=${reportedOutputTokens} cost more than the accepted charge ${acceptedServiceCost} — not counted`);
     }
     // And never more than the buyer itself counted for the response it received.
-    const observed = record?.usage;
+    const observed = (record ?? settledAtNoCost)?.usage;
     const atMostObserved = (reported: bigint, seen: bigint | undefined): bigint => (seen !== undefined && seen < reported ? seen : reported);
     const paidInputTokens = countsPaidFor ? atMostObserved(reportedInputTokens, observed?.inputTokens) : 0n;
     const paidCachedInputTokens = countsPaidFor ? atMostObserved(reportedCachedInputTokens, observed?.cachedInputTokens) : 0n;
@@ -3790,8 +3793,10 @@ export class BuyerPaymentManager {
     requestId: string | undefined,
     service: string | undefined,
     requestBilling: BuyerRequestBillingEntry | undefined,
+    /** The request's record when it is no longer in the ledger. */
+    removed?: DeliveredResponse,
   ): ServicePricing | null {
-    const record = requestId ? this._requestLedgers.get(sellerPeerId)?.get(requestId) : undefined;
+    const record = removed ?? (requestId ? this._requestLedgers.get(sellerPeerId)?.get(requestId) : undefined);
     if (record?.sentPricing !== undefined) return record.sentPricing;
     return requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, service);
   }

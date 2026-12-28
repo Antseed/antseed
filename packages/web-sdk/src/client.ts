@@ -19,6 +19,7 @@ import {
   ProxyMux,
   SellerAddressResolver,
   VerificationMux,
+  requestSentPricing,
   type BuyerConnection,
   type BuyerChannelStore,
   type BuyerIdentity,
@@ -406,22 +407,17 @@ export class AntseedWebClient {
       peerCapabilitiesOf(peer),
     );
     await this.requireSession(peerId, mergedCapabilities);
-    // The listed entry prices and routes requests; the session's capabilities stay those it was opened with.
-    const { capabilities: _listedCapabilities, ...listedView } = ((await listed) ?? {}) as Partial<BuyerPeerView>;
+    // The listed entry prices and routes requests; the session's capabilities, its metadata's
+    // included, stay those it was opened with.
+    const { capabilities: _listedCapabilities, metadata: listedMetadata, ...listedView } = ((await listed) ?? {}) as Partial<SellerSummary>;
     const peerView: BuyerPeerView = {
       ...listedView,
+      ...(listedMetadata ? { metadata: { ...listedMetadata, capabilities: [] } } : {}),
       ...sellerView,
       ...peer,
       peerId,
       ...(mergedCapabilities ? { capabilities: mergedCapabilities } : {}),
     };
-    if (!hasAnnouncedPrice(peerView) && !this.unpricedSellersWarned.has(peerId)) {
-      this.unpricedSellersWarned.add(peerId);
-      console.warn(
-        `[antseed] No announced price is known for seller ${peerId}: its paid answers are paid only within ` +
-        'the overdraft window (maxPerRequestUsdc). Pass its pricing to connect() to pay it in full.',
-      );
-    }
     return new SellerSession(this, peerView);
   }
 
@@ -581,6 +577,13 @@ export class AntseedWebClient {
     callbacks?: { onChunk?: (data: Uint8Array, done: boolean) => void },
   ): Promise<SerializedHttpResponse> {
     const session = await this.requireSession(peer.peerId, peerCapabilitiesOf(peer));
+    if (requestSentPricing(peer, req) === null && !this.unpricedSellersWarned.has(peer.peerId)) {
+      this.unpricedSellersWarned.add(peer.peerId);
+      console.warn(
+        `[antseed] No price is known for seller ${peer.peerId}: its paid answers are paid only within ` +
+        'the overdraft window (maxPerRequestUsdc). Pass its pricing to connect() to pay it in full.',
+      );
+    }
     await this.negotiator.recoverPendingReserveBeforeRequest(peer, session.conn);
     const streamCallbacks = callbacks?.onChunk
       ? {

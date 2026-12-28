@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
+import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, requestSentPricing, selectBillingRoute, stripPeerControlledResponseHeaders, videoJobEndedWithoutVideo } from './buyer-request-handler.js';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, VIDEO_TOO_LARGE_CODE } from '@antseed/protocol/http';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
@@ -1793,5 +1793,36 @@ describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
       expect(faultCodeOf(failure), `limit ${maxStreamBufferBytes}`).toBe('buyer-stream-limit');
       expect(receipts).toHaveLength(0);
     }
+  });
+});
+
+describe('requestSentPricing', () => {
+  const peerId = toPeerId('ab'.repeat(20));
+  const one = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+  const five = { inputUsdPerMillion: 5, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.5 };
+  const chat = (provider?: string): SerializedHttpRequest => ({
+    requestId: 'r', method: 'POST', path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json', ...(provider ? { 'x-antseed-provider': provider } : {}) },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [] })),
+  });
+
+  it('takes the price the buyer holds for the peer without the providers it serves', () => {
+    expect(requestSentPricing({ peerId, providerPricing: { openai: { defaults: one } } }, chat())).toEqual(one);
+    expect(requestSentPricing({ peerId, providers: [], providerPricing: { openai: { defaults: one } } }, chat('openai'))).toEqual(one);
+  });
+
+  it('takes the named provider\'s price in any letter case', () => {
+    const peer: BuyerPeerView = { peerId, providers: ['other', 'openai'], providerPricing: { other: { defaults: five }, OpenAI: { defaults: one } } };
+    expect(requestSentPricing(peer, chat('openai'))).toEqual(one);
+  });
+
+  it('takes the highest price of each kind when several providers apply and none is named', () => {
+    expect(requestSentPricing({ peerId, providerPricing: { a: { defaults: one }, b: { defaults: five } } }, chat()))
+      .toEqual({ inputUsdPerMillion: 5, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 1 });
+  });
+
+  it('holds no price for a peer that announces none', () => {
+    expect(requestSentPricing({ peerId }, chat())).toBeNull();
+    expect(requestSentPricing({ peerId, providers: [] }, chat('openai'))).toBeNull();
   });
 });

@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setupBuyerSellerStack, type BuyerSellerStack, type BuyerSellerStackOptions } from './helpers/buyer-seller-stack.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import type { PeerInfo } from '../src/types/peer.js';
+import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
+import { PAYMENT_CODE_CHANNEL_EXHAUSTED } from '@antseed/protocol';
 
 const ANNOUNCED = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
 const ASKED = { inputUsdPerMillion: 1_000_000, outputUsdPerMillion: 2 };
@@ -83,15 +85,28 @@ describe('the price the buyer counts an answer at', () => {
   }, 60_000);
 
   it('counts the retry of a request whose channel was replaced at the announced price', async () => {
-    // The seller charges its own price for the first answer; on the next request it answers with an
-    // exhausted 402, the buyer opens a new channel and retries.
+    // The seller bills the first answer at its own price, past the channel's reserve; it answers the
+    // next request with an exhausted 402, and the buyer retires the channel and retries on a new one.
+    const handle402 = vi.spyOn(BuyerPaymentNegotiator.prototype, 'handle402');
     const stack = stackFor({ providerPricing: { venice: { defaults: ANNOUNCED } } }, 20, 0);
+    const retire = vi.spyOn(stack.buyer, 'retireSession');
     expect((await stack.send(stack.chat('first'))).statusCode).toBe(200);
     await stack.settle();
     expect((await stack.send(stack.chat('second'))).statusCode).toBe(200);
     await stack.settle();
-    // 20 input tokens at $1 per million on the new channel.
+
+    const answers402 = handle402.mock.calls.map(([response, , , request]) => ({
+      requestId: request.requestId,
+      statusCode: response.statusCode,
+      code: (JSON.parse(Buffer.from(response.body).toString()) as { code?: string }).code,
+    }));
+    expect(answers402).toContainEqual({ requestId: 'second', statusCode: 402, code: PAYMENT_CODE_CHANNEL_EXHAUSTED });
+    expect(retire).toHaveBeenCalledOnce();
     expect(stack.chain.size).toBe(2);
+    // The retry was answered on the new channel and counted there at the announced price:
+    // 20 input tokens at $1 per million (28 with the tolerance).
+    const replacement = [...stack.chain.keys()][1];
+    expect(stack.sentAuths.at(-1)!.channelId).toBe(replacement);
     expect(stack.buyerVerified()).toBeLessThanOrEqual(28n);
   }, 60_000);
 
@@ -157,6 +172,35 @@ describe('an honest seller whose price rose since the buyer read it', () => {
       expect(statuses).toEqual([200, 200, 200, 200, 200]);
       // 100,000 input tokens at the announced $1 per million: 100,000 base units each.
       expect(stack.totalSigned()).toBeGreaterThanOrEqual(5n * 100_000n);
+    }, 60_000);
+  }
+});
+
+describe('a seller priced by the peer view the web SDK builds', () => {
+  // An honest seller at the announced $1 per million: 5 answers of 100,000 input tokens owe 500,000,
+  // more than the overdraft window.
+  const views: Array<[string, Partial<PeerInfo>]> = [
+    ['connect(id) with the relay\'s listed entry', {
+      providers: ['venice'],
+      providerPricing: { venice: { defaults: ANNOUNCED } },
+      defaultInputUsdPerMillion: 1,
+      defaultOutputUsdPerMillion: 2,
+    }],
+    ['connect(id, { providerPricing }) with no providers', { providers: undefined, providerPricing: { venice: { defaults: ANNOUNCED } } }],
+    ['a static seller with providerPricing', { providers: [], providerPricing: { venice: { defaults: ANNOUNCED } } }],
+    ['providerPricing for the named provider in another letter case', { providers: ['venice'], providerPricing: { Venice: { defaults: ANNOUNCED } } }],
+  ];
+  for (const [name, view] of views) {
+    it(`pays every answer in full on one channel: ${name}`, async () => {
+      const stack = stackFor(view, 100_000, 0, undefined, { defaults: ANNOUNCED });
+      for (let i = 0; i < 5; i += 1) {
+        expect((await stack.send(stack.chat(`paid-${i}`))).statusCode).toBe(200);
+        await stack.settle();
+      }
+      await stack.close();
+      await stack.settle();
+      expect(stack.totalSigned()).toBe(5n * 100_000n);
+      expect(stack.chain.size).toBe(1);
     }, 60_000);
   }
 });
