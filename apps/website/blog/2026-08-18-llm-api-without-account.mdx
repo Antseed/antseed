@@ -133,13 +133,13 @@ The quickest way in is to paste one line into your coding agent (Claude Code, Co
 Set up Antseed for me: https://antseed.com/skill.md
 ```
 
-The agent installs the gateway, tries a free model if one is available and shows you the answer at $0.00, creates an API key for your tools and only then tells you how to add funds. There's no signup screen anywhere in this flow: the gateway runs on your machine, serves an OpenAI- and Anthropic-compatible API, and your identity is a key generated locally, so nothing about you is registered anywhere. OpenAI clients use `http://localhost:8379/v1` as the base URL. Anthropic clients use `http://localhost:8379`, because they add `/v1/messages` themselves.
+The agent installs the gateway, tries a free model if one is available and shows you the answer at $0.00, creates an API key for your tools and only then tells you how to add funds. There's no signup screen anywhere in this flow: the gateway runs on your machine, serves an OpenAI- and Anthropic-compatible API, and your identity is a key generated locally, so nothing about you is registered anywhere. OpenAI clients use `http://localhost:8379/v1` as the base URL. Anthropic clients use `http://localhost:8379`, because they add `/v1/messages` themselves. Give Anthropic clients the key as a bearer token (`authToken` in the SDK, `ANTHROPIC_AUTH_TOKEN` for Claude Code), not as `apiKey`, which the gateway rejects. [Calling the API](/docs/gateway/api/) has full examples.
 
 No coding agent, or you'd rather do it by hand? The [Quickstart](/docs/quickstart/) has the install command and every step after it.
 
-Free models are real but limited: providers that serve a model at $0 usually cap it, for example per address per day. For every other model you fund the workspace's wallet: by card in the Gateway Console or Antseed Desktop (between $1 and $200 a payment, not available in every region; US customers also have a Stripe-powered option), or by sending USDC on Base from an exchange or another wallet. You don't need to hold crypto first: a card payment delivers USDC for you. [Funding](/docs/gateway/funding) has the details. Each provider sets its own price per million input and output tokens, and you pay per request.
+State the cost of admission plainly: free models cost you nothing but are limited, since providers that serve a model at $0 usually cap it, for example per address per day. Every other model needs a funded balance first. That's the trade for not needing a login.
 
-State the cost of admission plainly: free models cost you nothing, and for any paid model you need a funded balance before Antseed does anything for you. That's the trade for not needing a login.
+You fund the workspace's wallet by card in the Gateway Console or Antseed Desktop (between $1 and $200 a payment, not available in every region; US customers also have a Stripe-powered option), or by sending USDC on Base from an exchange or another wallet. You don't need to hold crypto first: a card payment delivers USDC for you. [Funding](/docs/gateway/funding) has the details. Each provider sets its own price per million input and output tokens, and you pay per request.
 
 ## Tier 3: "no signup" that is actually a signup
 
@@ -158,7 +158,8 @@ An API can drop the login form entirely and still not give you that property, be
 ## Which one should you actually use
 
 - **Prototyping and throwaway scripts** — Pollinations or LLM7. Zero setup, and the rate limits won't bother a script you run twice.
-- **CI, where you can't store a secret** — LLM7's `unused` key. A CI job that only calls an Antseed gateway you already run needs a gateway API key, not the wallet: create one with `antseed gateway key create --label "CI"`, store it as a secret such as `ANTSEED_API_KEY` and send it in an `Authorization: Bearer $ANTSEED_API_KEY` header. Only a job that runs the gateway itself needs the wallet key, passed from a secrets manager as `ANTSEED_IDENTITY_HEX`.
+- **CI, where you can't store a secret** — LLM7's `unused` key.
+- **CI, where you can store one** — an Antseed gateway you already run. Create a key under **Keys** in its console, or with `antseed gateway key create --label "CI"` on the machine that gateway runs on: a gateway only accepts keys from its own store. Save it as a CI secret such as `ANTSEED_API_KEY` and send it in an `Authorization: Bearer $ANTSEED_API_KEY` header. The job never needs the wallet key. Only a job that runs a gateway itself needs a wallet, and `ANTSEED_IDENTITY_HEX` is one way to pass it an existing one.
 - **Work you don't want tied to a corporate identity** — Antseed, because the wallet is pseudonymous by default and isn't linked to a company Google Workspace or GitHub org.
 - **Production traffic** — honestly, most of this list is the wrong tool. Keyless gateways don't publish SLAs, and free tiers from the big providers throttle exactly when you need them not to. Pay someone, one way or another.
 
