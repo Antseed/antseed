@@ -587,6 +587,20 @@ contract SignedAuditsTest is ActivityTestBase {
         assertEq(_billingVerdict(), uint8(CLEAN), "fault and clean");
     }
 
+    /// @dev An auditor may send another auditor's audit of its own seller.
+    function test_billing_theSenderMayOwnTheSeller() public {
+        identity.setOwner(agentId, sender);
+        AntseedBillingAudits.SignedBillingAudit[] memory audits = new AntseedBillingAudits.SignedBillingAudit[](1);
+        audits[0] = _billing(keyB, CLEAN, 0, EVIDENCE_B);
+        uint256 round = billing.reportRound(agentId, SERVICE);
+        vm.expectEmit(address(billing));
+        emit AntseedBillingAudits.ServiceBillingAudited(
+            agentId, SERVICE, auditorB, auditorB, MODEL, CLEAN, 0, round, 1, 1
+        );
+        _send(audits);
+        assertEq(_billingVerdict(), uint8(CLEAN));
+    }
+
     // ── TEE ──
 
     function test_jointRevocation_confirmsInOneTransaction() public {
@@ -615,6 +629,31 @@ contract SignedAuditsTest is ActivityTestBase {
         _refused(attestations, AntseedTeeAttestationAudits.StaleRound.selector);
         _refused(revocations, AntseedTeeAttestationAudits.StaleRound.selector);
         assertFalse(tee.isTeeVerified(agentId));
+    }
+
+    /// @dev An auditor may send other auditors' reports on its own seller, also after it sold that seller.
+    function test_tee_theSenderMayOwnTheSeller() public {
+        identity.setOwner(agentId, sender);
+        _send(_jointTeeOfSender(FULL));
+        assertTrue(tee.isTeeVerified(agentId));
+
+        // A revocation still names the owner of the stored attestation.
+        identity.setOwner(agentId, sellerOwner);
+        uint256 round = tee.currentRound(agentId);
+        _send(_jointTeeOfSender(REVOKE));
+        assertEq(tee.currentRound(agentId), round + 1);
+    }
+
+    function _jointTeeOfSender(AntseedTeeAttestationAudits.TeeLevel level)
+        private
+        view
+        returns (AntseedTeeAttestationAudits.SignedTeeAudit[] memory audits)
+    {
+        audits = _jointTee(keyA, keyB, level);
+        audits[0].owner = sender;
+        audits[1].owner = sender;
+        _signTee(keyA, address(tee), audits[0]);
+        _signTee(keyB, address(tee), audits[1]);
     }
 
     function test_tee_refusesBadBatches() public {
