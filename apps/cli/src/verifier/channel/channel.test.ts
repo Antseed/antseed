@@ -351,6 +351,23 @@ test('two posts in one second and swaps at the same time lose nothing', async (t
   }
 })
 
+test('what another process of the same auditor posts is passed on by the one that listens', async (t) => {
+  const dht = await localDht(t)
+  const [watch, other] = [await auditor(t, dht), await auditor(t, dht, false)]
+  const all = [watch, other]
+  await readPosts(channel(watch, all), NOW)
+  const network = await open(dht, false)
+  t.after(() => network.close())
+  // The two change the store at the same time.
+  await Promise.all([
+    postState(channel({ ...watch, network }, all), state({ progressAt: 4 }), NOW),
+    ...[1, 2, 3].map((progressAt) => postState(channel(other, all), state({ progressAt }), NOW)),
+  ])
+  const { store } = await readPosts(channel(other, all), NOW)
+  assert.equal(store.posts[watch.address]?.state.progressAt, 4)
+  assert.equal(Object.keys((await storeOf(watch)).posts).length, 2)
+})
+
 test('closing ends every connection and socket', async (t) => {
   const open = () => process.getActiveResourcesInfo().filter((name) => /TCP|UDP/.test(name))
   // Those of the tests before this one.

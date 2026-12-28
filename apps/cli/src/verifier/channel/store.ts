@@ -1,6 +1,7 @@
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
-import { readJsonIfExists, writeTextAtomic } from '../atomic-files.js'
+import { acquirePidFileLock, LockHeldError, readJsonIfExists, writeTextAtomic, type FileLock } from '../atomic-files.js'
 import { AuditorStateSchema } from './messages.js'
 import { isNewer, SealedPostSchema } from './post.js'
 
@@ -39,21 +40,34 @@ export async function loadChannelStore(path: string, epoch: number): Promise<Cha
   return { version: 1, epoch, posts: current?.posts ?? {}, publicKeys: data?.publicKeys ?? {}, sealed: current?.sealed ?? {} }
 }
 
-const updates = new Map<string, Promise<unknown>>()
+/** Far longer than one change takes. */
+const LOCK_WAIT_MS = 30_000
 
 /**
- * Changes the store on disk and returns it, one change after the other: several auditors may be swapping posts at once.
- * Only the process that holds the channel's network may change a store.
+ * Changes the store on disk and returns it, one change after the other: posts are swapped with several auditors at once,
+ * and `verifier watch` answers callers while another process of the same auditor posts.
  */
 export async function updateChannelStore(path: string, epoch: number, change: (store: ChannelStore) => void): Promise<ChannelStore> {
-  const update = (updates.get(path) ?? Promise.resolve()).catch(() => {}).then(async () => {
+  const lock = await lockStore(path)
+  try {
     const store = await loadChannelStore(path, epoch)
     change(store)
     await saveChannelStore(path, store)
     return store
-  })
-  updates.set(path, update)
-  return update
+  } finally {
+    await lock.release()
+  }
+}
+
+async function lockStore(path: string): Promise<FileLock> {
+  for (const until = Date.now() + LOCK_WAIT_MS; ;) {
+    try {
+      return await acquirePidFileLock(`${path}.lock`, { heldMessage: 'the auditor channel is being updated' })
+    } catch (error) {
+      if (!(error instanceof LockHeldError) || Date.now() >= until) throw error
+      await delay(10 + Math.random() * 20)
+    }
+  }
 }
 
 /** For this user only: it holds the auditors' unpublished findings and the keys of their evidence files. */
