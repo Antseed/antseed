@@ -33,8 +33,10 @@ import {
   decodeHttpRequest,
   decodeHttpResponse,
   hasExtendedTokenPricing,
+  selectTargetProtocolForRequest,
   trustScore,
   type PeerInfo,
+  type ServiceApiProtocol,
   type StoredResponseAuth,
   type TokenPricingUsdPerMillion,
 } from '@antseed/node'
@@ -570,12 +572,14 @@ export function classifyVerificationTarget(
   const offer = advertised.offer
 
   // Audit requests pin the seller, not this offer. With cache-write prices or context tiers, the proxy may send a
-  // long one to any offer of the model, so each must fit the cap at its highest prices.
+  // long one to any offer of the model a chat request reaches, so each must fit the cap at its highest prices.
   const offers = buildNetworkServiceOffers([peer], {
     includeFailing: true,
     modelKey: canonicalModelKey(service),
     only: (_provider, serviceId) => isRequestedServiceMatch(serviceId, service),
-  }).filter(hasTokenPrices)
+  }).filter(hasTokenPrices).filter(({ protocols, protocol }) => (
+    selectTargetProtocolForRequest('openai-chat-completions', (protocols.length > 0 ? protocols : [protocol]) as ServiceApiProtocol[]) !== null
+  ))
   const priceRejection = [offer, ...(offers.some(hasExtendedTokenPricing) ? offers : [])].map((price) => auditPriceRejection(price, policy.priceCap)).find((reason) => reason !== null)
   if (priceRejection) {
     return { eligible: false, code: 'price_above_reference', service, reason: priceRejection }

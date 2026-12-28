@@ -684,15 +684,16 @@ test('a seller with a long-context or cache-write offer is audited only if every
   const service = 'gpt-5.6-sol'
   const flat = { inputUsdPerMillion: 3, outputUsdPerMillion: 20 }
   const tiered = (input: number) => ({ inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: input, outputUsdPerMillion: 1 }] })
-  const seller = (...offers: Array<[name: string, price: object]>) => {
+  type Offer = [name: string, price: object, protocols?: string[]]
+  const seller = (...offers: Offer[]) => {
     const providers = offers.map((_, index) => `provider-${index}`)
     return peer({
       providers,
       providerPricing: Object.fromEntries(offers.map(([name, price], index) => [providers[index]!, { defaults: flat, services: { [name]: price } }])) as PeerInfo['providerPricing'],
-      providerServiceApiProtocols: Object.fromEntries(offers.map(([name], index) => [providers[index]!, { services: { [name]: ['openai-chat-completions' as const] } }])),
+      providerServiceApiProtocols: Object.fromEntries(offers.map(([name, , protocols = ['openai-chat-completions']], index) => [providers[index]!, { services: { [name]: protocols } }])) as PeerInfo['providerServiceApiProtocols'],
     })
   }
-  const judged = (...offers: Array<[string, object]>) => {
+  const judged = (...offers: Offer[]) => {
     const target = classifyVerificationTarget(seller(...offers), service, targetPolicy)
     return target.eligible || target.code
   }
@@ -715,6 +716,14 @@ test('a seller with a long-context or cache-write offer is audited only if every
   // Another model's price does not count, and a seller with only flat offers is judged by the first, as before.
   assert.equal(judged([service, flat], ['other-model', tiered(9)]), true)
   assert.equal(judged([service, flat], dearFlat), true)
+  // Nor does an offer no chat request reaches. One served over Chat counts, also beside images.
+  const cheap: [string, object] = [service, { ...flat, cacheWriteUsdPerMillion: 1.25 }]
+  for (const protocol of ['openai-images', 'typesafe-systemone']) {
+    assert.equal(judged(cheap, [service, { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, [protocol]]), true, protocol)
+  }
+  for (const protocols of [['openai-images', 'openai-chat-completions'], ['anthropic-messages'], ['openai-responses']]) {
+    assert.equal(judged(cheap, [service, { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, protocols]), 'price_above_reference', protocols.join())
+  }
 })
 
 test('target eligibility refuses cached input priced above input, as the buyer router does', () => {
