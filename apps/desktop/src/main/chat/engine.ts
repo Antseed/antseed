@@ -193,8 +193,11 @@ export function registerPiChatHandlers({
 
   const abortAndClearActiveRun = async (run: ActiveRun | null): Promise<void> => {
     if (!run) return;
+    // Stopped first, so a denied tool leads to no new request. Then its open approvals: the run waits for them.
+    const stopped = run.session.abort();
+    cancelPendingToolApprovalsForConversation(run.conversationId);
     try {
-      await run.session.abort();
+      await stopped;
     } catch {
       // Ignore abort races.
     }

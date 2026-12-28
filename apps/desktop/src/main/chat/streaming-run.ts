@@ -20,7 +20,6 @@ import {
   DefaultResourceLoader,
   ModelRegistry,
   SettingsManager,
-  calculateContextTokens,
 } from '@mariozechner/pi-coding-agent';
 import type { AssistantMessage, AssistantMessageEvent, Message } from '@mariozechner/pi-ai';
 import { createBrowserPreviewTool, createStartDevServerTool } from './dev-tools.js';
@@ -68,7 +67,7 @@ import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
   chatTokenLimits,
-  lastCountedReply,
+  lastTextReply,
   makeGatewayModel,
   needsSummary,
   setChatModel,
@@ -355,7 +354,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       pi.on('message_end', (event) => {
         if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
       });
-      pi.on('tool_call', async (event) => {
+      pi.on('tool_call', async (event, { signal: stopped }) => {
         // Before approval: the user is never asked about a call whose arguments are cut off.
         const cut = cutReplies.toolCall();
         if (cut) return cut;
@@ -373,6 +372,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           return undefined;
         }
 
+        // A stopped run still goes through the other tools of its reply: nobody is asked about them.
+        if (stopped?.aborted) return { block: true, reason: 'Stopped by the user.' };
         const decision = await requestToolApproval({
           id: randomUUID(),
           conversationId,
@@ -417,6 +418,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     revokeShellGateway = shellGateway.revoke;
     // Revoked however the run ends, a failure while setting up the session included.
     revokers.push(shellGateway.revoke);
+    // From here on the chat's file is written: a deleted chat would come back.
+    if (signal.aborted) return stoppedBeforeSend(conversationId, options);
     const { session } = await createAgentSession({
       cwd: chatWorkspaceDir,
       agentDir: CHAT_AGENT_DIR,
@@ -861,16 +864,19 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           const question = { role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now(), meta: routeMeta() };
           sessionManager.appendMessage(question);
         };
-        // Who writes the summary: the model chosen now, or, if the chat is too long for it, the one that gave the last reply.
+        // Who writes the summary: the model chosen now, or the one that gave the last reply if its window is larger.
         const summaryModel = async () => {
-          const reply = lastCountedReply(session) as (AssistantMessage & { meta?: AiMessageMeta }) | undefined;
-          if (!reply || reply.model === serviceId || calculateContextTokens(reply.usage) <= gatewayModel.contextWindow) return gatewayModel;
-          // With a pinned seller, no third one may get the chat: the one that gave the reply already has it.
+          const reply = lastTextReply(session) as (AssistantMessage & { meta?: AiMessageMeta }) | undefined;
+          if (!reply || reply.model === serviceId) return gatewayModel;
           const pinned = splitPinnedModel(serviceId).peerId;
-          const modelId = pinned && !splitPinnedModel(reply.model).peerId ? joinPinnedModel(reply.model, reply.meta?.peerId ?? pinned) : reply.model;
+          const seller = splitPinnedModel(reply.model).peerId ?? reply.meta?.peerId;
+          // With a pinned seller, another one gets only what it already has: the chat up to its own reply.
+          if (pinned && seller !== pinned && !(seller && session.messages.at(-1) === reply)) return gatewayModel;
+          const modelId = pinned ? joinPinnedModel(reply.model, seller) : reply.model;
           const { model, preferredPeerId: preferred } = await resolveModel(endpoint, modelId, reply.meta?.peerId ?? null);
           if (!model?.protocol) return gatewayModel;
           const previous = makeGatewayModel({ modelId, endpoint, protocol: model.protocol, supportsImages: false, reasoning: modelReasons(model, modelId), conversationId, preferredPeerId: preferred, ...chatTokenLimits(model, modelId) });
+          if (previous.contextWindow <= gatewayModel.contextWindow) return gatewayModel;
           registerGatewayProvider(modelRegistry, previous.api);
           return previous;
         };

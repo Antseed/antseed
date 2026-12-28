@@ -41,6 +41,24 @@ type Seller = {
   unserved?: (model: string, privateOnly: boolean) => boolean;
   /** How long the gateway takes to say which seller it would pick, in ms. */
   previewMs?: number[];
+  /** A model that speaks Anthropic Messages. */
+  anthropic?: string;
+  /** The models' output limits. */
+  outputs?: Record<string, number>;
+  /** Also refuses a prompt that leaves no room for the reply it asks for. */
+  strict?: boolean;
+  /** A model whose replies count no tokens. */
+  uncounted?: string;
+  /** The gateway doesn't say who answered. */
+  unnamed?: boolean;
+  /** How long a reply is, in characters. */
+  replyLength?: number;
+  /** How many questions of about 9,000 tokens nobody answered, after the old ones. */
+  unanswered?: number;
+  /** Tokens the last old reply counted. */
+  counted?: number;
+  /** The tools question A is answered with. */
+  tools?: Array<{ name: string; arguments: object }>;
 };
 const SELLER = 'a'.repeat(40);
 const OTHER_SELLER = 'b'.repeat(40);
@@ -50,27 +68,34 @@ const OTHER_SELLER = 'b'.repeat(40);
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [] }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [], anthropic, outputs, strict, uncounted, unnamed, replyLength = 0, unanswered = 0, counted = 1_010, tools }: Seller) {
   const requests: string[] = [];
   /** Each request with its model and whether it asks for Private sellers. */
   const sent: string[] = [];
   const previews: string[] = [];
+  const approvals: string[] = [];
   const bodies: string[] = [];
+  /** Everything each request carried, in the order of `sent`. */
+  const carried: string[] = [];
   let summaries = 0;
   let titles = 0;
   const server = createServer(async (req, res) => {
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     if (req.url === '/v1/models' && windows) {
-      return json(200, { data: Object.entries(windows).map(([model, window]) => ({ id: model, type: window ? 'text' : 'image', context_length: window })) });
+      return json(200, { data: Object.entries(windows).map(([model, window]) => ({
+        id: model, type: window ? 'text' : 'image', context_length: window,
+        ...(model === anthropic ? { supported_protocols: ['anthropic-messages'] } : {}),
+        ...(outputs?.[model] ? { max_output_tokens: outputs[model] } : {}),
+      })) });
     }
-    if (req.url !== '/v1/chat/completions') {
+    if (req.url !== '/v1/chat/completions' && req.url !== '/v1/messages') {
       await sleep(previewMs[previews.push(String(req.url)) - 1] ?? 0);
       return res.writeHead(404).end();
     }
     const parts: Buffer[] = [];
     for await (const part of req) parts.push(part as Buffer);
     const raw = Buffer.concat(parts).toString();
-    const body = JSON.parse(raw) as { stream?: boolean; model: string; messages: Array<{ content: unknown }> };
+    const body = JSON.parse(raw) as { stream?: boolean; model: string; max_tokens: number; messages: Array<{ content: unknown }> };
     if (!body.stream) {
       await sleep(titleMs?.[titles++] ?? 0);
       return json(200, { choices: [{ message: { role: 'assistant', content: 'A fine title' } }] });
@@ -79,11 +104,12 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const summary = raw.includes('<conversation>');
     requests.push(summary ? 'summary' : String(question));
     const tee = Boolean(req.headers['x-antseed-require-tee']);
-    sent.push(`${requests.at(-1)} on ${body.model}${tee ? ' (Private)' : ''}`);
+    sent.push(`${requests.at(-1)} on ${body.model}${tee ? ' (Private)' : ''}${req.url === '/v1/messages' ? ` over Messages, up to ${body.max_tokens}` : ''}`);
+    carried.push(raw);
     const model = body.model.split('@').at(-1)!;
     if (unserved?.(body.model, tee)) return json(400, { error: { message: 'no seller for this', type: 'invalid_request_error' } });
     const tokens = Math.ceil(raw.length / 4);
-    if (windows && tokens > windows[model]!) {
+    if (windows && tokens + (strict ? body.max_tokens : 0) > windows[model]!) {
       return json(400, { error: { message: `This model's maximum context length is ${windows[model]} tokens. However, you requested about ${tokens} tokens`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
     }
     const long = body.messages.length > 25;
@@ -99,10 +125,26 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     }
     const chunk = (value: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', ...value })}\n\n`;
     const input = windows ? tokens : long ? used : 21_000;
-    res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-peer-id': SELLER }).end([
-      chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: summary ? 'the summary' : `reply to ${question}` } }] }),
-      chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
-      chunk({ choices: [], usage: { prompt_tokens: input, completion_tokens: 50, total_tokens: input + 50 } }),
+    const text = summary ? 'the summary' : `reply to ${question}`.padEnd(replyLength, ' b');
+    const seller = body.model.includes('@') ? body.model.split('@')[0]! : SELLER;
+    res.writeHead(200, { 'content-type': 'text/event-stream', ...(unnamed ? {} : { 'x-antseed-peer-id': seller }) });
+    if (req.url === '/v1/messages') {
+      return res.end([
+        { type: 'message_start', message: { id: 'x', type: 'message', role: 'assistant', model: 'm', content: [], usage: { input_tokens: input, output_tokens: 0 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 50 } },
+        { type: 'message_stop' },
+      ].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
+    }
+    const calls = question === 'question A' ? tools : undefined;
+    res.end([
+      chunk({ choices: [{ index: 0, delta: calls
+        ? { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: `call-${index}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) }
+        : { role: 'assistant', content: text } }] }),
+      chunk({ choices: [{ index: 0, delta: {}, finish_reason: calls ? 'tool_calls' : 'stop' }] }),
+      ...(model === uncounted ? [] : [chunk({ choices: [], usage: { prompt_tokens: input, completion_tokens: 50, total_tokens: input + 50 } })]),
       'data: [DONE]\n\n',
     ].join(''));
   });
@@ -119,8 +161,11 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     manager.appendMessage({ role: 'user', content: [{ type: 'text', text: `old ${i} `.padEnd(36_000, 'a') }], timestamp: start + i * 2_000 });
     manager.appendMessage({
       role: 'assistant', content: [{ type: 'text', text: `old reply ${i}` }], api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'stop', timestamp: start + i * 2_000 + 1_000,
-      usage: { input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 1_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      usage: { input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: i === old - 1 ? counted : 1_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
     });
+  }
+  for (let i = 0; i < unanswered; i++) {
+    manager.appendMessage({ role: 'user', content: [{ type: 'text', text: `unanswered ${i} `.padEnd(36_000, 'a') }], timestamp: start + (old + i) * 2_000 });
   }
   const id = manager.getSessionId();
 
@@ -130,14 +175,19 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   const engine = registerPiChatHandlers({
     ipcMain: { handle: (channel: string, handler: (event: null, ...args: unknown[]) => Promise<unknown>) => handlers.set(channel, handler) } as unknown as RegisterPiChatHandlersOptions['ipcMain'],
     configPath: path.join(home, 'config.json'),
-    sendToRenderer: (channel) => { if (channel === 'chat:ai-stream-done') replyShown(); },
+    sendToRenderer: (channel, payload) => {
+      if (channel === 'chat:ai-stream-done') replyShown();
+      if (channel === 'chat:tool-approval-requested') approvals.push((payload as { id: string }).id);
+    },
     appendSystemLog: () => {},
   });
   return {
     requests,
     sent,
     previews,
+    approvals,
     bodies,
+    carried,
     engine,
     choose: (model: string) => engine.setConversationModel(id, model),
     /** The model the chat is on after a restart, and the ones that gave the new replies. */
@@ -156,7 +206,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     /** Draws an image, then goes back to the text model. */
     addImage: async () => {
       const store = new PiConversationStore();
-      await store.appendImageGeneration(id, 'draw a cat', 'a cat', 'an-image-model');
+      await store.appendImageGeneration(id, 'draw a cat', '<generated-image id="1" mime="image/png" name="cat.png">', 'an-image-model');
       await store.setModel(id, 'm');
     },
     stop: () => engine.abort(id),
@@ -171,6 +221,8 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
 const until = async (done: () => boolean) => {
   for (const start = Date.now(); !done(); await sleep(5)) assert.ok(Date.now() - start < 5_000, 'waited too long');
 };
+/** Fails instead of waiting for something that never ends. */
+const ended = <T>(what: Promise<T>): Promise<T> => Promise.race([what, sleep(3_000, undefined, { ref: false }).then(() => assert.fail('never ended'))]);
 
 test('a long chat is summarized once, before the next message, and keeps its newest reply', async (t) => {
   const chat = await longChat(t, { summaryMs: [600, 0] });
@@ -236,6 +288,18 @@ test('deleting a chat during its summary or a reply sends nothing more and leave
   }
 });
 
+test('deleting a chat while its message is being prepared sends nothing and leaves no file', async (t) => {
+  const chat = await longChat(t, { windows: { m: 200_000 }, previewMs: [300] });
+  const deleted = chat.send('question A');
+  await until(() => chat.previews.length === 1);
+  await chat.remove();
+  assert.equal(existsSync(chat.file), false);
+  assert.equal((await deleted).stopReason?.kind, 'aborted');
+  await sleep(100);
+  assert.deepEqual(chat.requests, []);
+  assert.equal(existsSync(chat.file), false);
+});
+
 test('quitting during the summary keeps the question in the chat, and lets a reply on its way finish', async (t) => {
   const summarizing = await longChat(t, { summaryMs: [400] });
   await summarizing.send('question A');
@@ -290,8 +354,8 @@ test('an image in between does not hide that the chat was refused as too long', 
 });
 
 test('a chat too long for the model chosen next is summarized on the old one, once, and goes on', async (t) => {
-  // The last chat still fits the new model, which then summarizes it itself.
-  for (const [old, window, by] of [[20, 64_000, 'm'], [12, 64_000, 'm'], [20, 32_000, 'm'], [6, 64_000, 'small']] as const) {
+  // The last chat still fits the new model, but not with the room a summary needs.
+  for (const [old, window, by] of [[20, 64_000, 'm'], [12, 64_000, 'm'], [20, 32_000, 'm'], [6, 64_000, 'm']] as const) {
     const chat = await longChat(t, { old, windows: { m: 200_000, small: window } });
     await chat.send('question A');
     await chat.choose('small');
@@ -303,6 +367,28 @@ test('a chat too long for the model chosen next is summarized on the old one, on
     assert.ok(last.length / 4 + (JSON.parse(last) as { max_tokens: number }).max_tokens <= window, `${old}, ${window}`);
     assert.deepEqual(await chat.models(), ['small', 'm', 'small', 'small']);
   }
+});
+
+test('the old model also summarizes a chat the new one could still take, but not with a summary on top', async (t) => {
+  const chats: Array<[number, Seller]> = [
+    [64_000, { old: 6, counted: 58_050, outputs: { small: 32_000 }, strict: true }],
+    [64_000, { old: 5, counted: 50_050, unanswered: 6 }],
+    [32_768, { old: 4, counted: 32_000, strict: true }],
+  ];
+  for (const [window, seller] of chats) {
+    const chat = await longChat(t, { ...seller, windows: { m: 200_000, small: window } });
+    await chat.choose('small');
+    assert.equal((await chat.send('question A')).ok, true, String(seller.counted));
+    assert.deepEqual(chat.sent, ['summary on m', 'question A on small'], String(seller.counted));
+  }
+});
+
+test('a model with a window as large as the old one summarizes the chat itself', async (t) => {
+  const chat = await longChat(t, { windows: { m: 200_000, b: 200_000 } });
+  await chat.send('question A');
+  await chat.choose('b');
+  assert.equal((await chat.send('question B')).ok, true);
+  assert.deepEqual(chat.sent, ['question A on m', 'summary on b', 'question B on b']);
 });
 
 test('in Private, the summary on the old model asks for Private sellers like the message, and fails when there are none', async (t) => {
@@ -347,6 +433,93 @@ test('with a pinned seller, only the seller that gave the last reply gets the ch
     assert.equal((await chat.send('question C')).ok, true);
     assert.deepEqual(chat.sent.slice(3), ['summary on m', 'question C on m']);
   }
+});
+
+test('with a pinned seller, an earlier seller never gets what was said after it, also when the pinned one counts no tokens', async (t) => {
+  const pinned = `${OTHER_SELLER}@b`;
+  // The last reply is longer than what a summary keeps, so its own question is summarized on its own.
+  const chat = await longChat(t, { old: 12, windows: { m: 200_000, b: 200_000, small: 32_000 }, uncounted: 'b', replyLength: 40_000 });
+  await chat.send('question A');
+  await chat.choose(pinned);
+  await chat.send('question B');
+  await chat.send('question C');
+  await chat.choose(`${OTHER_SELLER}@small`);
+  assert.equal((await chat.send('question D')).ok, true);
+  assert.deepEqual(chat.sent, ['question A on m', `question B on ${pinned}`, `question C on ${pinned}`, `summary on ${pinned}`, `summary on ${pinned}`, `question D on ${OTHER_SELLER}@small`]);
+  assert.ok(chat.carried.slice(3, 5).some((body) => body.includes('question B')) && chat.carried.slice(3, 5).some((body) => body.includes('question C')));
+});
+
+test('what the person added after the last reply goes to no other seller than the pinned one', async (t) => {
+  const small = `${OTHER_SELLER}@small`;
+  const stopped = async (chat: Awaited<ReturnType<typeof longChat>>) => {
+    const reply = chat.send('question B');
+    await until(() => chat.requests.includes('question B'));
+    await chat.stop();
+    await reply;
+  };
+  const image = (chat: Awaited<ReturnType<typeof longChat>>) => chat.addImage();
+  const nothing = async () => {};
+  for (const [name, before, add, next, by, seller] of [
+    ['stopped, pinned', 'm', stopped, small, small, {}],
+    ['stopped, pinned before too', `${OTHER_SELLER}@m`, stopped, small, `${OTHER_SELLER}@m`, {}],
+    ['stopped, Auto', 'm', stopped, 'small', 'm', {}],
+    ['stopped on another model, Auto', 'm', async (chat: Awaited<ReturnType<typeof longChat>>) => { await chat.choose('b'); await stopped(chat); }, 'small', 'm', {}],
+    ['image, pinned', 'm', image, small, small, {}],
+    ['image, Auto', 'm', image, 'small', 'm', {}],
+    ['seller not named, pinned', 'm', nothing, small, small, { unnamed: true }],
+  ] as const) {
+    const chat = await longChat(t, { old: 12, windows: { m: 200_000, b: 200_000, small: 64_000 }, replyMs: 100, ...seller });
+    await chat.choose(before);
+    await chat.send('question A');
+    await add(chat);
+    const earlier = chat.sent.length;
+    await chat.choose(next);
+    // The pinned seller's small model can't take the chat, as without this summary.
+    assert.equal((await chat.send('question C')).ok, by !== small, name);
+    assert.deepEqual(chat.sent.slice(earlier), [`summary on ${by}`, `question C on ${next}`], name);
+  }
+});
+
+test('the old model is asked over its own API, within its own output limit', async (t) => {
+  // As after a restart: nothing was sent to the old model yet.
+  const chat = await longChat(t, { windows: { m: 200_000, small: 64_000 }, anthropic: 'm', outputs: { m: 8_000 }, counted: 184_000 });
+  await chat.choose('small');
+  assert.equal((await chat.send('question B')).ok, true);
+  assert.deepEqual(chat.sent, ['summary on m over Messages, up to 8000', 'question B on small']);
+});
+
+test('a chat waiting for a tool approval is freed by Delete, Stop and a new message, and asks and runs nothing more', async (t) => {
+  for (const how of ['Delete', 'Stop', 'a new message']) {
+    const ran = path.join(home, 'ran');
+    const chat = await longChat(t, { used: 100_000, tools: [1, 2].map((n) => ({ name: 'bash', arguments: { command: `touch ${ran}-${n}` } })) });
+    const waiting = chat.send('question A');
+    await until(() => chat.approvals.length === 1);
+    if (how === 'Delete') await ended(chat.remove());
+    if (how === 'Stop') await ended(chat.stop());
+    if (how !== 'Delete') assert.equal((await ended(chat.send('question B'))).ok, true, how);
+    assert.equal((await ended(waiting)).stopReason?.kind, 'aborted', how);
+    await sleep(200);
+    assert.equal(existsSync(chat.file), how !== 'Delete', how);
+    assert.equal(chat.approvals.length, 1, how);
+    assert.deepEqual(chat.requests, how === 'Delete' ? ['question A'] : ['question A', 'question B'], how);
+    assert.ok(!existsSync(`${ran}-1`) && !existsSync(`${ran}-2`), how);
+  }
+});
+
+test('Stop while a second approval is open does not start what the first one allowed', async (t) => {
+  const started = path.join(home, 'started');
+  const chat = await longChat(t, {
+    used: 100_000,
+    tools: [{ name: 'start_dev_server', arguments: { command: `touch ${started}`, cwd: home } }, { name: 'bash', arguments: { command: 'touch never' } }],
+  });
+  const waiting = chat.send('question A');
+  await until(() => chat.approvals.length === 1);
+  chat.engine.resolveToolApproval(chat.approvals[0]!, 'allow_once');
+  await until(() => chat.approvals.length === 2);
+  await ended(chat.stop());
+  await ended(waiting);
+  await sleep(500);
+  assert.equal(existsSync(started), false);
 });
 
 test('Stop while the old model is looked up sends nothing, keeps the question, and the chat goes on', async (t) => {

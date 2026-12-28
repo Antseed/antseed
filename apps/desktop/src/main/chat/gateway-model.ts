@@ -117,8 +117,12 @@ const repliesSinceSummary = ({ messages, sessionManager }: AgentSession) => {
 };
 
 /** The last reply with a token count: an image, or a reply stopped early, has none. */
-export const lastCountedReply = (session: AgentSession) => repliesSinceSummary(session)
+const lastCountedReply = (session: AgentSession) => repliesSinceSummary(session)
   .filter((reply) => reply.stopReason !== 'error' && calculateContextTokens(reply.usage) > 0).at(-1);
+
+/** The last finished text reply, with a token count or not: its seller got the whole chat up to there. */
+export const lastTextReply = (session: AgentSession) => repliesSinceSummary(session)
+  .filter((reply) => !['error', 'aborted'].includes(reply.stopReason) && !JSON.stringify(reply.content).includes('<generated-image ')).at(-1);
 
 /** Whether the chat is summarized before its next message. It is pi's own check, except that the length comes from `lastCountedReply`. */
 export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2]): boolean {
