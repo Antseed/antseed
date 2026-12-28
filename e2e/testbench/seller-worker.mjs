@@ -36,7 +36,7 @@ async function start({ id, dataDir, configPath, bootstrapNodes, payments, ports 
   const filled = await fillProviders(started);
   filled.forEach(({ fillFailure }, index) => { if (fillFailure) log(`${started[index].name}: ${fillFailure}`); });
   for (const warning of restoreDivergedCapabilities(filled)) log(warning);
-  for (const { provider } of filled) seller.registerProvider(provider);
+  for (const { provider, before } of filled) seller.registerProvider(provider, { configuredCapabilities: before ?? {} });
   await seller.start();
   log(`started ${id} peer=${seller.peerId} dht=${seller.dhtPort} signaling=${seller.signalingPort}`);
   return { peerId: seller.peerId, dhtPort: seller.dhtPort, signalingPort: seller.signalingPort };

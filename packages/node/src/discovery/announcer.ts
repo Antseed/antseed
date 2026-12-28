@@ -6,7 +6,7 @@ import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
 import { billedServicePricing } from "@antseed/buyer-core/pricing";
-import { EXTENDED_TOKEN_PRICING_METADATA_VERSION, METADATA_VERSION } from "./peer-metadata.js";
+import { METADATA_VERSION } from "./peer-metadata.js";
 import { hasExtendedTokenPricing } from "@antseed/protocol/token-pricing";
 import { MAX_METADATA_HTTP_RESPONSE_SIZE } from "./http-metadata-resolver.js";
 import { MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
@@ -23,7 +23,7 @@ import type { ServiceApiProtocol } from "../types/service-api.js";
 import { isKnownServiceApiProtocol } from "../types/service-api.js";
 import type { ServiceUnitBillingModelsV1 } from "../types/billing.js";
 import { encodeMetadataForSigning, getMetadataCodec, negotiateMetadataVersion, SERVED_METADATA_VERSIONS } from "./metadata-codec.js";
-import { serviceMap } from "./metadata/wire.js";
+import { serviceMap, SIGNATURE_LENGTH } from "./metadata/wire.js";
 import { getAddress } from "ethers";
 import { debugWarn } from "../utils/debug.js";
 import { bytesToHex } from "../utils/hex.js";
@@ -59,6 +59,8 @@ export interface AnnouncerConfig {
     serviceApiProtocols?: Record<string, ServiceApiProtocol[]>;
     serviceUnitBillingModels?: ServiceUnitBillingModelsV1;
     serviceCapabilities?: Record<string, ServiceCapabilities>;
+    /** The part of `serviceCapabilities` that is never dropped (see `AntseedNode.registerProvider`). Absent: all of it. */
+    configuredCapabilities?: Record<string, ServiceCapabilities>;
     /** Current self health check results per service, read on every refresh. */
     serviceHealth?: () => Record<string, ServiceHealth> | undefined;
     /** Read on every refresh: how each service served buyers lately. */
@@ -129,6 +131,15 @@ export function withOptionalPeerCapabilities(capabilities: string[], relaysSweep
   return capabilities;
 }
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** The versions, with the newest one's reason: the others nearly always share it. */
+function describeVersions(reasons: Map<number, string>): string {
+  return `${[...reasons.keys()].map((version) => `v${version}`).join(", ")}: ${[...reasons.values()].at(-1)}.`;
+}
+
 export class PeerAnnouncer {
   private readonly config: AnnouncerConfig;
   private intervalHandle: ReturnType<typeof setInterval> | null = null;
@@ -141,8 +152,8 @@ export class PeerAnnouncer {
   private _signedByVersion = new Map<number, PeerMetadata>();
   /** Order in which snapshots were taken, and the one served. */
   private _snapshotSeq = 0;
-  /** The versions that could not be served, as last warned about: a snapshot is built many times a minute. */
-  private _warnedFailures = "";
+  /** The versions the last warning named: a snapshot is built many times a minute. */
+  private _warnedVersions = "";
   private _storedSeq = 0;
 
   constructor(config: AnnouncerConfig) {
@@ -428,39 +439,91 @@ export class PeerAnnouncer {
     };
     // Each version is signed on its own, so a document that fails (say the
     // newest one grows past the size limit) leaves the others served.
+    // One that fails is tried again without the capabilities the host filled.
     const signed = new Map<number, PeerMetadata>();
-    const failures: string[] = [];
+    const trimmed = new Map<number, string>();
+    const failures = new Map<number, string>();
+    let configuredOnly: PeerMetadata | null | undefined;
     for (const version of SERVED_METADATA_VERSIONS) {
+      const sign = (metadata: PeerMetadata) => this._validateAndSignMetadata(getMetadataCodec(version).fromLatest(metadata));
       try {
-        const metadata = this._signAndValidateMetadata(getMetadataCodec(version).fromLatest(latest));
-        // Context tiers take far more room as JSON than signed, and a buyer refuses an answer this large.
-        if (version >= EXTENDED_TOKEN_PRICING_METADATA_VERSION && Buffer.byteLength(JSON.stringify(metadata)) > MAX_METADATA_HTTP_RESPONSE_SIZE) {
-          throw new Error(`its JSON exceeds ${MAX_METADATA_HTTP_RESPONSE_SIZE} bytes`);
-        }
-        signed.set(version, metadata);
+        signed.set(version, sign(latest));
       } catch (err) {
-        failures.push(`v${version}: ${err instanceof Error ? err.message : String(err)}`);
+        if (configuredOnly === undefined) configuredOnly = this._withoutFilledCapabilities(latest);
+        try {
+          if (!configuredOnly) throw err;
+          signed.set(version, sign(configuredOnly));
+          trimmed.set(version, errorMessage(err));
+        } catch (finalErr) {
+          failures.set(version, errorMessage(finalErr));
+        }
       }
     }
-    if (signed.size === 0) throw new Error(`Invalid metadata snapshot: ${failures.join("; ")}`);
-    const unserved = failures.join("; ");
-    if (unserved && unserved !== this._warnedFailures) console.warn(`[Announcer] Metadata version not served, so buyers miss the services and prices only it can carry: ${unserved}`);
-    this._warnedFailures = unserved;
+    this._warnOnChange(trimmed, failures, signed.size === 0);
+    if (signed.size === 0) throw new Error(`Invalid metadata snapshot: ${describeVersions(failures)}`);
     return { seq, signed };
   }
 
-  private _signAndValidateMetadata(metadata: PeerMetadata): PeerMetadata {
-    const dataToSign = encodeMetadataForSigning(metadata);
-    const signature = signData(this.config.identity.wallet, dataToSign);
-    const signedMetadata: PeerMetadata = {
-      ...metadata,
-      signature: bytesToHex(signature),
-    };
-    const errors = validateMetadata(signedMetadata);
-    if (errors.length > 0) {
-      throw new Error(`Invalid metadata snapshot: ${errors.map((error) => `${error.field}: ${error.message}`).join("; ")}`);
+  /** Tells the seller what its announcement lacks and what to do, once for each change in the versions concerned. */
+  private _warnOnChange(trimmed: Map<number, string>, failures: Map<number, string>, nothingSigned: boolean): void {
+    const versions = trimmed.size + failures.size > 0 ? `${[...trimmed.keys()].join()}|${[...failures.keys()].join()}` : "";
+    if (versions === this._warnedVersions) return;
+    this._warnedVersions = versions;
+    if (!versions) return;
+    const parts: string[] = [];
+    if (nothingSigned) {
+      parts.push(`This seller can't be announced, so new buyers don't find it. Metadata ${describeVersions(failures)}`);
+    } else if (failures.size > 0) {
+      parts.push(`Metadata not served, so buyers get an older version, without the services, prices and details only a newer one carries: ${describeVersions(failures)}`);
     }
-    return signedMetadata;
+    if (trimmed.size > 0) {
+      parts.push(`Announced without the capabilities read from the upstreams at start, to make it fit: ${describeVersions(trimmed)}`);
+    }
+    if ([...trimmed.values(), ...failures.values()].some((reason) => /size \d+ exceeds max/.test(reason))) {
+      parts.push("Offer fewer services, or set fewer categories, capabilities and context tiers for them.");
+    }
+    console.warn(`[Announcer] ${parts.join(" ")}`);
+  }
+
+  /**
+   * `latest` without the capability fields the host filled, or null when it has none.
+   * A field that one provider configured stays for every provider of that name, so
+   * upstreams that share a name still announce the same.
+   */
+  private _withoutFilledCapabilities(latest: PeerMetadata): PeerMetadata | null {
+    const keyOf = (provider: string, service: string, field: string) => JSON.stringify([provider.toLowerCase(), service, field]);
+    const configured = new Set<string>();
+    for (const { provider, configuredCapabilities, serviceCapabilities } of this.config.providers) {
+      for (const [service, caps] of Object.entries(configuredCapabilities ?? serviceCapabilities ?? {})) {
+        // A host may name a field or service it has no value for: that configures nothing.
+        for (const [field, value] of Object.entries(caps ?? {})) {
+          if (value !== undefined) configured.add(keyOf(provider, service, field));
+        }
+      }
+    }
+    let dropped = false;
+    const providers = latest.providers.map((announcement) => {
+      const kept: Record<string, ServiceCapabilities> = serviceMap();
+      for (const [service, caps] of Object.entries(announcement.serviceCapabilities ?? {})) {
+        const fields = Object.entries(caps).filter(([field]) => configured.has(keyOf(announcement.provider, service, field)));
+        if (fields.length < Object.keys(caps).length) dropped = true;
+        kept[service] = Object.fromEntries(fields) as ServiceCapabilities;
+      }
+      return { ...announcement, serviceCapabilities: this._normalizeServiceCapabilities(kept, announcement.services) };
+    });
+    return dropped ? { ...latest, providers } : null;
+  }
+
+  /** Signs `metadata` when buyers will accept it: a document that is invalid or too large costs no signature. */
+  private _validateAndSignMetadata(metadata: PeerMetadata): PeerMetadata {
+    // Every signature has the same length, so this has the size of the signed document.
+    const unsigned: PeerMetadata = { ...metadata, signature: "0".repeat(SIGNATURE_LENGTH * 2) };
+    const errors = validateMetadata(unsigned).map((error) => `${error.field}: ${error.message}`);
+    // Buyers download the document as JSON, up to a limit of its own.
+    const jsonSize = Buffer.byteLength(JSON.stringify(unsigned));
+    if (jsonSize > MAX_METADATA_HTTP_RESPONSE_SIZE) errors.push(`JSON size ${jsonSize} exceeds max ${MAX_METADATA_HTTP_RESPONSE_SIZE}`);
+    if (errors.length > 0) throw new Error(errors.join("; "));
+    return { ...metadata, signature: bytesToHex(signData(this.config.identity.wallet, encodeMetadataForSigning(metadata))) };
   }
 
   /**

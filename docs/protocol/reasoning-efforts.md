@@ -115,13 +115,25 @@ together; a token refresh by a testing-only OAuth plugin, or a third-party fill,
 top. A seller built on the SDK calls `await provider.fillCapabilities?.()` after `init()`
 the same way, and, when providers
 share a name, makes sure they still announce a shared service the same way (the node
-refuses to start otherwise). A host that never calls it announces the configured
-capabilities.
+refuses to start otherwise). It also copies `serviceCapabilities` before the fill, which
+changes them in place, and passes the copy (`before`) on, so the node can tell filled
+fields from configured ones (see below):
+`node.registerProvider(provider, { configuredCapabilities: before ?? {} })`. A host that
+never calls the fill announces the configured capabilities.
 
 Not read: OpenRouter's catalogue (it lists levels per model in `reasoning.supported_efforts`,
 but not per host, and the host that serves a request may accept others), and vLLM or
 SGLang (they publish no levels; `provider-local-llm` finds neither of its endpoints there,
 404 or 405 on both, and logs nothing).
+
+### When the announcement gets too large
+
+Each metadata version may have at most 131,072 signed bytes, and 262,144 bytes as the JSON a
+buyer downloads. The node leaves the filled fields out of a version that is over either limit;
+versions that fit keep them. What the seller configured, prices included, is never dropped to
+make a version fit. When one provider of a name configured a field, all providers of that name
+keep it. A version that is still too large is not served, and buyers get the newest older one
+that is. The seller log says once per change which versions are concerned, and what to do.
 
 ## Wire format
 

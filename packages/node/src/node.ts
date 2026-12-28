@@ -665,6 +665,7 @@ export class AntseedNode extends EventEmitter {
   private _dht: DHTNode | null = null;
   private _connectionManager: ConnectionManager | null = null;
   private _providers: Provider[] = [];
+  private readonly _configuredCapabilities = new Map<Provider, Provider['serviceCapabilities']>();
   /** stop() stopped the registered providers: what their init() opened is released, and only their host can init them again. */
   private _providersStopped = false;
   private _provers: Prover[] = [];
@@ -808,10 +809,16 @@ export class AntseedNode extends EventEmitter {
     return this._identity;
   }
 
-  registerProvider(provider: Provider): void {
+  /**
+   * Offer a provider's services. A host that called `provider.fillCapabilities()` passes
+   * what `serviceCapabilities` held before it as `configuredCapabilities` (`{}` for none):
+   * the other fields are left out of a metadata version that would be too large with them.
+   */
+  registerProvider(provider: Provider, options: { configuredCapabilities?: Provider['serviceCapabilities'] } = {}): void {
     const problem = provider.pricingProblem?.(provider.pricing);
     if (problem) throw new Error(problem);
     this._providers.push(provider);
+    if (options.configuredCapabilities) this._configuredCapabilities.set(provider, options.configuredCapabilities);
   }
 
   /**
@@ -2632,6 +2639,7 @@ export class AntseedNode extends EventEmitter {
           ...(serviceApiProtocols ? { serviceApiProtocols: { ...serviceApiProtocols } } : {}),
           ...(p.serviceUnitBillingModels ? { serviceUnitBillingModels: { ...p.serviceUnitBillingModels } } : {}),
           ...(p.serviceCapabilities ? { serviceCapabilities: { ...p.serviceCapabilities } } : {}),
+          configuredCapabilities: this._configuredCapabilities.get(p),
           // Read live: the model health checker updates it between refreshes.
           serviceHealth: () => announcedServiceHealth(p),
           servicePerformance: () => this._servicePerformance.snapshot(p.name, p.services),
