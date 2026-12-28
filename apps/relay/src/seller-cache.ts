@@ -8,6 +8,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import { isIPv6 } from 'node:net';
 import {
   DHTNode,
   DEFAULT_DHT_CONFIG,
@@ -74,7 +75,7 @@ export function parseHostPort(address: string): { host: string; port: number } |
   return Number.isInteger(port) && port > 0 && port <= 65535 ? { host, port } : null;
 }
 
-/** Parses `peerId@host:port[,peerId@host:port...]` (port optional). */
+/** Parses `peerId@host:port[,peerId@host:port...]` (port optional, IPv6 as in `parseHostPort`). */
 export function parseStaticSellers(raw: string): StaticSeller[] {
   return raw
     .split(',')
@@ -84,13 +85,12 @@ export function parseStaticSellers(raw: string): StaticSeller[] {
       const at = entry.indexOf('@');
       if (at < 0) throw new Error(`invalid static seller "${entry}" — expected peerId@host:port`);
       const peerId = toPeerId(entry.slice(0, at));
-      const [host, portStr] = entry.slice(at + 1).split(':');
-      if (!host) throw new Error(`invalid static seller "${entry}" — missing host`);
-      const port = portStr ? parseInt(portStr, 10) : DEFAULT_SIGNALING_PORT;
-      if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-        throw new Error(`invalid static seller "${entry}" — bad port`);
+      const endpoint = parseHostPort(entry.slice(at + 1));
+      // parseHostPort takes anything with several colons as bare IPv6, so check that it is.
+      if (!endpoint || (endpoint.host.includes(':') && !isIPv6(endpoint.host))) {
+        throw new Error(`invalid static seller "${entry}" — bad host or port`);
       }
-      return { peerId, host, port };
+      return { peerId, ...endpoint };
     });
 }
 

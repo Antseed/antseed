@@ -837,29 +837,51 @@ test('the discovery wait ends as soon as the client goes away', async (t) => {
   assert.ok(Date.now() - started < 1_000)
 })
 
-test('start() reports discovery until the node\'s first sweep ends', async (t) => {
+/** A proxy started for real (`start()`, unlike `startHarness`) on a node with no router and no buyers. */
+async function startDiscoveryHarness(t: TestContext, node: object) {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-discovery-'))
-  let finishSweep!: () => void
-  const sweep = new Promise<PeerInfo[]>((resolve) => { finishSweep = () => resolve([]) })
-  const node = {
-    router: null,
-    buyerIdentities: () => [],
-    startBackgroundPeerDiscoverySweep: () => {},
-    get peerDiscoverySweep() { return sweep },
-  }
-  const proxy = new BuyerProxy({ port: 0, dataDir, node: node as any, backgroundRefreshIntervalMs: 60_000 })
+  const base = { router: null, buyerIdentities: () => [], startBackgroundPeerDiscoverySweep: () => {} }
+  // Assigned onto `node` so a test can change it later.
+  const proxy = new BuyerProxy({ port: 0, dataDir, node: Object.assign(node, base) as any, backgroundRefreshIntervalMs: 60_000 })
   t.after(async () => {
     await proxy.stop()
     await rm(dataDir, { recursive: true, force: true })
   })
   await proxy.start()
   const { port } = (proxy as any)._server.address() as AddressInfo
-  const status = async () => ((await (await fetch(`http://127.0.0.1:${port}/_antseed/status`)).json()) as any).discovering
-  assert.equal(await status(), true)
+  const url = `http://127.0.0.1:${port}`
+  const readStatus = async () => (await (await fetch(`${url}/_antseed/status`)).json()) as any
+  return { url, readStatus }
+}
+
+test('start() reports discovery until the node\'s first sweep ends', async (t) => {
+  let finishSweep!: () => void
+  const sweep = new Promise<PeerInfo[]>((resolve) => { finishSweep = () => resolve([]) })
+  const { readStatus } = await startDiscoveryHarness(t, { peerDiscoverySweep: sweep })
+  assert.equal((await readStatus()).discovering, true)
   finishSweep()
   await sweep
   await new Promise((resolve) => setImmediate(resolve))
-  assert.equal(await status(), false)
+  assert.equal((await readStatus()).discovering, false)
+})
+
+test('with no seller found and signed metadata dropped for its timestamp, the no-seller error hints at the clock', async (t) => {
+  const node = { peerDiscoverySweep: null, discoveryClockSkewSuspected: true, discoverPeers: async () => [] }
+  const { url } = await startDiscoveryHarness(t, node)
+  const ask = () => fetch(`${url}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] }),
+  })
+
+  const res = await ask()
+  assert.equal(res.status, 502)
+  assert.match(await res.text(), /No sellers available on the network\. Is a seeder running\? .*check that system time is synchronized\./)
+
+  node.discoveryClockSkewSuspected = false
+  const plain = await ask()
+  assert.equal(plain.status, 502)
+  assert.equal(await plain.text(), 'No sellers available on the network. Is a seeder running?')
 })
 
 test('the buyer\'s own limits are judged once, by its router, not again by a gateway policy', async (t) => {
@@ -2179,4 +2201,35 @@ test('a gateway price cap judges the service that is sent and billed, not anothe
   assert.deepEqual(await send({ 'Model-X': { inputUsdPerMillion: 2, outputUsdPerMillion: 2 }, 'model-x': tiered }), { statuses: [200, 200], sent: ['Model-X', 'Model-X'] })
   assert.deepEqual(await send({ 'Model-X': { inputUsdPerMillion: 20, outputUsdPerMillion: 2 }, 'model-x': base }), { statuses: [200, 200], sent: ['model-x', 'model-x'] })
   assert.deepEqual(await send({ 'Model-X': { inputUsdPerMillion: 20, outputUsdPerMillion: 2 }, 'model-x': tiered }), { statuses: [502, 403], sent: [] })
+})
+
+test('deposits/transfer hands a checked transfer to the watcher, only for the gateway with its secret', async (t) => {
+  const h = await startHarness(t, [cheap])
+  const relayed: unknown[] = []
+  let answer: unknown = { attempted: 1, accepted: true }
+  h.proxy.setDepositWatcher({
+    address: '0x' + 'ab'.repeat(20),
+    relayTransfer: async (transfer: unknown) => { relayed.push(transfer); return answer },
+  } as any)
+  const now = Math.floor(Date.now() / 1000)
+  const transfer = { from: '0x' + '33'.repeat(20), value: '5000000', validAfter: now - 5, validBefore: now + 300, nonce: '0x' + '44'.repeat(32), signature: '0x' + '55'.repeat(65) }
+  const send = (body: unknown, headers: Record<string, string> = { [GATEWAY_CONTROL_HEADER]: SECRET }) => fetch(`${h.url}/_antseed/deposits/transfer`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+  })
+
+  assert.equal((await send({ transfer }, {})).status, 401)
+  assert.equal((await send({ transfer }, { [GATEWAY_CONTROL_HEADER]: 'wrong' })).status, 401)
+  assert.equal((await send({ transfer: { ...transfer, signature: '0x' } })).status, 400)
+  assert.equal((await send({ transfer: { ...transfer, validBefore: transfer.validAfter } })).status, 400)
+  assert.equal(relayed.length, 0)
+
+  const ok = await send({ transfer })
+  assert.equal(ok.status, 200)
+  assert.deepEqual(await ok.json(), { ok: true, address: '0x' + 'ab'.repeat(20), attempted: 1, accepted: true })
+  assert.deepEqual(relayed, [{ ...transfer, value: 5_000_000n }])
+
+  answer = { refused: 'credit-limit', maxBaseUnits: 3_050_000n }
+  const refused = await send({ transfer })
+  assert.equal(refused.status, 409)
+  assert.deepEqual(await refused.json(), { ok: false, code: 'credit-limit', maxBaseUnits: '3050000' })
 })

@@ -580,6 +580,19 @@ describe('an answer cut at a limit, for a Responses client', () => {
     expect(events.at(-1)?.data).toBe('[DONE]');
   });
 
+  it('reports Messages schema_enforcement_failed as incomplete without claiming a token limit, and as length to a Chat client', () => {
+    const body = response(messagesBody('schema_enforcement_failed'));
+    const frames = messagesStream('schema_enforcement_failed');
+    const buffered = (to: StreamProtocol) => JSON.parse(decoder.decode(transformResponse(body, { from: MESSAGES, to, fallbackModel: 'm' })!.body)) as Json;
+    const streamed = JSON.parse(translate(MESSAGES, RESPONSES, frames).at(-2)!.data) as Json;
+    expect(streamed.type).toBe('response.incomplete');
+    for (const answer of [buffered(RESPONSES), streamed.response]) {
+      expect([answer.status, answer.incomplete_details, answer.output[0].status, answer.output_text]).toEqual(['incomplete', undefined, 'incomplete', 'The answer is']);
+    }
+    const chatReasons = jsonFrames(translate(MESSAGES, CHAT, frames)).map((frame) => frame.choices?.[0]?.finish_reason).filter(Boolean);
+    expect([buffered(CHAT).choices[0].finish_reason, ...chatReasons]).toEqual(['length', 'length']);
+  });
+
   it('marks only the cut item incomplete in a streamed answer', () => {
     const frames = [...SOURCES[CHAT].tool, chatChunk({}, 'length'), frame('[DONE]')];
     const events = translate(CHAT, RESPONSES, frames);

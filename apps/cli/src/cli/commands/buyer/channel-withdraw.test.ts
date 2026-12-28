@@ -8,7 +8,7 @@ import { ChannelsClient, DepositsClient, loadOrCreateIdentity, type StoredChanne
 import { openChannelStore } from '../../payment-utils.js';
 import { registerBuyerChannelsCommand } from './channels.js';
 import { registerBuyerWithdrawCommand } from './withdraw.js';
-import { buyerChannel, buyerCommandHarness, onChain } from './test-helpers.js';
+import { MISSING_ON_CHAIN, buyerChannel, buyerCommandHarness, onChain } from './test-helpers.js';
 import {
   CHANNEL_CLOSE_GRACE_PERIOD_SECONDS,
   resolveBuyerChannelById,
@@ -274,6 +274,42 @@ test('channels request-close when another wallet is authorized names it and send
   assert.match(printed, new RegExp(`Only the authorized wallet ${OTHER_WALLET}`));
   assert.equal(requestClose.mock.callCount(), 0);
 });
+
+// The buyer's record can be ahead of the chain: a refused video's channel is stored as settled before the seller's close lands.
+for (const status of ['settled', 'timeout', 'ghost'] as const) {
+  test(`channels request-close goes out for a channel stored as ${status} that is still open on-chain`, async (context) => {
+    const harness = await buyerCommandHarness(context);
+    const id = '0x' + 'd1'.repeat(32);
+    harness.seed(buyerChannel(id, harness.buyer, { status, channelKind: 'one_off', oneOffRequestId: 'video-1' }));
+    const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
+    context.mock.method(process, 'exit', (code?: string | number | null) => { throw new Error(`process.exit(${code})`); });
+
+    const { stdout } = await harness.run(registerBuyerChannelsCommand, ['channels', 'request-close', id, '--json'], { [id]: onChain(harness.buyer, 1) });
+
+    assert.equal(JSON.parse(stdout).transaction, 'close-tx');
+    assert.deepEqual(requestClose.mock.calls.map((call) => call.arguments[1]), [id]);
+  });
+}
+
+for (const [label, state] of [
+  ['settled', (buyer: string) => onChain(buyer, 2)],
+  ['timed out', (buyer: string) => onChain(buyer, 3)],
+  ['none', () => MISSING_ON_CHAIN],
+] as const) {
+  test(`channels request-close names the on-chain status "${label}" and sends nothing`, async (context) => {
+    const harness = await buyerCommandHarness(context);
+    const id = '0x' + 'd2'.repeat(32);
+    harness.seed(buyerChannel(id, harness.buyer, { status: 'settled' }));
+    const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
+
+    const printed = await runFailing(context, () => harness.run(
+      registerBuyerChannelsCommand, ['channels', 'request-close', id], { [id]: state(harness.buyer) },
+    ));
+
+    assert.match(printed, new RegExp(`On-chain channel is ${label}, not active`));
+    assert.equal(requestClose.mock.callCount(), 0);
+  });
+}
 
 test('buyer withdraw with no authorized wallet says how to set one and sends nothing', async (context) => {
   const harness = await buyerCommandHarness(context);

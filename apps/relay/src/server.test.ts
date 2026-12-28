@@ -395,9 +395,27 @@ describe('parseStaticSellers', () => {
     ]);
   });
 
+  it('parses a bracketed IPv6 address with a port', () => {
+    expect(parseStaticSellers(`${PEER_ID}@[2001:db8::1]:7000`)).toEqual([
+      { peerId: PEER_ID, host: '2001:db8::1', port: 7000 },
+    ]);
+  });
+
+  it('parses a bare IPv6 address and defaults the port', () => {
+    expect(parseStaticSellers(`${PEER_ID}@2001:db8::1`)).toEqual([
+      { peerId: PEER_ID, host: '2001:db8::1', port: 6882 },
+    ]);
+  });
+
   it('rejects malformed entries', () => {
     expect(() => parseStaticSellers('nope')).toThrow();
     expect(() => parseStaticSellers(`${PEER_ID}@host:99999`)).toThrow();
+    expect(() => parseStaticSellers(`${PEER_ID}@`)).toThrow();
+    expect(() => parseStaticSellers(`${PEER_ID}@:7000`)).toThrow();
+    expect(() => parseStaticSellers(`${PEER_ID}@host:99999:junk`)).toThrow();
+    expect(() => parseStaticSellers(`${PEER_ID}@[2001:db8::1]:99999`)).toThrow();
+    expect(() => parseStaticSellers(`${PEER_ID}@[2001:db8::1]:junk`)).toThrow();
+    expect(() => parseStaticSellers(`${PEER_ID}@[2001:db8::1`)).toThrow();
   });
 });
 

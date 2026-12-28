@@ -91,6 +91,7 @@ import { parseResponseUsage, type TokenUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
 import { usageForBilling } from '@antseed/buyer-core';
+import { OUTPUT_IMAGE_TOKEN_EQUIVALENT } from '@antseed/protocol/signatures';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
 import { FreeRouteLimiter } from './free-route-limiter.js';
@@ -276,6 +277,30 @@ export interface SellerRequestHandlerDeps {
   /** Records how each service served buyers, for the seller to announce. */
   servicePerformance?: ServicePerformanceTracker | null;
   emit: (event: string, ...args: unknown[]) => boolean;
+}
+
+/**
+ * The token counts a buyer signs for an answer, which the payment manager
+ * checks its SpendingAuths against; undefined when they cannot be known. As the buyer counts them, each output
+ * image adds OUTPUT_IMAGE_TOKEN_EQUIVALENT output tokens, and an image answer
+ * with no input count counts its prompt's estimated tokens.
+ */
+function signableUsage(
+  usage: { inputTokens: number; outputTokens: number },
+  report: UnitBillingUsageReportV1 | null,
+  facts: BillingRequestFacts | undefined,
+): { inputTokens: number; outputTokens: number } | undefined {
+  const images = Math.max(0, Math.floor(Number(report?.units.output_images ?? 0)));
+  // A unit-billed answer with no tokens of its own (speech, a completed
+  // request): a buyer without its billing context counts it by byte estimate,
+  // so it leaves the channel's counts unmetered rather than metered at zero.
+  if (report && images === 0 && usage.inputTokens === 0 && usage.outputTokens === 0) return undefined;
+  if (images === 0) return { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens };
+  const promptTokens = facts?.kind === 'image' ? facts.image.promptTokens ?? 0 : 0;
+  return {
+    inputTokens: usage.inputTokens > 0 ? usage.inputTokens : promptTokens,
+    outputTokens: usage.outputTokens + images * Number(OUTPUT_IMAGE_TOKEN_EQUIVALENT),
+  };
 }
 
 interface SellerBillingContext {
@@ -908,7 +933,7 @@ export class SellerRequestHandler {
                 channelId: session.sessionId,
                 requiredCumulativeAmount: spent.toString(),
                 currentAcceptedCumulative: accepted.toString(),
-                deposit: session.authMax ?? '0',
+                deposit: spm.getReserveMax(session.sessionId).toString(),
               }, buyerPeerId, 'catch-up-before-wait');
             }
             // Other requests can finish while this one is parked: re-read the
@@ -1030,9 +1055,12 @@ export class SellerRequestHandler {
             // for work the seller has not delivered. The preflight reserve
             // check also returns target=spent: it is a hard stop before routing
             // work that cannot fit inside the currently locked reserve.
-            const target = spent;
-            const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || target > reserveMax);
-            const isFullyExhausted = isBlocked || estimatedCostExceedsLockedReserve || isAlreadyExhausted;
+            // A restarted seller asks before it closes (askAfterRestart). The target is capped at the
+            // deposit: the buyer treats a higher one as exhausted even without the code.
+            const askAgain = !isBlocked && spm.askAfterRestart(session.sessionId);
+            const target = askAgain ? reserveMax : spent;
+            const isAlreadyExhausted = reserveMax > 0n && (accepted >= reserveMax || spent > reserveMax);
+            const isFullyExhausted = !askAgain && (isBlocked || estimatedCostExceedsLockedReserve || isAlreadyExhausted);
             const requirements = {
               ...baseRequirements,
               requiredCumulativeAmount: target.toString(),
@@ -1050,14 +1078,12 @@ export class SellerRequestHandler {
                 reason = 'insufficient locked reserve for estimated request';
               }
               debugLog(`[SellerHandler] Session ${reason} for ${buyerPeerId.slice(0, 12)}... (spent=${spent} accepted=${accepted} target=${target} reserveMax=${reserveMax} remainingLockedReserve=${remainingLockedReserve} reserveEstimateOverdraft=${reserveEstimateOverdraft ?? 'disabled'} effectiveEstimateLimit=${effectiveEstimateLimit ?? 'disabled'} estimatedRequestCost=${estimatedRequestCost} estimatedInputTokens=${requestCostEstimate?.inputTokens ?? 0} estimatedMaxOutputTokens=${requestCostEstimate?.maxOutputTokens ?? 0}) — returning 402`);
-              if (isBlocked || isAlreadyExhausted || estimatedCostExceedsLockedReserve) {
-                // Default settleSession() performs final close(); do not use
-                // settleOnly here because exhausted channels must release the
-                // buyer's unused reserve before the buyer opens a replacement.
-                void spm.closeSessionWhenIdle(buyerPeerId).catch((err) => {
-                  debugWarn(`[SellerHandler] Failed to close exhausted session: ${err instanceof Error ? err.message : err}`);
-                });
-              }
+              // Default settleSession() performs final close(); do not use
+              // settleOnly here because exhausted channels must release the
+              // buyer's unused reserve before the buyer opens a replacement.
+              void spm.closeSessionWhenIdle(buyerPeerId).catch((err) => {
+                debugWarn(`[SellerHandler] Failed to close exhausted session: ${err instanceof Error ? err.message : err}`);
+              });
             } else {
               const comparator = spent > accepted ? '>' : '==';
               debugLog(`[SellerHandler] Budget exhausted for ${buyerPeerId.slice(0, 12)}... (spent=${spent} ${comparator} accepted=${accepted}) — returning 402 with requiredCumulativeAmount=${target}, awaiting higher SpendingAuth`);
@@ -1095,7 +1121,7 @@ export class SellerRequestHandler {
                 channelId: session.sessionId,
                 requiredCumulativeAmount: target.toString(),
                 currentAcceptedCumulative: accepted.toString(),
-                deposit: session.authMax ?? '0',
+                deposit: spm.getReserveMax(session.sessionId).toString(),
                 requestId: request.requestId,
               }, buyerPeerId, 'budget-catch-up');
             }
@@ -1458,7 +1484,7 @@ export class SellerRequestHandler {
             // response never reached the buyer, so it is not billed.
             debugLog(`[SellerHandler] Not billed (connections closed during stop): buyer=${buyerPeerId.slice(0, 12)}... cost=${costUsdc}`);
           } else if (session) {
-            spm.recordSpend(session.sessionId, costUsdc);
+            spm.recordSpend(session.sessionId, costUsdc, signableUsage(usage, billingUsageReport, requestBilling?.requestFacts));
             try {
               provider.onRequestCharged?.({
                 requestId: request.requestId,
@@ -1483,7 +1509,7 @@ export class SellerRequestHandler {
               channelId: session.sessionId,
               requiredCumulativeAmount: requiredAmount.toString(),
               currentAcceptedCumulative: accepted.toString(),
-              deposit: session.authMax ?? '0',
+              deposit: spm.getReserveMax(session.sessionId).toString(),
               requestId: request.requestId,
               lastRequestCost: costUsdc.toString(),
               inputTokens: String(usage.inputTokens),
@@ -1501,6 +1527,13 @@ export class SellerRequestHandler {
             inputTokens: responseUsage.inputTokens,
             outputTokens: responseUsage.outputTokens,
             service: this._extractRequestedService(request) ?? undefined,
+            // A stream keeps its 200 when it errors later; one that errored before any output and
+            // reported no tokens served nothing worth a channel on-chain until a later request does.
+            failed: statusCode >= 400 || (
+              (failureMessage !== null || streamOutcome.failed)
+              && streamOutcome.firstTokenAt === null
+              && responseUsage.inputTokens === 0 && responseUsage.outputTokens === 0
+            ),
           });
         }
 
