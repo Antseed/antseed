@@ -134,8 +134,8 @@ versions that fit keep them. What the seller configured, prices included, is nev
 make a version fit. When one provider of a name configured a field, all providers of that name
 keep it. A version that is still too large is not served, and buyers get the newest older one
 that is. When no version can be signed, buyers keep getting the last valid documents, which they
-accept until those are 30 minutes old. The seller log says what to do when a version is newly cut
-or newly not served, once each until everything fits again.
+accept until those are 30 minutes old. The seller log names the affected versions, and what to do,
+when one is first cut or first not served since the seller started.
 
 ## Wire format
 

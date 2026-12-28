@@ -153,8 +153,8 @@ export class PeerAnnouncer {
   private _signedByVersion = new Map<number, PeerMetadata>();
   /** Order in which snapshots were taken, and the one served. */
   private _snapshotSeq = 0;
-  /** The versions warned about since all were last served in full. A busy seller goes over a limit and back many times a minute. */
-  private readonly _warnedVersions = new Map<number, "cut" | "not served">();
+  /** The versions warned about since the start, as cut or as not served. A busy seller goes over a limit and back many times a minute. */
+  private readonly _warned = new Set<string>();
   private _storedSeq = 0;
 
   constructor(config: AnnouncerConfig) {
@@ -466,20 +466,15 @@ export class PeerAnnouncer {
     return { seq, signed };
   }
 
-  /** Tells the seller what its announcement lacks and what to do, when a version is newly cut or newly not served. */
+  /** Tells the seller what its announcement lacks and what to do, when a version is first cut or first not served. */
   private _warnOnNews(trimmed: Map<number, string>, failures: Map<number, string>, nothingSigned: boolean): void {
-    if (trimmed.size + failures.size === 0) this._warnedVersions.clear();
-    const newlyCut = [...trimmed.keys()].filter((version) => !this._warnedVersions.has(version));
-    const newlyNotServed = [...failures.keys()].filter((version) => this._warnedVersions.get(version) !== "not served");
-    if (newlyCut.length + newlyNotServed.length === 0) return;
-    for (const version of newlyCut) this._warnedVersions.set(version, "cut");
-    for (const version of newlyNotServed) this._warnedVersions.set(version, "not served");
+    const news = [...[...trimmed.keys()].map((version) => `${version} cut`), ...[...failures.keys()].map((version) => `${version} not served`)]
+      .filter((state) => !this._warned.has(state));
+    if (news.length === 0) return;
+    for (const state of news) this._warned.add(state);
     const parts: string[] = [];
-    if (nothingSigned && this._signedByVersion.size > 0) {
-      // Buyers drop a document of that age, and only a new one renews it.
-      parts.push(`This seller's listing couldn't be updated, so buyers get the last valid one until it is 30 minutes old, then no longer find the seller. Metadata ${describeVersions(failures)}`);
-    } else if (nothingSigned) {
-      parts.push(`This seller can't be announced, so new buyers don't find it. Metadata ${describeVersions(failures)}`);
+    if (nothingSigned) {
+      parts.push(`This seller's current listing couldn't be published. Buyers may still get the previous one, and drop it once it is more than 30 minutes old. Metadata ${describeVersions(failures)}`);
     } else if (failures.size > 0) {
       parts.push(`Metadata not served, so buyers get an older version, without the services, prices and details only a newer one carries: ${describeVersions(failures)}`);
     }

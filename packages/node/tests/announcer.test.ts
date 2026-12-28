@@ -479,7 +479,7 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
       .toEqual([{ contextWindow: 8192 }, { contextWindow: 8192 }, undefined]);
   });
 
-  it('follows a running seller over the limit and back, and warns once per change', async () => {
+  it('follows a running seller over the limit and back, and warns once', async () => {
     let checked = false;
     const filled = { reasoningEfforts: labels(9) };
     const { announcer, capabilities, warnings } = setUp({
@@ -504,7 +504,7 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
     expect(capabilities(METADATA_VERSION)).toBeDefined();
     checked = true;
     await announcer.refreshMetadata();
-    expect(warnings()).toHaveLength(2);
+    expect(warnings()).toHaveLength(1);
   });
 
   it('serves the older version a buyer can read when a trimmed one is too large as JSON', async () => {
@@ -591,7 +591,7 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
     await expect(announcer.refreshMetadata()).rejects.toThrow(/Encoded size/);
     expect(announcer.getLatestMetadata()).toBeNull();
     expect(warnings()).toHaveLength(1);
-    expect(warnings()[0]).toMatch(/can't be announced.* Offer fewer services/);
+    expect(warnings()[0]).toMatch(/listing couldn't be published.* Offer fewer services/);
   });
 
   it('keeps serving the last valid listing when a longer one can no longer be announced', async () => {
@@ -608,15 +608,14 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
       expect(await verifiesAsBuyer(received!)).toBe(true);
     }
     expect(warnings()).toHaveLength(1);
-    expect(warnings()[0]).toMatch(/listing couldn't be updated.*last valid one until it is 30 minutes old.*v12, .*v22: .* Offer fewer services/);
-    expect(warnings()[0]).not.toMatch(/can't be announced/);
+    expect(warnings()[0]).toMatch(/listing couldn't be published.*may still get the previous one.*v12, .*v22: .* Offer fewer services/);
 
     live.splice(60);
     await announcer.refreshMetadata();
     expect((await readAsBuyer(announcer, METADATA_VERSION))?.providers[0]?.services).toHaveLength(60);
   });
 
-  it('does not warn again while versions come and go, only when one is newly cut or newly not served', async () => {
+  it('warns once when a version is first cut and once when it is first not served, however often that comes back', async () => {
     const live = forAll(largeFromV19);
     const configured: Record<string, ServiceCapabilities> = {};
     const { announcer, warnings } = setUp({ serviceCapabilities: live, configuredCapabilities: configured });
@@ -634,9 +633,9 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
     expect(await warningsWith(largeFromV19)).toBe(3);
     expect(warnings()[2]).toMatch(/not served, so buyers get an older version.*: v19, v20, v21, v22: /);
     expect(await warningsWith(largeInAll)).toBe(3);
-    // Everything fits again: the next time is news.
+    // Everything fits in between, as for a seller that is over the limit only when it is busy.
     expect(await warningsWith({ reasoning: true })).toBe(3);
-    expect(await warningsWith(largeInAll)).toBe(4);
+    expect(await warningsWith(largeInAll)).toBe(3);
   });
 
   it('does not speak of size when a filled value is the problem', async () => {
@@ -656,7 +655,7 @@ describe('PeerAnnouncer capabilities filled from the upstream', () => {
     const { announcer, warnings } = setUp({ serviceCapabilities: forAll({ contextWindow: -1 }) });
     await expect(announcer.announce()).rejects.toThrow(/contextWindow/);
     expect(warnings()).toHaveLength(1);
-    expect(warnings()[0]).toMatch(/can't be announced.*contextWindow/);
+    expect(warnings()[0]).toMatch(/listing couldn't be published.*contextWindow/);
     expect(warnings()[0]).not.toMatch(/Offer fewer/);
   });
 
