@@ -2,6 +2,7 @@
 
 - Verifier (`@antseed/cli`): `verifier v2-status` shows your auditor roles, payout address, the epoch and how the contracts are set, and `verifier rewards --recipient <address>` lets an auditor view or claim credits earned under a previous payout address.
 - Verifier (`@antseed/cli`): `verifier run` leaves an auditor's own sellers out, so it doesn't pay for an audit the contract skips. When it can't check a model's sellers on-chain, it skips that model until the next try and still audits the others.
+- Node: `signModelAudit` signs a KBF V2 model audit, and `submitSignedModelAudits` on `KbfAuditsV2Client` sends audits that several auditors signed in one transaction.
 
 ### Changed
 

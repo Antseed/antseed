@@ -9,11 +9,12 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import test, { type TestContext } from 'node:test'
 import {
-  Contract, ContractFactory, Interface, JsonRpcProvider, Wallet, getAddress, keccak256, toUtf8Bytes,
+  Contract, ContractFactory, Interface, JsonRpcProvider, TypedDataEncoder, Wallet, getAddress, id, keccak256, toUtf8Bytes,
   type InterfaceAbi, type Log, type TransactionResponse,
 } from 'ethers'
 import {
-  AUDITOR_ROLE, KBF_V2_CHECK, VERIFIER_VERDICT, VerificationV2Suite, modelHash, serviceHash,
+  AUDITOR_ROLE, KBF_V2_CHECK, MODEL_AUDIT_TYPES, VERIFIER_VERDICT, VerificationV2Suite, modelHash, serviceHash,
+  signModelAudit, type SignedModelAuditSubmission,
 } from '@antseed/node/payments'
 import { FIXTURE_CONFIG, referenceFixture, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
 import { auditorRotationForModel } from './audit-assignment.js'
@@ -123,6 +124,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await scenario('a SAME counts at once and a DIFF from the second auditor on, and both move the seller\'s multipliers', verdictsScenario)
     await scenario('v2-status shows the settings and a dry run sends nothing', readOnlyScenario)
     await scenario('two keys with one payout address are one vote, and their credits go to that address', sharedPayoutScenario)
+    await scenario('two signed DIFFs that a third auditor sends in one transaction are recorded at once, for their signers', signedAuditsScenario)
     await scenario('rewards are claimed to the payout address once the claim delay is over', rewardsScenario)
   } finally {
     provider.destroy()
@@ -407,6 +409,46 @@ async function sharedPayoutScenario(world: World): Promise<void> {
   await writeRun(world, other, 'independent', { SAME: [own] }, epoch)
   submit(world, other)
   assert.equal(await verdictOf(world, own), VERIFIER_VERDICT.SAME, 'another operator audits it')
+}
+
+/** Two auditors sign a DIFF on one seller; a third sends both. The contract must accept what `signModelAudit` signs. */
+async function signedAuditsScenario(world: World): Promise<void> {
+  const { suite: { kbf, rewards }, sellers, auditorWallets, provider } = world
+  const [first, second, sender] = auditorWallets as [Wallet, Wallet, Wallet]
+  const [honest, swapped] = sellers as [World['sellers'][number], World['sellers'][number]]
+  const domain = await kbf.signingDomain()
+  const typeHash = await world.contracts.kbf.getFunction('MODEL_AUDIT_TYPEHASH')() as string
+  assert.equal(id(TypedDataEncoder.from(MODEL_AUDIT_TYPES).encodeType('ModelAudit')), typeHash)
+
+  const signedBy = async (auditor: Wallet): Promise<SignedModelAuditSubmission> => {
+    const signed = await signModelAudit(auditor, domain, {
+      expectedEpoch: EPOCH,
+      modelHash: modelHash(MODEL),
+      evidenceHash: id(`evidence of ${auditor.address}`),
+      results: [
+        { agentId: swapped.agentId, serviceHash: serviceHash(MODEL), verdict: VERIFIER_VERDICT.DIFF, checks: 1 << KBF_V2_CHECK.QUESTIONS },
+        { agentId: honest.agentId, serviceHash: serviceHash(MODEL), verdict: VERIFIER_VERDICT.SAME, checks: 0 },
+      ],
+    })
+    return { ...signed, evidenceUri: `ipfs://bafy${auditor === first ? 'first' : 'second'}` }
+  }
+  const audits = [await signedBy(first), await signedBy(second)]
+
+  const refusal = async (from: string, batch: readonly SignedModelAuditSubmission[]): Promise<string | null> => (
+    kbf.simulateSubmitSigned(from, batch).then(() => null, (error: unknown) => kbf.errorName(error))
+  )
+  assert.equal(await refusal(testWallet().address, audits), 'NotAuditor')
+  assert.equal(await refusal(sender.address, [audits[0]!, { ...audits[1]!, evidenceHash: id('other evidence') }]), 'InvalidSignature')
+  assert.equal(await refusal(sender.address, audits), null)
+
+  const sent = await kbf.submitSignedModelAudits(sender, audits)
+  assert.equal((await provider.getTransaction(sent.hash))!.from, sender.address)
+  assert.deepEqual((await kbf.queryModelAudits({}, world.deployBlock)).map((event) => [event.auditor, event.evidenceUri, event.transactionHash]), [
+    [first.address, 'ipfs://bafyfirst', sent.hash], [second.address, 'ipfs://bafysecond', sent.hash],
+  ])
+  assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
+  assert.equal(await verdictOf(world, honest), VERIFIER_VERDICT.SAME)
+  assert.deepEqual(await Promise.all([first, second, sender].map((auditor) => rewards.recipientCredits(EPOCH, auditor.address))), [1n, 1n, 0n])
 }
 
 async function rewardsScenario(world: World): Promise<void> {

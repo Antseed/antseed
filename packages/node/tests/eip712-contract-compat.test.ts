@@ -14,6 +14,7 @@ import {
   ZERO_METADATA_HASH,
   type SpendingAuthMessage,
 } from '../src/payments/evm/signatures.js';
+import { MODEL_AUDIT_TYPES, makeVerificationDomain } from '../src/payments/evm/verification/index.js';
 import { loadOrCreateIdentity } from '../src/p2p/identity.js';
 import { tmpdir } from 'node:os';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -56,11 +57,14 @@ function collectUnique(sources: string[], pattern: RegExp, toEntry: (m: RegExpMa
 
 const CONTRACT_SOURCES = readContractSources(CONTRACTS_DIR);
 
-/** Primary type name -> EIP-712 type string, from `bytes32 ... constant X_TYPEHASH = keccak256("...")`. */
+/** Primary type name -> EIP-712 type string, from `bytes32 ... constant X_TYPEHASH = keccak256("..." "...")`. */
 const SOLIDITY_TYPE_STRINGS = collectUnique(
   CONTRACT_SOURCES,
-  /bytes32\s+(?:public\s+|internal\s+|private\s+)?constant\s+\w+_TYPEHASH\s*=\s*keccak256\(\s*"([^"]+)"\s*\)/g,
-  (m) => [m[1]!.slice(0, m[1]!.indexOf('(')), m[1]!],
+  /bytes32\s+(?:public\s+|internal\s+|private\s+)?constant\s+\w+_TYPEHASH\s*=\s*keccak256\(\s*((?:"[^"]+"\s*)+)\)/g,
+  (m) => {
+    const typeString = m[1]!.replace(/"\s*"/g, '').trim().slice(1, -1);
+    return [typeString.slice(0, typeString.indexOf('(')), typeString];
+  },
 );
 
 /** Domain name -> version, from `EIP712("name", "version")` constructor calls. */
@@ -76,17 +80,23 @@ const TS_TYPES: Record<string, Record<string, TypedDataField[]>> = {
   SetOperator: SET_OPERATOR_TYPES,
   FreeUsageOpen: FREE_USAGE_OPEN_TYPES,
   FreeUsageAuth: FREE_USAGE_AUTH_TYPES,
+  ModelAudit: MODEL_AUDIT_TYPES,
+  ServiceResult: { ServiceResult: MODEL_AUDIT_TYPES.ServiceResult },
 };
+
+/** Types the contracts have and no TypeScript signs yet. Move one to `TS_TYPES` when its client is added. */
+const UNSIGNED_TYPES = ['BillingAudit', 'ServiceBillingResult', 'TeeAudit'];
 
 const TS_DOMAINS = [
   makeChannelsDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
   makeDepositsDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
   makeFreeUsageDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
+  makeVerificationDomain(31337, '0x5FC8d32690cc91D4c39d9d3abcBD16989F875707'),
 ];
 
 describe('EIP-712 Contract Compatibility', () => {
-  it('every typehash in the Solidity sources has a TS type, and the reverse', () => {
-    expect([...SOLIDITY_TYPE_STRINGS.keys()].sort()).toEqual(Object.keys(TS_TYPES).sort());
+  it('every typehash in the Solidity sources has a TS type or is listed as unsigned, and the reverse', () => {
+    expect([...SOLIDITY_TYPE_STRINGS.keys()].sort()).toEqual([...Object.keys(TS_TYPES), ...UNSIGNED_TYPES].sort());
   });
 
   it.each(Object.keys(TS_TYPES))('%s type string matches the Solidity typehash string', (primaryType) => {

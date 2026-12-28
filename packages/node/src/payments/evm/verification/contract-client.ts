@@ -8,6 +8,7 @@ import {
   type InterfaceAbi,
   type LogDescription,
   type Result,
+  type TypedDataDomain,
 } from 'ethers';
 import { BaseEvmClient } from '../base-evm-client.js';
 import { queryInBlockChunks, resolveScanFromBlock } from '../block-range.js';
@@ -49,6 +50,11 @@ export function revertErrorName(error: unknown, iface: Interface): string | null
   }
 }
 
+/** The EIP-712 domain of audits signed for one module: the modules differ in address only. */
+export function makeVerificationDomain(chainId: number | bigint, moduleAddress: string): TypedDataDomain {
+  return { name: 'AntseedVerification', version: '1', chainId, verifyingContract: moduleAddress };
+}
+
 /**
  * Base of the V2 verification clients: one contract, read without ethers' read cache (a publisher reads
  * right before and right after its own transaction), writes that return their decoded logs, `eth_call`
@@ -84,6 +90,11 @@ export abstract class VerificationContractClient extends BaseEvmClient {
   protected contract(): Contract {
     this._instance ??= new Contract(this._contractAddress, this._abi, this._provider);
     return this._instance;
+  }
+
+  /** The EIP-712 domain of the audits signed for this contract. */
+  async signingDomain(): Promise<TypedDataDomain> {
+    return makeVerificationDomain((await this._provider.getNetwork()).chainId, this._contractAddress);
   }
 
   /** The chain head's block number on this client's RPC. */

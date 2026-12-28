@@ -1,0 +1,80 @@
+import { TypedDataEncoder, type AbstractSigner, type BigNumberish, type TypedDataDomain } from 'ethers';
+import { RESULTS_PER_AUDIT_TRANSACTION, sortServiceResults } from './common.js';
+import type { KbfV2SubmitInput } from './kbf-audits-v2-client.js';
+
+/**
+ * EIP-712 data of the audits one auditor signs and another may send, per module. Kept equal to the contracts by
+ * `tests/eip712-contract-compat.test.ts`.
+ */
+
+/** `AntseedKbfAuditsV2.MODEL_AUDIT_TYPEHASH`. */
+export const MODEL_AUDIT_TYPES = {
+  ModelAudit: [
+    { name: 'auditor', type: 'address' },
+    { name: 'epoch', type: 'uint256' },
+    { name: 'modelHash', type: 'bytes32' },
+    { name: 'evidenceHash', type: 'bytes32' },
+    { name: 'serviceResults', type: 'ServiceResult[]' },
+  ],
+  ServiceResult: [
+    { name: 'agentId', type: 'uint256' },
+    { name: 'serviceHash', type: 'bytes32' },
+    { name: 'verdict', type: 'uint8' },
+    { name: 'checks', type: 'uint16' },
+  ],
+};
+
+/** What a KBF auditor signs. Ids may be decimal strings, as in an audit read from JSON. */
+export interface ModelAuditMessage {
+  auditor: string;
+  epoch: BigNumberish;
+  modelHash: string;
+  evidenceHash: string;
+  /** In contract order. The order is signed, so nobody may change it afterwards. */
+  serviceResults: ReadonlyArray<{ agentId: BigNumberish; serviceHash: string; verdict: number; checks: number }>;
+}
+
+export interface SignedModelAudit extends ModelAuditMessage {
+  signature: string;
+}
+
+/** The digest `auditor` signs, for a module at `domain` (`VerificationContractClient.signingDomain`). */
+export function hashModelAudit(domain: TypedDataDomain, audit: ModelAuditMessage): string {
+  return TypedDataEncoder.hash(domain, MODEL_AUDIT_TYPES, audit);
+}
+
+/** Signs `input` as an audit of `signer`. The evidence link is not signed: whoever sends the audit adds it. */
+export async function signModelAudit(
+  signer: AbstractSigner,
+  domain: TypedDataDomain,
+  input: Omit<KbfV2SubmitInput, 'evidenceUri'>,
+): Promise<SignedModelAudit> {
+  const message = {
+    auditor: await signer.getAddress(),
+    epoch: input.expectedEpoch,
+    modelHash: input.modelHash,
+    evidenceHash: input.evidenceHash,
+    serviceResults: sortServiceResults(input.results).map(({ agentId, serviceHash, verdict, checks }) => ({ agentId, serviceHash, verdict, checks })),
+  };
+  return { ...message, signature: await signer.signTypedData(domain, MODEL_AUDIT_TYPES, message) };
+}
+
+/**
+ * `audits` in order, split into the transactions that carry them, each within `RESULTS_PER_AUDIT_TRANSACTION` results.
+ * A signed audit can't be split, so a larger one goes alone.
+ */
+export function signedAuditBatches<T extends { serviceResults: readonly unknown[] }>(audits: readonly T[]): T[][] {
+  const batches: T[][] = [];
+  let results = 0;
+  for (const audit of audits) {
+    results += audit.serviceResults.length;
+    const batch = batches.at(-1);
+    if (batch && results <= RESULTS_PER_AUDIT_TRANSACTION) {
+      batch.push(audit);
+    } else {
+      batches.push([audit]);
+      results = audit.serviceResults.length;
+    }
+  }
+  return batches;
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { EventLog, Interface, Wallet, getAddress, type AbstractSigner, type TransactionReceipt, type TransactionRequest, type TransactionResponse } from 'ethers';
+import { EventLog, Interface, Wallet, getAddress, recoverAddress, type AbstractSigner, type TransactionReceipt, type TransactionRequest, type TransactionResponse } from 'ethers';
 import type { VerificationV2Addresses } from '../src/payments/chain-config.js';
 import {
   AUDITOR_ROLE,
@@ -11,14 +11,18 @@ import {
   VERIFICATION_REGISTRY_ABI,
   VERIFICATION_REWARDS_ABI,
   VERIFICATION_REWARDS_OFF,
+  RESULTS_PER_AUDIT_TRANSACTION,
   VerificationContractClient,
   VerificationRegistryClient,
   VerificationV2Suite,
   VerificationV2WiringError,
   VERIFIER_VERDICT,
+  hashModelAudit,
   kbfV2CheckFlag,
   modelHash,
   serviceHash,
+  signModelAudit,
+  signedAuditBatches,
   sortServiceResults,
   validateAuditorProfile,
 } from '../src/payments/evm/verification/index.js';
@@ -352,6 +356,46 @@ describe('V2 client writes', () => {
       name: 'submitModelAudit',
       args: [7n, modelHash('model-a'), hash('99'), 'ipfs://bafytest', [[1n, hash('02'), 2n, 3n], [2n, hash('01'), 1n, 0n]]],
     }]);
+  });
+
+  it('signs a model audit in contract order, and sends it as signed, read back from JSON too', async () => {
+    const kbf = new KbfAuditsV2Client({ ...RPC, contractAddress: ADDRESSES.kbfAuditsV2 });
+    const auditor = Wallet.createRandom();
+    const domain = await kbf.signingDomain();
+    expect(domain).toEqual({ name: 'AntseedVerification', version: '1', chainId: 31337n, verifyingContract: ADDRESSES.kbfAuditsV2 });
+    const signed = await signModelAudit(auditor, domain, {
+      expectedEpoch: 7n,
+      modelHash: modelHash('model-a'),
+      evidenceHash: hash('99'),
+      results: [
+        { agentId: 10n, serviceHash: hash('01'), verdict: VERIFIER_VERDICT.SAME, checks: 0 },
+        { agentId: 9n, serviceHash: hash('02'), verdict: VERIFIER_VERDICT.DIFF, checks: 1 },
+      ],
+    });
+    expect(signed.auditor).toBe(auditor.address);
+    expect(signed.serviceResults.map((result) => result.agentId)).toEqual([9n, 10n]);
+    const fromJson = JSON.parse(JSON.stringify(signed, (_key, value: unknown) => (typeof value === 'bigint' ? value.toString() : value))) as typeof signed;
+    for (const audit of [signed, fromJson]) {
+      expect(recoverAddress(hashModelAudit(domain, audit), audit.signature)).toBe(auditor.address);
+      const writes = recordWrites(kbf);
+      await kbf.submitSignedModelAudits(signer, [{ ...audit, evidenceUri: 'ipfs://bafytest' }]);
+      expect(writes).toEqual([{
+        name: 'submitSignedModelAudits',
+        args: [[[
+          auditor.address, 7n, modelHash('model-a'), hash('99'), 'ipfs://bafytest',
+          [[9n, hash('02'), 2n, 1n], [10n, hash('01'), 1n, 0n]], signed.signature,
+        ]]],
+      }]);
+    }
+  });
+
+  it('puts whole signed audits into transactions of at most 40 results, in order', () => {
+    const audit = (results: number) => ({ serviceResults: Array.from({ length: results }, () => null) });
+    const sizes = (...results: number[]) => signedAuditBatches(results.map(audit)).map((batch) => batch.map((entry) => entry.serviceResults.length));
+    expect(RESULTS_PER_AUDIT_TRANSACTION).toBe(40);
+    expect(sizes()).toEqual([]);
+    expect(sizes(20, 20, 1)).toEqual([[20, 20], [1]]);
+    expect(sizes(30, 40, 5, 41, 3)).toEqual([[30], [40], [5], [41], [3]]);
   });
 });
 
