@@ -166,8 +166,8 @@ function mockV2Suite(input: {
   return { suite, calls, billingCalls }
 }
 
-/** One run of `epoch` that audited `models`, each on one seller whose questions gave `verdict`. */
-async function prepareFixtureRun(t: test.TestContext, epoch: string, options: { runId?: string; verdict?: 'SAME' | 'DIFF'; models?: string[] } = {}) {
+/** One run of `epoch` that audited `models`, each on one seller whose questions gave `verdict` (`verdicts` for one model). */
+async function prepareFixtureRun(t: test.TestContext, epoch: string, options: { runId?: string; verdict?: 'SAME' | 'DIFF'; verdicts?: Record<string, 'SAME' | 'DIFF'>; models?: string[] } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-exec-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const evidenceDir = join(root, 'evidence')
@@ -177,7 +177,7 @@ async function prepareFixtureRun(t: test.TestContext, epoch: string, options: { 
   await writeSignedAuditRun({
     evidenceDir, banksDir, runId: options.runId ?? 'run-1', epoch, auditor,
     audits: (options.models ?? ['model-a']).map((model): FixtureAudit => ({
-      agentId: '1', seller, model, service: model, verdict: options.verdict ?? 'SAME', reference: referenceFixture(model, 20),
+      agentId: '1', seller, model, service: model, verdict: options.verdicts?.[model] ?? options.verdict ?? 'SAME', reference: referenceFixture(model, 20),
     })),
   })
   const config = { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig
@@ -260,12 +260,26 @@ test('after an unmined transaction the models after it are not sent, and are rec
   assert.deepEqual(items.map((item) => item.replace(/^[^:]+: /, '')), ['sent but not mined', 'not sent after an unmined transaction'])
 })
 
-test('the prompt is asked once with the number of transactions, and cancelling it sends nothing', async (t) => {
-  const fixture = await prepareFixtureRun(t, '7', { models: ['model-a', 'model-b'] })
+test('the prompt is asked once, right after the models and verdicts it would send, and cancelling it sends nothing', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7', { models: ['model-a', 'model-b', 'model-c'], verdicts: { 'model-b': 'DIFF' } })
+  // Another auditor judged model-c's seller: the guards leave that result out, so it isn't listed either.
+  const chain = () => mockV2Suite({ epoch: 7n, roster: [OTHER_AUDITOR], serviceEvents: () => [kbfEvent(OTHER_AUDITOR, { serviceHash: serviceHash('model-c'), modelHash: modelHash('model-c') })] })
+  const listed = (lines: string[]) => lines.filter((line) => /^model-.*result\(s\)/.test(line))
+  const target = { kind: 'local-test' as const, directory: join(fixture.evidenceDir, 'published') }
+  const cancelled = chain()
   const asked: number[] = []
-  const cancelled = mockV2Suite({ epoch: 7n })
-  await assert.rejects(submitFixture(fixture, cancelled.suite, { confirm: async (count) => { asked.push(count); throw new Error('submission cancelled') } }), /submission cancelled/)
+  const { lines } = await captured(async () => {
+    await assert.rejects(submitFixture(fixture, cancelled.suite, {
+      target, confirm: async (count) => { console.log('PROMPT'); asked.push(count); throw new Error('submission cancelled') },
+    }), /submission cancelled/)
+  })
   assert.deepEqual([asked, cancelled.calls], [[2], []])
+  const expected = ['model-a: KBF V2: 1 result(s), 1 SAME: 1=1/0', 'model-b: KBF V2: 1 result(s), 1 DIFF: 1=2/1']
+  assert.deepEqual(lines.slice(-3), [...expected, 'PROMPT'])
+  assert.deepEqual(listed(lines), expected)
+  // A dry run lists the same.
+  const dry = await captured(() => submitFixture(fixture, chain().suite, { target, dryRun: true }))
+  assert.deepEqual(listed(dry.lines), expected)
 })
 
 /** One submit of a prepared fixture, with nothing published and nothing to confirm unless `overrides` say so. */

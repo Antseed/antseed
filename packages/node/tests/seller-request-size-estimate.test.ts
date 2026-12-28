@@ -63,6 +63,7 @@ function paymentManager(reserveMax: bigint) {
     getAcceptedCumulative: () => spent,
     getCumulativeSpend: () => spent,
     getEffectiveReserveMax: () => reserveMax,
+    getReserveMax: () => reserveMax,
     isChannelBlocked: () => false,
     beginBillableRequest: () => {},
     endBillableRequest: () => {},
@@ -70,6 +71,7 @@ function paymentManager(reserveMax: bigint) {
     // No top-up is mining: the reserve is what it is.
     isTopUpRunning: () => false,
     isTopUpPendingFor: () => false,
+    askAfterRestart: () => false,
     waitForTopUp: async () => false,
     refreshReserveMaxFromChain: async () => reserveMax,
     getPaymentRequirements: () => ({ minBudgetPerRequest: '0', suggestedAmount: '0' }),

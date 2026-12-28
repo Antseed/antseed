@@ -41,10 +41,10 @@ import {
  * Each contract has its own evidence documents and its own ledger, so one never hides the other. With `runId`, only that
  * run is submitted.
  *
- * Every transaction is prepared first; with `confirm`, it is asked once with their number before any is sent. They are sent
- * KBF V2 first, then billing. The rows go
- * through their contract's guards (`moduleGuards`) when they are prepared, and again on reports read right before each
- * send. What a submit leaves unsent of the current epoch is recorded, so the next epoch's first submit says it.
+ * Every transaction is prepared first; with `confirm`, it lists them and asks once before any is sent. They are sent KBF V2
+ * first, then billing. The rows go through their contract's guards (`moduleGuards`) when they are prepared, and again on
+ * reports read right before each send. What a submit leaves unsent of the current epoch is recorded, so the next epoch's
+ * first submit says it.
  */
 export interface SubmitV2Input {
   config: AntseedConfig
@@ -64,7 +64,7 @@ export interface SubmitV2Input {
   runId?: string
   /** Pre-resolved epoch window and submission source (when `submit.ts` checked for completed runs before unlocking credentials). */
   prefetched?: { window: EpochWindow; submission: V2SubmissionSource }
-  /** Asked once with the number of transactions before any is sent; it throws to cancel. */
+  /** Asked once with the number of transactions, right after they are listed and before any is sent; it throws to cancel. */
   confirm?: (count: number) => Promise<void>
   /** Delay between the two pending-nonce reads (`pendingTransactionCount`); tests override to 0. */
   pendingTxSettleMs?: number
@@ -247,7 +247,7 @@ const BILLING_EVIDENCE_SUFFIX = ' billing'
 /** One contract's audit ready to send: its rows are fixed, and its last read and its send know them. */
 interface SendItem {
   audit: PreparedModelAudit
-  /** The rows for a dry run's line. */
+  /** The rows as `printPrepared` lists them. */
   rows: string
   recheck: (audit: PreparedModelAudit) => Promise<string | null>
   send: (audit: PreparedModelAudit, evidenceUri: string) => Promise<{ transactionHash: string; blockNumber: number | null }>
@@ -310,9 +310,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
   })
 
   if (input.dryRun) {
-    for (const { label, items } of batches) {
-      for (const { audit, rows } of items) console.log(`${audit.key}: ${label}: ${audit.results.length} result(s): ${rows}`)
-    }
+    printPrepared(batches)
     // What the preparation decided, row by row, for a dry-run report. Best effort: a failed write only warns.
     try {
       const decided = mergeDecisions(batches.map((batch) => batch.decided))
@@ -322,7 +320,10 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     }
   } else {
     const due = batches.filter((batch) => batch.items.length > 0)
-    if (due.length > 0) await input.confirm?.(due.reduce((count, batch) => count + batch.items.length, 0))
+    if (due.length > 0 && input.confirm) {
+      printPrepared(due)
+      await input.confirm(due.reduce((count, batch) => count + batch.items.length, 0))
+    }
     const uploads = new Map<string, Promise<AuditPublicationV1>>()
     let halted = due.length > 0 ? await pendingTransactionReason(suite, await signer!.getAddress(), input.pendingTxSettleMs) : null
     for (const batch of batches) {
@@ -648,6 +649,19 @@ function sendBatch(input: SubmitV2Input, batch: Batch, uploads: Map<string, Prom
 }
 
 /** Why nothing may be sent now, or null: an earlier transaction of `sender` is pending, or that cannot be read. */
+/** What each transaction would send: its results per verdict, then each seller agent with its verdict and check bits. */
+function printPrepared(batches: readonly Batch[]): void {
+  for (const { label, items } of batches) {
+    for (const { audit, rows } of items) {
+      const counts = Object.entries(VERDICT_NAMES).flatMap(([verdict, name]) => {
+        const count = audit.results.filter((row) => row.verdict === Number(verdict)).length
+        return count > 0 ? [`${count} ${verdictLabel(label, name)}`] : []
+      })
+      console.log(`${audit.key}: ${label}: ${audit.results.length} result(s), ${counts.join(', ')}: ${rows}`)
+    }
+  }
+}
+
 async function pendingTransactionReason(suite: VerificationV2Suite, sender: string, settleMs?: number): Promise<string | null> {
   const pending = await pendingTransactionCount(suite, sender, settleMs)
   if (pending === 0) return null
@@ -722,6 +736,11 @@ function ownSubmissions(input: {
 /** A tally's verdict as the contract names it: the billing audits have CLEAN and FAULT for SAME and DIFF. */
 const BILLING_VERDICT_NAMES: Readonly<Record<string, string>> = { SAME: 'CLEAN', DIFF: 'FAULT' }
 
+/** A verdict as the contract behind `label` names it. */
+function verdictLabel(label: V2ReportSource['label'], verdict: string): string {
+  return label === 'billing' ? BILLING_VERDICT_NAMES[verdict] ?? verdict : verdict
+}
+
 /**
  * Which of this auditor's results of the epoch have the reports their verdict needs on the contract (one SAME, two DIFFs
  * by default), and which still wait for another auditor. A read that fails only warns: everything is sent already.
@@ -738,7 +757,7 @@ async function printConfirmations(input: SubmitV2Input, batch: Batch): Promise<v
       const waiting = results.filter(({ tally }) => tally.reports < tally.required)
       console.log(`  ${model}: ${results.length - waiting.length} recorded, ${waiting.length} waiting for another auditor`)
       for (const { agentId, tally } of waiting) {
-        const verdict = label === 'billing' ? BILLING_VERDICT_NAMES[tally.verdict] ?? tally.verdict : tally.verdict
+        const verdict = verdictLabel(label, tally.verdict)
         console.log(chalk.dim(`    agent ${agentId}: ${verdict} ${tally.reports}/${tally.required}`))
       }
     }

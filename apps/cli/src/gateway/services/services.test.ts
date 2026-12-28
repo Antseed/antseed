@@ -140,7 +140,9 @@ describe('keys', () => {
     const withExpiry = updateKey(ctx, CLI_ACTOR, key.id, { expiresAt: Date.now() + 60_000 }, { as: 'owner' })
     await rejectsWithCode(() => updateKey(ctx, CLI_ACTOR, key.id, { expiresAt: withExpiry.expiresAt! + 1 }, { as: 'owner' }), 'forbidden')
     await rejectsWithCode(() => updateKey(ctx, CLI_ACTOR, key.id, { expiresAt: null }, { as: 'owner' }), 'forbidden')
-    await rejectsWithCode(() => createKey(ctx, CLI_ACTOR, { label: 'x', workspaceId: workspace.id, topupEnabled: true }), 'invalid_request')
+    // An admin may allow top-ups on a key paid from the default wallet; they fund that wallet.
+    assert.equal(createKey(ctx, CLI_ACTOR, { label: 'x', workspaceId: workspace.id, topupEnabled: true }).key.topupEnabled, true)
+    assert.equal(updateKey(ctx, CLI_ACTOR, key.id, { topupEnabled: true }).topupEnabled, true)
   })
 
   test('an owner policy outside the admin policy is narrowed; an empty allow list needs confirmation', () => {

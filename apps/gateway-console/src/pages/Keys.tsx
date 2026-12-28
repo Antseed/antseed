@@ -161,8 +161,8 @@ function KeyForm({ initial, layeredHint, onSaved, onCancel }: {
       <TextField label="Expires" type="date" value={expires} onChange={(event) => setExpires(event.target.value)}
         hint={admin ? 'Leave blank for no expiry.' : 'You can set or bring forward an expiry; only an admin can extend or remove it.'} />
       {admin && (
-        <Switch checked={topup} onChange={setTopup} disabled={defaultWallet && !topup} label="Allow top-ups"
-          description={defaultWallet ? 'Keys paid from the default wallet cannot be topped up.' : 'Let the key holder add funds to this key with USDC (x402).'} />
+        <Switch checked={topup} onChange={setTopup} label="Allow top-ups"
+          description={defaultWallet ? 'Let the key holder add funds to the default wallet with USDC (x402).' : 'Let the key holder add funds to this key with USDC (x402).'} />
       )}
       {error ? <ErrorAlert error={error} title="Could not save the key" /> : null}
       <div className="gc-actions">
