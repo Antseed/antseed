@@ -2,7 +2,8 @@ import type { ResponseUsage } from '@antseed/buyer-core/response-usage';
 import type { WorkerPaymentProof, WorkerUsage } from '@antseed/buyer-core/worker-e2e';
 import { makeChannelsDomain, SPENDING_AUTH_TYPES } from '@antseed/protocol/signatures';
 import { decodeWorkerTail } from '@antseed/protocol/worker-attribution';
-import { getAddress, getBytes, keccak256, verifyTypedData } from 'ethers';
+import { getAddress, keccak256, verifyTypedData } from 'ethers';
+import { isContractSignature } from '../payments/contract-signature.js';
 
 /**
  * Payment for a worker's earlier answers, checked before it serves the next
@@ -98,21 +99,7 @@ export function sealedResponseWorker(body: Uint8Array): string | null {
   return typeof worker === 'string' && /^0x[0-9a-fA-F]{40}$/.test(worker) ? worker.toLowerCase() : null;
 }
 
-/** secp256k1's group order halved: OpenZeppelin's ECDSA, which AntseedChannels recovers with, refuses a larger `s`. */
-const SECP256K1_HALF_ORDER = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
-
-/**
- * Whether AntseedChannels would accept `signature` (65 bytes, r ‖ s ‖ v) as it
- * is: OpenZeppelin's ECDSA.recover takes only `v` 27 or 28 and a low `s`. A
- * payment it would revert on can never settle, so it pays for nothing.
- */
-export function isContractSignature(signature: string): boolean {
-  const bytes = getBytes(signature);
-  if (bytes.length !== 65) return false;
-  const v = bytes[64]!;
-  const s = BigInt(`0x${Buffer.from(bytes.subarray(32, 64)).toString('hex')}`);
-  return (v === 27 || v === 28) && s <= SECP256K1_HALF_ORDER;
-}
+export { isContractSignature };
 
 /**
  * What of `attributed` (signed to a worker at the channel's cumulative amount
