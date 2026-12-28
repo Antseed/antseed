@@ -6,6 +6,8 @@ contract MockVerificationEmissionsGate {
     uint256 public currentEpoch;
     uint256 public genesis;
     uint256 public epochDuration = 7 days;
+    /// @notice The first epoch the gate pays; `AntseedUsageAccounting` reads it at deployment.
+    uint256 public effectiveEpoch;
     mapping(address controller => mapping(uint256 epoch => uint256 budget)) public controllerEpochBudget;
     mapping(uint256 epoch => uint256 minted) public epochMinted;
     mapping(address recipient => uint256 amount) public minted;

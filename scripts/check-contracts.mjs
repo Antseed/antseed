@@ -23,6 +23,8 @@ function run(command, args, options = {}) {
 run('forge', ['test', '--gas-snapshot-check', 'true'], {
   cwd: path.join(repositoryRoot, 'packages/contracts'),
 });
+// The committed V2 verification ABI fixtures must match the build.
+run('node', ['scripts/export-verification-abis.mjs', '--check']);
 run('node', [
   '--test', 'scripts/deploy-contracts.test.mjs', 'scripts/verify-contract-bytecode.test.mjs',
   'scripts/generate-contract-chain-config.test.mjs',

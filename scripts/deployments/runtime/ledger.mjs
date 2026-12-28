@@ -127,10 +127,12 @@ export function validateArtifacts(context) {
  * the code on chain for every contract the checkpoint recorded.
  */
 export async function assertCheckpointBytecode(context, checkpoint) {
+  const deployed = Object.entries(checkpoint.contracts ?? {}).filter(([, contract]) => contract.deployedInRelease);
+  // Nothing deployed yet: nothing to compare, and a fresh checkout has no artifacts to read.
+  if (deployed.length === 0) return;
   const index = await buildArtifactIndex();
   const mismatches = [];
-  for (const [key, contract] of Object.entries(checkpoint.contracts ?? {})) {
-    if (!contract.deployedInRelease) continue;
+  for (const [key, contract] of deployed) {
     const found = await findArtifact(index, key);
     if (!found) {
       mismatches.push(`${key}: no local artifact`);
