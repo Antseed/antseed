@@ -71,6 +71,12 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
     /// @notice How many check bits a DIFF may name: the questions (0) and the randomness check (1).
     uint8 public constant CHECK_COUNT = 2;
     uint16 internal constant ALL_CHECKS = ModelCheckCodes.DIFF_QUESTIONS | ModelCheckCodes.DIFF_RANDOMNESS;
+    bytes32 public constant MODEL_AUDIT_TYPEHASH = keccak256(
+        "ModelAudit(address auditor,uint256 epoch,bytes32 modelHash,bytes32 evidenceHash,ServiceResult[] serviceResults)"
+        "ServiceResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 checks)"
+    );
+    bytes32 private constant SERVICE_RESULT_TYPEHASH =
+        keccak256("ServiceResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 checks)");
 
     enum ModelVerdict {
         NONE,
@@ -96,6 +102,19 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         bytes32 serviceHash;
         ModelVerdict verdict;
         uint16 checks;
+    }
+
+    /// @notice An audit with the EIP-712 signature of its `auditor` (ERC-1271 for a contract wallet).
+    /// @param evidenceUri Not signed: it exists only after the upload, so the sender fills it in. `evidenceHash`
+    ///        fixes the content.
+    struct SignedModelAudit {
+        address auditor;
+        uint256 epoch;
+        bytes32 modelHash;
+        bytes32 evidenceHash;
+        string evidenceUri;
+        ServiceResult[] serviceResults;
+        bytes signature;
     }
 
     /// @param same Models whose latest live SAME stops counting in this epoch. @param diff Services with such a DIFF.
@@ -266,9 +285,51 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         string calldata evidenceUri,
         ServiceResult[] calldata serviceResults
     ) external {
+        _submit(msg.sender, expectedEpoch, modelHash, evidenceHash, evidenceUri, serviceResults);
+    }
+
+    /// @notice Takes audits their auditors signed, all or none, each as if its auditor had sent it. The sender
+    ///         must be an auditor of this module too; sending earns no credit.
+    function submitSignedModelAudits(SignedModelAudit[] calldata audits) external {
+        _checkSignedBatch(audits.length);
+        for (uint256 i; i < audits.length; ++i) {
+            SignedModelAudit calldata a = audits[i];
+            bytes32 structHash = keccak256(
+                abi.encode(
+                    MODEL_AUDIT_TYPEHASH,
+                    a.auditor,
+                    a.epoch,
+                    a.modelHash,
+                    a.evidenceHash,
+                    _hashResults(a.serviceResults)
+                )
+            );
+            _checkSignature(a.auditor, structHash, a.signature);
+            _submit(a.auditor, a.epoch, a.modelHash, a.evidenceHash, a.evidenceUri, a.serviceResults);
+        }
+    }
+
+    /// @dev The EIP-712 hash of `results`.
+    function _hashResults(ServiceResult[] calldata results) private pure returns (bytes32) {
+        bytes32[] memory rows = new bytes32[](results.length);
+        for (uint256 i; i < rows.length; ++i) {
+            ServiceResult calldata r = results[i];
+            rows[i] = keccak256(abi.encode(SERVICE_RESULT_TYPEHASH, r.agentId, r.serviceHash, r.verdict, r.checks));
+        }
+        return keccak256(abi.encodePacked(rows));
+    }
+
+    function _submit(
+        address auditor,
+        uint256 expectedEpoch,
+        bytes32 modelHash,
+        bytes32 evidenceHash,
+        string calldata evidenceUri,
+        ServiceResult[] calldata serviceResults
+    ) private {
         uint256 epoch = currentEpoch();
         if (epoch != expectedEpoch) revert EpochChanged();
-        address payout = _requireAuditor(epoch);
+        address payout = _requireAuditor(auditor, epoch);
         if (modelHash == bytes32(0) || evidenceHash == bytes32(0)) revert InvalidValue();
         VerificationLib.validateUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
         uint256 count = serviceResults.length;
@@ -294,16 +355,16 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
                 ipfsEvidenceValidated = true;
             }
             if (i == 0 || result.agentId != previousAgent) {
-                (skipAgent, stakedAgent) = _checkBatchAgent(result.agentId, epoch, modelHash, payout);
+                (skipAgent, stakedAgent) = _checkBatchAgent(auditor, result.agentId, epoch, modelHash, payout);
                 if (stakedAgent) anyStaked = true;
                 previousAgent = result.agentId;
             }
             previousService = result.serviceHash;
             if (skipAgent) continue;
-            _report(result, modelHash, payout, epoch, nonce);
+            _report(auditor, result, modelHash, payout, epoch, nonce);
         }
 
-        emit ModelAudited(modelHash, msg.sender, epoch, evidenceHash, evidenceUri, count);
+        emit ModelAudited(modelHash, auditor, epoch, evidenceHash, evidenceUri, count);
         if (anyStaked) _creditAudit(epoch, modelHash, payout);
     }
 
@@ -414,9 +475,14 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         return checks != 0 && (checks & ~ALL_CHECKS) == 0;
     }
 
-    function _report(ServiceResult calldata result, bytes32 modelHash, address reporter, uint256 epoch, uint256 nonce)
-        private
-    {
+    function _report(
+        address auditor,
+        ServiceResult calldata result,
+        bytes32 modelHash,
+        address reporter,
+        uint256 epoch,
+        uint256 nonce
+    ) private {
         uint256 agentId = result.agentId;
         bytes32 serviceHash = result.serviceHash;
         ModelVerdict verdict = result.verdict;
@@ -431,7 +497,7 @@ contract AntseedKbfAuditsV2 is AntseedVerificationModuleBase {
         if (verdict == ModelVerdict.DIFF) (confirmed, reports) = _confirmedChecks(key, checks, required);
         else reports = _reportCounts[key][verdict];
         emit ServiceAudited(
-            agentId, serviceHash, msg.sender, reporter, modelHash, verdict, checks, round, reports, required
+            agentId, serviceHash, auditor, reporter, modelHash, verdict, checks, round, reports, required
         );
         if (reports < required) return;
         if (verdict == ModelVerdict.DIFF) {

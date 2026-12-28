@@ -1,0 +1,667 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { IERC1271 } from "@openzeppelin/contracts/interfaces/IERC1271.sol";
+import { ECDSA } from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+
+import { AntseedVerificationModuleBase } from "../../../verification/base/AntseedVerificationModuleBase.sol";
+import { AntseedBillingAudits, BillingCodes } from "../../../verification/modules/AntseedBillingAudits.sol";
+import { AntseedKbfAuditsV2, ModelCheckCodes } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
+import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
+import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
+import { ActivityTestBase } from "./ActivityTestBase.sol";
+
+/// @notice A contract wallet that accepts its owner's signatures.
+contract MockERC1271Wallet is IERC1271 {
+    address private immutable _owner;
+
+    constructor(address owner_) {
+        _owner = owner_;
+    }
+
+    function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4) {
+        return ECDSA.recoverCalldata(hash, signature) == _owner ? IERC1271.isValidSignature.selector : bytes4(0);
+    }
+}
+
+/// @notice The signed entry points of the three modules: one auditor sends the audits several auditors signed.
+///         `auditorA` and `auditorB` sign, and `sender`, an auditor too, sends without an audit of its own.
+contract SignedAuditsTest is ActivityTestBase {
+    uint256 private constant EPOCH = 5;
+    bytes32 private constant MODEL = keccak256("example-model");
+    bytes32 private constant SERVICE = bytes32(uint256(1));
+    bytes32 private constant IMAGE = keccak256("image");
+    bytes32 private constant EVIDENCE_A = keccak256("evidence-a");
+    bytes32 private constant EVIDENCE_B = keccak256("evidence-b");
+    string private constant URI = "ipfs://bafyexampleevidence";
+
+    AntseedKbfAuditsV2.ModelVerdict private constant SAME = AntseedKbfAuditsV2.ModelVerdict.SAME;
+    AntseedKbfAuditsV2.ModelVerdict private constant DIFF = AntseedKbfAuditsV2.ModelVerdict.DIFF;
+    AntseedBillingAudits.BillingVerdict private constant CLEAN = AntseedBillingAudits.BillingVerdict.CLEAN;
+    AntseedBillingAudits.BillingVerdict private constant FAULT = AntseedBillingAudits.BillingVerdict.FAULT;
+    AntseedTeeAttestationAudits.TeeLevel private constant REVOKE = AntseedTeeAttestationAudits.TeeLevel.NONE;
+    AntseedTeeAttestationAudits.TeeLevel private constant FULL = AntseedTeeAttestationAudits.TeeLevel.FULL_STACK;
+
+    MockERC8004Registry private identity;
+    AntseedKbfAuditsV2 private kbf;
+    AntseedBillingAudits private billing;
+    AntseedTeeAttestationAudits private tee;
+
+    address private auditorA;
+    address private auditorB;
+    /// @dev Paid at `auditorA`.
+    address private auditorA2;
+    uint256 private keyA;
+    uint256 private keyB;
+    uint256 private keyA2;
+    address private sender = address(0x5E4D);
+    address private outsider = address(0xBEEF);
+    address private sellerOwner = address(0x0A11);
+    uint256 private agentId;
+    uint32 private allRoles;
+
+    function setUp() public {
+        _deployStack();
+        identity = new MockERC8004Registry();
+        _enterEpoch(EPOCH - 1, 1_000);
+        kbf = new AntseedKbfAuditsV2(
+            address(registry), address(rewards), address(pools), address(identity), address(this)
+        );
+        billing = new AntseedBillingAudits(
+            address(registry), address(rewards), address(pools), address(identity), address(this)
+        );
+        tee = new AntseedTeeAttestationAudits(address(registry), address(identity), address(this));
+        rewards.setAudit(address(kbf), true);
+        rewards.setAudit(address(billing), true);
+        _startRewards();
+
+        (auditorA, keyA) = makeAddrAndKey("auditor-a");
+        (auditorB, keyB) = makeAddrAndKey("auditor-b");
+        (auditorA2, keyA2) = makeAddrAndKey("auditor-a2");
+        allRoles = registry.ROLE_KBF() | registry.ROLE_BILLING() | registry.ROLE_TEE_ATTESTATION();
+        registry.setAuditorPayout(auditorA2, auditorA);
+        _addAuditor(auditorA, allRoles);
+        _addAuditor(auditorB, allRoles);
+        _addAuditor(auditorA2, allRoles);
+        _addAuditor(sender, allRoles);
+        vm.prank(sellerOwner);
+        agentId = identity.register();
+
+        _enterEpoch(EPOCH, 1_000);
+        gate.setBudget(address(rewards), EPOCH, 10_000e18);
+        pools.setPower(agentId, EPOCH, 1e18);
+    }
+
+    // ── signing, spelled out here instead of read from the contracts ──
+
+    function _sign(uint256 key, address module, bytes32 structHash) private view returns (bytes memory) {
+        bytes32 domain = keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256("AntseedVerification"),
+                keccak256("1"),
+                block.chainid,
+                module
+            )
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, keccak256(abi.encodePacked("\x19\x01", domain, structHash)));
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _signModel(uint256 key, address module, AntseedKbfAuditsV2.SignedModelAudit memory a) private view {
+        bytes memory rows;
+        for (uint256 i; i < a.serviceResults.length; ++i) {
+            AntseedKbfAuditsV2.ServiceResult memory r = a.serviceResults[i];
+            rows = abi.encodePacked(
+                rows,
+                keccak256(
+                    abi.encode(
+                        keccak256("ServiceResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 checks)"),
+                        r.agentId,
+                        r.serviceHash,
+                        uint8(r.verdict),
+                        r.checks
+                    )
+                )
+            );
+        }
+        bytes32 typeHash = keccak256(
+            "ModelAudit(address auditor,uint256 epoch,bytes32 modelHash,bytes32 evidenceHash,ServiceResult[] serviceResults)ServiceResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 checks)"
+        );
+        a.signature = _sign(
+            key,
+            module,
+            keccak256(abi.encode(typeHash, a.auditor, a.epoch, a.modelHash, a.evidenceHash, keccak256(rows)))
+        );
+    }
+
+    function _signBilling(uint256 key, address module, AntseedBillingAudits.SignedBillingAudit memory a) private view {
+        AntseedBillingAudits.ServiceBillingResult memory r = a.serviceResults[0];
+        bytes32 row = keccak256(
+            abi.encode(
+                keccak256("ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"),
+                r.agentId,
+                r.serviceHash,
+                uint8(r.verdict),
+                r.faultFlags
+            )
+        );
+        bytes32 typeHash = keccak256(
+            "BillingAudit(address auditor,uint256 epoch,bytes32 modelHash,bytes32 evidenceHash,ServiceBillingResult[] serviceResults)ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
+        );
+        a.signature = _sign(
+            key,
+            module,
+            keccak256(
+                abi.encode(typeHash, a.auditor, a.epoch, a.modelHash, a.evidenceHash, keccak256(abi.encodePacked(row)))
+            )
+        );
+    }
+
+    function _signTee(uint256 key, address module, AntseedTeeAttestationAudits.SignedTeeAudit memory a) private view {
+        bytes32 typeHash = keccak256(
+            "TeeAudit(address auditor,uint256 epoch,uint256 round,uint256 agentId,address owner,uint8 level,bytes32 imageDigest,bytes32 evidenceHash)"
+        );
+        a.signature = _sign(
+            key,
+            module,
+            keccak256(
+                abi.encode(
+                    typeHash,
+                    a.auditor,
+                    a.epoch,
+                    a.round,
+                    a.agentId,
+                    a.owner,
+                    uint8(a.level),
+                    a.imageDigest,
+                    a.evidenceHash
+                )
+            )
+        );
+    }
+
+    // ── builders ──
+
+    function _model(uint256 key, AntseedKbfAuditsV2.ModelVerdict verdict, uint16 checks, bytes32 evidenceHash)
+        private
+        view
+        returns (AntseedKbfAuditsV2.SignedModelAudit memory a)
+    {
+        a.auditor = vm.addr(key);
+        a.epoch = EPOCH;
+        a.modelHash = MODEL;
+        a.evidenceHash = evidenceHash;
+        a.evidenceUri = URI;
+        a.serviceResults = new AntseedKbfAuditsV2.ServiceResult[](1);
+        a.serviceResults[0] = AntseedKbfAuditsV2.ServiceResult(agentId, SERVICE, verdict, checks);
+        _signModel(key, address(kbf), a);
+    }
+
+    function _diff(uint256 key, bytes32 evidenceHash)
+        private
+        view
+        returns (AntseedKbfAuditsV2.SignedModelAudit memory)
+    {
+        return _model(key, DIFF, ModelCheckCodes.DIFF_QUESTIONS, evidenceHash);
+    }
+
+    function _models(
+        AntseedKbfAuditsV2.SignedModelAudit memory first,
+        AntseedKbfAuditsV2.SignedModelAudit memory second
+    ) private pure returns (AntseedKbfAuditsV2.SignedModelAudit[] memory audits) {
+        audits = new AntseedKbfAuditsV2.SignedModelAudit[](2);
+        audits[0] = first;
+        audits[1] = second;
+    }
+
+    function _jointDiff() private view returns (AntseedKbfAuditsV2.SignedModelAudit[] memory) {
+        return _models(_diff(keyA, EVIDENCE_A), _diff(keyB, EVIDENCE_B));
+    }
+
+    function _billing(uint256 key, AntseedBillingAudits.BillingVerdict verdict, uint16 flags, bytes32 evidenceHash)
+        private
+        view
+        returns (AntseedBillingAudits.SignedBillingAudit memory a)
+    {
+        a.auditor = vm.addr(key);
+        a.epoch = EPOCH;
+        a.modelHash = MODEL;
+        a.evidenceHash = evidenceHash;
+        a.evidenceUri = URI;
+        a.serviceResults = new AntseedBillingAudits.ServiceBillingResult[](1);
+        a.serviceResults[0] = AntseedBillingAudits.ServiceBillingResult(agentId, SERVICE, verdict, flags);
+        _signBilling(key, address(billing), a);
+    }
+
+    function _bills(
+        AntseedBillingAudits.SignedBillingAudit memory first,
+        AntseedBillingAudits.SignedBillingAudit memory second
+    ) private pure returns (AntseedBillingAudits.SignedBillingAudit[] memory audits) {
+        audits = new AntseedBillingAudits.SignedBillingAudit[](2);
+        audits[0] = first;
+        audits[1] = second;
+    }
+
+    function _jointFault() private view returns (AntseedBillingAudits.SignedBillingAudit[] memory) {
+        return _bills(
+            _billing(keyA, FAULT, BillingCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_A),
+            _billing(keyB, FAULT, BillingCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_B)
+        );
+    }
+
+    function _tee(uint256 key, AntseedTeeAttestationAudits.TeeLevel level, bytes32 evidenceHash)
+        private
+        view
+        returns (AntseedTeeAttestationAudits.SignedTeeAudit memory a)
+    {
+        a.auditor = vm.addr(key);
+        a.epoch = EPOCH;
+        a.round = tee.currentRound(agentId);
+        a.agentId = agentId;
+        a.owner = sellerOwner;
+        a.level = level;
+        a.imageDigest = level == REVOKE ? bytes32(0) : IMAGE;
+        a.evidenceHash = evidenceHash;
+        _signTee(key, address(tee), a);
+    }
+
+    function _jointTee(uint256 keyOne, uint256 keyTwo, AntseedTeeAttestationAudits.TeeLevel level)
+        private
+        view
+        returns (AntseedTeeAttestationAudits.SignedTeeAudit[] memory audits)
+    {
+        audits = new AntseedTeeAttestationAudits.SignedTeeAudit[](2);
+        audits[0] = _tee(keyOne, level, EVIDENCE_A);
+        audits[1] = _tee(keyTwo, level, EVIDENCE_B);
+    }
+
+    // ── sending ──
+
+    function _send(AntseedKbfAuditsV2.SignedModelAudit[] memory audits) private {
+        vm.prank(sender);
+        kbf.submitSignedModelAudits(audits);
+    }
+
+    function _send(AntseedBillingAudits.SignedBillingAudit[] memory audits) private {
+        vm.prank(sender);
+        billing.submitSignedBillingAudits(audits);
+    }
+
+    function _send(AntseedTeeAttestationAudits.SignedTeeAudit[] memory audits) private {
+        vm.prank(sender);
+        tee.submitSignedTeeAttestations(audits);
+    }
+
+    function _refused(AntseedKbfAuditsV2.SignedModelAudit[] memory audits, bytes4 error) private {
+        vm.expectRevert(error);
+        _send(audits);
+    }
+
+    function _refused(AntseedBillingAudits.SignedBillingAudit[] memory audits, bytes4 error) private {
+        vm.expectRevert(error);
+        _send(audits);
+    }
+
+    function _refused(AntseedTeeAttestationAudits.SignedTeeAudit[] memory audits, bytes4 error) private {
+        vm.expectRevert(error);
+        _send(audits);
+    }
+
+    function _modelVerdict() private view returns (uint8) {
+        return uint8(kbf.liveModelVerdict(agentId, SERVICE));
+    }
+
+    function _billingVerdict() private view returns (uint8) {
+        return uint8(billing.liveBillingVerdict(agentId, SERVICE));
+    }
+
+    // ── KBF ──
+
+    function test_jointDiff_confirmsAndCreditsEachSigner() public {
+        AntseedKbfAuditsV2.SignedModelAudit[] memory audits = _jointDiff();
+        uint16 questions = ModelCheckCodes.DIFF_QUESTIONS;
+        uint256 round = kbf.reportRound(agentId, SERVICE);
+        vm.expectEmit(address(kbf));
+        emit AntseedKbfAuditsV2.ServiceAudited(
+            agentId, SERVICE, auditorA, auditorA, MODEL, DIFF, questions, round, 1, 2
+        );
+        vm.expectEmit(address(kbf));
+        emit AntseedKbfAuditsV2.ModelAudited(MODEL, auditorA, EPOCH, EVIDENCE_A, URI, 1);
+        vm.expectEmit(address(kbf));
+        emit AntseedVerificationModuleBase.AuditCredited(EPOCH, auditorA, MODEL, 1, 1);
+        vm.expectEmit(address(kbf));
+        emit AntseedKbfAuditsV2.ServiceAudited(
+            agentId, SERVICE, auditorB, auditorB, MODEL, DIFF, questions, round, 2, 2
+        );
+        vm.expectEmit(address(kbf));
+        emit AntseedKbfAuditsV2.ModelAudited(MODEL, auditorB, EPOCH, EVIDENCE_B, URI, 1);
+        vm.expectEmit(address(kbf));
+        emit AntseedVerificationModuleBase.AuditCredited(EPOCH, auditorB, MODEL, 1, 1);
+        _send(audits);
+
+        assertEq(_modelVerdict(), uint8(DIFF));
+        assertEq(kbf.creditedAudits(EPOCH, auditorA, MODEL), 1);
+        assertEq(kbf.creditedAudits(EPOCH, auditorB, MODEL), 1);
+        assertEq(kbf.creditedAudits(EPOCH, sender, MODEL), 0);
+    }
+
+    function test_model_refusesASenderWithoutTheRole() public {
+        AntseedKbfAuditsV2.SignedModelAudit[] memory audits = _jointDiff();
+        vm.prank(outsider);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
+        kbf.submitSignedModelAudits(audits);
+
+        // Another module's role is not enough.
+        _addAuditor(outsider, registry.ROLE_BILLING() | registry.ROLE_TEE_ATTESTATION());
+        vm.prank(outsider);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
+        kbf.submitSignedModelAudits(audits);
+    }
+
+    function test_model_refusesAnythingItsAuditorDidNotSign() public {
+        bytes4 invalid = AntseedVerificationModuleBase.InvalidSignature.selector;
+        AntseedKbfAuditsV2.SignedModelAudit[] memory audits = _jointDiff();
+        audits[1].auditor = sender;
+        _refused(audits, invalid);
+        audits = _jointDiff();
+        audits[1].auditor = address(0);
+        _refused(audits, invalid);
+        audits = _jointDiff();
+        audits[1].signature = "";
+        _refused(audits, invalid);
+        audits = _jointDiff();
+        audits[1].serviceResults[0].agentId += 1;
+        _refused(audits, invalid);
+        audits = _jointDiff();
+        audits[1].serviceResults[0].serviceHash = bytes32(uint256(2));
+        _refused(audits, invalid);
+        audits = _jointDiff();
+        audits[1].serviceResults[0].verdict = AntseedKbfAuditsV2.ModelVerdict.UNDETERMINED;
+        _refused(audits, invalid);
+        audits = _jointDiff();
+        audits[1].serviceResults[0].checks = ModelCheckCodes.DIFF_RANDOMNESS;
+        _refused(audits, invalid);
+        audits = _jointDiff();
+        audits[1].serviceResults = new AntseedKbfAuditsV2.ServiceResult[](0);
+        _refused(audits, invalid);
+        audits = _jointDiff();
+        audits[1].modelHash = keccak256("another-model");
+        _refused(audits, invalid);
+        audits = _jointDiff();
+        audits[1].evidenceHash = EVIDENCE_A;
+        _refused(audits, invalid);
+        audits = _jointDiff();
+        audits[1].epoch = EPOCH + 1;
+        _refused(audits, invalid);
+        audits = _jointDiff();
+        _signModel(keyB, address(billing), audits[1]);
+        _refused(audits, invalid);
+
+        // All or none: the valid first audit of every refused batch left nothing behind.
+        bytes32 key = kbf.reportKey(EPOCH, agentId, SERVICE, MODEL, kbf.reportRound(agentId, SERVICE));
+        assertEq(kbf.reportCount(key, DIFF), 0);
+        assertEq(kbf.creditedAudits(EPOCH, auditorA, MODEL), 0);
+    }
+
+    function test_model_refusesASignatureForAnotherChain() public {
+        AntseedKbfAuditsV2.SignedModelAudit[] memory audits = _jointDiff();
+        vm.chainId(block.chainid + 1);
+        _refused(audits, AntseedVerificationModuleBase.InvalidSignature.selector);
+    }
+
+    function test_model_refusesAnAuditOfAnEarlierEpoch() public {
+        AntseedKbfAuditsV2.SignedModelAudit[] memory audits = _jointDiff();
+        _enterEpoch(EPOCH + 1, 0);
+        _refused(audits, AntseedKbfAuditsV2.EpochChanged.selector);
+    }
+
+    function test_model_theSenderFillsInTheLink() public {
+        AntseedKbfAuditsV2.SignedModelAudit[] memory audits = _jointDiff();
+        audits[1].evidenceUri = "ipfs://bafyuploadedlater";
+        vm.expectEmit(address(kbf));
+        emit AntseedKbfAuditsV2.ModelAudited(MODEL, auditorB, EPOCH, EVIDENCE_B, "ipfs://bafyuploadedlater", 1);
+        _send(audits);
+        assertEq(_modelVerdict(), uint8(DIFF));
+    }
+
+    function test_model_aRemovedSignerRevertsTheBatch() public {
+        AntseedKbfAuditsV2.SignedModelAudit[] memory audits = _jointDiff();
+        registry.setAuditorRoles(auditorB, 0);
+        _refused(audits, AntseedVerificationModuleBase.NotAuditor.selector);
+        assertEq(kbf.creditedAudits(EPOCH, auditorA, MODEL), 0);
+    }
+
+    function test_model_refusesAnEmptyBatch() public {
+        _refused(new AntseedKbfAuditsV2.SignedModelAudit[](0), AntseedVerificationModuleBase.InvalidValue.selector);
+    }
+
+    function test_model_diffPlusSameEndsSame() public {
+        AntseedKbfAuditsV2.SignedModelAudit[] memory audits =
+            _models(_diff(keyA, EVIDENCE_A), _model(keyB, SAME, 0, EVIDENCE_B));
+        _send(audits);
+        assertEq(_modelVerdict(), uint8(SAME));
+        _send(audits);
+        assertEq(_modelVerdict(), uint8(SAME));
+    }
+
+    function test_model_diffsOnDifferentChecksDoNotConfirm() public {
+        _send(_models(_diff(keyA, EVIDENCE_A), _model(keyB, DIFF, ModelCheckCodes.DIFF_RANDOMNESS, EVIDENCE_B)));
+        assertEq(_modelVerdict(), uint8(AntseedKbfAuditsV2.ModelVerdict.NONE));
+    }
+
+    function test_model_theSameBundleTwiceChangesNothing() public {
+        AntseedKbfAuditsV2.SignedModelAudit[] memory audits = _jointDiff();
+        _send(audits);
+        _send(audits);
+        (uint32 same, uint32 diff) = kbf.modelStatus(agentId);
+        assertEq(same, 0);
+        assertEq(diff, 1);
+        assertEq(kbf.creditedAudits(EPOCH, auditorA, MODEL), 1);
+        assertEq(kbf.creditedAudits(EPOCH, auditorB, MODEL), 1);
+    }
+
+    function test_model_takesAnERC1271Signer() public {
+        address wallet = address(new MockERC1271Wallet(auditorB));
+        _addAuditor(wallet, allRoles);
+        AntseedKbfAuditsV2.SignedModelAudit[] memory audits = _jointDiff();
+        audits[1].auditor = wallet;
+        _refused(audits, AntseedVerificationModuleBase.InvalidSignature.selector);
+        _signModel(keyB, address(kbf), audits[1]);
+        _send(audits);
+        assertEq(_modelVerdict(), uint8(DIFF));
+        assertEq(kbf.creditedAudits(EPOCH, wallet, MODEL), 1);
+    }
+
+    function test_model_twoSignersWithOnePayoutCountOnce() public {
+        _send(_models(_diff(keyA, EVIDENCE_A), _diff(keyA2, EVIDENCE_B)));
+        assertEq(_modelVerdict(), uint8(AntseedKbfAuditsV2.ModelVerdict.NONE));
+        assertEq(kbf.creditedAudits(EPOCH, auditorA, MODEL), 1);
+    }
+
+    /// @dev The self-audit check asks about the signer, not the sender.
+    function test_model_skipsTheSignersOwnSeller() public {
+        vm.prank(auditorA);
+        uint256 ownAgent = identity.register();
+        AntseedKbfAuditsV2.SignedModelAudit memory own = _model(keyA, SAME, 0, EVIDENCE_A);
+        own.serviceResults[0].agentId = ownAgent;
+        _signModel(keyA, address(kbf), own);
+        AntseedKbfAuditsV2.SignedModelAudit memory other = _model(keyB, SAME, 0, EVIDENCE_B);
+        other.serviceResults[0].agentId = ownAgent;
+        _signModel(keyB, address(kbf), other);
+
+        AntseedKbfAuditsV2.SignedModelAudit[] memory audits = new AntseedKbfAuditsV2.SignedModelAudit[](1);
+        audits[0] = own;
+        _send(audits);
+        assertEq(uint8(kbf.liveModelVerdict(ownAgent, SERVICE)), uint8(AntseedKbfAuditsV2.ModelVerdict.NONE));
+        audits[0] = other;
+        vm.prank(auditorA);
+        kbf.submitSignedModelAudits(audits);
+        assertEq(uint8(kbf.liveModelVerdict(ownAgent, SERVICE)), uint8(SAME));
+    }
+
+    // ── billing ──
+
+    function test_jointFault_confirmsAndCreditsEachSigner() public {
+        AntseedBillingAudits.SignedBillingAudit[] memory audits = _jointFault();
+        uint16 flags = BillingCodes.FAULT_OUTPUT_OVERBILL;
+        uint256 round = billing.reportRound(agentId, SERVICE);
+        vm.expectEmit(address(billing));
+        emit AntseedBillingAudits.ServiceBillingAudited(
+            agentId, SERVICE, auditorA, auditorA, MODEL, FAULT, flags, round, 1, 2
+        );
+        vm.expectEmit(address(billing));
+        emit AntseedBillingAudits.BillingModelAudited(MODEL, auditorA, EPOCH, EVIDENCE_A, URI, 1);
+        vm.expectEmit(address(billing));
+        emit AntseedBillingAudits.ServiceBillingAudited(
+            agentId, SERVICE, auditorB, auditorB, MODEL, FAULT, flags, round, 2, 2
+        );
+        vm.expectEmit(address(billing));
+        emit AntseedBillingAudits.BillingModelAudited(MODEL, auditorB, EPOCH, EVIDENCE_B, URI, 1);
+        _send(audits);
+
+        assertEq(_billingVerdict(), uint8(FAULT));
+        // The same bundle again keeps the fault and earns nothing.
+        _send(audits);
+        assertEq(_billingVerdict(), uint8(FAULT));
+        (, uint32 faults,) = billing.agentBillingStatus(agentId);
+        assertEq(faults, 1);
+        assertEq(billing.creditedAudits(EPOCH, auditorA, MODEL), 1);
+        assertEq(billing.creditedAudits(EPOCH, auditorB, MODEL), 1);
+        assertEq(billing.creditedAudits(EPOCH, sender, MODEL), 0);
+    }
+
+    function test_billing_refusesBadBatches() public {
+        bytes4 invalid = AntseedVerificationModuleBase.InvalidSignature.selector;
+        _refused(new AntseedBillingAudits.SignedBillingAudit[](0), AntseedVerificationModuleBase.InvalidValue.selector);
+        AntseedBillingAudits.SignedBillingAudit[] memory audits = _jointFault();
+        audits[1].auditor = sender;
+        _refused(audits, invalid);
+        audits = _jointFault();
+        audits[1].serviceResults[0].agentId += 1;
+        _refused(audits, invalid);
+        audits = _jointFault();
+        audits[1].serviceResults[0].serviceHash = bytes32(uint256(2));
+        _refused(audits, invalid);
+        audits = _jointFault();
+        audits[1].serviceResults[0].verdict = AntseedBillingAudits.BillingVerdict.UNDETERMINED;
+        _refused(audits, invalid);
+        audits = _jointFault();
+        audits[1].serviceResults[0].faultFlags = BillingCodes.FAULT_INPUT_OVERBILL;
+        _refused(audits, invalid);
+        audits = _jointFault();
+        audits[1].modelHash = keccak256("another-model");
+        _refused(audits, invalid);
+        audits = _jointFault();
+        audits[1].evidenceHash = EVIDENCE_A;
+        _refused(audits, invalid);
+        audits = _jointFault();
+        audits[1].epoch = EPOCH + 1;
+        _refused(audits, invalid);
+        audits = _jointFault();
+        _signBilling(keyB, address(kbf), audits[1]);
+        _refused(audits, invalid);
+
+        audits = _jointFault();
+        vm.prank(outsider);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
+        billing.submitSignedBillingAudits(audits);
+        registry.setAuditorRoles(auditorB, 0);
+        _refused(audits, AntseedVerificationModuleBase.NotAuditor.selector);
+        _enterEpoch(EPOCH + 1, 0);
+        _refused(audits, AntseedBillingAudits.EpochChanged.selector);
+        assertEq(billing.creditedAudits(EPOCH, auditorA, MODEL), 0);
+    }
+
+    function test_billing_reportsThatDoNotConfirm() public {
+        AntseedBillingAudits.SignedBillingAudit memory first =
+            _billing(keyA, FAULT, BillingCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_A);
+        uint256 snapshot = vm.snapshotState();
+        _send(_bills(first, _billing(keyB, FAULT, BillingCodes.FAULT_INPUT_OVERBILL, EVIDENCE_B)));
+        assertEq(_billingVerdict(), uint8(AntseedBillingAudits.BillingVerdict.NONE), "different checks");
+        vm.revertToState(snapshot);
+        _send(_bills(first, _billing(keyA2, FAULT, BillingCodes.FAULT_OUTPUT_OVERBILL, EVIDENCE_B)));
+        assertEq(_billingVerdict(), uint8(AntseedBillingAudits.BillingVerdict.NONE), "one payout");
+        vm.revertToState(snapshot);
+        _send(_bills(first, _billing(keyB, CLEAN, 0, EVIDENCE_B)));
+        assertEq(_billingVerdict(), uint8(CLEAN), "fault and clean");
+    }
+
+    // ── TEE ──
+
+    function test_jointRevocation_confirmsInOneTransaction() public {
+        AntseedTeeAttestationAudits.SignedTeeAudit[] memory attestations = _jointTee(keyA, keyB, FULL);
+        _send(attestations);
+        assertTrue(tee.isTeeVerified(agentId));
+        // Each signer reports once per round, so the same bundle again is refused.
+        _refused(attestations, AntseedTeeAttestationAudits.AlreadyReported.selector);
+
+        AntseedTeeAttestationAudits.SignedTeeAudit[] memory revocations = _jointTee(keyA, keyB, REVOKE);
+        uint256 round = tee.currentRound(agentId);
+        vm.expectEmit(address(tee));
+        emit AntseedTeeAttestationAudits.TeeAttestationSubmitted(
+            EPOCH, agentId, auditorA, auditorA, round, REVOKE, 0, EVIDENCE_A, 1
+        );
+        vm.expectEmit(address(tee));
+        emit AntseedTeeAttestationAudits.TeeAttestationSubmitted(
+            EPOCH, agentId, auditorB, auditorB, round, REVOKE, 0, EVIDENCE_B, 2
+        );
+        vm.expectEmit(address(tee));
+        emit AntseedTeeAttestationAudits.TeeAttestationRevoked(EPOCH, agentId, EVIDENCE_B);
+        _send(revocations);
+        assertFalse(tee.isTeeVerified(agentId));
+
+        // The revocation moved the round, so neither bundle can be sent again.
+        _refused(attestations, AntseedTeeAttestationAudits.StaleRound.selector);
+        _refused(revocations, AntseedTeeAttestationAudits.StaleRound.selector);
+        assertFalse(tee.isTeeVerified(agentId));
+    }
+
+    function test_tee_refusesBadBatches() public {
+        bytes4 invalid = AntseedVerificationModuleBase.InvalidSignature.selector;
+        _refused(
+            new AntseedTeeAttestationAudits.SignedTeeAudit[](0), AntseedVerificationModuleBase.InvalidValue.selector
+        );
+        AntseedTeeAttestationAudits.SignedTeeAudit[] memory audits = _jointTee(keyA, keyB, FULL);
+        audits[1].auditor = sender;
+        _refused(audits, invalid);
+        audits = _jointTee(keyA, keyB, FULL);
+        audits[1].epoch = EPOCH + 1;
+        _refused(audits, invalid);
+        audits = _jointTee(keyA, keyB, FULL);
+        audits[1].round += 1;
+        _refused(audits, invalid);
+        audits = _jointTee(keyA, keyB, FULL);
+        audits[1].agentId += 1;
+        _refused(audits, invalid);
+        audits = _jointTee(keyA, keyB, FULL);
+        audits[1].owner = outsider;
+        _refused(audits, invalid);
+        audits = _jointTee(keyA, keyB, FULL);
+        audits[1].level = AntseedTeeAttestationAudits.TeeLevel.NODE;
+        _refused(audits, invalid);
+        audits = _jointTee(keyA, keyB, FULL);
+        audits[1].imageDigest = keccak256("another-image");
+        _refused(audits, invalid);
+        audits = _jointTee(keyA, keyB, FULL);
+        audits[1].evidenceHash = EVIDENCE_A;
+        _refused(audits, invalid);
+        audits = _jointTee(keyA, keyB, FULL);
+        _signTee(keyB, address(kbf), audits[1]);
+        _refused(audits, invalid);
+
+        // Two keys with one payout are one reporter.
+        _refused(_jointTee(keyA, keyA2, FULL), AntseedTeeAttestationAudits.AlreadyReported.selector);
+
+        audits = _jointTee(keyA, keyB, FULL);
+        vm.prank(outsider);
+        vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
+        tee.submitSignedTeeAttestations(audits);
+        registry.setAuditorRoles(auditorB, 0);
+        audits[0] = _tee(keyA, FULL, EVIDENCE_A);
+        _refused(audits, AntseedVerificationModuleBase.NotAuditor.selector);
+        _enterEpoch(EPOCH + 1, 0);
+        _refused(audits, AntseedTeeAttestationAudits.StaleEpoch.selector);
+        assertFalse(tee.isTeeVerified(agentId));
+    }
+}
