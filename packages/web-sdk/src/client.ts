@@ -140,6 +140,9 @@ const BASE_MAINNET: WebPaymentConfig = {
 // Stay under the ~256 KiB SCTP message ceiling browsers negotiate with
 // libdatachannel sellers; the shared mux default (512 KiB) assumes node peers.
 const BROWSER_UPLOAD_THRESHOLD_BYTES = 192 * 1024;
+const DEFAULT_MAX_SELLER_SNAPSHOT_AGE_MS = 15 * 60_000;
+/** Timeout for the optional /sellers read inside connect(peerId). */
+const SELLER_LIST_READ_TIMEOUT_MS = 5_000;
 
 function peerCapabilitiesOf(peer: Pick<BuyerPeerView, 'capabilities' | 'metadata'>): string[] | undefined {
   return mergeSellerCapabilities(peer.capabilities, peer.metadata?.capabilities);
@@ -169,8 +172,10 @@ export class AntseedWebClient {
   private readonly sessionPromises = new Map<PeerId, PendingSession>();
   private readonly signedSdpPeers = new Set<PeerId>();
   /** What the relay's list last said of each seller: connect() by ID prices requests by it. */
-  private readonly listedSellers = new Map<PeerId, SellerSummary>();
-  private listRead: Promise<void> | null = null;
+  private readonly listedSellers = new Map<PeerId, { summary: SellerSummary; updatedAt: number }>();
+  private listRead: { promise: Promise<void>; controller: AbortController } | null = null;
+  private listReadSeq = 0;
+  private listAppliedSeq = 0;
   private readonly unpricedSellersWarned = new Set<PeerId>();
   private readonly sdpReplayGuard = createSdpReplayGuard();
   private closed = false;
@@ -342,23 +347,31 @@ export class AntseedWebClient {
   }
 
   async sellers(): Promise<SellerSummary[]> {
-    const res = await fetch(`${this.options.relayUrl.replace(/\/$/, '')}/sellers`);
+    return this.fetchSellers();
+  }
+
+  private async fetchSellers(signal?: AbortSignal): Promise<SellerSummary[]> {
+    const readSeq = ++this.listReadSeq;
+    const url = `${this.options.relayUrl.replace(/\/$/, '')}/sellers`;
+    const res = signal ? await fetch(url, { signal }) : await fetch(url);
     if (!res.ok) throw new Error(`relay /sellers failed: ${res.status}`);
     const body = (await res.json()) as {
       peers: PeerMetadata[];
       static: { peerId: string; host: string; port: number }[];
       updatedAt: string;
     };
+    const now = Date.now();
+    const maxAge = this.options.maxSellerSnapshotAgeMs ?? DEFAULT_MAX_SELLER_SNAPSHOT_AGE_MS;
+    const snapshotUpdatedAt = Date.parse(body.updatedAt);
     let useDiscoveredPeers = body.peers.length > 0;
     if (useDiscoveredPeers) {
-      const updatedAt = Date.parse(body.updatedAt);
-      const maxAge = this.options.maxSellerSnapshotAgeMs ?? 15 * 60_000;
-      if (!Number.isFinite(updatedAt) || Date.now() - updatedAt > maxAge) {
+      if (!Number.isFinite(snapshotUpdatedAt) || now - snapshotUpdatedAt > maxAge) {
         if (body.static.length === 0) throw new Error('relay seller snapshot is stale');
         useDiscoveredPeers = false;
       }
     }
     const byId = new Map<PeerId, SellerSummary>();
+    const discoveredPeerIds = new Set<PeerId>();
     for (const entry of body.static) {
       const peerId = toPeerId(entry.peerId.toLowerCase());
       byId.set(peerId, { peerId, providers: [], publicAddress: `${entry.host}:${entry.port}` });
@@ -367,27 +380,66 @@ export class AntseedWebClient {
       for (const metadata of body.peers) {
         const peer = sellerSummaryFromMetadata(metadata);
         byId.set(peer.peerId, peer);
+        discoveredPeerIds.add(peer.peerId);
       }
     }
-    // The list read replaces the last one, unless its discovered sellers were dropped as stale.
-    if (useDiscoveredPeers || body.peers.length === 0) this.listedSellers.clear();
-    for (const [peerId, summary] of byId) this.listedSellers.set(peerId, summary);
+    // Apply only if no newer list read already landed; replace the last list unless its discovered
+    // sellers were dropped as stale (then keep previously cached priced entries intact).
+    if (readSeq >= this.listAppliedSeq) {
+      this.listAppliedSeq = readSeq;
+      if (useDiscoveredPeers || body.peers.length === 0) {
+        this.listedSellers.clear();
+        for (const [peerId, summary] of byId) {
+          const updatedAt = useDiscoveredPeers && discoveredPeerIds.has(peerId) ? snapshotUpdatedAt : now;
+          this.listedSellers.set(peerId, { summary, updatedAt });
+        }
+      } else {
+        for (const [peerId, summary] of byId) {
+          if (!this.listedSellers.has(peerId)) {
+            this.listedSellers.set(peerId, { summary, updatedAt: now });
+          }
+        }
+      }
+    }
     return [...byId.values()];
   }
 
+  private cachedListedSeller(peerId: PeerId): SellerSummary | undefined {
+    const cached = this.listedSellers.get(peerId);
+    if (!cached) return undefined;
+    const maxAge = this.options.maxSellerSnapshotAgeMs ?? DEFAULT_MAX_SELLER_SNAPSHOT_AGE_MS;
+    if (Date.now() - cached.updatedAt > maxAge) {
+      this.listedSellers.delete(peerId);
+      return undefined;
+    }
+    return cached.summary;
+  }
+
   /**
-   * The relay's entry for a seller connected by ID: the one sellers() last returned, or the
-   * relay's list read for it. Connects waiting at the same time share one read. A list that
-   * cannot be read leaves the seller unknown.
+   * The relay's entry for a seller connected by ID: the one sellers() last returned (while fresh),
+   * or one bounded read of the relay's list. Connects waiting at the same time share one read. A
+   * list that cannot be read in time leaves the seller unknown.
    */
   private async listedSeller(peerId: PeerId): Promise<SellerSummary | undefined> {
-    if (!this.listedSellers.has(peerId)) {
-      this.listRead ??= this.sellers()
-        .then(() => undefined, () => undefined)
-        .finally(() => { this.listRead = null; });
-      await this.listRead;
+    const cached = this.cachedListedSeller(peerId);
+    if (cached) return cached;
+    if (!this.listRead) {
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const aborted = new Promise<void>((resolve) => {
+        controller.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      const fetched = this.fetchSellers(controller.signal).then(() => undefined, () => undefined);
+      const promise = Promise.race([fetched, aborted]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+        if (this.listRead?.controller === controller) this.listRead = null;
+      });
+      timer = setTimeout(() => controller.abort(), SELLER_LIST_READ_TIMEOUT_MS);
+      timer.unref?.();
+      this.listRead = { promise, controller };
     }
-    return this.listedSellers.get(peerId);
+    await this.listRead.promise;
+    return this.cachedListedSeller(peerId);
   }
 
   /** Connect to a seller. `peer` extras (pricing, metadata) improve cost validation. */
@@ -401,7 +453,7 @@ export class AntseedWebClient {
     const sellerView = typeof seller === 'string'
       ? {}
       : seller as unknown as Partial<BuyerPeerView>;
-    // A request is priced at the price the seller announced (its signed metadata from the relay, or the
+    // A request is priced at the price the seller announced (its metadata from the relay, or the
     // caller's `peer` extras), never at one the seller names later. Read alongside the connection.
     const listed = typeof seller === 'string' && !hasAnnouncedPrice(peer) ? this.listedSeller(peerId) : undefined;
     const mergedCapabilities = mergeSellerCapabilities(
@@ -412,6 +464,7 @@ export class AntseedWebClient {
     // The listed entry prices and routes requests; the session's capabilities, its metadata's
     // included, stay those it was opened with.
     const { capabilities: _listedCapabilities, metadata: listedMetadata, ...listedView } = ((await listed) ?? {}) as Partial<SellerSummary>;
+    this.assertOpen();
     const peerView: BuyerPeerView = {
       ...listedView,
       ...(listedMetadata ? { metadata: { ...listedMetadata, capabilities: [] } } : {}),
@@ -579,11 +632,12 @@ export class AntseedWebClient {
     callbacks?: { onChunk?: (data: Uint8Array, done: boolean) => void },
   ): Promise<SerializedHttpResponse> {
     const session = await this.requireSession(peer.peerId, peerCapabilitiesOf(peer));
-    if (requestSentPricing(peer, req) === null && !this.unpricedSellersWarned.has(peer.peerId)) {
+    if (!this.unpricedSellersWarned.has(peer.peerId) && requestSentPricing(peer, req) === null) {
       this.unpricedSellersWarned.add(peer.peerId);
       console.warn(
-        `[antseed] No price is known for seller ${peer.peerId}: its paid answers are paid only within ` +
-        'the overdraft window (maxPerRequestUsdc) of each channel. Pass its pricing to connect() to pay it in full.',
+        `[antseed] No price is known for seller ${peer.peerId}: per-request charges are refused and ` +
+        'catch-ups are signed only within the overdraft window (maxPerRequestUsdc) of each channel, ' +
+        'after which the channel is retired. Pass its pricing to connect() to pay it in full.',
       );
     }
     await this.negotiator.recoverPendingReserveBeforeRequest(peer, session.conn);
@@ -659,6 +713,7 @@ export class AntseedWebClient {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.listRead?.controller.abort();
     for (const peerId of [...this.sessionPromises.keys()]) {
       this.cancelPendingSession(peerId, new Error('AntseedWebClient is closed'));
     }

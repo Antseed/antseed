@@ -522,11 +522,14 @@ describe('connect by seller ID', () => {
     reply = () => new Response('', { status: 500 });
     await expect(client.sellers()).rejects.toThrow();
     expect((await client.connect(listedPeerId)).peer.defaultInputUsdPerMillion).toBe(3);
-    // So does one whose discovered sellers are stale: it lists only the static ones.
+    // So does one whose discovered sellers are stale: it lists only the static ones, and never
+    // overwrites a cached priced seller that is also listed as static.
     reply = async () => new Response(JSON.stringify({
-      ...(await relayList().json()), static: [{ peerId: '5d'.repeat(20), host: '127.0.0.1', port: 1 }], updatedAt: new Date(0).toISOString(),
+      ...(await relayList().json()),
+      static: [{ peerId: listedPeerId, host: '127.0.0.1', port: 1 }, { peerId: '5d'.repeat(20), host: '127.0.0.1', port: 2 }],
+      updatedAt: new Date(0).toISOString(),
     }));
-    expect(await client.sellers()).toHaveLength(1);
+    expect(await client.sellers()).toHaveLength(2);
     expect((await client.connect(listedPeerId)).peer.defaultInputUsdPerMillion).toBe(3);
     expect(fetch).toHaveBeenCalledTimes(3);
 
@@ -585,6 +588,75 @@ describe('connect by seller ID', () => {
     expect(session.peer.defaultInputUsdPerMillion).toBe(3);
     expect(session.peer.metadata?.providers[0]?.provider).toBe('openai');
     await client.close();
+  });
+
+  it('refreshes cached pricing after maxSellerSnapshotAgeMs and ignores out-of-order older reads', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_700_000_000_000);
+      vi.spyOn(SellerConnection, 'connect').mockImplementation(async () => mockConnection(true).connection);
+      const client = AntseedWebClient.ephemeral({
+        relayUrl: 'http://relay.invalid',
+        wallet: Wallet.createRandom(),
+        payment: { rpcUrl: '' },
+        maxSellerSnapshotAgeMs: 60_000,
+        env: { RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection, WebSocket: class {} as never },
+      });
+
+      let resolveFirst!: (res: Response) => void;
+      const firstFetch = new Promise<Response>((resolve) => { resolveFirst = resolve; });
+      const fetchSpy = vi.spyOn(globalThis, 'fetch')
+        .mockImplementationOnce(() => firstFetch)
+        .mockImplementationOnce(async () => relayList([listedPeerId], 7))
+        .mockImplementationOnce(async () => relayList([listedPeerId], 9));
+
+      // Second read starts and finishes before the first: the late first response must not overwrite it.
+      const older = client.sellers();
+      const newer = client.sellers();
+      await newer;
+      resolveFirst(relayList([listedPeerId], 3));
+      await older;
+      expect((await client.connect(listedPeerId)).peer.defaultInputUsdPerMillion).toBe(7);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+      // Once the snapshot ages past maxSellerSnapshotAgeMs, connect() reads a fresh list.
+      vi.advanceTimersByTime(61_000);
+      expect((await client.connect(listedPeerId)).peer.defaultInputUsdPerMillion).toBe(9);
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      await client.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('bounds a hanging relay list read and rejects connect() if closed while awaiting it', async () => {
+    vi.spyOn(SellerConnection, 'connect').mockImplementation(async () => mockConnection(true).connection);
+    let capturedSignal: AbortSignal | undefined;
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>(() => {});
+    });
+
+    // Closing while connect() awaits a hanging /sellers read unblocks and rejects.
+    const closingClient = ephemeralClient();
+    const pendingConnect = closingClient.connect(listedPeerId);
+    await vi.waitFor(() => expect(capturedSignal).toBeDefined());
+    await closingClient.close();
+    expect(capturedSignal?.aborted).toBe(true);
+    await expect(pendingConnect).rejects.toThrow('AntseedWebClient is closed');
+
+    // A hanging /sellers read times out and still returns the open session.
+    vi.useFakeTimers();
+    try {
+      const client = ephemeralClient();
+      const timedConnect = client.connect(listedPeerId);
+      await vi.advanceTimersByTimeAsync(5_100);
+      const session = await timedConnect;
+      expect(session.peer.providerPricing).toBeUndefined();
+      await client.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
