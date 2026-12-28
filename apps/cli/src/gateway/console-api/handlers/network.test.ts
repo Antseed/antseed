@@ -223,19 +223,6 @@ test('a service with cache-write or long-context prices carries what a price cap
   assert.deepEqual(capPrices({ cacheWriteUsdPerMillion: 5 }), { inputUsdPerMillion: 2.5, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 1 })
 })
 
-test('a service with a price per image carries no token prices for a cap: a policy judges its images by that price', () => {
-  const tiered = { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 4, outputUsdPerMillion: 4 }] }
-  const perImage = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.01 }] }
-  const service = (apis: string[], billing: object) => peerServices({
-    providers: ['openai'], providerPricing: { openai: { defaults: tiered, services: { m: tiered } } },
-    providerServiceApiProtocols: { openai: { services: { m: apis } } }, providerServiceUnitBillingModels: { openai: { services: { m: billing } } },
-  })[0]!
-  assert.equal(service(['openai-chat-completions', 'openai-images'], { 'openai-images': perImage }).capPrices, undefined)
-  // Images priced by tokens are judged by those, as is a chat service.
-  assert.equal(service(['openai-images'], {}).capPrices?.inputUsdPerMillion, 4)
-  assert.equal(service(['openai-chat-completions'], { 'openai-images': perImage }).capPrices?.inputUsdPerMillion, 4)
-})
-
 test('peer services and model offers carry a service’s own free-tier program', () => {
   const row = {
     ...PEERS_BODY.peers[0],

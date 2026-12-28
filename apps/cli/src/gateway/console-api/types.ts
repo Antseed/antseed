@@ -904,8 +904,7 @@ export interface Peer {
     cachedInputUsdPerMillion: number | null
     /**
      * What a price cap judges, when the service also has cache-write or long-context prices: the most it can
-     * charge, with half the cache-write price as input, since that may be up to twice the input cap. Left out for a
-     * service with a price per image: a policy judges its images by that.
+     * charge, with half the cache-write price as input, since that may be up to twice the input cap.
      */
     capPrices?: { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion: number | null }
     categories: string[]
