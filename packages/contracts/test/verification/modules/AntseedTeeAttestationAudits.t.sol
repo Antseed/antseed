@@ -17,6 +17,7 @@ import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
 import { MockVerificationModule } from "../../mocks/MockVerificationModule.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
+import { OwnAudit } from "./OwnAudit.sol";
 
 /// @dev A plain OpenZeppelin ERC721 standing in for the ERC-8004 identity registry; the module only
 ///      calls `ownerOf`.
@@ -114,7 +115,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         uint256 round = module.currentRound(agentId);
         address owner = _ownerIn(module.identityRegistry());
         vm.prank(auditor);
-        module.submitTeeAttestation(epoch, round, agentId, owner, level, image, evidence);
+        module.submitTeeAttestations(OwnAudit.tee(epoch, round, agentId, owner, level, image, evidence));
     }
 
     /// @dev `agentId`'s owner in `identityRegistry`, or zero when `ownerOf` reverts.
@@ -143,7 +144,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         address owner = _ownerIn(identity);
         vm.prank(auditor);
         vm.expectRevert(selector);
-        tee.submitTeeAttestation(epoch, round, agentId, owner, level, image, EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(epoch, round, agentId, owner, level, image, EVIDENCE));
     }
 
     function _submitAt(address auditor, uint256 epoch, uint256 round, bytes4 selector) private {
@@ -162,7 +163,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     ) private {
         vm.prank(auditor);
         vm.expectRevert(selector);
-        tee.submitTeeAttestation(epoch, round, agentId, owner, level, image, EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(epoch, round, agentId, owner, level, image, EVIDENCE));
     }
 
     function _confirm(AntseedTeeAttestationAudits.TeeLevel level) private {
@@ -276,7 +277,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
             EPOCH, agentId, sellerOwner, FULL, IMAGE, uint40(EPOCH + 2), OTHER_EVIDENCE
         );
         vm.prank(auditors[1]);
-        tee.submitTeeAttestation(epoch, round, agentId, sellerOwner, FULL, IMAGE, OTHER_EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(epoch, round, agentId, sellerOwner, FULL, IMAGE, OTHER_EVIDENCE));
         assertEq(_bonus(), 2_500, "evidence bundles may differ; level and image agree");
     }
 
@@ -541,7 +542,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
             auditors[0], EPOCH, round, sellerOwner, NONE, bytes32(0), AntseedTeeAttestationAudits.SelfAudit.selector
         );
         vm.prank(auditors[1]);
-        tee.submitTeeAttestation(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE));
     }
 
     /// @dev Two operators attest a seller that is one operator's own from the next epoch on. Its revocation then
@@ -619,16 +620,16 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
 
         // Before newOwner replaces _latest, a revocation targeting sellerOwner's unexpired attestation succeeds (1/2).
         vm.prank(auditors[2]);
-        tee.submitTeeAttestation(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE));
         assertTrue(tee.hasReported(agentId, true, auditors[2]));
         assertEq(tee.reportCount(tee.reportKey(EPOCH, agentId, sellerOwner, NONE, bytes32(0), round)), 1);
         assertEq(tee.revocationRound(agentId), 0);
 
         // New owner confirms its own NODE attestation -> replaces _latest.owner with newOwner.
         vm.prank(auditors[2]);
-        tee.submitTeeAttestation(EPOCH, round, agentId, newOwner, NODE, IMAGE, EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, round, agentId, newOwner, NODE, IMAGE, EVIDENCE));
         vm.prank(auditors[3]);
-        tee.submitTeeAttestation(EPOCH, round, agentId, newOwner, NODE, IMAGE, EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, round, agentId, newOwner, NODE, IMAGE, EVIDENCE));
         assertTrue(tee.isTeeVerified(agentId), "reports naming the new owner confirm");
         assertEq(tee.latestAttestation(agentId).owner, newOwner);
 
@@ -639,9 +640,9 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
         assertTrue(tee.isTeeVerified(agentId), "stale revocation for old owner cannot revoke new owner");
 
         vm.prank(auditors[0]);
-        tee.submitTeeAttestation(EPOCH, round, agentId, newOwner, NONE, bytes32(0), EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, round, agentId, newOwner, NONE, bytes32(0), EVIDENCE));
         vm.prank(auditors[1]);
-        tee.submitTeeAttestation(EPOCH, round, agentId, newOwner, NONE, bytes32(0), EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, round, agentId, newOwner, NONE, bytes32(0), EVIDENCE));
         assertFalse(tee.isTeeVerified(agentId), "revocations naming the new owner confirm");
         assertEq(tee.revocationRound(agentId), 1);
     }
@@ -658,7 +659,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
 
         // Auditor 0 submits revocation targeting sellerOwner's unexpired attestation.
         vm.prank(auditors[0]);
-        tee.submitTeeAttestation(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE));
         assertTrue(tee.hasReported(agentId, true, auditors[0]));
 
         // Seller hops NFT B1 -> B2 before Auditor 1 lands.
@@ -667,7 +668,7 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
 
         // Auditor 1 completes revocation quorum despite the NFT hop!
         vm.prank(auditors[1]);
-        tee.submitTeeAttestation(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, round, agentId, sellerOwner, NONE, bytes32(0), EVIDENCE));
         assertEq(tee.revocationRound(agentId), 1);
         assertEq(uint8(tee.latestAttestation(agentId).level), uint8(NONE));
 
@@ -1115,15 +1116,15 @@ contract AntseedTeeAttestationAuditsTest is ActivityTestBase {
     function test_validation() public {
         vm.startPrank(auditors[0]);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.submitTeeAttestation(EPOCH, 0, agentId, sellerOwner, NODE, bytes32(0), EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, 0, agentId, sellerOwner, NODE, bytes32(0), EVIDENCE));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.submitTeeAttestation(EPOCH, 0, agentId, sellerOwner, NONE, IMAGE, EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, 0, agentId, sellerOwner, NONE, IMAGE, EVIDENCE));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        tee.submitTeeAttestation(EPOCH, 0, agentId, sellerOwner, NODE, IMAGE, bytes32(0));
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, 0, agentId, sellerOwner, NODE, IMAGE, bytes32(0)));
         vm.expectRevert(VerificationLib.UnknownAgent.selector);
-        tee.submitTeeAttestation(EPOCH, 0, 0, sellerOwner, NODE, IMAGE, EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, 0, 0, sellerOwner, NODE, IMAGE, EVIDENCE));
         vm.expectRevert(VerificationLib.UnknownAgent.selector);
-        tee.submitTeeAttestation(EPOCH, 0, 999, sellerOwner, NODE, IMAGE, EVIDENCE);
+        tee.submitTeeAttestations(OwnAudit.tee(EPOCH, 0, 999, sellerOwner, NODE, IMAGE, EVIDENCE));
         vm.stopPrank();
         assertFalse(tee.hasReported(999, false, auditors[0]));
 

@@ -77,8 +77,9 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         uint40 validUntilEpoch;
     }
 
-    /// @notice A report with the EIP-712 signature of its `auditor` (ERC-1271 for a contract wallet).
-    struct SignedTeeAudit {
+    /// @param signature The EIP-712 signature of `auditor` (ERC-1271 for a contract wallet); not read, so `0x`,
+    ///        when `auditor` is the sender.
+    struct TeeAudit {
         address auditor;
         uint256 epoch;
         uint256 round;
@@ -184,44 +185,34 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     //                        REPORTS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Reports the TEE level `agentId` proves in the current epoch; NONE (with no image)
-    ///         reports that it no longer runs in a TEE. Reverts unless `expectedEpoch`,
-    ///         `expectedRound` and `expectedOwner` match `currentEpoch()`, `currentRound(agentId)`
-    ///         and the target owner (the agent's current owner for attestations, or the unexpired
-    ///         stored attestation's owner for revocations when one exists). Another level or image replaces
-    ///         the reporter's earlier attestation of this round; the same one again reverts.
-    function submitTeeAttestation(
-        uint256 expectedEpoch,
-        uint256 expectedRound,
-        uint256 agentId,
-        address expectedOwner,
-        TeeLevel level,
-        bytes32 imageDigest,
-        bytes32 evidenceHash
-    ) external {
-        _submit(msg.sender, expectedEpoch, expectedRound, agentId, expectedOwner, level, imageDigest, evidenceHash);
-    }
-
-    /// @notice Takes reports their auditors signed, all or none, each as if its auditor had sent it. The sender
-    ///         must be an auditor of this module too.
-    function submitSignedTeeAttestations(SignedTeeAudit[] calldata audits) external {
-        _checkSignedBatch(audits.length);
+    /// @notice Submits reports: each gives the TEE level `agentId` proves in the current epoch; NONE (with no
+    ///         image) reports that it no longer runs in a TEE. Reverts unless a report's `epoch`, `round` and
+    ///         `owner` match `currentEpoch()`, `currentRound(agentId)` and the target owner (the agent's current
+    ///         owner for attestations, or the unexpired stored attestation's owner for revocations when one
+    ///         exists). Another level or image replaces the reporter's earlier attestation of this round; the same
+    ///         one again reverts.
+    ///         Takes all of them or none. A report whose `auditor` is the sender needs no signature, any other needs
+    ///         its auditor's, and each counts for its auditor. The sender must be an auditor of this module.
+    function submitTeeAttestations(TeeAudit[] calldata audits) external {
+        _checkBatch(audits.length);
         for (uint256 i; i < audits.length; ++i) {
-            SignedTeeAudit calldata a = audits[i];
-            bytes32 structHash = keccak256(
-                abi.encode(
-                    TEE_AUDIT_TYPEHASH,
-                    a.auditor,
-                    a.epoch,
-                    a.round,
-                    a.agentId,
-                    a.owner,
-                    a.level,
-                    a.imageDigest,
-                    a.evidenceHash
-                )
-            );
-            _checkSignature(a.auditor, structHash, a.signature);
+            TeeAudit calldata a = audits[i];
+            if (a.auditor != msg.sender) {
+                bytes32 structHash = keccak256(
+                    abi.encode(
+                        TEE_AUDIT_TYPEHASH,
+                        a.auditor,
+                        a.epoch,
+                        a.round,
+                        a.agentId,
+                        a.owner,
+                        a.level,
+                        a.imageDigest,
+                        a.evidenceHash
+                    )
+                );
+                _checkSignature(a.auditor, structHash, a.signature);
+            }
             _submit(a.auditor, a.epoch, a.round, a.agentId, a.owner, a.level, a.imageDigest, a.evidenceHash);
         }
     }

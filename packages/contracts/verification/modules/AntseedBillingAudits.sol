@@ -43,7 +43,7 @@ library BillingCodes {
 ///         of any of them replaces the earlier one.
 ///
 ///         Verdicts and submission rules: any auditor holding `ROLE_BILLING` may submit one model's
-///         sorted `(agent, service)` results about the current epoch only, named as `expectedEpoch` so a
+///         sorted `(agent, service)` results about the current epoch only, named as its `epoch` so a
 ///         submission that lands after the epoch moved on reverts (`EpochChanged`). Unknown agents and
 ///         the auditor's own are skipped without reverting the batch. Its own are those owned by the
 ///         auditor, by its payout address or by another address with the same payout address in that epoch.
@@ -110,10 +110,11 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint16 faultFlags;
     }
 
-    /// @notice An audit with the EIP-712 signature of its `auditor` (ERC-1271 for a contract wallet).
     /// @param evidenceUri Not signed: it exists only after the upload, so the sender fills it in. `evidenceHash`
     ///        fixes the content.
-    struct SignedBillingAudit {
+    /// @param signature The EIP-712 signature of `auditor` (ERC-1271 for a contract wallet); not read, so `0x`,
+    ///        when `auditor` is the sender.
+    struct BillingAudit {
         address auditor;
         uint256 epoch;
         bytes32 modelHash;
@@ -337,36 +338,29 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     //                        AUDITS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Billing results of one model's services, sorted by `(agentId, serviceHash)`, about the
-    ///         current epoch, which the caller names as `expectedEpoch`. A batch with a FAULT names its
-    ///         evidence as `ipfs://<cid>`, so the auditor asked to confirm it can read it.
-    function submitBillingAudit(
-        uint256 expectedEpoch,
-        bytes32 modelHash,
-        bytes32 evidenceHash,
-        string calldata evidenceUri,
-        ServiceBillingResult[] calldata serviceResults
-    ) external {
-        _submit(msg.sender, expectedEpoch, modelHash, evidenceHash, evidenceUri, serviceResults);
-    }
-
-    /// @notice Takes audits their auditors signed, all or none, each as if its auditor had sent it. The sender
-    ///         must be an auditor of this module too; sending earns no credit.
-    function submitSignedBillingAudits(SignedBillingAudit[] calldata audits) external {
-        _checkSignedBatch(audits.length);
+    /// @notice Submits audits: each holds the billing results of one model's services, sorted by
+    ///         `(agentId, serviceHash)`, about the current epoch, which it names as its `epoch`. An audit with a
+    ///         FAULT names its evidence as `ipfs://<cid>`, so the auditor asked to confirm it can read it.
+    ///         Takes all of them or none. An audit whose `auditor` is the sender needs no signature, any other needs
+    ///         its auditor's, and each counts and earns its credit for its auditor. The sender must be an auditor of
+    ///         this module.
+    function submitBillingAudits(BillingAudit[] calldata audits) external {
+        _checkBatch(audits.length);
         for (uint256 i; i < audits.length; ++i) {
-            SignedBillingAudit calldata a = audits[i];
-            bytes32 structHash = keccak256(
-                abi.encode(
-                    BILLING_AUDIT_TYPEHASH,
-                    a.auditor,
-                    a.epoch,
-                    a.modelHash,
-                    a.evidenceHash,
-                    _hashResults(a.serviceResults)
-                )
-            );
-            _checkSignature(a.auditor, structHash, a.signature);
+            BillingAudit calldata a = audits[i];
+            if (a.auditor != msg.sender) {
+                bytes32 structHash = keccak256(
+                    abi.encode(
+                        BILLING_AUDIT_TYPEHASH,
+                        a.auditor,
+                        a.epoch,
+                        a.modelHash,
+                        a.evidenceHash,
+                        _hashResults(a.serviceResults)
+                    )
+                );
+                _checkSignature(a.auditor, structHash, a.signature);
+            }
             _submit(a.auditor, a.epoch, a.modelHash, a.evidenceHash, a.evidenceUri, a.serviceResults);
         }
     }

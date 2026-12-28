@@ -16,6 +16,7 @@ import { VerificationPointsAccounting } from "../mocks/MockVerificationAccountin
 import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
 import { DeployLocalFull } from "../../script/DeployLocalFull.s.sol";
 import { M008DeployBillingAudits } from "../../script/migrations/M008BillingAudits/DeployBillingAudits.s.sol";
+import { OwnAudit } from "../verification/modules/OwnAudit.sol";
 
 contract M008BillingAuditsTest is Test {
     uint256 private constant ANVIL_ACCOUNT_0_KEY = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
@@ -180,7 +181,9 @@ contract M008BillingAuditsTest is Test {
             agentId, bytes32(uint256(1)), AntseedBillingAudits.BillingVerdict.CLEAN, 0
         );
         vm.prank(auditor);
-        billing.submitBillingAudit(EPOCH, keccak256("example-model"), keccak256("evidence"), "ipfs://example", results);
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, keccak256("example-model"), keccak256("evidence"), "ipfs://example", results)
+        );
         assertEq(rewards.recipientCredits(EPOCH, auditor), 1);
         assertEq(rewards.epochTotalCredits(EPOCH), 1);
     }

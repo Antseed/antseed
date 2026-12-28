@@ -27,6 +27,7 @@ import { MockUSDC } from "../mocks/MockUSDC.sol";
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
 import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
 import { ActivityTestBase } from "./modules/ActivityTestBase.sol";
+import { OwnAudit } from "./modules/OwnAudit.sol";
 
 /// @notice A wash-trading registry that has proven nobody.
 contract CleanWashTradingStatus is IAntseedWashTradingStatus {
@@ -135,7 +136,9 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         AntseedBillingAudits.ServiceBillingResult[] memory list = new AntseedBillingAudits.ServiceBillingResult[](1);
         list[0] = AntseedBillingAudits.ServiceBillingResult(AGENT, service, verdict, faultFlags);
         vm.prank(auditor);
-        billing.submitBillingAudit(NOW_EPOCH, BILLED_MODEL, keccak256("evidence"), "ipfs://example", list);
+        billing.submitBillingAudits(
+            OwnAudit.billing(NOW_EPOCH, BILLED_MODEL, keccak256("evidence"), "ipfs://example", list)
+        );
     }
 
     /// @dev Both billing auditors report a FAULT with `faultFlags` for `service`.
@@ -162,7 +165,7 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         vm.prank(auditor);
         // Each service sells its own model: a SAME bonus counts once per model.
         bytes32 model = keccak256(abi.encode(KBF_MODEL, service));
-        kbf.submitModelAudit(NOW_EPOCH, model, keccak256("evidence"), "ipfs://example", list);
+        kbf.submitModelAudits(OwnAudit.model(NOW_EPOCH, model, keccak256("evidence"), "ipfs://example", list));
     }
 
     /// @dev Both KBF auditors report `verdict` for `service`.
@@ -193,7 +196,9 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         bytes32 image = level == AntseedTeeAttestationAudits.TeeLevel.NONE ? bytes32(0) : keccak256("example-image");
         for (uint256 i; i < teeAuditors.length; ++i) {
             vm.prank(teeAuditors[i]);
-            tee.submitTeeAttestation(NOW_EPOCH, round, AGENT, sellerOwner, level, image, keccak256("evidence"));
+            tee.submitTeeAttestations(
+                OwnAudit.tee(NOW_EPOCH, round, AGENT, sellerOwner, level, image, keccak256("evidence"))
+            );
         }
     }
 
@@ -822,9 +827,17 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         AntseedKbfAuditsV2.ServiceResult[] memory diffRes = new AntseedKbfAuditsV2.ServiceResult[](1);
         diffRes[0] = AntseedKbfAuditsV2.ServiceResult(replacementAgent, keccak256("s1"), DIFF, 1);
         vm.prank(kbfAuditors[0]);
-        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-diff"), keccak256("ev-d0"), "ipfs://bafyd0", diffRes);
+        kbf.submitModelAudits(
+            OwnAudit.model(
+                NOW_EPOCH, keccak256("example-replacement-diff"), keccak256("ev-d0"), "ipfs://bafyd0", diffRes
+            )
+        );
         vm.prank(kbfAuditors[1]);
-        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-diff"), keccak256("ev-d1"), "ipfs://bafyd1", diffRes);
+        kbf.submitModelAudits(
+            OwnAudit.model(
+                NOW_EPOCH, keccak256("example-replacement-diff"), keccak256("ev-d1"), "ipfs://bafyd1", diffRes
+            )
+        );
 
         MockVerificationSellerPools replacementPools = new MockVerificationSellerPools();
         replacementPools.setSeller(replacementSeller, replacementAgent);
@@ -895,7 +908,9 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         list[0] = AntseedKbfAuditsV2.ServiceResult(creditAgent, keccak256("s-new"), SAME, 0);
         // Before switching KBF's sellerPools, creditAgent has no stake on the old pools and earns 0 credits.
         vm.prank(kbfAuditors[0]);
-        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-before"), keccak256("ev0"), "ipfs://bafy0", list);
+        kbf.submitModelAudits(
+            OwnAudit.model(NOW_EPOCH, keccak256("example-replacement-before"), keccak256("ev0"), "ipfs://bafy0", list)
+        );
         assertEq(rewards.recipientCredits(NOW_EPOCH, kbfAuditors[0]), 0);
         // Only the owner can redirect KBF credit eligibility to a replacement sellerPools contract.
         vm.prank(buyer);
@@ -907,7 +922,9 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         kbf.setSellerPools(address(replacementPools));
         assertEq(address(kbf.sellerPools()), address(replacementPools));
         vm.prank(kbfAuditors[0]);
-        kbf.submitModelAudit(NOW_EPOCH, keccak256("example-replacement-after"), keccak256("ev1"), "ipfs://bafy1", list);
+        kbf.submitModelAudits(
+            OwnAudit.model(NOW_EPOCH, keccak256("example-replacement-after"), keccak256("ev1"), "ipfs://bafy1", list)
+        );
         assertEq(rewards.recipientCredits(NOW_EPOCH, kbfAuditors[0]), 1);
     }
 
@@ -987,7 +1004,9 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
             checks: 0
         });
         vm.prank(auditor);
-        realKbf.submitModelAudit(fundedEpoch, KBF_MODEL, keccak256("real-gate-ev"), "ipfs://bafyrealgate", list);
+        realKbf.submitModelAudits(
+            OwnAudit.model(fundedEpoch, KBF_MODEL, keccak256("real-gate-ev"), "ipfs://bafyrealgate", list)
+        );
         assertEq(realRewards.recipientCredits(fundedEpoch, auditor), 1);
         assertEq(realRewards.epochTotalCredits(fundedEpoch), 1);
 
