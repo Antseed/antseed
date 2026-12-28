@@ -6,13 +6,58 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Website: the setup skill is also served at `antseed.com/r/<tag>/skill.md`. A visitor who reaches the homepage from a link with `utm_campaign` (and optionally `utm_content`) copies a prompt with that tag in the skill link, for example `https://antseed.com/r/free-pie/skill.md`, so skill fetches can be counted per campaign. Each fetch of a tagged link is sent to Google Analytics as a `skill_fetch` event with its `skill_tag`, when the site's host has a GA4 measurement id and API secret set. Everyone else still copies `https://antseed.com/skill.md`.
+
 ### Changed
 
-- Website: the blog post "LLM APIs Without an Account" now describes Antseed as it works today: free models answer with no funds, setup starts from the paste line for a coding agent or the install script, the gateway runs at `localhost:8379`, and card funding is through the Gateway Console or Antseed Desktop. Its closing link goes to the setup skill and the Quickstart instead of /get-started.
+- Website: the blog post "LLM APIs Without an Account" now describes Antseed as it works today: free models answer with no funds, setup starts from the paste line for a coding agent or the manual steps in the Quickstart, the gateway runs at `localhost:8379` (with the base URL for OpenAI and for Anthropic clients), and card funding is through the Gateway Console or Antseed Desktop. Its closing link goes to the setup skill and the Quickstart instead of /get-started.
+
+### Fixed
+
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): a buyer no longer signs for a stream that opened with a 200, reported usage and then failed, when the seller reports that it bills nothing for it: a provider that fails mid-stream, or an agent whose later tool round ends in a streamed 429. The buyer kept its own cost for the request and signed it when it closed the channel, and the seller refused that close. A failed stream the seller does bill is still paid.
+- CLI: `antseed buyer channels request-close` now goes by the channel's status on-chain instead of the one stored locally. A channel stored as settled whose close never landed, as can happen after a provider refuses a video, was refused, so its reserve stayed locked.
+- `@antseed/relay`: `RELAY_STATIC_SELLERS` accepts IPv6 sellers, as `peerId@[2001:db8::1]:7000` or, on the default port, `peerId@2001:db8::1`. Before, the relay refused to start with a `bad port` error.
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): a request to close a payment channel closes only the channel that was live when buyer-core got the call. If it waited behind another signature for the same seller, it could close the channel opened in its place meanwhile. It now fails and sends nothing, as it already did when the channel was replaced earlier in the wait.
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): while the connection to a seller stays up, parallel calls to close the same channel in the same way send one request and all get its answer. Each sent its own, and all but the last got no answer and failed 60 seconds after sending. A parallel call that differs, for example in whether it attaches an authorization, fails at once with `A channel close request is already in flight`. A close whose connection dropped before it was sent fails, and no longer goes out over the connection that replaced it.
+- Web SDK: after `withdrawTimedOutChannel`, the browser buyer can send that seller requests again. When the channel's opening reserve or a top-up was still unconfirmed, every later request to the seller failed with `Unable to reconcile pending reserve` until the page was reloaded.
+
+## 2026-12-27 — CLI 0.1.291, Node 0.2.213, Desktop 0.2.121
+
+### Packages
+
+- `@antseed/cli@0.1.291`
+- `@antseed/node@0.2.213`
+- `@antseed/antseed-verifier@0.1.16`
+- `@antseed/buyer-core@0.1.74`
+- `@antseed/connected-apps@0.1.24`
+- `@antseed/web-sdk@0.1.68`
+- `@antseed/payments@0.1.140`
+- `@antseed/ants@0.1.99`
+- `@antseed/provider-irp-router@0.1.2`
+
+### Desktop
+
+- `@antseed/desktop@0.2.121`
+
+### Added
+
+- `@antseed/antseed-verifier` and the TEE seller image: a seller on Google Confidential Space may set its config gzipped and base64 encoded in `ANTSEED_SELLER_CONFIG_JSON_GZ`, for a config past the 128 KiB one env variable can hold. Buyers decode it (up to 4 MiB) and check it against the same seller config rules; a token setting both it and `ANTSEED_SELLER_CONFIG_JSON` fails.
+
+### Changed
+
+- Website: the home page figures show "Spent on AI" (lifetime USDC settled to providers, live from Antscan) instead of "Saved".
 
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
+- `@antseed/antseed-verifier`: a buyer accepts attestation responses up to 2 MiB instead of 512 KiB, so the genuine evidence of a seller in Google Confidential Space is no longer rejected as too large.
+- CLI buyer: when discovery finds no sellers and the last validly signed seller announcement it checked was rejected only for its timestamp, the `No sellers available` error adds a hint that a clock that is off, on this machine or on the sellers', can cause this. Acceptance is unchanged: freshness is still judged against the local clock only.
+- Node and CLI: a TCP dial to a seller that is closed or fails while its socket is still connecting now destroys that socket. Before, a socket that connected later still sent the signed intro, and the seller took it as a reconnect and closed the buyer's working replacement connection.
+- Buyer core (through `@antseed/node`, the CLI and the web SDK): a paid live stream is now metered from its opening frame and its chunks together. Usage in the opening frame, such as the input and cache tokens of an Anthropic `message_start`, was left out, so the buyer recorded a lower cost than the seller billed for the same answer. The body returned to the caller is unchanged.
+- Web SDK: `onChunk` now also gets the bytes a stream carries in its opening frame, before its chunks. They were dropped.
+- Buyer proxy (CLI, desktop, gateway): a seller's translated, non-streamed reply that says it failed (a Responses `failed` or `cancelled` status, or a 200 whose body is an error) now counts as a failure when sellers are ranked, also when it holds partial output or comes from a pinned seller. It counted as a success, which cleared the seller's earlier failures and its cooldown. Which replies are asked of another seller is unchanged.
 
 ## 2026-12-26 — CLI 0.1.290, Node 0.2.212, Desktop 0.2.120
 
@@ -132,8 +177,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - Gateway (CLI): the console chat's command tool no longer garbles accented, Cyrillic, Chinese, Japanese or emoji text in a command's output when a character falls between two reads or at the output limit.
 - Sellers (`@antseed/node`, CLI): a seller restarted during a reserve top-up now also collects what the buyer signed when the top-up it stored cannot help, because it was mined just before the seller stopped or expired while it was down. It used to answer `channel_exhausted` and close the channel at the last amount it had stored. It now answers an ordinary 402 for up to 60 seconds from the first request, so the buyer sends its top-up and its latest authorization again and the channel goes on. Clients can get a retryable 503 meanwhile, and the recovery can need them to retry. Otherwise the channel is closed as before, on the next request or periodic check after the 60 seconds.
 - CLI buyer: an image generation or edit (`/v1/images/*`) is no longer abandoned by the adaptive attempt timeout when another seller is available. It waits for the normal request timeout, as video generation already did, so a slow image is not generated a second time by the next seller while the first seller still pays its upstream for it.
+- Desktop: a text file attached to a chat, alone or inside a ZIP, is now readable when it is saved as UTF-16 with a byte order mark, as PowerShell's `>` and Excel's "Unicode Text" do on Windows. The model used to get garbled text with a stray character after every letter.
 - Model registry (`@antseed/node`, CLI, gateway, desktop): 281 more public models (for example `kimi-k3.1-pro` and `glm-5.3`) are listed, so opt-in telemetry names them instead of `custom_or_unknown`. The gateway console shows tags for 190 of them; the public catalogs give nothing to tag the other 91 with.
 - Buyer proxy (CLI, desktop, gateway): three sellers answering with a server error within a minute are no longer read as the buyer being offline, which cleared their cooldowns and stopped counting seller failures for a minute. When the buyer really is offline, a seller keeps the cooldown its own errors earned before that.
+- Connected apps (`@antseed/connected-apps`, CLI, desktop): an app whose config file starts with a byte order mark, which some Windows tools add, can be connected and disconnected. Apps with a JSON config (Claude Code, OpenCode, Droid and others) refused to connect with a parse error. goose ended up with `GOOSE_PROVIDER` in its config twice, and Codex with a config that is no longer valid TOML when the file began with a table.
 - API adapter and buyer proxy: when a translated, non-streamed reply says it failed (a Responses `failed` or `cancelled` status, or a 200 whose body is an error with a message, code or type), the client now gets an error (424, which clients do not repeat by themselves) instead of an empty or partial successful answer. The error is always the same and holds nothing the seller wrote.
 - API adapter (`@antseed/api-adapter`) and buyer proxy (`@antseed/cli`): a translated request keeps image-only Responses turns, the image `detail` setting (toward Chat Completions only `auto`, `low` and `high`), and the text inside tool results. Toward Responses and Messages it also keeps the images inside tool results with the adapter's new `toolResultImages: true`, which the buyer proxy sets only for a seller that announces `image` among the service's inputs.
 - Buyer proxy (`@antseed/cli`, `@antseed/api-adapter`): a request translated for a seller of another API keeps the choice of one tool call at a time, and keeps its JSON output format and strict tools when the seller announces `structuredOutput: true` for the service. Between Anthropic Messages and the OpenAI APIs those two also need a simple schema: every object closed, every property required and only basic keywords. Otherwise the setting is left out or sent as not strict, and the request still goes through.
