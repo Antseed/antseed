@@ -13,19 +13,20 @@ This page covers **KBF audits**, one of the first of many verification methods A
 With the buyer running (`antseed buyer start`), an approved auditor leaves one command running:
 
 ```bash
-antseed verifier watch                        # every 10 minutes: run, then submit
+antseed verifier watch                        # every 10 minutes: run, exchange, then submit
 antseed verifier status                       # optional, from another terminal
 ```
 
-Each tick of `watch` is a `verifier run` (audit, confirm and retry) followed by `verifier submit --yes` (publish the evidence and put the results on-chain). Keep it running all epoch: other auditors' `DIFF`s reach you at any time and wait 12 hours for your confirmation (see [Keeping a verifier running](#keeping-a-verifier-running)). You can also run the two steps yourself, for example to check a submit first:
+Each tick of `watch` is a `verifier run` (audit, confirm and retry), a `verifier exchange` (share findings with the other auditors, see [Sharing findings first](#sharing-findings-first)) and a `verifier submit --yes` (publish the evidence and put the results on-chain). Keep it running all epoch: other auditors' `DIFF`s reach you at any time, and one that is on-chain waits 12 hours for your confirmation (see [Keeping a verifier running](#keeping-a-verifier-running)). You can also run the steps yourself, for example to check a submit first:
 
 ```bash
 antseed verifier run                          # audit, confirm and retry, all in one run
+antseed verifier exchange                     # share finished audits with a DIFF, send the answered ones
 antseed verifier submit --dry-run             # check before sending
 antseed verifier submit --yes                 # publish the evidence and put the results on-chain
 ```
 
-A manual run confirms only the `DIFF`s already waiting when it starts, so run both again during the epoch, or use `watch --no-submit` and send the results with `submit`. The rest of this page explains what these commands do.
+A manual run confirms only the `DIFF`s already waiting when it starts, and `exchange` counts you as in reach for one hour only, so repeat them during the epoch, or leave `watch` running. The rest of this page explains what these commands do.
 
 ## One audit
 
@@ -138,7 +139,9 @@ Every model is audited every epoch only if every auditor runs. So `verifier run`
 
 If the owner removes your address mid-epoch, the contract refuses everything you submit from then on. `verifier run` notices: it reads your approval at the start of every tick and again before each question build and each seller audit, starts nothing new once you are removed, and says so. Results you had not submitted yet cannot be sent. `verifier watch` can stay up; it audits nothing while your address is not approved. If the approval cannot be read (an RPC problem), the run goes on.
 
-Nothing is coordinated: each auditor works the stand-ins out from what is on-chain (the approved auditors, this epoch's `ModelAudited` and `ServiceAudited` events, and the chain's clock), so every auditor reaches the same answer. `antseed verifier assignment` shows them in a **Stands in for** column for the current epoch, and `verifier run` prints `Stand-in: <model>: standing in for <auditor>` before it starts. Stand-ins are off-chain only; nothing changes for the contract.
+**Sooner, for an auditor that went silent.** Auditors that share findings also tell each other when they last made progress. When an auditor that did so this epoch has made none for 12 hours, its models with no audit yet go to the next auditor in the rotation at once, without waiting for halfway. Audits it had already finished and shared are submitted by another auditor. This counts only while your own messages come through: if yours don't, you can't tell a silent auditor from a broken connection, and only the halfway rule applies. A model whose audit is shared counts as audited, so it isn't handed over.
+
+Nothing is decided by a central party: each auditor works the stand-ins out from what is on-chain (the approved auditors, this epoch's `ModelAudited` and `ServiceAudited` events, and the chain's clock) and from what the auditors shared, so every auditor that knows the same reaches the same answer. `antseed verifier assignment` shows them in a **Stands in for** column for the current epoch, and `verifier run` prints `Stand-in: <model>: standing in for <auditor>` before it starts. Stand-ins are off-chain only; nothing changes for the contract.
 
 Auditors on different CLI versions can have different model lists, and so different splits. `verifier run` and `verifier assignment` print a hash of the model list to compare.
 
@@ -199,7 +202,7 @@ To run anyway, add `--ignore-pre-run-checks`: the problems are printed as warnin
 
 ### Up-to-date CLI
 
-All auditors must audit the same models in the same way, or the round-robin split and the results don't line up. Each CLI release carries a **verifier compat** number (`antseedVerifier.compat` in its `package.json`), which goes up only when a release changes how audits work: which models are audited, how they are split between auditors, who confirms a DIFF or stands in for an absent auditor, how questions are chosen and which sellers get a result, how sellers are scored and judged, or how reference banks are built and sized. `verifier run` and `verifier submit` first read the compat of the latest `@antseed/cli` on npm, the version `antseed update` installs:
+All auditors must audit the same models in the same way, or the round-robin split and the results don't line up. Each CLI release carries a **verifier compat** number (`antseedVerifier.compat` in its `package.json`), which goes up only when a release changes how audits work: which models are audited, how they are split between auditors, who confirms a DIFF or stands in for an absent auditor, how long auditors wait for each other, how questions are chosen and which sellers get a result, how sellers are scored and judged, or how reference banks are built and sized. `verifier run` and `verifier submit` first read the compat of the latest `@antseed/cli` on npm, the version `antseed update` installs:
 
 - **Higher than yours:** the command stops before sending anything.
 
@@ -243,6 +246,7 @@ Each auditor uses one question set per model and epoch (`<banks>/<model>/epochs/
 - **Settings of the epoch:** the epoch's first build takes its settings from your config and the CLI's built-ins as they are then: provider pin, contrast models, thinking suppression, layout filter and request timeout. Later builds, the calibration, close calls and confirmations of that epoch keep them, so the whole epoch is measured one way. A setting changed during an epoch applies from the next one.
 - **Used once:** after its epoch, a set's questions, including extra questions nobody needed, are never asked again. Its evidence is published when its results are submitted.
 - **Retired when published:** `verifier submit` publishes a model's evidence with every question the bank holds for the epoch, so right before the upload it retires the model's set and its unused questions (`set.published-<n>.json`, `pool.published-<n>.json`). A later confirmation or audit of that model in the same epoch gets a new set, built from new questions. A retry of an audit made on the retired set starts again on the new set. A close call made on it gets no extra questions. If it confirms another auditor's `DIFF`, it counts as an undecided confirmation attempt: it is not submitted, and the seller is audited again from the start on the new set, up to the usual 3 attempts. Any other such close call is finished undecided and submitted as `UNDETERMINED`, and no new set is built for it. While a `verifier run` of the same data dir is going on, `verifier submit` publishes nothing of any model and says so; the next submit sends it. Once the chain has moved to the next epoch, `verifier submit` publishes nothing more of the epoch before.
+- **Shared counts as published:** `verifier exchange` retires the set and the unused questions in the same way right before it shares an audit, since that audit's evidence can be published at any time from then on.
 - **Sized like any reference:** the audit set is the smallest that has the statistical power and detects every testable contrast model. Each of the two extra sets is as large as the audit set, so a set needs about three times the audit set's questions.
 
 - **Calibrated before use:** before any seller is asked, the auditor asks the genuine model the audit set and both extra sets once, in the same batches sellers get: one domain per request, up to ten questions, temperature 0, under the same rules for cut-off and incomplete replies. How often it misses its own stored answers here is the limit sellers are judged against, so the limit is measured on what is audited, minutes before the audit. The trials and the batches are stored on each reference (`calibration`), and the raw requests and replies are published with the bank's evidence. The questions' earlier self-test stays in the bank and is used for sizing.
@@ -332,6 +336,25 @@ antseed verifier submit --yes
 
 Results not submitted before the epoch ends are lost: the contract only takes them in the epoch they were audited in. The first `submit` of the next epoch says so once (`Epoch 41 ended with results that may never have reached the chain …`), naming what the epoch's last `submit` did not send (a failed or held model, an audit window still open, a close call still waiting for its extra questions) and the runs no complete `submit` covered. Keep `verifier watch` running through the end of an epoch, or run `verifier submit` before it ends.
 
+## Sharing findings first
+
+A `DIFF` on-chain tells the seller that it was flagged, before a second auditor has looked. So auditors that run `verifier watch` tell each other first, and it goes on-chain once a second auditor has answered. They find each other in Antseed's DHT and connect directly, with no server in between. What they send is signed by its author and encrypted for the auditors approved now, so sellers and outsiders can't read it.
+
+`verifier exchange` does one round, and `watch` runs it every 10 minutes, also while a long `run` goes on, and after each `run`:
+
+1. **Nothing flagged:** a model without a `DIFF` is submitted right away by `verifier submit`, as described above.
+2. **A `DIFF`:** the whole model is held. `exchange` signs the finished audit, uploads its evidence encrypted, and tells the other auditors. `submit` says `goes to the other auditors first` and sends nothing of that model. The readable evidence and its link are published only right before the transaction.
+3. **A second auditor audits the seller** on its own questions, at least an hour after the finding was shared: the next one in the rotation that is in reach, meaning that it was heard from in the last hour. If it goes silent, the one after it is asked.
+4. **It answers:**
+   - **It agrees**, with the same check: both audits go on-chain in one transaction, and the `DIFF` is recorded at once.
+   - **`SAME`:** both audits go on-chain together, and the `DIFF` is not recorded.
+   - **Undecided, or another check flags:** only the auditors hear of it, and the next one is asked.
+5. **Nobody answers** within 24 hours, or the epoch ends in less than 24 hours: the first audit goes on-chain alone, and a second auditor confirms it as described in the next section.
+
+An audit is signed once and never changed, and each one is credited to the auditor that signed it, whoever sends it. The author of the newest audit sends. If it doesn't, another auditor may after an hour, so finished audits reach the chain even when their auditor went offline. Before it sends another auditor's audit, the CLI checks the epoch, that the auditor still has its role, that the audit isn't on-chain yet, and that the contract accepts it. Two audits with more than 40 results together go out in two transactions.
+
+If no other auditor can be reached, or your own messages don't come through, `verifier submit` sends every audit as it is, `DIFF`s included. `"verifier": { "channel": { "enabled": false } }` in your config turns the sharing off, `watch --no-submit` doesn't share, and `submit --run-id` sends its run directly. Without published evidence (`--no-publish-ipfs`), an audit with a `DIFF` isn't shared either. An auditor that never sent a transaction can't receive anything until it sends its first one.
+
 ## Confirmations from other auditors
 
 Each result is a report. The contract records it as the seller service's verdict once enough different approved auditors report the same result for the same seller service and model in the same epoch:
@@ -347,8 +370,8 @@ So one auditor's `SAME` verifies a seller right away, and one auditor alone can'
 
 A `DIFF` is recorded only when two auditors flag the seller with the same check. The contract knows two, the questions and the randomness check. The randomness check is recorded only for now, so today a `DIFF` always rests on the questions.
 
-- **The confirmer knows the check before it audits.** `verifier run` reads which check flagged in the first auditor's published evidence, checked against the hash that auditor submitted, with the sellers' signatures on its answers verified and the questions scored again from those signed answers, and runs that check to its end. `verifier submit` counts that evidence only when it is about the seller address your own audit was of. A confirmation whose first evidence cannot be read waits for the next run.
-- **Fresh material.** A confirmation is an audit whose first question batch was sent at least an hour after the report it answers, by your clock against the chain's. An audit that started too early, or reused questions asked before then, is audited again later. The seller's own signed times are never used, so a seller can't make its audits look stale.
+- **The confirmer knows the check before it audits.** `verifier run` reads which check flagged in the first auditor's published evidence, checked against the hash that auditor submitted, with the sellers' signatures on its answers verified and the questions scored again from those signed answers, and runs that check to its end. For a finding that was only shared, the check is named in the signed audit itself. `verifier submit` counts that evidence only when it is about the seller address your own audit was of. A confirmation whose first evidence cannot be read waits for the next run.
+- **Fresh material.** A confirmation is an audit whose first question batch was sent at least an hour after the report it answers (or after it was shared, when that was earlier), by your clock against the chain's. An audit that started too early, or reused questions asked before then, is audited again later. The seller's own signed times are never used, so a seller can't make its audits look stale.
 - **What is sent: a confirmation always sends a result.** Its audit decides, in this order:
   1. the check that flagged first flags again: `DIFF`, and the contract records it (2 of 2);
   2. otherwise, that check passes: `SAME`, and the waiting `DIFF` is not recorded;
@@ -363,18 +386,18 @@ After a submission, `submit` lists your results that still wait for another audi
 
 ## Keeping a verifier running
 
-`antseed verifier watch` does the run and the submit for you, on a timer:
+`antseed verifier watch` does the run, the exchange and the submit for you, on a timer:
 
 ```bash
 antseed verifier watch                  # a tick every 10 minutes; --interval <minutes> changes it
-antseed verifier watch --once           # one tick, e.g. from cron
+antseed verifier watch --once           # one tick, e.g. from cron; at least every hour, so that others can reach you
 antseed verifier watch --no-submit      # audit only; send the results yourself with verifier submit
 ```
 
-Every tick runs `verifier run` (your models, plus the confirmations you're responsible for, in up to 3 rounds like a run of your own; what is still left is retried on the next tick) and then `verifier submit --yes`, which sends only the results that aren't on-chain yet. A `DIFF` another auditor submits is picked up by its confirmer within one tick. Each tick continues the epoch, so sellers already finished aren't asked again, and a new epoch starts its own assignment on the next tick. A failed step is logged and retried on the next tick. When the epoch ends before the next tick, `watch` waits only until just after it ends, so the new epoch's audits start right away. With less than 45 minutes left in an epoch, a tick opens no new [audit window](#audit-windows). With `--once` there is no next tick, so `watch` exits non-zero when its `run` or `submit` failed, and cron or your supervisor sees it.
+Every tick runs `verifier run` (your models, plus the confirmations you're responsible for, in up to 3 rounds like a run of your own; what is still left is retried on the next tick), then `verifier exchange`, and then `verifier submit --yes`, which sends only the results that aren't on-chain yet. `exchange` also has its own timer: every 10 minutes, whatever `--interval` says and however long a run takes. A `DIFF` another auditor submits is picked up by its confirmer within one tick. Each tick continues the epoch, so sellers already finished aren't asked again, and a new epoch starts its own assignment on the next tick. A failed step is logged and retried on the next tick. When the epoch ends before the next tick, `watch` waits only until just after it ends, so the new epoch's audits start right away. With less than 45 minutes left in an epoch, a tick opens no new [audit window](#audit-windows). With `--once` there is no next tick, so `watch` exits non-zero when its `run`, `exchange` or `submit` failed, and cron or your supervisor sees it.
 
 - Signing runs without a terminal. With a keystore (`--keystore` or `verifier.keystore`), set `ANTSEED_KEYSTORE_PASSWORD` or type the password once when `watch` starts. `watch` unlocks the keystore right away, so a wrong password, or a keystore that signs as another address than `--auditor` or `verifier.auditor`, stops it before the first run instead of at the first submit. `--keystore` also decides which auditor's models and confirmations are run, unless `--auditor` is given.
-- `--no-submit` keeps the auditing, retries and confirmations going without signing anything: every tick runs only `verifier run`, nothing is signed, published or sent, and no keystore is unlocked or password asked. The results wait in the evidence folder until you run `antseed verifier submit`, in the same epoch: results not submitted before the epoch ends are lost. The auditor comes from `--auditor` or `verifier.auditor`, or the address a `verifier.keystore` records; `watch` stops at once if the only way to learn it is unlocking a keystore (`--keystore` without `--auditor`, or a `verifier.keystore` that doesn't record its address and no `verifier.auditor`). With `--once --no-submit`, `watch` runs one `run` and exits with its result.
+- `--no-submit` keeps the auditing, retries and confirmations going without signing anything: every tick runs only `verifier run`, nothing is signed, published, shared or sent, and no keystore is unlocked or password asked. The results wait in the evidence folder until you run `antseed verifier submit`, in the same epoch: results not submitted before the epoch ends are lost. The auditor comes from `--auditor` or `verifier.auditor`, or the address a `verifier.keystore` records; `watch` stops at once if the only way to learn it is unlocking a keystore (`--keystore` without `--auditor`, or a `verifier.keystore` that doesn't record its address and no `verifier.auditor`). With `--once --no-submit`, `watch` runs one `run` and exits with its result.
 - Set `PINATA_JWT` for the evidence, or pass `--no-publish-ipfs`.
 - `watch` takes `run`'s tuning options and passes them to every tick's run: `--max-rounds <n>`, `--max-enrollment-requests <n>`, `--no-enroll`, `--ignore-pre-run-checks` and `--no-confirm`. Without them, each tick uses `run`'s defaults (3 rounds, 2,000 requests per build and round). A build that keeps failing continues on the next tick until its total (`verifier.referenceMaxRequestsPerBuild`, default 3 times the per-round limit), so watch the reference spend.
 - Only one `watch` runs per data dir. Run it under systemd, pm2 or tmux to keep it up.

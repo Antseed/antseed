@@ -725,7 +725,8 @@ auditors approved now. The split is off-chain only: halfway through the
 epoch, a model with no audit that counts yet (at least 20% of its sellers got a
 SAME or DIFF) goes to the next auditor in its rotation with such an audit this
 epoch (from three quarters on, to the one after that), who audits it like its
-own; `verifier assignment` shows these
+own; an auditor that shares findings with the others (see below) and then makes no
+progress for 12 hours loses its models without an audit at once; `verifier assignment` shows these
 stand-ins and `verifier run` prints `Stand-in: …`. How far the epoch has come is
 read from the chain's latest block. `--auditor` cannot be
 combined with `<model>`, `--all`, or `--resume-run`.
@@ -788,8 +789,30 @@ report: it clears a SAME and its bonus, but never a DIFF that still counts.
 One SAME report replaces a DIFF that still counts, so the CLI holds a recorded
 DIFF: it sends no SAME or UNDETERMINED for that service in the next epoch.
 
-A DIFF is submitted as found: it is one auditor's report, and the contract
-records it only once a second auditor confirms it with the same check (`antseed
+A model with a DIFF goes to the other auditors first, so that nobody sees it
+on-chain before a second auditor has looked:
+
+```bash
+antseed verifier exchange
+```
+
+`exchange` reads what the other auditors shared, signs this auditor's finished
+audits that have a DIFF and shares them, and submits the audits that are ready.
+`verifier watch` runs it every 10 minutes, also while a long `verifier run` goes
+on. The auditors find each other in the DHT and connect directly; what they send
+is encrypted for the auditors approved now. The whole model is held, its evidence
+is uploaded encrypted, and its question set is retired. The next auditor in the
+rotation that was heard from in the last hour audits the seller, at least an hour
+after the DIFF was shared. If it flags the same check or finds SAME, both audits go
+out in one transaction; if it stays undecided, the next auditor is asked. With no
+answer after 24 hours, or with less than 24 hours left in the epoch, the first
+audit goes out alone. Any auditor can send the audits of one that went offline;
+each audit is credited to the auditor that signed it. When no other auditor can be
+reached, `verifier submit` sends every audit as it is.
+`verifier.channel.enabled: false` turns the sharing off.
+
+A DIFF sent alone is one auditor's report, and the contract records it only once a
+second auditor confirms it with the same check (`antseed
 verifier assignment` shows each model's confirmer). The contract counts payout
 addresses, not keys: auditors that share a payout address are one auditor, so they
 never confirm each other or audit each other's sellers, and a result one of them already
