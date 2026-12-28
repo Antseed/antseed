@@ -1,3 +1,4 @@
+import { Worker } from 'node:worker_threads'
 import { POST_KIND, type NostrEvent } from './nostr.js'
 
 /** How long one relay may take, connecting included. */
@@ -57,49 +58,50 @@ export async function readFromRelays(
 }
 
 /**
- * Sends one message to a relay and hands `onMessage` its answers until that returns true, throws, or time is up.
- * A relay that never answers the close either leaves its connection open, which keeps a process that only waits for its
- * last connections from ending: Node's WebSocket cannot be cut off, so such a process has to exit by itself.
+ * Holds the connection in a thread of its own. Node's WebSocket cannot be cut off: after `close()` it keeps receiving
+ * until the relay answers, which a hostile one never does. Ending the thread ends the connection.
  */
+const CONNECTION_THREAD = `
+  const { parentPort, workerData } = require('node:worker_threads')
+  const socket = new WebSocket(workerData.relay)
+  const fail = (error) => parentPort.postMessage({ error })
+  socket.addEventListener('open', () => socket.send(workerData.request))
+  socket.addEventListener('error', () => fail('could not connect'))
+  socket.addEventListener('close', () => fail('closed the connection'))
+  socket.addEventListener('message', ({ data }) => {
+    if (typeof data === 'string' && data.length <= workerData.maxChars) parentPort.postMessage({ data })
+  })
+`
+
+/** Sends one message to a relay and hands `onMessage` its answers until that returns true, throws, or time is up. */
 function converse(relay: string, request: unknown[], timeoutMs: number, onMessage: (message: unknown[]) => boolean): Promise<RelayResult> {
   return new Promise((resolve) => {
-    let socket: WebSocket | undefined
+    const thread = new Worker(CONNECTION_THREAD, {
+      eval: true, workerData: { relay, request: JSON.stringify(request), maxChars: MAX_MESSAGE_CHARS },
+    })
     let done = false
     const finish = (error: string | null) => {
       if (done) return
       done = true
       clearTimeout(timer)
-      try {
-        socket?.close()
-      } catch {
-        // It never opened.
-      }
-      resolve({ relay, error })
+      void thread.terminate().then(() => resolve({ relay, error }))
     }
     const timer = setTimeout(() => finish(`no answer within ${timeoutMs} ms`), timeoutMs)
-    try {
-      socket = new WebSocket(relay)
-      socket.addEventListener('open', () => {
-        if (!done) socket?.send(JSON.stringify(request))
-      })
-      socket.addEventListener('error', () => finish('could not connect'))
-      socket.addEventListener('close', () => finish('closed the connection'))
-      socket.addEventListener('message', ({ data }: { data: unknown }) => {
-        if (done || typeof data !== 'string' || data.length > MAX_MESSAGE_CHARS) return
-        let message: unknown
-        try {
-          message = JSON.parse(data)
-        } catch {
-          return
-        }
-        try {
-          if (Array.isArray(message) && onMessage(message)) finish(null)
-        } catch (error) {
-          finish((error as Error).message)
-        }
-      })
-    } catch (error) {
-      finish((error as Error).message)
-    }
+    thread.on('error', (error) => finish((error as Error).message))
+    thread.on('message', ({ data, error }: { data?: string; error?: string }) => {
+      if (done) return
+      if (data === undefined) return finish(error ?? null)
+      let message: unknown
+      try {
+        message = JSON.parse(data)
+      } catch {
+        return
+      }
+      try {
+        if (Array.isArray(message) && onMessage(message)) finish(null)
+      } catch (error) {
+        finish((error as Error).message)
+      }
+    })
   })
 }

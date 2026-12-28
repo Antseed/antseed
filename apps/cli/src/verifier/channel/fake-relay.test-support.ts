@@ -10,14 +10,17 @@ export interface FakeRelay {
   events: unknown[]
   /** Filters of every read so far. */
   reads: Record<string, unknown>[][]
+  /** Connections open right now. */
+  connections(): number
   close(): Promise<void>
 }
 
 /**
  * A Nostr relay inside the test process, for the real WebSocket client. `silent` takes connections and never answers,
- * `refusing` turns posts and reads down, `garbage` answers with things that are no Nostr messages before the real answer.
+ * `refusing` turns posts and reads down, `filtering` applies `authors` and `limit` as a real relay does, `garbage`
+ * answers with things that are no Nostr messages before the real answer.
  */
-export async function startFakeRelay(mode: 'honest' | 'silent' | 'refusing' | 'garbage' = 'honest'): Promise<FakeRelay> {
+export async function startFakeRelay(mode: 'honest' | 'silent' | 'refusing' | 'filtering' | 'garbage' = 'honest'): Promise<FakeRelay> {
   const sockets = new Set<Duplex>()
   const relay: Pick<FakeRelay, 'events' | 'reads'> = { events: [], reads: [] }
   const answer = (message: unknown[], send: (text: string) => void) => {
@@ -31,7 +34,8 @@ export async function startFakeRelay(mode: 'honest' | 'silent' | 'refusing' | 'g
     } else if (type === 'REQ') {
       if (mode === 'refusing') return send(JSON.stringify(['CLOSED', first, 'auth-required: no']))
       relay.reads.push(filters as Record<string, unknown>[])
-      for (const event of relay.events) send(JSON.stringify(['EVENT', first, event]))
+      const served = mode === 'filtering' ? filters.flatMap((filter) => matching(relay.events as NostrEvent[], filter as Filter)) : relay.events
+      for (const event of served) send(JSON.stringify(['EVENT', first, event]))
       send(JSON.stringify(['EOSE', first]))
     }
   }
@@ -39,6 +43,8 @@ export async function startFakeRelay(mode: 'honest' | 'silent' | 'refusing' | 'g
   server.on('upgrade', (request, socket) => {
     sockets.add(socket)
     socket.on('error', () => {})
+    socket.on('end', () => socket.end())
+    socket.on('close', () => sockets.delete(socket))
     const accept = createHash('sha1').update(`${request.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
     let buffered = Buffer.alloc(0)
@@ -54,11 +60,19 @@ export async function startFakeRelay(mode: 'honest' | 'silent' | 'refusing' | 'g
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   return Object.assign(relay, {
     url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    connections: () => sockets.size,
     close: async () => {
       for (const socket of sockets) socket.destroy()
       await new Promise((resolve) => server.close(resolve))
     },
   })
+}
+
+interface Filter { authors?: string[]; limit?: number }
+
+function matching(events: NostrEvent[], { authors, limit }: Filter): NostrEvent[] {
+  return events.filter(({ pubkey }) => !authors || authors.includes(pubkey))
+    .sort((left, right) => right.created_at - left.created_at).slice(0, limit)
 }
 
 /** The first whole client frame in `data` (always masked, and never split by the client), or null. */

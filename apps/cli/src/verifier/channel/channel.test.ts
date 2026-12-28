@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { Wallet, type SigningKey } from 'ethers'
 import { postState, readPosts, type AuditorChannel } from './channel.js'
 import { startFakeRelay, type FakeRelay } from './fake-relay.test-support.js'
@@ -35,7 +36,7 @@ async function relay(t: TestContext, mode?: Parameters<typeof startFakeRelay>[0]
 function channel(me: Auditor, current: Auditor[], relays: FakeRelay[], overrides: Partial<AuditorChannel> = {}): AuditorChannel {
   return {
     key: me.key, chainId: 31_337, registry: REGISTRY, epoch: EPOCH, auditors: current.map(({ address }) => address),
-    relays: relays.map(({ url }) => url), dataDir: me.dataDir, relayTimeoutMs: 2_000, ...overrides,
+    relays: relays.map(({ url }) => url), publicKeyOf: async () => null, dataDir: me.dataDir, relayTimeoutMs: 2_000, ...overrides,
   }
 }
 
@@ -67,6 +68,26 @@ test('auditors who never met find each other on the relays and then read each ot
   assert.ok(store.posts[a.address], 'its own post reads back')
   // Later steps read the same from disk.
   assert.deepEqual(await loadChannelStore(channelStorePath(a.dataDir, 31_337, REGISTRY), EPOCH), store)
+})
+
+test('strangers who fill the relays do not keep auditors apart', async (t) => {
+  const all = await auditors(t, 3)
+  const [a, b, newcomer] = all as [Auditor, Auditor, Auditor]
+  const shared = await relay(t, 'filtering')
+  const onChain = { publicKeyOf: async (address: string) => [a, b].find((auditor) => auditor.address === address)?.key.compressedPublicKey ?? null }
+  for (const auditor of all) await postState(channel(auditor, all, [shared]), state(), NOW)
+  const tag = lastEvent(shared).tags[0]![1]!
+  for (let index = 0; index < 200; index += 1) shared.events.push(signPost(Wallet.createRandom().signingKey, tag, NOW + 60, ''))
+
+  for (const auditor of all) await readPosts(channel(auditor, all, [shared], onChain), NOW)
+  assert.deepEqual((await postState(channel(newcomer, all, [shared], onChain), state(), NOW + 1)).unreached, [])
+  // Only one that has sent no transaction yet stays unknown to the others.
+  assert.deepEqual((await postState(channel(a, all, [shared], onChain), state({ progressAt: 5 }), NOW + 1)).unreached, [newcomer.address])
+  const { store } = await readPosts(channel(b, all, [shared], onChain), NOW + 1)
+  assert.equal(store.posts[a.address]?.state.progressAt, 5)
+  // Without the chain an auditor still reads itself back.
+  const alone = await readPosts(channel(newcomer, all, [shared], { publicKeyOf: async () => { throw new Error('RPC down') } }), NOW + 1)
+  assert.equal(alone.store.posts[newcomer.address]?.createdAt, NOW + 1)
 })
 
 test('once every auditor is known, only their posts are asked for', async (t) => {
@@ -174,6 +195,21 @@ test('lying, broken, refusing and dead relays do no harm', async (t) => {
   const flooded = await readPosts(channel(b, [a, b], [lying]), NOW + 2)
   assert.match(flooded.relays[0]?.error ?? '', /more than \d+ events/)
   assert.equal(flooded.store.posts[a.address]?.id, real.id)
+})
+
+test('a relay that never answers the close is cut off', async (t) => {
+  const [a] = await auditors(t, 1) as [Auditor]
+  const silent = await relay(t, 'silent')
+  const { relays } = await readPosts(channel(a, [a], [silent], { relayTimeoutMs: 500 }), NOW)
+  assert.equal(relays[0]?.error, 'no answer within 500 ms')
+  for (let waited = 0; silent.connections() > 0 && waited < 2_000; waited += 20) await delay(20)
+  assert.equal(silent.connections(), 0)
+})
+
+test('only this user can read the stored posts', { skip: process.platform === 'win32' }, async (t) => {
+  const [a] = await auditors(t, 1) as [Auditor]
+  await readPosts(channel(a, [a], []), NOW)
+  assert.equal((await stat(channelStorePath(a.dataDir, 31_337, REGISTRY))).mode & 0o777, 0o600)
 })
 
 test('a newest post that does not open leaves the one before it standing', async (t) => {

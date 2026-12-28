@@ -18,11 +18,12 @@ export async function readJsonIfExists<T>(path: string): Promise<T | null> {
   }
 }
 
-export async function writeTextAtomic(path: string, text: string): Promise<void> {
+/** `mode`: permissions of the file, for one that other local users must not read. */
+export async function writeTextAtomic(path: string, text: string, mode?: number): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
   const temporary = `${path}.tmp-${process.pid}-${randomUUID()}`
   try {
-    await writeExclusive(temporary, text)
+    await writeExclusive(temporary, text, mode)
     await rename(temporary, path)
   } catch (error) {
     await rm(temporary, { force: true })
@@ -94,8 +95,8 @@ export async function acquirePidFileLock(path: string, options: { heldMessage?: 
   }
 }
 
-async function writeExclusive(path: string, text: string): Promise<void> {
-  const handle = await open(path, 'wx')
+async function writeExclusive(path: string, text: string, mode?: number): Promise<void> {
+  const handle = await open(path, 'wx', mode)
   try {
     await handle.writeFile(text)
     await handle.sync()

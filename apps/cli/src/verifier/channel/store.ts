@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { z } from 'zod'
-import { readJsonIfExists, writeJsonAtomic } from '../atomic-files.js'
+import { readJsonIfExists, writeTextAtomic } from '../atomic-files.js'
 import { AuditorStateSchema } from './messages.js'
 import { isNewer } from './nostr.js'
 
@@ -17,7 +17,7 @@ const ChannelStoreSchema = z.object({
   epoch: z.number(),
   /** Auditor to the newest post read from it this epoch, this auditor's own among them. */
   posts: z.record(z.string(), StoredPostSchema),
-  /** Auditor to its public key, learned from its posts. A post can only be encrypted for auditors in here. */
+  /** Auditor to its public key, learned from its posts or the chain. A post can only be encrypted for auditors in here. */
   publicKeys: z.record(z.string(), z.string()),
 })
 
@@ -36,8 +36,9 @@ export async function loadChannelStore(path: string, epoch: number): Promise<Cha
   return { version: 1, epoch, posts: data?.epoch === epoch ? data.posts : {}, publicKeys: data?.publicKeys ?? {} }
 }
 
+/** For this user only: it holds the auditors' unpublished findings and the keys of their evidence files. */
 export async function saveChannelStore(path: string, store: ChannelStore): Promise<void> {
-  await writeJsonAtomic(path, store)
+  await writeTextAtomic(path, JSON.stringify(store, null, 2), 0o600)
 }
 
 /** Takes a post over unless the one stored for this auditor is as new or newer. */

@@ -10,7 +10,9 @@ import { channelStorePath, keepNewest, loadChannelStore, saveChannelStore, type 
  * public Nostr relays, and reads theirs. Auditors trust each other; relays and everyone else learn only that an auditor
  * posted. A relay can hold a post back or serve an old one, never change or invent one.
  *
- * Read before posting: a post is encrypted for the auditors whose public key is known, and those are learned by reading.
+ * Read before posting: a post is encrypted for the auditors whose public key is known, and those are learned by reading,
+ * from the chain or from the relays. Anyone can fill the relays with posts under the same tag, so an auditor that has
+ * sent no transaction yet may stay unknown there.
  */
 export interface AuditorChannel {
   /** The key the auditor's reports are signed with. */
@@ -22,6 +24,8 @@ export interface AuditorChannel {
   /** The current auditors. Only they can read a post, and only their posts are read. */
   auditors: readonly string[]
   relays: readonly string[]
+  /** An auditor's public key from the chain (`publicKeyFromTransactions`), or null when it shows none. */
+  publicKeyOf: (auditor: string) => Promise<string | null>
   dataDir: string
   relayTimeoutMs?: number
 }
@@ -34,7 +38,7 @@ export interface PostResult {
   relays: RelayResult[]
   /** Entries left out because the state was too large. */
   dropped: number
-  /** Current auditors who cannot read this post, since none of their posts has been seen yet. */
+  /** Current auditors who cannot read this post, since neither the chain nor a post has shown their key yet. */
   unreached: string[]
 }
 
@@ -62,6 +66,13 @@ export async function readPosts(channel: AuditorChannel, now: number): Promise<{
   const store = await loadChannelStore(path, channel.epoch)
   const auditors = new Set(channel.auditors.map((auditor) => getAddress(auditor)))
   store.posts = Object.fromEntries(Object.entries(store.posts).filter(([auditor]) => auditors.has(auditor)))
+
+  const self = computeAddress(channel.key.publicKey)
+  if (auditors.has(self)) store.publicKeys[self] = channel.key.compressedPublicKey
+  await Promise.all([...auditors].filter((auditor) => !store.publicKeys[auditor]).map(async (auditor) => {
+    const publicKey = await channel.publicKeyOf(auditor).catch(() => null)
+    if (publicKey) store.publicKeys[auditor] = publicKey
+  }))
 
   const known = [...auditors].flatMap((auditor) => store.publicKeys[auditor] ?? [])
   const read = await readFromRelays(channel.relays, {
