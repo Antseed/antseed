@@ -13,7 +13,7 @@ import {
 } from "./p2p/mux-binding.js";
 import { FrameDecoder, encodeFrame } from "./p2p/message-protocol.js";
 import { KeepaliveManager, buildPongPayload } from "./p2p/keepalive.js";
-import { MessageType } from "./types/protocol.js";
+import { CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1, MessageType } from "./types/protocol.js";
 import { ProxyMux } from "./proxy/proxy-mux.js";
 import { PaymentMux } from "./p2p/payment-mux.js";
 import { VerificationMux } from "./verification/verification-mux.js";
@@ -179,6 +179,9 @@ export class BuyerIdentityContext {
     const connectionManager = await ConnectionManager.init(undefined, {
       requireSecureTransport: options.requireSecureTransport,
       allowPrivateAddresses: options.allowPrivateAddresses,
+      ...(options.paymentConfig?.workersContractAddress
+        ? { capabilities: [CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1] }
+        : {}),
     });
     connectionManager.setLocalIdentity(options.identity);
     connectionManager.on("error", (err: Error) => {

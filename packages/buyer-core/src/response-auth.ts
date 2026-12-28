@@ -19,6 +19,8 @@ export interface ResponseAuthInput {
   /** `hashRequest` of the request, when the caller hashed it already. `request.body` is then not read. */
   requestHash?: string;
   response: SerializedHttpResponse;
+  /** `hashResponse` of the response, when the caller hashed it already. */
+  responseHash?: string;
   buyerPeerId: string;
   sellerPeerId: string;
   advertisedService: string;
@@ -53,7 +55,7 @@ export function createResponseAuthPayload(input: ResponseAuthInput, signer: Wall
     provider: input.provider,
     statusCode: input.response.statusCode,
     requestHash: input.requestHash ?? hashRequest(input.request),
-    responseHash: hashResponse(input.response),
+    responseHash: input.responseHash ?? hashResponse(input.response),
     responseStartedAt: input.responseStartedAt,
     responseCompletedAt: input.responseCompletedAt,
   };

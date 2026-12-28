@@ -1,4 +1,4 @@
-import { AbiCoder, type AbstractSigner, keccak256, verifyTypedData } from 'ethers';
+import { AbiCoder, type AbstractSigner, isAddress, keccak256, verifyTypedData, ZeroAddress } from 'ethers';
 import type { Identity } from '../p2p/identity.js';
 import type { PaymentMux } from '../p2p/payment-mux.js';
 import type {
@@ -15,6 +15,7 @@ import {
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
   makeChannelsDomain,
+  makeWorkersDomain,
   encodeMetadata,
   ZERO_METADATA,
   zeroMetadataForHash,
@@ -27,12 +28,21 @@ import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type EndedCha
 import { EndedChannelDispatcher } from './ended-channel-dispatcher.js';
 import { classifyOnChainChannel, matchesChannelParties, type OnChainChannelState } from './channel-session-state.js';
 import { decodeWorkerTail, workerTailProblem } from '@antseed/protocol/worker-attribution';
+import type { InferenceReceiptPayload } from '@antseed/protocol/inference-receipt';
+import { SellerReceiptLedger, type AcceptedAuth, type ReceiptProof, type ReceiptRequest } from './seller-receipt-ledger.js';
+import { ChainClock } from './chain-clock.js';
 import { isContractSignature, type WorkerPayment } from '../colony-pool/worker-payment.js';
 
 export interface SellerPaymentConfig {
   rpcUrl: string;
   fallbackRpcUrls?: string[];
   channelsContractAddress: string;
+  /**
+   * The AntseedWorkers contract. When set, the seller signs an inference
+   * receipt for each paid response to a buyer that takes them (see
+   * seller-receipt-ledger.ts). Unset: no receipts.
+   */
+  workersContractAddress?: string;
   chainId: number;
   dataDir: string;
   /** Minimum USDC per request (base units). Default: "10000" ($0.01). */
@@ -415,6 +425,14 @@ export class SellerPaymentManager {
 
   /** channelId -> latest buyer-signed auth (both sigs + cumulative values + metadata) for settle/close */
   private readonly _latestAuth = new Map<string, LatestAuth>();
+  /** Inference receipts, when the AntseedWorkers contract is configured. */
+  private readonly _receiptLedger: SellerReceiptLedger | null;
+  private readonly _chainClock: ChainClock | null;
+  /** This node's wallet is the channels' on-chain seller (no seller contract in front). Known once addresses resolve. */
+  private _walletIsSeller = false;
+  private readonly _walletAddress: string;
+  /** Active channels whose persisted on-chain sellerEvmAddr equals this wallet (available synchronously on restart). */
+  private readonly _directSellerChannels = new Set<string>();
   /**
    * channelId -> colony-pool workers whose answers on the channel reached the
    * buyer (recordWorkerAnswer): the only workers, besides those its latest
@@ -547,6 +565,16 @@ export class SellerPaymentManager {
     this._config = config;
     this._paymentMuxFor = paymentMuxFor;
     this._signer = identity.wallet;
+    this._walletAddress = identity.wallet.address.toLowerCase();
+    if (
+      config.workersContractAddress !== undefined
+      && (!isAddress(config.workersContractAddress) || config.workersContractAddress.toLowerCase() === ZeroAddress)
+    ) {
+      throw new Error(`Invalid workers contract address: ${config.workersContractAddress}`);
+    }
+    this._receiptLedger = config.workersContractAddress
+      ? new SellerReceiptLedger(identity.wallet, makeWorkersDomain(config.chainId, config.workersContractAddress), channelStore)
+      : null;
     const channelsClient = new ChannelsClient({
       rpcUrl: config.rpcUrl,
       ...(config.fallbackRpcUrls ? { fallbackRpcUrls: config.fallbackRpcUrls } : {}),
@@ -554,6 +582,9 @@ export class SellerPaymentManager {
       evmChainId: config.chainId,
     });
     this._channelsClient = channelsClient;
+    this._chainClock = this._receiptLedger
+      ? new ChainClock(() => this._channelsClient.getLatestBlockTimestamp())
+      : null;
     // Kick off address resolution in the background; every async call site
     // awaits `_resolvedAddresses` before using the EIP-712 domain or the
     // on-chain seller address.
@@ -564,6 +595,7 @@ export class SellerPaymentManager {
       const seller = channels.toLowerCase() !== configured.toLowerCase()
         ? configured      // facade mode: seller on-chain = proxy = configured addr
         : identityAddress; // no facade: seller = peer wallet
+      this._walletIsSeller = seller === identityAddress;
       return { channels, seller };
     })();
     this._channelStore = channelStore;
@@ -584,6 +616,9 @@ export class SellerPaymentManager {
       this._meteredTokens.set(channel.sessionId, { input: 0n, output: 0n, sinceRestart: true });
       this._activeBuyers.add(channel.peerId);
       this._hydratedChannelIds.add(channel.sessionId);
+      if (channel.sellerEvmAddr.toLowerCase() === identityAddress.toLowerCase()) {
+        this._directSellerChannels.add(channel.sessionId);
+      }
       this._loadChannelWorkers(channel.sessionId);
       this._acceptedCumulative.set(channel.sessionId, BigInt(channel.authMax));
       this._spent.set(channel.sessionId, BigInt(channel.tokensDelivered));
@@ -1136,6 +1171,9 @@ export class SellerPaymentManager {
         }
 
         const reserveSalt = payload.reserveSalt ?? channelId;
+        if (this._chainClock) {
+          void this._chainClock.refresh(this._chainClock.lastChainSecs === null);
+        }
         await this._reserveWithBackpressureRetry(buyerPeerId, channelId, () => this._channelsClient.reserve(
           this._signer,
           buyerEvmAddr,
@@ -1144,6 +1182,7 @@ export class SellerPaymentManager {
           BigInt(reserveDeadline),
           payload.spendingAuthSig,
         ));
+        void this._chainClock?.refresh(false);
 
         // Store new session (sessionId field stores channelId for backward compat)
         const now = Date.now();
@@ -1381,6 +1420,7 @@ export class SellerPaymentManager {
     session.latestMetadata = auth.metadata;
     session.updatedAt = Date.now();
     this._channelStore.upsertChannel(session);
+    this._observeReceipts(channelId, auth.metadata, BigInt(storedAmount), auth.spendingAuthSig);
     // A replay of the auth held before the restart may lack the usage served
     // but not yet signed then: only an auth for more sets the baseline.
     const restored = this._meteredTokens.get(channelId);
@@ -2853,6 +2893,10 @@ export class SellerPaymentManager {
       debugWarn(`[SellerPayment] Invalid recovered SpendingAuth during channel recovery: recovered=${metadataRecovered} expected=${buyerEvmAddr}`);
       return false;
     }
+    if (!isContractSignature(payload.spendingAuthSig)) {
+      debugWarn(`[SellerPayment] Rejecting recovered SpendingAuth whose signature the Channels contract would refuse channel=${channelId.slice(0, 18)}...`);
+      return false;
+    }
 
     if (cumulativeAmount < onChain.settled) {
       debugWarn(
@@ -2907,6 +2951,7 @@ export class SellerPaymentManager {
         metadata: payload.metadata,
       },
     );
+    this._observeReceipts(channelId, payload.metadata, cumulativeAmount, payload.spendingAuthSig);
 
     paymentMux.sendAuthAck({ channelId });
     debugLog(`[SellerPayment] Recovered active on-chain channel ${channelId.slice(0, 18)}... for buyer ${buyerPeerId.slice(0, 12)}...`);
@@ -2923,6 +2968,9 @@ export class SellerPaymentManager {
   ): void {
     this._channelStore.upsertChannel(session);
     this._hydratedChannelIds.delete(session.sessionId);
+    if (session.sellerEvmAddr.toLowerCase() === this._walletAddress) {
+      this._directSellerChannels.add(session.sessionId);
+    }
     this._acceptedCumulative.set(session.sessionId, cumulativeAmount);
     this._reserveMax.set(session.sessionId, reserveMaxAmount);
     this._spent.set(session.sessionId, spent);
@@ -3158,9 +3206,31 @@ export class SellerPaymentManager {
     this._lastSettledCumulative.delete(channelId);
     this._idleSettleAttemptAt.delete(channelId);
     this._hydratedChannelIds.delete(channelId);
+    this._directSellerChannels.delete(channelId);
     this._unacceptedOneOffs.delete(channelId);
     this._heldOneOffTopUps.delete(channelId);
+    if (this._receiptLedger) {
+      try {
+        this._receiptLedger.forget(channelId);
+      } catch (err) {
+        debugWarn(`[SellerPayment] Failed to forget inference receipts for ${channelId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
+      }
+    }
     this._releaseAcceptedWaiters(channelId);
+  }
+
+  private _isWalletSellerFor(sessionId: string | undefined): boolean {
+    return this._walletIsSeller || (sessionId !== undefined && this._directSellerChannels.has(sessionId));
+  }
+
+  private _observeReceipts(channelId: string, metadata: string, cumulativeAmount: bigint, signature: string | undefined): void {
+    if (!this._receiptLedger || !this._isWalletSellerFor(channelId) || !signature) return;
+    void this._chainClock?.refresh(false);
+    try {
+      this._receiptLedger.observe(channelId, { metadata, cumulativeAmount, signature });
+    } catch (err) {
+      debugWarn(`[SellerPayment] Inference receipts of ${channelId.slice(0, 18)}... not updated: ${err instanceof Error ? err.message : err}`);
+    }
   }
 
   // ── In-flight request tracking ────────────────────────────────
@@ -3672,6 +3742,89 @@ export class SellerPaymentManager {
   /** Get the active session for a buyer peer, or null. */
   getChannelByPeer(buyerPeerId: string): StoredChannel | null {
     return this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER);
+  }
+
+  /**
+   * Whether this seller signs inference receipts: it has an AntseedWorkers
+   * address, and its wallet is the channels' on-chain seller. A buyer takes a
+   * receipt from that address alone, so a node behind a seller contract signs
+   * none.
+   */
+  get issuesInferenceReceipts(): boolean {
+    return this._receiptLedger !== null && (this._walletIsSeller || this._directSellerChannels.size > 0);
+  }
+
+  issuesInferenceReceiptsFor(sessionId: string | undefined): boolean {
+    return this._receiptLedger !== null && this._isWalletSellerFor(sessionId);
+  }
+
+  /**
+   * Synchronous Unix-second timestamp for inference receipt `servedAt`.
+   * Uses the latest observed chain block timestamp when fresh so receipts stay
+   * at or behind `block.timestamp` and `settledAt`, failing open to local wall
+   * time when offline.
+   */
+  getReceiptTimestampSecs(): number {
+    return this._chainClock ? this._chainClock.nowSecs() : Math.floor(Date.now() / 1000);
+  }
+
+  /** Refresh the observed chain block timestamp used for receipt dating. Never throws. */
+  async refreshReceiptClock(force = false): Promise<number | null> {
+    return this._chainClock ? this._chainClock.refresh(force) : null;
+  }
+
+  /** Record a known chain block timestamp (Unix seconds) for receipt dating. */
+  observeChainTimestamp(timestampSecs: number): void {
+    this._chainClock?.observe(timestampSecs);
+  }
+
+  /**
+   * Sign the inference receipt of a request just charged on a channel, built on
+   * the channel's latest receipt. null when the channel gets none.
+   * Synchronous: send the result with the request's NeedAuth without yielding.
+   */
+  issueInferenceReceipt(sessionId: string, request: ReceiptRequest): InferenceReceiptPayload | null {
+    if (!this._receiptLedger || !this._isWalletSellerFor(sessionId) || !this._spent.has(sessionId)) return null;
+    try {
+      return this._receiptLedger.issue(sessionId, this._acceptedAuth(sessionId), request);
+    } catch (err) {
+      // A receipt never stands in the way of the payment it describes.
+      debugWarn(`[SellerPayment] No inference receipt for ${sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
+      return null;
+    }
+  }
+
+  /**
+   * What AntseedWorkers.inferenceSigned takes to show that receipt number
+   * `index` of a channel was served and signed for: the receipt, its proof and
+   * the worker's signature, with the buyer's SpendingAuth that signed it in.
+   * null when the buyer has not signed that receipt in.
+   */
+  getInferenceProof(sessionId: string, index: number): ReceiptProof | null {
+    try {
+      return this._receiptLedger?.proof(sessionId, this._acceptedAuth(sessionId), index) ?? null;
+    } catch (err) {
+      debugWarn(`[SellerPayment] No inference proof for ${sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
+      return null;
+    }
+  }
+
+  /** How many of a channel's inference receipts the buyer has signed in. */
+  getInferenceReceiptCount(sessionId: string): number {
+    try {
+      return this._receiptLedger?.acknowledgedCount(sessionId, this._acceptedAuth(sessionId)) ?? 0;
+    } catch (err) {
+      debugWarn(`[SellerPayment] Inference receipts of ${sessionId.slice(0, 18)}... not read: ${err instanceof Error ? err.message : err}`);
+      return 0;
+    }
+  }
+
+  private _acceptedAuth(sessionId: string): AcceptedAuth {
+    const auth = this._latestAuth.get(sessionId);
+    // A reserve alone carries no SpendingAuth signature: nothing is signed in yet.
+    return auth?.spendingAuthSig
+      ? { metadata: auth.metadata, cumulativeAmount: auth.cumulativeAmount, signature: auth.spendingAuthSig }
+      : null;
   }
 
   /** Get total USDC spent for a session (sum of recordSpend calls). */

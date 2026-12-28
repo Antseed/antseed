@@ -306,6 +306,7 @@ export {
 } from './payments/evm/usdc-authorization-client.js';
 export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult, type SweepRelayFailure } from './payments/deposit-relayer.js';
 export { ChannelsClient, type ChannelsClientConfig, type ChannelInfo, type AgentStats } from './payments/evm/channels-client.js';
+export { ChainClock, type ChainClockOptions } from './payments/chain-clock.js';
 export {
   FreeUsageClient,
   type FreeUsageClientConfig,
@@ -366,16 +367,20 @@ export {
   makeChannelsDomain,
   makeDepositsDomain,
   makeFreeUsageDomain,
+  makeWorkersDomain,
   makeUsdcDomain,
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
   FREE_USAGE_OPEN_TYPES,
   FREE_USAGE_AUTH_TYPES,
   SET_OPERATOR_TYPES,
+  INFERENCE_RECEIPT_TYPES,
   RECEIVE_WITH_AUTHORIZATION_TYPES,
   computeMetadataHash,
   encodeMetadata,
   decodeSpendingAuthMetadata,
+  readReceiptRoot,
+  METADATA_VERSION_RECEIPTS,
   computeFreeUsageMetadataHash,
   encodeFreeUsageMetadata,
   getServiceMetadataId,
@@ -452,6 +457,15 @@ export { FreeTierStakeResolver, MAX_FREE_TIER_COUNTED_POSITIONS } from './paymen
 export type { FreeTierStakePosition, FreeTierStakeReader, FreeTierStakeResolverOptions, FreeTierStakeStanding } from './payments/free-tier-stake-resolver.js';
 export { SellerPaymentManager } from './payments/seller-payment-manager.js';
 export type { SellerPaymentConfig, ReserveFailure } from './payments/seller-payment-manager.js';
+export { MAX_PENDING_RECEIPTS, SellerReceiptLedger } from './payments/seller-receipt-ledger.js';
+export type {
+  AcceptedAuth,
+  InferenceReceiptStore,
+  ReceiptAnchor,
+  ReceiptProof,
+  ReceiptRequest,
+  StoredInferenceReceipt,
+} from './payments/seller-receipt-ledger.js';
 export { ChannelStore } from './payments/channel-store.js';
 export type { StoredChannel, StoredReceipt } from './payments/channel-store.js';
 export { getChainConfig, resolveChainConfig, DEFAULT_CHAIN_ID, CHAIN_CONFIGS } from './payments/chain-config.js';

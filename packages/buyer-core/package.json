@@ -75,6 +75,10 @@
       "import": "./dist/deposits-client.js",
       "types": "./dist/deposits-client.d.ts"
     },
+    "./inference-receipt-check": {
+      "import": "./dist/inference-receipt-check.js",
+      "types": "./dist/inference-receipt-check.d.ts"
+    },
     "./interfaces": {
       "import": "./dist/interfaces.js",
       "types": "./dist/interfaces.d.ts"

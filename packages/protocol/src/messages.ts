@@ -50,11 +50,19 @@ export enum MessageType {
 }
 
 import type { UnitBillingUsageReportV1 } from "./billing.js";
+import type { InferenceReceiptPayload } from "./inference-receipt.js";
 
 export const CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 = 'verification.response-auth.v1' as const;
 export const CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1 = 'payments.relays-sweeps.v1' as const;
 /** Relayer also submits third parties' signed USDC transfers to a buyer (see {@link TransferRequestPayload}). */
 export const CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1 = 'payments.relays-transfers.v1' as const;
+/**
+ * Inference receipts (see inference-receipt.ts). Declared by a buyer that
+ * checks the receipt a NeedAuth carries and signs the channel's receipt root.
+ * A seller that signs receipts sends one with each paid response to such a
+ * buyer, and none to any other.
+ */
+export const CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1 = 'payments.inference-receipts.v1' as const;
 /** Seller honours buyer-initiated cooperative channel close (0x59 / 0x5A). */
 export const CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1 = 'payments.cooperative-close.v1' as const;
 /**
@@ -339,6 +347,12 @@ export interface NeedAuthPayload {
   service?: string;
   /** Compact v1 unit billing evidence for cost validation. */
   billingUsage?: UnitBillingUsageReportV1;
+  /**
+   * The signed receipt of the request reported above, with the proof that it
+   * extends the receipt tree the buyer last signed. Sent to buyers with
+   * {@link CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1}; others ignore it.
+   */
+  receipt?: InferenceReceiptPayload;
 }
 
 // ─── Cooperative Channel Close Messages ─────────────────────────

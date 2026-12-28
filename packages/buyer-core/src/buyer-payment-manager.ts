@@ -1,4 +1,4 @@
-import { hexlify, randomBytes, verifyTypedData } from 'ethers';
+import { hexlify, isAddress, randomBytes, verifyTypedData, ZeroAddress } from 'ethers';
 import { type AbstractSigner } from 'ethers';
 import type { BuyerIdentity } from './interfaces.js';
 import type { PaymentMux } from './payment-mux.js';
@@ -22,8 +22,11 @@ import {
   ZERO_METADATA_HASH,
   computeChannelId,
   boundServiceMetadata,
+  readReceiptRoot,
 } from '@antseed/protocol/signatures';
 import type { SpendingAuthMessage, SpendingAuthMetadata } from '@antseed/protocol/signatures';
+import { makeWorkersDomain } from '@antseed/protocol/inference-receipt';
+import { checkInferenceReceipt } from './inference-receipt-check.js';
 import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from '@antseed/protocol/worker-attribution';
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
@@ -123,6 +126,13 @@ export interface BuyerPaymentConfig {
   costToleranceMultiplier?: number;
   /** Disable per-service attribution in metadata v2. Default: false. */
   disableMetadataV2Services?: boolean;
+  /**
+   * The AntseedWorkers contract. When set, the buyer checks each inference
+   * receipt a seller sends with a NeedAuth and signs the channel's receipt
+   * root in its SpendingAuth metadata (see inference-receipt-check.ts).
+   * Unset: receipts are ignored and nothing the buyer signs changes.
+   */
+  workersContractAddress?: string;
   dataDir: string;
 }
 
@@ -234,6 +244,8 @@ export interface DeliveredResponse {
    */
   sentPricing?: ServicePricing | null;
   usage?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint; unitUsage?: UnitBillingUsage };
+  /** The buyer's own hashes of the request it sent and the response it received, for the response's inference receipt. */
+  wireHashes?: { requestHash: string; responseHash: string };
 }
 
 /** Result of signPerRequestAuth — includes the payload and whether a reserve top-up is needed. */
@@ -494,6 +506,8 @@ export class BuyerPaymentManager {
 
   /** Cached EIP-712 domain — static for the lifetime of this manager. */
   private readonly _channelsDomain: ReturnType<typeof makeChannelsDomain>;
+  /** The AntseedWorkers domain inference receipts are signed in; null when the buyer takes none. */
+  private readonly _workersDomain: ReturnType<typeof makeWorkersDomain> | null;
 
   constructor(identity: BuyerIdentity, config: BuyerPaymentConfig, channelStore: BuyerChannelStore, sellerAddressResolver?: SellerAddressResolver) {
     this._identity = identity;
@@ -509,6 +523,15 @@ export class BuyerPaymentManager {
     });
     this._channelStore = channelStore;
     this._channelsDomain = makeChannelsDomain(config.chainId, config.channelsContractAddress);
+    if (
+      config.workersContractAddress !== undefined
+      && (!isAddress(config.workersContractAddress) || config.workersContractAddress.toLowerCase() === ZeroAddress)
+    ) {
+      throw new Error(`Invalid workers contract address: ${config.workersContractAddress}`);
+    }
+    this._workersDomain = config.workersContractAddress
+      ? makeWorkersDomain(config.chainId, config.workersContractAddress)
+      : null;
 
     // Hydrate cumulative maps from persisted active sessions
     this._hydrateFromStore();
@@ -577,7 +600,9 @@ export class BuyerPaymentManager {
     const stored = this._channelStore.getChannelMetadata(channel);
     // Worker attribution lives only in the signed metadata bytes, not in store columns.
     const workers = channel.latestMetadata ? decodeWorkerTail(channel.latestMetadata) : null;
-    const metadata = this._sanitizeMetadata(workers ? { ...stored, workers } : stored);
+    // Nor does the receipt root: the buyer keeps no receipts, only the root it last signed.
+    const receiptRoot = channel.latestMetadata ? readReceiptRoot(channel.latestMetadata) : undefined;
+    const metadata = this._sanitizeMetadata({ ...stored, ...(workers ? { workers } : {}), ...(receiptRoot ? { receiptRoot } : {}) });
     this._metadata.set(peerId, metadata);
     if (persistServiceMetadata && !this._disableMetadataV2Services) {
       this._persistServiceMetadata(channel.sessionId, metadata);
@@ -711,6 +736,7 @@ export class BuyerPaymentManager {
       cumulativeInputCharacters: current.cumulativeInputCharacters ?? 0n,
       services: [],
       ...(current.workers ? { workers: current.workers } : {}),
+      ...(current.receiptRoot ? { receiptRoot: current.receiptRoot } : {}),
     };
   }
 
@@ -2040,6 +2066,66 @@ export class BuyerPaymentManager {
     else this._inFlightPaidRequests.delete(sellerPeerId);
   }
 
+  /** Whether this buyer checks inference receipts and signs their root. */
+  get checksInferenceReceipts(): boolean {
+    return this._workersDomain !== null;
+  }
+
+  /**
+   * The buyer's own hashes of a delivered response's wire request and
+   * response, kept with its record (recordDeliveredResponse comes first). The
+   * seller's receipt for the response is signed in only when it names both.
+   */
+  recordResponseHashes(sellerPeerId: string, requestId: string, requestHash: string, responseHash: string): void {
+    const record = this._requestLedgers.get(sellerPeerId)?.get(requestId);
+    if (record && !record.costCounted) record.wireHashes = { requestHash, responseHash };
+  }
+
+  /**
+   * The receipt root to sign with a NeedAuth's receipt added, or undefined when
+   * the frame has none the buyer can vouch for. A receipt never decides a
+   * payment: one that fails a check is left out and the request is paid as
+   * it would be without it.
+   */
+  private _receiptRootWith(
+    sellerPeerId: string,
+    session: StoredChannel,
+    payload: NeedAuthPayload,
+    record: DeliveredResponse | undefined,
+    acceptedCost: bigint,
+    signedCumulative: bigint,
+    currentRoot: string | undefined,
+  ): string | undefined {
+    if (!this._workersDomain || !payload.receipt) return undefined;
+    const leftOut = (problem: string): undefined => {
+      debugWarn(`[BuyerPayment] Inference receipt for request ${payload.requestId ?? '(none)'} from ${sellerPeerId.slice(0, 12)}... left out: ${problem}`);
+      return undefined;
+    };
+    if (!record?.wireHashes) return leftOut('the buyer holds no hashes of the response');
+    if (acceptedCost <= 0n || !hasPositiveCost(payload.lastRequestCost) || BigInt(payload.lastRequestCost!) !== acceptedCost) {
+      return leftOut('its cost was not accepted in full');
+    }
+    try {
+      const checked = checkInferenceReceipt(payload.receipt, {
+        domain: this._workersDomain,
+        channelId: session.sessionId,
+        sellerAddress: session.sellerEvmAddr,
+        requestHash: record.wireHashes.requestHash,
+        responseHash: record.wireHashes.responseHash,
+        cost: acceptedCost,
+        signedCumulative,
+        currentRoot,
+        nowSecs: Math.floor(Date.now() / 1000),
+      });
+      if ('problem' in checked) return leftOut(checked.problem);
+      debugLog(`[BuyerPayment] Inference receipt #${checked.index} for request ${payload.requestId} signed in`);
+      return checked.root;
+    } catch (err) {
+      // Nothing a seller sends should get here; if it does, the payment still goes ahead.
+      return leftOut(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   /**
    * The buyer received `sellerPeerId`'s response to paid request `requestId`
    * and priced it itself, or cut the attempt off (`cutOff`). The seller may
@@ -2943,7 +3029,12 @@ export class BuyerPaymentManager {
     );
     // A verified worker answer counted here is credited to its worker.
     const countedCosts = record ? [[payload.requestId!, verifiedCostDelta] as const] : [];
-    const credit = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, effectiveAmount);
+    const credited = this._creditWorkers(sellerPeerId, usageMeta, signedDelta, countedCosts, effectiveAmount);
+    // The response's inference receipt, when the seller sent one the buyer can vouch for, goes into the signed root.
+    const receiptRoot = this._receiptRootWith(
+      sellerPeerId, session, payload, record, verifiedCostDelta, effectiveAmount, credited.metadata.receiptRoot,
+    );
+    const credit = receiptRoot ? { ...credited, metadata: { ...credited.metadata, receiptRoot } } : credited;
     const newMeta = credit.metadata;
     // Persistence and transport failures must propagate to the connection
     // owner. In particular, swallowing an IndexedDB failure leaves the browser

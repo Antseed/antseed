@@ -18,6 +18,7 @@ export * from './peer-pricing.js';
 export * from './connection-state.js';
 export * from './worker-attribution.js';
 export * from './colony-pool.js';
+export * from './inference-receipt.js';
 export * from './reasoning.js';
 export { canonicalModelKey, findModelById, sameCanonicalModel } from './model-identity.js';
 // Both signatures (SpendingAuth metadata, 2n) and peer-metadata (discovery

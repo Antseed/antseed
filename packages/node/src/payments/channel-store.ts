@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { runMigrations } from '../storage/migrate.js';
 import { channelMigrations } from '../storage/migrations/channels/index.js';
 import type { SpendingAuthMetadata, SpendingAuthServiceMetadata } from './evm/signatures.js';
+import type { ReceiptAnchor, StoredInferenceReceipt } from './seller-receipt-ledger.js';
 
 // Channel constants/types + BuyerChannelStore interface moved to @antseed/buyer-core.
 export {
@@ -123,6 +124,11 @@ export class ChannelStore {
     countEndedNotices: Database.Statement;
     addChannelWorker: Database.Statement;
     getChannelWorkers: Database.Statement;
+    addInferenceReceipt: Database.Statement;
+    getInferenceReceipts: Database.Statement;
+    dropInferenceReceipts: Database.Statement;
+    getInferenceReceiptAnchor: Database.Statement;
+    setInferenceReceiptAnchor: Database.Statement;
     insertReceipt: Database.Statement;
     getReceipts: Database.Statement;
     updateReceiptAck: Database.Statement;
@@ -292,6 +298,36 @@ export class ChannelStore {
       getChannelWorkers: this._db.prepare(
         'SELECT worker FROM payment_channel_workers WHERE session_id = ? ORDER BY worker',
       ),
+      addInferenceReceipt: this._db.prepare(`
+        INSERT INTO inference_receipts (
+          session_id, idx, request_id, worker, request_hash, response_hash,
+          cost, cumulative_amount, served_at, signature, created_at
+        ) VALUES (
+          @sessionId, @index, @requestId, @worker, @requestHash, @responseHash,
+          @cost, @cumulativeAmount, @servedAt, @signature, @createdAt
+        )
+      `),
+      getInferenceReceipts: this._db.prepare(
+        'SELECT * FROM inference_receipts WHERE session_id = ? AND idx BETWEEN ? AND ? ORDER BY idx',
+      ),
+      dropInferenceReceipts: this._db.prepare(
+        `DELETE FROM inference_receipts WHERE session_id = @sessionId AND idx >= @fromIndex
+           AND idx > COALESCE((SELECT receipt_count FROM inference_receipt_anchors WHERE session_id = @sessionId), 0)`,
+      ),
+      getInferenceReceiptAnchor: this._db.prepare(
+        'SELECT * FROM inference_receipt_anchors WHERE session_id = ?',
+      ),
+      setInferenceReceiptAnchor: this._db.prepare(`
+        INSERT INTO inference_receipt_anchors (session_id, receipt_count, cumulative_amount, metadata, buyer_signature, frontier, updated_at)
+        VALUES (@sessionId, @receiptCount, @cumulativeAmount, @metadata, @buyerSignature, @frontier, @updatedAt)
+        ON CONFLICT(session_id) DO UPDATE SET
+          receipt_count = excluded.receipt_count,
+          cumulative_amount = excluded.cumulative_amount,
+          metadata = excluded.metadata,
+          buyer_signature = excluded.buyer_signature,
+          frontier = excluded.frontier,
+          updated_at = excluded.updated_at
+      `),
       insertReceipt: this._db.prepare(`
         INSERT INTO payment_receipts (
           session_id, running_total, request_count, response_hash,
@@ -697,6 +733,51 @@ export class ChannelStore {
   /** The workers recorded serving `sessionId`, lowercase. */
   getChannelWorkers(sessionId: string): string[] {
     return (this._stmts.getChannelWorkers.all(sessionId) as { worker: string }[]).map((row) => row.worker);
+  }
+
+  // ── Inference receipts (seller side, see seller-receipt-ledger.ts) ──
+
+  /** A channel's receipts numbered `fromIndex` to `toIndex`, both included, in number order. */
+  getInferenceReceipts(sessionId: string, fromIndex: number, toIndex: number): StoredInferenceReceipt[] {
+    return (this._stmts.getInferenceReceipts.all(sessionId, fromIndex, toIndex) as Array<Record<string, unknown>>).map((row) => ({
+      sessionId: row.session_id as string,
+      index: row.idx as number,
+      requestId: row.request_id as string,
+      worker: row.worker as string,
+      requestHash: row.request_hash as string,
+      responseHash: row.response_hash as string,
+      cost: row.cost as string,
+      cumulativeAmount: row.cumulative_amount as string,
+      servedAt: row.served_at as number,
+      signature: row.signature as string,
+    }));
+  }
+
+  addInferenceReceipt(receipt: StoredInferenceReceipt): void {
+    this._stmts.addInferenceReceipt.run({ ...receipt, createdAt: Date.now() });
+  }
+
+  /** The buyer's SpendingAuth that signed the channel's first receipts in, or null. */
+  getInferenceReceiptAnchor(sessionId: string): ReceiptAnchor | null {
+    const row = this._stmts.getInferenceReceiptAnchor.get(sessionId) as Record<string, unknown> | undefined;
+    return row ? {
+      sessionId: row.session_id as string,
+      receiptCount: row.receipt_count as number,
+      cumulativeAmount: row.cumulative_amount as string,
+      metadata: row.metadata as string,
+      buyerSignature: row.buyer_signature as string,
+      frontier: row.frontier as string,
+    } : null;
+  }
+
+  /** Keep `anchor` as the channel's anchor, in place of the one before. */
+  setInferenceReceiptAnchor(anchor: ReceiptAnchor): void {
+    this._stmts.setInferenceReceiptAnchor.run({ ...anchor, updatedAt: Date.now() });
+  }
+
+  /** Delete the channel's receipts numbered `fromIndex` and above, except any its anchor signs in. */
+  dropInferenceReceipts(sessionId: string, fromIndex: number): void {
+    this._stmts.dropInferenceReceipts.run({ sessionId, fromIndex });
   }
 
   // ── Receipt CRUD ──────────────────────────────────────────────

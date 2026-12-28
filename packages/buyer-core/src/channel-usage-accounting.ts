@@ -122,6 +122,7 @@ export function advanceUsageMetadata(
     cumulativeInputCharacters: (prev.cumulativeInputCharacters ?? 0n) + (delta.inputCharacters ?? 0n),
     services: prev.services ?? [],
     ...(prev.workers ? { workers: prev.workers } : {}),
+    ...(prev.receiptRoot ? { receiptRoot: prev.receiptRoot } : {}),
   };
   return withServiceMetadata(totals, service, delta);
 }

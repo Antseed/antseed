@@ -63,6 +63,7 @@ import { SweepMux } from "./p2p/sweep-mux.js";
 import { VerificationMux } from "./verification/verification-mux.js";
 import { DepositRelayer } from "./payments/deposit-relayer.js";
 import {
+  CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1,
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
   CONNECTION_CAPABILITY_RELAYS_TRANSFERS_V1,
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
@@ -288,6 +289,12 @@ export interface NodePaymentsConfig {
   depositsAddress?: string;
   /** Deployed AntseedChannels contract address */
   channelsAddress?: string;
+  /**
+   * AntseedWorkers contract address. When set, a seller signs an inference
+   * receipt for each paid response, and a buyer checks each one and signs the
+   * channel's receipt root with its payment. Unset: no receipts.
+   */
+  workersAddress?: string;
   /** Optional deployed AntseedFreeUsage contract address */
   freeUsageAddress?: string;
   /** USDC token contract address */
@@ -2148,6 +2155,7 @@ export class AntseedNode extends EventEmitter {
       maxReserveAmountUsdc: BigInt(payments.maxReserveAmountUsdc ?? "1000000"),  // $1.00 default per session (matches FIRST_SIGN_CAP)
       maxVideoRequestUsdc: BigInt(payments.maxVideoRequestUsdc ?? "5000000"),  // $5.00 default per video
       disableMetadataV2Services: payments.disableMetadataV2Services ?? false,
+      ...(payments.workersAddress ? { workersContractAddress: payments.workersAddress } : {}),
       dataDir: paymentsDir,
     };
   }
@@ -2742,6 +2750,10 @@ export class AntseedNode extends EventEmitter {
     this._connectionManager = await ConnectionManager.init(undefined, {
       requireSecureTransport: this._config.requireSecureTransport,
       allowPrivateAddresses: this._allowsPrivateAddresses(),
+      // A buyer that checks inference receipts says so: sellers send them only to buyers that do.
+      ...(this._buyerPaymentConfig(join(dataDir, "payments"))?.workersContractAddress
+        ? { capabilities: [CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1] }
+        : {}),
     });
     this._connectionManager.setLocalIdentity(identity);
     this._connectionManager.on("error", (err: Error) => {
@@ -3125,6 +3137,7 @@ export class AntseedNode extends EventEmitter {
         rpcUrl: payments.rpcUrl,
         ...(fallbackRpcUrls ? { fallbackRpcUrls } : {}),
         channelsContractAddress: payments.channelsAddress,
+        ...(payments.workersAddress ? { workersContractAddress: payments.workersAddress } : {}),
         chainId: payments.chainId ?? 8453,
         dataDir: paymentsDir,
         ...(payments.minBudgetPerRequest ? { minBudgetPerRequest: payments.minBudgetPerRequest } : {}),

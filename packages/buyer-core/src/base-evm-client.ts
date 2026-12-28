@@ -645,6 +645,12 @@ export abstract class BaseEvmClient {
     }
   }
 
+  async getLatestBlockTimestamp(): Promise<number> {
+    const block = await this._provider.getBlock('latest');
+    if (!block) throw new Error('Latest block unavailable');
+    return Number(block.timestamp);
+  }
+
   private _nonceKey(address: string): string {
     return `${this._nonceScope}:${address}`;
   }
