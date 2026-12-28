@@ -53,7 +53,7 @@ Paid requests are priced at the seller's announced price. `connect(peerId)`
 takes it from the relay's seller list (`sellers()`, or one read of the list
 when the client has none for that ID). A static seller has no announced price:
 pass its pricing to `connect(peerId, { providerPricing })`, or its paid answers
-are paid only within the overdraft window (`maxPerRequestUsdc`).
+are paid only within the overdraft window (`maxPerRequestUsdc`) of each channel.
 
 ## Durable channel state and multiple tabs
 

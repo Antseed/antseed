@@ -1325,9 +1325,7 @@ export class BuyerPaymentNegotiator {
       : 0n;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
-    // Without a price the answer is still recorded, at no cost the buyer can verify: the seller's
-    // charge for it is then signed within the overdraft window.
-    if (costUsdc <= 0n && !pricing && !unitBilling && sentPricing !== null) return;
+    if (costUsdc <= 0n && !pricing && !unitBilling) return;
 
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer is not a
