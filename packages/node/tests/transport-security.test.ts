@@ -515,6 +515,90 @@ describe('transport security', () => {
       expect(seller.getListeningPort()).not.toBeNull();
     });
 
+    it.each(['null', '42', '"intro"', '[]', 'true'])(
+      'closes an inbound socket whose first line is the JSON value %s',
+      async (line) => {
+        const seller = trackManager(new ConnectionManager());
+        seller.setLocalIdentity(sellerIdentity);
+        await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
+
+        const socket = net.connect({ host: '127.0.0.1', port: seller.getListeningPort()! });
+        sockets.push(socket);
+        await new Promise<void>((resolve) => socket.once('connect', resolve));
+        const closed = new Promise<void>((resolve) => socket.once('close', resolve));
+        socket.on('error', () => {});
+        socket.write(line + '\n');
+
+        await closed;
+        expect(seller.getListeningPort()).not.toBeNull();
+      },
+      2_000,
+    );
+
+    it('closes an inbound encrypted intro that offers an all-zero X25519 key', async () => {
+      const seller = trackManager(new ConnectionManager());
+      seller.setLocalIdentity(sellerIdentity);
+      await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
+
+      let accepted = false;
+      seller.once('connection', () => { accepted = true; });
+
+      const zeroPub = '00'.repeat(32);
+      const capabilities = [CONNECTION_CAPABILITY_TCP_ENC_V1];
+      const auth = buildConnectionAuthEnvelope('intro', buyerIdentity.peerId, buyerIdentity.wallet, Date.now(), {
+        capabilities,
+        encPub: zeroPub,
+      });
+      const enc = buildTcpEncOffer(buyerIdentity.wallet, buyerIdentity.peerId, auth.ts, auth.nonce, zeroPub);
+
+      const socket = net.connect({ host: '127.0.0.1', port: seller.getListeningPort()! });
+      sockets.push(socket);
+      await new Promise<void>((resolve) => socket.once('connect', resolve));
+      const closed = new Promise<void>((resolve) => socket.once('close', resolve));
+      socket.on('error', () => {});
+      socket.write(JSON.stringify({ type: 'intro', auth, capabilities, enc }) + '\n');
+
+      await closed;
+      expect(accepted).toBe(false);
+      expect(seller.getListeningPort()).not.toBeNull();
+    }, 2_000);
+
+    it('fails an outbound connection whose enc-ack carries an all-zero X25519 key', async () => {
+      let responderSocketClosed!: Promise<void>;
+      const responder = net.createServer((socket) => {
+        sockets.push(socket);
+        socket.on('error', () => {});
+        responderSocketClosed = new Promise<void>((resolve) => socket.once('close', resolve));
+        let buffered = '';
+        socket.on('data', (chunk) => {
+          buffered += chunk.toString('utf8');
+          const lineBreak = buffered.indexOf('\n');
+          if (lineBreak < 0) return;
+          const intro = JSON.parse(buffered.slice(0, lineBreak));
+          const ack = buildTcpEncAck(sellerIdentity.wallet, sellerIdentity.peerId, '00'.repeat(32), intro.auth.nonce);
+          socket.write(JSON.stringify(ack) + '\n');
+        });
+      });
+      servers.push(responder);
+      await new Promise<void>((resolve) => responder.listen(0, '127.0.0.1', resolve));
+      const address = responder.address();
+      if (!address || typeof address === 'string') throw new Error('no port');
+
+      const buyer = trackManager(new ConnectionManager(undefined, { allowPrivateAddresses: true }));
+      buyer.setLocalIdentity(buyerIdentity);
+      const outbound = buyer.createConnection({
+        remotePeerId: sellerIdentity.peerId,
+        isInitiator: true,
+        // Longer than the test timeout: only the handshake failure itself can end the test in time.
+        timeoutMs: 10_000,
+        endpoint: { host: '127.0.0.1', port: address.port },
+        remoteCapabilities: [CONNECTION_CAPABILITY_TCP_ENC_V1],
+      });
+      await waitForFailure(outbound);
+      await responderSocketClosed;
+      expect(outbound.isEncryptedTransport).toBe(false);
+    }, 2_000);
+
     it('fails closed (no plaintext downgrade) when the responder never completes the handshake', async () => {
       const silent = net.createServer((socket) => { sockets.push(socket); });
       servers.push(silent);
