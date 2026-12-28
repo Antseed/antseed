@@ -375,6 +375,11 @@ export class SellerPaymentManager {
     channels: string;
     /** On-chain seller address: proxy when behind a facade, wallet otherwise. */
     seller: string;
+    /**
+     * False when the RPC failed during the facade probe: `channels` and
+     * `seller` are then the non-facade guess, and may be wrong.
+     */
+    resolved: boolean;
   }>;
   /**
    * In-memory cache of buyer peerIds with an active payment session. Hydrated
@@ -559,12 +564,12 @@ export class SellerPaymentManager {
     // on-chain seller address.
     const identityAddress = identity.wallet.address;
     this._resolvedAddresses = (async () => {
-      const channels = await channelsClient.readAddress;
+      const { address: channels, resolved } = await channelsClient.resolveReadAddress();
       const configured = channelsClient.contractAddress;
       const seller = channels.toLowerCase() !== configured.toLowerCase()
         ? configured      // facade mode: seller on-chain = proxy = configured addr
         : identityAddress; // no facade: seller = peer wallet
-      return { channels, seller };
+      return { channels, seller, resolved };
     })();
     this._channelStore = channelStore;
     const onChannelEnded = config.onChannelEnded;
@@ -642,7 +647,16 @@ export class SellerPaymentManager {
     const activeChannels = this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER);
     if (activeChannels.length === 0) return;
 
-    const { seller: sellerEvmAddr } = await this._resolvedAddresses;
+    const { seller: sellerEvmAddr, resolved } = await this._resolvedAddresses;
+    // Unresolved, the seller is either the wallet or, behind a facade, the
+    // configured contract. A channel of either stays: ending it as stale would
+    // stop the seller from ever settling what its buyer signed.
+    const sellerCandidates = resolved
+      ? [sellerEvmAddr]
+      : [sellerEvmAddr, this._channelsClient.contractAddress];
+    if (!resolved) {
+      debugWarn('[SellerPayment] Startup validation: the seller address is unresolved; keeping channels of the wallet or the configured contract');
+    }
     let evicted = 0;
 
     for (const channel of activeChannels) {
@@ -658,7 +672,7 @@ export class SellerPaymentManager {
           continue;
         }
 
-        if (!matchesChannelParties(onChainState.channel, channel.buyerEvmAddr, sellerEvmAddr)) {
+        if (!sellerCandidates.some((seller) => matchesChannelParties(onChainState.channel, channel.buyerEvmAddr, seller))) {
           this._evictStaleChannel(channel.sessionId, channel.peerId, 'on-chain parties mismatch');
           evicted++;
           continue;

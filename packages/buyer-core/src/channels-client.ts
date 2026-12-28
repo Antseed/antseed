@@ -56,6 +56,12 @@ export interface CloseRequestedEvent {
   buyer: string;
 }
 
+/** The channels contract reads go to, and whether the facade probe answered. */
+export interface ReadAddress {
+  address: string;
+  resolved: boolean;
+}
+
 export class ChannelsClient extends BaseEvmClient {
   /**
    * The underlying AntseedChannels address used for reads + event filters.
@@ -64,7 +70,7 @@ export class ChannelsClient extends BaseEvmClient {
    * facade's `channelsAddress()` view. Otherwise it equals `_contractAddress`.
    * Probed lazily on first read.
    */
-  private _readAddressPromise: Promise<string> | null = null;
+  private _readAddressPromise: Promise<ReadAddress> | null = null;
 
   constructor(config: ChannelsClientConfig) {
     super(config.rpcUrl, config.contractAddress, config.fallbackRpcUrls, config.evmChainId);
@@ -91,8 +97,12 @@ export class ChannelsClient extends BaseEvmClient {
    * signing every subsequent SpendingAuth against the wrong EIP-712 domain.
    * At worst a facade seller now mis-signs *one* auth during an RPC outage
    * (buyer verification fails, buyer retries, probe recovers, all good).
+   *
+   * The fallback in case 3 is a guess, not an answer: `resolved` is false on
+   * it, so a caller that must know whether the contract is a facade (the
+   * seller's own on-chain address depends on it) can tell.
    */
-  private _getReadAddress(): Promise<string> {
+  private _getReadAddress(): Promise<ReadAddress> {
     if (this._readAddressPromise) return this._readAddressPromise;
 
     const attempt = (async (): Promise<{ value: string; cache: boolean }> => {
@@ -132,7 +142,7 @@ export class ChannelsClient extends BaseEvmClient {
       if (!cache && this._readAddressPromise === valuePromise) {
         this._readAddressPromise = null;
       }
-      return value;
+      return { address: value, resolved: cache };
     });
     // If `attempt` itself rejects (shouldn't, since we catch above, but
     // defence in depth), clear the memo.
@@ -147,6 +157,19 @@ export class ChannelsClient extends BaseEvmClient {
 
   /** The resolved underlying channels address. Triggers the probe if not yet resolved. */
   get readAddress(): Promise<string> {
+    return this._readAddressValue();
+  }
+
+  private async _readAddressValue(): Promise<string> {
+    return (await this._getReadAddress()).address;
+  }
+
+  /**
+   * The underlying channels address, and whether the probe answered. When the
+   * RPC failed, `address` is the configured contract and `resolved` is false:
+   * whether it is a seller facade is still unknown.
+   */
+  resolveReadAddress(): Promise<ReadAddress> {
     return this._getReadAddress();
   }
 
@@ -215,7 +238,7 @@ export class ChannelsClient extends BaseEvmClient {
   }
 
   async getSession(channelId: string): Promise<ChannelInfo> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
     const result = await contract.getFunction('channels')(channelId);
     return {
       buyer: result[0],
@@ -231,27 +254,27 @@ export class ChannelsClient extends BaseEvmClient {
   }
 
   async domainSeparator(): Promise<string> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
     return contract.getFunction('domainSeparator')() as Promise<string>;
   }
 
   async getFirstSignCap(): Promise<bigint> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
     return contract.getFunction('FIRST_SIGN_CAP')() as Promise<bigint>;
   }
 
   async getTopUpSettledThresholdBps(): Promise<bigint> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
     return contract.getFunction('TOP_UP_SETTLED_THRESHOLD_BPS')() as Promise<bigint>;
   }
 
   async computeChannelId(buyer: string, seller: string, salt: string): Promise<string> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
     return contract.getFunction('computeChannelId')(buyer, seller, salt) as Promise<string>;
   }
 
   async getAgentStats(agentId: number): Promise<AgentStats> {
-    const contract = new Contract(await this._getReadAddress(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
     const result = await contract.getFunction('getAgentStats')(agentId);
     return {
       channelCount: Number(result[0]),
@@ -270,7 +293,7 @@ export class ChannelsClient extends BaseEvmClient {
     const eventTopic = iface.getEvent('CloseRequested')!.topicHash;
 
     const logs = await this._provider.getLogs({
-      address: await this._getReadAddress(),
+      address: await this._readAddressValue(),
       topics: [eventTopic],
       fromBlock,
       toBlock,

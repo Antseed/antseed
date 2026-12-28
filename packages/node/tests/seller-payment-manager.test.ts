@@ -11,7 +11,7 @@ import type { Identity } from '../src/p2p/identity.js';
 import type { SpendingAuthPayload } from '../src/types/protocol.js';
 import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
-import { AbiCoder, keccak256, Wallet } from 'ethers';
+import { AbiCoder, AbstractProvider, keccak256, Wallet } from 'ethers';
 import { appendWorkerTail } from '@antseed/protocol/worker-attribution';
 import { signSpendingAuth, signReserveAuth, makeChannelsDomain, computeMetadataHash, encodeMetadata, ZERO_METADATA, ZERO_METADATA_HASH } from '../src/payments/evm/signatures.js';
 import type { SpendingAuthMessage, ReserveAuthMessage, SpendingAuthMetadata } from '../src/payments/evm/signatures.js';
@@ -3521,6 +3521,35 @@ describe('SellerPaymentManager', () => {
 
       expect(mgr.hasSession(buyerIdentity.peerId)).toBe(false);
       expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.SETTLED);
+    });
+
+    it('keeps a delegated channel payable when startup address resolution times out', async () => {
+      // Behind a seller facade the channel's on-chain seller is the configured
+      // contract, not this node's wallet. The facade probe times out while the
+      // seller starts, so it cannot tell which of the two it is.
+      const probe = vi.spyOn(AbstractProvider.prototype, 'call')
+        .mockRejectedValue(Object.assign(new Error('request timeout'), { code: 'TIMEOUT' }));
+      try {
+        const channelId = makeChannelId(28);
+        seedChannel(store, channelId, buyerIdentity, sellerIdentity, { sellerEvmAddr: CONTRACT_ADDR });
+
+        const mgr = makeFreshManager();
+        const onChain = makeOnChainChannel(buyerIdentity, sellerIdentity, { seller: CONTRACT_ADDR });
+        vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(onChain);
+
+        await mgr.validateHydratedChannels();
+
+        expect(probe).toHaveBeenCalledWith(expect.objectContaining({ to: CONTRACT_ADDR }));
+        expect(mgr.hasSession(buyerIdentity.peerId)).toBe(true);
+        expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
+
+        // The seller still closes the channel with what the buyer signed.
+        const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose-hash');
+        await mgr.settleSession(buyerIdentity.peerId);
+        expect(close).toHaveBeenCalledWith(expect.anything(), channelId, 1_000_000n, expect.anything(), '0xdead');
+      } finally {
+        probe.mockRestore();
+      }
     });
 
     it('keeps a just-reserved channel the chain read does not show yet', async () => {
