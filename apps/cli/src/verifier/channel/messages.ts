@@ -3,7 +3,7 @@ import { getAddress } from 'ethers'
 import { z } from 'zod'
 
 /**
- * What an auditor tells the other auditors: its full current state, sent again every hour (`channel.ts`).
+ * What an auditor tells the other auditors: its full current state, in every post (`channel.ts`).
  *
  * Values are the contracts' own (verdict and level numbers, check masks), and `uint256` ids are decimal strings, so a
  * signed audit read from JSON goes into its EIP-712 message and its transaction as it is.

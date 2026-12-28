@@ -5,8 +5,7 @@ const MAX_TRANSACTIONS = 20
 
 /**
  * An auditor's compressed public key, from the signature of the newest transaction it sent itself, or null without one.
- * `events` are contract events that name it, oldest first, such as its `ModelAudited` events. Outsiders cannot get in
- * the way here, as they can on the relays.
+ * `events` are contract events that name it, oldest first, such as its `ModelAudited` events.
  */
 export async function publicKeyFromTransactions(
   provider: Pick<Provider, 'getTransaction'>,

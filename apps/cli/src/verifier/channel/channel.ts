@@ -1,134 +1,172 @@
 import { computeAddress, getAddress, type SigningKey } from 'ethers'
+import { z } from 'zod'
 import { decodeState, encodeState, type AuditorState } from './messages.js'
-import { auditorOfAuthor, isNewer, isSignedByAuthor, parsePost, postTag, signPost, type NostrEvent } from './nostr.js'
-import { publishToRelays, readFromRelays, type RelayResult } from './relays.js'
+import type { ChannelNetwork, MeetResult } from './network.js'
+import { isNewer, postAuthor, postId, SealedPostSchema, signPost, type PostScope, type SealedPost } from './post.js'
 import { openBox, sealBox } from './seal.js'
-import { channelStorePath, keepNewest, loadChannelStore, saveChannelStore, type ChannelPost, type ChannelStore } from './store.js'
+import { pairWith, type Session } from './session.js'
+import { channelStorePath, keepNewest, loadChannelStore, updateChannelStore, type ChannelPost, type ChannelStore } from './store.js'
 
 /**
- * The auditor channel: every hour each auditor leaves its full state, encrypted for the other current auditors, on
- * public Nostr relays, and reads theirs. Auditors trust each other; relays and everyone else learn only that an auditor
- * posted. A relay can hold a post back or serve an old one, never change or invent one.
- *
- * Read before posting: a post is encrypted for the auditors whose public key is known, and those are learned by reading,
- * from the chain or from the relays. Anyone can fill the relays with posts under the same tag, so an auditor that has
- * sent no transaction yet may stay unknown there.
+ * The auditor channel: each auditor's full state, encrypted for the other current auditors and signed. Auditors connect
+ * directly (`network.ts`) and on every connection swap the newest post of every auditor they hold. So one auditor that
+ * the others can reach is enough for all, and one that was offline catches up from any other. Whoever passes a post on
+ * can hold it back, never change or invent one.
  */
-export interface AuditorChannel {
+export interface AuditorChannel extends PostScope {
   /** The key the auditor's reports are signed with. */
   key: SigningKey
-  chainId: number
-  /** Address of the auditor registry. */
-  registry: string
-  epoch: number
-  /** The current auditors. Only they can read a post, and only their posts are read. */
+  /** The current auditors. Only they are talked to, can read a post, and have theirs read. */
   auditors: readonly string[]
-  relays: readonly string[]
   /** An auditor's public key from the chain (`publicKeyFromTransactions`), or null when it shows none. */
   publicKeyOf: (auditor: string) => Promise<string | null>
   dataDir: string
-  relayTimeoutMs?: number
+  network: ChannelNetwork
 }
 
 /** A post from further ahead than this is refused, or a wrong clock would block an auditor's later posts. */
 const MAX_CLOCK_AHEAD_SECONDS = 10 * 60
-const SECONDS_PER_HOUR = 60 * 60
+/** The auditor registry's own limit. */
+const MAX_AUDITORS = 256
+
+const HeldSchema = z.object({ held: z.array(z.string()).max(MAX_AUDITORS) }).strict()
+const PostSchema = z.union([z.object({ post: SealedPostSchema }).strict(), z.object({ end: z.literal(true) }).strict()])
 
 export interface PostResult {
-  relays: RelayResult[]
+  peers: MeetResult[]
   /** Entries left out because the state was too large. */
   dropped: number
   /** Current auditors who cannot read this post, since neither the chain nor a post has shown their key yet. */
   unreached: string[]
 }
 
-/** Posts this auditor's state. `now` is in Unix seconds. Relay failures are in the result. */
+/**
+ * Posts this auditor's state and swaps posts with everyone in reach. `now` is in Unix seconds. The post is kept and
+ * passed on at later swaps too; it is in the store's `posts` once another auditor holds it.
+ */
 export async function postState(channel: AuditorChannel, state: AuditorState, now: number): Promise<PostResult> {
-  const sender = computeAddress(channel.key.publicKey)
+  const self = selfOf(channel)
   const { bytes, dropped } = encodeState(state)
   // A state the readers would refuse is a bug here, not something to post.
-  decodeState(bytes, sender, channel.epoch)
-  const { publicKeys } = await loadChannelStore(storePath(channel), channel.epoch)
-  const others = channel.auditors.map((auditor) => getAddress(auditor)).filter((auditor) => auditor !== sender)
-  const reached = others.filter((auditor) => publicKeys[auditor])
-  const box = sealBox(bytes, channel.key, [channel.key.compressedPublicKey, ...reached.map((auditor) => publicKeys[auditor]!)], binding(channel, sender, now))
-  const event = signPost(channel.key, postTag(channel.chainId, channel.registry), now, box.toString('base64'))
-  return {
-    relays: await publishToRelays(channel.relays, event, channel.relayTimeoutMs),
-    dropped,
-    unreached: others.filter((auditor) => !publicKeys[auditor]),
-  }
+  decodeState(bytes, self, channel.epoch)
+  const { publicKeys } = await prepareStore(channel)
+  const others = othersOf(channel)
+  const recipients = [channel.key.compressedPublicKey, ...others.flatMap((auditor) => publicKeys[auditor] ?? [])]
+  await updateChannelStore(storePath(channel), channel.epoch, (store) => {
+    const last = store.sealed[self]?.createdAt ?? 0
+    // Always newer than the last one, unless that was posted with a clock far ahead and nobody took it.
+    const createdAt = last >= now && last < now + MAX_CLOCK_AHEAD_SECONDS ? last + 1 : now
+    store.sealed[self] = signPost(channel.key, channel, createdAt, sealBox(bytes, channel.key, recipients, binding(channel, self, createdAt)))
+  })
+  return { peers: await swapPosts(channel, now), dropped, unreached: others.filter((auditor) => !publicKeys[auditor]) }
 }
 
-/** Reads the auditors' newest posts, keeps them on disk and returns all of this epoch's. */
-export async function readPosts(channel: AuditorChannel, now: number): Promise<{ store: ChannelStore; relays: RelayResult[] }> {
-  const path = storePath(channel)
-  const store = await loadChannelStore(path, channel.epoch)
-  const auditors = new Set(channel.auditors.map((auditor) => getAddress(auditor)))
-  store.posts = Object.fromEntries(Object.entries(store.posts).filter(([auditor]) => auditors.has(auditor)))
-
-  const self = computeAddress(channel.key.publicKey)
-  if (auditors.has(self)) store.publicKeys[self] = channel.key.compressedPublicKey
-  await Promise.all([...auditors].filter((auditor) => !store.publicKeys[auditor]).map(async (auditor) => {
-    const publicKey = await channel.publicKeyOf(auditor).catch(() => null)
-    if (publicKey) store.publicKeys[auditor] = publicKey
-  }))
-
-  const known = [...auditors].flatMap((auditor) => store.publicKeys[auditor] ?? [])
-  const read = await readFromRelays(channel.relays, {
-    tag: postTag(channel.chainId, channel.registry),
-    authors: known.map((publicKey) => publicKey.slice(4)),
-    discover: known.length < auditors.size,
-  }, channel.relayTimeoutMs)
-  for (const { auditor, publicKey, post } of newestPosts(channel, read.events, now)) {
-    store.publicKeys[auditor] = publicKey
-    if (post) keepNewest(store, auditor, post)
-  }
-  await saveChannelStore(path, store)
-  return { store, relays: read.relays }
+/** Swaps posts with everyone in reach and returns all of this epoch's. */
+export async function readPosts(channel: AuditorChannel, now: number): Promise<{ store: ChannelStore; peers: MeetResult[] }> {
+  await prepareStore(channel)
+  const peers = await swapPosts(channel, now)
+  return { store: await loadChannelStore(storePath(channel), channel.epoch), peers }
 }
 
-/** Each auditor's newest valid post among the relays' events; without one, `post` is null and only its key is learned. */
-function newestPosts(channel: AuditorChannel, events: readonly unknown[], now: number) {
-  const tag = postTag(channel.chainId, channel.registry)
-  const byAuthor = new Map<string, Map<string, NostrEvent>>()
-  for (const value of events) {
-    const event = parsePost(value, tag)
-    if (!event || event.created_at > now + MAX_CLOCK_AHEAD_SECONDS) continue
-    const posts = byAuthor.get(event.pubkey) ?? new Map<string, NostrEvent>()
-    // By id and signature: a copy with a broken signature must not stand in for the real one.
-    byAuthor.set(event.pubkey, posts.set(event.id + event.sig, event))
-  }
-  return [...byAuthor].flatMap(([author, posts]) => {
-    const auditor = auditorOfAuthor(author, channel.auditors)
-    if (!auditor) return []
-    const signed = [...posts.values()].filter(isSignedByAuthor)
-      .sort((left, right) => (isNewer(newness(left), newness(right)) ? -1 : 1))
-    if (signed.length === 0) return []
-    let post: ChannelPost | null = null
-    for (const event of signed) {
-      post = openPost(channel, auditor, event)
-      if (post) break
-    }
-    return [{ auditor: auditor.address, publicKey: auditor.publicKey, post }]
+/** Learns the auditors' public keys from the chain and drops what is from anyone who is no auditor any more. */
+async function prepareStore(channel: AuditorChannel): Promise<ChannelStore> {
+  const auditors = auditorsOf(channel)
+  const known = (await loadChannelStore(storePath(channel), channel.epoch)).publicKeys
+  const learned = await Promise.all(othersOf(channel).filter((auditor) => !known[auditor]).map(async (auditor) => (
+    [auditor, await channel.publicKeyOf(auditor).catch(() => null)] as const
+  )))
+  return updateChannelStore(storePath(channel), channel.epoch, (store) => {
+    store.posts = Object.fromEntries(Object.entries(store.posts).filter(([auditor]) => auditors.has(auditor)))
+    store.sealed = Object.fromEntries(Object.entries(store.sealed).filter(([auditor]) => auditors.has(auditor)))
+    for (const [auditor, publicKey] of learned) if (publicKey) store.publicKeys[auditor] = publicKey
   })
 }
 
-function openPost(channel: AuditorChannel, auditor: { address: string; publicKey: string }, event: NostrEvent): ChannelPost | null {
-  try {
-    const bytes = openBox(Buffer.from(event.content, 'base64'), channel.key, auditor.publicKey, binding(channel, auditor.address, event.created_at))
-    return { ...newness(event), state: decodeState(bytes, auditor.address, channel.epoch) }
-  } catch {
-    return null // Not for this auditor or epoch, damaged, or from a CLI that posts another format.
+async function swapPosts(channel: AuditorChannel, now: number): Promise<MeetResult[]> {
+  const { publicKeys } = await loadChannelStore(storePath(channel), channel.epoch)
+  const pairs = othersOf(channel).flatMap((auditor) => {
+    const publicKey = publicKeys[auditor]
+    return publicKey ? [pairWith(channel.key, selfOf(channel), { auditor, publicKey }, channel)] : []
+  })
+  // The same handler answers those who call later, when `now` has moved on.
+  const ahead = now - Date.now() / 1_000
+  return channel.network.meet(pairs, (session) => swapWith(channel, session, () => Date.now() / 1_000 + ahead))
+}
+
+/** Both sides do the same: say which posts they hold, send the ones the other lacks, and say again which they hold. */
+async function swapWith(channel: AuditorChannel, session: Session, now: () => number): Promise<void> {
+  const path = storePath(channel)
+  const self = selfOf(channel)
+  const { sealed } = await loadChannelStore(path, channel.epoch)
+  session.send({ held: heldIds(channel, sealed) })
+  const { held } = HeldSchema.parse(await session.receive())
+  for (const post of Object.values(sealed)) if (!held.includes(postId(channel, post))) session.send({ post })
+  session.send({ end: true })
+
+  const received: SealedPost[] = []
+  for (;;) {
+    const message = PostSchema.parse(await session.receive())
+    if ('end' in message) break
+    received.push(message.post)
+    if (received.length > MAX_AUDITORS) throw new Error('the peer sent too many posts')
+  }
+  const store = await updateChannelStore(path, channel.epoch, (current) => takePosts(channel, current, received, now()))
+  session.send({ held: heldIds(channel, store.sealed) })
+
+  const own = sealed[self]
+  const taken = HeldSchema.parse(await session.receive()).held
+  if (!own || !taken.includes(postId(channel, own))) return
+  const post = openPost(channel, { address: self, publicKey: channel.key.compressedPublicKey }, own)
+  if (post) await updateChannelStore(path, channel.epoch, (current) => keepNewest(current, self, post))
+}
+
+/** Takes over the posts that current auditors signed for this epoch and that are newer than the ones held. */
+function takePosts(channel: AuditorChannel, store: ChannelStore, posts: readonly SealedPost[], now: number): void {
+  const auditors = auditorsOf(channel)
+  for (const sealed of posts) {
+    if (sealed.createdAt > now + MAX_CLOCK_AHEAD_SECONDS) continue
+    const author = postAuthor(channel, sealed)
+    if (!author || !auditors.has(author.address)) continue
+    store.publicKeys[author.address] = author.publicKey
+    const current = store.sealed[author.address]
+    if (!current || isNewer(newness(channel, sealed), newness(channel, current))) store.sealed[author.address] = sealed
+    const post = openPost(channel, author, sealed)
+    if (post) keepNewest(store, author.address, post)
   }
 }
 
-function newness(event: NostrEvent): { id: string; createdAt: number } {
-  return { id: event.id, createdAt: event.created_at }
+function openPost(channel: AuditorChannel, author: { address: string; publicKey: string }, sealed: SealedPost): ChannelPost | null {
+  try {
+    const bytes = openBox(Buffer.from(sealed.box, 'base64'), channel.key, author.publicKey, binding(channel, author.address, sealed.createdAt))
+    return { ...newness(channel, sealed), state: decodeState(bytes, author.address, channel.epoch) }
+  } catch {
+    return null // Not for this auditor, or from a CLI that posts another format.
+  }
 }
 
-function binding(channel: AuditorChannel, sender: string, createdAt: number) {
-  return { chainId: channel.chainId, registry: channel.registry, sender, epoch: channel.epoch, hour: Math.floor(createdAt / SECONDS_PER_HOUR) }
+function heldIds(channel: AuditorChannel, sealed: ChannelStore['sealed']): string[] {
+  return Object.values(sealed).map((post) => postId(channel, post))
+}
+
+function newness(scope: PostScope, post: SealedPost): { id: string; createdAt: number } {
+  return { id: postId(scope, post), createdAt: post.createdAt }
+}
+
+function binding({ chainId, registry, epoch }: PostScope, sender: string, createdAt: number) {
+  return { chainId, registry, sender, epoch, createdAt }
+}
+
+function selfOf(channel: AuditorChannel): string {
+  return computeAddress(channel.key.publicKey)
+}
+
+function auditorsOf(channel: AuditorChannel): Set<string> {
+  return new Set(channel.auditors.map((auditor) => getAddress(auditor)))
+}
+
+function othersOf(channel: AuditorChannel): string[] {
+  const self = selfOf(channel)
+  return [...auditorsOf(channel)].filter((auditor) => auditor !== self)
 }
 
 function storePath(channel: AuditorChannel): string {

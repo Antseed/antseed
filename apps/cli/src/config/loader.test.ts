@@ -585,16 +585,14 @@ test('loadConfig accepts and ignores the retired verifier.diffConfirmationRuns',
 });
 
 test('loadConfig validates the auditor channel settings', async () => {
-  const relays = ['wss://relay.example.com', 'ws://127.0.0.1:7777'];
-  await withTempConfig(JSON.stringify({ verifier: { channel: { enabled: true, relays } } }), async (configPath) => {
-    assert.deepEqual((await loadConfig(configPath)).verifier?.channel, { enabled: true, relays });
+  await withTempConfig(JSON.stringify({ verifier: { channel: { enabled: true, port: 7_777 } } }), async (configPath) => {
+    assert.deepEqual((await loadConfig(configPath)).verifier?.channel, { enabled: true, port: 7_777 });
   });
   for (const [channel, error] of [
-    [{ relays: ['ws://relay.example.com'] }, /verifier\.channel\.relays\[0\] must be a wss:\/\/ URL/],
-    [{ relays: ['relay.example.com'] }, /verifier\.channel\.relays\[0\] must be a wss:\/\/ URL/],
-    [{ relays: [] }, /verifier\.channel\.relays must list at least one relay/],
-    [{ relays: [relays[0], relays[0]] }, /verifier\.channel\.relays must not contain duplicates/],
-    [{ relay: relays[0] }, /verifier\.channel\.relay is not supported/],
+    [{ port: 0 }, /verifier\.channel\.port must be a port from 1 to 65535/],
+    [{ port: 65_536 }, /verifier\.channel\.port must be a port from 1 to 65535/],
+    [{ port: 80.5 }, /verifier\.channel\.port must be a port from 1 to 65535/],
+    [{ relays: ['wss://relay.example.com'] }, /verifier\.channel\.relays is not supported/],
   ] as const) {
     await withTempConfig(JSON.stringify({ verifier: { channel } }), async (configPath) => {
       await assert.rejects(loadConfig(configPath), error);

@@ -6,7 +6,7 @@ import { openBox, sealBox, type SealBinding } from './seal.js'
 
 const newKey = () => new SigningKey(randomBytes(32))
 const [sender, reader, outsider] = [newKey(), newKey(), newKey()]
-const binding: SealBinding = { chainId: 8453, registry: `0x${'aB'.repeat(20)}`, sender: `0x${'Cd'.repeat(20)}`, epoch: 7, hour: 490_000 }
+const binding: SealBinding = { chainId: 8453, registry: `0x${'aB'.repeat(20)}`, sender: `0x${'Cd'.repeat(20)}`, epoch: 7, createdAt: 1_764_000_000 }
 const plaintext = randomBytes(1_000)
 const box = sealBox(plaintext, sender, [sender.compressedPublicKey, reader.compressedPublicKey], binding)
 
@@ -17,9 +17,9 @@ test('the recipients and the sender open a box, an outsider cannot', () => {
   assert.throws(() => openBox(box, reader, outsider.compressedPublicKey, binding), /not for this auditor/)
 })
 
-test('a box opens only for its chain, registry, sender, epoch and hour', () => {
+test('a box opens only for its chain, registry, sender, epoch and time', () => {
   for (const change of [
-    { chainId: 84_532 }, { registry: `0x${'12'.repeat(20)}` }, { sender: `0x${'34'.repeat(20)}` }, { epoch: 8 }, { hour: 490_001 },
+    { chainId: 84_532 }, { registry: `0x${'12'.repeat(20)}` }, { sender: `0x${'34'.repeat(20)}` }, { epoch: 8 }, { createdAt: 1_764_000_001 },
   ]) {
     assert.throws(() => openBox(box, reader, sender.compressedPublicKey, { ...binding, ...change }), /not for this auditor/, JSON.stringify(change))
   }

@@ -19,7 +19,7 @@ const SLOT_STEP = 16
 /** The auditor registry's own limit. */
 const MAX_SLOTS = 256
 
-/** What a post is bound to: it opens nowhere else, for no other sender and in no other hour. */
+/** What a post is bound to: it opens nowhere else, for no other sender and under no other time. */
 export interface SealBinding {
   chainId: number
   /** Address of the auditor registry. */
@@ -27,8 +27,8 @@ export interface SealBinding {
   /** Address of the auditor who posts. */
   sender: string
   epoch: number
-  /** Hours since 1970. */
-  hour: number
+  /** Unix seconds when it was posted. */
+  createdAt: number
 }
 
 /** `recipients` are public keys; the sender's own is among them if it should be able to read its post back. */
@@ -59,19 +59,22 @@ export function openBox(box: Buffer, key: SigningKey, senderPublicKey: string, b
     }
     return decrypt(contentKey, box.subarray(contentStart), bound)
   }
-  throw new Error('the post is not for this auditor, chain, registry, epoch and hour')
+  throw new Error('the post is not for this auditor, chain, registry, epoch and time')
 }
 
 function bindingBytes(binding: SealBinding): Buffer {
   return Buffer.from([
-    'antseed-auditor-channel/v1', binding.chainId, binding.registry.toLowerCase(), binding.sender.toLowerCase(), binding.epoch, binding.hour,
+    'antseed-auditor-channel/v1', binding.chainId, binding.registry.toLowerCase(), binding.sender.toLowerCase(), binding.epoch, binding.createdAt,
   ].join(':'))
 }
 
 function wrappingKey(key: SigningKey, publicKey: string, salt: Buffer, info: Buffer): Buffer {
-  // The x coordinate of the shared point, without the 0x04 prefix and y.
-  const shared = Buffer.from(key.computeSharedSecret(publicKey).slice(4, 68), 'hex')
-  return Buffer.from(hkdfSync('sha256', shared, salt, info, KEY_BYTES))
+  return Buffer.from(hkdfSync('sha256', sharedSecret(key, publicKey), salt, info, KEY_BYTES))
+}
+
+/** What only the owners of the two keys can compute (ECDH): the x coordinate of the shared point, without the 0x04 prefix and y. */
+export function sharedSecret(key: SigningKey, publicKey: string): Buffer {
+  return Buffer.from(key.computeSharedSecret(publicKey).slice(4, 68), 'hex')
 }
 
 /** AES-256-GCM: IV | ciphertext | tag. */
