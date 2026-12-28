@@ -3,6 +3,7 @@ import { indexedDB } from 'fake-indexeddb';
 import { Wallet } from 'ethers';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
+  CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   ConnectionState,
   toPeerId,
   type PeerMetadata,
@@ -510,20 +511,51 @@ describe('connect by seller ID', () => {
     await client.close();
   });
 
-  it('connects when the relay list cannot be read, and says once that the seller has no known price', async () => {
+  it('connects when the relay list cannot be read, and says once, on a request, that the seller has no known price', async () => {
     vi.spyOn(SellerConnection, 'connect').mockImplementation(async () => mockConnection(true).connection);
+    const answer = { requestId: 'r', statusCode: 200, headers: {}, body: new Uint8Array() };
+    vi.spyOn(BuyerRequestHandler.prototype, 'sendRequest').mockResolvedValue(answer);
     const client = ephemeralClient();
     const peerId = '5d'.repeat(20);
 
     const session = await client.connect(peerId);
     await client.connect(peerId);
-
-    expect(session.peer.peerId).toBe(peerId);
     expect(session.peer.providerPricing).toBeUndefined();
+    expect(console.warn).not.toHaveBeenCalled();
+    await session.request({ path: '/v1/chat/completions', body: JSON.stringify({ model: 'test-model' }) });
+    await session.request({ path: '/v1/chat/completions', body: JSON.stringify({ model: 'test-model' }) });
     expect(console.warn).toHaveBeenCalledOnce();
     expect(vi.mocked(console.warn).mock.calls[0]![0]).toContain('Pass its pricing to connect()');
     // The failed read is tried again by the next connect().
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+
+    // With its pricing passed to connect(), and no providers, the seller has a price: no warning.
+    const priced = await client.connect('5e'.repeat(20), { providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } });
+    await priced.request({ path: '/v1/chat/completions', body: JSON.stringify({ model: 'test-model' }) });
+    expect(console.warn).toHaveBeenCalledOnce();
+    await client.close();
+  });
+
+  it('keeps the session\'s capabilities when the listed metadata names others', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({
+      peers: [{
+        peerId: listedPeerId, version: 12, region: 'global', timestamp: Date.now(), signature: '0xsig',
+        capabilities: [CONNECTION_CAPABILITY_SIGNED_SDP_V1],
+        providers: [{ provider: 'openai', services: ['test-model'], defaultPricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }, maxConcurrency: 2, currentLoad: 0 }],
+      }],
+      static: [],
+      updatedAt: new Date().toISOString(),
+    }), { status: 200 }));
+    // An open session whose SDP was not signed.
+    vi.spyOn(SellerConnection, 'connect').mockImplementation(async () => mockConnection(true).connection);
+    const answer = { requestId: 'r', statusCode: 200, headers: {}, body: new Uint8Array() };
+    vi.spyOn(BuyerRequestHandler.prototype, 'sendRequest').mockResolvedValue(answer);
+    const client = ephemeralClient();
+
+    const session = await client.connect(listedPeerId);
+    await expect(session.request({ path: '/v1/chat/completions', body: JSON.stringify({ model: 'test-model' }) })).resolves.toBe(answer);
+    expect(session.peer.defaultInputUsdPerMillion).toBe(3);
+    expect(session.peer.metadata?.providers[0]?.provider).toBe('openai');
     await client.close();
   });
 });
