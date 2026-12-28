@@ -1,7 +1,7 @@
-/** The setup skill the hero's prompt points the agent at. */
+/** The setup skill the prompt points the agent at. */
 export const SKILL_URL = 'https://antseed.com/skill.md';
 
-/** What the hero copies for the user's coding agent: the setup skill, which installs a gateway and runs a free model first.
+/** What the homepage and the docs offer to paste into a coding agent: the setup skill, which installs a gateway and runs a free model first.
  *  With a tag, the link is the same skill at /r/<tag>/skill.md (the Pages Function in src/lib/skillFetchFunction.ts, which counts each fetch in GA4),
  *  so fetches of it can be counted per ad. */
 export function agentPrompt(tag: string | null): string {
