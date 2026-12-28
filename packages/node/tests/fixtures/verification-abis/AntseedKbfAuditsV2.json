@@ -920,67 +920,12 @@
     },
     {
       "type": "function",
-      "name": "submitModelAudit",
-      "inputs": [
-        {
-          "name": "expectedEpoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        },
-        {
-          "name": "evidenceHash",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        },
-        {
-          "name": "evidenceUri",
-          "type": "string",
-          "internalType": "string"
-        },
-        {
-          "name": "serviceResults",
-          "type": "tuple[]",
-          "internalType": "struct AntseedKbfAuditsV2.ServiceResult[]",
-          "components": [
-            {
-              "name": "agentId",
-              "type": "uint256",
-              "internalType": "uint256"
-            },
-            {
-              "name": "serviceHash",
-              "type": "bytes32",
-              "internalType": "bytes32"
-            },
-            {
-              "name": "verdict",
-              "type": "uint8",
-              "internalType": "enum AntseedKbfAuditsV2.ModelVerdict"
-            },
-            {
-              "name": "checks",
-              "type": "uint16",
-              "internalType": "uint16"
-            }
-          ]
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "submitSignedModelAudits",
+      "name": "submitModelAudits",
       "inputs": [
         {
           "name": "audits",
           "type": "tuple[]",
-          "internalType": "struct AntseedKbfAuditsV2.SignedModelAudit[]",
+          "internalType": "struct AntseedKbfAuditsV2.ModelAudit[]",
           "components": [
             {
               "name": "auditor",

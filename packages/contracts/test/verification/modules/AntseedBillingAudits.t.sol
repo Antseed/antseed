@@ -10,6 +10,7 @@ import { VerificationLib } from "../../../verification/lib/VerificationLib.sol";
 import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
+import { OwnAudit } from "./OwnAudit.sol";
 
 contract AntseedBillingAuditsTest is ActivityTestBase {
     uint256 private constant EPOCH = 5;
@@ -109,7 +110,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         AntseedBillingAudits.ServiceBillingResult[] memory list
     ) private {
         vm.prank(auditor);
-        billing.submitBillingAudit(epoch, model, EVIDENCE, EVIDENCE_URI, list);
+        billing.submitBillingAudits(OwnAudit.billing(epoch, model, EVIDENCE, EVIDENCE_URI, list));
     }
 
     function _submit(address auditor, AntseedBillingAudits.ServiceBillingResult memory r) private {
@@ -274,7 +275,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         billing.setCheck(BillingCodes.CHECK_INPUT_OVERBILL, _check(false, 0));
         vm.prank(auditorA);
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, INPUT)));
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, INPUT)))
+        );
     }
 
     // ── admission & validation ───────────────────────────────────────
@@ -282,28 +285,34 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     function test_admission_needsBillingRole() public {
         vm.prank(address(0xE0A));
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)))
+        );
 
         address kbfOnly = address(0x0B0F);
         _addAuditor(kbfOnly, registry.ROLE_KBF());
         vm.prank(kbfOnly);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)))
+        );
 
         registry.setAuditorRoles(auditorA, 0);
         vm.prank(auditorA);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)))
+        );
     }
 
     function test_admission_onlyTheCurrentEpoch() public {
         AntseedBillingAudits.ServiceBillingResult[] memory list = _list(_res(agentId, SERVICE_A, CLEAN, 0));
         vm.startPrank(auditorA);
         vm.expectRevert(AntseedBillingAudits.EpochChanged.selector);
-        billing.submitBillingAudit(EPOCH - 1, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        billing.submitBillingAudits(OwnAudit.billing(EPOCH - 1, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         vm.expectRevert(AntseedBillingAudits.EpochChanged.selector);
-        billing.submitBillingAudit(EPOCH + 1, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        billing.submitBillingAudits(OwnAudit.billing(EPOCH + 1, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
+        billing.submitBillingAudits(OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         vm.stopPrank();
         assertEq(_status(SERVICE_A).epoch, EPOCH);
         assertEq(_status(SERVICE_A).validUntilEpoch, EPOCH + 2);
@@ -313,7 +322,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         _enterEpoch(EPOCH + 1, 0);
         vm.prank(auditorA);
         vm.expectRevert(AntseedBillingAudits.EpochChanged.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        billing.submitBillingAudits(OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
     }
 
     function test_selfAudit_keyAndPayout() public {
@@ -322,7 +331,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         vm.prank(sellerOwner);
         vm.expectEmit(true, true, false, false, address(billing));
         emit AntseedVerificationModuleBase.SelfAuditSkipped(agentId, MODEL_A);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)))
+        );
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE));
         assertEq(_credits(sellerOwner), 0);
 
@@ -337,7 +348,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         vm.prank(auditorA);
         vm.expectEmit(true, true, false, false, address(billing));
         emit AntseedVerificationModuleBase.SelfAuditSkipped(agentId, MODEL_A);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, batch);
+        billing.submitBillingAudits(OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, batch));
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE), "payout-owned agent skipped");
         assertEq(uint8(billing.liveBillingVerdict(honestAgent, SERVICE_A)), uint8(CLEAN), "other agent still audited");
         assertEq(_credits(sellerOwner), 1, "honest staked agent in batch still credited");
@@ -369,55 +380,75 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
     function test_validation_resultsAndFlags() public {
         vm.startPrank(auditorA);
         vm.expectRevert(VerificationLib.InvalidUri.selector);
-        billing.submitBillingAudit(
-            EPOCH, MODEL_A, EVIDENCE, "https://example.com/a b", _list(_res(agentId, SERVICE_A, CLEAN, 0))
+        billing.submitBillingAudits(
+            OwnAudit.billing(
+                EPOCH, MODEL_A, EVIDENCE, "https://example.com/a b", _list(_res(agentId, SERVICE_A, CLEAN, 0))
+            )
         );
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, bytes32(0), EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, bytes32(0), EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)))
+        );
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        billing.submitBillingAudit(EPOCH, bytes32(0), EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)));
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, bytes32(0), EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, 0)))
+        );
 
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, bytes32(0), CLEAN, 0)));
-        vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, NONE, 0)));
-        vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, 0)));
-        vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(
-            EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, uint16(1) << 5))
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, bytes32(0), CLEAN, 0)))
         );
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(
-            EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, INPUT))
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, NONE, 0)))
         );
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(
-            EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, TOKENIZER))
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, 0)))
         );
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(
-            EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, UNDETERMINED, OUTPUT))
+        billing.submitBillingAudits(
+            OwnAudit.billing(
+                EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, uint16(1) << 5))
+            )
+        );
+        vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, INPUT)))
+        );
+        vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, TOKENIZER)))
+        );
+        vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
+        billing.submitBillingAudits(
+            OwnAudit.billing(
+                EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, UNDETERMINED, OUTPUT))
+            )
         );
 
         AntseedBillingAudits.ServiceBillingResult[] memory list = new AntseedBillingAudits.ServiceBillingResult[](2);
         list[0] = _res(agentId, SERVICE_B, CLEAN, 0);
         list[1] = _res(agentId, SERVICE_A, CLEAN, 0);
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        billing.submitBillingAudits(OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         list[1] = list[0];
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        billing.submitBillingAudits(OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(
-            EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, new AntseedBillingAudits.ServiceBillingResult[](0)
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, new AntseedBillingAudits.ServiceBillingResult[](0))
         );
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(
-            EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, new AntseedBillingAudits.ServiceBillingResult[](257)
+        billing.submitBillingAudits(
+            OwnAudit.billing(
+                EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, new AntseedBillingAudits.ServiceBillingResult[](257)
+            )
         );
         vm.expectRevert(VerificationLib.UnknownAgent.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(0, SERVICE_A, CLEAN, 0)));
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(0, SERVICE_A, CLEAN, 0)))
+        );
         vm.stopPrank();
     }
 
@@ -428,16 +459,20 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         for (uint256 i; i < rejected.length; ++i) {
             vm.prank(auditorA);
             vm.expectRevert(VerificationLib.InvalidUri.selector);
-            billing.submitBillingAudit(
-                EPOCH, MODEL_A, EVIDENCE, rejected[i], _list(_res(agentId, SERVICE_A, FAULT, INPUT))
+            billing.submitBillingAudits(
+                OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, rejected[i], _list(_res(agentId, SERVICE_A, FAULT, INPUT)))
             );
         }
         vm.startPrank(auditorA);
-        billing.submitBillingAudit(
-            EPOCH, MODEL_A, EVIDENCE, "ipfs://bafyvalidcid123", _list(_res(agentId, SERVICE_A, FAULT, INPUT))
+        billing.submitBillingAudits(
+            OwnAudit.billing(
+                EPOCH, MODEL_A, EVIDENCE, "ipfs://bafyvalidcid123", _list(_res(agentId, SERVICE_A, FAULT, INPUT))
+            )
         );
         // Results without a FAULT need no publication.
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, "", _list(_res(agentId, SERVICE_B, CLEAN, 0)));
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, "", _list(_res(agentId, SERVICE_B, CLEAN, 0)))
+        );
         vm.stopPrank();
     }
 
@@ -448,7 +483,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         batch[1] = _res(agentId, SERVICE_B, FAULT, INPUT);
         vm.prank(auditorA);
         vm.expectRevert(VerificationLib.InvalidUri.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, "", batch);
+        billing.submitBillingAudits(OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, "", batch));
         bytes32 key = billing.reportKey(EPOCH, agentId, SERVICE_A, MODEL_A, billing.reportRound(agentId, SERVICE_A));
         (AntseedBillingAudits.BillingVerdict verdict,) = billing.reportOf(key, auditorA);
         assertEq(uint8(verdict), uint8(NONE));
@@ -669,8 +704,10 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         billing.setCheck(BillingCodes.CHECK_CLAIM_OVERCHARGE, _check(true, 2_000));
         vm.prank(auditorA);
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(
-            EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, CLAIM_OVERCHARGE))
+        billing.submitBillingAudits(
+            OwnAudit.billing(
+                EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, CLEAN, CLAIM_OVERCHARGE))
+            )
         );
 
         _fault(auditorA, SERVICE_A, CLAIM_OVERCHARGE);
@@ -687,8 +724,8 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
 
         vm.prank(auditorA);
         vm.expectRevert(AntseedBillingAudits.InvalidResults.selector);
-        billing.submitBillingAudit(
-            EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, newFlag))
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, newFlag)))
         );
 
         billing.setCheck(newBit, _check(true, 0));
@@ -1002,7 +1039,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(billing.reportRound(agentId, SERVICE_A), round + 1, "the revocation starts a new round");
         vm.prank(auditorA);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, INPUT)));
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, INPUT)))
+        );
         _fault(auditorC, SERVICE_A, INPUT);
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE), "the revoked key's vote is gone");
 
@@ -1085,7 +1124,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(uint8(billing.liveBillingVerdict(agentId, SERVICE_A)), uint8(NONE), "the old registry's vote is gone");
         vm.prank(auditorA);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, INPUT)));
+        billing.submitBillingAudits(
+            OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _list(_res(agentId, SERVICE_A, FAULT, INPUT)))
+        );
 
         // Back to the first auditor registry: neither its old votes nor the second one's count.
         billing.setAuditorRegistry(address(registry));
@@ -1163,7 +1204,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         }
         vm.prank(auditorA);
         uint256 before = gasleft();
-        billing.submitBillingAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        billing.submitBillingAudits(OwnAudit.billing(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         uint256 used = before - gasleft();
         assertEq(uint8(billing.liveBillingVerdict(list[rows - 1].agentId, SERVICE_A)), uint8(FAULT));
         // The verifier adds a 30% buffer to its estimate.

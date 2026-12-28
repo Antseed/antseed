@@ -17,7 +17,7 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 
 /// @notice Shared base for verification modules: ownership, auditor registry and role checks, identity
 ///         lookup, epoch clock, optional audit credits through `IAntseedVerificationRewards`, and the
-///         signature check of audits that one auditor submits for another.
+///         signature check of audits that one auditor sends for another.
 abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2Step, EIP712 {
     uint256 internal constant BPS = 10_000;
 
@@ -192,9 +192,9 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
         staked = address(sellerPools) != address(0) && VerificationLib.poolWeight(sellerPools, agentId, epoch) != 0;
     }
 
-    /// @dev Checks a batch of `count` signed audits before any is taken. The sender needs the role itself: a signed
-    ///      audit can be sent more than once and its evidence link is not signed, so nobody else may send one.
-    function _checkSignedBatch(uint256 count) internal view {
+    /// @dev Checks a batch of `count` audits before any is taken. The sender needs the role itself: a signed audit
+    ///      can be sent more than once and its evidence link is not signed, so nobody else may send one.
+    function _checkBatch(uint256 count) internal view {
         if (count == 0) revert InvalidValue();
         _requireAuditor(msg.sender, currentEpoch());
     }

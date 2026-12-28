@@ -1030,67 +1030,12 @@
     },
     {
       "type": "function",
-      "name": "submitBillingAudit",
-      "inputs": [
-        {
-          "name": "expectedEpoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        },
-        {
-          "name": "evidenceHash",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        },
-        {
-          "name": "evidenceUri",
-          "type": "string",
-          "internalType": "string"
-        },
-        {
-          "name": "serviceResults",
-          "type": "tuple[]",
-          "internalType": "struct AntseedBillingAudits.ServiceBillingResult[]",
-          "components": [
-            {
-              "name": "agentId",
-              "type": "uint256",
-              "internalType": "uint256"
-            },
-            {
-              "name": "serviceHash",
-              "type": "bytes32",
-              "internalType": "bytes32"
-            },
-            {
-              "name": "verdict",
-              "type": "uint8",
-              "internalType": "enum AntseedBillingAudits.BillingVerdict"
-            },
-            {
-              "name": "faultFlags",
-              "type": "uint16",
-              "internalType": "uint16"
-            }
-          ]
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "submitSignedBillingAudits",
+      "name": "submitBillingAudits",
       "inputs": [
         {
           "name": "audits",
           "type": "tuple[]",
-          "internalType": "struct AntseedBillingAudits.SignedBillingAudit[]",
+          "internalType": "struct AntseedBillingAudits.BillingAudit[]",
           "components": [
             {
               "name": "auditor",

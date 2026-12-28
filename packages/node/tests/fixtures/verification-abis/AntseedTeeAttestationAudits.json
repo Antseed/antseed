@@ -761,12 +761,12 @@
     },
     {
       "type": "function",
-      "name": "submitSignedTeeAttestations",
+      "name": "submitTeeAttestations",
       "inputs": [
         {
           "name": "audits",
           "type": "tuple[]",
-          "internalType": "struct AntseedTeeAttestationAudits.SignedTeeAudit[]",
+          "internalType": "struct AntseedTeeAttestationAudits.TeeAudit[]",
           "components": [
             {
               "name": "auditor",
@@ -814,49 +814,6 @@
               "internalType": "bytes"
             }
           ]
-        }
-      ],
-      "outputs": [],
-      "stateMutability": "nonpayable"
-    },
-    {
-      "type": "function",
-      "name": "submitTeeAttestation",
-      "inputs": [
-        {
-          "name": "expectedEpoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "expectedRound",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "agentId",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "expectedOwner",
-          "type": "address",
-          "internalType": "address"
-        },
-        {
-          "name": "level",
-          "type": "uint8",
-          "internalType": "enum AntseedTeeAttestationAudits.TeeLevel"
-        },
-        {
-          "name": "imageDigest",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        },
-        {
-          "name": "evidenceHash",
-          "type": "bytes32",
-          "internalType": "bytes32"
         }
       ],
       "outputs": [],
