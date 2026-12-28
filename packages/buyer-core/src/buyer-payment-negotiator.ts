@@ -1206,11 +1206,13 @@ export class BuyerPaymentNegotiator {
     request: { requestId: string; body: Uint8Array },
     partial: SerializedHttpResponse,
     service?: string,
+    /** The price the request was sent for (see `estimateCostFromResponse`). */
+    sentPricing?: ServicePricing | null,
   ): void {
     const billingEntry = this._bpm.getRequestBilling(request.requestId);
-    const pricing = billingEntry?.tokenPricing
-      ?? this._bpm.getSessionPricing(peer.peerId, service)
-        ?? this._peerDefaultPricing(peer);
+    const pricing = sentPricing !== undefined
+      ? sentPricing
+      : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
     const outputTokens = Math.max(estimateTokensFromBytesSampled(partial.body), requestedMaxOutputTokens(request.body));
     const costUsdc = computeCostUsdc(estimateTokensFromBytesSampled(request.body), outputTokens, pricing);
@@ -1218,7 +1220,11 @@ export class BuyerPaymentNegotiator {
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,
     );
-    this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, { costUsdc, cutOff: true });
+    this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, {
+      costUsdc,
+      cutOff: true,
+      ...(sentPricing !== undefined ? { sentPricing } : {}),
+    });
   }
 
   estimateCostFromResponse(
@@ -1230,13 +1236,19 @@ export class BuyerPaymentNegotiator {
     requestBody?: Uint8Array,
     /** How long the buyer waited for the answer; bounds the usage it may report (`boundedUsage`). */
     elapsedMs?: number,
+    /**
+     * The price the request was sent for: its route's announced price, kept for as long as the
+     * request runs, so its answer is priced, and the seller's charge for it judged, at that price
+     * and never at one the seller named later. Null when the buyer knows no price for the peer:
+     * nothing it can verify is counted, and a charge is signed only within the overdraft window.
+     * Undefined: the price the request's billing entry or the session holds.
+     */
+    sentPricing?: ServicePricing | null,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
     const billingEntry = requestId ? this._bpm.getRequestBilling(requestId) : undefined;
     const requestFacts = billingEntry?.requestFacts;
-    // Prefer session pricing (from PaymentRequired negotiation, includes service-specific rates)
-    // over peer-level defaults which may be different from the actual service pricing.
     const unitModel = billingEntry?.unitModel;
     if (requestFacts?.kind === 'video' && billingEntry) {
       const { video } = requestFacts;
@@ -1305,15 +1317,17 @@ export class BuyerPaymentNegotiator {
         });
       }
     }
-    const pricing = billingEntry?.tokenPricing
-      ?? this._bpm.getSessionPricing(peer.peerId, service)
-        ?? this._peerDefaultPricing(peer);
+    const pricing = sentPricing !== undefined
+      ? sentPricing
+      : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
     const tokenCostUsdc = pricing
       ? computeCostUsdc(usage.freshInputTokens, usage.outputTokens, pricing, usage.cachedInputTokens)
       : 0n;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
-    if (costUsdc <= 0n && !pricing && !unitBilling) return;
+    // Without a price the answer is still recorded, at no cost the buyer can verify: the seller's
+    // charge for it is then signed within the overdraft window.
+    if (costUsdc <= 0n && !pricing && !unitBilling && sentPricing !== null) return;
 
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer is not a
@@ -1321,6 +1335,7 @@ export class BuyerPaymentNegotiator {
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
       service,
+      ...(sentPricing !== undefined ? { sentPricing } : {}),
       usage: {
         inputTokens: BigInt(usage.inputTokens),
         cachedInputTokens: BigInt(usage.cachedInputTokens),

@@ -54,6 +54,8 @@ export interface BuyerSellerStackOptions {
   extraServices?: string[];
   /** Replaces parts of the seller's provider, such as how it answers. */
   provider?: Partial<Provider>;
+  /** The buyer's deposit: what its channels on the fake chain may hold in all. Default: $50, never used up. */
+  depositUsdc?: bigint;
 }
 
 export interface BuyerSellerStack {
@@ -63,6 +65,10 @@ export interface BuyerSellerStack {
   sentAuths: SpendingAuthPayload[];
   /** The seller's `reserve()` on the fake chain: one call per channel opened. */
   reserve: ReturnType<typeof vi.fn>;
+  /** The seller's `topUp()` on the fake chain. */
+  topUp: ReturnType<typeof vi.fn>;
+  /** Every `seller:flagged` the buyer emitted. */
+  flags: unknown[];
   chat(requestId: string, service?: string): SerializedHttpRequest;
   send(request: SerializedHttpRequest, options?: RequestExecutionOptions): ReturnType<BuyerRequestHandler['sendRequest']>;
   /** Lets the seller's NeedAuth prompts and the buyer's answers finish. */
@@ -73,6 +79,10 @@ export interface BuyerSellerStack {
   totalSigned(): bigint;
   /** What the seller has billed on the live channel. */
   sellerBilled(): bigint;
+  /** What the buyer counts as owed to the seller on the live channel. */
+  buyerVerified(): bigint;
+  /** The buyer's payment manager. */
+  buyer: BuyerPaymentManager;
   /** The buyer asks the seller to close the live channel, signing first for what it still owes. */
   close(): Promise<CloseChannelResultPayload>;
   cleanup(): void;
@@ -104,11 +114,24 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   buyer.setSigner(buyerIdentity.wallet);
   const seller = new SellerPaymentManager(sellerIdentity, { ...common, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' }, sellerStore);
 
-  const { chain, reserve } = fakeChannelChain(seller.channelsClient, {
+  const { chain, reserve, topUp } = fakeChannelChain(seller.channelsClient, {
     buyerAddress: buyerIdentity.wallet.address,
     sellerAddress: sellerIdentity.wallet.address,
     firstSignCap: FIRST_SIGN_CAP,
   });
+  if (options.depositUsdc !== undefined) {
+    // An open channel holds its deposit; a closed one has paid out what it settled.
+    const deposit = options.depositUsdc;
+    vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockImplementation(async () => {
+      let reserved = 0n;
+      let paid = 0n;
+      for (const channel of chain.values()) {
+        if (channel.status === 1) reserved += channel.deposit;
+        else paid += channel.settled;
+      }
+      return { available: deposit - paid - reserved, reserved, lastActivityAt: 0n };
+    });
+  }
 
   const { usage } = options;
   const provider: Provider = {
@@ -150,9 +173,10 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, buyerIdentity.peerId, sellerPayment, sellerVerification);
   wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
 
+  const flags: unknown[] = [];
   const negotiator = new BuyerPaymentNegotiator(buyerIdentity, buyer, new DepositsClient({
     rpcUrl: common.rpcUrl, contractAddress: '0x' + 'dd'.repeat(20), usdcAddress: '0x' + 'ee'.repeat(20), evmChainId: 31337,
-  }), seller.channelsClient, buyerStore, {}, { emit: vi.fn() });
+  }), seller.channelsClient, buyerStore, {}, { emit: vi.fn((name: string, payload: unknown) => { if (name === 'seller:flagged') flags.push(payload); return true; }) });
   const buyerPayment = negotiator.getOrCreatePaymentMux(sellerIdentity.peerId, buyerSide);
   const sentAuths: SpendingAuthPayload[] = [];
   const originalSend = buyerPayment.sendSpendingAuth.bind(buyerPayment);
@@ -199,7 +223,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   };
 
   return {
-    chain, sentAuths, reserve, chat,
+    chain, sentAuths, reserve, topUp, flags, chat,
     send: (request, requestOptions) => buyerHandler.sendRequest(peer, request, undefined, requestOptions),
     settle: async () => {
       for (let round = 0; round < 4; round += 1) {
@@ -209,6 +233,8 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     },
     signedByChannel,
     sellerBilled: () => seller.getCumulativeSpend(buyer.getActiveSession(sellerIdentity.peerId)!.sessionId),
+    buyerVerified: () => buyer.getVerifiedCost(sellerIdentity.peerId),
+    buyer,
     close: () => negotiator.requestChannelClose(sellerIdentity.peerId, buyerSide),
     totalSigned: () => [...signedByChannel().values()].reduce((a, b) => a + b, 0n),
     cleanup: () => {

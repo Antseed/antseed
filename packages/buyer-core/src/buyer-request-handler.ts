@@ -273,6 +273,9 @@ export class BuyerRequestHandler {
     // Track which service the buyer requested so auth validation uses buyer's own pricing.
     const requestProtocol = options?.controlPlane ? null : detectRequestServiceApiProtocol(req);
     const { requestedService, routedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, req, options?.controlPlane === true);
+    // The announced price the request is sent for, kept until it ends: what its answer is priced by,
+    // whatever happens to its billing entry or the session meanwhile. Null when the peer announced none.
+    const sentPricing = billingRoute?.tokenPricing ?? peerDefaultPricing(peer) ?? null;
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
     // The first frame's body of an error the seller streamed: the response keeps only the chunks after
@@ -523,7 +526,7 @@ export class BuyerRequestHandler {
               ? stream.buffer.takeUint8Array(stream.start.statusCode < 400 && !stream.sealed ? stream.start.body : undefined)
               : new Uint8Array(0),
           };
-          if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService);
+          if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService, sentPricing);
         }
         releaseBuffers();
         reject(new Error(`Request ${req.requestId} aborted`));
@@ -912,7 +915,7 @@ export class BuyerRequestHandler {
             // A live stream's answer keeps only the chunks, but usage the seller bills (an Anthropic
             // message_start's input and cache tokens) can sit in its opening frame: read the full wire
             // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
-            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime);
+            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime, sentPricing);
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
@@ -1044,6 +1047,7 @@ export class BuyerRequestHandler {
     response: SerializedHttpResponse,
     service: string | undefined,
     elapsedMs: number,
+    sentPricing: SelectedBillingRoute['tokenPricing'] | null,
   ): void {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
@@ -1051,7 +1055,7 @@ export class BuyerRequestHandler {
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;
     }
-    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs);
+    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs, sentPricing);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {

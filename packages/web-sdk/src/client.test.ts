@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { indexedDB } from 'fake-indexeddb';
 import { Wallet } from 'ethers';
 import {
@@ -18,6 +18,11 @@ import {
 } from './tab-lock.js';
 
 afterEach(() => vi.restoreAllMocks());
+// No relay in these tests: a client that reads the relay's seller list finds none.
+beforeEach(() => {
+  vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no relay'));
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+});
 
 describe('AntseedWebClient.create', () => {
   it('fails a second tab closed and permits takeover after close', async () => {
@@ -432,6 +437,87 @@ describe('AntseedWebClient.create', () => {
 
     await expect(seller.requestOnChainClose(operator)).resolves.toBe('0xrequest');
     expect(channelsClient.requestClose).toHaveBeenCalledWith(operator, newerChannelId);
+    await client.close();
+  });
+});
+
+describe('connect by seller ID', () => {
+  const listedPeerId = '5a'.repeat(20);
+  const relayList = (): Response => new Response(JSON.stringify({
+    peers: [{
+      peerId: listedPeerId,
+      version: 12,
+      region: 'global',
+      timestamp: Date.now(),
+      signature: '0xsig',
+      capabilities: [],
+      providers: [{
+        provider: 'openai',
+        services: ['test-model'],
+        defaultPricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+        maxConcurrency: 2,
+        currentLoad: 0,
+      }],
+    }],
+    static: [],
+    updatedAt: new Date().toISOString(),
+  }), { status: 200 });
+  const ephemeralClient = (): AntseedWebClient => AntseedWebClient.ephemeral({
+    relayUrl: 'http://relay.invalid',
+    wallet: Wallet.createRandom(),
+    payment: { rpcUrl: '' },
+    env: {
+      RTCPeerConnection: class {} as unknown as typeof RTCPeerConnection,
+      WebSocket: class {} as never,
+    },
+  });
+
+  it('prices requests at the price the relay lists for the seller, reading the list once', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => relayList());
+    vi.spyOn(SellerConnection, 'connect').mockImplementation(async () => mockConnection(true).connection);
+    const client = ephemeralClient();
+
+    const session = await client.connect(listedPeerId);
+    await client.connect('5b'.repeat(20));
+    await client.connect(listedPeerId);
+
+    expect(session.peer.defaultInputUsdPerMillion).toBe(3);
+    expect(session.peer.providerPricing?.openai?.defaults).toMatchObject({ inputUsdPerMillion: 3, outputUsdPerMillion: 15 });
+    // The second seller is not listed: the list just read is not read again for it.
+    expect(fetch).toHaveBeenCalledOnce();
+    await client.close();
+  });
+
+  it('uses the list sellers() returned, and the caller\'s pricing without reading the list', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => relayList());
+    vi.spyOn(SellerConnection, 'connect').mockImplementation(async () => mockConnection(true).connection);
+    const client = ephemeralClient();
+
+    await client.sellers();
+    const listed = await client.connect(listedPeerId);
+    const priced = await client.connect('5c'.repeat(20), { defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 2 });
+
+    expect(listed.peer.defaultInputUsdPerMillion).toBe(3);
+    expect(priced.peer.defaultInputUsdPerMillion).toBe(1);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(console.warn).not.toHaveBeenCalled();
+    await client.close();
+  });
+
+  it('connects when the relay list cannot be read, and says once that the seller has no known price', async () => {
+    vi.spyOn(SellerConnection, 'connect').mockImplementation(async () => mockConnection(true).connection);
+    const client = ephemeralClient();
+    const peerId = '5d'.repeat(20);
+
+    const session = await client.connect(peerId);
+    await client.connect(peerId);
+
+    expect(session.peer.peerId).toBe(peerId);
+    expect(session.peer.providerPricing).toBeUndefined();
+    expect(console.warn).toHaveBeenCalledOnce();
+    expect(vi.mocked(console.warn).mock.calls[0]![0]).toContain('Pass its pricing to connect()');
+    // The failed read is tried again by the next connect().
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
     await client.close();
   });
 });
