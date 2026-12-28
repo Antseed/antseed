@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomBytes } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
 import type { SellerRequest, SellerResponse, VerifyContext } from './antseed-node-types.js'
 import { runVerify } from './verifier.js'
 import {
@@ -13,7 +14,7 @@ import {
   sellerBoundPreimage,
 } from './shared.js'
 import { encodeConfidentialSpaceEvidence, encodeTeeTdxEvidence, type TdMeasurements, type VerifyQuoteFn } from './caps/tee-tdx.js'
-import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, confidentialSpaceNonce, type VerifyConfidentialSpaceTokenFn } from './confidential-space.js'
+import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, CS_SELLER_CONFIG_GZ_ENV, MAX_SELLER_CONFIG_BYTES, confidentialSpaceNonce, type VerifyConfidentialSpaceTokenFn } from './confidential-space.js'
 import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
 import { PROVIDER_CLAIMS_CAP_ID, claimsReportData } from './caps/provider-claims.js'
 import { MAX_ATTESTED_BODY_INJECT_LENGTH, MAX_ATTESTED_CONFIG_JSON_LENGTH } from './index.js'
@@ -439,7 +440,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     return acceptedByParser(await runVerify(ctx, verify))
   }
 
-  async function runConfidentialSpaceWith(configJson: string, bodyInject?: string) {
+  async function runConfidentialSpaceWith(configJson: string, bodyInject?: string, gzipped = false) {
     const verifyToken: VerifyConfidentialSpaceTokenFn = async (token) => JSON.parse(token)
     const { ctx } = makeCtx(async (nonce) => {
       const roundNonce = confidentialSpaceNonce(computeReportData(nonce, PEER, BINDING))
@@ -458,7 +459,9 @@ describe('runVerify — attested sellerConfig metadata', () => {
             image_digest: TEST_IMAGE.digest,
             env_override: {
               ANTSEED_TEE_PEER_ID: PEER,
-              [CS_SELLER_CONFIG_ENV]: configJson,
+              ...(gzipped
+                ? { [CS_SELLER_CONFIG_GZ_ENV]: gzipSync(configJson).toString('base64') }
+                : { [CS_SELLER_CONFIG_ENV]: configJson }),
               [CS_SECRETS_ENV]: JSON.stringify({
                 audience: '//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/attestation',
                 secrets: {
@@ -657,6 +660,29 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(findClaim(overLimitRes, NODE)?.ok).toBe(true)
     expect(findClaim(overLimitRes, claimId('seller-node-upstreams'))?.ok).toBe(true)
     expect(overLimitRes.metadata).toBeUndefined()
+  })
+
+  it('returns the same for a gzipped Confidential Space config as for the plain one', async () => {
+    const inject = '{"custom_flag":true}'
+    const plain = await runConfidentialSpaceWith(sampleConfig, inject)
+    const gzipped = await runConfidentialSpaceWith(sampleConfig, inject, true)
+    expect(gzipped.ok).toBe(true)
+    expect(gzipped.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig(), bodyInject: inject } })
+    expect(gzipped.metadata).toStrictEqual(plain.metadata)
+  })
+
+  it('passes a gzipped config over the returned size, up to the largest allowed, without sellerConfig', async () => {
+    for (const [length, returned] of [
+      [MAX_ATTESTED_CONFIG_JSON_LENGTH, true],
+      [MAX_ATTESTED_CONFIG_JSON_LENGTH + 1, false],
+      [MAX_SELLER_CONFIG_BYTES, false],
+    ] as const) {
+      const res = await runConfidentialSpaceWith(sampleConfig.padEnd(length), '{"custom_flag":true}', true)
+      expect(res.ok).toBe(true)
+      expect(findClaim(res, NODE)?.ok).toBe(true)
+      expect(findClaim(res, claimId('seller-node-upstreams'))?.ok).toBe(true)
+      expect(res.metadata !== undefined).toBe(returned)
+    }
   })
 
   it('passes the seller whatever happens to the returned copy', async () => {
