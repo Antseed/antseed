@@ -52,7 +52,7 @@ const DEFAULT_SIGNALING_PORT = 6882;
  * The newest document without cache-write or long-context prices, which browser
  * buyers can't pay yet: sellers sign it without the services that have them.
  */
-const BROWSER_METADATA_VERSION = 20;
+const BROWSER_METADATA_VERSION = 21;
 
 /**
  * Parses `host[:port]`, `[v6]:port`, or a bare IPv6 address (no port).

@@ -70,6 +70,8 @@ Custom bootstrap nodes can be supplied and are merged (deduplicated by `host:por
 METADATA_VERSION = 22
 REASONING_EFFORTS_METADATA_VERSION = 19
 FREE_CACHED_INPUT_METADATA_VERSION = 20
+PROMPT_LIMIT_METADATA_VERSION = 21
+QUANTIZATION_METADATA_VERSION = 21
 EXTENDED_TOKEN_PRICING_METADATA_VERSION = 22
 MIN_SUPPORTED_METADATA_VERSION = 10
 LEGACY_METADATA_VERSION = 12   // served to buyers that do not ask for a version
@@ -109,7 +111,7 @@ METADATA_VERSION_HEADER = "x-antseed-metadata-version"
 | serviceCategories  | object   | Optional per-service map `{ [service]: string[] }` with lowercase tags |
 | serviceApiProtocols| object   | Optional per-service map `{ [service]: string[] }` of supported service API protocols |
 | serviceUnitBillingModels | object | v11+. Optional map `{ [service]: { [protocol]: UnitBillingModelV1 } }` for non-token usage such as `output_images` |
-| serviceCapabilities | object | v12+. Optional map `{ [service]: ServiceCapabilities }` with context/output limits, input/output modalities, reasoning, tool-use, structured-output, and supported-parameter hints |
+| serviceCapabilities | object | v12+. Optional map `{ [service]: ServiceCapabilities }` with context/output limits, input/output modalities, reasoning, tool-use, structured-output, and supported-parameter hints. v19+ adds `reasoningEfforts`. v21+ adds `maxPromptTokens` (the largest prompt the seller accepts for the service, a policy limit distinct from `contextWindow`; an advisory hint buyers may pre-validate against while the seller or upstream remains the authority) and `quantization` (an opaque lowercase precision/quantization label from the seller or upstream, e.g. `bf16`, `fp16`, `fp8`, `int4`, `q4_k_m`, `f16`) |
 | serviceHealth | object | v13+. Optional map `{ [service]: ServiceHealth }` with the seller's own health check result (see below) |
 | servicePerformance | object | v14+. Optional map `{ [service]: ServicePerformance }`: how the service served the seller's buyers in the last hour (see below) |
 | maxConcurrency   | number   | Maximum concurrent requests (>= 1)                           |
@@ -241,10 +243,16 @@ Per provider (repeated providerCount times):
   Per capability entry:
     [service][presenceBits:1][optional uint32 token limits][optional input bitset:1][optional output bitset:1][boolean value bits:1][optional supported parameters]
     [optional video options][optional speech options (v15+)][optional reasoning efforts (v19+)]
+    [optional uint32 maxPromptTokens (v21+)][optional extBits:1 (v21+)][optional quantization (v21+)]
     Presence bits: contextWindow(0), maxOutputTokens(1), inputs(2), reasoning(3),
     toolUse(4), structuredOutput(5), outputs(6), supportedParameters(7).
     Value bits: reasoning(0), toolUse(1), structuredOutput(2), video options follow(3),
-    speech options follow(4, v15+), reasoning efforts follow(5, v19+).
+    speech options follow(4, v15+), reasoning efforts follow(5, v19+),
+    maxPromptTokens follows(6, v21+), extBits byte follows(7, v21+).
+    Extension bits (extBits, non-zero when present): quantization follows(0, v21+);
+    bit 7 is reserved for chaining a further flags byte. Quantization encodes as
+    [len:1][utf8]: an opaque lowercase label (1–32 ASCII letters, digits, `.`, `_`,
+    or `-`, starting with a letter or digit; e.g. `bf16`, `fp8`, `int4`, `q4_k_m`, `f16`).
     Input/output bitsets index into ["text","image","audio","video","pdf"].
     Supported parameters encode as [count:1] then per parameter [len:1][utf8],
     in code-unit sorted order so re-encoding decoded metadata is byte-stable.
@@ -339,6 +347,8 @@ Additional validation rules enforced by `validateMetadata()`:
 - `version` must be between `MIN_SUPPORTED_METADATA_VERSION` (10) and `METADATA_VERSION`.
 - `serviceHealth` requires v13; each entry must reference an announced service and use known status, source and reason codes.
 - `serviceCapabilities.<service>.reasoningEfforts` requires v19: at most 32 unique labels of 1 to 64 visible ASCII characters (`!` to `~`), and empty when the service announces `reasoning: false`.
+- `serviceCapabilities.<service>.maxPromptTokens` requires v21: positive integer <= `MAX_CAPABILITY_TOKEN_COUNT` (1,000,000,000).
+- `serviceCapabilities.<service>.quantization` requires v21: 1 to 32 lowercase ASCII characters matching `^[a-z0-9][a-z0-9._-]{0,31}$`.
 - `servicePerformance` requires v14; each entry must reference an announced service, with `requests` and `successRate` in range and integer optional figures within their wire sizes.
 - `peerId` must be exactly 40 lowercase hex characters.
 - `region` must not be empty.

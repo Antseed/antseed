@@ -82,10 +82,10 @@ describe('metadata v22: cache-write prices and context tiers', () => {
     expect(fieldsOf(with_({ servicePricing: { long: { ...EXTENDED, contextTiers: [] } } }))).toContain('providers[0].servicePricing.long');
   });
 
-  it('leaves such a service out of a v20 document, with every entry for it, and drops a provider left with none', () => {
+  it.each([20, 21])('leaves such a service out of a v%i document, with every entry for it, and drops a provider left with none', (version) => {
     const latest = seller();
     latest.providers = [...latest.providers, { provider: 'only-long', services: ['long'], defaultPricing: FLAT, servicePricing: { long: EXTENDED }, maxConcurrency: 1, currentLoad: 0 }];
-    const older = getMetadataCodec(20).fromLatest(latest);
+    const older = getMetadataCodec(version).fromLatest(latest);
     expect(older.providers).toHaveLength(1);
     expect(older.providers[0]).toMatchObject({ provider: 'openai', services: ['flat'], servicePricing: { flat: FLAT } });
     expect(older.providers[0]!.serviceCategories).toBeUndefined();
@@ -109,7 +109,7 @@ describe('metadata v22: cache-write prices and context tiers', () => {
 
   it('serves each buyer the version it asks for, signed', async () => {
     const announcer = await announce(['flat', 'long'], { flat: FLAT, long: EXTENDED });
-    for (const [requested, version, services] of [[22, 22, ['flat', 'long']], [21, 20, ['flat']], [20, 20, ['flat']], [undefined, 12, ['flat']]] as const) {
+    for (const [requested, version, services] of [[22, 22, ['flat', 'long']], [21, 21, ['flat']], [20, 20, ['flat']], [undefined, 12, ['flat']]] as const) {
       const received = JSON.parse(JSON.stringify(announcer.getMetadataForVersion(requested))) as PeerMetadata;
       expect(received.version).toBe(version);
       expect(received.providers[0]!.services).toEqual(services);
@@ -130,7 +130,7 @@ describe('metadata v22: cache-write prices and context tiers', () => {
     const names = Array.from({ length: 450 }, (_, i) => `model-${i}`);
     const announcer = await announce(['flat', ...names], { flat: FLAT, ...Object.fromEntries(names.map((name) => [name, four])) });
     const served = announcer.getMetadataForVersion(22)!;
-    expect(served.version).toBe(20);
+    expect(served.version).toBe(21);
     expect(served.providers[0]!.services).toEqual(['flat']);
     expect(warn.mock.calls.flat().join()).toMatch(/v22: .*JSON/);
     // A busy seller builds a new document several times a second: it is warned once.

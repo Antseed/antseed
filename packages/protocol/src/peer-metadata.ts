@@ -68,6 +68,18 @@ export const REASONING_EFFORTS_METADATA_VERSION = 19;
  */
 export const FREE_CACHED_INPUT_METADATA_VERSION = 20;
 /**
+ * First version that may carry `capabilities.maxPromptTokens`: the largest prompt
+ * a seller accepts for a service, a policy limit distinct from `contextWindow`.
+ * Older documents leave it out (see each version's vocabulary).
+ */
+export const PROMPT_LIMIT_METADATA_VERSION = 21;
+/**
+ * First version that may carry `capabilities.quantization`: the weight precision
+ * or quantization format of the model being served (e.g. `"bf16"`, `"fp8"`,
+ * `"int4"`, `"q4_k_m"`). Older documents leave it out.
+ */
+export const QUANTIZATION_METADATA_VERSION = 21;
+/**
  * First version that may price a service's cache writes and long-context
  * tiers. Older documents leave such services out: their buyers would price the
  * answer lower than the seller bills it.
@@ -152,8 +164,21 @@ export interface ServiceCapabilities {
   speech?: SpeechOptions;
   /** Total context window in tokens. */
   contextWindow?: number;
+  /**
+   * Largest prompt (input tokens) the seller will accept for this service, a seller
+   * policy independent of and usually smaller than `contextWindow` (e.g. a free or
+   * size-limited tier). A hint buyers may pre-validate against; the seller or
+   * upstream remains the authority. Absent means unknown (metadata v21+).
+   */
+  maxPromptTokens?: number;
   /** Maximum output tokens per response. */
   maxOutputTokens?: number;
+  /**
+   * Opaque lowercase weight precision or quantization label announced by the
+   * seller (e.g. `"bf16"`, `"fp8"`, `"int4"`, `"q4_k_m"`, `"f16"`), 1–32 chars.
+   * Absent means unknown (metadata v21+).
+   */
+  quantization?: string;
   /** Supported input modalities. */
   inputs?: ServiceCapabilityModality[];
   /** Produced output modalities (e.g. `["image"]` for image services). */
@@ -177,8 +202,15 @@ export interface ServiceCapabilities {
   supportedParameters?: string[];
 }
 
-/** Ceiling for announced contextWindow / maxOutputTokens (fits the u32 wire field). */
+/** Ceiling for announced contextWindow / maxPromptTokens / maxOutputTokens (fits the u32 wire field). */
 export const MAX_CAPABILITY_TOKEN_COUNT = 1_000_000_000;
+/** Maximum character length of an announced quantization label. */
+export const MAX_CAPABILITY_QUANTIZATION_LENGTH = 32;
+/** Lowercase precision/quantization label (e.g. fp8, bf16, int4, mxfp4, q4_k_m). */
+export const CAPABILITY_QUANTIZATION_PATTERN = new RegExp(`^[a-z0-9][a-z0-9._-]{0,${MAX_CAPABILITY_QUANTIZATION_LENGTH - 1}}$`);
+export function isServiceQuantization(value: unknown): value is string {
+  return typeof value === "string" && CAPABILITY_QUANTIZATION_PATTERN.test(value);
+}
 export const MAX_CAPABILITY_SUPPORTED_PARAMETERS = 32;
 export const MAX_CAPABILITY_PARAMETER_LENGTH = 32;
 export const MAX_VIDEO_OPTION_VALUES = 64;
@@ -281,7 +313,10 @@ export function validateServiceCapabilityFields(caps: ServiceCapabilities): stri
       errors.push('reasoningEfforts must be empty when reasoning is false');
     }
   }
-  for (const key of ["contextWindow", "maxOutputTokens"] as const) {
+  if (caps.quantization !== undefined && !isServiceQuantization(caps.quantization)) {
+    errors.push(`quantization must be 1-${MAX_CAPABILITY_QUANTIZATION_LENGTH} lowercase characters (letters, digits, '.', '_', '-') starting with a letter or digit`);
+  }
+  for (const key of ["contextWindow", "maxPromptTokens", "maxOutputTokens"] as const) {
     const value = caps[key];
     if (value === undefined) continue;
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > MAX_CAPABILITY_TOKEN_COUNT) {

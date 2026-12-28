@@ -2,7 +2,7 @@ import { defineMetadataVersion, insertBefore, type MetadataLayout } from "../def
 import { extendedTokenPricingField } from "../fields/extended-token-pricing.js";
 import { serviceCategoriesField } from "../fields/service-categories.js";
 import { extendVocabulary } from "../vocabulary.js";
-import { V20_LAYOUT } from "./v20.js";
+import { V21_LAYOUT } from "./v21.js";
 
 /**
  * v22: cache-write prices and long-context price tiers, after the other
@@ -10,9 +10,9 @@ import { V20_LAYOUT } from "./v20.js";
  * the answers lower than the seller bills them.
  */
 export const V22_LAYOUT: MetadataLayout = {
-  ...V20_LAYOUT,
-  providerFields: insertBefore(V20_LAYOUT.providerFields, serviceCategoriesField, extendedTokenPricingField),
-  vocabulary: extendVocabulary(V20_LAYOUT.vocabulary, { extendedTokenPricing: true }),
+  ...V21_LAYOUT,
+  providerFields: insertBefore(V21_LAYOUT.providerFields, serviceCategoriesField, extendedTokenPricingField),
+  vocabulary: extendVocabulary(V21_LAYOUT.vocabulary, { extendedTokenPricing: true }),
 };
 
 export const metadataV22 = defineMetadataVersion({
