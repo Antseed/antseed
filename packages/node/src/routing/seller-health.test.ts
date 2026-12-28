@@ -339,8 +339,7 @@ describe('seller health', () => {
       { inputTokens: 1_000, outputTokens: 400, streamed: true },
       { now: NOW, random: () => 0, explorationRate: 0 },
     );
-    expe
-    t(streamed.scores.get(a)!.expectedSeconds).toBeCloseTo(0.5 + 8);
+    expect(streamed.scores.get(a)!.expectedSeconds).toBeCloseTo(0.5 + 8);
     expect(streamed.scores.get(b)!.expectedSeconds).toBeCloseTo(0.7 + 8);
     expect(streamed.ordered.map((s) => s.peerId[0])).toEqual(['a', 'b']);
     expect(streamed.pool.map((s) => s.peerId[0])).toContain('a');
