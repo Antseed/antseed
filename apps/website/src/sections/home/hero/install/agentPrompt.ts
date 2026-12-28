@@ -2,8 +2,8 @@
 export const SKILL_URL = 'https://antseed.com/skill.md';
 
 /** What the hero copies for the user's coding agent: the setup skill, which installs a gateway and runs a free model first.
- *  With a tag, the link is the same skill at /r/<tag>/skill.md (a rewrite in static/_redirects), so fetches of it can be
- *  counted per ad. */
+ *  With a tag, the link is the same skill at /r/<tag>/skill.md (the Pages Function in src/lib/skillFetchFunction.ts, which counts each fetch in GA4),
+ *  so fetches of it can be counted per ad. */
 export function agentPrompt(tag: string | null): string {
   const url = tag ? `https://antseed.com/r/${tag}/skill.md` : SKILL_URL;
   return `Set up Antseed for me: ${url}`;
@@ -17,6 +17,11 @@ export function skillTag(search: string): string | null {
   const campaign = clean(params.get('utm_campaign'));
   if (!campaign) return null;
   return [campaign, clean(params.get('utm_content'))].filter(Boolean).join('-').slice(0, 40).replace(/-+$/, '');
+}
+
+/** Whether a path segment has the shape `skillTag` makes, so a fetch counts only tags the homepage could have copied. */
+export function isSkillTag(value: string): boolean {
+  return value.length <= 40 && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(value);
 }
 
 function clean(value: string | null): string {

@@ -8,7 +8,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Website: the setup skill is also served at `antseed.com/r/<tag>/skill.md`. A visitor who reaches the homepage from a link with `utm_campaign` (and optionally `utm_content`) copies a prompt with that tag in the skill link, for example `https://antseed.com/r/free-pie/skill.md`, so skill fetches can be counted per campaign. Everyone else still copies `https://antseed.com/skill.md`.
+- Website: the setup skill is also served at `antseed.com/r/<tag>/skill.md`. A visitor who reaches the homepage from a link with `utm_campaign` (and optionally `utm_content`) copies a prompt with that tag in the skill link, for example `https://antseed.com/r/free-pie/skill.md`, so skill fetches can be counted per campaign. Each fetch of a tagged link is sent to Google Analytics as a `skill_fetch` event with its `skill_tag`, when the site's host has a GA4 measurement id and API secret set. Everyone else still copies `https://antseed.com/skill.md`.
+
+### Changed
+
 - Sellers (`@antseed/node`, CLI): stopping a seller, or restarting it from the seller dashboard, now lets the requests it is serving finish instead of cutting them off. It stops advertising, answers new requests, and ones still waiting on a payment, with 503 `seller_shutting_down`, opens no new payment channel, tries to give back what a refused video create had reserved, and collects the final SpendingAuths, including ones waiting for a top-up that is mined within 5 seconds, and the final free-usage signatures, before it closes connections. A buyer retries a refused request with another seller when it has one, but never a video request. The wait is at most 60 seconds by default: set it with `antseed seller start --shutdown-drain-timeout-ms`, `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS` or the SDK's `shutdownDrainTimeoutMs`; `0` skips it. In a terminal, pressing Ctrl-C again, at least a second after the first, stops the seller at once. Give a service manager a longer stop timeout than the wait, with time left for cleanup. Sellers in the TEE image stop as before, without this wait.
 
 ### Fixed
