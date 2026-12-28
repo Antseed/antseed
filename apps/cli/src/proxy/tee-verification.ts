@@ -127,7 +127,7 @@ export class TeeVerification {
     const overtaken = settled !== undefined
       && cache.findAll({ queryKey: [peer.peerId, chosen ?? '', fingerprint] }).some((other) => {
         const verdict = settledEntry(other.state.data as Entry | undefined)
-        return verdict !== undefined && isPass(verdict) !== isPass(settled) && verdict.checkedAt > settled.checkedAt
+        return verdict !== undefined && isPass(verdict) !== isPass(settled) && verdict.seq > settled.seq
       })
     // A display check does not reuse a pass while the seller has no verdict to show: it is there to bring one.
     const nothingShown = requireSellerNode && !rejection && !this.records.get(peer.peerId)?.verdict

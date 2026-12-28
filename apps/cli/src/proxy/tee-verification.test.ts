@@ -741,6 +741,31 @@ test('its own retry of the rejection shown for a seller shows as checking, then 
   service.close();
 });
 
+test('a verdict overtaken within one millisecond is checked again by its own identity, once', async () => {
+  for (const [one, two] of [[undefined, 'team'], ['team', undefined]]) {
+    for (const recovers of [true, false]) {
+      let runs = 0;
+      const counted = (run: () => Promise<VerifyOutcome>) => () => { runs += 1; return run(); };
+      const service = new TeeVerification(strict, () => 1_000);
+      await service.verify(peer, strict, failAttestation, false, one);
+      await service.verify(peer, strict, async () => pass, false, two);
+      const recheck = counted(recovers ? async () => pass : failAttestation);
+      for (let request = 0; request < 3; request += 1) {
+        assert.equal((await service.verify(peer, strict, recheck, false, one)).ok, recovers);
+      }
+      assert.equal(runs, 1, 'one check, then its result is reused');
+      service.close();
+    }
+
+    // A pass from before the other identity's rejection is not reused either.
+    const service = new TeeVerification(strict, () => 1_000);
+    await service.verify(peer, strict, async () => pass, false, one);
+    await service.verify(peer, strict, failAttestation, false, two);
+    assert.equal((await service.verify(peer, strict, failAttestation, false, one)).ok, false);
+    service.close();
+  }
+});
+
 test('the check started last decides what is shown, also within one millisecond', async () => {
   const reject = async (): Promise<VerifyOutcome> => ({ ok: false, verified: false, reason: 'R' });
   const orders = [[passWith('A'), passWith('B'), 'B'], [passWith('B'), passWith('A'), 'A'], [passWith('A'), reject, 'rejected: R'], [reject, passWith('A'), 'A']] as const;
