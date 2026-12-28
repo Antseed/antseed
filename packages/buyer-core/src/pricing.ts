@@ -11,12 +11,6 @@ import { hasExtendedTokenPricing, selectPricingLevel } from '@antseed/protocol/t
 /** Token pricing for a service (USDC per million tokens). A cached-input price that is not set is the input price. */
 export type ServicePricing = ServiceTokenPricing;
 
-/** The token price a request is sent for. */
-export interface SentPricing extends ServicePricing {
-  /** It combines several providers' prices and one of them is flat, so the answer may be billed as flat prices are. */
-  someFlat?: true;
-}
-
 export {
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,

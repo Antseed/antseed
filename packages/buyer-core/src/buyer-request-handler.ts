@@ -28,7 +28,6 @@ import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor, type PricingLevel } from '@antseed/protocol/peer-metadata';
 import { hasExtendedTokenPricing, pricingLevels, selectPricingLevel } from '@antseed/protocol/token-pricing';
-import type { SentPricing } from './pricing.js';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -1056,7 +1055,7 @@ export class BuyerRequestHandler {
     response: SerializedHttpResponse,
     service: string | undefined,
     elapsedMs: number,
-    sentPricing: SentPricing | null,
+    sentPricing: SelectedBillingRoute['tokenPricing'] | null,
   ): void {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
@@ -1513,7 +1512,8 @@ type TokenPricing = NonNullable<SelectedBillingRoute['tokenPricing']>;
  * named provider's (in any letter case) for the service; the highest of the providers that price or
  * offer the service, each at its price for it or else its defaults; then the named provider's
  * defaults, the peer's, the highest defaults. Where several apply, the highest of each kind, so
- * the seller, whichever provider serves the request, is paid up to its own price. Each kind is then
+ * the seller, whichever provider serves the request, is paid up to its own price (but see the limit
+ * of `highestPricing`). Each kind is then
  * at most the highest the peer announced for it, though together they can come to more than any one
  * provider's price. Null when the buyer holds none. Never a price from the seller's 402.
  */
@@ -1522,7 +1522,7 @@ function sentTokenPricing(
   request: SerializedHttpRequest,
   service: string | undefined,
   billingRoute: SelectedBillingRoute | null,
-): SentPricing | null {
+): TokenPricing | null {
   if (billingRoute?.tokenPricing) return billingRoute.tokenPricing;
   const entries = Object.entries(peer.providerPricing ?? {});
   const named = extractRequestedProvider(request);
@@ -1543,11 +1543,17 @@ function sentTokenPricing(
 }
 
 /**
- * The highest of each kind of price among `prices`, whatever the request's input: a tier starts wherever
+ * The highest of each kind of price among `announced`, whatever the request's input: a tier starts wherever
  * one of them has a tier, and holds the highest of what each of them asks from there on. The one price
- * itself when there is one.
+ * itself when there is one. Flat prices and those with tiers or a cache-write price read a split stream
+ * differently, so beside a flat price only the flat ones count.
+ *
+ * Known limit: beside a flat price, what a provider with tiers or a cache-write price bills beyond the flat prices is
+ * paid only within the overdraft window.
  */
-function highestPricing(prices: TokenPricing[]): SentPricing | undefined {
+function highestPricing(announced: TokenPricing[]): TokenPricing | undefined {
+  const flat = announced.filter((price) => !hasExtendedTokenPricing(price));
+  const prices = flat.length > 0 ? flat : announced;
   if (prices.length <= 1) return prices[0];
   const writesPriced = prices.some((price) => pricingLevels(price).some((level) => level.cacheWriteUsdPerMillion !== undefined));
   const highestAt = (inputTokens: number): PricingLevel => {
@@ -1564,12 +1570,11 @@ function highestPricing(prices: TokenPricing[]): SentPricing | undefined {
   return {
     ...highestAt(0),
     ...(thresholds.length > 0 ? { contextTiers: thresholds.map((above) => ({ aboveInputTokens: above, ...highestAt(above + 1) })) } : {}),
-    ...(prices.some(hasExtendedTokenPricing) && !prices.every(hasExtendedTokenPricing) ? { someFlat: true } : {}),
   };
 }
 
 /** The token price `request` would be sent to `peer` for (see `sentTokenPricing`); null when the buyer holds none. */
-export function requestSentPricing(peer: BuyerPeerView, request: SerializedHttpRequest): SentPricing | null {
+export function requestSentPricing(peer: BuyerPeerView, request: SerializedHttpRequest): TokenPricing | null {
   const { routedService, billingRoute } = resolveRequestBilling(peer, request);
   return sentTokenPricing(peer, request, routedService, billingRoute);
 }

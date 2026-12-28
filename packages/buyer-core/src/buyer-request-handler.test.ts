@@ -1950,8 +1950,8 @@ describe('requestSentPricing', () => {
     expect(sent(early, writes)).toEqual(highest);
     expect(sent(writes, early)).toEqual(highest);
     expect(sent(writes)).toBe(writes);
-    // Beside a flat provider the price says so: its answers are read another way.
-    expect(sent(early, one)).toMatchObject({ contextTiers: early.contextTiers, someFlat: true });
+    // Beside a flat price only the flat ones count.
+    expect(sent(early, one, writes)).toBe(one);
     expect(sent(one, { ...one, outputUsdPerMillion: 3 })).toEqual({ inputUsdPerMillion: 1, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 1 });
     // Whichever provider serves the request, and whatever it reports, its own price is covered.
     for (const input of [1, 100, 101, 200, 201, 5_000]) {
