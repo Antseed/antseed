@@ -10,7 +10,7 @@ import { METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metad
 // was added, v15's of the bytes it signed when v15 was added, and v16-v18's of
 // the bytes they signed when v19 (reasoning efforts) was added, and v19's of the
 // bytes it signed when v20 (free cached input) was added: buyers verify those
-// exact bytes, so they must never change. v22 is pinned as it was added; its bytes
+// exact bytes, so they must never change. v21 is pinned as it was added; its bytes
 // may still move until it is released.
 const fixture = (version: number): PeerMetadata => {
   const metadata = {
@@ -66,7 +66,7 @@ const fixture = (version: number): PeerMetadata => {
     metadata.providers[0].servicePricing.m1 = { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0 };
     metadata.providers[1].defaultPricing.cachedInputUsdPerMillion = 0;
   }
-  if (version >= 22) {
+  if (version >= 21) {
     metadata.providers[0].serviceCapabilities.m1.maxPromptTokens = 4000;
     metadata.providers[0].serviceCapabilities.m1.quantization = "fp8";
   }
@@ -92,7 +92,7 @@ const GOLDEN_SHA256: Record<number, string> = {
   18: 'c1d6da3bd6d583d2c1e5546faad13af66e91ef8380df9d1291c2066199fd18a6',
   19: '6f878eb25c152a3a8cf16e618334f8e250310caf01c3c5f7114ce932fc47916b',
   20: '29c315a9f3f2e6dacd245c0b33a6f07effb6a9bd9defcbf054e74b1a1a39e980',
-  22: 'baf52ca034c54bdda9e7bbda1ac462f05df83881d2f192cf97caf01c1a660bae',
+  21: '45e67a618e2a3e37cde3194e4d63ce7c7373b60a5a3882ac5c6c0cac0aeab35c',
 };
 
 describe('metadata signing bytes', () => {
@@ -119,7 +119,7 @@ describe('metadata signing bytes', () => {
   // and survive its own codec unchanged.
   for (const version of SERVED_METADATA_VERSIONS) {
     it(`builds a valid v${version} document from the newest metadata`, () => {
-      const latest = { ...fixture(22), signature: 'ab'.repeat(65) };
+      const latest = { ...fixture(21), signature: 'ab'.repeat(65) };
       latest.providers = [...latest.providers, {
         // A wildcard provider that describes a speech service and a chat one.
         provider: 'wild', services: [], defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
@@ -145,10 +145,10 @@ describe('metadata signing bytes', () => {
       expect(reasoningEfforts).toBe(version >= 19);
       const promptLimit = document.providers.some((provider) =>
         Object.values(provider.serviceCapabilities ?? {}).some((caps) => caps.maxPromptTokens !== undefined));
-      expect(promptLimit).toBe(version >= 22);
+      expect(promptLimit).toBe(version >= 21);
       const quantization = document.providers.some((provider) =>
         Object.values(provider.serviceCapabilities ?? {}).some((caps) => caps.quantization !== undefined));
-      expect(quantization).toBe(version >= 22);
+      expect(quantization).toBe(version >= 21);
       expect(document.providers.find((provider) => provider.provider === 'wild')?.services).toEqual([]);
     });
   }
