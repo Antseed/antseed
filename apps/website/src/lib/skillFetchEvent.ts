@@ -11,6 +11,13 @@ export function skillFetchEvent(tag: string, env: Ga4Env, clientId: string): {ur
   const query = new URLSearchParams({measurement_id: env.GA4_MEASUREMENT_ID, api_secret: env.GA4_API_SECRET});
   return {
     url: `https://www.google-analytics.com/mp/collect?${query}`,
-    body: JSON.stringify({client_id: clientId, events: [{name: 'skill_fetch', params: {skill_tag: tag}}]}),
+    body: JSON.stringify({client_id: clientId, events: [{name: 'skill_fetch', params: {skill_tag: tag}}, {name: liveEventName(tag), params: {skill_tag: tag}}]}),
   };
+}
+
+/** The same fetch under an event name that carries the tag (`sf_free_pie`). GA4's Realtime report can't break an event down by
+ *  a custom parameter, only by event name, so this is what lets ads be compared within minutes instead of the next day.
+ *  Event names allow letters, digits and underscores, at most 40 characters. */
+export function liveEventName(tag: string): string {
+  return `sf_${tag.replace(/-/g, '_')}`.slice(0, 40);
 }
