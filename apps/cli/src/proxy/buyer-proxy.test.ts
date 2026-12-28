@@ -3630,6 +3630,27 @@ test('/v1/models lists the reference price the proxy holds, in the list and for 
   assert.deepEqual(all.find((model) => model.id === 'kimi-k3')?.reference_price, expected)
 })
 
+test('/v1/models lists a seller\'s cache-write price and context tiers as announced, in the list and for one model', async () => {
+  const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0.1 }
+  const extended = { cacheWriteUsdPerMillion: 1.5, contextTiers: [{ aboveInputTokens: 64_000, inputUsdPerMillion: 2, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 0 }] }
+  const seller = (id: string, prices: object) => {
+    const peer = makePeer(id, ['openai'])
+    peer.providerPricing = { openai: { defaults: flat, services: { 'kimi-k3': { ...flat, ...prices } } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
+    return peer
+  }
+  const sellers = [seller('a', {}), seller('b', extended), seller('c', { cacheWriteUsdPerMillion: 0 })]
+  const proxy = makeBuyerProxyWithPeers(sellers, sellers, permissiveRouter())
+  const listed = async (path: string) => JSON.parse((await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path }))).body)
+  const all = (await listed('/v1/models')).data as Array<{ id: string }>
+  for (const model of [all.find((entry) => entry.id === 'kimi-k3'), await listed('/v1/models/kimi-k3')]) {
+    const prices = sellers.map(({ peerId }) => Object.fromEntries(Object.entries(model.peers.find((offer: { peerId: string }) => offer.peerId === peerId))
+      .filter(([field]) => field.endsWith('UsdPerMillion') || field === 'contextTiers')))
+    // A flat offer names neither field, and a cache-write price of 0 is a price.
+    assert.deepEqual(prices, [flat, { ...flat, ...extended }, { ...flat, cacheWriteUsdPerMillion: 0 }])
+  }
+})
+
 test('Price + Trust routing falls back after the preferred cheaper peer fails', async () => {
   const cobaltRelay = makePeer('a', ['openai'])
   cobaltRelay.onChainReputationScore = 99
