@@ -152,6 +152,8 @@ A service's own `pricing` can charge for input written to the upstream's prompt 
 
 These prices belong to a service with its own `pricing` that isn't free, never to the provider's `defaults`. A colony pool can't use them, nor can the image, video and routing plugins, which have no token prices per service: `antseed seller start` refuses to run a provider that does, and the dashboard and `antseed config` refuse to save one. A service that an ant agent serves can't have `contextTiers`.
 
+A seller that goes back to an older release ignores both fields and sells the service at its base prices.
+
 Buyers on older releases and browser buyers on the web SDK don't see such a service, and get a `pricing_upgrade_required` error if they ask for it by name, unless the seller also offers the model at flat prices through another provider and the request names no provider or that one. If a seller has hundreds of such services, its metadata can grow too large to announce them: the seller logs a warning and doesn't sell them. Buyers apply their price caps to the highest price any tier can charge, and accept a cache-write price up to twice their input cap.
 
 ### Capabilities
