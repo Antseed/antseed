@@ -58,6 +58,8 @@ export interface BuyerSellerStackOptions {
   sellerAnswers?: (response: SerializedHttpResponse) => SerializedHttpResponse;
   /** The buyer's deposit: what its channels on the fake chain may hold in all. Default: $50, never used up. */
   depositUsdc?: bigint;
+  /** What the buyer's connection tells the seller it can do. Default: nothing. */
+  buyerCapabilities?: string[];
 }
 
 export interface BuyerSellerStack {
@@ -160,6 +162,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   };
 
   const { buyerSide, sellerSide } = connectionPair();
+  sellerSide.hasRemoteCapability = (capability) => options.buyerCapabilities?.includes(capability) ?? false;
   const sellerPayment = new PaymentMux(sellerSide);
   const sellerVerification = new VerificationMux(sellerSide);
   sellerPayment.onSpendingAuth((payload) => { void seller.handleSpendingAuth(buyerIdentity.peerId, payload, sellerPayment); });

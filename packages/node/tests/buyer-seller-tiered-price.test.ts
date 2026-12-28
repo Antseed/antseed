@@ -1,0 +1,248 @@
+/**
+ * What the buyer counts and signs beside context tiers and a cache-write price: the real buyer stack
+ * against the real seller stack; only the chain is faked. CLI limits ($0.30 per request, $1 reserve)
+ * and a $20 deposit.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
+import { CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1 } from '@antseed/protocol/messages';
+import { PAYMENT_CODE_CHANNEL_EXHAUSTED } from '@antseed/protocol';
+import { setupBuyerSellerStack, type BuyerSellerStack, type BuyerSellerStackOptions } from './helpers/buyer-seller-stack.js';
+import { ANTSEED_STREAMING_RESPONSE_HEADER, type SerializedHttpRequest } from '../src/types/http.js';
+
+const WINDOW = 300_000n;
+const FLAT = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+const TIERED: ServiceTokenPricing = {
+  ...FLAT, cachedInputUsdPerMillion: 0.1, cacheWriteUsdPerMillion: 1.25,
+  contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 2, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.2, cacheWriteUsdPerMillion: 2.5 }],
+};
+const announced = (pricing: ServiceTokenPricing) => ({ providerPricing: { venice: { defaults: FLAT, services: { 'chat-model': pricing } } } });
+/** 250,000 input tokens reach the tier: 100,000 × $2 + 100,000 written × $2.50 + 50,000 read × $0.20 + 100 × $4. */
+const LONG = { prompt_tokens: 250_000, completion_tokens: 100, prompt_tokens_details: { cached_tokens: 50_000, cache_write_tokens: 100_000 } };
+const LONG_COST = 460_400n;
+/** A price no announcement of this seller holds. */
+const ASKED = { inputUsdPerMillion: 1_000_000, outputUsdPerMillion: 2 };
+
+const stacks: BuyerSellerStack[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const stack of stacks.splice(0)) stack.cleanup();
+});
+
+/** A seller whose answers report `usage` and take `delayMs` of the buyer's clock, which stands still otherwise. */
+function stackFor(options: Partial<BuyerSellerStackOptions>, usage: object = LONG, delayMs = 0, whileAnswering?: (stack: BuyerSellerStack) => void, answer: object = { choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }): BuyerSellerStack {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const stack: BuyerSellerStack = setupBuyerSellerStack({
+    sellerPricing: { defaults: FLAT, services: { 'chat-model': TIERED } },
+    announced: announced(TIERED),
+    buyerCapabilities: [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1],
+    usage: { promptTokens: 0, cachedTokens: 0, completionTokens: 100 },
+    maxPerRequestUsdc: WINDOW,
+    maxReserveAmountUsdc: 1_000_000n,
+    depositUsdc: 20_000_000n,
+    ...options,
+    provider: {
+      handleRequest: async (request: SerializedHttpRequest) => {
+        now += delayMs;
+        whileAnswering?.(stack);
+        return {
+          requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+          body: Buffer.from(JSON.stringify({ ...answer, usage })),
+        };
+      },
+      ...options.provider,
+    },
+  });
+  stacks.push(stack);
+  return stack;
+}
+
+/** A request as long as the input its answer reports. */
+const longChat = (stack: BuyerSellerStack, requestId: string): SerializedHttpRequest => ({
+  ...stack.chat(requestId),
+  body: Buffer.from(JSON.stringify({ model: 'chat-model', max_tokens: 100, messages: [{ role: 'user', content: 'Hi '.repeat(90_000) }] })),
+});
+
+/** The seller's first answer to `requestId` says its channel is used up, and asks another price. */
+function exhaustedOnce(requestId: string): NonNullable<BuyerSellerStackOptions['sellerAnswers']> {
+  let exhausted = false;
+  return (response) => {
+    if (response.requestId !== requestId || exhausted) return response;
+    exhausted = true;
+    return { requestId, statusCode: 402, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify({
+      error: 'payment_required', code: PAYMENT_CODE_CHANNEL_EXHAUSTED, minBudgetPerRequest: '10000', requiredCumulativeAmount: '1000000', ...ASKED,
+    })) };
+  };
+}
+
+async function close(stack: BuyerSellerStack): Promise<void> {
+  await stack.close().catch(() => undefined);
+  await stack.settle();
+}
+
+describe('the tiers and the cache-write price a request was sent for', () => {
+  const trackOthers = ({ buyer }: BuyerSellerStack) => {
+    for (let i = 0; i < 600; i += 1) buyer.trackRequestBilling(`other-${i}`, { context: { service: 'other' } } as never);
+  };
+  const cases: Array<[string, Partial<BuyerSellerStackOptions['announced']>, number, ((stack: BuyerSellerStack) => void)?]> = [
+    ['at once', {}, 0],
+    ['after five minutes', {}, 301_000],
+    ['with 600 other requests tracked meanwhile', {}, 0, trackOthers],
+    ['from a peer view that names no providers', { providers: [] }, 301_000],
+  ];
+  for (const [name, view, delayMs, whileAnswering] of cases) {
+    it(`pays an answer in full ${name}`, async () => {
+      const stack = stackFor({ announced: { ...announced(TIERED), ...view } }, LONG, delayMs, whileAnswering);
+      expect((await stack.send(longChat(stack, 'long'))).statusCode).toBe(200);
+      await stack.settle();
+      expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([LONG_COST, LONG_COST]);
+      await close(stack);
+      expect(stack.totalSigned()).toBe(LONG_COST);
+    }, 60_000);
+
+    it(`signs at most one window over an answer's cost, whatever the seller charges, ${name}`, async () => {
+      const stack = stackFor({ announced: { ...announced(TIERED), ...view }, sellerPricing: { defaults: ASKED } }, LONG, delayMs, whileAnswering);
+      expect((await stack.send(longChat(stack, 'dear'))).statusCode).toBe(200);
+      await stack.settle();
+      await close(stack);
+      expect(stack.totalSigned()).toBeLessThanOrEqual(LONG_COST + WINDOW);
+    }, 60_000);
+  }
+
+  it('pays the retry of a request whose channel was replaced in full', async () => {
+    const stack = stackFor({ sellerAnswers: exhaustedOnce('second') });
+    expect((await stack.send(longChat(stack, 'first'))).statusCode).toBe(200);
+    await stack.settle();
+    expect((await stack.send(longChat(stack, 'second'))).statusCode).toBe(200);
+    await stack.settle();
+    expect([stack.chain.size, stack.buyerVerified()]).toEqual([2, LONG_COST]);
+  }, 60_000);
+});
+
+describe('an extended price where several providers may serve a request', () => {
+  // The buyer can't tell which one serves it. One has the lower tier, the other the dearer prices above it.
+  const early: ServiceTokenPricing = { inputUsdPerMillion: 2, outputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 100_000, inputUsdPerMillion: 3, outputUsdPerMillion: 3 }] };
+  const view = (first: ServiceTokenPricing, second: ServiceTokenPricing) => ({
+    providers: undefined, providerPricing: { a: { defaults: FLAT, services: { 'chat-model': first } }, b: { defaults: FLAT, services: { 'chat-model': second } } },
+  });
+  for (const [name, serving, cost] of [['with the lower tier', early, 750_300n], ['with the cache-write price', TIERED, LONG_COST]] as const) {
+    for (const announcedView of [view(early, TIERED), view(TIERED, early)]) {
+      it(`pays the provider ${name} in full, listed ${announcedView.providerPricing.a.services['chat-model'] === serving ? 'first' : 'last'}`, async () => {
+        const stack = stackFor({ announced: announcedView, sellerPricing: { defaults: FLAT, services: { 'chat-model': serving } } });
+        expect((await stack.send(longChat(stack, 'either'))).statusCode).toBe(200);
+        await stack.settle();
+        await close(stack);
+        expect(stack.totalSigned()).toBe(cost);
+      }, 60_000);
+    }
+  }
+});
+
+describe('a tiered seller and requests in flight', () => {
+  it('signs one window past what the buyer received, however many requests are in flight', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let waiting = 0;
+    const stack = stackFor({
+      maxReserveAmountUsdc: 5_000_000n,
+      provider: {
+        handleRequest: async (request: SerializedHttpRequest) => {
+          if (request.requestId.startsWith('slow')) {
+            waiting += 1;
+            await held;
+            return { requestId: request.requestId, statusCode: 500, headers: {}, body: Buffer.from('{"error":"upstream"}') };
+          }
+          return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }], usage: LONG })) };
+        },
+      },
+      sellerAnswers: (response) => response.requestId !== 'ask' ? response : {
+        requestId: 'ask', statusCode: 402, headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ error: 'payment_required', minBudgetPerRequest: '10000', requiredCumulativeAmount: '50000000' })),
+      },
+    });
+    expect((await stack.send(longChat(stack, 'first'))).statusCode).toBe(200);
+    await stack.settle();
+    expect(stack.buyerVerified()).toBe(LONG_COST);
+    const slow = ['slow-1', 'slow-2', 'slow-3', 'slow-4'].map((id) => stack.send(longChat(stack, id)).catch(() => undefined));
+    await vi.waitFor(() => expect(waiting).toBe(4));
+    await stack.send(longChat(stack, 'ask')).catch(() => undefined);
+    await stack.settle();
+    expect(stack.totalSigned()).toBe(LONG_COST + WINDOW);
+    release();
+    await Promise.all(slow);
+  }, 60_000);
+});
+
+describe('a service with tiers and a price per image', () => {
+  const unitModel = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.04 }] };
+  const imageSeller = (options: Partial<BuyerSellerStackOptions> = {}, delayMs = 0) => stackFor({
+    ...options,
+    announced: {
+      ...announced(TIERED),
+      providerServiceApiProtocols: { venice: { services: { 'chat-model': ['openai-images'] } } },
+      providerServiceUnitBillingModels: { venice: { services: { 'chat-model': { 'openai-images': unitModel } } } },
+    },
+    provider: { serviceApiProtocols: { 'chat-model': ['openai-images'] }, serviceUnitBillingModels: { 'chat-model': { 'openai-images': unitModel } } },
+  }, { input_tokens: 1_000, output_tokens: 500 }, delayMs, undefined, { created: 1, data: [{ b64_json: 'AA==' }] });
+  const image = (requestId: string): SerializedHttpRequest => ({
+    requestId, method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ model: 'chat-model', prompt: 'a cat', n: 1 })),
+  });
+  // 1,000 × $1 + 500 × $2 and one image at $0.04.
+  const IMAGE_COST = 42_000n;
+
+  it.each([['at once', 0], ['after five minutes', 301_000]])('pays the tokens and the image of an answer %s', async (_name, delayMs) => {
+    const stack = imageSeller({}, delayMs);
+    expect((await stack.send(image('image'))).statusCode).toBe(200);
+    await stack.settle();
+    expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([IMAGE_COST, IMAGE_COST]);
+  }, 60_000);
+
+  it('pays the tokens and the image of a retry whose channel was replaced', async () => {
+    const stack = imageSeller({ sellerAnswers: exhaustedOnce('second') });
+    expect((await stack.send(image('first'))).statusCode).toBe(200);
+    await stack.settle();
+    expect((await stack.send(image('second'))).statusCode).toBe(200);
+    await stack.settle();
+    expect([stack.chain.size, stack.buyerVerified()]).toEqual([2, IMAGE_COST]);
+  }, 60_000);
+});
+
+describe('an answer cut off at a tiered price', () => {
+  const chunk = (event: object) => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
+  // 4 MB of text in all.
+  const words = Array.from({ length: 90 }, () => ({ choices: [{ index: 0, delta: { content: 'Seeds store a young plant, its food and a coat. '.repeat(1_000) } }] }));
+  const claim = { choices: [], usage: { prompt_tokens: 900_000_000, completion_tokens: 900_000_000 } };
+  it.each([
+    // Twice the prompt's 32 estimated tokens as cache writes, and 4 turns of 10 output tokens.
+    ['4 MB of text', words, 160n],
+    // The request's 96 bytes and at most 32,768 tokens on top, as in a whole answer, and the same output.
+    ['4 MB of text and a claimed input of 900,000,000 tokens', [claim, ...words], 32_944n],
+  ])('signs at most one window over what the request allows, though %s arrived', async (_name, events, allowed) => {
+    const abort = new AbortController();
+    const headers = { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' };
+    const stack = stackFor({
+      sellerPricing: { defaults: ASKED },
+      provider: {
+        handleRequestStream: async (request, callbacks) => {
+          const start = { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array(0) };
+          callbacks.onResponseStart(start);
+          for (const event of events) await callbacks.onResponseChunk({ requestId: request.requestId, data: chunk(event), done: false });
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          abort.abort();
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+          return { ...start, body: Buffer.concat([...events, { choices: [], usage: LONG }].map(chunk)) };
+        },
+      },
+    });
+    const deliver = vi.spyOn(stack.buyer, 'recordDeliveredResponse');
+    const request = { ...stack.chat('cut'), body: Buffer.from(JSON.stringify({ model: 'chat-model', stream: true, max_tokens: 10, messages: [{ role: 'user', content: 'Hi' }] })) };
+    await expect(stack.send(request, { signal: abort.signal })).rejects.toThrow('aborted');
+    await stack.settle();
+    await close(stack);
+    expect(deliver.mock.calls.map(([, , { cutOff, costUsdc }]) => [cutOff, costUsdc])).toEqual([[true, allowed]]);
+    expect(stack.totalSigned()).toBeLessThanOrEqual(allowed + WINDOW);
+  }, 60_000);
+});
