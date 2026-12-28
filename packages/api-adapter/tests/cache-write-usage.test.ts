@@ -169,12 +169,13 @@ describe('cache counts of a translated answer', () => {
       .toMatchObject({ inputTokens: 100, outputTokens: 7, cacheWriteInputTokens: 30 });
   });
 
-  it('shows a client the cache hits a stream ends with, also when its last prompt count is 0', () => {
+  it('shows a client no cache hits beyond the prompt count, and keeps the input known before a last report of 0', () => {
+    // The prompt count includes its cache hits, so a zero count has none.
     const stream = chatStream(plain, { prompt_tokens: 0, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 50 } });
-    expect(clientUsage(translateStream(CHAT, MESSAGES, stream))).toMatchObject({ input_tokens: 0, cache_read_input_tokens: 50 });
-    // Nor does a report of the output alone take them away.
-    const outputLast = chatStream({ prompt_tokens: 0, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 50 } }, { completion_tokens: 7 });
-    expect(clientUsage(translateStream(CHAT, MESSAGES, outputLast))).toMatchObject({ input_tokens: 0, cache_read_input_tokens: 50, output_tokens: 7 });
+    expect(clientUsage(translateStream(CHAT, MESSAGES, stream))).toEqual({ input_tokens: 90, cache_read_input_tokens: 10, output_tokens: 7 });
+    // Nor does a report of the output alone take known cache hits away.
+    const outputLast = chatStream({ prompt_tokens: 80, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 50 } }, { completion_tokens: 7 });
+    expect(clientUsage(translateStream(CHAT, MESSAGES, outputLast))).toMatchObject({ input_tokens: 30, cache_read_input_tokens: 50, output_tokens: 7 });
   });
 
   it.each([

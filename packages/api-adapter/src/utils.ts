@@ -404,8 +404,7 @@ export class UsageTally {
     const fields = estimated ? this.estimatedFields : this.finalFields;
     const named = Object.entries(reported).filter(([, count]) => count != null);
     const usage = extractUsage(merge ? { usage: { ...fields, ...Object.fromEntries(named) } } : value);
-    // A cache hit can come with a zero prompt count: shown, but never billed.
-    const hasInput = usage.inputTokens > 0 || (this.lastInput && usage.cachedInputTokens > 0);
+    const hasInput = usage.inputTokens > 0;
     if (!hasInput && usage.outputTokens <= 0) return;
     const total = estimated ? this.estimated : this.final;
     if (merge && hasInput) for (const [name, count] of named) fields[name] = count;
@@ -440,8 +439,7 @@ export class UsageTally {
  */
 export function withBilledInput(usage: ReportedUsage, tally: UsageTally): ReportedUsage {
   const { outputTokens: _last, ...input } = tally.usage;
-  // No input either way, though a cache hit can come with a zero prompt count.
-  if (input.inputTokens === 0 && input.cachedInputTokens === 0 && usage.inputTokens === 0) return usage;
+  if (input.inputTokens === 0 && usage.inputTokens === 0) return usage;
   const { cacheWriteInputTokens: _replaced, ...reported } = usage;
   return { ...reported, ...input };
 }
