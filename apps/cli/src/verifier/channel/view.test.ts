@@ -16,7 +16,7 @@ const own = (audits: SignedAudit[] = []): OwnState => ({
   audits: audits.map((audit) => ({ audit, shared: true, model: 'kimi-k3', key: 'kimi-k3', runId: 'run', evidencePath: '/e.json', packagePath: null })),
 })
 const store = (ownPostAt: number, audits: SignedAudit[]): ChannelStore => ({
-  version: 1, epoch: EPOCH, publicKeys: {}, sharedAt: { '0xab': 5 },
+  version: 1, epoch: EPOCH, publicKeys: {}, addresses: {}, sealed: {}, sharedAt: { '0xab': 5 },
   posts: {
     [A]: { id: 'a', createdAt: ownPostAt, state: state({ progressAt: 7 }) },
     [B]: { id: 'b', createdAt: NOW - 60, state: state({ progressAt: 9, audits }) },

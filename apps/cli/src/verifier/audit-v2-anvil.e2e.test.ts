@@ -12,6 +12,8 @@ import {
   Contract, ContractFactory, Interface, JsonRpcProvider, TypedDataEncoder, Wallet, getAddress, id, keccak256, toUtf8Bytes,
   type InterfaceAbi, type Log, type TransactionResponse,
 } from 'ethers'
+import { toPeerId } from '@antseed/node'
+import { DEFAULT_DHT_CONFIG, DHTNode } from '@antseed/node/discovery'
 import {
   AUDITOR_ROLE, KBF_V2_CHECK, MODEL_AUDIT_TYPES, VERIFIER_VERDICT, VerificationV2Suite, modelHash, serviceHash,
   signModelAudit, type SignedModelAuditSubmission,
@@ -19,7 +21,8 @@ import {
 import { FIXTURE_CONFIG, referenceFixture, writeSignedAuditRun, type FixtureAudit } from './model-audit-fixtures.test-support.js'
 import type { AuditCheckId } from './audit-checks.js'
 import { auditorRotationForModel } from './audit-assignment.js'
-import { startFakeRelay } from './channel/fake-relay.test-support.js'
+import { readPosts, type AuditorChannel } from './channel/channel.js'
+import { ChannelNetwork } from './channel/network.js'
 import { loadOwnState, ownStateDirectory } from './channel/own-state.js'
 import { configuredVerifierModels } from './model-config.js'
 import { readModuleReports } from './module-reports.js'
@@ -51,6 +54,9 @@ const BUDGET = 10_000n * 10n ** 18n
 /** A confirmation is audited at least an hour after the report it answers. */
 const CONFIRMATION_SECONDS = 3_660
 const CLI_TIMEOUT_MS = 120_000
+const LOCALHOST = '127.0.0.1'
+/** A lookup waits this long for the nodes of ended exchanges. */
+const LOCAL_DHT = { allowPrivateIPs: true, bindHost: LOCALHOST, operationTimeoutMs: 1_000 }
 
 let keySeed = 0
 /** Deterministic test keys: every run makes the same actors in the same order. */
@@ -85,6 +91,10 @@ interface World {
   /** This scenario's three auditors, each its own payout address. */
   auditors: Auditor[]
   auditorWallets: Wallet[]
+  /** An auditor of another module, the only one the others can call: `connectAuditors`. */
+  listener: Wallet
+  /** Has the listener swap posts on the chain's time now. Nothing outside the channel scenarios. */
+  listen: () => Promise<unknown>
   crypto: Record<string, unknown>
   cliHome: string
   ipfs: { importPath: string; env: Record<string, string> }
@@ -129,7 +139,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await scenario('two keys with one payout address are one vote, and their credits go to that address', sharedPayoutScenario)
     await scenario('two signed DIFFs that a third auditor sends in one transaction are recorded at once, for their signers', signedAuditsScenario)
     const channelScenario = (name: string, body: (world: World, disconnect: () => Promise<void>) => Promise<void>) => scenario(`auditor channel: ${name}`, async (current) => {
-      const disconnect = await connectAuditors(current.auditors)
+      const disconnect = await connectAuditors(current)
       try {
         await body(current, disconnect)
       } finally {
@@ -221,7 +231,7 @@ async function setUpWorld(input: { directory: string; rpcUrl: string; provider: 
   const importPath = join(directory, 'mock-ipfs.mjs')
   await writeMockPinataPreload(importPath, join(directory, 'pinata-uploads.jsonl'), join(directory, 'ipfs-store'))
   const world: World = {
-    directory, rpcUrl, provider, contracts, suite, reserve, sellers, auditors: [], auditorWallets, cliHome, deployBlock, tag: '',
+    directory, rpcUrl, provider, contracts, suite, reserve, sellers, auditors: [], auditorWallets, listener: testWallet(), listen: async () => {}, cliHome, deployBlock, tag: '',
     crypto: {
       chainId: 'base-local', rpcUrl,
       usageAccountingAddress: String(usageAccounting.target),
@@ -600,7 +610,7 @@ async function channelDownScenario(world: World, disconnect: () => Promise<void>
   await disconnect()
   await writeRun(world, auditor, 'alone', { SAME: [honest], DIFF: [swapped] })
   const { output } = await exchange(world, auditor)
-  assert.match(output, /channel does not work now/)
+  assert.match(output, /no other auditor heard from this one/)
   submit(world, auditor)
   assert.deepEqual(await waitingReports(world, swapped), [[auditor.wallet.address, 1, 2]])
 }
@@ -650,8 +660,9 @@ async function rewardsScenario(world: World): Promise<void> {
 
 type Seller = World['sellers'][number]
 
-/** One exchange of the auditor over the channel. Not `runCli`: this process carries the posts meanwhile (`connectAuditors`). */
+/** One exchange of the auditor over the channel. Not `runCli`: the listener is in this process (`connectAuditors`). */
 async function exchange(world: World, auditor: Auditor): Promise<CommandResult> {
+  await world.listen()
   const child = spawn(process.execPath, cliArgs(world, auditor, ['exchange', '--skip-version-check']), cliOptions(world))
   let output = ''
   for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', (text: string) => { output += text })
@@ -662,15 +673,35 @@ async function exchange(world: World, auditor: Auditor): Promise<CommandResult> 
   return { status: 0, output }
 }
 
-/** Lets the auditors reach each other, over a transport in this process; the result ends it. */
-async function connectAuditors(auditors: readonly Auditor[]): Promise<() => Promise<void>> {
-  const relay = await startFakeRelay()
-  for (const { configPath } of auditors) {
-    const config = JSON.parse(await readFile(configPath, 'utf8')) as { verifier: Record<string, unknown> }
-    config.verifier['channel'] = { relays: [relay.url] }
+/**
+ * Lets the auditors reach each other: a DHT of their own on this machine and, in this process, the listener. The others
+ * only call it, like auditors without an open port. The result ends both.
+ */
+async function connectAuditors(world: World): Promise<() => Promise<void>> {
+  const dht = new DHTNode({ ...DEFAULT_DHT_CONFIG, ...LOCAL_DHT, peerId: toPeerId('1'.repeat(40)), port: 0, bootstrapNodes: [] })
+  await dht.start()
+  await owned(world, 'auditorRegistry', 'setAuditorRoles', world.listener.address, AUDITOR_ROLE.TEE_ATTESTATION)
+  for (const { configPath } of world.auditors) {
+    const config = JSON.parse(await readFile(configPath, 'utf8')) as { network?: unknown; verifier: Record<string, unknown> }
+    config.verifier['channel'] = {}
+    config.network = {
+      bootstrapNodes: [`${LOCALHOST}:${dht.getPort()}`], noOfficialBootstrap: true, natTraversal: false,
+      allowPrivateIPs: true, bindHost: LOCALHOST, dhtOperationTimeoutMs: LOCAL_DHT.operationTimeoutMs,
+    }
     await writeFile(configPath, JSON.stringify(config))
   }
-  return () => relay.close()
+  const network = await ChannelNetwork.open({
+    port: 0, natTraversal: false, bindHost: LOCALHOST, dht: { ...LOCAL_DHT, bootstrapNodes: [{ host: LOCALHOST, port: dht.getPort() }] },
+  })
+  const channel: AuditorChannel = {
+    key: world.listener.signingKey, chainId: 31337, registry: world.suite.auditorRegistry.contractAddress, epoch: Number(EPOCH), network,
+    auditors: [...world.auditors.map(({ wallet }) => wallet.address), world.listener.address], dataDir: join(world.directory, world.tag, 'listener'),
+  }
+  world.listen = async () => readPosts(channel, await chainTime(world.provider))
+  return async () => {
+    world.listen = async () => {}
+    await Promise.all([network.close(), dht.stop()])
+  }
 }
 
 async function warpBy(world: World, seconds: number): Promise<void> {

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import chalk from 'chalk'
 import { loadConfig } from '../../../config/loader.js'
 import { acquirePidFileLock } from '../../../verifier/atomic-files.js'
-import { channelRelays } from '../../../verifier/channel/settings.js'
+import { channelEnabled } from '../../../verifier/channel/settings.js'
 import { promptHidden } from '../../prompt-hidden.js'
 import { getAddress } from 'ethers'
 import { keystoreAddress, loadKeystoreSigner } from './auditor-identity.js'
@@ -249,7 +249,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
       const auditor = resolveWatchAuditor(options, keystoreSigner)
       if (auditor && !options.auditor) console.log(chalk.dim(`Auditing as ${auditor}, the address of ${options.keystore}`))
       const stepOptions: WatchOptions = { ...options, auditor }
-      const channel = submits && channelRelays(config.verifier) !== null
+      const channel = submits && channelEnabled(config.verifier)
       const evidenceDir = config.verifier?.evidenceDir ?? join(globals.dataDir, 'verifier', 'evidence')
       const lock = await acquirePidFileLock(join(evidenceDir, '.watch.lock'))
       const controller = new AbortController()

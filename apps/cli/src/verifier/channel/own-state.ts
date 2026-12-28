@@ -5,9 +5,9 @@ import { ConfirmAnswerSchema, SignedAuditSchema } from './messages.js'
 
 /** One of this auditor's signed audits that is not on-chain yet, with what this machine needs to send and record it. */
 const HeldAuditSchema = z.object({
-  /** `finishedAt` is the time of the first post with it that was read back. */
+  /** `finishedAt` is the time of the first post with it that another auditor took. */
   audit: SignedAuditSchema,
-  /** Whether a post with it was read back. */
+  /** Whether another auditor has a post with it. */
   shared: z.boolean(),
   model: z.string(),
   /** Its entry in the submit ledger of `runId`, and when each result's audit finished. */

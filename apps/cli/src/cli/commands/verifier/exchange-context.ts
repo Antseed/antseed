@@ -23,6 +23,8 @@ export interface ExchangeContext {
   testGatewayUrl?: string
   rpcUrl?: string
   testTiming: TestTimingConfig | null
+  /** Once aborted, no further audit is prepared or sent. */
+  signal?: AbortSignal
   /** What this auditor holds. A module changes it in place and calls `save`. */
   own: OwnState
   ownDirectory: string

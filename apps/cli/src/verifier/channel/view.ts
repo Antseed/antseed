@@ -5,13 +5,13 @@ import { chainNow } from '../chain-clock.js'
 import type { AuditorState } from './messages.js'
 import { loadOwnState, ownStateDirectory, type OwnState } from './own-state.js'
 import { isOnline, type ChannelReports, type SignedKbfAudit } from './reports.js'
-import { channelRelays } from './settings.js'
+import { channelEnabled } from './settings.js'
 import { channelStorePath, loadChannelStore, type ChannelStore } from './store.js'
 
 /** What this machine knows from the auditor channel, for `verifier run`, `submit` and `assignment`. */
 export interface ChannelView {
   /**
-   * Whether the channel works now: this auditor's own post of the last hour was read back. Without that nobody can be
+   * Whether the channel works now: another auditor has this auditor's own post of the last hour. Without that nobody can be
    * told anything, others' silence means nothing, and every audit is sent as if there were no channel.
    */
   usable: boolean
@@ -51,7 +51,7 @@ export async function loadChannelView(input: {
   auditor?: string
 }): Promise<ChannelView | null> {
   const registry = input.suite.auditorRegistry.contractAddress
-  if (!input.dataDir || !registry || !channelRelays(input.config)) return null
+  if (!input.dataDir || !registry || !channelEnabled(input.config)) return null
   const chainId = Number((await input.suite.provider.getNetwork()).chainId)
   const own = await loadOwnState(ownStateDirectory(input.dataDir, chainId, registry), Number(input.epoch))
   if (!own || (input.auditor && getAddress(input.auditor) !== own.auditor)) return null

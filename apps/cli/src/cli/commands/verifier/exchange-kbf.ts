@@ -110,6 +110,7 @@ function undecidedAnswers({ audit, results }: PreparedItem) {
 async function holdItems(context: ExchangeContext, runId: string, items: readonly PreparedItem[]): Promise<void> {
   const failures: string[] = []
   for (const item of items) {
+    if (context.signal?.aborted) break
     try {
       await holdItem(context, runId, item)
       console.log(chalk.cyan(`${item.audit.key}: signed; the other auditors get it before it is submitted`))
@@ -177,7 +178,7 @@ async function send(context: ExchangeContext): Promise<void> {
   const failures: string[] = []
   // One at a time, on state read again for each: an upload takes minutes.
   const tried = new Set<string>()
-  for (;;) {
+  while (!context.signal?.aborted) {
     const bundle = (await readyBundles(context, await context.view())).find(({ audits }) => !tried.has(audits[0]!.modelHash))
     if (!bundle) break
     tried.add(bundle.audits[0]!.modelHash)

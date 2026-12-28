@@ -3,7 +3,7 @@ import { getAddress } from 'ethers'
 import { z } from 'zod'
 
 /**
- * What an auditor tells the other auditors: its full current state, in every exchange (`channel.ts`).
+ * What an auditor tells the other auditors: its full current state, in every post (`channel.ts`).
  *
  * Values are the contracts' own (verdict and level numbers, check masks), and `uint256` ids are decimal strings, so a
  * signed audit read from JSON goes into its EIP-712 message and its transaction as it is.
@@ -12,7 +12,7 @@ import { z } from 'zod'
 export const MAX_RESULTS_PER_AUDIT = 256
 /** Most entries of each list in one post. `encodeState` drops the rest, a reader refuses them. */
 export const STATE_LIMITS = { working: 64, audits: 32, requests: 256, answers: 256 } as const
-/** The room for one compressed state, the same in every post so its size says nothing. */
+/** Most bytes of one compressed state. */
 export const STATE_BYTES = 32 * 1024
 /** Most JSON a compressed state may unpack to. */
 const MAX_STATE_JSON_BYTES = 512 * 1024
@@ -119,14 +119,13 @@ export function parseState(value: unknown, sender: string, epoch: number): Audit
 }
 
 export interface EncodedState {
-  /** Always `STATE_BYTES` long. */
   bytes: Buffer
   /** How many entries did not fit. */
   dropped: number
 }
 
 /**
- * The state as compressed JSON, padded to `STATE_BYTES`. What does not fit is dropped, never an error: first audits (by
+ * The state as compressed JSON of at most `STATE_BYTES`. What does not fit is dropped, never an error: first audits (by
  * far the largest, and their auditor can still send them itself), then requests, answers and working models, each list
  * from its newest entry on, so that what the others already saw stays.
  */
@@ -141,23 +140,18 @@ export function encodeState(state: AuditorState): EncodedState {
     requests: newestLast(state.requests, (request) => request.askedAt, STATE_LIMITS.requests),
     answers: newestLast(state.answers, (answer) => answer.answeredAt, STATE_LIMITS.answers),
   }
-  let packed = pack(kept)
-  while (!packed) {
+  let bytes = pack(kept)
+  while (!bytes) {
     const list = [kept.audits, kept.requests, kept.answers, kept.working].find((entries) => entries.length > 0)
     if (!list) throw new Error('an empty state does not fit')
     list.pop()
-    packed = pack(kept)
+    bytes = pack(kept)
   }
-  const bytes = Buffer.alloc(STATE_BYTES)
-  bytes.writeUInt32BE(packed.length)
-  packed.copy(bytes, 4)
   return { bytes, dropped: entryCount(state) - entryCount(kept) }
 }
 
 export function decodeState(bytes: Buffer, sender: string, epoch: number): AuditorState {
-  const length = bytes.readUInt32BE()
-  if (length > bytes.length - 4) throw new Error('the state is longer than its post')
-  const json = gunzipSync(bytes.subarray(4, 4 + length), { maxOutputLength: MAX_STATE_JSON_BYTES })
+  const json = gunzipSync(bytes, { maxOutputLength: MAX_STATE_JSON_BYTES })
   return parseState(JSON.parse(json.toString('utf8')), sender, epoch)
 }
 
@@ -165,7 +159,7 @@ function pack(state: AuditorState): Buffer | null {
   const json = Buffer.from(JSON.stringify(state))
   if (json.length > MAX_STATE_JSON_BYTES) return null
   const packed = gzipSync(json)
-  return packed.length <= STATE_BYTES - 4 ? packed : null
+  return packed.length <= STATE_BYTES ? packed : null
 }
 
 function entryCount(state: AuditorState): number {

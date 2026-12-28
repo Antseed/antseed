@@ -36,7 +36,15 @@ export class NatTraversal {
   private _destroyed = false;
 
   /**
-   * Attempt to map the given ports via UPnP/NAT-PMP.
+   * @param options.autoUpdate - Let the library renew the mappings, which last
+   *   2 hours. Default: true. It fails to with NAT-PMP, so a caller that must stay
+   *   reachable turns it off and calls `mapPorts()` again in time.
+   */
+  constructor(private readonly _options: { autoUpdate?: boolean } = {}) {}
+
+  /**
+   * Attempt to map the given ports via UPnP/NAT-PMP. Calling it again starts
+   * over: it removes the earlier mappings and asks the router anew.
    *
    * @param ports - Array of { port, protocol } to map.
    * @param timeoutMs - How long to wait before giving up (default 10s).
@@ -46,18 +54,24 @@ export class NatTraversal {
     ports: Array<{ port: number; protocol: "TCP" | "UDP" }>,
     timeoutMs = 10_000,
   ): Promise<NatTraversalResult> {
-    this._nat = new NatAPI({
-      enablePMP: true,
-      enableUPNP: true,
-      description: "Antseed P2P",
-      ttl: 7200,
-    });
-
     const result: NatTraversalResult = {
       success: false,
       externalIp: null,
       mappings: [],
     };
+
+    if (this._nat) {
+      // A client that once got no NAT-PMP answer never sends another request, so each try needs a new one.
+      await Promise.race([this._nat.destroy(), rejectAfter(timeoutMs, "NAT cleanup timed out")]).catch(() => {});
+    }
+    if (this._destroyed) return result;
+    this._nat = new NatAPI({
+      enablePMP: true,
+      enableUPNP: true,
+      description: "Antseed P2P",
+      ttl: 7200,
+      autoUpdate: this._options.autoUpdate ?? true,
+    });
 
     // Race against timeout
     try {

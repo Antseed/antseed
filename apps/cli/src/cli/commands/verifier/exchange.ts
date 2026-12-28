@@ -6,23 +6,23 @@ import { BaseWallet, getAddress } from 'ethers'
 import { AUDITOR_ROLE, modelHash } from '@antseed/node/payments'
 import pkg from '../../../../package.json' with { type: 'json' }
 import { loadConfig } from '../../../config/loader.js'
+import type { AntseedConfig } from '../../../config/types.js'
 import { readVerifierRunManifest, readVerifierStatus, secondsSinceProgress } from '../../../verifier/audit-artifacts.js'
 import { isPidFileLocked, type FileLock } from '../../../verifier/atomic-files.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
 import { postState, readPosts, type AuditorChannel } from '../../../verifier/channel/channel.js'
-import { publicKeyFromTransactions } from '../../../verifier/channel/chain-keys.js'
 import type { AuditorState } from '../../../verifier/channel/messages.js'
+import { ChannelNetwork } from '../../../verifier/channel/network.js'
 import { loadOwnState, ownStateDirectory, saveOwnState, type OwnState } from '../../../verifier/channel/own-state.js'
-import { channelRelays } from '../../../verifier/channel/settings.js'
-import type { ChannelStore } from '../../../verifier/channel/store.js'
+import { channelEnabled, channelNetworkOptions } from '../../../verifier/channel/settings.js'
+import { channelStorePath, loadChannelStore } from '../../../verifier/channel/store.js'
 import { channelView } from '../../../verifier/channel/view.js'
 import { requireCurrentVerifier } from '../../../verifier/release-check.js'
-import { v2ReportSource } from '../../../verifier/run-chain.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
 import { asError } from '../../../verifier/utils.js'
 import { requireCryptoConfig, requireVerificationSuite } from '../../payment-utils.js'
-import { getGlobalOptions } from '../types.js'
-import { resolveAuditorSigner } from './auditor-identity.js'
+import { getGlobalOptions, type GlobalOptions } from '../types.js'
+import { resolveAuditorSigner, type AuditorSigner } from './auditor-identity.js'
 import { dropHeld, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
 import { kbfExchange } from './exchange-kbf.js'
 import { verifierTestTiming } from './run.js'
@@ -35,7 +35,7 @@ import { acquireSubmitLock } from './submit-workflow.js'
  */
 const MODULES: readonly ExchangeModule[] = [kbfExchange]
 
-interface ExchangeOptions {
+export interface ExchangeOptions {
   publishIpfs?: boolean
   rpcUrl?: string
   keystore?: string
@@ -52,64 +52,114 @@ export function registerVerifierExchangeCommand(verifier: Command): void {
     .option('--skip-version-check', 'exchange even if the latest release audits differently from this CLI, or the check cannot be made')
     .action(async (options: ExchangeOptions, command: Command) => {
       const globals = getGlobalOptions(command)
-      const config = await loadConfig(globals.config)
-      const relays = channelRelays(config.verifier)
-      if (!relays) {
+      if (!channelEnabled((await loadConfig(globals.config)).verifier)) {
         console.log(chalk.dim('The auditor channel is off (verifier.channel.enabled): nothing to exchange.'))
         return
       }
-      await requireCurrentVerifier({
-        command: 'exchange',
-        currentVersion: pkg.version,
-        skip: options.skipVersionCheck === true,
-        strictWhenUnavailable: true,
-        warn: (text) => console.warn(chalk.yellow(text)),
-      })
-      const testTiming = verifierTestTiming(config, options.rpcUrl)
-      const overrides = options.rpcUrl ? { rpcUrl: options.rpcUrl } : {}
-      const evidenceDir = config.verifier?.evidenceDir ?? join(globals.dataDir, 'verifier', 'evidence')
-      const { wallet: signer, address } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, keystoreFlag: options.keystore })
-      const testPublication = config.verifier?.testPublication
-        ? testPublicationFor(config.verifier.testPublication, requireCryptoConfig(config, overrides).rpcUrl)
-        : null
-      const jwt = process.env['PINATA_JWT']?.trim()
-      if (options.publishIpfs !== false && !testPublication && !jwt) {
-        throw new Error('PINATA_JWT is required to publish audit evidence to IPFS; set it, or pass --no-publish-ipfs')
+      const exchanger = new Exchanger(options, globals, { listen: false })
+      try {
+        if (!await exchanger.round()) process.exitCode = 1
+      } finally {
+        await exchanger.close()
       }
-      // `submit` and `exchange` prepare and send the same audits: one at a time.
-      const lock = await waitForSubmitLock(evidenceDir)
-      if (!lock) {
-        console.warn(chalk.yellow('A `verifier submit` or `exchange` is still running on this data dir; the next exchange tries again.'))
-        process.exitCode = 1
-        return
-      }
-      process.once('exit', () => lock.releaseSync())
+    })
+}
+
+/**
+ * The exchanges of one process, all with one signer and over one network, which opens with the first. With `listen` the
+ * other auditors can call this one until `close`; without, it only calls them.
+ */
+export class Exchanger {
+  private signer: AuditorSigner | null = null
+  private opening: Promise<ChannelNetwork> | null = null
+  private warned = ''
+
+  constructor(
+    private readonly options: ExchangeOptions,
+    private readonly globals: Pick<GlobalOptions, 'config' | 'dataDir'>,
+    private readonly mode: { listen: boolean; signal?: AbortSignal },
+  ) {}
+
+  /** One exchange. Returns whether all of it worked, and throws when it could not start. */
+  async round(): Promise<boolean> {
+    const { options, globals: { dataDir }, mode: { signal } } = this
+    const config = await loadConfig(this.globals.config)
+    await requireCurrentVerifier({
+      command: 'exchange',
+      currentVersion: pkg.version,
+      skip: options.skipVersionCheck === true,
+      strictWhenUnavailable: true,
+      warn: (text) => console.warn(chalk.yellow(text)),
+    })
+    const testTiming = verifierTestTiming(config, options.rpcUrl)
+    const overrides = options.rpcUrl ? { rpcUrl: options.rpcUrl } : {}
+    const evidenceDir = config.verifier?.evidenceDir ?? join(dataDir, 'verifier', 'evidence')
+    this.signer ??= await resolveAuditorSigner({ config: config.verifier, dataDir, keystoreFlag: options.keystore })
+    const testPublication = config.verifier?.testPublication
+      ? testPublicationFor(config.verifier.testPublication, requireCryptoConfig(config, overrides).rpcUrl)
+      : null
+    const jwt = process.env['PINATA_JWT']?.trim()
+    if (options.publishIpfs !== false && !testPublication && !jwt) {
+      throw new Error('PINATA_JWT is required to publish audit evidence to IPFS; set it, or pass --no-publish-ipfs')
+    }
+    const network = await this.open(config)
+    // `submit` and `exchange` prepare and send the same audits: one at a time.
+    const lock = await waitForSubmitLock(evidenceDir, signal)
+    if (!lock) {
+      console.warn(chalk.yellow('A `verifier submit` or `exchange` is still running on this data dir; the next exchange tries again.'))
+      return false
+    }
+    try {
       const failed = await exchange({
-        config, relays, signer, auditor: getAddress(address), dataDir: globals.dataDir, evidenceDir, testTiming,
-        banksDir: config.verifier?.banksDir ?? join(globals.dataDir, 'verifier', 'banks'),
+        config, network, signer: this.signer.wallet, auditor: getAddress(this.signer.address), dataDir, evidenceDir, testTiming,
+        banksDir: config.verifier?.banksDir ?? join(dataDir, 'verifier', 'banks'),
         suite: requireVerificationSuite(config, overrides),
         target: options.publishIpfs === false ? null
           : testPublication ? { kind: 'local-test', directory: testPublication.directory } : { kind: 'pinata', jwt: jwt! },
         ...(testPublication ? { testGatewayUrl: testPublication.gatewayUrl } : {}),
         ...(options.rpcUrl ? { rpcUrl: options.rpcUrl } : {}),
+        ...(signal ? { signal } : {}),
       })
-      if (failed) process.exitCode = 1
-    })
+      return !failed
+    } finally {
+      await lock.release()
+    }
+  }
+
+  /** Ends every connection, also of a round that goes on. */
+  async close(): Promise<void> {
+    await (await this.opening)?.close()
+  }
+
+  private async open(config: AntseedConfig): Promise<ChannelNetwork> {
+    const options = channelNetworkOptions({ config: config.verifier, network: config.network, dataDir: this.globals.dataDir })
+    const first = !this.opening
+    const network = await (this.opening ??= ChannelNetwork.open(this.mode.listen ? options : { ...options, port: null }))
+    if (first && network.port !== null) {
+      console.log(chalk.dim(
+        `Auditor channel: the other auditors reach this one on TCP port ${network.port}. Its IP address is public and known as this auditor's, so audit sellers from another one.`,
+      ))
+    }
+    const warnings = network.warnings.join('; ')
+    if (warnings && warnings !== this.warned) console.warn(chalk.yellow(`Auditor channel: ${warnings}`))
+    this.warned = warnings
+    return network
+  }
 }
 
 const LOCK_WAIT_MS = 10 * 60_000
 
-async function waitForSubmitLock(evidenceDir: string): Promise<FileLock | null> {
+async function waitForSubmitLock(evidenceDir: string, signal?: AbortSignal): Promise<FileLock | null> {
   for (const until = Date.now() + LOCK_WAIT_MS; ;) {
     const lock = await acquireSubmitLock(evidenceDir)
-    if (lock || Date.now() >= until) return lock
+    if (lock || signal?.aborted || Date.now() >= until) return lock
     await new Promise((resolve) => setTimeout(resolve, 2_000))
   }
 }
 
 type ExchangeInput = Pick<ExchangeContext,
-  'config' | 'suite' | 'signer' | 'auditor' | 'dataDir' | 'evidenceDir' | 'banksDir' | 'target' | 'testGatewayUrl' | 'rpcUrl' | 'testTiming'
-> & { relays: readonly string[] }
+  'config' | 'suite' | 'signer' | 'auditor' | 'dataDir' | 'evidenceDir' | 'banksDir' | 'target' | 'testGatewayUrl' | 'rpcUrl' | 'testTiming' | 'signal'
+> & { network: ChannelNetwork }
 
 /** One exchange. Returns whether a part of it failed; every part is tried, and the next exchange tries again. */
 async function exchange(input: ExchangeInput): Promise<boolean> {
@@ -130,43 +180,43 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   const save = () => saveOwnState(ownDirectory, own)
   await save()
 
-  const source = v2ReportSource(suite, epoch, { dataDir: input.dataDir })
   const channel: AuditorChannel = {
-    key: signer.signingKey, chainId, registry, epoch: own.epoch, relays: input.relays, dataDir: input.dataDir,
+    key: signer.signingKey, chainId, registry, epoch: own.epoch, network: input.network, dataDir: input.dataDir,
     // Whatever its role: all modules share the channel.
     auditors: [...new Set((await Promise.all(Object.values(AUDITOR_ROLE).map((role) => suite.auditorRegistry.auditorsAt(epoch, role)))).flat())],
-    publicKeyOf: async (address) => publicKeyFromTransactions(suite.provider, address, await source.queryModelAudits({ auditor: address }, source.deploymentBlock)),
   }
-  let store: ChannelStore
-  const read = async () => {
-    const result = await readPosts(channel, await now())
-    store = result.store
-    reportRelays('read', result.relays)
-    const back = new Set(store.posts[auditor]?.state.audits.map((audit) => audit.evidenceHash))
+  // Read from disk each time: the others also swap posts by calling, at any moment.
+  const stored = () => loadChannelStore(channelStorePath(input.dataDir, chainId, registry), own.epoch)
+  /** Notes which of the held audits another auditor has by now. */
+  const noteShared = async () => {
+    const back = new Set((await stored()).posts[auditor]?.state.audits.map((audit) => audit.evidenceHash))
     if (own.audits.every((held) => held.shared || !back.has(held.audit.evidenceHash))) return
     for (const held of own.audits) if (back.has(held.audit.evidenceHash)) held.shared = true
     await save()
   }
+  const read = async () => {
+    await readPosts(channel, await now())
+    await noteShared()
+  }
   const context: ExchangeContext = {
     ...input, window: { epoch, startedAt, endsAt }, now, own, ownDirectory, save, read,
-    view: async () => channelView(own, store, await now()),
+    view: async () => channelView(own, await stored(), await now()),
     workingModels: () => workingModels(evidenceDir),
   }
-  /** Posts what this auditor holds and reads it back, which is what shows that the channel works. */
+  /** Swaps posts with everyone in reach, this auditor's newest among them. That another auditor then has the post is what shows that the channel works. */
   const share = async () => {
-    // Of two posts of one second the readers could keep the older one.
-    const at = Math.max(await now(), (store.posts[auditor]?.createdAt ?? 0) + 1)
+    const at = await now()
     for (const held of own.audits) if (!held.shared) held.audit.finishedAt = at
     await save()
     const posted = await postState(channel, await currentState(context, at), at)
-    reportRelays('post', posted.relays)
     if (posted.dropped > 0) console.warn(chalk.yellow(`${posted.dropped} entries did not fit into this post; the next one carries them.`))
-    if (posted.unreached.length > 0) console.log(chalk.dim(`${posted.unreached.length} auditor(s) cannot read this auditor's posts yet: they never sent a transaction or a post.`))
-    await read()
+    if (posted.unreached.length > 0) console.log(chalk.dim(`${posted.unreached.length} auditor(s) cannot read this auditor's posts yet: they were never in reach.`))
+    await noteShared()
   }
 
   let failed = false
   const attempt = async (what: string, step: () => Promise<void>) => {
+    if (input.signal?.aborted) return
     try {
       await step()
     } catch (error) {
@@ -174,16 +224,17 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
       console.warn(chalk.yellow(`Exchange: could not ${what} (${asError(error).message}); the next exchange tries again.`))
     }
   }
-  await read()
+  await noteShared()
   for (const module of MODULES) await attempt('check which of the held audits are on-chain', () => module.settle(context))
   await attempt('post', share)
+  if (input.signal?.aborted) return failed
   if ((await context.view()).usable) {
     const before = heldCount(own)
     for (const module of MODULES) await attempt('prepare finished audits', () => module.hold(context))
     if (heldCount(own) !== before) await attempt('post', share)
     for (const module of MODULES) await attempt('send the audits that are ready', () => module.send(context))
   } else {
-    console.warn(chalk.yellow('The auditor channel does not work now, so `verifier submit` sends every audit as it is.'))
+    console.log(chalk.dim('Auditor channel: no other auditor heard from this one in the last hour, so `verifier submit` sends every audit as it is.'))
     // Nobody was told about these: `submit` prepares and sends them itself.
     await dropHeld(context, (held) => !held.shared)
   }
@@ -224,11 +275,4 @@ async function workingModels(evidenceDir: string): Promise<Set<string> | null> {
   const manifest = await readVerifierRunManifest(evidenceDir, status.runId).catch(() => null)
   const finished = new Set(manifest?.models.map(({ model }) => model.toLowerCase()))
   return new Set(status.models.map((model) => model.toLowerCase()).filter((model) => !finished.has(model)))
-}
-
-function reportRelays(what: 'read' | 'post', relays: ReadonlyArray<{ relay: string; error: string | null }>): void {
-  const down = relays.filter(({ error }) => error !== null)
-  if (down.length === 0) return
-  const line = `Auditor channel: ${what} failed on ${down.length} of ${relays.length} connections (${down.map(({ relay, error }) => `${relay}: ${error}`).join('; ')})`
-  console.log(down.length === relays.length ? chalk.yellow(line) : chalk.dim(line))
 }

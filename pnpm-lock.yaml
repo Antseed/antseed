@@ -323,9 +323,6 @@ importers:
       '@antseed/telemetry':
         specifier: workspace:*
         version: link:../../packages/telemetry
-      '@noble/curves':
-        specifier: ^2.2.0
-        version: 2.4.0
       '@peculiar/x509':
         specifier: ^2.0.0
         version: 2.0.0
