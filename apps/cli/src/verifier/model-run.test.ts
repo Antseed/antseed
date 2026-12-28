@@ -724,6 +724,20 @@ test('a seller with a long-context or cache-write offer is audited only if every
   for (const protocols of [['openai-images', 'openai-chat-completions'], ['anthropic-messages'], ['openai-responses']]) {
     assert.equal(judged(cheap, [service, { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, protocols]), 'price_above_reference', protocols.join())
   }
+  // Whichever offer comes first: a tier over the cap that no chat request reaches doesn't count itself,
+  const decision: Offer = [service, tiered(9), ['typesafe-systemone']]
+  assert.equal(judged([service, flat], decision), true)
+  assert.equal(judged(decision, [service, flat]), true)
+  // but with it the proxy can send a request to any chat offer, so each of those counts.
+  for (const offers of [[[service, flat], dearFlat, decision], [decision, [service, flat], dearFlat], [dearFlat, decision, [service, flat]]] as Offer[][]) {
+    assert.equal(judged(...offers), 'price_above_reference')
+  }
+  // Of two provider names that differ only in case, the first is billed.
+  const twice = seller(cheap, [service, { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }])
+  twice.providers = ['openai', 'OpenAI']
+  twice.providerPricing = { openai: twice.providerPricing!['provider-0']!, OpenAI: twice.providerPricing!['provider-1']! }
+  twice.providerServiceApiProtocols = { openai: twice.providerServiceApiProtocols!['provider-0']!, OpenAI: twice.providerServiceApiProtocols!['provider-1']! }
+  assert.equal(classifyVerificationTarget(twice, service, targetPolicy).eligible, true)
 })
 
 test('target eligibility refuses cached input priced above input, as the buyer router does', () => {
