@@ -511,4 +511,24 @@ describe('BuyerPaymentManager: a NeedAuth cost is owed only for a response the b
     expect(signed()).toBe(100_000n);
     expect(manager.getVerifiedCost(sellerPeerId)).toBe(100_000n);
   });
+
+  it('signs no more tokens for a response both sides put no cost on than the buyer counted for it', async () => {
+    send('empty');
+    manager.recordDeliveredResponse(sellerPeerId, 'empty', {
+      costUsdc: 0n,
+      sentPricing: PRICING,
+      usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n },
+    });
+    manager.endPaidRequest(sellerPeerId, 'empty');
+    // The session holds a price of nothing for it: at that price any count would cost nothing.
+    (manager as unknown as { _sessionPricing: Map<string, unknown> })._sessionPricing.set(sellerPeerId, {
+      defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: {},
+    });
+    await sellerSends({
+      requestId: 'empty', lastRequestCost: '0', inputTokens: '100000000', outputTokens: '50000000',
+      requiredCumulativeAmount: '1000',
+    });
+    expect(signed()).toBe(1_000n);
+    expect(signedUsage().cumulativeInputTokens).toBe(0n);
+  });
 });
