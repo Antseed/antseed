@@ -412,6 +412,9 @@ export function classifySellerStream(summary: SseStreamSummary, clientAborted: b
 /** The data of the event being read, decoded: none, `[DONE]`, a JSON object, or too large to buffer. */
 type PendingData = { kind: 'json'; event: Json } | { kind: 'done' } | { kind: 'overflow' } | null
 
+/** The fields of an SSE stream. */
+const SSE_FIELDS = ['data', 'event', 'id', 'retry']
+
 /** Text of one SSE event or `data:` line, capped at `MAX_SSE_EVENT_CHARS` and freed immediately on overflow. */
 class BoundedText {
   text = ''
@@ -493,7 +496,7 @@ export class SseStreamTracker {
   private sawLastFrame = false
   /** A complete event was too large to read, and its name does not say what it was. */
   private unread = false
-  /** It had a comment or a field that brings no data (`event`, `id`, `retry`). */
+  /** It had a comment or a field that brings no data (`event`, `id`, `retry`, an empty `data`). */
   private sawMetadata = false
   /** It had any other line. */
   private sawOther = false
@@ -704,10 +707,16 @@ export class SseStreamTracker {
     this.expectOptionalSpace = false
   }
 
-  /** Notes the current line's field. */
+  /** Notes the current line's field: `data` with nothing in it, or a name cut at the end of the stream, brings nothing either. */
   private noteField(): void {
-    if (this.fieldName === 'event' || this.fieldName === 'id' || this.fieldName === 'retry') this.sawMetadata = true
-    else if (this.fieldName !== '') this.sawOther = true
+    const name = this.fieldName
+    if (name === '') return
+    const noData = this.data.text === '' && !this.data.overflowed
+    const bringsNothing = this.lineState === 'start'
+      ? SSE_FIELDS.some((field) => field.startsWith(name))
+      : name === 'data' ? noData : SSE_FIELDS.includes(name)
+    if (bringsNothing) this.sawMetadata = true
+    else this.sawOther = true
   }
 
   /** The data of the event being read, decoded. */
