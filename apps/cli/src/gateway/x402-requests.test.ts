@@ -9,6 +9,7 @@ import { test, type TestContext } from 'node:test'
 import { x402RequestsConfig } from '../cli/commands/gateway/shared.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir, waitFor } from './console-api/test-support.js'
+import { sendJson as json } from './request-http.js'
 import { GatewayServer } from './server.js'
 import type { SpendFeedState } from './spend-feed.js'
 import { GatewayStore } from './store.js'
@@ -35,10 +36,6 @@ const receiptOf = (payment: string) => ({ success: true, transaction: `update-of
 const request = (maxTokens: number) => ({ max_tokens: maxTokens })
 
 type Answer = (res: http.ServerResponse, req: http.IncomingMessage, body: string) => unknown
-
-function json(res: http.ServerResponse, status: number, body: object): void {
-  res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
-}
 
 /** A gateway that sells `FILE`, in front of a buyer and a facilitator whose answers a test can replace. */
 async function sell(t: TestContext, { shutdownDrainMs = 50, listenHost = '127.0.0.1' } = {}) {
