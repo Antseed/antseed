@@ -23,7 +23,7 @@ import { revertReason } from '../../../verifier/publish/outcome.js'
 import { raisedByTest } from '../../../verifier/publish/projection.js'
 import { v2ConfiguredSources, type V2ReportSource } from '../../../verifier/run-chain.js'
 import { asError, normalized } from '../../../verifier/utils.js'
-import { dropHeld, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
+import { dropHeld, removePackages, type AuditToHold, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
 import { pendingTransactionReason, prepareV2Audits, prepareV2Submission, refuseShortenedRuns, splitForChannel, verdictLabel, type PreparedItem } from './submit-v2.js'
 import { packageAudit, pendingTransactionCount, publishedQuestions, upload } from './submit-workflow.js'
 
@@ -153,6 +153,7 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
     const others = only ? submission.manifest.modelOrder.map((model) => model.toLowerCase()).filter((model) => model !== only.toLowerCase()) : []
     const items = await prepareV2Audits(
       kind, { ...context, address, dryRun: false, channel }, { window, submission }, new Set([...working, ...others]),
+      new Set(context.billingWithDiff.map(({ item }) => normalized(item.audit.evidenceHash))),
     )
     return { runId: submission.manifest.runId, items, channel }
   }
@@ -180,51 +181,89 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
   }
 
   async function holdItems(context: ExchangeContext, runId: string, items: readonly Item[]): Promise<void> {
+    const all = items.map((item): AuditToHold => ({ item, sign: () => signItem(context, runId, item), checkAgain: () => checkAgain(context, item) }))
+    const ready = all.filter(({ item }) => !item.unsharedDiffs)
+    const modelOf = ({ item }: AuditToHold) => normalized(item.audit.modelHash)
+    // Each audit by itself, except where a billing audit waits: its model is shared as a whole.
+    const together = new Set(context.billingWithDiff.map(modelOf))
+    const groups = [
+      ...[...together].map((model) => [...ready, ...context.billingWithDiff].filter((entry) => modelOf(entry) === model)),
+      ...ready.filter((entry) => !together.has(modelOf(entry))).map((entry) => [entry]),
+    ]
     const failures: string[] = []
-    for (const item of items) {
+    for (const group of groups) {
       if (context.signal?.aborted) break
+      const keys = [...new Set(group.map(({ item }) => item.audit.key))].join(', ')
+      const carried = new Set(group.filter(({ item }) => !item.unsharedDiffs)
+        .flatMap(({ item }) => item.results.map((row) => resultTimeKey(row.agentId, row.serviceHash))))
+      if (group.some(({ item }) => [...item.unsharedDiffs ?? []].some((seller) => !carried.has(seller)))) {
+        console.log(chalk.cyan(`${keys}: not shared yet: the billing evidence shows a DIFF whose model audit can't be shared now`))
+        continue
+      }
       try {
-        await holdItem(context, runId, item)
-        console.log(chalk.cyan(`${item.audit.key}: signed; the other auditors get it before it is submitted`))
-        await context.share()
+        await holdTogether(context, group)
       } catch (error) {
-        failures.push(`${item.audit.key}: ${asError(error).message}`)
+        failures.push(`${keys}: ${asError(error).message}`)
       }
     }
+    context.billingWithDiff.push(...all.filter(({ item }) => item.unsharedDiffs))
     if (failures.length > 0) throw new Error(failures.join('; '))
   }
 
+  /** Signs the audits, then holds and shares them at once; none of them when one fails or a stop comes in between. */
+  async function holdTogether(context: ExchangeContext, group: readonly AuditToHold[]): Promise<void> {
+    const signed: HeldAudit[] = []
+    try {
+      for (const { sign } of group) {
+        // The uploads take minutes, and the others must go on hearing from this auditor.
+        if (signed.length > 0) await context.share()
+        if (context.signal?.aborted) return
+        signed.push(await sign())
+      }
+      // The uploads after an audit's own may have taken long too.
+      if (group.length > 1) for (const { checkAgain } of group) await checkAgain()
+      context.own.audits.push(...signed)
+      await context.save()
+    } finally {
+      await removePackages(context.own, signed)
+    }
+    for (const { key } of signed) console.log(chalk.cyan(`${key}: signed; the other auditors get it before it is submitted`))
+    await context.share()
+  }
+
   /**
-   * Signs an audit and holds it. Its evidence is uploaded encrypted, for whoever sends the audit; its questions retire now,
-   * since the evidence is published at a time this auditor may not choose.
+   * Throws when an audit can't be shared any more. The uploads take a while, and the others go on meanwhile. That its model
+   * goes to the others stays decided: the part with the DIFF may be with them already.
    */
-  async function holdItem(context: ExchangeContext, runId: string, { audit, results }: Item): Promise<void> {
+  async function checkAgain(context: ExchangeContext, { audit }: Item): Promise<void> {
+    const { items } = await preparedItems(context, audit.model)
+    if (!items.some((item) => item.audit.evidenceHash === audit.evidenceHash)) {
+      throw new Error('not shared: meanwhile a run took the model up again, or its results or the other auditors\' findings changed')
+    }
+  }
+
+  /**
+   * Signs an audit. Its evidence is uploaded encrypted, for whoever sends the audit; its questions retire now, since the
+   * evidence is published at a time this auditor may not choose.
+   */
+  async function signItem(context: ExchangeContext, runId: string, item: Item): Promise<HeldAudit> {
+    const { audit, results } = item
     const { suite, signer, target, evidenceDir, ownDirectory } = context
     const domain = await spec.client(suite).signingDomain()
-    // The uploads take a while, this audit's and those before it, and the others go on meanwhile. That its model goes to
-    // the others stays decided: the part with the DIFF may be with them already.
-    const checkAgain = async () => {
-      const { items } = await preparedItems(context, audit.model)
-      if (!items.some((item) => item.audit.evidenceHash === audit.evidenceHash)) {
-        throw new Error('not shared: meanwhile a run took the model up again, or its results or the other auditors\' findings changed')
-      }
-    }
     const earlier = context.unshared.find((held) => held.audit.evidenceHash === normalized(audit.evidenceHash) && isSignedByAuditor(domain, held.audit))
     if (earlier) {
-      await checkAgain()
-      context.own.audits.push(earlier)
-      return context.save()
+      await checkAgain(context, item)
+      return earlier
     }
     await writeModelAuditEvidence(audit)
     const packed = target ? packEvidence(await packageAudit(evidenceDir, runId, audit)) : null
     const packagePath = packed ? join(ownDirectory, `${normalized(audit.evidenceHash)}.json.gz`) : null
-    if (packed) await writeBytesAtomic(packagePath!, packed, 0o600)
     const shared = packed && target ? await (async () => {
       const { file, key, hash } = encryptEvidence(packed)
       const { uri } = await upload(encryptedPublication(file, hash), target)
       return { uri: `${uri}/${EVIDENCE_FILE_NAME}`, key, hash }
     })() : null
-    await checkAgain()
+    await checkAgain(context, item)
     await retireQuestions(context, runId, audit)
     const signed = await spec.sign(signer, domain, {
       expectedEpoch: audit.expectedEpoch, modelHash: audit.modelHash, evidenceHash: audit.evidenceHash, results,
@@ -239,13 +278,13 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
       ...(shared ? { evidence: shared } : {}),
     })
     if (!isSignedByAuditor(domain, signedAudit)) throw new Error('its signature is not valid, so no other auditor could send it')
-    context.own.audits.push({
+    if (packed) await writeBytesAtomic(packagePath!, packed, 0o600)
+    return {
       audit: signedAudit, shared: false,
       model: audit.model, key: audit.key, runId, evidencePath: audit.evidencePath,
       ...(audit.auditedAt ? { auditedAt: audit.auditedAt } : {}),
       packagePath,
-    })
-    await context.save()
+    }
   }
 
   /** Checked before an audit is shared: the contract checks it only once another auditor sends the audit. */

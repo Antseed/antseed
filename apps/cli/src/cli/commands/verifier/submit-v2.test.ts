@@ -459,6 +459,26 @@ test('a KBF audit that shows a FAULT is shared after the billing audit with it, 
   assert.equal(calls.length, 2, 'this epoch is a day long')
 })
 
+test('a billing audit that shows a DIFF still to be shared names it, and its FAULT then holds no model audit back', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7', { billed: true, models: ['model-a', 'model-b'], verdicts: { 'model-a': 'DIFF' }, overbilled: ['model-b'] })
+  const { window, submission } = await longEpoch(fixture.evidenceDir)
+  const prepared = async (kind: 'kbf' | 'billing', { canAct = true, endsAt = window.endsAt, billingToShare = new Set<string>() } = {}) => (await captured(async () => prepareV2Audits(kind, {
+    config: fixture.config, suite: mockV2Suite({ epoch: 7n, canAct, billing: {} }).suite, evidenceDir: fixture.evidenceDir, banksDir: fixture.banksDir, address: fixture.auditor.address,
+    signer: fixture.auditor, testTiming: null, target: { kind: 'local-test', directory: 'unused' }, dryRun: false, channel: channelWith(true),
+  }, { window: { ...window, endsAt }, submission }, new Set(), billingToShare))).value
+  const named = async (options?: Parameters<typeof prepared>[1]) => (
+    (await prepared('billing', options)).map(({ audit, unsharedDiffs }) => [audit.model, [...unsharedDiffs ?? []]])
+  )
+  assert.deepEqual(await named(), [['model-a', [resultTimeKey(1n, serviceHash('model-a'))]], ['model-b', []]])
+  assert.deepEqual(await named({ canAct: false }), [['model-a', []], ['model-b', []]], 'an auditor of the billing audits alone has no DIFF to share')
+  assert.deepEqual(await named({ endsAt: dayStart + 86_400 }), [['model-a', []], ['model-b', []]], 'nothing waits in the epoch\'s last day')
+
+  const models = async (billingToShare?: Set<string>) => (await prepared('kbf', billingToShare ? { billingToShare } : {})).map(({ audit }) => audit.model)
+  assert.deepEqual(await models(), ['model-a'])
+  const faulty = (await prepared('billing')).find(({ audit }) => audit.model === 'model-b')!
+  assert.deepEqual(await models(new Set([faulty.audit.evidenceHash])), ['model-a', 'model-b'], 'both are shared together')
+})
+
 test('a shared audit waits for its own day also while the channel does not work; one nobody got does not', () => {
   const [now, end] = [1_000_000, 1_400_000]
   const held = (view: ChannelView, at = now) => [...heldModels(view, at, end)]
