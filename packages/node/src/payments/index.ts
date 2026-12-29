@@ -243,7 +243,7 @@ export {
   computeCostUsdc,
   estimateCostFromBytes,
   estimateTokensFromBytes,
-  estimateTokensFromBytesSampled,
+  estimateTokensFromBytesFast,
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,
 } from './pricing.js';

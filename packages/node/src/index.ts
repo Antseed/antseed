@@ -292,7 +292,7 @@ export {
   announcedServicePricing,
   computeCostUsdc,
   estimateTokensFromBytes,
-  estimateTokensFromBytesSampled,
+  estimateTokensFromBytesFast,
   estimateTokensFromText,
   type ServicePricing,
 } from './payments/pricing.js';

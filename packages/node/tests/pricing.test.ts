@@ -3,7 +3,7 @@ import {
   computeCostUsdc,
   estimateCostFromBytes,
   estimateTokensFromBytes,
-  estimateTokensFromBytesSampled,
+  estimateTokensFromBytesFast,
   estimateTokensFromText,
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,
@@ -35,26 +35,57 @@ describe('pricing utilities', () => {
     expect(tokens).toBeLessThan(30);
   });
 
-  // ── estimateTokensFromBytesSampled ──
+  // ── estimateTokensFromBytesFast ──
 
-  it('estimateTokensFromBytesSampled is exact for bodies up to 64 KiB', () => {
-    const body = new TextEncoder().encode(JSON.stringify({ input: 'Explain the code below. '.repeat(2000) }));
-    expect(body.length).toBeLessThanOrEqual(64 * 1024);
-    expect(estimateTokensFromBytesSampled(body)).toBe(estimateTokensFromBytes(body));
-  });
+  describe('estimateTokensFromBytesFast', () => {
+    const encoder = new TextEncoder();
+    const same = (text: string) => {
+      const bytes = encoder.encode(text);
+      expect(estimateTokensFromBytesFast(bytes), JSON.stringify(text.slice(0, 200))).toBe(estimateTokensFromBytes(bytes));
+    };
 
-  it('estimateTokensFromBytesSampled stays close to the full estimate for large bodies', () => {
-    const turns = Array.from({ length: 400 }, (_, i) => ({
-      role: i % 2 ? 'assistant' : 'user',
-      content: i % 3
-        ? `function handler${i}(req, res) {\n  const body = JSON.parse(req.body);\n  return res.status(200).json({ ok: true, id: ${i} });\n}\n`.repeat(8)
-        : `Turn ${i}: please review the change and point out anything that could break in production. `.repeat(12),
-    }));
-    const body = new TextEncoder().encode(JSON.stringify({ model: 'm', input: turns }));
-    expect(body.length).toBeGreaterThan(256 * 1024);
-    const exact = estimateTokensFromBytes(body);
-    const sampled = estimateTokensFromBytesSampled(body);
-    expect(Math.abs(sampled - exact) / exact).toBeLessThan(0.1);
+    it('counts what tokenx does for a large body of code and prose', () => {
+      const turns = Array.from({ length: 400 }, (_, i) => ({
+        role: i % 2 ? 'assistant' : 'user',
+        content: i % 3
+          ? `function handler${i}(req, res) {\n  const body = JSON.parse(req.body);\n  return res.status(200).json({ ok: true, id: ${i} });\n}\n`.repeat(8)
+          : `Turn ${i}: please review the change and point out anything that could break in production. `.repeat(12),
+      }));
+      const text = JSON.stringify({ model: 'm', input: turns });
+      expect(text.length).toBeGreaterThan(256 * 1024);
+      same(text);
+    });
+
+    it('counts what tokenx does for every character, alone and inside a word', () => {
+      const differs = [];
+      for (let code = 0; code <= 0xffff; code++) {
+        const char = String.fromCharCode(code);
+        const bytes = encoder.encode(`${char} seedling${char}s 2024${char}`);
+        if (estimateTokensFromBytesFast(bytes) !== estimateTokensFromBytes(bytes)) differs.push(code);
+      }
+      expect(differs).toEqual([]);
+    });
+
+    it('counts what tokenx does for mixed scripts, digits, punctuation and emoji', () => {
+      const chars = [...'aZ9 .,"_-\n\t中가éłß😀𠀀'];
+      let seed = 1;
+      for (let i = 0; i < 5_000; i++) {
+        same(Array.from({ length: i % 25 }, () => {
+          seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+          return chars[(seed >> 8) % chars.length]!;
+        }).join(''));
+      }
+    });
+
+    it('counts numbers and white space by their length', () => {
+      const count = (text: string) => estimateTokensFromBytesFast(encoder.encode(text));
+      expect(count('2024 100000')).toBe(2);
+      expect(count('7'.repeat(30_000))).toBe(5_000);
+      expect(count(`{\n${' '.repeat(16)}}`)).toBe(2);
+      expect(count(' '.repeat(32_000))).toBe(1_000);
+      expect(count('Bonjour\u00a0!')).toBe(3);
+      expect(count('\u00a0'.repeat(1_000))).toBe(250);
+    });
   });
 
   // ── estimateTokensFromText ──

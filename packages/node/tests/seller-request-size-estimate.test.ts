@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
+import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
 import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { MessageType } from '../src/types/protocol.js';
@@ -36,11 +37,25 @@ const withScreenshot = (part: Record<string, unknown>) => chat([{ type: 'text', 
 /** A text-only chat of the same size: its bytes are tokens upstream, so it must still count in full. */
 const LONG_TEXT = chat('seed '.repeat(400_000));
 
-function provider(): Provider {
+/** Long prompts that are not even prose: every part and every kind of character counts. */
+const UNEVEN_PROMPTS: Array<[string, Uint8Array]> = [
+  ['text with blank stretches', (() => {
+    const body = LONG_TEXT.slice();
+    const [first, last] = [chat('').length - '"}]}'.length, body.length - '"}]}'.length];
+    const stride = Math.floor((body.length - 8_192) / 7);
+    for (let i = 0; i < 8; i++) body.fill(0x20, Math.max(first, i * stride), Math.min(last, i * stride + 8_192));
+    return body;
+  })()],
+  ['digits', chat(` ${'7'.repeat(1_000_000)} `)],
+  ['spaces', chat(' '.repeat(2_000_000))],
+  ['no-break spaces', chat('\u00a0'.repeat(1_000_000))],
+];
+
+function provider(price = PRICE): Provider {
   return {
     name: 'p',
     services: ['test-model'],
-    pricing: { defaults: PRICE },
+    pricing: { defaults: price },
     maxConcurrency: 1,
     handleRequest: vi.fn(async (request: SerializedHttpRequest) => ({
       requestId: request.requestId,
@@ -80,16 +95,17 @@ function paymentManager(reserveMax: bigint) {
 }
 
 /** Serves one request and returns the status the buyer is answered. */
-async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint }) {
+async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; freeTier?: SellerFreeTierLimiter; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint }) {
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
-    providers: [provider()],
+    providers: [provider(options.freeTier ? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } : PRICE)],
     sellerPaymentManager: paymentManager(options.reserveMax ?? 1_000_000_000n) as any,
     sessionTracker: null,
     channelsClient: {} as any,
     announcer: null,
     emit: () => false,
     sellerBuyerLimiter: options.limiter ?? null,
+    ...(options.freeTier ? { sellerFreeTierLimiter: options.freeTier } : {}),
     ...(options.reserveEstimateOverdraftUsdc !== undefined ? { reserveEstimateOverdraftUsdc: options.reserveEstimateOverdraftUsdc } : {}),
   });
   const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
@@ -162,6 +178,10 @@ describe('seller pre-request size estimate', () => {
       expect(await serve(LONG_TEXT, { limiter: limiter() })).toBe(429);
     });
 
+    it.each(UNEVEN_PROMPTS)('counts a long prompt of %s in full', async (_kind, body) => {
+      expect(await serve(body, { limiter: limiter() })).toBe(429);
+    });
+
     it.each(LONG_ATTACHMENT_PARTS)('still counts %s by its size', async (_shape, part) => {
       expect(await serve(withScreenshot(part), { limiter: limiter() })).toBe(429);
     });
@@ -186,6 +206,10 @@ describe('seller pre-request size estimate', () => {
       expect(await serve(LONG_TEXT, reserve)).toBe(402);
     });
 
+    it.each(UNEVEN_PROMPTS)('counts a long prompt of %s in full', async (_kind, body) => {
+      expect(await serve(body, reserve)).toBe(402);
+    });
+
     it.each(LONG_ATTACHMENT_PARTS)('still refuses %s the reserve cannot cover', async (_shape, part) => {
       expect(await serve(withScreenshot(part), reserve)).toBe(402);
     });
@@ -196,6 +220,18 @@ describe('seller pre-request size estimate', () => {
 
     it.each(IMAGE_SHAPED_TEXT)('refuses image-shaped text in %s the reserve cannot cover', async (_shape, body) => {
       expect(await serve(body, reserve)).toBe(402);
+    });
+  });
+
+  describe("a new buyer's free requests", () => {
+    const freeTier = () => new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, newBuyerMaxInputTokens: LIMIT_TOKENS });
+
+    it('serves a short prompt', async () => {
+      expect(await serve(chat('Hi.'), { freeTier: freeTier() })).toBe(200);
+    });
+
+    it.each([['prose', LONG_TEXT] as [string, Uint8Array], ...UNEVEN_PROMPTS])('counts a long prompt of %s in full', async (_kind, body) => {
+      expect(await serve(body, { freeTier: freeTier() })).toBe(403);
     });
   });
 });

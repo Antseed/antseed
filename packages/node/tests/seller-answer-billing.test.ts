@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
-import { estimateTokensFromBytes, estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
+import { estimateTokensFromBytes, estimateTokensFromBytesFast, estimateTokensFromText } from '../src/payments/pricing.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { MessageType } from '../src/types/protocol.js';
@@ -15,7 +15,7 @@ const CHANNEL = '0x' + 'ab'.repeat(32);
 /** $1 per million tokens: N tokens price to exactly N base units. */
 const PRICE = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
 const REQUEST_BODY = encoder.encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Tell me about seeds.' }], stream: true }));
-const REQUEST_TOKENS = estimateTokensFromBytesSampled(REQUEST_BODY);
+const REQUEST_TOKENS = estimateTokensFromBytesFast(REQUEST_BODY);
 
 /** One SSE event of an OpenAI chat stream. */
 const chunk = (fields: Record<string, unknown>): string => `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 1, model: 'test-model', ...fields })}\n\n`;
@@ -136,7 +136,6 @@ describe('seller billing of an answer without a usage report', () => {
     }
     const body = encoder.encode(`${prefix}${chars.join('')}${suffix}`);
     const full = estimateTokensFromBytes(body);
-    expect(estimateTokensFromBytesSampled(body), 'the layout defeats a sampled count').toBeLessThan(full / 10);
     const { needAuth } = await serve(plainProvider(200, { id: 'x', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'Seeds.' }, finish_reason: 'stop' }] }), { body });
     expect(needAuth?.inputTokens).toBe(String(full));
   });
@@ -183,14 +182,14 @@ describe('seller billing of an answer without a usage report', () => {
       ['a Responses file', { type: 'input_file', file_data: `data:application/pdf;base64,${large}`, filename: 'seed.pdf' }],
     ])('counts %s as a flat allowance, not by its size', async (_shape, part) => {
       const { needAuth } = await serve(plainProvider(200, answer), { body: requestWith([part]) });
-      const text = estimateTokensFromBytesSampled(requestWith([{ type: part.type }]));
+      const text = estimateTokensFromBytesFast(requestWith([{ type: part.type }]));
       expect(needAuth?.inputTokens).toBe(String(text + 1290));
     });
 
     it('counts each attachment', async () => {
       const image = { type: 'image_url', image_url: { url: 'https://example.com/seed.png' } };
       const { needAuth } = await serve(plainProvider(200, answer), { body: requestWith([image, image, image]) });
-      const text = estimateTokensFromBytesSampled(requestWith([{ type: 'image_url' }, { type: 'image_url' }, { type: 'image_url' }]));
+      const text = estimateTokensFromBytesFast(requestWith([{ type: 'image_url' }, { type: 'image_url' }, { type: 'image_url' }]));
       expect(needAuth?.inputTokens).toBe(String(text + 3 * 1290));
     });
   });
@@ -198,7 +197,7 @@ describe('seller billing of an answer without a usage report', () => {
   it('counts a tool schema property named like an attachment as text', async () => {
     const body = encoder.encode(JSON.stringify({ model: 'test-model', messages: [], tools: [{ type: 'function', function: { name: 'read', parameters: { properties: { file: { type: 'string' } } } } }] }));
     const { needAuth } = await serve(plainProvider(200, { choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }] }), { body });
-    expect(needAuth?.inputTokens).toBe(String(estimateTokensFromBytesSampled(body)));
+    expect(needAuth?.inputTokens).toBe(String(estimateTokensFromBytesFast(body)));
   });
 
   it('counts only what the model wrote, not metadata beside it', async () => {
@@ -219,7 +218,7 @@ describe('seller billing of an answer without a usage report', () => {
     const text = 'Seeds store a young plant.';
     const body = encoder.encode(JSON.stringify({ model: 'test-model', prompt: 'Tell me about seeds, at some length, please.' }));
     const { needAuth, spent } = await serve(plainProvider(200, { id: 'x', object: 'text_completion', choices: [{ index: 0, text, finish_reason: 'stop' }] }), { path: '/v1/completions', body });
-    const [inputTokens, outputTokens] = [estimateTokensFromBytesSampled(body), estimateTokensFromText(text)];
+    const [inputTokens, outputTokens] = [estimateTokensFromBytesFast(body), estimateTokensFromText(text)];
     expect(needAuth).toMatchObject({ inputTokens: String(inputTokens), outputTokens: String(outputTokens) });
     expect(spent).toBe(BigInt(inputTokens + outputTokens));
   });

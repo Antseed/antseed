@@ -10,7 +10,7 @@ import type { Identity } from '../src/p2p/identity.js';
 import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import { ConnectionState } from '../src/types/connection.js';
 import type { PaymentRequiredPayload } from '../src/types/protocol.js';
-import { estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
+import { estimateTokensFromBytesFast, estimateTokensFromText } from '../src/payments/pricing.js';
 
 const enc = new TextEncoder();
 
@@ -1261,7 +1261,7 @@ describe('BuyerPaymentNegotiator', () => {
 
       negotiator.estimateCostFromResponse(peer, response, 'm', 'req-no-usage', requestBody);
 
-      const inputTokens = estimateTokensFromBytesSampled(requestBody);
+      const inputTokens = estimateTokensFromBytesFast(requestBody);
       const outputTokens = estimateTokensFromText('Seeds grow.');
       expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, inputTokens, outputTokens);
       expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'req-no-usage', expect.objectContaining({ costUsdc: BigInt(inputTokens + outputTokens) }));
@@ -1368,7 +1368,7 @@ describe('BuyerPaymentNegotiator', () => {
         const call = (bpm.recordDeliveredResponse as ReturnType<typeof vi.fn>).mock.calls.find((c) => c[1] === requestId);
         expect(call?.[2]).toMatchObject({ cutOff: true });
         // What is left after the request's input, at $1 per million: the output's cost.
-        return (call![2].costUsdc as bigint) - BigInt(estimateTokensFromBytesSampled(requestBody));
+        return (call![2].costUsdc as bigint) - BigInt(estimateTokensFromBytesFast(requestBody));
       };
       const longText = 'Seeds store a young plant, its food and a coat. '.repeat(90_000);
 
@@ -1379,7 +1379,7 @@ describe('BuyerPaymentNegotiator', () => {
 
       it('counts no more output than the bound of a request without a limit', () => {
         const arrived = stream(longText);
-        expect(estimateTokensFromBytesSampled(arrived)).toBeGreaterThan(512_000);
+        expect(estimateTokensFromBytesFast(arrived)).toBeGreaterThan(512_000);
         // 4 turns of 128,000 tokens at $2 per million.
         expect(outputCost('cut-unlimited', {}, arrived)).toBe(1_024_000n);
       });
@@ -1387,10 +1387,10 @@ describe('BuyerPaymentNegotiator', () => {
       it('counts an honest answer cut off as before: its limit, or what arrived without one', () => {
         const arrived = stream('Seeds grow. '.repeat(200));
         expect(outputCost('cut-honest-limited', { max_tokens: 1_000 }, arrived)).toBe(2_000n);
-        expect(outputCost('cut-honest', {}, arrived)).toBe(BigInt(estimateTokensFromBytesSampled(arrived) * 2));
+        expect(outputCost('cut-honest', {}, arrived)).toBe(BigInt(estimateTokensFromBytesFast(arrived) * 2));
         const reasoning = enc.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: 'Think about seeds. '.repeat(300) } }] })}\n\n`);
         expect(outputCost('cut-reasoning', { max_completion_tokens: 4_000 }, reasoning)).toBe(8_000n);
-        expect(outputCost('cut-reasoning-unlimited', {}, reasoning)).toBe(BigInt(estimateTokensFromBytesSampled(reasoning) * 2));
+        expect(outputCost('cut-reasoning-unlimited', {}, reasoning)).toBe(BigInt(estimateTokensFromBytesFast(reasoning) * 2));
       });
     });
 
@@ -1424,7 +1424,7 @@ describe('BuyerPaymentNegotiator', () => {
       const requestBody = enc.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Tell me about seeds.' }], stream: true }));
       const body = 'data: {"choices":[{"index":0,"delta":{"content":"Seeds "}}]}\ndata: {"choices":[{"index":0,"delta":{"content":"grow."}}]}\ndata: [DONE]\n';
       negotiator.estimateCostFromResponse(peer, { requestId: 'r', statusCode: 200, headers: {}, body: enc.encode(body) }, 'm', 'r', requestBody);
-      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, estimateTokensFromBytesSampled(requestBody), estimateTokensFromText('Seeds grow.'));
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, estimateTokensFromBytesFast(requestBody), estimateTokensFromText('Seeds grow.'));
     });
 
     it('estimateCostFromResponse records zero tokens when no usage field (no body.length/4 fallback)', () => {
