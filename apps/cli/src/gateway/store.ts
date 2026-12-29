@@ -825,24 +825,24 @@ export class GatewayStore {
   getSoldRequest(paymentId: string): SoldRequestRecord | null {
     const row = this._stmt(`
       SELECT payer, request_hash AS requestHash, requirements, transaction_id AS "transaction", answer
-      FROM answer_payments JOIN sold_answers ON id = answer_id WHERE payment_id = ? AND sent_at >= ?
+      FROM sold_answers WHERE payment_id = ? AND sent_at >= ?
     `).get(paymentId, this._now() - SOLD_REQUEST_TTL_MS) as (Omit<SoldRequestRecord, 'requirements'> & { requirements: string }) | undefined
     return row ? { ...row, requirements: JSON.parse(row.requirements) } : null
   }
 
-  /** The ID of an answer from the last day that its payer can buy. */
+  /** The ID of an answer from the last day that waits for its payer to pay for it. */
   findUnpaidAnswer(payer: string, requestHash: string): number | null {
-    const id = this._stmt(`SELECT id FROM sold_answers WHERE payer = ? AND request_hash = ? AND created_at >= ? AND ${CAN_BE_BOUGHT_SQL} LIMIT 1`)
-      .pluck().get(payer, requestHash, this._now() - SOLD_REQUEST_TTL_MS, this._now() - PAYMENT_OPEN_MS) as number | undefined
+    const id = this._stmt('SELECT id FROM sold_answers WHERE payer = ? AND request_hash = ? AND created_at >= ? AND payment_id IS NULL LIMIT 1')
+      .pluck().get(payer, requestHash, this._now() - SOLD_REQUEST_TTL_MS) as number | undefined
     return id ?? null
   }
 
   /** How many answers of the last day a payer has not paid for, as far as the gateway knows. */
   countUnpaidAnswers(payer: string): number {
     return this._count(`
-      SELECT COUNT(*) AS count FROM sold_answers WHERE payer = ? AND created_at >= ?
-        AND NOT EXISTS (SELECT 1 FROM answer_payments WHERE answer_id = sold_answers.id AND transaction_id IS NOT NULL)
-    `, payer, this._now() - SOLD_REQUEST_TTL_MS)
+      SELECT COUNT(*) AS count FROM sold_answers
+      WHERE payer = ? AND created_at >= ? AND transaction_id IS NULL AND (payment_id IS NULL OR sent_at >= ?)
+    `, payer, this._now() - SOLD_REQUEST_TTL_MS, this._now() - PAYMENT_OPEN_MS)
   }
 
   insertUnpaidAnswer(payer: string, requestHash: string, answer: Buffer): number {
@@ -850,12 +850,10 @@ export class GatewayStore {
       .run(payer, requestHash, this._now(), answer).lastInsertRowid)
   }
 
-  /** Keeps an unpaid answer for a payment, before that is sent to be settled. */
+  /** Keeps an unpaid answer for this payment alone, before that is sent to be settled. */
   startAnswerPayment(answerId: number, paymentId: string, requirements: PaymentRequirements): SoldRequestRecord {
-    this._stmt(`
-      INSERT INTO answer_payments (payment_id, answer_id, requirements, sent_at)
-      SELECT ?, id, ?, ? FROM sold_answers WHERE id = ? AND ${CAN_BE_BOUGHT_SQL}
-    `).run(paymentId, JSON.stringify(requirements), this._now(), answerId, this._now() - PAYMENT_OPEN_MS)
+    this._stmt('UPDATE sold_answers SET payment_id = ?, requirements = ?, sent_at = ? WHERE id = ? AND payment_id IS NULL')
+      .run(paymentId, JSON.stringify(requirements), this._now(), answerId)
     const sold = this.getSoldRequest(paymentId)
     if (!sold) throw new Error('another payment buys this answer')
     return sold
@@ -863,12 +861,12 @@ export class GatewayStore {
 
   /** False when the ledger transaction has paid for another answer. */
   settleAnswerPayment(paymentId: string, transaction: string): boolean {
-    return this._stmt('UPDATE OR IGNORE answer_payments SET transaction_id = ? WHERE payment_id = ?').run(transaction, paymentId).changes > 0
+    return this._stmt('UPDATE OR IGNORE sold_answers SET transaction_id = ? WHERE payment_id = ?').run(transaction, paymentId).changes > 0
   }
 
   /** Lets another payment buy the answer, after this one was refused. */
   cancelAnswerPayment(paymentId: string): void {
-    this._stmt('DELETE FROM answer_payments WHERE payment_id = ? AND transaction_id IS NULL').run(paymentId)
+    this._stmt('UPDATE sold_answers SET payment_id = NULL, requirements = NULL, sent_at = NULL WHERE payment_id = ? AND transaction_id IS NULL').run(paymentId)
   }
 
   // ── Workspaces ──────────────────────────────────────────────────────────
@@ -1688,9 +1686,7 @@ export class GatewayStore {
    */
   runMaintenance(): void {
     // An hour more: a payment for one may just be settling.
-    const soldBefore = this._now() - SOLD_REQUEST_TTL_MS - HOUR_MS
-    this._stmt('DELETE FROM answer_payments WHERE sent_at < ?').run(soldBefore)
-    this._stmt('DELETE FROM sold_answers WHERE created_at < ? AND NOT EXISTS (SELECT 1 FROM answer_payments WHERE answer_id = sold_answers.id)').run(soldBefore)
+    this._stmt('DELETE FROM sold_answers WHERE COALESCE(sent_at, created_at) < ?').run(this._now() - SOLD_REQUEST_TTL_MS - HOUR_MS)
     this._db.pragma(`analysis_limit = ${ANALYSIS_LIMIT}`)
     this._db.exec('ANALYZE usage_hourly')
     const before = Math.floor(this._now() / HOUR_MS) * HOUR_MS
@@ -3071,12 +3067,11 @@ const ROLLUP_COLUMNS: ScopeColumns = {
 const HOUR_MS = ROLLUP_HOUR_MS
 /** How long the answer to a sold request is kept for a payment, and then to send it again. */
 const SOLD_REQUEST_TTL_MS = 24 * HOUR_MS
-/** A payment that was sent to be settled longer ago has settled or expired: x402 clients sign for five minutes. */
+/**
+ * How long an answer counts as unpaid when nobody knows whether its payment settled. By then that has settled or
+ * expired (x402 clients sign for five minutes), and a payer who may have paid is not refused other answers.
+ */
 const PAYMENT_OPEN_MS = 10 * 60 * 1000
-/** No payment for an answer has settled, or was sent since the time given as parameter: that one still could. */
-const CAN_BE_BOUGHT_SQL = `NOT EXISTS (
-  SELECT 1 FROM answer_payments WHERE answer_id = sold_answers.id AND (transaction_id IS NOT NULL OR sent_at >= ?)
-)`
 /** The backfill aims at chunks of this long, so it never holds the event loop for long. */
 const BACKFILL_CHUNK_MS = 50
 const BACKFILL_FIRST_CHUNK = 1_000

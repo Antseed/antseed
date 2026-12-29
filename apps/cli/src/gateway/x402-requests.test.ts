@@ -387,9 +387,9 @@ test('an answer that is not paid for is not sent, and waits a day for another pa
   const { answers, logged, served, restart, ask } = await sell(t)
   const { settle } = answers
   const refuse: Answer = (res) => json(res, 200, { success: false, errorReason: 'invalid_exact_canton_insufficient_funds', transaction: '' })
-  const askInVain = async (payment: string) => {
+  const askInVain = async (payment: string, body: object = {}) => {
     answers.settle = refuse
-    const { status, required, receipt, answer } = await ask(payment)
+    const { status, required, receipt, answer } = await ask(payment, body)
     answers.settle = settle
     assert.deepEqual([status, required!.error, receipt!.success, answer.choices], [402, 'invalid_exact_canton_insufficient_funds', false, undefined])
   }
@@ -410,6 +410,13 @@ test('an answer that is not paid for is not sent, and waits a day for another pa
     assert.equal((await ask(payment)).answer.id, id)
   }
   assert.equal(served.length, 7)
+
+  // They count as unpaid for as long.
+  for (const index of [2, 3, 4, 5]) await askInVain(`bob-${index}`, request(index))
+  t.mock.timers.tick(DAY_MS)
+  assert.equal((await ask('bob-6')).status, 429)
+  t.mock.timers.tick(1)
+  assert.equal((await ask('bob-6')).status, 200)
 })
 
 test('a payment with an unknown outcome is answered 503, never 402', async (t) => {
@@ -460,35 +467,24 @@ test('a payment with an unknown outcome is answered 503, never 402', async (t) =
   assert.equal(served.length, lost.length)
 })
 
-test('an answer waits for another payment when the one before has expired and nobody knows whether it settled', async (t) => {
+test('an answer is sold once, also when nobody knows whether its payment settled', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
-  const { paid, answers, served, ask } = await sell(t)
+  const { store, paid, answers, served, ask } = await sell(t)
   const { settle } = answers
   answers.settle = (res) => res.destroy()
-  // While a payment may still settle, a new one for the same request gets its own answer.
-  for (const payer of ['alice', 'bob']) {
-    for (const index of [1, 2, 3, 4]) assert.equal((await ask(`${payer}-${index}`)).status, 503)
-  }
-  assert.equal(served.length, 8)
+  for (const index of [1, 2, 3, 4]) assert.equal((await ask(`alice-${index}`)).status, 503)
   answers.settle = settle
+  // They count as unpaid for as long as their payments can still settle.
   t.mock.timers.tick(10 * 60 * 1000)
   assert.equal((await ask('alice-5')).status, 429)
   t.mock.timers.tick(1)
-  assert.equal((await ask('alice-5', request(5))).status, 429)
-  assert.equal((await ask('alice-5')).answer.id, 1)
-  assert.equal(served.length, 8)
-  // One of the four is paid for, which makes room for another request. It is not sold again.
-  assert.equal((await ask('alice-6', request(5))).answer.id, 9)
-  t.mock.timers.tick(10 * 60 * 1000 + 1)
-  assert.equal((await ask('alice-7')).answer.id, 2)
-  // The first payment had settled after all: it still gets the answer.
+  assert.equal((await ask('alice-5')).answer.id, 5)
+  // The first payment had settled after all. Each of the two has bought an answer of its own.
   paid.add('alice-1')
   const { status, answer, receipt } = await ask('alice-1')
   assert.deepEqual([status, answer.id, receipt], [200, 1, receiptOf('alice-1')])
-  assert.equal(served.length, 9)
-  // After a day, an unpaid answer doesn't count any more.
-  t.mock.timers.tick(DAY_MS)
-  assert.equal((await ask('bob-5')).answer.id, 10)
+  assert.deepEqual(store.database.prepare('SELECT id, transaction_id FROM sold_answers WHERE transaction_id IS NOT NULL ORDER BY id').raw().all(), [[1, 'update-of-alice-1'], [5, 'update-of-alice-5']])
+  assert.equal(served.length, 5)
 })
 
 test('one ledger transaction buys one answer, whatever header it comes in', async (t) => {
@@ -535,7 +531,7 @@ test('an answer is kept for a day after its payment, so that a client that lost 
   answers.settle = settle
   t.mock.timers.tick(DAY_MS)
   const { answer } = await ask('alice-1', question)
-  const row = store.database.prepare('SELECT * FROM sold_answers JOIN answer_payments ON answer_id = id').get() as object
+  const row = store.database.prepare('SELECT * FROM sold_answers').get() as object
   assert.ok(!Object.values(row).some((value) => String(value).includes('Between us')))
 
   // Neither the facilitator nor the buyer is needed.
@@ -552,13 +548,13 @@ test('an answer is kept for a day after its payment, so that a client that lost 
   answers.supported = supported
   answers.verify = (res) => json(res, 200, { isValid: false, invalidReason: 'invalid_exact_canton_expired' })
   assert.equal((await ask('alice-1', question)).required!.error, 'invalid_exact_canton_expired')
-  const kept = () => store.database.prepare('SELECT (SELECT COUNT(*) FROM sold_answers), (SELECT COUNT(*) FROM answer_payments)').raw().get()
+  const kept = () => store.database.prepare('SELECT COUNT(*) FROM sold_answers').pluck().get()
   t.mock.timers.tick(60 * 60 * 1000 - 1)
   await restart()
-  assert.deepEqual(kept(), [1, 1])
+  assert.equal(kept(), 1)
   t.mock.timers.tick(1)
   await restart()
-  assert.deepEqual(kept(), [0, 0])
+  assert.equal(kept(), 0)
   assert.ok(!logged.some((line) => line.includes('could not maintain its database')))
   assert.deepEqual([served.length, settled.length], [1, 2])
 })
@@ -664,8 +660,8 @@ test('a gateway that stops finishes what it sells, and nobody pays for what it c
   assert.deepEqual([served.length, settled.length], [2, 2])
 
   // A payment is on record before it is sent, and its outcome before the client gets its answer.
-  for (const [change, payments] of [['INSERT', 2], ['UPDATE', 3]] as const) {
-    store.database.exec(`CREATE TRIGGER full BEFORE ${change} ON answer_payments BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+  for (const [column, payments] of [['payment_id', 2], ['transaction_id', 3]] as const) {
+    store.database.exec(`CREATE TRIGGER full BEFORE UPDATE OF ${column} ON sold_answers BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
     assert.equal((await ask('alice-3')).status, 503)
     assert.match(logged.at(-1)!, /disk full$/)
     assert.equal(settled.length, payments)
