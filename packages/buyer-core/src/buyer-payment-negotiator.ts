@@ -126,6 +126,12 @@ interface LastResponseCost {
   requestId?: string;
 }
 
+/** What the buyer counts for an answer at cache-write or long-context prices, and what it pays for the tokens. */
+export interface CountedAnswer {
+  usage: ResponseUsage;
+  tokenCostUsdc: bigint;
+}
+
 export interface SelectedBillingRoute {
   sellerPeerId: string;
   provider: string;
@@ -1276,7 +1282,7 @@ export class BuyerPaymentNegotiator {
      * Undefined: the price the request's billing entry or the session holds.
      */
     sentPricing?: ServicePricing | null,
-  ): void {
+  ): CountedAnswer | undefined {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeUsageCostUsdc; image unit billing is an optional surcharge.
     const billingEntry = requestId ? this._bpm.getRequestBilling(requestId) : undefined;
@@ -1397,6 +1403,8 @@ export class BuyerPaymentNegotiator {
     );
 
     this._bpm.recordAndPersistTokens(peer.peerId, usage.inputTokens, usage.outputTokens);
+    if (!pricing || !hasExtendedTokenPricing(pricing)) return undefined;
+    return { usage, tokenCostUsdc: usage === reportedUsage ? tokenCostUsdc : this._bpm.payableTokenCost(computeUsageCostUsdc(reportedUsage, pricing), tokenCostUsdc) };
   }
 
   // parseCostHeaders removed — cost data now flows through NeedAuth on PaymentMux.

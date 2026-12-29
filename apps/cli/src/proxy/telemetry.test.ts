@@ -145,6 +145,11 @@ test('a long request with cache writes shows the tier it is billed at and the co
   // 150k fresh at $6, 40k cache hits at $0.60, 20k cache writes at $7.50 and 1k output at $22.50.
   assert.deepEqual(shown({ input_tokens: 150_000, cache_read_input_tokens: 40_000, cache_creation_input_tokens: 20_000, output_tokens: 1_000 }), { cost: 1.0965, input: 6, cached: 0.6 })
   assert.deepEqual(shown({ input_tokens: 1_000, output_tokens: 0 }), { cost: 0.003, input: 3, cached: 0.3 })
+  // What the buyer counted, when it counts less than the answer reports: 31,000 fresh at $3 and 1k output at $15.
+  const counted = { usage: { inputTokens: 31_000, freshInputTokens: 31_000, cachedInputTokens: 0, outputTokens: 1_000 }, tokenCostUsdc: 108_000n }
+  const reported = answer({ input_tokens: 250_000, output_tokens: 1_000 })
+  const cut = computeResponseTelemetry(messages, reported, tiered, counted)
+  assert.deepEqual([cut.estimatedCostUsd, cut.pricing.inputUsdPerMillion, cut.usage.inputTokens], [0.108, 3, 250_000])
   // A stream starts before its tier is known, so it says its base prices are not the whole story. A seller can't.
   assert.equal(attachStreamingAntseedHeaders({}, tiered, messages)['x-antseed-extended-pricing'], '1')
   // The same on an answer the seller sent whole, whose usage a gateway reads by the same rules.

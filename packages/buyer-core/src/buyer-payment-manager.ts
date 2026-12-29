@@ -671,6 +671,12 @@ export class BuyerPaymentManager {
     return billing?.requestFacts?.kind === 'video' ? 1 : this._costTolerance;
   }
 
+  /** What the buyer pays of a token cost the seller reported, when it counted `counted` itself. */
+  payableTokenCost(reported: bigint, counted: bigint): bigint {
+    const most = this._costCeilingWithTolerance(counted, null);
+    return reported < most ? reported : most;
+  }
+
   /** The most a cost may come to, rounded up, at this request's cost tolerance. */
   private _costCeilingWithTolerance(amount: bigint, billing: BuyerRequestBillingEntry | undefined | null): bigint {
     return BigInt(Math.ceil(Number(amount) * this._costToleranceFor(billing)));

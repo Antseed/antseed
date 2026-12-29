@@ -67,6 +67,7 @@ import {
   type PeerInfo,
   requestSentPricing,
   selectTokenPricing,
+  type CountedAnswer,
   EXTENDED_TOKEN_PRICING_METADATA_VERSION,
   hasExtendedTokenPricing,
   METADATA_VERSION,
@@ -6695,7 +6696,9 @@ export class BuyerProxy {
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
+    let counted: CountedAnswer | undefined
     const nodeRequestOptions = {
+      onAnswerCounted: (answer: CountedAnswer) => { counted = answer },
       signal: sellerClock.signal,
       pinned,
       onSellerStart: sellerClock.startAttempt,
@@ -6821,7 +6824,7 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
+        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer, counted)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
         const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
@@ -6841,7 +6844,7 @@ export class BuyerProxy {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
           const fullTelemetry = started && started.body.length > 0
-            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer, counted)
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
@@ -6970,7 +6973,7 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(response)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer)
+        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer, counted)
         const answerTrace = response.statusCode < 400 ? traceFor(res) : undefined
         if (answerTrace) {
           answerTrace.noteUsage(telemetry.usage)

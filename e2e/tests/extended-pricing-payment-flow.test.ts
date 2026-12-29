@@ -36,6 +36,8 @@ const CASES: Record<string, { tokens: Tokens; cost: bigint }> = {
   // 21,000 in all: (1,000 + 10,000 + 10,000) × 3 + 100 × 12
   secondTier: { tokens: { fresh: 1_000, cached: 10_000, written: 10_000, output: 100 }, cost: 64_200n },
 };
+/** More input than a request of a few words has. */
+const UNCOUNTED: Tokens = { fresh: 60_000, cached: 0, written: 0, output: 100 };
 const CASE_COST = Object.values(CASES).reduce((sum, { cost }) => sum + cost, 0n);
 
 const sse = (events: Array<Record<string, unknown>>, named: boolean): string =>
@@ -109,7 +111,7 @@ describe('cache-write prices and context tiers over the real path, from the sell
         upstreamCalls.push({ api, name });
         const stream = (JSON.parse(body) as { stream?: boolean }).stream === true;
         res.writeHead(200, { 'content-type': stream ? 'text/event-stream' : 'application/json' });
-        res.end(answer(api, stream, CASES[name]!.tokens));
+        res.end(answer(api, stream, CASES[name]?.tokens ?? UNCOUNTED));
       });
     });
     await new Promise<void>((resolve) => upstream!.listen(0, '127.0.0.1', resolve));
@@ -192,5 +194,20 @@ describe('cache-write prices and context tiers over the real path, from the sell
       .map(({ params }) => CLOSE.parseTransaction(Transaction.from(String(params[0]))))
       .filter((call) => call !== null);
     expect(closes.map(({ args }) => args['finalAmount'])).toEqual([owed]);
+  }, 120_000);
+
+  it('shows the cost it signs for an answer that reports more input than the buyer counts', async () => {
+    await network.setupRpc();
+    const { port, discoveredSeller } = await network.setupProxyNetwork(await providerFromConfig(await startUpstream()));
+    const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: `${discoveredSeller.peerId}@native`, max_tokens: 200, messages: [{ role: 'user', content: 'case:short' }] }),
+    });
+    expect(response.status, await response.text()).toBe(200);
+    const counted = network.buyerNode!.buyerPaymentManager!.getVerifiedCost(discoveredSeller.peerId);
+    // 60,000 × 3 + 100 × 12 as reported.
+    expect(counted).toBeLessThan(181_200n);
+    expect(Math.round(Number(response.headers.get('x-antseed-estimated-cost-usd')) * 1e6)).toBe(Number(counted));
   }, 120_000);
 });

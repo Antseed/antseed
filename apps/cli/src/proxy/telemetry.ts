@@ -1,4 +1,4 @@
-import { computeUsageCostUsdc, hasExtendedTokenPricing, isExposedResponseHeader, requestSentPricing, selectPricingLevel, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { computeUsageCostUsdc, hasExtendedTokenPricing, isExposedResponseHeader, requestSentPricing, selectPricingLevel, usageForBilling, type CountedAnswer, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -107,6 +107,8 @@ export function computeResponseTelemetry(
   request: SerializedHttpRequest,
   response: Pick<SerializedHttpResponse, 'statusCode' | 'headers' | 'body'>,
   selectedPeer: PeerInfo,
+  /** What the buyer counted itself (`onAnswerCounted`): it can be less than the seller reported, and in a lower tier. */
+  counted?: CountedAnswer,
 ): ResponseTelemetry {
   const provider = pickProviderForPeer(selectedPeer, request)
   const service = extractRequestedService(request)
@@ -115,7 +117,7 @@ export function computeResponseTelemetry(
   const { usage: billed, estimated } = usageForBilling(request.body, response, advertised)
   const totalTokens = billed.inputTokens + billed.outputTokens
   // The prices this request is billed at: those of its context tier, when it reaches one.
-  const pricing = resolvedPricing(advertised && selectPricingLevel(advertised, billed.inputTokens))
+  const pricing = resolvedPricing(advertised && selectPricingLevel(advertised, (counted?.usage ?? billed).inputTokens))
   const usage: TokenUsageSummary = { ...billed, totalTokens, source: estimated || totalTokens === 0 ? 'estimated' : 'usage' }
 
   let estimatedCostUsd: number | null = null
@@ -125,7 +127,7 @@ export function computeResponseTelemetry(
   } else if (advertised && pricing.inputUsdPerMillion !== null && pricing.outputUsdPerMillion !== null) {
     // Priced and rounded to base units as the buyer signs: a seller that advertises
     // no cached rate charges cache hits as fresh input.
-    estimatedCostUsd = Number(computeUsageCostUsdc(billed, advertised)) / 1_000_000
+    estimatedCostUsd = Number(counted?.tokenCostUsdc ?? computeUsageCostUsdc(billed, advertised)) / 1_000_000
   }
 
   return {
