@@ -52,6 +52,10 @@ export function detectRequestServiceApiProtocol(
     return 'irp-suggest';
   }
 
+  // Anthropic's retired text completion API is no Messages request, whatever its headers say:
+  // translating it would drop its `prompt`, so it is left unrecognized.
+  if (pathOnly === '/v1/complete' || pathOnly?.startsWith('/v1/complete/')) return null;
+
   const hasAnthropicVersionHeader = Object.keys(request.headers)
     .some((key) => key.toLowerCase() === 'anthropic-version');
   if (hasAnthropicVersionHeader) {

@@ -167,6 +167,18 @@ describe('detectRequestServiceApiProtocol', () => {
     expect(detectRequestServiceApiProtocol(makeRequest({ path: '/v1/complete', headers: {} }))).toBeNull();
   });
 
+  it('does not take the retired legacy text completion as anthropic messages by its anthropic-version header', () => {
+    const legacy = makeRequest({ path: '/v1/complete?beta=true', headers: { 'Anthropic-Version': '2023-06-01' } });
+    const protocol = detectRequestServiceApiProtocol(legacy);
+    expect(protocol).toBeNull();
+    // Unrecognized, so no route translates it to a protocol a seller speaks.
+    expect(selectTargetProtocolForRequest(protocol, ['anthropic-messages', 'openai-chat-completions', 'openai-responses'])).toBeNull();
+  });
+
+  it('still takes another path with an anthropic-version header as anthropic messages', () => {
+    expect(detectRequestServiceApiProtocol(makeRequest({ path: '/v1/custom', headers: { 'anthropic-version': '2023-06-01' } }))).toBe('anthropic-messages');
+  });
+
   it('detects openai chat completions from path', () => {
     expect(
       detectRequestServiceApiProtocol(makeRequest({ path: '/v1/chat/completions' })),

@@ -2,7 +2,7 @@ import { IRP_MODELS_PATH, IRP_RANK_PATH } from '@antseed/protocol/irp';
 import type { ServiceApiProtocol } from './types.js';
 import { FAL_CREATE_PATH, FAL_DOWNLOAD_PATH, VENICE_CREATE_PATH, VENICE_DOWNLOAD_PATH } from './native-video.js';
 
-export interface ServiceApiEndpoint {
+interface ServiceApiEndpoint {
   method: string;
   /** The exact path, without a query string. */
   path: string;
@@ -21,13 +21,13 @@ const RESPONSES_COMPACT_PATH = '/v1/responses/compact';
  * The endpoints each protocol is served through: the requests a buyer sends for
  * it, after any translation. A seller forwards nothing else, so a buyer cannot
  * reach the rest of an upstream account's API (files, batches, fine-tuning,
- * stored objects) with the seller's credentials. A new protocol must list its
- * endpoints here before it typechecks.
+ * stored objects) with the seller's credentials. A new protocol must list at
+ * least one endpoint here before it typechecks.
  *
  * The other Responses sub-paths (retrieve, delete, cancel, input items) read or
  * change responses stored on the upstream account, so they stay out.
  */
-export const SERVICE_API_ENDPOINTS: Readonly<Record<ServiceApiProtocol, readonly ServiceApiEndpoint[]>> = {
+const SERVICE_API_ENDPOINTS: Readonly<Record<ServiceApiProtocol, readonly [ServiceApiEndpoint, ...ServiceApiEndpoint[]]>> = {
   'anthropic-messages': [post('/v1/messages')],
   'openai-chat-completions': [post('/v1/chat/completions')],
   'openai-completions': [post('/v1/completions')],
