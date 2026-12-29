@@ -691,6 +691,35 @@ test('how a stream ended for its client', () => {
     ['chat, a usage chunk first', usage + half + stop + done, 'finished'],
     ['Responses, only its first event', namedFrame({ type: 'response.created', response: { id: 'r1', status: 'in_progress' } }), 'cut_off'],
     ['Responses, tool arguments after the end', responses + completed + namedFrame({ type: 'response.function_call_arguments.delta', delta: '{"a":1}' }), 'cut_off'],
+    ['a first event cut between its lines', 'data: {"choices":[\ndata: {"index":0,"delta":{"content":"half"}}', 'cut_off'],
+    ['a first event cut between its lines, with a blank line', 'data: {"choices":[\ndata: {"index":0,"delta":{"content":"half"}}\n\n', 'cut_off'],
+    ['a first event over several lines, whole', 'data: {"choices":[\ndata: {"index":0,"delta":{"content":"half"},"finish_reason":"stop"}\ndata: ]}\n\n', 'stopped'],
+    ['one object per line, half and [DONE]', chatLine({ content: 'a' }) + done, 'cut_off'],
+    ['one object per line, half, with a blank line', chatLine({ content: 'a' }) + chatLine({ content: 'b' }) + '\n', 'cut_off'],
+    ['one object per line, the last one cut', chatLine({ content: 'a' }) + chatLine({}, 'stop') + 'data: {"choices":[{"ind', 'cut_off'],
+    ['one object per line, whole, with a blank line', chatLine({ content: 'a' }) + chatLine({}, 'stop') + '\n', 'unknown'],
+    ['one object per line, whole, in two events', chatLine({ content: 'a' }) + chatLine({ content: 'b' }) + '\n' + chatLine({ content: 'c' }) + chatLine({}, 'stop') + done, 'unknown'],
+    ['one object per line, another format', 'data: {"progress":1}\ndata: {"progress":2}\n\n', 'unknown'],
+    ['two objects in one event of a whole stream', half + chatLine({ content: 'a' }) + chatLine({ content: 'b' }) + '\n' + stop + done, 'cut_off'],
+    ['a named event without its closing brace', 'event: response.output_text.delta\ndata: {"delta":"half"\n\n', 'cut_off'],
+    ['a chunk without its closing brace in a whole stream', half + half.replace('}\n\n', '\n\n') + stop + done, 'cut_off'],
+    ['broken data of another format in a whole stream', half + 'data: {progress: 1}\n\n' + stop + done, 'finished'],
+    ['broken data of another format', 'data: {progress: 1}\n\n', 'unknown'],
+    ['a chunk cut after the finish reason', half + stop + half.slice(0, -10), 'cut_off'],
+    ['a chunk cut after [DONE]', half + stop + done + half.slice(0, -10), 'cut_off'],
+    ['the usage cut after the finish reason', half + stop + usage.slice(0, -10), 'stopped'],
+    ['the usage cut after [DONE]', half + stop + done + usage.slice(0, -10), 'finished'],
+    ['a Responses event cut after the end', responses + completed + responses.slice(0, -10), 'cut_off'],
+    ['a Messages event cut after the end', messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }) + messages.slice(0, -10), 'cut_off'],
+    ['a Messages end cut after the stop reason', messages + stopReason('end_turn') + namedFrame({ type: 'message_stop' }).slice(0, -4), 'stopped'],
+    ['an event too large to read with no blank line after it', half + stop + done + oversized.trimEnd(), 'cut_off'],
+    ['a content filter reason twice', half + chatFrame({}, 'content_filter') + chatFrame({}, 'content_filter') + done, 'finished'],
+    ['another format whose type is message', 'data: {"type":"message","data":"hello"}\n\n', 'unknown'],
+    ['Responses with an empty choices list, and [DONE]', namedFrame({ type: 'response.created', response: { id: 'r1' }, choices: [] }) + done, 'cut_off'],
+    ['Responses with empty choices lists, whole', responses + namedFrame({ type: 'response.completed', response: { status: 'completed', output: [] }, choices: [] }), 'finished'],
+    ['Responses and a large Messages end', responses + `event: message_stop\ndata: {"type":"message_stop"${' '.repeat(4 * 1024 * 1024)}}\n\n`, 'cut_off'],
+    ['Messages and a large Messages end', messages + `event: message_stop\ndata: {"type":"message_stop"${' '.repeat(4 * 1024 * 1024)}}\n\n`, 'finished'],
+    ['Messages and a large Responses end', messages + `event: response.completed\ndata: {"type":"response.completed"${' '.repeat(4 * 1024 * 1024)}}\n\n`, 'cut_off'],
     ['Responses, reasoning only and its end', namedFrame({ type: 'response.reasoning_summary_text.delta', delta: 'hm' }) + completed, 'finished'],
     ['another format', namedFrame({ type: 'image_generation.partial_image', b64_json: 'AAAA' }), 'unknown'],
     ['another format and [DONE]', namedFrame({ type: 'image_generation.partial_image', b64_json: 'AAAA' }) + done, 'unknown'],
@@ -699,7 +728,13 @@ test('how a stream ended for its client', () => {
     ['an event too large to read', half + oversized, 'unknown'],
     ['an event too large to read, then a whole answer', oversized + half + stop + done, 'unknown'],
   ]
-  for (const [label, body, ending] of cases) assert.equal(summarize(body).ending, ending, label)
+  for (const [label, body, ending] of cases) {
+    assert.equal(summarize(body).ending, ending, label)
+    if (body.length < 10_000) {
+      assert.equal(summarize(body, 1).ending, ending, `${label}, one byte at a time`)
+      for (const lineBreak of ['\r\n', '\r']) assert.equal(summarize(body.replaceAll('\n', lineBreak)).ending, ending, `${label}, other line breaks`)
+    }
+  }
   assert.equal(summarize('ID3 audio', undefined, 'audio/mpeg').ending, 'unknown', 'no SSE')
 
   // What cannot be judged is still not held against its seller; keepalives alone are, as in a translated stream.

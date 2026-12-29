@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer, request as httpRequest } from 'node:http'
+import { createServer, request as httpRequest, type ServerResponse } from 'node:http'
 import { connect, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10890,6 +10890,9 @@ async function streamOverHttp(options: {
   statusCode?: number
   sellerHeaders?: Record<string, string>
   method?: string
+  /** How the seller's chunks split `frames`: as one, by the byte, or as one that is also the last. */
+  chunks?: 'one' | 'bytes' | 'last'
+  onReply?: (res: ServerResponse) => void
   /** `replyClosed` settles once the buyer has let go of the reply. */
   request?: (port: number, path: string, body: string, replyClosed: Promise<void>) => ReturnType<typeof collectStreamingHttpOutcome>
 }) {
@@ -10908,16 +10911,20 @@ async function streamOverHttp(options: {
     signal = requestOptions.signal
     const start = { requestId: sent.requestId, statusCode, headers: options.sellerHeaders ?? { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
     callbacks.onResponseStart?.(start, { streaming: true })
-    callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(frames), done: false })
+    const { chunks = 'one' } = options
+    const parts = chunks === 'bytes' ? Array.from(Buffer.from(frames), (byte) => Buffer.of(byte)) : [Buffer.from(frames)]
+    for (const data of parts) callbacks.onResponseChunk?.({ requestId: sent.requestId, data, done: chunks === 'last' })
+    if (chunks === 'last') return { ...start, body: Buffer.from(frames) }
     if (end !== 'closes') throw STREAM_END_ERRORS[end]()
     callbacks.onResponseChunk?.({ requestId: sent.requestId, data: new Uint8Array(), done: true })
     return { ...start, body: Buffer.from(frames) }
   }
   let noteReplyClosed!: () => void
   const replyClosed = new Promise<void>((resolve) => { noteReplyClosed = resolve })
-  const server = createServer((req, res) => {
+  const server = (proxy as any)._server as ReturnType<typeof createServer>
+  server.prependListener('request', (_req, res) => {
     res.once('close', noteReplyClosed)
-    void (proxy as any)._handleRequest(req, res)
+    options.onReply?.(res)
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const body = JSON.stringify(path === '/v1/responses'
@@ -10989,6 +10996,15 @@ test('a native stream that did not finish never ends like a whole answer', async
     ['a usage chunk and [DONE] on a Responses stream, connection lost', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + CHAT_USAGE + DONE, end: LOST }, 'broken off'],
     ['Responses: only its first event', { ...NATIVE_RESPONSES, frames: namedEvent('response.created', { response: { id: 'r1', status: 'in_progress' } }) }, 'broken off'],
     ['Responses: tool arguments after the end, connection lost', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('response.completed', { response: { status: 'completed', output: [] } }) + namedEvent('response.function_call_arguments.delta', { output_index: 1, delta: 'tail' }), end: LOST }, 'broken off'],
+    ['a first event cut between its lines', { frames: ': keepalive\n\ndata: {"choices":[\ndata: {"index":0,"delta":{"content":"half"}}' }, 'broken off'],
+    ['a first chunk and [DONE] in one event', { frames: CHAT_HALF.trimEnd() + '\n' + DONE }, 'broken off'],
+    ['Responses: a first event without its closing brace', { ...NATIVE_RESPONSES, frames: 'event: response.output_text.delta\ndata: {"delta":"half"\n\n' }, 'broken off'],
+    ['a chunk cut after the finish reason', { frames: CHAT_HALF + CHAT_STOP + CHAT_HALF.slice(0, -10) }, 'broken off'],
+    ['a chunk cut after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + CHAT_HALF.slice(0, -10) }, 'broken off'],
+    ['a chunk cut after [DONE], connection lost', { frames: CHAT_HALF + CHAT_STOP + DONE + CHAT_HALF.slice(0, -10), end: LOST }, 'broken off'],
+    ['Responses: an event cut after the end, connection lost', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('response.completed', { response: { status: 'completed', output: [] } }) + RESPONSES_HALF.slice(0, -10), end: LOST }, 'broken off'],
+    ['Responses: an empty choices list, and [DONE]', { ...NATIVE_RESPONSES, frames: namedEvent('response.created', { response: { id: 'r1' }, choices: [] }) + DONE }, 'broken off'],
+    ['Responses: a large Messages end, connection lost', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + `event: message_stop\ndata: {"type":"message_stop"${' '.repeat(4 * 1024 * 1024)}}\n\n`, end: LOST }, 'broken off'],
     ['an error event with no blank line after it', { frames: CHAT_HALF + 'event: error\ndata: Upstream failed' }, 'broken off'],
     ['an error event with no data', { frames: CHAT_HALF + 'event: error' }, 'broken off'],
     ['an error object cut in the middle', { frames: CHAT_HALF + 'event: error\ndata: {"type":"err' }, 'broken off'],
@@ -11033,6 +11049,8 @@ test('a native stream that finished ends normally, also when the connection is l
     ['Messages with no message_stop', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') }],
     ['Responses', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('response.completed', { response: { status: 'completed', output: [] } }) }],
     ['another format', { frames: namedEvent('image_generation.partial_image', { b64_json: 'AAAA' }) }],
+    ['another format whose type is message', { frames: 'data: {"type":"message","data":"hello"}\n\n' }],
+    ['Chat with the usage cut after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + CHAT_USAGE.slice(0, -10) }],
     ['Chat, connection lost', { frames: CHAT_HALF + CHAT_STOP + DONE, end: LOST }],
     ['Messages, connection lost', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') + namedEvent('message_stop'), end: LOST }],
     ['Responses, connection lost', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + namedEvent('response.completed', { response: { status: 'completed', output: [] } }), end: LOST }],
@@ -11063,6 +11081,14 @@ test('a translated stream that failed says so in a trailer', async (t) => {
     ['more text after the finish reason', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + chatEvent({ content: 'tail' }) }, 'told', /event: error/],
     ['more text after the finish reason, connection lost', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + chatEvent({ content: 'tail' }), end: LOST }, 'told', /event: error/],
     ['more text after [DONE], connection lost', { ...toMessages, frames: whole + chatEvent({ content: 'tail' }), end: LOST }, 'told', /event: error/],
+    ['text of another choice after the finish reason', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + chatEvent({ content: 'tail' }).replace('"index":0', '"index":1') + DONE }, 'told', /event: error/],
+    ['two chunks in one event, which the adapter skips', { ...toMessages, frames: CHAT_HALF + CHAT_HALF.trimEnd() + '\n' + CHAT_HALF + CHAT_STOP + DONE }, 'told', /event: error/],
+    ['a content filter reason twice, with the usage', { ...toMessages, frames: CHAT_HALF + chatEvent({}, 'content_filter') + chatEvent({}, 'content_filter').replace('"choices"', '"usage":{"prompt_tokens":5,"completion_tokens":2},"choices"') + DONE }, 'whole', /event: message_stop/],
+    ['whole with the usage cut', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE.slice(0, -10) }, 'whole', /event: message_stop/],
+    ['whole with the usage not closed, connection lost', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE.trimEnd(), end: LOST }, 'whole', /event: message_stop/],
+    ['whole, sent as plain text', { ...toMessages, frames: whole, sellerHeaders: { 'content-type': 'text/plain' } }, 'whole', /event: message_stop/],
+    ['more text after the finish reason, sent as plain text', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + chatEvent({ content: 'tail' }), sellerHeaders: { 'content-type': 'text/plain' } }, 'told', /event: error/],
+    ['more text after the finish reason, sent as plain text, connection lost', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + chatEvent({ content: 'tail' }), sellerHeaders: { 'content-type': 'text/plain' }, end: LOST }, 'told', /event: error/],
     ['whole with no [DONE]', { ...toMessages, frames: CHAT_HALF + CHAT_STOP }, 'whole', /event: message_stop/],
     ['whole with a usage chunk', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE + DONE }, 'whole', /event: message_stop/],
     ['whole with a usage chunk, connection lost', { ...toMessages, frames: CHAT_HALF + CHAT_STOP + CHAT_USAGE, end: LOST }, 'whole', /event: message_stop/],
@@ -11134,6 +11160,63 @@ test('the error trailer is announced only on a reply that can carry it', { timeo
   assert.match(raw, /^HTTP\/1\.1 200/)
   assert.doesNotMatch(raw, /^trailer:/im)
   assert.ok(raw.endsWith(frames))
+})
+
+test('a translated stream whose end came before the last of its text is never a whole one', async (t) => {
+  const responsesEnd = namedEvent('response.completed', { response: { id: 'r1', status: 'completed', output: [] } })
+  const sellers = {
+    'openai-chat-completions': { path: '/v1/chat/completions', whole: CHAT_HALF + CHAT_STOP, tail: chatEvent({ content: 'tail' }) },
+    'anthropic-messages': { path: '/v1/messages', whole: MESSAGES_HALF + messagesStop('end_turn'), tail: namedEvent('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'tail' } }) },
+    'openai-responses': { path: '/v1/responses', whole: RESPONSES_HALF + responsesEnd, tail: namedEvent('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'tail' }) },
+  } as const
+  const protocols = Object.keys(sellers) as Array<keyof typeof sellers>
+  for (const seller of protocols) {
+    const { whole, tail } = sellers[seller]
+    for (const client of protocols.filter((protocol) => protocol !== seller)) {
+      await t.test(`${seller} to ${client}`, async () => {
+        const { path } = sellers[client]
+        for (const [how, end, chunks] of [
+          ['closes', 'closes', 'one'],
+          ['connection lost', LOST, 'one'],
+          ['closes, one byte at a time', 'closes', 'bytes'],
+          ['all in the last chunk', 'closes', 'last'],
+        ] as const) {
+          for (const [cut, rest] of [['not closed', tail.trimEnd()], ['cut', tail.slice(0, -10)], ['whole', tail]] as const) {
+            const run = await streamOverHttp({ seller, path, frames: whole + rest, end, chunks })
+            assert.notEqual(run.ended, 'whole', `${how}, tail ${cut}`)
+            assert.equal(run.telemetry, 'failed', `${how}, tail ${cut}`)
+            assert.ok(!run.routerResults.includes(true), `${how}, tail ${cut}`)
+          }
+          const run = await streamOverHttp({ seller, path, frames: whole, end, chunks })
+          assert.equal(run.ended, 'whole', `${how}, no tail`)
+          assert.match(run.outcome.body, /half/)
+        }
+      })
+    }
+  }
+})
+
+test('a broken stream that cannot be flushed is destroyed at once', async (t) => {
+  const timeouts = t.mock.method(globalThis, 'setTimeout')
+  let flushes = 0
+  const run = await streamOverHttp({
+    frames: CHAT_HALF,
+    onReply: (res) => {
+      const write = res.write.bind(res) as (...args: unknown[]) => boolean
+      res.write = ((...args: unknown[]) => {
+        if (args[0] === '') {
+          flushes += 1
+          throw new Error('synthetic write')
+        }
+        return write(...args)
+      }) as typeof res.write
+    },
+  })
+  assert.equal(run.ended, 'broken off')
+  assert.doesNotMatch(run.outcome.body, /Proxy error/)
+  assert.equal(flushes, 1)
+  const flushLimits = timeouts.mock.calls.filter((call) => call.arguments[1] === 5_000 && String(call.arguments[0]).includes('socket.destroy'))
+  assert.deepEqual(flushLimits.map((call) => (call.result as unknown as { _destroyed: boolean })._destroyed), [true])
 })
 
 test('a translated stream that goes on after its last event is broken off', async () => {

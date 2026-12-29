@@ -966,7 +966,12 @@ function breakOffReply(res: ServerResponse): void {
   }
   const giveUp = setTimeout(() => socket.destroy(), BROKEN_REPLY_FLUSH_MS)
   socket.once('close', () => clearTimeout(giveUp))
-  res.write('', () => socket.destroySoon())
+  try {
+    res.write('', () => socket.destroySoon())
+  } catch {
+    clearTimeout(giveUp)
+    socket.destroy()
+  }
 }
 
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
@@ -6693,10 +6698,10 @@ export class BuyerProxy {
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
-    // An adapter ends the client's stream at the seller's first stop, and drops any of the answer after it.
-    const adapterDroppedAnswer = (): boolean => streamResponseAdapter !== null && sellerTracker?.continuedAfterEnd === true
+    // Read only once the seller's stream was read to its end (`sellerTracker.finish`), and before the adapter ends the client's.
+    const adapterDroppedAnswer = (): boolean => streamResponseAdapter !== null && sellerTracker?.droppedInTranslation === true
     const failDroppedAnswer = (): SerializedHttpResponseChunk[] => streamResponseAdapter?.failStream(
-      requestForPeer.requestId, 'The seller went on with the answer after ending it', 'upstream_stream_interrupted') ?? []
+      requestForPeer.requestId, 'Part of the answer from the seller was lost', 'upstream_stream_interrupted') ?? []
     // Ends a started stream that failed. A client that was `told` in the stream gets a normal end, with a
     // trailer for the gateway and the system proxy; any other must not take what it got for a whole answer.
     const endFailedStream = (told: boolean, code: string, message: string): void => {
@@ -6749,7 +6754,8 @@ export class BuyerProxy {
             sellerClock.stopDeadline()
             const at = Date.now()
             // A stream the upstream sent without a content type is read as SSE, as it is served.
-            const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
+            // So is any stream an adapter translates.
+            const tracker = new SseStreamTracker(streamContentType(streamResponseAdapter ? undefined : startResponse.headers['content-type']))
             stream.start = { at, body: startResponse.body, tracker }
             sellerTracker = tracker
             const adaptedStartResponse = streamResponseAdapter
@@ -6789,6 +6795,7 @@ export class BuyerProxy {
             this._markModelActivity()
             // Read first: the adapter writes the client's end on the last chunk.
             started.tracker.feed(chunk.data)
+            if (chunk.done) started.tracker.finish()
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
             } else {
@@ -7070,6 +7077,7 @@ export class BuyerProxy {
       if (hadSentHeaders) {
         // Headers already sent (streaming), can't retry
         const hitBufferLimit = faultCode === 'buyer-stream-limit'
+        sellerTracker?.finish()
         // No final chunk came, so a translated stream has not ended in the client's protocol yet.
         // A local buffer-limit trip reports that failure explicitly; other faults end as cut off unless already finished.
         const ending = !res.writableEnded
