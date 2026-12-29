@@ -43,6 +43,7 @@ import {
 } from './stream-stop.js';
 import {
   allowToolForModel,
+  effectiveToolApprovalDecision,
   getModelPermissionMode,
   isToolAllowedForModel,
   normalizePermissionMode,
@@ -53,7 +54,6 @@ import {
 import {
   effectivePermissionMode,
   describeToolApproval,
-  effectiveToolApprovalDecision,
   isToolCallPreapproved,
   requiresToolApproval,
 } from './tool-policy.js';

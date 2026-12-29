@@ -1,5 +1,5 @@
 import path from 'node:path';
-import type { ChatPermissionMode, ToolApprovalDecision, ToolApprovalRequest } from './permissions.js';
+import type { ChatPermissionMode, ToolApprovalRequest } from './permissions.js';
 import { isReadOnlySedInvocation } from './sed-script.js';
 import { classifyGitInvocation, gitInvocation, isReadOnlyGitStage } from './git-policy.js';
 import { isSimpleStage, optionName, parsePipeline, type ShellStage } from './shell-parse.js';
@@ -44,16 +44,6 @@ export async function isToolCallPreapproved(
 ): Promise<boolean> {
   if (isToolPermissionAutoAllowed(approval.permissionKey)) return true;
   return approval.canAlwaysAllow && await isSavedForModel(approval.permissionKey);
-}
-
-/**
- * What a decision does for an approval: "always allow" on one that can't be
- * saved (a class that always asks, an old Telegram keyboard, a forged
- * callback) allows it this once and saves nothing. The one place that rule
- * lives, for the chat runner and the Telegram bridge.
- */
-export function effectiveToolApprovalDecision(decision: ToolApprovalDecision, canAlwaysAllow: boolean): ToolApprovalDecision {
-  return decision === 'always_allow' && !canAlwaysAllow ? 'allow_once' : decision;
 }
 
 function hasScope(scopeId: string | null | undefined): boolean {

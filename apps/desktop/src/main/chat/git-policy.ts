@@ -98,8 +98,11 @@ type GitOptionSpec = {
 
 type GitOptionKind = 'value' | 'optional' | 'flag' | 'program';
 
-/** Operands, and each option given by its canonical (long, if any) name. */
-type GitArgs = { operands: string[]; options: Set<string> };
+/**
+ * Operands, and each option given by its canonical (long, if any) name with
+ * its value (undefined for a flag or an optional value left out).
+ */
+type GitArgs = { operands: string[]; options: Map<string, string | undefined> };
 
 const optionTables = new WeakMap<GitOptionSpec, Map<string, { name: string; kind: GitOptionKind }>>();
 
@@ -140,11 +143,11 @@ function oppositeOption(name: string): string | undefined {
  */
 function parseGitArgs(args: string[], spec: GitOptionSpec): GitArgs | null {
   const table = optionTable(spec);
-  const parsed: GitArgs = { operands: [], options: new Set() };
-  const record = (name: string): boolean => {
+  const parsed: GitArgs = { operands: [], options: new Map() };
+  const record = (name: string, value?: string): boolean => {
     const opposite = oppositeOption(name);
     if (parsed.options.has(name) || (opposite !== undefined && parsed.options.has(opposite))) return false;
-    parsed.options.add(name);
+    parsed.options.set(name, value);
     return true;
   };
   for (let i = 0; i < args.length; i += 1) {
@@ -157,19 +160,31 @@ function parseGitArgs(args: string[], spec: GitOptionSpec): GitArgs | null {
       parsed.operands.push(word);
     } else if (word.startsWith('--')) {
       const option = table.get(optionName(word));
-      if (!option || option.kind === 'program' || !record(option.name)) return null;
-      if (option.kind === 'value' && !word.includes('=')) i += 1;
+      if (!option || option.kind === 'program') return null;
+      const equals = word.indexOf('=');
+      let value = equals === -1 ? undefined : word.slice(equals + 1);
+      if (option.kind === 'value' && value === undefined) {
+        i += 1;
+        value = args[i];
+      }
+      if (!record(option.name, value)) return null;
     } else {
       for (let j = 1; j < word.length; j += 1) {
         const option = table.get(`-${word[j]}`);
-        if (!option || option.kind === 'program' || !record(option.name)) return null;
+        if (!option || option.kind === 'program') return null;
+        if (option.kind === 'flag') {
+          if (!record(option.name)) return null;
+          continue;
+        }
         // The rest of the cluster is the value; a required one is otherwise
         // the next word.
-        if (option.kind === 'value') {
-          if (j === word.length - 1) i += 1;
-          break;
+        let value: string | undefined = word.slice(j + 1) || undefined;
+        if (option.kind === 'value' && value === undefined) {
+          i += 1;
+          value = args[i];
         }
-        if (option.kind === 'optional') break;
+        if (!record(option.name, value)) return null;
+        break;
       }
     }
   }
@@ -212,7 +227,7 @@ function parseGitRemote(args: string[]): GitRemoteCommand | null {
   let start = 0;
   while (args[start] === '-v' || args[start] === '--verbose') start += 1;
   const action = args[start];
-  if (action === undefined) return { action, operands: [], options: new Set() };
+  if (action === undefined) return { action, operands: [], options: new Map() };
   const spec = GIT_REMOTE_ACTIONS.get(action);
   const parsed = spec ? parseGitArgs(args.slice(start + 1), spec) : null;
   return parsed && { action, ...parsed };
@@ -418,16 +433,6 @@ const SUBMODULE_ADD_OPTIONS: GitOptionSpec = {
   flags: ['-f|--force', '--dissociate', '-q|--quiet'],
 };
 
-// The value of a long option the parser has already accepted once.
-function optionValue(args: string[], option: string): string | undefined {
-  for (let i = 0; i < args.length; i += 1) {
-    const word = args[i] ?? '';
-    if (word === option) return args[i + 1];
-    if (word.startsWith(`${option}=`)) return word.slice(option.length + 1);
-  }
-  return undefined;
-}
-
 /**
  * A git action that contacts a remote: its options, and the repositories it
  * contacts given its parsed arguments (by default its first operand). An ssh
@@ -436,7 +441,7 @@ function optionValue(args: string[], option: string): string | undefined {
  */
 type GitTransportRule = {
   options: GitOptionSpec;
-  repositories?: (parsed: GitArgs, args: string[]) => (string | undefined)[];
+  repositories?: (parsed: GitArgs) => (string | undefined)[];
 };
 
 const firstOperand = ({ operands }: GitArgs): (string | undefined)[] => [operands[0]];
@@ -450,9 +455,9 @@ const GIT_TRANSPORT_RULES = new Map<string, GitTransportRule>([
   }],
   ['pull', { options: PULL_OPTIONS }],
   // The repository operand wins over `--repo`; refspecs never count.
-  ['push', { options: PUSH_OPTIONS, repositories: ({ operands }, args) => [operands[0] ?? optionValue(args, '--repo')] }],
+  ['push', { options: PUSH_OPTIONS, repositories: ({ operands, options }) => [operands[0] ?? options.get('--repo')] }],
   ['ls-remote', { options: LS_REMOTE_OPTIONS }],
-  ['archive', { options: ARCHIVE_OPTIONS, repositories: (_parsed, args) => [optionValue(args, '--remote')] }],
+  ['archive', { options: ARCHIVE_OPTIONS, repositories: ({ options }) => [options.get('--remote')] }],
 ]);
 
 // Whether any word could be one of these long options (git also takes a
@@ -516,5 +521,5 @@ export function classifyGitInvocation({ subcommand, args }: GitInvocation): GitC
   if (!rule) return 'change';
   const parsed = parseGitArgs(args, rule.options);
   if (!parsed) return 'ask';
-  return (rule.repositories ?? firstOperand)(parsed, args).some(isGitSshRemote) ? 'network' : 'change';
+  return (rule.repositories ?? firstOperand)(parsed).some(isGitSshRemote) ? 'network' : 'change';
 }

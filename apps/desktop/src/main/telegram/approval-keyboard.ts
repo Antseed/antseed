@@ -3,8 +3,7 @@
 // is offered only when the approval can be saved; a class that always asks
 // gets two buttons.
 
-import type { ToolApprovalDecision, ToolApprovalRequest } from '../chat/permissions.js';
-import { effectiveToolApprovalDecision } from '../chat/tool-policy.js';
+import { effectiveToolApprovalDecision, type ToolApprovalDecision, type ToolApprovalRequest } from '../chat/permissions.js';
 import type { TgReplyMarkup } from './bot-api.js';
 
 type ToolApprovalButton = 'a1' | 'ap' | 'd';
