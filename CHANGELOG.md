@@ -6,6 +6,65 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-29 — CLI 0.1.294, Node 0.2.216
+
+### Packages
+
+- `@antseed/cli@0.1.294`
+- `@antseed/node@0.2.216`
+- `@antseed/ants@0.1.102`
+- `@antseed/api-adapter@0.1.83`
+- `@antseed/buyer-core@0.1.77`
+- `@antseed/connected-apps@0.1.25`
+- `@antseed/payments@0.1.143`
+- `@antseed/protocol@0.1.30`
+- `@antseed/provider-alibaba-video@0.1.33`
+- `@antseed/provider-anthropic@0.1.73`
+- `@antseed/provider-claude-code@0.1.73`
+- `@antseed/provider-claude-oauth@0.1.79`
+- `@antseed/provider-colony-pool@0.1.10`
+- `@antseed/provider-core@0.2.79`
+- `@antseed/provider-fal-image@0.1.29`
+- `@antseed/provider-fal-video@0.1.45`
+- `@antseed/provider-local-llm@0.1.73`
+- `@antseed/provider-openai@0.2.72`
+- `@antseed/provider-openai-responses@0.1.68`
+- `@antseed/provider-runware-image@0.1.15`
+- `@antseed/provider-runware-video@0.1.14`
+- `@antseed/provider-typesafe@0.1.25`
+- `@antseed/provider-venice-video@0.1.46`
+- `@antseed/relay@0.1.5`
+- `@antseed/web-sdk@0.1.71`
+
+### Added
+
+- Peer metadata v21 (`@antseed/protocol`, `@antseed/node`, `@antseed/provider-core`, `@antseed/provider-local-llm`, `@antseed/provider-openai`, CLI): a service's `capabilities` may announce `maxPromptTokens`, the largest prompt the seller accepts (often far below `contextWindow` on a free or size-limited tier), and `quantization`, a lowercase label for the served weights such as `bf16`, `fp8` or `q4_k_m`. Both are optional hints, set in the service config or in `antseed seller setup`. When `quantization` is unset, the `local-llm` plugin fills it from Ollama and the `openai` plugin from the upstream's `/v1/models`, where they report one. With text endpoints rewritten to another prefix, set it yourself. Documents for older buyers keep the service and leave both fields out. Nothing routes on them yet. Docs: **Provide → Config**, protocol spec **Discovery**.
+- Sellers (CLI): when providers that share a name read different capabilities from their upstreams at start, only the fields that differ go back to their configured values. Before, the whole entry did.
+- CLI: `antseed verifier run`, `watch` and `submit` now accept `--ipfs-gateway <url>` to read other auditors' evidence through a gateway of your choice.
+
+### Changed
+
+- buyer-core: When a seller asks the buyer to catch up, the buyer signs at most one overdraft window past what it received, however many requests to that seller are in flight.
+- web-sdk: `connect()` with a seller ID prices requests at the price the relay lists for that seller. Without a known price (such as a static seller without `providerPricing`), per-request charges are refused and catch-ups are signed only within the overdraft window before retiring the channel; the client warns once on the first request.
+
+### Fixed
+
+- `@antseed/provider-local-llm`: at seller start, a failed read of Ollama's `/api/show` is now logged also when the server answers `/props` with JSON that is not llama.cpp's. Before, the services stayed unfilled without a word.
+- provider-core: a JSON file a plugin saves (Codex `auth.json`, Venice video download links, Runware failed video jobs) whose name is close to the file system's 255-byte limit is written again. Its temporary file was named after it plus 17 bytes, so such a write failed with a name too long; the temporary file now has a short name of its own in the same directory.
+- buyer-core: The buyer counts at most 2,000,000 input tokens on top of the request it sent, cached input included.
+- buyer-core: When the caller gives up a request, its output is capped by the same request limit as a full answer (a few times the limit the request set, or the default limit when it sets none).
+- buyer-core: Each answer is priced at the price announced for its request when the request was sent, and the seller's charge for it is checked at that price.
+- Node: a seller now acts on a buyer's on-chain close request for a channel whose id the buyer sent in uppercase hex. The chain reports the id in lowercase, so the seller missed the request and could keep serving without settling before the buyer withdrew the reserve.
+- Node: adaptive routing no longer takes a seller's own reported speed or first-token time as-is for a seller the buyer has not measured. A reported speed counts as at most twice the network's typical speed, and a reported first-token time as at least half of it, as the reported success rate already was capped. This limits how much optimistic timing reports can improve a seller's ranking before the buyer has its own measurements.
+- provider-openai-responses: refreshed Codex tokens are written to `auth.json` with mode 0600 (readable by the owner only) on systems with POSIX permissions, through a temporary file of each write's own, so two refreshes at once no longer share one. On Windows the file gets the access list of the auth directory.
+- Node: a malformed first line on the signaling port (a JSON value that is not an object, or an auth envelope whose nonce or signature is not a string) or an encrypted-transport key that cannot produce a shared secret now closes that connection instead of ending the process. This applies to sellers accepting connections and to buyers dialing a seller.
+- Payments and ants: the local payments portal and the ANTS dashboard check the session token against the route a request reaches, so every `/api/*` route except the payments `GET /api/config` needs the token however its path is written. Both servers now also refuse requests whose Host is not a loopback name or IP address, and requests from pages that are not on this machine, as the buyer proxy already does.
+- relay: a request whose target is not a parsable URL (such as `//`) gets a 400 answer instead of ending the relay process. This covers plain HTTP requests and WebSocket upgrades.
+- Node: a seller now accepts a buyer's ReserveAuth, SpendingAuth and free usage signatures only in the form the contracts verify (`v` of 27 or 28 and a low `s`) on every payment path, including one-off channels, reserve batches, top-ups and channel recovery. Before, a signature the contracts would refuse could be counted as paid and never settle. A stored signature in that form no longer counts as an accepted amount after a restart.
+- api-adapter: Usage that reports `input_tokens` with `prompt_tokens_details.cached_tokens` reads the cached tokens as part of the input, as in every other OpenAI shape, so they are no longer added on top of it. The verifier's reader of signed usage reads it the same way.
+  - Mixed versions keep working: a seller bills the lower, corrected count, which an older buyer accepts. A buyer judges an older seller's charge for such an answer by the older count, including an answer the corrected count prices at zero, and an older colony-pool seller's charge by the worker's authenticated usage read the older way, so neither is refused with HTTP 402 once the overdraft window is used up.
+  - Verifier evidence stored before the change, with the cached tokens added, still validates and can be submitted when every count in it was read the same way. The audit rules move to verifier compat 6.
+
 ## 2026-12-28 — CLI 0.1.293, Node 0.2.215
 
 ### Packages
