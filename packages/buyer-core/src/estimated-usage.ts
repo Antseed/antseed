@@ -118,7 +118,7 @@ function contentParts(request: Record<string, unknown>): Record<string, unknown>
   const found: Record<string, unknown>[] = [];
   // The deepest is a document in a tool result: message, tool result, document, part.
   const addFrom = (parts: unknown, levels: number): void => {
-    for (const part of [parts].flat()) {
+    for (const part of Array.isArray(parts) ? parts : [parts]) {
       if (!isRecord(part)) continue;
       found.push(part);
       if (levels === 1) continue;
