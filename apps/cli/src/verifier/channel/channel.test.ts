@@ -545,6 +545,22 @@ test('the store starts empty in a new epoch or when its file is damaged, and kee
   assert.deepEqual(await storeOf(a), { version: 1, epoch: EPOCH, posts: {}, publicKeys: {}, addresses: {}, sealed: {}, sharedAt: {} })
 })
 
+test('a swap of the old epoch does not erase what was posted in the new one', async (t) => {
+  const dht = await localDht(t)
+  const [a, b] = [await auditor(t, dht), await auditor(t, dht, false)]
+  const next = { epoch: EPOCH + 1 }
+  await readPosts(channel(a, [a, b]), NOW)
+  // `a` still answers for the old epoch while another process of it posts in the new one.
+  const session = await call(t, b, a)
+  const network = await open(dht, false)
+  t.after(() => network.close())
+  await postState({ ...channel(a, [a, b]), ...next, network }, state(), NOW + 1)
+  const posted = await storeOf(a, { ...SCOPE, ...next })
+  assert.deepEqual(Object.keys(posted.sealed), [a.address])
+  await tell(b, session, [sealed(b, [a], NOW, 1)])
+  assert.deepEqual(await storeOf(a, { ...SCOPE, ...next }), posted)
+})
+
 test('the channel is on with the default port unless configured otherwise', () => {
   assert.equal(channelEnabled(undefined), true)
   assert.equal(channelEnabled({ channel: { enabled: false } }), false)
