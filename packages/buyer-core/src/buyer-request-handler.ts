@@ -455,16 +455,17 @@ export class BuyerRequestHandler {
     // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest) and flags unconfirmed opening reserves.
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
 
+    const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    // How long an attempt waits for its answer to start: a streaming caller waits at least 90 s.
+    const initialResponseTimeoutMs = callbacks ? Math.max(timeoutMs, 90_000) : timeoutMs;
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       const session = sealed;
-      const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
       const configuredMaxBuffer = this._config.maxStreamBufferBytes;
       const maxStreamBufferBytes =
         configuredMaxBuffer !== undefined && Number.isFinite(configuredMaxBuffer)
           ? Math.max(1, Math.floor(configuredMaxBuffer))
           : DEFAULT_MAX_STREAM_BUFFER_BYTES;
       const maxStreamDurationMs = Math.max(1, this._config.maxStreamDurationMs ?? DEFAULT_MAX_STREAM_DURATION_MS);
-      const streamInitialResponseTimeoutMs = callbacks ? Math.max(timeoutMs, 90_000) : timeoutMs;
       const streamIdleTimeoutMs = Math.max(timeoutMs, 60_000);
       let settled = false;
       let stream: ActiveStream | null = null;
@@ -478,7 +479,7 @@ export class BuyerRequestHandler {
       const isDownload = videoRoute?.action === 'retrieve' && req.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION;
       let requestSent = false;
       let activeTimeout: ReturnType<typeof setTimeout> | null = null;
-      let activeTimeoutMs = streamInitialResponseTimeoutMs;
+      let activeTimeoutMs = initialResponseTimeoutMs;
       const abortSignal = options?.signal;
       let abortListenerAttached = false;
       let connectionStateListenerAttached = false;
@@ -565,7 +566,7 @@ export class BuyerRequestHandler {
         }, ms);
       };
 
-      resetTimeout(streamInitialResponseTimeoutMs);
+      resetTimeout(initialResponseTimeoutMs);
 
       // `clientStartBody`: the start-frame body of an error stream, for the client's copy only. Passed by
       // the stream's end alone, never read from `errorStartBody`: an answer can still end in a whole
@@ -942,7 +943,8 @@ export class BuyerRequestHandler {
     // completes, so the same seller takes it once the first answer is paid. Retried on that seller,
     // on every route, after its `retry-after`, with a fresh response deadline for each attempt, while
     // the request's time budget lasts and the caller has not given it up; then the 429 is returned.
-    const retryBudgetEndsAt = Date.now() + (this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+    // The budget is the same limit an attempt has for its answer to start (at least 90 s for a stream).
+    const retryBudgetEndsAt = Date.now() + initialResponseTimeoutMs;
     // A reserve 429's start reaches the caller's callbacks only once it is the answer: one that is
     // retried is never shown (see the whole-response path in executeRequest).
     const giveUpReserveRetry = (answer: SerializedHttpResponse): SerializedHttpResponse => {

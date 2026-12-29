@@ -3539,6 +3539,22 @@ describe('unpaid requests in flight on a session channel', () => {
       await Promise.all(first);
     }));
 
+    it('gives a streaming caller the same time budget for retries as for its answer to start, at least 90 s', () => onFakeClock(async () => {
+      const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+      // Below the 90 s a stream waits at least for its answer to start.
+      const buyer = harness.buyer({ requestTimeoutMs: 20_000 });
+      const stream = { onResponseChunk: () => {} };
+      const answers = ['a', 'b', 'c'].map(id => buyer.sendRequest(peer, harness.chatRequest(id), stream));
+      // The first answers take 60 s: past the configured timeout, inside the streams' 90 s.
+      await vi.advanceTimersByTimeAsync(60_000);
+      harness.openGate();
+      await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(2));
+      harness.sign();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect((await Promise.all(answers)).map(response => response.statusCode)).toEqual([200, 200, 200]);
+      expect(harness.refusals('c')).toBeGreaterThan(3);
+    }));
+
     it('tells the seller when the caller gives up a request waiting there for room, which then never starts', async () => {
       const harness = setup({ maxTokens: 40_000, buyerSigns: true });
       const buyer = harness.buyer({ requestTimeoutMs });
@@ -3698,5 +3714,38 @@ describe('unpaid requests in flight on a session channel', () => {
     const harness = setup({ maxTokens: 200_000 });
     harness.openGate();
     expect((await harness.send('large')).statusCode).toBe(200);
+  });
+});
+
+describe('a paid request the buyer cancels during the admission waits', () => {
+  it('gets no answer and closes no channel when cancelled while the reserve ceiling is read from the chain', async () => {
+    // A channel whose spend and signed amount have reached its reserve: the seller reads the ceiling
+    // from the chain, and without a top-up it answers an exhausted 402 and closes the channel.
+    let finishRefresh!: (ceiling: bigint) => void;
+    const refreshReserveMaxFromChain = vi.fn(() => new Promise<bigint>(resolve => { finishRefresh = resolve; }));
+    const spm = makeSpmMock({
+      getReserveMax: () => 1_000_000n,
+      getCumulativeSpend: () => 1_000_000n,
+      getAcceptedCumulative: () => 1_000_000n,
+      refreshReserveMaxFromChain,
+    });
+    const provider = makeProvider(10, 10, { name: 'openai', services: ['test-model'] });
+    const handleRequest = vi.fn(provider.handleRequest);
+    provider.handleRequest = handleRequest;
+    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
+    const frames: Uint8Array[] = [];
+    const conn = Object.assign(new EventEmitter(), { state: ConnectionState.Open, send: (frame: Uint8Array) => { frames.push(frame); }, hasRemoteCapability: () => false, remoteAddress: '203.0.113.7' });
+    const { mux } = handler.handleConnection(conn as any, 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+    const handled = mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+      requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'test-model', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] })),
+    }) });
+    await vi.waitFor(() => expect(refreshReserveMaxFromChain).toHaveBeenCalled());
+    await mux.handleFrame({ type: MessageType.HttpRequestCancel, messageId: 2, payload: encodeHttpResponseChunk({ requestId: 'r', data: new Uint8Array(0), done: false }) });
+    finishRefresh(1_000_000n);
+    await handled;
+    expect(spm.settleSession).not.toHaveBeenCalled();
+    expect(responseFor(frames, 'r')).toBeUndefined();
+    expect(handleRequest).not.toHaveBeenCalled();
   });
 });

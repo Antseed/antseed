@@ -887,6 +887,16 @@ export class SellerRequestHandler {
           // that has queued later auths behind its per-buyer mutex) so we don't
           // 402 against a stale accepted cumulative.
           await spm.waitForPendingAuths(buyerPeerId);
+          // A request the buyer cancelled during an admission wait gets no
+          // answer and closes nothing: each wait ends early on its signal, and
+          // this is checked after each, before any payment answer or close.
+          const cancelSignal = mux.requestSignal(request.requestId);
+          const cancelledDuring = (during: string): boolean => {
+            if (!cancelSignal?.aborted) return false;
+            debugLog(`[SellerHandler] Request ${request.requestId.slice(0, 8)} cancelled during ${during} — not served`);
+            return true;
+          };
+          if (cancelledDuring('waitForPendingAuths')) return;
           // Re-read after the await — the session may have been evicted (timeout
           // checker, disconnect) while the on-chain top-up was confirming.
           const sendSessionExpired = (during: string): void => {
@@ -1009,7 +1019,8 @@ export class SellerRequestHandler {
             let ceiling = reserveMax;
             let caughtUp = true;
             while (caughtUp && spent > accepted) {
-              caughtUp = await spm.awaitAcceptedAtLeast(session.sessionId, spent, Math.max(0, deadline - Date.now()));
+              caughtUp = await spm.awaitAcceptedAtLeast(session.sessionId, spent, Math.max(0, deadline - Date.now()), cancelSignal);
+              if (cancelledDuring('the catch-up wait')) return;
               accepted = spm.getAcceptedCumulative(session.sessionId);
               spent = spm.getCumulativeSpend(session.sessionId);
               // Auths above the ceiling are parked until a top-up lands, and on
@@ -1019,6 +1030,7 @@ export class SellerRequestHandler {
               if (!caughtUp && spent > accepted && spent > ceiling && Date.now() < topUpDeadline) {
                 if (spm.isTopUpRunning(session.sessionId)) {
                   await spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()));
+                  if (cancelledDuring('the catch-up wait')) return;
                 }
                 const raised = spm.getEffectiveReserveMax(session.sessionId);
                 if (raised > ceiling) {
@@ -1063,6 +1075,7 @@ export class SellerRequestHandler {
                 topUpLanded = await spm.waitForTopUp(session.sessionId, Math.max(0, topUpDeadline - Date.now()), spent);
               }
               reserveMax = await spm.refreshReserveMaxFromChain(session.sessionId);
+              if (cancelledDuring('the reserve ceiling check')) return;
               // The channel may have closed during the read: never admit work
               // on a channel that is gone, and judge the others on fresh counters.
               if (spm.getChannelByPeer(buyerPeerId)?.sessionId !== session.sessionId) {
