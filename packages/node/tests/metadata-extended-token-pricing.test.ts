@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { Wallet } from 'ethers';
 import { PeerAnnouncer, type AnnouncerConfig } from '../src/discovery/announcer.js';
 import { decodeMetadata, encodeMetadata, encodeMetadataForSigning, getMetadataCodec } from '../src/discovery/metadata-codec.js';
-import { validateMetadata } from '../src/discovery/metadata-validator.js';
+import { MAX_METADATA_SIZE, validateMetadata } from '../src/discovery/metadata-validator.js';
+import { MAX_METADATA_HTTP_RESPONSE_SIZE } from '../src/discovery/http-metadata-resolver.js';
 import { PeerLookup } from '../src/discovery/peer-lookup.js';
 import { mergeProviderAnnouncements, type PeerMetadata, type ServiceTokenPricing } from '../src/discovery/peer-metadata.js';
 import { hexToBytes, verifySignature } from '../src/p2p/identity.js';
@@ -95,7 +96,7 @@ describe('metadata v22: cache-write prices and context tiers', () => {
     expect(validateMetadata(older)).toEqual([]);
   });
 
-  async function announce(services: string[], prices: Record<string, ServiceTokenPricing>): Promise<PeerAnnouncer> {
+  async function announce(services: string[], prices: Record<string, ServiceTokenPricing>, more: Partial<AnnouncerConfig> = {}): Promise<PeerAnnouncer> {
     const wallet = new Wallet('0x' + randomBytes(32).toString('hex'));
     const announcer = new PeerAnnouncer({
       identity: { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), privateKey: new Uint8Array(32), wallet } as never,
@@ -105,6 +106,7 @@ describe('metadata v22: cache-write prices and context tiers', () => {
       pricing: new Map([['openai', { defaults: FLAT, services: prices }]]),
       reannounceIntervalMs: 60_000,
       signalingPort: 0,
+      ...more,
     } satisfies AnnouncerConfig);
     await announcer.refreshMetadata();
     return announcer;
@@ -147,6 +149,30 @@ describe('metadata v22: cache-write prices and context tiers', () => {
     const served = announcer.getMetadataForVersion(22)!;
     expect(served.version).toBe(22);
     expect(served.providers[0]!.servicePricing).toEqual({ long: EXTENDED });
+  });
+
+  // [the limit, its bytes, a document's bytes, how many services have four tiers, how many providers only flat prices]
+  it.each([
+    ['JSON', MAX_METADATA_HTTP_RESPONSE_SIZE, (document: PeerMetadata) => Buffer.byteLength(JSON.stringify(document)), 330, 1],
+    ['signed document', MAX_METADATA_SIZE, (document: PeerMetadata) => encodeMetadata(document).length, 40, 5],
+  ])('serves the newest version up to the last byte of the %s limit, and the older one from the next', async (_name, limit, sizeOf, tiered, flatProviders) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const four = { ...EXTENDED, contextTiers: [1, 2, 3, 4].map((n) => ({ ...EXTENDED.contextTiers![0]!, aboveInputTokens: n * 100_000 })) };
+    const long = Array.from({ length: tiered }, (_, i) => `long-${i}`);
+    const names = (count: number) => Array.from({ length: count }, (_, i) => String(i).padStart(58, '0'));
+    /** The document with `count` services more at the last provider and `letters` more in the seller's name. */
+    const served = async (count: number, letters = 0) => (await announce([], Object.fromEntries(long.map((name) => [name, four])), {
+      displayName: 'A'.repeat(1 + letters),
+      providers: [{ provider: 'openai', services: ['flat', ...long], maxConcurrency: 4 }, ...Array.from({ length: flatProviders }, (_, i) => (
+        { provider: `flat-${i}`, services: names(i < flatProviders - 1 ? 480 : count), pricing: { defaults: FLAT }, maxConcurrency: 4 }))],
+    })).getMetadataForVersion(22)!;
+    const [one, two] = [sizeOf(await served(1)), sizeOf(await served(2))];
+    const count = 1 + Math.floor((limit - one) / (two - one));
+    const letters = (limit - one) % (two - one);
+    const [atLimit, above] = [await served(count, letters), await served(count, letters + 1)];
+    expect([atLimit.version, sizeOf(atLimit), above.version]).toEqual([22, limit, 21]);
+    expect(above.providers[0]!.services).toEqual(['flat']);
+    warn.mockRestore();
   });
 
   it('serves the older version when the newest is more JSON than a buyer accepts', async () => {

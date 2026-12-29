@@ -337,3 +337,103 @@ describe('an answer cut off at a tiered price', () => {
     expect(stack.totalSigned()).toBeLessThanOrEqual(allowed + WINDOW);
   }, 60_000);
 });
+
+describe('different requests on one channel', () => {
+  // Digits that leave a fraction in most sums. Each answer has 101 output tokens.
+  const PRICED: ServiceTokenPricing = {
+    inputUsdPerMillion: 0.7, outputUsdPerMillion: 2.99, cachedInputUsdPerMillion: 0.15, cacheWriteUsdPerMillion: 1.33,
+    contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 1.33, outputUsdPerMillion: 4.5, cachedInputUsdPerMillion: 0.3, cacheWriteUsdPerMillion: 2.25 }],
+  };
+  const SIZES = {
+    // 16,000 in all: 10,001 × $0.70 + 1,999 × $0.15 + 4,000 × $1.33 + 101 × $2.99 = 12,922.54
+    below: { plain: 10_001, read: 1_999, written: 4_000, cost: 12_923n },
+    // 20,005 in all: 10,001 × $1.33 + 4,003 × $0.30 + 6,001 × $2.25 + 101 × $4.50 = 28,458.98
+    above: { plain: 10_001, read: 4_003, written: 6_001, cost: 28_459n },
+  };
+  const APIS = { chat: '/v1/chat/completions', messages: '/v1/messages', responses: '/v1/responses' };
+  const KINDS = Object.keys(APIS).flatMap((api) => Object.keys(SIZES).map((size) => `${api} ${size}`)) as Array<`${keyof typeof APIS} ${keyof typeof SIZES}`>;
+  const ROUND_COST = 3n * (SIZES.below.cost + SIZES.above.cost);
+  const protocols = { 'chat-model': ['openai-chat-completions', 'anthropic-messages', 'openai-responses'] as const };
+
+  /** What the upstream answers a request whose id starts with its kind: a Messages stream names its cache writes at the end only. */
+  function answerTo({ requestId }: SerializedHttpRequest) {
+    const [api, size] = requestId.split(' ') as [keyof typeof APIS, keyof typeof SIZES];
+    const { plain, read, written } = SIZES[size];
+    const details = { cached_tokens: read, cache_write_tokens: written };
+    const body = {
+      chat: { choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: plain + read + written, completion_tokens: 101, prompt_tokens_details: details } },
+      messages: [
+        { type: 'message_start', message: { usage: { input_tokens: plain, cache_read_input_tokens: read, output_tokens: 1 } } },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { cache_creation_input_tokens: written, output_tokens: 101 } },
+      ],
+      responses: { status: 'completed', output: [], usage: { input_tokens: plain + read + written, output_tokens: 101, input_tokens_details: details } },
+    }[api];
+    const text = Array.isArray(body) ? body.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('') : JSON.stringify(body);
+    return { requestId, statusCode: 200, headers: { 'content-type': Array.isArray(body) ? 'text/event-stream' : 'application/json' }, body: Buffer.from(text) };
+  }
+  const sellerOf = (options: Partial<BuyerSellerStackOptions> = {}, pricing = { defaults: FLAT, services: { 'chat-model': PRICED } }) => stackFor({
+    sellerPricing: pricing,
+    ...options,
+    announced: { ...announced(pricing.services['chat-model']), providerServiceApiProtocols: { venice: { services: { 'chat-model': [...protocols['chat-model']] } } } },
+    provider: {
+      maxConcurrency: 16, getCapacity: () => ({ current: 0, max: 16 }), serviceApiProtocols: { 'chat-model': [...protocols['chat-model']] },
+      handleRequest: async (request: SerializedHttpRequest) => answerTo(request), ...options.provider,
+    },
+  });
+  const ask = async (stack: BuyerSellerStack, id: string) => {
+    const content = 'word '.repeat(20_000);
+    const response = await stack.send({
+      ...stack.chat(id), path: APIS[id.split(' ')[0] as keyof typeof APIS],
+      body: Buffer.from(JSON.stringify({ model: 'chat-model', max_tokens: 200, ...(id.startsWith('responses') ? { input: content } : { messages: [{ role: 'user', content }] }) })),
+    });
+    expect(response.statusCode, id).toBe(200);
+  };
+  const settledOnChain = (stack: BuyerSellerStack) => [...stack.chain.values()].map(({ settled }) => settled);
+
+  it('settles exactly what twelve of them at once cost', async () => {
+    const stack = sellerOf();
+    await ask(stack, KINDS[0]!);
+    await Promise.all([1, 2].flatMap((n) => KINDS.map((kind) => ask(stack, `${kind} ${n}`))));
+    await stack.settle();
+    const cost = SIZES.below.cost + 2n * ROUND_COST;
+    expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([cost, cost]);
+    await close(stack);
+    expect([stack.totalSigned(), settledOnChain(stack)]).toEqual([cost, [cost]]);
+  }, 60_000);
+
+  it('settles exactly what they cost over two channels that each outgrow their reserve', async () => {
+    const stack = sellerOf({ maxReserveAmountUsdc: 100_000n });
+    for (const channel of [1, 2]) {
+      for (const kind of KINDS) await ask(stack, `${kind} ${channel}`);
+      await stack.settle();
+      await close(stack);
+    }
+    expect([stack.totalSigned(), settledOnChain(stack)]).toEqual([2n * ROUND_COST, [ROUND_COST, ROUND_COST]]);
+    expect(stack.topUp).toHaveBeenCalledTimes(2);
+  }, 60_000);
+
+  it('bills a request at the price it was sent for when the seller changes it meanwhile', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    const pricing = { defaults: FLAT, services: { 'chat-model': FLAT as ServiceTokenPricing } };
+    const stack = sellerOf({ provider: { handleRequest: async (request: SerializedHttpRequest) => {
+      if (request.requestId.endsWith('before')) { started(); await held; }
+      return answerTo(request);
+    } } }, pricing);
+    const before = ask(stack, 'chat above before');
+    await running;
+    pricing.services['chat-model'] = PRICED;
+    Object.assign(stack.peer, announced(PRICED));
+    await ask(stack, 'chat above after');
+    release();
+    await before;
+    await stack.settle();
+    // At the flat price: 20,005 × $1 + 101 × $2.
+    const cost = 20_207n + SIZES.above.cost;
+    expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([cost, cost]);
+    await close(stack);
+    expect([stack.totalSigned(), settledOnChain(stack)]).toEqual([cost, [cost]]);
+  }, 60_000);
+});

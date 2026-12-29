@@ -778,6 +778,18 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
   }
 
+  it('refuses an older buyer on its open channel while a service has such prices, and serves it again at a flat one', async () => {
+    await openChannel(FLAT);
+    const p = provider(FLAT, anthropicStream({ input_tokens: 100 }, 10));
+    const answers = [];
+    for (const pricing of [FLAT, TIERED, FLAT]) {
+      p.pricing.services![SERVICE] = pricing;
+      const { response, spent, paymentSteps } = await serve(p, [], channelId, {}, await announce([p]));
+      answers.push([response.statusCode, spent, paymentSteps > 0]);
+    }
+    expect(answers).toEqual([[200, 110n, true], [400, 0n, false], [200, 110n, true]]);
+  });
+
   it('refuses any buyer an extended service its metadata has no room for, and does not list it', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const four = { ...WRITES, contextTiers: [1, 2, 3, 4].map((n) => ({ ...WRITES, aboveInputTokens: n * 100_000 })) };

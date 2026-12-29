@@ -24,10 +24,10 @@ describe('extendedTokenPricingProblems', () => {
 
   // [the price, its field, the price it is held to, that one's field, how many times it]
   const above = [
-    ['a tier input price', { ...BASE, contextTiers: [{ ...TIER, inputUsdPerMillion: 30.1 }] }, 'contextTiers[0].inputUsdPerMillion', 30.1, 'inputUsdPerMillion', 3, 10],
-    ['a tier output price', { ...BASE, contextTiers: [TIER, { ...TIER, aboveInputTokens: 300_000, outputUsdPerMillion: 151 }] }, 'contextTiers[1].outputUsdPerMillion', 151, 'outputUsdPerMillion', 15, 10],
-    ['a cache-write price', { ...BASE, cacheWriteUsdPerMillion: 6.1 }, 'cacheWriteUsdPerMillion', 6.1, 'inputUsdPerMillion', 3, 2],
-    ["a tier's cache-write price", { ...BASE, contextTiers: [{ ...TIER, cacheWriteUsdPerMillion: 12.1 }] }, 'contextTiers[0].cacheWriteUsdPerMillion', 12.1, 'contextTiers[0].inputUsdPerMillion', 6, 2],
+    ['a tier input price', { ...BASE, contextTiers: [{ ...TIER, inputUsdPerMillion: 30.001 }] }, 'contextTiers[0].inputUsdPerMillion', 30.001, 'inputUsdPerMillion', 3, 10],
+    ['a tier output price', { ...BASE, contextTiers: [TIER, { ...TIER, aboveInputTokens: 300_000, outputUsdPerMillion: 150.01 }] }, 'contextTiers[1].outputUsdPerMillion', 150.01, 'outputUsdPerMillion', 15, 10],
+    ['a cache-write price', { ...BASE, cacheWriteUsdPerMillion: 6.0002 }, 'cacheWriteUsdPerMillion', 6.0002, 'inputUsdPerMillion', 3, 2],
+    ["a tier's cache-write price", { ...BASE, contextTiers: [{ ...TIER, cacheWriteUsdPerMillion: 12.0002 }] }, 'contextTiers[0].cacheWriteUsdPerMillion', 12.0002, 'contextTiers[0].inputUsdPerMillion', 6, 2],
     ['a tier input price over free input', { inputUsdPerMillion: 0, outputUsdPerMillion: 15, contextTiers: [TIER] }, 'contextTiers[0].inputUsdPerMillion', 6, 'inputUsdPerMillion', 0, 10],
     ['a tier output price over free output', { inputUsdPerMillion: 3, outputUsdPerMillion: 0, contextTiers: [TIER] }, 'contextTiers[0].outputUsdPerMillion', 22.5, 'outputUsdPerMillion', 0, 10],
     ['a cache-write price over free input', { inputUsdPerMillion: 0, outputUsdPerMillion: 15, cacheWriteUsdPerMillion: 1 }, 'cacheWriteUsdPerMillion', 1, 'inputUsdPerMillion', 0, 2],
