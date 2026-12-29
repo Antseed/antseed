@@ -822,13 +822,32 @@ const PEER_CATALOG_FIELDS = [
   'providerServiceHealth',
   'providerServicePerformance',
 ] as const satisfies readonly (keyof PeerInfo)[]
-/** What the chain says about the address a seller is paid at: void once its seller contract changes. */
-const SELLER_ADDRESS_FIELDS = [
+/** One trust read of the address a seller is paid at, with the score it gives: void once its seller contract changes. */
+const CHAIN_READ_FIELDS = [
   'onChainAgentId', 'onChainChannelCount', 'onChainGhostCount', 'onChainTotalVolumeUsdcMicros', 'onChainLastSettledAtSec', 'onChainStakedAtSec',
   'onChainUsageEpoch', 'onChainUsageShareBps', 'onChainUsageLastEpochUsdcMicros', 'onChainPoolStakeAnts', 'onChainPoolPowerShareBps',
-  'onChainWashFlagged', 'onChainWashShareBps', 'onChainStatsFetchedAt', 'onChainSybilRisk', 'onChainSybilFlags',
-  'onChainSameServices', 'onChainVerificationStatus', 'onChainReputationScore', 'trust',
+  'onChainWashFlagged', 'onChainWashShareBps', 'onChainStatsFetchedAt', 'onChainSybilRisk', 'onChainSybilFlags', 'onChainReputationScore', 'trust',
 ] as const satisfies readonly (keyof PeerInfo)[]
+/** One read of the verification verdicts of a seller's agent. */
+const VERDICT_FIELDS = [
+  'onChainDiffServices', 'onChainSameServices', 'onChainVerificationStatus', 'onChainVerificationFetchedAt',
+] as const satisfies readonly (keyof PeerInfo)[]
+/** What the buyer finds out about a seller itself, each with a time of its own, unlike what the seller announces. */
+const EVIDENCE_FIELDS = [...CHAIN_READ_FIELDS, ...VERDICT_FIELDS, 'verificationResults'] as const
+
+function pickFields(peer: PeerInfo, fields: readonly (keyof PeerInfo)[]): Partial<PeerInfo> {
+  return Object.fromEntries(fields.filter((field) => field in peer).map((field) => [field, peer[field]]))
+}
+
+/** When the chain last answered for `peer`, 0 for a score that carries no time, or null when it never did. */
+function chainReadAt(peer: PeerInfo): number | null {
+  return peer.onChainStatsFetchedAt ?? ('onChainReputationScore' in peer ? 0 : null)
+}
+
+/** Whether something found out at `at` replaces what is known from `knownAt`. A known time in the future is a clock error. */
+function replacesKnown(at: number | null | undefined, knownAt: number | null | undefined, now: number): boolean {
+  return typeof at === 'number' && (typeof knownAt !== 'number' || knownAt > now || at >= knownAt)
+}
 
 function sellerContractKey(metadata: PeerMetadata | undefined): string | null {
   return metadata?.sellerContract?.toLowerCase().replace(/^0x/, '') || null
@@ -846,6 +865,10 @@ function identityClaims(metadata: PeerMetadata | undefined): Set<string> {
   ])
 }
 
+function sameClaims(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  return a.size === b.size && [...a].every((claim) => b.has(claim))
+}
+
 /** The part of `results` that proves one of `claims`, or undefined when nothing does. */
 function resultsForClaims(results: PeerInfo['verificationResults'], claims: ReadonlySet<string>): PeerInfo['verificationResults'] {
   // Results saved by an older version can lack one of the lists.
@@ -856,78 +879,90 @@ function resultsForClaims(results: PeerInfo['verificationResults'], claims: Read
   return { ...results, github, domains, verified: kept.length === claims.size && kept.every((result) => result.verified) }
 }
 
-/** Score `peer` again from its own evidence. Nothing changes while the chain has never answered for it, or when only a bare score was saved. */
-function rescore(peer: PeerInfo, now: number): PeerInfo {
-  if (!('onChainReputationScore' in peer) || (peer.onChainReputationScore !== undefined && !peer.trust)) return peer
-  const trust = computeTrustScore(peer, now) ?? undefined
-  return { ...peer, trust, onChainReputationScore: trust?.score }
-}
-
-/** Merge what discovery reports about a seller into what the buyer knows about it. */
-function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
+/** `prev` with what `peer`, a newer or an unsigned report of the same seller, announces. The buyer's own evidence stays that of `prev`. */
+function mergeAnnouncement(prev: PeerInfo, peer: PeerInfo): PeerInfo {
   const announced = peer.metadata
-  const claims = identityClaims(announced)
-  const previousClaims = identityClaims(prev.metadata)
-  const claimsChanged = announced !== undefined && (claims.size !== previousClaims.size || [...claims].some((claim) => !previousClaims.has(claim)))
-  // A late, older announcement (a slow identity check reports the peer it started with) changes nothing,
-  // except that a newer check of the claims the seller still announces counts.
-  if (announced && prev.metadata && announced.timestamp < prev.metadata.timestamp) {
-    const results = peer.verificationResults
-    if (claimsChanged || !results || results.checkedAtMs <= (prev.verificationResults?.checkedAtMs ?? 0)) return prev
-    return rescore({ ...prev, verificationResults: results }, now)
-  }
-
-  const contractChanged = announced !== undefined && sellerContractKey(announced) !== sellerContractKey(prev.metadata)
-  const known = { ...prev }
-  if (contractChanged) for (const field of SELLER_ADDRESS_FIELDS) delete known[field]
-  const metadata = announced || prev.metadata
-    ? { ...(prev.metadata ?? {}), ...(announced ?? {}) } as PeerMetadata
-    : undefined
-  const mergedPeer: PeerInfo = {
-    ...known,
-    ...peer,
-    ...(metadata ? { metadata } : {}),
-  }
+  const update: Partial<PeerInfo> = { ...peer }
+  for (const field of EVIDENCE_FIELDS) delete update[field]
+  const merged: PeerInfo = { ...prev, ...update }
   // The seller's announced catalog comes only from this scan: a seller
   // that stopped advertising a service (for example after failed health
   // checks) leaves these fields out, and the cached copy must not survive.
   for (const field of PEER_CATALOG_FIELDS) {
-    if (peer[field] === undefined) delete mergedPeer[field]
+    if (peer[field] === undefined) delete merged[field]
   }
   // Fresh observations are authoritative for discoveryAddress so a retired fallback endpoint is cleared.
-  if (peer.discoveryAddress === undefined) delete mergedPeer.discoveryAddress
+  if (peer.discoveryAddress === undefined) delete merged.discoveryAddress
+  if (announced || prev.metadata) merged.metadata = { ...(prev.metadata ?? {}), ...(announced ?? {}) } as PeerMetadata
   // A new announcement without a seller contract retires the old one: payments must not go through it.
-  if (announced && !announced.sellerContract) delete mergedPeer.metadata?.sellerContract
-  // The same for identity claims, with the check results that went with them.
-  if (announced && !announced.verifications) delete mergedPeer.metadata?.verifications
-  if (claimsChanged && !peer.verificationResults) {
-    const results = resultsForClaims(prev.verificationResults, claims)
-    if (results) mergedPeer.verificationResults = results
-    else delete mergedPeer.verificationResults
-  }
+  if (announced && !announced.sellerContract) delete merged.metadata?.sellerContract
+  // The same for identity claims.
+  if (announced && !announced.verifications) delete merged.metadata?.verifications
   // `lastReachedAt` is the buyer's own: announcements don't carry it.
-  if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) {
-    mergedPeer.lastReachedAt = prev.lastReachedAt
+  if (prev.lastReachedAt && (!peer.lastReachedAt || prev.lastReachedAt > peer.lastReachedAt)) merged.lastReachedAt = prev.lastReachedAt
+  return merged
+}
+
+/**
+ * Merge what the node reports about a seller into what the buyer knows about it. A report can bring together parts of
+ * different age (a slow identity check reports the peer it started with), so each part is ordered by its own time:
+ * the announcement by when it was signed, chain reads and proof checks by when they were made. The score follows
+ * from the merged parts.
+ */
+function mergePeer(prev: PeerInfo, peer: PeerInfo, now: number): PeerInfo {
+  const announced = peer.metadata
+  const outdated = announced !== undefined && prev.metadata !== undefined && announced.timestamp < prev.metadata.timestamp
+  const merged = outdated ? { ...prev } : mergeAnnouncement(prev, peer)
+
+  // A chain read counts only for the address the seller is paid at now.
+  const contract = sellerContractKey(merged.metadata)
+  const contractChanged = contract !== sellerContractKey(prev.metadata)
+  const readForAddress = !announced || sellerContractKey(announced) === contract
+  if (contractChanged) for (const field of CHAIN_READ_FIELDS) delete merged[field]
+  if (readForAddress && replacesKnown(chainReadAt(peer), chainReadAt(merged), now)) {
+    Object.assign(merged, pickFields(peer, CHAIN_READ_FIELDS))
+    // A score comes with its own parts, never with those of the one before.
+    if (!('trust' in peer)) delete merged.trust
+  } else if (!outdated && merged.onChainStatsFetchedAt === undefined) {
+    // Without a chain read these two hold what the seller says about itself.
+    Object.assign(merged, pickFields(peer, ['onChainChannelCount', 'onChainGhostCount']))
   }
-  const chainAnswered = peer.onChainStatsFetchedAt !== undefined || 'onChainReputationScore' in peer
-  // Without a chain read these two hold what the seller says about itself: the last read counts.
-  if (!chainAnswered && known.onChainStatsFetchedAt !== undefined) {
-    mergedPeer.onChainChannelCount = known.onChainChannelCount
-    mergedPeer.onChainGhostCount = known.onChainGhostCount
+
+  const agentChanged = contractChanged || merged.onChainAgentId !== prev.onChainAgentId
+  const newVerdicts = readForAddress && peer.onChainAgentId === merged.onChainAgentId
+    && replacesKnown(peer.onChainVerificationFetchedAt, prev.onChainVerificationFetchedAt, now)
+  if (newVerdicts) {
+    Object.assign(merged, pickFields(peer, VERDICT_FIELDS))
+    // An older announcement can lack a service the seller offers now, and then its read says nothing about that one.
+    if (outdated) merged.onChainDiffServices = [...new Set([...(prev.onChainDiffServices ?? []), ...(peer.onChainDiffServices ?? [])])]
+  } else if (agentChanged) {
+    delete merged.onChainSameServices
   }
-  // Giving up its agent id or changing its address does not lift a seller's DIFF penalty: it runs until its read expires.
-  const status = (peer.onChainAgentId === undefined || contractChanged) && !peer.onChainVerificationStatus ? prev.onChainVerificationStatus : undefined
-  const penalized = status !== undefined && (status.pointsMultiplierBps ?? VERIFICATION_POINTS_BPS) < VERIFICATION_POINTS_BPS
-  if (penalized) mergedPeer.onChainVerificationStatus = status
-  // Dropped claims take their points with them, also while the chain does not answer.
-  if (!chainAnswered) return claimsChanged ? rescore(mergedPeer, now) : mergedPeer
-  // A confirmed "no agent id" clears the score. After a restart the node may not have checked the seller's
-  // identity again yet: the saved evidence still counts, as long as the seller still announces its claims.
-  const cleared = 'onChainReputationScore' in peer && peer.onChainReputationScore === undefined
-    && mergedPeer.metadata?.verifications !== undefined
-  const trust = cleared || (penalized && peer.trust) ? computeTrustScore(mergedPeer, now) : null
-  if (trust) Object.assign(mergedPeer, { trust, onChainReputationScore: trust.score })
-  return mergedPeer
+  if (!newVerdicts || !peer.onChainVerificationStatus) {
+    // Giving up its agent id or changing its address does not lift a seller's DIFF penalty: it runs until its read
+    // expires. A bonus belongs to the agent that earned it.
+    const status = prev.onChainVerificationStatus
+    const penalized = (status?.pointsMultiplierBps ?? VERIFICATION_POINTS_BPS) < VERIFICATION_POINTS_BPS
+    if (agentChanged && !penalized) delete merged.onChainVerificationStatus
+    else if (status) merged.onChainVerificationStatus = status
+  }
+
+  const claims = identityClaims(merged.metadata)
+  const claimsChanged = !sameClaims(claims, identityClaims(prev.metadata))
+  const results = peer.verificationResults
+  const newerResults = replacesKnown(results?.checkedAtMs, prev.verificationResults?.checkedAtMs, now)
+  if (results && (outdated ? newerResults && sameClaims(claims, identityClaims(announced)) : claimsChanged || newerResults)) {
+    merged.verificationResults = results
+  } else if (prev.verificationResults && (claimsChanged || (announced && claims.size === 0))) {
+    // The results of dropped claims go with them.
+    merged.verificationResults = resultsForClaims(prev.verificationResults, claims)
+  }
+
+  // Unscored until the chain has answered: identity points alone would be too low. A score saved without its parts stays as it is.
+  const bareScore = merged.onChainReputationScore !== undefined && !merged.trust
+  if (chainReadAt(merged) === null || bareScore) return merged
+  const trust = computeTrustScore(merged, now) ?? undefined
+  return { ...merged, trust, onChainReputationScore: trust?.score }
 }
 /**
  * How long a request stays in the spend-attribution map after it ended. Spend
@@ -1501,6 +1536,11 @@ export function parsePersistedPeers(
     if (entry.verificationResults && typeof entry.verificationResults === 'object') {
       peer.verificationResults = entry.verificationResults as PeerInfo['verificationResults']
     }
+    // When the seller signed what is saved here, so an earlier announcement
+    // cannot undo it after a restart. `lastSeen` is the buyer's own clock.
+    if (typeof entry.announcedAt === 'number' && Number.isFinite(entry.announcedAt)) {
+      peer.metadata = { ...(peer.metadata ?? {}), timestamp: entry.announcedAt } as PeerMetadata
+    }
     // Re-score from the persisted signals rather than trusting the stored
     // number: identity evidence expires, so a cached score can go stale. When
     // nothing scoreable was persisted, keep whatever score the row carried.
@@ -1509,6 +1549,9 @@ export function parsePersistedPeers(
     if (trust) {
       peer.trust = trust
       peer.onChainReputationScore = trust.score
+    } else if (entry.trust ? (entry.trust as { identity?: unknown }).identity : entry.verificationResults) {
+      // The score came from an identity proof that does not count any more. Rows without the parts of the score may hold one too.
+      delete peer.onChainReputationScore
     }
     peers.push(peer)
   }
@@ -1782,8 +1825,11 @@ export class BuyerProxy {
   private readonly _retiringVideoJobs = new Set<string>()
 
   private _cachedPeers: PeerInfo[] = []
-  /** Lists `_refreshPeersNow` returned after a scan that found no one: sellers known from before, none of them seen by it. */
-  private readonly _emptyScanFallbacks = new WeakSet<PeerInfo[]>()
+  /**
+   * Known sellers that may be gone, by when they were missed: a scan found no one, or (`lookedUp`) their own lookup
+   * did not find them either. An entry goes when discovery sees the seller after that, or when it answers a request.
+   */
+  private readonly _missedSellers = new Map<string, { at: number; lookedUp: boolean }>()
   private _cacheLastUpdatedAtMs = 0
   private _cacheMutationEpoch = 0
   private _peerRefreshPromise: Promise<PeerInfo[]> | null = null
@@ -3452,6 +3498,10 @@ export class BuyerProxy {
 
   /** Merge `incoming` into the known sellers and return those sellers as merged. */
   private _replacePeers(incoming: PeerInfo[]): PeerInfo[] {
+    for (const peer of incoming) {
+      const missed = this._missedSellers.get(peer.peerId)
+      if (missed && peer.lastSeen > missed.at) this._missedSellers.delete(peer.peerId)
+    }
     const incomingById = new Map(incoming.map((p) => [p.peerId, p]))
     const prevById = new Map(this._cachedPeers.map((p) => [p.peerId, p]))
     const now = Date.now()
@@ -3488,6 +3538,13 @@ export class BuyerProxy {
       this._schedulePeerStatePersist()
     }
     return merged.slice(0, incoming.length)
+  }
+
+  /** Whether a seller may be gone and needs its own lookup (`unconfirmed`), or a recent one did not find it (`lost`). */
+  private _missedState(peerId: string): 'unconfirmed' | 'lost' | null {
+    const missed = this._missedSellers.get(peerId)
+    if (!missed) return null
+    return missed.lookedUp && Date.now() - missed.at <= this._peerCacheTtlMs ? 'lost' : 'unconfirmed'
   }
 
   private _peersStatePatch(): Record<string, unknown> {
@@ -3561,6 +3618,7 @@ export class BuyerProxy {
         // null on first sighting and filled by a later peers:discovered update.
         verifications: p.metadata?.verifications ?? null,
         verificationResults: p.verificationResults ?? null,
+        announcedAt: p.metadata?.timestamp ?? null,
         lastSeen: p.lastSeen,
         lastReachedAt: p.lastReachedAt ?? null,
       }
@@ -3754,6 +3812,7 @@ export class BuyerProxy {
    */
   private _rememberReachedPeer(peerId: string, now: number): void {
     this._attribution.recordSuccess(peerId, now)
+    this._missedSellers.delete(peerId)
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
@@ -3852,7 +3911,9 @@ export class BuyerProxy {
         // Preserve stale cache as fallback when discovery transiently fails.
         log('Discovery returned 0 peers; preserving most-recent cached peers as fallback.')
         const known = this._replacePeers(fallbackPeers)
-        this._emptyScanFallbacks.add(known)
+        const knownIds = new Set<string>(known.map((peer) => peer.peerId))
+        for (const peerId of this._missedSellers.keys()) if (!knownIds.has(peerId)) this._missedSellers.delete(peerId)
+        for (const peerId of knownIds) if (!this._missedSellers.has(peerId)) this._missedSellers.set(peerId, { at: Date.now(), lookedUp: false })
         return known
       }
       return peers
@@ -5338,6 +5399,7 @@ export class BuyerProxy {
     }
 
     let lastFailure: DispatchFailure | null = null
+    let passedOver = false
     for (const [index, recommendation] of recommendations.entries()) {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
@@ -5346,9 +5408,11 @@ export class BuyerProxy {
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
-      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
+      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation',
+        { hasNext: index + 1 < recommendations.length, passedOver })
       if (result.done) return
       lastFailure = result
+      passedOver ||= recommendation.peerId !== undefined && this._missedState(recommendation.peerId.toLowerCase()) === 'lost'
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
       if (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
@@ -5590,6 +5654,8 @@ export class BuyerProxy {
     trackedConversationId: string | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
+    /** For a recommendation: whether another one follows, and whether one before it was passed over because no lookup found its seller. */
+    ranked: { hasNext: boolean; passedOver: boolean } = { hasNext: false, passedOver: false },
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -6108,28 +6174,32 @@ export class BuyerProxy {
     let routingPlans = routePlanByPeerId
     let discoveredPeers = peers
 
-    const isPinnedDiscovered = (): boolean =>
-      !this._emptyScanFallbacks.has(discoveredPeers) && discoveredPeers.some((peer) => peer.peerId.toLowerCase() === pinnedPeerId)
+    const isPinnedDiscovered = (): boolean => discoveredPeers.some((peer) => peer.peerId.toLowerCase() === pinnedPeerId)
+    // A connection error at an old address would keep the request from the next recommendation, so a seller that no
+    // lookup finds is passed over while there is one. The last one, like a seller the user picked, is still tried.
+    const passOver = ranked.hasNext && this._missedState(pinnedPeerId) === 'lost'
 
     // Single refresh guard covers all three doubts about the cache: pin
     // missing, candidate filter empty, or cache past TTL.
     const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
-    let pinnedDiscovered = isPinnedDiscovered()
-    if (!pinnedDiscovered || routingPeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs) {
+    let pinnedDiscovered = !passOver && isPinnedDiscovered()
+    if (!passOver && (!pinnedDiscovered || routingPeers.length === 0 || cacheAgeMs > this._peerCacheTtlMs)) {
       await refreshPeerSelection('pinned-peer routing preflight')
       pinnedDiscovered = isPinnedDiscovered()
     }
-    if (!pinnedDiscovered) {
+    // After a scan that found no one, one seller passed over is enough: when discovery itself is
+    // down, every lookup fails and the sellers known from before are the best guess.
+    if (!passOver && (!pinnedDiscovered || (!ranked.passedOver && this._missedState(pinnedPeerId) === 'unconfirmed'))) {
       // The network refresh only walks a few DHT shards; ask the pinned peer's
       // own topic, which also picks up a seller that moved to a new address.
       const found = typeof this._node.findPeer === 'function' ? await this._node.findPeer(pinnedPeerId).catch(() => null) : null
       if (found) this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
-      // Not found: a seller the user picked is still tried at its last known address, if known. A router's
-      // pick is not: a connection error there would keep the request from its next recommendation.
-      if (found || (source === 'direct' && this._cachedPeers.some((peer) => peer.peerId === pinnedPeerId))) {
+      const known = this._cachedPeers.some((peer) => peer.peerId === pinnedPeerId)
+      if (!found && known) this._missedSellers.set(pinnedPeerId, { at: Date.now(), lookedUp: true })
+      pinnedDiscovered = known && (found !== null || !ranked.hasNext)
+      if (pinnedDiscovered) {
         discoveredPeers = this._cachedPeers
         ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
-        pinnedDiscovered = true
       }
     }
 

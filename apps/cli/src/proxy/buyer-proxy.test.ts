@@ -1225,6 +1225,99 @@ test('a pinned seller that an empty refresh missed is looked up, then tried at i
   }
 })
 
+/** Ranked routing from the real peer cache: the seller `offline` refuses connections, and only `findable` sellers have a DHT record of their own. */
+function rankedRoutingWithOfflineSeller(recommendations?: RouteRecommendation[]) {
+  const { proxy, peers, calls } = makeRankedRoutingFixture([], recommendations)
+  const offline = peers[0]!
+  const node = (proxy as any)._node
+  const state = { scan: [] as PeerInfo[], findable: new Set<string>(), offline: new Set([offline.peerId as string]), lookups: [] as string[] }
+  const send = node.sendRequest
+  node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    const response = await send(peer, request)
+    if (state.offline.has(peer.peerId)) throw new Error('connect ECONNREFUSED')
+    return response
+  }
+  node.discoverPeers = async () => state.scan.map((peer) => ({ ...peer, lastSeen: Date.now() }))
+  node.findPeer = async (peerId: string) => {
+    state.lookups.push(peerId)
+    return state.findable.has(peerId) ? { ...peers.find((peer) => peer.peerId === peerId)!, lastSeen: Date.now() } : null
+  }
+  delete (proxy as any)._getPeers
+  ;(proxy as any)._mergeStateFile = async () => true
+  ;(proxy as any)._cachedPeers = peers
+  ;(proxy as any)._cacheLastUpdatedAtMs = 0
+  /** Sends one request; returns its status, the sellers it was sent to and the sellers looked up for it. */
+  const request = async (headers: Record<string, string> = {}, model = 'antseed') => {
+    calls.requests.length = 0
+    state.lookups.length = 0
+    const { statusCode } = await invokeProxy(proxy, makeProxyRequest({ headers, body: { model, messages: [] } }))
+    return { statusCode, sentTo: calls.requests.map((entry) => entry.peer.peerId as string), lookups: [...state.lookups] }
+  }
+  return { proxy: proxy as any, peers: peers as [PeerInfo, PeerInfo, PeerInfo], state, request }
+}
+
+for (const scan of ['only another seller', 'no seller'] as const) test(`ranked routing keeps skipping a recommended seller its lookup did not find, after a refresh that found ${scan}`, async () => {
+  const { peers: [offline, live], state, request } = rankedRoutingWithOfflineSeller()
+  if (scan === 'only another seller') state.scan = [live]
+  assert.deepEqual(await request(), { statusCode: 200, sentTo: [live.peerId], lookups: [offline.peerId] })
+  assert.deepEqual(await request(), { statusCode: 200, sentTo: [live.peerId], lookups: [] })
+})
+
+test('ranked routing looks up a recommended seller after a background refresh that found no seller', async () => {
+  const { proxy, peers: [offline, live], request } = rankedRoutingWithOfflineSeller()
+  await proxy._refreshPeersNow()
+  assert.deepEqual(await request(), { statusCode: 200, sentTo: [live.peerId], lookups: [offline.peerId] })
+  await proxy._refreshPeersNow()
+  assert.deepEqual(await request(), { statusCode: 200, sentTo: [live.peerId], lookups: [] })
+})
+
+test('a skipped recommended seller is used again once discovery finds it, and looked up again once the miss expires', async (t) => {
+  for (const back of ['found by a refresh', 'found by its own lookup after the miss expired']) {
+    await t.test(back, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+      const { proxy, peers: [seller, other], state, request } = rankedRoutingWithOfflineSeller()
+      await request()
+      state.offline.clear()
+      state.findable.add(seller.peerId)
+      assert.deepEqual(await request(), { statusCode: 200, sentTo: [other.peerId], lookups: [] })
+      if (back === 'found by a refresh') {
+        t.mock.timers.setTime(Date.now() + 1)
+        state.scan = [seller, other]
+        await proxy._refreshPeersNow()
+      } else {
+        t.mock.timers.setTime(Date.now() + proxy._peerCacheTtlMs + 1)
+        await proxy._refreshPeersNow()
+      }
+      assert.deepEqual(await request(), { statusCode: 200, sentTo: [seller.peerId], lookups: back === 'found by a refresh' ? [] : [seller.peerId] })
+    })
+  }
+})
+
+test('a late identity check of a seller seen before the miss does not count as finding it again', async () => {
+  const { proxy, peers: [offline, live], request } = rankedRoutingWithOfflineSeller()
+  const discovered = (peer: PeerInfo): void => proxy._replacePeers([peer])
+  await request()
+  discovered({ ...offline, lastSeen: Date.now() - 60_000 })
+  assert.deepEqual((await request()).sentTo, [live.peerId])
+  discovered({ ...offline, lastSeen: Date.now() + 1 })
+  assert.deepEqual((await request()).sentTo, [offline.peerId])
+})
+
+test('the last recommended seller is tried at its last known address when no lookup finds a seller', async () => {
+  const { peers: [only], state, request } = rankedRoutingWithOfflineSeller([{ serviceId: 'model-a', peerId: 'a'.repeat(40) }])
+  state.offline.clear()
+  assert.deepEqual(await request(), { statusCode: 200, sentTo: [only.peerId], lookups: [only.peerId] })
+  // It answered, so it is not missing any more.
+  assert.deepEqual(await request(), { statusCode: 200, sentTo: [only.peerId], lookups: [] })
+})
+
+test('a pinned seller whose lookup failed is still tried, without a lookup for every request', async () => {
+  const { peers: [pinned], request } = rankedRoutingWithOfflineSeller()
+  const pin = { 'x-antseed-pin-peer': pinned.peerId as string }
+  assert.deepEqual(await request(pin, 'model-a'), { statusCode: 502, sentTo: [pinned.peerId], lookups: [pinned.peerId] })
+  assert.deepEqual(await request(pin, 'model-a'), { statusCode: 502, sentTo: [pinned.peerId], lookups: [] })
+})
+
 test('ranked routing can try another recommended model on the same peer with a new billing ID', async () => {
   const { proxy, calls } = makeRankedRoutingFixture([503, 200], [
     { serviceId: 'model-a', peerId: 'a'.repeat(40) },
@@ -6577,14 +6670,22 @@ function chainScored(peer: PeerInfo, fields: Partial<PeerInfo> = {}): PeerInfo {
   return { ...read, trust, onChainReputationScore: trust.score }
 }
 
-/** A buyer proxy whose background discovery reports peers through `discovered`; `seller` is what it then knows of seller `a`. */
-function discoveringProxy() {
+/** The row `buyer.state.json` keeps for `peer`. */
+function persisted(peer: PeerInfo): Record<string, any> {
+  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter()) as any
+  proxy._cachedPeers = [peer]
+  return proxy._peersStatePatch().discoveredPeers[0]
+}
+
+/** A buyer proxy that knows `peers` and whose background discovery reports peers through `discovered`; `seller` is what it then knows of seller `a`. */
+function discoveringProxy(peers: PeerInfo[] = []) {
   let discovered: (peers: PeerInfo[]) => void = () => {}
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test', node: {
     router: permissiveRouter(),
     on: (event: string, listener: typeof discovered) => { if (event === 'peers:discovered') discovered = listener },
   } as any }) as any
   proxy._mergeStateFile = async () => true
+  proxy._cachedPeers = peers
   return {
     discovered: (peer: PeerInfo): void => discovered([peer]),
     seller: (): PeerInfo => proxy._cachedPeers[0],
@@ -6663,7 +6764,7 @@ test('an identity check that ends after a newer announcement with the same claim
   assert.equal(scored.seller().metadata?.timestamp, 2_000)
 })
 
-test('a late older announcement changes neither the address, the catalog nor the chain data of a seller', () => {
+test('a late older announcement with an older chain read changes neither the address, the catalog nor the chain data of a seller', () => {
   const { discovered, seller } = discoveringProxy()
   const catalog = (service: string, price: number): Partial<PeerInfo> => ({ defaultInputUsdPerMillion: price,
     providerPricing: { openai: { defaults: { inputUsdPerMillion: price, outputUsdPerMillion: price }, services: { [service]: { inputUsdPerMillion: price, outputUsdPerMillion: price } } } },
@@ -6672,8 +6773,176 @@ test('a late older announcement changes neither the address, the catalog nor the
   const before = { ...seller() }
 
   discovered(chainScored(announcedSeller(1_000, { verifications: portfolioClaim }, { publicAddress: 'old.seller.example:6882', discoveryAddress: '192.0.2.1:6882',
-    providers: ['retired'], capabilities: ['retired.v1'], ...catalog('old-model', 9), ...verifiedIdentity(Date.now()) }), { onChainAgentId: 6, onChainPoolPowerShareBps: 5_000 }))
+    providers: ['retired'], capabilities: ['retired.v1'], ...catalog('old-model', 9), ...verifiedIdentity(Date.now()) }), { onChainAgentId: 6, onChainPoolPowerShareBps: 5_000, onChainStatsFetchedAt: before.onChainStatsFetchedAt! - 1 }))
   assert.deepEqual(seller(), before)
+})
+
+/** What a node read at `readAt` reports for `peer`, from the real node code; `null` signals are a confirmed "no agent id". */
+async function nodeRead(peer: PeerInfo, signals: Record<string, unknown> | null, readAt: number): Promise<PeerInfo> {
+  const node = new AntseedNode({ role: 'buyer' }) as any
+  node._sellerAddressResolver = { resolveSellerAddress: async () => 'seller' }
+  node._trustSignalsClient = { readWithMisses: async () => ({ signals: new Map(signals ? [['seller', signals]] : []), unregistered: new Set(signals ? [] : ['seller']) }) }
+  node._onChainStatsCache.set(peer.peerId, { signals, fetchedAt: readAt, sellerContract: peer.metadata?.sellerContract ?? null })
+  const read = { ...peer }
+  await node._enrichPeersWithOnChainStats([read])
+  return read
+}
+
+const goodSignals = { agentId: 7, channelCount: 20, ghostCount: 0, totalVolumeUsdcMicros: 100_000_000, usageEpoch: 22, usageShareBps: 1_500, poolStakeAnts: 10, poolPowerShareBps: 1_500, washFlagged: false }
+
+for (const [verdict, signals, expected] of [
+  ['a wash verdict', { ...goodSignals, washFlagged: true }, 0],
+  ['a wash verdict of a seller without an agent id', { agentId: 0, washFlagged: true }, 0],
+  ['a confirmed missing agent id', null, null],
+] as const) {
+  test(`${verdict} counts when it was read later, whichever announcement it came with, and stays`, async () => {
+    const now = Date.now()
+    const { discovered, seller, trust } = discoveringProxy()
+    discovered(await nodeRead(announcedSeller(1_000, {}), goodSignals, now - 60_000))
+    discovered(announcedSeller(2_000, {}, { publicAddress: 'new.seller.example:6882' }))
+    assert.ok(trust()! > 50)
+
+    // Discovery then finds a slightly older announcement, with a newer chain read.
+    discovered(await nodeRead(announcedSeller(1_000, {}, { publicAddress: 'old.seller.example:6882' }), signals, now - 1_000))
+    assert.equal(trust(), expected)
+    assert.deepEqual([seller().publicAddress, seller().metadata?.timestamp], ['new.seller.example:6882', 2_000])
+
+    // An earlier read that arrives late changes nothing: with the same announcement, a newer one, or after a restart.
+    const [restored] = parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [persisted(seller())] })))
+    const restarted = discoveringProxy([restored!])
+    for (const proxy of [{ discovered, seller, trust }, restarted]) {
+      for (const timestamp of [2_000, 3_000]) {
+        proxy.discovered(await nodeRead(announcedSeller(timestamp, {}), goodSignals, now - 30_000))
+        assert.equal(proxy.trust(), expected)
+        assert.equal(proxy.seller().onChainAgentId, signals?.agentId || undefined)
+      }
+      proxy.discovered(await nodeRead(announcedSeller(3_000, {}), goodSignals, now))
+      assert.ok(proxy.trust()! > 50)
+    }
+  })
+}
+
+test('a chain read saved with a time in the future does not block new reads', async () => {
+  const { discovered, trust } = discoveringProxy([{ ...chainScored(announcedSeller(1_000, {}), { onChainWashFlagged: true }), onChainStatsFetchedAt: Date.now() + 86_400_000 }])
+  discovered(await nodeRead(announcedSeller(1_000, {}), goodSignals, Date.now()))
+  assert.ok(trust()! > 50)
+})
+
+test('a chain read made for a retired seller contract does not count for the address used now', async () => {
+  const { discovered, seller } = discoveringProxy()
+  discovered(announcedSeller(2_000, {}))
+  discovered(await nodeRead(announcedSeller(1_000, { sellerContract: 'c'.repeat(40) }), goodSignals, Date.now()))
+  assert.equal(seller().onChainAgentId, undefined)
+  assert.equal(seller().onChainReputationScore, undefined)
+})
+
+test('a DIFF verdict read later counts with an older announcement, and an older read does not lift it', () => {
+  const now = Date.now()
+  const verdict = (diff: boolean, readAt: number): Partial<PeerInfo> => ({ onChainDiffServices: diff ? ['gpt-4o'] : [], onChainVerificationFetchedAt: readAt,
+    onChainVerificationStatus: { sameCount: 0, diffCount: diff ? 5 : 0, pointsMultiplierBps: diff ? 0 : 10_000 } })
+  const { discovered, seller, trust } = discoveringProxy()
+  discovered(chainScored(announcedSeller(2_000, {}), verdict(false, now - 3_000)))
+  assert.ok(trust()! > 0)
+  discovered(chainScored(announcedSeller(1_000, {}), verdict(true, now - 1_000)))
+  assert.equal(trust(), 0)
+  discovered(chainScored(announcedSeller(3_000, {}), verdict(false, now - 2_000)))
+  assert.equal(trust(), 0)
+  assert.equal(hasLiveDiffVerdict(seller(), 'gpt-4o'), true)
+  discovered(chainScored(announcedSeller(3_000, {}), verdict(false, now)))
+  assert.ok(trust()! > 0)
+})
+
+test('a restart does not let an earlier announcement bring a retired seller contract back', async () => {
+  const contract = 'c'.repeat(40)
+  const before = discoveringProxy()
+  before.discovered(announcedSeller(1_000, { sellerContract: contract }))
+  before.discovered(announcedSeller(2_000, {}))
+
+  const restored = parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [persisted(before.seller())] })))
+  const after = discoveringProxy(restored)
+  after.discovered(announcedSeller(1_000, { sellerContract: contract }))
+  assert.equal(after.seller().metadata?.sellerContract, undefined)
+  after.discovered(announcedSeller(3_000, { sellerContract: contract }))
+  assert.equal(after.seller().metadata?.sellerContract, contract)
+})
+
+test('a live zero multiplier still applies when the stats are read again and the verification read fails', () => {
+  const penalty = { onChainVerificationFetchedAt: Date.now(), onChainVerificationStatus: { sameCount: 0, diffCount: 5, pointsMultiplierBps: 0 } }
+  for (const retired of [true, false]) {
+    const { discovered, seller, trust } = discoveringProxy()
+    discovered(chainScored(announcedSeller(1_000, retired ? { sellerContract: 'c'.repeat(40) } : {}), penalty))
+    discovered(announcedSeller(2_000, {}))
+    discovered(chainScored(announcedSeller(2_000, {}), { onChainAgentId: retired ? 8 : 7 }))
+    assert.equal(seller().onChainVerificationStatus?.pointsMultiplierBps, 0)
+    assert.equal(trust(), 0)
+    assert.equal(parsePersistedPeers({ discoveredPeers: [persisted(seller())] })[0]?.onChainReputationScore, 0)
+  }
+})
+
+test('a new agent id does not take over the verification bonus of the old one', () => {
+  const bonus = { onChainSameServices: ['gpt-4o'], onChainVerificationFetchedAt: Date.now(), onChainVerificationStatus: { sameCount: 5, diffCount: 0, pointsMultiplierBps: 12_000 } }
+  const { discovered, seller, trust } = discoveringProxy()
+  discovered(chainScored(announcedSeller(1_000, {}), bonus))
+  const next = chainScored(announcedSeller(2_000, {}), { onChainAgentId: 8 })
+  discovered(next)
+  assert.equal(seller().onChainVerificationStatus, undefined)
+  assert.equal(seller().onChainSameServices, undefined)
+  assert.equal(trust(), next.onChainReputationScore)
+})
+
+test('a saved score that came only from an identity proof does not outlive the proof', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const claiming = (timestamp: number, claims: object = { verifications: portfolioClaim }): PeerInfo => announcedSeller(timestamp, claims)
+  const { discovered, seller, trust } = discoveringProxy()
+  discovered(await nodeRead({ ...claiming(1_000), ...verifiedIdentity(NOW) }, null, NOW))
+  assert.ok(trust()! > 1)
+  const row = persisted(seller())
+  const oldRow = { ...row, onChainStatsFetchedAt: null, trust: null }
+  const withoutDomains = (saved: Record<string, any>) => ({ ...saved, verificationResults: { ...saved.verificationResults, domains: undefined } })
+  const reload = (saved: object): PeerInfo[] => parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [saved] })))
+  assert.ok(reload(row)[0]!.onChainReputationScore! > 1)
+
+  const expired = NOW + 7 * 86_400_000 + 1
+  for (const [name, saved, at] of [['expired', row, expired], ['expired, saved without its parts', oldRow, expired],
+    ['saved without its list of domains', withoutDomains(row), NOW], ['saved without its list of domains and its parts', withoutDomains(oldRow), NOW]] as const) {
+    t.mock.timers.setTime(at)
+    const peers = reload({ ...saved, lastSeen: at })
+    assert.equal(peers.length, 1, name)
+    assert.equal(peers[0]!.onChainReputationScore, undefined, name)
+    for (const claims of [{}, { verifications: { github: [{ username: 'portfolio', repository: 'moved' }] } }]) {
+      const after = discoveringProxy(peers)
+      after.discovered(claiming(2_000, claims))
+      assert.equal(after.trust(), null, name)
+    }
+  }
+})
+
+test('a failed proof check takes the identity points away while the chain does not answer', () => {
+  const now = Date.now()
+  const claiming = announcedSeller(1_000, { verifications: portfolioClaim })
+  const { discovered, seller, trust } = discoveringProxy()
+  discovered(chainScored({ ...claiming, ...verifiedIdentity(now - 1_000) }))
+  const chainOnly = chainScored(claiming).onChainReputationScore!
+  assert.ok(trust()! > chainOnly + 1)
+
+  const failed = { verified: false, checkedAtMs: now, domains: [], github: [{ username: 'portfolio', repository: 'proof', peerId: 'a'.repeat(40), verified: false, checkedAtMs: now, error: 'HTTP 404' }] }
+  discovered({ ...claiming, verificationResults: failed })
+  assert.equal(trust(), chainOnly)
+  // The earlier check does not bring them back.
+  discovered({ ...claiming, ...verifiedIdentity(now - 1_000) })
+  assert.equal(seller().verificationResults?.verified, false)
+  assert.equal(trust(), chainOnly)
+})
+
+test('chain stats read before the proof check has run again keep the points of the saved proof', () => {
+  const claiming = announcedSeller(1_000, { verifications: portfolioClaim })
+  const { discovered, seller, trust } = discoveringProxy()
+  discovered(chainScored({ ...claiming, ...verifiedIdentity(Date.now()) }))
+  const withIdentity = trust()
+  const restarted = discoveringProxy(parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [persisted(seller())] }))))
+  restarted.discovered(chainScored(claiming))
+  assert.ok(restarted.seller().trust!.identity!.score > 0)
+  assert.equal(Math.round(restarted.trust()! * 1_000), Math.round(withIdentity! * 1_000))
 })
 
 test('a score earned through a seller contract is not used for another address while the chain does not answer', () => {
