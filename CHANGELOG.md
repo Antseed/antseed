@@ -59,10 +59,6 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: blog posts call the app Antseed Desktop. The August post "What Is an AI VPN?" is removed, and its address redirects to "Anonymous AI vs Private AI".
 
-### Changed
-
-- Sellers (`@antseed/node`, CLI): stopping a seller, or restarting it from the seller dashboard, now lets the requests it is serving finish instead of cutting them off. It stops advertising, answers new requests, and ones still waiting on a payment, with 503 `seller_shutting_down`, opens no new payment channel, tries to give back what a refused video create had reserved, and collects the final SpendingAuths, including ones waiting for a top-up that is mined within 5 seconds, and the final free-usage signatures, before it closes connections. A buyer that lets Antseed pick the seller retries a refused request with another one when there is one, but never a video request; a request pinned to one seller gets the refusal. The wait is at most 60 seconds by default: set it with `antseed seller start --shutdown-drain-timeout-ms`, `ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS` or the SDK's `shutdownDrainTimeoutMs`; `0` skips it. In a terminal, pressing Ctrl-C again, at least a second after the first, stops the seller at once. Give a service manager a longer stop timeout than the wait, with time left for cleanup. Sellers in the TEE image stop as before, without this wait.
-
 ### Fixed
 
 - Buyer core (through `@antseed/node`, the CLI and the web SDK): a buyer no longer signs for a stream that opened with a 200, reported usage and then failed, when the seller reports that it bills nothing for it: a provider that fails mid-stream, or an agent whose later tool round ends in a streamed 429. The buyer kept its own cost for the request and signed it when it closed the channel, and the seller refused that close. A failed stream the seller does bill is still paid.
