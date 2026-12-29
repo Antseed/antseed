@@ -2015,7 +2015,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
           bpm.trackRequestBillingContext(`other-${i}`, { sellerPeerId: imagePeer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: {} });
         }
       };
-      return { handler, negotiator, bpm, store, recorded, sendProxyRequest, flood };
+      return { handler, negotiator, bpm, store, connection, recorded, sendProxyRequest, flood };
     }
 
     it.each<[string, (flood: () => void, keepAlive: () => void) => void]>([
@@ -2044,7 +2044,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
 
     it.each<[string, Array<[number, number]>, object]>([
       ['a right image', [[1536, 1024]], { costUsdc: 44_210n, usage: { unitUsage: { units: { output_images: 1 } } } }],
-      ['a right and a wrong image', [[1536, 1024], [1280, 720]], { costUsdc: 44_210n, refused: 'some', usage: { unitUsage: { units: { output_images: 1 } } } }],
+      ['a right and a wrong image', [[1536, 1024], [1280, 720]], { costUsdc: 44_210n, imageCostUsdc: 40_000n, refused: 'some', usage: { unitUsage: { units: { output_images: 1 } } } }],
       ['a wrong image', [[1280, 720]], { costUsdc: 0n, refused: 'all' }],
     ])('prices %s in full after a 402 that replaced the channel', async (_name, sizes, expected) => {
       const { handler, negotiator, bpm, recorded, sendProxyRequest } = realPayments();
@@ -2084,6 +2084,62 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       expect(bpm.getRequestBilling('image-request')).toBeDefined();
       vi.advanceTimersByTime(PAST_CACHE_MS);
       expect(bpm.getRequestBilling('image-request')).toBeUndefined();
+    });
+
+    describe('an answer that ends early', () => {
+      const run = async (events: Uint8Array, end: (tools: { abort: AbortController; emit: (state: ConnectionState) => void }) => void, callbacks: object) => {
+        const { handler, bpm, connection, recorded, sendProxyRequest } = realPayments();
+        sendProxyRequest.mockImplementation((_request, onResponse, onChunk) => {
+          onResponse({
+            requestId: 'image-request', statusCode: 200, body: new Uint8Array(0),
+            headers: { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' },
+          }, { streamingStart: true });
+          (onChunk as (chunk: SerializedHttpResponseChunk) => void)({ requestId: 'image-request', data: events, done: false });
+        });
+        const abort = new AbortController();
+        const outcome = handler.sendRequest(pricedPeer, imageRequest('1536x1024'), callbacks as never, { signal: abort.signal })
+          .then(() => 'answered', (error: Error) => error.message);
+        await vi.advanceTimersByTimeAsync(0);
+        const emit = (state: ConnectionState) => {
+          for (const [name, listener] of connection.on.mock.calls as unknown as Array<[string, (state: ConnectionState) => void]>) if (name === 'stateChange') listener(state);
+        };
+        end({ abort, emit });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await outcome).not.toBe('answered');
+        // No longer held: it expires like any other.
+        vi.advanceTimersByTime(PAST_CACHE_MS);
+        expect(bpm.getRequestBilling('image-request')).toBeUndefined();
+        return recorded.mock.calls.map(([, , record]) => record);
+      };
+
+      it.each<[string, Parameters<typeof run>[1]]>([
+        ['times out', () => { vi.advanceTimersByTime(10 * 60_000); }],
+        ['loses its connection', ({ emit }) => emit(ConnectionState.Closed)],
+        ['is aborted for another reason', ({ abort }) => abort.abort(new Error('deadline'))],
+        ['is given up by the caller', ({ abort }) => abort.abort()],
+      ])('refuses the wrong image that came before it %s', async (_name, end) => {
+        for (const callbacks of [{ onResponseStart: vi.fn(), onResponseChunk: vi.fn() }, { onResponseStart: vi.fn() }]) {
+          expect(await run(imageEvents(1280, 720), end, callbacks)).toEqual([{ costUsdc: 0n, cutOff: true, refused: 'all' }]);
+        }
+      });
+
+      it('owes nothing for a right image when the seller breaks it off', async () => {
+        const records = await run(imageEvents(1536, 1024), ({ emit }) => emit(ConnectionState.Closed), { onResponseStart: vi.fn(), onResponseChunk: vi.fn() });
+        expect(records).toEqual([{ costUsdc: 0n, cutOff: true }]);
+      });
+    });
+
+    it.each(['streamed', 'whole'])('refuses a %s wrong answer whose callback aborts the request', async (kind) => {
+      const { handler, recorded, sendProxyRequest } = realPayments();
+      sendProxyRequest.mockImplementation((_request, onResponse, onChunk) => {
+        if (kind === 'streamed') answerStream(onResponse, onChunk as never, imageEvents(1280, 720), 0);
+        else onResponse(response(200, { data: [{ b64_json: png(1280, 720) }] }), { streamingStart: false });
+      });
+      const abort = new AbortController();
+      const onResponseStart = vi.fn(() => abort.abort());
+      await expect(handler.sendRequest(pricedPeer, imageRequest('1536x1024'), { onResponseStart }, { signal: abort.signal })).rejects.toThrow('aborted');
+      expect(onResponseStart.mock.calls.map(([start]: unknown[]) => (start as SerializedHttpResponse).statusCode)).toEqual([502]);
+      expect(recorded.mock.calls.map(([, , record]) => record)).toEqual([{ costUsdc: 0n, cutOff: true, refused: 'all' }]);
     });
 
     it('refuses a wrong image after a 402 whose payment outlived the billing cache', async () => {

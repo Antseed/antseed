@@ -496,6 +496,8 @@ export class BuyerRequestHandler {
       let stream: ActiveStream | null = null;
       // Whether onResponseStart got the stream's opening frame.
       let startShown = false;
+      // The whole answer in plaintext, once it arrived: a callback that is shown it can still end the request.
+      let arrived: SerializedHttpResponse | null = null;
       const releaseBuffers = (): void => {
         if (stream?.kind === 'buffered') {
           stream.buffer.clear();
@@ -537,41 +539,52 @@ export class BuyerRequestHandler {
         if (state !== ConnectionState.Closed && state !== ConnectionState.Failed) {
           return;
         }
-        if (!beginSettlement()) return;
-        releaseBuffers();
-        reject(new Error(`Connection to ${peer.peerId} ${state.toLowerCase()} during request ${req.requestId}`));
+        if (settled) return;
+        abandon(new Error(`Connection to ${peer.peerId} ${state.toLowerCase()} during request ${req.requestId}`));
         mux.cancelProxyRequest(req.requestId);
       };
 
       const onAbort = (): void => {
-        if (!beginSettlement()) return;
+        if (settled) return;
         debugWarn(`[BuyerRequest] Request ${req.requestId.slice(0, 8)} aborted by caller`);
-        // Pricing what arrived can store a refusal, which can fail: the request ends all the same, with that failure.
-        let outcome: unknown = new Error(`Request ${req.requestId} aborted`);
+        const callerGaveUp = (abortSignal?.reason as { name?: unknown } | undefined)?.name === 'AbortError';
+        abandon(new Error(`Request ${req.requestId} aborted`), callerGaveUp);
+        mux.cancelProxyRequest(req.requestId);
+      };
+      /** End the request without an answer. What arrived is judged first, as what the seller may bill for it. */
+      const abandon = (error: Error, callerGaveUp = false): void => {
+        if (!beginSettlement()) return;
+        // That can store a refusal, which can fail: the request ends all the same, with that failure.
+        let outcome: unknown = error;
         try {
-          mux.cancelProxyRequest(req.requestId);
-          recordAbandonedAnswer();
-        } catch (error) {
-          outcome = error;
+          recordAbandonedAnswer(callerGaveUp);
+        } catch (failure) {
+          outcome = failure;
         } finally {
           releaseBuffers();
           reject(outcome);
         }
       };
-      const recordAbandonedAnswer = (): void => {
+      const recordAbandonedAnswer = (callerGaveUp: boolean): void => {
+        if (!requestSent || !negotiator || isFreeService) return;
+        if (!callerGaveUp && requestedImageSize(plainReq) === undefined) return;
+        const partial = arrived ?? {
+          ...(stream?.start ?? { requestId: req.requestId, statusCode: 200, headers: {} }),
+          body: stream?.kind === 'buffered'
+            ? stream.buffer.takeUint8Array(stream.start.statusCode < 400 && !stream.sealed ? stream.start.body : undefined)
+            : new Uint8Array(0),
+        };
+        if (isCoveredByFreeAllowance(partial)) return;
+        const mismatch = imageSizeMismatchOf(partial);
         // An ordinary seller is not told, so it may finish the generation and bill it (a colony pool is told,
         // but may have finished first): bound that by what the request allows. Only when the caller gave the
         // request up (see RequestExecutionOptions.signal): a timeout or a closed connection is the seller's
-        // to cause, and counting it would pay a seller for answering nothing.
-        const callerGaveUp = (abortSignal?.reason as { name?: unknown } | undefined)?.name === 'AbortError';
-        if (requestSent && callerGaveUp && negotiator && !isFreeService) {
-          const partial = {
-            ...(stream?.start ?? { requestId: req.requestId, statusCode: 200, headers: {} }),
-            body: stream?.kind === 'buffered'
-              ? stream.buffer.takeUint8Array(stream.start.statusCode < 400 && !stream.sealed ? stream.start.body : undefined)
-              : new Uint8Array(0),
-          };
-          if (!isCoveredByFreeAllowance(partial)) negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService, sentPricing, imageSizeMismatchOf(partial));
+        // to cause, and counting it would pay a seller for answering nothing. Images of the wrong size that
+        // arrived are refused however the request ended.
+        if (callerGaveUp) {
+          negotiator.estimateCostFromPartialResponse(peer, req, partial, requestedService, sentPricing, mismatch);
+        } else if (mismatch) {
+          negotiator.bpm.recordDeliveredResponse(peer.peerId, req.requestId, { costUsdc: 0n, cutOff: true, refused: mismatch.everyImage ? 'all' : 'some' });
         }
       };
 
@@ -592,13 +605,12 @@ export class BuyerRequestHandler {
         if (activeTimeout) clearTimeout(activeTimeout);
         activeTimeoutMs = ms;
         activeTimeout = setTimeout(() => {
-          if (!beginSettlement()) return;
+          if (settled) return;
           debugWarn(
             `[BuyerRequest] Request ${req.requestId.slice(0, 8)} timed out after ${Date.now() - startTime}ms `
             + `(timeout=${activeTimeoutMs}ms, stream=${callbacks ? "true" : "false"}, streamStarted=${stream !== null ? "true" : "false"}, buffered=${stream?.kind === 'buffered' ? (stream.sealed ? 0 : stream.start.body.length) + stream.buffer.byteLength : 0}b)`,
           );
-          releaseBuffers();
-          reject(new Error(`Request ${req.requestId} timed out`));
+          abandon(new Error(`Request ${req.requestId} timed out`));
           mux.cancelProxyRequest(req.requestId);
         }, ms);
       };
@@ -619,11 +631,7 @@ export class BuyerRequestHandler {
         resolve(cleaned);
       };
 
-      const fail = (error: Error): void => {
-        if (!beginSettlement()) return;
-        releaseBuffers();
-        reject(error);
-      };
+      const fail = (error: Error): void => abandon(error);
       const failStreamBufferLimit = (): void => {
         mux.cancelProxyRequest(req.requestId);
         fail(buyerFault(
@@ -767,6 +775,7 @@ export class BuyerRequestHandler {
               return;
             }
           }
+          arrived = plainResponse;
           callbacks?.onResponseStart?.(
             adaptPeerResponse(withoutWrongImages(
               stripPeerControlledResponseHeaders(stripStreamingHeader(plainResponse)),
@@ -859,8 +868,9 @@ export class BuyerRequestHandler {
             : (active.forward && !includeStartInBody && active.start.body.length > 0
               ? (body.length === 0 ? active.start.body : concatChunks([active.start.body, body]))
               : undefined);
+          arrived = { ...active.start, body };
           if (!startShown && active.start.statusCode < 400) {
-            callbacks?.onResponseStart?.(adaptPeerResponse(withoutWrongImages({ ...active.start, body })), { streaming: false });
+            callbacks?.onResponseStart?.(adaptPeerResponse(withoutWrongImages(arrived)), { streaming: false });
           }
           finish(
             { ...active.start, body },

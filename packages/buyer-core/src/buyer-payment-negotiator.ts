@@ -1220,9 +1220,9 @@ export class BuyerPaymentNegotiator {
     const pricing = sentPricing !== undefined
       ? sentPricing
       : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
-    const refused = imageSizeMismatch ? { refused: 'some' as const } : {};
+    const refused = imageSizeMismatch ? { refused: 'some' as const, imageCostUsdc: 0n } : {};
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') {
-      if (imageSizeMismatch) this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, { costUsdc: 0n, cutOff: true, ...refused });
+      if (imageSizeMismatch) this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, { costUsdc: 0n, cutOff: true, refused: 'some' });
       return;
     }
     const inputTokens = estimateTokensFromBytesSampled(request.body);
@@ -1315,8 +1315,8 @@ export class BuyerPaymentNegotiator {
         sizeMismatch ??= observed.imageSizeMismatch;
         // An answer refused whole for its size owes nothing whatever its price: it is recorded below, as any such answer.
         if (!sizeMismatch?.everyImage) {
-          // Images refused beside others are still in the seller's total. What the others cost is unknown, so nothing is
-          // owed for them here, and nothing the seller reports can show that it left the refused ones out.
+          // Images refused beside others may still be in the seller's total. What the others cost is unknown, so nothing
+          // is owed for them here.
           if (sizeMismatch && requestId && response.statusCode < 400) {
             this._bpm.recordDeliveredResponse(peer.peerId, requestId, { costUsdc: 0n, service, refused: 'some' });
           }
@@ -1366,7 +1366,7 @@ export class BuyerPaymentNegotiator {
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
       service,
-      ...(sizeMismatch ? { refused: sizeMismatch.everyImage ? 'all' as const : 'some' as const } : {}),
+      ...(sizeMismatch?.everyImage ? { refused: 'all' as const } : sizeMismatch ? { refused: 'some' as const, imageCostUsdc: unitCostUsdc } : {}),
       ...(sentPricing !== undefined ? { sentPricing } : {}),
       usage: {
         inputTokens: BigInt(usage.inputTokens),

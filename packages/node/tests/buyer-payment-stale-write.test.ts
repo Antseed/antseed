@@ -277,6 +277,7 @@ describe('a payment write that awaited while the seller channel moved on', () =>
       settledAmount: null,
       latestSpendingAuthSig: null,
       latestMetadata: null,
+      workerCreditDue: null,
       reserveSalt: hexlify(randomBytes(32)),
       initialReserveAmount: reserve.toString(),
       reserveMaxAmount: reserve.toString(),
