@@ -484,6 +484,7 @@ export class SseStreamTracker {
   /** What arrived outside a complete event: in lines read on their own, and in a last event with no blank line after it. */
   private readonly loose = new AnswerContent()
   private summary: SseStreamSummary | null = null
+  private restRead = false
   private sawEvent = false
   /** The protocol of its first event that has one: only that protocol's end ends it. */
   private protocol: StreamProtocol | null = null
@@ -529,16 +530,17 @@ export class SseStreamTracker {
   }
 
   feed(chunk: Uint8Array): void {
-    if (!this.sse || this.summary || chunk.length === 0) return
+    if (!this.sse || this.restRead || chunk.length === 0) return
     const text = this.decoder.decode(chunk, { stream: true })
     if (text.length > 0) this.feedText(text)
   }
 
   /**
-   * Some of the answer is missing from a translation that ended: an adapter stops at the first end, and skips
-   * events it cannot read. Whole only after `finish`.
+   * Ends the stream and says whether some of the answer is missing from a translation that ended: an adapter
+   * stops at the first end, and skips events it cannot read.
    */
-  get droppedInTranslation(): boolean {
+  droppedInTranslation(): boolean {
+    this.readRest()
     return this.endedOnce && (this.continued || this.lostAnswer)
   }
 
@@ -551,17 +553,7 @@ export class SseStreamTracker {
   finish(): SseStreamSummary {
     if (this.summary) return this.summary
     if (!this.sse) return (this.summary = { hasError: false, streamState: 'answered', ending: 'unknown', isEmpty: false, hasAnswer: false, finishReason: 'unknown' })
-    const rest = this.decoder.decode()
-    if (rest.length > 0) this.feedText(rest)
-    // A last event cut off before its blank line did not arrive whole, but what it carried did.
-    const name = this.eventName.trim()
-    if (isStreamErrorType(name)) this.hasError = true
-    this.noteField()
-    this.finishCurrentDataLine(false)
-    this.consumePendingEvent(name, false)
-    this.data.reset()
-    this.line.reset()
-    this.lines = null
+    this.readRest()
     const all = new AnswerContent()
     all.merge(this.content)
     all.merge(this.loose)
@@ -574,6 +566,23 @@ export class SseStreamTracker {
       hasAnswer: all.answered,
       finishReason: this.finishReason ?? 'unknown',
     })
+  }
+
+  /** The stream has ended: reads what is left of it, once. */
+  private readRest(): void {
+    if (!this.sse || this.restRead) return
+    this.restRead = true
+    const rest = this.decoder.decode()
+    if (rest.length > 0) this.feedText(rest)
+    // A last event cut off before its blank line did not arrive whole, but what it carried did.
+    const name = this.eventName.trim()
+    if (isStreamErrorType(name)) this.hasError = true
+    this.noteField()
+    this.finishCurrentDataLine(false)
+    this.consumePendingEvent(name, false)
+    this.data.reset()
+    this.line.reset()
+    this.lines = null
   }
 
   private streamState(): StreamAnswerState {

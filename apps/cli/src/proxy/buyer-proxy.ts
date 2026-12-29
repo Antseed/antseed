@@ -6698,8 +6698,8 @@ export class BuyerProxy {
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
-    // Read only once the seller's stream was read to its end (`sellerTracker.finish`), and before the adapter ends the client's.
-    const adapterDroppedAnswer = (): boolean => streamResponseAdapter !== null && sellerTracker?.droppedInTranslation === true
+    // Asked once the seller's stream has ended, before the adapter ends the client's.
+    const adapterDroppedAnswer = (): boolean => streamResponseAdapter !== null && sellerTracker?.droppedInTranslation() === true
     const failDroppedAnswer = (): SerializedHttpResponseChunk[] => streamResponseAdapter?.failStream(
       requestForPeer.requestId, 'Part of the answer from the seller was lost', 'upstream_stream_interrupted') ?? []
     // Ends a started stream that failed. A client that was `told` in the stream gets a normal end, with a
@@ -6795,7 +6795,6 @@ export class BuyerProxy {
             this._markModelActivity()
             // Read first: the adapter writes the client's end on the last chunk.
             started.tracker.feed(chunk.data)
-            if (chunk.done) started.tracker.finish()
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
             } else {
@@ -7077,7 +7076,6 @@ export class BuyerProxy {
       if (hadSentHeaders) {
         // Headers already sent (streaming), can't retry
         const hitBufferLimit = faultCode === 'buyer-stream-limit'
-        sellerTracker?.finish()
         // No final chunk came, so a translated stream has not ended in the client's protocol yet.
         // A local buffer-limit trip reports that failure explicitly; other faults end as cut off unless already finished.
         const ending = !res.writableEnded
