@@ -99,7 +99,11 @@ export class RelayServer {
   }
 
   private handleHttp(req: IncomingMessage, res: ServerResponse): void {
-    const url = new URL(req.url ?? '/', 'http://relay');
+    const pathname = requestPathname(req);
+    if (pathname === null) {
+      res.writeHead(400, { connection: 'close' }).end();
+      return;
+    }
     if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
       res.writeHead(405).end();
       return;
@@ -108,16 +112,16 @@ export class RelayServer {
       res.writeHead(204, corsHeaders()).end();
       return;
     }
-    if (url.pathname === '/healthz') {
+    if (pathname === '/healthz') {
       res.writeHead(200, { 'content-type': 'text/plain' }).end('ok');
       return;
     }
-    if (url.pathname === '/readyz') {
+    if (pathname === '/readyz') {
       const ready = this.cache.isReady(this.config.readinessMaxAgeMs ?? 15 * 60_000);
       res.writeHead(ready ? 200 : 503, { 'content-type': 'text/plain' }).end(ready ? 'ready' : 'seller cache stale');
       return;
     }
-    if (url.pathname === '/metrics') {
+    if (pathname === '/metrics') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
         ...this.metrics,
@@ -127,7 +131,7 @@ export class RelayServer {
       }));
       return;
     }
-    if (url.pathname === '/sellers') {
+    if (pathname === '/sellers') {
       res.writeHead(200, { 'content-type': 'application/json', ...corsHeaders() });
       res.end(JSON.stringify(this.cache.snapshot()));
       return;
@@ -145,7 +149,8 @@ export class RelayServer {
       reject(403, 'Forbidden Origin');
       return;
     }
-    const match = BRIDGE_PATH_REGEX.exec(new URL(req.url ?? '/', 'http://relay').pathname);
+    // An unparsable target matches no bridge path and gets the 400 below.
+    const match = BRIDGE_PATH_REGEX.exec(requestPathname(req) ?? '');
     const peerId = match?.[1]?.toLowerCase();
     if (!peerId || !PEER_ID_REGEX.test(peerId)) {
       reject(400, 'Bad Request');
@@ -268,6 +273,15 @@ function corsHeaders(): Record<string, string> {
     'access-control-allow-methods': 'GET, OPTIONS',
     'access-control-allow-headers': 'content-type',
   };
+}
+
+/** The request path, or null when the target is not a URL (e.g. `//`, which `new URL` rejects). */
+function requestPathname(req: IncomingMessage): string | null {
+  try {
+    return new URL(req.url ?? '/', 'http://relay').pathname;
+  } catch {
+    return null;
+  }
 }
 
 function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
