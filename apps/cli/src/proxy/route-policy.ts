@@ -150,7 +150,8 @@ export function policyExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerF
   return reasons
 }
 
-function pricingExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerFacts): string[] {
+/** Why the policy's price caps exclude this offer; empty when they do not. */
+export function pricingExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerFacts): string[] {
   const freeOnly = isFreeOnlyPolicy(policy)
   if (freeOnly && facts.freeBillingRoute === true) return []
   const reasons: string[] = []
