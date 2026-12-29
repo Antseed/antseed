@@ -58,6 +58,7 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     { name: 'a response, sent untranslated, to a chat service', protocols: ['openai-chat-completions'], method: 'POST', path: '/v1/responses' },
     { name: 'a file upload to a service that names no protocol', protocols: undefined, method: 'POST', path: '/v1/files' },
     { name: 'a chat completion to an anthropic provider that names no protocol', protocols: undefined, method: 'POST', path: '/v1/chat/completions', providerName: 'anthropic' },
+    { name: 'a message, sent untranslated, to an openai provider that names no protocol', protocols: undefined, method: 'POST', path: '/v1/messages', providerName: 'openai' },
     { name: 'an image request to an anthropic provider that names no protocol', protocols: undefined, method: 'POST', path: '/v1/images/generations', providerName: 'anthropic' },
   ];
   for (const { name, protocols, method, path, providerName, body } of refused) {

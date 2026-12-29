@@ -85,6 +85,9 @@ describe('Multi-provider: single node with two provider plugins', () => {
     try { if (buyerDataDir) { await rm(buyerDataDir, { recursive: true, force: true }); buyerDataDir = null; } } catch {}
   });
 
+  // Each request is sent on its provider's own protocol, as the buyer proxy sends it after any
+  // translation: the seller forwards a request as received, so it refuses another protocol's endpoint.
+  // The `anthropic` provider speaks Messages and the `openai` one Chat Completions (inferred from their names).
   function makeRequest(service: string): SerializedHttpRequest {
     const body = JSON.stringify({
       model: service,
@@ -94,7 +97,7 @@ describe('Multi-provider: single node with two provider plugins', () => {
     return {
       requestId: randomUUID(),
       method: 'POST',
-      path: '/v1/messages',
+      path: service.startsWith('gpt-') ? '/v1/chat/completions' : '/v1/messages',
       headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(body),
     };
