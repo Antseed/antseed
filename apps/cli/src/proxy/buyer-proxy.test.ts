@@ -11063,7 +11063,7 @@ test('a translated stream that failed says so in a trailer', async (t) => {
   }
 })
 
-test('the error trailer is announced only on a reply that can carry it', async () => {
+test('the error trailer is announced only on a reply that can carry it', { timeout: 15_000 }, async () => {
   const frames = CHAT_HALF + CHAT_STOP + DONE
   const sellerHeaders = { 'content-type': 'text/event-stream', 'content-length': String(Buffer.byteLength(frames)), trailer: 'x-seller-trailer' }
   const answered = await streamOverHttp({ frames, sellerHeaders })
@@ -11077,6 +11077,19 @@ test('the error trailer is announced only on a reply that can carry it', async (
     assert.equal(refused.outcome.body, frames)
     assert.equal(refused.outcome.headers['trailer'], undefined)
   }
+
+  // Nor has the reply to a HEAD request, which has no body.
+  const head = await streamOverHttp({
+    frames,
+    sellerHeaders,
+    request: (port, path, body) => collectStreamingHttpOutcome((onResponse) => httpRequest(
+      { hostname: '127.0.0.1', port, path, method: 'HEAD', headers: { 'content-type': 'application/json', accept: 'text/event-stream', 'content-length': Buffer.byteLength(body) } },
+      onResponse,
+    ), { body }),
+  })
+  assert.equal(head.outcome.statusCode, 200)
+  assert.equal(head.outcome.headers['trailer'], undefined)
+  assert.equal(head.outcome.body, '')
 
   // HTTP/1.0 has no chunked encoding, so no trailers either.
   let raw = ''
