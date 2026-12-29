@@ -395,8 +395,8 @@ export class X402Requests {
     if (paid.length === 0) return found
     try {
       // Other requests could take the credits while a client pays. Those of the default wallet may not even pass the gateway.
-      const sharesWallet = key.buyerIdentity === DEFAULT_BUYER_IDENTITY || this._store.hasOtherActiveKeyForIdentity(key.buyerIdentity, key.id)
-      if (sharesWallet) throw new Error('its key needs a wallet of its own: create the key with --new-identity')
+      if (key.buyerIdentity === DEFAULT_BUYER_IDENTITY) throw new Error('its key needs a wallet of its own: create the key with --new-identity')
+      if (this._store.hasOtherActiveKeyForIdentity(key.buyerIdentity, key.id)) throw new Error('another active key uses the wallet of its key: revoke that one')
       const [{ available, stale }, room] = await Promise.all([
         buyerJson(buyer, withIdentity('/_antseed/balances?fresh=1', key.buyerIdentity)) as Promise<Partial<BuyerBalances>>,
         this._channelRoom(key.buyerIdentity),

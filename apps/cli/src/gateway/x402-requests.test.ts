@@ -833,16 +833,21 @@ test('a request goes only to sellers that the buyer can pay, and nobody pays whi
 test('nobody pays while other requests can use the credits that a paid seller needs', async (t) => {
   const { store, key, secret, answers, wallet, logged, settled, ask } = await sell(t)
   const { preview } = answers
-  const refused = async () => {
+  const refused = async (reason: RegExp) => {
     assert.deepEqual([(await ask('tx-new')).status, settled.length], [503, 0])
-    assert.match(logged.at(-1)!, /needs a wallet of its own/)
+    assert.match(logged.at(-1)!, reason)
   }
-  const other = store.createKey({ label: 'Other', buyerIdentity: key.buyerIdentity, limits: key.limits, expiresAt: null }).key
-  await refused()
-  store.revokeKey(other.id)
+  for (const stop of [
+    (id: string) => store.revokeKey(id),
+    (id: string) => store.updateKey(id, { expiresAt: Date.now() - 1 }),
+  ]) {
+    const { key: other } = store.createKey({ label: 'Other', buyerIdentity: key.buyerIdentity, limits: key.limits, expiresAt: Date.now() + 60_000 })
+    await refused(/another active key uses the wallet of its key/)
+    stop(other.id)
+  }
   const pays = store.database.prepare('UPDATE api_keys SET buyer_identity = ? WHERE id = ?')
   pays.run('default', key.id)
-  await refused()
+  await refused(/its key needs a wallet of its own/)
   // A free seller needs none.
   answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [FREE_SELLER] })
   assert.equal((await ask('tx-1')).status, 200)

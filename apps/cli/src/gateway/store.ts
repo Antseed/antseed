@@ -1301,7 +1301,9 @@ export class GatewayStore {
   }
 
   hasOtherActiveKeyForIdentity(buyerIdentity: string, keyId: string): boolean {
-    return this._stmt("SELECT 1 FROM api_keys WHERE buyer_identity = ? AND status = 'active' AND id <> ? LIMIT 1").get(buyerIdentity, keyId) !== undefined
+    return this._stmt(`
+      SELECT 1 FROM api_keys WHERE buyer_identity = ? AND id <> ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?) LIMIT 1
+    `).get(buyerIdentity, keyId, this._now()) !== undefined
   }
 
   countActiveKeys(): number {
