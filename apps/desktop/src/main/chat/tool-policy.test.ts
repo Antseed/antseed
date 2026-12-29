@@ -15,6 +15,16 @@ function describeBash(command: string) {
   return describeToolApproval('bash', { command }, SCOPE_ID);
 }
 
+/** The command is never auto-allowed: the user is asked (or a saved grant applies). */
+function assertRequiresApproval(command: string): void {
+  const approval = describeBash(command);
+  assert.equal(
+    isToolPermissionAutoAllowed(approval.permissionKey),
+    false,
+    `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
+  );
+}
+
 test('manual mode gates risky tools and full mode bypasses the approval gate', () => {
   assert.equal(requiresToolApproval('manual', 'bash'), true);
   assert.equal(requiresToolApproval('manual', 'edit'), true);
@@ -49,12 +59,7 @@ test('awk system()/getline/shell-pipe must not auto-allow', () => {
     "awk '{print | \"sh\"}' file",
   ];
   for (const command of bypasses) {
-    const approval = describeBash(command);
-    assert.equal(
-      isToolPermissionAutoAllowed(approval.permissionKey),
-      false,
-      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
-    );
+    assertRequiresApproval(command);
   }
 });
 
@@ -74,12 +79,7 @@ test('sed e command/flag and -f script-from-file must not auto-allow', () => {
     "sed -f script.sed file",
   ];
   for (const command of bypasses) {
-    const approval = describeBash(command);
-    assert.equal(
-      isToolPermissionAutoAllowed(approval.permissionKey),
-      false,
-      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
-    );
+    assertRequiresApproval(command);
   }
 });
 
@@ -97,12 +97,7 @@ test('find -exec / -fprintf / -fprint / -fls must not auto-allow', () => {
     "find . -fls /tmp/listing",
   ];
   for (const command of bypasses) {
-    const approval = describeBash(command);
-    assert.equal(
-      isToolPermissionAutoAllowed(approval.permissionKey),
-      false,
-      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
-    );
+    assertRequiresApproval(command);
   }
 });
 
@@ -154,12 +149,7 @@ test('read-looking commands that smuggle a second command are never auto-allowed
     'grep foo file | node x.js',  // pipe into a non-read command
   ];
   for (const command of bypasses) {
-    const approval = describeBash(command);
-    assert.equal(
-      isToolPermissionAutoAllowed(approval.permissionKey),
-      false,
-      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
-    );
+    assertRequiresApproval(command);
   }
 });
 
@@ -175,12 +165,7 @@ test('read-only git commands piped into a non-read command are not auto-allowed'
     'git status | node -e x',
     'git diff | grep foo | bash',
   ]) {
-    const approval = describeBash(command);
-    assert.equal(
-      isToolPermissionAutoAllowed(approval.permissionKey),
-      false,
-      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
-    );
+    assertRequiresApproval(command);
   }
 });
 
@@ -205,12 +190,7 @@ test('git commands that write files, set config or run helpers are not auto-allo
     'git config core.pager ./x.sh',
     'git config core.fsmonitor ./x.sh',
   ]) {
-    const approval = describeBash(command);
-    assert.equal(
-      isToolPermissionAutoAllowed(approval.permissionKey),
-      false,
-      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
-    );
+    assertRequiresApproval(command);
   }
 });
 
@@ -248,12 +228,7 @@ test('git reads whose arguments the shell computes are not auto-allowed', () => 
     "git log --format='%h > %s' > notes.txt",
     "git log --format='%h",
   ]) {
-    const approval = describeBash(command);
-    assert.equal(
-      isToolPermissionAutoAllowed(approval.permissionKey),
-      false,
-      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
-    );
+    assertRequiresApproval(command);
   }
 });
 
@@ -285,12 +260,7 @@ test('quoted or escaped spellings of a blocked shell option are not auto-allowed
     'find . "-delete"',
     "git log | find . -ex'ec' sh {} +",
   ]) {
-    const approval = describeBash(command);
-    assert.equal(
-      isToolPermissionAutoAllowed(approval.permissionKey),
-      false,
-      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
-    );
+    assertRequiresApproval(command);
   }
 });
 
@@ -349,12 +319,7 @@ test('sed in-place edits in any spelling are not auto-allowed', () => {
     "sed 's|a|b|w /tmp/x' f",
     "sed -e 's/a/b/' -e '1e id' f",
   ]) {
-    const approval = describeBash(command);
-    assert.equal(
-      isToolPermissionAutoAllowed(approval.permissionKey),
-      false,
-      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
-    );
+    assertRequiresApproval(command);
   }
   for (const command of [
     "sed 's/a/b/;s/c/d/' f",
@@ -384,12 +349,7 @@ test('awk, find and rg options that run or write are not auto-allowed in any spe
     "rg '--pre=./x.sh' pattern",
     'rg --hostname-bin ./x.sh pattern',
   ]) {
-    const approval = describeBash(command);
-    assert.equal(
-      isToolPermissionAutoAllowed(approval.permissionKey),
-      false,
-      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
-    );
+    assertRequiresApproval(command);
   }
   for (const command of ["awk -F, '{print $2}' f", "awk -v n=3 'NR <= n' f", "rg --pre-glob '*.gz' x src", "grep -n '=>' src/a.ts"]) {
     assert.equal(describeBash(command).permissionKey, 'bash:read', `expected ${command} to classify as bash:read`);
@@ -414,12 +374,7 @@ test('input redirects, env prefixes and path-qualified programs are never read-o
     'ls *',
     'find * -name x',
   ]) {
-    const approval = describeBash(command);
-    assert.equal(
-      isToolPermissionAutoAllowed(approval.permissionKey),
-      false,
-      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
-    );
+    assertRequiresApproval(command);
   }
 });
 
@@ -469,14 +424,59 @@ test('git commands over an ssh transport stay network commands', () => {
     'git fetch user@example.com:repo.git',
     'git remote add origin git@example.com:org/repo.git',
     'git -C sub pull ssh://example.com/repo.git',
+    'git remote set-url origin ssh://example.com/repo.git',
+    'git submodule add git@example.com:org/lib.git lib',
+    'git archive --remote=git@example.com:org/repo.git HEAD',
+    'git ls-remote git@example.com:org/repo.git',
   ]) {
     const approval = describeBash(command);
     assert.equal(approval.permissionKey, 'bash:network', `expected ${command} to classify as bash:network`);
     assert.equal(approval.canAlwaysAllow, true);
   }
-  for (const command of ['git push origin main:main', 'git commit -m "fix: user@host notes"', 'git clone https://example.com/org/repo.git']) {
+  for (const command of [
+    'git push origin main:main',
+    'git commit -m "fix: user@host notes"',
+    "git commit -m 'git@example.com:org/repo.git'",
+    'git commit -m ssh://example.com/repo.git',
+    'git tag -m git@example.com:org/repo.git v1',
+    'git commit -m "add curl and ssh docs"',
+    'git clone https://example.com/org/repo.git',
+  ]) {
     assert.equal(describeBash(command).permissionKey, 'bash:git-write', `expected ${command} to classify as bash:git-write`);
   }
+});
+
+test('a network-only grant does not preapprove a local git command that names an ssh locator', async () => {
+  const isSaved = async (key: string) => key === 'bash:network';
+  for (const command of ["git commit -m 'git@example.com:org/repo.git'", 'git tag -m ssh://example.com/x v1']) {
+    assert.equal(await isToolCallPreapproved(describeBash(command), isSaved), false, `expected ${command} to prompt`);
+  }
+  assert.equal(await isToolCallPreapproved(describeBash('git clone git@example.com:org/repo.git'), isSaved), true);
+});
+
+test('git remote show reads locally only with -n; the live form is a network command', () => {
+  for (const command of ['git remote show -n origin', "git remote 'show' -n origin", 'git remote show "-n" origin', 'git remote show origin -n']) {
+    assert.equal(describeBash(command).permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);
+  }
+  for (const command of ['git remote show origin', "git remote 'show' origin", 'git remote "show" "origin"', 'git -C sub remote show origin']) {
+    assert.equal(describeBash(command).permissionKey, 'bash:network', `expected ${command} to classify as bash:network`);
+  }
+});
+
+test('git transport options that run another program always ask', () => {
+  for (const command of [
+    "git clone --upload-pack='sh -c id' https://example.com/x.git",
+    "git clone -u 'sh -c id' https://example.com/x.git",
+    'git clone -c core.sshCommand=./x.sh git@example.com:x.git',
+    "git fetch --upload-pack 'sh -c id' origin",
+    "git push --receive-pack='sh -c id' origin main",
+    "git ls-remote --upload-pack='sh -c id' origin",
+    "git archive --exec='sh -c id' --remote=origin HEAD",
+  ]) {
+    const approval = describeBash(command);
+    assert.equal(approval.permissionKey, 'bash:other', `expected ${command} to classify as bash:other`);
+  }
+  assert.equal(describeBash('git push -u origin main').permissionKey, 'bash:git-write');
 });
 
 test('git config reads stay auto-allowed', () => {
@@ -525,7 +525,7 @@ test('git branch and git remote auto-allow only their listing forms', () => {
     'git branch --contains',
     'git remote',
     'git remote -v',
-    'git remote show origin',
+    'git remote show -n origin',
     'git remote get-url origin',
   ]) {
     assert.equal(describeBash(command).permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);

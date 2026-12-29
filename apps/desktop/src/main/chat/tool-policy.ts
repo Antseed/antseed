@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { ChatPermissionMode, ToolApprovalRequest } from './permissions.js';
+import { parsePipeline, type ShellStage } from './shell-parse.js';
 
 const RISKY_TOOLS = new Set(['bash', 'edit', 'write', 'start_dev_server', 'web_fetch']);
 const AUTO_ALLOWED_TOOL_PERMISSION_KEYS = new Set(['bash:read', 'bash:git-read']);
@@ -283,125 +284,6 @@ const READ_ONLY_SHELL_COMMANDS = new Map<string, (args: string[]) => boolean>([
   ['awk', isReadOnlyAwkInvocation],
 ]);
 
-type ShellStage = {
-  /** The stage as written, for the checks that read its text. */
-  text: string;
-  /** The arguments the program receives, quotes removed. */
-  words: string[];
-  /**
-   * An unquoted `>` or `<`: the shell connects a file, so the program's input,
-   * output or (with an option-like file name) arguments differ from `words`.
-   */
-  redirects: boolean;
-  /**
-   * A word the shell computes (`$VAR`, a brace, or a glob that can expand to
-   * an option), so the program may receive other arguments than `words`.
-   */
-  expands: boolean;
-};
-
-const GLOB_CHARS = '*?[';
-
-// Splits a command into pipe stages and each stage into the words its program
-// receives, honouring single and double quotes and backslash escapes, so a `|`
-// or a space inside quotes stays part of a word. Returns null for anything
-// whose commands or arguments can't be read off the text: an open quote, a
-// dangling backslash at the end, command or process substitution, a comment,
-// chaining or background (`;`, `&`, `||`), a subshell, a newline or an empty
-// stage. Such a command is never auto-allowed or saved; it asks every time.
-function parsePipeline(command: string): ShellStage[] | null {
-  if (/[\r\n]/.test(command)) return null;
-  const stages: ShellStage[] = [];
-  let stageStart = 0;
-  let words: string[] = [];
-  let redirects = false;
-  let expands = false;
-  let word = '';
-  let inWord = false;
-  let globAtStart = false;
-  let hasGlob = false;
-  let hasBrace = false;
-  let quote: '"' | "'" | null = null;
-
-  const endWord = () => {
-    if (!inWord) return;
-    if (hasBrace || (hasGlob && (globAtStart || word.startsWith('-')))) expands = true;
-    words.push(word);
-    word = '';
-    inWord = false;
-    globAtStart = false;
-    hasGlob = false;
-    hasBrace = false;
-  };
-  const endStage = (end: number): boolean => {
-    endWord();
-    if (words.length === 0) return false;
-    stages.push({ text: command.slice(stageStart, end).trim(), words, redirects, expands });
-    stageStart = end + 1;
-    words = [];
-    redirects = false;
-    expands = false;
-    return true;
-  };
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i] ?? '';
-    const next = command[i + 1];
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      else word += ch;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') {
-        quote = null;
-        continue;
-      }
-      if (ch === '`' || (ch === '$' && next === '(')) return null;
-      if (ch === '$') expands = true;
-      // In double quotes a backslash escapes only `$`, a backtick, `"` and itself.
-      if (ch === '\\' && next !== undefined && '$`"\\'.includes(next)) {
-        word += next;
-        i += 1;
-      } else {
-        word += ch;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      inWord = true;
-    } else if (ch === '\\') {
-      // Outside quotes a backslash makes the next character literal.
-      if (next === undefined) return null;
-      word += next;
-      inWord = true;
-      i += 1;
-    } else if (/\s/.test(ch)) {
-      endWord();
-    } else if (ch === '|') {
-      if (next === '|' || !endStage(i)) return null;
-    } else if (ch === '>' || ch === '<') {
-      if (next === '(') return null;
-      endWord();
-      redirects = true;
-    } else if (';&()`'.includes(ch) || (ch === '#' && !inWord) || (ch === '$' && next === '(')) {
-      return null;
-    } else {
-      if (ch === '$') expands = true;
-      if (ch === '{' || ch === '}') hasBrace = true;
-      if (GLOB_CHARS.includes(ch)) {
-        if (!inWord) globAtStart = true;
-        hasGlob = true;
-      }
-      word += ch;
-      inWord = true;
-    }
-  }
-  if (quote || !endStage(command.length)) return null;
-  return stages;
-}
-
 // A stage whose program and arguments are exactly its words: no redirect, no
 // word the shell computes, and no `NAME=value` prefix that sets the program's
 // environment (`PATH`, `LD_PRELOAD`, `GIT_*` and the like).
@@ -505,22 +387,23 @@ function isGitBranchList(args: string[]): boolean {
   return true;
 }
 
-// The `git remote` actions that read, and the options each one takes.
-const GIT_REMOTE_READ_ACTION_OPTIONS = new Map<string, ReadonlySet<string>>([
-  ['get-url', new Set(['--push', '--all'])],
-  ['show', new Set(['-n'])],
+// The `git remote` actions that read locally, the options each one takes and
+// the option it must have: `show` without `-n` asks the remote over the network.
+const GIT_REMOTE_READ_ACTIONS = new Map<string, { options: ReadonlySet<string>; required?: string }>([
+  ['get-url', { options: new Set(['--push', '--all']) }],
+  ['show', { options: new Set(['-n']), required: '-n' }],
 ]);
 
-// `git remote` reads as `git remote [-v]`, `git remote show <name>` and
+// `git remote` reads as `git remote [-v]`, `git remote show -n <name>` and
 // `git remote get-url [--push|--all] <name>`; add, set-url, remove, rename,
 // prune and the rest change the remotes.
 function isGitRemoteRead(args: string[]): boolean {
   const [action, ...rest] = args;
   if (action === undefined) return true;
   if (action === '-v' || action === '--verbose') return rest.length === 0;
-  const options = GIT_REMOTE_READ_ACTION_OPTIONS.get(action);
-  if (!options) return false;
-  const names = rest.filter((word) => !options.has(word));
+  const read = GIT_REMOTE_READ_ACTIONS.get(action);
+  if (!read || (read.required && !rest.includes(read.required))) return false;
+  const names = rest.filter((word) => !read.options.has(word));
   return names.length >= 1 && names.every((word) => !word.startsWith('-'));
 }
 
@@ -558,22 +441,81 @@ function isReadOnlyGitStage(stage: ShellStage): boolean {
 // another repository's config, so they ask every time.
 const GIT_CHANGE_GLOBAL_FLAGS = new Set(['--no-pager', '-P', '--no-optional-locks']);
 
-// A git change the user can save a grant for: one simple git command (the
-// caller has checked there is no pipe, chain, redirect or computed word) with
-// a subcommand and only the global options above or `-C <dir>`.
-function isGitChangeStage(stage: ShellStage): boolean {
+type GitInvocation = { subcommand: string; args: string[] };
+
+// The subcommand and its arguments of a git command a grant may cover: one
+// simple git command (the caller has checked there is no pipe, chain, redirect
+// or computed word) with only the global options above or `-C <dir>`. Null
+// for anything else.
+function gitInvocation(stage: ShellStage): GitInvocation | null {
   const [program, ...args] = stage.words;
-  if (program !== 'git') return false;
+  if (program !== 'git') return null;
   for (let word = args.shift(); word !== undefined; word = args.shift()) {
     if (word === '-C') {
-      if (args.shift() === undefined) return false;
+      if (args.shift() === undefined) return null;
     } else if (!word.startsWith('-')) {
-      return true;
+      return { subcommand: word, args };
     } else if (!GIT_CHANGE_GLOBAL_FLAGS.has(word)) {
-      return false;
+      return null;
     }
   }
-  return false;
+  return null;
+}
+
+function operands(args: string[]): string[] {
+  return args.filter((word) => !word.startsWith('-'));
+}
+
+// The git actions that contact a remote, and the words that name it: an
+// ssh remote among them makes the command a network command.
+const GIT_TRANSPORT_REMOTES = new Map<string, (args: string[]) => string[]>([
+  ['clone', operands],
+  ['fetch', operands],
+  ['pull', operands],
+  ['push', operands],
+  ['ls-remote', operands],
+  ['archive', (args) => args.flatMap((word, i) => (
+    word.startsWith('--remote=') ? [word.slice('--remote='.length)] : word === '--remote' ? [args[i + 1] ?? ''] : []
+  ))],
+  ['remote', ([action, ...rest]) => (action === 'add' || action === 'set-url' ? operands(rest) : [])],
+  ['submodule', (args) => {
+    const add = args.indexOf('add');
+    return add === -1 ? [] : operands(args.slice(add + 1));
+  }],
+]);
+
+// Options of transport actions that run another program or set config for
+// the new repository (`--upload-pack`, `--receive-pack`, `--exec`, clone's
+// `-c`/`--config`/`--template`): they ask every time.
+const GIT_TRANSPORT_PROGRAM_OPTIONS = new Map<string, readonly string[]>([
+  ['clone', ['-u', '--upload-pack', '-c', '--config', '--template']],
+  ['fetch', ['--upload-pack']],
+  ['pull', ['--upload-pack']],
+  ['push', ['--receive-pack', '--exec']],
+  ['ls-remote', ['--upload-pack', '--exec']],
+  ['archive', ['--exec']],
+]);
+
+function hasGitProgramOption({ subcommand, args }: GitInvocation): boolean {
+  const options = GIT_TRANSPORT_PROGRAM_OPTIONS.get(subcommand) ?? [];
+  return args.some((word) => options.some((option) => (
+    option.startsWith('--') ? optionName(word) === option : word.startsWith(option) && !word.startsWith('--')
+  )));
+}
+
+// A git remote reached over ssh: an `ssh://` (or `git+ssh://`) URL or the
+// scp-like `user@host:path`, which git also takes as ssh. (Without `user@` it
+// reads the same as a refspec such as `main:main`, so that form is not caught.)
+function isGitSshRemote(word: string): boolean {
+  return /^(?:git\+ssh|ssh\+git|ssh):\/\//i.test(word) || /^[\w.+-]+@[\w.-]+:(?!\/\/)/.test(word);
+}
+
+// A git command that goes over the network the network grant covers: a
+// transport action whose remote operand is an ssh remote, or `git remote
+// show` without `-n` (its `-n` form reads locally and is auto-allowed).
+function isGitNetworkInvocation({ subcommand, args }: GitInvocation): boolean {
+  if (subcommand === 'remote' && args[0] === 'show') return true;
+  return (GIT_TRANSPORT_REMOTES.get(subcommand)?.(args) ?? []).some(isGitSshRemote);
 }
 
 // Programs that run another command given as their arguments or read a script,
@@ -607,13 +549,6 @@ function networkShellCommand(scopeId?: string | null): BashPermissionClass {
     alwaysAllowLabel: `Always allow network commands ${scopeSuffix(scopeId)}`,
     canAlwaysAllow: hasScope(scopeId),
   };
-}
-
-// A git remote reached over ssh: an `ssh://` (or `git+ssh://`) URL or the
-// scp-like `user@host:path`, which git also takes as ssh. (Without `user@` it
-// reads the same as a refspec such as `main:main`, so that form is not caught.)
-function isGitSshRemote(word: string): boolean {
-  return /^(?:git\+ssh|ssh\+git|ssh):\/\//i.test(word) || /^[\w.+-]+@[\w.-]+:(?!\/\/)/.test(word);
 }
 
 // The order matters: a class that auto-allows needs every pipe stage proven
@@ -665,10 +600,9 @@ function classifyBashCommand(command: string, scopeId?: string | null): BashPerm
   if (COMMAND_RUNNERS.has(program)) return otherShellCommand(scopeId);
 
   if (program === 'git') {
-    if (!isGitChangeStage(stage)) return otherShellCommand(scopeId);
-    // A git command that runs ssh (an `ssh://` or `user@host:path` remote)
-    // stays a network command, as it was before git changes had their own class.
-    if (isNetworkShellCommand(normalized) || stage.words.some(isGitSshRemote)) return networkShellCommand(scopeId);
+    const git = gitInvocation(stage);
+    if (!git || hasGitProgramOption(git)) return otherShellCommand(scopeId);
+    if (isGitNetworkInvocation(git)) return networkShellCommand(scopeId);
     return {
       key: 'bash:git-write',
       label: 'git change commands',
