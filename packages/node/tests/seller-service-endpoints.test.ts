@@ -84,6 +84,8 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     ['a message batch', ['anthropic-messages'], 'POST', '/v1/messages/batches'],
     ['a stored response', ['openai-responses'], 'GET', '/v1/responses/resp_1'],
     ['a response cancel', ['openai-responses'], 'POST', '/v1/responses/resp_1/cancel'],
+    ['a stored response deletion', ['openai-responses'], 'DELETE', '/v1/responses/resp_1'],
+    ['the input items of a stored response', ['openai-responses'], 'GET', '/v1/responses/resp_1/input_items'],
     ['an image variation', ['openai-images'], 'POST', '/v1/images/variations'],
     ['a transcription', ['openai-audio-speech'], 'POST', '/v1/audio/transcriptions'],
     ['a file upload to a service that names no protocol', undefined, 'POST', '/v1/files'],
@@ -104,6 +106,8 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     ['a chat completion with a query', ['openai-chat-completions'], '/v1/chat/completions?client=1'],
     ['a message', ['anthropic-messages'], '/v1/messages?beta=true'],
     ['a response', ['openai-responses'], '/v1/responses'],
+    ['a response compaction', ['openai-responses'], '/v1/responses/compact'],
+    ['a legacy text completion', ['anthropic-messages'], '/v1/complete'],
     ['a completion', ['openai-completions'], '/v1/completions'],
     ['an image generation', ['openai-images'], '/v1/images/generations'],
     ['a chat completion on a service of two protocols', ['openai-images', 'openai-chat-completions'], '/v1/chat/completions'],
@@ -115,5 +119,18 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     const { status } = await serve(target, 'POST', path);
     expect(status).toBe(200);
     expect(target.handleRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('charges a response compaction by the usage it reports', async () => {
+    const target = provider('p', ['openai-responses']);
+    vi.mocked(target.handleRequest).mockImplementation(async (request) => ({
+      requestId: request.requestId,
+      statusCode: 200,
+      headers: { 'content-type': 'application/json' },
+      body: encoder.encode(JSON.stringify({ id: 'x', object: 'response.compaction', output: [], usage: { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 } })),
+    }));
+    const { status, spent } = await serve(target, 'POST', '/v1/responses/compact');
+    expect(status).toBe(200);
+    expect(spent).toBe(1200n);
   });
 });

@@ -8,8 +8,10 @@ describe('serviceApiEndpointProtocol', () => {
 
   it.each([
     ['POST', '/v1/messages?beta=true', 'anthropic-messages'],
+    ['POST', '/v1/complete', 'anthropic-messages'],
     ['POST', '/v1/chat/completions', 'openai-chat-completions'],
     ['POST', '/v1/responses', 'openai-responses'],
+    ['POST', '/v1/responses/compact', 'openai-responses'],
     ['POST', '/v1/IMAGES/EDITS', 'openai-images'],
     ['POST', '/fal/v1/video/retrieve', 'fal-video'],
     ['POST', '/api/v1/video/queue', 'venice-video'],
@@ -25,6 +27,10 @@ describe('serviceApiEndpointProtocol', () => {
     ['POST', '/v1/messages/batches'],
     ['POST', '/v1/messages/count_tokens'],
     ['GET', '/v1/responses/resp_1'],
+    ['DELETE', '/v1/responses/resp_1'],
+    ['POST', '/v1/responses/resp_1/cancel'],
+    ['GET', '/v1/responses/resp_1/input_items'],
+    ['GET', '/v1/responses/compact'],
     ['DELETE', '/v1/chat/completions'],
     ['GET', '/v1/chat/completions'],
     ['post', '/v1/chat/completions'],

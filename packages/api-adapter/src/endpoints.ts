@@ -16,12 +16,18 @@ const post = (path: string): ServiceApiEndpoint => ({ method: 'POST', path });
  * reach the rest of an upstream account's API (files, batches, fine-tuning,
  * stored objects) with the seller's credentials. A new protocol must list its
  * endpoints here before it typechecks.
+ *
+ * `/v1/complete` is Anthropic's legacy text completion, which detection takes
+ * as `anthropic-messages`. `/v1/responses/compact` is the Responses compaction
+ * Codex sends: inference on the request's own input, like `/v1/responses`. The
+ * other Responses sub-paths (retrieve, delete, cancel, input items) read or
+ * change responses stored on the upstream account, so they stay out.
  */
 export const SERVICE_API_ENDPOINTS: Readonly<Record<ServiceApiProtocol, readonly ServiceApiEndpoint[]>> = {
-  'anthropic-messages': [post('/v1/messages')],
+  'anthropic-messages': [post('/v1/messages'), post('/v1/complete')],
   'openai-chat-completions': [post('/v1/chat/completions')],
   'openai-completions': [post('/v1/completions')],
-  'openai-responses': [post('/v1/responses')],
+  'openai-responses': [post('/v1/responses'), post('/v1/responses/compact')],
   'openai-images': [post('/v1/images/generations'), post('/v1/images/edits')],
   'typesafe-systemone': [post('/v1/systemone')],
   'venice-video': [post(VENICE_CREATE_PATH), post(VENICE_DOWNLOAD_PATH)],
