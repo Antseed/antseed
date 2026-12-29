@@ -1699,6 +1699,27 @@ test('another provider\'s cached price does not count against an image offer, in
   assert.deepEqual(await paths(ownCached, withPolicy({ maxInputUsdPerMillion: 1 })), { automatic: 502, pinned: 403, pinnedByModel: 403, listed: false })
 })
 
+test('a cached-input cap refuses sellers that bill cached tokens at a higher input price, on every path', async (t) => {
+  const policy = withPolicy({ maxCachedInputUsdPerMillion: 1 })
+  const text = (input: number) => makePeer('a', { input, output: 1, trust: 80 })
+  const image = (input: number) => makeImagePeer('a', 0.04, input)
+  const noTokenPrice: PeerInfo = { ...image(0), providerPricing: undefined }
+  for (const [seller, send, model, allowed] of [
+    [text(10), chat, 'gpt-5', false], [text(1), chat, 'gpt-5', true],
+    [image(10), draw, 'img-model', false], [image(1), draw, 'img-model', true], [noTokenPrice, draw, 'img-model', true],
+  ] as const) {
+    const h = await startHarness(t, [seller])
+    assert.equal((await send(h, policy)).status, allowed ? 200 : 502, model)
+    const pinned = await send(h, { ...policy, 'x-antseed-pin-peer': seller.peerId })
+    assert.equal(pinned.status, allowed ? 200 : 403, model)
+    if (!allowed) assert.match(await pinned.text(), /cached input price \$10 over cap \$1/)
+    assert.equal((await send(h, policy, `${seller.peerId}@${model}`)).status, allowed ? 200 : 403, model)
+    const models = await (await fetch(`${h.url}/v1/models`, { headers: policy })).json() as { data: Array<{ id: string }> }
+    assert.deepEqual(models.data.map((entry) => entry.id), allowed ? [model] : [])
+    assert.equal(h.dispatched.length, allowed ? 3 : 0, model)
+  }
+})
+
 test('under free-only price caps paid sellers are refused on every path and free ones serve', async (t) => {
   const freeText = makePeer('e', { input: 0, output: 0, trust: 60 })
   const paidText = makePeer('a', { input: 1, output: 1, trust: 95 })

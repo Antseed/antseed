@@ -165,10 +165,10 @@ function pricingExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerFacts):
   reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, requireKnownTokenPrices))
   reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, requireKnownTokenPrices))
   // Cached input is input: without its own cap, the input cap bounds it. A
-  // seller without a cached-input price never charges a cached rate, so the
-  // cap only bites when one is advertised.
+  // seller without a cached-input price bills cached tokens at its input price,
+  // so the cached-input cap judges that price; the input cap already did.
   if (policy.maxCachedInputUsdPerMillion !== undefined) {
-    reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxCachedInputUsdPerMillion, false))
+    reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion ?? facts.inputUsdPerMillion, policy.maxCachedInputUsdPerMillion, requireKnownTokenPrices))
   } else {
     reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxInputUsdPerMillion, false, 'input cap'))
   }

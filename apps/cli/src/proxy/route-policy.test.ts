@@ -44,7 +44,6 @@ test('policyExclusionReasons explains every exclusion in plain words', () => {
   assert.deepEqual(policyExclusionReasons({ minReputation: 85 }, facts()), ['reputation 80 below 85'])
   assert.deepEqual(policyExclusionReasons({ maxInputUsdPerMillion: 0.5 }, facts()), ['input price $1 over cap $0.5'])
   assert.deepEqual(policyExclusionReasons({ maxOutputUsdPerMillion: 1 }, facts()), ['output price $2 over cap $1'])
-  assert.deepEqual(policyExclusionReasons({ maxCachedInputUsdPerMillion: 0.1 }, facts()), [], 'no cached price advertised')
   assert.deepEqual(
     policyExclusionReasons({ maxCachedInputUsdPerMillion: 0.1 }, facts({ cachedInputUsdPerMillion: 0.2 })),
     ['cached input price $0.2 over cap $0.1'],
@@ -76,6 +75,19 @@ test('an input cap also caps cached input when the policy sets no cached-input c
     policyExclusionReasons({ maxInputUsdPerMillion: 5, maxCachedInputUsdPerMillion: 0.5 }, facts({ cachedInputUsdPerMillion: 0.75 })),
     ['cached input price $0.75 over cap $0.5'],
   )
+})
+
+test('a cached-input cap judges a seller without a cached price by its input price, which it bills for cached tokens', () => {
+  const caps = { maxCachedInputUsdPerMillion: 1 }
+  for (const imageUsdPerImage of [null, 0.04]) {
+    const offer = (inputUsdPerMillion: number | null) => facts({ imageUsdPerImage, inputUsdPerMillion })
+    assert.deepEqual(policyExclusionReasons(caps, offer(10)), ['cached input price $10 over cap $1'])
+    assert.deepEqual(policyExclusionReasons(caps, offer(1)), [])
+    // Without its own cap, cached input adds no second reason to the input cap's.
+    assert.deepEqual(policyExclusionReasons({ maxInputUsdPerMillion: 1 }, offer(10)), ['input price $10 over cap $1'])
+    // No token price at all: an image offer bills only its images, any other offer is refused.
+    assert.deepEqual(policyExclusionReasons(caps, offer(null)), imageUsdPerImage === null ? ['cached input price unknown, cap $1'] : [])
+  }
 })
 
 test('token price caps apply to an image offer that announces token prices', () => {
