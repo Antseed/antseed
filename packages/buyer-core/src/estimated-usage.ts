@@ -212,7 +212,7 @@ const UPSTREAM_TOOLS = /^(web_search|web_fetch|file_search|code_interpreter|code
 export interface RequestInputLimit {
   /** The most the request itself comes to once the upstream counts it: the context tier it can reach. */
   prompt: number;
-  /** Whether it names input it doesn't carry: a stored conversation, or a file other than an image by id or link. Any tier can apply then. */
+  /** Whether it names input it doesn't carry: a stored conversation, prompt or item, or a file other than an image by id or link. Any tier can apply then. */
   namesStoredInput: boolean;
   /** The most input that counts for its answer. Absent when the upstream can add more: the bound of any answer (`boundedUsage`) holds. */
   counted?: number;
@@ -248,6 +248,8 @@ export function requestInputLimit(body: Uint8Array, request = parseJsonObject(bo
   const conversation = request?.conversation;
   const namesStoredInput = request !== null && (isFilled(request.previous_response_id)
     || isFilled(isRecord(conversation) ? conversation.id : conversation)
+    || (isRecord(request.prompt) && isFilled(request.prompt.id))
+    || [request.input].flat().some((item) => isRecord(item) && item.type === 'item_reference' && isFilled(item.id))
     || contentParts(request).some(isFileReference));
   const upstreamAdds = namesStoredInput || isRecord(request?.web_search_options)
     || [request?.tools].flat().some((tool) => isRecord(tool) && isString(tool.type) && UPSTREAM_TOOLS.test(tool.type))
