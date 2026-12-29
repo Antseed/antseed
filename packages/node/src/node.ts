@@ -212,7 +212,7 @@ function sellerContractOf(p: PeerInfo): string | null {
 function clearAgentSignals(p: PeerInfo): void {
   Object.assign(p, {
     onChainAgentId: undefined, onChainChannelCount: undefined, onChainGhostCount: undefined,
-    onChainTotalVolumeUsdcMicros: undefined, onChainLastSettledAtSec: undefined,
+    onChainTotalVolumeUsdcMicros: undefined, onChainLastSettledAtSec: undefined, onChainStakedAtSec: undefined,
     onChainUsageEpoch: undefined, onChainUsageShareBps: undefined, onChainUsageLastEpochUsdcMicros: undefined,
     onChainPoolStakeAnts: undefined, onChainPoolPowerShareBps: undefined,
     onChainWashFlagged: undefined, onChainWashShareBps: undefined, onChainStatsFetchedAt: undefined,
@@ -243,9 +243,11 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   p.onChainStatsFetchedAt = fetchedAt;
 }
 
-/** The chain confirmed the peer has no agent id: score it without chain signals. */
-function applyNoAgentId(p: PeerInfo): void {
+/** The chain confirmed at `fetchedAt` that the peer has no agent id: score it without chain signals. */
+function applyNoAgentId(p: PeerInfo, fetchedAt: number): void {
   clearAgentSignals(p);
+  // A reader orders this answer against other reads by its time, like any other.
+  p.onChainStatsFetchedAt = fetchedAt;
   applyTrust(p);
 }
 
@@ -1521,8 +1523,14 @@ export class AntseedNode extends EventEmitter {
         results,
       });
       peer.verificationResults = results;
+      // The check can outlast the chain read this peer came with: a later read counts.
+      const read = this._freshOnChainStats(peer);
+      if (read && read.fetchedAt > (peer.onChainStatsFetchedAt ?? 0)) {
+        if (read.signals) applyTrustSignals(peer, read.signals, read.fetchedAt);
+        else applyNoAgentId(peer, read.fetchedAt);
+      }
       // Until the chain has answered for this peer, identity points alone would score it too low.
-      if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined || this._freshOnChainStats(peer)?.signals === null) applyTrust(peer);
+      if (!this._trustSignalsClient || peer.onChainStatsFetchedAt !== undefined) applyTrust(peer);
       return peer;
     } catch (err) {
       debugWarn(`[Node] External verification failed for ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
@@ -1662,13 +1670,13 @@ export class AntseedNode extends EventEmitter {
       if (!services) continue;
       for (const service of target.services) if (!services.includes(service)) services.push(service);
     }
+    const fetchedAt = Date.now();
     let read: Map<number, ServiceVerdicts> = new Map();
     try {
       read = await client.readServiceVerdicts([...stale].map(([agentId, services]) => ({ agentId, services })));
     } catch (err) {
       debugWarn(`[Node] On-chain verification read failed: ${err instanceof Error ? err.message : err}`);
     }
-    const fetchedAt = Date.now();
     if (this._verificationStatusCache.size >= ON_CHAIN_STATS_CACHE_MAX_ENTRIES) {
       for (const [agentId, entry] of this._verificationStatusCache) {
         if (fetchedAt - entry.fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) this._verificationStatusCache.delete(agentId);
@@ -1713,11 +1721,14 @@ export class AntseedNode extends EventEmitter {
       }
       const cached = this._freshOnChainStats(p);
       if (cached) {
+        // A used read moves to the end of the map, so pruning drops the least recently used ones. Its time stays.
+        this._onChainStatsCache.delete(p.peerId);
+        this._onChainStatsCache.set(p.peerId, cached);
         if (cached.signals) {
           applyTrustSignals(p, cached.signals, cached.fetchedAt);
           peersWithCompleteStats.add(p);
         } else {
-          applyNoAgentId(p);
+          applyNoAgentId(p, cached.fetchedAt);
         }
         continue;
       }
@@ -1740,6 +1751,8 @@ export class AntseedNode extends EventEmitter {
       this._applyTrust(peers, peersWithCompleteStats);
       return;
     }
+    // Dated by its start: a slow read that ends late must not look newer than one made in the meantime.
+    const fetchedAt = Date.now();
     let signals = new Map<string, TrustSignals>();
     let unregistered = new Set<string>();
     try {
@@ -1747,7 +1760,6 @@ export class AntseedNode extends EventEmitter {
     } catch (err) {
       debugWarn(`[Node] On-chain trust signal read failed: ${err instanceof Error ? err.message : err}`);
     }
-    const fetchedAt = Date.now();
     for (const { peer: p, address } of stale) {
       // An object is a trust read, null a confirmed "no agent id", undefined a failed read.
       const read = signals.get(address) ?? (unregistered.has(address) ? null : undefined);
@@ -1761,11 +1773,11 @@ export class AntseedNode extends EventEmitter {
         }
         continue;
       }
-      // A new read moves to the end of the map: pruning drops the oldest insertions first.
+      // A new read moves to the end of the map: pruning drops the least recently used ones first.
       this._onChainStatsCache.delete(p.peerId);
       this._onChainStatsCache.set(p.peerId, { signals: read, fetchedAt, sellerContract: sellerContractOf(p) });
       if (read === null) {
-        applyNoAgentId(p);
+        applyNoAgentId(p, fetchedAt);
       } else {
         applyTrustSignals(p, read, fetchedAt);
         peersWithCompleteStats.add(p);
@@ -1777,7 +1789,7 @@ export class AntseedNode extends EventEmitter {
   }
 
   /** The peer's cached chain read (`signals: null` = no agent id) while it is still valid. */
-  private _freshOnChainStats(p: PeerInfo): { signals: TrustSignals | null; fetchedAt: number } | undefined {
+  private _freshOnChainStats(p: PeerInfo): { signals: TrustSignals | null; fetchedAt: number; sellerContract: string | null } | undefined {
     const cached = this._onChainStatsCache.get(p.peerId);
     // A changed seller contract resolves to another address: read again.
     if (!cached || cached.sellerContract !== sellerContractOf(p)) return undefined;
@@ -1790,7 +1802,7 @@ export class AntseedNode extends EventEmitter {
     for (const [peerId, entry] of this._onChainStatsCache) {
       if (nowMs - entry.fetchedAt >= ON_CHAIN_STATS_TTL_MS) this._onChainStatsCache.delete(peerId);
     }
-    // Still full of fresh entries: drop the oldest insertions.
+    // Still full of fresh entries: drop the least recently used ones.
     for (const peerId of this._onChainStatsCache.keys()) {
       if (this._onChainStatsCache.size < ON_CHAIN_STATS_CACHE_MAX_ENTRIES) break;
       this._onChainStatsCache.delete(peerId);

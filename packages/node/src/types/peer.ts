@@ -144,8 +144,8 @@ export interface PeerInfo {
   /** Unix ms of the verification read behind `onChainDiffServices` and `onChainSameServices`. */
   onChainVerificationFetchedAt?: number;
   /**
-   * Unix ms when the buyer last refreshed on-chain stats for this peer.
-   * Used to throttle repeat chain reads across discovery cycles.
+   * Unix ms of the chain read behind this peer's on-chain stats, also when it confirmed that
+   * the peer has no agent id. Orders reads, and throttles repeats across discovery cycles.
    */
   onChainStatsFetchedAt?: number;
   /** Full peer metadata, if available (set after metadata resolution). */

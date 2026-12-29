@@ -328,6 +328,49 @@ describe('AntseedNode incremental discovery enrichment', () => {
     }
   });
 
+  it('clears the staking date with the rest of a retired agent', async () => {
+    const node = new AntseedNode({ role: 'buyer' }) as any;
+    node._trustSignalsClient = trustClient(async () => new Map());
+    const peer: PeerInfo = { ...makePeer(), onChainAgentId: 7, onChainStakedAtSec: 12_345 };
+    await node._enrichPeersWithOnChainStats([peer]);
+    expect({ ...makePeer(), onChainStakedAtSec: 12_345, ...peer }.onChainStakedAtSec).toBeUndefined();
+  });
+
+  it('dates a read by when it started, also a confirmed "no agent id"', async () => {
+    vi.useFakeTimers({ now: 1_700_000_000_000 });
+    try {
+      const node = new AntseedNode({ role: 'buyer' }) as any;
+      const registered = makePeer();
+      const unregistered = makePeer('b'.repeat(40));
+      node._trustSignalsClient = trustClient(async (sellers) => {
+        vi.setSystemTime(1_700_000_005_000);
+        return new Map([[sellers[0]!, signals()]]);
+      });
+      await node._enrichPeersWithOnChainStats([registered, unregistered]);
+      expect(registered.onChainStatsFetchedAt).toBe(1_700_000_000_000);
+      expect(unregistered.onChainStatsFetchedAt).toBe(1_700_000_000_000);
+      // Answered from the cache, it keeps the time of the read.
+      const again = makePeer('b'.repeat(40));
+      await node._enrichPeersWithOnChainStats([again]);
+      expect(again.onChainStatsFetchedAt).toBe(1_700_000_000_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('evicts the least recently used read when the cache is full, without making a used one last longer', async () => {
+    const node = new AntseedNode({ role: 'buyer' }) as any;
+    const cache = node._onChainStatsCache;
+    const now = Date.now();
+    const used = makePeer();
+    cache.set(used.peerId, { signals: signals(), fetchedAt: now - 1_000, sellerContract: null });
+    for (let index = 0; index < 4_094; index += 1) cache.set(`other-${index}`, { signals: signals(), fetchedAt: now, sellerContract: null });
+    node._trustSignalsClient = trustClient(async (sellers) => new Map(sellers.map((seller) => [seller, signals()])));
+    await node._enrichPeersWithOnChainStats([used, makePeer('b'.repeat(40))]);
+    expect(cache.get(used.peerId)?.fetchedAt).toBe(now - 1_000);
+    expect(cache.has('other-0')).toBe(false);
+  });
+
   it('keeps the last good score when one configured trust call fails, and caches nothing', async () => {
     const node = new AntseedNode({ role: 'buyer' }) as any;
     const usage = '0x' + '44'.repeat(20);
@@ -561,6 +604,30 @@ describe('AntseedNode incremental discovery enrichment', () => {
       await readChain(peer);
       await verifyIdentity(peer);
       expect(peer.trust).toBeUndefined();
+    });
+
+    it.each([
+      { read: 'a wash verdict', next: { agentId: 0, washFlagged: true }, score: 0 },
+      { read: 'no agent id', next: null, score: undefined },
+    ])('an identity check that started before the chain said $read ends with that answer', async ({ next, score }) => {
+      const { node, chain, readChain, verifyIdentity } = setup();
+      chain(async () => new Map([['seller', signals()]]));
+      const slow = claimingPeer();
+      await readChain(slow);
+      expect(slow.onChainReputationScore).toBeGreaterThan(50);
+
+      const cached = node._onChainStatsCache.get(slow.peerId);
+      cached.fetchedAt -= ON_CHAIN_STATS_TTL_MS;
+      slow.onChainStatsFetchedAt = cached.fetchedAt;
+      chain(async () => new Map(next ? [['seller', next]] : []));
+      const rescanned = claimingPeer();
+      await readChain(rescanned);
+
+      await verifyIdentity(slow);
+      expect(slow.onChainAgentId).toBeUndefined();
+      expect(slow.onChainStatsFetchedAt).toBe(rescanned.onChainStatsFetchedAt);
+      if (score === undefined) expect(slow.onChainReputationScore).toBe(slow.trust?.identity?.score);
+      else expect(slow.onChainReputationScore).toBe(score);
     });
 
     it('keeps a proven wash trader at zero when it gives up its agent id', async () => {
