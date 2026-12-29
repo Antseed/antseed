@@ -42,6 +42,7 @@ antseed.com: marketing pages, the docs (`/docs`), the blog, the integration guid
 
 - The folder does not set the URL (`docs/connect/api.md` is `/docs/api/`). Read the `slug` before you link.
 - Only the build checks broken links, and client redirects and GTM do nothing on the dev server. Build before you push a docs change.
+- The Cloudflare Pages project builds from the repo root, so Pages Functions must sit in the repo root's `functions/` (`apps/website/functions/` is never deployed). Keep the code in `src/lib/` and re-export it from there, as `functions/r/[tag]/[file].ts` does.
 - Client redirects are meta-refresh pages: curl and agents do not follow them. A URL agents fetch gets a real 301 in `static/_redirects` too.
 - `trailingSlash: true` matches the host, which redirects `/path` to `/path/`. Link to the slash form.
 - The production CSS minifier reorders equal-specificity rules across chunks; the dev server keeps source order. Check order-sensitive CSS with `build` and `preview`.

@@ -49,6 +49,13 @@ It expects a reachable relay (`node apps/relay/dist/index.js`, default port
 8917 — use `RELAY_STATIC_SELLERS=<peerId>@<host>:<port>` to pin a local
 seller) and works unfunded against sellers that accept free requests.
 
+Paid requests are priced at the seller's announced price. `connect(peerId)`
+takes it from the relay's seller list (`sellers()`, or one bounded read of
+the list when the client has no fresh entry for that ID). A static seller has
+no announced price: pass its pricing to `connect(peerId, { providerPricing })`,
+or the buyer refuses its per-request cost claims and signs catch-ups only up
+to the overdraft window (`maxPerRequestUsdc`) before retiring the channel.
+
 ## Durable channel state and multiple tabs
 
 By default the client uses an in-memory channel store: on reload the latest
