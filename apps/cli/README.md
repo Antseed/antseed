@@ -937,9 +937,12 @@ antseed verifier tee status --agent <id>                 # settings, and an agen
 
 `tee attest` needs your running buyer, which makes the check itself. The record of each
 check is saved in `<evidenceDir>/tee`, and its hash goes on-chain with the report. A check
-that could not judge the seller reports nothing. `--all` skips sellers your payout address
-already attested in the current round, and `verifier watch` runs it at the end of every tick
-that submits when the contract is configured. You can't report on a seller owned by you, by your
+that could not judge the seller reports nothing. `verifier watch` runs `--all` at the end of
+every tick that submits when the contract is configured. `--all` checks a seller your payout
+address already attested in the current round again only once a day, and `--peer` always. If
+its level or image changed, the new report replaces the earlier one; the same result is not
+sent again. A NONE is a vote of its own that neither replaces an attestation nor is replaced
+by one. You can't report on a seller owned by you, by your
 payout address or by another key with that payout address; `tee attest` doesn't check such a seller.
 
 `tee submit` takes a JSON file with these fields:

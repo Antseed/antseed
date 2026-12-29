@@ -15,7 +15,7 @@ import { TEE_CHECK_LIMIT_MS, TeeControl } from '../../proxy/tee-control.js'
 import { TeeVerification } from '../../proxy/tee-verification.js'
 import { NODE_ERROR, UNKNOWN_AGENT } from '../own-agents.test-support.js'
 import { submitTeeAttestation } from './tee.js'
-import { attestTeeFromProxy, attestTeeSellers, type TeeCheckRecordV1 } from './tee-live.js'
+import { TEE_RECHECK_MS, attestTeeFromProxy, attestTeeSellers, type TeeCheckRecordV1 } from './tee-live.js'
 
 const SELF = getAddress('0x' + '1'.repeat(40))
 const POOLS = getAddress('0x' + '7'.repeat(40))
@@ -24,6 +24,9 @@ const DIGEST = 'ab'.repeat(32)
 const PEER = 'a'.repeat(40)
 const PEER_ADDRESS = getAddress(`0x${PEER}`)
 const TOKEN = 'f'.repeat(64)
+
+/** The contract's error for a repeated report. */
+const ALREADY_REPORTED = new Error('AlreadyReported')
 
 const POOLS_IFACE = new Interface(['function agentIdForSeller(address seller) view returns (uint256)'])
 
@@ -39,8 +42,8 @@ const passing = (): Partial<TeeEvidence> => ({
 /** A TEE contract with a live attestation for agent 7; it counts what is simulated and sent. */
 function fakeSuite(options: {
   canAct?: boolean
-  /** Agents this payout already attested in their current round. */
-  reported?: readonly bigint[]
+  /** What a send throws. */
+  sendError?: Error
   agentBySeller?: Record<string, bigint>
   ownerByAgent?: Record<string, string>
   /** Who the agents' attestation was confirmed for, when the agent has moved since. */
@@ -65,7 +68,7 @@ function fakeSuite(options: {
   const ownerByAgent = new Map(
     Object.entries(options.ownerByAgent ?? { '7': PEER_ADDRESS }).map(([id, owner]) => [id, getAddress(owner)]),
   )
-  const calls = { simulated: 0, sent: [] as Array<{ level: number; imageDigest: string; evidenceHash: string; owner: string }> }
+  const calls = { simulated: 0, sent: [] as Array<{ agentId: bigint; level: number; imageDigest: string; evidenceHash: string; owner: string }> }
   const provider = {
     getCode: async () => '0x',
     call: async (tx: { to?: string; data?: string }) => {
@@ -95,14 +98,19 @@ function fakeSuite(options: {
         : { owner: ZeroAddress, level: TEE_LEVEL.NONE, auditedEpoch: 0n, validUntilEpoch: 0n }),
       hasReported: async (agentId: bigint, revoke: boolean, reporter: string) => {
         options.askedPayouts?.push(reporter)
-        return !revoke && (options.reported ?? []).includes(agentId)
+        return calls.sent.some((sent) => sent.agentId === agentId && (sent.level === TEE_LEVEL.NONE) === revoke)
       },
-      simulateSubmit: async () => { calls.simulated += 1 },
+      simulateSubmit: async (_from: string, [audit]: typeof calls.sent) => {
+        const last = calls.sent.filter((sent) => sent.agentId === audit!.agentId && (sent.level === TEE_LEVEL.NONE) === (audit!.level === TEE_LEVEL.NONE)).at(-1)
+        if (last && last.level === audit!.level && last.imageDigest === audit!.imageDigest) throw ALREADY_REPORTED
+        calls.simulated += 1
+      },
       submitTeeAttestations: async (_signer: unknown, audits: typeof calls.sent) => {
+        if (options.sendError) throw options.sendError
         calls.sent.push(...audits)
         return { hash: '0x' + '01'.repeat(32) }
       },
-      errorName: () => null,
+      errorName: (error: unknown) => (error === ALREADY_REPORTED ? 'AlreadyReported' : null),
     },
   } as unknown as VerificationV2Suite
   return { suite, calls }
@@ -600,7 +608,7 @@ test('an owner read the node fails is an error before any check, never a seller 
   assert.equal(proxy.requests.length, 0)
 })
 
-test('a sweep asks the buyer nothing without the role or the module, or for a seller this payout already attested', async (t) => {
+test('a sweep asks the buyer nothing without the role or the module, or for a seller registered as another agent', async (t) => {
   const proxy = await fakeProxy(t, () => snapshotOf(passing()))
   const base = await proxy.loadSnapshot()
   const sweep = (suite: VerificationV2Suite) => attestTeeSellers({
@@ -611,14 +619,56 @@ test('a sweep asks the buyer nothing without the role or the module, or for a se
   assert.match(noRole.standing.reason, /does not hold the TEE attestation role/)
   const noModule = await sweep({ ...fakeSuite().suite, tee: null } as unknown as VerificationV2Suite)
   assert.match(noModule.standing.reason, /no TEE attestation audits contract is configured/)
-  // What counts is the payout address's report, not this key's.
-  const payout = '0x' + '6'.repeat(40)
-  const askedPayouts: string[] = []
-  const done = await sweep(fakeSuite({ reported: [7n], payout, askedPayouts }).suite)
-  assert.deepEqual(done.sellers.map((seller) => seller.status), ['already'])
-  assert.deepEqual(askedPayouts, [payout])
   // A seller registered as another agent than the buyer reports: skipped, so it never fails the auditor's tick.
   const wrongAgent = await sweep(fakeSuite({ agentBySeller: { [PEER_ADDRESS]: 9n }, ownerByAgent: { '9': PEER_ADDRESS } }).suite)
   assert.deepEqual(wrongAgent.sellers.map((seller) => seller.status), ['skipped'])
   assert.equal(proxy.requests.length, 0)
+})
+
+test('a sweep checks an attested seller again after a day and replaces the report only when its level or image changed', async (t) => {
+  let digest = DIGEST
+  let evidence = (): Partial<TeeEvidence> => ({
+    sellerNodeVerified: true,
+    claims: passing().claims!.map((claim) => ({ ...claim, ...(claim.detail ? { detail: claim.detail.replace(DIGEST, digest) } : {}) })),
+  })
+  const proxy = await fakeProxy(t, () => snapshotOf({ checkedAt: Date.now(), ...evidence() }), { capabilities: ['verifier.antseed-verifier'] })
+  // What counts is the payout address's report, not this key's.
+  const payout = '0x' + '6'.repeat(40)
+  const askedPayouts: string[] = []
+  const chain: Parameters<typeof fakeSuite>[0] = { payout, askedPayouts }
+  const { suite, calls } = fakeSuite(chain)
+  const evidenceDir = join(proxy.dataDir, 'evidence')
+  const options = { suite, signer, dataDir: proxy.dataDir, evidenceDir, loadSnapshot: proxy.loadSnapshot }
+  const start = Date.now()
+  let now = start
+  t.mock.method(Date, 'now', () => now)
+  const sweep = async () => {
+    const before = proxy.requests.length
+    const { sellers } = await attestTeeSellers(options)
+    return [sellers[0]!.status, proxy.requests.length - before]
+  }
+  assert.deepEqual(await sweep(), ['sent', 1])
+  assert.deepEqual(await sweep(), ['already', 0], 'the next tick does not check it again')
+  assert.deepEqual([...new Set(askedPayouts)], [payout])
+  now += TEE_RECHECK_MS
+  assert.deepEqual(await sweep(), ['already', 1], 'nothing changed')
+  assert.deepEqual(await sweep(), ['already', 0])
+
+  // A check that judged nothing, or a report that was not sent, is tried again on the next tick.
+  now += TEE_RECHECK_MS
+  digest = 'cd'.repeat(32)
+  const working = evidence
+  evidence = () => ({ unavailable: true, reason: 'timed out' })
+  assert.deepEqual(await sweep(), ['skipped', 1])
+  evidence = working
+  chain.sendError = new Error('insufficient funds')
+  assert.deepEqual(await sweep(), ['refused', 1])
+  delete chain.sendError
+  assert.deepEqual(await sweep(), ['sent', 1])
+  assert.deepEqual(await sweep(), ['already', 0])
+  assert.deepEqual(calls.sent.map((sent) => sent.imageDigest), [DIGEST, digest].map((hex) => `0x${hex}`))
+
+  // `--peer` always checks, and an auditor whose computer has no record of a check makes one.
+  assert.equal((await attestTeeFromProxy({ ...options, peerId: PEER })).status, 'already')
+  assert.equal((await attestTeeSellers({ ...options, evidenceDir: join(proxy.dataDir, 'other') })).sellers[0]!.record?.level, TEE_LEVEL.NODE)
 })

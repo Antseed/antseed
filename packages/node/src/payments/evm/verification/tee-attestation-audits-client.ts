@@ -47,6 +47,7 @@ export const TEE_ATTESTATION_AUDITS_ABI = [
   'error AlreadyReported()',
   'error GateMismatch()',
   'error InvalidAddress()',
+  'error InvalidSignature()',
   'error InvalidValue()',
   'error NotAuditor()',
   'error RewardsDisabled()',

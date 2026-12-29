@@ -10,9 +10,18 @@ const OWNER = getAddress('0x' + '9'.repeat(40))
 const EVIDENCE = '0x' + 'ee'.repeat(32)
 const DIGEST = '0x' + 'ab'.repeat(32)
 
-/** A TEE contract whose agents hold an unexpired attestation of `attested`; it counts what is simulated and sent. */
-function fakeSuite(options: { attested?: string; attestedLevel?: number; validUntilEpoch?: bigint; canAct?: boolean; reported?: boolean; payout?: string; payoutOf?: (address: string, epoch: bigint) => string | undefined; epoch?: bigint; agentOwner?: () => Promise<string>; getCode?: (address: string) => Promise<string>; round?: () => bigint } = {}) {
-  const asked: string[] = []
+interface Audit { owner: string; level: number; imageDigest: string }
+
+/** The contract's error for a repeated report. */
+const ALREADY_REPORTED = new Error('AlreadyReported')
+
+/**
+ * A TEE contract whose agents hold an unexpired attestation of `attested`; it counts what is simulated and sent. Of
+ * `reports`, this payout's reports so far, only the last attestation and the last NONE stand.
+ */
+function fakeSuite(options: { attested?: string; attestedLevel?: number; validUntilEpoch?: bigint; canAct?: boolean; reports?: Audit[]; payout?: string; payoutOf?: (address: string, epoch: bigint) => string | undefined; epoch?: bigint; agentOwner?: () => Promise<string>; getCode?: (address: string) => Promise<string>; round?: () => bigint } = {}) {
+  const reports = [...options.reports ?? []]
+  const standing = (revoke: boolean) => reports.filter((report) => (report.level === TEE_LEVEL.NONE) === revoke).at(-1)
   const calls: { simulated: number; sent: number; owner?: string } = { simulated: 0, sent: 0 }
   const suite = {
     provider: { getCode: options.getCode ?? (async () => '0x') },
@@ -24,13 +33,16 @@ function fakeSuite(options: { attested?: string; attestedLevel?: number; validUn
       latestAttestation: async () => ({
         owner: options.attested ?? OWNER, level: options.attestedLevel ?? TEE_LEVEL.NODE, auditedEpoch: 8n, validUntilEpoch: options.validUntilEpoch ?? 10n,
       }),
-      hasReported: async (_agentId: bigint, _revoke: boolean, reporter: string) => { asked.push(reporter); return options.reported ?? false },
-      simulateSubmit: async () => { calls.simulated += 1 },
-      submitTeeAttestations: async (_signer: unknown, [audit]: Array<{ owner: string }>) => { calls.sent += 1; calls.owner = audit!.owner; return { hash: '0x' + '01'.repeat(32) } },
-      errorName: () => null,
+      simulateSubmit: async (_from: string, [audit]: Audit[]) => {
+        const last = standing(audit!.level === TEE_LEVEL.NONE)
+        if (last && last.level === audit!.level && last.imageDigest === audit!.imageDigest) throw ALREADY_REPORTED
+        calls.simulated += 1
+      },
+      submitTeeAttestations: async (_signer: unknown, [audit]: Audit[]) => { calls.sent += 1; calls.owner = audit!.owner; reports.push(audit!); return { hash: '0x' + '01'.repeat(32) } },
+      errorName: (error: unknown) => (error === ALREADY_REPORTED ? 'AlreadyReported' : null),
     },
   } as unknown as VerificationV2Suite
-  return { suite, calls, asked }
+  return { suite, calls, reports }
 }
 
 const signer = { getAddress: async () => SELF } as unknown as AbstractSigner
@@ -169,7 +181,7 @@ test('a revocation targets the owner the unexpired attestation was confirmed for
   assert.equal(attest.calls.owner, OWNER)
 })
 
-test('nothing is sent without the module, the role, an attestation to revoke, or twice for one payout', async () => {
+test('nothing is sent without the module, the role or an attestation to revoke', async () => {
   const node = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
   const off = await submit({ ...fakeSuite().suite, tee: null } as unknown as VerificationV2Suite, node)
   assert.deepEqual([off.status, off.reason], ['skipped', 'no TEE attestation audits contract is configured'])
@@ -177,7 +189,6 @@ test('nothing is sent without the module, the role, an attestation to revoke, or
     [{ canAct: false }, node, 'skipped', /does not hold the TEE attestation role in epoch 9/],
     [{ validUntilEpoch: 9n }, revocation, 'skipped', /no unexpired attestation to revoke/],
     [{ attested: SELF }, { ...revocation, owner: SELF }, 'skipped', /owned by this auditor, its payout address or another key/],
-    [{ reported: true }, node, 'already', /already reported agent 7 in round 2/],
   ] as const) {
     const { suite, calls } = fakeSuite(options)
     const result = await submit(suite, verdict)
@@ -228,12 +239,41 @@ test('an owner or its payout address that cannot be read is an error, never anot
   }
 })
 
-test('a report counts for the auditor\'s payout address, and the zero image digest is refused', async () => {
+test('another level or image is reported again in the same round, only the same report is not, and a NONE stands beside it', async () => {
+  const node: Result = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
+  const full: Result = { ...node, level: TEE_LEVEL.FULL_STACK }
+  const newImage: Result = { ...full, imageDigest: '0x' + 'cd'.repeat(32) }
+  const { suite, reports } = fakeSuite()
+  for (const verdict of [node, full, newImage, node, revocation]) {
+    assert.equal((await submit(suite, verdict)).status, 'sent')
+    const again = await submit(suite, verdict)
+    assert.equal(again.status, 'already')
+    assert.match(again.reason, /already reported agent 7 with the same result in round 2/)
+  }
+  assert.equal((await submit(suite, node)).status, 'already', 'the NONE did not replace the attestation')
+  assert.deepEqual(reports.map((report) => report.level), [1, 2, 2, 1, 0])
+})
+
+test('a NODE only because the seller sent no upstream evidence does not replace this payout\'s own FULL_STACK report', async () => {
+  const absent: Result = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false, upstreamAbsent: true }
+  const full = { owner: OWNER, level: TEE_LEVEL.FULL_STACK, imageDigest: DIGEST }
+  const own = fakeSuite({ reports: [full] })
+  const waits = await submit(own.suite, absent)
+  assert.equal(waits.status, 'skipped')
+  assert.match(waits.reason, /reported agent 7 FULL_STACK .*nothing is reported yet/)
+  assert.equal(own.calls.sent, 0)
+  // Judged and failed evidence replaces it, and so does another image.
+  assert.equal((await submit(own.suite, { ...absent, upstreamAbsent: false })).status, 'sent')
+  assert.equal((await submit(fakeSuite({ reports: [{ ...full, imageDigest: '0x' + 'cd'.repeat(32) }] }).suite, absent)).status, 'sent')
+  // When the chain cannot say what was reported, nothing is sent.
+  const { suite, calls } = fakeSuite({ reports: [full] })
+  Object.assign(suite.tee!, { simulateSubmit: async () => { throw NODE_ERROR } })
+  await assert.rejects(submit(suite, absent), /missing revert data/)
+  assert.equal(calls.sent, 0)
+})
+
+test('the zero image digest is refused', async () => {
   const node = { level: TEE_LEVEL.NODE, imageDigest: DIGEST, reason: 'node attested', inconclusive: false }
-  const payout = '0x' + '6'.repeat(40)
-  const paidOut = fakeSuite({ payout })
-  assert.equal((await submit(paidOut.suite, node)).status, 'sent')
-  assert.deepEqual(paidOut.asked, [payout])
   const zero = fakeSuite()
   const refused = await submit(zero.suite, { ...node, imageDigest: ZeroHash })
   assert.equal(refused.status, 'refused')

@@ -9,14 +9,14 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test, { type TestContext } from 'node:test'
 import {
-  Contract, ContractFactory, Interface, JsonRpcProvider, TypedDataEncoder, Wallet, ZeroAddress, getAddress, id, keccak256, toUtf8Bytes,
+  Contract, ContractFactory, Interface, JsonRpcProvider, TypedDataEncoder, Wallet, ZeroAddress, ZeroHash, getAddress, id, keccak256, toUtf8Bytes,
   type AbstractSigner, type InterfaceAbi, type Log, type TransactionResponse,
 } from 'ethers'
 import { toPeerId } from '@antseed/node'
 import { DEFAULT_DHT_CONFIG, DHTNode } from '@antseed/node/discovery'
 import {
-  AUDITOR_ROLE, BILLING_CHECK, BILLING_VERDICT, KBF_V2_CHECK, MODEL_AUDIT_TYPES, TEE_LEVEL, VERIFIER_VERDICT, VerificationV2Suite, billingFlag, modelHash, serviceHash,
-  signBillingAudit, signModelAudit, type ModelAuditSubmission,
+  AUDITOR_ROLE, BILLING_CHECK, BILLING_VERDICT, KBF_V2_CHECK, MODEL_AUDIT_TYPES, TEE_AUDIT_TYPES, TEE_LEVEL, VERIFIER_VERDICT, VerificationV2Suite, billingFlag, modelHash, serviceHash,
+  signBillingAudit, signModelAudit, signTeeAudit, type ModelAuditSubmission,
 } from '@antseed/node/payments'
 import type { ExchangeContext, ExchangeModule } from '../cli/commands/verifier/exchange-context.js'
 import { kbfExchange } from '../cli/commands/verifier/exchange-kbf.js'
@@ -167,6 +167,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await scenario('two keys with one payout address are one vote, and their credits go to that address', sharedPayoutScenario)
     await scenario('two TEE attestations give FULL_STACK +25% on both sides and NODE nothing, beside KBF, until two NONE reports revoke them', teeScenario)
     await scenario('two keys with one payout address are one TEE report', sharedPayoutTeeScenario)
+    await scenario('an auditor replaces its TEE attestation in the same epoch, and another one sends two signed NONE reports at once', replacedTeeScenario)
     await scenario('without the TEE module the other commands work as before and the TEE ones say what to set', withoutTeeScenario)
     await scenario('two signed DIFFs that a third auditor sends in one transaction are recorded at once, for their signers', signedAuditsScenario)
     const localScenario = (name: string, body: (channel: LocalChannel) => Promise<void>) => scenario(`exchange: ${name}`, async (current) => {
@@ -543,6 +544,7 @@ const IMAGE_DIGEST = `0x${'ab'.repeat(32)}`
 const TEE_RESULTS = {
   node: { level: TEE_LEVEL.NODE, imageDigest: IMAGE_DIGEST, reason: 'node attested', inconclusive: false },
   full: { level: TEE_LEVEL.FULL_STACK, imageDigest: IMAGE_DIGEST, reason: 'node, provider TDX and GPU confidential computing attested', inconclusive: false },
+  noUpstream: { level: TEE_LEVEL.NODE, imageDigest: IMAGE_DIGEST, reason: 'node attested; provider TDX not attested', inconclusive: false, upstreamAbsent: true },
   failed: { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'TCB status not acceptable: OutOfDate', inconclusive: false },
   contradictory: { level: TEE_LEVEL.NONE, imageDigest: IMAGE_DIGEST, reason: 'an unmapped level', inconclusive: false },
   unreachable: { level: TEE_LEVEL.NONE, imageDigest: null, reason: 'attestation request failed: connect ECONNREFUSED', inconclusive: true },
@@ -659,6 +661,43 @@ async function sharedPayoutTeeScenario(world: World): Promise<void> {
   const sweep = runCli(world, other, ['tee', 'attest', '--all'])
   assert.equal(sweep.status, 0, sweep.output)
   assert.match(sweep.output, /does not hold the TEE attestation role/)
+}
+
+/** A seller upgrades within the epoch; later two auditors sign a NONE and a third sends both. The contract must accept what `signTeeAudit` signs. */
+async function replacedTeeScenario(world: World): Promise<void> {
+  const { suite, sellers, auditors, contracts, provider } = world
+  const tee = suite.tee!
+  const [first, second] = auditors as [Auditor, Auditor]
+  const { agentId, wallet: { address: owner } } = sellers[0]!
+  for (const auditor of [first, second]) await reportTee(world, auditor, agentId, 'node')
+  assert.equal((await tee.latestAttestation(agentId)).level, TEE_LEVEL.NODE)
+
+  assert.match(await reportTee(world, first, agentId, 'full'), /reported level 2 for agent 1/)
+  assert.match(await reportTee(world, first, agentId, 'full'), /already reported agent 1 with the same result/)
+  assert.match(await reportTee(world, first, agentId, 'noUpstream'), /this payout reported agent 1 FULL_STACK .*nothing is reported yet/)
+  await reportTee(world, second, agentId, 'full')
+  assert.equal((await tee.latestAttestation(agentId)).level, TEE_LEVEL.FULL_STACK)
+  assert.deepEqual(await multipliersOf(world, agentId), [12_500, 12_500, false])
+  assert.equal((await teeEvents(world, TEE_SUBMITTED)).length, 4)
+
+  const sender = testWallet().connect(provider)
+  await fund(provider, sender.address)
+  await owned(world, 'auditorRegistry', 'setAuditorRoles', sender.address, AUDITOR_ROLE.TEE_ATTESTATION)
+  const epoch = EPOCH + 1n
+  await enterEpoch(world, epoch, 3_600)
+  assert.equal(id(TypedDataEncoder.from(TEE_AUDIT_TYPES).encodeType('TeeAudit')), await contracts.tee.getFunction('TEE_AUDIT_TYPEHASH')())
+  const domain = await tee.signingDomain()
+  const round = await tee.currentRound(agentId)
+  const signed = await Promise.all([first, second].map((auditor) => signTeeAudit(auditor.wallet, domain, {
+    epoch, round, agentId, owner, level: TEE_LEVEL.NONE, imageDigest: ZeroHash, evidenceHash: id(`evidence of ${auditor.name}`),
+  })))
+  const refusal = (from: string, audits: typeof signed) => tee.simulateSubmit(from, audits).then(() => null, (error: unknown) => tee.errorName(error))
+  assert.equal(await refusal(testWallet().address, signed), 'NotAuditor')
+  assert.equal(await refusal(sender.address, [signed[0]!, { ...signed[1]!, evidenceHash: id('other evidence') }]), 'InvalidSignature')
+  await tee.submitTeeAttestations(sender, signed)
+  assert.equal(await tee.isTeeVerified(agentId), false, 'one transaction revokes it')
+  assert.deepEqual((await teeEvents(world, TEE_SUBMITTED)).slice(4).map((event) => [event.args['auditor'], event.args['level'], event.args['reports']]),
+    [[first.wallet.address, 0n, 1n], [second.wallet.address, 0n, 2n]])
 }
 
 async function withoutTeeScenario(world: World): Promise<void> {

@@ -9,6 +9,7 @@ import { AUDITOR_ROLE, TEE_LEVEL, contractRevert, type VerificationV2Suite } fro
 import { TEE_VERIFIER_ID, teeControlFileName, type TeeClaim, type TeeEvidence, type TeeSnapshot } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { TEE_CHECK_LIMIT_MS } from '../../proxy/tee-control.js'
+import { readJsonIfExists, writeJsonAtomic } from '../atomic-files.js'
 import { loadBuyerProxySnapshot, type BuyerProxySnapshot } from '../model-run.js'
 import { peerComparisonKey } from '../utils.js'
 import { outcome, type PublishOutcome } from './outcome.js'
@@ -38,6 +39,9 @@ export interface TeeCheckRecordV1 extends TeeLevelVerdictLike {
   /** The proxy's check the level rests on. */
   check: { verifierId: string; verifierVersion?: string; checkedAt: number; sellerNodeVerified: boolean; unavailable: boolean }
 }
+
+/** How often `--all` checks a seller again that this payout attested in the agent's round: its level or image may have changed. */
+export const TEE_RECHECK_MS = 24 * 60 * 60_000
 
 /** One local HTTP call to the running buyer: its status and parsed JSON body. */
 export type ProxyPost = (url: string, token: string, body: unknown) => Promise<{ status: number; body: unknown }>
@@ -162,6 +166,11 @@ export function teeCheckRecordPath(evidenceDir: string, record: Pick<TeeCheckRec
   return join(evidenceDir, 'tee', `agent-${record.agentId}-epoch-${record.epoch}-${record.check.checkedAt}.json`)
 }
 
+/** Where `--all` finds when `auditor` last judged the agent's TEE and had nothing left to send. */
+const lastCheckPath = (evidenceDir: string, agentId: bigint, auditor: string): string => (
+  join(evidenceDir, 'tee', `agent-${agentId}-last-check-${auditor.toLowerCase()}.json`)
+)
+
 /**
  * The checked peer's on-chain seller address: its own wallet. A peer behind a seller contract is refused until there is
  * a design for attestations per peer.
@@ -228,7 +237,7 @@ export async function attestTeeFromProxy(input: {
   evidenceDir: string
   peerId: string
   agentId?: bigint
-  /** Skips the check when this payout already attested the agent in its current round. */
+  /** Skips the check when this payout attested the agent in its current round and the last check is newer than `TEE_RECHECK_MS`. */
   unlessReportedBy?: string
   loadSnapshot?: (dataDir: string) => Promise<BuyerProxySnapshot>
   post?: ProxyPost
@@ -272,7 +281,10 @@ export async function attestTeeFromProxy(input: {
   const own = await ownRefusal(resolved.agentId, [resolved.owner])
   if (own) return { ...outcome('skipped', own), agentId: resolved.agentId }
   if (input.unlessReportedBy !== undefined && await tee.hasReported(resolved.agentId, false, input.unlessReportedBy)) {
-    return { ...outcome('already', `this payout already attested agent ${resolved.agentId} in this round`), agentId: resolved.agentId }
+    const last = await readJsonIfExists<{ checkedAt: number }>(lastCheckPath(input.evidenceDir, resolved.agentId, await input.signer.getAddress()))
+    if (last && Date.now() - last.checkedAt < TEE_RECHECK_MS) {
+      return { ...outcome('already', `this payout attested agent ${resolved.agentId} in this round; it is checked again once a day`), agentId: resolved.agentId }
+    }
   }
   return checkAndReport({ ...input, tee, snapshot, peer, ...resolved, epoch, revokeOnly })
 }
@@ -316,15 +328,20 @@ async function checkAndReport(input: {
     }
   }
   const result = await submitTeeAttestation({ suite: input.suite, signer: input.signer, agentId, verdict: record, evidenceHash: canonicalHashBytes32(record) })
+  // Not after a report that failed, or a check that judged nothing: `--all` then tries again on its next run.
+  if (result.status !== 'refused' && !record.inconclusive) {
+    await writeJsonAtomic(lastCheckPath(input.evidenceDir, agentId, await input.signer.getAddress()), { checkedAt: record.check.checkedAt })
+  }
   return { ...result, agentId, record, recordPath }
 }
 
 /**
  * The whole `--all` flow: every seller the running buyer knows that advertises a TEE, one at a time. Asks the buyer for
- * nothing unless this auditor holds the TEE role in the current epoch, and checks no seller this payout already attested
- * in the agent's current round. The auditor's own operator's sellers (`ownAgentRefusal`), those with no on-chain agent of
- * their own and those behind a seller contract are skipped; one whose chain reads, check or report fail is refused, and
- * the sellers after it are still checked.
+ * nothing unless this auditor holds the TEE role in the current epoch. A seller this payout already attested in the
+ * agent's current round is checked again only once a day (`TEE_RECHECK_MS`), and reported if its level or image changed.
+ * The auditor's own operator's sellers (`ownAgentRefusal`), those with no on-chain agent of their own and those behind a
+ * seller contract are skipped; one whose chain reads, check or report fail is refused, and the sellers after it are still
+ * checked.
  */
 export async function attestTeeSellers(input: {
   suite: VerificationV2Suite

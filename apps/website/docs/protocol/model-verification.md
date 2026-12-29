@@ -253,12 +253,14 @@ own buyer and reports the level it proves:
 
 - **Two auditors confirm it.** A level counts once reports from two payout addresses name the same
   level and the same image in the same epoch (`quorum`, 2 by default).
+- **A new report replaces the old one.** When a seller's level or image changes, an auditor's next report in
+  the same epoch takes the place of its earlier one, so an upgrade doesn't wait for the next epoch.
 - **It can only add points.** The registry lets this module give a bonus and nothing else. A missing,
   failed or expired attestation costs nothing.
 - **It expires on its own.** An attestation counts for the epoch it was confirmed in and the next one,
   so it has to be confirmed again. It also stops counting when the seller's agent changes owner.
 - **Auditors can take it back.** When two of them report that the seller no longer proves a TEE
-  (`NONE`), the attestation ends at once.
+  (`NONE`), the attestation ends at once. A `NONE` is a vote of its own and replaces no other report.
 - **No self-reports, no credits.** Auditors can't attest or revoke a seller owned by their own address,
   by their payout address or by another address with the same payout address in that epoch, and TEE
   reports earn no auditor credits.

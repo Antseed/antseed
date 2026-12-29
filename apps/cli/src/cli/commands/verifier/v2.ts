@@ -287,7 +287,7 @@ function registerTeeCommands(verifier: Command): void {
     .command('attest')
     .description('Check sellers\' TEEs through the running buyer now and report the level each check supports')
     .option('--peer <peerId>', 'check this seller; the report is for its on-chain agent')
-    .option('--all', 'check every discovered seller that advertises a TEE and that this auditor has not attested yet; `verifier watch` runs this')
+    .option('--all', 'check every discovered seller that advertises a TEE, those this auditor already attested in the current round once a day; `verifier watch` runs this')
     .option('--agent <id>', 'with --peer: refuse unless this is the seller\'s on-chain agent, or one it moved to another wallet with a live attestation, which the check can then only revoke')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')

@@ -55,14 +55,15 @@ export async function ownAgentRefusal(
 /**
  * Publishes one TEE attestation report (`submitTeeAttestations`). The epoch, the agent's round and its owner are
  * compare-and-set guards on chain, read right before sending. Skipped when: the module is not configured; this auditor
- * lacks the TEE role; the agent is the auditor's own (`ownAgentRefusal`); this payout already reported the same kind
- * (attest or revoke) in the round; or the verdict is NONE for an agent with no unexpired attestation (a seller that
- * never claimed a TEE is not audited: a NONE only revokes). An invalid result is refused, such as a level above NONE
- * without an image digest, or a NONE with one. An inconclusive
+ * lacks the TEE role; the agent is the auditor's own (`ownAgentRefusal`); this payout already reported the same level and
+ * image in the round (another one replaces its earlier attestation; a NONE is a vote of its own); or the verdict is NONE
+ * for an agent with no unexpired attestation (a seller that never claimed a TEE is not audited: a NONE only revokes). An
+ * invalid result is refused, such as a level above NONE without an image digest, or a NONE with one. An inconclusive
  * verdict is never sent, and a NONE only when the result says it judged a quote (`inconclusive: false`). A result that
- * leaves out its agent, owner, epoch or round, or names others than the target's, is refused. A NODE only because the seller sent no upstream
- * evidence waits while the owner's FULL_STACK is unexpired: each payout has one vote per round, and the seller may have
- * failed to fetch the evidence just now. If it stays away, the FULL_STACK expires on its own.
+ * leaves out its agent, owner, epoch or round, or names others than the target's, is refused. A NODE only because the
+ * seller sent no upstream evidence waits while the owner's FULL_STACK is unexpired, or this payout's own FULL_STACK
+ * report of that image stands: the seller may have failed to fetch the evidence just now. If it stays away, the
+ * FULL_STACK expires on its own.
  *
  * A level is refused for an agent a contract owns, until there is a design for attestations per peer. A NONE is not, so
  * whatever is attested can be revoked.
@@ -159,16 +160,27 @@ export async function submitTeeAttestation(input: {
       return { level, ...outcome('skipped', `agent ${agentId} is attested FULL_STACK and sent no upstream evidence this time, so nothing is reported yet: ${input.verdict.reason}`) }
     }
   }
-  if (await tee.hasReported(agentId, revoke, state.payout)) {
-    return { level, ...outcome('already', `this payout already reported agent ${agentId} in round ${state.round}`) }
-  }
   const audit = {
     auditor: self, epoch: state.epoch, round: state.round, agentId, owner: state.owner,
     level, imageDigest, evidenceHash: input.evidenceHash, signature: '0x',
   }
+  if (level === TEE_LEVEL.NODE && input.verdict.upstreamAbsent === true) {
+    // Only the contract knows what this payout reported last: it refuses exactly that report as a repetition.
+    const standing = await tee.simulateSubmit(self, [{ ...audit, level: TEE_LEVEL.FULL_STACK }]).then(() => null, (error: unknown) => {
+      const name = tee.errorName(error)
+      if (!name) throw error
+      return name
+    })
+    if (standing === 'AlreadyReported') {
+      return { level, ...outcome('skipped', `this payout reported agent ${agentId} FULL_STACK and it sent no upstream evidence this time, so nothing is reported yet: ${input.verdict.reason}`) }
+    }
+  }
   try {
     await tee.simulateSubmit(self, [audit])
   } catch (error) {
+    if (tee.errorName(error) === 'AlreadyReported') {
+      return { level, ...outcome('already', `this payout already reported agent ${agentId} with the same result in round ${state.round}`) }
+    }
     return { level, ...outcome('refused', `submitTeeAttestations would revert: ${revertReason(error, (e) => tee.errorName(e))}`) }
   }
   // The guards again, right before sending: a stale epoch, round or owner reverts on chain anyway, but costs gas.

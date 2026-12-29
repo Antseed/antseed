@@ -628,7 +628,7 @@ describe('TeeAttestationAuditsClient', () => {
 
   it('names the guards a stale or repeated report reverts with', () => {
     const tee = new TeeAttestationAuditsClient({ ...RPC, contractAddress: TEE });
-    for (const name of ['StaleEpoch', 'StaleRound', 'StaleOwner', 'AlreadyReported', 'NotAuditor', 'SelfAudit', 'UnknownAgent']) {
+    for (const name of ['StaleEpoch', 'StaleRound', 'StaleOwner', 'AlreadyReported', 'InvalidSignature', 'NotAuditor', 'SelfAudit', 'UnknownAgent']) {
       const data = tee.iface.encodeErrorResult(name, []);
       expect(tee.errorName(makeError('execution reverted', 'CALL_EXCEPTION', { data } as never))).toBe(name);
     }
