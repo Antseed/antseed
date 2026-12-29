@@ -10,7 +10,7 @@ import { parseUsdToUsdc } from './money.js'
 import { CHAT_COMPLETIONS_PATH, firstHeader, internalKeyHeaders, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError } from './request-http.js'
 import { END_USER_HEADER } from './request-shaping.js'
 import type { GatewayServerOptions } from './server.js'
-import type { GatewayStore } from './store.js'
+import type { GatewayStore, SoldRequestRecord } from './store.js'
 import { sendPaymentRequired } from './x402-http.js'
 import { DEFAULT_MAX_TIMEOUT_SECONDS, PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER, X402Facilitator, decodeHeaderJson, encodeHeaderJson, type PaymentPayload, type PaymentRequirements, type SettlementResponse } from './x402.js'
 
@@ -210,26 +210,28 @@ export class X402Requests {
   /** Gets the answer, then the money, and sends the answer. Returns why the payment buys nothing, or null once the client is answered. */
   private async _deliver(sale: Sale, res: http.ServerResponse, gateway: Gateway): Promise<string | null> {
     const { payment, paymentId, requestHash } = sale
-    let sold = this._store.getSoldRequest(paymentId)
     // The payment was sent to be settled then, and its client did not get the answer, or lost it.
-    const sentBefore = sold !== null
-    if (sold) {
-      if (sold.requestHash !== requestHash) return DUPLICATE
-      sale.payer = sold.payer
-    } else {
-      const requirements = await this._requirements(sale)
-      const { isValid, invalidReason, payer } = await this._facilitator.verifyOrThrow(payment, requirements)
-      if (!isValid) return invalidReason || 'invalid_payload'
-      // Without it, one payer could leave any number of answers unpaid.
-      if (!payer) throw new Error('Facilitator /verify names no payer')
-      sale.payer = payer
-      const answerId = this._store.findUnpaidAnswer(payer, requestHash) ?? await this._makeAnswer(sale, res, gateway)
-      if (answerId === null) return null
-      // Its answer waits for it.
-      if (res.destroyed) throw new Error(CLIENT_LEFT)
-      sold = this._store.startAnswerPayment(answerId, paymentId, requirements)
+    const soldBefore = this._store.getSoldRequest(paymentId)
+    if (soldBefore) {
+      if (soldBefore.requestHash !== requestHash) return DUPLICATE
+      sale.payer = soldBefore.payer
+      return this._settleAndRespond(sale, soldBefore, true, res, gateway)
     }
-    const { requirements, transaction, answer } = sold
+    const requirements = await this._requirements(sale)
+    const { isValid, invalidReason, payer } = await this._facilitator.verifyOrThrow(payment, requirements)
+    if (!isValid) return invalidReason || 'invalid_payload'
+    // Without it, one payer could leave any number of answers unpaid.
+    if (!payer) throw new Error('Facilitator /verify names no payer')
+    sale.payer = payer
+    const answerId = this._store.findUnpaidAnswer(payer, requestHash) ?? await this._makeAnswer(sale, res, gateway)
+    if (answerId === null) return null
+    // Its answer waits for it.
+    if (res.destroyed) throw new Error(CLIENT_LEFT)
+    return this._settleAndRespond(sale, this._store.startAnswerPayment(answerId, paymentId, requirements), false, res, gateway)
+  }
+
+  /** Settles the payment of a sale, if it has not settled yet, and sends the answer that is kept for it. Returns what `_deliver` does. */
+  private async _settleAndRespond(sale: Sale, { requirements, transaction, answer }: SoldRequestRecord, sentBefore: boolean, res: http.ServerResponse, gateway: Gateway): Promise<string | null> {
     const settlement: SettlementResponse = {
       ...(transaction ? { success: true, transaction } : await this._settle(sale, requirements, sentBefore)),
       network: requirements.network,
