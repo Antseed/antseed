@@ -6,6 +6,39 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-28 — CLI 0.1.293, Node 0.2.215
+
+### Packages
+
+- `@antseed/cli@0.1.293`
+- `@antseed/node@0.2.215`
+- `@antseed/ants@0.1.101`
+- `@antseed/antseed-verifier@0.1.17`
+- `@antseed/api-adapter@0.1.82`
+- `@antseed/buyer-core@0.1.76`
+- `@antseed/payments@0.1.142`
+- `@antseed/provider-alibaba-video@0.1.32`
+- `@antseed/provider-fal-image@0.1.28`
+- `@antseed/provider-fal-video@0.1.44`
+- `@antseed/provider-runware-image@0.1.14`
+- `@antseed/provider-runware-video@0.1.13`
+- `@antseed/provider-venice-video@0.1.45`
+- `@antseed/web-sdk@0.1.70`
+
+### Added
+
+- Buyer and TEE verifier (`@antseed/cli`, `@antseed/node`, `@antseed/antseed-verifier`): the buyer proxy now honors `x-antseed-require-tee` on direct loopback requests without an `Origin` header (always stripping the header before forwarding, narrowing any routing policy to require passing seller-node TEE attestation, and failing closed when the header cannot be honored or verification fails). A passing seller-node attestation can now carry a fixed list of fields of the seller's attested config (`sellerConfig`: platform; per provider its plugin, the origin of its configured address (absent when the seller uses the plugin's default) and of its fallback upstreams, and per service the upstream model names, extra protocols and whether it is enabled; and `OPENAI_BODY_INJECT_JSON` when within bounds, with `bodyInjectOmitted: true` when it exceeds 8,192 characters). The buyer proxy returns it only for one seller: from `GET /_antseed/verification?peerId=<peerId>` and from `POST /_antseed/verification/check` for the checked seller, never from a plain `GET /_antseed/verification`. Verification evidence now comes from the last check to start among those that reached a verdict, under any buyer identity, so a newer rejection hides an older config, also while a retry of it cannot finish. When the pass shown for a seller is dropped, because a reconnect forces a new check or a refresh of it cannot finish, no older result takes its place: the seller shows no result until a newer check finishes.
+
+### Changed
+
+- Docs: Install and Quickstart open with the fastest setup, the line to paste into a coding agent, `Set up Antseed for me: https://antseed.com/skill.md`, before the manual steps.
+- Setup skill (`join-buyer`, `antseed.com/skill.md`): the first free request, the first picture and the check of each tool send fixed prompts straight to the gateway, so setup no longer sends details of the user's project to a seller. They use a temporary key with a $0 spend limit, which the gateway sends to free sellers only, so they cost nothing on a wallet with funds. Running setup again keeps the saved API keys and their limits instead of replacing them. Codex gets its own `codex-antseed` command, so plain `codex` and its config stay as they were. API keys stay out of the agent's chat: the agent says where the key is saved, and masks the server installer's `admin` key. Setup asks before it switches Hermes or OpenClaw to Antseed, and sets Cursor up only on a gateway with a public HTTPS address, because Cursor cannot reach `localhost`.
+- Website: the blog post "LLM APIs Without an Account" now describes Antseed as it works today: free models answer with no funds, setup starts from the paste line for a coding agent or the manual steps in the Quickstart, the gateway runs at `localhost:8379` (with the base URL for OpenAI and for Anthropic clients), and card funding is through the Gateway Console or Antseed Desktop. Its closing link goes to the setup skill and the Quickstart instead of /get-started.
+
+### Fixed
+
+- api-adapter and buyer-core: a usage report whose cached input count is larger than its prompt count (OpenAI `prompt_tokens` with `cached_tokens`, `input_tokens_details.cached_tokens` or `prompt_cache_hit_tokens`) now counts at most the prompt as cached, so fresh plus cached input always equals the input. The buyer also never prices more cached or fresh input than the input it counts, whatever usage an answer reports.
+
 ## 2026-12-28 — CLI 0.1.292, Node 0.2.214
 
 ### Packages
@@ -65,12 +98,14 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - `@antseed/antseed-verifier`: a TEE seller logs what it could and could not attest once, and again when that changes, instead of several lines on every buyer's attestation request.
+- `@antseed/desktop`: Copy response, and the copy buttons on code and quotes, no longer copy a wallet address that is still hidden on screen. It is copied as `[address hidden]` until you click to reveal it, and Copy response no longer asks before copying.
 - `@antseed/antseed-verifier`: a buyer accepts attestation responses up to 2 MiB instead of 512 KiB, so the genuine evidence of a seller in Google Confidential Space is no longer rejected as too large.
 - CLI buyer: when discovery finds no sellers and the last validly signed seller announcement it checked was rejected only for its timestamp, the `No sellers available` error adds a hint that a clock that is off, on this machine or on the sellers', can cause this. Acceptance is unchanged: freshness is still judged against the local clock only.
 - Node and CLI: a TCP dial to a seller that is closed or fails while its socket is still connecting now destroys that socket. Before, a socket that connected later still sent the signed intro, and the seller took it as a reconnect and closed the buyer's working replacement connection.
 - Buyer core (through `@antseed/node`, the CLI and the web SDK): a paid live stream is now metered from its opening frame and its chunks together. Usage in the opening frame, such as the input and cache tokens of an Anthropic `message_start`, was left out, so the buyer recorded a lower cost than the seller billed for the same answer. The body returned to the caller is unchanged.
 - Web SDK: `onChunk` now also gets the bytes a stream carries in its opening frame, before its chunks. They were dropped.
 - Buyer proxy (CLI, desktop, gateway): a seller's translated, non-streamed reply that says it failed (a Responses `failed` or `cancelled` status, or a 200 whose body is an error) now counts as a failure when sellers are ranked, also when it holds partial output or comes from a pinned seller. It counted as a success, which cleared the seller's earlier failures and its cooldown. Which replies are asked of another seller is unchanged.
+- Node and CLI seller health: a service that failed account checks marked failing recovers once the account check passes again, even when the model check can only say `unknown` for it (for example a private Runware model missing from the public model list). Below the failure threshold, a passing account check drops the failures of earlier account checks, so separate short outages no longer add up to a failing status. Model checks and buyer requests that failed keep counting. A buyer request answered with out of credit still needs a successful request to clear, whatever balance the account reports.
 
 ## 2026-12-26 — CLI 0.1.290, Node 0.2.212, Desktop 0.2.120
 

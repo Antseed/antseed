@@ -90,10 +90,10 @@ export function verifyConnectionAuthEnvelope(
     return { ok: false, reason: 'timestamp outside allowed skew' };
   }
 
-  if (!NONCE_HEX_REGEX.test(auth.nonce)) {
+  if (typeof auth.nonce !== 'string' || !NONCE_HEX_REGEX.test(auth.nonce)) {
     return { ok: false, reason: 'invalid nonce format' };
   }
-  if (!SIG_HEX_REGEX.test(auth.sig) || auth.sig.length !== SIG_HEX_LEN) {
+  if (typeof auth.sig !== 'string' || !SIG_HEX_REGEX.test(auth.sig) || auth.sig.length !== SIG_HEX_LEN) {
     return { ok: false, reason: 'invalid signature format' };
   }
 
@@ -180,10 +180,10 @@ export function verifySdpAuthEnvelope(
   if (Math.abs(nowMs - auth.ts) > maxSkewMs) {
     return { ok: false, reason: 'timestamp outside allowed skew' };
   }
-  if (!NONCE_HEX_REGEX.test(auth.nonce)) {
+  if (typeof auth.nonce !== 'string' || !NONCE_HEX_REGEX.test(auth.nonce)) {
     return { ok: false, reason: 'invalid nonce format' };
   }
-  if (!SIG_HEX_REGEX.test(auth.sig) || auth.sig.length !== SIG_HEX_LEN) {
+  if (typeof auth.sig !== 'string' || !SIG_HEX_REGEX.test(auth.sig) || auth.sig.length !== SIG_HEX_LEN) {
     return { ok: false, reason: 'invalid signature format' };
   }
   if (options.replayGuard?.has(peerId, auth.nonce, nowMs)) {
