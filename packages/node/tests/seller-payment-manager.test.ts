@@ -3725,10 +3725,15 @@ describe('SellerPaymentManager', () => {
         expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.SETTLED);
       });
 
-      it('lets a request being served bill and the buyer sign for it before closing a channel the periodic check finds asked to close', async () => {
+      it.each([
+        ['signed auth', {}, 500_000n, 1_200_000n],
+        ['ReserveAuth only, its first answer still streaming', {
+          authMax: '0', tokensDelivered: '0', latestSpendingAuthSig: null,
+        }, 0n, 700_000n],
+      ] as const)('lets a request being served bill and the buyer sign for it before closing a channel the periodic check finds asked to close (%s)', async (_label, stored, spentBefore, finalAmount) => {
         probe.mockResolvedValue(noFacade);
         const channelId = makeChannelId(49);
-        const { mgr, close } = await startSeller(channelId);
+        const { mgr, close } = await startSeller(channelId, {}, stored);
         // A billable stream is running when the periodic check is the first to see the close request.
         mgr.beginBillableRequest(buyerIdentity.peerId);
         vi.mocked(mgr.channelsClient.getSession).mockResolvedValue(
@@ -3742,21 +3747,50 @@ describe('SellerPaymentManager', () => {
         expect(mgr.isChannelBlocked(channelId)).toBe(true);
 
         // The stream ends: its spend is recorded and the buyer signs for it.
-        mgr.recordSpend(channelId, 700_000n);
+        mgr.recordSpend(channelId, finalAmount - spentBefore);
         const meta: SpendingAuthMetadata = { cumulativeInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 0n };
         const metadataHash = computeMetadataHash(meta);
         const finalSig = await signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, CUSTOM_ADDR), {
-          channelId, cumulativeAmount: 1_200_000n, metadataHash,
+          channelId, cumulativeAmount: finalAmount, metadataHash,
         });
         await expect(mgr.handleSpendingAuth(buyerIdentity.peerId, {
-          channelId, cumulativeAmount: '1200000', metadataHash, metadata: encodeMetadata(meta), spendingAuthSig: finalSig,
+          channelId, cumulativeAmount: finalAmount.toString(), metadataHash, metadata: encodeMetadata(meta), spendingAuthSig: finalSig,
         }, mux)).resolves.toBe('accepted');
         mgr.endBillableRequest(buyerIdentity.peerId);
 
         await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
         const [, closedChannel, amount, metadata, closeSig] = close.mock.calls[0]!;
-        expect([closedChannel, amount, metadata, closeSig]).toEqual([channelId, 1_200_000n, encodeMetadata(meta), finalSig]);
-        expect(store.getChannel(channelId)!.tokensDelivered).toBe('1200000');
+        expect([closedChannel, amount, metadata, closeSig]).toEqual([channelId, finalAmount, encodeMetadata(meta), finalSig]);
+        expect(store.getChannel(channelId)!.tokensDelivered).toBe(finalAmount.toString());
+      });
+
+      it('submits a deferred top-up on the next periodic pass after a same-amount auth resend restored its metadata', async () => {
+        const channelId = makeChannelId(50);
+        const deadline = Math.floor(Date.now() / 1000) + 3600;
+        const topUp = vi.fn<Parameters<ChannelsClient['topUp']>, Promise<string>>(async () => '0xtopup');
+        const { mgr, sig, zeroV4 } = await startSeller(channelId, { deposit: 2_000_000n }, {
+          reserveMaxAmount: '4000000', latestReserveAuthSig: '0xreserve', latestReserveDeadline: deadline,
+        }, (started) => {
+          vi.spyOn(started.channelsClient, 'topUp').mockImplementation(topUp);
+          vi.spyOn(started.channelsClient, 'getTopUpSettledThresholdBps').mockResolvedValue(4_000n);
+        });
+        await mgr.waitForTopUp(channelId, 1_000);
+        expect(topUp).not.toHaveBeenCalled();
+
+        // The RPC answers, and the buyer sends its stored auth again, with its bytes: the metadata is back.
+        probe.mockResolvedValue(noFacade);
+        await expect(mgr.handleSpendingAuth(buyerIdentity.peerId, {
+          channelId, cumulativeAmount: '1000000', metadataHash: keccak256(zeroV4), metadata: zeroV4, spendingAuthSig: sig,
+        }, mux)).resolves.toBe('accepted');
+        expect(store.getChannel(channelId)!.latestMetadata).toBe(zeroV4);
+        expect(topUp).not.toHaveBeenCalled();
+
+        await mgr.checkTimeouts();
+        await mgr.waitForTopUp(channelId, 1_000);
+
+        expect(topUp).toHaveBeenCalledTimes(1);
+        const [, toppedChannel, settleAmount, metadata, settleSig, newMax] = topUp.mock.calls[0]!;
+        expect([toppedChannel, settleAmount, metadata, settleSig, newMax]).toEqual([channelId, 1_000_000n, zeroV4, sig, 4_000_000n]);
       });
     });
 

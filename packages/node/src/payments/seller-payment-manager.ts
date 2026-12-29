@@ -484,6 +484,12 @@ export class SellerPaymentManager {
   private readonly _pendingTopUp = new Map<string, PendingTopUp>();
   /** Channels whose stored top-up is still to be checked since startup (a one-off channel's, or one whose RPC read failed): the periodic check restores it. */
   private readonly _topUpRestoreDeferred = new Set<string>();
+  /**
+   * Channels whose pending top-up stopped before submission because its latest
+   * auth's signed metadata waited for the channels contract probe: the
+   * periodic check runs it again, whichever path restores the metadata.
+   */
+  private readonly _topUpsAwaitingMetadata = new Set<string>();
   /** Channels a restart left with spend above the deposit -> until when the buyer is asked to send again what was lost (null: not asked yet). */
   private readonly _restartAsks = new Map<string, number | null>();
   /** Channels with a background topUp() running, and those asked for another meanwhile. */
@@ -2697,10 +2703,13 @@ export class SellerPaymentManager {
           // it during the read, and settle with the latest authorization.
           const repair = this._restoreSignedMetadataIfMissing(channelId);
           if (repair && !(await repair)) {
-            // Submitted once the domain the auth was signed in is known: a newer request retries it.
+            // Submitted once the domain the auth was signed in is known: the periodic check retries it.
             debugLog(`[SellerPayment] Deferring topUp: channel=${channelId.slice(0, 18)}... its auth's signed metadata waits for the channels contract probe`);
+            this._topUpsAwaitingMetadata.add(channelId);
             break;
           }
+          // Submitted or dropped from here on: no longer waiting for the metadata.
+          this._topUpsAwaitingMetadata.delete(channelId);
           const latest = this._pendingTopUp.get(channelId);
           if (!latest) break;
           // Its ReserveAuth may have expired while it waited (a probe outage):
@@ -3325,6 +3334,7 @@ export class SellerPaymentManager {
     if (!keepPendingOneOffClose) this._pendingOneOffCloses.delete(channelId);
     this._reserveMax.delete(channelId);
     this._pendingTopUp.delete(channelId);
+    this._topUpsAwaitingMetadata.delete(channelId);
     this._restartAsks.delete(channelId);
     this._blockedChannels.delete(channelId);
     this._lastSettledCumulative.delete(channelId);
@@ -3462,11 +3472,12 @@ export class SellerPaymentManager {
         if (channel?.sessionId !== listed.sessionId) continue;
         const accepted = this._acceptedCumulative.get(channel.sessionId)
           || (this._restorePersistedSpendingAuth(channel) ?? 0n);
-        if (this._mustStopServingForPendingClose(onChainState.channel)) this._endRestartAsk(channel.sessionId);
+        const closeRequested = this._mustStopServingForPendingClose(onChainState.channel);
+        if (closeRequested) this._endRestartAsk(channel.sessionId);
         // The buyer asked on-chain to close, as startup checks; read from the
         // state this pass already has, it costs no extra call.
-        if (onChainState.status === 'active' && this._mustStopServingForPendingClose(onChainState.channel)) {
-          await this._closeRequestedChannel(channel, accepted, onChainState.channel.settled);
+        if (closeRequested && onChainState.status === 'active') {
+          this._closeRequestedChannel(channel, onChainState.channel.settled);
           continue;
         }
         if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
@@ -3474,9 +3485,9 @@ export class SellerPaymentManager {
         }
         // A top-up deferred while its auth's signed metadata waited for the
         // channels contract probe: no buyer message may come to retry it.
-        if (this._pendingTopUp.has(channel.sessionId) && !this._topUpsRunning.has(channel.sessionId)
-          && this._authMissingMetadata(channel.sessionId)) {
-          this._scheduleTopUp(channel.peerId, channel.sessionId);
+        if (this._topUpsAwaitingMetadata.has(channel.sessionId) && !this._topUpsRunning.has(channel.sessionId)) {
+          if (this._pendingTopUp.has(channel.sessionId)) this._scheduleTopUp(channel.peerId, channel.sessionId);
+          else this._topUpsAwaitingMetadata.delete(channel.sessionId);
         }
 
         const buyerDisconnected = !this._activeBuyers.has(channel.peerId);
@@ -3734,44 +3745,76 @@ export class SellerPaymentManager {
   }
 
   /**
-   * Close a zombie channel (buyer gone, no signed auth or only one below the
-   * settled amount) using the current on-chain settled cumulative as
-   * finalAmount. This intentionally settles no additional spend, but still
-   * marks the channel closed and releases the remaining reserved deposit back
-   * to the buyer.
-   */
-  /**
    * A channel the periodic check finds its buyer asked on-chain to close: the
    * event may never have reached this process (it was offline, or the poller
    * started later), or the close it started was deferred or failed. The buyer
    * can withdraw once the grace period ends, so no idle timer waits, and every
    * pass tries again until the channel ends.
    *
-   * It admits no new request. With nothing signed it is cleaned up locally, as
-   * on the event. Otherwise the requests being served record their spend and
-   * the buyer's auths for them arrive (closeSessionWhenIdle) before it closes
-   * at the latest auth, or, when the chain has settled past that auth, at the
-   * settled amount, which needs no signature.
+   * It admits no new request first. Then, in the background and as the one
+   * close of the channel (closeSessionWhenIdle joins it), the requests being
+   * served record their spend and the buyer's auths for them arrive. Only then
+   * does it decide: nothing signed, it is cleaned up locally as on the event;
+   * an auth the chain has settled past, it closes at the settled amount, which
+   * needs no signature; otherwise it closes at the latest auth.
    */
-  private async _closeRequestedChannel(channel: StoredChannel, accepted: bigint, onChainSettled: bigint): Promise<void> {
+  private _closeRequestedChannel(channel: StoredChannel, onChainSettled: bigint): void {
     const { sessionId: channelId, peerId } = channel;
-    if (accepted === 0n) {
-      await this.handleCloseRequested(channelId);
-      return;
-    }
     this._blockedChannels.add(channelId);
     if (this._idleCloses.has(channelId) || this._closingChannels.has(channelId)) return;
-    if (this._getSettleParams(channelId).amount < onChainSettled) {
-      // A later pass decides once the requests being served have billed: their auths may reach past it.
-      if (this.hasInFlightRequests(peerId)) return;
-      await this._closeWithoutAuth(channelId, peerId, onChainSettled);
-      return;
-    }
-    void this.closeSessionWhenIdle(peerId).catch((err) => {
-      debugWarn(`[SellerPayment] Failed to close ${channelId.slice(0, 18)}... after its close request: ${this._formatError(err)}`);
-    });
+    // Assigned before the close first awaits, so its `finally` sees it.
+    let close: Promise<void> | undefined;
+    close = (async () => {
+      try {
+        await this._drainForClose(peerId, channelId, onChainSettled);
+        if (this._channelStore.getActiveChannelByPeer(peerId, CHANNEL_ROLE.SELLER)?.sessionId !== channelId) return;
+        if ((this._acceptedCumulative.get(channelId) ?? 0n) === 0n) {
+          await this.handleCloseRequested(channelId);
+        } else if (this._getSettleParams(channelId).amount < onChainSettled) {
+          await this._closeWithoutAuth(channelId, peerId, onChainSettled);
+        } else {
+          await this.settleSession(peerId);
+        }
+      } catch (err) {
+        debugWarn(`[SellerPayment] Failed to close ${channelId.slice(0, 18)}... after its close request: ${this._formatError(err)}`);
+      } finally {
+        // Ends with the close, so the next pass can start another.
+        if (this._idleCloses.get(channelId) === close) this._idleCloses.delete(channelId);
+      }
+    })();
+    this._idleCloses.set(channelId, close);
   }
 
+  /**
+   * Wait for the requests the buyer's channel is serving to record their spend,
+   * and for the buyer's auths for them: a close must claim that work, not only
+   * what was accepted before. Spend the chain has already settled
+   * (`onChainSettled`) needs no auth, so nothing is awaited for it.
+   */
+  private async _drainForClose(buyerPeerId: string, channelId: string, onChainSettled = 0n): Promise<void> {
+    const drainDeadline = Date.now() + IDLE_CLOSE_DRAIN_MS;
+    while (this.hasInFlightRequests(buyerPeerId) && Date.now() < drainDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, IDLE_CLOSE_POLL_MS));
+    }
+    // The buyer's auths for the work just finished are still on the wire or
+    // queued behind the lock: close at them, not at what was accepted before.
+    await this.waitForPendingAuths(buyerPeerId);
+    const spent = this._spent.get(channelId) ?? 0n;
+    const ceiling = this._reserveMax.get(channelId) ?? 0n;
+    const claimable = ceiling > 0n && spent > ceiling ? ceiling : spent;
+    if ((this._acceptedCumulative.get(channelId) ?? 0n) < claimable && claimable > onChainSettled) {
+      await this.awaitAcceptedAtLeast(channelId, claimable, CLOSE_CATCH_UP_WAIT_MS);
+      await this.waitForPendingAuths(buyerPeerId);
+    }
+  }
+
+  /**
+   * Close a zombie channel (buyer gone, no signed auth or only one below the
+   * settled amount) using the current on-chain settled cumulative as
+   * finalAmount. This intentionally settles no additional spend, but still
+   * marks the channel closed and releases the remaining reserved deposit back
+   * to the buyer.
+   */
   private async _closeWithoutAuth(channelId: string, peerId: string, onChainSettled: bigint): Promise<void> {
     const retries = this._closeRetryCount.get(channelId) ?? 0;
     if (retries >= SellerPaymentManager.MAX_CLOSE_RETRIES) {
@@ -3840,20 +3883,7 @@ export class SellerPaymentManager {
     }
     if (this._restartAsks.has(channelId)) this._restartCloses.add(channelId);
     const close = (async () => {
-      const drainDeadline = Date.now() + IDLE_CLOSE_DRAIN_MS;
-      while (this.hasInFlightRequests(buyerPeerId) && Date.now() < drainDeadline) {
-        await new Promise((resolve) => setTimeout(resolve, IDLE_CLOSE_POLL_MS));
-      }
-      // The buyer's auths for the work just finished are still on the wire or
-      // queued behind the lock: close at them, not at what was accepted before.
-      await this.waitForPendingAuths(buyerPeerId);
-      const spent = this._spent.get(channelId) ?? 0n;
-      const ceiling = this._reserveMax.get(channelId) ?? 0n;
-      const claimable = ceiling > 0n && spent > ceiling ? ceiling : spent;
-      if ((this._acceptedCumulative.get(channelId) ?? 0n) < claimable) {
-        await this.awaitAcceptedAtLeast(channelId, claimable, CLOSE_CATCH_UP_WAIT_MS);
-        await this.waitForPendingAuths(buyerPeerId);
-      }
+      await this._drainForClose(buyerPeerId, channelId);
       if (this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId !== channelId) return;
       // The top-up a restart left behind runs or has landed meanwhile: the channel goes on.
       // A top-up that fails for good blocks the channel first, and does close it.
