@@ -662,18 +662,21 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   const other = { other: FLAT };
   const dearTier: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
   // The seller's upstreams in its order, as [name, prices]; the buyer names "a" and sees "b" at the flat price.
-  const placements: Array<[string, number, Array<[string, Record<string, ServiceTokenPricing>]>]> = [
-    ['the seller would fall back to a dearer one', 22, [['a', other], ['c', { [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
-    ['its own offer is missing from a list saved before the upgrade', 20, [['a', { ...other, [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]]],
+  const placements: Array<[string, number, Array<[string, Record<string, ServiceTokenPricing>]>, boolean]> = [
+    ['is not sent when the seller would fall back to a dearer tier', 22, [['a', other], ['c', { [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]], false],
+    ['is held to the flat price when a list from before the upgrade lacks its own tiers', 20, [['a', { ...other, [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]], true],
   ];
-  for (const [name, version, upstreams] of placements) {
-    it(`sends no request that names a provider without the model: ${name}`, async () => {
+  for (const [name, version, upstreams, sent] of placements) {
+    it(`a request that names a provider without the model ${name}`, async () => {
       const events = anthropicStream({ input_tokens: 2_000 }, 100);
       const providers = upstreams.map(([id, services]): Provider => ({ ...provider(FLAT, events), name: id, services: Object.keys(services), pricing: { defaults: FLAT, services } }));
       const { metadata, ...saved } = await readByBuyers(providers, version);
       const send = (peer: object, named: string) => headersSent(peer as PeerInfo, { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'x-antseed-provider': named }, body: REQUEST_BODY });
       // As discovery shows the seller, and as a proxy restores it after a restart.
-      for (const peer of [{ ...saved, metadata }, saved]) await expect(send(peer, 'a')).rejects.toThrow(`Provider "a" of ${SELLER.peerId.slice(0, 12)}... does not offer "${SERVICE}"`);
+      for (const peer of [{ ...saved, metadata }, saved]) {
+        if (!sent) await expect(send(peer, 'a')).rejects.toThrow(`Provider "a" of ${SELLER.peerId.slice(0, 12)}... does not offer "${SERVICE}"`);
+        else expect(requestSentPricing(peer as PeerInfo, { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: await send(peer, 'a'), body: REQUEST_BODY })).toEqual(FLAT);
+      }
       const served = await serve(providers, [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], undefined, await send(saved, 'b'));
       expect(served.spent).toBe(2_100n);
     });

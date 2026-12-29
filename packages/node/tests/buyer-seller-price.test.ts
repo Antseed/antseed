@@ -235,7 +235,7 @@ describe('the price of a request with no billing route', () => {
     expect(stack.chain.size).toBe(1);
   }
 
-  for (const [name, view, delayMs] of views.filter(([, { providers }]) => !providers)) {
+  for (const [name, view, delayMs] of views) {
     it(`counts an answer at the price of the provider that serves it: ${name}`, async () => {
       const stack = stackFor(view, 20_000, delayMs, undefined, { defaults: FIVE });
       await sendSix(stack, 'other');
@@ -243,10 +243,18 @@ describe('the price of a request with no billing route', () => {
     }, 60_000);
   }
 
-  for (const [name, view, delayMs] of views.filter(([, { providers }]) => providers)) {
+  // The same request, when one of the providers that have the model has a price the bill can't be held to this way.
+  const tiers = { contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
+  const extended: Array<[string, Record<string, object>]> = [
+    ['a cache-write price', { venice: { ...FIVE, cacheWriteUsdPerMillion: 6 } }],
+    ['context tiers', { venice: { ...FIVE, ...tiers } }],
+    ['context tiers at one of two', { venice: FIVE, third: { ...FIVE, ...tiers } }],
+  ];
+  for (const [name, services] of extended) {
     it(`refuses the request before it is sent, and pays nothing: ${name}`, async () => {
       const whileAnswering = vi.fn();
-      const stack = stackFor(view, 20_000, delayMs, whileAnswering, { defaults: FIVE });
+      const providerPricing = Object.fromEntries(Object.entries({ other: undefined, ...services }).map(([id, price]) => [id, { defaults: ANNOUNCED, ...(price ? { services: { 'chat-model': price } } : {}) }]));
+      const stack = stackFor({ providers: Object.keys(providerPricing), providerPricing } as Partial<PeerInfo>, 20_000, 0, whileAnswering, { defaults: FIVE });
       await expect(sendSix(stack, 'other')).rejects.toThrow('does not offer "chat-model", but another provider of this seller does');
       await stack.settle();
       expect(whileAnswering).not.toHaveBeenCalled();
