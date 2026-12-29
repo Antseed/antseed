@@ -142,7 +142,8 @@ export interface BuyerRequestHandlerConfig {
   maxVideoDownloadBytes?: number;
 }
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
+/** How long a buyer waits for a seller's first response when its config sets no request timeout. */
+export const DEFAULT_BUYER_REQUEST_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_MAX_STREAM_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
@@ -449,7 +450,7 @@ export class BuyerRequestHandler {
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       const session = sealed;
-      const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+      const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_BUYER_REQUEST_TIMEOUT_MS;
       const configuredMaxBuffer = this._config.maxStreamBufferBytes;
       const maxStreamBufferBytes =
         configuredMaxBuffer !== undefined && Number.isFinite(configuredMaxBuffer)
