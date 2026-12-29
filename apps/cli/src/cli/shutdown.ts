@@ -50,7 +50,11 @@ export function setupShutdownHandler(callback: ShutdownCallback, options: { onIn
 
     process.on('SIGINT', () => {
       if (isShuttingDown && onInterruptAgain && performance.now() - shutdownStartedAt >= REPEATED_INTERRUPT_MS) {
-        onInterruptAgain();
+        try {
+          onInterruptAgain();
+        } catch (err) {
+          console.error('Shutdown error:', err);
+        }
         process.exit(130);
       }
       void handler();

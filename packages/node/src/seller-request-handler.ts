@@ -374,8 +374,9 @@ export class SellerRequestHandler {
         new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
       ]);
       this._aborted = !completed;
-      // From here on no create can be accepted, so what is locked for one goes back, whatever its provider still does.
-      if (!completed) this._deps.sellerPaymentManager?.closeUnacceptedOneOffs();
+      // From here on no create can be accepted, so what is locked for one goes back: one that never
+      // arrived, and one cut off, whatever its provider still does.
+      this._deps.sellerPaymentManager?.closeUnacceptedOneOffs();
       return completed;
     } finally {
       clearTimeout(timer);
@@ -1241,6 +1242,8 @@ export class SellerRequestHandler {
       // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
       let providerAnswered = false;
       let answerEndSent: boolean | undefined;
+      /** Video retrieve: whether the answer's end left this machine. */
+      let endFlushed: Promise<boolean> | undefined;
       const reportDelivery = (endSent: boolean): void => {
         if (!providerAnswered || answerEndSent !== undefined) return;
         answerEndSent = endSent;
@@ -1433,6 +1436,8 @@ export class SellerRequestHandler {
               done: true,
             }));
           }
+          // Asked right after the send: the buyer may hang up as soon as it has the end.
+          if (isVideoRetrieve && answerEndSent) endFlushed = mux.whenFlushed();
         } catch (err) {
           if (this._aborted) return;
           const message = err instanceof Error ? err.message : "Internal error";
@@ -1610,7 +1615,8 @@ export class SellerRequestHandler {
 
         if (isVideoRetrieve && responseForAuth) {
           // A stop may close the connection before the end has left: the charge then stays pending for a later download.
-          if (!this._draining || (answerEndSent && await mux.whenFlushed() && !this._aborted)) {
+          // One whose end has left is charged, also when the drain ran out or the buyer hung up meanwhile.
+          if (!this._draining || await endFlushed) {
             this._chargeDeliveredVideo(videoRoute, responseForAuth, buyerPeerId, paymentMux, request.requestId);
           }
           this._closeFailedVideoJob(videoRoute, responseForAuth, buyerPeerId);

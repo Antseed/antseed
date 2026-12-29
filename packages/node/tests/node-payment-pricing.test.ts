@@ -382,6 +382,7 @@ function makeSpmMock(overrides: Record<string, unknown> = {}): any {
     hasClosingChannel: () => false,
     waitForClosingChannel: async () => false,
     isTopUpRunning: () => false,
+    closeUnacceptedOneOffs: () => {},
     isTopUpPendingFor: () => false,
     waitForTopUp: async () => true,
     askAfterRestart: () => false,

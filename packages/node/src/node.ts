@@ -373,7 +373,7 @@ export interface NodeVerificationConfig {
 
 export interface NodeConfig {
   role: 'seller' | 'buyer';
-  /** Seller: how long `stop()` lets requests in flight and their final payments finish (default 60000; 0 skips the wait). */
+  /** Seller: how long `stop()` lets requests in flight finish (default 60000); buyers then have up to 5 more seconds to sign. 0 stops at once, waiting for neither. */
   shutdownDrainTimeoutMs?: number;
   displayName?: string;
   /** Seller address ("host:port") announced in metadata; its port is announced alongside the listening port in the DHT. */
@@ -617,11 +617,11 @@ const MIN_SWEEP_DISPATCH_VALIDITY_SECS = 30;
 /** How often a running buyer re-checks its stored channels against the chain. */
 const BUYER_CHANNEL_RECONCILE_INTERVAL_MS = 5 * 60_000;
 /**
- * How long a stop waits for a seller topUp() being mined. One still pending
- * after it is kept in the channel store and resubmitted on the next start.
+ * How long a stop waits for the buyers' last SpendingAuths, and for a seller
+ * topUp() being mined. One still pending after it is kept in the channel store and resubmitted on the next start.
  */
 const SELLER_STOP_TOP_UP_WAIT_MS = 5_000;
-/** On a stop, requests in flight and their final SpendingAuths get this long before connections close, unless `shutdownDrainTimeoutMs` says otherwise. */
+/** On a stop, requests in flight get this long before they are cut off, unless `shutdownDrainTimeoutMs` says otherwise. */
 export const DEFAULT_SELLER_SHUTDOWN_DRAIN_MS = 60_000;
 /**
  * How long a stop waits for the last free usage records. Transactions are sent
@@ -629,6 +629,8 @@ export const DEFAULT_SELLER_SHUTDOWN_DRAIN_MS = 60_000;
  * channel is open on-chain, or some 25 when it must be opened first.
  */
 const SELLER_STOP_FREE_USAGE_WAIT_MS = 30_000;
+/** The same for a stop at once (`shutdownDrainTimeoutMs: 0`), whose process may be killed 30 seconds after it was told to stop. */
+const SELLER_STOP_AT_ONCE_FREE_USAGE_WAIT_MS = 10_000;
 /**
  * How long a stop waits for channel-ended calls still running. One that
  * outlasts it keeps its stored notice and is made again on the next start.
@@ -1027,8 +1029,10 @@ export class AntseedNode extends EventEmitter {
   }
 
   /**
-   * Lets the requests being served, the buyers' last signatures and the bytes still to be sent finish,
-   * all within the drain timeout. Returns how long the stop may still wait for top-ups and unused closes.
+   * Lets the requests being served finish and their bytes leave within the drain timeout, then gives the
+   * buyers SELLER_STOP_TOP_UP_WAIT_MS to sign, also when the time ran out: one request that never ends must
+   * not cost the seller what the other buyers owe. Returns how long the stop may still wait for top-ups and
+   * unused closes. With a timeout of 0 nothing is waited for.
    */
   private async _drainSeller(handler: SellerRequestHandler): Promise<number> {
     const timeoutMs = this._config.shutdownDrainTimeoutMs ?? DEFAULT_SELLER_SHUTDOWN_DRAIN_MS;
@@ -1038,12 +1042,14 @@ export class AntseedNode extends EventEmitter {
     void this.pauseAdvertising('shutting-down').catch((err: unknown) => {
       debugWarn(`[Node] Could not refresh shutdown metadata: ${String(err)}`);
     });
-    if (!await draining) {
-      debugWarn(`[Node] Seller drain timed out after ${timeoutMs}ms; closing remaining requests`);
-      return SELLER_STOP_TOP_UP_WAIT_MS;
-    }
-    const drainedAt = Date.now();
-    const signaturesMs = Math.max(0, deadline - drainedAt);
+    const completed = await draining;
+    if (!completed) debugWarn(`[Node] Seller drain timed out after ${timeoutMs}ms; closing remaining requests`);
+    if (timeoutMs === 0) return 0;
+    const end = deadline + SELLER_STOP_TOP_UP_WAIT_MS;
+    // First, since a buyer signs only for an answer it has received in full.
+    await this._drainOutgoing(completed ? deadline : end);
+    const signaturesFrom = Date.now();
+    const signaturesMs = Math.max(0, end - signaturesFrom);
     const isBuyerConnected = (peerId: string): boolean => {
       const state = this.getPeerConnectionState(peerId as PeerId);
       return state === ConnectionState.Open || state === ConnectionState.Authenticated;
@@ -1053,9 +1059,12 @@ export class AntseedNode extends EventEmitter {
       this._sellerFreeUsageManager?.drainPendingUsage(signaturesMs, isBuyerConnected),
     ]);
     // The payments behind a running top-up were waited for just now: not the same time again after the drain.
-    const topUpWaitMs = Math.max(0, SELLER_STOP_TOP_UP_WAIT_MS - (Date.now() - drainedAt));
-    const outgoing = deadline > Date.now() ? [...this._connectionManager?.connections.values() ?? []] : [];
-    await Promise.all(outgoing.map(async (connection) => {
+    return Math.max(0, SELLER_STOP_TOP_UP_WAIT_MS - (Date.now() - signaturesFrom));
+  }
+
+  /** Waits until every connection has sent what it still holds, at most until `deadline`. */
+  private async _drainOutgoing(deadline: number): Promise<void> {
+    await Promise.all([...this._connectionManager?.connections.values() ?? []].map(async (connection) => {
       try {
         if (!await connection.drainOutgoing(Math.max(0, deadline - Date.now()))) {
           debugWarn('[Node] Shutdown deadline reached before outgoing transport buffers drained');
@@ -1064,7 +1073,31 @@ export class AntseedNode extends EventEmitter {
         debugWarn(`[Node] Could not drain outgoing transport: ${String(err)}`);
       }
     }));
-    return topUpWaitMs;
+  }
+
+  private _closePeerConnections(): void {
+    // Stop all keepalive managers
+    for (const keepalive of this._keepalives.values()) {
+      keepalive.stop();
+    }
+    this._keepalives.clear();
+
+    // Close all proxy muxes
+    this._muxes.clear();
+    this._paymentMuxes.clear();
+    this._peerCapabilities.clear();
+    for (const verificationMux of this._verificationMuxes.values()) {
+      verificationMux.close();
+    }
+    this._verificationMuxes.clear();
+    this._decoders.clear();
+
+    // Close all connections
+    if (this._connectionManager) {
+      this._connectionManager.closeAll();
+      this._connectionManager = null;
+    }
+    this._sellerPaymentManager?.markConnectionsClosed();
   }
 
   private async _stop(): Promise<void> {
@@ -1084,6 +1117,7 @@ export class AntseedNode extends EventEmitter {
       debugWarn(`[Node] Failed to stop buyer identity "${context.name}": ${err instanceof Error ? err.message : err}`);
     })));
 
+    const stopAtOnce = this._config.shutdownDrainTimeoutMs === 0;
     const topUpWaitMs = this._sellerHandler ? await this._drainSeller(this._sellerHandler) : SELLER_STOP_TOP_UP_WAIT_MS;
 
     // Give in-transit NeedAuth messages time to arrive on the DataChannel,
@@ -1106,8 +1140,10 @@ export class AntseedNode extends EventEmitter {
       this._rpcHealth.stop();
       this._rpcHealth = null;
     }
+    // A stop at once must not leave its buyers connected while it records what they signed.
+    if (stopAtOnce && this._sellerHandler) this._closePeerConnections();
     if (this._sellerFreeUsageManager) {
-      await this._sellerFreeUsageManager.stop(SELLER_STOP_FREE_USAGE_WAIT_MS);
+      await this._sellerFreeUsageManager.stop(stopAtOnce ? SELLER_STOP_AT_ONCE_FREE_USAGE_WAIT_MS : SELLER_STOP_FREE_USAGE_WAIT_MS);
     }
 
     if (this._sessionTracker) {
@@ -1131,28 +1167,7 @@ export class AntseedNode extends EventEmitter {
       this._announcer = null;
     }
 
-    // Stop all keepalive managers
-    for (const keepalive of this._keepalives.values()) {
-      keepalive.stop();
-    }
-    this._keepalives.clear();
-
-    // Close all proxy muxes
-    this._muxes.clear();
-    this._paymentMuxes.clear();
-    this._peerCapabilities.clear();
-    for (const verificationMux of this._verificationMuxes.values()) {
-      verificationMux.close();
-    }
-    this._verificationMuxes.clear();
-    this._decoders.clear();
-
-    // Close all connections
-    if (this._connectionManager) {
-      this._connectionManager.closeAll();
-      this._connectionManager = null;
-    }
-    this._sellerPaymentManager?.markConnectionsClosed();
+    this._closePeerConnections();
 
     // A top-up being mined lifts the ceiling over work already served, and the
     // close of an unused one-off channel frees its buyer's money: give both
@@ -1163,7 +1178,7 @@ export class AntseedNode extends EventEmitter {
         this._sellerPaymentManager.waitForUnusedOneOffCloses(topUpWaitMs),
       ]);
       // A channel-ended call still running would write to the channel store closed below.
-      await this._sellerPaymentManager.stopChannelEndedCalls(SELLER_STOP_CHANNEL_ENDED_WAIT_MS);
+      await this._sellerPaymentManager.stopChannelEndedCalls(stopAtOnce ? 0 : SELLER_STOP_CHANNEL_ENDED_WAIT_MS);
     }
 
     // Providers last among the seller's parts: no request can reach them now.

@@ -633,7 +633,7 @@ export class SellerPaymentManager {
       this._acceptedCumulative.set(channel.sessionId, BigInt(channel.authMax || '0'));
       this._spent.set(channel.sessionId, BigInt(channel.tokensDelivered || '0'));
       this._reserveMax.set(channel.sessionId, BigInt(channel.previousConsumption || '0'));
-      const storedSig = settleableStoredSig(channel);
+      const storedSig = channel.createPending ? null : settleableStoredSig(channel);
       if (storedSig) {
         this._latestAuth.set(channel.sessionId, {
           spendingAuthSig: storedSig,
@@ -1709,7 +1709,8 @@ export class SellerPaymentManager {
    * or was abandoned.
    */
   closeOneOffChannel(channelId: string, reason: string): Promise<boolean> {
-    const unused = this.getCumulativeSpend(channelId) === 0n && this.getAcceptedCumulative(channelId) === 0n;
+    const unused = this._channelStore.getChannel(channelId)?.createPending
+      || (this.getCumulativeSpend(channelId) === 0n && this.getAcceptedCumulative(channelId) === 0n);
     const closing = this._closeOneOffChannel(channelId, reason);
     if (unused) {
       this._unusedOneOffCloses.add(closing);
@@ -1720,8 +1721,8 @@ export class SellerPaymentManager {
   }
 
   /**
-   * The stop cut off what was still running: every one-off channel whose create is not accepted yet is
-   * closed at zero now, without waiting for its provider. A close that does not get through before the
+   * The stop accepts no create any more: every one-off channel still without an accepted one is closed at
+   * zero now, without waiting for its buyer or provider. A close that does not get through before the
    * seller exits is made at the next start (`createPending`).
    */
   closeUnacceptedOneOffs(): void {
@@ -1944,6 +1945,12 @@ export class SellerPaymentManager {
     // Whether the buyer's deposits still cover the rest of the price is
     // checked when the create is claimed (fundOneOffCreate), just before it runs.
     paymentMux.sendAuthAck({ channelId });
+    // Mined after shutdown had begun: its create is only refused, so the reserve goes back now.
+    if (this._draining) {
+      void this.closeOneOffChannel(channelId, 'seller shutting down').catch((err) => {
+        debugWarn(`[SellerPayment] Failed to close one-off channel ${channelId.slice(0, 18)}...: ${this._formatError(err)}`);
+      });
+    }
     debugLog(`[SellerPayment] One-off channel ${channelId.slice(0, 18)}... opened for request ${requestId} (reserve=${openingReserve}${batch ? `, top-up to ${finalReserve} held until the create is accepted` : ''})`);
     return 'reserved';
   }
@@ -2150,6 +2157,11 @@ export class SellerPaymentManager {
     const accepted = this._acceptedCumulative.get(channelId) ?? 0n;
     const spent = this._spent.get(channelId) ?? 0n;
     const reserveMax = this._reserveMax.get(channelId) ?? 0n;
+    // The buyer signs once, for the delivered video. Anything earlier would only keep an unused channel from closing at zero.
+    if (spent === 0n || channel.createPending || this._topUpRestoreDeferred.has(channelId)) {
+      debugWarn(`[SellerPayment] Rejecting one-off SpendingAuth: nothing was charged on ${channelId.slice(0, 18)}... yet`);
+      return 'rejected';
+    }
     if (cumulativeAmount < accepted || cumulativeAmount < spent || cumulativeAmount > reserveMax) {
       debugWarn(`[SellerPayment] Rejecting one-off SpendingAuth cumulative=${cumulativeAmount} (accepted=${accepted} spent=${spent} reserve=${reserveMax})`);
       return 'rejected';
@@ -2203,7 +2215,7 @@ export class SellerPaymentManager {
         this._oneOffChannelIds.add(channel.sessionId);
         // Stored with a top-up before this start: the restart lost its held part. Kept until a read shows the channel.
         if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
-          if (!live.latestSpendingAuthSig) {
+          if (live.createPending || !live.latestSpendingAuthSig) {
             // Its create was not accepted before the stop: the channel earns nothing.
             await this.closeOneOffChannel(channel.sessionId, 'restarted before the create was accepted');
             continue;

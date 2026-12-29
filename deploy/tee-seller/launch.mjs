@@ -82,6 +82,12 @@ const REQUEST_TIMEOUT_MS = 30_000
 // A fenced seller that hasn't stopped after this long is killed: its lease may expire soon after.
 const FENCE_KILL_MS = 30_000
 
+// The launcher sets the drain time itself (see below), and the flag would win over that.
+const DRAIN_FLAG = '--shutdown-drain-timeout-ms'
+if (process.argv.slice(2).some((arg) => arg === DRAIN_FLAG || arg.startsWith(`${DRAIN_FLAG}=`))) {
+  fail(`${DRAIN_FLAG} can't be set: this seller always stops at once`)
+}
+
 let configPath = '/etc/antseed/config.json'
 let state = []
 let lease = null

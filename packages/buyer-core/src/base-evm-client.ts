@@ -321,6 +321,10 @@ export abstract class BaseEvmClient {
   protected readonly _contractAddress: string;
   private readonly _nonceScope: string;
   private readonly _receiptWaitLimitMs: number | null;
+  /** Set by stopWaiting(). */
+  private _waitingStopped = false;
+  /** Ends the pause between two receipt polls, one per transaction waited for. */
+  private readonly _pollWakers = new Set<() => void>();
 
   constructor(
     rpcUrl: string, contractAddress: string, fallbackRpcUrls?: string[], evmChainId?: number, options?: BaseEvmClientOptions,
@@ -342,6 +346,15 @@ export abstract class BaseEvmClient {
     return this;
   }
   get contractAddress(): string { return this._contractAddress; }
+
+  /**
+   * For a client whose owner has stopped: every wait for a receipt fails now, so nothing is polled or
+   * sped up any more and no timer keeps the process alive. A transaction already sent can still mine.
+   */
+  stopWaiting(): void {
+    this._waitingStopped = true;
+    for (const wake of this._pollWakers) wake();
+  }
 
   protected _ensureConnected(signer: AbstractSigner): AbstractSigner {
     if (signer.provider) return signer;
@@ -457,6 +470,7 @@ export abstract class BaseEvmClient {
     /** The poll whose nonce check found the nonce used, until a check finds it unused. */
     let nonceUsedAtPoll: number | null = null;
     for (let poll = 1; ; poll += 1) {
+      if (this._waitingStopped) throw new Error('stopped waiting for the transaction to be mined');
       if (this._receiptWaitLimitMs !== null && poll > 1 && Date.now() - startedAt >= this._receiptWaitLimitMs) {
         throw new ReceiptWaitTimeoutError(hashes, Date.now() - startedAt);
       }
@@ -491,7 +505,11 @@ export abstract class BaseEvmClient {
         }
         // Transient RPC failure (timeout, 5xx, rate limit): poll again.
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, RECEIPT_POLL_MS));
+      await new Promise<void>((resolve) => {
+        const wake = (): void => { clearTimeout(timer); this._pollWakers.delete(wake); resolve(); };
+        const timer = setTimeout(wake, RECEIPT_POLL_MS);
+        this._pollWakers.add(wake);
+      });
     }
   }
 
@@ -542,7 +560,7 @@ export abstract class BaseEvmClient {
     if (maxFeePerGasWei !== null && maxFee > maxFeePerGasWei) return null;
     const replacement = { ...populated, maxPriorityFeePerGas: tip, maxFeePerGas: maxFee };
     return this._withNonceLock(key, async () => {
-      if (nonceOwners.get(ownerKey) !== owner) return null;
+      if (nonceOwners.get(ownerKey) !== owner || this._waitingStopped) return null;
       const tx = await connected.sendTransaction(replacement);
       Object.assign(populated, { maxPriorityFeePerGas: tip, maxFeePerGas: maxFee });
       return tx;
@@ -616,11 +634,22 @@ export abstract class BaseEvmClient {
       populated.gasLimit = bufferedGasLimit(estimated);
       if (populated.maxFeePerGas == null && populated.gasPrice == null) Object.assign(populated, await this._feeFields());
       if (!beforeSend) return connected.sendTransaction(populated);
-      // The signer reads what is still missing itself (the fees, when they could not be read above): before the check, not after it.
-      const complete = await connected.populateTransaction(populated);
-      beforeSend();
-      return connected.sendTransaction(complete);
-    }, owner);
+      return this._signAndBroadcast(connected, populated, beforeSend);
+    }, owner, beforeSend);
+  }
+
+  /**
+   * The signer's sendTransaction(), with the check between its last read and the broadcast: it would
+   * read the chain id, fees or its own nonce again after a check made before calling it.
+   */
+  private async _signAndBroadcast(connected: AbstractSigner, tx: TransactionRequest, beforeSend: () => void): Promise<TransactionResponse> {
+    const complete = await connected.populateTransaction(tx);
+    if (connected instanceof NonceManager) complete.nonce = await connected.getNonce('pending');
+    const signed = await connected.signTransaction(complete);
+    beforeSend();
+    const sent = await (connected.provider ?? this._provider).broadcastTransaction(signed);
+    if (connected instanceof NonceManager) connected.increment();
+    return sent;
   }
 
   /**
@@ -632,11 +661,13 @@ export abstract class BaseEvmClient {
    * it cannot be trusted alone right after a send; a cursor older than
    * NONCE_CURSOR_TRUST_MS is dropped, so txs that were never mined cannot
    * leave every later send on a nonce gap. The sent nonce then belongs to
-   * `owner` (see nonceOwners).
+   * `owner` (see nonceOwners). `check` runs once the lock is held: when it throws, the lock goes to
+   * the next send without a read.
    */
-  protected async _sendWithNonce<T>(address: string, send: (nonce: number) => Promise<T>, owner: object = {}): Promise<T> {
+  protected async _sendWithNonce<T>(address: string, send: (nonce: number) => Promise<T>, owner: object = {}, check?: () => void): Promise<T> {
     const key = this._nonceKey(address);
     return this._withNonceLock(key, async () => {
+      check?.();
       const networkNonce = await this._provider.getTransactionCount(address, 'pending');
       const cursor = nonceCursors.get(key);
       const trustCursor = cursor !== undefined && Date.now() - cursor.at < NONCE_CURSOR_TRUST_MS;

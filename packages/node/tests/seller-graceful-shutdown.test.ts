@@ -124,7 +124,7 @@ describe('seller graceful shutdown', () => {
     }
   });
 
-  it('orders node shutdown after requests, payment authorizations, and transport drain', async () => {
+  it('orders node shutdown after requests, transport drain, and payment authorizations', async () => {
     const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 1000 });
     const events: string[] = [];
     let finishRequest!: () => void;
@@ -161,8 +161,8 @@ describe('seller graceful shutdown', () => {
     expect(events).not.toContain('close');
     finishRequest();
     await stopping;
-    expect(events.indexOf('payments')).toBeLessThan(events.indexOf('transport'));
-    expect(events.indexOf('transport')).toBeLessThan(events.indexOf('finalize'));
+    expect(events.indexOf('transport')).toBeLessThan(events.indexOf('payments'));
+    expect(events.indexOf('payments')).toBeLessThan(events.indexOf('finalize'));
     expect(events.indexOf('finalize')).toBeLessThan(events.indexOf('close'));
     // A top-up being mined still gets its wait once connections are closed.
     expect(events.indexOf('close')).toBeLessThan(events.indexOf('connections-closed'));
@@ -244,11 +244,8 @@ describe('seller graceful shutdown', () => {
     }
   });
 
-  it.each([
-    ['timed out', 1_000, false],
-    ['is turned off', 0, true],
-  ])('leaves the transport alone when the request drain %s', async (_why, shutdownDrainTimeoutMs, completed) => {
-    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs });
+  it.each([true, false])('leaves the transport alone when the request drain is turned off (nothing running: %s)', async (completed) => {
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 0 });
     const drainOutgoing = vi.fn(async () => true);
     Object.assign(node, {
       _started: true,
@@ -257,6 +254,61 @@ describe('seller graceful shutdown', () => {
     });
     await node.stop();
     expect(drainOutgoing).not.toHaveBeenCalled();
+  });
+
+  it('sends a large answer in full before the time for its signature starts', async () => {
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 60_000 });
+    let connected = true;
+    let signed = false;
+    const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    Object.assign(node, {
+      _started: true,
+      _sellerHandler: { drain: async () => true, clearMetadataRefreshTimer: () => {} },
+      _sellerPaymentManager: {
+        beginDrain: () => {}, markConnectionsClosed: () => {}, waitForRunningTopUps: async () => true, waitForUnusedOneOffCloses: async () => true, stopChannelEndedCalls: async () => {},
+        // As the real one: at most 5 s, and no longer than it takes.
+        drainPendingPayments: async (timeoutMs: number) => {
+          const until = Date.now() + Math.min(5_000, timeoutMs);
+          while (!signed && Date.now() < until) await wait(10);
+        },
+      },
+      _connectionManager: {
+        // The answer needs 7 s to leave, and its buyer 1 s more to sign for it.
+        connections: new Map([['buyer', { drainOutgoing: async () => {
+          await wait(7_000);
+          setTimeout(() => { signed = connected; }, 1_000);
+          return true;
+        } }]]),
+        closeAll: () => { connected = false; },
+      },
+    });
+    vi.useFakeTimers();
+    try {
+      const stopping = node.stop();
+      await vi.advanceTimersByTimeAsync(20_000);
+      await stopping;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(signed).toBe(true);
+  });
+
+  it('closes connections first and waits for nothing but the last free usage when the drain is turned off', async () => {
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 0 });
+    const events: unknown[] = [];
+    const waited = (name: string) => async (ms: number) => { events.push([name, ms]); return true; };
+    Object.assign(node, {
+      _started: true,
+      _sellerHandler: { drain: async () => false, clearMetadataRefreshTimer: () => {} },
+      _sellerPaymentManager: {
+        beginDrain: () => {}, markConnectionsClosed: () => {},
+        waitForRunningTopUps: waited('top-ups'), waitForUnusedOneOffCloses: waited('unused closes'), stopChannelEndedCalls: waited('ended calls'),
+      },
+      _sellerFreeUsageManager: { stop: waited('free usage') },
+      _connectionManager: { connections: new Map(), closeAll: () => events.push('close') },
+    });
+    await node.stop();
+    expect(events).toEqual(['close', ['free usage', 10_000], ['top-ups', 0], ['unused closes', 0], ['ended calls', 0]]);
   });
 
   it('waits for outgoing bytes rather than just provider completion', async () => {

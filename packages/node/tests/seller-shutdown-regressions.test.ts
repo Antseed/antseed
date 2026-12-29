@@ -1,0 +1,741 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { id, keccak256 } from 'ethers';
+import { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION } from '@antseed/protocol/http';
+import { AntseedNode } from '../src/node.js';
+import { SellerRequestHandler } from '../src/seller-request-handler.js';
+import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
+import { SellerFreeUsageManager } from '../src/payments/seller-free-usage-manager.js';
+import { BuyerFreeUsageManager } from '../src/payments/buyer-free-usage-manager.js';
+import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
+import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
+import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
+import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE } from '../src/payments/channel-store.js';
+import { DepositsClient } from '../src/payments/evm/deposits-client.js';
+import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
+import { SellerSessionTracker } from '../src/metering/seller-session-tracker.js';
+import { MeteringStorage } from '../src/metering/storage.js';
+import { PeerConnection } from '../src/p2p/connection-manager.js';
+import { ProxyMux } from '../src/proxy/proxy-mux.js';
+import { PaymentMux } from '../src/p2p/payment-mux.js';
+import { VerificationMux } from '../src/verification/verification-mux.js';
+import { decodeFrame } from '../src/p2p/message-protocol.js';
+import { decodeFreeUsageAuth, decodeFreeUsageOpen, decodeNeedFreeUsageAuth } from '../src/p2p/payment-codec.js';
+import { encodeHttpRequest, decodeHttpResponse } from '../src/proxy/request-codec.js';
+import { identityFromPrivateKeyHex, type Identity } from '../src/p2p/identity.js';
+import { ConnectionState } from '../src/types/connection.js';
+import { MessageType } from '../src/types/protocol.js';
+import type { PeerId, PeerInfo } from '../src/types/peer.js';
+import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
+import type { SerializedHttpRequest } from '../src/types/http.js';
+import {
+  computeChannelId,
+  computeMetadataHash,
+  encodeMetadata,
+  makeChannelsDomain,
+  RESERVE_AUTH_TYPES,
+  signSpendingAuth,
+  ZERO_METADATA,
+} from '../src/payments/evm/signatures.js';
+import { connectionPair, wireFrames } from './helpers/framed-connection.js';
+import { fakeChannelChain } from './helpers/fake-channel-chain.js';
+import { fakeSocket } from './helpers/fake-socket.js';
+import { stubWalletRpc } from './helpers/stub-wallet-rpc.js';
+
+const CHAIN_ID = 31337;
+const CHANNELS_ADDR = '0x' + 'cc'.repeat(20);
+const DEPOSITS_ADDR = '0x' + 'dd'.repeat(20);
+const USDC_ADDR = '0x' + 'ee'.repeat(20);
+const FREE_USAGE_ADDR = '0x0165878A594ca255338adfa4d48449f69242Eb8F';
+const FIRST_SIGN_CAP = 1_000_000n;
+
+function makeId(hexByte?: string): Identity {
+  return identityFromPrivateKeyHex(hexByte ? hexByte.repeat(32) : randomBytes(32).toString('hex'));
+}
+
+function mp4Video(durationMs: number): Uint8Array {
+  const box = (type: string, body: Buffer): Buffer => {
+    const out = Buffer.alloc(8 + body.length);
+    out.writeUInt32BE(out.length, 0);
+    out.write(type, 4, 'ascii');
+    body.copy(out, 8);
+    return out;
+  };
+  const mvhd = Buffer.alloc(24);
+  mvhd.writeUInt32BE(1000, 12);
+  mvhd.writeUInt32BE(durationMs, 16);
+  return new Uint8Array(Buffer.concat([
+    box('ftyp', Buffer.from('isom\x00\x00\x02\x00isom', 'binary')),
+    box('moov', box('mvhd', mvhd)),
+  ]));
+}
+
+async function signReserve(buyer: Identity, channelId: string, maxAmount: bigint, deadline: number): Promise<string> {
+  return buyer.wallet.signTypedData(makeChannelsDomain(CHAIN_ID, CHANNELS_ADDR), RESERVE_AUTH_TYPES, {
+    channelId,
+    maxAmount,
+    deadline: BigInt(deadline),
+  });
+}
+
+describe('seller graceful shutdown regressions', () => {
+  let tmpDir: string;
+  const cleanups: Array<() => void> = [];
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'antseed-shutdown-reg-'));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const fn of cleanups.splice(0)) {
+      try { fn(); } catch { /* ignore */ }
+    }
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function setupVideo(priceUsd: number) {
+    const buyer = makeId();
+    const seller = makeId();
+    const buyerStore = new ChannelStore(join(tmpDir, 'buyer'));
+    const sellerStore = new ChannelStore(join(tmpDir, 'seller'));
+    const ownership = new ResourceOwnershipStore(join(tmpDir, 'own.db'));
+    const metering = new MeteringStorage(':memory:');
+    const sessionTracker = new SellerSessionTracker(
+      seller,
+      metering,
+      null,
+      {},
+      { onSessionFinalized: () => {}, onSessionUpdated: () => {} },
+    );
+    cleanups.push(() => {
+      sessionTracker.clearTimers();
+      metering.close();
+      buyerStore.close();
+      sellerStore.close();
+      ownership.close();
+    });
+
+    vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockResolvedValue({
+      available: 20_000_000n,
+      reserved: 0n,
+      lastActivityAt: 0n,
+    });
+
+    const common = { rpcUrl: 'http://127.0.0.1:1', chainId: CHAIN_ID, channelsContractAddress: CHANNELS_ADDR };
+    const bpm = new BuyerPaymentManager(buyer, {
+      ...common,
+      depositsContractAddress: DEPOSITS_ADDR,
+      usdcAddress: USDC_ADDR,
+      identityRegistryAddress: '0x' + '11'.repeat(20),
+      defaultAuthDurationSecs: 3600,
+      maxPerRequestUsdc: 5_000_000n,
+      maxReserveAmountUsdc: 10_000_000n,
+      maxVideoRequestUsdc: 10_000_000n,
+      dataDir: join(tmpDir, 'buyer'),
+    }, buyerStore);
+    bpm.setSigner(buyer.wallet);
+
+    const spm = new SellerPaymentManager(seller, {
+      ...common,
+      dataDir: join(tmpDir, 'seller'),
+      minBudgetPerRequest: '10000',
+    }, sellerStore);
+    const fake = fakeChannelChain(spm.channelsClient, {
+      buyerAddress: buyer.wallet.address,
+      sellerAddress: seller.wallet.address,
+      firstSignCap: FIRST_SIGN_CAP,
+    });
+
+    const videoBytes = mp4Video(5_000);
+    const videoUnitModel = { version: 1 as const, components: [{ unit: 'video_generations' as const, priceUsd }] };
+    const provider: Provider = {
+      name: 'venice',
+      services: ['video-model'],
+      serviceApiProtocols: { 'video-model': ['venice-video'] },
+      serviceUnitBillingModels: { 'video-model': { 'venice-video': videoUnitModel } },
+      pricing: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      maxConcurrency: 4,
+      getCapacity: () => ({ current: 0, max: 4 }),
+      handleRequest: vi.fn(async (req: SerializedHttpRequest) => ({
+        requestId: req.requestId,
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ queue_id: 'job-1', status: 'PROCESSING' })),
+      })),
+      handleRequestStream: vi.fn(async (req: SerializedHttpRequest, cb: ProviderStreamCallbacks) => {
+        if (!req.path.endsWith('/video/retrieve')) return provider.handleRequest(req);
+        cb.onResponseStart({
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: {
+            'content-type': 'video/mp4',
+            'x-antseed-streaming': '1',
+            [VIDEO_DOWNLOAD_STREAM_HEADER]: VIDEO_DOWNLOAD_STREAM_VERSION,
+          },
+          body: new Uint8Array(0),
+        });
+        await cb.onResponseChunk({ requestId: req.requestId, data: videoBytes, done: false });
+        await cb.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'video/mp4' }, body: new Uint8Array(0) };
+      }),
+    };
+
+    const sellerHandler = new SellerRequestHandler({
+      identity: seller,
+      providers: [provider],
+      sellerPaymentManager: spm,
+      channelsClient: spm.channelsClient,
+      sessionTracker,
+      announcer: null,
+      resourceOwnershipStore: ownership,
+      emit: () => false,
+    });
+
+    const { buyerSide, sellerSide } = connectionPair();
+    const sellerSocket = fakeSocket(0);
+    const sellerTransport = new PeerConnection({ remotePeerId: buyer.peerId, isInitiator: false });
+    sellerTransport.attachRawSocket(sellerSocket as never);
+    const rawDeliver = sellerSide.send.bind(sellerSide);
+    let queueNextEndMs = 0;
+    sellerSocket.write = (data: Uint8Array) => {
+      const frame = decodeFrame(data);
+      if (queueNextEndMs > 0 && frame?.message.type === MessageType.HttpResponseEnd) {
+        const delay = queueNextEndMs;
+        queueNextEndMs = 0;
+        sellerSocket.writableLength += data.length;
+        setTimeout(() => {
+          sellerSocket.writableLength = Math.max(0, sellerSocket.writableLength - data.length);
+          rawDeliver(data);
+        }, delay);
+        return true;
+      }
+      rawDeliver(data);
+      return true;
+    };
+    sellerSide.send = (data: Uint8Array) => sellerTransport.send(data);
+    (sellerSide as any).whenFlushed = () => sellerTransport.whenFlushed();
+    Object.defineProperty(sellerSide, 'state', { get: () => sellerTransport.state, set: () => {}, configurable: true });
+
+    const sellerPaymentMux = new PaymentMux(sellerSide);
+    sellerPaymentMux.onSpendingAuth((p) => { void spm.handleSpendingAuth(buyer.peerId, p, sellerPaymentMux); });
+    const sellerVerificationMux = new VerificationMux(sellerSide);
+    const { mux: sellerProxyMux } = sellerHandler.handleConnection(sellerSide, buyer.peerId, sellerPaymentMux, sellerVerificationMux);
+    wireFrames(sellerSide, { proxy: sellerProxyMux, payment: sellerPaymentMux, verification: sellerVerificationMux });
+
+    const negotiator = new BuyerPaymentNegotiator(buyer, bpm, new DepositsClient({
+      rpcUrl: common.rpcUrl,
+      contractAddress: DEPOSITS_ADDR,
+      usdcAddress: USDC_ADDR,
+      evmChainId: CHAIN_ID,
+    }), spm.channelsClient, buyerStore, {}, { emit: () => false });
+    const buyerProxyMux = new ProxyMux(buyerSide);
+    const buyerPaymentMux = negotiator.getOrCreatePaymentMux(seller.peerId, buyerSide);
+    const buyerVerificationMux = new VerificationMux(buyerSide);
+    wireFrames(buyerSide, { proxy: buyerProxyMux, payment: buyerPaymentMux, verification: buyerVerificationMux });
+
+    const peer: PeerInfo = {
+      peerId: seller.peerId,
+      lastSeen: Date.now(),
+      providers: ['venice'],
+      providerPricing: { venice: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }, services: { 'video-model': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } },
+      providerServiceApiProtocols: { venice: { services: { 'video-model': ['venice-video'] } } },
+      providerServiceUnitBillingModels: { venice: { services: { 'video-model': { 'venice-video': videoUnitModel } } } },
+    };
+    const buyerHandler = new BuyerRequestHandler({}, {
+      localPeerId: buyer.peerId,
+      negotiator,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => buyerSide,
+      getMux: () => buyerProxyMux,
+      getVerificationMux: () => buyerVerificationMux,
+      registerPaymentMux: () => {},
+    });
+
+    const createResp = await buyerHandler.sendRequest(peer, {
+      requestId: 'vc-1',
+      method: 'POST',
+      path: '/api/v1/video/queue',
+      headers: { 'content-type': 'application/json', 'x-antseed-service': 'video-model' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'video-model' })),
+    });
+    expect(createResp.statusCode).toBe(200);
+    await new Promise((r) => setTimeout(r, 20));
+    const channelId = sellerStore.getActiveChannels(CHANNEL_ROLE.SELLER, CHANNEL_KIND.ONE_OFF)[0]!.sessionId;
+
+    return {
+      buyer, seller, spm, sellerHandler, buyerHandler, peer, sellerTransport, fake, channelId,
+      queueNextWrite: (ms: number) => { queueNextEndMs = ms; },
+    };
+  }
+
+  it('charges a video download when the peer closes right after the final frame leaves during drain', async () => {
+    const h = await setupVideo(1.0);
+    let draining!: Promise<boolean>;
+    const origDrainDownload = ProxyMux.prototype.drainDownload;
+    vi.spyOn(ProxyMux.prototype, 'drainDownload').mockImplementation(function (this: ProxyMux, reqId) {
+      draining ??= h.sellerHandler.drain(5_000);
+      h.queueNextWrite(2);
+      return origDrainDownload.call(this, reqId);
+    });
+
+    const dl = await h.buyerHandler.sendRequest(h.peer, {
+      requestId: 'dl-1a',
+      method: 'POST',
+      path: '/api/v1/video/retrieve',
+      headers: {
+        'content-type': 'application/json',
+        'x-antseed-service': 'video-model',
+        [VIDEO_DOWNLOAD_STREAM_HEADER]: VIDEO_DOWNLOAD_STREAM_VERSION,
+      },
+      body: new TextEncoder().encode(JSON.stringify({ queue_id: 'job-1' })),
+    }, { onResponseChunk: () => {} });
+    expect(dl.statusCode).toBe(200);
+    expect(dl.headers['x-antseed-video-delivered']).toBe('1');
+
+    h.sellerTransport.close();
+    expect(await draining).toBe(true);
+    expect(h.spm.getCumulativeSpend(h.channelId)).toBe(1_000_000n);
+  });
+
+  it('charges a video download that flushed before the drain deadline even if drain expires during flush polling', async () => {
+    const h = await setupVideo(1.0);
+    let draining!: Promise<boolean>;
+    const origDrainDownload = ProxyMux.prototype.drainDownload;
+    vi.spyOn(ProxyMux.prototype, 'drainDownload').mockImplementation(function (this: ProxyMux, reqId) {
+      draining ??= h.sellerHandler.drain(5);
+      h.queueNextWrite(2);
+      return origDrainDownload.call(this, reqId);
+    });
+
+    const dl = await h.buyerHandler.sendRequest(h.peer, {
+      requestId: 'dl-1b',
+      method: 'POST',
+      path: '/api/v1/video/retrieve',
+      headers: {
+        'content-type': 'application/json',
+        'x-antseed-service': 'video-model',
+        [VIDEO_DOWNLOAD_STREAM_HEADER]: VIDEO_DOWNLOAD_STREAM_VERSION,
+      },
+      body: new TextEncoder().encode(JSON.stringify({ queue_id: 'job-1' })),
+    }, { onResponseChunk: () => {} });
+    expect(dl.statusCode).toBe(200);
+    expect(dl.headers['x-antseed-video-delivered']).toBe('1');
+
+    expect(await draining).toBe(false);
+    // The buyer signs at once, which closes the channel at the price.
+    await vi.waitFor(() => expect(h.fake.chain.get(h.channelId)).toMatchObject({ settled: 1_000_000n, status: 2 }));
+  });
+
+  it('collects final spending authorizations for completed buyers when another request times out drain', async () => {
+    const buyerA = makeId();
+    const buyerB = makeId();
+    const seller = makeId();
+    const store = new ChannelStore(join(tmpDir, 'seller-cotenant'));
+    cleanups.push(() => store.close());
+
+    const spm = new SellerPaymentManager(seller, {
+      rpcUrl: 'http://127.0.0.1:1',
+      chainId: CHAIN_ID,
+      channelsContractAddress: CHANNELS_ADDR,
+      dataDir: join(tmpDir, 'seller-cotenant'),
+    }, store);
+
+    const chain = new Map<string, { deposit: bigint; settled: bigint; status: number }>();
+    vi.spyOn(spm.channelsClient, 'reserve').mockImplementation(async (_s, buyerAddr, salt, maxAmount) => {
+      const ch = computeChannelId(buyerAddr, seller.wallet.address, salt);
+      chain.set(ch, { deposit: maxAmount, settled: 0n, status: 1 });
+      return '0xreserve';
+    });
+    vi.spyOn(spm.channelsClient, 'getSession').mockImplementation(async (ch) => {
+      const c = chain.get(ch) ?? { deposit: 0n, settled: 0n, status: 0 };
+      return {
+        buyer: buyerA.wallet.address,
+        seller: seller.wallet.address,
+        deposit: c.deposit,
+        settled: c.settled,
+        metadataHash: '0x' + '00'.repeat(32),
+        deadline: 0n,
+        settledAt: 0n,
+        closeRequestedAt: 0n,
+        status: c.status,
+      };
+    });
+
+    const deadline = Math.floor(Date.now() / 1000) + 3600;
+    const openFor = async (buyer: Identity, saltHex: string) => {
+      const ch = computeChannelId(buyer.wallet.address, seller.wallet.address, saltHex);
+      const sig = await signReserve(buyer, ch, FIRST_SIGN_CAP, deadline);
+      const mux = { sendAuthAck: vi.fn(), sendNeedAuth: vi.fn() } as any;
+      await spm.handleSpendingAuth(buyer.peerId, {
+        channelId: ch,
+        cumulativeAmount: '0',
+        metadataHash: keccak256(encodeMetadata(ZERO_METADATA)),
+        metadata: encodeMetadata(ZERO_METADATA),
+        spendingAuthSig: sig,
+        reserveSalt: saltHex,
+        reserveMaxAmount: FIRST_SIGN_CAP.toString(),
+        reserveDeadline: deadline,
+      }, mux);
+      return ch;
+    };
+    const chA = await openFor(buyerA, '0x' + '0a'.repeat(32));
+    await openFor(buyerB, '0x' + '0b'.repeat(32));
+
+    let finishA!: () => void;
+    let startedA = false;
+    let startedB = false;
+    const provider: Provider = {
+      name: 'openai',
+      services: ['model'],
+      maxConcurrency: 10,
+      pricing: { defaults: { inputUsdPerMillion: 100, outputUsdPerMillion: 100 } },
+      getCapacity: () => ({ current: 0, max: 10 }),
+      handleRequest: vi.fn(async (req: SerializedHttpRequest) => {
+        if (req.requestId === 'req-A') {
+          startedA = true;
+          await new Promise<void>((r) => { finishA = r; });
+        } else {
+          startedB = true;
+          await new Promise<void>(() => {});
+        }
+        return {
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: new TextEncoder().encode(JSON.stringify({
+            choices: [{ message: { content: 'ok' } }],
+            usage: { prompt_tokens: 1000, completion_tokens: 1000 },
+          })),
+        };
+      }),
+    };
+
+    const handler = new SellerRequestHandler({
+      identity: seller,
+      providers: [provider],
+      sellerPaymentManager: spm,
+      channelsClient: spm.channelsClient,
+      sessionTracker: null,
+      announcer: null,
+      emit: () => false,
+    });
+
+    let connAClosed = false;
+    const framesA: Uint8Array[] = [];
+    const connA = {
+      state: ConnectionState.Open,
+      hasRemoteCapability: () => false,
+      send: (f: Uint8Array) => framesA.push(f),
+      close: () => { connAClosed = true; connA.state = ConnectionState.Closed; },
+      drainOutgoing: async () => true,
+    } as any;
+    const connB = {
+      state: ConnectionState.Open,
+      hasRemoteCapability: () => false,
+      send: () => {},
+      close: () => { connB.state = ConnectionState.Closed; },
+      drainOutgoing: async () => true,
+    } as any;
+
+    const pmuxA = {
+      sendNeedAuth: vi.fn((payload: any) => {
+        setTimeout(async () => {
+          if (connAClosed) return;
+          const metadata = encodeMetadata(ZERO_METADATA);
+          const metadataHash = computeMetadataHash(ZERO_METADATA);
+          const sig = await signSpendingAuth(buyerA.wallet, makeChannelsDomain(CHAIN_ID, CHANNELS_ADDR), {
+            channelId: chA,
+            cumulativeAmount: BigInt(payload.requiredCumulativeAmount),
+            metadataHash,
+          });
+          await spm.handleSpendingAuth(buyerA.peerId, {
+            channelId: chA,
+            cumulativeAmount: payload.requiredCumulativeAmount,
+            metadataHash,
+            metadata,
+            spendingAuthSig: sig,
+          }, pmuxA as any);
+        }, 30);
+      }),
+      sendPaymentRequired: vi.fn(),
+    };
+    const pmuxB = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() };
+    const { mux: muxA } = handler.handleConnection(connA, buyerA.peerId, pmuxA as any, {} as any);
+    const { mux: muxB } = handler.handleConnection(connB, buyerB.peerId, pmuxB as any, {} as any);
+
+    const makeChat = (idVal: string): SerializedHttpRequest => ({
+      requestId: idVal,
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'model', messages: [{ role: 'user', content: 'hi' }] })),
+    });
+    void muxA.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(makeChat('req-A')) });
+    void muxB.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(makeChat('req-B')) });
+    await vi.waitFor(() => expect(startedA && startedB).toBe(true));
+
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 50 });
+    Object.assign(node, {
+      _started: true,
+      _sellerHandler: handler,
+      _sellerPaymentManager: spm,
+      _connectionManager: {
+        connections: new Map([[buyerA.peerId, connA], [buyerB.peerId, connB]]),
+        getConnection: (p: PeerId) => p === buyerA.peerId ? connA : connB,
+        closeAll: () => { connA.close(); connB.close(); },
+      },
+    });
+
+    const stopping = node.stop();
+    setTimeout(() => finishA(), 35);
+    await stopping;
+    await new Promise((r) => setTimeout(r, 50));
+
+    expect(framesA).toHaveLength(1);
+    expect(decodeHttpResponse(decodeFrame(framesA[0]!)!.message.payload).statusCode).toBe(200);
+    expect(spm.getAcceptedCumulative(chA)).toBe(200_000n);
+  });
+
+  it('closes an unclaimed one-off video channel on a clean seller drain', async () => {
+    const buyer = makeId();
+    const seller = makeId();
+    const store = new ChannelStore(join(tmpDir, 'seller-unclaimed'));
+    cleanups.push(() => store.close());
+
+    const spm = new SellerPaymentManager(seller, {
+      rpcUrl: 'http://127.0.0.1:1',
+      chainId: CHAIN_ID,
+      channelsContractAddress: CHANNELS_ADDR,
+      dataDir: join(tmpDir, 'seller-unclaimed'),
+    }, store);
+    const fake = fakeChannelChain(spm.channelsClient, {
+      buyerAddress: buyer.wallet.address,
+      sellerAddress: seller.wallet.address,
+      firstSignCap: FIRST_SIGN_CAP,
+    });
+
+    spm.registerOneOffPlan(buyer.peerId, 'vid-clean', {
+      openingReserveAmount: '800000',
+      requiredCumulativeAmount: '0',
+      requestCost: '800000',
+    });
+    const salt = '0x' + '61'.repeat(32);
+    const channelId = computeChannelId(buyer.wallet.address, seller.wallet.address, salt);
+    const deadline = Math.floor(Date.now() / 1000) + 3600;
+    const openSig = await signReserve(buyer, channelId, 800_000n, deadline);
+    expect(await spm.handleSpendingAuth(buyer.peerId, {
+      channelId,
+      cumulativeAmount: '0',
+      metadataHash: keccak256(encodeMetadata(ZERO_METADATA)),
+      metadata: encodeMetadata(ZERO_METADATA),
+      spendingAuthSig: openSig,
+      reserveSalt: salt,
+      reserveMaxAmount: '800000',
+      reserveDeadline: deadline,
+      oneOffRequestId: 'vid-clean',
+    }, { sendAuthAck: vi.fn() } as any)).toBe('reserved');
+
+    const handler = new SellerRequestHandler({
+      identity: seller,
+      providers: [],
+      sellerPaymentManager: spm,
+      channelsClient: spm.channelsClient,
+      sessionTracker: null,
+      announcer: null,
+      emit: () => false,
+    });
+
+    expect(await handler.drain(500)).toBe(true);
+    await spm.waitForUnusedOneOffCloses(1_000);
+    expect(fake.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
+  });
+
+  it('closes a one-off channel whose reserve is mined only after a clean drain', async () => {
+    const buyer = makeId();
+    const seller = makeId();
+    const store = new ChannelStore(join(tmpDir, 'seller-late-reserve'));
+    cleanups.push(() => store.close());
+    const spm = new SellerPaymentManager(seller, {
+      rpcUrl: 'http://127.0.0.1:1',
+      chainId: CHAIN_ID,
+      channelsContractAddress: CHANNELS_ADDR,
+      dataDir: join(tmpDir, 'seller-late-reserve'),
+    }, store);
+    const fake = fakeChannelChain(spm.channelsClient, {
+      buyerAddress: buyer.wallet.address,
+      sellerAddress: seller.wallet.address,
+      firstSignCap: FIRST_SIGN_CAP,
+    });
+    const land = fake.reserve.getMockImplementation()!;
+    let mine!: () => void;
+    fake.reserve.mockImplementation(async (...args: unknown[]) => {
+      await new Promise<void>((resolve) => { mine = resolve; });
+      return land(...args);
+    });
+    spm.registerOneOffPlan(buyer.peerId, 'vid-late', { openingReserveAmount: '800000', requiredCumulativeAmount: '0', requestCost: '800000' });
+    const salt = '0x' + '62'.repeat(32);
+    const channelId = computeChannelId(buyer.wallet.address, seller.wallet.address, salt);
+    const deadline = Math.floor(Date.now() / 1000) + 3600;
+    const opening = spm.handleSpendingAuth(buyer.peerId, {
+      channelId,
+      cumulativeAmount: '0',
+      metadataHash: keccak256(encodeMetadata(ZERO_METADATA)),
+      metadata: encodeMetadata(ZERO_METADATA),
+      spendingAuthSig: await signReserve(buyer, channelId, 800_000n, deadline),
+      reserveSalt: salt,
+      reserveMaxAmount: '800000',
+      reserveDeadline: deadline,
+      oneOffRequestId: 'vid-late',
+    }, { sendAuthAck: vi.fn() } as any);
+    await vi.waitFor(() => expect(fake.reserve).toHaveBeenCalledOnce());
+    const handler = new SellerRequestHandler({
+      identity: seller, providers: [], sellerPaymentManager: spm, channelsClient: spm.channelsClient, sessionTracker: null, announcer: null, emit: () => false,
+    });
+    spm.beginDrain();
+    expect(await handler.drain(500)).toBe(true);
+    mine();
+    await opening;
+    await spm.waitForUnusedOneOffCloses(1_000);
+    expect(fake.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
+  });
+
+  it('closes an unaccepted one-off channel on restart even after an unsolicited SpendingAuth', async () => {
+    const buyer = makeId();
+    const seller = makeId();
+    const sellerDir = join(tmpDir, 'seller-restart-auth');
+    const store = new ChannelStore(sellerDir);
+    cleanups.push(() => store.close());
+
+    const spm = new SellerPaymentManager(seller, {
+      rpcUrl: 'http://127.0.0.1:1',
+      chainId: CHAIN_ID,
+      channelsContractAddress: CHANNELS_ADDR,
+      dataDir: sellerDir,
+    }, store);
+    const fake = fakeChannelChain(spm.channelsClient, {
+      buyerAddress: buyer.wallet.address,
+      sellerAddress: seller.wallet.address,
+      firstSignCap: FIRST_SIGN_CAP,
+    });
+
+    spm.registerOneOffPlan(buyer.peerId, 'vid-restart', {
+      openingReserveAmount: '800000',
+      requiredCumulativeAmount: '0',
+      requestCost: '800000',
+    });
+    const salt = '0x' + '77'.repeat(32);
+    const channelId = computeChannelId(buyer.wallet.address, seller.wallet.address, salt);
+    const deadline = Math.floor(Date.now() / 1000) + 3600;
+    const openSig = await signReserve(buyer, channelId, 800_000n, deadline);
+    const mux = { sendAuthAck: vi.fn() } as any;
+    expect(await spm.handleSpendingAuth(buyer.peerId, {
+      channelId,
+      cumulativeAmount: '0',
+      metadataHash: keccak256(encodeMetadata(ZERO_METADATA)),
+      metadata: encodeMetadata(ZERO_METADATA),
+      spendingAuthSig: openSig,
+      reserveSalt: salt,
+      reserveMaxAmount: '800000',
+      reserveDeadline: deadline,
+      oneOffRequestId: 'vid-restart',
+    }, mux)).toBe('reserved');
+
+    const metadata = encodeMetadata(ZERO_METADATA);
+    const metadataHash = computeMetadataHash(ZERO_METADATA);
+    const sig1 = await signSpendingAuth(buyer.wallet, makeChannelsDomain(CHAIN_ID, CHANNELS_ADDR), {
+      channelId,
+      cumulativeAmount: 1n,
+      metadataHash,
+    });
+    await spm.handleSpendingAuth(buyer.peerId, {
+      channelId,
+      cumulativeAmount: '1',
+      metadataHash,
+      metadata,
+      spendingAuthSig: sig1,
+    }, mux);
+
+    const restarted = new SellerPaymentManager(seller, {
+      rpcUrl: 'http://127.0.0.1:1',
+      chainId: CHAIN_ID,
+      channelsContractAddress: CHANNELS_ADDR,
+      dataDir: sellerDir,
+    }, store);
+    (restarted as any)._channelsClient = spm.channelsClient;
+    await restarted.validateHydratedChannels();
+
+    expect(fake.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
+  });
+
+  it('sends no free usage transaction on peer disconnect after stop returns and refuses late opens', async () => {
+    const seller = makeId('d5');
+    const buyer = makeId('e5');
+    const buyer2 = makeId('e6');
+    const sellerManager = new SellerFreeUsageManager(seller, {
+      rpcUrl: 'http://127.0.0.1:8545',
+      freeUsageContractAddress: FREE_USAGE_ADDR,
+      chainId: CHAIN_ID,
+    });
+    const buyerManager = new BuyerFreeUsageManager(buyer, {
+      chainId: CHAIN_ID,
+      freeUsageContractAddress: FREE_USAGE_ADDR,
+      defaultAuthDurationSecs: 3600,
+    });
+    const peer: PeerInfo = {
+      peerId: seller.peerId,
+      lastSeen: Date.now(),
+      providers: ['openai'],
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'gpt-free': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } } },
+    };
+
+    const openSelector = id('open(address,bytes32,uint256,bytes)').slice(0, 10);
+    const recordSelector = id('record(bytes32,uint256,bytes,uint256,bytes)').slice(0, 10);
+    const sent = stubWalletRpc(sellerManager.client, async (method, params) => {
+      if (method === 'eth_estimateGas' && (params[0]?.data ?? '').startsWith(recordSelector)) {
+        throw new Error('503 temporary RPC failure on record');
+      }
+    });
+
+    const bFrames: Uint8Array[] = [];
+    const sFrames: Uint8Array[] = [];
+    const bMux = new PaymentMux({ send: (f: Uint8Array) => bFrames.push(f) } as any);
+    const sMux = new PaymentMux({ send: (f: Uint8Array) => sFrames.push(f) } as any);
+    await buyerManager.prepareOpen(peer, bMux);
+    const openPayload = decodeFreeUsageOpen(decodeFrame(bFrames[0]!)!.message.payload);
+    sellerManager.handleOpen(buyer.peerId, openPayload, sMux);
+    await vi.waitFor(() => expect(sellerManager.hasSession(buyer.peerId)).toBe(true));
+    buyerManager.handleAck(seller.peerId, { channelId: openPayload.channelId, acceptedSequence: '0' });
+    bFrames.length = 0;
+    sFrames.length = 0;
+    sellerManager.reportUsageRequest(buyer.peerId, sMux, { requestId: 'req-1', inputTokens: 12, outputTokens: 7, service: 'gpt-free' });
+    buyerManager.trackRequestService('req-1', 'gpt-free');
+    await buyerManager.handleNeedAuth(seller.peerId, decodeNeedFreeUsageAuth(decodeFrame(sFrames[0]!)!.message.payload), bMux);
+    sellerManager.handleAuth(buyer.peerId, decodeFreeUsageAuth(decodeFrame(bFrames[0]!)!.message.payload), sMux);
+    await vi.waitFor(() => expect((sellerManager as any)._sessions.get(buyer.peerId)?.pendingRecord).not.toBeNull());
+
+    await sellerManager.stop(30_000);
+    expect(sent.map((tx) => tx.data.slice(0, 10))).toEqual([openSelector]);
+
+    // Late FreeUsageOpen after stop must be rejected, and disconnect must not trigger new txs.
+    const buyer2Manager = new BuyerFreeUsageManager(buyer2, {
+      chainId: CHAIN_ID,
+      freeUsageContractAddress: FREE_USAGE_ADDR,
+      defaultAuthDurationSecs: 3600,
+    });
+    const b2Frames: Uint8Array[] = [];
+    await buyer2Manager.prepareOpen(peer, new PaymentMux({ send: (f: Uint8Array) => b2Frames.push(f) } as any));
+    const s2Frames: Uint8Array[] = [];
+    sellerManager.handleOpen(buyer2.peerId, decodeFreeUsageOpen(decodeFrame(b2Frames[0]!)!.message.payload), new PaymentMux({ send: (f: Uint8Array) => s2Frames.push(f) } as any));
+    sellerManager.onPeerDisconnect(buyer.peerId);
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(sellerManager.hasSession(buyer2.peerId)).toBe(false);
+    expect(s2Frames).toHaveLength(0);
+    expect(sent.map((tx) => tx.data.slice(0, 10))).toEqual([openSelector]);
+  });
+});

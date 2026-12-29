@@ -52,7 +52,7 @@ async function fakeGoogle() {
 }
 
 /** The launcher as the image runs it on Confidential Space, with its fixed paths and Google moved to this machine. */
-async function launch(dir, env, renewMs) {
+async function launch(dir, env, renewMs, args = []) {
   const google = await fakeGoogle()
   const socket = join(dir, 'cs.sock')
   const launcherTokens = createServer((_req, res) => res.end('attestation'))
@@ -83,7 +83,7 @@ async function launch(dir, env, renewMs) {
   writeFileSync(join(dir, 'google.mjs'), `const real = fetch
 globalThis.fetch = (url, init) => real(String(url).replace(/^https:\\/\\/[^/]+/, ${JSON.stringify(google.origin)}), init)\n`)
 
-  const child = spawn(process.execPath, ['--import', join(dir, 'google.mjs'), join(dir, 'launch.mjs'), 'seller', 'start', '--no-dashboard'], {
+  const child = spawn(process.execPath, ['--import', join(dir, 'google.mjs'), join(dir, 'launch.mjs'), 'seller', 'start', '--no-dashboard', ...args], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       ...env,
@@ -149,6 +149,20 @@ describe('the TEE seller launcher, while a stream is running', () => {
     assert.equal(objects.has('tee/payments/sessions.db'), true)
     assert.equal(objects.has('tee/lease'), false)
   })
+
+  for (const args of [['--shutdown-drain-timeout-ms', '60000'], ['--shutdown-drain-timeout-ms=60000']]) {
+    it(`starts no seller with a drain time of its own (${args.join(' ')})`, async (t) => {
+      const name = `flag-${args.length}`
+      mkdirSync(join(dir, name))
+      const { objects, until, output, child, exited, close } = await launch(join(dir, name), {}, 20_000, args)
+      t.after(close)
+      await until('the refusal', () => child.exitCode !== null)
+      assert.equal(await exited, 1)
+      assert.match(output(), /--shutdown-drain-timeout-ms can't be set/)
+      assert.equal(output().includes('chunk'), false)
+      assert.equal(objects.has('tee/lease'), false)
+    })
+  }
 
   it('sets a variable the CLI reads', () => {
     assert.ok(readFileSync(repo('apps/cli/src/cli/commands/seller/start.ts'), 'utf8').includes(`process.env['${DRAIN_ENV}']`))

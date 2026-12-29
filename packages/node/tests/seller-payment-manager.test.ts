@@ -3431,6 +3431,10 @@ describe('SellerPaymentManager', () => {
       expect(await openUnusedChannel(buyerIdentity, 2)).toBe('rejected');
       expect(manager.channelsClient.reserve).toHaveBeenCalledOnce();
       const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, makeChannelId(1), { cumulativeAmount: 800_000n });
+      // Not before its video was charged.
+      expect(await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux)).toBe('rejected');
+      manager.markOneOffCreateAccepted(makeChannelId(1));
+      manager.recordSpend(makeChannelId(1), 800_000n);
       expect(await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux)).toBe('accepted');
     });
 
@@ -3528,14 +3532,12 @@ describe('SellerPaymentManager', () => {
     });
 
     /** Open channels and have the buyer sign `amount` on each, then close them at it. */
+    /** Channels the chain shows ended with `amount` settled. */
     async function closeChannelsAt(amount: bigint, count: number) {
-      for (let n = 1; n <= count; n += 1) {
-        await openUnusedChannel(buyerIdentity, n);
-        const channelId = makeChannelId(n);
-        const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { cumulativeAmount: amount, reserveMaxAmount: plan.requestCost });
-        expect(await manager.handleSpendingAuth(buyerIdentity.peerId, auth, mux)).toBe('accepted');
-        expect(await manager.closeOneOffChannel(channelId, 'video not accepted')).toBe(true);
-      }
+      for (let n = 1; n <= count; n += 1) await openUnusedChannel(buyerIdentity, n);
+      vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { status: 2, settled: amount }));
+      await manager.checkTimeouts();
+      expect(store.getChannel(makeChannelId(count))).toMatchObject({ status: CHANNEL_STATUS.SETTLED, settledAmount: amount.toString() });
     }
 
     it('counts a channel closed at a dust amount: it did not pay for its gas', async () => {

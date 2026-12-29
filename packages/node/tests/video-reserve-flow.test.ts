@@ -877,7 +877,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     Object.defineProperty(h.sellerConn, 'state', { get: () => transport.state });
     h.sellerConn.send = (data: Uint8Array) => transport.send(data);
     expect(transport.state).toBe(ConnectionState.Open);
-    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 0 });
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 20 });
     Object.assign(node, {
       _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller,
       _connectionManager: { getConnection: () => transport, connections: new Map(), closeAll: () => transport.close() },

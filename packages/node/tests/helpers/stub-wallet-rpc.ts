@@ -2,12 +2,12 @@
 import { Transaction, type JsonRpcProvider, type TransactionReceipt } from 'ethers';
 import { vi } from 'vitest';
 
-/** `before` runs ahead of each answer: wait in it to hold a read, or throw to fail it. Returns the transactions sent. */
-export function stubWalletRpc(client: { provider: unknown }, before: (method: string, params: any[]) => Promise<void> | void): Transaction[] {
+/** `before` runs ahead of each answer: wait in it to hold a read, or throw to fail it. `legacy`: a chain without a base fee. Returns the transactions sent. */
+export function stubWalletRpc(client: { provider: unknown }, before: (method: string, params: any[]) => Promise<void> | void, legacy = false): Transaction[] {
   const provider = client.provider as JsonRpcProvider;
   const block = {
     number: '0x1', hash: '0x' + '11'.repeat(32), parentHash: '0x' + '22'.repeat(32), timestamp: '0x1', nonce: '0x0000000000000000', difficulty: '0x0',
-    gasLimit: '0x1c9c380', gasUsed: '0x0', miner: '0x' + '00'.repeat(20), extraData: '0x', baseFeePerGas: '0x4c4b40', transactions: [],
+    gasLimit: '0x1c9c380', gasUsed: '0x0', miner: '0x' + '00'.repeat(20), extraData: '0x', baseFeePerGas: legacy ? null : '0x4c4b40', transactions: [],
   };
   const sent: Transaction[] = [];
   vi.spyOn(provider, 'send').mockImplementation(async (method, params) => {

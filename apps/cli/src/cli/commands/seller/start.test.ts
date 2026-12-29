@@ -62,6 +62,7 @@ import {
   isPublicRpcUrl,
   mergeSellerRuntimeEnv,
   parseOptionalNonNegativeIntegerEnv,
+  resolveShutdownDrainTimeoutMs,
   parseOptionalPositiveIntegerEnv,
   resolveMinSettleDelta,
   restartSupervisor,
@@ -1208,14 +1209,20 @@ test('the shutdown wait comes from the flag, else from the environment, else it 
     const seller = new Command('seller')
     registerSellerStartCommand(seller)
     const start = seller.commands.find((command) => command.name() === 'start')!
+    start.exitOverride().configureOutput({ writeErr: () => {} })
     start.parseOptions(args)
-    return start.opts()['shutdownDrainTimeoutMs']
+    return resolveShutdownDrainTimeoutMs(start.opts()['shutdownDrainTimeoutMs'], process.env[name])
   }
   try {
     assert.equal(wait(undefined), 60_000)
     assert.equal(wait('0'), 0)
     assert.equal(wait('0', ['--shutdown-drain-timeout-ms', '1500']), 1_500)
     assert.equal(wait(''), 60_000)
+    for (const invalid of ['0s', '-1', '-0', '0x10', '1e3', '1.0', '2147483648', '9007199254740992']) {
+      assert.throws(() => wait(invalid), /ANTSEED_SHUTDOWN_DRAIN_TIMEOUT_MS: Must be a whole number/, invalid)
+      assert.throws(() => wait(undefined, [`--shutdown-drain-timeout-ms=${invalid}`]), /Must be a whole number/, invalid)
+    }
+    assert.equal(wait('2147483647'), 2_147_483_647)
   } finally {
     if (previous === undefined) delete process.env[name]
     else process.env[name] = previous
