@@ -160,6 +160,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await localScenario('evidence out of reach neither silences the auditor nor holds up other models', starvedScenario)
     await localScenario('evidence that could not be fetched once is sent before a stand-in is asked', fetchedAgainScenario)
     await localScenario('all parts of a model with more than 40 sellers are shared', partsScenario)
+    await localScenario('damaged evidence of an own audit is replaced by its encrypted upload', damagedEvidenceScenario)
     await localScenario('two lapsed DIFFs are not sent any more, and a SAME found meanwhile stands', lapsedPairScenario)
     await localScenario('a lapsed audit is prepared again when its auditor is back', lapsedAuthorScenario)
     await localScenario('a lapsed audit is kept while a transaction with it is pending', lapsedPendingScenario)
@@ -190,6 +191,8 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await channelScenario('a stand-in that finds the DIFF of a lapsed audit waits for the next auditor, whose confirmation is sent', lapsedStandInScenario)
     await channelScenario('a first exchange waits for slow DHT nodes', slowDhtScenario)
     await channelScenario('an audit nobody got before a crash is decided again, or shared as it is', crashScenario)
+    await channelScenario('damaged channel files are rebuilt from the others, and no DIFF goes out alone', damagedScenario)
+    await channelScenario('damaged channel files with nobody in reach stop everything that sends', damagedAloneScenario)
     await channelScenario('a third auditor that took a confirmation on keeps it when the second one comes back', backOnlineScenario)
     await channelScenario('a model a stand-in audits is left to it', takenOverScenario)
     await channelScenario('a stand-in that comes back leaves the model to the next one that took it over', standInBackScenario)
@@ -747,11 +750,70 @@ async function crashBeforeSharing(world: World, auditor: Auditor): Promise<void>
   assert.match(output, /signed; the other auditors get it/)
 }
 
+function channelFiles(world: World, { dataDir }: Auditor): { own: string; posts: string } {
+  const registry = world.suite.auditorRegistry.contractAddress
+  return { own: join(ownStateDirectory(dataDir, 31337, registry), 'state.json'), posts: channelStorePath(dataDir, 31337, registry) }
+}
+
+/** `submit` fails and says why, and nothing is on-chain. */
+async function assertNothingSent(world: World, auditor: Auditor, why: RegExp): Promise<void> {
+  const { status, output } = runCli(world, auditor, ['submit', '--yes', '--skip-version-check'])
+  assert.notEqual(status, 0, output)
+  assert.match(output, why)
+  assert.deepEqual(await world.suite.kbf.queryModelAudits({}, world.deployBlock), [])
+}
+
+async function damagedScenario(world: World): Promise<void> {
+  const { first, second, swapped } = await shareDiff(world)
+  const files = channelFiles(world, first)
+  for (const damaged of [[files.own], [files.posts], [files.own, files.posts]]) {
+    for (const path of damaged) await writeFile(path, '{"version":1,"epo')
+    await assertNothingSent(world, first, /is damaged \(.*`antseed verifier exchange`/)
+    const { output } = await exchange(world, first)
+    if (damaged.includes(files.own)) assert.match(output, /rebuilt from what the others have: 1 shared audit\(s\)/)
+    if (damaged.includes(files.posts)) assert.match(output, /is read again from them/)
+    assert.match(output, /1 of this auditor's audits wait there/)
+    assert.match(submit(world, first).output, /goes to the other auditors first/)
+    assert.deepEqual(await world.suite.kbf.queryModelAudits({}, world.deployBlock), [])
+  }
+  await exchange(world, second)
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await exchange(world, first)
+  await writeRun(world, second, 'second', { DIFF: [swapped] })
+  await exchange(world, second)
+  await assertSentTogether(world, [first, second])
+  for (const auditor of [first, second]) {
+    await exchange(world, auditor)
+    submit(world, auditor)
+  }
+  assert.equal((await eventsOf(world, MODEL_AUDITED)).length, 2, 'nothing is sent twice')
+}
+
+async function damagedAloneScenario(world: World, disconnect: Disconnect): Promise<void> {
+  const { first } = await shareDiff(world)
+  const files = channelFiles(world, first)
+  await disconnect()
+  // The posts alone: what is held is known, but not whether the channel works.
+  await writeFile(files.posts, '')
+  await exchange(world, first)
+  await assertNothingSent(world, first, /files were damaged and rebuilt.*nothing is sent for another \d+ minute/)
+  // What is held: nobody can say what of it the others have.
+  await writeFile(files.own, '')
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const { output } = await exchange(world, first, { status: 1 })
+    assert.match(output, /state\.json\) and no other auditor is in reach to rebuild it from/)
+  }
+  await assertNothingSent(world, first, /is damaged/)
+}
+
 async function backOnlineScenario(world: World): Promise<void> {
   const { first, second, third, swapped } = await shareDiff(world)
+  await exchange(world, second) // Its turn, and then it goes silent.
+  await warpBy(world, CONFIRMATION_SECONDS - 600)
   await exchange(world, third)
-  await warpBy(world, CONFIRMATION_SECONDS + 300)
+  await warpBy(world, 900)
   await exchange(world, first)
+  assert.deepEqual(await askedToConfirm(world, third), [], 'its turn, but nobody was told yet: the second one could come back and audit too')
   await exchange(world, third)
   assert.deepEqual(await askedToConfirm(world, third), [String(swapped.agentId)], 'the second one was not heard for an hour')
   await exchange(world, second)
@@ -936,7 +998,7 @@ async function fetchedAgainScenario({ world, step }: LocalChannel): Promise<void
 }
 
 async function partsScenario({ world, step, own }: LocalChannel): Promise<void> {
-  const [first] = rotationOf(world)
+  const [first, second] = rotationOf(world)
   const sellers = [...world.sellers]
   for (let agentId = 4n; agentId <= 41n; agentId += 1n) {
     const wallet = testWallet()
@@ -954,6 +1016,32 @@ async function partsScenario({ world, step, own }: LocalChannel): Promise<void> 
   own(first).audits.pop()
   await step(first, 'hold')
   assert.deepEqual(keys(), [`${MODEL}#1`, `${MODEL}#2`])
+
+  // More sellers than one transaction carries: the DIFF is still never on-chain without its confirmation.
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeRun(world, second, 'second', { DIFF: [swapped!] })
+  await step(second, 'hold')
+  await step(second, 'send')
+  const audits = await world.suite.kbf.queryModelAudits({}, world.deployBlock)
+  assert.deepEqual(audits.map(({ auditor }) => auditor), [first, second, first].map(({ wallet }) => wallet.address))
+  assert.equal(audits[0]!.transactionHash, audits[1]!.transactionHash)
+  assert.notEqual(audits[1]!.transactionHash, audits[2]!.transactionHash)
+  assert.equal(await verdictOf(world, swapped!), VERIFIER_VERDICT.DIFF)
+}
+
+/** The author sends its DIFF although its evidence on this machine can't be read. */
+async function damagedEvidenceScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const swapped = world.sellers[1]!
+  await writeRun(world, first, 'first', { DIFF: [swapped] })
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeRun(world, second, 'second', { DIFF: [swapped] })
+  await step(second, 'hold')
+  await writeFile(own(first).audits[0]!.packagePath!, 'damaged')
+  await warpBy(world, 3_700)
+  await step(first, 'send')
+  await assertSentTogether(world, [first, second])
 }
 
 /** Two auditors' DIFFs lapse; a third one, which goes on, finds SAME. */
@@ -1246,7 +1334,7 @@ async function overtakenScenario(channel: LocalChannel): Promise<void> {
     await step(third, 'send', { offline: [second] })
     return fetch(input, init)
   }
-  await assert.rejects(step(second, 'hold'), /not shared/)
+  await step(second, 'hold') // Overtaken is no failure.
   assert.deepEqual(own(second).audits, [])
   for (const name of ['hold', 'send'] as const) await step(second, name)
   await assertSentTogether(world, [first, third])
@@ -1263,13 +1351,13 @@ async function meanwhileScenario(channel: LocalChannel): Promise<void> {
   await writeRun(world, second, 'second', { DIFF: [swapped] })
   await step(second, 'hold')
   let sent = false
-  await assert.rejects(step(second, 'send', { onShare: async () => {
+  await step(second, 'send', { onShare: async () => {
     if (sent) return
     sent = true
     await world.suite.kbf.submitModelAudits(third.wallet, [first, second].map((auditor) => (
       { ...own(auditor).audits[0]!.audit, evidenceUri: 'ipfs://bafyother' } as ModelAuditSubmission
     )))
-  } }), /the audits to send changed meanwhile/)
+  } })
   await assertSentTogether(world, [first, second])
 }
 

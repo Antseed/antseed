@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { Wallet } from 'ethers'
 import { KBF_AUDIT_VERIFY_OPTIONS, KBF_EXTENSION_RULE_V1, KBF_EXTENSION_RULE_V2, canonicalHashBytes32, canonicalJsonStringify, computeKbfVerdict, type FingerprintStats } from '@antseed/fingerprints'
@@ -229,6 +229,22 @@ test('splits a model before a part can reach the gas cap of one Base transaction
   await withRun(aliases, async ({ prepared }) => {
     assert.deepEqual(prepared.audits.map((entry) => entry.results.length), [40, 1])
   })
+})
+
+test('DIFFs get parts of their own that leave room for their confirmations in one transaction', async () => {
+  const seller = (index: number, verdict: FixtureAudit['verdict'] = 'SAME') => ({ ...audit('1', sellers[0]!, 'model-a', verdict), service: `model-a-${index}`, auditSalt: String(index) })
+  const rows = (count: number, diffs: number) => Array.from({ length: count }, (_, index) => seller(index, index < diffs ? 'DIFF' : 'SAME'))
+  const parts = async (audits: FixtureAudit[]) => {
+    let found: Array<[number, number]> = []
+    await withRun(audits, async ({ prepared }) => {
+      found = prepared.audits.map(({ results }) => [results.filter(({ verdict }) => verdict === VERIFIER_VERDICT.DIFF).length, results.length])
+      assert.ok(prepared.audits.every(({ evidence }, index) => evidence.part === index + 1 && evidence.partCount === prepared.audits.length))
+    })
+    return found
+  }
+  assert.deepEqual(await parts(rows(20, 2)), [[2, 20]], 'the confirmation fits next to all of it')
+  assert.deepEqual(await parts(rows(40, 2)), [[2, 2], [0, 38]])
+  assert.deepEqual(await parts(rows(24, 21)), [[20, 20], [1, 1], [0, 3]])
 })
 
 test('results already on-chain are left out before the evidence is built', async () => {
@@ -464,6 +480,13 @@ test('written evidence round-trips to the same contract call, and the ledger is 
     assert.deepEqual(ledger.models, {})
     await writeModelAuditLedger(path, ledger)
     await assert.rejects(readModelAuditLedger(path, { ...binding, epoch: '8' }), /another run/)
+
+    // A damaged one is started again: what it knew is read from the chain before anything is sent.
+    await writeFile(path, '{"version":1,"mod')
+    assert.deepEqual((await readModelAuditLedger(path, binding)).models, {})
+    const kept = (await readdir(dirname(path))).filter((name) => name.includes('.damaged-'))
+    assert.equal(kept.length, 1)
+    assert.deepEqual((await readModelAuditLedger(path, binding)).models, {}, 'it is out of the way')
   })
 })
 

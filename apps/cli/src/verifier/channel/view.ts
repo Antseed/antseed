@@ -3,7 +3,7 @@ import type { VerificationV2Suite } from '@antseed/node/payments'
 import type { VerifierCLIConfig } from '../config-schema.js'
 import { SILENT_AFTER_SECONDS } from '../audit-handover.js'
 import { chainNow } from '../chain-clock.js'
-import type { AuditorState } from './messages.js'
+import type { AuditorState, ConfirmTurn } from './messages.js'
 import { loadOwnState, ownStateDirectory, type OwnState } from './own-state.js'
 import { isOnline, type ChannelReports, type SignedKbfAudit } from './reports.js'
 import { channelEnabled } from './settings.js'
@@ -22,6 +22,8 @@ export interface ChannelView {
   progress: Map<string, number>
   /** Hashes of the models that another auditor works on by its last post, also out of reach, until it makes no progress for `SILENT_AFTER_SECONDS`. */
   workedOn: Set<string>
+  /** The confirmations this auditor took on that another auditor knows of: who comes back then leaves them to it. */
+  announcedTurns: readonly ConfirmTurn[]
 }
 
 export function channelView(own: OwnState, store: ChannelStore, now: number): ChannelView {
@@ -48,6 +50,8 @@ export function channelView(own: OwnState, store: ChannelStore, now: number): Ch
     },
     progress: new Map(posts.map(([auditor, { state }]) => [auditor, state.progressAt])),
     workedOn: new Set(others.flatMap(([, { state }]) => (now - state.progressAt < SILENT_AFTER_SECONDS ? state.working : []))),
+    // The store has this auditor's post as another one holds it.
+    announcedTurns: usable ? store.posts[own.auditor]!.state.confirming : [],
   }
 }
 

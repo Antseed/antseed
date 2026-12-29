@@ -4,7 +4,7 @@ import { VERIFIER_VERDICT, type ServiceAuditedEvent, type VerifierVerdict } from
 import type { SameCheckCandidate, SameCheckConfirmationV1, SameCheckDecision } from '../same-check.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { VERDICT_NAMES, type ReportEvent } from '../pending-confirmations.js'
-import type { AlreadyOnChain, DeltaCandidate, SubmissionCandidate } from '../submission-delta.js'
+import { IN_CHANNEL_REASON, type AlreadyOnChain, type DeltaCandidate, type SubmissionCandidate } from '../submission-delta.js'
 import { asError, normalized } from '../utils.js'
 
 /** A row the V2 publishers dropped before sending, with why. */
@@ -99,6 +99,7 @@ export async function guardRows<R extends GuardedRow>(
       })))
       checked.forEach((row, index) => {
         if (answers[index] === true) drop(row, 'already recorded on chain', 'already-on-chain')
+        else if (answers[index] === 'in-channel') drop(row, IN_CHANNEL_REASON, 'in-channel', true)
         else if (answers[index] === 'superseded') {
           drop(row, 'held: older than your own report with another verdict or other checks, which stands; a newer audit of this seller can change it', 'superseded', true)
         }

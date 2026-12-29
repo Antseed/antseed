@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import {
   acquirePidFileLock,
+  isPidFileLocked,
   LockHeldError,
+  processStart,
   readJsonIfExists,
   writeJsonAtomic,
   writeTextAtomic,
@@ -100,5 +104,57 @@ test('a held lock says what holds it: a submit publishing evidence holds the run
     await plain.release()
   } finally {
     await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('a crashed owner\'s lock is taken over although another process has its pid now; a held one never is', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-lock-'))
+  const path = join(directory, '.run.lock')
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  const exited = once(other, 'exit')
+  t.after(async () => {
+    other.kill('SIGKILL')
+    await exited
+    await rm(directory, { recursive: true, force: true })
+  })
+  const write = (lock: Record<string, unknown>) => writeFile(path, JSON.stringify({ token: 'crashed', createdAt: new Date().toISOString(), ...lock }))
+  const assertHeld = async (why: string) => {
+    assert.equal(await isPidFileLocked(path), true, why)
+    await assert.rejects(acquirePidFileLock(path), LockHeldError, why)
+    assert.equal((JSON.parse(await readFile(path, 'utf8')) as { token: string }).token, 'crashed', why)
+  }
+  const assertTakenOver = async (why: string) => {
+    assert.equal(await isPidFileLocked(path), false, why)
+    await (await acquirePidFileLock(path)).release()
+    await assert.rejects(readFile(path), { code: 'ENOENT' }, why)
+  }
+
+  const start = (await processStart(other.pid!))!
+  assert.ok(start, 'macOS and Linux say when a process started')
+  assert.equal(await processStart(other.pid!), start, 'the same each time')
+  await write({ pid: other.pid, processStart: start })
+  await assertHeld('its owner lives')
+  await write({ pid: other.pid, processStart: 'before the reboot' })
+  await assertTakenOver('an ordinary process has the pid now')
+  await write({ pid: process.pid, processStart: 'the container before' })
+  await assertTakenOver('this very process has the pid now')
+
+  // Older CLIs noted only the time.
+  await write({ pid: other.pid })
+  await assertHeld('an old lock of a live owner')
+  await write({ pid: other.pid, createdAt: new Date(Date.now() - 3_600_000).toISOString() })
+  if (process.platform === 'darwin') await assertTakenOver('written before the process with its pid started')
+  else await assertHeld('this system does not keep the time of day a process started at')
+  await write({ pid: other.pid, createdAt: 'unknown' })
+  await assertHeld('in doubt')
+
+  // Where the start can't be read, a live pid is the owner.
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+  try {
+    await write({ pid: other.pid, processStart: 'before the reboot', createdAt: new Date(0).toISOString() })
+    await assertHeld('unreadable')
+  } finally {
+    Object.defineProperty(process, 'platform', platform)
   }
 })

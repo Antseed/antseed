@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import chalk from 'chalk'
@@ -8,17 +9,18 @@ import pkg from '../../../../package.json' with { type: 'json' }
 import { loadConfig } from '../../../config/loader.js'
 import type { AntseedConfig } from '../../../config/types.js'
 import { readVerifierRunManifest, readVerifierStatus, secondsSinceProgress } from '../../../verifier/audit-artifacts.js'
-import { isPidFileLocked } from '../../../verifier/atomic-files.js'
+import { copyDamagedAside, DamagedFileError, isPidFileLocked } from '../../../verifier/atomic-files.js'
 import { listAuditWindows } from '../../../verifier/audit-window.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
-import { postState, type AuditorChannel } from '../../../verifier/channel/channel.js'
+import { postState, readPosts, type AuditorChannel } from '../../../verifier/channel/channel.js'
 import type { AuditorState } from '../../../verifier/channel/messages.js'
 import { ChannelNetwork, type OutOfReach } from '../../../verifier/channel/network.js'
 import { loadOwnState, ownStateDirectory, saveOwnState, type HeldAudit, type OwnState } from '../../../verifier/channel/own-state.js'
 import { hasLapsed } from '../../../verifier/channel/reports.js'
 import { channelEnabled, channelNetworkOptions } from '../../../verifier/channel/settings.js'
-import { channelStorePath, loadChannelStore } from '../../../verifier/channel/store.js'
+import { channelStorePath, loadChannelStore, replaceDamagedStore } from '../../../verifier/channel/store.js'
 import { channelView } from '../../../verifier/channel/view.js'
+import { configuredVerifierModels } from '../../../verifier/model-config.js'
 import { requireCurrentVerifier } from '../../../verifier/release-check.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
 import { asError } from '../../../verifier/utils.js'
@@ -165,15 +167,14 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   const chainId = Number((await suite.provider.getNetwork()).chainId)
   const registry = suite.auditorRegistry.contractAddress
   const ownDirectory = ownStateDirectory(input.dataDir, chainId, registry)
-  const own = await openOwnState(ownDirectory, auditor, Number(epoch), await now())
-  const save = () => saveOwnState(ownDirectory, own)
-  await save()
-
   const channel: AuditorChannel = {
-    key: signer.signingKey, chainId, registry, epoch: own.epoch, network: input.network, dataDir: input.dataDir,
+    key: signer.signingKey, chainId, registry, epoch: Number(epoch), network: input.network, dataDir: input.dataDir,
     // Whatever its role: all modules share the channel.
     auditors: [...new Set((await Promise.all(Object.values(AUDITOR_ROLE).map((role) => suite.auditorRegistry.auditorsAt(epoch, role)))).flat())],
   }
+  const own = await openOwnState({ directory: ownDirectory, channel, auditor, now: await now(), models: configuredVerifierModels(input.config.verifier) })
+  const save = () => saveOwnState(ownDirectory, own)
+  await save()
   // Read from disk each time: the others also swap posts by calling, at any moment.
   const stored = () => loadChannelStore(channelStorePath(input.dataDir, chainId, registry), own.epoch)
   /** Notes which of the held audits another auditor has by now. One that lapsed is shared again. */
@@ -245,12 +246,63 @@ function whyOutOfReach(entries: readonly OutOfReach[]): string {
   return ` (${entries.map(({ auditor, reason }) => `${auditor.slice(0, 10)}…: ${reason === 'not found' ? 'not found in the DHT' : 'no answer'}`).join(', ')})`
 }
 
-async function openOwnState(directory: string, auditor: string, epoch: number, now: number): Promise<OwnState> {
-  const own = await loadOwnState(directory, epoch)
-  if (own?.auditor === auditor) return own
-  // Another epoch's or auditor's: nothing of it can still be sent from here.
-  await rm(directory, { recursive: true, force: true })
-  return { version: 1, auditor, epoch, startedAt: now, audits: [], confirming: [], answers: [], unfetched: {} }
+interface OwnFiles { directory: string; channel: AuditorChannel; auditor: string; now: number; models: readonly string[] }
+
+/** What this auditor holds for the channel. A damaged file of it, or of the posts it read, is rebuilt and kept under another name. */
+async function openOwnState(files: OwnFiles): Promise<OwnState> {
+  const { directory, channel, auditor, now } = files
+  const damageOf = (error: unknown): DamagedFileError => {
+    if (error instanceof DamagedFileError) return error
+    throw error
+  }
+  const storePath = channelStorePath(channel.dataDir, channel.chainId, channel.registry)
+  const storeDamage = await loadChannelStore(storePath, channel.epoch).then(() => null, damageOf)
+  let own = await loadOwnState(directory, channel.epoch).catch(damageOf)
+  if (own === null || (!(own instanceof DamagedFileError) && own.auditor !== auditor)) {
+    // Another epoch's or auditor's: nothing of it can still be sent from here.
+    await rm(directory, { recursive: true, force: true })
+    own = { version: 1, auditor, epoch: channel.epoch, startedAt: now, audits: [], confirming: [], answers: [], unfetched: {} }
+  }
+  if (storeDamage) {
+    let sharedAt: Record<string, number> = {}
+    if (!(own instanceof DamagedFileError)) {
+      // First, so that `submit` knows why the channel looks out of order (`assertChannelRebuilt`).
+      own.rebuiltAt = now
+      await saveOwnState(directory, own)
+      sharedAt = Object.fromEntries(own.audits.filter(({ shared }) => shared).map(({ audit }) => [audit.evidenceHash, audit.finishedAt]))
+    }
+    const aside = await replaceDamagedStore(storePath, channel.epoch, sharedAt)
+    console.warn(chalk.yellow(`Auditor channel: what this auditor read from the others was damaged and is read again from them (the damaged file is kept as ${aside}).`))
+  }
+  return own instanceof DamagedFileError ? await rebuildOwnState(files, own) : own
+}
+
+/**
+ * Rebuilds a damaged state from this auditor's newest post that another auditor has: exactly the audits that wait for an
+ * answer. What no other auditor got was never sent, and is prepared again from its results. Throws, and leaves the file as
+ * it is, while no other auditor can be asked: an audit they have must not be forgotten here.
+ */
+async function rebuildOwnState({ directory, channel, auditor, now, models }: OwnFiles, damage: DamagedFileError): Promise<OwnState> {
+  const others = channel.auditors.filter((other) => other !== auditor)
+  const { store, outOfReach } = await readPosts(channel, now)
+  const last = store.posts[auditor]?.state
+  const inTouch = outOfReach.length < others.length || Object.keys(store.posts).some((other) => other !== auditor)
+  if (!last && others.length > 0 && !inTouch) {
+    throw new Error(`what this auditor holds for the auditor channel is damaged (${damage.path}) and no other auditor is in reach to rebuild it from; `
+      + 'the next exchange tries again, and nothing is sent until then. If none comes back, move the file away: audits that were already shared can then go out without their confirmation')
+  }
+  const modelNames = new Map(models.map((model) => [modelHash(model).toLowerCase(), model]))
+  const audits = (last?.audits ?? []).map((audit): HeldAudit => {
+    const model = audit.kind === 'tee' ? 'tee' : modelNames.get(audit.modelHash) ?? audit.modelHash
+    const packagePath = join(directory, `${audit.evidenceHash}.json.gz`)
+    return { audit, shared: true, model, key: model, runId: '', evidencePath: '', packagePath: existsSync(packagePath) ? packagePath : null }
+  })
+  console.warn(chalk.yellow(`Auditor channel: what this auditor holds was damaged and is rebuilt from what the others have: ${audits.length} shared audit(s) `
+    + `(the damaged file is kept as ${await copyDamagedAside(damage.path)}).`))
+  return {
+    version: 1, auditor, epoch: channel.epoch, startedAt: last?.progressAt ?? now, audits,
+    confirming: last?.confirming ?? [], answers: last?.answers ?? [], unfetched: {}, rebuiltAt: now,
+  }
 }
 
 async function currentState(own: OwnState, evidenceDir: string, now: number): Promise<AuditorState> {

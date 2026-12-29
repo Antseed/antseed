@@ -80,8 +80,10 @@ const report = (auditor: string, verdict: VerifierVerdict, checks = verdict === 
 }
 
 /** The guards `submit` builds. The first report's published evidence is not readable here. */
-async function guardsOf(suite: VerificationV2Suite, auditor: string): Promise<ModuleGuards> {
+async function guardsOf(suite: VerificationV2Suite, auditor: string, inChannel?: ServiceAuditedEvent[]): Promise<ModuleGuards> {
   const source = v2ReportSource(suite, EPOCH)
+  // Like `withChannelReports`: these are no events of the chain.
+  if (inChannel) source.queryServiceAudits = async () => inChannel.map(({ checks, ...event }) => ({ ...event, round: Number(event.round), checkFlags: checks }))
   return moduleGuards({
     source, auditor, epoch: EPOCH, evidenceDir: '/nonexistent', diffHoldEpochs: 1,
     reports: await readModuleReports(source, { epoch: EPOCH, epochStartedAt: 0, now: NOW, auditor, auditedModels: [MODEL] }),
@@ -175,6 +177,15 @@ test('two keys with one payout: the sibling never confirms the operator\'s own D
   assert.deepEqual([sibling.audit, sibling.dropped.map((row) => row.code)], [null, ['already-on-chain']])
   const other = await prepareKbfV2({ suite, self: THIRD, audit: audit({ kbf: 'flag' }), ...await guardsOf(suite, THIRD) })
   assert.deepEqual(other.dropped.map((row) => row.code), ['confirmation-hold'], 'the confirmer reaches the same-check')
+})
+
+test('a result that waits in the auditor channel is left out as such, and stays unsent', async () => {
+  const waiting = { ...report(FIRST, VERIFIER_VERDICT.DIFF), blockNumber: 1_000_000_000_050 }
+  const { suite } = chainOf()
+  const { audit: sent, dropped } = await prepareKbfV2({ suite, self: FIRST, audit: audit({ kbf: 'flag' }), ...await guardsOf(suite, FIRST, [waiting]) })
+  assert.equal(sent, null)
+  assert.deepEqual(dropped.map((row) => [row.code, row.held]), [['in-channel', true]])
+  assert.match(dropped[0]!.reason, /waits in the auditor channel.*not on chain yet/)
 })
 
 test('a waiting DIFF on an operator\'s own seller is never given to one of its keys: the contract would leave the result out', async () => {

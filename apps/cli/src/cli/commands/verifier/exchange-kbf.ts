@@ -27,6 +27,9 @@ import { packageAudit, pendingTransactionCount, publishedQuestions, upload } fro
 /** KBF's part of `verifier exchange`: model audits with a DIFF, or with an answer to another auditor's. */
 export const kbfExchange: ExchangeModule = { settle, hold, send }
 
+/** What this exchange was about to do is no longer due. The next one decides again, so it is no failure. */
+class OvertakenError extends Error {}
+
 type HeldKbfAudit = HeldAudit & { audit: SignedKbfAudit }
 
 function heldAudits({ own }: ExchangeContext): HeldKbfAudit[] {
@@ -57,6 +60,11 @@ async function settle(context: ExchangeContext): Promise<void> {
   for (const { audit, ...entry } of held) {
     const event = events.get(audit.evidenceHash)
     if (!event) continue
+    // Which run it came from is not known after a rebuild (`exchange.ts`).
+    if (!entry.runId) {
+      console.log(chalk.green(`${entry.key}: on-chain (${event.transactionHash})`))
+      continue
+    }
     const path = modelAuditLedgerPath(context.evidenceDir, entry.runId, chainId, chain.contractAddress)
     const ledger = await readModelAuditLedger(path, {
       runId: entry.runId, epoch: String(audit.epoch), auditor: context.auditor, chainId, contract: getAddress(chain.contractAddress),
@@ -158,7 +166,8 @@ async function holdItems(context: ExchangeContext, runId: string, items: readonl
       console.log(chalk.cyan(`${item.audit.key}: signed; the other auditors get it before it is submitted`))
       await context.share()
     } catch (error) {
-      failures.push(`${item.audit.key}: ${asError(error).message}`)
+      if (error instanceof OvertakenError) console.log(chalk.dim(`${item.audit.key}: ${error.message}`))
+      else failures.push(`${item.audit.key}: ${asError(error).message}`)
     }
   }
   if (failures.length > 0) throw new Error(failures.join('; '))
@@ -176,7 +185,7 @@ async function holdItem(context: ExchangeContext, runId: string, { audit, result
   const checkAgain = async () => {
     const { items } = await preparedItems(context, audit.model)
     if (!items.some((item) => item.audit.evidenceHash === audit.evidenceHash)) {
-      throw new Error('not shared: meanwhile a run took the model up again, or its results or the other auditors\' findings changed')
+      throw new OvertakenError('not shared: meanwhile a run took the model up again, or its results or the other auditors\' findings changed')
     }
   }
   const earlier = context.unshared.find((held) => held.audit.evidenceHash === normalized(audit.evidenceHash) && isSignedByAuditor(domain, held.audit))
@@ -235,7 +244,7 @@ async function retireQuestions(context: ExchangeContext, runId: string, audit: P
   try {
     if (!lock) {
       const working = await context.workingModels()
-      if (!working || working.has(audit.model.toLowerCase())) throw new Error('a run works on this model')
+      if (!working || working.has(audit.model.toLowerCase())) throw new OvertakenError('not shared: a run works on this model')
     }
     await retireEpochQuestionSet({
       banksDir: context.banksDir, model: audit.model, epoch: String(context.window.epoch), runId, published: publishedQuestions(audit),
@@ -258,7 +267,8 @@ async function send(context: ExchangeContext): Promise<void> {
     try {
       await sendBundle(context, bundle)
     } catch (error) {
-      failures.push(asError(error).message)
+      if (error instanceof OvertakenError) console.log(chalk.dim(error.message))
+      else failures.push(asError(error).message)
     }
   }
   await settle(context)
@@ -331,7 +341,7 @@ async function sendBundle(context: ExchangeContext, bundle: AuditBundle): Promis
   // Whether the same audits are still the ones to send is read last, after the uploads.
   const hashes = ({ audits }: AuditBundle) => audits.map((audit) => audit.evidenceHash).join()
   const current = await readyBundles(context, await context.view())
-  if (!current.some((entry) => hashes(entry) === hashes(bundle))) throw new Error('the audits to send changed meanwhile')
+  if (!current.some((entry) => hashes(entry) === hashes(bundle))) throw new OvertakenError('not sent: the audits to send changed meanwhile')
   const sent = bundle.audits.filter(({ evidenceHash }) => links.has(evidenceHash))
   for (const batch of signedAuditBatches(sent.map((audit) => submissionOf(context, audit, links.get(audit.evidenceHash)!)))) {
     await suite.kbf.simulateSubmit(auditor, batch)
@@ -367,12 +377,19 @@ async function refusal(context: ExchangeContext, audit: SignedKbfAudit): Promise
 /** The evidence of an audit about to be sent, from this machine or its auditor's encrypted file; null when it is not published. */
 async function evidenceOf(context: ExchangeContext, audit: SignedKbfAudit): Promise<PreparedVerificationPublication | null> {
   const held = heldAudits(context).find((entry) => entry.audit.evidenceHash === audit.evidenceHash)
-  if (!context.target || (held ? !held.packagePath : !audit.evidence)) {
+  if (!context.target || (!held?.packagePath && !audit.evidence)) {
     if (audit.serviceResults.some((row) => row.verdict === VERIFIER_VERDICT.DIFF)) throw new Error('a DIFF goes out only with its evidence published')
     return null
   }
-  const packed = held ? await readFile(held.packagePath!) : await fetchEvidence(context, audit.evidence!)
-  return unpackEvidence(packed, audit.evidenceHash)
+  if (held?.packagePath) {
+    try {
+      return unpackEvidence(await readFile(held.packagePath), audit.evidenceHash)
+    } catch (error) {
+      if (!audit.evidence) throw error
+      console.warn(chalk.yellow(`${held.key}: its evidence on this machine is damaged (${held.packagePath}: ${asError(error).message}); its encrypted upload is used`))
+    }
+  }
+  return unpackEvidence(await fetchEvidence(context, audit.evidence!), audit.evidenceHash)
 }
 
 /**

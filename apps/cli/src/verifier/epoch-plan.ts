@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
-import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
+import { readJsonOrMoveAside, writeJsonAtomic } from './atomic-files.js'
 import {
   epochDirectory,
   type ModelAuditSummaryV1,
@@ -283,7 +283,7 @@ function retryGiveUpsPath(evidenceDir: string, epoch: string): string {
 }
 
 export async function readRetryGiveUps(evidenceDir: string, epoch: string): Promise<RetryGiveUpV1[]> {
-  const file = await readJsonIfExists<RetryGiveUpsFileV1>(retryGiveUpsPath(evidenceDir, epoch))
+  const file = await readJsonOrMoveAside<RetryGiveUpsFileV1>(retryGiveUpsPath(evidenceDir, epoch), 'the list of retries given up')
   return file?.kind === 'antseed-verifier-retry-give-ups' && file.epoch === epoch ? file.entries : []
 }
 

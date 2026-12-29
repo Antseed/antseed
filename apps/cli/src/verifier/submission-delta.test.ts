@@ -157,3 +157,10 @@ test('an operator with two keys on one payout: the sibling key\'s standing repor
   // Without the field (compat 5 evidence and events) the sending key is the voter.
   assert.deepEqual(await filterFor([report(sibling, DIFF, 10)])(candidate(DIFF, timeOf(99))), [false])
 })
+
+test('a result only the auditor channel has yet is said to wait there, not to be on chain', async () => {
+  const inChannel = report(A, DIFF, 1_000_000_000_050)
+  assert.deepEqual(await filterFor([inChannel])(candidate(DIFF, timeOf(9))), ['in-channel'])
+  assert.deepEqual(await filterFor([inChannel])(candidate(SAME, timeOf(9))), ['superseded'], 'another verdict is compared as ever')
+  assert.deepEqual(await filterFor([report(A, DIFF, 10)])(candidate(DIFF, timeOf(9))), [true])
+})

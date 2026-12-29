@@ -26,7 +26,7 @@ import {
 } from '@antseed/node/payments'
 import type { VerifierCLIConfig } from '../config/types.js'
 import type { ModelAuditSummaryV1, VerifierRunManifestV1 } from './audit-artifacts.js'
-import { readJsonIfExists, writeJsonAtomic } from './atomic-files.js'
+import { readJsonIfExists, readJsonOrMoveAside, writeJsonAtomic } from './atomic-files.js'
 import { failureBlame } from './failure-blame.js'
 import { EXTRA_QUESTIONS_PUBLISHED, isExtraQuestionsPublished, sanitizeOutcomeSummary, type VerificationOutcomeReasonV1 } from './outcome-reason.js'
 import type { ReferenceUpstreamProvenanceV1 } from './model-reference.js'
@@ -46,7 +46,7 @@ import { resolveReferenceSizingPolicy } from './reference-sizing.js'
 import type { SameCheckCandidate, SameCheckConfirmationV1, SameCheckDecision } from './same-check.js'
 import { safeServiceSlug } from './slug.js'
 import type { TestTimingConfig } from './test-timing.js'
-import type { AlreadyOnChain, SubmissionCandidate } from './submission-delta.js'
+import { IN_CHANNEL_REASON, type AlreadyOnChain, type SubmissionCandidate } from './submission-delta.js'
 import { confirmationReportKey } from './epoch-plan.js'
 import {
   ALL_TESTS_FORMAT, AUDIT_CHECK_IDS, NO_RECORD_REASON_LENGTH, auditVerdictReason, checksWith, earliestAuditorTime, inactiveChecks, readingsOfEvidence,
@@ -752,6 +752,12 @@ export async function prepareModelAudits(input: {
           decide(model, accepted[index]!.result, 'already-on-chain', 'already-on-chain')
           accepted.splice(index, 1)
         }
+        // Not on chain yet either: the auditor channel sends it.
+        else if (onChain[index] === 'in-channel') {
+          const { result } = accepted[index]!
+          heldBack.push(`${model} ${result.agentId ?? result.peerId}: ${IN_CHANNEL_REASON}`)
+          drop(index, IN_CHANNEL_REASON, 'in-channel')
+        }
         // Not on chain, and not sent: this auditor's own newer report with another verdict stands.
         else if (onChain[index] === 'superseded') {
           // Outstanding too, on every path (nothing else to send included): the seller needs a newer audit.
@@ -797,7 +803,16 @@ export async function prepareModelAudits(input: {
     accepted.sort((left, right) => compareResults(
       left.agentId, serviceHash(left.result.service), right.agentId, serviceHash(right.result.service),
     ))
-    const partCount = Math.ceil(accepted.length / maxResults)
+    // A DIFF goes on-chain in one transaction with its confirmation (`signedAuditBatches`), and a signed audit can't be
+    // split: a part with either takes half a transaction at most, and the rest of a model that needs more goes apart.
+    const isFlagged = (entry: (typeof accepted)[number]) => entry.evidence.confirming !== undefined
+      || (projections.get(entry)?.verdict ?? verifierVerdict(entry.result.status)) === verifierVerdict('DIFF')
+    const half = Math.max(1, Math.floor(maxResults / 2))
+    const flagged = accepted.length > half ? accepted.filter(isFlagged) : []
+    const parts = flagged.length > 0
+      ? [...chunksOf(flagged, half), ...chunksOf(accepted.filter((entry) => !flagged.includes(entry)), maxResults)]
+      : chunksOf(accepted, maxResults)
+    const partCount = parts.length
     // Read once per model, not once per part: neither depends on the part.
     const bankExchanges = await loadBankReferenceExchanges(input.banksDir, model, input.manifest.epoch)
     const questionSets = new Map<string, Promise<EpochQuestionSetV1 | null>>()
@@ -811,8 +826,8 @@ export async function prepareModelAudits(input: {
       }
       return found
     }
-    for (let part = 1; part <= partCount; part += 1) {
-      const slice = accepted.slice((part - 1) * maxResults, part * maxResults)
+    for (const [index, slice] of parts.entries()) {
+      const part = index + 1
       const key = partCount === 1 ? model : `${model}#${part}`
       const evidencePath = modelAuditEvidencePath(input.evidenceDir, input.manifest.runId, key)
       const evidenceDirectory = dirname(evidencePath)
@@ -1236,7 +1251,9 @@ export async function readModelAuditLedger(
   path: string,
   expected: { runId: string; epoch: string; auditor: string; chainId: bigint | string; contract: string },
 ): Promise<ModelAuditLedgerV1> {
-  const parsed = await readJsonIfExists<ModelAuditLedgerV1>(path)
+  // What the ledger knew is on the chain too, and that is read before anything is sent (`alreadyOnChainFilter`), as is
+  // whether a transaction is still pending: without it nothing goes out twice.
+  const parsed = await readJsonOrMoveAside<ModelAuditLedgerV1>(path, 'this submit ledger')
   if (!parsed) return newModelAuditLedger(expected)
   if (parsed.version !== 1 || parsed.kind !== 'antseed-verifier-model-audit-ledger') {
     throw new Error(`unsupported model audit ledger: ${path}`)
@@ -1254,6 +1271,10 @@ export async function readModelAuditLedger(
 export async function writeModelAuditLedger(path: string, ledger: ModelAuditLedgerV1): Promise<void> {
   ledger.updatedAt = new Date().toISOString()
   await writeJsonAtomic(path, ledger)
+}
+
+function chunksOf<T>(entries: readonly T[], size: number): T[][] {
+  return Array.from({ length: Math.ceil(entries.length / size) }, (_, index) => entries.slice(index * size, (index + 1) * size))
 }
 
 function parseAgentId(value: string | null): bigint | null {

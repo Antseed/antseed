@@ -29,8 +29,9 @@ import { v2ReportSource, type V2ReportSource } from '../../../verifier/run-chain
 import { isLocalUrl } from '../../../verifier/test-publication.js'
 import { needsChannel } from '../../../verifier/channel/bundle.js'
 import type { HeldAudit } from '../../../verifier/channel/own-state.js'
-import { overdueAt, withChannelReports } from '../../../verifier/channel/reports.js'
+import { ONLINE_SECONDS, overdueAt, withChannelReports } from '../../../verifier/channel/reports.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
+import { DamagedFileError } from '../../../verifier/atomic-files.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { requireCryptoConfig } from '../../payment-utils.js'
 import {
@@ -319,7 +320,11 @@ export async function prepareV2Audits(
     evidenceDir, banksDir, manifest, auditor: address,
     resolveAgentOwner: (agentId) => suite.agentOwner(agentId),
     config: input.config.verifier,
-    auditWindow: (model) => readAuditWindow(evidenceDir, manifest.epoch, model),
+    auditWindow: (model) => readAuditWindow(evidenceDir, manifest.epoch, model).catch((error: unknown) => {
+      if (!(error instanceof DamagedFileError)) throw error
+      console.warn(chalk.yellow(`${error.message}.`))
+      return { state: 'open', sellers: [] }
+    }),
     confirmationHold: (model) => confirmationHoldReason(confirmationHolds.get(model.trim().toLowerCase())),
     sameCheck: guards.sameCheck,
     projectCandidate: (readings) => {
@@ -396,6 +401,7 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
     throw new Error(`${address} does not hold the KBF auditor role in epoch ${epoch}`)
   }
 
+  assertChannelRebuilt(input.channel, await chainNow(suite.provider))
   const held = heldModels(input.channel, await chainNow(suite.provider), epochEndsAt)
   const prepared = await prepareV2Audits(input, { window, submission }, held)
   const { chain, reports, readReports, guardsOver, decisions, outcomes, refused, unsent, ledger, ledgerPath } = prepared
@@ -501,6 +507,17 @@ function printPrepared(items: ReadonlyArray<{ audit: PreparedModelAudit; results
     })
     console.log(`${audit.key}: ${results.length} result(s), ${counts.join(', ')}: ${results.map((row) => `${row.agentId}=${row.verdict}/${row.checks}`).join(' ')}`)
   }
+}
+
+/**
+ * Right after an exchange rebuilt damaged channel files, a channel that looks out of order says nothing: this auditor no
+ * longer knows when another one last had its post. So nothing goes out alone until one is in touch or that hour is over.
+ */
+export function assertChannelRebuilt(channel: ChannelView | null | undefined, now: number): void {
+  const { rebuiltAt } = channel?.own ?? {}
+  if (!channel || channel.usable || rebuiltAt === undefined || now - rebuiltAt >= ONLINE_SECONDS) return
+  throw new Error('the auditor channel\'s files were damaged and rebuilt, and no other auditor was in touch since: nothing is sent '
+    + `for another ${Math.ceil((rebuiltAt + ONLINE_SECONDS - now) / 60)} minute(s), or until \`antseed verifier exchange\` reaches one`)
 }
 
 /**

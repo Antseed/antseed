@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -7,7 +7,7 @@ import { SILENT_AFTER_SECONDS } from '../audit-handover.js'
 import type { AuditorState, SignedAudit } from './messages.js'
 import { loadOwnState, saveOwnState, type OwnState } from './own-state.js'
 import { EPOCH, kbfAudit, randomHash, state } from './state.test-support.js'
-import type { ChannelStore } from './store.js'
+import { loadChannelStore, replaceDamagedStore, updateChannelStore, type ChannelStore } from './store.js'
 import { channelView } from './view.js'
 
 const [A, B] = ['0x1000000000000000000000000000000000000001', '0x2000000000000000000000000000000000000002'] as const
@@ -60,7 +60,18 @@ test('a confirmation this auditor took on counts from its own state, the others\
   assert.deepEqual(reports.turns, [{ ...theirs, auditor: B }, { ...mine, auditor: A }])
 })
 
-test('own state is for this user and this epoch only, and a broken file counts as none', async (t) => {
+test('a confirmation is announced once another auditor has the post with it', () => {
+  const turn = { kind: 'kbf' as const, modelHash: randomHash(), agentId: '1', serviceHash: randomHash(), since: 1 }
+  const announced = (posted: typeof turn[], ownPostAt = NOW) => {
+    const posts = { [A]: { id: 'a', createdAt: ownPostAt, state: state({ confirming: posted }) } }
+    return channelView({ ...own(), confirming: [turn] }, { ...store(NOW, []), posts }, NOW).announcedTurns
+  }
+  assert.deepEqual(announced([]), [], 'only this machine knows yet')
+  assert.deepEqual(announced([turn]), [turn])
+  assert.deepEqual(announced([turn], NOW - 3_600), [], 'the channel does not work')
+})
+
+test('own state is for this user and this epoch only, and a damaged file is never taken as none', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-own-state-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   assert.equal(await loadOwnState(directory, EPOCH), null)
@@ -69,6 +80,22 @@ test('own state is for this user and this epoch only, and a broken file counts a
   assert.deepEqual(await loadOwnState(directory, EPOCH), saved)
   assert.equal((await stat(join(directory, 'state.json'))).mode & 0o777, 0o600)
   assert.equal(await loadOwnState(directory, EPOCH + 1), null)
-  await writeFile(join(directory, 'state.json'), '{')
-  assert.equal(await loadOwnState(directory, EPOCH), null)
+  for (const damaged of ['{', '', '{"version":1}']) {
+    await writeFile(join(directory, 'state.json'), damaged)
+    await assert.rejects(loadOwnState(directory, EPOCH), /damaged \(.*state\.json\).*`antseed verifier exchange` rebuilds it/)
+  }
+})
+
+test('damaged posts are never taken as none, also not by a swap, and are started again with what is known', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-channel-store-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const path = join(directory, 'posts.json')
+  assert.deepEqual((await loadChannelStore(path, EPOCH)).posts, {})
+  await writeFile(path, '{"version":1,"epo')
+  await assert.rejects(loadChannelStore(path, EPOCH), /damaged \(.*posts\.json\)/)
+  await assert.rejects(updateChannelStore(path, EPOCH, () => {}), /damaged/)
+  const aside = await replaceDamagedStore(path, EPOCH, { '0xab': 5 })
+  assert.equal(await readFile(aside, 'utf8'), '{"version":1,"epo')
+  const { posts, sharedAt } = await loadChannelStore(path, EPOCH)
+  assert.deepEqual([posts, sharedAt], [{}, { '0xab': 5 }])
 })
