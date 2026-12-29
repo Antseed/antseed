@@ -1345,14 +1345,14 @@ describe('BuyerPaymentNegotiator', () => {
         body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 600_000 } })),
       }, 'm', 'req-over-limit', requestBody, 60_000);
 
-      // A minute allows 1.2M output tokens; the request's 1,000 limit allows 4 agent turns of it.
-      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 10, 4_000);
-      // 600,000 is 150 times the bound: flagged. A count a little over it is not.
+      // A minute allows 1.2M output tokens; the request's 1,000 limit allows 6 agent turns of it.
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 10, 6_000);
+      // 600,000 is 100 times the bound: flagged. A count a little over it is not.
       expect(emitter.emit).toHaveBeenCalledWith('seller:flagged', expect.objectContaining({ sellerPeerId: peer.peerId }));
       (emitter.emit as ReturnType<typeof vi.fn>).mockClear();
       negotiator.estimateCostFromResponse(peer, {
         requestId: 'req-little-over', statusCode: 200, headers: { 'content-type': 'application/json' },
-        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 5_000 } })),
+        body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 7_000 } })),
       }, 'm', 'req-little-over', requestBody, 60_000);
       expect(emitter.emit).not.toHaveBeenCalledWith('seller:flagged', expect.anything());
     });
@@ -1373,15 +1373,15 @@ describe('BuyerPaymentNegotiator', () => {
       const longText = 'Seeds store a young plant, its food and a coat. '.repeat(90_000);
 
       it('counts no more output than a few times the limit the request set, however much arrived', () => {
-        // max_tokens 10 allows 4 turns of 10 tokens, at $2 per million: 80.
-        expect(outputCost('cut-limited', { max_tokens: 10 }, stream(longText))).toBe(80n);
+        // max_tokens 10 allows 6 turns of 10 tokens, at $2 per million: 120.
+        expect(outputCost('cut-limited', { max_tokens: 10 }, stream(longText))).toBe(120n);
       });
 
       it('counts no more output than the bound of a request without a limit', () => {
         const arrived = stream(longText);
-        expect(estimateTokensFromBytesSampled(arrived)).toBeGreaterThan(512_000);
-        // 4 turns of 128,000 tokens at $2 per million.
-        expect(outputCost('cut-unlimited', {}, arrived)).toBe(1_024_000n);
+        expect(estimateTokensFromBytesSampled(arrived)).toBeGreaterThan(768_000);
+        // 6 turns of 128,000 tokens at $2 per million.
+        expect(outputCost('cut-unlimited', {}, arrived)).toBe(1_536_000n);
       });
 
       it('counts an honest answer cut off as before: its limit, or what arrived without one', () => {
@@ -1402,8 +1402,8 @@ describe('BuyerPaymentNegotiator', () => {
         body: enc.encode(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 50_000_000 } })),
       }, 'm', 'req-no-limit', requestBody, 3_600_000);
 
-      // An hour allows 72M by time; 4 × the 128,000 default is the bound.
-      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 10, 512_000);
+      // An hour allows 72M by time; 6 × the 128,000 default is the bound.
+      expect(bpm.recordAndPersistTokens).toHaveBeenCalledWith(peer.peerId, 10, 768_000);
     });
 
     it('prices nothing by estimate for an error answer, a failed stream or a body that is not a chat answer', () => {
