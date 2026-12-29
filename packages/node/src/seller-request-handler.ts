@@ -2223,23 +2223,29 @@ export class SellerRequestHandler {
   /**
    * Waits, at most `FIRST_ANSWER_WAIT_MS`, while `stillWaiting()` holds: it is judged again
    * each time an estimate held on the channel is released, and the wait ends early when the
-   * buyer's first payment on it lands or the channel closes.
+   * buyer's first payment on it lands or the channel closes. When it ends any other way, the
+   * wait for that payment is cancelled, so it leaves no waiter or timer behind.
    */
   private async _awaitFirstAnswerAdmission(spm: SellerPaymentManager, channelId: string, stillWaiting: () => boolean): Promise<void> {
     let paymentWaitEnded = false;
-    const payment = spm.awaitAcceptedAtLeast(channelId, 1n, FIRST_ANSWER_WAIT_MS)
+    const stopPaymentWait = new AbortController();
+    const payment = spm.awaitAcceptedAtLeast(channelId, 1n, FIRST_ANSWER_WAIT_MS, stopPaymentWait.signal)
       .finally(() => { paymentWaitEnded = true; });
-    while (!paymentWaitEnded && stillWaiting()) {
-      let wake!: () => void;
-      const released = new Promise<void>((resolve) => { wake = resolve; });
-      const waiters = this._inFlightReleaseWaiters.get(channelId) ?? new Set<() => void>();
-      waiters.add(wake);
-      this._inFlightReleaseWaiters.set(channelId, waiters);
-      await Promise.race([payment, released]);
-      waiters.delete(wake);
-      if (waiters.size === 0 && this._inFlightReleaseWaiters.get(channelId) === waiters) {
-        this._inFlightReleaseWaiters.delete(channelId);
+    try {
+      while (!paymentWaitEnded && stillWaiting()) {
+        let wake!: () => void;
+        const released = new Promise<void>((resolve) => { wake = resolve; });
+        const waiters = this._inFlightReleaseWaiters.get(channelId) ?? new Set<() => void>();
+        waiters.add(wake);
+        this._inFlightReleaseWaiters.set(channelId, waiters);
+        await Promise.race([payment, released]);
+        waiters.delete(wake);
+        if (waiters.size === 0 && this._inFlightReleaseWaiters.get(channelId) === waiters) {
+          this._inFlightReleaseWaiters.delete(channelId);
+        }
       }
+    } finally {
+      stopPaymentWait.abort();
     }
   }
 

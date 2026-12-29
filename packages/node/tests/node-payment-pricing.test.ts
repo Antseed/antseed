@@ -3264,15 +3264,18 @@ describe('unpaid requests in flight on a session channel', () => {
       recordSpend: vi.fn((_channel: string, amount: bigint) => { spent += amount; }),
       // A buyer that signs is waited for as the payment manager waits, until the timeout;
       // one that never signs is not waited for, as if every wait had already run out.
-      awaitAcceptedAtLeast: vi.fn((_channel: string, target: bigint, timeoutMs: number) => {
+      awaitAcceptedAtLeast: vi.fn((_channel: string, target: bigint, timeoutMs: number, signal?: AbortSignal) => {
         if (accepted >= target) return Promise.resolve(true);
-        if (options.buyerSigns !== true) return Promise.resolve(false);
+        if (options.buyerSigns !== true || signal?.aborted) return Promise.resolve(false);
         return new Promise<boolean>(resolve => {
           const waiter = { target, resolve: (reached: boolean) => { clearTimeout(timer); resolve(reached); } };
-          const timer = setTimeout(() => {
+          const giveUp = () => {
+            if (!paymentWaiters.includes(waiter)) return;
             paymentWaiters.splice(paymentWaiters.indexOf(waiter), 1);
-            resolve(false);
-          }, timeoutMs);
+            waiter.resolve(false);
+          };
+          const timer = setTimeout(giveUp, timeoutMs);
+          signal?.addEventListener('abort', giveUp, { once: true });
           paymentWaiters.push(waiter);
         });
       }),
@@ -3295,6 +3298,8 @@ describe('unpaid requests in flight on a session channel', () => {
     return {
       spm, handler, handleRequest, send,
       spent: () => spent,
+      /** Waits for a payment still registered with the payment manager. */
+      pendingPaymentWaits: () => paymentWaiters.length,
       /** The buyer signs `amount`, by default everything served so far. */
       sign: (amount = spent) => {
         accepted = amount;
@@ -3391,6 +3396,8 @@ describe('unpaid requests in flight on a session channel', () => {
     harness.openGate();
     expect((await pending[2]).statusCode).toBe(200);
     expect((await pending[0]).statusCode).not.toBe(200);
+    // The request stopped waiting for a payment that never came: its wait is not left registered.
+    expect(harness.pendingPaymentWaits()).toBe(0);
   });
 
   it('does not admit a waiting request when the first payment leaves newer spend unsigned', () => onFakeClock(async () => {

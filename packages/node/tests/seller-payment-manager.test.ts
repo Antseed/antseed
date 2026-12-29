@@ -2163,6 +2163,26 @@ describe('SellerPaymentManager', () => {
     await expect(manager.awaitAcceptedAtLeast(channelId, 500_000n, 50)).resolves.toBe(false);
   });
 
+  it('awaitAcceptedAtLeast ends with false and unregisters its waiter when its signal is aborted', async () => {
+    const channelId = makeChannelId(81);
+    const reservePayload = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      isReserve: true,
+      reserveMaxAmount: '1000000',
+    });
+    await manager.handleSpendingAuth(buyerIdentity.peerId, reservePayload, mux);
+    const waiters = (manager as unknown as { _acceptedWaiters: Map<string, unknown[]> })._acceptedWaiters;
+
+    const stop = new AbortController();
+    const waitPromise = manager.awaitAcceptedAtLeast(channelId, 500_000n, 60_000, stop.signal);
+    expect(waiters.get(channelId)).toHaveLength(1);
+    stop.abort();
+    await expect(waitPromise).resolves.toBe(false);
+    expect(waiters.has(channelId)).toBe(false);
+    // An already aborted signal registers nothing.
+    await expect(manager.awaitAcceptedAtLeast(channelId, 500_000n, 60_000, stop.signal)).resolves.toBe(false);
+    expect(waiters.has(channelId)).toBe(false);
+  });
+
   it('awaitAcceptedAtLeast resolves false when the channel is closed before the target is reached', async () => {
     const channelId = makeChannelId(80);
     const reservePayload = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {

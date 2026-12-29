@@ -855,35 +855,37 @@ export class SellerPaymentManager {
    * elapses. Returns true if the target was reached, false on timeout. Used by
    * the request handler to wait out the buyer's NeedAuth → SpendingAuth round
    * trip when a follow-up request arrives before the catch-up auth has landed.
+   * Aborting `signal` ends the wait at once with false and unregisters it.
    */
-  awaitAcceptedAtLeast(channelId: string, target: bigint, timeoutMs: number): Promise<boolean> {
+  awaitAcceptedAtLeast(channelId: string, target: bigint, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
     const accepted = this._acceptedCumulative.get(channelId) ?? 0n;
     if (accepted >= target) return Promise.resolve(true);
+    if (signal?.aborted) return Promise.resolve(false);
     return new Promise<boolean>((resolve) => {
       let done = false;
-      const waiter = {
-        target,
-        resolve: (reached: boolean) => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          resolve(reached);
-        },
-      };
-      const waiters = this._acceptedWaiters.get(channelId) ?? [];
-      waiters.push(waiter);
-      this._acceptedWaiters.set(channelId, waiters);
-      const timer = setTimeout(() => {
+      const finish = (reached: boolean): void => {
         if (done) return;
         done = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', giveUp);
+        resolve(reached);
+      };
+      const waiter = { target, resolve: finish };
+      const giveUp = (): void => {
+        if (done) return;
         const list = this._acceptedWaiters.get(channelId);
         if (list) {
           const filtered = list.filter((w) => w !== waiter);
           if (filtered.length > 0) this._acceptedWaiters.set(channelId, filtered);
           else this._acceptedWaiters.delete(channelId);
         }
-        resolve(false);
-      }, timeoutMs);
+        finish(false);
+      };
+      const waiters = this._acceptedWaiters.get(channelId) ?? [];
+      waiters.push(waiter);
+      this._acceptedWaiters.set(channelId, waiters);
+      const timer = setTimeout(giveUp, timeoutMs);
+      signal?.addEventListener('abort', giveUp, { once: true });
     });
   }
 
