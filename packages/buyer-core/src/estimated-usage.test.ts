@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { boundedUsage, estimateRequestPromptTokens, promptForChecks, requestInputLimit, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, estimatePromptTokensForChecks, estimateRequestPromptTokens, promptForChecks, requestInputLimit, usageForBilling } from './estimated-usage.js';
 import { computeUsageCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 
 const encoder = new TextEncoder();
@@ -13,6 +13,12 @@ const request = (written: Record<string, unknown>) => {
 const estimate = ({ value, body }: { value: Record<string, unknown>; body: Uint8Array }) => estimateRequestPromptTokens(body, value);
 
 describe('estimateRequestPromptTokens', () => {
+  it('is what the released name with the request first gives', () => {
+    const value = { model: 'm', messages: [{ role: 'user', content: 'Hello there. '.repeat(50) }] };
+    const body = new TextEncoder().encode(JSON.stringify(value));
+    expect(estimatePromptTokensForChecks(value, body)).toBe(estimateRequestPromptTokens(body));
+  });
+
   it('estimates a request without images from its bytes, as before', () => {
     const plain = request({ model: 'm', messages: [{ role: 'user', content: 'seed '.repeat(50_000) }] });
     expect(estimate(plain)).toBe(estimateTokensFromBytesSampled(plain.body));

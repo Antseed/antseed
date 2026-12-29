@@ -174,6 +174,9 @@ export function estimateRequestPromptTokens(body: Uint8Array, request = parseJso
   return promptForChecks(body, request).promptTokens;
 }
 
+/** `estimateRequestPromptTokens` by its earlier name, which takes the parsed request first. */
+export const estimatePromptTokensForChecks = (request: Record<string, unknown>, body: Uint8Array): number => estimateRequestPromptTokens(body, request);
+
 /** Tools the upstream runs itself, by their type in the Messages and Responses APIs. The client runs bash, text editor, computer and memory tools. */
 const UPSTREAM_TOOLS = /^(web_search|web_fetch|file_search|code_interpreter|code_execution|mcp)(_|$)/;
 
