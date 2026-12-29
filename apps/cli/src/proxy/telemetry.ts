@@ -188,6 +188,10 @@ export function attachAntseedTelemetryHeaders(
   latencyMs: number,
 ): Record<string, string> {
   const headers: Record<string, string> = withoutRouterHeaders(upstreamHeaders)
+  // The buyer names no prices for usage it cut (`usageCut`), so it passes on none the answer came with either.
+  if (telemetry.extendedPricing && telemetry.pricing.inputUsdPerMillion === null) {
+    for (const name of Object.keys(headers)) if (/^x-antseed-(input|output|cached-input)-usd-per-million$/i.test(name)) delete headers[name]
+  }
   headers['x-antseed-request-id'] = requestId
   headers['x-antseed-latency-ms'] = String(Math.max(0, Math.floor(latencyMs)))
   setPeerIdentityHeaders(headers, selectedPeer)
