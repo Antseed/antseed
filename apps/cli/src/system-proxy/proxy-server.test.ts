@@ -18,6 +18,7 @@ import {
 } from './proxy-server.js'
 import { CAManager } from './ca-manager.js'
 import { CertCache } from './cert-cache.js'
+import { STREAM_ERROR_CODE_TRAILER, STREAM_ERROR_MESSAGE_TRAILER, STREAM_ERROR_TRAILER_HEADER } from '../http/stream-interruption.js'
 import type { SystemProxyForwardRule } from './types.js'
 import { collectStreamingHttpOutcome, type StreamingHttpOutcome } from '../proxy/proxy-test-support.js'
 
@@ -1348,6 +1349,49 @@ test('Proxy: aborts the intercepted client transfer when the buyer proxy destroy
       await buyer.close()
     }
   } finally {
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Proxy: tells a Responses client once that its stream failed when the buyer says so in a trailer', { timeout: 15_000 }, async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'antseed-proxy-test-'))
+  const partial = 'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n'
+    + 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","output_index":0,"item_id":"msg_1","delta":"partial"}\n\n'
+  const failed = 'event: response.failed\ndata: {"type":"response.failed","response":{"id":"resp_1","status":"failed"}}\n\n'
+  let frames = ''
+  let trailer = true
+  const buyer = await startFakeBuyerProxy((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close', trailer: STREAM_ERROR_TRAILER_HEADER })
+    res.write(frames)
+    if (trailer) res.addTrailers({ [STREAM_ERROR_CODE_TRAILER]: 'upstream_stream_interrupted', [STREAM_ERROR_MESSAGE_TRAILER]: 'The seller did not finish' })
+    res.end()
+    return true
+  })
+  const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
+  try {
+    for (const [label, body, withTrailer, errors, failures] of [
+      ['the stream itself says nothing', partial, true, 1, 0],
+      ['the stream already said it', partial + failed, true, 0, 1],
+      ['no trailer', partial, false, 0, 0],
+    ] as const) {
+      frames = body
+      trailer = withTrailer
+      const outcome = await httpsStreamRequest({
+        port: proxy.innerTlsPort,
+        servername: 'workflow.example.test',
+        caCert: caKeys.certPem,
+        path: '/profile-api/workflow',
+        body: Buffer.from(JSON.stringify({ input: { messages: [{ role: 'user', content: [{ text: 'hi', type: 'output_text' }] }] } })),
+      })
+      assert.equal(outcome.endedCleanly, true, label)
+      assert.match(outcome.body, /partial/, label)
+      assert.equal(outcome.body.split('event: error\n').length - 1, errors, label)
+      assert.equal(outcome.body.split('event: response.failed\n').length - 1, failures, label)
+      assert.equal(outcome.body.includes('The seller did not finish'), errors === 1, label)
+    }
+  } finally {
+    await proxy.stop()
+    await buyer.close()
     await rm(tmpDir, { recursive: true, force: true })
   }
 })

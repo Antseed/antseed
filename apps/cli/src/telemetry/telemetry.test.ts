@@ -785,6 +785,8 @@ test('a conversation through the proxy: turn, kept seller, cache share; nothing 
 
 test('a streamed answer: the cache counts in its first frame are read', async (t) => {
   const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200)
+  // It answers in the Messages format, so the seller serves that.
+  ;(proxy as any)._cachedPeers[0].providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } }
   const start = 'event: message_start\ndata: ' + JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 2_000, cache_read_input_tokens: 60_000, output_tokens: 1 } } }) + '\n\n'
   const rest = 'event: message_delta\ndata: ' + JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 40 } }) + '\n\n'
   ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, req: { requestId: string }, callbacks: {

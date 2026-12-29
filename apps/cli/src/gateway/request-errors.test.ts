@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import * as http from 'node:http'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { VIDEO_PRICE_HEADER } from '@antseed/node'
+import { peerFault, VIDEO_PRICE_HEADER, type PeerInfo, type RequestStreamCallbacks, type SerializedHttpRequest } from '@antseed/node'
 import { GatewayAccounting, videoJobKey } from './accounting.js'
 import { OtlpExporter, type RequestSpan } from './observability.js'
 import { GatewayServer, parseErrorBody } from './server.js'
 import { StreamResumeStore } from './stream-resume.js'
 import { tempDataDir } from './console-api/test-support.js'
+import { BuyerProxy } from '../proxy/buyer-proxy.js'
 import { collectStreamingHttpOutcome, type StreamingHttpOutcome } from '../proxy/proxy-test-support.js'
 import {
   STREAM_ERROR_CODE_TRAILER,
@@ -700,5 +701,108 @@ test('an interrupted video create transfer preserves accepted job ownership and 
     await buyer.close()
     accounting.dispose()
     cleanup()
+  }
+})
+
+test('a client that left takes up a finished stream again, and gets a new one when its seller did not finish', { timeout: 30_000 }, async (t) => {
+  const chunk = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'open-model', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+  // A space: enough to send the headers on, and still no answer.
+  const opening = chunk({ role: 'assistant', content: ' ' })
+  const half = chunk({ content: 'half' })
+  const whole = half + chunk({}, 'stop') + 'data: [DONE]\n\n'
+  const error = 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"upstream failed"}}\n\n'
+  const cases: Array<{ label: string; path?: string; rest: string; throws?: () => Error; kept?: boolean }> = [
+    { label: 'native, whole', rest: whole, kept: true },
+    { label: 'native, half', rest: half },
+    { label: 'native, an error event', rest: half + error },
+    { label: 'native, connection lost', rest: half, throws: () => new Error('Connection to seller closed during request') },
+    { label: 'native, a worker stream the buyer rejected', rest: half + error, throws: () => peerFault('failed verification', 'peer-protocol-violation') },
+    { label: 'translated, whole', path: '/v1/messages', rest: whole, kept: true },
+    { label: 'translated, half', path: '/v1/messages', rest: half },
+    { label: 'translated, an error event', path: '/v1/messages', rest: half + error },
+    { label: 'translated to Responses, nothing in it', path: '/v1/responses', rest: chunk({}, 'stop') + 'data: [DONE]\n\n' },
+  ]
+  for (const { label, path = '/v1/chat/completions', rest, throws, kept = false } of cases) {
+    await t.test(label, async () => {
+      const { store, dir, cleanup } = tempDataDir()
+      const peer = { peerId: 'b'.repeat(40), lastSeen: Date.now(), providers: ['openai'], providerServiceApiProtocols: { openai: { services: { 'open-model': ['openai-chat-completions'] } } } } as unknown as PeerInfo
+      let calls = 0
+      let release!: () => void
+      const clientLeft = new Promise<void>((resolve) => { release = resolve })
+      const proxy = new BuyerProxy({
+        port: 0,
+        dataDir: join(dir, 'buyer'),
+        node: {
+          router: { allowsPeerForPolicy: () => true, onResult: () => {} },
+          sendRequestStream: async (_peer: PeerInfo, sent: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+            calls += 1
+            const head = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+            const send = (text: string, done = false) => callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(text), done })
+            callbacks.onResponseStart?.(head, { streaming: true })
+            send(opening)
+            if (calls === 1) await clientLeft
+            send(calls === 1 ? rest : whole.replace('half', 'fresh'))
+            if (calls === 1 && throws) throw throws()
+            send('', true)
+            return { ...head, body: Buffer.from(rest) }
+          },
+        } as never,
+      })
+      ;(proxy as any)._getPeers = async () => [peer]
+      ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+      const buyer = http.createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+      await new Promise<void>((resolve) => buyer.listen(0, '127.0.0.1', resolve))
+      const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+      const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 })
+      streamResume.prepare()
+      const logs: string[] = []
+      const gateway = new GatewayServer({
+        store,
+        accounting,
+        buyerPort: (buyer.address() as { port: number }).port,
+        identityAddress: async () => null,
+        spendFeedState: () => 'reporting' as const,
+        refreshSpendFeed: async () => {},
+        streamResume,
+        onLog: (line) => { logs.push(line) },
+      })
+      const body = JSON.stringify(path === '/v1/responses'
+        ? { model: 'open-model', stream: true, input: 'hi' }
+        : { model: 'open-model', stream: true, max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] })
+      try {
+        const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+        const port = await gateway.start()
+        await new Promise<void>((resolve) => {
+          const req = http.request({ hostname: '127.0.0.1', port, path, method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream' } }, () => {
+            req.destroy()
+            resolve()
+          })
+          req.on('error', () => {})
+          req.end(body)
+        })
+        for (let i = 0; i < 200 && !logs.some((line) => line.includes('kept for its retry')); i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
+        assert.ok(logs.some((line) => line.includes('kept for its retry')), 'the answer goes on without its client')
+        release()
+        // A kept answer is logged once it is fetched, a failed one at once.
+        if (!kept) {
+          const recorded = await waitForFinishedRequest(store)
+          assert.equal(recorded.status, 502)
+          assert.equal(recorded.errorCode, 'upstream_stream_interrupted')
+          assert.equal(streamResume.size, 0)
+        }
+        const retry = await postStreamThroughGateway(port, secret, undefined, { path, body })
+        assert.equal(retry.statusCode, 200)
+        assert.equal(retry.endedCleanly, true)
+        assert.equal(calls, kept ? 1 : 2)
+        assert.match(retry.body, kept ? /half/ : /fresh/)
+      } finally {
+        release()
+        await gateway.stop()
+        buyer.closeAllConnections()
+        await new Promise<void>((resolve) => buyer.close(() => resolve()))
+        accounting.dispose()
+        cleanup()
+      }
+    })
   }
 })

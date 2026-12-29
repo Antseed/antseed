@@ -2,7 +2,7 @@ export type FaultAttribution = 'buyer' | 'peer' | 'unknown';
 
 /** Every error code; the exported type and the runtime check both come from it. */
 const ERROR_CODES = [
-  'node-not-started', 'node-stopped', 'invalid-request', 'buyer-stream-limit',
+  'node-not-started', 'node-stopped', 'invalid-request', 'request-timeout', 'buyer-stream-limit',
   'buyer-budget-too-low', 'buyer-reserve-misconfigured', 'buyer-session-state',
   'buyer-deposits-insufficient', 'buyer-reserve-topup-timeout', 'buyer-transport-closed',
   'buyer-tee-connection-changed', 'invalid-spending-auth-header',

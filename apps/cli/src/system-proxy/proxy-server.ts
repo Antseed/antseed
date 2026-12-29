@@ -507,7 +507,9 @@ export class SystemProxyServer {
       if (settled) return
       settled = true
       if (res.destroyed || res.writableEnded) return
-      for (const out of adapter.feed(Buffer.alloc(0), true)) {
+      const streamError = readStreamErrorTrailer(proxyRes)
+      if (streamError) log(`responses sse error: ${streamError.message}`)
+      for (const out of [...adapter.feed(Buffer.alloc(0), true), ...(streamError ? adapter.error(streamError) : [])]) {
         res.write(out)
       }
       res.end()
@@ -969,6 +971,8 @@ export class ResponsesSseNormalizer {
   private readonly decoder = new TextDecoder()
   private responseId: string | null = null
   private messageItemId: string | null = null
+  /** Its last event, or an error, was passed on. */
+  private ended = false
 
   constructor(
     private readonly options: Extract<SystemProxyResponseTransform, { kind: 'responses-sse' }>,
@@ -992,9 +996,18 @@ export class ResponsesSseNormalizer {
     return out
   }
 
+  /** Tells the client the stream failed, unless its last event already said how it ended. */
+  error(failure: { code: string; message: string }): Buffer[] {
+    if (this.ended) return []
+    const data = JSON.stringify({ type: 'error', code: failure.code, message: failure.message, param: null })
+    return [Buffer.from(this.normalizeBlock(`event: error\ndata: ${data}`), 'utf8')]
+  }
+
   private normalizeBlock(block: string): string {
     const frame = parseSseBlock(block)
     const event = frame?.event?.trim()
+    const type = event || (frame && parseJsonObject(frame.data)?.['type'])
+    if (type === 'error' || type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') this.ended = true
     if (!frame || !event) {
       return `${block}\n\n`
     }
