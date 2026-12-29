@@ -17,4 +17,5 @@ export {
   type VerificationSampleConfig,
   type VerificationSamplePruneResult,
 } from './samples.js';
+export { RECEIPT_STORE_FAILED, describeReceiptStoreFailure, isReceiptStoreBusy } from './receipt-store.js';
 export { VerificationStorage, type PruneResponseAuthsOptions, type StoredResponseAuth } from './storage.js';

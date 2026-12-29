@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { z } from 'zod'
-import { readJsonIfExists, writeTextAtomic } from '../atomic-files.js'
+import { DamagedFileError, readJsonIfExists, writeTextAtomic } from '../atomic-files.js'
 import { ConfirmAnswerSchema, ConfirmTurnSchema, SignedAuditSchema, SignedTeeAuditSchema } from './messages.js'
 
 /** One of this auditor's signed audits that is not on-chain yet, with what this machine needs to send and record it. */
@@ -10,7 +10,7 @@ const HeldAuditSchema = z.object({
   /** Whether another auditor has a post with it. */
   shared: z.boolean(),
   model: z.string(),
-  /** Its entry in the submit ledger of `runId`, and when each result's audit finished. */
+  /** Its entry in the submit ledger of `runId` (empty after a rebuild: it then gets none), and when each result's audit finished. */
   key: z.string(),
   runId: z.string(),
   evidencePath: z.string(),
@@ -34,6 +34,8 @@ const OwnStateSchema = z.object({
   answers: z.array(ConfirmAnswerSchema),
   /** Links of other auditors' evidence that could not be fetched, to when. */
   unfetched: z.record(z.string(), z.number()).default({}),
+  /** Unix seconds when an exchange last rebuilt this file or the posts next to it from the other auditors (`exchange.ts`). */
+  rebuiltAt: z.number().optional(),
 })
 
 export type HeldAudit = z.infer<typeof HeldAuditSchema>
@@ -46,13 +48,30 @@ export function ownStateDirectory(dataDir: string, chainId: number, registry: st
   return join(dataDir, 'verifier', 'channel', `${chainId}-${registry.toLowerCase()}-own`)
 }
 
-/** The state of `epoch`, or null without one. An unreadable file counts as none: `submit` then sends its audits as if never shared. */
+function ownStatePath(directory: string): string {
+  return join(directory, 'state.json')
+}
+
+/**
+ * The state of `epoch`, or null without one. Throws a `DamagedFileError` for a damaged file: taken as none, `submit` would
+ * send audits alone that the other auditors have.
+ */
 export async function loadOwnState(directory: string, epoch: number): Promise<OwnState | null> {
-  const { data } = OwnStateSchema.safeParse(await readJsonIfExists(join(directory, 'state.json')).catch(() => null))
-  return data?.epoch === epoch ? data : null
+  const path = ownStatePath(directory)
+  const saved = await readJsonIfExists<unknown>(path).catch((error: unknown) => {
+    if (error instanceof SyntaxError) return undefined
+    throw error
+  })
+  if (saved === null) return null
+  const { data } = OwnStateSchema.safeParse(saved)
+  if (!data) {
+    throw new DamagedFileError(path, 'what this auditor holds for the auditor channel',
+      '`antseed verifier exchange` rebuilds it from what the other auditors have; nothing is sent before that')
+  }
+  return data.epoch === epoch ? data : null
 }
 
 /** For this user only: it holds unpublished findings and evidence keys. */
 export async function saveOwnState(directory: string, state: OwnState): Promise<void> {
-  await writeTextAtomic(join(directory, 'state.json'), JSON.stringify(state, null, 2), 0o600)
+  await writeTextAtomic(ownStatePath(directory), JSON.stringify(state, null, 2), 0o600)
 }

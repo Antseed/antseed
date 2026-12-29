@@ -332,6 +332,21 @@ test('tee attest leaves a seller alone while its NONE waits, and sends without t
   assert.equal(next.sent.length, 1)
 })
 
+test('no NONE goes out while the channel\'s files are damaged, or for an hour after they were rebuilt with nobody in touch', async (t) => {
+  const { world, auditors: [author], attest, attestAll, saveChannel } = await setUp(t)
+  await saveChannel(author!)
+  const path = join(ownStateDirectory(author!.dataDir, 1, REGISTRY), 'state.json')
+  await writeFile(path, '{"version":1,"epo')
+  await assert.rejects(attest(author!), /is damaged \(.*state\.json\)/)
+  assert.match((await attestAll(author!)).reason, /is damaged/)
+  author!.own.rebuiltAt = world.now
+  await saveChannel(author!, 0)
+  await assert.rejects(attest(author!), /files were damaged and rebuilt.*nothing is sent for another 60 minute/)
+  assert.deepEqual(world.sent, [])
+  world.now += HOUR
+  assert.equal((await attest(author!)).status, 'sent')
+})
+
 test('a check the seller passes drops the NONE that waits, and in the epoch\'s last day none waits', async (t) => {
   const { world, auditors: [first, second], attest, saveChannel } = await setUp(t)
   await saveChannel(first!)

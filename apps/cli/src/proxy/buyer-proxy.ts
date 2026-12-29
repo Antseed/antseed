@@ -83,6 +83,7 @@ import {
   type TokenPricingUsdPerMillion,
   VIDEO_JOB_RETIRED_HEADER,
   FlaggedPeers,
+  RECEIPT_STORE_FAILED,
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
@@ -155,6 +156,7 @@ import {
   resolveTelemetryService,
   type ResponseTelemetry,
   attachAntseedTelemetryHeaders,
+  BUYER_ERROR_HEADER,
   ROUTER_PEER_ID_HEADER,
   ROUTER_RANK_HEADER,
   ROUTER_SERVICE_HEADER,
@@ -932,6 +934,8 @@ type PeerDispatchResult =
     timedOut?: boolean
     /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
     buyerFault?: boolean
+    /** The buyer can't keep receipts: said in `BUYER_ERROR_HEADER`, as a seller could send the same body. */
+    receiptsFailed?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -958,6 +962,7 @@ function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): voi
   traceFor(res)?.noteFailure(result)
   // The official SDKs repeat a 5xx, 408, 409 or 429 by themselves, and each repeat could be charged for again.
   if (result.mayBeCharged) res.setHeader('x-should-retry', 'false')
+  if (result.receiptsFailed) res.setHeader(BUYER_ERROR_HEADER, RECEIPT_STORE_FAILED)
   // A refusal can carry the seller's own headers: never let it name a router.
   res.writeHead(result.statusCode, withoutRouterHeaders(result.responseHeaders))
   res.end(result.responseBody)
@@ -1869,6 +1874,8 @@ export class BuyerProxy {
   private readonly _spendAttribution: SpendAttributionFeed
 
   private readonly _minPeerReputation: number | null
+  /** Recorded for `verifier run`: right after a start the peer list is not complete yet. */
+  private readonly _startedAt = Date.now()
   private readonly _maxPricing: TokenPricingUsdPerMillion | null
   private readonly _maxReserveAmountUsdc: string | null
   /** Gateway control secret, read lazily (the gateway may create it after the buyer starts). */
@@ -3403,6 +3410,7 @@ export class BuyerProxy {
       state,
       pid: process.pid,
       port: this._port,
+      startedAt: this._startedAt,
       // The limits this process enforces, as started (neither is reloaded from the config file).
       settings: {
         minPeerReputation: this._minPeerReputation,
@@ -6464,6 +6472,16 @@ export class BuyerProxy {
       'x-antseed-capture-response-auth-preimages': captureResponseAuthPreimages,
       ...headersForPeer
     } = serializedReq.headers
+    // An audit counts only with the seller's receipt: without a place to keep it, no seller is asked and paid for one.
+    const receiptStoreError = captureResponseAuthPreimages === '1' ? this._node.receiptStoreError?.() : null
+    if (receiptStoreError) {
+      return {
+        ...dispatchFailure(503, { 'content-type': 'application/json' }, JSON.stringify({
+          error: { type: 'server_error', code: RECEIPT_STORE_FAILED, message: receiptStoreError },
+        }), { errorMessage: receiptStoreError, buyerFault: true }),
+        receiptsFailed: true,
+      }
+    }
     const latencyServiceId = selectedRoutePlan.serviceId ?? requestedService
     let requestForPeer: SerializedHttpRequest = {
       ...serializedReq,

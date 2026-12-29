@@ -155,21 +155,45 @@ export async function signTeeAudit(
 }
 
 /**
- * `audits` in order, split into the transactions that carry them, each within `RESULTS_PER_AUDIT_TRANSACTION` results.
- * A signed audit can't be split, so a larger one goes alone.
+ * `audits` split into the transactions that carry them, each within `RESULTS_PER_AUDIT_TRANSACTION` results. Audits of
+ * the same seller go together, so that a DIFF is never on-chain without its confirmation; only those that don't fit into
+ * one transaction are split. A signed audit can't be split, so a larger one goes alone. Otherwise the order stays.
  */
-export function signedAuditBatches<T extends { serviceResults: readonly unknown[] }>(audits: readonly T[]): T[][] {
+export function signedAuditBatches<T extends { serviceResults: ReadonlyArray<{ agentId: BigNumberish; serviceHash: string }> }>(audits: readonly T[]): T[][] {
   const batches: T[][] = [];
-  let results = 0;
-  for (const audit of audits) {
-    results += audit.serviceResults.length;
-    const batch = batches.at(-1);
-    if (batch && results <= RESULTS_PER_AUDIT_TRANSACTION) {
-      batch.push(audit);
-    } else {
-      batches.push([audit]);
-      results = audit.serviceResults.length;
+  let free = 0;
+  for (const group of auditsBySharedSeller(audits)) {
+    const fits = resultsOf(group) <= RESULTS_PER_AUDIT_TRANSACTION;
+    for (const together of fits ? [group] : group.map((audit) => [audit])) {
+      const results = resultsOf(together);
+      if (batches.length === 0 || results > free) {
+        batches.push([]);
+        free = RESULTS_PER_AUDIT_TRANSACTION;
+      }
+      batches.at(-1)!.push(...together);
+      free -= results;
     }
   }
   return batches;
+}
+
+function resultsOf(audits: ReadonlyArray<{ serviceResults: readonly unknown[] }>): number {
+  return audits.reduce((sum, audit) => sum + audit.serviceResults.length, 0);
+}
+
+/** The audits in groups that share no seller with each other, each in order and by its first audit. */
+function auditsBySharedSeller<T extends { serviceResults: ReadonlyArray<{ agentId: BigNumberish; serviceHash: string }> }>(audits: readonly T[]): T[][] {
+  let groups: Array<{ first: number; sellers: Set<string>; audits: Array<[number, T]> }> = [];
+  for (const [index, audit] of audits.entries()) {
+    const sellers = new Set(audit.serviceResults.map((row) => `${BigInt(row.agentId)}:${row.serviceHash.toLowerCase()}`));
+    const joined = groups.filter((group) => [...sellers].some((seller) => group.sellers.has(seller)));
+    groups = groups.filter((group) => !joined.includes(group));
+    groups.push({
+      first: joined[0] ? Math.min(...joined.map((group) => group.first)) : index,
+      sellers: new Set([...joined.flatMap((group) => [...group.sellers]), ...sellers]),
+      audits: [...joined.flatMap((group) => group.audits), [index, audit]],
+    });
+  }
+  return groups.sort((left, right) => left.first - right.first)
+    .map((group) => group.audits.sort(([left], [right]) => left - right).map(([, audit]) => audit));
 }

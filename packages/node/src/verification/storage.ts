@@ -143,6 +143,26 @@ export class VerificationStorage {
     return deleted;
   }
 
+  /** Throws when the database is damaged or takes no more rows. Reads all of it. */
+  check(): void {
+    const [row] = this._db.pragma('quick_check(1)') as Array<{ quick_check: string }>;
+    if (row?.quick_check !== 'ok') throw new Error(`database disk image is malformed (${row?.quick_check ?? 'no answer'})`);
+    this.checkWritable();
+  }
+
+  /** Throws when a receipt could not be written now. Writes one and deletes it again. */
+  checkWritable(): void {
+    const requestId = `write-check-${process.pid}`;
+    this._db.transaction(() => {
+      this.insertResponseAuth({
+        version: 1, requestId, buyerPeerId: '', sellerPeerId: '', advertisedService: '', provider: '', statusCode: 0,
+        requestHash: '', responseHash: '', responseStartedAt: 0, responseCompletedAt: 0, signature: '',
+        receivedAt: Date.now(), verified: false, verificationError: 'write check',
+      });
+      this._db.prepare('DELETE FROM response_auths WHERE request_id = ?').run(requestId);
+    }).immediate();
+  }
+
   close(): void {
     this._db.close();
   }

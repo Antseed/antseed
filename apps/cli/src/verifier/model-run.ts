@@ -264,6 +264,8 @@ export interface BuyerProxySnapshot {
   peers: PeerInfo[]
   /** The limits the running buyer enforces; null when it did not record them (an older build). */
   settings?: RunningBuyerSettings | null
+  /** When the running buyer started (milliseconds); null when it did not record it (an older build). */
+  startedAt?: number | null
 }
 
 /**
@@ -551,6 +553,7 @@ export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProx
     port?: unknown
     discoveredPeers?: unknown
     settings?: unknown
+    startedAt?: unknown
   }
   try {
     parsed = JSON.parse(await readFile(statePath, 'utf8')) as typeof parsed
@@ -575,6 +578,7 @@ export async function loadBuyerProxySnapshot(dataDir: string): Promise<BuyerProx
     pid: Number(parsed.pid),
     peers,
     settings: parseRunningBuyerSettings(parsed.settings),
+    startedAt: typeof parsed.startedAt === 'number' ? parsed.startedAt : null,
   }
 }
 
@@ -1316,6 +1320,11 @@ export async function verifyModelTarget(input: {
     input.context.auditTimeoutMs,
     Math.max(input.context.auditTimeoutMs, input.context.auditMaxTimeoutMs ?? DEFAULT_AUDIT_MAX_TIMEOUT_MS),
   )
+  // Without receipts nothing the seller answers counts: the audit ends at once, and not on the seller's account.
+  const receiptsFailed = input.context.responseAuthReader.failed
+  receiptsFailed?.throwIfAborted()
+  const stopForReceipts = () => deadline.controller.abort()
+  receiptsFailed?.addEventListener('abort', stopForReceipts, { once: true })
   const auditId = input.auditId ?? canonicalHashBytes32({
     domain: 'antseed-verifier-provisional-audit-v1',
     peerId: input.target.peerId,
@@ -1604,7 +1613,11 @@ export async function verifyModelTarget(input: {
       }
     }
     return { sellerThinkingEvidence, discoveryCost, skip }
-  })().finally(() => deadline.close())
+  })().finally(() => {
+    deadline.close()
+    receiptsFailed?.removeEventListener('abort', stopForReceipts)
+  })
+  receiptsFailed?.throwIfAborted()
   const { sellerThinkingEvidence, discoveryCost, skip } = live
   const flaggedSoFar = (): boolean => readingsOfEvidence({ ...records(), exchanges: [] }, null).some((reading) => reading.outcome === 'flag')
   // A skip with no flag is today's skip: the seller is not audited this run, and what ran before is paid for.
@@ -1929,6 +1942,7 @@ async function executeProxyProbeBatch(
         }),
       }
       if (!response.ok) {
+        context.responseAuthReader.noteProxyError?.(response.headers, responseText(responseBody))
         lastFailure = `buyer proxy HTTP ${response.status}: ${responseText(responseBody).slice(0, 500)}`
         if (thinking && !thinkingOmitted
           && isKbfThinkingSuppressionRejection(response.status, responseText(responseBody))) {
@@ -2171,7 +2185,9 @@ async function discoverSellerThinking(
   const randomFn = context.randomFn ?? Math.random
   const url = `${context.proxy.baseUrl}/v1/chat/completions`
   const overall = new AbortController()
-  const overallTimer = setTimeout(() => overall.abort(), context.auditTimeoutMs)
+  const stopDiscovery = () => overall.abort()
+  const overallTimer = setTimeout(stopDiscovery, context.auditTimeoutMs)
+  context.responseAuthReader.failed?.addEventListener('abort', stopDiscovery, { once: true })
   const sent: Array<Pick<SellerThinkingDiscoveryAttemptV1, 'requestIds' | 'attemptCosts' | 'signedRequest'>> = []
   // The audit rules' setting for the model (`THINKING_TABLE_RULE`): the seller is asked with it, never with a chosen one.
   const table = auditThinkingForBank(reference.referenceModel, reference)
@@ -2248,6 +2264,7 @@ async function discoverSellerThinking(
           }
         }
         const text = responseText(responseBody)
+        context.responseAuthReader.noteProxyError?.(response.headers, text)
         failure = { status: response.status, failure: sanitizeOutcomeSummary(text.slice(0, 300)) }
         if (!sampling.omit && isKbfSamplingFieldRejection(response.status, text)) {
           sampling.omit = true
@@ -2322,6 +2339,7 @@ async function discoverSellerThinking(
     }
   } finally {
     clearTimeout(overallTimer)
+    context.responseAuthReader.failed?.removeEventListener('abort', stopDiscovery)
   }
 }
 

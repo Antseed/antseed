@@ -41,6 +41,8 @@ export interface AuditedModel {
 
 const ANTHROPIC = ['anthropic'] as const
 const GOOGLE = ['google-ai-studio'] as const
+/** Google's own endpoint for a model OpenRouter no longer lists under Google AI Studio. */
+const GOOGLE_VERTEX = ['google-vertex'] as const
 const OPENAI = ['openai'] as const
 
 export const AUDITED_MODELS: Readonly<Record<string, AuditedModel>> = Object.freeze({
@@ -65,7 +67,7 @@ export const AUDITED_MODELS: Readonly<Record<string, AuditedModel>> = Object.fre
   },
   'gemini-4-argon': {
     upstreamModel: 'google/gemini-4-argon',
-    referenceProvider: GOOGLE,
+    referenceProvider: GOOGLE_VERTEX,
     serviceAliases: ['google/gemini-4-argon'],
     contrastModels: ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'z-ai/glm-5.3'],
   },

@@ -22,3 +22,13 @@
 
 - Breaking for SDK users (`@antseed/node/payments`): `VerifierClient`, the auditor client for the earlier verification contracts, and its types `VerifierClientConfig`, `SubmitModelAuditInput`, `AuditorSetEvent`, `AuditorCredits`, `RequiredReports` and `VerifierServiceStatus`. `ServiceAuditedEvent` and `ModelAuditedEvent` now describe the new contracts' events, and `onChainVerificationStatus` on a peer has `sellerMultiplierBps` and `buyerMultiplierBps` instead of `pointsMultiplierBps`. Use `VerificationV2Suite` with the new contracts, or keep your current version for the earlier ones.
 - `@antseed/node` and `@antseed/cli`: the `payments.crypto.verificationDeployBlock` key and `verifier submit --publish-only`.
+
+### Fixed
+
+- Node and CLI: when the buyer can't keep the receipts that sellers sign (`verification.db` is damaged or can't be written), it says so and what to do, instead of only in the debug log. `verifier run` checks the database before it asks any seller, and stops when it fails during a run, instead of waiting for every batch and paying for answers that can't count.
+- Verifier (`@antseed/cli`): a lock left behind by a crash no longer blocks the auditor for good when another process has the same process id after a restart.
+- Verifier (`@antseed/cli`): `verifier run` with nothing left but a confirmation that has to wait an hour says so and succeeds, instead of failing with `no peers advertise …`.
+- Verifier (`@antseed/cli`): a damaged audit window, submit ledger or list of retries given up no longer stops every `run` and `submit`: it is kept under another name and started again.
+- Verifier (`@antseed/cli`): the reference for Gemini 4 Argon is asked at Google Vertex, since OpenRouter no longer lists Google AI Studio for it.
+- Verifier (`@antseed/cli`): a model's audit window waits, for up to 3 hours, until the buyer has found the sellers audited since the last epoch began. A buyer that had just started, or a computer that had slept, could open it with one seller, and the others got no audit that epoch.
+- Verifier (`@antseed/cli`): a connection that died while the computer slept fails its request instead of ending the whole `verifier run` with `setTypeOfService EINVAL`.

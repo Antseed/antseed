@@ -76,6 +76,7 @@ import {
   type SweepReceiptPayload,
   type CloseChannelResultPayload,
 } from "./types/protocol.js";
+import { ReceiptStoreHealth } from "./verification/receipt-store.js";
 import { VerificationStorage } from "./verification/storage.js";
 import { VerificationSampler } from "./verification/samples.js";
 import { VerificationRetention } from "./verification/retention.js";
@@ -787,6 +788,7 @@ export class AntseedNode extends EventEmitter {
   private _channelStore: ChannelStore | null = null;
   /** Buyer-side response authentication storage. */
   private _verificationStorage: VerificationStorage | null = null;
+  private readonly _receiptStoreHealth = new ReceiptStoreHealth((message) => console.warn(`[Node] Response receipts are not kept: ${message}.`));
   /** Buyer-side plaintext evidence sampler for verified response auths. */
   private _verificationSampler: VerificationSampler | null = null;
   /** Background pruning that keeps verification.db and the evidence samples bounded. */
@@ -3339,9 +3341,19 @@ export class AntseedNode extends EventEmitter {
         };
         this.emit('response-auth', event);
       }
-      this._verificationStorage?.insertResponseAuth(record);
+      try {
+        this._verificationStorage?.insertResponseAuth(record);
+      } catch (err) {
+        debugWarn(`[Node] Response receipt for ${record.requestId.slice(0, 8)} not kept: ${err instanceof Error ? err.message : err}`);
+        this._receiptStoreHealth.fail(err, { opened: true });
+      }
     },
   };
+
+  /** Why this node can't keep response receipts now (`verification.db` is damaged or not writable), or null when it can. */
+  receiptStoreError(): string | null {
+    return this._receiptStoreHealth.error(this._verificationStorage);
+  }
 
   private _initializeVerificationStorage(dataDir: string): void {
     if (this._verificationStorage) return;
@@ -3365,7 +3377,7 @@ export class AntseedNode extends EventEmitter {
       this._verificationRetention.start();
       debugLog("[Node] Verification storage initialized");
     } catch (err) {
-      debugWarn(`[Node] Verification storage unavailable: ${err instanceof Error ? err.message : err}`);
+      this._receiptStoreHealth.fail(err, { opened: this._verificationStorage !== null });
     }
   }
 

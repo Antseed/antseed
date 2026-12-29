@@ -10,7 +10,7 @@ import type { CheckReading } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { loadPlannerOtherOpinions, readModuleReports } from '../module-reports.js'
 import { NODE_ERROR, UNKNOWN_AGENT } from '../own-agents.test-support.js'
-import { v2BillingSource, v2ReportSource } from '../run-chain.js'
+import { v2BillingSource, v2ReportSource, type V2ReportSource } from '../run-chain.js'
 import type { SameCheckConfirmationV1 } from '../same-check.js'
 import { prepareBilling, recheckBilling } from './billing.js'
 import { alreadyJudgedByOther } from '../third-opinion.js'
@@ -180,6 +180,24 @@ test('two keys with one payout: the sibling never confirms the operator\'s own D
   assert.deepEqual([sibling.audit, sibling.dropped.map((row) => row.code)], [null, ['already-on-chain']])
   const other = await prepareKbfV2({ suite, self: THIRD, audit: audit({ kbf: 'flag' }), ...await guardsOf(suite, THIRD) })
   assert.deepEqual(other.dropped.map((row) => row.code), ['confirmation-hold'], 'the confirmer reaches the same-check')
+})
+
+test('a result that waits in the auditor channel is left out as such, and stays unsent', async () => {
+  const kbf = chainOf().suite
+  const billing = billingChainOf().suite
+  /** Like `withChannelReports`: the waiting report is no event of the chain. */
+  const guards = (suite: VerificationV2Suite, source: V2ReportSource, checkFlags: number) => {
+    const { checks: _, ...waiting } = report(FIRST, VERIFIER_VERDICT.DIFF)
+    return guardsOf(suite, FIRST, { ...source, queryServiceAudits: async () => [{ ...waiting, round: 0, checkFlags, blockNumber: 1_000_000_000_050 }] })
+  }
+  for (const { audit: sent, dropped } of [
+    await prepareKbfV2({ suite: kbf, self: FIRST, audit: audit({ kbf: 'flag' }), ...await guards(kbf, v2ReportSource(kbf, EPOCH), 1) }),
+    await prepareBilling({ suite: billing, self: FIRST, audit: audit({ overhead: 'flag' }), ...await guards(billing, v2BillingSource(billing, EPOCH)!, 1) }),
+  ]) {
+    assert.equal(sent, null)
+    assert.deepEqual(dropped.map((row) => [row.code, row.held]), [['in-channel', true]])
+    assert.match(dropped[0]!.reason, /waits in the auditor channel.*not on chain yet/)
+  }
 })
 
 test('a waiting DIFF on an operator\'s own seller is never given to one of its keys: the contract would leave the result out', async () => {

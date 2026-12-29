@@ -4020,6 +4020,41 @@ for (const hasOtherSeller of [true, false]) {
   })
 }
 
+test('a request that needs its receipt kept asks no seller while the receipt database fails', async () => {
+  const peer = makePeer('a', ['openai'])
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  let asked = 0
+  Object.assign((proxy as any)._node, {
+    receiptStoreError: () => 'the buyer\'s receipt database (verification.db) does not work',
+    sendRequest: async (_peer: PeerInfo, { requestId }: { requestId: string }) => {
+      asked += 1
+      return { requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"choices":[{"message":{"content":"ok"}}]}') }
+    },
+  })
+  const send = (headers: Record<string, string>) => invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId, ...headers } }))
+
+  const refused = await send({ 'x-antseed-capture-response-auth-preimages': '1' })
+  assert.equal(refused.statusCode, 503)
+  assert.deepEqual(JSON.parse(String(refused.body)).error, {
+    type: 'server_error', code: 'receipt_store_failed', message: 'the buyer\'s receipt database (verification.db) does not work',
+  })
+  assert.equal(refused.headers['x-antseed-buyer-error'], 'receipt_store_failed')
+  assert.equal(asked, 0)
+  assert.equal((await send({})).statusCode, 200, 'an ordinary request goes on')
+  assert.equal(asked, 1)
+
+  // A seller that says the same can't stop an audit with it.
+  Object.assign((proxy as any)._node, {
+    receiptStoreError: () => null,
+    sendRequest: async (_peer: PeerInfo, { requestId }: { requestId: string }) => ({
+      requestId, statusCode: 503, headers: { 'content-type': 'application/json', 'X-Antseed-Buyer-Error': 'receipt_store_failed' }, body: Buffer.from(String(refused.body)),
+    }),
+  })
+  const forged = await send({ 'x-antseed-capture-response-auth-preimages': '1' })
+  assert.equal(forged.statusCode, 503)
+  assert.deepEqual(Object.keys(forged.headers).filter((name) => /buyer-error/i.test(name)), [])
+})
+
 test('verifier preimage capture header stays local and enables exact capture', async () => {
   const peer = makePeer('a', ['openai'])
   const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())

@@ -49,8 +49,9 @@ export interface ExchangeContext {
   /** Audits signed earlier that no other auditor got. `hold` prepares them again, and takes one from here if it is still the same. */
   unshared: readonly OwnState['audits'][number][]
   /**
-   * Billing audits whose evidence shows a DIFF that no other auditor knows yet (`unsharedDiffs`). Billing's `hold` leaves
-   * them here, and KBF's, right after it, shares them at once with the model audits that carry the DIFF, or not at all.
+   * All billing audits of a model where one shows a DIFF that no other auditor knows yet (`unsharedDiffs`). Billing's
+   * `hold` leaves them here, and KBF's, right after it, shares them at once with the model audits that carry the DIFF, or
+   * not at all.
    */
   billingWithDiff: AuditToHold[]
   /** The models (lower case) a run is working on, or null while that is unknown. */

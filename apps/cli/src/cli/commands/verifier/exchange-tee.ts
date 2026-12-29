@@ -13,7 +13,7 @@ import { revertReason } from '../../../verifier/publish/outcome.js'
 import { advertisesTee, attestTeeFromProxy, type TeeAttestOutcome, type WaitingNones } from '../../../verifier/publish/tee-live.js'
 import { asError, peerComparisonKey } from '../../../verifier/utils.js'
 import type { ExchangeContext, ExchangeModule } from './exchange-context.js'
-import { pendingTransactionReason } from './submit-v2.js'
+import { assertChannelRebuilt, pendingTransactionReason } from './submit-v2.js'
 import { waitForSubmitLock } from './submit-workflow.js'
 
 /**
@@ -56,6 +56,7 @@ export function waitingNones({ suite, signer, config, dataDir, evidenceDir }: {
     hold: async (none) => {
       if (!await load()) return false
       return await change(async (view, save) => {
+        assertChannelRebuilt(view, await chainNow(suite.provider))
         const held = noneOn(view.own, BigInt(none.agentId))
         if (held && isSameRound(held.audit, none)) return isWaiting(held, view)
         const now = await chainNow(suite.provider)
