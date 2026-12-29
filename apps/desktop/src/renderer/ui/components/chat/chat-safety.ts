@@ -12,9 +12,12 @@ type MatchCandidate = {
   priority: number;
 };
 
-const ZERO_WIDTH_CHARS = /[\u200B-\u200D\uFEFF]/g;
+export const ZERO_WIDTH_CHAR_RANGES = '\\u200B-\\u200D\\uFEFF';
+const ZERO_WIDTH_CHARS = new RegExp(`[${ZERO_WIDTH_CHAR_RANGES}]`, 'g');
 const EVM_ADDRESS_PATTERN = /\b0x[a-fA-F0-9]{40}\b/g;
 const BITCOIN_ADDRESS_PATTERN = /\b(?:bc1[ac-hj-np-z02-9]{25,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b/gi;
+// The account in a Nano address, without its `nano_` or `xrb_`: markdown can split the two at the `_`.
+const NANO_ACCOUNT_PATTERN = /(?<![a-z\d])[13][13-9a-km-uw-z]{59}(?![a-z\d])/gi;
 const COSMOS_ADDRESS_PATTERN = /\b[a-z]{2,16}1[0-9a-z]{38,58}\b/gi;
 // Broad enough to catch common Solana/base58 addresses, but constrained to avoid
 // ordinary prose: base58 only, 32-44 chars, and at least one digit. Case is not
@@ -22,7 +25,7 @@ const COSMOS_ADDRESS_PATTERN = /\b[a-z]{2,16}1[0-9a-z]{38,58}\b/gi;
 // still trigger the safety gate; recall matters more than precision here.
 const SOLANA_ADDRESS_PATTERN = /\b(?=[1-9A-HJ-NP-Za-km-z]{32,44}\b)(?=[1-9A-HJ-NP-Za-km-z]*\d)[1-9A-HJ-NP-Za-km-z]{32,44}\b/g;
 
-function stripZeroWidthChars(text: string): string {
+export function stripZeroWidthChars(text: string): string {
   return text.replace(ZERO_WIDTH_CHARS, '');
 }
 
@@ -51,6 +54,7 @@ function collectSensitiveArtifacts(text: string): MatchCandidate[] {
 
   pushRegexMatches(candidates, text, EVM_ADDRESS_PATTERN, 'EVM', 5);
   pushRegexMatches(candidates, text, BITCOIN_ADDRESS_PATTERN, 'Bitcoin', 4);
+  pushRegexMatches(candidates, text, NANO_ACCOUNT_PATTERN, 'Nano', 4);
   pushRegexMatches(candidates, text, COSMOS_ADDRESS_PATTERN, 'Cosmos', 3);
   pushRegexMatches(candidates, text, SOLANA_ADDRESS_PATTERN, 'wallet-like', 2);
 
