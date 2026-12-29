@@ -29,6 +29,20 @@ export function isToolPermissionAutoAllowed(permissionKey: string): boolean {
   return AUTO_ALLOWED_TOOL_PERMISSION_KEYS.has(permissionKey);
 }
 
+/**
+ * Whether a tool call runs without a prompt: its class is auto-allowed, or the
+ * user saved "always allow" for it. A saved grant counts only for a class that
+ * can be always-allowed, so a class that always asks (`bash:sensitive`,
+ * `bash:other`) asks even when a grant for its key exists.
+ */
+export async function isToolCallPreapproved(
+  approval: Pick<ToolApprovalRequest, 'permissionKey' | 'canAlwaysAllow'>,
+  isSavedForModel: (permissionKey: string) => Promise<boolean>,
+): Promise<boolean> {
+  if (isToolPermissionAutoAllowed(approval.permissionKey)) return true;
+  return approval.canAlwaysAllow && await isSavedForModel(approval.permissionKey);
+}
+
 function hasScope(scopeId: string | null | undefined): boolean {
   return Boolean(scopeId?.trim());
 }
@@ -341,9 +355,28 @@ function isReadOnlyGitStage(stage: ShellStage): boolean {
     && isRead(args);
 }
 
+// One git invocation and nothing else: no pipe, chaining, redirect or word the
+// shell computes, so a "git changes" grant covers only git itself.
+function isStandaloneGitCommand(command: string): boolean {
+  const stages = parsePipeline(command);
+  const stage = stages?.length === 1 ? stages[0] : undefined;
+  return stage !== undefined && stage.words[0] === 'git' && !stage.redirects && !stage.expands;
+}
+
 function isFileChangingShellCommand(command: string): boolean {
   return hasShellWriteOperator(command)
     || /\b(?:mv|cp|mkdir|touch|install|ln|python|python3|node|npm|pnpm|yarn|bun)\b/.test(command);
+}
+
+// Always asks: it can't be saved, and a saved grant never covers it.
+function otherShellCommand(scopeId?: string | null): BashPermissionClass {
+  return {
+    key: 'bash:other',
+    label: 'other shell commands',
+    title: 'Allow shell command?',
+    alwaysAllowLabel: `Always allow shell commands ${scopeSuffix(scopeId)}`,
+    canAlwaysAllow: false,
+  };
 }
 
 function classifyBashCommand(command: string, scopeId?: string | null): BashPermissionClass {
@@ -382,13 +415,18 @@ function classifyBashCommand(command: string, scopeId?: string | null): BashPerm
         canAlwaysAllow,
       };
     }
-    return {
-      key: 'bash:git-write',
-      label: 'git change commands',
-      title: 'Allow git change command?',
-      alwaysAllowLabel: `Always allow git changes ${scopeSuffix(scopeId)}`,
-      canAlwaysAllow,
-    };
+    if (isStandaloneGitCommand(command)) {
+      return {
+        key: 'bash:git-write',
+        label: 'git change commands',
+        title: 'Allow git change command?',
+        alwaysAllowLabel: `Always allow git changes ${scopeSuffix(scopeId)}`,
+        canAlwaysAllow,
+      };
+    }
+    // A git command piped into, chained with or redirected to something else:
+    // a saved "always allow git changes" must not cover the other part.
+    return otherShellCommand(scopeId);
   }
 
   if (isReadOnlyPipeline(normalized, isReadOnlyStage)) {
@@ -411,13 +449,7 @@ function classifyBashCommand(command: string, scopeId?: string | null): BashPerm
     };
   }
 
-  return {
-    key: 'bash:other',
-    label: 'other shell commands',
-    title: 'Allow shell command?',
-    alwaysAllowLabel: `Always allow shell commands ${scopeSuffix(scopeId)}`,
-    canAlwaysAllow: false,
-  };
+  return otherShellCommand(scopeId);
 }
 
 export function describeToolApproval(toolName: string, input: Record<string, unknown>, scopeId?: string | null): Pick<ToolApprovalRequest, 'permissionKey' | 'permissionLabel' | 'title' | 'description' | 'subject' | 'alwaysAllowLabel' | 'canAlwaysAllow'> {

@@ -53,7 +53,7 @@ import {
 import {
   effectivePermissionMode,
   describeToolApproval,
-  isToolPermissionAutoAllowed,
+  isToolCallPreapproved,
   requiresToolApproval,
 } from './tool-policy.js';
 import {
@@ -363,10 +363,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           ? event.input as Record<string, unknown>
           : {};
         const description = describeToolApproval(event.toolName, input, permissionModel);
-        if (isToolPermissionAutoAllowed(description.permissionKey)) {
-          return undefined;
-        }
-        if (await isToolAllowedForModel(permissionModel, description.permissionKey)) {
+        if (await isToolCallPreapproved(description, (key) => isToolAllowedForModel(permissionModel, key))) {
           return undefined;
         }
 
@@ -383,6 +380,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         });
 
         if (decision === 'always_allow') {
+          // A class that always asks is allowed this once and never saved.
+          if (!description.canAlwaysAllow) return undefined;
           try {
             await allowToolForModel(permissionModel, description.permissionKey);
           } catch (error) {

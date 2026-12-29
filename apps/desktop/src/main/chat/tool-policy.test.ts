@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   describeToolApproval,
   effectivePermissionMode,
+  isToolCallPreapproved,
   isToolPermissionAutoAllowed,
   requiresToolApproval,
 } from './tool-policy.js';
@@ -292,6 +293,41 @@ test('quoted or escaped spellings of a blocked shell option are not auto-allowed
       `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
     );
   }
+});
+
+test('a saved "always allow git changes" grant covers standalone git changes and nothing piped or chained after git', async () => {
+  const saved = new Set(['bash:git-write']);
+  const isSaved = async (key: string) => saved.has(key);
+  for (const command of ['git commit -m "fix: x"', 'git checkout -b feat/x', 'git config core.pager less']) {
+    const approval = describeBash(command);
+    assert.equal(approval.permissionKey, 'bash:git-write', `expected ${command} to classify as bash:git-write`);
+    assert.equal(await isToolCallPreapproved(approval, isSaved), true, `expected the grant to cover ${command}`);
+  }
+  for (const command of [
+    'git log | sh',
+    'git log | python -c x',
+    'git diff | grep foo | bash',
+    'git status && node x.js',
+    'git log; node x.js',
+    'git log > notes.txt',
+    'git log $OPTS',
+  ]) {
+    const approval = describeBash(command);
+    assert.notEqual(approval.permissionKey, 'bash:git-write', `expected ${command} not to classify as bash:git-write`);
+    assert.equal(await isToolCallPreapproved(approval, isSaved), false, `expected ${command} to prompt`);
+  }
+});
+
+test('a saved grant never covers a class that always asks', async () => {
+  const isSaved = async () => true;
+  for (const command of ['git log | sh', 'sudo make install']) {
+    const approval = describeBash(command);
+    assert.equal(approval.canAlwaysAllow, false);
+    assert.equal(await isToolCallPreapproved(approval, isSaved), false, `expected ${command} to prompt`);
+  }
+  assert.equal(await isToolCallPreapproved(describeBash('git status'), async () => false), true);
+  assert.equal(await isToolCallPreapproved(describeBash('pnpm install'), async () => false), false);
+  assert.equal(await isToolCallPreapproved(describeBash('pnpm install'), isSaved), true);
 });
 
 test('git config reads stay auto-allowed', () => {
