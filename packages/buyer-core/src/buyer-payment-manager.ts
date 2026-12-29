@@ -1,4 +1,4 @@
-import { hexlify, randomBytes, verifyTypedData } from 'ethers';
+import { hexlify, MaxUint256, randomBytes, verifyTypedData } from 'ethers';
 import { type AbstractSigner } from 'ethers';
 import type { BuyerIdentity } from './interfaces.js';
 import type { PaymentMux } from './payment-mux.js';
@@ -25,7 +25,7 @@ import {
   boundServiceMetadata,
 } from '@antseed/protocol/signatures';
 import type { SpendingAuthMessage, SpendingAuthMetadata } from '@antseed/protocol/signatures';
-import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from '@antseed/protocol/worker-attribution';
+import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution, workerTailProblem } from '@antseed/protocol/worker-attribution';
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
@@ -391,23 +391,37 @@ function storedVerifiedCost({ authMax, workerCreditDue }: StoredChannel): bigint
   return credit && (credit.cumulative === signed || credit.verifiedCost > signed) ? credit.verifiedCost : signed;
 }
 
-/** Whether `stored`, the metadata of a signed authorization, counts more usage or worker credit than `incoming`. */
+/** Signed metadata read back; null when it is none, or of a version this buyer does not sign. */
+function decodedMetadata(encoded: string | null): SpendingAuthMetadata | null {
+  try {
+    const { version: _version, workers, ...metadata } = decodeSpendingAuthMetadata(encoded ?? '0x');
+    return workers?.length ? { ...metadata, workers } : metadata;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether `incoming`, signed for `amount`, credits a worker less than `stored` does, or more in all than it signs: a pool's seller keeps no such authorization. */
+function losesWorkerCredit(stored: string | null, incoming: string | null, amount: bigint): boolean {
+  try {
+    return workerTailProblem(incoming || '0x', amount, stored ? decodeWorkerTail(stored) : null) !== null;
+  } catch {
+    return true;
+  }
+}
+
+/** Whether `stored`, the metadata of a signed authorization, counts more usage than `incoming`, or more credit for any worker. */
 function countsMoreThan(stored: string | null, incoming: string | null): boolean {
-  if (!stored || stored.toLowerCase() === incoming?.toLowerCase()) return false;
   const counts = (encoded: string | null): bigint[] => {
-    try {
-      const decoded = decodeSpendingAuthMetadata(encoded ?? '0x');
-      return [
-        decoded.cumulativeInputTokens, decoded.cumulativeOutputTokens, decoded.cumulativeRequestCount, decoded.cumulativeOutputImages,
-        decoded.cumulativeVideoGenerations, decoded.cumulativeVideoSeconds, decoded.cumulativeInputCharacters,
-        (decoded.workers ?? []).reduce((sum, { cumulativeAmount }) => sum + cumulativeAmount, 0n),
-      ];
-    } catch {
-      return [];
-    }
+    const metadata = decodedMetadata(encoded);
+    return metadata ? [
+      metadata.cumulativeInputTokens, metadata.cumulativeOutputTokens, metadata.cumulativeRequestCount, metadata.cumulativeOutputImages ?? 0n,
+      metadata.cumulativeVideoGenerations ?? 0n, metadata.cumulativeVideoSeconds ?? 0n, metadata.cumulativeInputCharacters ?? 0n,
+      (metadata.services ?? []).reduce((sum, { cumulativeCachedInputTokens }) => sum + cumulativeCachedInputTokens, 0n),
+    ] : [];
   };
   const other = counts(incoming);
-  return counts(stored).some((count, index) => count > (other[index] ?? 0n));
+  return counts(stored).some((count, index) => count > (other[index] ?? 0n)) || losesWorkerCredit(stored, incoming, MaxUint256);
 }
 
 /** What a frame's reported tokens cost at `pricing`; nothing when the buyer knows no price. */
@@ -422,11 +436,8 @@ function reportedTokenCost(payload: NeedAuthPayload, pricing: ServicePricing | n
   return computeCostUsdc(Number(fresh), Number(BigInt(payload.outputTokens ?? '0')), pricing, Number(cached));
 }
 
-/**
- * `claim` for an answer with refused images, without them: the accepted images at their exact price, and the tokens the
- * seller itself reports, up to what the buyer counted. Tokens it reports none of are not added: it bills nothing for them.
- */
-function withoutRefusedImages(claim: NeedAuthPayload, record: DeliveredResponse, pricing: ServicePricing | null): NeedAuthPayload {
+/** The token counts a frame claims, each priced on its own. One that is no count reads as none. */
+function claimedTokens(claim: NeedAuthPayload): { fresh: bigint; cached: bigint; output: bigint } {
   const count = (reported: string | undefined): bigint => {
     try {
       const value = BigInt(reported ?? '0');
@@ -435,20 +446,37 @@ function withoutRefusedImages(claim: NeedAuthPayload, record: DeliveredResponse,
       return 0n;
     }
   };
-  const least = (...amounts: bigint[]): bigint => amounts.reduce((a, b) => (b < a ? b : a));
-  const seen = record.usage ?? { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n, unitUsage: undefined };
   const input = count(claim.inputTokens);
   const cached = count(claim.cachedInputTokens);
   const fresh = claim.freshInputTokens != null ? count(claim.freshInputTokens) : input > cached ? input - cached : 0n;
+  return { fresh, cached, output: count(claim.outputTokens) };
+}
+
+/** The token counts of a response, as `claimedTokens` splits them. */
+function observedTokens(usage: DeliveredResponse['usage']): { fresh: bigint; cached: bigint; output: bigint } {
+  const { inputTokens: input, cachedInputTokens: cached, outputTokens: output } = usage ?? { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n };
+  return { fresh: input > cached ? input - cached : 0n, cached, output };
+}
+
+/**
+ * `claim` for an answer with refused images, without them: the accepted images at their exact price, and the tokens the
+ * seller itself reports, up to what the buyer counted. Tokens it reports none of are not added: it bills nothing for them.
+ */
+function withoutRefusedImages(claim: NeedAuthPayload, record: DeliveredResponse, pricing: ServicePricing | null): NeedAuthPayload {
+  const least = (...amounts: bigint[]): bigint => amounts.reduce((a, b) => (b < a ? b : a));
+  const claimed = claimedTokens(claim);
+  const seen = observedTokens(record.usage);
   // Each priced component on its own: cached input claimed as fresh would raise the price.
-  const seenFresh = seen.inputTokens > seen.cachedInputTokens ? seen.inputTokens - seen.cachedInputTokens : 0n;
+  const fresh = least(claimed.fresh, seen.fresh);
+  const cached = least(claimed.cached, seen.cached);
   const corrected: NeedAuthPayload = {
     ...claim,
-    inputTokens: least(input, seen.inputTokens).toString(),
-    cachedInputTokens: least(cached, seen.cachedInputTokens).toString(),
-    freshInputTokens: least(fresh, seenFresh).toString(),
-    outputTokens: least(count(claim.outputTokens), seen.outputTokens).toString(),
-    billingUsage: seen.unitUsage ? unitUsageToBillingReport(seen.unitUsage) : undefined,
+    // The input that is paid for: the counts signed with the charge say no more than it covers.
+    inputTokens: (fresh + cached).toString(),
+    cachedInputTokens: cached.toString(),
+    freshInputTokens: fresh.toString(),
+    outputTokens: least(claimed.output, seen.output).toString(),
+    billingUsage: record.usage?.unitUsage ? unitUsageToBillingReport(record.usage.unitUsage) : undefined,
   };
   const payable = (record.imageCostUsdc ?? record.costUsdc) + reportedTokenCost(corrected, pricing);
   return { ...corrected, lastRequestCost: least(BigInt(claim.lastRequestCost ?? '0'), payable, record.costUsdc).toString() };
@@ -702,25 +730,21 @@ export class BuyerPaymentManager {
       const before = this._stateChannel.get(peerId);
       this._adopting.set(peerId, channel);
       try {
-        if (this._channelStore.commitAuthorization) {
-          await this._channelStore.commitAuthorization(channel, stored ? this._channelStore.getChannelMetadata(stored).services : []);
-        } else {
-          this._channelStore.upsertChannel(channel);
-          await this._channelStore.flush?.();
-        }
+        await this._storeAuthorization(channel, stored ? this._channelStore.getChannelMetadata(stored).services : []);
       } finally {
         this._adopting.delete(peerId);
       }
       const now = this._stateChannel.get(peerId);
       const replaced = now !== undefined && now !== before && now !== channel.sessionId;
       if (replaced || !this._isLive(channel)) throw writeDropped(peerId);
-      this.adoptPersistedAuthorization(channel);
+      this._adopt(channel, external.reserveSalt == null);
     });
   }
 
   /**
    * Whether storing `external` would undo something newer: its seller's channel was replaced since it came in, its own
-   * channel is stored but no longer the live one, or that channel has more signed, or more counted at the same amount.
+   * channel is stored but no longer the live one, or that channel has more signed, more credited to a worker, or more
+   * counted at the same amount.
    */
   private _isStaleExternal(external: StoredChannel, stored: StoredChannel | null, activeBefore: string | null): boolean {
     const active = this.getActiveSession(external.peerId)?.sessionId ?? null;
@@ -730,7 +754,9 @@ export class BuyerPaymentManager {
     const amount = BigInt(external.authMax);
     const inMemory = this._stateChannel.get(external.peerId) === stored.sessionId ? this.getCumulativeAmount(external.peerId) : 0n;
     const signed = BigInt(stored.authMax) > inMemory ? BigInt(stored.authMax) : inMemory;
-    return amount < signed || (amount === signed && countsMoreThan(stored.latestMetadata, external.latestMetadata));
+    return amount < signed
+      || losesWorkerCredit(stored.latestMetadata, external.latestMetadata, amount)
+      || (amount === signed && countsMoreThan(stored.latestMetadata, external.latestMetadata));
   }
 
   /**
@@ -745,19 +771,31 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * `external` with what is known of its channel (`stored`): its response counters, verified cost, worker credit and
-   * dispute. Only a new channel has none. A reserve signed at the amount and metadata of the latest SpendingAuth leaves that one valid.
+   * `external` with what is known of its channel (`stored`): its history, response counters, verified cost, worker credit
+   * and dispute, and its reserve unless `external` signs one. Only a new channel has none. A reserve signed at the amount
+   * and metadata of the latest SpendingAuth leaves that one valid.
    */
   private _withKnownChannelState(external: StoredChannel, stored: StoredChannel | null): StoredChannel {
     if (!stored) return { ...external, workerCreditDue: null };
     const { peerId } = external;
-    const sameTotals = external.authMax === stored.authMax && external.latestMetadata === stored.latestMetadata;
-    const channel = {
+    // The same signed values can be spelled in more than one way: hex digits in either case.
+    const sameTotals = BigInt(external.authMax) === BigInt(stored.authMax)
+      && (external.latestMetadata ?? '').toLowerCase() === (stored.latestMetadata ?? '').toLowerCase();
+    const channel: StoredChannel = {
+      ...stored,
       ...external,
+      nonce: stored.nonce,
+      previousSessionId: stored.previousSessionId,
       tokensDelivered: stored.tokensDelivered,
       previousConsumption: stored.previousConsumption,
       requestCount: stored.requestCount,
-      latestSpendingAuthSig: external.latestSpendingAuthSig ?? (sameTotals ? stored.latestSpendingAuthSig : null),
+      reservedAt: stored.reservedAt,
+      createdAt: stored.createdAt,
+      ...(sameTotals ? {
+        authMax: stored.authMax,
+        latestMetadata: stored.latestMetadata,
+        latestSpendingAuthSig: external.latestSpendingAuthSig ?? stored.latestSpendingAuthSig,
+      } : {}),
     };
     const tracked = this._stateChannel.get(peerId) === channel.sessionId;
     const verifiedCost = tracked ? this.getVerifiedCost(peerId) : storedVerifiedCost(stored);
@@ -777,6 +815,11 @@ export class BuyerPaymentManager {
    * holds already, what the buyer received, verified, still owes and refused on it stands.
    */
   adoptPersistedAuthorization(external: StoredChannel): void {
+    this._adopt(external, false);
+  }
+
+  /** `sameReserve`: the authorization signs no reserve, so what this manager holds of its channel's stands too. */
+  private _adopt(external: StoredChannel, sameReserve: boolean): void {
     this._assertOwnAuthorization(external);
     const { peerId } = external;
     const channel = { ...external, sessionId: this.storedChannelId(peerId, external.sessionId) };
@@ -786,8 +829,17 @@ export class BuyerPaymentManager {
       credit: this._workerCreditDue.get(peerId),
       disputed: this._disputedChannels.has(peerId),
       responses: this._responseTokenTotals.get(peerId),
+      metadata: this._metadata.get(peerId),
     } : null;
-    this._hydrateChannel(channel, false);
+    this._hydrateChannel(known && sameReserve ? {
+      ...channel,
+      reserveSalt: undefined, initialReserveAmount: undefined, reserveMaxAmount: undefined, reserveAuthPending: undefined, confirmedReserveAmount: undefined,
+    } : channel, false);
+    // The usage signed so far, which the response counters are not: they hold answers still to be billed too, and those
+    // are counted when they are. It is what this manager signed, unless the authorization counts more.
+    const metadata = known?.metadata ?? this._sanitizeMetadata(this._metadata.get(peerId));
+    const signed = countsMoreThan(channel.latestMetadata, encodeMetadata(metadata)) ? decodedMetadata(channel.latestMetadata) : null;
+    this._metadata.set(peerId, signed ? this._sanitizeMetadata(signed) : metadata);
     if (!known) return;
     if (known.ledger) this._requestLedgers.set(peerId, known.ledger);
     if (known.credit) this._workerCreditDue.set(peerId, known.credit);
@@ -1814,12 +1866,17 @@ export class BuyerPaymentManager {
       requestCount: Number(sanitized.cumulativeRequestCount),
       latestMetadata: channel.latestMetadata ?? encodeMetadata(sanitized),
     };
+    await this._storeAuthorization(snapshot, services);
+  }
+
+  /** Durably write a channel's row and its per-service totals, as they are. */
+  private async _storeAuthorization(channel: StoredChannel, services: SpendingAuthMetadata['services']): Promise<void> {
     if (this._channelStore.commitAuthorization) {
-      await this._channelStore.commitAuthorization(snapshot, services);
+      await this._channelStore.commitAuthorization(channel, services);
       return;
     }
-    this._channelStore.replaceMetadataServiceTotals(snapshot.sessionId, services);
-    this._channelStore.upsertChannel(snapshot);
+    this._channelStore.replaceMetadataServiceTotals(channel.sessionId, services);
+    this._channelStore.upsertChannel(channel);
     await this._channelStore.flush?.();
   }
 
@@ -2180,13 +2237,13 @@ export class BuyerPaymentManager {
     if (pending?.confirmedAmount === 0n) {
       this._currentReserveCeiling.set(sellerPeerId, pending.maxAmount);
       this._pendingReserveAuth.delete(sellerPeerId);
-      const metadata = this._sanitizeMetadata(this._metadata.get(sellerPeerId));
-      await this._commitAuthorization({
+      // It signs nothing: the row keeps its response counters, which can hold answers no signed metadata counts yet.
+      await this._storeAuthorization(withVerifiedCost({
         ...session,
         reserveAuthPending: false,
         confirmedReserveAmount: pending.maxAmount.toString(),
         updatedAt: Date.now(),
-      }, metadata);
+      }, this._disputedChannels.has(sellerPeerId), this.getVerifiedCost(sellerPeerId)), this._sanitizeMetadata(this._metadata.get(sellerPeerId)).services);
     }
     debugLog(`[BuyerPayment] AuthAck confirmed: channel=${session.sessionId.slice(0, 18)}...`);
   }
@@ -2277,7 +2334,10 @@ export class BuyerPaymentManager {
     return exact + this._costCeilingWithTolerance(record.costUsdc - exact, billing);
   }
 
-  /** Whether a claim for an answer with refused images bills none of them, by its image count and by its cost. */
+  /**
+   * Whether a claim for an answer with refused images bills none of them, by its image count and by its cost. Its tokens
+   * are judged by component, at the cost tolerance: what it leaves out of one does not cover too much of another.
+   */
   private _claimsNoMoreThanOwed(
     claim: NeedAuthPayload,
     record: DeliveredResponse,
@@ -2289,6 +2349,11 @@ export class BuyerPaymentManager {
       if (accepted && !claim.billingUsage) return false;
       const claimed = claim.billingUsage ? countUnits(unitUsageFromReport(claim.billingUsage), 'output_images') : 0n;
       const cost = BigInt(claim.lastRequestCost ?? '0');
+      const tokens = claimedTokens(claim);
+      const seen = observedTokens(record.usage);
+      const within = (count: bigint, most: bigint) => count <= this._costCeilingWithTolerance(most, billing);
+      // An attempt cut off early has no counts of its own, only the most it may cost.
+      if (record.usage && !(within(tokens.fresh, seen.fresh) && within(tokens.cached, seen.cached) && within(tokens.output, seen.output))) return false;
       return claimed <= countUnits(accepted, 'output_images')
         && cost - reportedTokenCost(claim, pricing) <= (record.imageCostUsdc ?? record.costUsdc)
         && cost <= this._mostOwedFor(record, billing);

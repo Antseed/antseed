@@ -16,7 +16,7 @@ import { toPeerId } from '../src/types/peer.js';
 import type { SerializedHttpResponse, SerializedHttpRequest } from '../src/types/http.js';
 import * as codec from '../src/p2p/payment-codec.js';
 import { MessageType } from '../src/types/protocol.js';
-import { encodeMetadata, ZERO_METADATA } from '@antseed/protocol/signatures';
+import { decodeSpendingAuthMetadata, encodeMetadata, getServiceMetadataId, ZERO_METADATA, type SpendingAuthMetadata } from '@antseed/protocol/signatures';
 import { computeOneOffChannelPlan, type NeedAuthPayload, type PaymentRequiredPayload, type SpendingAuthPayload } from '@antseed/protocol/messages';
 
 const enc = new TextEncoder();
@@ -899,17 +899,128 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         expect(sent).toHaveLength(1);
       });
 
-      it('keeps the usage counted on its channel, and the SpendingAuth beside a reserve signed at its amount', async () => {
+      const A = '0x' + '44'.repeat(20);
+      const B = '0x' + '55'.repeat(20);
+      const credited = (a: bigint, b: bigint) => encodeMetadata({
+        ...ZERO_METADATA, workers: [{ worker: A, cumulativeAmount: a }, { worker: B, cumulativeAmount: b }].filter((entry) => entry.cumulativeAmount > 0n),
+      });
+      const cachedInput = (tokens: bigint) => encodeMetadata({
+        ...ZERO_METADATA,
+        services: [{
+          serviceId: getServiceMetadataId('chat'), cumulativeAmount: 0n, cumulativeInputTokens: 0n, cumulativeCachedInputTokens: tokens,
+          cumulativeOutputTokens: 0n, cumulativeRequestCount: 0n, cumulativeOutputImages: 0n,
+        }],
+      });
+      it.each<[string, string, string, string, 'refused' | 'applied']>([
+        ['moves credit from one worker to another', credited(600n, 400n), credited(400n, 600n), '1000', 'refused'],
+        ['moves credit from one worker to another, for more', credited(600n, 400n), credited(400n, 1_600n), '2000', 'refused'],
+        ['leaves a credited worker out, for more', credited(600n, 400n), credited(2_000n, 0n), '2000', 'refused'],
+        ['credits more to workers than it signs', credited(600n, 400n), credited(1_600n, 401n), '2000', 'refused'],
+        ['credits every worker at least as much, for more', credited(600n, 400n), credited(600n, 1_400n), '2000', 'applied'],
+        ['spells the same credit in upper case', credited(600n, 400n), upper(credited(600n, 400n)), '1000', 'applied'],
+        ['counts less cached input', cachedInput(5n), cachedInput(4n), '1000', 'refused'],
+        ['counts more cached input', cachedInput(5n), cachedInput(6n), '1000', 'applied'],
+      ])('that %s', async (_name, held, metadata, cumulativeAmount, expected) => {
+        const { channelId, apply, sent } = await withSigned1000();
+        store.upsertChannel({ ...store.getChannel(channelId)!, latestMetadata: held });
+        const before = store.getChannel(channelId)!;
+        const outcome = await apply(channelId, { metadata, cumulativeAmount, spendingAuthSig: '0x' + '33'.repeat(65) })
+          .then(() => 'applied', (error: { code?: string }) => (error.code === refused.code ? 'refused' : error.code));
+        expect(outcome).toBe(expected);
+        expect(sent).toHaveLength(expected === 'applied' ? 1 : 0);
+        if (expected === 'refused') expect(store.getChannel(channelId)).toEqual(before);
+        else expect(manager.latestSpendingAuth(SELLER)).toMatchObject({ cumulativeAmount, signature: '0x' + '33'.repeat(65) });
+      });
+
+      /** The usage signed last, in all and for its one service. */
+      const signedUsage = () => {
+        const pick = ({ cumulativeInputTokens, cumulativeOutputTokens, cumulativeRequestCount }: Omit<SpendingAuthMetadata, 'services'>) =>
+          [cumulativeInputTokens, cumulativeOutputTokens, cumulativeRequestCount].map(Number);
+        const { services, ...total } = decodeSpendingAuthMetadata(manager.latestSpendingAuth(SELLER)!.metadata);
+        return { total: pick(total), services: services.map(pick) };
+      };
+      /** The seller bills the response recorded as `owed`: 11 input and 100 output tokens. */
+      const billOwed = (channelId: string, required: string) => {
+        manager.trackRequestService('owed', 'chat');
+        return manager.handleNeedAuth(SELLER, {
+          channelId, requestId: 'owed', requiredCumulativeAmount: required, currentAcceptedCumulative: '1000', deposit: RESERVE.toString(),
+          lastRequestCost: '1533', inputTokens: '11', outputTokens: '100',
+        }, pmux);
+      };
+      const receiveOwed = () => {
+        manager.recordDeliveredResponse(SELLER, 'owed', {
+          costUsdc: 1_533n, service: 'chat', usage: { inputTokens: 11n, cachedInputTokens: 0n, outputTokens: 100n },
+        });
+        manager.recordAndPersistTokens(SELLER, 11, 100);
+      };
+
+      it.each([['without a replay', 0], ['after a replay', 1], ['after two replays', 2]])('counts an answer still to be billed once in what is signed: %s', async (_name, replays) => {
+        const { channelId, apply } = await withSigned1000();
+        receiveOwed();
+        for (let i = 0; i < replays; i += 1) await apply(channelId);
+        expect(manager.getResponseTokenTotals(SELLER)).toEqual({ input: 11, output: 100, requests: 1 });
+        await billOwed(channelId, '1533');
+        expect(manager.getCumulativeAmount(SELLER)).toBe(1_533n);
+        expect(signedUsage()).toEqual({ total: [11, 100, 1], services: [[11, 100, 1]] });
+        expect(store.getChannel(channelId)).toMatchObject({ tokensDelivered: '11', previousConsumption: '100', requestCount: 1 });
+        expect(manager.getResponseTokenTotals(SELLER)).toEqual({ input: 11, output: 100, requests: 1 });
+      });
+
+      it.each([['its own channel', true], ['a new channel', false]])('that counts more goes on from the usage it signs, on %s', async (_name, same) => {
+        const { channelId, apply } = await withSigned1000();
+        if (same) receiveOwed();
+        const id = same ? channelId : hexlify(randomBytes(32));
+        const usage = { cumulativeInputTokens: 50n, cumulativeOutputTokens: 60n, cumulativeRequestCount: 2n, cumulativeOutputImages: 0n };
+        await apply(id, {
+          cumulativeAmount: '2000', spendingAuthSig: '0x' + '33'.repeat(65),
+          metadata: encodeMetadata({
+            ...usage, services: [{ serviceId: getServiceMetadataId('chat'), cumulativeAmount: 2_000n, cumulativeCachedInputTokens: 0n, ...usage }],
+          }),
+        });
+        if (!same) receiveOwed();
+        await billOwed(id, '3533');
+        expect(manager.getCumulativeAmount(SELLER)).toBe(3_533n);
+        expect(signedUsage()).toEqual({ total: [61, 160, 3], services: [[61, 160, 3]] });
+      });
+
+      it.each([['confirmed', false], ['with a top-up still to confirm', true]])('that signs no reserve leaves the one of its channel as it is: %s', async (_name, toppedUp) => {
+        const { channelId, apply } = await withSigned1000();
+        if (toppedUp) {
+          onChain.set(channelId, chainInfo(1, RESERVE));
+          await manager.topUpReserve(SELLER, pmux);
+          expect(manager.hasPendingReserveAuth(SELLER)).toBe(true);
+        }
+        const reserveOf = ({ reserveSalt, initialReserveAmount, reserveMaxAmount, latestReserveAuthSig, latestReserveDeadline, reserveAuthPending, confirmedReserveAmount, createdAt, reservedAt }: StoredChannel) =>
+          ({ reserveSalt, initialReserveAmount, reserveMaxAmount, latestReserveAuthSig, latestReserveDeadline, reserveAuthPending, confirmedReserveAmount, createdAt, reservedAt });
+        const before = reserveOf(store.getChannel(channelId)!);
+        expect(before).toMatchObject({ reserveSalt: expect.any(String), reserveAuthPending: toppedUp, confirmedReserveAmount: RESERVE.toString() });
+        const ceiling = manager.getReserveCeiling(SELLER);
+        await apply(channelId);
+        expect(reserveOf(store.getChannel(channelId)!)).toEqual(before);
+        expect(manager.getReserveCeiling(SELLER)).toBe(ceiling);
+        expect(manager.hasPendingReserveAuth(SELLER)).toBe(toppedUp);
+        store.close();
+        setup();
+        expect(manager.canReplayReserveAuth(SELLER)).toBe(true);
+        expect(manager.hasPendingReserveAuth(SELLER)).toBe(toppedUp);
+      });
+
+      it.each([['as signed', (metadata: string) => metadata], ['in upper case', upper]])('keeps the usage counted on its channel, and the SpendingAuth beside a reserve signed at its amount, its metadata spelled %s', async (_name, spell) => {
         const { channelId, apply } = await withSigned1000();
         manager.recordAndPersistTokens(SELLER, 11, 100);
+        store.upsertChannel({ ...store.getChannel(channelId)!, latestMetadata: credited(600n, 400n) });
         const before = store.getChannel(channelId)!;
+        expect(upper(before.latestMetadata!)).not.toBe(before.latestMetadata);
+        const proof = manager.latestSpendingAuth(SELLER);
         await apply(channelId, {
-          spendingAuthSig: '0x' + '55'.repeat(65), reserveSalt: before.reserveSalt!, reserveMaxAmount: before.reserveMaxAmount!, reserveDeadline: before.deadline,
+          metadata: spell(before.latestMetadata!), spendingAuthSig: '0x' + '55'.repeat(65), reserveSalt: before.reserveSalt!, reserveMaxAmount: before.reserveMaxAmount!, reserveDeadline: before.deadline,
         });
         expect(manager.getResponseTokenTotals(SELLER)).toEqual({ input: 11, output: 100, requests: 1 });
         expect(store.getChannel(channelId)).toMatchObject({
           tokensDelivered: '11', previousConsumption: '100', requestCount: 1, latestSpendingAuthSig: before.latestSpendingAuthSig,
         });
+        expect(proof).not.toBeNull();
+        expect(manager.latestSpendingAuth(SELLER)).toEqual(proof);
       });
 
       it.each(['the address lookup', 'a signature'])('never revives a channel settled and replaced while it waited for %s', async (at) => {

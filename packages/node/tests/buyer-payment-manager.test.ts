@@ -12,7 +12,7 @@ import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
 import { estimateCostFromBytes } from '../src/payments/pricing.js';
 import { decodeSpendingAuth, encodeSpendingAuth } from '@antseed/protocol/payment-codec';
-import { decodeSpendingAuthMetadata, getServiceMetadataId, MAX_METADATA_SERVICES } from '@antseed/protocol/signatures';
+import { decodeSpendingAuthMetadata, getServiceMetadataId, MAX_METADATA_SERVICES, OUTPUT_IMAGE_TOKEN_EQUIVALENT } from '@antseed/protocol/signatures';
 import { decodeWorkerTail } from '@antseed/protocol/worker-attribution';
 import type { SpendingAuthPayload } from '@antseed/protocol/messages';
 import { captureUnitBillingContext } from '@antseed/buyer-core';
@@ -2956,23 +2956,40 @@ describe('BuyerPaymentManager', () => {
       expect(signed()).toBe(paid);
     });
 
-    it('pays no cached input claimed as fresh in a mixed answer', async () => {
+    // Fresh input 3, cached 0.3 and output 15 per token. `seen` and `claimed` are [fresh, cached, output].
+    type Counts = [fresh: number, cached: number, output: number];
+    it.each<[string, { seen: Counts; claimed: Counts; count?: bigint; cost: bigint; paid: bigint; signs: Counts }]>([
+      ['cached input claimed as fresh, with both images', { seen: [0, 1_000, 1_000], claimed: [1_000, 0, 0], count: 2n, cost: 83_000n, paid: IMAGE, signs: [0, 0, 0] }],
+      ['cached input claimed as fresh, with the right image', { seen: [0, 1_000, 1_000], claimed: [1_000, 0, 0], cost: 43_000n, paid: IMAGE, signs: [0, 0, 0] }],
+      ['cached input claimed as fresh, with the right image at the price of both', { seen: [0, 1_000, 1_000], claimed: [1_000, 0, 0], cost: 83_000n, paid: IMAGE, signs: [0, 0, 0] }],
+      ['partly cached input claimed as all fresh', { seen: [200, 800, 1_000], claimed: [1_000, 0, 0], cost: 43_000n, paid: IMAGE + 600n, signs: [200, 0, 0] }],
+      ['output it did not give, in place of input it leaves out', { seen: [1_000, 0, 0], claimed: [0, 0, 200], cost: 43_000n, paid: IMAGE, signs: [0, 0, 0] }],
+      ['its tokens as they are', { seen: [200, 800, 1_000], claimed: [200, 800, 1_000], cost: 55_840n, paid: IMAGE + 15_840n, signs: [200, 800, 1_000] }],
+    ])('judges each kind of token in a mixed answer on its own: %s', async (_name, { seen, claimed, count = 1n, cost, paid, signs }) => {
       const pricing = { inputUsdPerMillion: 3, cachedInputUsdPerMillion: 0.3, outputUsdPerMillion: 15 };
       const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
       await manager.handleAuthAck(sellerPeerId, { channelId });
       receiveImages('mixed', 1n, 'some');
-      // 1000 input tokens, all cached (300), and 1000 output tokens (15000).
       manager.recordDeliveredResponse(sellerPeerId, 'mixed', {
-        costUsdc: IMAGE + 15_300n, imageCostUsdc: IMAGE, service: 'image', refused: 'some',
-        usage: { inputTokens: 1_000n, cachedInputTokens: 1_000n, outputTokens: 1_000n, unitUsage: images(1n) },
+        costUsdc: IMAGE + BigInt(seen[0] * 3 + seen[1] * 0.3 + seen[2] * 15), imageCostUsdc: IMAGE, service: 'image', refused: 'some',
+        usage: { inputTokens: BigInt(seen[0] + seen[1]), cachedInputTokens: BigInt(seen[1]), outputTokens: BigInt(seen[2]), unitUsage: images(1n) },
       });
       await manager.handleNeedAuth(sellerPeerId, {
-        channelId, requestId: 'mixed', requiredCumulativeAmount: '83000', currentAcceptedCumulative: '0', deposit: '10000000',
-        lastRequestCost: '83000', inputTokens: '1000', freshInputTokens: '1000', cachedInputTokens: '0', outputTokens: '0',
-        billingUsage: { version: 1, units: { output_images: '2' } },
+        channelId, requestId: 'mixed', requiredCumulativeAmount: cost.toString(), currentAcceptedCumulative: '0', deposit: '10000000',
+        lastRequestCost: cost.toString(), inputTokens: `${claimed[0] + claimed[1]}`, freshInputTokens: `${claimed[0]}`,
+        cachedInputTokens: `${claimed[1]}`, outputTokens: `${claimed[2]}`,
+        billingUsage: { version: 1, units: { output_images: count.toString() } },
       }, mux);
-      expect(signed()).toBe(IMAGE);
-      expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE);
+      expect(signed()).toBe(paid);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(paid);
+      // The counts signed with the charge are the ones it pays for.
+      const metadata = decodeSpendingAuthMetadata(manager.latestSpendingAuth(sellerPeerId)!.metadata);
+      const counts = {
+        cumulativeInputTokens: BigInt(signs[0] + signs[1]), cumulativeOutputTokens: BigInt(signs[2]) + OUTPUT_IMAGE_TOKEN_EQUIVALENT,
+        cumulativeRequestCount: 1n, cumulativeOutputImages: 1n,
+      };
+      expect(metadata).toMatchObject(counts);
+      expect(metadata.services).toMatchObject([{ ...counts, cumulativeCachedInputTokens: BigInt(signs[1]) }]);
     });
 
     /** Holds the buyer's next signature until `release`. */
