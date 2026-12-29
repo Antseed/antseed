@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { usageForBilling } from '@antseed/buyer-core';
+import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
@@ -121,6 +122,9 @@ describe('agent loop billing and framing regressions', () => {
     const agent = new AntAgentProvider(inner, AGENT);
 
     const { buyerSide, sellerSide } = connectionPair();
+    sellerSide.hasRemoteCapability = (name) => name === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1;
+    /** What the buyer found when it checked the seller's signature under each answer. */
+    const responseAuths: { verified: boolean; verificationError: string | null }[] = [];
     const sellerPayment = new PaymentMux(sellerSide);
     const sellerVerification = new VerificationMux(sellerSide);
     sellerPayment.onSpendingAuth((p) => { void seller.handleSpendingAuth(buyerIdentity.peerId, p, sellerPayment); });
@@ -157,7 +161,7 @@ describe('agent loop billing and framing regressions', () => {
     const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 30_000 }, {
       localPeerId: buyerIdentity.peerId,
       negotiator,
-      verificationStorage: null,
+      verificationStorage: { insertResponseAuth: ({ verified, verificationError }) => { responseAuths.push({ verified, verificationError }); } },
       verificationSampler: null,
       getConnection: async () => buyerSide as any,
       getMux: () => buyerProxy,
@@ -169,6 +173,7 @@ describe('agent loop billing and framing regressions', () => {
       peerId: sellerIdentity.peerId,
       lastSeen: Date.now(),
       providers: ['mock'],
+      capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
       providerServiceApiProtocols: { mock: { services: { 'test-model': ['openai-chat-completions'] } } },
       providerPricing: { mock: { defaults: opts.pricing } },
     } as unknown as PeerInfo;
@@ -180,7 +185,7 @@ describe('agent loop billing and framing regressions', () => {
       }
     };
 
-    return { buyerHandler, negotiator, buyerConn: buyerSide, peer, chain, reserve, settle };
+    return { buyerHandler, negotiator, buyerConn: buyerSide, peer, chain, reserve, settle, responseAuths };
   }
 
   it('settles default five-round agent loops without channel churn or shortfall', async () => {
@@ -318,6 +323,56 @@ describe('agent loop billing and framing regressions', () => {
     const after = parseResponseUsage(encoder.encode(output));
     expect(before).toEqual({ inputTokens: 600, outputTokens: 300, freshInputTokens: 600, cachedInputTokens: 0 });
     expect(after).toEqual(before);
+  });
+
+  it('keeps usage parseable when a [DONE] line splits a report that ends in a bare CR', () => {
+    const input = 'data: {"choices":[],"usage":\ndata: [DONE]\ndata: {"prompt_tokens":600,"completion_tokens":300,"cost":0.01}}\r';
+    const stream = new ExposedSseStream(() => 0.5);
+    const output = decoder.decode(stream.push(encoder.encode(input))) + decoder.decode(stream.flush());
+    expect(parseResponseUsage(encoder.encode(output))).toEqual(parseResponseUsage(encoder.encode(input)));
+    expect(parseResponseUsage(encoder.encode(output)).inputTokens).toBe(600);
+  });
+
+  it.each([429, 500])('signs the answer the buyer received when a call fails with JSON (%s) after the stream began', async (statusCode) => {
+    let call = 0;
+    const h = setupStack({
+      pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+      maxPerRequestUsdc: 5_000_000n,
+      upstream: async (req, cb) => {
+        call += 1;
+        // The relay returns an answer that is no event stream without the callbacks.
+        if (call === 2) return { requestId: req.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: encoder.encode('{"error":{"message":"busy"}}') };
+        const tool = { index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } };
+        const body = encoder.encode(sse([
+          [null, { id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', content: 'Let me look.' }, finish_reason: null }] }],
+          [null, { id: 'c1', choices: [{ index: 0, delta: { tool_calls: [tool] }, finish_reason: 'tool_calls' }] }],
+          [null, { id: 'c1', choices: [], usage: { prompt_tokens: 1000, completion_tokens: 20 } }],
+          [null, '[DONE]'],
+        ]));
+        const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body };
+        cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+        cb?.onResponseChunk({ requestId: req.requestId, data: body, done: false });
+        cb?.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return res;
+      },
+    });
+    const res = await h.buyerHandler.sendRequest(
+      h.peer,
+      {
+        requestId: 'req-late-failure',
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' },
+        body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
+      },
+      { onResponseStart() {}, onResponseChunk() {} },
+    );
+    await h.settle();
+    expect(decoder.decode(res.body)).toContain('The model call failed');
+    expect(h.responseAuths).toEqual([{ verified: true, verificationError: null }]);
+    await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn);
+    await h.settle();
+    expect([...h.chain.values()].reduce((sum, { settled }) => sum + settled, 0n)).toBe(0n);
   });
 
   it('handles mixed-case application/json content-type on round 1 callbacks without corrupting round 2 JSON', async () => {

@@ -166,8 +166,8 @@ export class ExposedSseStream {
     if (parsed === undefined || !this._rewrite(parsed)) return lines;
     const { eol } = data[data.length - 1]!;
     return lines.flatMap((line, index) => {
-      // The merged line ends the way the event's data did. If that was the stream's end, a line that stays after it still needs its own.
-      if (line === data[0]) return [dataLine(parsed, { ...line, eol: eol || (lines.length - index > data.length ? line.eol : '') })];
+      // The merged line ends the way the event's data did, or its first line if another line stays after it.
+      if (line === data[0]) return [dataLine(parsed, { ...line, eol: lines.length - index > data.length ? line.eol : eol })];
       return data.includes(line) ? [] : [line];
     });
   }
