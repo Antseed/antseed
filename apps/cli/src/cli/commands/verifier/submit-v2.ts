@@ -32,7 +32,7 @@ import { v2ConfiguredSources, type V2ReportSource } from '../../../verifier/run-
 import { isLocalUrl } from '../../../verifier/test-publication.js'
 import { needsChannel } from '../../../verifier/channel/bundle.js'
 import type { HeldAudit } from '../../../verifier/channel/own-state.js'
-import { auditKind, modelsInChannel, overdueAt, withChannelReports, type ServiceAuditKind } from '../../../verifier/channel/reports.js'
+import { auditKind, hasLapsed, overdueAt, withChannelReports, type ServiceAuditKind } from '../../../verifier/channel/reports.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { requireCryptoConfig } from '../../payment-utils.js'
@@ -323,11 +323,11 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
 
   // What this submit leaves unsent of the epoch (`recordSubmitOutcome`).
   const unsent: string[] = [...submission.held]
-  const held = billingOnly ? new Set<string>() : heldModels(input.channel, await chainNow(suite.provider), window.endsAt)
+  const held = heldModels(input.channel, await chainNow(suite.provider), window.endsAt)
   const { batches, kbfReports: reports, kbfError } = await prepareEpoch(input, {
     submission, window, billingOnly, skipModels: held, leaveUnsent: (lines) => unsent.push(...lines), result,
   })
-  unsent.push(...await holdForChannel(input, { batches, held, reports, kbfFailed: kbfError !== undefined, epochEndsAt: window.endsAt }))
+  unsent.push(...await holdForChannel(input, { batches, held, kbfFailed: kbfError !== undefined, epochEndsAt: window.endsAt }))
 
   if (input.dryRun) {
     printPrepared(batches)
@@ -382,30 +382,24 @@ export async function submitV2(input: SubmitV2Input): Promise<SubmitV2Result> {
 }
 
 /**
- * Takes out of `batches` what goes to the other auditors first: every model with a DIFF, or with an answer to a report only
- * the auditor channel has. The billing audit of a model publishes the same questions and answers, so it waits as long as
- * any auditor's audit of the model does, and while it is unknown which do. Returns what stays unsent.
+ * Takes out of `batches` the models that go to the other auditors first (`splitForChannel`), on both contracts. While KBF
+ * V2's audits can't be prepared it is unknown which models have a DIFF, so no billing audit goes out either. Returns what
+ * stays unsent.
  */
 async function holdForChannel(input: SubmitV2Input, of: {
-  batches: readonly Batch[]; held: ReadonlySet<string>; reports: ModuleReports | null; kbfFailed: boolean; epochEndsAt: number
+  batches: readonly Batch[]; held: ReadonlySet<string>; kbfFailed: boolean; epochEndsAt: number
 }): Promise<string[]> {
-  const kbf = of.batches.find(({ label }) => label !== 'billing')
-  const billing = of.batches.find(({ label }) => label === 'billing')
-  const { items, shared } = await splitForChannel(kbf?.items ?? [], input.channel, of.epochEndsAt, input.suite)
-  if (kbf) kbf.items = items
+  const { shared } = await splitForChannel(of.batches.flatMap(({ items }) => items), input.channel, of.epochEndsAt, input.suite)
   const models = new Set([...of.held, ...shared.map(({ audit }) => audit.model)])
   for (const model of models) {
     console.log(chalk.cyan(`${model}: goes to the other auditors first; \`antseed verifier exchange\` (every 10 minutes under \`verifier watch\`) sends it once it is answered, or within a day`))
   }
   const unsent = [...models].map((model) => `${model}: shared with the other auditors, not sent yet`)
-  if (billing && input.channel) {
-    const inChannel = modelsInChannel(of.reports?.events ?? [])
-    const waits = ({ audit }: PreparedItem) => models.has(audit.model) || inChannel.has(normalized(audit.modelHash)) || (of.kbfFailed && input.channel!.usable)
-    for (const { audit } of billing.items.filter(waits)) {
-      console.log(chalk.cyan(`${audit.model}: its billing audit waits until the model audit the auditors share is on-chain`))
-      unsent.push(`billing: ${audit.key}: waits for the model audit in the auditor channel`)
-    }
-    billing.items = billing.items.filter((item) => !waits(item))
+  for (const batch of of.batches) {
+    batch.items = batch.items.filter((item) => !shared.includes(item))
+    if (!of.kbfFailed || !input.channel?.usable) continue
+    unsent.push(...batch.items.map(({ audit }) => `billing: ${audit.key}: waits until the model audits can be prepared`))
+    batch.items = []
   }
   return unsent
 }
@@ -743,7 +737,7 @@ function printPrepared(batches: readonly Batch[]): void {
     for (const { audit, rows } of items) {
       const counts = Object.entries(VERDICT_NAMES).flatMap(([verdict, name]) => {
         const count = audit.results.filter((row) => row.verdict === Number(verdict)).length
-        return count > 0 ? [`${count} ${verdictLabel(label, name)}`] : []
+        return count > 0 ? [`${count} ${verdictLabel(auditKind({ label }), name)}`] : []
       })
       console.log(`${audit.key}: ${label}: ${audit.results.length} result(s), ${counts.join(', ')}: ${rows}`)
     }
@@ -764,7 +758,8 @@ export function heldModels(channel: ChannelView | null | undefined, now: number,
 
 /**
  * `items` without the models that go through the auditor channel, and those: a model that needs it (`needsChannel`), or
- * with signed audits that wait there. A model is never split.
+ * with a signed audit of any auditor that waits there, since the evidence of an answer shows what it answers. A model is
+ * never split, between the contracts neither.
  */
 export async function splitForChannel<T extends Pick<PreparedItem, 'audit'>>(
   items: readonly T[], channel: ChannelView | null | undefined, epochEndsAt: number, suite: Pick<VerificationV2Suite, 'provider'>,
@@ -774,6 +769,7 @@ export async function splitForChannel<T extends Pick<PreparedItem, 'audit'>>(
   const models = new Set([
     ...items.filter(({ audit }) => needsChannel(audit.evidence.results, now, epochEndsAt)).map(({ audit }) => normalized(audit.modelHash)),
     ...channel.own.audits.flatMap(({ audit }) => (audit.kind === 'tee' ? [] : [audit.modelHash])),
+    ...channel.reports.audits.filter((audit) => !hasLapsed(audit, now, epochEndsAt)).map(({ modelHash }) => modelHash),
   ])
   const isShared = ({ audit }: T) => models.has(normalized(audit.modelHash))
   return { items: items.filter((item) => !isShared(item)), shared: items.filter(isShared) }
@@ -854,9 +850,9 @@ function ownSubmissions(input: {
 /** A tally's verdict as the contract names it: the billing audits have CLEAN and FAULT for SAME and DIFF. */
 const BILLING_VERDICT_NAMES: Readonly<Record<string, string>> = { SAME: 'CLEAN', DIFF: 'FAULT' }
 
-/** A verdict as the contract behind `label` names it. */
-function verdictLabel(label: V2ReportSource['label'], verdict: string): string {
-  return label === 'billing' ? BILLING_VERDICT_NAMES[verdict] ?? verdict : verdict
+/** A verdict as the contract that takes `kind` names it. */
+export function verdictLabel(kind: ServiceAuditKind, verdict: string): string {
+  return kind === 'billing' ? BILLING_VERDICT_NAMES[verdict] ?? verdict : verdict
 }
 
 /**
@@ -875,7 +871,7 @@ async function printConfirmations(input: SubmitV2Input, batch: Batch): Promise<v
       const waiting = results.filter(({ tally }) => tally.reports < tally.required)
       console.log(`  ${model}: ${results.length - waiting.length} recorded, ${waiting.length} waiting for another auditor`)
       for (const { agentId, tally } of waiting) {
-        const verdict = verdictLabel(label, tally.verdict)
+        const verdict = verdictLabel(auditKind(batch), tally.verdict)
         console.log(chalk.dim(`    agent ${agentId}: ${verdict} ${tally.reports}/${tally.required}`))
       }
     }

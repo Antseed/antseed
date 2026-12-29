@@ -142,6 +142,7 @@ function mockV2Suite(input: {
     billing: !billing ? null : {
       deploymentBlock: 1,
       latestBlockNumber: async () => 100,
+      enabledChecks: async () => (1 << penalties.length) - 1,
       observeChecks: async () => penalties.reduce((mask, penalty, bit) => (penalty === 0 ? mask | (1 << bit) : mask), 0),
       checkConfigs: async () => penalties.map((penaltyBps) => ({ enabled: true, penaltyBps })),
       requiredFaultReports: async () => 2,
@@ -168,7 +169,7 @@ function mockV2Suite(input: {
 }
 
 /** One run of `epoch` that audited `models`, each on one seller whose questions gave `verdict` (`verdicts` for one model). */
-async function prepareFixtureRun(t: test.TestContext, epoch: string, options: { runId?: string; verdict?: 'SAME' | 'DIFF'; verdicts?: Record<string, 'SAME' | 'DIFF'>; models?: string[]; billed?: boolean } = {}) {
+async function prepareFixtureRun(t: test.TestContext, epoch: string, options: { runId?: string; verdict?: 'SAME' | 'DIFF'; verdicts?: Record<string, 'SAME' | 'DIFF'>; models?: string[]; billed?: boolean; overbilled?: string[] } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'antseed-submit-v2-exec-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const evidenceDir = join(root, 'evidence')
@@ -177,8 +178,14 @@ async function prepareFixtureRun(t: test.TestContext, epoch: string, options: { 
   const seller = new Wallet(Wallet.createRandom().privateKey)
   const audits = (options.models ?? ['model-a']).map((model): FixtureAudit => ({
     agentId: '1', seller, model, service: model, verdict: options.verdicts?.[model] ?? options.verdict ?? 'SAME', reference: referenceFixture(model, 20),
+    ...(options.overbilled?.includes(model) ? { verdict: 'DIFF', questionsVerdict: 'SAME' } : {}),
   }))
-  if (options.billed) for (const audit of audits) audit.billing = await signedBilling({ audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact' } })
+  if (options.billed) {
+    for (const audit of audits) {
+      const inflated = options.overbilled?.includes(audit.model) ? { inflateInput: 1_500, inflateFrom: 2 } : {}
+      audit.billing = await signedBilling({ audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', ...inflated } })
+    }
+  }
   await writeSignedAuditRun({ evidenceDir, banksDir, runId: options.runId ?? 'run-1', epoch, auditor, audits })
   const config = { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig
   return { evidenceDir, banksDir, auditor, seller, config }
@@ -390,24 +397,29 @@ test('with the auditor channel working, a model with a DIFF stays unsent and unp
   assert.ok((await submit(channelWith(false))).sent.includes(VERIFIER_VERDICT.DIFF), 'a channel that does not work holds nothing')
 })
 
-test('while a model is with the other auditors its billing audit waits too, and goes out once the model is on-chain', async (t) => {
-  const fixture = await prepareFixtureRun(t, '7', { billed: true, models: ['model-a', 'model-b'], verdicts: { 'model-a': 'DIFF' } })
+test('a DIFF or a billing FAULT holds the whole model on both contracts, and so does any auditor\'s audit of it in the channel', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7', { billed: true, models: ['model-a', 'model-b', 'model-c'], verdicts: { 'model-a': 'DIFF' }, overbilled: ['model-b'] })
   const submit = async (channel: ChannelView | null, chain: Partial<Parameters<typeof mockV2Suite>[0]> = {}) => {
     const mock = mockV2Suite({ epoch: 7n, billing: {}, ...chain })
-    const { value } = await captured(async () => submitFixture(fixture, mock.suite, {
-      target: { kind: 'local-test', directory: join(fixture.evidenceDir, '..', 'published') }, channel, prefetched: await longEpoch(fixture.evidenceDir),
-    }).catch((error: Error) => error.message))
-    return { models: [mock.calls, mock.billingCalls].map((calls) => calls.map((call) => call.modelHash)), value }
+    await captured(async () => submitFixture(fixture, mock.suite, {
+      target: { kind: 'local-test', directory: join(fixture.evidenceDir, '..', 'published') }, channel, prefetched: await longEpoch(fixture.evidenceDir), dryRun: false,
+    }).catch(() => null))
+    return [mock.calls, mock.billingCalls].map((calls) => calls.map((call) => call.modelHash))
   }
-  const [a, b] = [modelHash('model-a'), modelHash('model-b')]
-  assert.deepEqual((await submit(channelWith(true))).models, [[b], [b]])
+  const [a, b, c] = ['model-a', 'model-b', 'model-c'].map(modelHash) as [string, string, string]
+  const channel = channelWith(true)
+  const waiting: ChannelView['reports']['audits'][number] = {
+    kind: 'billing', epoch: 7, modelHash: c, auditor: OTHER_AUDITOR, finishedAt: dayStart, evidenceHash: '0x' + 'e7'.repeat(32), signature: '0x',
+    serviceResults: [{ agentId: '9', serviceHash: serviceHash('model-c'), verdict: BILLING_VERDICT.FAULT, faultFlags: INPUT_OVERBILL }],
+  }
+  assert.deepEqual(await submit({ ...channel, reports: { ...channel.reports, audits: [waiting] } }), [[], []])
   // Which models have a DIFF is unknown while KBF V2 cannot be prepared, so no billing audit goes out either.
-  assert.deepEqual((await submit(channelWith(true), { kbfReadFails: () => true })).models, [[], []])
-  // Shared and still waiting, then sent by the exchange.
-  assert.ok(!(await submit(channelWith(true, ['model-a']))).models.flat().includes(a))
-  const sent = await submit(channelWith(true), { serviceEvents: () => [kbfEvent(fixture.auditor.address, { verdict: VERIFIER_VERDICT.DIFF, checks: 1 })] })
-  assert.ok(!sent.models[0]!.includes(a))
-  assert.ok(sent.models[1]!.includes(a), 'the billing audit follows')
+  assert.deepEqual(await submit(channel, { kbfReadFails: () => true }), [[], []])
+  assert.deepEqual(await submit(channelWith(true, ['model-c'])), [[], []], 'nothing newer overtakes a held audit')
+  assert.deepEqual(await submit(channel, { canAct: false }), [[], [a, c]], 'an auditor of the billing audits alone holds its FAULT')
+  const lapsed = { ...waiting, finishedAt: dayStart - 30 * 3_600 }
+  assert.deepEqual(await submit({ ...channel, reports: { ...channel.reports, audits: [lapsed] } }), [[c], [c]])
+  assert.deepEqual((await submit(null)).map((models) => new Set(models)), [new Set([a, b, c]), new Set([a, b, c])], 'without a channel nothing waits')
 })
 
 test('a shared audit waits for its own day also while the channel does not work; one nobody got does not', () => {

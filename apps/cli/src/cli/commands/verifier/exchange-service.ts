@@ -10,20 +10,20 @@ import { EVIDENCE_FILE_NAME, decryptEvidence, encryptEvidence, encryptedPublicat
 import { SignedAuditSchema, type EvidenceFile, type SignedAudit } from '../../../verifier/channel/messages.js'
 import type { HeldAudit } from '../../../verifier/channel/own-state.js'
 import {
-  LAPSE_SECONDS, flagsOf, hasLapsed, isOnline, openAudits, overdueAt, withChannelReports, type ServiceAuditKind, type SignedServiceAudit,
+  LAPSE_SECONDS, auditKind, flagsOf, hasLapsed, isOnline, openAudits, overdueAt, withChannelReports, type ServiceAuditKind, type SignedServiceAudit,
 } from '../../../verifier/channel/reports.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
 import { modelAuditLedgerPath, readModelAuditLedger, resultTimeKey, writeModelAuditEvidence, writeModelAuditLedger } from '../../../verifier/model-audit.js'
 import { configuredVerifierModels } from '../../../verifier/model-config.js'
 import { readModuleReports, type ModuleReports } from '../../../verifier/module-reports.js'
-import { reportKey } from '../../../verifier/pending-confirmations.js'
+import { reportKey, type EpochReport } from '../../../verifier/pending-confirmations.js'
 import type { PreparedVerificationPublication } from '../../../verifier/ipfs-publication.js'
 import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { revertReason } from '../../../verifier/publish/outcome.js'
-import { v2Roster, type V2ReportSource } from '../../../verifier/run-chain.js'
+import { v2ConfiguredSources, type V2ReportSource } from '../../../verifier/run-chain.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { dropHeld, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
-import { pendingTransactionReason, prepareV2Audits, prepareV2Submission, refuseShortenedRuns, splitForChannel, type PreparedItem } from './submit-v2.js'
+import { pendingTransactionReason, prepareV2Audits, prepareV2Submission, refuseShortenedRuns, splitForChannel, verdictLabel, type PreparedItem } from './submit-v2.js'
 import { packageAudit, pendingTransactionCount, publishedQuestions, upload } from './submit-workflow.js'
 
 /** A contract's client, as an exchange uses it. */
@@ -41,8 +41,6 @@ export interface ServiceExchangeSpec<K extends ServiceAuditKind> {
   /** The role its auditors hold (`AUDITOR_ROLE`). */
   role: number
   client: (suite: VerificationV2Suite) => AuditClient<K>
-  /** Its reports on-chain. */
-  source: (suite: VerificationV2Suite, epoch: bigint, options: { dataDir: string }) => V2ReportSource
   sign: (signer: AbstractSigner, domain: TypedDataDomain, input: {
     expectedEpoch: bigint; modelHash: string; evidenceHash: string; results: PreparedItem<K>['results']
   }) => Promise<SignedModelAudit | SignedBillingAudit>
@@ -52,7 +50,7 @@ export interface ServiceExchangeSpec<K extends ServiceAuditKind> {
 
 /**
  * One contract's part of `verifier exchange`: its audits with a DIFF, or with an answer to another auditor's, are signed,
- * shared and sent together with the answer.
+ * shared and sent together with the answer. DIFF and SAME stand for the billing audits' FAULT and CLEAN too.
  */
 export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchangeSpec<K>): ExchangeModule {
   const { kind } = spec
@@ -67,8 +65,9 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
     return own.audits.filter((held): held is HeldAudit & { audit: Audit } => isOfKind(held.audit))
   }
 
+  /** This contract's reports on-chain. */
   function chainReports({ suite, window, dataDir }: ExchangeContext): V2ReportSource {
-    return spec.source(suite, window.epoch, { dataDir })
+    return v2ConfiguredSources(suite, window.epoch, { dataDir }).find((source) => auditKind(source) === kind)!
   }
 
   /**
@@ -274,30 +273,42 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
     if (failures.length > 0) throw new Error(failures.join('; '))
   }
 
-  /** Every report of the epoch on this contract, the channel's (`view`) included. */
-  async function reportsOf(context: ExchangeContext, view: ChannelView): Promise<ModuleReports> {
+  /** Every report of the epoch on this contract, or on that of `chain`, the channel's (`view`) included. */
+  async function reportsOf(context: ExchangeContext, view: ChannelView, chain = chainReports(context)): Promise<ModuleReports> {
     const { window } = context
-    return readModuleReports(withChannelReports(chainReports(context), view.reports, window), {
+    return readModuleReports(withChannelReports(chain, view.reports, window), {
       epoch: window.epoch, epochStartedAt: window.startedAt, now: await context.now(), auditor: context.auditor,
       auditedModels: configuredVerifierModels(context.config.verifier), timing: context.testTiming,
     })
   }
 
-  /** The bundles this auditor may send now. Third opinions, lapsed audits and those of an auditor that lost its role are never sent. */
+  /**
+   * This contract's part of the bundles that this auditor may send now. A model waits for the answers on both contracts.
+   * Third opinions, lapsed audits and those of an auditor that lost its role are never sent, and nothing waits for them.
+   */
   async function readyBundles(context: ExchangeContext, view: ChannelView): Promise<Bundle[]> {
     const { suite, window, auditor } = context
     await suite.refreshAuditorRegistry?.()
     if (await suite.registry.currentEpoch() !== window.epoch) throw new Error('the epoch is over')
-    const chain = chainReports(context)
     const now = await context.now()
-    const reports = await reportsOf(context, view)
-    const online = (await v2Roster(suite, window.epoch, spec.role)).filter((entry) => isOnline(view.reports.lastPostAt.get(entry), now))
-    const audits: Audit[] = []
-    for (const audit of await openAudits(chain, view.reports.audits.filter(isOfKind), await epochStartBlock(context, chain))) {
-      if (audit.epoch !== Number(window.epoch) || hasLapsed(audit, now, window.endsAt) || isThirdOpinion(audit, reports)) continue
-      if (await suite.auditorRegistry.canActAt(audit.auditor, window.epoch, spec.role)) audits.push(audit)
+    const audits: SignedServiceAudit[] = []
+    const reports: Partial<Record<ServiceAuditKind, ReadonlyMap<string, EpochReport>>> = {}
+    let online: string[] = []
+    for (const chain of await attachedSources(context)) {
+      const ofChain = view.reports.audits.filter((audit) => audit.kind === auditKind(chain))
+      if (ofChain.length === 0) continue
+      const read = await reportsOf(context, view, chain)
+      reports[auditKind(chain)] = read.reports
+      if (auditKind(chain) === kind) online = read.auditors.filter((entry) => isOnline(view.reports.lastPostAt.get(entry), now))
+      audits.push(...(await openAudits(chain, ofChain, await epochStartBlock(context, chain))).filter((audit) => (
+        audit.epoch === Number(window.epoch) && read.auditors.includes(audit.auditor)
+        && !hasLapsed(audit, now, window.endsAt) && !isThirdOpinion(audit, read)
+      )))
     }
-    return auditsToSend(audits, reports.reports, now, window.endsAt).filter((bundle) => mayAuditorSend(bundle, auditor, online, now))
+    return auditsToSend(audits, reports, now, window.endsAt)
+      .filter((bundle) => mayAuditorSend(bundle, auditor, online, now))
+      .map((bundle) => ({ ...bundle, audits: bundle.audits.filter(isOfKind) }))
+      .filter((bundle) => bundle.audits.length > 0)
   }
 
   /** Sends the audits of a bundle in one transaction. Once the first one is overdue, those that can't be sent hold up no other. */
@@ -314,7 +325,7 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
     }
     // Signed audits never change: this auditor's own are prepared again from their results.
     const refused = bundle.audits.filter((audit) => audit.auditor === auditor && failed.has(audit.evidenceHash)).map(({ evidenceHash }) => evidenceHash)
-    await dropHeld(context, ({ audit }) => refused.includes(audit.evidenceHash))
+    await dropHeld(context, ({ audit }) => isOfKind(audit) && refused.includes(audit.evidenceHash))
     if (refused.length > 0 || await isBlocked()) throw new Error(`not sent: ${reasons()}`)
     // All evidence is at hand before any of it is published.
     const evidence = new Map<string, PreparedVerificationPublication | null>()
@@ -359,7 +370,7 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
       if (verdict !== VERIFIER_VERDICT.SAME) continue
       const live = await client.serviceStatus(BigInt(agentId), serviceHash)
       if (live.verdict === VERIFIER_VERDICT.DIFF && window.epoch < live.validUntilEpoch && Number(live.updatedAt) > audit.finishedAt) {
-        return `a DIFF on agent ${agentId} was recorded after it was signed, which its SAME would clear`
+        return `a ${verdictLabel(kind, 'DIFF')} on agent ${agentId} was recorded after it was signed, which its ${verdictLabel(kind, 'SAME')} would clear`
       }
     }
     try {
@@ -375,12 +386,18 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
   async function evidenceOf(context: ExchangeContext, audit: Audit): Promise<PreparedVerificationPublication | null> {
     const held = heldAudits(context).find((entry) => entry.audit.evidenceHash === audit.evidenceHash)
     if (!context.target || (held ? !held.packagePath : !audit.evidence)) {
-      if (audit.serviceResults.some((row) => row.verdict === VERIFIER_VERDICT.DIFF)) throw new Error('a DIFF goes out only with its evidence published')
+      if (audit.serviceResults.some((row) => row.verdict === VERIFIER_VERDICT.DIFF)) throw new Error(`a ${verdictLabel(kind, 'DIFF')} goes out only with its evidence published`)
       return null
     }
     const packed = held ? await readFile(held.packagePath!) : await fetchEvidence(context, audit.evidence!)
     return unpackEvidence(packed, audit.evidenceHash)
   }
+}
+
+/** Both contracts' reports on-chain, without the billing audits' while the owner has them in no registry slot. */
+async function attachedSources({ suite, window, dataDir }: ExchangeContext): Promise<V2ReportSource[]> {
+  const sources = v2ConfiguredSources(suite, window.epoch, { dataDir })
+  return sources.length === 1 || await suite.billingAttached() ? sources : sources.slice(0, 1)
 }
 
 function epochStartBlock(context: ExchangeContext, chain: V2ReportSource): Promise<number> {

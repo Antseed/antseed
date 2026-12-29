@@ -19,6 +19,7 @@ import {
   AUDITOR_ROLE, BILLING_CHECK, BILLING_VERDICT, KBF_V2_CHECK, MODEL_AUDIT_TYPES, VERIFIER_VERDICT, VerificationV2Suite, billingFlag, modelHash, serviceHash,
   signBillingAudit, signModelAudit, type ModelAuditSubmission, type VerifierVerdict,
 } from '@antseed/node/payments'
+import { billingExchange } from '../cli/commands/verifier/exchange-billing.js'
 import type { ExchangeContext, ExchangeModule } from '../cli/commands/verifier/exchange-context.js'
 import { kbfExchange } from '../cli/commands/verifier/exchange-kbf.js'
 import { loadRunConfirmations } from '../cli/commands/verifier/run.js'
@@ -188,14 +189,15 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await localScenario('a signed SAME never clears a DIFF recorded after it', lateSameScenario)
     await localScenario('a SAME overtaken by a confirmed DIFF during its upload is not shared', overtakenScenario)
     await localScenario('audits that others sent meanwhile are not sent again', meanwhileScenario)
-    const channelScenario = (name: string, body: (world: World, disconnect: Disconnect) => Promise<void>) => scenario(`auditor channel: ${name}`, async (current) => {
+    const connected = <W extends World>(body: (world: W, disconnect: Disconnect) => Promise<void>) => async (current: W) => {
       const disconnect = await connectAuditors(current)
       try {
         await body(current, disconnect)
       } finally {
         await disconnect()
       }
-    })
+    }
+    const channelScenario = (name: string, body: (world: World, disconnect: Disconnect) => Promise<void>) => scenario(`auditor channel: ${name}`, connected(body))
     await channelScenario('a second auditor that agrees sends both audits at once, and nothing shows before', agreeScenario)
     await channelScenario('a second auditor that disagrees sends both audits, and the SAME stands', disagreeScenario)
     await channelScenario('a second auditor that stays undecided answers in the channel, and the third one is asked', undecidedScenario)
@@ -220,6 +222,16 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await scenario('after a billing FAULT, the next epoch\'s two CLEANs from assigned auditors make the seller neutral again', modules(billingReplacementScenario))
     await scenario('two keys with one payout address are one billing vote', modules(billingSharedPayoutScenario))
     await scenario('the billing rewards are claimed with the KBF ones, to the payout address', modules(billingRewardsScenario))
+    const billingScenario = (name: string, body: (channel: LocalChannel, world: ModulesWorld) => Promise<void>) => localScenario(name, async ({ world }) => {
+      const withBilling = await withModules(world)
+      await body(localChannel(withBilling), withBilling)
+    })
+    await billingScenario('a billing FAULT and the CLEAN that answers it go out together', faultClearedScenario)
+    await billingScenario('a billing FAULT nobody answers goes out alone after a day and is confirmed on-chain', faultAloneScenario)
+    await billingScenario('a model with a DIFF and a billing FAULT waits for the answers to both', diffAndFaultScenario)
+    await billingScenario('a billing FAULT signed before the owner changed its check is not sent, and prepared again', checkChangedScenario)
+    await scenario('auditor channel: a billing FAULT holds the model on both contracts, and a second auditor that agrees sends both', modules(connected(faultConfirmedScenario)))
+    await scenario('auditor channel: auditors with only one of the roles share and answer what is theirs', modules(connected(oneRoleScenario)))
   } finally {
     provider.destroy()
     await stopProcess(anvil)
@@ -1270,6 +1282,166 @@ async function lateSameScenario(channel: LocalChannel): Promise<void> {
   assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
 }
 
+/** The seller's billing verdict on-chain. */
+async function billingVerdictOf(world: World, seller: Seller): Promise<number> {
+  return Number((await world.suite.billing!.serviceStatus(seller.agentId, serviceHash(MODEL))).verdict)
+}
+
+async function assertNothingSent(world: World): Promise<void> {
+  assert.deepEqual([await auditsOn(world, 'kbf'), await auditsOn(world, 'billing')], [[], []], 'nothing on-chain')
+}
+
+async function faultClearedScenario({ world, step }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [await billedAudit(first, seller, true)])
+  await step(first, 'hold')
+  await step(first, 'send')
+  await assertNothingSent(world)
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second', [await billedAudit(second, seller)])
+  await step(second, 'hold')
+  await step(second, 'send')
+  await assertSentTogether(world, [first, second], 'billing')
+  await assertSentTogether(world, [second])
+  assert.equal(await billingVerdictOf(world, seller), BILLING_VERDICT.CLEAN)
+}
+
+async function faultAloneScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [await billedAudit(first, seller, true)])
+  await step(first, 'hold')
+  await step(first, 'hold')
+  assert.deepEqual(own(first).audits.map(({ audit }) => audit.kind), ['billing', 'kbf'], 'the whole model waits')
+  const sharedAt = own(first).audits[0]!.audit.finishedAt
+  await warpTo(world.provider, sharedAt + 24 * 3_600 - 60)
+  await step(first, 'send')
+  await assertNothingSent(world)
+  await warpTo(world.provider, sharedAt + 24 * 3_600 + 60)
+  await step(first, 'send')
+  await assertSentTogether(world, [first], 'billing')
+  await assertSentTogether(world, [first])
+  assert.deepEqual(own(first).audits, [])
+  assert.equal(await billingVerdictOf(world, seller), BILLING_VERDICT.NONE)
+
+  await warpBy(world, CONFIRMATION_SECONDS)
+  assert.equal(await confirmerOf(world, world.auditors, seller, EPOCH, 'billing'), second)
+  await writeAudits(world, second, 'second', [await billedAudit(second, seller, true)])
+  await step(second, 'hold')
+  assert.deepEqual(own(second).audits, [], 'its answer need not wait')
+  submit(world, second)
+  assert.equal(await billingVerdictOf(world, seller), BILLING_VERDICT.FAULT)
+}
+
+async function diffAndFaultScenario({ world, step }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const [swapped, overbilling] = world.sellers as [Seller, Seller]
+  const swappedAudit: FixtureAudit = {
+    agentId: String(swapped.agentId), seller: swapped.wallet, model: MODEL, service: MODEL, verdict: 'DIFF', reference: referenceFixture(MODEL, 20),
+  }
+  await writeAudits(world, first, 'first', [swappedAudit, await billedAudit(first, overbilling, true)])
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second-1', [swappedAudit])
+  await step(second, 'hold')
+  await step(second, 'send')
+  await assertNothingSent(world)
+  await warpBy(world, 2 * 3_600)
+  await writeAudits(world, second, 'second-2', [await billedAudit(second, overbilling, true)])
+  await step(second, 'hold')
+  await step(second, 'send')
+  const [kbf] = await assertSentTogether(world, [first, second])
+  const [billing] = await assertSentTogether(world, [first, second], 'billing')
+  assert.ok(kbf!.blockNumber < billing!.blockNumber, 'KBF first, then billing')
+  assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
+  assert.equal(await billingVerdictOf(world, overbilling), BILLING_VERDICT.FAULT)
+}
+
+async function checkChangedScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const seller = world.sellers[1]!
+  const setPenalty = (penaltyBps: number) => (
+    send(world.contracts.billing.getFunction('setCheck')(BILLING_CHECK.INPUT_OVERBILL, { enabled: true, penaltyBps }), world.provider)
+  )
+  const faults = (auditor: Auditor) => own(auditor).audits.filter(({ audit }) => audit.kind === 'billing')
+  await writeAudits(world, first, 'first', [await billedAudit(first, seller, true)])
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second', [await billedAudit(second, seller, true)])
+  await step(second, 'hold')
+
+  await setPenalty(0)
+  await step(second, 'send')
+  assert.deepEqual(await auditsOn(world, 'billing'), [], 'the check has no penalty now')
+  for (const auditor of [first, second]) await step(auditor, 'settle')
+  assert.deepEqual([first, second].flatMap(faults), [])
+
+  await setPenalty(1_000)
+  for (const auditor of [first, second]) await step(auditor, 'hold')
+  assert.deepEqual([first, second].map((auditor) => faults(auditor).length), [1, 0], 'prepared again as a new finding, which needs a new answer')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second-again', [await billedAudit(second, seller, true)])
+  await step(second, 'hold')
+  await step(second, 'send')
+  await assertSentTogether(world, [first, second], 'billing')
+  assert.equal(await billingVerdictOf(world, seller), BILLING_VERDICT.FAULT)
+}
+
+async function faultConfirmedScenario(world: ModulesWorld): Promise<void> {
+  const [honest, overbilling] = world.sellers as [Seller, Seller]
+  const [first, second, third] = rotationOf(world)
+  for (const auditor of [first, second, third, first, second]) await exchange(world, auditor)
+  await writeAudits(world, first, 'first', [await billedAudit(first, honest), await billedAudit(first, overbilling, true)])
+  await exchange(world, first)
+  assert.match(submit(world, first).output, /goes to the other auditors first/)
+  await assertNothingSent(world)
+  await exchange(world, second)
+  await warpBy(world, CONFIRMATION_SECONDS)
+  for (const auditor of [first, second]) await exchange(world, auditor)
+  assert.deepEqual(await askedToConfirm(world, second), [String(overbilling.agentId)])
+  await writeAudits(world, second, 'second', [await billedAudit(second, overbilling, true)])
+  await exchange(world, second)
+
+  // How a seller bills is no finding about its model, so there the second auditor has nothing to add.
+  const [kbf] = await assertSentTogether(world, [first])
+  const [billing] = await assertSentTogether(world, [first, second], 'billing')
+  assert.ok(kbf!.blockNumber < billing!.blockNumber, 'KBF first, then billing')
+  assert.equal(await verdictOf(world, overbilling), VERIFIER_VERDICT.SAME)
+  assert.deepEqual([await billingVerdictOf(world, honest), await billingVerdictOf(world, overbilling)], [BILLING_VERDICT.CLEAN, BILLING_VERDICT.FAULT])
+  for (const auditor of [first, second]) {
+    await exchange(world, auditor)
+    submit(world, auditor)
+  }
+  await assertSentTogether(world, [first])
+  await assertSentTogether(world, [first, second], 'billing')
+}
+
+async function oneRoleScenario(world: ModulesWorld): Promise<void> {
+  const overbilling = world.sellers[1]!
+  const [first, second, third] = rotationOf(world)
+  await owned(world, 'auditorRegistry', 'setAuditorRoles', first.wallet.address, AUDITOR_ROLE.BILLING)
+  await owned(world, 'auditorRegistry', 'setAuditorRoles', second.wallet.address, AUDITOR_ROLE.KBF)
+  for (const auditor of [first, second, third, first, second]) await exchange(world, auditor)
+  await writeAudits(world, first, 'first', [await billedAudit(first, overbilling, true)])
+  await exchange(world, first)
+  submit(world, first)
+  for (const auditor of [second, third]) await exchange(world, auditor)
+  await warpBy(world, CONFIRMATION_SECONDS)
+  for (const auditor of [first, second, third]) await exchange(world, auditor)
+  assert.deepEqual([await askedToConfirm(world, second), await askedToConfirm(world, third)], [[], [String(overbilling.agentId)]])
+  // The second auditor's own audit of the model would show the FAULT too, so it waits with it.
+  await writeAudits(world, second, 'second', [await billedAudit(second, overbilling)])
+  submit(world, second)
+  await assertNothingSent(world)
+  await exchange(world, second)
+  await writeAudits(world, third, 'third', [await billedAudit(third, overbilling, true)])
+  await exchange(world, third)
+  await assertSentTogether(world, [second])
+  await assertSentTogether(world, [first, third], 'billing')
+  assert.equal(await billingVerdictOf(world, overbilling), BILLING_VERDICT.FAULT)
+}
+
 /** A signed audit with one result, made without a run. */
 async function signedResult(world: World, { wallet }: Auditor, seller: Seller, verdict: VerifierVerdict): Promise<ModelAuditSubmission> {
   const signed = await signModelAudit(wallet, await world.suite.kbf.signingDomain(), {
@@ -1696,7 +1868,7 @@ function storeOf(world: World, auditor: Auditor): Promise<ChannelStore> {
   return loadChannelStore(channelStorePath(auditor.dataDir, 31337, world.suite.auditorRegistry.contractAddress), Number(EPOCH))
 }
 
-/** KBF's part of an exchange in this process, on the real contracts: every auditor's state reaches the others at once. */
+/** An exchange in this process, with billing where the chain has it, on the real contracts: every auditor's state reaches the others at once. */
 interface LocalChannel {
   world: World
   own: (auditor: Auditor) => OwnState
@@ -1715,7 +1887,7 @@ function localChannel(world: World): LocalChannel {
   const step: LocalChannel['step'] = async (auditor, name, { onShare, postedAt, offline = [], ...overrides } = {}) => {
     const ownDirectory = ownStateDirectory(auditor.dataDir, 31337, world.suite.auditorRegistry.contractAddress)
     await mkdir(ownDirectory, { recursive: true })
-    await kbfExchange[name]({
+    const context: ExchangeContext = {
       config: await loadConfig(auditor.configPath), suite: world.suite, signer: auditor.wallet, auditor: auditor.wallet.address, now,
       window: { epoch: EPOCH, startedAt: epochStart(EPOCH), endsAt: epochStart(EPOCH + 1n) },
       dataDir: auditor.dataDir, evidenceDir: auditor.evidenceDir, banksDir: auditor.banksDir,
@@ -1740,7 +1912,8 @@ function localChannel(world: World): LocalChannel {
       },
       unshared: [], workingModels: async () => new Set(),
       ...overrides,
-    })
+    }
+    for (const module of world.suite.billing ? [kbfExchange, billingExchange] : [kbfExchange]) await module[name](context)
   }
   return { world, own, step }
 }
@@ -1797,9 +1970,13 @@ async function warpBy(world: World, seconds: number): Promise<void> {
   await warpTo(world.provider, await chainTime(world.provider) + seconds)
 }
 
-/** The model audits on-chain are exactly one of each auditor, in this order and in one transaction. */
-async function assertSentTogether(world: World, auditors: readonly Auditor[]) {
-  const audits = await world.suite.kbf.queryModelAudits({}, world.deployBlock)
+const auditsOn = ({ suite, deployBlock }: World, contract: 'kbf' | 'billing') => (
+  contract === 'kbf' ? suite.kbf.queryModelAudits({}, deployBlock) : suite.billing!.queryBillingModelAudits({}, deployBlock)
+)
+
+/** The model audits on the contract are exactly one of each auditor, in this order and in one transaction. */
+async function assertSentTogether(world: World, auditors: readonly Auditor[], contract: 'kbf' | 'billing' = 'kbf') {
+  const audits = await auditsOn(world, contract)
   assert.deepEqual(audits.map((event) => event.auditor), auditors.map((auditor) => auditor.wallet.address))
   assert.equal(new Set(audits.map((event) => event.transactionHash)).size, 1)
   return audits

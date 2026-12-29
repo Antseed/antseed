@@ -19,12 +19,6 @@ export function isChannelReport(event: { blockNumber: number }): boolean {
   return event.blockNumber >= FIRST_CHANNEL_BLOCK
 }
 
-/** Hashes of the models with a signed audit that only the channel has, from its reports (`withChannelReports`). */
-export function modelsInChannel(events: ReadonlyArray<Pick<ReportEvent, 'blockNumber' | 'transactionHash' | 'modelHash'>>): Set<string> {
-  // An answer without a signed audit is on-chain nowhere, ever.
-  return new Set(events.filter((event) => isChannelReport(event) && event.transactionHash !== ZeroHash).map(({ modelHash }) => normalized(modelHash)))
-}
-
 /** An auditor is online while its newest post is younger than this. */
 export const ONLINE_SECONDS = 60 * 60
 
@@ -87,16 +81,11 @@ export interface ChannelReports {
   lastPostAt: ReadonlyMap<string, number>
 }
 
-/** `withReportsOfKind`, but of KBF alone: no billing audit goes through the channel yet. */
-export const withChannelReports: typeof withReportsOfKind = (source, channel, epoch) => (
-  auditKind(source) === 'billing' ? source : withReportsOfKind(source, channel, epoch)
-)
-
 /**
  * `source` with the channel's reports of its kind after the contract's. An audit that is on-chain counts once, from when it
  * was shared; one whose auditor has a newer report of the same seller on-chain no longer counts, nor does one that lapsed.
  */
-export function withReportsOfKind(
+export function withChannelReports(
   source: V2ReportSource, channel: ChannelReports, epoch: { epoch: bigint; startedAt: number; endsAt: number },
 ): V2ReportSource {
   const isOfKind = ({ kind }: { kind: ServiceAuditKind }) => kind === auditKind(source)
@@ -111,11 +100,11 @@ export function withReportsOfKind(
   const counted = channel.audits.filter((audit) => isOfKind(audit) && !hasLapsed(audit, channel.now, epoch.endsAt))
   const openReports = async () => openAudits(source, counted, await epochStart())
 
-  const reportsOf = async (audit: SignedServiceAudit, required: number): Promise<ReportEvent[]> => {
+  const reportsOf = async (audit: SignedServiceAudit, required: number, observed: number | undefined): Promise<ReportEvent[]> => {
     const reporter = await payoutOf(audit.auditor)
     return Promise.all(audit.serviceResults.map(async (row, logIndex) => ({
       agentId: BigInt(row.agentId), serviceHash: row.serviceHash, modelHash: audit.modelHash, auditor: audit.auditor, reporter,
-      verdict: row.verdict as VerifierVerdict, checkFlags: flagsOf(row),
+      verdict: row.verdict as VerifierVerdict, checkFlags: flagsOf(row) & ~(observed ?? 0), ...(observed === undefined ? {} : { observedFlags: flagsOf(row) & observed }),
       round: await source.reportRound(BigInt(row.agentId), row.serviceHash),
       reports: 1, required: row.verdict === VERIFIER_VERDICT.DIFF ? required : 1,
       blockNumber: FIRST_CHANNEL_BLOCK + audit.finishedAt, logIndex, transactionHash: audit.evidenceHash,
@@ -126,7 +115,7 @@ export function withReportsOfKind(
     return Promise.all(channel.answers.filter((answer) => isOfKind(answer) && !reported.has(subjectKey(answer))).map(async (answer, logIndex) => ({
       agentId: BigInt(answer.agentId), serviceHash: answer.serviceHash, modelHash: answer.modelHash,
       auditor: answer.auditor, reporter: await payoutOf(answer.auditor),
-      verdict: VERIFIER_VERDICT.UNDETERMINED, checkFlags: 0,
+      verdict: VERIFIER_VERDICT.UNDETERMINED, checkFlags: 0, ...(answer.checks ? { observedFlags: answer.checks } : {}),
       round: await source.reportRound(BigInt(answer.agentId), answer.serviceHash),
       reports: 1, required: 1,
       blockNumber: FIRST_CHANNEL_BLOCK + answer.answeredAt, logIndex, transactionHash: ZeroHash,
@@ -146,8 +135,10 @@ export function withReportsOfKind(
     async queryServiceAudits(fromBlock, toBlock = 'latest') {
       const events = await source.queryServiceAudits(fromBlock, toBlock)
       if (toBlock !== 'latest') return events
-      const [models, open, required] = await Promise.all([source.queryModelAudits({}, fromBlock), openReports(), source.requiredDiffReports()])
-      const shared = await Promise.all([answerReports(events), ...open.map((audit) => reportsOf(audit, required))])
+      const [models, open, required, masks] = await Promise.all([
+        source.queryModelAudits({}, fromBlock), openReports(), source.requiredDiffReports(), source.checkMasks?.(),
+      ])
+      const shared = await Promise.all([answerReports(events), ...open.map((audit) => reportsOf(audit, required, masks?.observe))])
       return [
         ...withSharedTimes(events, models, channel.sharedAt),
         ...shared.flat().sort((left, right) => left.blockNumber - right.blockNumber),
@@ -170,13 +161,24 @@ export function withReportsOfKind(
   }
 }
 
-/** Those of `audits` still to be sent: not on-chain yet, and without a newer report of their auditor there. */
+/**
+ * Those of `audits` still to be sent: not on-chain yet, without a newer report of their auditor there, and with results that
+ * the contract's checks still allow. An audit signed before the owner changed a check is out everywhere, like a lapsed one.
+ */
 export async function openAudits<A extends SignedServiceAudit>(source: V2ReportSource, audits: readonly A[], epochStartBlock: number): Promise<A[]> {
   if (audits.length === 0) return []
-  const [models, services] = await Promise.all([source.queryModelAudits({}, epochStartBlock), source.queryServiceAudits(epochStartBlock)])
+  const [models, services, masks] = await Promise.all([
+    source.queryModelAudits({}, epochStartBlock), source.queryServiceAudits(epochStartBlock), source.checkMasks?.(),
+  ])
+  const isAllowed = (row: SignedServiceAudit['serviceResults'][number]) => {
+    if (!masks) return true
+    const flags = flagsOf(row)
+    const penalized = flags & ~masks.observe
+    return row.verdict === VERIFIER_VERDICT.DIFF ? penalized !== 0 && (flags & ~masks.enabled) === 0 : penalized === 0
+  }
   const onChain = new Set(models.map((event) => normalized(event.evidenceHash)))
   const open = await Promise.all(audits.map(async (audit) => (
-    !onChain.has(normalized(audit.evidenceHash)) && !await isSuperseded(source, audit, services)
+    !onChain.has(normalized(audit.evidenceHash)) && audit.serviceResults.every(isAllowed) && !await isSuperseded(source, audit, services)
   )))
   return audits.filter((_, index) => open[index])
 }

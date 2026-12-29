@@ -254,7 +254,7 @@ export function verifierRulesFingerprint(input: {
     // A result that answers another auditor's waiting DIFF: sent as DIFF only when one of these checks flagged in
     // both, as SAME only when a check that flagged there passed here, otherwise not at all; made at least
     // `minDelaySeconds` after that report. What the rule gives for fixed checks (flagged, passed, verdict).
-    auditorChannel: { answerSeconds: ANSWER_SECONDS, lapseSeconds: LAPSE_SECONDS, onlineSeconds: ONLINE_SECONDS, silentAfterSeconds: SILENT_AFTER_SECONDS },
+    auditorChannel: { audits: ['kbf', 'billing'], answerSeconds: ANSWER_SECONDS, lapseSeconds: LAPSE_SECONDS, onlineSeconds: ONLINE_SECONDS, silentAfterSeconds: SILENT_AFTER_SECONDS },
     confirmation: {
       checks: AUDIT_CHECK_IDS,
       minDelaySeconds: CONFIRMATION_MIN_DELAY_SECONDS,

@@ -830,8 +830,9 @@ check, a CLEAN or an UNDETERMINED one, and replacing a FAULT that still counts
 takes two CLEAN reports. Billing results, like model verdicts, are submitted only
 for the current epoch.
 
-A model with a DIFF goes to the other auditors first, so that nobody sees it
-on-chain before a second auditor has looked:
+A model with a DIFF or a billing FAULT goes to the other auditors first, so that
+nobody sees it on-chain before a second auditor has looked. What follows about a
+DIFF and a SAME holds for a FAULT and a CLEAN too:
 
 ```bash
 antseed verifier exchange
@@ -849,7 +850,7 @@ The IP address `watch` runs on is public: anyone can look it up under your audit
 address. A seller that knows it can recognise your audits, so audits must reach
 sellers from another IP address and another wallet.
 
-The whole model is held, its evidence
+The whole model is held, on both contracts, its evidence
 is uploaded encrypted, and its question set is retired. The next auditor in the
 rotation that was heard from in the last hour audits the seller, at least an hour
 after the DIFF was shared. If it flags the same check or finds SAME, both audits go
