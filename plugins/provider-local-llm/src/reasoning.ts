@@ -1,6 +1,7 @@
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import {
   asJsonObject,
+  awaitsContextWindow,
   fetchUpstreamJson,
   fillQuantizationCapability,
   fillReasoningCapabilities,
@@ -138,9 +139,8 @@ async function upstreamModelInfo(
 }
 
 /**
- * The entries of the models a server that is neither llama.cpp nor Ollama lists at
- * `/v1/models` (`max_model_len` on vLLM and SGLang), by model id; `missing` when
- * that endpoint is missing too, `unread` when it failed.
+ * The entries of the models a server lists at `/v1/models` (`max_model_len` on vLLM
+ * and SGLang), by model id; `missing` when it has no such endpoint, `unread` when it failed.
  */
 async function listedModels(
   base: string,
@@ -167,8 +167,9 @@ export const LOCAL_PROBE_DEADLINE_MS = 30_000;
  * Announce the reasoning efforts, quantization and token limits of services the seller did not set itself, from
  * the local server's own model metadata, read at start with the relay's base URL and key, a few models at a time.
  * The server is recognised by the shape of its answer. One that is neither llama.cpp nor Ollama (vLLM, SGLang) is
- * asked once for its `/v1/models` listing, for token limits only. The whole read ends after `deadlineMs`. A model
- * without an answer leaves its services unchanged, and one line is logged when the server could not be read.
+ * asked once for its `/v1/models` listing, for token limits only, and so is any server for a service that awaits only
+ * an output cap, which the other two never state. The whole read ends after `deadlineMs`. A model without an answer
+ * leaves its services unchanged, and one line is logged when the server could not be read.
  */
 export async function announceLocalReasoning(
   baseUrl: string,
@@ -185,9 +186,9 @@ export async function announceLocalReasoning(
   const awaitingLimits = servicesAwaitingTokenLimits(services, serviceApiProtocols, serviceCapabilities);
   const base = baseUrl.replace(/\/+$/, '');
   const signal = AbortSignal.timeout(deadlineMs);
-  const propsModels = new Set([...awaitingReasoning, ...awaitingLimits].map(upstreamModelOf));
+  const awaitingWindow = awaitingLimits.filter((service) => awaitsContextWindow(serviceCapabilities[service] ?? {}));
+  const propsModels = new Set([...awaitingReasoning, ...awaitingWindow].map(upstreamModelOf));
   const models = [...new Set([...propsModels, ...awaitingQuantization.map(upstreamModelOf)])];
-  if (models.length === 0) return;
   // One probe outcome per model: what the server said, `missing`, or `unread`.
   const probed = new Map<string, LocalModelInfo | 'missing' | 'unread'>();
   const probe = async () => {
@@ -201,17 +202,18 @@ export async function announceLocalReasoning(
   const unread: string[] = []; // fixed labels of the endpoints that failed
   const failed = [...probed.keys()].filter((model) => probed.get(model) === 'unread');
   if (failed.length > 0) unread.push(failed.some((model) => propsModels.has(model)) ? '/props or /api/show' : '/api/show');
+  // A model nobody asked about awaits only an output cap: it is looked up in the listing, like one without either endpoint.
+  const probeOf = (service: string): LocalModelInfo | 'missing' | 'unread' => probed.get(upstreamModelOf(service)) ?? 'missing';
   let listed: Map<string, unknown> | undefined;
-  if (awaitingLimits.some((service) => probed.get(upstreamModelOf(service)) === 'missing') && !signal.aborted) {
+  if (awaitingLimits.some((service) => probeOf(service) === 'missing') && !signal.aborted) {
     const answer = await listedModels(base, headers, fetchImpl, signal).catch(() => 'unread' as const);
-    if (answer === 'unread') unread.push('/v1/models (read for token limits, as the server has neither /props nor /api/show)');
+    if (answer === 'unread') unread.push('/v1/models (read for token limits)');
     else if (answer !== 'missing') listed = answer;
   }
-  // The listing speaks only for a model whose server has neither endpoint, never for one whose probe failed.
+  // The listing never speaks for a model whose probe failed.
   const infoOf = (service: string): LocalModelInfo | undefined => {
-    const model = upstreamModelOf(service);
-    const info = probed.get(model);
-    if (info === 'missing') return listed && { tokenLimits: openAiModelEntryTokenLimits(listed.get(model)) };
+    const info = probeOf(service);
+    if (info === 'missing') return listed && { tokenLimits: openAiModelEntryTokenLimits(listed.get(upstreamModelOf(service))) };
     return info === 'unread' ? undefined : info;
   };
   for (const service of awaitingReasoning) fillReasoningCapabilities(serviceCapabilities, service, infoOf(service)?.reasoning);

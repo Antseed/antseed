@@ -478,6 +478,25 @@ describe('token limits from a local server', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('asks neither /props nor /api/show for a service that awaits only an output cap, and reads that from /v1/models', async () => {
+    for (const limit of [{ contextWindow: 16384 }, { maxPromptTokens: 2048 }]) {
+      const configured = { ...limit, reasoning: false, quantization: 'q8_0' };
+      const fetchMock = mockServer({
+        show: () => json(ollamaShowWith('num_ctx 4096')),
+        props: () => json({ default_generation_settings: { n_ctx: 4096 } }),
+        models: () => json({ data: [{ id: 'example', max_model_len: 32768, max_completion_tokens: 8192 }] }),
+      });
+      const provider = await startedProvider({
+        LOCAL_LLM_API_KEY: 'local-key',
+        ANTSEED_ALLOWED_SERVICES: 'example',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({ example: configured }),
+      });
+      expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname), JSON.stringify(limit)).toEqual(['/v1/models']);
+      expect((fetchMock.mock.calls[0]![1] as RequestInit).headers).toEqual({ authorization: 'Bearer local-key' });
+      expect(provider.serviceCapabilities?.example).toEqual({ ...configured, maxOutputTokens: 8192 });
+    }
+  });
+
   it('keeps the window the seller configured, and still reads levels and the rest', async () => {
     mockServer({ props: () => json({ ...llamaProps, default_generation_settings: { n_ctx: 65536 } }), models: () => json({ data: [] }) });
     const provider = await startedProvider({
@@ -498,7 +517,7 @@ describe('token limits from a local server', () => {
       mockServer({ models: () => json({ error: 'boom' }, 500) });
       await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
       expect(warn.mock.calls.map((call) => String(call[0])))
-        .toEqual(['model capabilities: could not read /v1/models (read for token limits, as the server has neither /props nor /api/show) on localhost:11434; announcing only the configured values for the services it would have filled']);
+        .toEqual(['model capabilities: could not read /v1/models (read for token limits) on localhost:11434; announcing only the configured values for the services it would have filled']);
       warn.mockClear();
       mockServer({});
       await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
@@ -518,5 +537,20 @@ describe('token limits from a local server', () => {
     await announceLocalReasoning('http://localhost:8000', {}, ['m'], { m: ['openai-chat-completions'] }, capabilities, (s) => s, fetchMock as unknown as typeof fetch, 50);
     expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).not.toContain('/v1/models');
     expect(capabilities).toEqual({});
+  });
+
+  it('ends a listing that hangs at the same deadline', async () => {
+    const hang = vi.fn().mockImplementation(async (input: string, init: RequestInit) => (new URL(input).pathname === '/v1/models'
+      ? new Promise((_resolve, reject) => { init.signal?.addEventListener('abort', () => reject(init.signal?.reason)); })
+      : notFound()));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const started = Date.now();
+    try {
+      await announceLocalReasoning('http://localhost:8000', {}, ['m'], { m: ['openai-chat-completions'] }, {}, (s) => s, hang as unknown as typeof fetch, 50);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 });
