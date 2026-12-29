@@ -60,7 +60,7 @@ describe('announceAnthropicReasoning and anthropicModelReasoning', () => {
     const services = ['off', 'listed', 'fresh'];
     await announceAnthropicCapabilities(
       'https://api.anthropic.com', {}, services, Object.fromEntries(services.map((s) => [s, ['anthropic-messages' as const]])),
-      capabilities, () => 'model-a', fetchMock as unknown as typeof fetch,
+      capabilities, () => 'model-a', { fetchImpl: fetchMock as unknown as typeof fetch },
     );
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(capabilities).toEqual({
