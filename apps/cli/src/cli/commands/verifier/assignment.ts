@@ -72,7 +72,7 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
             auditors,
             epoch: window.epoch,
             availableModels,
-            audits: [...audits[index] ?? [], ...channel && sources[index]?.label === 'billing' ? heldModelAudits(channel.reports, auditors, now) : []],
+            audits: [...audits[index] ?? [], ...channel && sources[index]?.label === 'billing' ? heldModelAudits(channel.reports, auditors, now, window.endsAt) : []],
             epochStartedAt: window.startedAt,
             epochEndsAt: window.endsAt,
             now,

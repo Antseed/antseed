@@ -383,7 +383,7 @@ export async function loadRunHandovers(input: {
         auditors,
         epoch: input.epochWindow.epoch,
         availableModels: configuredVerifierModels(input.config.verifier),
-        audits: [...audits, ...channel && client.label === 'billing' ? heldModelAudits(channel.reports, auditors, input.now) : []],
+        audits: [...audits, ...channel && client.label === 'billing' ? heldModelAudits(channel.reports, auditors, input.now, input.epochWindow.endsAt) : []],
         epochStartedAt: input.epochWindow.startedAt,
         epochEndsAt: input.epochWindow.endsAt,
         now: input.now,

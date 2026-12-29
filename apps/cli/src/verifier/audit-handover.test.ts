@@ -3,6 +3,7 @@ import test from 'node:test'
 import { modelHash } from '@antseed/node/payments'
 import { VERIFIER_VERDICT, serviceHash } from '@antseed/node/payments'
 import { auditorRotationForModel } from './audit-assignment.js'
+import { ANSWER_SECONDS, LAPSE_SECONDS } from './channel/reports.js'
 import { CONFIRMATION_WINDOW_SECONDS, epochReports, pendingConfirmations, type ReportEvent } from './pending-confirmations.js'
 import {
   SILENT_AFTER_SECONDS,
@@ -325,11 +326,14 @@ test('an auditor without progress in the channel for 12 hours loses its unfinish
 test('a model held in the channel counts as audited on billing while its auditor has the role and is in reach', () => {
   const now = START + LENGTH * 0.6
   const [assigned, second] = rotationOf('model-a') as [string, string]
-  const held = (lastPostAt: number, auditors = AUDITORS) => heldModelAudits(
-    { audits: [{ modelHash: modelHash('model-a'), auditor: assigned }] as never, lastPostAt: new Map([[assigned, lastPostAt]]) }, auditors, now,
+  const held = (lastPostAt: number, auditors = AUDITORS, finishedAt = now) => heldModelAudits(
+    { audits: [{ modelHash: modelHash('model-a'), auditor: assigned, finishedAt }] as never, lastPostAt: new Map([[assigned, lastPostAt]]) },
+    auditors, now, START + LENGTH,
   )
   const standIn = (audits: ReturnType<typeof held>) => auditHandovers(input({ now, audits: [...audits, audit('model-b', second)], availableModels: MODELS })).find((entry) => entry.model === 'model-a')?.standIn
   assert.equal(standIn(held(now)), undefined)
   assert.equal(standIn(held(now - 3_600)), second, 'gone for an hour, nobody sends its billing audit')
   assert.deepEqual(held(now, [second]), [], 'without the billing role it has none')
+  assert.equal(held(now, AUDITORS, now - ANSWER_SECONDS - LAPSE_SECONDS + 1).length, 1)
+  assert.deepEqual(held(now, AUDITORS, now - ANSWER_SECONDS - LAPSE_SECONDS), [], 'an audit that lapsed counts on no contract')
 })
