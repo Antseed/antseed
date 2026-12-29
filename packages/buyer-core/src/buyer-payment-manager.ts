@@ -24,6 +24,7 @@ import {
   boundServiceMetadata,
 } from '@antseed/protocol/signatures';
 import type { SpendingAuthMessage, SpendingAuthMetadata } from '@antseed/protocol/signatures';
+import { hasExtendedTokenPricing } from '@antseed/protocol/token-pricing';
 import { decodeWorkerTail, MAX_WORKERS_PER_CHANNEL, withWorkerAttribution } from '@antseed/protocol/worker-attribution';
 import { debugLog, debugWarn } from './debug.js';
 import { peerIdToAddress, type PeerId } from '@antseed/protocol/peer-id';
@@ -142,8 +143,9 @@ function workerDeliveryProblem(
   if (delivery.state === 'failed' || !delivery.usage) return 'the worker\'s answer did not verify';
   const problem = billedPastWorkerUsage(delivery.usage, payload, pricing, unitBilled);
   // A pool seller on an older release bills one usage shape by its older reading: its claim holds when it fits
-  // the worker's authenticated usage read that way (never the pool's clear copy).
-  const older = delivery.usage.beforeDetailsSubset;
+  // the worker's authenticated usage read that way (never the pool's clear copy). No older seller has cache-write or
+  // long-context prices.
+  const older = hasExtendedTokenPricing(pricing) ? undefined : delivery.usage.beforeDetailsSubset;
   if (problem && older && billedPastWorkerUsage(older, payload, pricing, unitBilled) === null) return null;
   return problem;
 }
@@ -994,7 +996,8 @@ export class BuyerPaymentManager {
     record.costUsdc = authenticated < record.costUsdc ? authenticated : record.costUsdc;
     // What is owed comes from the worker's authenticated usage alone: an older pool seller's reading of it (never
     // the response the buyer parsed, which the pool's clear usage could have shaped) is the most its claim counts.
-    const older = pricing && usage.beforeDetailsSubset ? computeUsageCostUsdc(usage.beforeDetailsSubset, pricing) : 0n;
+    // Flat prices only, as in `workerDeliveryProblem`.
+    const older = pricing && !hasExtendedTokenPricing(pricing) && usage.beforeDetailsSubset ? computeUsageCostUsdc(usage.beforeDetailsSubset, pricing) : 0n;
     if (older > record.costUsdc) record.olderSellerCostUsdc = older;
     else delete record.olderSellerCostUsdc;
     record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };

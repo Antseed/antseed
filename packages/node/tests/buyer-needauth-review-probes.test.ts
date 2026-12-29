@@ -605,6 +605,32 @@ describe('review probes: buyer NeedAuth accounting', () => {
     expect(signed()).toBe(spent);
   });
 
+  it('a colony-pool claim is judged by the current reading alone at long-context prices, which no older seller has', async () => {
+    const worker = '0x1000000000000000000000000000000000000001';
+    const sentPricing = {
+      inputUsdPerMillion: 1, cachedInputUsdPerMillion: 1, outputUsdPerMillion: 1,
+      contextTiers: [{ aboveInputTokens: 32_000, inputUsdPerMillion: 2, cachedInputUsdPerMillion: 2, outputUsdPerMillion: 2 }],
+    };
+    manager.recordWorkerAttribution(sellerPeerId, 'pool-tiered', worker);
+    send('pool-tiered');
+    manager.recordDeliveredResponse(sellerPeerId, 'pool-tiered', { costUsdc: 20_000n, sentPricing });
+    // 20,000 input tokens, 15,000 of them cached. The older reading, 35,000 tokens, would be in the tier and cost 70,000.
+    manager.recordWorkerDelivery(sellerPeerId, 'pool-tiered', {
+      inputTokens: 20_000n, cachedInputTokens: 15_000n, outputTokens: 0n,
+      beforeDetailsSubset: { inputTokens: 35_000n, cachedInputTokens: 15_000n, outputTokens: 0n },
+    }, worker);
+    manager.endPaidRequest(sellerPeerId, 'pool-tiered');
+    expect(manager['_requestLedgers'].get(sellerPeerId)?.get('pool-tiered')?.olderSellerCostUsdc).toBeUndefined();
+    const poolClaim = (cost: bigint, input: string, fresh: string): Partial<NeedAuthPayload> => ({
+      requestId: 'pool-tiered', lastRequestCost: cost.toString(), inputTokens: input, freshInputTokens: fresh,
+      cachedInputTokens: '15000', outputTokens: '0', requiredCumulativeAmount: cost.toString(),
+    });
+    await sellerSends(poolClaim(70_000n, '35000', '20000'));
+    expect(signed()).toBe(0n);
+    await sellerSends(poolClaim(20_000n, '20000', '5000'));
+    expect(signed()).toBe(20_000n);
+  });
+
   it('the older reading only raises the cap for that one answer, at the usual tolerance', async () => {
     const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
     const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] }));
