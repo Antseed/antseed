@@ -36,6 +36,8 @@ type RoutingPricing = {
 export type ResponseTelemetry = {
   usage: TokenUsageSummary
   pricing: RoutingPricing
+  /** Whether the service has cache-write or long-context prices. */
+  extendedPricing: boolean
   estimatedCostUsd: number | null
 }
 
@@ -135,6 +137,7 @@ export function computeResponseTelemetry(
       outputUsdPerMillion: pricing.outputUsdPerMillion,
       cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion,
     },
+    extendedPricing: hasExtendedTokenPricing(advertised),
     estimatedCostUsd,
   }
 }
@@ -153,8 +156,8 @@ export const ROUTER_RANK_HEADER = 'x-antseed-router-rank'
 export const COST_HEADER = 'x-antseed-estimated-cost-usd'
 
 /**
- * On a streamed answer of a service with cache-write or long-context prices: the price headers are its base prices,
- * and what the answer costs can't be worked out from them. A whole answer carries its cost instead.
+ * On every answer of a service with cache-write or long-context prices: its usage is read by their rules. The price
+ * headers of a stream are its base prices, which can't give its cost. A whole answer carries its cost too.
  */
 export const EXTENDED_PRICING_HEADER = 'x-antseed-extended-pricing'
 
@@ -194,6 +197,7 @@ export function attachAntseedTelemetryHeaders(
     headers['x-antseed-service'] = telemetry.pricing.service
   }
   setPricingHeaders(headers, telemetry.pricing)
+  if (telemetry.extendedPricing) headers[EXTENDED_PRICING_HEADER] = '1'
   setUnitPricedHeader(headers, selectedPeer, telemetry.pricing.provider, telemetry.pricing.service)
   headers['x-antseed-token-source'] = telemetry.usage.source
   headers['x-antseed-input-tokens'] = String(telemetry.usage.inputTokens)

@@ -147,6 +147,10 @@ test('a long request with cache writes shows the tier it is billed at and the co
   assert.deepEqual(shown({ input_tokens: 1_000, output_tokens: 0 }), { cost: 0.003, input: 3, cached: 0.3 })
   // A stream starts before its tier is known, so it says its base prices are not the whole story. A seller can't.
   assert.equal(attachStreamingAntseedHeaders({}, tiered, messages)['x-antseed-extended-pricing'], '1')
+  // The same on an answer the seller sent whole, whose usage a gateway reads by the same rules.
+  const whole = (selected: PeerInfo, sent: SerializedHttpRequest) => attachAntseedTelemetryHeaders({}, selected, computeResponseTelemetry(sent, { statusCode: 200, headers: {}, body }, selected), 'r1', 10)
+  assert.equal(whole(tiered, messages)['x-antseed-extended-pricing'], '1')
+  assert.equal(whole(peer, request)['x-antseed-extended-pricing'], undefined)
   assert.equal(attachStreamingAntseedHeaders({ 'x-antseed-extended-pricing': '1' }, peer, request)['x-antseed-extended-pricing'], undefined)
   // Nor can it name a cost: the chat would show it.
   assert.equal(attachStreamingAntseedHeaders({ 'x-antseed-estimated-cost-usd': '0.000000' }, tiered, messages)['x-antseed-estimated-cost-usd'], undefined)
