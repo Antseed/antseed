@@ -77,12 +77,11 @@ import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestS
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
 import type { ServiceCapabilities } from './discovery/peer-metadata.js';
-import { announcedProviderId } from './discovery/provider-id.js';
+import { announcedProviderId, serviceProtocolsOf } from './discovery/provider-id.js';
 import { isNativeVideoProtocol, WELL_KNOWN_SERVICE_API_PROTOCOLS } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
   detectRequestServiceApiProtocol,
-  inferProviderDefaultServiceApiProtocols,
   isResponsesCompactPath,
   selectTargetProtocolForRequest,
   serviceApiEndpointProtocol,
@@ -201,6 +200,9 @@ function isZeroTokenPricing(pricing: ProviderTokenPricing): boolean {
  * Set a header the seller controls. Header names are case-insensitive, so any
  * buyer-sent copy (in any letter case) is removed first and only ours remains.
  */
+/** The operator notices about an upstream that sends no usage figure (see `_reportUsageWarning`). */
+type UsageWarningEvent = 'provider:usage-missing' | 'provider:compaction-withheld';
+
 /** What a buyer is told when the provider throws; the exception itself stays in the seller's log. */
 const PROVIDER_FAILURE_MESSAGE = 'The seller could not complete the request upstream';
 
@@ -359,8 +361,10 @@ export class SellerRequestHandler {
   private readonly _attestLimiter = new FreeRouteLimiter({ maxPerPeer: ATTEST_RATE_MAX_PER_WINDOW });
   private readonly _controlLimiter = new FreeRouteLimiter({ maxPerPeer: CONTROL_RATE_MAX_PER_WINDOW });
   /** The provider and service pairs already reported as sending no usage figure; each is reported once. */
-  private readonly _usageMissingReported = new Set<string>();
-  private readonly _compactionWithheldReported = new Set<string>();
+  private readonly _reportedUsageWarnings: Record<UsageWarningEvent, Set<string>> = {
+    'provider:usage-missing': new Set(),
+    'provider:compaction-withheld': new Set(),
+  };
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
@@ -1348,11 +1352,13 @@ export class SellerRequestHandler {
             responseUsage = billed.usage;
             if (billed.estimated) {
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}": billing an estimate (in=${responseUsage.inputTokens} out=${responseUsage.outputTokens})`);
-              this._reportUsageMissing(provider.name, requestedModel);
+              this._reportUsageWarning('provider:usage-missing', provider.name, requestedModel);
             } else if (!isServedFree && statusCode < 400 && isCompaction && responseUsage.inputTokens + responseUsage.outputTokens === 0) {
               // No estimate reads a compaction's encrypted output: without a usage figure it is withheld, never served free.
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}" for a compaction: refusing it`);
-              this._reportCompactionWithheld(provider.name, requestedModel);
+              this._reportUsageWarning('provider:compaction-withheld', provider.name, requestedModel);
+              // The provider's answer never reaches the buyer: the seller's 502 goes out in its place.
+              reportDelivery(false);
               response = jsonErrorResponse(request.requestId, 502, 'usage_missing', 'The upstream reported no usage for this compaction, so it cannot be billed.');
               statusCode = response.statusCode;
               responseBody = response.body;
@@ -1815,26 +1821,16 @@ export class SellerRequestHandler {
   }
 
   /**
-   * Tell the operator, once per provider and service, that the upstream sends
-   * no usage figure: its answers are billed by estimate from then on.
+   * Tell the operator, once per provider and service, about an upstream that sends no usage figure:
+   * `provider:usage-missing` when its answers are billed by estimate from then on,
+   * `provider:compaction-withheld` when a compaction without one is withheld and not charged.
    */
-  private _reportUsageMissing(provider: string, service: string): void {
+  private _reportUsageWarning(event: UsageWarningEvent, provider: string, service: string): void {
+    const reported = this._reportedUsageWarnings[event];
     const key = `${provider}\u0000${service}`;
-    if (this._usageMissingReported.has(key)) return;
-    this._usageMissingReported.add(key);
-    this._deps.emit('provider:usage-missing', { provider, service });
-  }
-
-  /**
-   * Tell the operator, once per provider and service, that the upstream answered a compaction with
-   * no usage figure: such a compaction is withheld from the buyer and nothing is charged, since no
-   * estimate can price it. Kept apart from `_reportUsageMissing`, which says answers are billed by estimate.
-   */
-  private _reportCompactionWithheld(provider: string, service: string): void {
-    const key = `${provider}\u0000${service}`;
-    if (this._compactionWithheldReported.has(key)) return;
-    this._compactionWithheldReported.add(key);
-    this._deps.emit('provider:compaction-withheld', { provider, service });
+    if (reported.has(key)) return;
+    reported.add(key);
+    this._deps.emit(event, { provider, service });
   }
 
   /**
@@ -2104,16 +2100,14 @@ export class SellerRequestHandler {
    * Whether the request's method and path are an endpoint of a protocol the service is offered
    * through. The seller never translates: the buyer rewrites a request to the seller's protocol
    * before sending it, so a request on another protocol's endpoint would reach the upstream as
-   * sent. A service that names no protocol is taken as buyers take it: the protocols its
-   * provider's name implies, else any protocol Antseed carries, so still only their endpoints.
+   * sent. The service's protocols are the ones the seller announces (`serviceProtocolsOf`); one
+   * it can say nothing about takes any protocol Antseed carries, so still only their endpoints.
    */
   private _isServiceEndpoint(provider: Provider, service: string, request: SerializedHttpRequest): boolean {
     const endpointProtocol = serviceApiEndpointProtocol(request.method, request.path);
     if (!endpointProtocol) return false;
-    const declared = provider.serviceApiProtocols?.[service];
-    if (declared?.length) return declared.includes(endpointProtocol);
-    const inferred = inferProviderDefaultServiceApiProtocols(provider.name);
-    return (inferred.length ? inferred : WELL_KNOWN_SERVICE_API_PROTOCOLS).includes(endpointProtocol);
+    const protocols = serviceProtocolsOf(provider, service);
+    return (protocols.length > 0 ? protocols : WELL_KNOWN_SERVICE_API_PROTOCOLS).includes(endpointProtocol);
   }
 
   private _captureSellerBillingContext(provider: Provider, request: SerializedHttpRequest): SellerBillingContext | null {

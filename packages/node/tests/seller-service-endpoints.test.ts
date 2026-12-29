@@ -90,6 +90,32 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     expect(target.handleRequest).toHaveBeenCalledTimes(1);
   });
 
+  // Its protocol is named only by its unit billing model, which both sides bill it by; the provider name alone implies Chat Completions.
+  it('serves an image service declared only in its unit billing models, and refuses chat on it', async () => {
+    const imageService = (): Provider => ({
+      ...provider('openai'),
+      serviceUnitBillingModels: { [SERVICE]: { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.000001 }] } } },
+    });
+    const imageBody = encoder.encode(JSON.stringify({ model: SERVICE, prompt: 'a seed', n: 1 }));
+    const served = imageService();
+    vi.mocked(served.handleRequest).mockImplementation(async (request) => ({
+      requestId: request.requestId,
+      statusCode: 200,
+      headers: { 'content-type': 'application/json' },
+      body: encoder.encode(JSON.stringify({ created: 1, data: [{ b64_json: 'aGk=' }] })),
+    }));
+    const { status } = await serve(served, 'POST', '/v1/images/generations', imageBody);
+    expect(status).toBe(200);
+    expect(served.handleRequest).toHaveBeenCalledTimes(1);
+
+    const refused = imageService();
+    const { status: chatStatus, code } = await serve(refused, 'POST', '/v1/chat/completions');
+    // Billing already refuses a protocol the service is not priced in.
+    expect(chatStatus).toBe(400);
+    expect(code).toBe('invalid_billing_request');
+    expect(refused.handleRequest).not.toHaveBeenCalled();
+  });
+
   // The buyer translates a request to the seller's protocol before sending it: what it sends is native to the service.
   it.each<[string, ServiceApiProtocol]>([
     ['a chat service', 'openai-chat-completions'],
@@ -131,10 +157,15 @@ describe('seller forwards only the endpoints of the service protocol', () => {
       await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
       return response;
     });
+    const delivered = vi.fn();
+    target.onResponseDelivered = delivered;
     const { status, code, spent } = await serve(target, 'POST', '/v1/responses/compact');
     expect(status).toBe(502);
     expect(code).toBe('usage_missing');
     expect(spent).toBe(0n);
+    // The provider's answer was withheld, so it never reached the buyer.
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered.mock.calls[0]![1]).toBe(false);
   });
 
   // A withheld compaction is no estimate: the operator is told it was withheld, and a later answer billed by estimate is still reported.
