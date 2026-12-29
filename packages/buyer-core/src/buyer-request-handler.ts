@@ -943,8 +943,10 @@ export class BuyerRequestHandler {
     // completes, so the same seller takes it once the first answer is paid. Retried on that seller,
     // on every route, after its `retry-after`, with a fresh response deadline for each attempt, while
     // the request's time budget lasts and the caller has not given it up; then the 429 is returned.
-    // The budget is the same limit an attempt has for its answer to start (at least 90 s for a stream).
-    const retryBudgetEndsAt = Date.now() + initialResponseTimeoutMs;
+    // The budget is the same limit an attempt has for its answer to start (at least 90 s for a stream),
+    // counted from the first reserve 429, so the time an earlier step took (a channel opened for a
+    // 402) leaves it whole.
+    let retryBudgetEndsAt: number | null = null;
     // A reserve 429's start reaches the caller's callbacks only once it is the answer: one that is
     // retried is never shown (see the whole-response path in executeRequest).
     const giveUpReserveRetry = (answer: SerializedHttpResponse): SerializedHttpResponse => {
@@ -963,6 +965,7 @@ export class BuyerRequestHandler {
           if (idleRetriesLeft === 0) return giveUpReserveRetry(answer);
           idleRetriesLeft -= 1;
         }
+        retryBudgetEndsAt ??= Date.now() + initialResponseTimeoutMs;
         const delayMs = reserveInFlightRetryMs(answer);
         if (Date.now() + delayMs >= retryBudgetEndsAt) return giveUpReserveRetry(answer);
         debugLog(`[BuyerRequest] ${peer.peerId.slice(0, 12)}... has unpaid requests in flight on its channel; retrying ${req.requestId.slice(0, 8)} in ${delayMs}ms (attempt ${attempt + 1})`);
@@ -1375,8 +1378,12 @@ function withVideoDelivered(response: SerializedHttpResponse, delivery: VideoDel
   return { ...response, headers: { ...response.headers, [VIDEO_DELIVERED_HEADER]: delivery === 'delivered' ? '1' : VIDEO_DELIVERY_UNRECORDED } };
 }
 
-/** True for a seller's 429 that the unpaid requests in flight on the channel use its reserve. */
-function isChannelReserveInFlight(response: SerializedHttpResponse): boolean {
+/**
+ * True for a seller's 429 that the unpaid requests in flight on the channel use its reserve
+ * (CHANNEL_RESERVE_IN_FLIGHT_CODE). `sendRequest` returns one only after it has retried it on
+ * that seller for as long as is worth it, so a caller does not retry it there again.
+ */
+export function isChannelReserveInFlight(response: { statusCode: number; body: Uint8Array }): boolean {
   if (response.statusCode !== 429) return false;
   const error = tryParseJsonObject(response.body)?.error;
   return typeof error === 'object' && error !== null

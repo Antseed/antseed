@@ -81,6 +81,7 @@ import {
   type TokenPricingUsdPerMillion,
   VIDEO_JOB_RETIRED_HEADER,
   FlaggedPeers,
+  isChannelReserveInFlight,
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
@@ -923,6 +924,11 @@ type PeerDispatchResult =
     timedOut?: boolean
     /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
     buyerFault?: boolean
+    /**
+     * A seller's 429 for unpaid requests in flight on its channel, returned only after the
+     * buyer already retried it on that seller (`isChannelReserveInFlight`): never retried there again.
+     */
+    reserveInFlight?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -5901,6 +5907,8 @@ export class BuyerProxy {
           // later requests until then. One that asks for more than 10 seconds
           // is not asked again for this request.
           if (result.statusCode !== 429) break
+          // The buyer already retried a reserve 429 on this seller for as long as was worth it.
+          if (result.reserveInFlight) break
           const askedMs = retryAfterMs(result.responseHeaders, this._now())
           if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
             this._rememberRateLimited(rateLimitKey, askedMs)
@@ -6427,7 +6435,12 @@ export class BuyerProxy {
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
       })) {
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
+        return {
+          ...dispatchFailure(response.statusCode, responseHeaders, response.body),
+          modelNotFound,
+          emptyAnswer: retryEmptyAnswer,
+          ...(isChannelReserveInFlight(response) ? { reserveInFlight: true } : {}),
+        }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
