@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -72,9 +73,10 @@ const LOCALHOST = '127.0.0.1'
 /** A lookup waits this long for the nodes of ended exchanges. */
 const LOCAL_DHT = { allowPrivateIPs: true, bindHost: LOCALHOST, operationTimeoutMs: 1_000 }
 
-let keySeed = 0
-/** Deterministic test keys: every run makes the same actors in the same order. */
-const testWallet = (): Wallet => new Wallet(keccak256(toUtf8Bytes(`antseed-verifier-v2-e2e:key:${++keySeed}`)))
+/** Every run has keys of its own, so auditors of two runs on one machine never find each other. Set it to repeat a run: the rotation follows the keys. */
+const KEY_SEED = process.env['ANTSEED_E2E_KEY_SEED'] ?? randomUUID()
+let keyCount = 0
+const testWallet = (): Wallet => new Wallet(keccak256(toUtf8Bytes(`antseed-verifier-v2-e2e:${KEY_SEED}:${++keyCount}`)))
 
 const MODEL_AUDITED = 'event ModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)'
 
@@ -131,6 +133,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
   skip: !RUN_ANVIL_E2E,
   timeout: 1_800_000,
 }, async (t) => {
+  t.diagnostic(`keys of this run: ANTSEED_E2E_KEY_SEED=${KEY_SEED}`)
   requireCommand('anvil')
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-v2-e2e-'))
   const port = await availablePort()
