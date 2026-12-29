@@ -438,4 +438,26 @@ describe('ant-agent usage and framing regressions', () => {
       expect(cost(req.body, returned.body)).toBe(3300);
     }
   });
+
+  it('a stream that starts but sends nothing is returned whole', async () => {
+    const inner: Provider = {
+      ...scripted([]),
+      handleRequestStream: async (req, callbacks) => {
+        const start = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': SSE }, body: new Uint8Array(0) };
+        callbacks.onResponseStart(start);
+        return { ...start, body: encoder.encode(chatAnswer) };
+      },
+    };
+    expect(decoder.decode((await run(inner, PATHS.chat)).returned.body)).toBe(chatAnswer);
+  });
+
+  it.each([
+    ['at the end', [{ body: responsesRound }, { body: responsesAnswer.trimEnd() + '\ndata: [DONE]\n\n' }]],
+    ['without a line ending', [{ body: responsesAnswer.split('\n\n')[0] + '\ndata: [DONE]' }]],
+  ])('a Responses event next to a `[DONE]` is one blank line apart from it %s', async (_name, specs) => {
+    const { text } = await run(scripted(specs), PATHS.responses);
+    expect(text).toMatch(/[^\n]\n\ndata: \[DONE\]/);
+    expect(text).not.toContain('\n\n\n');
+    expect(text).not.toContain('SECRET');
+  });
 });
