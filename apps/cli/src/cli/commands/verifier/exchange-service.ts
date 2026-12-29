@@ -20,6 +20,7 @@ import { reportKey, type EpochReport } from '../../../verifier/pending-confirmat
 import type { PreparedVerificationPublication } from '../../../verifier/ipfs-publication.js'
 import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { revertReason } from '../../../verifier/publish/outcome.js'
+import { raisedByTest } from '../../../verifier/publish/projection.js'
 import { v2ConfiguredSources, type V2ReportSource } from '../../../verifier/run-chain.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { dropHeld, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
@@ -228,9 +229,13 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
     const signed = await spec.sign(signer, domain, {
       expectedEpoch: audit.expectedEpoch, modelHash: audit.modelHash, evidenceHash: audit.evidenceHash, results,
     })
+    const { raisedFlags } = chainReports(context)
     const signedAudit = SignedAuditSchema.parse({
       ...signed, kind, epoch: Number(signed.epoch), finishedAt: await context.now(),
-      serviceResults: signed.serviceResults.map((row) => ({ ...row, agentId: String(row.agentId) })),
+      serviceResults: signed.serviceResults.map((row) => ({
+        ...row, agentId: String(row.agentId),
+        ...(row.verdict === VERIFIER_VERDICT.DIFF ? { raised: raisedByTest(audit.readings![resultTimeKey(BigInt(row.agentId), row.serviceHash)]!, raisedFlags) } : {}),
+      })),
       ...(shared ? { evidence: shared } : {}),
     })
     if (!isSignedByAuditor(domain, signedAudit)) throw new Error('its signature is not valid, so no other auditor could send it')

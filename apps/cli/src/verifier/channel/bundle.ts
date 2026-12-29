@@ -55,26 +55,33 @@ export interface AuditBundle<A extends SignedServiceAudit = SignedServiceAudit> 
 /**
  * The signed audits to send now, one bundle per model: all of a model's once each of their DIFFs is answered by the
  * `reports` of its contract (the chain's and the channel's together); otherwise, once one is overdue, that one with every
- * audit that waits for nothing.
+ * audit that waits for nothing. An audit also waits for its auditor's audit of the same seller on the other contract, until
+ * that one is overdue: its evidence shows both.
  */
-export function auditsToSend<A extends SignedServiceAudit>(
-  audits: readonly A[], reports: Readonly<Partial<Record<ServiceAuditKind, ReadonlyMap<string, EpochReport>>>>, now: number, epochEndsAt: number,
-): Array<AuditBundle<A>> {
-  const isAnswered = (audit: A) => audit.serviceResults.every((row) => {
+export function auditsToSend(
+  audits: readonly SignedServiceAudit[], reports: Readonly<Partial<Record<ServiceAuditKind, ReadonlyMap<string, EpochReport>>>>, now: number, epochEndsAt: number,
+): AuditBundle[] {
+  const isAnswered = (audit: SignedServiceAudit) => audit.serviceResults.every((row) => {
     if (row.verdict !== VERIFIER_VERDICT.DIFF) return true
     const report = reports[audit.kind]?.get(reportKey(BigInt(row.agentId), row.serviceHash, audit.modelHash))
     return report !== undefined && isDiffAnswered(report, flagsOf(row))
   })
-  const models = new Map<string, A[]>()
+  const models = new Map<string, SignedServiceAudit[]>()
   for (const audit of [...audits].sort((left, right) => left.finishedAt - right.finishedAt)) {
     const model = normalized(audit.modelHash)
     models.set(model, [...models.get(model) ?? [], audit])
   }
   return [...models.values()].flatMap((model) => {
     if (model.every(isAnswered)) return [{ audits: model, readyAt: model.at(-1)!.finishedAt }]
-    const overdue = (audit: A) => now >= overdueAt(audit, epochEndsAt)
+    const overdue = (audit: SignedServiceAudit) => now >= overdueAt(audit, epochEndsAt)
     if (!model.some(overdue)) return []
-    return [{ audits: model.filter((audit) => overdue(audit) || isAnswered(audit)), readyAt: overdueAt(model[0]!, epochEndsAt) }]
+    const waiting = model.filter((audit) => !overdue(audit) && !isAnswered(audit))
+    const showsWaiting = (audit: SignedServiceAudit) => waiting.some((other) => (
+      other.auditor === audit.auditor && other.kind !== audit.kind && other.serviceResults.some((row) => audit.serviceResults.some((own) => (
+        own.agentId === row.agentId && normalized(own.serviceHash) === normalized(row.serviceHash)
+      )))
+    ))
+    return [{ audits: model.filter((audit) => overdue(audit) || (isAnswered(audit) && !showsWaiting(audit))), readyAt: overdueAt(model[0]!, epochEndsAt) }]
   })
 }
 

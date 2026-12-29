@@ -59,6 +59,8 @@ interface MockBilling {
   /** The service's recorded billing status; none by default. */
   status?: () => Partial<BillingServiceStatus>
   modelEvents?: ModelAuditedEvent[]
+  /** The check settings can't be read. */
+  checksUnreadable?: boolean
   /** The penalty of each check bit in basis points, 0 for observe-only. */
   penalties?: number[]
 }
@@ -144,7 +146,10 @@ function mockV2Suite(input: {
       latestBlockNumber: async () => 100,
       enabledChecks: async () => (1 << penalties.length) - 1,
       observeChecks: async () => penalties.reduce((mask, penalty, bit) => (penalty === 0 ? mask | (1 << bit) : mask), 0),
-      checkConfigs: async () => penalties.map((penaltyBps) => ({ enabled: true, penaltyBps })),
+      checkConfigs: async () => {
+        if (billing.checksUnreadable) throw new Error('billing rpc down')
+        return penalties.map((penaltyBps) => ({ enabled: true, penaltyBps }))
+      },
       requiredFaultReports: async () => 2,
       reportRound: async () => 0n,
       serviceStatus: async () => ({
@@ -413,13 +418,45 @@ test('a DIFF or a billing FAULT holds the whole model on both contracts, and so 
     serviceResults: [{ agentId: '9', serviceHash: serviceHash('model-c'), verdict: BILLING_VERDICT.FAULT, faultFlags: INPUT_OVERBILL }],
   }
   assert.deepEqual(await submit({ ...channel, reports: { ...channel.reports, audits: [waiting] } }), [[], []])
-  // Which models have a DIFF is unknown while KBF V2 cannot be prepared, so no billing audit goes out either.
-  assert.deepEqual(await submit(channel, { kbfReadFails: () => true }), [[], []])
+  // An audit's evidence shows what its auditor found for the other contract too, so it waits until that can be shared.
+  assert.deepEqual(await submit(channel, { kbfReadFails: () => true }), [[], [c]], 'KBF V2 cannot be prepared')
+  const rpcDown = () => { throw new Error('billing rpc down') }
+  for (const billing of [{ serviceEvents: rpcDown }, { checksUnreadable: true }]) {
+    assert.deepEqual(await submit(channel, { billing }), [[c], []], 'nor can billing')
+  }
+  const observed = [0, 5_000, 5_000, 0, 5_000]
+  assert.deepEqual(await submit(channel, { billing: { serviceEvents: rpcDown, penalties: observed } }), [[b, c], []], 'a finding without a penalty is no FAULT')
+  assert.deepEqual(await submit(channel, { billing: { serviceEvents: rpcDown, canAct: () => false } }), [[b, c], []], 'an auditor of KBF V2 alone has no FAULT to share')
   assert.deepEqual(await submit(channelWith(true, ['model-c'])), [[], []], 'nothing newer overtakes a held audit')
   assert.deepEqual(await submit(channel, { canAct: false }), [[], [a, c]], 'an auditor of the billing audits alone holds its FAULT')
   const lapsed = { ...waiting, finishedAt: dayStart - 30 * 3_600 }
   assert.deepEqual(await submit({ ...channel, reports: { ...channel.reports, audits: [lapsed] } }), [[c], [c]])
   assert.deepEqual((await submit(null)).map((models) => new Set(models)), [new Set([a, b, c]), new Set([a, b, c])], 'without a channel nothing waits')
+})
+
+test('a KBF audit that shows a FAULT is shared after the billing audit with it, and nothing waits in the epoch\'s last day', async (t) => {
+  const fixture = await prepareFixtureRun(t, '7', { billed: true, models: ['model-a', 'model-b'], overbilled: ['model-b'] })
+  const down: MockBilling = { serviceEvents: () => { throw new Error('billing rpc down') } }
+  const prepared = async (kind: 'kbf' | 'billing', billing: MockBilling) => {
+    const { value } = await captured(async () => prepareV2Audits(kind, {
+      config: fixture.config, suite: mockV2Suite({ epoch: 7n, billing }).suite, evidenceDir: fixture.evidenceDir, banksDir: fixture.banksDir, address: fixture.auditor.address,
+      signer: fixture.auditor, testTiming: null, target: { kind: 'local-test', directory: 'unused' }, dryRun: false, channel: channelWith(true),
+    }, await longEpoch(fixture.evidenceDir), new Set()))
+    return value.map(({ audit }) => audit.model)
+  }
+  assert.deepEqual(await prepared('billing', {}), ['model-a', 'model-b'])
+  assert.deepEqual(await prepared('kbf', {}), ['model-a'], 'the FAULT is not shared yet')
+  assert.deepEqual(await prepared('kbf', down), ['model-a'], 'nor can it be')
+  const shared = [billingEvent(fixture.auditor.address, { serviceHash: serviceHash('model-b'), modelHash: modelHash('model-b') })]
+  const modelEvents = [{
+    modelHash: modelHash('model-b'), auditor: fixture.auditor.address, epoch: 7n, evidenceHash: '0x' + 'ee'.repeat(32), evidenceUri: 'ipfs://bafy', resultCount: 1,
+    blockNumber: 15, logIndex: 2, transactionHash: shared[0]!.transactionHash,
+  } as ModelAuditedEvent]
+  assert.deepEqual(await prepared('kbf', { serviceEvents: () => shared, modelEvents }), ['model-a', 'model-b'], 'the others know the FAULT')
+
+  const { suite, calls } = mockV2Suite({ epoch: 7n, billing: down })
+  await captured(() => submitFixture(fixture, suite, { target: { kind: 'local-test', directory: join(fixture.evidenceDir, '..', 'published') }, channel: channelWith(true) }))
+  assert.equal(calls.length, 2, 'this epoch is a day long')
 })
 
 test('a shared audit waits for its own day also while the channel does not work; one nobody got does not', () => {
