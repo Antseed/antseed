@@ -112,10 +112,14 @@ export async function setChatModel(session: AgentSession, model: GatewayChatMode
 }
 
 /** Where the chat's last summary is among its entries, or -1. */
-const lastSummaryIndex = (entries: SessionEntry[]) => entries.map((entry) => entry.type).lastIndexOf('compaction');
+const lastSummaryIndex = (entries: SessionEntry[]): number => {
+  let index = entries.length - 1;
+  while (index >= 0 && entries[index]!.type !== 'compaction') index--;
+  return index;
+};
 
 /** The replies since the last summary: older ones count the chat as it was then. By their place in the chat: a reply can start in the summary's millisecond. */
-const repliesSinceSummary = ({ sessionManager }: AgentSession): AssistantMessage[] => {
+export const repliesSinceSummary = ({ sessionManager }: AgentSession): AssistantMessage[] => {
   const entries = sessionManager.getBranch();
   return entries.slice(lastSummaryIndex(entries) + 1)
     .flatMap((entry) => (entry.type === 'message' && entry.message.role === 'assistant' ? [entry.message] : []));
@@ -141,6 +145,12 @@ function refusedAsTooLong(session: AgentSession): AssistantMessage | undefined {
   return last && isContextOverflow(last) ? last : undefined;
 }
 
+/** Whether the request that just ended was refused as too long. */
+export const justRefusedAsTooLong = (session: AgentSession): boolean => {
+  const refused = refusedAsTooLong(session);
+  return refused !== undefined && session.messages.at(-1) === refused;
+};
+
 const IMAGE_TOKENS = 1_200;
 
 /** pi's estimate, plus the images a person attached, if `model` gets them: pi counts only a tool's, with this many tokens each. */
@@ -162,14 +172,14 @@ const SUMMARY_TOKENS = 1_000;
 
 /**
  * How much of the chat the next summary, written by `writer`, leaves as it is (pi's `keepRecentTokens`), so that `question`
- * fits after it. pi's own target keeps the whole message that crosses it: a very long one stays, and
- * each new summary is paid for without making the chat fit.
+ * fits after it, or without one, that the turn just refused fits. pi's own target keeps the whole message that crosses it:
+ * a very long one stays, and each new summary is paid for without making the chat fit.
  *
  * `nothing`: no summary helps, as it would replace less than it takes, or `writer` can't read enough at once.
  * `too long`: the same, and the model already refused this chat. Not before: in Auto the window is the lowest any seller
  * announces, or a default, and a refusal costs nothing.
  */
-export function planSummary(session: AgentSession, writer: { contextWindow: number }, question: UserMessage): number | 'too long' | 'nothing' {
+export function planSummary(session: AgentSession, writer: { contextWindow: number }, question?: UserMessage): number | 'too long' | 'nothing' {
   const model = session.model!;
   const entries = session.sessionManager.getBranch();
   const summarizedAt = lastSummaryIndex(entries);
@@ -178,7 +188,7 @@ export function planSummary(session: AgentSession, writer: { contextWindow: numb
   const keptFrom = summary?.type === 'compaction' ? entries.findIndex((entry) => entry.id === summary.firstKeptEntryId) : 0;
   const start = keptFrom < 0 ? summarizedAt + 1 : keptFrom;
 
-  const questionTokens = messageTokens(model, question);
+  const questionTokens = question ? messageTokens(model, question) : 0;
   const { systemPrompt, tools } = session.agent.state;
   const summaryTokens = summary?.type === 'compaction' ? Math.ceil(summary.summary.length / 4) : SUMMARY_TOKENS;
   const around = Math.ceil((systemPrompt.length + JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))).length) / 4) + summaryTokens + questionTokens;
@@ -205,6 +215,9 @@ export function planSummary(session: AgentSession, writer: { contextWindow: numb
   /** What pi has to be told to keep, so that it keeps `tokens` with the images. */
   const asText = (tokens: number) => text[from.filter((sum) => sum >= tokens).length - 1] ?? tokens;
   const firstKept = (tokens: number) => findCutPoint(entries, start, entries.length, asText(tokens)).firstKeptEntryIndex;
+  // The question of the refused turn stays, unless tools answered since: a reply to its summary is no reply to it.
+  const asked = question ? -1 : entries.findIndex((entry, index) => entry.type === 'message' && entry.message.role === 'user'
+    && !entries.slice(index + 1).some((later) => later.type === 'message' && ['user', 'toolResult'].includes(later.message.role)));
   let first = firstKept(keep);
   while (around + from[first]! > withReply) {
     // From the next question on, so a reply stays with its own; in the last turn, past the first message it keeps.
@@ -212,7 +225,7 @@ export function planSummary(session: AgentSession, writer: { contextWindow: numb
     const next = entries.findIndex((entry, index) => index > kept && entry.type === 'message' && entry.message.role === 'user');
     const less = from[next < 0 ? kept + 1 : next]!;
     const later = firstKept(less);
-    if (later <= first || summaryTokens + text[start]! - text[later]! > writer.contextWindow) break;
+    if (later <= first || (asked >= 0 && later > asked) || summaryTokens + text[start]! - text[later]! > writer.contextWindow) break;
     keep = less;
     first = later;
   }

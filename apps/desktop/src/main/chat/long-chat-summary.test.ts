@@ -27,7 +27,7 @@ after(() => rmSync(home, { recursive: true, force: true }));
 type Seller = {
   /** Input tokens the seller counts for the whole chat; a summarized one counts 21,000. */
   used?: number;
-  /** Refuses a longer prompt. */
+  /** Refuses a longer prompt, or with 0 every message. */
   limit?: number;
   /** How long each summary, and each title, takes in ms. */
   summaryMs?: number[];
@@ -67,6 +67,8 @@ type Seller = {
   broken?: 'error' | 'aborted' | 'refused';
   /** How the first summaries fail: with this status, after this long. The next ones are answered. */
   summaryFailures?: Array<{ status: number; ms: number }>;
+  /** The message with this number, from 1, finds its seller overloaded. */
+  overloaded?: number;
   /** How long each old question is, in characters. */
   sizes?: number[];
   /** How many images each old question has, of about 1,200 tokens each. */
@@ -75,8 +77,9 @@ type Seller = {
   textOnly?: string;
   /** Characters per token, as the seller counts them. */
   density?: number;
-  /** The tools question A is answered with. */
+  /** The tools question A is answered with, once or this many times in a row. */
   tools?: Array<{ name: string; arguments: object }>;
+  rounds?: number;
 };
 const SELLER = 'a'.repeat(40);
 const OTHER_SELLER = 'b'.repeat(40);
@@ -87,7 +90,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [], anthropic, outputs, strict, uncounted, unnamed, named = SELLER, says = '', replyLength = 0, unanswered = 0, counted = 1_010, broken, summaryFailures = [], sizes, images = 0, textOnly, density = 4, tools }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [], anthropic, outputs, strict, uncounted, unnamed, named = SELLER, says = '', replyLength = 0, unanswered = 0, counted = 1_010, broken, summaryFailures = [], overloaded, sizes, images = 0, textOnly, density = 4, tools, rounds }: Seller) {
   const requests: string[] = [];
   /** Each request with its model and whether it asks for Private sellers. */
   const sent: string[] = [];
@@ -100,6 +103,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   const carried: string[] = [];
   let summaries = 0;
   let titles = 0;
+  let toolRounds = 0;
   const server = createServer(async (req, res) => {
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     if (req.url === '/v1/models' && windows) {
@@ -126,7 +130,9 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       await sleep(titleMs?.[titles++] ?? 0);
       return json(200, { choices: [{ message: { role: 'assistant', content: 'A fine title' } }] });
     }
-    const question = /question \w+/.exec(JSON.stringify(body.messages.at(-1)?.content))?.[0];
+    // In the middle of a turn, the last message is what a tool answered.
+    const asked = /question \w+/.exec(JSON.stringify(body.messages.at(-1)?.content))?.[0];
+    const question = asked ?? (tools && 'question A');
     const summary = raw.includes('<conversation>');
     requests.push(summary ? 'summary' : String(question));
     const tee = Boolean(req.headers['x-antseed-require-tee']);
@@ -151,7 +157,8 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     } else {
       bodies.push(raw);
       await sleep(replyMs);
-      if (long && used > limit) {
+      if (bodies.length === overloaded) return res.writeHead(503, { 'content-type': 'application/json', 'x-should-retry': 'false' }).end('{"error":{"message":"overloaded"}}');
+      if ((long && used > limit) || limit === 0) {
         return json(400, { error: { message: `This model's maximum context length is ${limit} tokens. However, you requested about ${used} tokens`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
       }
     }
@@ -175,7 +182,8 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       res.write(chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: 'half a reply' } }] }));
       return broken === 'error' ? res.end('data: {"error":{"message":"it broke","type":"invalid_request_error"}}\n\n') : undefined;
     }
-    const calls = question === 'question A' ? tools : undefined;
+    const calls = !summary && question === 'question A' && (rounds ? toolRounds < rounds : asked) ? tools : undefined;
+    if (calls) toolRounds += 1;
     res.end([
       chunk({ choices: [{ index: 0, delta: calls
         ? { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: `call-${index}`, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) }
@@ -287,13 +295,122 @@ test('a long chat is summarized once, before the next message, and keeps its new
   assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A', 'question B', 'reply to question B']);
 });
 
-test('a message refused as too long is not sent again by itself, and the next one summarizes the chat', async (t) => {
+test('a message refused as too long is sent once more after a summary, and its reply is shown and kept', async (t) => {
   const chat = await longChat(t, { limit: 180_000 });
-  assert.equal((await chat.send('question A')).ok, false);
+  assert.equal((await chat.send('question A')).ok, true);
   await sleep(300);
-  assert.deepEqual(chat.requests, ['question A']);
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'question A']);
+  assert.ok(!chat.shown.some((event) => event.startsWith('chat:ai-stream-error')));
+  assert.match(chat.shown.find((event) => event.startsWith('chat:ai-done'))!, /reply to question A/);
+  assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A']);
   assert.equal((await chat.send('question B')).ok, true);
-  assert.deepEqual(chat.requests, ['question A', 'summary', 'question B']);
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'question A', 'question B']);
+});
+
+test('a message refused again after its summary fails, with nothing more sent', async (t) => {
+  const chat = await longChat(t, { limit: 0 });
+  const { ok, error } = await chat.send('question A');
+  assert.equal(ok, false);
+  assert.match(error!, /maximum context length/);
+  await sleep(300);
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'question A']);
+});
+
+test('a turn whose tools fill the window is summarized and goes on, each time it is refused', async (t) => {
+  const file = path.join(home, 'long.txt');
+  // The last summary keeps as much as the first could: keeping less each time takes one more.
+  for (const [lines, rounds, summaries] of [[1_900, 3, 1], [1_900, 9, 2], [900, 24, 2]] as const) {
+    writeFileSync(file, 'a line of text\n'.repeat(lines));
+    const chat = await longChat(t, { old: 5, counted: 45_000, windows: { m: 64_000 }, tools: [tool('read', { path: file })], rounds });
+    const { ok, error } = await chat.send('question A');
+    assert.equal(ok, true, `${rounds}: ${error}`);
+    // Each summary is written in one or two requests, by where it ends.
+    assert.equal(chat.requests.filter((request, n) => request === 'summary' && chat.requests[n - 1] !== 'summary').length, summaries, chat.requests.join());
+    // No tool ran twice, and the reply shows all of them.
+    assert.equal(chat.results().length, rounds);
+    const done = chat.shown.filter((event) => event.startsWith('chat:ai-done'));
+    assert.equal(done.length, 1);
+    assert.equal(done[0]!.split('"tool_use"').length - 1, rounds);
+    assert.match(done[0]!, /reply to question A/);
+    assert.ok(!chat.shown.some((event) => event.startsWith('chat:ai-stream-error')));
+    await sleep(300);
+    assert.equal(chat.requests.at(-1), 'question A');
+  }
+});
+
+test('Stop, Delete, quitting and a new message during the summary after a refusal end it, and nothing is written later', async (t) => {
+  for (const how of ['Stop', 'Delete', 'quitting', 'a new message']) {
+    const chat = await longChat(t, { limit: 180_000, summaryMs: [400, 0] });
+    const refused = chat.send('question A');
+    await until(() => chat.requests.includes('summary'));
+    if (how === 'Stop') await ended(chat.stop());
+    if (how === 'Delete') await ended(chat.remove());
+    if (how === 'quitting') chat.engine.stopSummaries();
+    if (how === 'a new message') assert.equal((await ended(chat.send('question B'))).ok, true);
+    assert.equal((await ended(refused)).stopReason?.kind, 'aborted', how);
+    const saved = existsSync(chat.file) && readFileSync(chat.file, 'utf8');
+    await sleep(600);
+    assert.deepEqual(chat.requests, ['question A', 'summary', ...(how === 'a new message' ? ['summary', 'question B'] : [])], how);
+    assert.equal(existsSync(chat.file) && readFileSync(chat.file, 'utf8'), saved, how);
+    if (how === 'Delete') assert.equal(saved, false);
+    else assert.deepEqual(await chat.reopened(), ['question A', ...(how === 'a new message' ? ['question B', 'reply to question B'] : [])], how);
+  }
+});
+
+test('a refusal that is saved a moment later is still followed by a summary', async (t) => {
+  const chat = await longChat(t, { limit: 180_000 });
+  // pi hands on and saves each event after its extensions had it.
+  const session = AgentSession.prototype as unknown as { _emitExtensionEvent: (event: { type: string }) => Promise<void> };
+  const emit = session._emitExtensionEvent;
+  t.mock.method(session, '_emitExtensionEvent', async function (this: typeof session, event: { type: string }) {
+    await emit.call(this, event);
+    if (event.type === 'message_end') await sleep(20);
+  });
+  assert.equal((await chat.send('question A')).ok, true);
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'question A']);
+});
+
+test('when the seller is overloaded after that summary, the run waits for the next try and keeps its reply', async (t) => {
+  const chat = await longChat(t, { limit: 180_000, overloaded: 2 });
+  await chat.send('question A');
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'question A', 'question A']);
+  assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A']);
+});
+
+test('another failure after an earlier refusal is not taken for a refusal', async (t) => {
+  let gone = false;
+  const chat = await longChat(t, { old: 1, sizes: [100], limit: 0, unserved: () => gone });
+  await chat.send('question A '.padEnd(60_000, 'a'));
+  gone = true;
+  const { error } = await chat.send('question B '.padEnd(88_000, 'b'));
+  assert.match(error!, /no seller for this/);
+  assert.deepEqual(chat.requests, ['question A', 'question B']);
+});
+
+test('Stop, Delete and a new message also end the request after that summary', async (t) => {
+  for (const how of ['Stop', 'Delete', 'a new message']) {
+    const chat = await longChat(t, { limit: 180_000, replyMs: 200 });
+    const refused = chat.send('question A');
+    await until(() => chat.requests.length === 3);
+    await ended<unknown>(how === 'Stop' ? chat.stop() : how === 'Delete' ? chat.remove() : chat.send('question B'));
+    assert.equal((await ended(refused)).stopReason?.kind, 'aborted', how);
+    await sleep(400);
+    assert.deepEqual(chat.requests, ['question A', 'summary', 'question A', ...(how === 'a new message' ? ['question B'] : [])], how);
+    if (how === 'Delete') assert.ok(!existsSync(chat.file));
+    else assert.deepEqual(await chat.reopened(), ['question A', ...(how === 'a new message' ? ['question B', 'reply to question B'] : [])], how);
+  }
+});
+
+test('a reply that leaves no room starts no summary of its own, which could hide a newer message', async (t) => {
+  for (const how of ['Stop', 'a new message', 'nothing']) {
+    const chat = await longChat(t, { summaryMs: [300, 0] });
+    await chat.sendUntilShown('question A');
+    if (how === 'Stop') await chat.stop();
+    if (how === 'a new message') assert.equal((await chat.send('question B')).ok, true);
+    await sleep(500);
+    assert.deepEqual(chat.requests, ['question A', ...(how === 'a new message' ? ['summary', 'question B'] : [])], how);
+    assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A', ...(how === 'a new message' ? ['question B', 'reply to question B'] : [])], how);
+  }
 });
 
 test('Stop during the summary sends nothing and keeps the question in the chat', async (t) => {
@@ -461,10 +578,9 @@ test('a chat refused although it seems to fit keeps less in its next summary', a
   // The seller counts more than twice the tokens the app expects.
   const chat = await longChat(t, { old: 8, counted: 157_000, density: 1.7, windows: { m: 200_000, small: 64_000 } });
   await chat.choose('small');
-  assert.equal((await chat.send('question A')).ok, false);
+  assert.equal((await chat.send('question A')).ok, true);
   assert.equal((await chat.send('question B')).ok, true);
-  assert.equal((await chat.send('question C')).ok, true);
-  assert.deepEqual(chat.sent, ['summary on m', 'question A on small', 'summary on m', 'question B on small', 'question C on small']);
+  assert.deepEqual(chat.sent, ['summary on m', 'question A on small', 'summary on m', 'question A on small', 'question B on small']);
 });
 
 test('no summary is paid for a message that none makes fit, a model that refused one is not asked again, and a shorter message goes on', async (t) => {
@@ -667,11 +783,11 @@ test('an image in between, which counts no tokens, does not hide how long the ch
 });
 
 test('an image in between does not hide that the chat was refused as too long', async (t) => {
-  const chat = await longChat(t, { limit: 180_000 });
-  await chat.send('question A');
+  const chat = await longChat(t, { limit: 180_000, summaryFailures: [{ status: 400, ms: 0 }] });
+  assert.equal((await chat.send('question A')).ok, false);
   await chat.addImage();
   await chat.send('question B');
-  assert.deepEqual(chat.requests, ['question A', 'summary', 'question B']);
+  assert.deepEqual(chat.requests, ['question A', 'summary', 'summary', 'question B']);
 });
 
 test('a chat too long for the model chosen next is summarized on the old one, once, and goes on', async (t) => {
