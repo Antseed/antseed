@@ -228,6 +228,31 @@ test('parsePersistedPeerHealth drops an expired or impossible cooldown', () => {
   assert.equal(absurd.get(A)?.cooldownUntil, 0)
 })
 
+test('parsePersistedPeerHealth checks the seller-only record like the entry around it', () => {
+  const peerId = 'a'.repeat(40)
+  const record = {
+    failureStreak: 3,
+    windowStartedAt: NOW - 10_000,
+    episodeStartedAt: NOW - 1_000,
+    lastFailureAt: NOW - 1_000,
+    lastReason: 'seller-5xx',
+    cooldownUntil: NOW + 29_000,
+    lastSuccessAt: 0,
+  }
+  const parse = (sellerOnly: unknown) =>
+    parsePersistedPeerHealth({ peerHealth: { [peerId]: { ...record, sellerOnly } } }, NOW).get(peerId)
+
+  assert.deepEqual(parse(record), { ...record, sellerOnly: record })
+  assert.deepEqual(
+    parse({ ...record, cooldownUntil: NOW + 60 * 60_000 }),
+    { ...record, sellerOnly: { ...record, cooldownUntil: 0 } },
+  )
+  // Saved by an older version, malformed, or stamped in the future.
+  for (const sellerOnly of [undefined, null, 'x', [], {}, { ...record, lastFailureAt: NOW + 1 }]) {
+    assert.deepEqual(parse(sellerOnly), record)
+  }
+})
+
 test('parsePersistedPeerHealth discards entries stamped in the future', () => {
   const parsed = parsePersistedPeerHealth({
     peerHealth: { [A]: { failureStreak: 3, lastFailureAt: NOW + 60_000 } },

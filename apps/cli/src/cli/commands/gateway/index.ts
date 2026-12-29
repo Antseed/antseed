@@ -52,7 +52,7 @@ export function registerGatewayCommands(program: Command): void {
     .option('--no-buyer', 'do not start a buyer; use one you run yourself on the buyer port')
     .option('--public-url <url>', 'origin the console is reached at, e.g. https://llm.example.com (env: ANTSEED_GATEWAY_PUBLIC_URL); needed for passkeys and single sign-on off this machine')
     .option('--no-console', 'serve only the API, without the /console management console')
-    .option('--x402-facilitator <url>', 'accept x402 top-ups of key wallets, settled by this facilitator: a URL, "cdp" or "payai" (env: ANTSEED_X402_FACILITATOR_URL)')
+    .option('--x402-facilitator <url>', 'how x402 top-ups of key wallets settle: "network" (default: sellers on the Antseed network, no account needed), "cdp", "payai", a facilitator URL, or "off" (env: ANTSEED_X402_FACILITATOR_URL)')
     .option('--topup-min-usd <usd>', 'smallest top-up accepted (default: 2)')
     .option('--topup-max-usd <usd>', 'largest top-up accepted (default: 500)')
     .option('--x402-requests <file>', 'sell chat completions to clients without an API key, paid with x402 on Canton, as this JSON file says (env: ANTSEED_X402_REQUESTS)')
@@ -116,7 +116,7 @@ export function registerGatewayCommands(program: Command): void {
       console.log(chalk.green(`API-key gateway listening on http://${options.host}:${runtime.port}/v1`))
       console.log(chalk.dim(`${runtime.store.countActiveKeys()} active key(s). Manage them in the console or with \`antseed gateway key …\`.`))
       printConsoleInfo(runtime, `${publicUrl ?? `http://localhost:${runtime.port}`}/console`)
-      if (topup) console.log(chalk.dim(`x402 top-ups: POST /v1/key/topup, settled by ${topup.facilitatorUrl}`))
+      if (topup) console.log(chalk.dim(`x402 top-ups: POST /v1/key/topup, settled by ${topup.facilitatorUrl ?? 'the Antseed network'}`))
       if (x402Requests) {
         console.log(runtime.store.getKey(x402Requests.keyId)?.status === 'active'
           ? chalk.dim(`x402 requests: ${Object.keys(x402Requests.prices).join(', ')} sold without an API key, settled by ${x402Requests.facilitator}`)
