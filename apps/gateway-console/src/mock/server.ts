@@ -15,6 +15,7 @@ import type {
   UsageGroupBy, Workspace, WorkspaceRole,
   RouteSelection,
 } from '../api/types'
+import { heldOnChain, isOpenChannel } from '../lib/channels'
 import { LIMIT_PERIODS } from '../lib/format'
 import { isNeverJoined } from '../lib/members'
 import { MASKED_VALUE } from '../lib/headers'
@@ -1039,7 +1040,7 @@ const routes: Array<[string, string, Handler]> = [
     // ?balance=locked: nothing available, everything reserved in channels.
     const locked = new URLSearchParams(window.location.search).get('balance') === 'locked'
     const available = locked ? '0.000000' : ws.isDefault ? (landed ? '241.350000' : '231.540000') : '0.120000'
-    return { buyerIdentity: ws.buyerIdentity, address: ws.walletAddress, available, reserved: ws.isDefault ? '14.680000' : '0.000000', walletUsdc: pendingDeposit && !landed && ws.isDefault ? '9.810000' : '0.000000', creditLimit: '5000.000000', operator: currentOperator(ws, currentMember()), deposit: mockDepositWatch() }
+    return { buyerIdentity: ws.buyerIdentity, address: ws.walletAddress, available, reserved: (db.channels[ws.id] ?? []).filter(isOpenChannel).reduce((sum, channel) => sum + heldOnChain(channel), 0).toFixed(6), walletUsdc: pendingDeposit && !landed && ws.isDefault ? '9.810000' : '0.000000', creditLimit: '5000.000000', operator: currentOperator(ws, currentMember()), deposit: mockDepositWatch() }
   }],
   ['POST', '/workspaces/:id/wallet/card-link', ({ params, body }) => { requireWorkspace(params['id']!, 'admin'); return { url: `https://antseed-pay.com/?address=${fakeAddress(1)}&currency=USD&amount=${body?.amountUsd ?? 10}&integration=${body?.provider === 'stripe' ? 'stripe' : 'crossmint'}` } }],
   ['POST', '/workspaces/:id/wallet/watch', ({ params, body }) => { requireWorkspace(params['id']!, 'admin'); if (body.mode === 'active') depositDemoStartedAt ??= Date.now(); return { ...mockDepositWatch(), mode: body.mode } }],
