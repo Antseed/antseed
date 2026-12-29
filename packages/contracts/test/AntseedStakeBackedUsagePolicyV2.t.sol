@@ -472,6 +472,41 @@ contract AntseedStakeBackedUsagePolicyV2Test is Test {
         if (exact < power) assertEq(buyerPoints, 0, "nothing is kept below one pool weight");
     }
 
+    function testFuzz_noPoolBooksABuyerAboveTheReferenceAndASmallerPoolNeverBooksMore(
+        uint256 smallerWeight,
+        uint256 largerWeight,
+        uint256 referenceAntsEpochs,
+        uint256 points
+    ) public {
+        // Two pools of any weights, on either side of the reference or both on one side.
+        largerWeight = bound(largerWeight, 1, type(uint128).max);
+        smallerWeight = bound(smallerWeight, 1, largerWeight);
+        referenceAntsEpochs = bound(referenceAntsEpochs, 1, type(uint48).max);
+        points = bound(points, 0, 1e15);
+        uint256 referenceWeight = referenceAntsEpochs * ANTS;
+        StakeBackedV2PoolWeightPolicyMock weightPolicy = new StakeBackedV2PoolWeightPolicyMock();
+        accounting.setPoolWeightPolicy(address(weightPolicy));
+        _enable(referenceWeight);
+        accounting.setUsage(EPOCH, LARGE_AGENT, 0);
+
+        weightPolicy.setFixedWeight(smallerWeight);
+        uint256 bookedAtSmaller = _buyerPoints(large, Math.min(points, LARGE_CAP)) * smallerWeight;
+        weightPolicy.setFixedWeight(largerWeight);
+        uint256 bookedAtLarger = _buyerPoints(large, Math.min(points, LARGE_CAP)) * largerWeight;
+        uint256 atTheReference = Math.min(points, LARGE_CAP) * referenceWeight;
+
+        // The reference is the most any pool books a buyer with.
+        assertLe(bookedAtSmaller, atTheReference, "smaller pool above the reference");
+        assertLe(bookedAtLarger, atTheReference, "larger pool above the reference");
+        // A pool below the reference books its own weight, which is less.
+        if (smallerWeight < referenceWeight) {
+            assertEq(bookedAtSmaller, Math.min(points, LARGE_CAP) * smallerWeight, "below the reference");
+        }
+        // The smaller pool never books more, but for the larger one's rounding: under one buyer
+        // point, which it books as one pool weight.
+        assertLt(bookedAtSmaller, bookedAtLarger + largerWeight, "smaller pool booked more");
+    }
+
     function test_poolWeightAtAndAroundTheReference() public {
         StakeBackedV2PoolWeightPolicyMock weightPolicy = new StakeBackedV2PoolWeightPolicyMock();
         accounting.setPoolWeightPolicy(address(weightPolicy));
