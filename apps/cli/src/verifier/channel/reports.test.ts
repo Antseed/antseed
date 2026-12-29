@@ -7,7 +7,7 @@ import { modelCheckFlag } from '../publish/projection.js'
 import type { V2ReportSource } from '../run-chain.js'
 import { firstFlagReader, createPublishedFlagReader } from '../same-check.js'
 import { auditsToSend, isThirdOpinion, mayAuditorSend, needsChannel } from './bundle.js'
-import { ANSWER_SECONDS, LAPSE_SECONDS, isChannelReport, openKbfAudits, withChannelReports, type ChannelReports, type SignedKbfAudit } from './reports.js'
+import { ANSWER_SECONDS, LAPSE_SECONDS, hasLapsed, isChannelReport, openKbfAudits, withChannelReports, type ChannelReports, type SignedKbfAudit } from './reports.js'
 import { randomHash } from './state.test-support.js'
 
 const MODEL = 'kimi-k3'
@@ -60,7 +60,9 @@ const channel = (overrides: Partial<ChannelReports> = {}): ChannelReports => {
 const answer = (auditor: string, answeredAt: number): ChannelReports['answers'][number] => ({
   kind: 'kbf', auditor, to: A, modelHash: modelHash(MODEL), agentId: '1', serviceHash: serviceHash(MODEL), verdict: VERIFIER_VERDICT.UNDETERMINED, checks: 0, answeredAt,
 })
-const withChannel = (source: V2ReportSource, reports: ChannelReports) => withChannelReports(source, reports, { epoch: BigInt(EPOCH), startedAt: START, endsAt: END })
+const withChannel = (source: V2ReportSource, reports: ChannelReports) => (
+  withChannelReports(source, reports, { epoch: BigInt(EPOCH), startedAt: START, endsAt: END })
+)
 const read = (source: V2ReportSource, now = NOW) => readModuleReports(source, { epoch: EPOCH, epochStartedAt: START, now, auditor: B, auditedModels: [MODEL] })
 const confirmer = async (source: V2ReportSource, now = NOW) => (await read(source, now)).pending[0]?.confirmer ?? null
 
@@ -159,6 +161,24 @@ test('what two auditors settled before an audit was shared makes it a third opin
   assert.equal(await third(same, [first, audit(C, NOW - 600, VERIFIER_VERDICT.DIFF, '1', 2)]), false, 'two checks, each waiting for a second auditor')
   assert.equal(await third(audit(B, NOW - 60, VERIFIER_VERDICT.SAME, '2'), [first, second]), false, 'another seller')
   assert.equal(await third(audit(A, NOW - 60, VERIFIER_VERDICT.SAME), [first, second]), false, 'its own report is not another opinion')
+})
+
+test('audits that lapsed settle nothing and answer nothing', async () => {
+  const lapsed = [audit(A, NOW - 100_000), audit(C, NOW - 99_000)]
+  for (const verdict of [VERIFIER_VERDICT.SAME, VERIFIER_VERDICT.DIFF]) {
+    const later = audit(B, NOW - 60, verdict)
+    const reports = await read(withChannel(chain(), channel({ audits: [...lapsed, later] })))
+    assert.deepEqual(reports.events.map(({ auditor }) => auditor), [B])
+    assert.equal(isThirdOpinion(later, reports), false)
+    assert.equal(auditsToSend([later], reports.reports, NOW, END).length, verdict === VERIFIER_VERDICT.SAME ? 1 : 0, 'a DIFF waits for an answer')
+  }
+})
+
+test('an audit can be sent for two hours once it is overdue, also one shared in the last day of the epoch', () => {
+  const lastDay = END - ANSWER_SECONDS
+  for (const [finishedAt, overdue] of [[NOW, NOW + ANSWER_SECONDS], [lastDay - 60, lastDay], [lastDay + 9_000, lastDay + 9_000]] as const) {
+    assert.deepEqual([-1, 0].map((late) => hasLapsed({ finishedAt }, overdue + LAPSE_SECONDS + late, END)), [false, true])
+  }
 })
 
 test('both opinions of a channel DIFF end the asking, whichever way the second one goes', async () => {

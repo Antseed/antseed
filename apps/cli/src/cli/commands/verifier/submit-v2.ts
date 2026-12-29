@@ -751,19 +751,28 @@ function printPrepared(batches: readonly Batch[]): void {
  * the channel does not work, only `submit` can send them: at once what no other auditor got, the rest once it is overdue.
  */
 export function heldModels(channel: ChannelView | null | undefined, now: number, epochEndsAt: number): Set<string> {
-  const waits = ({ audit }: HeldAudit) => channel!.usable
-    || (channel!.reports.sharedAt[audit.evidenceHash] !== undefined && now < overdueAt(audit, epochEndsAt))
+  const waits = ({ audit }: HeldAudit) => {
+    const finishedAt = channel!.reports.sharedAt[audit.evidenceHash]
+    return channel!.usable || (finishedAt !== undefined && now < overdueAt({ finishedAt }, epochEndsAt))
+  }
   return new Set(channel?.own.audits.filter((held) => held.audit.kind === 'kbf' && waits(held)).map(({ model }) => model.toLowerCase()))
 }
 
-/** `items` without the models that go through the auditor channel (`needsChannel`), and those; a model is never split. */
+/**
+ * `items` without the models that go through the auditor channel, and those: a model that needs it (`needsChannel`), or
+ * with signed audits that wait there. A model is never split.
+ */
 export async function splitForChannel<T extends Pick<PreparedItem, 'audit'>>(
   items: readonly T[], channel: ChannelView | null | undefined, epochEndsAt: number, suite: Pick<VerificationV2Suite, 'provider'>,
 ): Promise<{ items: T[]; shared: T[] }> {
   if (!channel?.usable) return { items: [...items], shared: [] }
   const now = await chainNow(suite.provider)
-  const models = new Set(items.filter(({ audit }) => needsChannel(audit.evidence.results, now, epochEndsAt)).map(({ audit }) => audit.model))
-  return { items: items.filter(({ audit }) => !models.has(audit.model)), shared: items.filter(({ audit }) => models.has(audit.model)) }
+  const models = new Set([
+    ...items.filter(({ audit }) => needsChannel(audit.evidence.results, now, epochEndsAt)).map(({ audit }) => normalized(audit.modelHash)),
+    ...channel.own.audits.flatMap(({ audit }) => (audit.kind === 'kbf' ? [audit.modelHash] : [])),
+  ])
+  const isShared = ({ audit }: T) => models.has(normalized(audit.modelHash))
+  return { items: items.filter((item) => !isShared(item)), shared: items.filter(isShared) }
 }
 
 /** Why nothing may be sent now, or null: an earlier transaction of `sender` is pending, or that cannot be read. */

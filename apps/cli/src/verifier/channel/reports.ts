@@ -35,13 +35,21 @@ export function isOnline(lastPostAt: number | undefined, now: number): boolean {
 /** How long an audit waits for an answer before it goes out alone. */
 export const ANSWER_SECONDS = 24 * 60 * 60
 
-/** When the audit has waited long enough for an answer. */
-export function overdueAt(audit: Pick<SignedAudit, 'finishedAt'>, epochEndsAt: number): number {
-  return Math.min(audit.finishedAt + ANSWER_SECONDS, epochEndsAt - ANSWER_SECONDS)
+/** When the audit has waited long enough for an answer: one shared in the epoch's last day does not wait at all. */
+export function overdueAt({ finishedAt }: Pick<SignedAudit, 'finishedAt'>, epochEndsAt: number): number {
+  return Math.max(finishedAt, Math.min(finishedAt + ANSWER_SECONDS, epochEndsAt - ANSWER_SECONDS))
 }
 
-/** How long an overdue audit still counts as a report. By then two auditors have had their hour to send it. */
+/** How long an overdue audit can still be sent. By then two auditors have had their hour to do it. */
 export const LAPSE_SECONDS = 2 * 60 * 60
+
+/**
+ * Whether nobody could send the audit in time. It is then out everywhere: it does not count, is not sent and is not held,
+ * and its auditor prepares it again from its results.
+ */
+export function hasLapsed(audit: Pick<SignedAudit, 'finishedAt'>, now: number, epochEndsAt: number): boolean {
+  return now >= overdueAt(audit, epochEndsAt) + LAPSE_SECONDS
+}
 
 export type SignedKbfAudit = Extract<SignedAudit, { kind: 'kbf' }>
 export type KbfAnswer = Extract<ConfirmAnswer, { serviceHash: string }> & { kind: 'kbf' }
@@ -65,8 +73,7 @@ export interface ChannelReports {
 
 /**
  * `source` with the channel's reports after the contract's. An audit that is on-chain counts once, from when it was
- * shared; one whose auditor has a newer report of the same seller on-chain no longer counts. Nor does one that is overdue
- * and that nobody could send (`LAPSE_SECONDS`): what waits for a confirmation is then what the chain says.
+ * shared; one whose auditor has a newer report of the same seller on-chain no longer counts, nor does one that lapsed.
  */
 export function withChannelReports(
   source: V2ReportSource, channel: ChannelReports, epoch: { epoch: bigint; startedAt: number; endsAt: number },
@@ -81,7 +88,7 @@ export function withChannelReports(
   }
   const epochStart = () => source.firstBlockAtOrAfter(epoch.startedAt, source.deploymentBlock ?? 0)
 
-  const counted = channel.audits.filter((audit) => channel.now < overdueAt(audit, epoch.endsAt) + LAPSE_SECONDS)
+  const counted = channel.audits.filter((audit) => !hasLapsed(audit, channel.now, epoch.endsAt))
   const openAudits = async () => openKbfAudits(source, counted, await epochStart())
 
   const reportsOf = async (audit: SignedKbfAudit, required: number): Promise<ReportEvent[]> => {

@@ -20,7 +20,7 @@ export interface ChannelView {
   reports: ChannelReports
   /** Every posting auditor to its last progress; empty unless `usable`. */
   progress: Map<string, number>
-  /** Hashes of the models that another auditor, in reach and making progress, is auditing. */
+  /** Hashes of the models that another auditor works on by its last post, also out of reach, until it makes no progress for `SILENT_AFTER_SECONDS`. */
   workedOn: Set<string>
 }
 
@@ -47,9 +47,7 @@ export function channelView(own: OwnState, store: ChannelStore, now: number): Ch
       lastPostAt: new Map(posts.map(([auditor, { createdAt }]) => [auditor, createdAt])),
     },
     progress: new Map(posts.map(([auditor, { state }]) => [auditor, state.progressAt])),
-    workedOn: new Set(others.flatMap(([, { createdAt, state }]) => (
-      isOnline(createdAt, now) && now - state.progressAt < SILENT_AFTER_SECONDS ? state.working : []
-    ))),
+    workedOn: new Set(others.flatMap(([, { state }]) => (now - state.progressAt < SILENT_AFTER_SECONDS ? state.working : []))),
   }
 }
 
