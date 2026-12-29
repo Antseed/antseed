@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { VerifierRunManifestV1 } from './audit-artifacts.js'
 import {
   MIN_SECONDS_FOR_ANOTHER_ROUND,
+  auditWindowPath,
   auditWindowSellersLeft,
   closeFinishedAuditWindows,
+  listAuditWindows,
   openAuditWindow,
   readAuditWindow,
   windowIncludesSeller,
@@ -131,3 +133,12 @@ test('a given-up seller does not close the window while another seller has work 
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('a damaged window is named, and holds up no other model', () => withDir(async (evidenceDir) => {
+  for (const model of ['model-a', 'model-b']) await openAuditWindow({ evidenceDir, epoch: '7', model, runId: 'run-1', sellers: [A] })
+  for (const damaged of ['{"version":1,', '{}']) {
+    await writeFile(auditWindowPath(evidenceDir, '7', 'model-a'), damaged)
+    await assert.rejects(readAuditWindow(evidenceDir, '7', 'model-a'), /audit window of model-a is damaged.*`antseed verifier run` opens it again/)
+    assert.deepEqual((await listAuditWindows(evidenceDir, '7')).map(({ model }) => model), ['model-b'])
+  }
+}))

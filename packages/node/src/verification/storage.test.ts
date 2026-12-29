@@ -41,3 +41,17 @@ describe('VerificationStorage ResponseAuth preimages', () => {
     expect([...stored!.responsePreimage!]).toEqual([4, 5, 6])
   })
 })
+
+describe('VerificationStorage check', () => {
+  it('passes on a working database without leaving a row, and fails on one that takes none', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'antseed-verification-storage-'))
+    directories.push(directory)
+    const storage = new VerificationStorage(join(directory, 'verification.db'))
+    storage.check()
+    expect(storage.listResponseAuthsBySeller('')).toEqual([])
+    const db = (storage as unknown as { _db: { pragma: (source: string) => unknown } })._db
+    db.pragma('query_only = 1')
+    expect(() => storage.checkWritable()).toThrow(/readonly/)
+    storage.close()
+  })
+})

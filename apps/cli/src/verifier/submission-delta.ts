@@ -1,14 +1,19 @@
 import type { VerifierVerdict } from '@antseed/node/payments'
 import { VERIFIER_VERDICT } from '@antseed/node/payments'
 import { mapConcurrently } from './audit-concurrency.js'
+import { isChannelReport } from './channel/reports.js'
 import { ownLatestReports, reportKey, type OwnReport, type ReportEvent } from './pending-confirmations.js'
 import { normalized } from './utils.js'
 
 /**
- * Per candidate: true when this auditor already reported it (left out as on chain), 'superseded' when it is an older
- * audit than this auditor's own standing report with another verdict (left out, and said so), false to send.
+ * Per candidate: true when this auditor already reported it (left out as on chain), 'in-channel' when only the auditor
+ * channel has that report yet (left out: it is sent from there), 'superseded' when it is an older audit than this
+ * auditor's own standing report with another verdict (left out, and said so), false to send.
  */
-export type AlreadyOnChain = boolean | 'superseded'
+export type AlreadyOnChain = boolean | 'superseded' | 'in-channel'
+
+/** Why an 'in-channel' result is left out. */
+export const IN_CHANNEL_REASON = 'waits in the auditor channel: already shared with the other auditors, not on chain yet'
 
 /**
  * When the audit behind this auditor's own report finished (seconds): its time in a ledger of this data dir
@@ -157,9 +162,10 @@ export function alreadyOnChainFilter(input: {
       && (unrecordedChecks || revokedAfter(own) || !(status.epoch >= input.epoch && roundMovers.includes(status.verdict)))
 
     if (own.verdict === candidate.verdict && (own.flags ?? 0) === candidate.flags) {
-      if (own.round >= round) return true
+      const reported = isChannelReport(own) ? 'in-channel' : true
+      if (own.round >= round) return reported
       if (recorded(status)) return !(newer && candidate.auditedAt > status.updatedAt)
-      return await dropped() ? false : !newer
+      return newer || await dropped() ? false : reported
     }
     if (newer) return false
     return candidate.auditedAt === finishedAt && await dropped() ? recorded(status) : 'superseded'

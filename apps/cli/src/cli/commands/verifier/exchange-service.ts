@@ -36,6 +36,9 @@ interface AuditClient<K extends ServiceAuditKind> extends Pick<KbfAuditsV2Client
 /** An audit as its sender sends it: with the link to its evidence, and its own without the signature. */
 type Submission<K extends ServiceAuditKind> = SignedServiceAudit<K> & { evidenceUri: string; signature: string }
 
+/** What this exchange was about to do is no longer due. The next one decides again, so it is no failure. */
+class OvertakenError extends Error {}
+
 /** What differs between the contracts whose audits are exchanged. */
 export interface ServiceExchangeSpec<K extends ServiceAuditKind> {
   kind: K
@@ -87,6 +90,11 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
     for (const { audit, ...entry } of held) {
       const event = events.get(audit.evidenceHash)
       if (!event) continue
+      // Which run it came from is not known after a rebuild (`exchange.ts`).
+      if (!entry.runId) {
+        console.log(chalk.green(`${entry.key}: on-chain (${event.transactionHash})`))
+        continue
+      }
       const path = modelAuditLedgerPath(context.evidenceDir, entry.runId, chainId, chain.contractAddress)
       const ledger = await readModelAuditLedger(path, {
         runId: entry.runId, epoch: String(audit.epoch), auditor: context.auditor, chainId, contract: getAddress(chain.contractAddress),
@@ -182,8 +190,10 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
 
   async function holdItems(context: ExchangeContext, runId: string, items: readonly Item[]): Promise<void> {
     const all = items.map((item): AuditToHold => ({ item, sign: () => signItem(context, runId, item), checkAgain: () => checkAgain(context, item) }))
-    const ready = all.filter(({ item }) => !item.unsharedDiffs)
     const modelOf = ({ item }: AuditToHold) => normalized(item.audit.modelHash)
+    // A FAULT is an audit apart from the ones that show the DIFFs, but all of them wait for the model audits.
+    const withDiff = new Set(all.filter(({ item }) => item.unsharedDiffs).map(modelOf))
+    const ready = all.filter((entry) => !withDiff.has(modelOf(entry)))
     // Each audit by itself, except where a billing audit waits: its model is shared as a whole.
     const together = new Set(context.billingWithDiff.map(modelOf))
     const groups = [
@@ -194,7 +204,7 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
     for (const group of groups) {
       if (context.signal?.aborted) break
       const keys = [...new Set(group.map(({ item }) => item.audit.key))].join(', ')
-      const carried = new Set(group.filter(({ item }) => !item.unsharedDiffs)
+      const carried = new Set(group.filter(({ item }) => auditKind(item) === kind)
         .flatMap(({ item }) => item.results.map((row) => resultTimeKey(row.agentId, row.serviceHash))))
       if (group.some(({ item }) => [...item.unsharedDiffs ?? []].some((seller) => !carried.has(seller)))) {
         console.log(chalk.cyan(`${keys}: not shared yet: the billing evidence shows a DIFF whose model audit can't be shared now`))
@@ -203,10 +213,11 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
       try {
         await holdTogether(context, group)
       } catch (error) {
-        failures.push(`${keys}: ${asError(error).message}`)
+        if (error instanceof OvertakenError) console.log(chalk.dim(`${keys}: ${error.message}`))
+        else failures.push(`${keys}: ${asError(error).message}`)
       }
     }
-    context.billingWithDiff.push(...all.filter(({ item }) => item.unsharedDiffs))
+    context.billingWithDiff.push(...all.filter((entry) => withDiff.has(modelOf(entry))))
     if (failures.length > 0) throw new Error(failures.join('; '))
   }
 
@@ -238,7 +249,7 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
   async function checkAgain(context: ExchangeContext, { audit }: Item): Promise<void> {
     const { items } = await preparedItems(context, audit.model)
     if (!items.some((item) => item.audit.evidenceHash === audit.evidenceHash)) {
-      throw new Error('not shared: meanwhile a run took the model up again, or its results or the other auditors\' findings changed')
+      throw new OvertakenError('not shared: meanwhile a run took the model up again, or its results or the other auditors\' findings changed')
     }
   }
 
@@ -310,7 +321,8 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
       try {
         await sendBundle(context, bundle)
       } catch (error) {
-        failures.push(asError(error).message)
+        if (error instanceof OvertakenError) console.log(chalk.dim(error.message))
+        else failures.push(asError(error).message)
       }
     }
     await settle(context)
@@ -392,7 +404,7 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
     // Whether the same audits are still the ones to send is read last, after the uploads.
     const hashes = ({ audits }: Bundle) => audits.map((audit) => audit.evidenceHash).join()
     const current = await readyBundles(context, await context.view())
-    if (!current.some((entry) => hashes(entry) === hashes(bundle))) throw new Error('the audits to send changed meanwhile')
+    if (!current.some((entry) => hashes(entry) === hashes(bundle))) throw new OvertakenError('not sent: the audits to send changed meanwhile')
     const sent = bundle.audits.filter(({ evidenceHash }) => links.has(evidenceHash))
     for (const batch of signedAuditBatches(sent.map((audit) => submissionOf(context, audit, links.get(audit.evidenceHash)!)))) {
       await spec.client(suite).simulateSubmit(auditor, batch)
@@ -429,12 +441,19 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
   /** The evidence of an audit about to be sent, from this machine or its auditor's encrypted file; null when it is not published. */
   async function evidenceOf(context: ExchangeContext, audit: Audit): Promise<PreparedVerificationPublication | null> {
     const held = heldAudits(context).find((entry) => entry.audit.evidenceHash === audit.evidenceHash)
-    if (!context.target || (held ? !held.packagePath : !audit.evidence)) {
+    if (!context.target || (!held?.packagePath && !audit.evidence)) {
       if (audit.serviceResults.some((row) => row.verdict === VERIFIER_VERDICT.DIFF)) throw new Error(`a ${verdictLabel(kind, 'DIFF')} goes out only with its evidence published`)
       return null
     }
-    const packed = held ? await readFile(held.packagePath!) : await fetchEvidence(context, audit.evidence!)
-    return unpackEvidence(packed, audit.evidenceHash)
+    if (held?.packagePath) {
+      try {
+        return unpackEvidence(await readFile(held.packagePath), audit.evidenceHash)
+      } catch (error) {
+        if (!audit.evidence) throw error
+        console.warn(chalk.yellow(`${held.key}: its evidence on this machine is damaged (${held.packagePath}: ${asError(error).message}); its encrypted upload is used`))
+      }
+    }
+    return unpackEvidence(await fetchEvidence(context, audit.evidence!), audit.evidenceHash)
   }
 }
 
@@ -459,7 +478,7 @@ async function retireQuestions(context: ExchangeContext, runId: string, audit: P
   try {
     if (!lock) {
       const working = await context.workingModels()
-      if (!working || working.has(audit.model.toLowerCase())) throw new Error('a run works on this model')
+      if (!working || working.has(audit.model.toLowerCase())) throw new OvertakenError('not shared: a run works on this model')
     }
     await retireEpochQuestionSet({
       banksDir: context.banksDir, model: audit.model, epoch: String(context.window.epoch), runId, published: publishedQuestions(audit),

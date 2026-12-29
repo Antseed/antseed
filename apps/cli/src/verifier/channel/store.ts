@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
-import { acquirePidFileLock, LockHeldError, readJsonIfExists, writeTextAtomic, type FileLock } from '../atomic-files.js'
+import { acquirePidFileLock, copyDamagedAside, DamagedFileError, LockHeldError, readJsonIfExists, writeTextAtomic, type FileLock } from '../atomic-files.js'
 import { AuditorStateSchema } from './messages.js'
 import { isNewer, SealedPostSchema } from './post.js'
 
@@ -36,13 +36,34 @@ export function channelStorePath(dataDir: string, chainId: number, registry: str
   return join(dataDir, 'verifier', 'channel', `${chainId}-${registry.toLowerCase()}.json`)
 }
 
-/** The stored posts of `epoch`; empty without a readable file. Public keys and addresses carry over from earlier epochs. */
+/** The stored posts of `epoch`; empty without a file. Public keys and addresses carry over from earlier epochs. */
 export async function loadChannelStore(path: string, epoch: number): Promise<ChannelStore> {
   return storeOfEpoch(await readStore(path), epoch)
 }
 
+/** Throws a `DamagedFileError` for a damaged file: taken as none, the channel would look out of order and `submit` send everything alone. */
 async function readStore(path: string): Promise<ChannelStore | undefined> {
-  return ChannelStoreSchema.safeParse(await readJsonIfExists(path).catch(() => null)).data
+  const saved = await readJsonIfExists<unknown>(path).catch((error: unknown) => {
+    if (error instanceof SyntaxError) return undefined
+    throw error
+  })
+  if (saved === null) return undefined
+  const { data } = ChannelStoreSchema.safeParse(saved)
+  if (data) return data
+  throw new DamagedFileError(path, 'what this auditor read from the auditor channel',
+    '`antseed verifier exchange` reads it again from the other auditors; nothing is sent before that')
+}
+
+/** Starts a damaged store again with what is known of `sharedAt`, and returns where the damaged one is kept. The posts come back from the other auditors. */
+export async function replaceDamagedStore(path: string, epoch: number, sharedAt: ChannelStore['sharedAt']): Promise<string> {
+  const lock = await lockStore(path)
+  try {
+    const aside = await copyDamagedAside(path)
+    await saveChannelStore(path, { ...storeOfEpoch(undefined, epoch), sharedAt })
+    return aside
+  } finally {
+    await lock.release()
+  }
 }
 
 function storeOfEpoch(data: ChannelStore | undefined, epoch: number): ChannelStore {

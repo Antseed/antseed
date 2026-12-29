@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, open, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
-import { encodeHttpRequest, encodeHttpResponse, hashRequest, hashResponse, type StoredResponseAuth } from '@antseed/node'
-import { createResponseAuthReader, validateStoredResponseAuth } from './response-auth-reader.js'
+import { RECEIPT_STORE_FAILED, VerificationStorage, encodeHttpRequest, encodeHttpResponse, hashRequest, hashResponse, type StoredResponseAuth } from '@antseed/node'
+import { failureBlame } from './failure-blame.js'
+import { createResponseAuthReader, openResponseAuthReader, validateStoredResponseAuth } from './response-auth-reader.js'
 
 function responseAuth(overrides: Partial<StoredResponseAuth> = {}): StoredResponseAuth {
   const request = {
@@ -122,3 +126,59 @@ for (const [name, record] of [
     assert.ok(result.failureReason)
   })
 }
+
+const ASKED = { requestId: 'request-1', sellerPeerId: '22'.repeat(20), advertisedService: 'model-a' }
+
+test('a run does not start on a damaged receipt database', async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-receipts-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  await assert.rejects(openResponseAuthReader({ dataDir }), /start antseed buyer first/)
+  const path = join(dataDir, 'verification.db')
+  const storage = new VerificationStorage(path)
+  for (let index = 0; index < 200; index += 1) storage.insertResponseAuth(responseAuth({ requestId: `request-${index}` }))
+  storage.close()
+  const reader = await openResponseAuthReader({ dataDir })
+  assert.equal((await reader.waitForVerified(ASKED)).status, 'verified')
+  assert.equal(reader.failed?.aborted, false)
+  reader.close()
+
+  // The first page still opens; the ones behind it are overwritten.
+  const file = await open(path, 'r+')
+  const { size } = await file.stat()
+  await file.write(Buffer.alloc(size - 8_192, 0x5a), 0, size - 8_192, 8_192)
+  await file.close()
+  await assert.rejects(openResponseAuthReader({ dataDir }), (error: Error) => (
+    /no seller is asked: the buyer's receipt database \(verification\.db\) does not work: .*malformed.*stop the buyer/.test(error.message) && !error.message.includes(dataDir)
+  ))
+  await writeFile(path, 'not a database at all, but long enough to be read as the header of one: '.repeat(4))
+  await assert.rejects(openResponseAuthReader({ dataDir }), /receipt database/)
+})
+
+test('receipts that cannot be read end the wait at once and stop every audit; a busy database and a missing receipt do not', async () => {
+  const failing = (code: string) => () => { throw Object.assign(new Error('database disk image is malformed'), { code }) }
+  const damaged = createResponseAuthReader({ getResponseAuth: failing('SQLITE_CORRUPT') }, 60_000)
+  const startedAt = Date.now()
+  const result = await damaged.waitForVerified(ASKED)
+  assert.ok(Date.now() - startedAt < 5_000)
+  assert.equal(result.status, 'missing')
+  assert.match(String(damaged.failed!.reason), /receipt database/)
+  assert.equal(failureBlame(null, result.failureReason), 'auditor')
+
+  for (const getResponseAuth of [failing('SQLITE_BUSY'), () => null]) {
+    const reader = createResponseAuthReader({ getResponseAuth }, 1, async () => undefined)
+    assert.match((await reader.waitForVerified(ASKED)).failureReason!, /was not persisted within/)
+    assert.equal(reader.failed!.aborted, false)
+  }
+})
+
+test('the buyer proxy saying that it keeps no receipts stops every audit; a seller\'s own error does not', async () => {
+  const reader = createResponseAuthReader({ getResponseAuth: () => null }, 60_000)
+  const refusal = (code: string) => JSON.stringify({ error: { type: 'server_error', code, message: 'the buyer\'s receipt database (verification.db) does not work' } })
+  reader.noteProxyError!(new Headers(), 'upstream unavailable')
+  reader.noteProxyError!(new Headers(), refusal(RECEIPT_STORE_FAILED)) // The body alone can be a seller's.
+  assert.equal(reader.failed!.aborted, false)
+  const waiting = reader.waitForVerified(ASKED)
+  reader.noteProxyError!(new Headers({ 'x-antseed-buyer-error': RECEIPT_STORE_FAILED }), refusal(RECEIPT_STORE_FAILED))
+  assert.equal((await waiting).status, 'missing', 'the audits that wait for a receipt end too')
+  assert.match(String(reader.failed!.reason), /receipt database/)
+})

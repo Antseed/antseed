@@ -6,7 +6,7 @@ import type { Command } from 'commander'
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { canonicalHashBytes32, queryProfileHash, type KbfReferenceV1 } from '@antseed/fingerprints'
-import { modelHash, serviceHash } from '@antseed/node/payments'
+import { VERIFIER_VERDICT, modelHash, serviceHash } from '@antseed/node/payments'
 import type { PeerInfo } from '@antseed/node'
 import { resolveEffectiveBuyerConfig } from '../../../config/effective.js'
 import { loadConfig } from '../../../config/loader.js'
@@ -48,7 +48,7 @@ import {
   requireVerificationSuite,
 } from '../../payment-utils.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
-import { withChannelReports } from '../../../verifier/channel/reports.js'
+import { auditKind, withChannelReports, type ServiceAuditKind } from '../../../verifier/channel/reports.js'
 import { loadChannelView, type ChannelView } from '../../../verifier/channel/view.js'
 import { v2CanAct, v2ReportSource, v2ReportSources, v2Rosters, type V2ReportSource } from '../../../verifier/run-chain.js'
 import type { VerificationV2Suite } from '@antseed/node/payments'
@@ -61,7 +61,7 @@ import {
   mapConcurrently,
   mapInLanes,
 } from '../../../verifier/audit-concurrency.js'
-import { acquirePidFileLock, readJsonIfExists, writeJsonAtomic } from '../../../verifier/atomic-files.js'
+import { acquirePidFileLock, DamagedFileError, moveDamagedAside, readJsonIfExists, writeJsonAtomic } from '../../../verifier/atomic-files.js'
 import { findAdvertisedService } from '../../../verifier/service-discovery.js'
 import { configuredVerifierModels, resolveVerifierCommandModels, verifierModelServices } from '../../../verifier/model-config.js'
 import { describeAuditorSource, resolveAuditorAddress } from './auditor-identity.js'
@@ -149,6 +149,8 @@ import { getGlobalOptions } from '../types.js'
 import { BUILD_REQUEST_RUNS, ensureEpochQuestionSet } from '../../../verifier/ensure-auditable-reference.js'
 import {
   MIN_SECONDS_FOR_ANOTHER_ROUND,
+  PEER_LIST_MAX_AGE_MS,
+  auditWindowWait,
   listAuditWindows,
   openAuditWindow,
   readAuditWindow,
@@ -168,6 +170,7 @@ import {
   describeTallies,
   dropSettledConfirmations,
   loadDisputedSellers,
+  loadEpochAuditEvents,
   localResultAnswersConfirmation,
   auditableConfirmation,
   mergeConfirmationTargets,
@@ -485,6 +488,35 @@ async function epochDisputes(config: AntseedConfig, epochWindow: AuditEpochWindo
 }
 
 /**
+ * Agent ids of the model's sellers with a verdict on either contract since the last epoch began. An `UNDETERMINED` one may
+ * have been gone then already. Billing reports that can't be read are left out: KBF V2's name nearly the same sellers.
+ */
+async function sellersAuditedSinceLastEpoch(config: AntseedConfig, epochWindow: AuditEpochWindow, model: string, dataDir?: string): Promise<Set<string>> {
+  const suite = epochWindow.source === 'onchain' ? runV2Suite(config) : null
+  if (!suite) return new Set()
+  const { startedAt, endsAt } = epochWindow
+  const epoch = BigInt(epochWindow.epoch)
+  const sellers = new Set<string>()
+  const read = async (reader: V2ReportSource, epochStartedAt: number): Promise<void> => {
+    for (const event of await loadEpochAuditEvents({ reader, epochStartedAt, deploymentBlock: reader.deploymentBlock })) {
+      if (normalized(event.modelHash) === normalized(modelHash(model)) && event.verdict !== VERIFIER_VERDICT.UNDETERMINED) sellers.add(String(event.agentId))
+    }
+  }
+  // A source finds the first block of its own epoch only, and the billing one has that epoch's reports alone.
+  for (const [of, since] of [[epoch, startedAt], [epoch - 1n, 2 * startedAt - endsAt]] as const) {
+    if (of < 0n) continue
+    for (const source of await v2ReportSources(suite, of, { dataDir })) {
+      try {
+        await read(source, since)
+      } catch (error) {
+        if (source.label !== 'billing') throw error
+      }
+    }
+  }
+  return sellers
+}
+
+/**
  * Reports other auditors made this epoch that wait for a confirmation this auditor is to give, as
  * the sellers to audit per model. Confirmations rotate like the assignment
  * (`auditorRotationForModel`): one auditor at a time, for at most two opinions on a seller per model
@@ -546,16 +578,17 @@ export async function loadRunConfirmations(input: {
   if (!suite) return new Map()
   let auditor: string
   let sources: V2ReportSource[]
+  let channel: ChannelView | null
   try {
     auditor = (await resolveAuditorAddress({ config: input.config.verifier, dataDir: input.dataDir, flag: input.auditorFlag })).address
-    ;({ sources } = await sharedReportSources({ ...input, auditor }))
+    ;({ sources, channel } = await sharedReportSources({ ...input, auditor }))
   } catch (error) {
     console.warn(chalk.yellow(`Could not read reports waiting for a confirmation: ${asError(error).message}`))
     return new Map()
   }
   // A waiting KBF DIFF and a waiting billing FAULT each ask for a second auditor.
   const contracts: Array<Map<string, Map<string, ConfirmationTarget>>> = []
-  for (const source of sources) contracts.push(await confirmationsFrom(source, auditor, input))
+  for (const source of sources) contracts.push(await confirmationsFrom(source, auditor, channel, input))
   const merged = mergeConfirmationTargets(contracts)
   for (const [model, targets] of merged) {
     for (const { agentId, service, next } of targets.values()) {
@@ -567,7 +600,7 @@ export async function loadRunConfirmations(input: {
 
 /** The waiting reports of one audit contract (KBF V2 or billing), as confirmation targets for `auditor`. */
 async function confirmationsFrom(
-  client: V2ReportSource, auditor: string, input: Parameters<typeof loadRunConfirmations>[0],
+  client: V2ReportSource, auditor: string, channel: ChannelView | null, input: Parameters<typeof loadRunConfirmations>[0],
 ): Promise<Map<string, Map<string, ConfirmationTarget>>> {
   try {
     const { events, auditors, payoutByAuditor, revoked, required, blockTimestamps, pending: waiting } = await readModuleReports(client, {
@@ -611,6 +644,7 @@ async function confirmationsFrom(
           : `the reported service is not one of the names configured for ${entry.model}`}`,
       ))
     }
+    dropUnannounced(targets, channel, auditKind(client))
     // Which check flagged first is read before the seller is audited, so the confirmation runs that check to its
     // end (`model-run.ts`). A confirmation whose first evidence cannot be read, or that is younger than an hour,
     // is not audited now: its result could not be sent (same-check.ts), and the next run tries again.
@@ -665,6 +699,25 @@ async function confirmationsFrom(
   } catch (error) {
     console.warn(chalk.yellow(`Could not read reports waiting for a confirmation: ${asError(error).message}`))
     return new Map()
+  }
+}
+
+/**
+ * While the auditor channel works, a confirmation is audited only once another auditor knows that this one took it on
+ * (`verifier exchange` tells them). The auditor whose turn it was could otherwise come back and audit the seller too,
+ * and one of the two audits be thrown away.
+ */
+function dropUnannounced(targets: Map<string, Map<string, ConfirmationTarget>>, channel: ChannelView | null, kind: ServiceAuditKind): void {
+  if (!channel?.usable) return
+  const announced = new Set(channel.announcedTurns.flatMap((turn) => (
+    turn.kind === kind ? [reportKey(BigInt(turn.agentId), turn.serviceHash, turn.modelHash)] : []
+  )))
+  for (const [model, agents] of targets) {
+    for (const [agentId, target] of agents) {
+      if (announced.has(reportKey(target.agentId, serviceHash(target.service), modelHash(model)))) continue
+      agents.delete(agentId)
+      console.log(chalk.yellow(`  ${model}: agent ${agentId} is not audited in this run: the other auditors are told first that this one confirms it (\`antseed verifier exchange\`)`))
+    }
   }
 }
 
@@ -1116,13 +1169,16 @@ export async function runVerifierRound(
           // every audited model's it is responsible for.
           models: assignedModels ? configuredVerifierModels(config.verifier) : requestedModels,
         })
-      // Models outside this run's own models are audited only for the sellers awaiting a confirmation.
-      const confirmationOnly = new Map<string, Map<string, ConfirmationTarget>>([...confirmations].filter(([model]) => (
-        !requestedModels.some((entry) => entry.toLowerCase() === model.toLowerCase())
+      // Models outside this run's own models are audited only for the sellers awaiting a confirmation. One whose
+      // confirmations all have to wait (`attachFirstFlags`) has no work now.
+      const confirmationOnly = new Map<string, Map<string, ConfirmationTarget>>([...confirmations].filter(([model, agents]) => (
+        agents.size > 0 && !requestedModels.some((entry) => entry.toLowerCase() === model.toLowerCase())
       )))
       const models = [...requestedModels, ...confirmationOnly.keys()]
       if (models.length === 0) {
-        console.log('No model is assigned to this auditor this epoch (more approved auditors than models) and no report waits for a confirmation; nothing to audit.')
+        console.log(confirmations.size > 0
+          ? `Nothing to audit now: this auditor's confirmation on ${[...confirmations.keys()].join(', ')} has to wait (see above); a later run audits it.`
+          : 'No model is assigned to this auditor this epoch (more approved auditors than models) and no report waits for a confirmation; nothing to audit.')
         await noteProgress(evidenceDir)
         return { left: 0, secondsLeftInEpoch: Infinity }
       }
@@ -1141,12 +1197,14 @@ export async function runVerifierRound(
         return lateInEpoch
       }
       const auditWindows = new Map<string, AuditWindowV1 | null>()
+      /** Models whose window waits for the buyer to find their sellers (`auditWindowWait`): only their confirmations are audited. */
+      const modelsAwaitingSellers = new Set<string>()
       const auditsPeer = (model: string, peer: { peerId: string; onChainAgentId?: number | bigint | string | null }): boolean => {
         if (confirmationFor(model, peer) !== undefined) return true
         if (confirmationOnly.has(model)) return false
         const window = auditWindows.get(model)
         if (window) return window.state === 'open' && windowIncludesSeller(window, peer.peerId)
-        return !lateInEpoch
+        return !lateInEpoch && !modelsAwaitingSellers.has(model)
       }
       const runLock = await acquirePidFileLock(join(evidenceDir, '.run.lock'))
       let responseAuthReader: Awaited<ReturnType<typeof openResponseAuthReader>> | null = null
@@ -1375,7 +1433,12 @@ export async function runVerifierRound(
           timing: testTiming,
         })
         for (const model of models) {
-          if (!confirmationOnly.has(model)) auditWindows.set(model, await readAuditWindow(evidenceDir, epoch, model))
+          if (!confirmationOnly.has(model)) auditWindows.set(model, await readAuditWindow(evidenceDir, epoch, model).catch(async (error: unknown) => {
+            if (!(error instanceof DamagedFileError)) throw error
+            // Opened again below with the sellers of now; what is audited already stays audited.
+            console.warn(chalk.yellow(`The audit window of ${model} was damaged and is opened again (kept as ${await moveDamagedAside(error.path)})`))
+            return null
+          }))
         }
         if (lateInEpoch && [...auditWindows.values()].some((window) => window === null)) {
           console.log(chalk.yellow(
@@ -2599,12 +2662,35 @@ export async function runVerifierRound(
           return await leaveRun(model, planned, 'waits for the next epoch')
         }
 
+        /** Right before the model's window opens: with the sellers the buyer knows now, or not yet (`auditWindowWait`). */
+        const awaitSellers = async (lane: ModelLane): Promise<ModelLane | null> => {
+          const { model } = lane
+          const laneProxy = await loadBuyerProxySnapshot(globalOptions.dataDir)
+          const services = verifierModelServices(config.verifier, model)
+          const wait = await auditWindowWait({
+            evidenceDir, epoch, model, epochEndsAt: epochWindow.endsAt, now: await clock(), buyer: laneProxy,
+            offersModel: (peer) => services.some((service) => findAdvertisedService(peer, service) !== null),
+            knownSellers: () => sellersAuditedSinceLastEpoch(config, epochWindow, model, globalOptions.dataDir),
+          })
+          if (wait) {
+            const until = new Date(wait.until * 1_000).toISOString().slice(0, 16).replace('T', ' ')
+            runProgress!.above(() => console.log(chalk.yellow(wait.expired
+              ? `${model}: ${wait.reason}; its audit window opens with the sellers there are`
+              : `${model}: its audit window does not open yet: ${wait.reason}. A later run opens it, from ${until} UTC on in any case.`)))
+            if (!wait.expired) modelsAwaitingSellers.add(model)
+          }
+          const planned = await planLane(model, lane, laneProxy)
+          if (planned.targets.length > 0) return { ...lane, targets: planned.targets, skipped: planned.skipped, proxy: laneProxy }
+          return await leaveRun(model, planned, wait && !wait.expired ? 'waits for its sellers' : 'nothing left')
+        }
+
         // Each model runs in its own lane: its build, then its audits as soon as the build is done.
         let epochChangedTo: string | undefined
         const prepareLane = async (prepared: (typeof preparedModels)[number]): Promise<ModelLane | null> => {
           const { model } = prepared
           let statusPlan: StatusPlan = prepared
           try {
+            responseAuthReader!.failed?.throwIfAborted()
             let lane: ModelLane = { ...prepared, proxy }
             if (enrollmentBudget !== null) {
               if (await stopIfAuditorRemoved()) return await leaveRun(model, statusPlan, 'auditor removed')
@@ -2654,6 +2740,7 @@ export async function runVerifierRound(
           const { model } = prepared
           let lane = prepared
           try {
+            responseAuthReader!.failed?.throwIfAborted()
             if (await stopIfAuditorRemoved()) return await leaveRun(model, lane, 'auditor removed')
             // A lane can wait for its slot into the next epoch: its questions and plan belong to this one,
             // and submit refuses its results. The caller plans it again for the new epoch.
@@ -2666,7 +2753,14 @@ export async function runVerifierRound(
             if (!ready) return null
             lane = ready
             // The first run of a model this epoch opens its window with the sellers it audits now.
-            if (windowsOpenable && !lateInEpoch && auditWindows.get(model) === null && lane.targets.length > 0) {
+            const opensWindow = () => windowsOpenable && !lateInEpoch && !modelsAwaitingSellers.has(model)
+              && auditWindows.get(model) === null && lane.targets.length > 0
+            if (opensWindow()) {
+              const found = await awaitSellers(lane)
+              if (!found) return null
+              lane = found
+            }
+            if (opensWindow()) {
               const opened = await openAuditWindow({
                 evidenceDir, epoch, model, runId, sellers: lane.targets.map((target) => target.peer.peerId),
               })
@@ -2764,6 +2858,7 @@ export async function runVerifierRound(
         const epochModels = laneSummaries.flatMap((entry) => entry ? [entry] : [])
         runProgress.finish()
         if (epochModels.length === 0) {
+          responseAuthReader.failed?.throwIfAborted()
           // Nothing was audited, so there is no run to record. The next round builds the models again.
           const stopped = epochChangedTo !== undefined
             ? 'the epoch changed'
@@ -2775,7 +2870,8 @@ export async function runVerifierRound(
           status.completedAt = new Date().toISOString()
           status.currentModel = null
           status.currentPeerId = null
-          status.message = stopped ?? (modelsPastCutoff.size > 0 ? 'too late in the epoch to open an audit window' : 'nothing left to audit')
+          status.message = stopped ?? (modelsPastCutoff.size > 0 ? 'too late in the epoch to open an audit window'
+            : modelsAwaitingSellers.size > 0 ? 'waiting for the buyer to find the sellers' : 'nothing left to audit')
           await writeVerifierStatus(evidenceDir, status)
           await appendVerifierEvent(evidenceDir, epoch, {
             type: 'run-stopped', runId, epoch, reason: status.message, at: status.completedAt,
@@ -2826,6 +2922,8 @@ export async function runVerifierRound(
           }
         }
         console.log(chalk.dim(`Estimated audit cost: $${status.cost.estimatedCostUsd.toFixed(6)}`))
+        // What was finished is recorded. Another round would find the same.
+        responseAuthReader.failed?.throwIfAborted()
         const finalState = await loadEpochState(evidenceDir, epoch, testTiming)
         printEpochTable(epoch, finalState, models)
         for (const window of await closeFinishedWindowsRecovering({
@@ -2843,7 +2941,7 @@ export async function runVerifierRound(
             + 'close call(s) wait for extra questions'
             + (enrollmentFailures.size > 0 ? `; ${enrollmentFailures.size} model(s) were not audited.` : '.'),
           ))
-        } else if (modelsPastCutoff.size === 0) {
+        } else if (modelsPastCutoff.size + modelsAwaitingSellers.size === 0) {
           console.log(chalk.green(`Epoch ${epoch}: every eligible seller is finished.`))
         }
         return {
@@ -2868,9 +2966,6 @@ export async function runVerifierRound(
         await runLock.release()
       }
 }
-
-/** The buyer's peer list counts as fresh if it saw a peer this recently; it refreshes every 5 minutes. */
-const PEER_LIST_MAX_AGE_MS = 30 * 60_000
 
 /**
  * Gives up the retries of sellers that stopped listing their model or that a run would now skip

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { connect, createServer, Server, type AddressInfo, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,7 +18,8 @@ import { callAuditor, type Session } from './session.js'
 import { channelEnabled, channelNetworkOptions } from './settings.js'
 import { encodeState } from './messages.js'
 import { EPOCH, kbfAudit, state } from './state.test-support.js'
-import { channelStorePath, loadChannelStore } from './store.js'
+import { DamagedFileError } from '../atomic-files.js'
+import { channelStorePath, loadChannelStore, replaceDamagedStore } from './store.js'
 
 const NOW = 1_764_000_000
 const SCOPE = { chainId: 31_337, registry: `0x${'ab'.repeat(20)}`, epoch: EPOCH }
@@ -598,7 +599,7 @@ test('only this user can read the stored posts', { skip: process.platform === 'w
   assert.equal((await stat(channelStorePath(a.dataDir, SCOPE.chainId, SCOPE.registry))).mode & 0o777, 0o600)
 })
 
-test('the store starts empty in a new epoch or when its file is damaged, and keeps the keys', async (t) => {
+test('the store starts empty in a new epoch and keeps the keys; a damaged file is never taken as empty', async (t) => {
   const dht = await localDht(t)
   const [a, b] = [await auditor(t, dht, false), await auditor(t, dht)]
   await readPosts(channel(b, [a, b]), NOW)
@@ -606,8 +607,12 @@ test('the store starts empty in a new epoch or when its file is damaged, and kee
   assert.deepEqual(Object.keys((await storeOf(a)).sealed), [a.address])
   const next = await storeOf(a, { ...SCOPE, epoch: EPOCH + 1 })
   assert.deepEqual([next.posts, next.sealed, Object.keys(next.publicKeys)], [{}, {}, [b.address]])
-  await writeFile(channelStorePath(a.dataDir, SCOPE.chainId, SCOPE.registry), '{"version":')
-  assert.deepEqual(await storeOf(a), { version: 1, epoch: EPOCH, posts: {}, publicKeys: {}, addresses: {}, sealed: {}, sharedAt: {} })
+  const path = channelStorePath(a.dataDir, SCOPE.chainId, SCOPE.registry)
+  await writeFile(path, '{"version":')
+  await assert.rejects(storeOf(a), (error: unknown) => error instanceof DamagedFileError && error.path === path)
+  const aside = await replaceDamagedStore(path, EPOCH, { ['0x' + 'ab'.repeat(32)]: NOW })
+  assert.equal(await readFile(aside, 'utf8'), '{"version":')
+  assert.deepEqual(await storeOf(a), { version: 1, epoch: EPOCH, posts: {}, publicKeys: {}, addresses: {}, sealed: {}, sharedAt: { ['0x' + 'ab'.repeat(32)]: NOW } })
 })
 
 test('a swap of the old epoch does not erase what was posted in the new one', async (t) => {

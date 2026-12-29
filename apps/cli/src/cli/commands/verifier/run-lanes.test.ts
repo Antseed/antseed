@@ -7,8 +7,10 @@ import test from 'node:test'
 import { Command } from 'commander'
 import { computeKbfVerdict, createReferenceQueryProfile, queryProfileHash } from '@antseed/fingerprints'
 import type { PeerInfo } from '@antseed/node'
+import { modelHash } from '@antseed/node/payments'
 import type { AuditEpochWindow } from '../../../verifier/audit-epoch.js'
 import { NODE_ERROR, UNKNOWN_AGENT } from '../../../verifier/own-agents.test-support.js'
+import type { V2ReportSource } from '../../../verifier/run-chain.js'
 import type { RunOptions, VerifierRoundOutcome } from './run.js'
 
 /**
@@ -58,7 +60,7 @@ const { setAuditedModelsForTesting } = await import('../../../verifier/audited-m
 const { runVerifierRound, updateRetryGiveUps } = await import('./run.js')
 const { readVerifierStatus } = await import('../../../verifier/audit-artifacts.js')
 const { emptyAuditCostSummary } = await import('../../../verifier/proxy-evidence.js')
-const { auditWindowSellersLeft, readAuditWindow } = await import('../../../verifier/audit-window.js')
+const { WINDOW_WAIT_SECONDS, auditWindowSellersLeft, readAuditWindow } = await import('../../../verifier/audit-window.js')
 const {
   AUDITOR_FAILURE_ATTEMPTS, CONFIRMATION_ATTEMPTS, CONFIRMATION_RECHECK_SPACING_SECONDS, SELLER_RETRY_SPACING_SECONDS, epochCellKey, loadEpochState, readRetryGiveUps,
   reportCellKey, reportKey,
@@ -90,7 +92,7 @@ function seller(peerId: string, models: string[], refusedModels: string[] = []):
   } as unknown as PeerInfo
 }
 
-function snapshot(peers: PeerInfo[]) {
+function snapshot(peers: PeerInfo[]): { startedAt?: number; baseUrl: string; statePath: string; pid: number; peers: PeerInfo[]; settings: unknown } {
   return {
     baseUrl: 'http://127.0.0.1:1', statePath: 'buyer.state.json', pid: 1, peers,
     settings: { minPeerReputation: 0, maxPricing: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } },
@@ -136,6 +138,8 @@ interface Scenario {
   confirmationsWaitOnDiff?: boolean
   /** The chain time of the waiting report (0 by default: long enough ago to be confirmed). */
   firstReportedAt?: number
+  /** The waiting reports are younger than an hour, so none is confirmed yet. */
+  confirmationsWait?: boolean
   /** The tests the waiting report names; the questions when unset. */
   firstChecks?: string[]
   /** The billing audits are configured, and the same sellers' FAULT waits there too: on `service` (the model's own name when unset). */
@@ -148,6 +152,8 @@ interface Scenario {
   confirmed: Array<{ service: string; checks: string[]; reportedAt: number | undefined } | null>
   /** Run the auditor's assigned models (no `--all`); the auditor is the only one on the auditor registry. */
   assigned: boolean
+  /** Further auditors on the auditor registry. */
+  otherAuditors: string[]
   /** The verification contracts are configured even without confirmations. */
   clientAvailable: boolean
   /** Simulate KBF detached from the verification registry (`moduleSlotPlusOne === 0`, `assertWiring` throws). */
@@ -163,6 +169,10 @@ interface Scenario {
   approvalReads: number
   /** Number of times `kbf.queryServiceAudits` was called (e.g. for overview disputes). */
   serviceAuditReads: number
+  /** Agents with a report on model-a since the last epoch began, with its verdict (1 SAME, 2 DIFF, 3 UNDETERMINED); an error fails the read. */
+  auditedBefore: Array<[agentId: number, verdict: number]> | Error
+  /** The same on the billing audits, which are configured then. */
+  billedBefore?: Scenario['auditedBefore']
   run(options?: Partial<RunOptions>): Promise<VerifierRoundOutcome>
 }
 
@@ -183,6 +193,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     confirmations: [],
     confirmed: [],
     assigned: false,
+    otherAuditors: [],
     clientAvailable: false,
     recordedDiffs: new Map(),
     agentOwners: new Map(),
@@ -190,6 +201,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     approved: async () => true,
     approvalReads: 0,
     serviceAuditReads: 0,
+    auditedBefore: [],
     voided: [],
     reservationLog: [],
     extensionReservations: [],
@@ -217,7 +229,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       provider: { getBlock: async () => null },
       addresses: {
         kbfAuditsV2: '0x2222222222222222222222222222222222222222',
-        ...(scenario.billingWaits || scenario.billingDetached ? { billingAudits: '0x3333333333333333333333333333333333333333' } : {}),
+        ...(scenario.billingWaits || scenario.billingDetached || scenario.billedBefore ? { billingAudits: '0x3333333333333333333333333333333333333333' } : {}),
       },
       assertWiring: async () => {
         if (scenario.kbfDetached) throw new Error('kbfAuditsV2 is in no verification registry slot')
@@ -230,14 +242,15 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
         moduleSlotPlusOne: async () => (scenario.kbfDetached ? 0 : 1),
       },
       auditorRegistry: {
-        auditorsAt: async (_epoch: bigint, role: number) => (scenario.roles?.includes(role) === false ? [] : [AUDITOR]),
+        auditorsAt: async (_epoch: bigint, role: number) => (scenario.roles?.includes(role) === false ? [] : [AUDITOR, ...scenario.otherAuditors]),
         canActAt: async (_auditor: string, _epoch: bigint, role: number) => {
           scenario.approvalReads += 1
           return scenario.roles?.includes(role) === false ? false : scenario.approved()
         },
         payoutOfAt: async (auditor: string) => scenario.payouts.get(auditor) ?? auditor,
       },
-      billing: !scenario.billingWaits && !scenario.billingDetached ? null : {
+      boundaries: { epochStartBlock: async (epoch: bigint) => 100n + epoch },
+      billing: !scenario.billingWaits && !scenario.billingDetached && !scenario.billedBefore ? null : {
         requiredFaultReports: async () => 2,
         deploymentBlock: 0,
         observeChecks: async () => 0,
@@ -264,7 +277,13 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       },
     }),
     resolveAuditorAddress: () => ({ address: AUDITOR, source: 'flag' }),
-    loadEpochAuditEvents: () => [],
+    loadEpochAuditEvents: async ({ reader, epochStartedAt }: { reader: V2ReportSource; epochStartedAt: number }) => {
+      // Only the read that goes back to the last epoch.
+      if (epochStartedAt >= scenario.window.startedAt || await reader.firstBlockAtOrAfter(epochStartedAt) >= 100 + Number(EPOCH)) return []
+      const before = reader.label === 'billing' ? scenario.billedBefore ?? [] : scenario.auditedBefore
+      if (before instanceof Error) throw before
+      return before.map(([agentId, verdict]) => ({ agentId: BigInt(agentId), modelHash: modelHash('model-a'), verdict }))
+    },
     pendingConfirmations: () => [],
     // The first auditor's DIFF was flagged by its questions, long enough ago to be confirmed.
     attachFirstFlags: (
@@ -274,6 +293,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       // The billing audits' reader has no bit for the questions.
       const billing = input.reader.checkFlags?.('kbf') === 0 ? scenario.billingWaits : undefined
       for (const agents of targets.values()) {
+        if (scenario.confirmationsWait) agents.clear()
         for (const target of agents.values()) {
           if (!target.waiting.some((tally) => tally.verdict === 'DIFF')) continue
           if (billing) {
@@ -1004,6 +1024,93 @@ test('a model that waits for an audit slot past the cutoff opens no window', LAN
   assert.equal((await status(scenario)).queuedAudits, 0)
 }))
 
+const DAY = 86_400
+/** A model-a run with days left in the epoch, on a chain that has `auditedBefore`. */
+function awaitingSellers(scenario: Scenario, peers: PeerInfo[], auditedBefore: Scenario['auditedBefore'] = []): void {
+  scenario.window = { ...scenario.window, startedAt: nowSeconds - DAY, endsAt: nowSeconds + 6 * DAY }
+  scenario.clientAvailable = true
+  scenario.auditedBefore = auditedBefore
+  scenario.snapshots = [snapshot(peers)]
+}
+const agent = (id: number, models = ['model-a']) => ({ ...seller(String(id).repeat(40), models), onChainAgentId: id }) as PeerInfo
+const windowSellers = async (scenario: Scenario, model = 'model-a') => (await readAuditWindow(scenario.evidenceDir, EPOCH, model))?.sellers.map((peerId) => peerId[0]) ?? null
+
+test('a window opens only once the buyer has found the sellers audited last epoch, and nothing is asked before', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  awaitingSellers(scenario, [agent(1), agent(5, ['model-b'])], [[1, 1], [2, 1], [3, 2], [4, 3]])
+  const outcome = await scenario.run()
+  assert.equal(await windowSellers(scenario), null)
+  assert.ok(!scenario.log.some((entry) => entry.startsWith('audit model-a')), scenario.log.join('\n'))
+  assert.ok(scenario.log.includes('audited model-b 55'), 'another model goes on')
+  assert.deepEqual([outcome.left, outcome.enrollmentFailures?.size], [0, 0], 'waiting is no failure')
+
+  // Agent 4 was undecided last epoch: nothing waits for it.
+  scenario.snapshots = [snapshot([agent(1), agent(2), agent(3)])]
+  await scenario.run()
+  assert.deepEqual(await windowSellers(scenario), ['1', '2', '3'])
+}))
+
+test('sellers that left for good hold a window for three hours', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  awaitingSellers(scenario, [agent(1)], [[1, 1], [2, 1]])
+  await scenario.run()
+  assert.equal(await windowSellers(scenario), null)
+  const now = Date.now
+  const later = (seconds: number) => {
+    Date.now = () => now() + seconds * 1_000
+    scenario.snapshots = [snapshot([agent(1)])]
+  }
+  later(WINDOW_WAIT_SECONDS - 60)
+  await scenario.run()
+  assert.equal(await windowSellers(scenario), null)
+  later(WINDOW_WAIT_SECONDS + 60)
+  await scenario.run()
+  assert.deepEqual(await windowSellers(scenario), ['1'])
+  assert.ok(scenario.log.includes('audited model-a 11'))
+}))
+
+test('a window waits for a fresh peer list, a buyer that has settled and a chain that can be read', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  awaitingSellers(scenario, [agent(1)])
+  const wait = async (snapshots: Scenario['snapshots']) => {
+    scenario.snapshots = snapshots
+    await scenario.run()
+    assert.equal(await windowSellers(scenario), null)
+  }
+  await wait([snapshot([{ ...agent(1), lastSeen: Date.now() - 31 * 60_000 }])])
+  await wait([{ ...snapshot([agent(1)]), startedAt: Date.now() - 60_000 }])
+  scenario.auditedBefore = new Error('rpc down')
+  await wait([snapshot([agent(1)])])
+  // The first epoch: the chain has no sellers to wait for.
+  scenario.auditedBefore = []
+  scenario.snapshots = [{ ...snapshot([agent(1)]), startedAt: Date.now() - 16 * 60_000 }]
+  await scenario.run()
+  assert.deepEqual(await windowSellers(scenario), ['1'])
+}))
+
+test('a window waits for a seller with a billing verdict alone, but not for billing reports that can\'t be read', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  awaitingSellers(scenario, [agent(1)], [[1, 1]])
+  scenario.billedBefore = [[1, 1], [2, 2]]
+  await scenario.run()
+  assert.equal(await windowSellers(scenario), null)
+  scenario.billedBefore = new Error('rpc down')
+  scenario.snapshots = [snapshot([agent(1)])]
+  await scenario.run()
+  assert.deepEqual(await windowSellers(scenario), ['1'])
+}))
+
+test('no window waits in the last day of the epoch', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  awaitingSellers(scenario, [agent(1)], [[1, 1], [2, 1]])
+  scenario.window = { ...scenario.window, endsAt: nowSeconds + DAY - 60 }
+  await scenario.run()
+  assert.deepEqual(await windowSellers(scenario), ['1'])
+}))
+
+test('a model whose window waits still gets its confirmations audited', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  awaitingSellers(scenario, [agent(1), agent(2)], [[1, 1], [2, 1], [3, 1]])
+  scenario.confirmations = [{ model: 'model-a', agentId: '2' }]
+  await scenario.run({ confirm: true })
+  assert.deepEqual(scenario.log.filter((entry) => entry.startsWith('audited')), ['audited model-a 22'])
+  assert.equal(await windowSellers(scenario), null)
+}))
+
 test('past the cutoff a model\'s confirmations are still audited, outside any window', LANE_TIMEOUT, () => withScenario(async (scenario) => {
   const confirming = 'aa'.repeat(20)
   const other = 'bb'.repeat(20)
@@ -1056,6 +1163,28 @@ test('a model whose window is closed is left out of a later run instead of faili
   assert.equal((await status(scenario)).failures, 0)
   assert.equal(outcome.left, 0)
 }))
+
+test('a confirmation that has to wait an hour is no failed audit of a model nobody advertises', LANE_TIMEOUT, async (t) => {
+  // Neither where the auditor has models of its own, nor where the confirmation is all it has.
+  for (const otherAuditors of [[], ['3', '4', '5', '6'].map((digit) => `0x${digit.repeat(40)}`)]) {
+    await withScenario(async (scenario) => {
+      const lines: string[] = []
+      t.mock.method(console, 'log', (line: string) => { lines.push(line) })
+      scenario.assigned = true
+      scenario.otherAuditors = otherAuditors
+      scenario.confirmations = [{ model: 'model-c', agentId: '6' }]
+      scenario.confirmationsWait = true
+
+      const outcome = await scenario.run({ confirm: true })
+
+      assert.equal(outcome.left, 0)
+      assert.notEqual(outcome.failed, true)
+      assert.ok(!scenario.log.some((line) => line.includes('model-c')), scenario.log.join('\n'))
+      assert.equal(scenario.log.length > 0, otherAuditors.length === 0, 'with several auditors, this one has no model of its own')
+      if (otherAuditors.length > 0) assert.match(lines.join('\n'), /Nothing to audit now: this auditor's confirmation on model-c has to wait/)
+    })
+  }
+})
 
 test('a round says whether an audit failed in it, for the command\'s exit code', LANE_TIMEOUT, () => withScenario(async (scenario) => {
   scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
