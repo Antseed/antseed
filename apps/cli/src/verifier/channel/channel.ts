@@ -2,7 +2,7 @@ import { topicToInfoHash } from '@antseed/node/discovery'
 import { computeAddress, getAddress, Wallet, type SigningKey } from 'ethers'
 import { z } from 'zod'
 import { decodeState, encodeState, type AuditorState } from './messages.js'
-import type { ChannelNetwork, MeetResult } from './network.js'
+import type { ChannelNetwork, OutOfReach } from './network.js'
 import { isNewer, postAuthor, postId, SealedPostSchema, signPost, type PostScope, type SealedPost } from './post.js'
 import { openBox, sealBox } from './seal.js'
 import type { Session } from './session.js'
@@ -33,7 +33,8 @@ const FirstSchema = HeldSchema.extend({ publicKey: z.string() })
 const PostSchema = z.union([z.object({ post: SealedPostSchema }).strict(), z.object({ end: z.literal(true) }).strict()])
 
 export interface PostResult {
-  peers: MeetResult[]
+  /** The other auditors that calling did not reach this time, and why, whether or not they were in touch before. */
+  outOfReach: OutOfReach[]
   /** Entries left out because the state was too large. */
   dropped: number
   /** Current auditors who cannot read this post, since neither they nor a post of theirs reached this one yet. */
@@ -49,12 +50,12 @@ export async function postState(channel: AuditorChannel, state: AuditorState, no
   // A state the readers would refuse is a bug here, not something to post.
   decodeState(bytes, selfOf(channel), channel.epoch)
   await updateStore(channel, (store) => seal(channel, store, bytes, now))
-  const { store, peers } = await readPosts(channel, now)
-  return { peers, dropped, unreached: othersOf(channel).filter((auditor) => !store.publicKeys[auditor]) }
+  const { store, outOfReach } = await readPosts(channel, now)
+  return { outOfReach, dropped, unreached: othersOf(channel).filter((auditor) => !store.publicKeys[auditor]) }
 }
 
 /** Swaps posts with everyone in reach and returns all of this epoch's. */
-export async function readPosts(channel: AuditorChannel, now: number): Promise<{ store: ChannelStore; peers: MeetResult[] }> {
+export async function readPosts(channel: AuditorChannel, now: number): Promise<{ store: ChannelStore; outOfReach: OutOfReach[] }> {
   const auditors = auditorsOf(channel)
   const { addresses } = await updateStore(channel, (store) => {
     store.posts = Object.fromEntries(Object.entries(store.posts).filter(([auditor]) => auditors.has(auditor)))
@@ -62,7 +63,7 @@ export async function readPosts(channel: AuditorChannel, now: number): Promise<{
   })
   // The same handler answers those who call later, when `now` has moved on.
   const ahead = now - Date.now() / 1_000
-  const peers = await channel.network.meet({
+  const outOfReach = await channel.network.meet({
     wallet: new Wallet(channel.key),
     auditors: othersOf(channel),
     topicOf: (auditor) => auditorTopic(channel, auditor),
@@ -74,7 +75,7 @@ export async function readPosts(channel: AuditorChannel, now: number): Promise<{
       await updateStore(channel, (store) => { store.addresses[auditor] = address })
     },
   })
-  return { store: await loadChannelStore(storePath(channel), channel.epoch), peers }
+  return { store: await loadChannelStore(storePath(channel), channel.epoch), outOfReach }
 }
 
 /** Where an auditor announces its address in the DHT. Anyone can compute it. */

@@ -89,14 +89,14 @@ test('two auditors find each other in the DHT and swap their posts', async (t) =
   const both = [await auditor(t, dht), await auditor(t, dht)] as const
   const [a, b] = both
   const first = await postState(channel(a, [...both]), state(), NOW)
-  assert.deepEqual(first, { peers: [{ auditor: b.address, error: 'not found in the DHT' }], dropped: 0, unreached: [b.address] })
+  assert.deepEqual(first, { outOfReach: [{ auditor: b.address, reason: 'not found' }], dropped: 0, unreached: [b.address] })
   assert.equal((await storeOf(a)).posts[a.address], undefined, 'nobody holds its post yet')
 
   const audits = [kbfAudit(b.address, NOW - 60)]
   const second = await postState(channel(b, [...both]), state({ audits }), NOW + 1)
-  assert.deepEqual(second.peers, [{ auditor: a.address, error: null }])
-  const { store, peers } = await readPosts(channel(a, [...both]), NOW + 2)
-  assert.deepEqual(peers, [{ auditor: b.address, error: null }])
+  assert.deepEqual(second.outOfReach, [])
+  const { store, outOfReach } = await readPosts(channel(a, [...both]), NOW + 2)
+  assert.deepEqual(outOfReach, [])
   assert.deepEqual(store.posts[b.address]?.state.audits, audits)
   // Both posted before they knew the other's key, so each encrypted its post again when they met, with a newer time.
   assert.ok(store.posts[a.address]!.createdAt > NOW && store.posts[b.address]!.createdAt > NOW + 1)
@@ -116,7 +116,7 @@ test('one auditor with a reachable port is enough for the others to get each oth
   await introduce(all)
   await postState(channel(reachable, all), state(), NOW)
   const posted = await postState(channel(b, all), state({ progressAt: 2 }), NOW)
-  assert.deepEqual(posted.peers.map(({ error }) => error), [null, 'not found in the DHT'])
+  assert.deepEqual(posted.outOfReach, [{ auditor: c.address, reason: 'not found' }])
   await postState(channel(c, all), state({ progressAt: 3 }), NOW)
   assert.equal((await storeOf(c)).posts[b.address]?.state.progressAt, 2)
   assert.equal((await readPosts(channel(b, all), NOW + 1)).store.posts[c.address]?.state.progressAt, 3)
@@ -131,9 +131,9 @@ test('an auditor that was offline catches up from a third one after the author i
   await introduce(all)
   await postState(channel(author, all), state({ progressAt: 9 }), NOW)
   await author.network.close()
-  const { store, peers } = await readPosts(channel(late, all), NOW + 60)
+  const { store, outOfReach } = await readPosts(channel(late, all), NOW + 60)
   assert.equal(store.posts[author.address]?.state.progressAt, 9)
-  assert.deepEqual(peers.map(({ error }) => error), ['did not answer', null])
+  assert.deepEqual(outOfReach, [{ auditor: author.address, reason: 'no answer' }])
 })
 
 test('a stranger who finds the port gets no answer and cannot keep auditors out', async (t) => {
@@ -173,7 +173,7 @@ test('a stranger who finds the port gets no answer and cannot keep auditors out'
 
   const crowd = Array.from({ length: 200 }, () => connect(a.network.port!, LOCALHOST).on('error', () => {}))
   t.after(() => crowd.forEach((socket) => socket.destroy()))
-  assert.deepEqual((await readPosts(channel(b, [a, b]), NOW)).peers, [{ auditor: a.address, error: null }])
+  assert.deepEqual((await readPosts(channel(b, [a, b]), NOW)).outOfReach, [])
 })
 
 test('a removed auditor gets nothing new, and its posts are dropped', async (t) => {
@@ -185,8 +185,8 @@ test('a removed auditor gets nothing new, and its posts are dropped', async (t) 
   await postState(channel(a, [a, b]), state({ progressAt: 2 }), NOW + 1)
   await readPosts(channel(b, [a, b]), NOW + 1)
 
-  const { store, peers } = await readPosts(channel(removed, before), NOW + 2)
-  assert.deepEqual(peers.map(({ error }) => error), ['did not answer', 'did not answer'])
+  const { store, outOfReach } = await readPosts(channel(removed, before), NOW + 2)
+  assert.deepEqual(outOfReach.map(({ reason }) => reason), ['no answer', 'no answer'])
   assert.equal(store.posts[a.address]?.state.progressAt, 1)
   // Not even when a post reaches it.
   assert.equal((await storeOf(b)).posts[a.address]?.state.progressAt, 2)
@@ -282,8 +282,8 @@ test('wrong and dead DHT entries do not keep auditors apart', async (t) => {
   for (const port of [...ports, 1]) await attacker.announce(auditorTopic(SCOPE, a.address), port)
 
   await postState(channel(a, [a, b]), state({ progressAt: 5 }), NOW)
-  const { peers, store } = await readPosts(channel(b, [a, b]), NOW)
-  assert.deepEqual(peers, [{ auditor: a.address, error: null }])
+  const { outOfReach, store } = await readPosts(channel(b, [a, b]), NOW)
+  assert.deepEqual(outOfReach, [])
   assert.equal(store.posts[a.address]?.state.progressAt, 5)
 })
 
@@ -312,13 +312,42 @@ test('hundreds of wrong DHT entries do not keep an auditor from another it never
   t.mock.method(DHTNode.prototype, 'lookupEach', async (topics: Buffer[]) => topics.map(() => [...wrong, { host: LOCALHOST, port: a.network.port! }]))
   for (let start = 0; start < 3; start += 1) {
     const fresh = await auditor(t, dht, false)
-    assert.deepEqual((await readPosts(channel({ ...b, dataDir: fresh.dataDir }, [a, b]), NOW)).peers, [{ auditor: a.address, error: null }])
+    assert.deepEqual((await readPosts(channel({ ...b, dataDir: fresh.dataDir }, [a, b]), NOW)).outOfReach, [])
   }
 
   const ports = Array.from({ length: 5_000 }, (_, index) => ({ host: '198.51.100.1', port: index + 1 }))
   const real = { host: '198.51.100.2', port: 7_000 }
   assert.ok(callOrder([], [...ports, real]).slice(0, 2).some(({ host }) => host === real.host), 'one host with many ports does not come first')
   assert.deepEqual(callOrder([real], ports)[0], real)
+})
+
+test('an auditor behind many silent addresses holds up a post for seconds only, and is still found', async (t) => {
+  const dht = await localDht(t)
+  const [a, b, hidden] = [await auditor(t, dht, false, { connectTimeoutMs: 3_000 }), await auditor(t, dht), await auditor(t, dht)]
+  const all = [a, b, hidden]
+  await readPosts(channel(hidden, all), NOW)
+  await postState(channel(b, all), state({ progressAt: 5 }), NOW)
+  const silent = Array.from({ length: 200 }, () => createServer((socket) => { socket.on('error', () => {}).resume() }))
+  t.after(() => silent.forEach((server) => server.close()))
+  const wrong = await Promise.all(silent.map((server) => new Promise<DHTPeerEndpoint>((resolve) => {
+    server.listen(0, LOCALHOST, () => resolve({ host: LOCALHOST, port: (server.address() as AddressInfo).port }))
+  })))
+  const real = { host: LOCALHOST, port: hidden.network.port! }
+  t.mock.method(DHTNode.prototype, 'lookupEach', async () => [[{ host: LOCALHOST, port: b.network.port! }], [...wrong, real]])
+  // The addresses are called in the order given: the real one last, after 9 s.
+  let random = 0
+  t.mock.method(Math, 'random', () => (random += 1e-6))
+
+  const started = Date.now()
+  assert.deepEqual((await postState(channel(a, all), state(), NOW)).outOfReach, [{ auditor: hidden.address, reason: 'no answer' }])
+  assert.ok(Date.now() - started < 8_000, `took ${Date.now() - started} ms`)
+  assert.equal((await storeOf(a)).posts[b.address]?.state.progressAt, 5)
+
+  while (!(await storeOf(a)).addresses[hidden.address] && Date.now() - started < 20_000) await delay(50)
+  assert.deepEqual((await storeOf(a)).addresses[hidden.address], real)
+  const again = Date.now()
+  assert.deepEqual((await postState(channel(a, all), state(), NOW)).outOfReach, [])
+  assert.ok(Date.now() - again < 2_000, 'the address that worked comes first')
 })
 
 test('someone in between who passes the handshake on and then nothing more does not keep auditors apart', async (t) => {
@@ -329,8 +358,8 @@ test('someone in between who passes the handshake on and then nothing more does 
   const real = await between(t, a.network.port!, () => delay(100))
   let found = [stalling, real]
   t.mock.method(DHTNode.prototype, 'lookupEach', async (topics: Buffer[]) => topics.map(() => found))
-  const { peers, store } = await readPosts(channel(b, [a, b]), NOW)
-  assert.deepEqual(peers, [{ auditor: a.address, error: null }])
+  const { outOfReach, store } = await readPosts(channel(b, [a, b]), NOW)
+  assert.deepEqual(outOfReach, [])
   assert.equal(store.posts[a.address]?.state.progressAt, 5)
   assert.deepEqual(store.addresses, { [a.address]: real }, 'only an address where posts were swapped is remembered')
 
@@ -338,7 +367,7 @@ test('someone in between who passes the handshake on and then nothing more does 
   found = [stalling]
   const network = await open(dht, false)
   t.after(() => network.close())
-  assert.deepEqual((await readPosts(channel({ ...b, network }, [a, b]), NOW)).peers, [{ auditor: a.address, error: null }])
+  assert.deepEqual((await readPosts(channel({ ...b, network }, [a, b]), NOW)).outOfReach, [])
 })
 
 /** What `hostOf` returns is the IP address each caller of `port` seems to have, in the order they connect. */
@@ -404,7 +433,7 @@ test('private addresses from the DHT are not called', async (t) => {
   const a = await auditor(t, dht)
   const b = await auditor(t, dht, false, { dht: { ...LOCAL_DHT, allowPrivateIPs: false, bootstrapNodes: [{ host: LOCALHOST, port: dht.getPort() }] } })
   await postState(channel(a, [a, b]), state(), NOW)
-  assert.deepEqual((await readPosts(channel(b, [a, b]), NOW)).peers, [{ auditor: a.address, error: 'not found in the DHT' }])
+  assert.deepEqual((await readPosts(channel(b, [a, b]), NOW)).outOfReach, [{ auditor: a.address, reason: 'not found' }])
 })
 
 test('without a port and a DHT everything ends quickly and empty', async (t) => {
@@ -420,10 +449,10 @@ test('without a port and a DHT everything ends quickly and empty', async (t) => 
   assert.equal(a.network.port, null)
   assert.match(a.network.warnings.join(), /cannot call this one: .*EADDRINUSE/)
   const posted = await postState(channel(a, [a, b]), state(), NOW)
-  assert.deepEqual(posted.peers, [{ auditor: b.address, error: 'not found in the DHT' }])
+  assert.deepEqual(posted.outOfReach, [{ auditor: b.address, reason: 'not found' }])
   const { store } = await readPosts(channel(a, [a, b]), NOW)
   assert.deepEqual(store.posts, {})
-  assert.deepEqual((await readPosts(channel(a, [a]), NOW)).peers, [])
+  assert.deepEqual((await readPosts(channel(a, [a]), NOW)).outOfReach, [])
   assert.ok(Date.now() - started < 15_000)
 
   // Once the port is free, the next meeting listens on it.
@@ -524,7 +553,7 @@ test('closing ends every connection and socket', async (t) => {
   await swap
   for (let waited = 0; open().length > 0 && waited < 2_000; waited += 20) await delay(20)
   assert.deepEqual(open(), [])
-  assert.deepEqual((await readPosts(channel(all[0]!, all), NOW)).peers.map(({ error }) => error), ['the channel is closed', 'the channel is closed'])
+  assert.equal((await readPosts(channel(all[0]!, all), NOW)).outOfReach.length, 2)
 })
 
 test('only this user can read the stored posts', { skip: process.platform === 'win32' }, async (t) => {
