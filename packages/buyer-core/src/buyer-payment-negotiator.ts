@@ -1305,8 +1305,9 @@ export class BuyerPaymentNegotiator {
     }
     const reportedUsage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
+    const maxOutputTokens = requestBody ? requestedMaxOutputTokens(requestBody) : 0;
     const usage = requestBody
-      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, requestedMaxOutputTokens(requestBody))
+      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, maxOutputTokens)
       : reportedUsage;
     if (usage !== reportedUsage) {
       debugWarn(
@@ -1338,7 +1339,7 @@ export class BuyerPaymentNegotiator {
         usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage,
         requestBody.length,
         elapsedMs,
-        requestedMaxOutputTokens(requestBody),
+        maxOutputTokens,
       );
       const olderCost = computeCostUsdc(olderUsage.freshInputTokens, olderUsage.outputTokens, pricing, olderUsage.cachedInputTokens);
       if (olderCost > costUsdc) olderSellerCostUsdc = olderCost;

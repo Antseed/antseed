@@ -491,6 +491,120 @@ describe('review probes: buyer NeedAuth accounting', () => {
     expect(signed()).toBe(spent);
   });
 
+  it('an older seller is paid for an all-cached answer that costs nothing at a zero cached price under the current reading', async () => {
+    // At a zero cached-input price, 600,000 input tokens all cached and no output cost 0 as this buyer reads them;
+    // the older seller reads the cache hits on top (600,000 fresh) and bills 600,000. Its claims, more than the
+    // 500,000 window, must still be signed.
+    shutdown();
+    await boot(1_000_000_000n);
+    const pricing = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+    const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
+    const usage = { input_tokens: 600_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 600_000 } };
+    const body = new TextEncoder().encode(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: '' } }], usage }));
+    const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] }));
+    const priced = (read: typeof extractUsage): bigint => {
+      const counts = read({ usage });
+      return computeCostUsdc(counts.freshInputTokens, counts.outputTokens, pricing, counts.cachedInputTokens);
+    };
+    expect(priced(extractUsage)).toBe(0n);
+    const olderSellerCharge = priced(extractUsageBeforeDetailsSubset);
+    expect(olderSellerCharge).toBe(600_000n);
+
+    let spent = 0n;
+    for (let index = 1; index <= 4; index += 1) {
+      expect(signed(), `request ${index} answered 402: spent ${spent}, signed ${signed()}`).toBeGreaterThanOrEqual(spent);
+      const requestId = `zero-${index}`;
+      send(requestId);
+      negotiator.estimateCostFromResponse(
+        { peerId: sellerPeerId } as never,
+        { requestId, statusCode: 200, headers: {}, body },
+        undefined, requestId, requestBody, 60_000, pricing,
+      );
+      manager.endPaidRequest(sellerPeerId, requestId);
+      spent += olderSellerCharge;
+      await sellerSends({
+        requestId,
+        lastRequestCost: olderSellerCharge.toString(),
+        inputTokens: '1200000',
+        freshInputTokens: '600000',
+        cachedInputTokens: '600000',
+        outputTokens: '0',
+        requiredCumulativeAmount: spent.toString(),
+      });
+    }
+    expect(signed()).toBe(spent);
+  });
+
+  it('a current seller that bills such an answer nothing settles it at no cost', async () => {
+    const pricing = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+    const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
+    const usage = { input_tokens: 600_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 600_000 } };
+    const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] }));
+    send('zero-current');
+    negotiator.estimateCostFromResponse(
+      { peerId: sellerPeerId } as never,
+      { requestId: 'zero-current', statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ usage })) },
+      undefined, 'zero-current', requestBody, 60_000, pricing,
+    );
+    manager.endPaidRequest(sellerPeerId, 'zero-current');
+    await sellerSends({ requestId: 'zero-current', lastRequestCost: '0', inputTokens: '600000', cachedInputTokens: '600000', outputTokens: '0', requiredCumulativeAmount: '0' });
+    expect(signed()).toBe(0n);
+    expect(verified()).toBe(0n);
+    // Nothing stays owed for it: the buyer's own signing pays nothing.
+    await buyerSigns('zero-current', 0n);
+    expect(signed()).toBe(0n);
+  });
+
+  it('an older colony-pool seller is paid by the worker\'s authenticated usage read its way, never past it', async () => {
+    // The worker authenticated 1,000,000 input tokens (800,000 cached) and 50 output under prompt_tokens_details:
+    // the buyer reads that 1,000,050 at $1 per million; an older pool seller bills 1,800,050 for it.
+    shutdown();
+    await boot(1_000_000_000n);
+    const worker = '0x1000000000000000000000000000000000000001';
+    const authenticated = {
+      inputTokens: 1_000_000n, cachedInputTokens: 800_000n, outputTokens: 50n,
+      beforeDetailsSubset: { inputTokens: 1_800_000n, cachedInputTokens: 800_000n, outputTokens: 50n },
+    };
+    const olderCharge = 1_800_050n;
+    const olderClaim = (requestId: string, cost: bigint, required: bigint): Partial<NeedAuthPayload> => ({
+      requestId, lastRequestCost: cost.toString(), inputTokens: '1800000', freshInputTokens: '1000000',
+      cachedInputTokens: '800000', outputTokens: '50', requiredCumulativeAmount: required.toString(),
+    });
+    let spent = 0n;
+    for (let index = 1; index <= 4; index += 1) {
+      expect(signed(), `request ${index} answered 402: spent ${spent}, signed ${signed()}`).toBeGreaterThanOrEqual(spent);
+      const requestId = `pool-${index}`;
+      manager.recordWorkerAttribution(sellerPeerId, requestId, worker);
+      send(requestId);
+      // The buyer's own price of the answer it parsed, then the worker's authenticated usage.
+      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 1_000_050n, olderSellerCostUsdc: olderCharge });
+      manager.recordWorkerDelivery(sellerPeerId, requestId, authenticated, worker);
+      manager.endPaidRequest(sellerPeerId, requestId);
+      spent += olderCharge;
+      await sellerSends(olderClaim(requestId, olderCharge, spent));
+    }
+    expect(signed()).toBe(spent);
+
+    // A claim one unit past the older authenticated reading is refused.
+    manager.recordWorkerAttribution(sellerPeerId, 'pool-over', worker);
+    send('pool-over');
+    manager.recordDeliveredResponse(sellerPeerId, 'pool-over', { costUsdc: 1_000_050n, olderSellerCostUsdc: olderCharge });
+    manager.recordWorkerDelivery(sellerPeerId, 'pool-over', authenticated, worker);
+    manager.endPaidRequest(sellerPeerId, 'pool-over');
+    await sellerSends(olderClaim('pool-over', olderCharge + 1n, spent + olderCharge + 1n));
+    expect(signed()).toBe(spent);
+
+    // So is the older reading of an answer whose authenticated usage reads the same both ways, whatever the
+    // buyer's parsed copy says: the pool's clear usage is never the authority.
+    manager.recordWorkerAttribution(sellerPeerId, 'pool-plain', worker);
+    send('pool-plain');
+    manager.recordDeliveredResponse(sellerPeerId, 'pool-plain', { costUsdc: 1_000_050n, olderSellerCostUsdc: olderCharge });
+    manager.recordWorkerDelivery(sellerPeerId, 'pool-plain', { inputTokens: 1_000_000n, cachedInputTokens: 800_000n, outputTokens: 50n }, worker);
+    manager.endPaidRequest(sellerPeerId, 'pool-plain');
+    await sellerSends(olderClaim('pool-plain', olderCharge, spent + olderCharge));
+    expect(signed()).toBe(spent);
+  });
+
   it('the older reading only raises the cap for that one answer, at the usual tolerance', async () => {
     const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
     const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] }));
