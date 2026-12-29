@@ -8,13 +8,15 @@ import type { TgReplyMarkup } from './bot-api.js';
 
 type ToolApprovalButton = 'a1' | 'ap' | 'd';
 
-const CALLBACK_PATTERN = /^apr:(a1|ap|d):(.+)$/;
-
-const BUTTON_DECISIONS = new Map<string, ToolApprovalDecision>([
+// The button codes and the decision each makes; the only codes accepted back.
+const BUTTON_DECISIONS: ReadonlyMap<string, ToolApprovalDecision> = new Map<ToolApprovalButton, ToolApprovalDecision>([
   ['a1', 'allow_once'],
   ['ap', 'always_allow'],
   ['d', 'deny'],
-] satisfies [ToolApprovalButton, ToolApprovalDecision][]);
+]);
+
+// `apr:<code>:<approval id>`; the code is checked against the table above.
+const CALLBACK_PATTERN = /^apr:([^:]+):(.+)$/;
 
 function callbackData(button: ToolApprovalButton, approvalId: string): string {
   return `apr:${button}:${approvalId}`;

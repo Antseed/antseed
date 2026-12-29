@@ -20,6 +20,7 @@ test('each keyboard button decodes to its approval and decision', () => {
     { approvalId: 'x-1', decision: 'always_allow' },
   ]);
   assert.equal(parseToolApprovalCallback('mdl:1:2', () => true), null);
+  assert.equal(parseToolApprovalCallback('apr:zz:x-1', () => true), null);
   assert.equal(parseToolApprovalCallback(undefined, () => true), null);
 });
 
