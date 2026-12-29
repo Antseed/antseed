@@ -37,7 +37,7 @@ import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage, type ResponseUsage } from './response-usage.js';
-import { boundedUsage, chatOutputLimit, estimateRequestPromptTokens, requestInputLimit, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, chatOutputLimit, estimateRequestPromptTokens, imageInputLimit, requestInputLimit, usageForBilling } from './estimated-usage.js';
 import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
@@ -1339,7 +1339,9 @@ export class BuyerPaymentNegotiator {
     const reportedUsage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response, pricing).usage : parseResponseUsage(response.body, pricing));
     const parsedRequest = requestBody ? tryParseJsonObject(requestBody) : null;
-    const inputLimit = requestBody && hasExtendedTokenPricing(pricing) ? requestInputLimit(requestBody, parsedRequest) : null;
+    // A chat request has image facts too: only one with a price per image is an image request.
+    const inputLimit = !requestBody || !hasExtendedTokenPricing(pricing) ? null
+      : unitBilling && requestFacts?.kind === 'image' ? imageInputLimit(requestFacts.image, parsedRequest) : requestInputLimit(requestBody, parsedRequest);
     const usage = requestBody
       ? boundedUsage(reportedUsage, inputLimit?.size ?? requestBody.length, elapsedMs, requestedMaxOutputTokens(parsedRequest), inputLimit?.counted)
       : reportedUsage;
