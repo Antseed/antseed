@@ -164,9 +164,10 @@ export class ExposedSseStream {
     const data = lines.filter((line) => line.text.startsWith('data:') && dataValue(line.text).trim() !== '[DONE]');
     const parsed = parseJson(data.map((line) => dataValue(line.text)).join('\n'));
     if (parsed === undefined || !this._rewrite(parsed)) return lines;
-    return lines.flatMap((line) => {
-      // The merged line ends the way the event's data did.
-      if (line === data[0]) return [dataLine(parsed, data[data.length - 1]!)];
+    const { eol } = data[data.length - 1]!;
+    return lines.flatMap((line, index) => {
+      // The merged line ends the way the event's data did. If that was the stream's end, a line that stays after it still needs its own.
+      if (line === data[0]) return [dataLine(parsed, { ...line, eol: eol || (lines.length - index > data.length ? line.eol : '') })];
       return data.includes(line) ? [] : [line];
     });
   }
