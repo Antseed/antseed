@@ -310,3 +310,25 @@ test('a reply without addresses is copied exactly as it was written', () => {
   copyResponse();
   assert.equal(clipboard, reply);
 });
+
+test('a Nano address is hidden on screen and in a copy, also in code, a quote and a link', () => {
+  const account = `3${'a1b4c5d6e7'.repeat(6).slice(1)}`;
+  for (const reply of [
+    `Pay nano_${account}`,
+    `Pay nano\\_${account}`,
+    `Pay \`xrb_${account}\``,
+    `\`\`\`\nsend nano_${account}\n\`\`\``,
+    `> Pay **nano_${account}**`,
+    `See https://x.example/nano_${account}`,
+    `Pay nano_${account} [here](https://x.example/nano_${account})`,
+  ]) {
+    created.length = 0;
+    show(reply);
+    assert.equal(created.filter(({ props }) => props.className === 'chat-wallet-redaction').length, 1, reply);
+    copyResponse();
+    assert.equal(clipboard, reply.replaceAll(account, HIDDEN));
+    reveal(0);
+    copyResponse();
+    assert.equal(clipboard, reply);
+  }
+});
