@@ -5,6 +5,7 @@ import {
   ANTSEED_SPENDING_AUTH_HEADER,
   VIDEO_DOWNLOAD_STREAM_HEADER,
   VIDEO_DOWNLOAD_STREAM_VERSION,
+  isChannelReserveInFlight,
   isPermanentVideoTooLargeResponse,
   type SerializedHttpRequest,
   type SerializedHttpResponse,
@@ -35,8 +36,7 @@ import {
   extractRequestBodyFields,
   selectTargetProtocolForRequest,
 } from '@antseed/api-adapter';
-import { CHANNEL_RESERVE_IN_FLIGHT_CODE, CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
-import { tryParseJsonObject } from '@antseed/protocol/json-codec';
+import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import { buyerFault, peerFault } from './errors.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 import {
@@ -1380,18 +1380,6 @@ type VideoDelivery = 'delivered' | 'unrecorded' | null;
 function withVideoDelivered(response: SerializedHttpResponse, delivery: VideoDelivery): SerializedHttpResponse {
   if (delivery === null) return response;
   return { ...response, headers: { ...response.headers, [VIDEO_DELIVERED_HEADER]: delivery === 'delivered' ? '1' : VIDEO_DELIVERY_UNRECORDED } };
-}
-
-/**
- * True for a seller's 429 that the unpaid requests in flight on the channel use its reserve
- * (CHANNEL_RESERVE_IN_FLIGHT_CODE). `sendRequest` returns one only after it has retried it on
- * that seller for as long as is worth it, so a caller does not retry it there again.
- */
-export function isChannelReserveInFlight(response: { statusCode: number; body: Uint8Array }): boolean {
-  if (response.statusCode !== 429) return false;
-  const error = tryParseJsonObject(response.body)?.error;
-  return typeof error === 'object' && error !== null
-    && (error as Record<string, unknown>).code === CHANNEL_RESERVE_IN_FLIGHT_CODE;
 }
 
 /** The pause a CHANNEL_RESERVE_IN_FLIGHT_CODE answer asks for, in whole seconds, capped. */

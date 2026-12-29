@@ -888,8 +888,10 @@ export class SellerRequestHandler {
           // 402 against a stale accepted cumulative.
           await spm.waitForPendingAuths(buyerPeerId);
           // A request the buyer cancelled during an admission wait gets no
-          // answer and closes nothing: each wait ends early on its signal, and
-          // this is checked after each, before any payment answer or close.
+          // answer and closes nothing: this is checked after each wait, before
+          // any payment answer or close. The room wait and the catch-up wait
+          // also end early on the cancel; the pending-auth, top-up and
+          // reserve-refresh waits run to their end first.
           const cancelSignal = mux.requestSignal(request.requestId);
           const cancelledDuring = (during: string): boolean => {
             if (!cancelSignal?.aborted) return false;

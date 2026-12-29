@@ -3247,6 +3247,23 @@ describe('speech seller payments', () => {
   });
 });
 
+/**
+ * The seller's side of a buyer's connection, open, emitting its state changes: what the seller
+ * sends is kept in `frames` and, decoded, handed to `onMessage` (a buyer's mux, when there is one).
+ */
+function sellerConnection(frames: Uint8Array[], onMessage?: (message: NonNullable<ReturnType<typeof decodeFrame>['message']>) => void) {
+  return Object.assign(new EventEmitter(), {
+    state: ConnectionState.Open as ConnectionState,
+    send: (frame: Uint8Array) => {
+      frames.push(frame);
+      const message = decodeFrame(frame).message;
+      if (message) onMessage?.(message);
+    },
+    hasRemoteCapability: () => false,
+    remoteAddress: '203.0.113.7',
+  });
+}
+
 describe('unpaid requests in flight on a session channel', () => {
   // $10 per million tokens each way: a request that asks for at most 40k
   // output tokens is estimated at a little over 400_000 (0.40 USDC).
@@ -3304,16 +3321,7 @@ describe('unpaid requests in flight on a session channel', () => {
     const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false, sellerBuyerLimiter: sellerBuyerLimiter as any });
     // The seller's side of the buyer's connection: what it sends is kept, and handed to the buyer's mux once there is one.
     let buyerMux: ProxyMux | null = null;
-    const conn = Object.assign(new EventEmitter(), {
-      state: ConnectionState.Open as ConnectionState,
-      send: (frame: Uint8Array) => {
-        frames.push(frame);
-        const message = decodeFrame(frame).message;
-        if (buyerMux && message) void buyerMux.handleFrame(message);
-      },
-      hasRemoteCapability: () => false,
-      remoteAddress: '203.0.113.7',
-    });
+    const conn = sellerConnection(frames, (message) => { if (buyerMux) void buyerMux.handleFrame(message); });
     const { mux } = handler.handleConnection(conn as any, 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
     /** Per request id, how many times the buyer sent it. */
     const attempts = new Map<string, number>();
@@ -3734,7 +3742,7 @@ describe('a paid request the buyer cancels during the admission waits', () => {
     provider.handleRequest = handleRequest;
     const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
     const frames: Uint8Array[] = [];
-    const conn = Object.assign(new EventEmitter(), { state: ConnectionState.Open, send: (frame: Uint8Array) => { frames.push(frame); }, hasRemoteCapability: () => false, remoteAddress: '203.0.113.7' });
+    const conn = sellerConnection(frames);
     const { mux } = handler.handleConnection(conn as any, 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
     const handled = mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
       requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },

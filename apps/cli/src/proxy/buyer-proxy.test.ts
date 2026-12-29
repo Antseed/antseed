@@ -23,6 +23,7 @@ import {
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
   adaptPeerFaultErrorResponse,
+  CHANNEL_RESERVE_IN_FLIGHT_CODE,
   buyerFault,
   computeTrustScore,
   requestBodyService,
@@ -3611,7 +3612,7 @@ const reserveInFlight = (requestId: string): SerializedHttpResponse => ({
   requestId,
   statusCode: 429,
   headers: { 'content-type': 'application/json', 'retry-after': '1' },
-  body: Buffer.from(JSON.stringify({ error: { code: 'channel_reserve_in_flight', message: 'retry shortly' } })),
+  body: Buffer.from(JSON.stringify({ error: { code: CHANNEL_RESERVE_IN_FLIGHT_CODE, message: 'retry shortly' } })),
 })
 
 test('a reserve 429 the buyer already retried on a seller goes to the next seller at once, not to the same one again', async () => {
@@ -3628,6 +3629,35 @@ test('a reserve 429 the buyer already retried on the only seller is returned, no
   const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] } }))
   assert.equal(res.statusCode, 429)
   assert.deepEqual(attempts, ['first'])
+})
+
+test('a reserve 429 from a Chat Completions seller to a Messages client goes to the next seller, though the translation drops its code', async () => {
+  const chatAnswer = (requestId: string, peerId: string): SerializedHttpResponse => ({
+    requestId,
+    statusCode: 200,
+    headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({
+      id: 'chatcmpl-1', object: 'chat.completion', model: 'gpt-5',
+      choices: [{ index: 0, message: { role: 'assistant', content: `from ${peerId.slice(0, 4)}` }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    })),
+  })
+  const { proxy, first, attempts } = reserveInFlightSellers((peer, request) => peer.peerId === first.peerId
+    ? reserveInFlight(request.requestId)
+    : chatAnswer(request.requestId, peer.peerId))
+  // Whichever way the request goes out, each seller answers the same.
+  const node = (proxy as any)._node
+  node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    const response: SerializedHttpResponse = await node.sendRequest(peer, request)
+    callbacks.onResponseStart?.(response, { streaming: false })
+    return response
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    body: { model: 'gpt-5', max_tokens: 128, messages: [{ role: 'user', content: 'hello' }] },
+  }))
+  assert.equal(res.statusCode, 200, res.body)
+  assert.deepEqual(attempts, ['first', 'second'])
 })
 
 test('model-only routing skips a cooling-down peer when another offer is ready', async () => {

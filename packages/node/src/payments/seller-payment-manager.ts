@@ -899,7 +899,8 @@ export class SellerPaymentManager {
   private _notifyAcceptedUpdate(channelId: string, newAccepted: bigint): void {
     const waiters = this._acceptedWaiters.get(channelId);
     if (!waiters) return;
-    for (const waiter of [...waiters]) {
+    // A finished waiter removes itself; deleting from a Set while iterating it is safe.
+    for (const waiter of waiters) {
       if (newAccepted >= waiter.target) waiter.finish(true);
     }
   }
@@ -913,7 +914,7 @@ export class SellerPaymentManager {
   private _releaseAcceptedWaiters(channelId: string): void {
     const waiters = this._acceptedWaiters.get(channelId);
     if (!waiters) return;
-    for (const waiter of [...waiters]) waiter.finish(false);
+    for (const waiter of waiters) waiter.finish(false);
   }
 
   get channelsClient(): ChannelsClient {

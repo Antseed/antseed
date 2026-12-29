@@ -10,7 +10,7 @@ import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BoundedChunkBuffer } from './stream-buffer.js';
 import { faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
-import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
+import { CHANNEL_RESERVE_IN_FLIGHT_CODE, CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/protocol/http';
 
 const VIDEO_MODEL = {
@@ -114,7 +114,7 @@ describe('BuyerRequestHandler reserve retries after a slow channel open', () => 
       requestId: 'chat-request',
       statusCode: 429,
       headers: { 'content-type': 'application/json', 'retry-after': '1' },
-      body: Buffer.from(JSON.stringify({ error: { code: 'channel_reserve_in_flight', message: 'retry shortly' } })),
+      body: Buffer.from(JSON.stringify({ error: { code: CHANNEL_RESERVE_IN_FLIGHT_CODE, message: 'retry shortly' } })),
     };
     const answered = response(200, { choices: [] });
     const { handler, handle402, sendProxyRequest } = makeHandler(
