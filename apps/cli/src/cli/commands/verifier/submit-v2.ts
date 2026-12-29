@@ -27,7 +27,7 @@ import { projectModel } from '../../../verifier/publish/projection.js'
 import type { DroppedRow, ModuleGuards } from '../../../verifier/publish/v2-common.js'
 import { v2ReportSource, type V2ReportSource } from '../../../verifier/run-chain.js'
 import { isLocalUrl } from '../../../verifier/test-publication.js'
-import { needsChannel } from '../../../verifier/channel/bundle.js'
+import { needsChannel, type settledByOthers } from '../../../verifier/channel/bundle.js'
 import type { HeldAudit } from '../../../verifier/channel/own-state.js'
 import { overdueAt, withChannelReports } from '../../../verifier/channel/reports.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
@@ -66,6 +66,8 @@ export interface SubmitV2Input {
   prefetched?: { window: EpochWindow; submission: V2SubmissionSource }
   /** What the auditor channel says (`loadChannelView`); absent or null, everything goes out as if there were none. */
   channel?: ChannelView | null
+  /** Sellers that two other auditors have settled in the auditor channel, to be left out. */
+  settled?: ReturnType<typeof settledByOthers>
   /** Asked once with the number of transactions, right after they are listed and before any is sent; it throws to cancel. */
   confirm?: (count: number) => Promise<void>
   /** Delay between the two pending-nonce reads (`pendingTransactionCount`); tests override to 0. */
@@ -281,12 +283,20 @@ export async function prepareV2Audits(
   let firstReports: ModuleReports | null = null
   const reportsOnce = async (): Promise<ModuleReports> => { firstReports ??= await readReports(); return firstReports }
   const fetchText = (cidPath: string) => fetchIpfsText(cidPath, input.testGatewayUrl ? { ipfsGateway: input.testGatewayUrl } : {})
-  const guardsOver = (reports: ModuleReports, queryModelAudits = source.queryModelAudits): Promise<ModuleGuards> => moduleGuards({
-    source, reports, auditor: address, epoch, evidenceDir,
-    reader: createPublishedFlagReader({ provider: source.provider, reportRound: source.reportRound, queryModelAudits }, fetchText),
-    diffHoldEpochs: input.config.verifier?.diffHoldEpochs ?? DIFF_HOLD_EPOCHS,
-    timing: input.testTiming,
-  })
+  const guardsOver = async (reports: ModuleReports, queryModelAudits = source.queryModelAudits): Promise<ModuleGuards> => {
+    const guards = await moduleGuards({
+      source, reports, auditor: address, epoch, evidenceDir,
+      reader: createPublishedFlagReader({ provider: source.provider, reportRound: source.reportRound, queryModelAudits }, fetchText),
+      diffHoldEpochs: input.config.verifier?.diffHoldEpochs ?? DIFF_HOLD_EPOCHS,
+      timing: input.testTiming,
+    })
+    const { settled } = input
+    return !settled ? guards : { ...guards, thirdOpinion: async (modelHash, candidates) => (
+      (await guards.thirdOpinion(modelHash, candidates)).map((reason, index) => (
+        reason ?? (settled(modelHash, candidates[index]!) ? 'two other auditors have already settled it; never a third opinion' : null)
+      ))
+    ) }
+  }
 
   const epochState = await loadEpochState(evidenceDir, manifest.epoch, input.testTiming)
   // Close audit windows whose sellers are all finished (or that the end of the epoch closes).
@@ -513,14 +523,21 @@ export function heldModels(channel: ChannelView | null | undefined, now: number,
   return new Set(channel?.own.audits.filter((held) => held.audit.kind === 'kbf' && waits(held)).map(({ model }) => model.toLowerCase()))
 }
 
-/** `items` without the models that go through the auditor channel (`needsChannel`), and those; a model is never split. */
+/**
+ * `items` without the models that go through the auditor channel, and those: a model that needs it (`needsChannel`), or
+ * with signed audits that wait there. A model is never split.
+ */
 export async function splitForChannel<T extends Pick<PreparedItem, 'audit'>>(
   items: readonly T[], channel: ChannelView | null | undefined, epochEndsAt: number, suite: Pick<VerificationV2Suite, 'provider'>,
 ): Promise<{ items: T[]; shared: T[] }> {
   if (!channel?.usable) return { items: [...items], shared: [] }
   const now = await chainNow(suite.provider)
-  const models = new Set(items.filter(({ audit }) => needsChannel(audit.evidence.results, now, epochEndsAt)).map(({ audit }) => audit.model))
-  return { items: items.filter(({ audit }) => !models.has(audit.model)), shared: items.filter(({ audit }) => models.has(audit.model)) }
+  const models = new Set([
+    ...items.filter(({ audit }) => needsChannel(audit.evidence.results, now, epochEndsAt)).map(({ audit }) => normalized(audit.modelHash)),
+    ...channel.own.audits.flatMap(({ audit }) => (audit.kind === 'kbf' ? [audit.modelHash] : [])),
+  ])
+  const isShared = ({ audit }: T) => models.has(normalized(audit.modelHash))
+  return { items: items.filter((item) => !isShared(item)), shared: items.filter(isShared) }
 }
 
 export async function pendingTransactionReason(suite: VerificationV2Suite, sender: string, settleMs?: number): Promise<string | null> {

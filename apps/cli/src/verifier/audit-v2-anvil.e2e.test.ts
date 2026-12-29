@@ -158,6 +158,9 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await localScenario('evidence out of reach holds the other audits up until the first one is overdue', evidenceGoneScenario)
     await localScenario('a second auditor answers one DIFF after the other, and all its audits go out with the first', oneByOneScenario)
     await localScenario('evidence out of reach neither silences the auditor nor holds up other models', starvedScenario)
+    await localScenario('evidence that could not be fetched once is sent before a stand-in is asked', fetchedAgainScenario)
+    await localScenario('all parts of a model with more than 40 sellers are shared', partsScenario)
+    await localScenario('a SAME does not clear the DIFF of two lapsed audits that are sent after all', lapsedPairScenario)
     await localScenario('a turn that is over passes on to the next auditor', turnOverScenario)
     await localScenario('what is not to be shared or sent stays here', refusedScenario)
     await localScenario('an audit with a wrong signature is not shared', wrongSignatureScenario)
@@ -756,9 +759,16 @@ async function standInBackScenario(world: World): Promise<void> {
   } finally {
     await lock.release()
   }
-  const { output } = runCli(world, second, ['run', '--skip-version-check'])
-  assert.match(output, new RegExp(`Leaving ${MODEL} out`))
-  assert.doesNotMatch(output, standsIn)
+  const leaves = () => {
+    const { output } = runCli(world, second, ['run', '--skip-version-check'])
+    assert.match(output, new RegExp(`Leaving ${MODEL} out`))
+    assert.doesNotMatch(output, standsIn)
+  }
+  leaves()
+  // The third one's computer sleeps, not for 12 hours.
+  await warpBy(world, 61 * 60)
+  await exchange(world, second)
+  leaves()
   // Had it begun the model itself, it would go on.
   await openAuditWindow({ evidenceDir: second.evidenceDir, epoch: String(EPOCH), model: MODEL, runId: 'begun', sellers: ['1'.repeat(40)] })
   assert.match(runCli(world, second, ['run', '--skip-version-check']).output, standsIn)
@@ -859,8 +869,77 @@ async function starvedScenario({ world, step, own }: LocalChannel): Promise<void
   await assertSentTogether(world, [first, second])
   assert.ok(longestSilence < 20 * 60, `no post for ${longestSilence} s`)
   assert.equal(hung, 5 * 3)
-  await assert.rejects(send(), /tried again after 3 hours/)
+  await assert.rejects(send(), /tried again 30 minutes after the last failed download/)
   assert.equal(hung, 5 * 3, 'the next exchange does not wait for them again')
+}
+
+async function fetchedAgainScenario({ world, step }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const send = () => step(second, 'send', { offline: [first] })
+  const sharedAt = await writeRun(world, first, 'first', { DIFF: [world.sellers[1]!] })
+  await step(first, 'hold')
+  await warpTo(world.provider, sharedAt + 24 * 3_600 + 60)
+  const restore = await hideEvidence(world)
+  await assert.rejects(send(), /not sent: /)
+  await restore()
+  await warpBy(world, 20 * 60)
+  await assert.rejects(send(), /tried again 30 minutes after/)
+  await warpBy(world, 10 * 60)
+  await send()
+  await assertSentTogether(world, [first])
+}
+
+async function partsScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first] = rotationOf(world)
+  const sellers = [...world.sellers]
+  for (let agentId = 4n; agentId <= 41n; agentId += 1n) {
+    const wallet = testWallet()
+    await owned(world, 'identity', 'register()')
+    await owned(world, 'identity', 'setOwner', agentId, wallet.address)
+    await owned(world, 'pools', 'setSeller', wallet.address, agentId)
+    sellers.push({ wallet, agentId })
+  }
+  const [swapped] = sellers.splice(1, 1)
+  await writeRun(world, first, 'first', { SAME: sellers, DIFF: [swapped!] })
+  await step(first, 'hold')
+  const keys = () => own(first).audits.map(({ key }) => key)
+  assert.deepEqual(keys(), [`${MODEL}#1`, `${MODEL}#2`])
+  // Had the second part failed, the next exchange would share it.
+  own(first).audits.pop()
+  await step(first, 'hold')
+  assert.deepEqual(keys(), [`${MODEL}#1`, `${MODEL}#2`])
+}
+
+async function lapsedPairScenario({ world }: LocalChannel): Promise<void> {
+  const wallet = testWallet().connect(world.provider)
+  await fund(world.provider, wallet.address)
+  await owned(world, 'auditorRegistry', 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF)
+  world.auditors.push(await makeAuditor(world, 'auditor-4', wallet))
+  const { step, own } = localChannel(world)
+  const [first, second, third, fourth] = rotationOf(world) as Auditor[] as [Auditor, Auditor, Auditor, Auditor]
+  const [, swapped, other] = world.sellers as [Seller, Seller, Seller]
+  const sharedAt = await writeRun(world, first, 'first', { DIFF: [swapped] })
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeRun(world, second, 'second', { DIFF: [swapped] })
+  await step(second, 'hold')
+  const restore = await hideEvidence(world)
+  const offline = [first, second]
+
+  await warpTo(world.provider, sharedAt + 28 * 3_600)
+  await writeRun(world, third, 'third', { SAME: [swapped], DIFF: [other] })
+  await step(third, 'hold', { offline })
+  const [held] = own(third).audits
+  assert.deepEqual(held!.audit.kind === 'kbf' && held!.audit.serviceResults.map((row) => row.agentId), [String(other.agentId)])
+  await assert.rejects(step(third, 'send', { offline }), /not sent: /)
+  await warpBy(world, 2 * 3_600)
+  await step(fourth, 'hold', { offline })
+  await writeRun(world, fourth, 'fourth', { DIFF: [other] })
+  await step(fourth, 'hold', { offline })
+  await restore()
+  await step(fourth, 'send', { offline })
+  await assertSentTogether(world, [first, second, third, fourth])
+  assert.deepEqual([await verdictOf(world, swapped), await verdictOf(world, other)], [VERIFIER_VERDICT.DIFF, VERIFIER_VERDICT.DIFF])
 }
 
 async function turnOverScenario({ world, step, own }: LocalChannel): Promise<void> {
@@ -1299,6 +1378,14 @@ async function assertSentTogether(world: World, auditors: readonly Auditor[]) {
   assert.deepEqual(audits.map((event) => event.auditor), auditors.map((auditor) => auditor.wallet.address))
   assert.equal(new Set(audits.map((event) => event.transactionHash)).size, 1)
   return audits
+}
+
+/** Takes this scenario's encrypted evidence off the gateway; the function returned puts it back. */
+async function hideEvidence(world: World): Promise<() => Promise<void>> {
+  const paths = (await uploadsOf(world)).filter(({ files }) => files.includes('evidence.bin')).map(({ cid }) => join(world.directory, 'ipfs-store', cid, 'evidence.bin'))
+  const contents = await Promise.all(paths.map((path) => readFile(path)))
+  await Promise.all(paths.map((path) => rm(path)))
+  return async () => { await Promise.all(paths.map((path, index) => writeFile(path, contents[index]!))) }
 }
 
 /** What a published audit says about the DIFF it answers. */

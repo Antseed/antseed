@@ -34,7 +34,10 @@ export function overdueAt(audit: Pick<SignedAudit, 'finishedAt'>, epochEndsAt: n
   return Math.min(audit.finishedAt + ANSWER_SECONDS, epochEndsAt - ANSWER_SECONDS)
 }
 
-/** How long an overdue audit still counts as a report. By then two auditors have had their hour to send it. */
+/**
+ * How long an overdue audit still counts when it is decided who is asked next. By then two auditors have had their hour
+ * to send it.
+ */
 export const LAPSE_SECONDS = 2 * 60 * 60
 
 export type SignedKbfAudit = Extract<SignedAudit, { kind: 'kbf' }>
@@ -60,10 +63,11 @@ export interface ChannelReports {
 /**
  * `source` with the channel's reports after the contract's. An audit that is on-chain counts once, from when it was
  * shared; one whose auditor has a newer report of the same seller on-chain no longer counts. Nor does one that is overdue
- * and that nobody could send (`LAPSE_SECONDS`): what waits for a confirmation is then what the chain says.
+ * and that nobody could send (`LAPSE_SECONDS`): who is asked then follows from what the chain says. With `lapsed` it
+ * counts, since it may still be sent: so it does for what goes out through the channel.
  */
 export function withChannelReports(
-  source: V2ReportSource, channel: ChannelReports, epoch: { epoch: bigint; startedAt: number; endsAt: number },
+  source: V2ReportSource, channel: ChannelReports, epoch: { epoch: bigint; startedAt: number; endsAt: number }, { lapsed = false } = {},
 ): V2ReportSource {
   const payouts = new Map<string, Promise<string>>()
   const payoutOf = (auditor: string): Promise<string> => {
@@ -73,7 +77,7 @@ export function withChannelReports(
   }
   const epochStart = () => source.firstBlockAtOrAfter(epoch.startedAt, source.deploymentBlock ?? 0)
 
-  const counted = channel.audits.filter((audit) => channel.now < overdueAt(audit, epoch.endsAt) + LAPSE_SECONDS)
+  const counted = channel.audits.filter((audit) => lapsed || channel.now < overdueAt(audit, epoch.endsAt) + LAPSE_SECONDS)
   const openAudits = async () => openKbfAudits(source, counted, await epochStart())
 
   const reportsOf = async (audit: SignedKbfAudit, required: number): Promise<ReportEvent[]> => {
