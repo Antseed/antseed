@@ -498,6 +498,8 @@ export class BuyerRequestHandler {
       let startShown = false;
       // The whole answer in plaintext, once it arrived: a callback that is shown it can still end the request.
       let arrived: SerializedHttpResponse | null = null;
+      // Whether a frame was turned down unread, so what arrived is not all there.
+      let frameDropped = false;
       const releaseBuffers = (): void => {
         if (stream?.kind === 'buffered') {
           stream.buffer.clear();
@@ -548,7 +550,7 @@ export class BuyerRequestHandler {
         if (settled) return;
         debugWarn(`[BuyerRequest] Request ${req.requestId.slice(0, 8)} aborted by caller`);
         const callerGaveUp = (abortSignal?.reason as { name?: unknown } | undefined)?.name === 'AbortError';
-        abandon(new Error(`Request ${req.requestId} aborted`), { callerGaveUp });
+        abandon(new Error(`Request ${req.requestId} aborted`), callerGaveUp);
         mux.cancelProxyRequest(req.requestId);
       };
       /** What arrived of a stream, in plaintext, taken out of its buffer. */
@@ -558,16 +560,13 @@ export class BuyerRequestHandler {
           ? stream.buffer.takeUint8Array(stream.start.statusCode < 400 && !stream.sealed ? stream.start.body : undefined)
           : new Uint8Array(0),
       });
-      /**
-       * End the request without an answer. What arrived is judged first, as what the seller may bill for it.
-       * `frameDropped`: a frame was turned down unread, so what arrived is not all there.
-       */
-      const abandon = (error: Error, { callerGaveUp = false, frameDropped = false } = {}): void => {
+      /** End the request without an answer. What arrived is judged first, as what the seller may bill for it. */
+      const abandon = (error: Error, callerGaveUp = false): void => {
         if (!beginSettlement()) return;
         // That can store a refusal, which can fail: the request ends all the same, with that failure.
         let outcome: unknown = error;
         try {
-          recordAbandonedAnswer(callerGaveUp, frameDropped);
+          recordAbandonedAnswer(callerGaveUp);
         } catch (failure) {
           outcome = failure;
         } finally {
@@ -575,7 +574,7 @@ export class BuyerRequestHandler {
           reject(outcome);
         }
       };
-      const recordAbandonedAnswer = (callerGaveUp: boolean, frameDropped: boolean): void => {
+      const recordAbandonedAnswer = (callerGaveUp: boolean): void => {
         if (!requestSent || !negotiator || isFreeService) return;
         const sized = requestedImageSize(plainReq) !== undefined;
         if (!callerGaveUp && !sized) return;
@@ -639,7 +638,10 @@ export class BuyerRequestHandler {
         resolve(cleaned);
       };
 
-      const fail = (error: Error): void => abandon(error, { frameDropped: true });
+      const fail = (error: Error): void => {
+        frameDropped = true;
+        abandon(error);
+      };
       const failStreamBufferLimit = (): void => {
         mux.cancelProxyRequest(req.requestId);
         fail(buyerFault(
@@ -649,10 +651,15 @@ export class BuyerRequestHandler {
       };
       // A worker stream the buyer rejects ends for the client with an error event, after the deltas it already had.
       const failSealedStream = (message: string, before?: Uint8Array): void => {
-        if (stream?.kind === 'buffered' && stream.forward) {
-          callbacks?.onResponseChunk?.({ requestId: req.requestId, data: concatChunks([before ?? new Uint8Array(0), workerStreamFailedEvent(message)]), done: false });
+        // Known before the callback: it can end the request itself, or throw.
+        frameDropped = true;
+        try {
+          if (stream?.kind === 'buffered' && stream.forward) {
+            callbacks?.onResponseChunk?.({ requestId: req.requestId, data: concatChunks([before ?? new Uint8Array(0), workerStreamFailedEvent(message)]), done: false });
+          }
+        } finally {
+          fail(peerFault(message, 'peer-protocol-violation'));
         }
-        fail(peerFault(message, 'peer-protocol-violation'));
       };
 
       // A paid request can wait at the seller while an opening reserve lands on-chain. When it

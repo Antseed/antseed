@@ -1457,6 +1457,9 @@ export class BuyerPaymentNegotiator {
       );
     }
 
+    // Its hex digits can come in either case: one channel is stored, looked up and sent under one ID.
+    payload = { ...payload, channelId: this._bpm.storedChannelId(peer.peerId, payload.channelId) };
+
     debugLog(`[BuyerNegotiator] External SpendingAuth: channel=${payload.channelId.slice(0, 18)}... amount=${payload.cumulativeAmount}`);
 
     const sellerEvmAddrExternal = await this._resolveSellerAddr(peer);
@@ -1480,8 +1483,7 @@ export class BuyerPaymentNegotiator {
         ?? this._channelStore.getChannel(payload.channelId)?.deadline
         ?? payload.reserveDeadline
         ?? (Math.floor(Date.now() / 1000) + 3600);
-      const sameChannel = this._bpm.getActiveSession(peer.peerId)?.sessionId === payload.channelId;
-      const externalChannel = this._bpm.withKnownChannelState({
+      await this._bpm.commitExternalAuthorization({
         sessionId: payload.channelId,
         peerId: peer.peerId,
         role: CHANNEL_ROLE.BUYER,
@@ -1515,13 +1517,6 @@ export class BuyerPaymentNegotiator {
         createdAt: Date.now(),
         updatedAt: Date.now(),
       });
-      if (this._channelStore.commitAuthorization) {
-        await this._channelStore.commitAuthorization(externalChannel);
-      } else {
-        this._channelStore.upsertChannel(externalChannel);
-        await this._channelStore.flush?.();
-      }
-      this._bpm.adoptPersistedAuthorization(externalChannel, sameChannel);
     }
 
     pmux.sendSpendingAuth(payload);

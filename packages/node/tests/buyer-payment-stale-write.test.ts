@@ -755,6 +755,106 @@ describe('a payment write that awaited while the seller channel moved on', () =>
       expect(manager.getCumulativeAmount(SELLER)).toBe(2_000n);
     });
 
+    describe('an external authorization', () => {
+      const upper = (id: string) => `0x${id.slice(2).toUpperCase()}`;
+      const prompt = (channelId: string, required: string) => manager.handleNeedAuth(SELLER, {
+        channelId, requiredCumulativeAmount: required, currentAcceptedCumulative: '0', deposit: RESERVE.toString(),
+      }, pmux);
+      const refuse = () => manager.recordDeliveredResponse(SELLER, 'wrong', { costUsdc: 0n, refused: 'all' });
+
+      /** A channel with 1000 signed and nothing verified, and a way to send that authorization in from outside. */
+      async function withSigned1000() {
+        setupNegotiator();
+        const channelId = await openChannel(pmux);
+        await prompt(channelId, '1000');
+        const { metadataHash, metadata, spendingAuthSig } = manager.latestSpendingAuth(SELLER)!;
+        vi.spyOn(manager, 'isLockConfirmed').mockReturnValue(true);
+        const apply = (id: string) => negotiator.applyExternalSpendingAuth(PEER, conn, btoa(JSON.stringify({
+          channelId: id, cumulativeAmount: '1000', metadataHash, metadata, spendingAuthSig,
+        })));
+        return { channelId, apply };
+      }
+
+      it.each([
+        ['active', false],
+        ['adopted once more before', true],
+      ])('names the same channel in upper case hex: %s', async (_name, readopted) => {
+        const { channelId, apply } = await withSigned1000();
+        refuse();
+        if (readopted) manager.adoptPersistedAuthorization(store.getChannel(channelId)!);
+        const sent = vi.spyOn(pmux, 'sendSpendingAuth');
+        await apply(upper(channelId));
+        expect(sent.mock.calls.at(-1)![0].channelId).toBe(channelId);
+        expect(store.getChannel(upper(channelId))).toBeNull();
+        expect(manager.getActiveSession(SELLER)?.sessionId).toBe(channelId);
+        expect(manager.getVerifiedCost(SELLER)).toBe(0n);
+        await prompt(channelId, '41000');
+        expect(manager.getCumulativeAmount(SELLER)).toBe(1_000n);
+      });
+
+      it('keeps the refusal of a channel stored in upper case hex, named in lower case', async () => {
+        const { channelId, apply } = await withSigned1000();
+        const row = store.getChannel(channelId)!;
+        manager.retireSession(SELLER, CHANNEL_STATUS.GHOST);
+        const stored = upper(hexlify(randomBytes(32)));
+        const adopted = { ...row, sessionId: stored, status: CHANNEL_STATUS.ACTIVE, workerCreditDue: null };
+        store.upsertChannel(adopted);
+        manager.adoptPersistedAuthorization(adopted);
+        refuse();
+        await apply(stored.toLowerCase());
+        expect(manager.getActiveSession(SELLER)?.sessionId).toBe(stored);
+        await prompt(stored, '41000');
+        expect(manager.getCumulativeAmount(SELLER)).toBe(1_000n);
+      });
+
+      it.each([
+        ['before the store shows it, on the channel before', false],
+        ['once the store shows it, before its commit returns', true],
+      ])('for a new channel, with answers that arrive %s', async (_name, visible) => {
+        const { apply } = await withSigned1000();
+        const commit = store.commitAuthorization.bind(store);
+        const answers = () => {
+          manager.recordDeliveredResponse(SELLER, 'owed', { costUsdc: 1_500n });
+          refuse();
+        };
+        vi.spyOn(store, 'commitAuthorization').mockImplementationOnce((async (...args: Parameters<typeof commit>) => {
+          await Promise.resolve();
+          if (!visible) answers();
+          commit(...args);
+          if (visible) answers();
+          await Promise.resolve();
+        }) as never);
+        const next = hexlify(randomBytes(32));
+        await apply(next);
+
+        expect(manager.getVerifiedCost(SELLER)).toBe(1_000n);
+        await prompt(next, '41000');
+        expect(manager.getCumulativeAmount(SELLER)).toBe(visible ? 1_000n : 41_000n);
+        if (!visible) return;
+        expect(JSON.parse(store.getChannel(next)!.workerCreditDue!)).toMatchObject({ refused: true });
+        await manager.extendCurrentSpendingAuth(SELLER, 1n, pmux, 41_000n);
+        expect(manager.getCumulativeAmount(SELLER)).toBe(2_500n);
+      });
+
+      it.each([['the same channel', true], ['a new channel', false]])('for %s is dropped when another replaced it while it was stored', async (_name, same) => {
+        const { channelId, apply } = await withSigned1000();
+        const commit = store.commitAuthorization.bind(store);
+        let replacement = '';
+        vi.spyOn(store, 'commitAuthorization').mockImplementationOnce((async (...args: Parameters<typeof commit>) => {
+          commit(...args);
+          manager.retireSession(SELLER, CHANNEL_STATUS.SETTLED, 1_000n);
+          replacement = await openChannel(pmux);
+        }) as never);
+        const sent = vi.spyOn(pmux, 'sendSpendingAuth');
+
+        await expect(apply(same ? channelId : hexlify(randomBytes(32)))).rejects.toMatchObject({ code: 'buyer-session-state' });
+        expect(manager.getActiveSession(SELLER)?.sessionId).toBe(replacement);
+        expect(manager.getCumulativeAmount(SELLER)).toBe(0n);
+        expect(manager.getVerifiedCost(SELLER)).toBe(0n);
+        expect(sent.mock.calls.map(([payload]) => payload.channelId)).toEqual([replacement]);
+      });
+    });
+
     it('402 catch-up held at the on-chain read of the channel', async () => {
       setupNegotiator();
       const oldChannelId = await oldChannel(pmux);

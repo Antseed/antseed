@@ -2933,8 +2933,9 @@ describe('BuyerPaymentManager', () => {
       ['three of four images', { right: 3n, cost: 4n * IMAGE, paid: 3n * IMAGE }],
       ['one of two images, at more than its price', { right: 1n, cost: 55_000n, paid: IMAGE }],
       ['three of four images and tokens that would cover the fourth', { right: 3n, tokens: 8_000n, reported: 8_000n, cost: 4n * IMAGE + 120_000n, paid: 3n * IMAGE + 120_000n }],
-      ['one of two images and its tokens, at less than both cost', { right: 1n, tokens: 1_000n, cost: 45_000n, paid: 45_000n }],
-      ['one of two images and many tokens, at far less than both cost', { right: 1n, tokens: 8_000n, cost: 2n * IMAGE, paid: 2n * IMAGE }],
+      ['one of two images, at more than its price, with tokens it does not report', { right: 1n, tokens: 1_000n, cost: 45_000n, paid: IMAGE }],
+      ['one of two images, at the price of both, with many tokens it does not report', { right: 1n, tokens: 8_000n, cost: 2n * IMAGE, paid: IMAGE }],
+      ['one of two images, at the price of both, and some of its tokens', { right: 1n, tokens: 8_000n, reported: 300n, cost: 2n * IMAGE, paid: IMAGE + 4_500n }],
       ['three of four images, and the few more tokens it counted', { right: 3n, tokens: 1_000n, reported: 1_200n, cost: 3n * IMAGE + 18_000n, paid: 3n * IMAGE + 18_000n }],
       ['three of four images, and far more tokens than it used', { right: 3n, tokens: 1_000n, reported: 3_000n, cost: 3n * IMAGE + 45_000n, paid: 3n * IMAGE + 15_000n }],
     ])('pays the accepted images of a mixed answer at their exact price: %s', async (_name, { right, tokens = 0n, reported = 0n, cost, paid }) => {
@@ -3055,6 +3056,42 @@ describe('BuyerPaymentManager', () => {
       await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, IMAGE + 1_000n);
       expect(signed()).toBe(IMAGE + 1_000n);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE + 1_000n);
+    });
+
+    it.each([
+      ['covered by headroom', IMAGE],
+      ['past what is signed', 0n],
+    ])('counts nothing for a claim over its own total, %s, and still pays one that adds up', async (_name, headroom) => {
+      const channelId = await openChannel();
+      if (headroom > 0n) await prompt(channelId, headroom);
+      receiveImages('mixed', 1n, 'some');
+      await claim(channelId, 'mixed', 2n * IMAGE, IMAGE, 2n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      expect(signed()).toBe(headroom);
+      await claim(channelId, 'mixed', IMAGE / 2n, IMAGE, 1n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE / 2n);
+      receiveChat('chat', IMAGE / 2n);
+      await claim(channelId, 'chat', IMAGE / 2n, 2n * IMAGE);
+      expect(signed()).toBe(IMAGE);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE);
+    });
+
+    it('keeps the refusal and the open answers when its own channel is adopted again', async () => {
+      const channelId = await openChannel();
+      await prompt(channelId, 1_000n);
+      receiveChat('chat', 1_500n);
+      receiveImages('wrong', 0n, 'all');
+      const row = store.getChannel(channelId)!;
+      for (const sessionId of [channelId, `0x${channelId.slice(2).toUpperCase()}`]) {
+        manager.adoptPersistedAuthorization({ ...row, sessionId, workerCreditDue: null });
+        expect(signed()).toBe(1_000n);
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+      }
+      await prompt(channelId, IMAGE);
+      expect(signed()).toBe(1_000n);
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 1n, mux, IMAGE);
+      expect(signed()).toBe(1_500n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(1_500n);
     });
 
     it('counts nothing for a claim below the signed amount that the buyer cannot verify', async () => {

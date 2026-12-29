@@ -54,9 +54,7 @@ describe('BuyerPaymentNegotiator', () => {
     const bpm = Object.assign(Object.create(BuyerPaymentManager.prototype) as object, {
       _channelsDomain: domain,
       _identity: { wallet },
-      getActiveSession: () => null,
-      withKnownChannelState: <T>(channel: T): T => channel,
-      adoptPersistedAuthorization: vi.fn(),
+      storedChannelId: (_peerId: string, channelId: string) => channelId,
     });
     const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() } as unknown as BuyerConnection;
 
@@ -73,7 +71,9 @@ describe('BuyerPaymentNegotiator', () => {
         _resolveSellerAddr: async () => `0x${'3'.repeat(40)}`,
         _channelStore: channelStore,
         _identity: { wallet: { address: wallet.address } },
-        _bpm: bpm,
+        _bpm: Object.assign(Object.create(bpm) as object, {
+          commitExternalAuthorization: (row: unknown) => (channelStore as { commitAuthorization(row: unknown): Promise<void> }).commitAuthorization(row),
+        }),
         _waitForLockConfirmation: async () => {},
         _lockedPeers: new Set(),
         _paymentWork: new Map(),

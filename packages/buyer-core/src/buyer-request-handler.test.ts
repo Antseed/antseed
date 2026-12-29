@@ -1990,7 +1990,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     beforeEach(() => { vi.useFakeTimers(); });
     afterEach(() => { vi.useRealTimers(); });
 
-    function realPayments(config: ConstructorParameters<typeof BuyerRequestHandler>[0] = {}) {
+    function realPayments(config: ConstructorParameters<typeof BuyerRequestHandler>[0] = {}, workerE2E?: WorkerE2EClient) {
       const wallet = Wallet.createRandom();
       const identity = { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), wallet };
       const store = { getActiveChannelByPeerAndBuyer: (): unknown => null, getActiveChannelsByBuyer: () => [], getChannel: () => null, upsertChannel: vi.fn() };
@@ -2004,6 +2004,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       const sendProxyRequest = vi.fn<ProxyMux['sendProxyRequest']>();
       const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() };
       const handler = new BuyerRequestHandler(config, {
+        ...(workerE2E ? { workerE2E } : {}),
         localPeerId: identity.peerId, negotiator, verificationStorage: null, verificationSampler: null,
         getConnection: async () => connection as never,
         getMux: () => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never),
@@ -2090,16 +2091,19 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       /** Send the request on an open channel, then have the seller ask for 40000 without naming a request: what the buyer signs. */
       async function signedAfter(
         answer: (onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void) => void,
-        { callbacks, size = '1536x1024', config, signal }: { callbacks?: object; size?: string; config?: Parameters<typeof realPayments>[0]; signal?: AbortSignal } = {},
+        { callbacks, size = '1536x1024', config, signal, workerE2E }: {
+          callbacks?: object; size?: string; config?: Parameters<typeof realPayments>[0]; signal?: AbortSignal; workerE2E?: WorkerE2EClient;
+        } = {},
       ): Promise<bigint> {
-        const { handler, bpm, store, sendProxyRequest } = realPayments(config);
+        const { handler, bpm, store, sendProxyRequest } = realPayments(config, workerE2E);
+        const peer = workerE2E ? { ...pricedPeer, capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('openai')] } : pricedPeer;
         let row: unknown = null;
         Object.assign(store, { getActiveChannelByPeerAndBuyer: () => row, getChannel: () => row, upsertChannel: (next: unknown) => { row = next; }, replaceMetadataServiceTotals: vi.fn() });
         const mux = { sendSpendingAuth: vi.fn() } as never;
         const channelId = await bpm.authorizeSpending(pricedPeer.peerId, mux, 10_000n, tokenPrice);
         await bpm.handleAuthAck(pricedPeer.peerId, { channelId });
         sendProxyRequest.mockImplementation((_request, onResponse, onChunk) => answer(onResponse as never, onChunk as never));
-        await handler.sendRequest(pricedPeer, imageRequest(size), callbacks as never, signal ? { signal } : undefined).catch(() => {});
+        await handler.sendRequest(peer, imageRequest(size), callbacks as never, signal ? { signal } : undefined).catch(() => {});
         await bpm.handleNeedAuth(pricedPeer.peerId, { channelId, requiredCumulativeAmount: '40000', currentAcceptedCumulative: '0', deposit: '10000000' }, mux);
         return bpm.getCumulativeAmount(pricedPeer.peerId);
       }
@@ -2147,6 +2151,44 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         expect(await signedAfter(answer, { config })).toBe(0n);
         // With no size to miss, nothing can have been wrong.
         expect(await signedAfter(answer, { config, size: 'auto' })).toBe(40_000n);
+      });
+
+      describe.each<[string, (onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => unknown) => void]>([
+        ['ends without its end marker', (onResponse, onChunk) => {
+          start(onResponse);
+          void Promise.resolve(onChunk({ ...chunk(new Uint8Array(16)), done: true })).catch(() => {});
+        }],
+        ['starts twice', (onResponse) => {
+          start(onResponse);
+          try { start(onResponse); } catch { /* the caller's own error */ }
+        }],
+      ])('a worker stream that %s', (_name, answer) => {
+        it.each(['returns', 'aborts the request', 'throws'])('leaves its frame unread, and the channel signs nothing for it, when the callback told of it %s', async (reaction) => {
+          const run = async (size: string) => {
+            const worker = `0x${'9'.repeat(40)}`;
+            const abort = new AbortController();
+            const told = vi.fn(() => {
+              if (reaction === 'aborts the request') abort.abort();
+              if (reaction === 'throws') throw new Error('callback failed');
+            });
+            const signed = await signedAfter(answer as never, {
+              size, signal: abort.signal, callbacks: { onResponseStart: vi.fn(), onResponseChunk: told },
+              workerE2E: {
+                failover: false,
+                forget: vi.fn(),
+                seal: async (_peer, request, _service, _assign, _channelId, options) => ({
+                  recipients: options!.chooseRecipients!([worker], 1), recipientKeys: [{ worker, key: '0'.repeat(64) }], worker, request,
+                  openBody: (body) => body, pushStream: () => event, verified: false, usageConsistent: true,
+                  usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n },
+                }),
+              },
+            });
+            expect(told).toHaveBeenCalledOnce();
+            return signed;
+          };
+          expect(await run('1536x1024')).toBe(0n);
+          expect(await run('auto')).toBe(40_000n);
+        });
       });
 
       it('signs nothing for a wrong image the seller says its free allowance covered', async () => {
