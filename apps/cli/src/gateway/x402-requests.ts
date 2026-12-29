@@ -5,6 +5,7 @@ import { ANTSEED_FAULT_ATTRIBUTION_HEADER } from '@antseed/node'
 import { z } from 'zod'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
 import { errorMessage } from './errors.js'
+import { hasSpendLimits } from './limits.js'
 import { parseUsdToUsdc } from './money.js'
 import { CHAT_COMPLETIONS_PATH, firstHeader, internalKeyHeaders, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError, sendPaymentRequired } from './request-http.js'
 import { END_USER_HEADER } from './request-shaping.js'
@@ -238,6 +239,9 @@ export class X402Requests {
     const { payer, requestHash } = sale
     // Nobody would pay for it.
     if (res.destroyed) throw new Error(CLIENT_LEFT)
+    // One client can be many payers, so only this bounds what unpaid answers cost.
+    const key = this._store.getKey(this._config.keyId)
+    if (key && !hasSpendLimits(key.limits)) throw new Error('the key that requests are sold with has no spend limit')
     const others = [...this._sales.values()].filter((other) => other.answering && other.payer === payer)
     if (others.length + this._store.countUnpaidAnswers(payer) >= MAX_UNPAID_ANSWERS) {
       sendError(res, 429, 'rate_limit_error', 'too_many_unpaid_requests', `This payer has ${MAX_UNPAID_ANSWERS} other requests that are not paid for. Wait for them, or send one again to pay for it.`)

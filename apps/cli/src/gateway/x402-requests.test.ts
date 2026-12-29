@@ -299,6 +299,7 @@ test('nobody pays for a request that gets no answer, and only the operator learn
   assert.equal((await ask('bob-1')).status, 200)
   for (const [change, reason] of [
     [{ limits: { ...NO_LIMITS, daily: 1 } }, /daily spend limit/],
+    [{ limits: NO_LIMITS }, /has no spend limit$/],
     [{ routingPolicy: { allowedModels: ['glm-5'] } }, /not allowed/],
     [{ expiresAt: Date.now() - 1 }, /expired/],
   ] as Array<[Parameters<GatewayStore['updateKey']>[1], RegExp]>) {
