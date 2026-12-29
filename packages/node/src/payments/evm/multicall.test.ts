@@ -38,9 +38,9 @@ describe('multicall failure budgets', () => {
     expect(call).toHaveBeenCalledTimes(1);
   });
 
-  it('still splits a batch that exceeds a gas limit', async () => {
+  it.each(['gas required exceeds allowance', 'The RPC responded with HTTP 413'])('still splits a batch refused with "%s"', async (message) => {
     const { provider, call } = fixture();
-    call.mockRejectedValueOnce(new Error('gas required exceeds allowance'));
+    call.mockRejectedValueOnce(new Error(message));
     expect(await multicallRead(provider, requests)).toHaveLength(80);
     expect(call).toHaveBeenCalledTimes(3);
   });

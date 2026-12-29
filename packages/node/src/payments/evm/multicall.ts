@@ -16,7 +16,7 @@ export interface MulticallRequest {
 
 function batchCapacityError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /out of gas|gas required exceeds allowance|exceeds (?:the )?(?:block )?gas limit|(?:request|response|payload|batch)(?: size)? (?:is )?too large|(?:request|response|payload|batch) size (?:limit|exceeded)/i.test(message);
+  return /out of gas|gas required exceeds allowance|exceeds (?:the )?(?:block )?gas limit|(?:request|response|payload|batch)(?: size)? (?:is )?too large|(?:request|response|payload|batch) size (?:limit|exceeded)|HTTP 413\b/i.test(message);
 }
 
 function contractRevert(error: unknown): boolean {
