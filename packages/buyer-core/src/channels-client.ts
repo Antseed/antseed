@@ -56,6 +56,31 @@ export interface CloseRequestedEvent {
   buyer: string;
 }
 
+/** JSON-RPC's error code for a call that reverted (EIP-1474 extension used by geth, anvil and others). */
+const JSON_RPC_REVERT_CODE = 3;
+
+/**
+ * Whether a failed `eth_call` is the contract reverting, rather than the
+ * request failing. ethers v6 reports every JSON-RPC error envelope on
+ * `eth_call` as CALL_EXCEPTION, rate limits and "header not found" included,
+ * with the node's error under `info.error`: only revert data, the revert code
+ * or a revert message make one a revert.
+ */
+function isContractRevert(err: unknown): boolean {
+  const e = err as {
+    code?: unknown;
+    data?: unknown;
+    info?: { error?: { code?: unknown; message?: unknown } };
+  } | null;
+  if (e?.code !== 'CALL_EXCEPTION') return false;
+  const rpcError = e.info?.error;
+  // Not from a JSON-RPC error envelope: ethers raised the revert itself.
+  if (!rpcError) return true;
+  if (rpcError.code === JSON_RPC_REVERT_CODE) return true;
+  if (typeof e.data === 'string' && e.data !== '0x') return true;
+  return typeof rpcError.message === 'string' && /revert/i.test(rpcError.message);
+}
+
 /** The channels contract reads go to, and whether the facade probe answered. */
 export interface ReadAddress {
   address: string;
@@ -82,26 +107,21 @@ export class ChannelsClient extends BaseEvmClient {
    * Otherwise fall back to the configured address.
    *
    * Three outcomes:
-   *   1. Probe returns a single ABI-encoded address word → cache that
-   *      (facade if it differs from the configured address, non-facade
-   *      otherwise).
-   *   2. Probe returns `0x`, a CALL_EXCEPTION revert, or an obviously
-   *      non-address payload (wrong length, non-string) → cache as
-   *      non-facade. These are all "selector isn't implemented" signals.
-   *   3. Probe throws a non-CALL_EXCEPTION error (network timeout, RPC
-   *      5xx, rate limit) → *transient*. Return the configured address for
-   *      this call only and do **not** memoize. Subsequent calls retry.
+   *   1. Probe returns a single ABI-encoded address word → confirmed: the
+   *      facade's channels contract if it differs from the configured
+   *      address, the configured address otherwise.
+   *   2. Probe returns `0x`, the contract reverts, or the payload is no
+   *      address word (wrong length, non-string) → confirmed non-facade.
+   *      These are all "selector isn't implemented" signals.
+   *   3. The request fails (network timeout, RPC 5xx, a JSON-RPC error such
+   *      as a rate limit or "header not found") → temporary fallback: the
+   *      configured address with `resolved: false`.
    *
-   * Prior implementation memoized the fallback on any throw, which
-   * permanently wedged facade mode after a single transient RPC blip —
-   * signing every subsequent SpendingAuth against the wrong EIP-712 domain.
-   * At worst a facade seller now mis-signs *one* auth during an RPC outage
-   * (buyer verification fails, buyer retries, probe recovers, all good).
-   *
-   * The fallback in case 3 is a guess, not an answer: `resolved` is false on
-   * it, so a caller that must know whether the contract is a facade (the
-   * seller's own on-chain address depends on it) can tell. `resolved` is true
-   * in cases 1 and 2.
+   * Only a confirmed result (`resolved: true`) is cached; after a temporary
+   * fallback the next call probes again. `readAddress` returns the fallback
+   * address as it is. A caller that must know whether the configured contract
+   * is a facade (a seller's own on-chain address and EIP-712 domain depend on
+   * it) uses this method and checks `resolved` before using the address.
    */
   resolveReadAddress(): Promise<ReadAddress> {
     if (this._readAddressPromise) return this._readAddressPromise;
@@ -117,10 +137,9 @@ export class ChannelsClient extends BaseEvmClient {
           data: callData,
         });
       } catch (err) {
-        const code = (err as { code?: string } | null)?.code;
         // A revert: the contract doesn't implement the selector, so no facade.
         // Anything else is a transient network/RPC error: unresolved.
-        return { address: configured, resolved: code === 'CALL_EXCEPTION' };
+        return { address: configured, resolved: isContractRevert(err) };
       }
       // Treat any non-66-char response (including `0x`, tuples, malformed
       // payloads) as "selector not implemented": no facade.
