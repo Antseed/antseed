@@ -5,7 +5,15 @@ import type { AntseedConfig } from '../../../config/types.js'
 import type { OwnState } from '../../../verifier/channel/own-state.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
 import type { TestTimingConfig } from '../../../verifier/test-timing.js'
+import type { PreparedItem } from './submit-v2.js'
 import type { EpochWindow, PublicationTarget } from './submit-workflow.js'
+
+/** A finished audit that goes to the other auditors, before it is signed. */
+export interface AuditToHold {
+  item: PreparedItem
+  /** Signs it and uploads its evidence encrypted. */
+  sign: () => Promise<OwnState['audits'][number]>
+}
 
 /** What one `verifier exchange` works with. */
 export interface ExchangeContext {
@@ -38,6 +46,11 @@ export interface ExchangeContext {
   share: () => Promise<void>
   /** Audits signed earlier that no other auditor got. `hold` prepares them again, and takes one from here if it is still the same. */
   unshared: readonly OwnState['audits'][number][]
+  /**
+   * Billing audits whose evidence shows a DIFF that no other auditor knows yet (`unsharedDiffs`). Billing's `hold` leaves
+   * them here, and KBF's, right after it, shares them at once with the model audits that carry the DIFF, or not at all.
+   */
+  billingWithDiff: AuditToHold[]
   /** The models (lower case) a run is working on, or null while that is unknown. */
   workingModels: () => Promise<Set<string> | null>
 }

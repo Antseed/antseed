@@ -206,6 +206,7 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   const context: ExchangeContext = {
     ...input, window: { epoch, startedAt, endsAt }, now, own, ownDirectory, save, share,
     get unshared() { return unshared },
+    billingWithDiff: [],
     view: async () => channelView(own, await stored(), await now()),
     workingModels: () => workingModels(evidenceDir),
   }
@@ -232,7 +233,7 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   await attempt('post', share)
   if (input.signal?.aborted) return failed
   if ((await context.view()).usable) {
-    // Billing first: a KBF audit whose evidence shows a FAULT is shared only after the billing audit with it.
+    // Billing first: a KBF audit whose evidence shows a FAULT is shared after the billing audit with it, or together with it.
     for (const module of [...modules].reverse()) await attempt('share finished audits', () => module.hold(context))
     for (const module of modules) await attempt('send the audits that are ready', () => module.send(context))
   } else {

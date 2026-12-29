@@ -230,6 +230,9 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await billingScenario('a billing FAULT nobody answers goes out alone after a day and is confirmed on-chain', faultAloneScenario)
     await billingScenario('a model with a DIFF and a billing FAULT waits for the answers to both', diffAndFaultScenario)
     await billingScenario('evidence that shows a FAULT waits until the FAULT is shared, and then for its answer', faultBesideAnswerScenario)
+    await billingScenario('a DIFF and a billing FAULT of one auditor are shared together, or neither of them', togetherScenario)
+    await billingScenario('a first auditor whose upload fails shares neither its DIFF nor its FAULT, so nobody sends one alone', togetherFirstScenario)
+    await billingScenario('all parts of a model are shared at once when its billing audits show a DIFF', togetherPartsScenario)
     await billingScenario('a billing FAULT signed before the owner changed its check is not sent, and prepared again', checkChangedScenario)
     await scenario('auditor channel: a billing FAULT holds the model on both contracts, and a second auditor that agrees sends both', modules(connected(faultConfirmedScenario)))
     await scenario('auditor channel: a confirmation of a billing FAULT still counts once the FAULT has gone on-chain alone', modules(connected(faultOvertakenScenario)))
@@ -1001,8 +1004,8 @@ async function fetchedAgainScenario({ world, step }: LocalChannel): Promise<void
   await assertSentTogether(world, [first])
 }
 
-async function partsScenario({ world, step, own }: LocalChannel): Promise<void> {
-  const [first] = rotationOf(world)
+/** 41 sellers: one more than an audit takes. */
+async function manySellers(world: World): Promise<Seller[]> {
   const sellers = [...world.sellers]
   for (let agentId = 4n; agentId <= 41n; agentId += 1n) {
     const wallet = testWallet()
@@ -1011,6 +1014,12 @@ async function partsScenario({ world, step, own }: LocalChannel): Promise<void> 
     await owned(world, 'pools', 'setSeller', wallet.address, agentId)
     sellers.push({ wallet, agentId })
   }
+  return sellers
+}
+
+async function partsScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first] = rotationOf(world)
+  const sellers = await manySellers(world)
   const [swapped] = sellers.splice(1, 1)
   await writeRun(world, first, 'first', { SAME: sellers, DIFF: [swapped!] })
   await step(first, 'hold')
@@ -1401,6 +1410,101 @@ async function faultBesideAnswerScenario({ world, step, own }: LocalChannel): Pr
   assert.deepEqual((await auditsOn(world, 'kbf')).map(({ auditor }) => auditor), [first, second].map(({ wallet }) => wallet.address))
   assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
   assert.equal(await billingVerdictOf(world, overbilling), BILLING_VERDICT.FAULT)
+}
+
+/** A run with a DIFF at a seller that bills honestly, and a FAULT at another one. */
+async function writeBothFindings(world: World, auditor: Auditor, runId: string): Promise<void> {
+  const [swapped, overbilling] = world.sellers as [Seller, Seller]
+  await writeAudits(world, auditor, runId, [{ ...await billedAudit(auditor, swapped), verdict: 'DIFF' }, await billedAudit(auditor, overbilling, true)])
+}
+
+/** Uploads fail after the next `count`, until the function returned is called. */
+function failUploadsAfter(count: number): () => void {
+  const { fetch } = globalThis
+  let left = count
+  globalThis.fetch = async (input, init) => {
+    if (String(input).includes('uploads.pinata.cloud') && left-- <= 0) throw new Error('upload lost')
+    return fetch(input, init)
+  }
+  return () => { globalThis.fetch = fetch }
+}
+
+const packagesOf = async (world: World, { dataDir }: Auditor): Promise<string[]> => (
+  (await readdir(ownStateDirectory(dataDir, 31337, world.suite.auditorRegistry.contractAddress))).filter((name) => name.endsWith('.json.gz'))
+)
+
+async function togetherScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const [swapped, overbilling] = world.sellers as [Seller, Seller]
+  await writeAudits(world, first, 'first', [await billedAudit(first, overbilling, true)])
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeBothFindings(world, second, 'second')
+  const kinds = () => own(second).audits.map(({ audit }) => audit.kind).sort()
+  const restore = failUploadsAfter(1)
+  await assert.rejects(step(second, 'hold'), /upload/i)
+  restore()
+  assert.deepEqual([kinds(), await packagesOf(world, second)], [[], []], 'the FAULT alone would show the DIFF')
+  await step(second, 'send')
+  await assertNothingSent(world)
+
+  // A stop between the two uploads leaves nothing half shared either.
+  const stop = new AbortController()
+  const posted: string[][] = []
+  await step(second, 'hold', { signal: stop.signal, onShare: async () => { posted.push(kinds()); stop.abort() } })
+  assert.deepEqual([posted, kinds(), await packagesOf(world, second)], [[[]], [], []])
+
+  posted.length = 0
+  await step(second, 'hold', { onShare: async () => { posted.push(kinds()) } })
+  assert.deepEqual(posted, [[], ['billing', 'kbf']])
+  assert.equal(new Set(own(second).audits.map(({ audit }) => audit.finishedAt)).size, 1)
+  await step(second, 'send')
+  await assertNothingSent(world)
+
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeRun(world, first, 'first-again', { DIFF: [swapped] })
+  for (const name of ['hold', 'send'] as const) await step(first, name)
+  // The second auditor signed the newest billing audit, so it sends those.
+  await step(second, 'send')
+  await assertSentTogether(world, [first, second], 'billing')
+  assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
+  assert.equal(await billingVerdictOf(world, overbilling), BILLING_VERDICT.FAULT)
+}
+
+async function togetherFirstScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  await writeBothFindings(world, first, 'first')
+  const restore = failUploadsAfter(1)
+  await assert.rejects(step(first, 'hold'), /upload/i)
+  restore()
+  assert.deepEqual(own(first).audits, [])
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second', [await billedAudit(second, world.sellers[1]!, true)])
+  for (const name of ['hold', 'send'] as const) await step(second, name)
+  await assertNothingSent(world)
+  await step(first, 'hold')
+  assert.deepEqual(own(first).audits.map(({ audit }) => audit.kind).sort(), ['billing', 'kbf'])
+  await step(first, 'send')
+  await assertNothingSent(world)
+}
+
+async function togetherPartsScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first] = rotationOf(world)
+  const sellers = await manySellers(world)
+  const audits = await Promise.all(sellers.map(async (seller, index): Promise<FixtureAudit> => {
+    // A DIFF in each of the two parts, and a FAULT.
+    if (index === 1) return billedAudit(first, seller, true)
+    return { ...await billedAudit(first, seller), ...(index === 0 || index === 40 ? { verdict: 'DIFF' } : {}) }
+  }))
+  await writeAudits(world, first, 'first', audits)
+  const restore = failUploadsAfter(3)
+  await assert.rejects(step(first, 'hold'), /upload/i)
+  restore()
+  assert.deepEqual(own(first).audits, [], 'one of the four uploads failed')
+  const posted = new Set<number>()
+  await step(first, 'hold', { onShare: async () => { posted.add(own(first).audits.length) } })
+  assert.deepEqual([...posted], [0, 4])
+  assert.deepEqual(own(first).audits.map(({ audit, key }) => `${audit.kind} ${key}`).sort(), ['billing', 'kbf'].flatMap((kind) => [`${kind} ${MODEL}#1`, `${kind} ${MODEL}#2`]))
 }
 
 async function checkChangedScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
@@ -1984,7 +2088,7 @@ function localChannel(world: World): LocalChannel {
         const sharedAt = Object.fromEntries([...owns.values()].flatMap(({ audits }) => audits.map(({ audit }) => [audit.evidenceHash, audit.finishedAt])))
         return channelView(own(auditor), { version: 1, epoch: Number(EPOCH), posts, publicKeys: {}, addresses: {}, sealed: {}, sharedAt }, at)
       },
-      unshared: [], workingModels: async () => new Set(),
+      unshared: [], billingWithDiff: [], workingModels: async () => new Set(),
       ...overrides,
     }
     const modules = world.suite.billing ? [kbfExchange, billingExchange] : [kbfExchange]

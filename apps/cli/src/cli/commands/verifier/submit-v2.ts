@@ -260,6 +260,8 @@ interface ReadyItem<Label extends V2ReportSource['label'], Row> {
   results: readonly Row[]
   /** The rows as `printPrepared` lists them. */
   rows: string
+  /** Of a billing audit for `exchange`: the results (`resultTimeKey`) with a DIFF in its evidence that is still to be shared. */
+  unsharedDiffs?: ReadonlySet<string>
   recheck: (audit: PreparedModelAudit) => Promise<string | null>
   send: (audit: PreparedModelAudit, evidenceUri: string) => Promise<{ transactionHash: string; blockNumber: number | null }>
 }
@@ -397,7 +399,7 @@ async function holdForChannel(input: SubmitV2Input, of: {
   for (const batch of of.batches) {
     batch.items = batch.items.filter((item) => !shared.includes(item))
     // The findings that were prepared are shared by now, or need not be.
-    const waiting = await waitingForOther(input, batch.items, of.epochEndsAt, async (kind) => (of.failed.has(kind) ? null : []))
+    const { waiting } = await waitingForOther(input, batch.items, of.epochEndsAt, async (kind) => (of.failed.has(kind) ? null : []))
     unsent.push(...waiting.values())
     batch.items = batch.items.filter((item) => !waiting.has(item))
   }
@@ -409,21 +411,26 @@ async function holdForChannel(input: SubmitV2Input, of: {
  * auditor found on its sellers. So while the channel works, one that shows a finding for the other contract stays here until
  * that contract's audits (`preparedOf`, null when they can't be prepared) leave no such finding to share: it is shared by
  * then, or has nothing to wait for. Like a finding of its own, it holds nothing in the last day of the epoch.
+ *
+ * Billing audits are shared first and don't wait for a DIFF that is still to be shared, or both would wait for ever: those
+ * that show one are in `unsharedDiffs`, each with the results (`resultTimeKey`) that have it.
  */
 async function waitingForOther<Item extends PreparedItem>(
   input: Pick<SubmitV2Input, 'suite' | 'channel'>, items: readonly Item[], epochEndsAt: number,
   preparedOf: (kind: ServiceAuditKind, models: ReadonlySet<string>) => Promise<readonly PreparedItem[] | null>,
-): Promise<Map<Item, string>> {
+): Promise<{ waiting: Map<Item, string>; unsharedDiffs: Map<Item, Set<string>> }> {
   const waiting = new Map<Item, string>()
-  if (!input.channel?.usable) return waiting
+  const unsharedDiffs = new Map<Item, Set<string>>()
+  const found = { waiting, unsharedDiffs }
+  if (!input.channel?.usable) return found
   const now = await chainNow(input.suite.provider)
-  if (now >= epochEndsAt - ANSWER_SECONDS) return waiting
+  if (now >= epochEndsAt - ANSWER_SECONDS) return found
   const showing: Array<{ item: Item; findings: Set<string> }> = []
   for (const item of items) {
     const findings = await findingsForOther(input.suite, item)
     if (findings.size > 0) showing.push({ item, findings })
   }
-  if (showing.length === 0) return waiting
+  if (showing.length === 0) return found
   const other = auditKind(showing[0]!.item) === 'kbf' ? 'billing' : 'kbf'
   const prepared = await preparedOf(other, new Set(showing.map(({ item }) => item.audit.model.toLowerCase())))
   for (const { item: { audit }, item, findings } of showing) {
@@ -431,15 +438,16 @@ async function waitingForOther<Item extends PreparedItem>(
       waiting.set(item, `${other === 'kbf' ? 'billing: ' : ''}${audit.key}: its evidence shows a finding for the ${AUDITS_OF[other]}, which can't be prepared now, so it waits`)
       continue
     }
-    // Billing audits are shared first and don't wait for a DIFF that is still to be shared, or both would wait for ever.
-    if (other === 'kbf') continue
-    const isUnshared = prepared.some((entry) => normalized(entry.audit.modelHash) === normalized(audit.modelHash) && needsChannel(
-      entry.audit.evidence.results.filter((row) => findings.has(resultTimeKey(BigInt(row.agentId), row.serviceHash))), now, epochEndsAt,
-    ))
-    if (isUnshared) waiting.set(item, `${audit.key}: its evidence shows a FAULT, so it waits until the billing audit is shared`)
+    const unshared = prepared.filter((entry) => normalized(entry.audit.modelHash) === normalized(audit.modelHash))
+      .flatMap((entry) => entry.audit.evidence.results)
+      .filter((row) => row.verdict === 'DIFF' && needsChannel([row], now, epochEndsAt))
+      .map((row) => resultTimeKey(BigInt(row.agentId), row.serviceHash)).filter((key) => findings.has(key))
+    if (unshared.length === 0) continue
+    if (other === 'kbf') unsharedDiffs.set(item, new Set(unshared))
+    else waiting.set(item, `${audit.key}: its evidence shows a FAULT, so it waits until the billing audit is shared`)
   }
   for (const reason of waiting.values()) console.log(chalk.cyan(reason))
-  return waiting
+  return found
 }
 
 const AUDITS_OF: Readonly<Record<ServiceAuditKind, string>> = { kbf: 'model audits', billing: 'billing audits' }
@@ -460,13 +468,15 @@ async function findingsForOther(suite: VerificationV2Suite, { label, audit, resu
 /**
  * One contract's audits of the epoch's runs that can go out now, for `exchange`: closes finished audit windows, takes the
  * rows through the guards and writes nothing else. `skipModels` (lower case) are left alone. Without those that wait for
- * the other contract (`waitingForOther`).
+ * the other contract (`waitingForOther`), where the billing audits in `billingToShare` (evidence hashes) count as shared: the
+ * model audits are shared together with them.
  */
 export async function prepareV2Audits<K extends ServiceAuditKind>(
   kind: K,
   input: Omit<SubmitV2Input, 'prefetched' | 'confirm'>,
   { window, submission }: { window: EpochWindow; submission: V2SubmissionSource },
   skipModels: ReadonlySet<string>,
+  billingToShare: ReadonlySet<string> = new Set(),
 ): Promise<Array<PreparedItem<K>>> {
   const prepare = async (only: ServiceAuditKind, skip: ReadonlySet<string>): Promise<PreparedItem[]> => {
     const { batches } = await prepareEpoch(input, {
@@ -475,17 +485,19 @@ export async function prepareV2Audits<K extends ServiceAuditKind>(
     return batches.flatMap(({ items }) => items)
   }
   const items = (await prepare(kind, skipModels)).filter((item): item is PreparedItem<K> => auditKind(item) === kind)
-  const waiting = await waitingForOther(input, items, window.endsAt, async (other, models) => {
+  const { waiting, unsharedDiffs } = await waitingForOther(input, items, window.endsAt, async (other, models) => {
     const others = submission.manifest.modelOrder.map((model) => model.toLowerCase()).filter((model) => !models.has(model))
     try {
       const role = other === 'kbf' ? AUDITOR_ROLE.KBF : AUDITOR_ROLE.BILLING
-      return await input.suite.auditorRegistry.canActAt(input.address, window.epoch, role) ? await prepare(other, new Set([...skipModels, ...others])) : []
+      if (!await input.suite.auditorRegistry.canActAt(input.address, window.epoch, role)) return []
+      const prepared = await prepare(other, new Set([...skipModels, ...others]))
+      return other === 'kbf' ? prepared : prepared.filter(({ audit }) => !billingToShare.has(normalized(audit.evidenceHash)))
     } catch (error) {
       console.warn(chalk.yellow(`The ${AUDITS_OF[other]} of epoch ${window.epoch} could not be prepared (${asError(error).message})`))
       return null
     }
   })
-  return items.filter((item) => !waiting.has(item))
+  return items.filter((item) => !waiting.has(item)).map((item) => (unsharedDiffs.has(item) ? { ...item, unsharedDiffs: unsharedDiffs.get(item)! } : item))
 }
 
 /** `source` with the auditor channel's reports, as if they were on-chain already: what is confirmed, held back or already reported follows from both. */
