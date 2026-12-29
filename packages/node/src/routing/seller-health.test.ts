@@ -61,20 +61,20 @@ const unstreamed = (book: SellerHealthBook, s: Seller, outputTokens: number, dur
 const streamedAt = (book: SellerHealthBook, s: Seller, tokensPerSecond: number, firstTokenMs = 500): void =>
   book.recordSuccess(s.peerId, s.serviceId, NOW, { firstTokenMs, streamed: true, streamMs: 1000, outputTokens: tokensPerSecond });
 
-describe('hanging, dripping and jittery sellers', () => {
+describe('hanging and dripping sellers', () => {
   const STREAMED = { inputTokens: 1_000, outputTokens: 400, streamed: true };
   const stream = (book: SellerHealthBook, s: Seller, firstTokenMs: number, times = 1, at = NOW, outputTokens = 100, streamMs = 2_000): void => {
     for (let i = 0; i < times; i += 1) book.recordSuccess(s.peerId, s.serviceId, at, { firstTokenMs, streamMs, outputTokens, streamed: true });
   };
 
-  it('bounds the wait for a seller with too little data by what the others take, never under a minute', () => {
+  it('bounds the wait for a stream of a seller with too little data by what the others take, never under a minute', () => {
     const book = new SellerHealthBook();
     expect(adaptiveFirstTokenTimeoutMs(null, 400, true)).toBeNull();
     expect(adaptiveFirstTokenTimeoutMs(null, 400, true, 1_000)).toBe(60_000);
     expect(adaptiveFirstTokenTimeoutMs(null, 400, true, 20_000)).toBe(80_000);
     expect(adaptiveFirstTokenTimeoutMs(null, 400, true, 500_000)).toBe(120_000);
-    // Without a stream, nothing arrives before the whole answer is made.
-    expect(adaptiveFirstTokenTimeoutMs(null, 1, false, 1_000)).toBe(120_000);
+    // Without a stream, nothing arrives before the whole answer is made: the full timeout.
+    expect(adaptiveFirstTokenTimeoutMs(null, 1, false, 1_000)).toBeNull();
     const a = seller('a', 1, 1);
     stream(book, a, 500);
     expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true, 1_000)).toBe(60_000);
@@ -101,68 +101,6 @@ describe('hanging, dripping and jittery sellers', () => {
     stream(book, a, 500, 1, NOW, 19, 4_000);
     stream(book, a, 500, 1, NOW, 2, 20_000);
     expect(book.stats(a.peerId, a.serviceId, NOW)!.tokensPerSecond).toBeNull();
-  });
-
-  /** Both start after 2 s on average: `steady` every time, `jittery` after 0.5 s or 3.5 s in turn. */
-  const jitterBook = (steady: Seller, jittery: Seller): SellerHealthBook => {
-    const book = new SellerHealthBook();
-    stream(book, steady, 2_000, 12);
-    for (let i = 0; i < 6; i += 1) {
-      stream(book, jittery, 3_500);
-      stream(book, jittery, 500);
-    }
-    return book;
-  };
-
-  it('ranks a seller whose starts swing behind a steady one that takes as long on average', () => {
-    const jittery = seller('a', 1, 1);
-    const steady = seller('b', 1, 1);
-    const book = jitterBook(steady, jittery);
-    const { ordered, scores } = order([jittery, steady], book, { spreadTolerance: 0 }, STREAMED);
-    expect(scores.get(jittery)!.expectedSeconds).toBeLessThan(scores.get(steady)!.expectedSeconds);
-    expect(ordered[0]).toBe(steady);
-    // It is a cost, not an exclusion: a cheaper jittery seller still wins.
-    const cheap = seller('a', 0.2, 0.2);
-    expect(order([steady, cheap], book, { spreadTolerance: 0 }, STREAMED).ordered[0]).toBe(cheap);
-  });
-
-  it('lets one slow start and an old record of swings go', () => {
-    const book = new SellerHealthBook();
-    const a = seller('a', 1, 1);
-    const extraSeconds = (at: number): number => {
-      const { score, expectedSeconds, expectedPriceUsd, successProbability } = order([a], book, { now: at }, STREAMED).scores.get(a)!;
-      return (score * successProbability - expectedPriceUsd!) / 0.0002 - expectedSeconds;
-    };
-    stream(book, a, 1_000, 5);
-    expect(extraSeconds(NOW)).toBeCloseTo(0, 6);
-    // One answer after 60 s, however late, counts as at most three times the usual start.
-    stream(book, a, 60_000);
-    expect(extraSeconds(NOW)).toBeGreaterThan(0);
-    expect(extraSeconds(NOW)).toBeLessThan(1.5);
-    expect(extraSeconds(NOW + SELLER_HEALTH_HALF_LIFE_MS)).toBeCloseTo(extraSeconds(NOW) / 2, 6);
-    stream(book, a, 1_000, 6);
-    expect(extraSeconds(NOW)).toBeLessThan(0.2);
-  });
-
-  it('counts late starts in a row as one swing, since the typical time shows a slowdown', () => {
-    const a = seller('a', 1, 1);
-    const latenessAfter = (lateStarts: number): number => {
-      const book = new SellerHealthBook();
-      stream(book, a, 200, 10);
-      stream(book, a, 15_000, lateStarts);
-      return book.stats(a.peerId, a.serviceId, NOW)!.startLatenessMs!;
-    };
-    expect(latenessAfter(1)).toBeGreaterThan(0);
-    expect(latenessAfter(3)).toBe(latenessAfter(1));
-  });
-
-  it('keeps the swing record across a restart and drops a malformed one', () => {
-    const jittery = seller('a', 1, 1);
-    const book = jitterBook(seller('b', 1, 1), jittery);
-    const saved = JSON.parse(JSON.stringify(book.serialize(NOW))) as Array<[string, SellerHealthStats]>;
-    const late = (raw: unknown): number | null | undefined => SellerHealthBook.parse(raw, NOW).stats(jittery.peerId, 'model-x', NOW)!.startLatenessMs;
-    expect(late(saved)).toBe(book.stats(jittery.peerId, 'model-x', NOW)!.startLatenessMs);
-    expect(late(saved.map(([key, stats]) => [key, { ...stats, startLatenessMs: 'x' }]))).toBeNull();
   });
 
   it('forgives the failures of an outage and nothing else', () => {

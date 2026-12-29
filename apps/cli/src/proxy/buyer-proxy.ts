@@ -617,7 +617,7 @@ function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal,
     sellerStartedAt = at
     stopDeadline()
     if (!attemptTimeoutMs) return
-    attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
+    attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s`)), attemptTimeoutMs)
     attemptTimer.unref?.()
   }
   startAttempt(startTime)
@@ -2193,21 +2193,22 @@ export class BuyerProxy {
   /** A seller answered: count the success and how fast the answer came. */
   private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample): void {
     const now = this._now()
-    this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), now, timing)
-    for (const [service, count] of this._outages.answered(peerId, now)) {
-      this._sellerHealth.forgiveFailures(peerId, service, now, count)
-    }
+    const service = this._healthServiceKey(serviceId)
+    this._sellerHealth.recordSuccess(peerId, service, now, timing)
+    const forgiven = this._outages.answered(peerId, service, now)
+    if (forgiven > 0) this._sellerHealth.forgiveFailures(peerId, service, now, forgiven)
     this._schedulePeerStatePersist()
   }
 
   /**
    * A seller failed a request: count it against that seller and model. `outage`: a dropped request, a timeout or a
-   * seller error, which an answer after the seller was set aside takes back.
+   * seller error, which an answer of the same model takes back once the seller was set aside.
    */
   private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1, outage = false): void {
     const service = this._healthServiceKey(serviceId)
-    this._sellerHealth.recordFailure(peerId, service, this._now(), reason, weight)
-    if (outage) this._outages.countFailure(peerId, service, weight)
+    const now = this._now()
+    this._sellerHealth.recordFailure(peerId, service, now, reason, weight)
+    if (outage) this._outages.countFailure(peerId, service, weight, now)
     this._schedulePeerStatePersist()
   }
 
@@ -3521,7 +3522,7 @@ export class BuyerProxy {
     peerId: string,
     reason: PeerFailureReason,
     fault: FaultAttribution = 'unknown',
-    /** How long the request took to fail. */
+    /** How long the request took to fail; infinite when its answer had begun, so no other seller could take over. */
     tookMs = Number.POSITIVE_INFINITY,
   ): void {
     const now = this._now()
@@ -3577,6 +3578,7 @@ export class BuyerProxy {
       // A stream that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
       if (options?.streamFailed) {
+        this._outages.stopProbes(peerId)
         this._rememberPeerAnswerWithoutRecovery(peerId)
         this._schedulePeerStatePersist()
         return
@@ -5792,7 +5794,8 @@ export class BuyerProxy {
 
       // One request may try a cooling seller early, to notice that it is back. The usual first seller
       // is right behind it. Never a turn that has a seller's prompt cache to lose, a route chain, a
-      // request that needs a new channel, or a video or image, which is not tried on two sellers.
+      // request that needs a new channel or has no deadline to move on at, or a video or image, which
+      // is not tried on two sellers.
       const usual = candidates[0]!
       if (!preferredConversationPeerId && !(affinityKey && !routingConversationKey) && !nativeVideo && requestProtocol !== 'openai-images' && !requireTee && !requireVerified
         && !isCoolingDown(this._peerHealth.get(usual.peer.peerId), this._now())) {
@@ -5802,8 +5805,8 @@ export class BuyerProxy {
           && selections.get(candidate)?.channel !== 'new'
           && selections.get(candidate)?.routeChainPosition == null
           && !this._isRateLimited(serializedReq.headers[BUYER_IDENTITY_HEADER], candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
-        if (probe) {
-          this._outages.startProbe(probe.peer.peerId, now)
+        if (probe && this._attemptTimeoutMs(usual, shape, UNKNOWN_FIRST_TOKEN_MS) !== null) {
+          this._outages.stopProbes(probe.peer.peerId)
           candidates.splice(candidates.indexOf(probe), 1)
           candidates.unshift(probe)
           explored = probe
@@ -5921,8 +5924,9 @@ export class BuyerProxy {
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
-              // seller it stands in for would, and a seller with too little data
-              // is given what the others usually take. Video and image generations keep
+              // seller it stands in for would. A stream of a seller with too little data
+              // is given what the others usually take, and its answer without a stream
+              // the full timeout. Video and image generations keep
               // the full timeout: an abandoned one still runs, and is paid for,
               // on the seller while the next seller generates it again.
               attemptTimeoutMs: unmarkedAfter && !nativeVideo && requestProtocol !== 'openai-images'
@@ -6908,7 +6912,8 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null, tookMs: latencyMs },
+            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path,
+            { streamFailed: interruptionReason !== null, tookMs: started ? Number.POSITIVE_INFINITY : latencyMs },
           )
         }
 
@@ -7156,7 +7161,7 @@ export class BuyerProxy {
         selectedPeer.peerId,
         fault === 'buyer' ? 'buyer-local' : 'request-failed',
         fault,
-        latencyMs,
+        hadSentHeaders || streamStarted ? Number.POSITIVE_INFINITY : latencyMs,
       )
 
       if (hadSentHeaders) {

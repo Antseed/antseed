@@ -76,11 +76,9 @@ const MIN_THROUGHPUT_TOKENS = 20
  */
 const MIN_SLOW_DRIP_TOKENS = 5
 const MIN_SLOW_DRIP_MS = 5_000
-/** How many times a seller's usual lateness (`startLatenessMs`) counts in its cost, as the risk of a long wait. */
-const START_LATENESS_WEIGHT = 2
 /**
- * Bounds on the wait for a seller the buyer has too little data on. The least is twice that of a seller with a known
- * usual time: other sellers only suggest what this one takes.
+ * Bounds on the wait for a stream of a seller the buyer has too little data on. The least is twice that of a seller
+ * with a known usual time: other sellers only suggest what this one takes.
  */
 const MIN_UNKNOWN_TIMEOUT_MS = 60_000
 const MAX_ANSWER_TIMEOUT_MS = 120_000
@@ -116,14 +114,6 @@ export type SellerHealthStats = {
   lastSuccessAt: number
   lastFailureAt: number
   lastFailureReason: string | null
-  /**
-   * How much later than its usual time a stream of the seller starts, on average (0 for one that starts early or on
-   * time): what tells a seller whose starts swing from a steady one with the same typical time. Late starts in a row
-   * count once: they are one slowdown, which the typical time shows.
-   */
-  startLatenessMs?: number | null
-  /** The last stream started later than usual. */
-  startedLate?: boolean
 }
 
 export type SellerSuccessTiming = {
@@ -213,12 +203,6 @@ export class SellerHealthBook {
       if (provenSample !== null) {
         const most = MAX_PROVEN_SPEED_STEP * wholeAnswerTokensPerSecond(stats)
         next.provenTokensPerSecond = ema(stats.provenTokensPerSecond ?? null, Math.min(provenSample, most))
-      }
-      if (timing.streamed && initialResponseMs !== null && stats.streamFirstTokenMs != null) {
-        next.startedLate = initialResponseMs > stats.streamFirstTokenMs
-        if (!next.startedLate || !stats.startedLate) {
-          next.startLatenessMs = ema(stats.startLatenessMs ?? 0, startLatenessSample(stats.streamFirstTokenMs, initialResponseMs))
-        }
       }
       if (timing.streamed) {
         if (initialResponseMs !== null) {
@@ -351,8 +335,6 @@ export class SellerHealthBook {
         lastSuccessAt,
         lastFailureAt,
         lastFailureReason: typeof value.lastFailureReason === 'string' ? value.lastFailureReason.slice(0, 200) : null,
-        startLatenessMs: finiteNonNegative(value.startLatenessMs) ? value.startLatenessMs : null,
-        startedLate: value.startedLate === true,
       })
     }
     return book
@@ -470,21 +452,6 @@ function slowDripSample(outputTokens: number, streamMs: number | null): number |
   return speed < DEFAULT_TOKENS_PER_SECOND ? speed : null
 }
 
-/** How late one stream started. It counts as at most three times the usual time, so one held answer is no swing. */
-function startLatenessSample(usualMs: number, firstTokenMs: number): number {
-  return Math.min(Math.max(0, firstTokenMs - usualMs), 2 * usualMs)
-}
-
-/**
- * The risk of a late start, in seconds, for a streamed request. It fades with the time since the seller last served:
- * a seller that gets no traffic because of it gives no new sample.
- */
-function startLatenessSeconds(stats: SellerHealthStats | null, now: number): number {
-  if (!stats?.startLatenessMs) return 0
-  const age = Math.max(0, now - stats.lastSuccessAt)
-  return START_LATENESS_WEIGHT * stats.startLatenessMs * 0.5 ** (age / SELLER_HEALTH_HALF_LIFE_MS) / 1000
-}
-
 /** Typical speed among sellers the buyer has measured, used for sellers it has not. */
 export function networkSpeed(stats: Array<SellerHealthStats | null>, streamed = false): NetworkSpeed {
   return {
@@ -527,13 +494,12 @@ export function scoreAdaptiveRoute(
   // Sellers with no advertised price rank after priced ones (see the ordering);
   // among themselves, count them at a dollar per million tokens.
   const pricePart = expectedPriceUsd ?? (shape.inputTokens + shape.outputTokens) / 1_000_000
-  const lateStartSeconds = shape.streamed ? startLatenessSeconds(stats, now) : 0
   const lastObservedAt = Math.max(stats?.lastSuccessAt ?? 0, stats?.lastFailureAt ?? 0)
   return {
     successProbability: probability,
     expectedSeconds,
     expectedPriceUsd,
-    score: (pricePart + timeValueUsdPerSecond * (expectedSeconds + lateStartSeconds)) / Math.max(probability, 0.01),
+    score: (pricePart + timeValueUsdPerSecond * expectedSeconds) / Math.max(probability, 0.01),
     unhealthy: probability < UNHEALTHY_SUCCESS_PROBABILITY,
     stale: now - lastObservedAt >= SELLER_STALE_AFTER_MS,
     stats,
@@ -687,8 +653,9 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
  * How long to wait for a seller to start answering before trying the next
  * one: four times what it usually takes, never under 30 s or over 2 min.
  * With too little data on the seller to judge, `fallbackFirstTokenMs` (what
- * other sellers usually take) counts for it, and the wait is never under a
- * minute, or 2 min for an answer without a stream. Null without one.
+ * other sellers usually take) counts for its stream, and the wait is never
+ * under a minute. Null without one, and for an answer without a stream:
+ * nothing arrives before the whole answer is made, and maybe billed.
  */
 export function adaptiveFirstTokenTimeoutMs(
   stats: SellerHealthStats | null,
@@ -697,9 +664,7 @@ export function adaptiveFirstTokenTimeoutMs(
   fallbackFirstTokenMs: number | null = null,
 ): number | null {
   if (!stats || stats.successes < 2) {
-    if (fallbackFirstTokenMs === null) return null
-    // Without a stream nothing comes before the whole answer is made, and maybe billed: always the longest wait.
-    if (!streamed) return MAX_ANSWER_TIMEOUT_MS
+    if (!streamed || fallbackFirstTokenMs === null) return null
     return Math.round(Math.min(MAX_ANSWER_TIMEOUT_MS, Math.max(MIN_UNKNOWN_TIMEOUT_MS, 4 * fallbackFirstTokenMs)))
   }
   // A streamed answer is timed on the seller's stream starts alone, once it has any: its answers without a

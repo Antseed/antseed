@@ -7550,19 +7550,24 @@ function makeRestartingSeller() {
     assert.equal((await invokeProxy(proxy, request)).statusCode, 200, 'the client never sees the outage')
     return [...attempts]
   }
-  /** Three failures five seconds apart set `cheap` aside; returns when the last one was. */
-  const goDown = async (): Promise<void> => {
+  /** A request to one seller by name, so it is asked wherever routing ranks it. */
+  const ask = (peer: PeerInfo) => invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId }, body: { model: 'gpt-5', messages: [] } }))
+  /** Three failures five seconds apart set `cheap` aside, after both sellers gave `answers` more answers. */
+  const goDown = async (answers = 5): Promise<void> => {
     await send()
     ;(proxy as any)._rememberSuccessfulPeer(pricier.peerId)
+    for (let i = 0; i < answers; i += 1) {
+      await ask(pricier)
+      await ask(cheap)
+    }
     state.down = true
     for (let i = 0; i < 3; i += 1) {
       clock.advance(5_000)
-      // Named, so the third failure comes although routing ranks it last by then.
-      await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': cheap.peerId }, body: { model: 'gpt-5', messages: [] } }))
+      await ask(cheap)
     }
     assert.ok(healthOf(proxy, cheap)?.cooldownUntil > clock.now())
   }
-  return { clock, proxy, cheap, pricier, state, send, goDown }
+  return { clock, proxy, cheap, pricier, state, attempts, send, ask, goDown }
 }
 
 test('a restarted seller is noticed by one early request and gets its place back at once', async () => {
@@ -7581,7 +7586,9 @@ test('a restarted seller is noticed by one early request and gets its place back
   assert.deepEqual(await send(), [cheap.peerId])
   assert.equal(healthOf(proxy, cheap)?.cooldownUntil, 0)
   assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures < 0.01, true, 'the outage is forgiven')
-  assert.deepEqual(await send(), [cheap.peerId], 'it leads again')
+  const next: string[] = []
+  for (let i = 0; i < 40; i += 1) next.push(...await send(makeProxyRequest({ body: { model: 'gpt-5', messages: [{ role: 'user', content: `question ${i}` }] } })))
+  assert.ok(next.includes(cheap.peerId), 'it shares the traffic again')
 })
 
 test('a seller that hung before failing waits out its cooldown', async (t) => {
@@ -7607,6 +7614,103 @@ test('a turn with a prompt cache to lose, or one that needs a new channel, does 
   assert.deepEqual(await send(), [pricier.peerId])
   channels.push({ peerId: cheap.peerId })
   assert.deepEqual(await send(), [cheap.peerId, pricier.peerId])
+})
+
+test('a request without a deadline does not try a cooling seller early', async () => {
+  const { clock, pricier, send, goDown } = makeRestartingSeller()
+  // Too little data on `pricier` to time an answer without a stream: a seller that now hangs would hold the request.
+  await goDown(0)
+  clock.advance(10_000)
+  assert.deepEqual(await send(), [pricier.peerId])
+})
+
+test('an answer takes back only the failures of its own model', async () => {
+  const { clock, proxy, cheap, ask, goDown } = makeRestartingSeller()
+  await goDown()
+  const before = sellerHealthOf(proxy, cheap, clock.now()).failures
+  assert.ok(before > 2.9)
+  // The seller answers for another model; `gpt-5` may still be broken.
+  ;(proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5-mini', { firstTokenMs: 100, outputTokens: 10, streamed: false })
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, before)
+  await ask(cheap)
+  assert.ok(sellerHealthOf(proxy, cheap, clock.now()).failures >= before)
+})
+
+test('an answer takes back no more of an outage than is left of it, and no other failure', async () => {
+  const { clock, proxy, cheap, state, ask, goDown } = makeRestartingSeller()
+  ;(proxy as any)._recordSellerFailure(cheap.peerId, 'gpt-5', 'response failed verification', 3)
+  ;(proxy as any)._recordSellerFailure(cheap.peerId, 'gpt-5', 'streamed an answer with no text or tool call')
+  const recordedAt = clock.now()
+  await goDown()
+  for (let i = 0; i < 45; i += 1) {
+    clock.advance(60_000)
+    await ask(cheap)
+  }
+  state.down = false
+  await ask(cheap)
+  const left = 4 * 0.5 ** ((clock.now() - recordedAt) / (15 * 60_000))
+  assert.ok(Math.abs(sellerHealthOf(proxy, cheap, clock.now()).failures - left) < 1e-6)
+})
+
+test('a seller that breaks its streams after the headers gets one early request per cooldown', async () => {
+  const text = (content: string) => Buffer.from(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
+  const breaks: Array<[string, Buffer, boolean]> = [
+    ['an error event', Buffer.concat([text('par'), Buffer.from('event: error\ndata: upstream failed\n\n')]), false],
+    ['no end signal', text('par'), false],
+    ['a dropped connection', text('par'), true],
+    ['a dropped connection before any text', Buffer.alloc(0), true],
+  ]
+  for (const [name, broken, drops] of breaks) {
+    const { clock, proxy, cheap, pricier, attempts, ask, goDown } = makeRestartingSeller()
+    await goDown()
+    for (let i = 0; i < 2; i += 1) {
+      clock.advance(5_000)
+      await ask(cheap)
+    }
+    assert.equal(healthOf(proxy, cheap)?.cooldownUntil, clock.now() + 120_000, name)
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      attempts.push(peer.peerId)
+      const head = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+      const whole = Buffer.concat([text('ok'), Buffer.from('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')])
+      const body = peer.peerId === cheap.peerId ? broken : whole
+      callbacks.onResponseStart?.(head, { streaming: true })
+      if (body.length > 0) callbacks.onResponseChunk?.({ requestId: request.requestId, data: body, done: false })
+      if (peer.peerId === cheap.peerId && drops) throw new Error('connection reset')
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { ...head, body }
+    }
+    const asked: string[][] = []
+    for (const step of [40_000, 10_000, 20_000, 40_000]) {
+      clock.advance(step)
+      attempts.length = 0
+      await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], stream: true } }))
+      asked.push([...attempts])
+    }
+    assert.deepEqual(asked, [[cheap.peerId], [pricier.peerId], [pricier.peerId], [pricier.peerId]], name)
+  }
+})
+
+test('a slow answer without a stream is waited for when the buyer has too little data on the seller', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), makeTestClock().now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = (peer: PeerInfo, request: { requestId: string }, options: NodeRequestOptions) => {
+    attempts.push(peer.peerId)
+    return new Promise((resolve, reject) => {
+      options.signal?.addEventListener('abort', () => reject(options.signal!.reason))
+      setTimeout(() => resolve(jsonResponse(request.requestId, 200, answer())), 150_000)
+    })
+  }
+  const settle = async (): Promise<void> => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)) }
+  const pending = invokeProxy(proxy, modelRequest())
+  await settle()
+  for (let i = 0; i < 31; i += 1) {
+    t.mock.timers.tick(10_000)
+    await settle()
+  }
+  assert.equal((await pending).statusCode, 200)
+  assert.deepEqual(attempts, [cheap.peerId], 'nobody is asked, or paid, twice')
 })
 
 test('a stream from a hanging seller the buyer has no data on is given up after a minute, and the last seller is not', async (t) => {
@@ -7636,6 +7740,8 @@ test('a stream from a hanging seller the buyer has no data on is given up after 
   await settle()
   answerLast()
   assert.equal((await pending).statusCode, 200)
+  // The deadline came from other sellers, so the reason claims nothing about this one.
+  assert.match(sellerHealthOf(proxy, cheap, clock.now()).lastFailureReason, /no answer within 60s(?!.*usual)/)
 })
 
 /** What the payment wait below adds when it is wrongly timed as the seller's. */

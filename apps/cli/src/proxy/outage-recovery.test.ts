@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { FORGIVE_INTERVAL_MS, OutageRecovery, PROBE_HOLD_MS } from './outage-recovery.js'
+import { SELLER_HEALTH_HALF_LIFE_MS } from '@antseed/node'
+import { FORGIVE_INTERVAL_MS, OutageRecovery } from './outage-recovery.js'
 
 const A = 'a'.repeat(40)
 const T = 1_000_000
@@ -22,35 +23,44 @@ test('a seller that hung is not probed', () => {
   assert.equal(outages.isProbeDue(A, T + 24 * 60 * 60_000), false)
 })
 
-test('one probe is out at a time, and a lost one does not block the next for good', () => {
+test('one probe is out at a time, and only a quick failure brings the next', () => {
   const outages = new OutageRecovery()
   outages.setAside(A, 3, 50, T)
-  outages.startProbe(A, T + 10_000)
-  assert.equal(outages.isProbeDue(A, T + 10_001), false)
-  assert.equal(outages.isProbeDue(A, T + 10_000 + PROBE_HOLD_MS), true)
+  outages.stopProbes(A)
+  assert.equal(outages.isProbeDue(A, T + 24 * 60 * 60_000), false)
+  outages.setAside(A, 4, 50, T)
+  assert.equal(outages.isProbeDue(A, T + 20_000), true)
 })
 
-test('an answer takes back the failures of an outage, not those of a seller never set aside', () => {
+test('an answer takes back the failures of its model in an outage, not those of another or of a seller never set aside', () => {
   const outages = new OutageRecovery()
-  outages.countFailure(A, 'model-x', 1)
-  assert.deepEqual(outages.answered(A, T), [])
-  outages.countFailure(A, 'model-x', 1)
-  outages.countFailure(A, 'model-x', 0.5)
-  outages.countFailure(A, 'model-y', 1)
+  outages.countFailure(A, 'model-x', 1, T)
+  assert.equal(outages.answered(A, 'model-x', T), 0)
+  outages.countFailure(A, 'model-x', 1, T)
+  outages.countFailure(A, 'model-x', 0.5, T)
+  outages.countFailure(A, 'model-y', 1, T)
   outages.setAside(A, 3, 50, T)
-  assert.deepEqual(outages.answered(A, T), [['model-x', 1.5], ['model-y', 1]])
+  assert.equal(outages.answered(A, 'model-x', T), 1.5)
   assert.equal(outages.isProbeDue(A, T + 60_000), false)
-  assert.deepEqual(outages.answered(A, T), [])
+  assert.equal(outages.answered(A, 'model-y', T + FORGIVE_INTERVAL_MS), 0)
+})
+
+test('counted failures fade as they do in the health record', () => {
+  const outages = new OutageRecovery()
+  outages.countFailure(A, 'model-x', 2, T)
+  outages.countFailure(A, 'model-x', 1, T + SELLER_HEALTH_HALF_LIFE_MS)
+  outages.setAside(A, 3, 50, T)
+  assert.equal(outages.answered(A, 'model-x', T + 2 * SELLER_HEALTH_HALF_LIFE_MS), 1)
 })
 
 test('a seller that keeps going down is forgiven once in a while only', () => {
   const outages = new OutageRecovery()
   const outageAt = (at: number) => {
-    outages.countFailure(A, 'model-x', 1)
+    outages.countFailure(A, 'model-x', 1, at)
     outages.setAside(A, 3, 50, at)
-    return outages.answered(A, at)
+    return outages.answered(A, 'model-x', at)
   }
-  assert.equal(outageAt(T).length, 1)
-  assert.equal(outageAt(T + FORGIVE_INTERVAL_MS - 1).length, 0)
-  assert.equal(outageAt(T + FORGIVE_INTERVAL_MS).length, 1)
+  assert.equal(outageAt(T), 1)
+  assert.equal(outageAt(T + FORGIVE_INTERVAL_MS - 1), 0)
+  assert.equal(outageAt(T + FORGIVE_INTERVAL_MS), 1)
 })
