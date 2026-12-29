@@ -14,6 +14,8 @@ import type { RegisterPiChatHandlersOptions } from './engine-types.js';
 
 // Chats live under a temporary folder, never the user's own: set before the store's paths are read.
 const home = mkdtempSync(path.join(tmpdir(), 'long-chat-'));
+// The same for the home folder: pi adds the skills found there to the system prompt, and the chats here are sized to fit or not.
+process.env.HOME = home;
 process.env.ANTSEED_DESKTOP_ATTACH_ONLY = '1';
 process.env.ANTSEED_DESKTOP_CONNECT_DATA_DIR = home;
 const { gateway } = await import('../gateway/service.js') as unknown as { gateway: typeof testGateway };
@@ -448,8 +450,8 @@ test('a question too long to keep is summarized too, once, and the chat goes on'
 });
 
 test('a chat refused although it seems to fit keeps less in its next summary', async (t) => {
-  // The seller counts twice the tokens the app expects.
-  const chat = await longChat(t, { old: 8, counted: 157_000, density: 2, windows: { m: 200_000, small: 64_000 } });
+  // The seller counts more than twice the tokens the app expects.
+  const chat = await longChat(t, { old: 8, counted: 157_000, density: 1.7, windows: { m: 200_000, small: 64_000 } });
   await chat.choose('small');
   assert.equal((await chat.send('question A')).ok, false);
   assert.equal((await chat.send('question B')).ok, true);
@@ -478,10 +480,10 @@ test('no summary is paid for a message that none makes fit, a model that refused
   // This seller also counts the reply, which the app learns from its first refusal.
   const strict = await longChat(t, { old: 6, counted: 60_000, windows: { m: 200_000, small: 16_000 }, strict: true });
   await strict.choose('small');
-  assert.equal((await strict.send('question A '.padEnd(12_000, 'a'))).ok, false);
+  assert.equal((await strict.send('question A '.padEnd(24_000, 'a'))).ok, false);
   assert.deepEqual(strict.sent, [...HALVES, 'question A on small']);
   // Also once the messages since then make the chat longer.
-  for (let again = 0; again < 4; again++) await tooLong(strict, 'question B '.padEnd(12_000, 'b'));
+  for (let again = 0; again < 4; again++) await tooLong(strict, 'question B '.padEnd(24_000, 'b'));
   assert.equal((await strict.send('question C')).ok, true);
   assert.deepEqual(strict.sent.slice(3), [...HALVES, 'question C on small']);
 });
@@ -623,15 +625,13 @@ test('an image in between does not hide that the chat was refused as too long', 
 
 test('a chat too long for the model chosen next is summarized on the old one, once, and goes on', async (t) => {
   // The last chat still fits the new model, but not with the room a summary needs.
-  for (const [old, window, requests] of [[20, 64_000, 1], [12, 64_000, 1],
-    // Too small to keep more than the last turn, so pi asks for the summary in two halves (`HALVES`).
-    [20, 32_000, 2], [6, 64_000, 1]] as const) {
+  for (const [old, window, by] of [[20, 64_000, 'm'], [12, 64_000, 'm'], [20, 32_000, 'm'], [6, 64_000, 'm']] as const) {
     const chat = await longChat(t, { old, windows: { m: 200_000, small: window } });
     await chat.send('question A');
     await chat.choose('small');
     assert.equal((await chat.send('question B')).ok, true);
     assert.equal((await chat.send('question C')).ok, true);
-    assert.deepEqual(chat.sent, ['question A on m', ...HALVES.slice(0, requests), 'question B on small', 'question C on small'], `${old}, ${window}`);
+    assert.deepEqual(chat.sent, ['question A on m', `summary on ${by}`, 'question B on small', 'question C on small'], `${old}, ${window}`);
     // The prompt leaves the smaller window room for a full reply.
     const last = chat.bodies.at(-1)!;
     assert.ok(last.length / 4 + (JSON.parse(last) as { max_tokens: number }).max_tokens <= window, `${old}, ${window}`);
