@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { AbiCoder, Interface, ZeroAddress, type AbstractProvider } from 'ethers'
 import type { AntsChainConfig } from '@antseed/ants'
 import { ChannelStateReader } from '../../channel-states.js'
-import { readChannelStates } from './wallet-chain.js'
+import { markFinal, readChannelStates } from './wallet-chain.js'
 
 const CANONICAL = `0x${'c1'.repeat(20)}`
 const UNDERLYING = `0x${'c2'.repeat(20)}`
@@ -173,4 +173,31 @@ test('a channel on neither contract is known to be missing only as of the earlie
     return [state?.status, state?.blockTime]
   }
   assert.deepEqual([await read(998, 1002), await read(1002, 998), await read(null, 1002), await read(1002, null)], [[0, 998], [0, 998], [0, undefined], [0, undefined]])
+})
+
+test('an ended channel is final only once a finalized block has it ended', async () => {
+  // 1 ended long ago, 2 just now, 3 is open.
+  const latest: Record<string, number> = { [id(1)]: 3, [id(2)]: 2, [id(3)]: 1 }
+  const finalized: Record<string, number> = { [id(1)]: 3, [id(2)]: 1, [id(3)]: 1 }
+  const asked: string[] = []
+  let pruned = false
+  const provider = {
+    getCode: async () => '0x01',
+    call: async ({ data, blockTag }: { data: string; blockTag?: string }) => {
+      if (!data.startsWith(MULTICALL.getFunction('aggregate3')!.selector)) return AbiCoder.defaultAbiCoder().encode(['address'], [CANONICAL])
+      if (blockTag === 'finalized' && pruned) throw new Error('missing trie node')
+      return MULTICALL.encodeFunctionResult('aggregate3', [[...MULTICALL.decodeFunctionData('aggregate3', data)[0]].map(({ callData }: { callData: string }) => {
+        if (callData === TIME.encodeFunctionData('getCurrentBlockTimestamp')) return [true, TIME.encodeFunctionResult('getCurrentBlockTimestamp', [1])]
+        const [channelId] = CHANNELS.decodeFunctionData('channels', callData) as unknown as [string]
+        if (blockTag === 'finalized') asked.push(channelId)
+        return [true, CHANNELS.encodeFunctionResult('channels', [CANONICAL, CANONICAL, 1n, 0n, id(0), 0n, 0n, 0n, (blockTag === 'finalized' ? finalized : latest)[channelId]!])]
+      })])
+    },
+  } as unknown as AbstractProvider
+  const read = async () => [...(await markFinal(CHAIN, await readChannelStates(CHAIN, [id(1), id(2), id(3)], new Map(), provider), provider)).values()].map(({ status, final }) => [status, final])
+  assert.deepEqual(await read(), [[3, true], [2, undefined], [1, undefined]])
+  assert.deepEqual(asked, [id(1), id(2)])
+  // An RPC that cannot say keeps the states, none of them final.
+  pruned = true
+  assert.deepEqual(await read(), [[3, undefined], [2, undefined], [1, undefined]])
 })

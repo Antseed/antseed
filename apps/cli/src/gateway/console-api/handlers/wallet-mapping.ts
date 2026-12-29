@@ -136,6 +136,8 @@ export interface ChannelChainState {
   contract?: string | null
   /** The time of the block it was read at, or a little before; absent when not known. */
   blockTime?: number
+  /** Ended in a finalized block too, so no dropped block can open it again. */
+  final?: true
 }
 
 /** A channel with one of these holds funds, and a buyer row with one is still in use. */

@@ -9,20 +9,20 @@ const OPEN = { status: 1, deposit: 1_000_000n, settled: 0n, closeRequestedAt: 0n
 const NOW = 1_700_000_000_000
 const body = (...ids: string[]) => ({ channels: ids.map((channelId) => ({ channelId, status: 'ghost' })) })
 
-/** A reader on a chain that answers `chain[id]` (absent: that read fails), its clock, and what each read asked for. */
-function setup(chain: Record<string, number>) {
+/** A reader on a chain that answers `chain[id]` (absent: that read fails) and has the `final` ones ended for good, its clock, and what each read asked for. */
+function setup(chain: Record<string, number>, final: string[] = []) {
   const reads: string[][] = []
   const clock = { now: NOW }
   const reader = new ChannelStateReader(async (_chain, ids) => {
     reads.push(ids)
-    return new Map(ids.filter((id) => id in chain).map((id) => [id, { ...OPEN, status: chain[id]! }]))
+    return new Map(ids.filter((id) => id in chain).map((id) => [id, { ...OPEN, status: chain[id]!, ...(final.includes(id) ? { final: true as const } : {}) }]))
   }, () => clock.now)
   return { reads, clock, reader, read: (...ids: string[]) => reader.read(body(...ids), CHAIN) }
 }
 
-test('open channels are read at most every 30 s, all of them, and closed ones once', async () => {
+test('open channels are read at most every 30 s, all of them, and ones closed for good once', async () => {
   const ids = Array.from({ length: 2_000 }, (_, index) => `open-${index}`)
-  const { reads, clock, read } = setup({ ...Object.fromEntries(ids.map((id) => [id, 1])), settled: 2, timedout: 3 })
+  const { reads, clock, read } = setup({ ...Object.fromEntries(ids.map((id) => [id, 1])), settled: 2, timedout: 3 }, ['settled', 'timedout'])
   // Requests at the same time share one read, made in parts.
   const [first] = await Promise.all([read(...ids, 'settled', 'timedout'), read(...ids, 'settled', 'timedout')])
   assert.deepEqual([reads.flat(), first.states.size, first.confirmed], [[...ids, 'settled', 'timedout'], 2_002, true])
@@ -32,6 +32,23 @@ test('open channels are read at most every 30 s, all of them, and closed ones on
   clock.now += 30_001
   assert.equal((await read(...ids, 'settled', 'timedout')).confirmed, true)
   assert.deepEqual(reads.slice(26).flat(), ids)
+})
+
+test('a channel whose close is dropped from the chain comes back, and one closed for good is not read again', async () => {
+  for (const ended of [2, 3]) for (const refresh of [true, false]) {
+    const chain: Record<string, number> = { recent: ended, old: ended }
+    const { reads, clock, reader, read } = setup(chain, ['old'])
+    assert.equal((await read('recent', 'old')).states.get('recent')?.status, ended)
+    await read('recent', 'old')
+    assert.equal(reads.length, 1)
+    // The block with the close is dropped: the channel is open again, with its reserve in it.
+    chain['recent'] = 1
+    if (refresh) reader.expire()
+    else clock.now += 30_001
+    const { states, confirmed } = await read('recent', 'old')
+    assert.deepEqual([states.get('recent')?.status, states.get('old')?.status, confirmed], [1, ended, true])
+    assert.deepEqual(reads, [['recent', 'old'], ['recent']])
+  }
 })
 
 test('a reserve that lands after "no record" was read is found within 30 s, and by a read after a transaction at once', async () => {
@@ -201,6 +218,26 @@ test('a read that began before a transaction does not answer for after it, thoug
   answers[1]!()
   const { states, confirmed } = await next
   assert.deepEqual([states.get('c1')?.status, confirmed, answers.length], [2, true, 2])
+})
+
+test('a channel found closed for good counts, though a later read had failed before that was known', async () => {
+  let markFinal = (): void => {}
+  let down = false
+  const reader = new ChannelStateReader(async (_chain, _ids, _sellers, onRead) => {
+    if (down) throw new Error('rpc down')
+    const ended: ChannelChainState = { ...OPEN, status: 2 }
+    onRead(new Map([['c1', ended]]))
+    await new Promise<void>((resolve) => { markFinal = () => { ended.final = true; resolve() } })
+    return new Map([['c1', ended]])
+  })
+  const first = reader.read(body('c1'), CHAIN)
+  await new Promise((resolve) => setImmediate(resolve))
+  down = true
+  reader.expire()
+  assert.equal((await reader.read(body('c1'), CHAIN)).confirmed, false)
+  markFinal()
+  await first
+  assert.equal((await reader.read(body('c1'), CHAIN)).confirmed, true)
 })
 
 test('a retired row is not looked up on its seller\'s own contract, and an answer from there does not outlive its use', async () => {

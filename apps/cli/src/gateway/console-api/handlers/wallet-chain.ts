@@ -8,7 +8,7 @@ import { AntsContext, rewards, type AntsChainConfig, type RewardsView } from '@a
 import { MULTICALL3_ADDRESS, multicallRead } from '@antseed/node/payments'
 import { Contract, Interface, ZeroAddress, type AbstractProvider } from 'ethers'
 import { sharedChainProvider, type ChainRpcProvider } from '../../../proxy/chain-rpc.js'
-import type { ChannelChainState } from './wallet-mapping.js'
+import { OPEN_STATUSES, type ChannelChainState } from './wallet-mapping.js'
 
 /** Rewards move once per epoch; five minutes keeps a page refresh from re-reading them. */
 export const REWARDS_TTL_MS = 5 * 60_000
@@ -116,6 +116,11 @@ export async function channelsContract(chain: ChannelsChain, provider: AbstractP
   return ask(deposits, 'registry').then((registry) => ask(registry, 'channels'), () => ask(deposits, 'channelsContract'))
 }
 
+/** The sellers to look up by channel id: not a retired channel's, as nothing on a contract its seller names can return this wallet's funds. */
+export function sellersInUse(rows: Array<{ channelId: string; seller: string; status: string }>): Map<string, string> {
+  return new Map(rows.filter((row) => OPEN_STATUSES.has(row.status)).map((row) => [row.channelId, row.seller]))
+}
+
 /**
  * On-chain records for `channelIds` in one Multicall3 read; ids it could not
  * read are left out. A channel with no record on the contract in use may
@@ -154,11 +159,11 @@ export async function readChannelStates(
       if (typeof underlying !== 'string' || underlying === ZeroAddress || underlying.toLowerCase() === canonical.toLowerCase()) continue
       // The canonical miss says nothing for a facade's channel: only its own contract's answer counts.
       const facadeChannelIds = bySeller.get(seller)!
-      const misses = new Map(states)
+      const misses = new Map(facadeChannelIds.map((channelId) => [channelId, states.get(channelId)?.blockTime]))
       for (const channelId of facadeChannelIds) states.delete(channelId)
       await readChannelsAt(provider, underlying, facadeChannelIds, states, false).catch(() => undefined) // left out; the other sellers still count
       for (const channelId of facadeChannelIds) {
-        const [first, second] = [misses.get(channelId)?.blockTime, states.get(channelId)]
+        const [first, second] = [misses.get(channelId), states.get(channelId)]
         // On neither contract: known only as of the earlier read, since the reserve could land on the first one after it.
         if (second?.status === 0) second.blockTime = first && second.blockTime && Math.min(first, second.blockTime)
       }
@@ -166,5 +171,18 @@ export async function readChannelStates(
   } catch {
     for (const channelIds of bySeller.values()) for (const channelId of channelIds) states.delete(channelId)
   }
+  return states
+}
+
+/**
+ * Marks the ended channels that a finalized block has ended too: the others can open again, when the block that ended
+ * them is dropped. The channel itself does not say when it ended: `settledAt` is left as it was by a withdrawal and by a
+ * close that settles nothing more. An RPC that cannot read that block marks none, so they are read again.
+ */
+export async function markFinal(chain: ChannelsChain, states: Map<string, ChannelChainState>, provider: AbstractProvider = gatewayChainProvider(chain)): Promise<Map<string, ChannelChainState>> {
+  const ended = [...states].filter(([, state]) => state.status > 1 && state.contract)
+  const results = await multicallRead(provider, ended.map(([channelId, state]) => ({ target: state.contract!, iface: CHANNELS_READ_IFACE, method: 'channels', args: [channelId] })),
+    { blockTag: 'finalized', assumeDeployed: true }).catch(() => [])
+  results.forEach((result, index) => { if (result && Number(result[8]) > 1) ended[index]![1].final = true })
   return states
 }
