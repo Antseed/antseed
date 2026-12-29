@@ -147,6 +147,20 @@ function parseYaml(source) {
     return isSeqLine(tokens[pos]) ? parseSequence(pos, indent) : parseMapping(pos, indent);
   }
 
+  function parseBlockValue(raw, lineNo, pos, indent, { allowIndentlessSequence = false } = {}) {
+    if (raw) return { value: parseScalar(raw, lineNo), nextPos: pos };
+    const next = tokens[pos];
+    if (
+      next && (
+        next.indent > indent ||
+        (allowIndentlessSequence && next.indent === indent && isSeqLine(next))
+      )
+    ) {
+      return parseNode(pos, next.indent);
+    }
+    return { value: null, nextPos: pos };
+  }
+
   function parseSequence(pos, indent) {
     const arr = [];
     while (pos < tokens.length && tokens[pos].indent === indent && isSeqLine(tokens[pos])) {
@@ -154,13 +168,9 @@ function parseYaml(source) {
       const rest = text.slice(1).trimStart();
       pos += 1;
       if (!rest) {
-        if (pos < tokens.length && tokens[pos].indent > indent) {
-          const child = parseNode(pos, tokens[pos].indent);
-          arr.push(child.value);
-          pos = child.nextPos;
-        } else {
-          arr.push(null);
-        }
+        const child = parseBlockValue('', lineNo, pos, indent);
+        arr.push(child.value);
+        pos = child.nextPos;
         continue;
       }
       const colon = findMappingColon(rest);
@@ -169,15 +179,9 @@ function parseYaml(source) {
         const key = unquote(rest.slice(0, colon).trim());
         const rawVal = rest.slice(colon + 1).trim();
         const itemIndent = indent + 2;
-        if (rawVal) {
-          item[key] = parseScalar(rawVal, lineNo);
-        } else if (pos < tokens.length && tokens[pos].indent > itemIndent) {
-          const child = parseNode(pos, tokens[pos].indent);
-          item[key] = child.value;
-          pos = child.nextPos;
-        } else {
-          item[key] = null;
-        }
+        const parsed = parseBlockValue(rawVal, lineNo, pos, itemIndent);
+        item[key] = parsed.value;
+        pos = parsed.nextPos;
         if (pos < tokens.length && tokens[pos].indent === itemIndent && !isSeqLine(tokens[pos])) {
           const extra = parseMapping(pos, itemIndent);
           for (const [k, v] of Object.entries(extra.value)) {
@@ -205,19 +209,9 @@ function parseYaml(source) {
       if (Object.hasOwn(obj, key)) throw new SyntaxError(`Line ${lineNo}: duplicate key "${key}"`);
       const rawVal = text.slice(colon + 1).trim();
       pos += 1;
-      if (rawVal) {
-        obj[key] = parseScalar(rawVal, lineNo);
-      } else if (pos < tokens.length && tokens[pos].indent > indent) {
-        const child = parseNode(pos, tokens[pos].indent);
-        obj[key] = child.value;
-        pos = child.nextPos;
-      } else if (pos < tokens.length && tokens[pos].indent === indent && isSeqLine(tokens[pos])) {
-        const child = parseSequence(pos, indent);
-        obj[key] = child.value;
-        pos = child.nextPos;
-      } else {
-        obj[key] = null;
-      }
+      const parsed = parseBlockValue(rawVal, lineNo, pos, indent, { allowIndentlessSequence: true });
+      obj[key] = parsed.value;
+      pos = parsed.nextPos;
     }
     return { value: obj, nextPos: pos };
   }
@@ -374,8 +368,7 @@ test('seller shares vpn namespace, waits for vpn health, separates HOME from per
 test('engine is isolated on internal host-isolated engine_net with read-only rootfs and distroless compatibility', () => {
   const { engine } = compose.services;
   assertServiceHardening('engine', engine);
-  const engineNetworkNames = Array.isArray(engine.networks) ? engine.networks : Object.keys(engine.networks ?? {});
-  assert.deepEqual(engineNetworkNames, ['engine_net']);
+  assert.deepEqual(Object.keys(engine.networks ?? {}), ['engine_net']);
   assert.equal(engine.network_mode, undefined);
   assert.equal(engine.networks.engine_net.ipv4_address, '${ENGINE_IPV4:-172.30.0.10}');
 
@@ -411,6 +404,15 @@ test('operator hardening guide matches isolated bridge, external secrets, rootfu
   for (const key of ['network.signalingPort', 'network.dhtPort', 'seller.publicAddress', 'FIREWALL_VPN_INPUT_PORTS']) {
     assert.ok(guideText.includes(key), `guide must document ${key} for direct inbound VPN port forwarding`);
   }
+  assert.match(guideText, /kill switch/i, 'guide must require a fail-closed VPN kill switch on macOS');
+  assert.match(guideText, /LimitCORE=0/, 'guide must apply core dump limit in Proxmox process launch path');
+  assert.match(guideText, /\/proc\/\$pid\/limits/, 'guide must verify running Proxmox process core limits');
+  assert.match(guideText, /end-to-end buyer handshake/i, 'guide must verify an end-to-end buyer handshake for forwarded sellers');
+  assert.match(
+    composeText,
+    /antseed seller forward.*not routed by this template alone[\s\S]*TLS terminator/i,
+    'compose comment must state that VPS-forwarded sellers need an explicit private route to a TLS terminator',
+  );
 });
 
 test('operator hardening guide links only to real Antseed doc slugs with trailing slashes', () => {

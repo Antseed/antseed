@@ -28,7 +28,13 @@ services:
       # Optional: only needed for a direct inbound P2P seller on a WireGuard provider that supports
       # port forwarding (Mullvad discontinued port forwarding in 2023). List the provider-assigned
       # port(s) here and match network.signalingPort (and network.dhtPort if forwarding UDP) in
-      # config.json. Omit for outbound colony pool workers or sellers fronted by `antseed seller forward`.
+      # config.json. Leave commented out for outbound-only colony pool workers (overriding the
+      # seller service command to run antseed-pool-worker).
+      # VPS-forwarded sellers (`antseed seller forward`) are not routed by this template alone:
+      # the VPS initiates verified TLS connections to your terminator, and Gluetun drops inbound
+      # traffic to seller unless you add an explicit private route (such as a VPS-terminated
+      # WireGuard link with a Layer-4 TLS terminator in vpn's namespace + FIREWALL_VPN_INPUT_PORTS,
+      # or a dedicated private bridge allowed by FIREWALL_INPUT_PORTS).
       # FIREWALL_VPN_INPUT_PORTS: "<forwarded-tcp-port>,<forwarded-udp-port>"
     # Resolves "engine" on engine_net even while Gluetun's DOT server owns /etc/resolv.conf.
     extra_hosts:
