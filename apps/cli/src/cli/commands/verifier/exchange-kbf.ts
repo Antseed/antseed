@@ -5,11 +5,11 @@ import { getAddress, isError, recoverAddress, type TypedDataDomain } from 'ether
 import { AUDITOR_ROLE, VERIFIER_VERDICT, hashModelAudit, signModelAudit, signedAuditBatches, type ModelAuditSubmission } from '@antseed/node/payments'
 import { fetchIpfsBytes } from '@antseed/model-verifier'
 import { acquirePidFileLock, LockHeldError, writeBytesAtomic } from '../../../verifier/atomic-files.js'
-import { answersChannel, auditsToSend, isThirdOpinion, mayAuditorSend, settledByOthers, type AuditBundle } from '../../../verifier/channel/bundle.js'
+import { answersChannel, auditsToSend, isThirdOpinion, mayAuditorSend, type AuditBundle } from '../../../verifier/channel/bundle.js'
 import { EVIDENCE_FILE_NAME, decryptEvidence, encryptEvidence, encryptedPublication, packEvidence, unpackEvidence } from '../../../verifier/channel/evidence.js'
 import { SignedAuditSchema, type EvidenceFile, type SignedAudit } from '../../../verifier/channel/messages.js'
 import type { HeldAudit } from '../../../verifier/channel/own-state.js'
-import { LAPSE_SECONDS, isOnline, openKbfAudits, overdueAt, withChannelReports, type SignedKbfAudit } from '../../../verifier/channel/reports.js'
+import { LAPSE_SECONDS, hasLapsed, isOnline, openKbfAudits, overdueAt, withChannelReports, type SignedKbfAudit } from '../../../verifier/channel/reports.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
 import { modelAuditLedgerPath, readModelAuditLedger, resultTimeKey, writeModelAuditEvidence, writeModelAuditLedger } from '../../../verifier/model-audit.js'
 import { configuredVerifierModels } from '../../../verifier/model-config.js'
@@ -22,7 +22,7 @@ import { v2ReportSource, v2Roster, type V2ReportSource } from '../../../verifier
 import { asError, normalized } from '../../../verifier/utils.js'
 import { dropHeld, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
 import { pendingTransactionReason, prepareV2Audits, prepareV2Submission, refuseShortenedRuns, splitForChannel, type PreparedItem } from './submit-v2.js'
-import { packageAudit, publishedQuestions, upload } from './submit-workflow.js'
+import { packageAudit, pendingTransactionCount, publishedQuestions, upload } from './submit-workflow.js'
 
 /** KBF's part of `verifier exchange`: model audits with a DIFF, or with an answer to another auditor's. */
 export const kbfExchange: ExchangeModule = { settle, hold, send }
@@ -43,11 +43,13 @@ function epochStartBlock(context: ExchangeContext, chain: V2ReportSource): Promi
 
 /**
  * Notes the held audits that are on-chain in the submit ledger, whoever sent them, and stops holding them. So it does with
- * third opinions: what else is in them is prepared again.
+ * third opinions and lapsed audits: what may still go out of them is prepared again.
  */
 async function settle(context: ExchangeContext): Promise<void> {
   const held = heldAudits(context)
   if (held.length === 0) return
+  // One that this auditor's own transaction may still record is kept. Read before the chain's audits: what is mined after it is among them.
+  const isSending = await pendingTransactionCount(context.suite, context.auditor) !== 0
   const chain = chainReports(context)
   const from = await epochStartBlock(context, chain)
   const events = new Map((await chain.queryModelAudits({ auditor: context.auditor }, from)).map((event) => [normalized(event.evidenceHash), event]))
@@ -67,9 +69,11 @@ async function settle(context: ExchangeContext): Promise<void> {
     await writeModelAuditLedger(path, ledger)
     console.log(chalk.green(`${entry.key}: on-chain (${event.transactionHash})`))
   }
-  const reports = await reportsOf(context, await context.view(), { lapsed: true })
-  const open = new Set((await openKbfAudits(chain, held.map(({ audit }) => audit), from)).filter((audit) => !isThirdOpinion(audit, reports)))
-  await dropHeld(context, (entry) => entry.audit.kind === 'kbf' && !open.has(entry.audit))
+  const reports = await reportsOf(context, await context.view())
+  const now = await context.now()
+  const open = new Set((await openKbfAudits(chain, held.map(({ audit }) => audit), from))
+    .filter((audit) => !isThirdOpinion(audit, reports) && !hasLapsed(audit, now, context.window.endsAt)))
+  await dropHeld(context, ({ audit }) => audit.kind === 'kbf' && (events.has(audit.evidenceHash) || (!isSending && !open.has(audit))))
 }
 
 async function hold(context: ExchangeContext): Promise<void> {
@@ -117,10 +121,8 @@ async function preparedItems(context: ExchangeContext, only?: string): Promise<{
   refuseShortenedRuns(submission.manifest, context)
   const channel = await context.view()
   const others = only ? submission.manifest.modelOrder.map((model) => model.toLowerCase()).filter((model) => model !== only.toLowerCase()) : []
-  // What `isThirdOpinion` would keep from being sent is left out right here.
-  const settled = settledByOthers(address, await reportsOf(context, channel, { lapsed: true }))
   const { items } = await prepareV2Audits(
-    { ...context, address, dryRun: false, channel, settled }, { window, submission }, new Set([...working, ...others]),
+    { ...context, address, dryRun: false, channel }, { window, submission }, new Set([...working, ...others]),
   )
   return { runId: submission.manifest.runId, items, channel }
 }
@@ -263,27 +265,27 @@ async function send(context: ExchangeContext): Promise<void> {
   if (failures.length > 0) throw new Error(failures.join('; '))
 }
 
-/** Every KBF report of the epoch, the channel's (`view`) included; the lapsed ones only with `lapsed`. */
-async function reportsOf(context: ExchangeContext, view: ChannelView, options?: { lapsed: boolean }): Promise<ModuleReports> {
+/** Every KBF report of the epoch, the channel's (`view`) included. */
+async function reportsOf(context: ExchangeContext, view: ChannelView): Promise<ModuleReports> {
   const { window } = context
-  return readModuleReports(withChannelReports(chainReports(context), view.reports, window, options), {
+  return readModuleReports(withChannelReports(chainReports(context), view.reports, window), {
     epoch: window.epoch, epochStartedAt: window.startedAt, now: await context.now(), auditor: context.auditor,
     auditedModels: configuredVerifierModels(context.config.verifier), timing: context.testTiming,
   })
 }
 
-/** The bundles this auditor may send now. Third opinions and audits of an auditor that lost its role are never sent. */
+/** The bundles this auditor may send now. Third opinions, lapsed audits and those of an auditor that lost its role are never sent. */
 async function readyBundles(context: ExchangeContext, view: ChannelView): Promise<AuditBundle[]> {
   const { suite, window, auditor } = context
   await suite.refreshAuditorRegistry?.()
   if (await suite.registry.currentEpoch() !== window.epoch) throw new Error('the epoch is over')
   const chain = chainReports(context)
   const now = await context.now()
-  const reports = await reportsOf(context, view, { lapsed: true })
+  const reports = await reportsOf(context, view)
   const online = (await v2Roster(suite, window.epoch)).filter((entry) => isOnline(view.reports.lastPostAt.get(entry), now))
   const audits: SignedKbfAudit[] = []
   for (const audit of await openKbfAudits(chain, view.reports.audits, await epochStartBlock(context, chain))) {
-    if (audit.epoch !== Number(window.epoch) || isThirdOpinion(audit, reports)) continue
+    if (audit.epoch !== Number(window.epoch) || hasLapsed(audit, now, window.endsAt) || isThirdOpinion(audit, reports)) continue
     if (await suite.auditorRegistry.canActAt(audit.auditor, window.epoch, AUDITOR_ROLE.KBF)) audits.push(audit)
   }
   return auditsToSend(audits, reports.reports, now, window.endsAt).filter((bundle) => mayAuditorSend(bundle, auditor, online, now))

@@ -816,7 +816,9 @@ after the DIFF was shared. If it flags the same check or finds SAME, both audits
 out in one transaction; if it stays undecided, the next auditor is asked. With no
 answer after 24 hours, or with less than 24 hours left in the epoch, the first
 audit goes out alone. Any auditor can send the audits of one that went offline;
-each audit is credited to the auditor that signed it. When no other auditor can be
+each audit is credited to the auditor that signed it. An audit that nobody could
+send within two more hours lapses: it no longer counts, and its auditor's next
+`exchange` prepares it again. When no other auditor can be
 reached, `verifier submit` sends every audit as it is, except one the others already
 have, which still waits for its answer.
 `verifier.channel.enabled: false` turns the sharing off.

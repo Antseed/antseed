@@ -15,6 +15,7 @@ import { postState, type AuditorChannel } from '../../../verifier/channel/channe
 import type { AuditorState } from '../../../verifier/channel/messages.js'
 import { ChannelNetwork, type OutOfReach } from '../../../verifier/channel/network.js'
 import { loadOwnState, ownStateDirectory, saveOwnState, type HeldAudit, type OwnState } from '../../../verifier/channel/own-state.js'
+import { hasLapsed } from '../../../verifier/channel/reports.js'
 import { channelEnabled, channelNetworkOptions } from '../../../verifier/channel/settings.js'
 import { channelStorePath, loadChannelStore } from '../../../verifier/channel/store.js'
 import { channelView } from '../../../verifier/channel/view.js'
@@ -27,7 +28,7 @@ import { resolveAuditorSigner, type AuditorSigner } from './auditor-identity.js'
 import { type ExchangeContext, type ExchangeModule } from './exchange-context.js'
 import { kbfExchange } from './exchange-kbf.js'
 import { verifierTestTiming } from './run.js'
-import { waitForSubmitLock } from './submit-workflow.js'
+import { pendingTransactionCount, waitForSubmitLock } from './submit-workflow.js'
 
 /**
  * `verifier exchange`: one round with the other auditors over the auditor channel. It reads their posts, signs and holds
@@ -175,9 +176,10 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   }
   // Read from disk each time: the others also swap posts by calling, at any moment.
   const stored = () => loadChannelStore(channelStorePath(input.dataDir, chainId, registry), own.epoch)
-  /** Notes which of the held audits another auditor has by now. */
+  /** Notes which of the held audits another auditor has by now. One that lapsed is shared again. */
   const noteShared = async () => {
-    const back = new Set((await stored()).posts[auditor]?.state.audits.map((audit) => audit.evidenceHash))
+    const at = await now()
+    const back = new Set((await stored()).posts[auditor]?.state.audits.filter((audit) => !hasLapsed(audit, at, endsAt)).map((audit) => audit.evidenceHash))
     if (own.audits.every((held) => held.shared || !back.has(held.audit.evidenceHash))) return
     for (const held of own.audits) if (back.has(held.audit.evidenceHash)) held.shared = true
     await save()
@@ -213,10 +215,14 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
     }
   }
   await noteShared()
+  // Read before `settle` looks what is on-chain, as there.
+  const isSending = own.audits.some((held) => !held.shared) && await pendingTransactionCount(suite, auditor) !== 0
   for (const module of MODULES) await attempt('check which of the held audits are on-chain', () => module.settle(context))
   // What no other auditor got is decided again on what the channel says now: another one may have answered in the meantime.
-  unshared = own.audits.filter((held) => !held.shared)
-  own.audits = own.audits.filter((held) => held.shared)
+  if (!isSending) {
+    unshared = own.audits.filter((held) => !held.shared)
+    own.audits = own.audits.filter((held) => held.shared)
+  }
   await attempt('post', share)
   if (input.signal?.aborted) return failed
   if ((await context.view()).usable) {

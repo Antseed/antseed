@@ -28,31 +28,21 @@ export function needsChannel(rows: readonly Row[], now: number, epochEndsAt: num
 }
 
 /**
- * Tells of a model's seller whether two auditors other than `auditor` have settled it: before the audit with
- * `evidenceHash` was shared, or on-chain; by now without one. `reports` count lapsed audits too (`withChannelReports`).
+ * Whether two other auditors had settled one of the audit's sellers before this audit was shared, or on-chain. Such a third
+ * opinion is never sent, however early it was decided: a late SAME would clear the DIFF that the two confirmed.
  */
-export function settledByOthers(
-  auditor: string,
+export function isThirdOpinion(
+  audit: SignedKbfAudit,
   { events: all, opinionEvents: events = all, payoutByAuditor, revoked }: Pick<ModuleReports, 'events' | 'opinionEvents' | 'payoutByAuditor' | 'revoked'>,
-  evidenceHash?: string,
-): (modelHash: string, seller: { agentId: bigint | string; serviceHash: string }) => boolean {
-  const voter = payoutByAuditor.get(auditor) ?? auditor
+): boolean {
+  const voter = payoutByAuditor.get(audit.auditor) ?? audit.auditor
   // On-chain reports first, then the channel's by the time they were shared.
-  const shared = events.findIndex((event) => event.transactionHash === evidenceHash)
+  const shared = events.findIndex((event) => event.transactionHash === audit.evidenceHash)
   const reports = epochReports((shared < 0 ? events : events.slice(0, shared)).filter((event) => voterOf(event) !== voter), { revoked })
-  return (modelHash, { agentId, serviceHash }) => {
-    const report = reports.get(reportKey(BigInt(agentId), serviceHash, modelHash))
+  return audit.serviceResults.some((row) => {
+    const report = reports.get(reportKey(BigInt(row.agentId), row.serviceHash, audit.modelHash))
     return report !== undefined && isSettled(report)
-  }
-}
-
-/**
- * Whether two others had settled one of the audit's sellers before it. Such a third opinion is never sent, however early
- * it was decided: a late SAME would clear the DIFF that the two confirmed.
- */
-export function isThirdOpinion(audit: SignedKbfAudit, reports: Parameters<typeof settledByOthers>[1]): boolean {
-  const isSettledByOthers = settledByOthers(audit.auditor, reports, audit.evidenceHash)
-  return audit.serviceResults.some((row) => isSettledByOthers(audit.modelHash, row))
+  })
 }
 
 /** Signed audits of one model that go out together, oldest first, and since when they are ready. */
