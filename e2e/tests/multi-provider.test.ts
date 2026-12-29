@@ -88,7 +88,7 @@ describe('Multi-provider: single node with two provider plugins', () => {
   // Each request is sent on its provider's own protocol, as the buyer proxy sends it after any
   // translation: the seller forwards a request as received, so it refuses another protocol's endpoint.
   // The `anthropic` provider speaks Messages and the `openai` one Chat Completions (inferred from their names).
-  function makeRequest(service: string): SerializedHttpRequest {
+  function makeRequest(service: string, path: '/v1/messages' | '/v1/chat/completions'): SerializedHttpRequest {
     const body = JSON.stringify({
       model: service,
       max_tokens: 256,
@@ -97,7 +97,7 @@ describe('Multi-provider: single node with two provider plugins', () => {
     return {
       requestId: randomUUID(),
       method: 'POST',
-      path: service.startsWith('gpt-') ? '/v1/chat/completions' : '/v1/messages',
+      path,
       headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(body),
     };
@@ -151,7 +151,7 @@ describe('Multi-provider: single node with two provider plugins', () => {
     const { providerA, providerB, seller } = await setupMultiProviderNetwork();
 
     // Request a service from provider A
-    const responseA = await buyerNode!.sendRequest(seller, makeRequest('claude-sonnet-4-5-20250929'));
+    const responseA = await buyerNode!.sendRequest(seller, makeRequest('claude-sonnet-4-5-20250929', '/v1/messages'));
     expect(responseA.statusCode).toBe(200);
     const bodyA = JSON.parse(new TextDecoder().decode(responseA.body));
     expect(bodyA.content[0].text).toBe('Response from anthropic');
@@ -159,7 +159,7 @@ describe('Multi-provider: single node with two provider plugins', () => {
     expect(providerB.requestCount).toBe(0);
 
     // Request a service from provider B
-    const responseB = await buyerNode!.sendRequest(seller, makeRequest('gpt-4o'));
+    const responseB = await buyerNode!.sendRequest(seller, makeRequest('gpt-4o', '/v1/chat/completions'));
     expect(responseB.statusCode).toBe(200);
     const bodyB = JSON.parse(new TextDecoder().decode(responseB.body));
     expect(bodyB.content[0].text).toBe('Response from openai');
@@ -184,10 +184,10 @@ describe('Multi-provider: single node with two provider plugins', () => {
     const { providerA, providerB, seller } = await setupMultiProviderNetwork();
 
     const requests = [
-      buyerNode!.sendRequest(seller, makeRequest('claude-sonnet-4-5-20250929')),
-      buyerNode!.sendRequest(seller, makeRequest('gpt-4o')),
-      buyerNode!.sendRequest(seller, makeRequest('claude-opus-4-1-20250903')),
-      buyerNode!.sendRequest(seller, makeRequest('gpt-4o-mini')),
+      buyerNode!.sendRequest(seller, makeRequest('claude-sonnet-4-5-20250929', '/v1/messages')),
+      buyerNode!.sendRequest(seller, makeRequest('gpt-4o', '/v1/chat/completions')),
+      buyerNode!.sendRequest(seller, makeRequest('claude-opus-4-1-20250903', '/v1/messages')),
+      buyerNode!.sendRequest(seller, makeRequest('gpt-4o-mini', '/v1/chat/completions')),
     ];
 
     const responses = await Promise.all(requests);

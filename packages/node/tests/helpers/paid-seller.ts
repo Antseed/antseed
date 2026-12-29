@@ -75,14 +75,15 @@ export async function servePaid(provider: Provider, { body, method = 'POST', pat
       payload: encodeHttpRequest({ requestId: `req-${index + 1}`, method: next.method, path: next.path, headers: { 'content-type': contentType }, body: next.body }),
     });
   }
-  const frames = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message).filter((message) => message.type === MessageType.HttpResponse);
-  const frame = frames[0]!;
-  const chunks = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message).filter((message) => message.type === MessageType.HttpResponseChunk).map((message) => new TextDecoder().decode(decodeHttpResponseChunk(message.payload).data));
-  const response = decodeHttpResponse(frame.payload);
+  const messages = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message);
+  const responses = messages.filter((message) => message.type === MessageType.HttpResponse).map((message) => decodeHttpResponse(message.payload));
+  const chunks = messages.filter((message) => message.type === MessageType.HttpResponseChunk).map((message) => new TextDecoder().decode(decodeHttpResponseChunk(message.payload).data));
+  const [response] = responses;
+  if (!response) throw new Error('Expected a seller response');
   return {
     response,
     /** Every whole answer sent, in order. */
-    responses: frames.map((message) => decodeHttpResponse(message.payload)),
+    responses,
     /** The error code of a refusal, if the answer is one. */
     code: response.statusCode >= 400 ? errorCode(response.body) : undefined,
     chunks,

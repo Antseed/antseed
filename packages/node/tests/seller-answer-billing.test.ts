@@ -346,9 +346,9 @@ describe('seller request paths', () => {
 
   it('refuses a request on a path no protocol claims before billing or reaching the provider', async () => {
     const provider = { ...plainProvider(200, chatAnswer), serviceApiProtocols: { 'test-model': ['openai-chat-completions' as const] } };
-    const { response, spent, needAuth } = await serve(provider, { path: '/v1/embeddings' });
+    const { response, code, spent, needAuth } = await serve(provider, { path: '/v1/embeddings' });
     expect(response.statusCode).toBe(404);
-    expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('endpoint_not_served');
+    expect(code).toBe('endpoint_not_served');
     expect(provider.handleRequest).not.toHaveBeenCalled();
     expect(needAuth).toBeUndefined();
     expect(spent).toBe(0n);
@@ -397,9 +397,9 @@ describe('seller request paths', () => {
     ['a resource id', '/v1/responses/resp_1-a~b/cancel'],
   ])('refuses %s as no endpoint of the service, not as a path', async (_shape, path) => {
     const provider = plainProvider(200, chatAnswer);
-    const { response } = await serve(provider, { path });
+    const { response, code } = await serve(provider, { path });
     expect(response.statusCode).toBe(404);
-    expect(JSON.parse(new TextDecoder().decode(response.body)).error.code).toBe('endpoint_not_served');
+    expect(code).toBe('endpoint_not_served');
     expect(provider.handleRequest).not.toHaveBeenCalled();
   });
 });

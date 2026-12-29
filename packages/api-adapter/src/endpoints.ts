@@ -1,6 +1,6 @@
 import { IRP_MODELS_PATH, IRP_RANK_PATH } from '@antseed/protocol/irp';
 import type { ServiceApiProtocol } from './types.js';
-import { FAL_CREATE_PATH, FAL_DOWNLOAD_PATH, VENICE_CREATE_PATH, VENICE_DOWNLOAD_PATH } from './native-video.js';
+import { NATIVE_VIDEO_PATHS, type NativeVideoProtocol } from './native-video.js';
 
 interface ServiceApiEndpoint {
   method: string;
@@ -9,6 +9,10 @@ interface ServiceApiEndpoint {
 }
 
 const post = (path: string): ServiceApiEndpoint => ({ method: 'POST', path });
+
+/** A native video protocol's create and retrieve, from the table the video router reads. */
+const videoEndpoints = (protocol: NativeVideoProtocol): [ServiceApiEndpoint, ServiceApiEndpoint] =>
+  [post(NATIVE_VIDEO_PATHS[protocol].create), post(NATIVE_VIDEO_PATHS[protocol].retrieve)];
 
 /**
  * The Responses compaction Codex sends: inference on the request's own input,
@@ -34,8 +38,8 @@ const SERVICE_API_ENDPOINTS: Readonly<Record<ServiceApiProtocol, readonly [Servi
   'openai-responses': [post('/v1/responses'), post(RESPONSES_COMPACT_PATH)],
   'openai-images': [post('/v1/images/generations'), post('/v1/images/edits')],
   'typesafe-systemone': [post('/v1/systemone')],
-  'venice-video': [post(VENICE_CREATE_PATH), post(VENICE_DOWNLOAD_PATH)],
-  'fal-video': [post(FAL_CREATE_PATH), post(FAL_DOWNLOAD_PATH)],
+  'venice-video': videoEndpoints('venice-video'),
+  'fal-video': videoEndpoints('fal-video'),
   'irp-suggest': [{ method: 'GET', path: IRP_MODELS_PATH }, post(IRP_RANK_PATH)],
   'openai-audio-speech': [post('/v1/audio/speech')],
 };

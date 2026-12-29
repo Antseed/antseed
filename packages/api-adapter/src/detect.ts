@@ -1,4 +1,5 @@
 import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
+import { isIrpPath } from '@antseed/protocol/irp';
 import { detectNativeVideoProtocol } from './native-video.js';
 
 const ANTHROPIC_PROVIDER_NAMES = new Set(['anthropic', 'claude-code', 'claude-oauth']);
@@ -46,15 +47,13 @@ export function detectRequestServiceApiProtocol(
   if (normalizedPath.startsWith('/v1/systemone')) {
     return 'typesafe-systemone';
   }
-  const pathOnly = normalizedPath.split('?')[0];
   // Inference Routing Protocol suggest-only mode (see @antseed/protocol/irp).
-  if (pathOnly === '/v1/routing/models' || pathOnly === '/v1/routing/rank') {
-    return 'irp-suggest';
-  }
+  if (isIrpPath(normalizedPath)) return 'irp-suggest';
 
   // Anthropic's retired text completion API is no Messages request, whatever its headers say:
   // translating it would drop its `prompt`, so it is left unrecognized.
-  if (pathOnly === '/v1/complete' || pathOnly?.startsWith('/v1/complete/')) return null;
+  const pathOnly = normalizedPath.split('?', 1)[0]!;
+  if (pathOnly === '/v1/complete' || pathOnly.startsWith('/v1/complete/')) return null;
 
   const hasAnthropicVersionHeader = Object.keys(request.headers)
     .some((key) => key.toLowerCase() === 'anthropic-version');

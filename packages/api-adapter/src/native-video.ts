@@ -14,26 +14,26 @@ export interface NativeVideoRoute {
 
 type JsonObject = Record<string, unknown>;
 
-export const VENICE_CREATE_PATH = '/api/v1/video/queue';
-export const VENICE_DOWNLOAD_PATH = '/api/v1/video/retrieve';
 const VENICE_QUEUE_ID = /^[A-Za-z0-9_-]{1,256}$/;
 const VENICE_AUTO_DURATIONS = new Set(['auto', 'Auto', '-1', '1 gen']);
 
-/**
- * fal's own API puts the model in the URL. Antseed routes on the body `model`,
- * so fal video uses fixed paths with the fal endpoint ID as `model`; the
- * seller rebuilds fal's queue URLs from it.
- */
-export const FAL_CREATE_PATH = '/fal/v1/video/queue';
-export const FAL_DOWNLOAD_PATH = '/fal/v1/video/retrieve';
 const FAL_REQUEST_ID = /^[A-Za-z0-9-]{1,128}$/;
 
-const ROUTES: Record<string, NativeVideoRoute> = {
-  [VENICE_CREATE_PATH]: { protocol: 'venice-video', action: 'create' },
-  [VENICE_DOWNLOAD_PATH]: { protocol: 'venice-video', action: 'retrieve' },
-  [FAL_CREATE_PATH]: { protocol: 'fal-video', action: 'create' },
-  [FAL_DOWNLOAD_PATH]: { protocol: 'fal-video', action: 'retrieve' },
+/**
+ * The paths of each native video protocol: the create and the retrieve, both POST. fal's own API
+ * puts the model in the URL; Antseed routes on the body `model`, so fal video uses fixed paths
+ * with the fal endpoint ID as `model`, and the seller rebuilds fal's queue URLs from it.
+ */
+export const NATIVE_VIDEO_PATHS: Readonly<Record<NativeVideoProtocol, Readonly<Record<NativeVideoRoute['action'], string>>>> = {
+  'venice-video': { create: '/api/v1/video/queue', retrieve: '/api/v1/video/retrieve' },
+  'fal-video': { create: '/fal/v1/video/queue', retrieve: '/fal/v1/video/retrieve' },
 };
+
+const ROUTES: Record<string, NativeVideoRoute> = Object.fromEntries(
+  (Object.entries(NATIVE_VIDEO_PATHS) as Array<[NativeVideoProtocol, Record<NativeVideoRoute['action'], string>]>)
+    .flatMap(([protocol, paths]) => (Object.entries(paths) as Array<[NativeVideoRoute['action'], string]>)
+      .map(([action, path]) => [path, { protocol, action }] as const)),
+);
 
 export function detectNativeVideoProtocol(path: string): NativeVideoProtocol | null {
   return ROUTES[normalizedRequestPath(path)]?.protocol ?? null;
