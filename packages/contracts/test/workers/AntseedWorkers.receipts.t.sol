@@ -7,6 +7,7 @@ import {AntseedColonyPool} from "../../staking/AntseedColonyPool.sol";
 import {IAntseedStats} from "../../interfaces/IAntseedStats.sol";
 import {AntseedWorkers} from "../../workers/AntseedWorkers.sol";
 import {SelfStatedEvidence} from "../../workers/SelfStatedEvidence.sol";
+import {WorkerTailEntry, WorkerTailHelper} from "../helpers/WorkerTailHelper.sol";
 import {WorkersFixture, PoolSeller} from "./WorkersFixture.sol";
 
 /**
@@ -37,6 +38,22 @@ contract AntseedWorkersReceiptsTest is WorkersFixture {
         metadata = _metadata(count, _root(receipts, count));
         cumulative = receipts[count - 1].cumulativeAmount;
         buyerSig = _sig(BUYER_PK, _spendingDigest(id, cumulative, metadata));
+    }
+
+    /// @dev Canonical ascending Colony Pool worker-attribution tail for the three fixture workers.
+    function _threeWorkerTail(bytes32 magic) internal view returns (bytes memory) {
+        WorkerTailEntry[] memory entries = new WorkerTailEntry[](3);
+        entries[0] = WorkerTailEntry(mac, 1000);
+        entries[1] = WorkerTailEntry(cuda, 2000);
+        entries[2] = WorkerTailEntry(spark, 3000);
+        for (uint256 i = 0; i < 3; ++i) {
+            for (uint256 j = i + 1; j < 3; ++j) {
+                if (entries[j].worker < entries[i].worker) {
+                    (entries[i], entries[j]) = (entries[j], entries[i]);
+                }
+            }
+        }
+        return WorkerTailHelper.encodeWorkerTail(entries, magic);
     }
 
     // ═══ three machines, one channel, one contract ══════════════════════════════
@@ -501,26 +518,7 @@ contract AntseedWorkersReceiptsTest is WorkersFixture {
         );
 
         // Append Colony Pool worker attribution tail sorted strictly ascending by worker address.
-        address[3] memory sortedWorkers = [mac, cuda, spark];
-        uint128[3] memory sortedAmounts = [uint128(1000), uint128(2000), uint128(3000)];
-        for (uint256 i = 0; i < 3; ++i) {
-            for (uint256 j = i + 1; j < 3; ++j) {
-                if (sortedWorkers[j] < sortedWorkers[i]) {
-                    (sortedWorkers[i], sortedWorkers[j]) = (sortedWorkers[j], sortedWorkers[i]);
-                    (sortedAmounts[i], sortedAmounts[j]) = (sortedAmounts[j], sortedAmounts[i]);
-                }
-            }
-        }
-        bytes memory workerTail = abi.encodePacked(
-            sortedWorkers[0],
-            sortedAmounts[0],
-            sortedWorkers[1],
-            sortedAmounts[1],
-            sortedWorkers[2],
-            sortedAmounts[2],
-            uint8(3),
-            keccak256("antseed:worker-attribution:v1")
-        );
+        bytes memory workerTail = _threeWorkerTail(keccak256("antseed:worker-attribution:v1"));
         bytes memory metadata = abi.encodePacked(abiMetadata, workerTail);
 
         assertEq(workers.rootIn(metadata), root, "receipt root read from head despite non-empty services and worker tail");
@@ -552,7 +550,8 @@ contract AntseedWorkersReceiptsTest is WorkersFixture {
 
     function test_colonyPoolSettlesAndAttributesMetadataV6WithReceiptRoot() public {
         address poolOwner = address(0xC001);
-        address poolOperator = address(0xC010);
+        uint256 poolOperatorPk = 0xC010;
+        address poolOperator = vm.addr(poolOperatorPk);
         address remainderSink = address(0x5EED);
 
         vm.startPrank(poolOwner);
@@ -565,7 +564,33 @@ contract AntseedWorkersReceiptsTest is WorkersFixture {
         usdc.approve(address(staking), 10_000_000);
         staking.stakeFor(address(pool), poolAgentId, 10_000_000);
 
-        _registerAllThree(address(pool));
+        // Register mac and cuda via direct calls from the delegated poolOperator (empty operatorSig).
+        uint256 regDeadline = vm.getBlockTimestamp() + 1 hours;
+        {
+            bytes memory macEv = _quorumEvidence(mac, address(pool), MAC, 2);
+            bytes memory macSig = _sig(MAC_PK, _registerDigest(mac, address(pool), address(quorum), macEv, regDeadline));
+            vm.prank(poolOperator);
+            workers.register(mac, address(pool), address(quorum), macEv, regDeadline, macSig, "");
+
+            bytes memory cudaEv = _zkEvidence(cuda, address(pool), CUDA);
+            bytes memory cudaSig = _sig(CUDA_PK, _registerDigest(cuda, address(pool), address(zk), cudaEv, regDeadline));
+            vm.prank(poolOperator);
+            workers.register(cuda, address(pool), address(zk), cudaEv, regDeadline, cudaSig, "");
+
+            // Register spark via gasless relay with poolOperator's EIP-712 operatorSig.
+            bytes memory sparkEv = _selfEvidence(SPARK, _until());
+            bytes32 sparkDigest = _registerDigest(spark, address(pool), address(selfStated), sparkEv, regDeadline);
+            vm.prank(relayer);
+            workers.register(
+                spark,
+                address(pool),
+                address(selfStated),
+                sparkEv,
+                regDeadline,
+                _sig(SPARK_PK, sparkDigest),
+                _sig(poolOperatorPk, sparkDigest)
+            );
+        }
 
         bytes32 salt = keccak256("colony-pool-v6");
         bytes32 id = channels.computeChannelId(buyer, address(pool), salt);
@@ -603,26 +628,7 @@ contract AntseedWorkersReceiptsTest is WorkersFixture {
             root
         );
 
-        address[3] memory sortedWorkers = [mac, cuda, spark];
-        uint128[3] memory sortedAmounts = [uint128(1000), uint128(2000), uint128(3000)];
-        for (uint256 i = 0; i < 3; ++i) {
-            for (uint256 j = i + 1; j < 3; ++j) {
-                if (sortedWorkers[j] < sortedWorkers[i]) {
-                    (sortedWorkers[i], sortedWorkers[j]) = (sortedWorkers[j], sortedWorkers[i]);
-                    (sortedAmounts[i], sortedAmounts[j]) = (sortedAmounts[j], sortedAmounts[i]);
-                }
-            }
-        }
-        bytes memory workerTail = abi.encodePacked(
-            sortedWorkers[0],
-            sortedAmounts[0],
-            sortedWorkers[1],
-            sortedAmounts[1],
-            sortedWorkers[2],
-            sortedAmounts[2],
-            uint8(3),
-            pool.WORKER_TAIL_MAGIC()
-        );
+        bytes memory workerTail = _threeWorkerTail(pool.WORKER_TAIL_MAGIC());
         bytes memory metadata = abi.encodePacked(abiMetadata, workerTail);
         assertEq(workers.rootIn(metadata), root);
 
@@ -830,6 +836,86 @@ contract AntseedWorkersReceiptsTest is WorkersFixture {
         assertFalse(workers.inferenceSettled(metadata, receipts[0], proof, macSig));
     }
 
+    /// @notice Documents and locks in the latest-settlement inclusion-check boundary: `inferenceSettled`
+    ///         checks individual leaf inclusion and `cost <= cumulativeAmount <= settled`, and does not
+    ///         prevent two distinct leaves in one signed tree from claiming overlapping shares of `settled`.
+    function test_inferenceSettled_isInclusionCheckAndAllowsOverlappingLeafCosts() public {
+        _registerAllThree(seller);
+        bytes32 id = _reserve(keccak256("overlapping-costs"));
+
+        uint48 servedAt = uint48(vm.getBlockTimestamp());
+        AntseedWorkers.Receipt[] memory receipts = new AntseedWorkers.Receipt[](2);
+        receipts[0] = AntseedWorkers.Receipt({
+            channelId: id,
+            index: 1,
+            worker: mac,
+            requestHash: keccak256("req-overlap-1"),
+            responseHash: keccak256("res-overlap-1"),
+            cost: 100,
+            cumulativeAmount: 100,
+            servedAt: servedAt
+        });
+        receipts[1] = AntseedWorkers.Receipt({
+            channelId: id,
+            index: 2,
+            worker: cuda,
+            requestHash: keccak256("req-overlap-2"),
+            responseHash: keccak256("res-overlap-2"),
+            cost: 100,
+            cumulativeAmount: 100,
+            servedAt: servedAt
+        });
+        vm.warp(vm.getBlockTimestamp() + 1);
+
+        bytes memory metadata = _metadata(2, _root(receipts, 2));
+        bytes memory buyerSig = _sig(BUYER_PK, _spendingDigest(id, 100, metadata));
+        bytes32[] memory proof1 = _proof(receipts, 2, 1);
+        bytes32[] memory proof2 = _proof(receipts, 2, 2);
+        bytes memory macSig = _receiptSig(MAC_PK, receipts[0]);
+        bytes memory cudaSig = _receiptSig(CUDA_PK, receipts[1]);
+
+        vm.prank(seller);
+        channels.settle(id, 100, metadata, buyerSig);
+
+        assertTrue(workers.inferenceSettled(metadata, receipts[0], proof1, macSig), "leaf 1 included in latest settled tree");
+        assertTrue(workers.inferenceSettled(metadata, receipts[1], proof2, cudaSig), "leaf 2 included in latest settled tree");
+    }
+
+    /// @notice Across successive settlements, `inferenceSettled` follows the latest settled root while
+    ///         earlier `inferenceSigned` proofs remain valid.
+    function test_receiptProofsAcrossSuccessiveSettlements() public {
+        _registerAllThree(seller);
+        bytes32 id = _reserve(keccak256("successive-settlements"));
+
+        address[] memory served = new address[](2);
+        (served[0], served[1]) = (mac, cuda);
+        AntseedWorkers.Receipt[] memory receipts = _serve(id, served);
+
+        // First settlement commits to the 1-receipt tree (cumulative 1000).
+        (bytes memory meta1, uint256 cum1, bytes memory buyerSig1) = _state(id, receipts, 1);
+        bytes32[] memory proof1InTree1 = _proof(receipts, 1, 1);
+        bytes memory macSig = _receiptSig(MAC_PK, receipts[0]);
+
+        vm.prank(seller);
+        channels.settle(id, uint128(cum1), meta1, buyerSig1);
+        assertTrue(workers.inferenceSettled(meta1, receipts[0], proof1InTree1, macSig), "leaf 1 settled under tree 1");
+        assertTrue(workers.inferenceSigned(meta1, cum1, receipts[0], proof1InTree1, buyerSig1, macSig));
+
+        // Second settlement (channel close) commits to the extended 2-receipt tree (cumulative 3000).
+        (bytes memory meta2, uint256 cum2, bytes memory buyerSig2) = _state(id, receipts, 2);
+        bytes32[] memory proof1InTree2 = _proof(receipts, 2, 1);
+        bytes32[] memory proof2InTree2 = _proof(receipts, 2, 2);
+        bytes memory cudaSig = _receiptSig(CUDA_PK, receipts[1]);
+
+        vm.prank(seller);
+        channels.close(id, uint128(cum2), meta2, buyerSig2);
+
+        assertTrue(workers.inferenceSettled(meta2, receipts[0], proof1InTree2, macSig), "leaf 1 verifies under new settled root");
+        assertTrue(workers.inferenceSettled(meta2, receipts[1], proof2InTree2, cudaSig), "leaf 2 verifies under new settled root");
+        assertFalse(workers.inferenceSettled(meta1, receipts[0], proof1InTree1, macSig), "old settled metadata no longer passes");
+        assertTrue(workers.inferenceSigned(meta1, cum1, receipts[0], proof1InTree1, buyerSig1, macSig), "old signed proof still passes");
+    }
+
     // ═══ fuzz ═══════════════════════════════════════════════════════════════════
 
     /// @notice Whatever field of a receipt is changed, by whatever amount, neither proof accepts it: with the
@@ -837,6 +923,8 @@ contract AntseedWorkersReceiptsTest is WorkersFixture {
     function testFuzz_anyChangedReceiptFieldBreaksBothProofs(uint8 field, uint64 noise, bool resign) public {
         vm.assume(noise != 0);
         _registerAllThree(seller);
+        // Advance past registration so subtracting 1..1000 seconds keeps `forged.servedAt` inside the period.
+        vm.warp(vm.getBlockTimestamp() + 1005);
         bytes32 id = _reserve(keccak256("s1"));
         AntseedWorkers.Receipt[] memory receipts = _serve(id, _three());
         (bytes memory metadata, uint256 cumulative, bytes memory buyerSig) = _state(id, receipts, 3);
@@ -856,7 +944,10 @@ contract AntseedWorkersReceiptsTest is WorkersFixture {
         if (which == 4) forged.responseHash = bytes32(uint256(forged.responseHash) ^ noise);
         if (which == 5) forged.cost ^= noise;
         if (which == 6) forged.cumulativeAmount ^= noise;
-        if (which == 7) forged.servedAt -= uint48(noise % 1000) + 1;
+        if (which == 7) {
+            forged.servedAt -= uint48(noise % 1000) + 1;
+            assertTrue(workers.wasWorkerOf(forged.worker, seller, forged.servedAt), "forged timestamp stays within registration");
+        }
         if (resign) sparkSig = _receiptSig(SPARK_PK, forged);
 
         assertFalse(workers.inferenceSettled(metadata, forged, proof, sparkSig));

@@ -52,6 +52,7 @@ contract WorkersHandler is Test {
     uint256 public registrations;
     uint256 public revocations;
     uint256 public refusals;
+    uint256 public calls;
     /// @dev Calls that had to be refused and went through. Counted, not reverted: a revert in a handler is
     ///      rolled back and would hide it.
     uint256 public forbidden;
@@ -132,12 +133,16 @@ contract WorkersHandler is Test {
         model[worker] = Model(true, operator, verifier, level, until > cap ? cap : until, machine);
         expectedCount[worker]++;
         registrations++;
+        calls++;
     }
 
     /// @dev A machine that was voided, or a verifier that no longer registers, must be refused.
     function refusedRegistration(uint256 workerSeed, uint256 machineSeed) external {
         bytes32 machine = machineAt(machineSeed);
-        if (!voided[machine] && !strongRetired && !strongDistrusted) return;
+        if (!voided[machine] && !strongRetired && !strongDistrusted) {
+            calls++;
+            return;
+        }
         address worker = workerAt(workerSeed);
         address operator = vm.addr(operatorKeys[0]);
         uint48 until = uint48(vm.getBlockTimestamp() + 1 days);
@@ -149,23 +154,45 @@ contract WorkersHandler is Test {
             forbidden++; // a voided machine or a retired verifier registered a worker
         } catch {}
         refusals++;
+        calls++;
     }
 
     function revokeByOperator(uint256 workerSeed) external {
         address worker = workerAt(workerSeed);
         Model storage m = model[worker];
-        if (!m.registered || vm.getBlockTimestamp() >= m.until) return;
+        if (!m.registered || vm.getBlockTimestamp() >= m.until) {
+            calls++;
+            return;
+        }
         vm.prank(m.operator);
         workers.revoke(worker);
         m.until = uint48(vm.getBlockTimestamp());
         revocations++;
+        calls++;
+    }
+
+    function revokeByWorker(uint256 workerSeed) external {
+        address worker = workerAt(workerSeed);
+        Model storage m = model[worker];
+        if (!m.registered || vm.getBlockTimestamp() >= m.until) {
+            calls++;
+            return;
+        }
+        vm.prank(worker);
+        workers.revoke(worker);
+        m.until = uint48(vm.getBlockTimestamp());
+        revocations++;
+        calls++;
     }
 
     /// @dev By signature: the worker's own, or its operator's.
     function revokeBySignature(uint256 workerSeed, bool byOperator) external {
         address worker = workerAt(workerSeed);
         Model storage m = model[worker];
-        if (!m.registered || vm.getBlockTimestamp() >= m.until) return;
+        if (!m.registered || vm.getBlockTimestamp() >= m.until) {
+            calls++;
+            return;
+        }
         uint256 signer = _key(workerSeed);
         if (byOperator) signer = m.operator == vm.addr(operatorKeys[0]) ? operatorKeys[0] : operatorKeys[1];
         uint256 deadline = vm.getBlockTimestamp() + 1;
@@ -177,20 +204,26 @@ contract WorkersHandler is Test {
         workers.revokeBySig(worker, deadline, signature);
         m.until = uint48(vm.getBlockTimestamp());
         revocations++;
+        calls++;
     }
 
     function strangerCannotRevoke(uint256 workerSeed, address stranger) external {
         address worker = workerAt(workerSeed);
         Model storage m = model[worker];
-        if (!m.registered || vm.getBlockTimestamp() >= m.until || stranger == m.operator) return;
+        if (!m.registered || vm.getBlockTimestamp() >= m.until || stranger == m.operator || stranger == worker) {
+            calls++;
+            return;
+        }
         vm.prank(stranger);
         try workers.revoke(worker) {
             forbidden++; // a stranger revoked a worker
         } catch {}
+        calls++;
     }
 
     function warp(uint32 jump) external {
         vm.warp(vm.getBlockTimestamp() + bound(jump, 1, 40 days));
+        calls++;
     }
 
     function voidMachine(uint256 machineSeed) external {
@@ -200,25 +233,38 @@ contract WorkersHandler is Test {
             try strong.voidAt(workers, machine) {
                 forbidden++; // a distrusted verifier voided a machine
             } catch {}
+            calls++;
             return;
         }
         strong.voidAt(workers, machine);
         voided[machine] = true;
+        calls++;
     }
 
     function retireStrong() external {
-        if (strongRetired || strongDistrusted) return;
+        if (strongRetired || strongDistrusted) {
+            calls++;
+            return;
+        }
         workers.retireVerifier(address(strong));
         strongRetired = true;
+        calls++;
     }
 
     function distrustStrong() external {
-        if (strongDistrusted) return;
+        if (strongDistrusted) {
+            calls++;
+            return;
+        }
         workers.distrustVerifier(address(strong));
         strongDistrusted = true;
+        calls++;
     }
 }
 
+/// forge-config: default.invariant.fail-on-revert = true
+/// forge-config: deep-fuzz.invariant.fail-on-revert = true
+/// forge-config: snapshot.invariant.fail-on-revert = true
 contract AntseedWorkersInvariant is Test {
     WorkersHandler handler;
     AntseedWorkers workers;
@@ -290,5 +336,10 @@ contract AntseedWorkersInvariant is Test {
     /// @notice Nothing the handler expected to be refused ever went through.
     function invariant_nothingForbiddenWentThrough() public view {
         assertEq(handler.forbidden(), 0, "a call that had to be refused went through");
+    }
+
+    /// @notice Confirm every invariant sequence actually drove handler actions without reverting.
+    function afterInvariant() public view {
+        assertGt(handler.calls(), 0, "invariant campaign executed no calls");
     }
 }

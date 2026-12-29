@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {Vm} from "forge-std/Vm.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {AntseedColonyPool} from "../../staking/AntseedColonyPool.sol";
 import {AntseedWorkers} from "../../workers/AntseedWorkers.sol";
 import {SelfStatedEvidence} from "../../workers/SelfStatedEvidence.sol";
 import {AttestorQuorumEvidence} from "../../workers/AttestorQuorumEvidence.sol";
@@ -23,6 +24,42 @@ contract ShortReturnSP1Verifier {
         assembly {
             mstore(0, 0x1234)
             return(0, 16)
+        }
+    }
+}
+
+/// @dev Non-conforming operator contract that reverts on every call (`isOperator` and `isValidSignature`).
+contract RevertingOperatorContract {
+    fallback() external {
+        revert("boom");
+    }
+}
+
+/// @dev Non-conforming operator contract returning malformed payloads (dirty bool word, truncated, or oversized).
+contract GarbageOperatorContract {
+    uint8 public immutable mode;
+
+    constructor(uint8 mode_) {
+        mode = mode_;
+    }
+
+    fallback() external {
+        uint8 m = mode;
+        assembly {
+            if eq(m, 0) {
+                // Dirty bool word: 2 != 1, would panic on `abi.decode(..., (bool))`.
+                mstore(0, 2)
+                return(0, 32)
+            }
+            if eq(m, 1) {
+                // Truncated 16-byte return payload.
+                mstore(0, 1)
+                return(0, 16)
+            }
+            // Oversized 64-byte return payload.
+            mstore(0, 1)
+            mstore(32, 1)
+            return(0, 64)
         }
     }
 }
@@ -564,6 +601,171 @@ contract AntseedWorkersTest is WorkersFixture {
         workers.revokeBySig(cuda, deadline, byAnotherOperator);
         workers.revokeBySig(cuda, deadline, byItsOperator);
         assertFalse(workers.isLive(cuda, address(pool), 1));
+    }
+
+    function test_delegatedSellerOperator_registerAndRevokeDirectAndRelayed() public {
+        address poolOwner = address(0xC001);
+        uint256 poolOperatorPk = 0xC010;
+        address poolOperator = vm.addr(poolOperatorPk);
+        uint256 poolOperator2Pk = 0xC020;
+        address poolOperator2 = vm.addr(poolOperator2Pk);
+
+        vm.prank(poolOwner);
+        AntseedColonyPool pool = new AntseedColonyPool(address(registry), poolOperator);
+
+        uint256 deadline = vm.getBlockTimestamp() + 1 hours;
+
+        // Unauthorized callers and signers fail with OperatorDidNotConsent.
+        bytes memory macEv = _quorumEvidence(mac, address(pool), MAC, 2);
+        bytes32 macDigest = _registerDigest(mac, address(pool), address(quorum), macEv, deadline);
+        bytes memory macSig = _sig(MAC_PK, macDigest);
+
+        vm.prank(relayer);
+        vm.expectRevert(AntseedWorkers.OperatorDidNotConsent.selector);
+        workers.register(mac, address(pool), address(quorum), macEv, deadline, macSig, "");
+
+        vm.prank(poolOwner);
+        vm.expectRevert(AntseedWorkers.OperatorDidNotConsent.selector);
+        workers.register(mac, address(pool), address(quorum), macEv, deadline, macSig, "");
+
+        vm.prank(relayer);
+        vm.expectRevert(AntseedWorkers.OperatorDidNotConsent.selector);
+        workers.register(mac, address(pool), address(quorum), macEv, deadline, macSig, _sig(STRANGER_PK, macDigest));
+
+        // Authorized poolOperator registers mac directly with empty operatorSig.
+        vm.prank(poolOperator);
+        workers.register(mac, address(pool), address(quorum), macEv, deadline, macSig, "");
+        assertTrue(workers.isLive(mac, address(pool), 2));
+
+        // Authorized poolOperator registers cuda via gasless relay with EIP-712 operatorSig.
+        bytes memory cudaEv = _zkEvidence(cuda, address(pool), CUDA);
+        bytes32 cudaDigest = _registerDigest(cuda, address(pool), address(zk), cudaEv, deadline);
+        vm.prank(relayer);
+        workers.register(
+            cuda, address(pool), address(zk), cudaEv, deadline, _sig(CUDA_PK, cudaDigest), _sig(poolOperatorPk, cudaDigest)
+        );
+        assertTrue(workers.isLive(cuda, address(pool), 3));
+
+        // Authorized poolOperator revokes mac directly; WorkerRevoked reports by == poolOperator.
+        vm.expectEmit(true, true, true, true, address(workers));
+        emit AntseedWorkers.WorkerRevoked(mac, address(pool), poolOperator, 0);
+        vm.prank(poolOperator);
+        workers.revoke(mac);
+        assertFalse(workers.isLive(mac, address(pool), 1));
+
+        // Authorized poolOperator revokes cuda via revokeBySig; WorkerRevoked reports by == poolOperator.
+        bytes memory cudaRevokeSig = _sig(poolOperatorPk, workers.revokeDigest(cuda, deadline));
+        vm.expectEmit(true, true, true, true, address(workers));
+        emit AntseedWorkers.WorkerRevoked(cuda, address(pool), poolOperator, 0);
+        vm.prank(relayer);
+        workers.revokeBySig(cuda, deadline, cudaRevokeSig);
+        assertFalse(workers.isLive(cuda, address(pool), 1));
+
+        // Rotate operators: enable poolOperator2 and revoke poolOperator.
+        vm.startPrank(poolOwner);
+        pool.setOperator(poolOperator2, true);
+        pool.setOperator(poolOperator, false);
+        vm.stopPrank();
+
+        // Register spark using active poolOperator2.
+        bytes memory sparkEv = _selfEvidence(SPARK, _until());
+        bytes32 sparkDigest = _registerDigest(spark, address(pool), address(selfStated), sparkEv, deadline);
+        bytes memory sparkSig = _sig(SPARK_PK, sparkDigest);
+
+        // Revoked poolOperator fails to register both directly and via relayed operatorSig.
+        vm.prank(poolOperator);
+        vm.expectRevert(AntseedWorkers.OperatorDidNotConsent.selector);
+        workers.register(spark, address(pool), address(selfStated), sparkEv, deadline, sparkSig, "");
+
+        vm.prank(relayer);
+        vm.expectRevert(AntseedWorkers.OperatorDidNotConsent.selector);
+        workers.register(
+            spark, address(pool), address(selfStated), sparkEv, deadline, sparkSig, _sig(poolOperatorPk, sparkDigest)
+        );
+
+        vm.prank(poolOperator2);
+        workers.register(spark, address(pool), address(selfStated), sparkEv, deadline, sparkSig, "");
+        assertTrue(workers.isLive(spark, address(pool), 1));
+
+        // Revoked poolOperator fails to revoke spark both directly and via revokeBySig.
+        vm.prank(poolOperator);
+        vm.expectRevert(AntseedWorkers.NotAuthorized.selector);
+        workers.revoke(spark);
+
+        bytes memory staleRevokeSig = _sig(poolOperatorPk, workers.revokeDigest(spark, deadline));
+        vm.prank(relayer);
+        vm.expectRevert(AntseedWorkers.InvalidSignature.selector);
+        workers.revokeBySig(spark, deadline, staleRevokeSig);
+        assertTrue(workers.isLive(spark, address(pool), 1));
+
+        // Active poolOperator2 can still revoke spark via signature.
+        bytes memory activeRevokeSig = _sig(poolOperator2Pk, workers.revokeDigest(spark, deadline));
+        vm.expectEmit(true, true, true, true, address(workers));
+        emit AntseedWorkers.WorkerRevoked(spark, address(pool), poolOperator2, 0);
+        vm.prank(relayer);
+        workers.revokeBySig(spark, deadline, activeRevokeSig);
+        assertFalse(workers.isLive(spark, address(pool), 1));
+    }
+
+    function test_nonConformingOperatorContract_returnsFalseAndDoesNotBlockWorkerSelfRevocation() public {
+        address[4] memory badOperators = [
+            address(new RevertingOperatorContract()),
+            address(new GarbageOperatorContract(0)),
+            address(new GarbageOperatorContract(1)),
+            address(new GarbageOperatorContract(2))
+        ];
+
+        uint256 deadline = vm.getBlockTimestamp() + 1 hours;
+        for (uint256 i = 0; i < badOperators.length; ++i) {
+            address badOp = badOperators[i];
+            bytes memory ev = _selfEvidence(SPARK, _until());
+            bytes32 digest = _registerDigest(spark, badOp, address(selfStated), ev, deadline);
+            bytes memory workerSig = _sig(SPARK_PK, digest);
+
+            // Non-conforming isOperator cleanly yields OperatorDidNotConsent (no raw revert/panic).
+            vm.prank(relayer);
+            vm.expectRevert(AntseedWorkers.OperatorDidNotConsent.selector);
+            workers.register(spark, badOp, address(selfStated), ev, deadline, workerSig, "");
+
+            vm.prank(relayer);
+            vm.expectRevert(AntseedWorkers.OperatorDidNotConsent.selector);
+            workers.register(spark, badOp, address(selfStated), ev, deadline, workerSig, _sig(STRANGER_PK, digest));
+
+            // Register directly from badOp so the worker has an active period under it.
+            vm.prank(badOp);
+            workers.register(spark, badOp, address(selfStated), ev, deadline, workerSig, "");
+            assertTrue(workers.isLive(spark, badOp, 1));
+
+            // Unauthorized direct revoke and revokeBySig revert cleanly with NotAuthorized / InvalidSignature.
+            vm.prank(relayer);
+            vm.expectRevert(AntseedWorkers.NotAuthorized.selector);
+            workers.revoke(spark);
+
+            bytes32 revDigest = workers.revokeDigest(spark, deadline);
+            vm.prank(relayer);
+            vm.expectRevert(AntseedWorkers.InvalidSignature.selector);
+            workers.revokeBySig(spark, deadline, _sig(STRANGER_PK, revDigest));
+
+            // Worker self-revocation works directly without invoking the broken operator contract.
+            vm.expectEmit(true, true, true, true, address(workers));
+            emit AntseedWorkers.WorkerRevoked(spark, badOp, spark, workers.periodCount(spark) - 1);
+            vm.prank(spark);
+            workers.revoke(spark);
+            assertFalse(workers.isLive(spark, badOp, 1));
+
+            // Worker self-revocation also works via revokeBySig without invoking the broken operator contract.
+            ev = _selfEvidence(SPARK, _until());
+            digest = _registerDigest(spark, badOp, address(selfStated), ev, deadline);
+            workerSig = _sig(SPARK_PK, digest);
+            vm.prank(badOp);
+            workers.register(spark, badOp, address(selfStated), ev, deadline, workerSig, "");
+            revDigest = workers.revokeDigest(spark, deadline);
+            vm.expectEmit(true, true, true, true, address(workers));
+            emit AntseedWorkers.WorkerRevoked(spark, badOp, spark, workers.periodCount(spark) - 1);
+            vm.prank(relayer);
+            workers.revokeBySig(spark, deadline, _sig(SPARK_PK, revDigest));
+            assertFalse(workers.isLive(spark, badOp, 1));
+        }
     }
 
     function test_reRegistrationKeepsTheWholeHistory() public {

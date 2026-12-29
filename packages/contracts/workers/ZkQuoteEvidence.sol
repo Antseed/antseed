@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {ISP1VerifierWithHash} from "../interfaces/ISP1Verifier.sol";
+import {SP1VerifierRelease} from "../libraries/SP1VerifierRelease.sol";
 import {IEvidenceVerifier, IDeviceVoiding} from "./IEvidenceVerifier.sol";
 
 /**
@@ -52,10 +53,7 @@ contract ZkQuoteEvidence is IEvidenceVerifier, Ownable2Step {
     ///        Any contract can report a hash: whoever approves this verifier still checks `verifier` itself.
     constructor(address verifier_, bytes32 expectedVerifierHash) Ownable(msg.sender) {
         if (verifier_.code.length == 0 || expectedVerifierHash == bytes32(0)) revert InvalidVerifier();
-        (bool ok, bytes memory data) = verifier_.staticcall(abi.encodeCall(ISP1VerifierWithHash.VERIFIER_HASH, ()));
-        if (!ok || data.length != 32 || abi.decode(data, (bytes32)) != expectedVerifierHash) {
-            revert InvalidVerifier();
-        }
+        if (!SP1VerifierRelease.matches(verifier_, expectedVerifierHash)) revert InvalidVerifier();
         verifier = ISP1VerifierWithHash(verifier_);
         verifierHash = expectedVerifierHash;
     }

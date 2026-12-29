@@ -384,6 +384,8 @@ export {
   computeMetadataHash,
   encodeMetadata,
   decodeSpendingAuthMetadata,
+  readReceiptRoot,
+  METADATA_VERSION_RECEIPTS,
   computeFreeUsageMetadataHash,
   encodeFreeUsageMetadata,
   getServiceMetadataId,

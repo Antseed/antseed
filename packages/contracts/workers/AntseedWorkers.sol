@@ -5,27 +5,15 @@ import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
+import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
+import {IAntseedChannelState} from "../interfaces/IAntseedChannelState.sol";
 import {IEvidenceVerifier} from "./IEvidenceVerifier.sol";
 
-/// @dev The two reads this contract makes of AntseedChannels, exactly as that contract exposes them today.
-interface IAntseedChannelsView {
-    function domainSeparator() external view returns (bytes32);
-
-    function channels(bytes32 channelId)
-        external
-        view
-        returns (
-            address buyer,
-            address seller,
-            uint128 deposit,
-            uint128 settled,
-            bytes32 metadataHash,
-            uint256 deadline,
-            uint256 settledAt,
-            uint256 closeRequestedAt,
-            uint8 status
-        );
+/// @dev Delegated seller contracts (such as AntseedColonyPool / AntseedSellerDelegation) expose
+///      `isOperator(address)` so their authorized operators can manage workers for the seller contract.
+interface ISellerOperatorRegistry {
+    function isOperator(address candidate) external view returns (bool);
 }
 
 /**
@@ -37,11 +25,16 @@ interface IAntseedChannelsView {
  *         A new kind of machine is a new verifier, never a change to this contract.
  *
  *         From chain state it answers three questions about one inference: did the buyer and the worker both
- *         sign it, was it paid, and what had the worker proved about its machine at that time.
+ *         sign it (`inferenceSigned`), is it included in the channel's latest settled receipt tree
+ *         (`inferenceSettled`), and what had the worker proved about its machine at that time
+ *         (`deviceBehind`). `inferenceSettled` is a latest-settlement inclusion check: it does not certify
+ *         individual receipt costs or prevent two distinct leaves in the same signed tree from claiming
+ *         overlapping shares of `settled`.
  *
  *         It holds no funds, and AntseedChannels is not changed: each inference is a receipt, the worker signs
- *         the receipt, receipts are the leaves of one tree, and the tree's root is one word appended to the
- *         SpendingAuth metadata the buyer already signs. Both signatures commit to the same receipt hash.
+ *         the receipt, receipts are the leaves of one tree, and both signatures commit to the same receipt
+ *         hash. Metadata v6 adds the receipt root as the tenth ABI head word, immediately after the services
+ *         offset. It is not appended after the services data or the optional worker-attribution tail.
  *
  *         The owner decides which verifiers count. It can distrust a verifier, which voids the level of every
  *         worker that verifier registered, but it cannot add or change a worker or end a registration. A
@@ -161,8 +154,9 @@ contract AntseedWorkers is EIP712, Ownable2Step {
         uint48 until,
         bytes32 evidenceHash
     );
-    /// @param by The party that ended it: the operator, or the worker itself (by leaving, or by registering
-    ///           again). A registration that expires ends without this event.
+    /// @param by The party that ended it: the operator, a delegated operator (`isOperator`) of a contract
+    ///           operator, or the worker itself (by revoking directly, by signature, or by registering again).
+    ///           A registration that expires ends without this event.
     event WorkerRevoked(address indexed worker, address indexed operator, address indexed by, uint256 period);
     event DeviceVoided(address indexed verifier, bytes32 indexed deviceId);
 
@@ -186,11 +180,11 @@ contract AntseedWorkers is EIP712, Ownable2Step {
 
     /// @notice The payment channels this contract answers about. Fixed, so no caller can point a proof at a
     ///         look-alike contract.
-    IAntseedChannelsView public immutable channels;
+    IAntseedChannelState public immutable channels;
 
     constructor(address channels_) EIP712("AntseedWorkers", "1") Ownable(msg.sender) {
         if (channels_ == address(0)) revert InvalidAddress();
-        channels = IAntseedChannelsView(channels_);
+        channels = IAntseedChannelState(channels_);
     }
 
     function renounceOwnership() public pure override {
@@ -279,12 +273,15 @@ contract AntseedWorkers is EIP712, Ownable2Step {
     /**
      * @notice Registers a worker for an operator. Anyone may submit it, so a worker never needs gas.
      * @param worker       The worker's signing address. It signs the Register message.
-     * @param operator     The seller or pool it serves. It consents by being the caller or by `operatorSig`
-     *                     (a key signature, or ERC-1271 when the operator is a contract).
+     * @param operator     The seller or pool it serves. It consents by being the caller, by a delegated
+     *                     operator (`isOperator(msg.sender)` on a contract operator) calling directly, or by
+     *                     `operatorSig` (an EOA key signature, ERC-1271 on a contract operator, or an EOA
+     *                     signature by a delegated operator exposing `isOperator(signer)`).
      * @param verifier     The approved verifier for this kind of evidence.
      * @param evidence     What that verifier checks.
      * @param deadline     Last second the worker's signature may be used.
-     * @param operatorSig  Empty when the caller is the operator or the worker operates itself.
+     * @param operatorSig  Empty when the caller is the operator, a delegated operator of a contract operator,
+     *                     or when the worker operates itself.
      */
     function register(
         address worker,
@@ -307,10 +304,7 @@ contract AntseedWorkers is EIP712, Ownable2Step {
             keccak256(abi.encode(REGISTER_TYPEHASH, worker, operator, verifier, evidenceHash, number, deadline))
         );
         if (!_signedBy(digest, workerSig, worker)) revert InvalidWorkerSignature();
-        if (
-            operator != worker && msg.sender != operator
-                && !SignatureChecker.isValidSignatureNowCalldata(operator, digest, operatorSig)
-        ) revert OperatorDidNotConsent();
+        if (!_operatorConsented(worker, operator, digest, operatorSig)) revert OperatorDidNotConsent();
 
         (bytes32 deviceClass, bytes32 measurement, bytes32 deviceId, uint8 level, uint48 validUntil) =
             IEvidenceVerifier(verifier).check(worker, operator, bindingOf(worker, operator), evidence);
@@ -327,8 +321,7 @@ contract AntseedWorkers is EIP712, Ownable2Step {
 
         if (number != 0 && periods[number - 1].until > nowTime) {
             // Registering again ends the registration that was running. The worker signed for that.
-            periods[number - 1].until = nowTime;
-            emit WorkerRevoked(worker, periods[number - 1].operator, worker, number - 1);
+            _end(worker, periods[number - 1], number - 1, worker);
         }
         periods.push(
             Period({
@@ -347,16 +340,20 @@ contract AntseedWorkers is EIP712, Ownable2Step {
         );
     }
 
-    /// @notice The operator drops one of its workers.
+    /// @notice Ends an active registration: callable by the worker, its operator, or an authorized delegated
+    ///         operator (`isOperator(msg.sender)`) of a contract operator.
     function revoke(address worker) external {
         (Period storage period, uint256 index) = _currentPeriod(worker);
-        if (msg.sender != period.operator) revert NotAuthorized();
+        if (
+            msg.sender != worker && msg.sender != period.operator && !_isDelegatedOperator(period.operator, msg.sender)
+        ) revert NotAuthorized();
         _end(worker, period, index, msg.sender);
     }
 
     /**
      * @notice Ends a registration by signature, so neither side needs gas or a way to make calls: signed by
-     *         the worker, or by its operator (a key, or ERC-1271 when the operator is a contract).
+     *         the worker, by its operator (an EOA key or ERC-1271 when the operator is a contract), or by an
+     *         authorized delegated operator (`isOperator(signer)`) of a contract operator.
      *
      *         The signature names the registration it ends by its number and its start, so it works once
      *         and never ends another one. One made out for a later number ends that registration only if it
@@ -372,6 +369,12 @@ contract AntseedWorkers is EIP712, Ownable2Step {
             _end(worker, period, index, worker);
         } else if (SignatureChecker.isValidSignatureNowCalldata(period.operator, digest, signature)) {
             _end(worker, period, index, period.operator);
+        } else if (period.operator.code.length != 0) {
+            (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecoverCalldata(digest, signature);
+            if (err != ECDSA.RecoverError.NoError || !_isDelegatedOperator(period.operator, signer)) {
+                revert InvalidSignature();
+            }
+            _end(worker, period, index, signer);
         } else {
             revert InvalidSignature();
         }
@@ -521,7 +524,7 @@ contract AntseedWorkers is EIP712, Ownable2Step {
     /// @notice What the buyer signs: the SpendingAuth of AntseedChannels, unchanged.
     function spendingDigest(bytes32 channelId, uint256 cumulativeAmount, bytes32 metadataHash) public view returns (bytes32) {
         bytes32 structHash = keccak256(abi.encode(SPENDING_AUTH_TYPEHASH, channelId, cumulativeAmount, metadataHash));
-        return keccak256(abi.encodePacked("\x19\x01", channels.domainSeparator(), structHash));
+        return MessageHashUtils.toTypedDataHash(channels.domainSeparator(), structHash);
     }
 
     /// @notice The root of the receipt tree that holds `leaf` as inference number `index` (from 1), given the
@@ -578,23 +581,31 @@ contract AntseedWorkers is EIP712, Ownable2Step {
         (address buyer, address seller,,,,,,,) = channels.channels(receipt.channelId);
         if (buyer == address(0)) return false;
         if (receipt.servedAt >= block.timestamp || receipt.cumulativeAmount > cumulativeAmount) return false;
-        if (!_inHistory(metadata, receipt, siblings) || !_servedBy(receipt, seller, workerSig)) return false;
+        if (!_signedReceiptInHistory(metadata, receipt, siblings, seller, workerSig)) return false;
         return _signedBy(spendingDigest(receipt.channelId, cumulativeAmount, keccak256(metadata)), buyerSig, buyer);
     }
 
     /**
-     * @notice Was this inference paid? True when the receipt is in the history committed by the metadata last
-     *         settled for its channel (the buyer signed that metadata and the seller submitted it), it is
-     *         dated and priced within that settlement, and its worker signed it as a worker of the seller.
+     * @notice Latest-settlement inclusion check for one inference receipt. True when:
+     *         - `metadata` hashes to the channel's latest `settledMetadataHash`,
+     *         - the receipt is included at `receipt.index` in the Merkle receipt tree committed by `metadata`,
+     *         - `receipt.worker` signed the receipt and was the channel's seller, or registered for it, at
+     *           `receipt.servedAt`,
+     *         - `receipt.servedAt <= settledAt` and `receipt.servedAt < block.timestamp`, and
+     *         - `receipt.cost <= receipt.cumulativeAmount <= settled`.
      *
-     *         It answers for the latest settlement only. Each settlement replaces the tree, and this contract
-     *         cannot see whether the new tree extends the old one: the seller checks that before it settles.
-     *         A contract that pays out on this proof accounts per channel against the latest tree, pays an
-     *         inference number once, and never pays more in total than the channel has settled.
+     *         This check verifies inclusion in the latest settled tree only. It does not certify individual
+     *         receipt costs or prevent two distinct leaves in the same signed tree from claiming overlapping
+     *         shares of `settled`. Monotonic cumulative accounting is checked off-chain by the buyer before
+     *         signing the tree root. Downstream payout contracts must cap total per-channel payouts at
+     *         `settled`, pay each `receipt.index` at most once, and must not treat `receipt.cost` alone as a
+     *         certified non-overlapping share of `settled`.
      *
-     *         Like `inferenceSigned` it is given only for a second that has passed. A receipt dated after the
-     *         block that settles it is not paid by that settlement, so a seller settles or closes only once
-     *         the chain has reached the newest receipt it wants paid.
+     *         It answers for the latest settlement only. Each settlement replaces `settledMetadataHash`, and
+     *         this contract cannot see whether the new tree extends the old one: the seller checks that before
+     *         it settles. Like `inferenceSigned`, it is given only for a second that has passed, and a receipt
+     *         dated after the block that settles it is rejected, so a seller settles or closes only once the
+     *         chain has reached the newest receipt it wants included.
      * @param metadata The metadata of the latest settlement (it is in the ChannelSettled event).
      */
     function inferenceSettled(
@@ -606,10 +617,10 @@ contract AntseedWorkers is EIP712, Ownable2Step {
         (, address seller,, uint128 settled, bytes32 settledMetadataHash,, uint256 settledAt,,) =
             channels.channels(receipt.channelId);
         if (settledMetadataHash == bytes32(0) || keccak256(metadata) != settledMetadataHash) return false;
-        // A receipt dated after the settlement, or for more than was ever settled, was not paid by it.
+        // Reject receipts dated after the settlement block or claiming a cumulative total above `settled`.
         if (receipt.servedAt > settledAt || receipt.cumulativeAmount > settled) return false;
         if (receipt.servedAt >= block.timestamp) return false; // not final yet, see inferenceSigned
-        return _inHistory(metadata, receipt, siblings) && _servedBy(receipt, seller, workerSig);
+        return _signedReceiptInHistory(metadata, receipt, siblings, seller, workerSig);
     }
 
     /**
@@ -661,21 +672,48 @@ contract AntseedWorkers is EIP712, Ownable2Step {
             && _voidNumber[period.verifier][period.deviceId] == 0;
     }
 
-    /// @dev The receipt is inference number `receipt.index` of the history `metadata` commits to.
-    function _inHistory(bytes calldata metadata, Receipt calldata receipt, bytes32[] calldata siblings)
-        internal
-        pure
-        returns (bool)
-    {
+    /// @dev Verifies inclusion of `receipt` at `receipt.index` in the Merkle tree committed by `metadata`,
+    ///      `receipt.cost <= receipt.cumulativeAmount`, seller membership at `receipt.servedAt`, and the
+    ///      worker's EIP-712 signature over the same receipt leaf hash.
+    function _signedReceiptInHistory(
+        bytes calldata metadata,
+        Receipt calldata receipt,
+        bytes32[] calldata siblings,
+        address seller,
+        bytes calldata workerSig
+    ) internal view returns (bool) {
         bytes32 committed = rootIn(metadata);
-        return committed != bytes32(0) && receipt.cost <= receipt.cumulativeAmount
-            && rootFrom(leafOf(receipt), receipt.index, siblings) == committed;
+        if (committed == bytes32(0) || receipt.cost > receipt.cumulativeAmount) return false;
+        if (receipt.worker != seller && !wasWorkerOf(receipt.worker, seller, receipt.servedAt)) return false;
+        bytes32 leaf = leafOf(receipt);
+        if (rootFrom(leaf, receipt.index, siblings) != committed) return false;
+        return _signedBy(_hashTypedDataV4(leaf), workerSig, receipt.worker);
     }
 
-    /// @dev The receipt's worker signed it, and was the seller or registered for the seller at that time.
-    function _servedBy(Receipt calldata receipt, address seller, bytes calldata workerSig) internal view returns (bool) {
-        if (receipt.worker != seller && !wasWorkerOf(receipt.worker, seller, receipt.servedAt)) return false;
-        return _signedBy(receiptDigest(receipt), workerSig, receipt.worker);
+    /// @dev Operator consent for registration: direct operator/self-operator call, direct delegated operator
+    ///      call (empty `operatorSig`), EOA or ERC-1271 signature by `operator`, or relayed ECDSA signature by
+    ///      an authorized delegated operator of contract `operator`.
+    function _operatorConsented(address worker, address operator, bytes32 digest, bytes calldata operatorSig)
+        internal
+        view
+        returns (bool)
+    {
+        if (msg.sender == operator || operator == worker) return true;
+        if (operatorSig.length == 0) return _isDelegatedOperator(operator, msg.sender);
+        if (SignatureChecker.isValidSignatureNowCalldata(operator, digest, operatorSig)) return true;
+        if (operator.code.length != 0) {
+            (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecoverCalldata(digest, operatorSig);
+            return err == ECDSA.RecoverError.NoError && _isDelegatedOperator(operator, signer);
+        }
+        return false;
+    }
+
+    /// @dev Non-reverting probe for delegated seller contracts exposing `isOperator(address)`.
+    function _isDelegatedOperator(address operator, address candidate) internal view returns (bool) {
+        if (operator.code.length == 0 || candidate == address(0)) return false;
+        (bool ok, bytes memory data) = operator.staticcall(abi.encodeCall(ISellerOperatorRegistry.isOperator, (candidate)));
+        if (!ok || data.length != 32) return false;
+        return abi.decode(data, (uint256)) == 1;
     }
 
     function _currentPeriod(address worker) internal view returns (Period storage period, uint256 index) {
