@@ -145,7 +145,8 @@ describe('warnUnreadListing', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       // An upstream that takes its key in the base path.
-      warnUnreadListing('http://localhost:8080/key-sk-secret/v1', '/props or /api/show');
+      // The third argument is ignored: older plugins pass it.
+      warnUnreadListing('http://localhost:8080/key-sk-secret/v1', '/props or /api/show', 'quantization');
       expect(warn).toHaveBeenCalledTimes(1);
       expect(warn.mock.calls[0]![0]).toBe('model capabilities: could not read /props or /api/show on localhost:8080; announcing only the configured values for the services it would have filled');
       expect(String(warn.mock.calls[0]![0])).not.toContain('sk-secret');
