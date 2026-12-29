@@ -31,6 +31,8 @@ test('failing models come first; the log command only when a buyer request faile
   const traffic = run([chat('model-b')], [health('model-a', 'failing', { source: 'traffic' }), health('model-b', 'failing')])
   assert.equal(traffic[0]!.title, '2 models are failing their health checks')
   assert.equal(traffic[0]!.snippet, 'antseed seller logs --errors --model model-a')
+  const odd = run(null, [health("it's $(whoami); x", 'failing', { source: 'traffic' })])
+  assert.equal(odd[0]!.snippet, `antseed seller logs --errors --model 'it'\\''s $(whoami); x'`, 'a model name never runs as shell code')
 })
 
 test('image edits: only image models that take images and do not list the parameter, keeping what they list', () => {
@@ -46,6 +48,14 @@ test('image edits: only image models that take images and do not list the parame
   const different = run([image('a', { inputs: ['image'], supportedParameters: ['size'] }), image('b', { inputs: ['image'], supportedParameters: ['seed'] })])
   assert.equal(find(different, 'image-edits')!.snippet, null, 'one model\'s list is not suggested for another')
   assert.equal(find(run([image('fine', { inputs: ['image'], supportedParameters: ['image'] })]), 'image-edits')!.group, 'ok')
+})
+
+test('image edits: a full parameter list gets no line to copy, since one more would be rejected', () => {
+  const parameters = (count: number) => Array.from({ length: count }, (_, index) => `p${index}`)
+  const edits = (count: number) => find(run([image('edits', { inputs: ['image'], supportedParameters: parameters(count) })]), 'image-edits')!
+  assert.equal(edits(31).snippet!.split(',').length, 32)
+  assert.equal(edits(32).snippet, null)
+  assert.match(edits(32).detail!, /drop one where the list already has 32/)
 })
 
 test('reasoning levels: asked of reasoning models only, and an empty list is an answer', () => {
@@ -103,4 +113,14 @@ test('the monitor reads them from the running seller\'s state', async () => {
   writeSellerFixture(dir, { state: { updatedAt: Date.now(), modelHealth: [], announcedServices: [chat('model-a', { ...complete, structuredOutput: undefined })] } })
   const monitor = new SellerMonitor({ dataDir: () => dir, configPath: () => join(dir, 'config.json'), version: '1.0.0', env: {} })
   assert.deepEqual((await monitor.recommendations()).map((item) => item.id), ['json-output', 'listing'])
+})
+
+test('a stopped seller gets no recommendations from its last state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seller-recommendations-'))
+  writeSellerFixture(dir, { state: { updatedAt: Date.now() - 60 * 60_000, modelHealth: [health('model-a', 'failing')], announcedServices: [chat('model-a')] } })
+  const monitor = new SellerMonitor({ dataDir: () => dir, configPath: () => join(dir, 'config.json'), version: '1.0.0', env: {} })
+  const { status, ...extra } = await monitor.overview({ recommendations: true })
+  assert.equal(status.available && status.running, false)
+  assert.equal('recommendations' in extra, false, 'left out, so the console keeps its own failing-model line')
+  assert.deepEqual(await monitor.recommendations(), [])
 })

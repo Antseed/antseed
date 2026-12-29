@@ -1,6 +1,7 @@
-import { isAudioSpeechProtocol, isNativeVideoProtocol, isRoutingProtocol, type Provider, type ServiceCapabilities } from '@antseed/node'
+import { isAudioSpeechProtocol, isNativeVideoProtocol, isRoutingProtocol, MAX_CAPABILITY_SUPPORTED_PARAMETERS, type Provider, type ServiceCapabilities } from '@antseed/node'
 import { modelTagsFor } from '@antseed/node/model-metadata'
 import type { SellerModelHealth, SellerRecommendation } from '../gateway/console-api/types.js'
+import { shellArg } from './shell-arg.js'
 
 /** The announced capabilities the checks read; voices, video options and the rest stay out of the state file. */
 const CHECKED_CAPABILITIES = [
@@ -85,7 +86,7 @@ function healthCheck(models: readonly SellerModelHealth[]): SellerRecommendation
       title: one ? `${names[0]} is failing its health check` : `${names.length} models are failing their health checks`,
       summary: one && first.lastDetail ? first.lastDetail : `Buyers skip ${one ? 'it' : 'them'}`,
       detail: `Buyers skip ${one ? 'it' : 'them'} until a check or a request succeeds. ${hints.length === 1 ? hints[0] : 'The Models table shows the last result of each.'}`,
-      snippet: logged ? `antseed seller logs --errors --model ${logged.service}` : null,
+      snippet: logged ? `antseed seller logs --errors --model ${shellArg(logged.service)}` : null,
     }
   }
   const healthy = namesOf(models.filter((model) => model.status === 'healthy'))
@@ -104,12 +105,13 @@ function imageEditCheck(services: readonly AnnouncedService[]): SellerRecommenda
   // One line fits every model only when they list the same parameters.
   const lists = new Set(missing.map((entry) => JSON.stringify(entry.capabilities.supportedParameters ?? [])))
   const parameters = ['image', ...(missing[0]!.capabilities.supportedParameters ?? [])]
+  const full = missing.some((entry) => (entry.capabilities.supportedParameters?.length ?? 0) >= MAX_CAPABILITY_SUPPORTED_PARAMETERS)
   return {
     id: 'image-edits', group: 'fix', models: names,
     title: `Buyers skip ${subject(names)} for image edits`,
     summary: 'Image input isn’t listed as a parameter',
-    detail: 'Automatic routing only sends edits to sellers that list image as a supported parameter. If edits work, add image to supportedParameters in the model’s capabilities in config.json, keep the parameters you already list, then restart. If they don’t, remove image from its inputs.',
-    snippet: lists.size === 1 ? `"supportedParameters": [${parameters.map((name) => JSON.stringify(name)).join(', ')}]` : null,
+    detail: `Automatic routing only sends edits to sellers that list image as a supported parameter. If edits work, add image to supportedParameters in the model’s capabilities in config.json, ${full ? `drop one where the list already has ${MAX_CAPABILITY_SUPPORTED_PARAMETERS}, the most it can hold` : 'keep the parameters you already list'}, then restart. If they don’t, remove image from its inputs.`,
+    snippet: lists.size === 1 && !full ? `"supportedParameters": [${parameters.map((name) => JSON.stringify(name)).join(', ')}]` : null,
   }
 }
 
@@ -180,7 +182,9 @@ function listingCheck(text: readonly AnnouncedService[]): SellerRecommendation |
   }
 }
 
-const GROUP_ORDER: Record<SellerRecommendation['group'], number> = { fix: 0, new: 1, improve: 2, ok: 3 }
+/** The groups with their labels, most urgent first. */
+export const RECOMMENDATION_GROUPS: ReadonlyArray<readonly [SellerRecommendation['group'], string]> = [['fix', 'Fix now'], ['new', 'New features'], ['improve', 'Improve'], ['ok', 'Working well']]
+const groupOrder = (item: SellerRecommendation) => RECOMMENDATION_GROUPS.findIndex(([group]) => group === item.group)
 
 /**
  * What a seller could fix, add or improve, and what already works, most urgent
@@ -193,5 +197,5 @@ export function sellerRecommendations(input: { models: readonly SellerModelHealt
   const text = announced.filter((entry) => kindOf(entry) === 'text')
   return [healthCheck(input.models), imageEditCheck(announced), reasoningCheck(text), jsonCheck(text), precisionCheck(text), listingCheck(text)]
     .filter((entry): entry is SellerRecommendation => entry !== null)
-    .sort((a, b) => GROUP_ORDER[a.group] - GROUP_ORDER[b.group])
+    .sort((a, b) => groupOrder(a) - groupOrder(b))
 }

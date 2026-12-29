@@ -1469,7 +1469,7 @@ export type SellerStatus =
       version: string
       /** Chain RPC calls per source, this process's and the seller daemon's (on the API, not the file reader). */
       rpc?: SellerRpcDiagnostics
-      /** What to fix, add or improve, most urgent first (on the API, not the file reader; absent from older gateways). */
+      /** What to fix, add or improve, most urgent first (on the API, not the file reader; absent while the seller is stopped and from older gateways). */
       recommendations?: SellerRecommendation[]
     }
 

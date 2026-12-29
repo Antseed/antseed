@@ -1,7 +1,7 @@
 import { useId, useRef, useState } from 'react'
 import { Button } from '@antseed/ui'
 import type { SellerRecommendation } from '../api/types'
-import { canHide, modelList, PREVIEW_COUNT, readHidden, RECOMMENDATION_GROUPS, recommendationView, saveHidden } from '../lib/seller-recommendations'
+import { canHide, GROUP_LABELS, modelList, PREVIEW_COUNT, readHidden, RECOMMENDATION_GROUPS, recommendationView, saveHidden } from '../lib/seller-recommendations'
 import { Icon } from './icons'
 import { Badge, CopyButton, Panel } from './ui'
 import '../styles/seller.scss'
@@ -9,7 +9,6 @@ import '../styles/seller.scss'
 const DOTS: Record<SellerRecommendation['group'], string> = {
   fix: 'gc-attention', new: 'gc-attention gc-seller-rec__dot--new', improve: 'gc-attention gc-seller-rec__dot--improve', ok: 'gc-attention gc-attention--ok',
 }
-const groupLabel = (group: SellerRecommendation['group']) => RECOMMENDATION_GROUPS.find((entry) => entry.id === group)!.label
 
 /** What the seller could fix, add or improve: the first few, and everything in place after "See all". */
 export function SellerRecommendations({ items }: { items: readonly SellerRecommendation[] }) {
@@ -41,12 +40,12 @@ export function SellerRecommendations({ items }: { items: readonly SellerRecomme
         {all && hiddenCount > 0 && (
           <p className="gc-seller-recs__line">{hiddenCount} hidden <Button variant="link" size="sm" onClick={() => hide([])}>Show again</Button></p>
         )}
-        {all && RECOMMENDATION_GROUPS.map(({ id, label }) => {
+        {all && RECOMMENDATION_GROUPS.map((id) => {
           const entries = [...actions, ...passed].filter((item) => item.group === id)
           if (entries.length === 0) return null
           return (
-            <section key={id} className="gc-seller-recs__group" aria-label={label}>
-              <h3>{label} <span className="gc-muted">{entries.length}</span></h3>
+            <section key={id} className="gc-seller-recs__group" aria-label={GROUP_LABELS[id]}>
+              <h3>{GROUP_LABELS[id]} <span className="gc-muted">{entries.length}</span></h3>
               <ul className="gc-seller-recs">{entries.map(row)}</ul>
             </section>
           )
@@ -66,7 +65,7 @@ function Item({ item, badge, open, onToggle, onHide }: { item: SellerRecommendat
           <span className="gc-seller-rec__title">{item.title}</span>
           {!badge && <span className="gc-seller-rec__summary">{item.summary}</span>}
         </span>
-        {badge && <Badge tone={item.group === 'fix' ? 'warning' : 'neutral'}>{groupLabel(item.group)}</Badge>}
+        {badge && <Badge tone={item.group === 'fix' ? 'warning' : 'neutral'}>{GROUP_LABELS[item.group]}</Badge>}
         <Icon.right size={14} aria-hidden="true" />
       </button>
       {open && (

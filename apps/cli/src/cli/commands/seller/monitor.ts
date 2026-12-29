@@ -7,6 +7,8 @@ import { resolveConfigPath } from '../../../config/loader.js';
 import type { FreeTierProgramView, SellerFreeTierProgramPatch, SellerLogDetail, SellerRecommendation, SellerSettingsPatch, SellerSettingsService, SellerUnitComponent } from '../../../gateway/console-api/types.js';
 import { SellerMonitor } from '../../../seller-monitor/service.js';
 import { unitPriceText } from '../../../seller-monitor/card.js';
+import { RECOMMENDATION_GROUPS } from '../../../seller-monitor/recommendations.js';
+import { shellArg } from '../../../seller-monitor/shell-arg.js';
 import { getGlobalOptions } from '../types.js';
 
 /**
@@ -41,8 +43,6 @@ export async function runMonitorCommand<T>(json: boolean, work: () => Promise<T>
   }
 }
 
-/** A value safe to paste back into a shell. */
-const shellArg = (value: string) => (/^[\w@./:-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`);
 /** An amount of money ($0 is $0). */
 const usd = (value: number | null) => (value === null ? '—' : `$${value.toLocaleString('en-US', { maximumFractionDigits: 4 })}`);
 /** A price, where 0 means the model is free. */
@@ -57,8 +57,6 @@ const summaryPrice = (unitPrice: { name: string } | null, summary: { inputUsdPer
 const when = (ms: number | null) => (ms ? new Date(ms).toISOString().replace('T', ' ').slice(0, 19) : '—');
 const short = (id: string) => (id.length > 12 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id);
 const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
-
-const RECOMMENDATION_GROUPS = [['fix', 'Fix now'], ['new', 'New features'], ['improve', 'Improve'], ['ok', 'Working well']] as const;
 
 /** `antseed seller recommendations`: the dashboard's groups, every model named. */
 function printRecommendations(items: readonly SellerRecommendation[]): void {

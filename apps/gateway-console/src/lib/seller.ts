@@ -37,7 +37,7 @@ export function sellerNotices(status: AvailableSeller, now = Date.now()): string
     lines.push(`Gas auto-refuel is waiting: ${why}. Send ETH to ${status.gas!.address} to keep selling.`)
   }
   const failing = status.models.filter((model) => model.status === 'failing')
-  // The Recommendations panel says it, except from an older gateway that sends none.
+  // The Recommendations panel says it, except for a stopped seller or an older gateway, which send none.
   if (failing.length > 0 && !status.recommendations) {
     const names = failing.slice(0, 3).map((model) => model.service).join(', ')
     const more = failing.length > 3 ? ` and ${failing.length - 3} more` : ''

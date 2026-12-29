@@ -3,12 +3,9 @@ import { loadStored, saveStored } from './stored'
 
 export type RecommendationGroup = SellerRecommendation['group']
 
-export const RECOMMENDATION_GROUPS: Array<{ id: RecommendationGroup; label: string }> = [
-  { id: 'fix', label: 'Fix now' },
-  { id: 'new', label: 'New features' },
-  { id: 'improve', label: 'Improve' },
-  { id: 'ok', label: 'Working well' },
-]
+/** The groups in the order the panel shows them. */
+export const GROUP_LABELS: Record<RecommendationGroup, string> = { fix: 'Fix now', new: 'New features', improve: 'Improve', ok: 'Working well' }
+export const RECOMMENDATION_GROUPS = Object.keys(GROUP_LABELS) as RecommendationGroup[]
 
 /** How many show before "See all". */
 export const PREVIEW_COUNT = 3

@@ -28,7 +28,7 @@ The dashboard has:
 
 - **Status**: running or stopped, uptime, peer id and provider.
 - **Today**: requests, revenue, active channels and the gas balance.
-- **Recommendations**: what to fix now, new features you don't use yet and what to improve, from the seller's own health checks and the capabilities it announces. **See all** shows every item with what to do, and what already works. Values such as reasoning levels come from your upstream's documentation, so the panel names the field and the models but suggests no value. **Hide this** hides a suggestion in this browser.
+- **Recommendations**: what to fix now, new features you don't use yet and what to improve, from the seller's own health checks and the capabilities it announces. **See all** shows every item with what to do, and what already works. Values such as reasoning levels come from your upstream's documentation, so the panel names the field and the models but suggests no value. **Hide this** hides a suggestion in this browser. A stopped seller shows none.
 - **Last 14 days**: requests or revenue per UTC day, from the seller's metering ledger.
 - **Models**: every service with its health-check status, as buyers see it. A service that keeps failing is **Failing**: it stays advertised with that status, and buyers skip it until a check or a buyer request succeeds again. The last result shows the upstream error, for example `HTTP 402` when the upstream account is out of credit.
 - **Recent events**: starts and stops, services failing or recovered, gas running out or refilled, quiet periods.
