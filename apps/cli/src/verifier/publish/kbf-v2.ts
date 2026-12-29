@@ -142,19 +142,22 @@ export async function sendKbfV2(input: {
   evidenceUri: string
 }): Promise<{ transactionHash: string; blockNumber: number | null }> {
   const { suite, audit } = input
-  const submit = {
-    expectedEpoch: audit.expectedEpoch,
+  const auditor = await input.signer.getAddress()
+  const audits = [{
+    auditor,
+    epoch: audit.expectedEpoch,
     modelHash: audit.modelHash,
     evidenceHash: audit.evidenceHash,
     evidenceUri: input.evidenceUri,
-    results: input.results,
-  }
+    serviceResults: sortRows(input.results),
+    signature: '0x',
+  }]
   try {
-    await suite.kbf.simulateSubmit(await input.signer.getAddress(), submit)
+    await suite.kbf.simulateSubmit(auditor, audits)
   } catch (error) {
-    throw new Error(`KBF V2 submitModelAudit would revert: ${revertReason(error, (e) => suite.kbf.errorName(e))}`)
+    throw new Error(`KBF V2 submitModelAudits would revert: ${revertReason(error, (e) => suite.kbf.errorName(e))}`)
   }
-  const sent = await suite.kbf.submitModelAudit(input.signer, submit)
+  const sent = await suite.kbf.submitModelAudits(input.signer, audits)
   return { transactionHash: sent.hash, blockNumber: sent.blockNumber }
 }
 

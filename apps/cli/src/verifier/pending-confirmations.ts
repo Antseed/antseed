@@ -12,6 +12,7 @@ import { isOwnAgent, type AgentOperator } from './own-agents.js'
 import { normalized } from './utils.js'
 import { mapConcurrently } from './audit-concurrency.js'
 import { AUDIT_CHECK_IDS, type AuditCheckId } from './audit-checks.js'
+import { isChannelReport, isOnline } from './channel/reports.js'
 import { isFreshConfirmation } from './same-check.js'
 import type { TestTimingConfig } from './test-timing.js'
 
@@ -23,12 +24,15 @@ import type { TestTimingConfig } from './test-timing.js'
  *   per-check masks.
  * - `observedFlags`: the observe-only check bits a billing report of any verdict carries. They tell one report from
  *   another (`ownLatestReports`), but nobody is asked to confirm them.
+ * - `reportedAt`: Unix seconds when the auditor channel showed the report, which was before its block. It counts as
+ *   reported from then on.
  */
 export type ReportEvent = Omit<ServiceAuditedEvent, 'round' | 'reporter' | 'checks'> & {
   round: number
   reporter?: string
   checkFlags?: number
   observedFlags?: number
+  reportedAt?: number
 }
 
 /** Who a report counts for, checksummed: its payout address, or the key that sent it when it names none. */
@@ -70,6 +74,8 @@ export interface EpochReport {
   checkFlags?: Map<string, number>
   /** Earliest block in this round where each check bit appeared. */
   firstCheckBlock?: Map<number, number>
+  /** Block to the earliest time a report in it was shared (`ReportEvent.reportedAt`), which stands for the block's own. */
+  sharedAt?: Map<number, number>
 }
 
 export interface VerdictTally {
@@ -196,6 +202,10 @@ export function epochReports(
       }
       reports.set(key, report)
     }
+    if (event.reportedAt !== undefined) {
+      report.sharedAt ??= new Map()
+      report.sharedAt.set(event.blockNumber, Math.min(event.reportedAt, report.sharedAt.get(event.blockNumber) ?? Infinity))
+    }
     const voter = voterOf(event)
     report.byAuditor.set(voter, event.verdict)
     // A later report replaces the voter's earlier one on chain, its check bits included.
@@ -269,6 +279,17 @@ export function waitingCheckFlags(report: EpochReport): number {
 
 function isWaiting(report: EpochReport): boolean {
   return waitingTallies(report).length > 0
+}
+
+/** Whether another auditor answered a DIFF that names `checks`: one of them has its reports, or a SAME disagrees. */
+export function isDiffAnswered(report: EpochReport, checks: number): boolean {
+  const required = report.required.get(VERIFIER_VERDICT.DIFF) ?? 0
+  return isDisputed(report) || [...checkCounts(report)].some(([bit, count]) => (checks & (1 << bit)) !== 0 && count >= required)
+}
+
+/** Whether two auditors' opinions end the asking: they contradict each other, or their DIFFs confirm every check. */
+export function isSettled(report: EpochReport): boolean {
+  return isDisputed(report) || (report.opinions.size >= 2 && waitingCheckFlags(report) === 0)
 }
 
 /** Whether two auditors gave opposite opinions on this service and model this epoch, in any round. */
@@ -358,6 +379,18 @@ export interface PendingConfirmation {
   confirmer: string | null
   /** True when `auditor` is to audit this seller now. */
   mine: boolean
+  /** Unix seconds when the confirmer took this on (`TakenTurn`), while that keeps its turn. */
+  turnSince?: number
+}
+
+/** A confirmation an auditor took on when it was asked, as it told the others in the auditor channel. */
+export interface TakenTurn {
+  auditor: string
+  modelHash: string
+  agentId: string
+  serviceHash: string
+  /** Unix seconds. */
+  since: number
 }
 
 /**
@@ -391,6 +424,17 @@ export function pendingConfirmations(input: {
   models?: readonly string[]
   /** A dry run's `verifier.testTiming`; without it, each confirmer has the rules' turn. */
   timing?: TestTimingConfig | null
+  /**
+   * Every auditor that posted in the auditor channel this epoch to its newest post. One that has gone quiet there
+   * (`isOnline`) is not asked, and a report only the channel has is asked of nobody who never posted.
+   */
+  lastPostAt?: ReadonlyMap<string, number>
+  /**
+   * The confirmations auditors took on. While it can still be asked, the last one to take a report on keeps it for a whole
+   * window: an auditor that was passed over and comes back does not get the turn back in the middle of the other's audit.
+   * After that the next one in the rotation is asked.
+   */
+  turns?: readonly TakenTurn[]
 }): PendingConfirmation[] {
   const me = getAddress(input.auditor)
   const payoutOf = (auditor: string) => input.payoutByAuditor?.get(getAddress(auditor)) ?? getAddress(auditor)
@@ -421,15 +465,27 @@ export function pendingConfirmations(input: {
       })
       rotations.set(model, rotation)
     }
-    const confirmer = disputed || twoOpinions ? null : confirmerOnTurn(
-      keysByPayout(rotation.filter((auditor) => (
-        !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor)
-        && !isOwnAgent(input.agentOperators?.get(report.agentId), auditor, payoutOf(auditor))
-      )), payoutOf),
-      input.blockTimestamps?.get(waitingSinceBlock(report)),
-      input.now,
-      input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS,
-    )
+    const since = waitingSinceBlock(report)
+    const onChannelOnly = isChannelReport({ blockNumber: since })
+    const isPresent = (auditor: string) => {
+      const lastPostAt = input.lastPostAt?.get(auditor)
+      return lastPostAt === undefined ? !onChannelOnly : isOnline(lastPostAt, input.now)
+    }
+    const eligible = disputed || twoOpinions ? [] : rotation.filter((auditor) => (
+      !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor) && isPresent(auditor)
+      && !isOwnAgent(input.agentOperators?.get(report.agentId), auditor, payoutOf(auditor))
+    ))
+    const windowSeconds = input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS
+    const key = reportKey(report.agentId, report.serviceHash, report.modelHash)
+    const turns = (input.turns ?? [])
+      .filter((turn) => reportKey(BigInt(turn.agentId), turn.serviceHash, turn.modelHash) === key)
+      .sort((left, right) => right.since - left.since || left.auditor.localeCompare(right.auditor))
+    const taken = turns.find((turn) => eligible.includes(turn.auditor) && input.now - turn.since < windowSeconds)
+    const last = turns[0]
+    const confirmer = taken?.auditor ?? (last
+      ? confirmerOnTurn(keysByPayout(rotationAfter(last.auditor, rotation, payoutOf).filter((auditor) => eligible.includes(auditor)), payoutOf),
+        Math.min(last.since + windowSeconds, input.now), input.now, windowSeconds)
+      : confirmerOnTurn(keysByPayout(eligible, payoutOf), report.sharedAt?.get(since) ?? input.blockTimestamps?.get(since), input.now, windowSeconds))
     pending.push({
       model,
       modelHash: report.modelHash,
@@ -442,6 +498,7 @@ export function pendingConfirmations(input: {
       disputed,
       confirmer,
       mine: confirmer === me,
+      ...(taken ? { turnSince: taken.since } : {}),
     })
   }
   return pending.sort((left, right) => (
@@ -456,6 +513,14 @@ function opinionRevoked(report: EpochReport, voter: string, revoked: ReadonlySet
   if (!revoked || revoked.size === 0) return false
   const senders = report.opinionAuditors?.get(voter)
   return senders ? [...senders].every((auditor) => revoked.has(auditor)) : revoked.has(voter)
+}
+
+/** `rotation` from the auditor after `last` on; those that share its payout address come at the end, `last` itself after them. */
+function rotationAfter(last: string, rotation: readonly string[], payoutOf: (auditor: string) => string): string[] {
+  const next = rotation.indexOf(last) + 1
+  const order = [...rotation.slice(next), ...rotation.slice(0, next)]
+  const isSibling = (auditor: string) => payoutOf(auditor) === payoutOf(last)
+  return [...order.filter((auditor) => !isSibling(auditor)), ...order.filter(isSibling)]
 }
 
 /**

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { getAddress } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
-import { KBF_V2_CHECK, VERIFIER_VERDICT, kbfV2CheckFlag, modelHash, type KbfV2ServiceResult, type VerificationV2Suite } from '@antseed/node/payments'
+import { KBF_V2_CHECK, VERIFIER_VERDICT, kbfV2CheckFlag, modelHash, type KbfV2ServiceResult, type ModelAuditSubmission, type VerificationV2Suite } from '@antseed/node/payments'
 import type { CheckReading } from '../audit-checks.js'
 import { resultTimeKey, type ModelAuditSellerResultV1, type PreparedModelAudit } from '../model-audit.js'
 import { describeModelChecks, prepareKbfV2, recheckKbfV2, sendKbfV2 } from './kbf-v2.js'
@@ -25,7 +25,7 @@ function fakeSuite(input: {
   /** KBF's slot on the verification registry plus one; 0 is detached. */
   slotPlusOne?: number
 } = {}) {
-  const submitted: unknown[] = []
+  const submitted: ModelAuditSubmission[] = []
   const payout = input.payout ?? SELF
   const reportFor = (reporter: string) => (reporter === (input.reportedBy ?? payout) ? input.reported : undefined)
   const suite = {
@@ -42,8 +42,11 @@ function fakeSuite(input: {
       }),
       reportOf: async (_key: string, reporter: string) => reportFor(reporter)?.verdict ?? VERIFIER_VERDICT.NONE,
       reportChecksOf: async (_key: string, reporter: string) => reportFor(reporter)?.checks ?? 0,
-      simulateSubmit: async (_from: string, submit: unknown) => { submitted.push(submit) },
-      submitModelAudit: async () => ({ hash: '0x' + '0'.repeat(64), blockNumber: 1 }),
+      simulateSubmit: async () => {},
+      submitModelAudits: async (_signer: unknown, audits: readonly ModelAuditSubmission[]) => {
+        submitted.push(...audits)
+        return { hash: '0x' + '0'.repeat(64), blockNumber: 1 }
+      },
       errorName: () => null,
     },
   } as unknown as VerificationV2Suite
@@ -134,12 +137,14 @@ test('nothing is prepared without the KBF role or for another epoch than the cur
   assert.equal(late.closed, true)
 })
 
-test('sendKbfV2 sends the prepared rows with their checks', async () => {
+test('sendKbfV2 sends the prepared rows with their checks, as this auditor\'s own audit', async () => {
   const { suite, submitted } = fakeSuite()
   const results: KbfV2ServiceResult[] = [{ agentId: 7n, serviceHash: SERVICE_HASH, verdict: VERIFIER_VERDICT.DIFF, checks: RANDOMNESS }]
   const signer = { getAddress: async () => SELF } as never
   await sendKbfV2({ suite, signer, audit: audit([], 'DIFF'), results, evidenceUri: 'ipfs://example' })
-  assert.deepEqual((submitted[0] as { results: KbfV2ServiceResult[] }).results, results)
+  assert.deepEqual(submitted.map(({ auditor, serviceResults, signature }) => ({ auditor, serviceResults, signature })), [
+    { auditor: SELF, serviceResults: results, signature: '0x' },
+  ])
 })
 
 test('v2-status names the test behind each check bit', () => {

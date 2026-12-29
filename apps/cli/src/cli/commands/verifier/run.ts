@@ -25,6 +25,7 @@ import {
   writeModelAuditReports,
   writeModelAuditSummary,
   writeVerifierRunManifest,
+  noteProgress,
   writeVerifierStatus,
   type EpochAuditSummaryV1,
   type ModelAuditSummaryV1,
@@ -35,7 +36,7 @@ import { resolveAuditEpochWindow, type AuditEpochWindow, type OnchainEpochReader
 import { assignFirstLooks, auditModelListHash, confirmationAssignments, type AuditAssignment } from '../../../verifier/audit-assignment.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
 import {
-  describeHandover, handoverModelsFor, loadEpochModelAudits, type AuditHandover,
+  describeHandover, handoverModelsFor, heldModelAudits, loadEpochModelAudits, type AuditHandover,
 } from '../../../verifier/audit-handover.js'
 import {
   createDepositsClient,
@@ -47,6 +48,8 @@ import {
   requireVerificationSuite,
 } from '../../payment-utils.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
+import { withChannelReports } from '../../../verifier/channel/reports.js'
+import { loadChannelView, type ChannelView } from '../../../verifier/channel/view.js'
 import { v2CanAct, v2ReportSource, v2ReportSources, v2Rosters, type V2ReportSource } from '../../../verifier/run-chain.js'
 import type { VerificationV2Suite } from '@antseed/node/payments'
 import { describeTestTiming, testTimingFor, type TestTimingConfig } from '../../../verifier/test-timing.js'
@@ -353,15 +356,23 @@ export async function loadRunHandovers(input: {
   dataDir?: string
 }): Promise<AuditHandover[]> {
   if (input.epochWindow.source !== 'onchain') return []
-  let sources: V2ReportSource[]
+  let shared: Awaited<ReturnType<typeof sharedReportSources>>
   try {
-    sources = await v2ReportSources(requiredV2Suite(input.config), BigInt(input.epochWindow.epoch), { dataDir: input.dataDir })
+    if (!runV2Suite(input.config)) return []
   } catch {
     return []
   }
+  try {
+    shared = await sharedReportSources(input)
+  } catch (error) {
+    console.warn(chalk.yellow(`Could not read this epoch's model audits for the auditor handover: ${asError(error).message}`))
+    return []
+  }
+  const { sources, channel } = shared
   const handovers = new Map<string, AuditHandover>()
   for (const [index, client] of sources.entries()) {
     try {
+      const auditors = input.rosters[index] ?? []
       const audits = await loadEpochModelAudits({
         reader: client,
         epoch: input.epochWindow.epoch,
@@ -369,19 +380,27 @@ export async function loadRunHandovers(input: {
         deploymentBlock: client.deploymentBlock,
       })
       for (const entry of handoverModelsFor(input.auditor, {
-        auditors: input.rosters[index] ?? [],
+        auditors,
         epoch: input.epochWindow.epoch,
         availableModels: configuredVerifierModels(input.config.verifier),
-        audits,
+        audits: [...audits, ...channel && client.label === 'billing' ? heldModelAudits(channel.reports, auditors, input.now) : []],
         epochStartedAt: input.epochWindow.startedAt,
         epochEndsAt: input.epochWindow.endsAt,
         now: input.now,
+        ...(channel ? { progress: channel.progress, lastPostAt: channel.reports.lastPostAt } : {}),
       })) if (!handovers.has(entry.model)) handovers.set(entry.model, entry)
     } catch (error) {
       console.warn(chalk.yellow(`Could not read this epoch's ${client.label} audits for the auditor handover: ${asError(error).message}`))
     }
   }
   return [...handovers.values()].sort((left, right) => left.model.localeCompare(right.model))
+}
+
+/** Those of `models` that another auditor is auditing now (`ChannelView.workedOn`). */
+async function takenOverModels(input: Parameters<typeof sharedReportSources>[0], models: readonly string[]): Promise<string[]> {
+  if (input.epochWindow.source !== 'onchain') return []
+  const { channel } = await sharedReportSources(input)
+  return models.filter((model) => channel?.workedOn.has(normalized(modelHash(model))))
 }
 
 const runSuites = new WeakMap<AntseedConfig, VerificationV2Suite | null>()
@@ -440,6 +459,18 @@ export async function loadOthersOpinions(
     }
   }))
   return read.filter((opinions) => opinions !== null)
+}
+
+/** The report sources that take part now, KBF V2's with what the auditor channel shows `auditor`, and what else it shows. */
+async function sharedReportSources({ config, epochWindow, dataDir, auditor }: {
+  config: AntseedConfig; epochWindow: AuditEpochWindow; dataDir?: string; auditor: string
+}): Promise<{ sources: V2ReportSource[]; channel: ChannelView | null }> {
+  const suite = requiredV2Suite(config)
+  const epoch = BigInt(epochWindow.epoch)
+  const sources = await v2ReportSources(suite, epoch, { dataDir })
+  const channel = await loadChannelView({ suite, config: config.verifier, dataDir, epoch, auditor })
+  const window = { epoch, startedAt: epochWindow.startedAt, endsAt: epochWindow.endsAt }
+  return { sources: channel ? sources.map((source) => withChannelReports(source, channel.reports, window)) : sources, channel }
 }
 
 /** This epoch's disputed sellers for the overview; none when the epoch is not on-chain or no verification contracts are configured. */
@@ -513,9 +544,18 @@ export async function loadRunConfirmations(input: {
   if (input.epochWindow.source !== 'onchain' || input.models.length === 0) return new Map()
   const suite = runV2Suite(input.config)
   if (!suite) return new Map()
+  let auditor: string
+  let sources: V2ReportSource[]
+  try {
+    auditor = (await resolveAuditorAddress({ config: input.config.verifier, dataDir: input.dataDir, flag: input.auditorFlag })).address
+    ;({ sources } = await sharedReportSources({ ...input, auditor }))
+  } catch (error) {
+    console.warn(chalk.yellow(`Could not read reports waiting for a confirmation: ${asError(error).message}`))
+    return new Map()
+  }
   // A waiting KBF DIFF and a waiting billing FAULT each ask for a second auditor.
   const contracts: Array<Map<string, Map<string, ConfirmationTarget>>> = []
-  for (const source of await v2ReportSources(suite, BigInt(input.epochWindow.epoch), { dataDir: input.dataDir })) contracts.push(await confirmationsFrom(source, input))
+  for (const source of sources) contracts.push(await confirmationsFrom(source, auditor, input))
   const merged = mergeConfirmationTargets(contracts)
   for (const [model, targets] of merged) {
     for (const { agentId, service, next } of targets.values()) {
@@ -525,17 +565,16 @@ export async function loadRunConfirmations(input: {
   return merged
 }
 
-/** The waiting reports of one audit contract (KBF V2 or billing), as confirmation targets. */
-async function confirmationsFrom(client: V2ReportSource, input: Parameters<typeof loadRunConfirmations>[0]): Promise<Map<string, Map<string, ConfirmationTarget>>> {
+/** The waiting reports of one audit contract (KBF V2 or billing), as confirmation targets for `auditor`. */
+async function confirmationsFrom(
+  client: V2ReportSource, auditor: string, input: Parameters<typeof loadRunConfirmations>[0],
+): Promise<Map<string, Map<string, ConfirmationTarget>>> {
   try {
-    const auditor = await resolveAuditorAddress({
-      config: input.config.verifier, dataDir: input.dataDir, flag: input.auditorFlag,
-    })
     const { events, auditors, payoutByAuditor, revoked, required, blockTimestamps, pending: waiting } = await readModuleReports(client, {
       epoch: input.epochWindow.epoch,
       epochStartedAt: input.epochWindow.startedAt,
       now: input.now ?? Math.floor(Date.now() / 1_000),
-      auditor: auditor.address,
+      auditor,
       auditedModels: configuredVerifierModels(input.config.verifier),
       models: input.models,
       timing: input.testTiming,
@@ -578,7 +617,7 @@ async function confirmationsFrom(client: V2ReportSource, input: Parameters<typeo
     const testPublication = input.config.verifier?.testPublication
       ? testPublicationFor(input.config.verifier.testPublication, requireCryptoConfig(input.config).rpcUrl)
       : null
-    const voter = await client.payoutOf(auditor.address)
+    const voter = await client.payoutOf(auditor)
     await attachFirstFlags(targets, {
       events,
       auditor: voter,
@@ -920,7 +959,9 @@ export async function runVerifierRound(
       }
       const epochWindow = await resolveEpoch()
       const clock = chainClock(config)
+      const evidenceDir = config.verifier?.evidenceDir ?? join(globalOptions.dataDir, 'verifier', 'evidence')
       let assignedModels: string[] | null = null
+      let takenOver: string[] = []
       // Whether the owner has removed this auditor since the epoch started (auditor-approval.ts). Only
       // asked in assigned mode: `verifier run <model>` and `--all` are how an unapproved auditor tries an audit.
       let auditorRemoved: () => Promise<boolean> = async () => false
@@ -971,13 +1012,20 @@ export async function runVerifierRound(
         const handovers = await loadRunHandovers({
           config, auditor: auditor.address, epochWindow, rosters, now: await clock(), dataDir: globalOptions.dataDir,
         })
-        for (const entry of handovers) console.log(chalk.cyan(`Stand-in: ${describeHandover(entry)}`))
         const own = new Set(assignment.models.map((model) => model.toLowerCase()))
-        assignedModels = [...assignment.models, ...handovers.map((entry) => entry.model).filter((model) => !own.has(model.toLowerCase()))]
+        const standIns = handovers.map((entry) => entry.model).filter((model) => !own.has(model.toLowerCase()))
+        // A stand-in that has begun goes on, or it and an assigned auditor that comes back would both leave the model out.
+        const begun = new Set((await listAuditWindows(evidenceDir, epochWindow.epoch)).filter(({ state }) => state === 'open').map(({ model }) => model.toLowerCase()))
+        takenOver = await takenOverModels(
+          { config, auditor: auditor.address, epochWindow, dataDir: globalOptions.dataDir },
+          [...assignment.models, ...standIns.filter((model) => !begun.has(model.toLowerCase()))],
+        )
+        for (const entry of handovers) if (!takenOver.includes(entry.model)) console.log(chalk.cyan(`Stand-in: ${describeHandover(entry)}`))
+        for (const model of takenOver) console.log(chalk.cyan(`Leaving ${model} out: another auditor took it over and is auditing it`))
+        assignedModels = [...assignment.models, ...standIns].filter((model) => !takenOver.includes(model))
       }
       const selectedPeerId = options.peer ? normalizeVerifierPeerId(options.peer) : null
       const banksDir = config.verifier?.banksDir ?? join(globalOptions.dataDir, 'verifier', 'banks')
-      const evidenceDir = config.verifier?.evidenceDir ?? join(globalOptions.dataDir, 'verifier', 'evidence')
       const requestedResumeManifest = options.resumeRun
         ? await readVerifierRunManifest(evidenceDir, options.resumeRun)
         : null
@@ -986,7 +1034,7 @@ export async function runVerifierRound(
         // A stand-in keeps a model while its audit window is open, also after the 75 % stage names the
         // next stand-in: its sellers' retries finish and the window is submitted instead of stranded.
         for (const window of await listAuditWindows(evidenceDir, epochWindow.epoch)) {
-          if (window.state !== 'open' || requestedModels.some((model) => model.toLowerCase() === window.model.toLowerCase())) continue
+          if (window.state !== 'open' || [...requestedModels, ...takenOver].some((model) => model.toLowerCase() === window.model.toLowerCase())) continue
           requestedModels.push(window.model)
           console.log(chalk.cyan(`Keeping ${window.model}: its audit window from an earlier hand-over is still open`))
         }
@@ -1009,9 +1057,8 @@ export async function runVerifierRound(
           try {
             // The sources keep the auditor registry they are made with, so the live one is read first.
             await suite.refreshAuditorRegistry?.()
-            const epochNumber = BigInt(epochWindow.epoch)
-            const sources = await v2ReportSources(suite, epochNumber, { dataDir: globalOptions.dataDir })
-            othersOpinions = await loadOthersOpinions(sources, me, epochNumber, epochWindow.startedAt)
+            const { sources } = await sharedReportSources({ config, epochWindow, dataDir: globalOptions.dataDir, auditor: me })
+            othersOpinions = await loadOthersOpinions(sources, me, BigInt(epochWindow.epoch), epochWindow.startedAt)
           } catch (error) {
             // Going on without them would pay sellers another auditor already judged, whose results
             // `submit` then drops. Stop the round instead: the next tick reads them again.
@@ -1076,6 +1123,7 @@ export async function runVerifierRound(
       const models = [...requestedModels, ...confirmationOnly.keys()]
       if (models.length === 0) {
         console.log('No model is assigned to this auditor this epoch (more approved auditors than models) and no report waits for a confirmation; nothing to audit.')
+        await noteProgress(evidenceDir)
         return { left: 0, secondsLeftInEpoch: Infinity }
       }
       const confirmationFor = (model: string, peer: { onChainAgentId?: number | bigint | string | null }) => (
@@ -1566,6 +1614,7 @@ export async function runVerifierRound(
           domain: 'antseed-verifier-epoch-run-v1',
           epoch,
           models: runModels.map((model) => model.toLowerCase()),
+          confirmationOnly: [...confirmationOnly.keys()].map((model) => model.toLowerCase()),
           peerIds: selectedPeerId ? [selectedPeerId] : undefined,
           buyerProxy: proxy.baseUrl,
           startedAt: startedAtMs,
@@ -1840,6 +1889,7 @@ export async function runVerifierRound(
         }
         if (preparedModels.every((entry) => entry.targets.length === 0)) {
           if (epochState && epochState.manifests.length > 0) {
+            if (enrollmentFailures.size === 0) await noteProgress(evidenceDir)
             printEpochTable(epoch, await loadEpochState(evidenceDir, epoch, testTiming), runModels.length > 0 ? runModels : models)
             console.log(enrollmentFailures.size > 0
               ? chalk.yellow(`Epoch ${epoch}: ${enrollmentFailures.size} model(s) were not audited; the others have nothing left to audit.`)
@@ -1879,6 +1929,7 @@ export async function runVerifierRound(
           currentPeerId: null,
           activeAudits: [],
           queuedAudits: preparedModels.reduce((total, model) => total + model.targets.length, 0),
+          models: runModels,
           modelsCompleted: 0,
           modelsTotal: runModels.length,
           auditsCompleted: 0,

@@ -139,7 +139,7 @@ export async function publishVerificationToPinata(
   jwt: string,
   dependencies: PinataUploadDependencies = {},
 ): Promise<PublishedVerificationEvidence> {
-  if (!jwt.trim()) throw new Error('PINATA_JWT is required to publish to IPFS')
+  if (!jwt.trim()) throw new Error('PINATA_JWT is required to publish audit evidence to IPFS; set it, or pass --no-publish-ipfs')
   const fetchImpl = dependencies.fetchImpl ?? fetch
   const sleep = dependencies.sleep ?? ((delayMs) => new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs)))
   let lastError: Error | null = null
@@ -259,13 +259,11 @@ function addPublicationFile(
   path: string,
   bytes: Uint8Array,
 ): void {
-  if (files.has(path)) return
-  files.set(path, {
-    path,
-    bytes,
-    size: bytes.byteLength,
-    sha256: `sha256:${sha256Hex(bytes)}`,
-  })
+  if (!files.has(path)) files.set(path, publicationFile(path, bytes))
+}
+
+export function publicationFile(path: string, bytes: Uint8Array): VerificationPublicationFile {
+  return { path, bytes, size: bytes.byteLength, sha256: `sha256:${sha256Hex(bytes)}` }
 }
 
 function mediaType(path: string): string {

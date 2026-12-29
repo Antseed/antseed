@@ -60,7 +60,7 @@ function fakeSuite(input: FakeInput = {}) {
       serviceStatus: async () => ({ verdict: BILLING_VERDICT.NONE, faultFlags: 0, validUntilEpoch: 0n, ...(input.recordedFault ? { verdict: BILLING_VERDICT.FAULT, ...input.recordedFault } : {}) }),
       reportOf: async (_key: string, reporter: string) => ({ verdict: reportFor(reporter)?.verdict ?? BILLING_VERDICT.NONE, faultFlags: reportFor(reporter)?.flags ?? 0 }),
       simulateSubmit: async (_from: string, submit: unknown) => { submitted.push(submit) },
-      submitBillingAudit: async () => ({ hash: '0x' + '0'.repeat(64), blockNumber: 1 }),
+      submitBillingAudits: async () => ({ hash: '0x' + '0'.repeat(64), blockNumber: 1 }),
       errorName: () => null,
     },
   } as unknown as VerificationV2Suite
@@ -286,7 +286,7 @@ test('sendBilling names the epoch it expects and sends the prepared rows with th
   const { suite, submitted } = fakeSuite()
   const { audit, results } = await prepare([fault('7')])
   await sendBilling({ suite, signer: { getAddress: async () => SELF } as never, audit: audit!, results, evidenceUri: 'ipfs://example' })
-  assert.deepEqual(submitted, [{ expectedEpoch: 12n, modelHash: modelHash(MODEL), evidenceHash: audit!.evidenceHash, evidenceUri: 'ipfs://example', results }])
+  assert.deepEqual(submitted, [[{ auditor: SELF, epoch: 12n, modelHash: modelHash(MODEL), evidenceHash: audit!.evidenceHash, evidenceUri: 'ipfs://example', serviceResults: results, signature: '0x' }]])
 })
 
 test('the last read before a send stops it once the epoch, the role or the rows have changed', async () => {

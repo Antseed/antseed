@@ -13,6 +13,7 @@ import { MockVerificationEmissionsGate } from "../mocks/MockVerificationEmission
 import { MockVerificationModule } from "../mocks/MockVerificationModule.sol";
 import { MockVerificationSellerPools } from "../mocks/MockVerificationSellerPools.sol";
 import { MockVerificationUsageAccounting } from "../verification/modules/ActivityTestBase.sol";
+import { OwnAudit } from "../verification/modules/OwnAudit.sol";
 
 /// @notice M007 on a core as M006 leaves it: an auditor registry with KBF auditors, and a registry whose slot 0 is
 ///         taken (a mock stands in for KBF, which M007 never reads).
@@ -122,14 +123,16 @@ contract M007TeeAttestationTest is Test {
         uint256 agentId = identity.register();
         for (uint256 i; i < 2; ++i) {
             vm.prank(settings.auditors[i]);
-            tee.submitTeeAttestation(
-                EPOCH,
-                0,
-                agentId,
-                sellerOwner,
-                AntseedTeeAttestationAudits.TeeLevel.FULL_STACK,
-                keccak256("example-image"),
-                keccak256("evidence")
+            tee.submitTeeAttestations(
+                OwnAudit.tee(
+                    EPOCH,
+                    0,
+                    agentId,
+                    sellerOwner,
+                    AntseedTeeAttestationAudits.TeeLevel.FULL_STACK,
+                    keccak256("example-image"),
+                    keccak256("evidence")
+                )
             );
         }
         (uint16 sellerBps, uint16 buyerBps) = verificationRegistry.settlementMultipliers(agentId);

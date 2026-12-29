@@ -5,11 +5,13 @@ import { VERIFIER_VERDICT, serviceHash } from '@antseed/node/payments'
 import { auditorRotationForModel } from './audit-assignment.js'
 import { CONFIRMATION_WINDOW_SECONDS, epochReports, pendingConfirmations, type ReportEvent } from './pending-confirmations.js'
 import {
+  SILENT_AFTER_SECONDS,
   auditHandovers,
   countingModelAudits,
   describeHandover,
   handoverModelsFor,
   handoverStage,
+  heldModelAudits,
   loadEpochModelAudits,
   type HandoverInput,
 } from './audit-handover.js'
@@ -298,4 +300,36 @@ test('a stand-in\'s DIFF on a handed-over model is confirmed by the next auditor
   // Its turn runs out unanswered, and then the next auditor is asked, not every auditor.
   const later = now + CONFIRMATION_WINDOW_SECONDS
   assert.deepEqual([standIn, third, fourth].map((auditor) => pendingFor(auditor, later).mine), [false, true, false])
+})
+
+test('an auditor without progress in the channel for 12 hours loses its unfinished models at once', () => {
+  const now = START + LENGTH / 10
+  const [assigned, second, third] = rotationOf('model-a') as [string, string, string]
+  const progress = (entries: Array<[string, number]>) => input({ now, progress: new Map(entries), availableModels: MODELS })
+  const ofModelA = (overrides: HandoverInput) => auditHandovers(overrides).filter((entry) => entry.model === 'model-a')
+  assert.deepEqual(ofModelA(progress([[assigned, now - SILENT_AFTER_SECONDS + 1], [second, now]])), [])
+  const [moved] = ofModelA(progress([[assigned, now - SILENT_AFTER_SECONDS], [second, now], [third, now]]))
+  assert.deepEqual([moved?.standIn, moved?.silent, moved?.revoked], [second, true, false])
+  assert.match(describeHandover(moved!), /no progress for 12 hours/)
+  // One that never posted this epoch keeps its models until halfway, and a silent one is no stand-in.
+  assert.deepEqual(ofModelA(progress([[second, now]])), [])
+  assert.equal(ofModelA(progress([[assigned, 0], [second, 0], [third, now]]))[0]?.standIn, third)
+  // Nor is one that is offline now, however recent its progress; one that never posted may be active on-chain.
+  const lastPostAt = new Map([[second, now - 3_600], [third, now]])
+  assert.equal(ofModelA({ ...progress([[assigned, 0], [second, now - 3_600], [third, now]]), lastPostAt })[0]?.standIn, third)
+  assert.equal(ofModelA({ ...progress([[assigned, 0], [third, now]]), audits: [audit('model-b', second)], lastPostAt: new Map([[third, now]]) })[0]?.standIn, second)
+  // What it finished stays its own.
+  assert.deepEqual(ofModelA({ ...progress([[assigned, 0], [second, now]]), audits: [audit('model-a', assigned)] }), [])
+})
+
+test('a model held in the channel counts as audited on billing while its auditor has the role and is in reach', () => {
+  const now = START + LENGTH * 0.6
+  const [assigned, second] = rotationOf('model-a') as [string, string]
+  const held = (lastPostAt: number, auditors = AUDITORS) => heldModelAudits(
+    { audits: [{ modelHash: modelHash('model-a'), auditor: assigned }] as never, lastPostAt: new Map([[assigned, lastPostAt]]) }, auditors, now,
+  )
+  const standIn = (audits: ReturnType<typeof held>) => auditHandovers(input({ now, audits: [...audits, audit('model-b', second)], availableModels: MODELS })).find((entry) => entry.model === 'model-a')?.standIn
+  assert.equal(standIn(held(now)), undefined)
+  assert.equal(standIn(held(now - 3_600)), second, 'gone for an hour, nobody sends its billing audit')
+  assert.deepEqual(held(now, [second]), [], 'without the billing role it has none')
 })

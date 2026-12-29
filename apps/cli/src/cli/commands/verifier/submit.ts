@@ -6,6 +6,7 @@ import { requireCurrentVerifier } from '../../../verifier/release-check.js'
 import type { Command } from 'commander'
 import { getAddress } from 'ethers'
 import { loadConfig } from '../../../config/loader.js'
+import { loadChannelView } from '../../../verifier/channel/view.js'
 import { testPublicationFor } from '../../../verifier/test-publication.js'
 import { verifierTestTiming } from './run.js'
 import { requireCryptoConfig, requireVerificationSuite } from '../../payment-utils.js'
@@ -13,7 +14,7 @@ import { prepareV2Submission, submitV2 } from './submit-v2.js'
 import { resolveAuditorSigner } from './auditor-identity.js'
 import { getGlobalOptions } from '../types.js'
 import {
-  acquireSubmitLock,
+  waitForSubmitLock,
   type PublicationTarget,
 } from './submit-workflow.js'
 
@@ -74,13 +75,13 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const testTiming = verifierTestTiming(config, rpcOverride)
       const evidenceDir = config.verifier?.evidenceDir ?? join(globalOptions.dataDir, 'verifier', 'evidence')
       const banksDir = config.verifier?.banksDir ?? join(globalOptions.dataDir, 'verifier', 'banks')
-      // One submit per data dir at a time: the ledger is read once and rewritten after every model, so a
+      // One submit or exchange per data dir at a time: the ledger is read once and rewritten after every model, so a
       // submit by hand next to `verifier watch`'s would lose updates and could send a model twice.
       if (!options.dryRun) {
-        const lock = await acquireSubmitLock(evidenceDir)
+        const lock = await waitForSubmitLock(evidenceDir)
         if (!lock) {
           console.warn(chalk.yellow(
-            'Another `verifier submit` is running on this data dir, so this one sends nothing. '
+            'Another `verifier submit` or `exchange` is still running on this data dir, so this one sends nothing. '
             + 'The next `antseed verifier submit` or watch tick tries again.',
           ))
           process.exitCode = 1
@@ -117,6 +118,8 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       const outcome = await submitV2({
         config, suite, evidenceDir, banksDir, dataDir: globalOptions.dataDir, address, signer, testTiming, target,
         prefetched: { window, submission },
+        // A run submitted by itself is sent as it is.
+        channel: options.runId ? null : await loadChannelView({ suite, config: config.verifier, dataDir: globalOptions.dataDir, epoch: window.epoch, auditor: address }),
         ...(rpcOverride ? { rpcUrl: rpcOverride } : {}),
         ...(testPublication ? { testGatewayUrl: testPublication.gatewayUrl } : {}),
         dryRun: options.dryRun === true,

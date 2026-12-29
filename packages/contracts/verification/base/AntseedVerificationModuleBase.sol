@@ -3,6 +3,8 @@ pragma solidity ^0.8.24;
 
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import { EIP712 } from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
+import { SignatureChecker } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 
 import { IAntseedAuditorRegistry } from "../../interfaces/IAntseedAuditorRegistry.sol";
 import { IAntseedEmissionsGateSource } from "../../interfaces/IAntseedEmissionsGateSource.sol";
@@ -14,8 +16,9 @@ import { IVerificationModule } from "../../interfaces/IVerificationModule.sol";
 import { VerificationLib } from "../lib/VerificationLib.sol";
 
 /// @notice Shared base for verification modules: ownership, auditor registry and role checks, identity
-///         lookup, epoch clock, and optional audit credits through `IAntseedVerificationRewards`.
-abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2Step {
+///         lookup, epoch clock, optional audit credits through `IAntseedVerificationRewards`, and the
+///         signature check of audits that one auditor sends for another.
+abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2Step, EIP712 {
     uint256 internal constant BPS = 10_000;
 
     /// @notice The auditor registry this module asks.
@@ -54,6 +57,7 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
     error InvalidAddress();
     error InvalidValue();
     error GateMismatch();
+    error InvalidSignature();
 
     constructor(
         address auditorRegistry_,
@@ -61,7 +65,7 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
         address rewards_,
         address sellerPools_,
         address initialOwner
-    ) Ownable(initialOwner) {
+    ) Ownable(initialOwner) EIP712("AntseedVerification", "1") {
         if (auditorRegistry_.code.length == 0 || identityRegistry_.code.length == 0) revert InvalidAddress();
         emissionsGate = IAntseedEmissionsGateSource(auditorRegistry_).emissionsGate();
         if (emissionsGate.code.length == 0) revert InvalidAddress();
@@ -153,25 +157,25 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
     ///      `setAuditorRegistry`, so subclasses read the bitmask from `registry` rather than derived state.
     function _requiredRole(IAntseedAuditorRegistry registry) internal view virtual returns (uint32);
 
-    /// @dev Checks that `msg.sender` may act in `epoch` under `_requiredRole`, and resolves its payout
-    ///      address (`reporter`), falling back to `msg.sender` when none is set.
-    function _requireAuditor(uint256 epoch) internal view returns (address reporter) {
+    /// @dev Checks that `auditor` may act in `epoch` under `_requiredRole`, and resolves its payout
+    ///      address (`reporter`), falling back to `auditor` when none is set.
+    function _requireAuditor(address auditor, uint256 epoch) internal view returns (address reporter) {
         IAntseedAuditorRegistry registry = auditorRegistry;
-        if (!registry.canActAt(msg.sender, epoch, _requiredRole(registry))) revert NotAuditor();
-        reporter = registry.payoutOfAt(msg.sender, epoch);
-        if (reporter == address(0)) reporter = msg.sender;
+        if (!registry.canActAt(auditor, epoch, _requiredRole(registry))) revert NotAuditor();
+        reporter = registry.payoutOfAt(auditor, epoch);
+        if (reporter == address(0)) reporter = auditor;
     }
 
-    /// @dev Whether an agent of `owner` is the auditor's own: `owner` is `msg.sender`, `reporter`, or another address
+    /// @dev Whether an agent of `owner` is the auditor's own: `owner` is `auditor`, `reporter`, or another address
     ///      whose payout in `epoch` is `reporter`, so keys that share a payout cannot audit each other's agents.
     ///      Every module that takes reports on an agent must ask this.
-    function _isOwnAgent(address owner, uint256 epoch, address reporter) internal view returns (bool) {
-        return owner == msg.sender || owner == reporter || auditorRegistry.payoutOfAt(owner, epoch) == reporter;
+    function _isOwnAgent(address auditor, address owner, uint256 epoch, address reporter) internal view returns (bool) {
+        return owner == auditor || owner == reporter || auditorRegistry.payoutOfAt(owner, epoch) == reporter;
     }
 
     /// @dev Validates one agent in an audit batch: reverts on `agentId == 0`, skips unknown agents and
     ///      self-audits (`_isOwnAgent`), and checks whether the agent has active stake.
-    function _checkBatchAgent(uint256 agentId, uint256 epoch, bytes32 modelHash, address reporter)
+    function _checkBatchAgent(address auditor, uint256 agentId, uint256 epoch, bytes32 modelHash, address reporter)
         internal
         returns (bool skip, bool staked)
     {
@@ -181,11 +185,26 @@ abstract contract AntseedVerificationModuleBase is IVerificationModule, Ownable2
             emit UnknownAgentSkipped(agentId, modelHash);
             return (true, false);
         }
-        if (_isOwnAgent(owner, epoch, reporter)) {
+        if (_isOwnAgent(auditor, owner, epoch, reporter)) {
             emit SelfAuditSkipped(agentId, modelHash);
             return (true, false);
         }
         staked = address(sellerPools) != address(0) && VerificationLib.poolWeight(sellerPools, agentId, epoch) != 0;
+    }
+
+    /// @dev Checks a batch of `count` audits before any is taken. The sender needs the role itself: a signed audit
+    ///      can be sent more than once and its evidence link is not signed, so nobody else may send one.
+    function _checkBatch(uint256 count) internal view {
+        if (count == 0) revert InvalidValue();
+        _requireAuditor(msg.sender, currentEpoch());
+    }
+
+    /// @dev Reverts unless `signature` is `auditor`'s over `structHash` in this module's EIP-712 domain
+    ///      (ERC-1271 for a contract wallet).
+    function _checkSignature(address auditor, bytes32 structHash, bytes calldata signature) internal view {
+        if (!SignatureChecker.isValidSignatureNowCalldata(auditor, _hashTypedDataV4(structHash), signature)) {
+            revert InvalidSignature();
+        }
     }
 
     /// @dev Grants `creditsFor(modelHash)` credits for `epoch` to `reporter`, for at most

@@ -243,6 +243,15 @@ export const VerifierConfigSchema = strictObject({
    */
   auditPriceRatio: z.number().finite().positive('must be a finite number > 0').optional(),
   contrastSelection: VerifierContrastSelectionSchema.optional(),
+  /**
+   * The encrypted channel between the auditors (`channel/`), who find each other in the DHT and connect directly. On by
+   * default. `port` is the TCP port the others call (default: 6883). The IP address of the channel is public: anyone can
+   * look it up under the auditor's address, so audits must reach sellers from another IP address and wallet.
+   */
+  channel: strictObject({
+    enabled: z.boolean().optional(),
+    port: z.number().int('must be a port from 1 to 65535').min(1, 'must be a port from 1 to 65535').max(65_535, 'must be a port from 1 to 65535').optional(),
+  }).optional(),
   upstreams: z.record(z.string(), VerifierUpstreamSchema).optional(),
   referenceEndpoint: VerifierReferenceEndpointSchema.optional(),
   models: z.record(z.string(), VerifierModelSettingsSchema).optional(),

@@ -590,6 +590,22 @@ test('loadConfig accepts and ignores the retired verifier.diffConfirmationRuns',
   }
 });
 
+test('loadConfig validates the auditor channel settings', async () => {
+  await withTempConfig(JSON.stringify({ verifier: { channel: { enabled: true, port: 7_777 } } }), async (configPath) => {
+    assert.deepEqual((await loadConfig(configPath)).verifier?.channel, { enabled: true, port: 7_777 });
+  });
+  for (const [channel, error] of [
+    [{ port: 0 }, /verifier\.channel\.port must be a port from 1 to 65535/],
+    [{ port: 65_536 }, /verifier\.channel\.port must be a port from 1 to 65535/],
+    [{ port: 80.5 }, /verifier\.channel\.port must be a port from 1 to 65535/],
+    [{ ports: [7_777] }, /verifier\.channel\.ports is not supported/],
+  ] as const) {
+    await withTempConfig(JSON.stringify({ verifier: { channel } }), async (configPath) => {
+      await assert.rejects(loadConfig(configPath), error);
+    });
+  }
+});
+
 test('loadConfig rejects model lists: the audited models are built in', async () => {
   await withTempConfig(JSON.stringify({ verifier: {
     referenceEndpoint: { ...REFERENCE_ENDPOINT, models: { 'kimi-k3': { upstreamModel: 'moonshotai/kimi-k3' } } },

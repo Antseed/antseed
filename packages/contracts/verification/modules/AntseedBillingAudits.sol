@@ -43,7 +43,7 @@ library BillingCodes {
 ///         of any of them replaces the earlier one.
 ///
 ///         Verdicts and submission rules: any auditor holding `ROLE_BILLING` may submit one model's
-///         sorted `(agent, service)` results about the current epoch only, named as `expectedEpoch` so a
+///         sorted `(agent, service)` results about the current epoch only, named as its `epoch` so a
 ///         submission that lands after the epoch moved on reverts (`EpochChanged`). Unknown agents and
 ///         the auditor's own are skipped without reverting the batch. Its own are those owned by the
 ///         auditor, by its payout address or by another address with the same payout address in that epoch.
@@ -79,6 +79,12 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     ///         Bounds `liveEffect` to at most this many counter reads.
     uint8 public constant MAX_VALIDITY_EPOCHS = 4;
     uint8 public constant MAX_REQUIRED_REPORTS = 5;
+    bytes32 public constant BILLING_AUDIT_TYPEHASH = keccak256(
+        "BillingAudit(address auditor,uint256 epoch,bytes32 modelHash,bytes32 evidenceHash,ServiceBillingResult[] serviceResults)"
+        "ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)"
+    );
+    bytes32 private constant SERVICE_BILLING_RESULT_TYPEHASH =
+        keccak256("ServiceBillingResult(uint256 agentId,bytes32 serviceHash,uint8 verdict,uint16 faultFlags)");
 
     enum BillingVerdict {
         NONE,
@@ -102,6 +108,20 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         bytes32 serviceHash;
         BillingVerdict verdict;
         uint16 faultFlags;
+    }
+
+    /// @param evidenceUri Not signed: it exists only after the upload, so the sender fills it in. `evidenceHash`
+    ///        fixes the content.
+    /// @param signature The EIP-712 signature of `auditor` (ERC-1271 for a contract wallet); not read, so `0x`,
+    ///        when `auditor` is the sender.
+    struct BillingAudit {
+        address auditor;
+        uint256 epoch;
+        bytes32 modelHash;
+        bytes32 evidenceHash;
+        string evidenceUri;
+        ServiceBillingResult[] serviceResults;
+        bytes signature;
     }
 
     /// @dev Two storage slots: `modelHash`, then everything else (31 bytes).
@@ -318,19 +338,56 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     //                        AUDITS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Billing results of one model's services, sorted by `(agentId, serviceHash)`, about the
-    ///         current epoch, which the caller names as `expectedEpoch`. A batch with a FAULT names its
-    ///         evidence as `ipfs://<cid>`, so the auditor asked to confirm it can read it.
-    function submitBillingAudit(
+    /// @notice Submits audits: each holds the billing results of one model's services, sorted by
+    ///         `(agentId, serviceHash)`, about the current epoch, which it names as its `epoch`. An audit with a
+    ///         FAULT names its evidence as `ipfs://<cid>`, so the auditor asked to confirm it can read it.
+    ///         Takes all of them or none. An audit whose `auditor` is the sender needs no signature, any other needs
+    ///         its auditor's, and each counts and earns its credit for its auditor. The sender must be an auditor of
+    ///         this module.
+    function submitBillingAudits(BillingAudit[] calldata audits) external {
+        _checkBatch(audits.length);
+        for (uint256 i; i < audits.length; ++i) {
+            BillingAudit calldata a = audits[i];
+            if (a.auditor != msg.sender) {
+                bytes32 structHash = keccak256(
+                    abi.encode(
+                        BILLING_AUDIT_TYPEHASH,
+                        a.auditor,
+                        a.epoch,
+                        a.modelHash,
+                        a.evidenceHash,
+                        _hashResults(a.serviceResults)
+                    )
+                );
+                _checkSignature(a.auditor, structHash, a.signature);
+            }
+            _submit(a.auditor, a.epoch, a.modelHash, a.evidenceHash, a.evidenceUri, a.serviceResults);
+        }
+    }
+
+    /// @dev The EIP-712 hash of `results`.
+    function _hashResults(ServiceBillingResult[] calldata results) private pure returns (bytes32) {
+        bytes32[] memory rows = new bytes32[](results.length);
+        for (uint256 i; i < rows.length; ++i) {
+            ServiceBillingResult calldata r = results[i];
+            rows[i] = keccak256(
+                abi.encode(SERVICE_BILLING_RESULT_TYPEHASH, r.agentId, r.serviceHash, r.verdict, r.faultFlags)
+            );
+        }
+        return keccak256(abi.encodePacked(rows));
+    }
+
+    function _submit(
+        address auditor,
         uint256 expectedEpoch,
         bytes32 modelHash,
         bytes32 evidenceHash,
         string calldata evidenceUri,
         ServiceBillingResult[] calldata serviceResults
-    ) external {
+    ) private {
         uint256 epoch = currentEpoch();
         if (epoch != expectedEpoch) revert EpochChanged();
-        address reporter = _requireAuditor(epoch);
+        address reporter = _requireAuditor(auditor, epoch);
         if (modelHash == bytes32(0) || evidenceHash == bytes32(0)) revert InvalidValue();
         VerificationLib.validateUri(evidenceUri, MAX_EVIDENCE_URI_BYTES);
         uint256 count = serviceResults.length;
@@ -363,16 +420,16 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
                 revert InvalidResults();
             }
             if (i == 0 || result.agentId != previousAgent) {
-                (skipAgent, stakedAgent) = _checkBatchAgent(result.agentId, epoch, modelHash, reporter);
+                (skipAgent, stakedAgent) = _checkBatchAgent(auditor, result.agentId, epoch, modelHash, reporter);
                 if (stakedAgent) anyStaked = true;
                 previousAgent = result.agentId;
             }
             previousService = result.serviceHash;
             if (skipAgent) continue;
-            _report(result, reporter, epoch, modelHash, nonce, observe);
+            _report(auditor, result, reporter, epoch, modelHash, nonce, observe);
         }
 
-        emit BillingModelAudited(modelHash, msg.sender, epoch, evidenceHash, evidenceUri, count);
+        emit BillingModelAudited(modelHash, auditor, epoch, evidenceHash, evidenceUri, count);
         if (anyStaked) _creditAudit(epoch, modelHash, reporter);
     }
 
@@ -474,6 +531,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     }
 
     function _report(
+        address auditor,
         ServiceBillingResult calldata result,
         address reporter,
         uint256 epoch,
@@ -505,7 +563,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
             emit ServiceBillingAudited(
                 agentId,
                 serviceHash,
-                msg.sender,
+                auditor,
                 reporter,
                 modelHash,
                 verdict,
@@ -533,7 +591,7 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
         uint256 reports = r.counts[verdict];
         uint256 required = _requiredNonFault(verdict, agentId, serviceHash, epoch);
         emit ServiceBillingAudited(
-            agentId, serviceHash, msg.sender, reporter, modelHash, verdict, flags, roundNo, reports, required
+            agentId, serviceHash, auditor, reporter, modelHash, verdict, flags, roundNo, reports, required
         );
         uint8 bit = uint8(1) << uint8(verdict);
         uint8 recorded = r.recordedVerdicts;

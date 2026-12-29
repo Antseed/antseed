@@ -15,7 +15,7 @@ import {
 } from '../../../verifier/run-log.js'
 
 /** Commands that do an auditor's work; read-only ones would only add noise. */
-const LOGGED_COMMANDS = new Set(['run', 'watch', 'submit', 'assignment', 'check'])
+const LOGGED_COMMANDS = new Set(['run', 'watch', 'exchange', 'submit', 'assignment', 'check'])
 const DEFAULT_BUNDLE_DAYS = 7
 
 function verifierCommandName(command: Command): string {
@@ -86,5 +86,6 @@ export function registerVerifierLogsCommand(verifier: Command): void {
       const bundled = await bundleVerifierLogs({ files, days, header, redact, outPath })
       console.log(chalk.green(`${outPath}`))
       console.log(`${bundled.files} daily log(s), secrets removed. Nothing is sent: share this file yourself.`)
+      console.log(chalk.yellow('It can name sellers with a DIFF that is not on-chain yet, so do not post it publicly.'))
     })
 }

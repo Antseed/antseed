@@ -134,19 +134,22 @@ export async function sendBilling(input: {
 }): Promise<{ transactionHash: string; blockNumber: number | null }> {
   const { audit } = input
   const billing = billingOf(input.suite)
-  const submit = {
-    expectedEpoch: audit.expectedEpoch,
+  const auditor = await input.signer.getAddress()
+  const audits = [{
+    auditor,
+    epoch: audit.expectedEpoch,
     modelHash: audit.modelHash,
     evidenceHash: audit.evidenceHash,
     evidenceUri: input.evidenceUri,
-    results: input.results,
-  }
+    serviceResults: sortRows(input.results),
+    signature: '0x',
+  }]
   try {
-    await billing.simulateSubmit(await input.signer.getAddress(), submit)
+    await billing.simulateSubmit(auditor, audits)
   } catch (error) {
-    throw new Error(`submitBillingAudit would revert: ${revertReason(error, (e) => billing.errorName(e))}`)
+    throw new Error(`submitBillingAudits would revert: ${revertReason(error, (e) => billing.errorName(e))}`)
   }
-  const sent = await billing.submitBillingAudit(input.signer, submit)
+  const sent = await billing.submitBillingAudits(input.signer, audits)
   return { transactionHash: sent.hash, blockNumber: sent.blockNumber }
 }
 

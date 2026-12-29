@@ -93,6 +93,7 @@ Some values live in more than one file and no compiler links them. Change every 
 | Value | Sides |
 | --- | --- |
 | EIP-712 domains and type strings | `EIP712("AntseedChannels", "1")` and its siblings in `packages/contracts/payments/*.sol`; `packages/protocol/src/signatures.ts` |
+| Signed audits (EIP-712) | `EIP712("AntseedVerification", "1")` in `packages/contracts/verification/base/AntseedVerificationModuleBase.sol` and the type strings (`*_TYPEHASH`) in `packages/contracts/verification/modules/*.sol`; `makeVerificationDomain` in `packages/node/src/payments/evm/verification/contract-client.ts` and the types in `signed-audits.ts` beside it. `packages/node/tests/eip712-contract-compat.test.ts` checks they match |
 | Contract ABIs | the Solidity function; the human-readable ABI strings in `packages/buyer-core/src/*-client.ts` and `packages/node/src/payments/evm/*-client.ts`. Copy the exact signature with every parameter, never "update to match". |
 | Base RPC list and EIP-681 deposit links | `packages/node/src/payments/chain-config.ts` and `apps/cli/src/cli/commands/buyer/deposit.ts`; `packages/wallet-config` |
 | The staking web UI | `apps/ants/web/src` is compiled into `@antseed/gateway-console` through the `@antseed/ants-web` alias (`apps/gateway-console/vite.config.ts`). A change there ships only when `@antseed/gateway-console` is released too; `scripts/npm-publish-plan.mjs` can't see it, so say so in the PR. |

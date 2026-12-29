@@ -1,0 +1,64 @@
+import { rm } from 'node:fs/promises'
+import type { AbstractSigner } from 'ethers'
+import type { VerificationV2Suite } from '@antseed/node/payments'
+import type { AntseedConfig } from '../../../config/types.js'
+import type { OwnState } from '../../../verifier/channel/own-state.js'
+import type { ChannelView } from '../../../verifier/channel/view.js'
+import type { TestTimingConfig } from '../../../verifier/test-timing.js'
+import type { EpochWindow, PublicationTarget } from './submit-workflow.js'
+
+/** What one `verifier exchange` works with. */
+export interface ExchangeContext {
+  config: AntseedConfig
+  suite: VerificationV2Suite
+  signer: AbstractSigner
+  auditor: string
+  window: EpochWindow
+  /** Unix seconds on the chain's clock. */
+  now: () => Promise<number>
+  dataDir: string
+  evidenceDir: string
+  banksDir: string
+  target: PublicationTarget | null
+  testGatewayUrl?: string
+  rpcUrl?: string
+  testTiming: TestTimingConfig | null
+  /** Once aborted, no further audit is prepared or sent. */
+  signal?: AbortSignal
+  /** What this auditor holds. A module changes it in place and calls `save`. */
+  own: OwnState
+  ownDirectory: string
+  save: () => Promise<void>
+  /** What the channel says now, this auditor's own state included. */
+  view: () => Promise<ChannelView>
+  /**
+   * Posts this auditor's state and reads the others' again. After every change of `own`, every upload and every fetch: those take
+   * minutes, and an auditor without a post for an hour counts as offline, to itself too.
+   */
+  share: () => Promise<void>
+  /** Audits signed earlier that no other auditor got. `hold` prepares them again, and takes one from here if it is still the same. */
+  unshared: readonly OwnState['audits'][number][]
+  /** The models (lower case) a run is working on, or null while that is unknown. */
+  workingModels: () => Promise<Set<string> | null>
+}
+
+/** One verification module's part of an exchange. */
+export interface ExchangeModule {
+  /** The role an auditor needs for it (`AUDITOR_ROLE`). */
+  role: number
+  /** Drops what is on-chain by now, after noting it in this auditor's records. */
+  settle(context: ExchangeContext): Promise<void>
+  /** Takes on the confirmations this auditor is asked for, and signs and shares finished audits that go to the others first. */
+  hold(context: ExchangeContext): Promise<void>
+  /** Sends every audit that is ready, this auditor's and the others'. */
+  send(context: ExchangeContext): Promise<void>
+}
+
+/** Stops holding the audits `which` names, evidence packages included. */
+export async function dropHeld(context: Pick<ExchangeContext, 'own' | 'save'>, which: (held: OwnState['audits'][number]) => boolean): Promise<void> {
+  const dropped = context.own.audits.filter(which)
+  if (dropped.length === 0) return
+  context.own.audits = context.own.audits.filter((held) => !which(held))
+  await context.save()
+  for (const { packagePath } of dropped) if (packagePath) await rm(packagePath, { force: true })
+}
