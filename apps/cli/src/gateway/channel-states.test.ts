@@ -220,11 +220,12 @@ test('a read that began before a transaction does not answer for after it, thoug
   assert.deepEqual([states.get('c1')?.status, confirmed, answers.length], [2, true, 2])
 })
 
-test('a channel found closed for good counts, though a later read had failed before that was known', async () => {
+test('a channel found closed for good counts, though it was asked for anew before that was known', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
   let markFinal = (): void => {}
-  let down = false
+  let reads = 0
   const reader = new ChannelStateReader(async (_chain, _ids, _sellers, onRead) => {
-    if (down) throw new Error('rpc down')
+    reads++
     const ended: ChannelChainState = { ...OPEN, status: 2 }
     onRead(new Map([['c1', ended]]))
     await new Promise<void>((resolve) => { markFinal = () => { ended.final = true; resolve() } })
@@ -232,12 +233,15 @@ test('a channel found closed for good counts, though a later read had failed bef
   })
   const first = reader.read(body('c1'), CHAIN)
   await new Promise((resolve) => setImmediate(resolve))
-  down = true
   reader.expire()
-  assert.equal((await reader.read(body('c1'), CHAIN)).confirmed, false)
+  const second = reader.read(body('c1'), CHAIN)
+  context.mock.timers.tick(3_000)
+  assert.equal((await second).confirmed, false)
   markFinal()
   await first
+  await new Promise((resolve) => setImmediate(resolve))
   assert.equal((await reader.read(body('c1'), CHAIN)).confirmed, true)
+  assert.equal(reads, 1)
 })
 
 test('a retired row is not looked up on its seller\'s own contract, and an answer from there does not outlive its use', async () => {

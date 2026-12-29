@@ -4,6 +4,7 @@ import { AbiCoder, Interface, ZeroAddress, type AbstractProvider } from 'ethers'
 import type { AntsChainConfig } from '@antseed/ants'
 import { ChannelStateReader } from '../../channel-states.js'
 import { markFinal, readChannelStates } from './wallet-chain.js'
+import { balanceBeside } from './wallet-mapping.js'
 
 const CANONICAL = `0x${'c1'.repeat(20)}`
 const UNDERLYING = `0x${'c2'.repeat(20)}`
@@ -25,6 +26,7 @@ const id = (n: number): string => `0x${n.toString(16).padStart(64, '0')}`
 function fakeProvider(records: Record<string, Record<string, { deposit: bigint; status: number }>>, opts: { probeFails?: boolean; underlyingReverts?: boolean; current?: string } = {}): AbstractProvider {
   return {
     getCode: async () => '0x',
+    getBlock: async () => ({ timestamp: 1_000 }),
     call: async ({ to, data }: { to: string; data: string }) => {
       const target = to.toLowerCase()
       if (data === TIME.encodeFunctionData('getCurrentBlockTimestamp')) return '0x'
@@ -135,6 +137,7 @@ test('a fresh read uses the contract the registry names now, though an older loo
   let lookups = 0
   const provider = {
     getCode: answer.getCode,
+    getBlock: answer.getBlock,
     call: async (call: { to: string; data: string }) => {
       const result = await answer.call(call)
       if (call.data === PROBE.encodeFunctionData('channels') && lookups++ === 0) await held
@@ -152,6 +155,51 @@ test('a fresh read uses the contract the registry names now, though an older loo
   await cold
   await fresh
   assert.equal((await read()).states.get(id(1))?.deposit, 5n)
+})
+
+test('a channel says what its wallet had in the deposits only when that did not change while it was read', async () => {
+  const balanceOf = new Interface(['function getBuyerBalance(address) view returns (uint256, uint256, uint256)'])
+  const read = async (changes: boolean) => {
+    let asked = 0n
+    const provider = {
+      getCode: async () => '0x01',
+      call: async ({ data }: { data: string }) => {
+        if (!data.startsWith(MULTICALL.getFunction('aggregate3')!.selector)) return AbiCoder.defaultAbiCoder().encode(['address'], [CANONICAL])
+        const calls = [...MULTICALL.decodeFunctionData('aggregate3', data)[0]] as Array<{ callData: string }>
+        return MULTICALL.encodeFunctionResult('aggregate3', [calls.map(({ callData }) => [true, callData.startsWith(balanceOf.getFunction('getBuyerBalance')!.selector)
+          ? balanceOf.encodeFunctionResult('getBuyerBalance', [9n, 5n, changes ? asked++ : 7n])
+          : callData === TIME.encodeFunctionData('getCurrentBlockTimestamp')
+            ? TIME.encodeFunctionResult('getCurrentBlockTimestamp', [1_000n])
+            : CHANNELS.encodeFunctionResult('channels', [CANONICAL, CANONICAL, 5n, 0n, id(0), 0n, 0n, 0n, 1])])])
+      },
+    } as unknown as AbstractProvider
+    const states = await readChannelStates(CHAIN, [id(1), id(2)], new Map(), provider, undefined, `0x${'b1'.repeat(20)}`)
+    assert.deepEqual([...states.values()].map(({ status, deposit }) => [status, deposit]), [[1, 5n], [1, 5n]])
+    return balanceBeside(states)
+  }
+  assert.deepEqual([await read(false), await read(true), balanceBeside(new Map())], ['9 5', 'unknown', null])
+})
+
+test('an RPC that cannot read a finalized block is not asked again for a while', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'] })
+  let asked = 0
+  const answer = fakeProvider({ [CANONICAL]: { [id(1)]: { deposit: 9n, status: 2 } } })
+  const provider = {
+    getCode: answer.getCode,
+    getBlock: answer.getBlock,
+    call: async (call: { to: string; data: string; blockTag?: string }) => {
+      if (call.blockTag !== 'finalized') return answer.call(call)
+      asked++
+      throw new Error('missing trie node')
+    },
+  } as unknown as AbstractProvider
+  const read = async () => markFinal(CHAIN, await readChannelStates(CHAIN, [id(1)], new Map(), provider), provider)
+  assert.equal((await read()).get(id(1))?.final, undefined)
+  await read()
+  assert.equal(asked, 1)
+  context.mock.timers.tick(10 * 60_000)
+  await read()
+  assert.equal(asked, 2)
 })
 
 test('a channel on neither contract is known to be missing only as of the earlier read', async () => {
@@ -200,4 +248,68 @@ test('an ended channel is final only once a finalized block has it ended', async
   // An RPC that cannot say keeps the states, none of them final.
   pruned = true
   assert.deepEqual(await read(), [[3, undefined], [2, undefined], [1, undefined]])
+})
+
+test('retired rows skip seller contract lookups and channels opened after the finalized block are not marked final early', async () => {
+  const ghostId = id(10)
+  const settledId = id(11)
+  const recentOpenId = id(12)
+  const recentClosedId = id(13)
+  const latest: Record<string, number> = { [ghostId]: 0, [settledId]: 0, [recentOpenId]: 1, [recentClosedId]: 2 }
+  const finalized: Record<string, number> = { [ghostId]: 0, [settledId]: 0, [recentOpenId]: 0, [recentClosedId]: 0 }
+  const probedSellers: string[] = []
+  const latestReads: string[] = []
+  let clock = 1_700_000_000_000
+
+  const provider = {
+    getCode: async () => '0x01',
+    call: async ({ data, blockTag }: { data: string; blockTag?: string }) => {
+      if (!data.startsWith(MULTICALL.getFunction('aggregate3')!.selector)) return AbiCoder.defaultAbiCoder().encode(['address'], [CANONICAL])
+      const calls = [...MULTICALL.decodeFunctionData('aggregate3', data)[0]] as Array<{ target: string; callData: string }>
+      return MULTICALL.encodeFunctionResult('aggregate3', [calls.map(({ target, callData }) => {
+        if (callData === TIME.encodeFunctionData('getCurrentBlockTimestamp')) return [true, TIME.encodeFunctionResult('getCurrentBlockTimestamp', [1_700_000_000])]
+        if (callData === PROBE.encodeFunctionData('channelsAddress')) {
+          probedSellers.push(target.toLowerCase())
+          return [true, PROBE.encodeFunctionResult('channelsAddress', [UNDERLYING])]
+        }
+        const [channelId] = CHANNELS.decodeFunctionData('channels', callData) as unknown as [string]
+        if (target.toLowerCase() === UNDERLYING) {
+          return [true, CHANNELS.encodeFunctionResult('channels', [CANONICAL, FACADE, 5_000_000n, 0n, id(0), 0n, 0n, 0n, 1])]
+        }
+        if (blockTag !== 'finalized') latestReads.push(channelId)
+        const status = (blockTag === 'finalized' ? finalized : latest)[channelId] ?? 0
+        return [true, CHANNELS.encodeFunctionResult('channels', [CANONICAL, PLAIN_SELLER, 1_000_000n, 0n, id(0), 0n, 0n, 0n, status])]
+      })])
+    },
+  } as unknown as AbstractProvider
+
+  const reader = new ChannelStateReader(
+    async (chain, ids, sellers, onRead) => markFinal(chain, await readChannelStates(chain, ids, sellers, provider, onRead), provider),
+    () => clock,
+  )
+  const rows = {
+    channels: [
+      { channelId: ghostId, seller: FACADE, status: 'ghost', deadline: 1_699_999_000 },
+      { channelId: settledId, seller: FACADE, status: 'settled', deadline: 1_699_999_000 },
+      { channelId: recentOpenId, seller: PLAIN_SELLER, status: 'ghost', deadline: 1_699_999_000 },
+      { channelId: recentClosedId, seller: PLAIN_SELLER, status: 'ghost', deadline: 1_699_999_000 },
+    ],
+  }
+
+  const first = await reader.read(rows, async () => CHAIN)
+  assert.deepEqual(probedSellers, [])
+  assert.equal(first.states.get(ghostId)?.status, 0)
+  assert.equal(first.states.get(settledId)?.status, 0)
+  assert.deepEqual([first.states.get(recentOpenId)?.status, first.states.get(recentOpenId)?.final], [1, undefined])
+  assert.deepEqual([first.states.get(recentClosedId)?.status, first.states.get(recentClosedId)?.final], [2, undefined])
+
+  latestReads.length = 0
+  latest[recentClosedId] = 1
+  clock += 30_001
+  const second = await reader.read(rows, async () => CHAIN)
+  assert.deepEqual(probedSellers, [])
+  assert.ok(latestReads.includes(recentOpenId))
+  assert.ok(latestReads.includes(recentClosedId))
+  assert.deepEqual([second.states.get(recentOpenId)?.status, second.states.get(recentOpenId)?.final], [1, undefined])
+  assert.deepEqual([second.states.get(recentClosedId)?.status, second.states.get(recentClosedId)?.final], [1, undefined])
 })

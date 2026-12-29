@@ -138,6 +138,10 @@ export interface ChannelChainState {
   blockTime?: number
   /** Ended in a finalized block too, so no dropped block can open it again. */
   final?: true
+  /** The time of a finalized block that has no record of it either. */
+  missingAt?: number
+  /** What its buyer had in the deposits when it was read: available, reserved and the time of the last change. Absent when not known. */
+  balance?: string
 }
 
 /** A channel with one of these holds funds, and a buyer row with one is still in use. */
@@ -177,6 +181,14 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
     closeRequestedAt: open && state.closeRequestedAt > 0n ? Number(state.closeRequestedAt) * 1000 : null,
     settled: baseUnitsToUsdc(state.settled),
   }
+}
+
+/** The `available reserved` (base units) that go with all these open channels; 'unknown' when they were not read beside the same balance, null without any. */
+export function balanceBeside(states: ReadonlyMap<string, ChannelChainState>): string | null {
+  const balances = new Set([...states.values()].filter((state) => state.status === 1 && state.contract !== null).map((state) => state.balance))
+  const [balance] = balances
+  if (balances.size === 0) return null
+  return balances.size === 1 && balance ? balance.split(' ').slice(0, 2).join(' ') : 'unknown'
 }
 
 /** The rows of a `GET /_antseed/channels` body, as the chain has them where `states` says. */

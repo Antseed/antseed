@@ -23,7 +23,7 @@ import { usdcToDecimalString } from '../../money.js'
 import { ReceiptUnavailableError, verifyDeposit, type DepositChain, type VerifiedDeposit } from '../../services/deposits.js'
 import { buyerJson, defaultBuyerClient, optionalBuyerJson, withIdentity, type BuyerClient } from './network-buyer.js'
 import { antseedPayBaseUrl, buildCardLink, CARD_PROVIDERS, type CardProvider } from './wallet-card-link.js'
-import { chainInfo, mapBalances, mapChannels, mapDepositWatch, mapRewards, OPEN_STATUSES, record, type ChannelChainState } from './wallet-mapping.js'
+import { balanceBeside, chainInfo, mapBalances, mapChannels, mapDepositWatch, mapRewards, OPEN_STATUSES, record, type ChannelChainState } from './wallet-mapping.js'
 import { createRewardsReader, gatewayChainProvider, markFinal, readChannelStates, REWARDS_TTL_MS } from './wallet-chain.js'
 import { registerFreeTierRoutes } from './free-tier.js'
 import { registerOperatorRoutes } from './wallet-operator.js'
@@ -110,7 +110,7 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
   const resolveChain = overrides.resolveChain ?? (() => resolveAntsChain(deps.configPath))
   const readRewards = overrides.readRewards ?? sharedRewardsReader
   const channelStates = new ChannelStateReader(overrides.readChannelStates
-    ?? (async (chain, ids, sellers, onRead) => markFinal(chain, await readChannelStates(chain, ids, sellers, undefined, onRead))), deps.now)
+    ?? (async (chain, ids, sellers, onRead, buyerAddress) => markFinal(chain, await readChannelStates(chain, ids, sellers, undefined, onRead, buyerAddress))), deps.now)
   const payBaseUrl = overrides.payBaseUrl ?? (() => antseedPayBaseUrl())
   const signInOf = overrides.sessionSignIn ?? ((sessionId: string) => sessionSignIn(deps.store.database, sessionId))
   const memberWallets = overrides.memberWallets ?? ((memberId: string) => memberWalletCredentials(deps.store.database, memberId))
@@ -410,11 +410,12 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     const body = await buyerJson(buyer, withIdentity('/_antseed/channels?all=1', ws.buyerIdentity))
     // After a close request or withdrawal the browser asks for a re-read rather than wait out the cache.
     if (request.query.get('fresh') === '1') channelStates.expire()
-    const { states, confirmed, landing } = await channelStates.read(body, resolveChain)
+    const { states, confirmed, landing } = await channelStates.read(body, resolveChain, await addressOf(ws))
+    const balance = balanceBeside(states)
     const channels = mapChannels(body, states, Math.floor(deps.now() / 1000))
     return respond(200, request.query.get('all') === '1' ? channels : channels.filter((channel) => OPEN_STATUSES.has(channel.status)),
-      // Said in a header, so the body stays the list: a channel may be missing or out of date.
-      { headers: { ...(confirmed ? {} : { 'x-antseed-channels-unconfirmed': '1' }), ...(landing ? { 'x-antseed-channels-landing': '1' } : {}) } })
+      // Said in a header, so the body stays the list: a channel may be missing or out of date, and which balance the list goes with.
+      { headers: { ...(confirmed ? {} : { 'x-antseed-channels-unconfirmed': '1' }), ...(landing ? { 'x-antseed-channels-landing': '1' } : {}), ...(balance ? { 'x-antseed-channels-balance': balance } : {}) } })
   })
 
   router.add('POST', '/workspaces/:id/channels/close', async (request): Promise<{ ok: true }> => {

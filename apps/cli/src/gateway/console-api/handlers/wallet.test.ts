@@ -350,7 +350,8 @@ test('GET channels says in a header when a retired channel can still get its res
   assert.deepEqual(await list(), [false, { 'x-antseed-channels-landing': '1' }])
   status = 1
   now += 30_001
-  assert.deepEqual(await list(), [true, {}])
+  // The read did not say what the wallet had then.
+  assert.deepEqual(await list(), [true, { 'x-antseed-channels-balance': 'unknown' }])
 })
 
 test('GET channels says in a header when the chain has not answered for all of them, and shows the rest', async () => {
@@ -402,7 +403,7 @@ test('GET channels shows no reserve that never landed once its deadline passed, 
   assert.deepEqual(await list(), [[], { 'x-antseed-channels-landing': '1' }])
   state = { ...state, status: 1, deposit: 1_000_000n }
   now += 30_001
-  assert.deepEqual(await list(), [[['active', '1.000000']], {}])
+  assert.deepEqual(await list(), [[['active', '1.000000']], { 'x-antseed-channels-balance': 'unknown' }])
 })
 
 test('applyChannelChainState lists a retired row only while the chain holds something for it', () => {

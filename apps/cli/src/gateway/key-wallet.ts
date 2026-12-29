@@ -45,7 +45,9 @@ export function pendingSpend(channelsBody: unknown, states: ReadonlyMap<string, 
   for (const raw of rows) {
     const row = record(raw)
     if (!OPEN_STATUSES.has(text(row['status']))) continue
-    const state = states.get(text(row['channelId']))
+    const found = states.get(text(row['channelId']))
+    // What a contract only the seller names says of it settles nothing in these deposits.
+    const state = found?.contract === null ? undefined : found
     if (state && state.status !== 1) continue
     const signed = baseUnits(row['cumulativeSigned'])
     const settled = state ? state.settled : baseUnits(row['settledAmount'])
