@@ -234,7 +234,7 @@ export async function runAgentLoop(
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      return usage.finish(augReq.body, response, undefined, stripInternalToolCalls(responseBody, format));
+      return usage.finish(augReq.body, response);
     }
     usage.add(augReq.body, response);
 
@@ -250,13 +250,7 @@ export async function runAgentLoop(
     ...req,
     body: encoder.encode(JSON.stringify(body)),
   };
-  const response = await inner.handleRequest(finalReq);
-  try {
-    const responseBody = JSON.parse(decoder.decode(response.body)) as Record<string, unknown>;
-    return usage.finish(finalReq.body, response, undefined, stripInternalToolCalls(responseBody, format));
-  } catch {
-    return response;
-  }
+  return usage.finish(finalReq.body, await inner.handleRequest(finalReq));
 }
 
 /**
@@ -294,14 +288,14 @@ export async function runAgentLoopStream(
   /** End the loop with a call's response. One without events, after a round that was streamed, is delivered as events. */
   const finish = (requestBody: Uint8Array, response: SerializedHttpResponse, end: AnswerEnd, isHidden = false): SerializedHttpResponse => {
     if (!streamHeaders || end.isUsed || usage.calls === 0) {
-      const result = usage.finish(requestBody, response, end, undefined, isHidden);
+      const result = usage.finish(requestBody, response, end, isHidden);
       if (end.jsonStart) {
         callbacks.onResponseStart({ ...end.jsonStart, body: new Uint8Array(0) });
         callbacks.onResponseChunk({ requestId: req.requestId, data: result.body, done: true });
       }
       return result;
     }
-    return usage.finish(requestBody, { ...response, headers: streamHeaders, body: end.deliver(response) }, end, undefined, !isAnswer(response.body, format));
+    return usage.finish(requestBody, { ...response, headers: streamHeaders, body: end.deliver(response) }, end, !isAnswer(response.body, format));
   };
   /** What of a call's event the buyer may see. */
   const visible = (event: string): string => (format === 'openai-responses' ? withoutAgentRequest(event, buyerInstructions) : event);

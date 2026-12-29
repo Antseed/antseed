@@ -282,10 +282,10 @@ export function appendToolLoop(
 // ─── Response stripping ─────────────────────────────────────────
 
 /** Whether an entry of an upstream's list, which can hold anything, names one of the agent's tools. */
-const isInternal = (entry: { name?: unknown } | null | undefined): boolean => typeof entry?.name === 'string' && entry.name.startsWith(TOOL_PREFIX);
+export const isInternal = (entry: { name?: unknown } | null | undefined): boolean => typeof entry?.name === 'string' && entry.name.startsWith(TOOL_PREFIX);
 
 /**
- * Strip antseed_* tool-call blocks from a response body. One of another shape stays as it is.
+ * Strip antseed_* tool-call blocks from a response body. One without any, or of another shape, is returned as it is.
  */
 export function stripInternalToolCalls(
   responseBody: Record<string, unknown>,
@@ -295,39 +295,40 @@ export function stripInternalToolCalls(
     const choices = responseBody.choices as ({ message?: Record<string, unknown> } | null)[] | undefined;
     if (!Array.isArray(choices)) return responseBody;
     const cleaned = choices.map(choice => {
-      if (!Array.isArray(choice?.message?.tool_calls)) return choice;
-      const msg = { ...choice.message };
-      msg.tool_calls = (msg.tool_calls as ({ function?: { name?: unknown } } | null)[]).filter(tc => !isInternal(tc?.function));
+      const calls = choice?.message?.tool_calls as ({ function?: { name?: unknown } } | null)[] | undefined;
+      if (!Array.isArray(calls) || !calls.some(tc => isInternal(tc?.function))) return choice;
+      const msg: Record<string, unknown> = { ...choice!.message };
+      msg.tool_calls = calls.filter(tc => !isInternal(tc?.function));
       if ((msg.tool_calls as unknown[]).length === 0) {
         delete msg.tool_calls;
         return { ...choice, message: msg, finish_reason: 'stop' };
       }
       return { ...choice, message: msg };
     });
-    return { ...responseBody, choices: cleaned };
+    return cleaned.some((choice, index) => choice !== choices[index]) ? { ...responseBody, choices: cleaned } : responseBody;
   }
 
   if (format === 'openai-responses') {
     const output = responseBody.output as ({ type?: unknown; name?: unknown } | null)[] | undefined;
     if (!Array.isArray(output)) return responseBody;
     const filtered = output.filter(item => !(item?.type === 'function_call' && isInternal(item)));
-    const wasStripped = filtered.length < output.length;
+    if (filtered.length === output.length) return responseBody;
     const hasRemainingFunctionCall = filtered.some(i => i?.type === 'function_call');
     return {
       ...responseBody,
       output: filtered,
-      ...(wasStripped && !hasRemainingFunctionCall ? { status: 'completed' } : {}),
+      ...(!hasRemainingFunctionCall ? { status: 'completed' } : {}),
     };
   }
 
   const content = responseBody.content as ({ type?: unknown; name?: unknown } | null)[] | undefined;
   if (!Array.isArray(content)) return responseBody;
   const filtered = content.filter(block => !(block?.type === 'tool_use' && isInternal(block)));
-  const wasStripped = filtered.length < content.length;
+  if (filtered.length === content.length) return responseBody;
   const hasRemainingToolUse = filtered.some(b => b?.type === 'tool_use');
   return {
     ...responseBody,
     content: filtered,
-    ...(wasStripped && !hasRemainingToolUse ? { stop_reason: 'end_turn' } : {}),
+    ...(!hasRemainingToolUse ? { stop_reason: 'end_turn' } : {}),
   };
 }

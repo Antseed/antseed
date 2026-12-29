@@ -349,4 +349,93 @@ describe('ant-agent usage and framing regressions', () => {
       expect(decoder.decode(returned.body)).toBe(answer);
     }
   });
+
+  it('a chat end next to its `[DONE]` arrives as an event of its own', async () => {
+    const answer = sse([[null, chatEvent({ delta: { content: 'It is 42.' } }, chatUsage)], [null, chatEvent({ delta: {}, finish_reason: 'stop' })]]).trimEnd() + '\ndata: [DONE]\n\n';
+    const { req, received, text } = await run(scripted([{ body: chatRound }, { body: answer }]), PATHS.chat);
+    expect(cost(req.body, received)).toBe(6600);
+    expect(text.split('\n\n').slice(-4)).toEqual([expect.stringContaining('"finish_reason":"stop"'), expect.stringContaining('"prompt_tokens":2000'), 'data: [DONE]', '']);
+  });
+
+  it.each([
+    ['a refusal with an empty text', [{ type: 'refusal', text: '', refusal: 'I can not say.' }], 'I can not say.'],
+    ['reasoning next to the text', [{ type: 'thinking', text: 'Hm. ' }, { type: 'text', text: 'It is 42.' }], 'It is 42.'],
+  ])('list content of a late chat JSON answer: %s', async (_name, content, expected) => {
+    const { text } = await run(scripted([{ body: chatRound }, { body: jsonOf({ role: 'assistant', content }, 'stop'), stream: false }]), PATHS.chat);
+    expect(text).toContain(`"content":"${expected}"`);
+  });
+
+  it.each([['length', 6600], ['error', 0]])('a late chat JSON answer with an empty tool call list still ends with "%s"', async (reason, price) => {
+    const { req, received, text } = await run(scripted([{ body: chatRound }, { body: jsonOf({ role: 'assistant', content: 'It is', tool_calls: [] }, reason), stream: false }]), PATHS.chat);
+    expect(text).toContain(`"finish_reason":"${reason}"`);
+    expect(text).not.toContain('"finish_reason":"stop"');
+    if (price) expect(cost(req.body, received)).toBe(price);
+    else expect(cost(req.body, received)).toBeLessThan(6600);
+  });
+
+  it('a Responses stream never gets a Messages event', async () => {
+    const bodies = [responsesRound, responsesAnswer];
+    const inner: Provider = {
+      ...scripted([]),
+      // The second answer comes whole with the start of its stream.
+      handleRequestStream: async (req, callbacks) => {
+        const body = encoder.encode(bodies.shift()!);
+        const start = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': SSE }, body: new Uint8Array(0) };
+        callbacks.onResponseStart(bodies.length === 0 ? { ...start, body } : start);
+        callbacks.onResponseChunk({ requestId: req.requestId, data: bodies.length === 0 ? new Uint8Array(0) : body, done: true });
+        return { ...start, body };
+      },
+    };
+    expect((await run(inner, PATHS.responses)).text).not.toContain('message_delta');
+  });
+
+  it('a Messages end with an unknown `response` field still gets the total', async () => {
+    const answer = messagesAnswer.replace('"output_tokens":1}', '"output_tokens":20}').replace('"delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}', '"delta":{"stop_reason":"end_turn"},"response":"ok"');
+    const { req, received } = await run(scripted([{ body: messagesRound }, { body: answer }]), PATHS.messages);
+    expect(cost(req.body, received)).toBe(6600);
+  });
+
+  it.each([
+    ['the delta of its arguments', { type: 'response.function_call_arguments.delta', name: 'antseed_load_knowledge', delta: '{}' }],
+    ['an event without a type', { type: null, name: 'antseed_load_knowledge', arguments: '{}' }],
+    ['a call of another type', { type: 'response.output_item.added', item: { type: 'custom_tool_call', name: 'antseed_load_knowledge' } }],
+  ])('a Responses call of the agent\'s tool stays hidden when it is named first in %s', async (_name, event) => {
+    const { req, received, text } = await run(scripted([{ body: sse([['response.function_call_arguments.done', event]]) + responsesRound }, { body: responsesAnswer }]), PATHS.responses);
+    expect(text).not.toContain('antseed_');
+    expect(text).toContain('It is 42.');
+    expect(cost(req.body, received)).toBe(6600);
+  });
+
+  it.each([
+    ['an item\'s type', { type: 'response.output_item.added', item: { type: { toString: null } } }],
+    ['an event\'s type', { type: { toString: null } }],
+  ])('a Responses answer survives an object as %s', async (_name, event) => {
+    const { req, received, text } = await run(scripted([{ body: responsesRound }, { body: sse([[null, event]]) + responsesAnswer }]), PATHS.responses);
+    expect(text).toContain('It is 42.');
+    expect(cost(req.body, received)).toBe(6600);
+  });
+
+  it('JSON streamed without a content type is returned as it was sent, so buyer and seller bill the same bytes', async () => {
+    const answerOf = (block: unknown) => JSON.stringify({ id: 'm1', type: 'message', role: 'assistant', content: [block], stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 20 } });
+    const { returned, text } = await run(streamingJson([
+      { body: answerOf({ type: 'tool_use', id: 'tu_1', name: 'antseed_load_knowledge', input: { name: 'facts' } }), type: '' },
+      { body: answerOf({ type: 'text', text: 'It is 42.' }), type: '' },
+    ]), PATHS.messages);
+    expect(text).toContain('It is 42.');
+    expect(decoder.decode(returned.body)).toBe(text);
+  });
+
+  const bothTools = jsonOf({ role: 'assistant', content: null, tool_calls: [chatTool, { ...chatTool, id: 'call_2', function: { name: 'get_weather', arguments: '{}' } }] }, 'tool_calls');
+  it.each([
+    ['at the round limit', [{ body: jsonRound }, { body: jsonRound }], 1, '"finish_reason":"stop"'],
+    ['next to a call of the buyer\'s tool', [{ body: bothTools }], 5, 'get_weather'],
+  ])('a JSON answer shows no call of the agent\'s tools %s', async (_name, specs, maxIterations, kept) => {
+    for (const inner of [streamingJson(specs), scripted(specs.map((spec) => ({ ...spec, stream: false })))]) {
+      const { req, returned, text } = await run(inner, PATHS.chat, maxIterations);
+      const body = decoder.decode(returned.body);
+      expect(text + body).not.toContain('antseed_');
+      expect(body).toContain(kept);
+      expect(cost(req.body, returned.body)).toBe(3300);
+    }
+  });
 });
