@@ -7,10 +7,11 @@ import { ChainReadCache } from '../proxy/chain-read-cache.js'
 import { errorMessage } from './errors.js'
 import { hasSpendLimits } from './limits.js'
 import { parseUsdToUsdc } from './money.js'
-import { CHAT_COMPLETIONS_PATH, firstHeader, internalKeyHeaders, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError, sendPaymentRequired } from './request-http.js'
+import { CHAT_COMPLETIONS_PATH, firstHeader, internalKeyHeaders, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError } from './request-http.js'
 import { END_USER_HEADER } from './request-shaping.js'
 import type { GatewayServerOptions } from './server.js'
 import type { GatewayStore } from './store.js'
+import { sendPaymentRequired } from './x402-http.js'
 import { DEFAULT_MAX_TIMEOUT_SECONDS, PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER, X402Facilitator, decodeHeaderJson, encodeHeaderJson, type PaymentPayload, type PaymentRequirements, type SettlementResponse } from './x402.js'
 
 /**

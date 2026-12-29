@@ -156,6 +156,7 @@ test('a request without an API key is answered, and the answer is sent once its 
   const asked = await ask(null)
   assert.equal(asked.status, 402)
   assert.equal(asked.headers['x-should-retry'], undefined)
+  assert.match(asked.required!.resource.url, /^http:.*\/v1\/chat\/completions$/)
   assert.deepEqual(asked.required!.accepts, [{
     scheme: 'exact',
     network: 'canton:mainnet',

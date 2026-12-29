@@ -19,7 +19,7 @@ import { BUDGET_PERIODS, type LimitBreach } from './limits.js'
 import { formatUsdc, optionalUsdcToDecimalString, parseUsdToUsdc, usdcToDecimalString } from './money.js'
 import { OtlpExporter, observabilitySettings } from './observability.js'
 import { isEmptyPolicy, resolvePolicy } from './policy-resolver.js'
-import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, MAX_BODY_BYTES, MAX_ERROR_BODY_BYTES, firstHeader, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError, sendJson, sendPaymentRequired } from './request-http.js'
+import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, MAX_BODY_BYTES, MAX_ERROR_BODY_BYTES, firstHeader, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError, sendJson } from './request-http.js'
 import { END_USER_HEADER, applyPreset, effectiveRequestModel, extractEndUser, presetSlug } from './request-shaping.js'
 import { keySavings, savingsJson } from './key-savings.js'
 import { ResponseUsageReader } from './response-usage.js'
@@ -37,6 +37,7 @@ import {
   type SettlementResponse,
   type X402Asset,
 } from './x402.js'
+import { sendPaymentRequired } from './x402-http.js'
 import { TOPUP_RETRY_AFTER_SECS, type TopupSettler } from './topup-settlement.js'
 import type { X402Requests } from './x402-requests.js'
 import type { ApiKeyRecord, GatewayStore, PresetRecord, RequestError, RequestRouter } from './store.js'
