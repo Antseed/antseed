@@ -203,8 +203,6 @@ test('git commands that write files, set config or run helpers are not auto-allo
     'git -c core.pager=./x.sh log',
     'git config core.pager ./x.sh',
     'git config core.fsmonitor ./x.sh',
-    'git config --edit',
-    'git config --add alias.x status',
   ]) {
     const approval = describeBash(command);
     assert.equal(

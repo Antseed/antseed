@@ -313,6 +313,12 @@ function isGitBranchList(args: string[]): boolean {
   return true;
 }
 
+// The `git remote` actions that read, and the options each one takes.
+const GIT_REMOTE_READ_ACTION_OPTIONS = new Map<string, ReadonlySet<string>>([
+  ['get-url', new Set(['--push', '--all'])],
+  ['show', new Set(['-n'])],
+]);
+
 // `git remote` reads as `git remote [-v]`, `git remote show <name>` and
 // `git remote get-url [--push|--all] <name>`; add, set-url, remove, rename,
 // prune and the rest change the remotes.
@@ -320,7 +326,7 @@ function isGitRemoteRead(args: string[]): boolean {
   const [action, ...rest] = args;
   if (action === undefined) return true;
   if (action === '-v' || action === '--verbose') return rest.length === 0;
-  const options = action === 'get-url' ? new Set(['--push', '--all']) : action === 'show' ? new Set(['-n']) : null;
+  const options = GIT_REMOTE_READ_ACTION_OPTIONS.get(action);
   if (!options) return false;
   const names = rest.filter((word) => !options.has(word));
   return names.length >= 1 && names.every((word) => !word.startsWith('-'));
