@@ -284,6 +284,11 @@ export function isDiffAnswered(report: EpochReport, checks: number): boolean {
   return isDisputed(report) || [...checkCounts(report)].some(([bit, count]) => (checks & (1 << bit)) !== 0 && count >= required)
 }
 
+/** Whether two auditors' opinions end the asking: they contradict each other, or their DIFFs confirm every check. */
+export function isSettled(report: EpochReport): boolean {
+  return isDisputed(report) || (report.opinions.size >= 2 && waitingCheckFlags(report) === 0)
+}
+
 /** Whether two auditors gave opposite opinions on this service and model this epoch, in any round. */
 function isDisputed(report: EpochReport): boolean {
   return new Set(report.opinions.values()).size > 1
@@ -424,6 +429,7 @@ export function pendingConfirmations(input: {
   /**
    * The confirmations auditors took on. While it can still be asked, the last one to take a report on keeps it for a whole
    * window: an auditor that was passed over and comes back does not get the turn back in the middle of the other's audit.
+   * After that the next one in the rotation is asked.
    */
   turns?: readonly TakenTurn[]
 }): PendingConfirmation[] {
@@ -468,12 +474,15 @@ export function pendingConfirmations(input: {
     ))
     const windowSeconds = input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS
     const key = reportKey(report.agentId, report.serviceHash, report.modelHash)
-    const taken = (input.turns ?? [])
-      .filter((turn) => reportKey(BigInt(turn.agentId), turn.serviceHash, turn.modelHash) === key
-        && eligible.includes(turn.auditor) && input.now - turn.since < windowSeconds)
-      .sort((left, right) => right.since - left.since || left.auditor.localeCompare(right.auditor))[0]
-    const confirmer = taken?.auditor
-      ?? confirmerOnTurn(keysByPayout(eligible, payoutOf), report.sharedAt?.get(since) ?? input.blockTimestamps?.get(since), input.now, windowSeconds)
+    const turns = (input.turns ?? [])
+      .filter((turn) => reportKey(BigInt(turn.agentId), turn.serviceHash, turn.modelHash) === key)
+      .sort((left, right) => right.since - left.since || left.auditor.localeCompare(right.auditor))
+    const taken = turns.find((turn) => eligible.includes(turn.auditor) && input.now - turn.since < windowSeconds)
+    const last = turns[0]
+    const confirmer = taken?.auditor ?? (last
+      ? confirmerOnTurn(keysByPayout(rotationAfter(last.auditor, rotation, payoutOf).filter((auditor) => eligible.includes(auditor)), payoutOf),
+        Math.min(last.since + windowSeconds, input.now), input.now, windowSeconds)
+      : confirmerOnTurn(keysByPayout(eligible, payoutOf), report.sharedAt?.get(since) ?? input.blockTimestamps?.get(since), input.now, windowSeconds))
     pending.push({
       model,
       modelHash: report.modelHash,
@@ -501,6 +510,14 @@ function opinionRevoked(report: EpochReport, voter: string, revoked: ReadonlySet
   if (!revoked || revoked.size === 0) return false
   const senders = report.opinionAuditors?.get(voter)
   return senders ? [...senders].every((auditor) => revoked.has(auditor)) : revoked.has(voter)
+}
+
+/** `rotation` from the auditor after `last` on; those that share its payout address come at the end, `last` itself after them. */
+function rotationAfter(last: string, rotation: readonly string[], payoutOf: (auditor: string) => string): string[] {
+  const next = rotation.indexOf(last) + 1
+  const order = [...rotation.slice(next), ...rotation.slice(0, next)]
+  const isSibling = (auditor: string) => payoutOf(auditor) === payoutOf(last)
+  return [...order.filter((auditor) => !isSibling(auditor)), ...order.filter(isSibling)]
 }
 
 /**

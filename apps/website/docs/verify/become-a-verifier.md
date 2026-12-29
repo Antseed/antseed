@@ -173,7 +173,7 @@ It asks for your auditor key's password once when it starts; under systemd or pm
 
 ## Logs
 
-`verifier run`, `watch`, `submit`, `assignment` and `check` write what they print to `<evidenceDir>/logs/verifier-<date>.log`, one file per UTC day, kept for 14 days. By default that's `~/.antseed/verifier/evidence/logs`. Each line has its time and the command that wrote it, and live progress bars are left out.
+`verifier run`, `watch`, `exchange`, `submit`, `assignment` and `check` write what they print to `<evidenceDir>/logs/verifier-<date>.log`, one file per UTC day, kept for 14 days. By default that's `~/.antseed/verifier/evidence/logs`. Each line has its time and the command that wrote it, and live progress bars are left out.
 
 API keys, passwords and RPC URLs that hold a key are removed before a line is written. Logs stay on your machine and aren't part of the evidence published to IPFS.
 
@@ -184,7 +184,7 @@ antseed verifier logs            # list the logs
 antseed verifier logs --bundle   # write antseed-verifier-logs-<time>.log.gz here
 ```
 
-Use `--days <n>` for a different range and `--out <path>` to choose the file. The bundle starts with your CLI version and `verifier` settings, with sensitive values removed. Look through it before you share it, because a seller's or provider's error text can appear in a log.
+Use `--days <n>` for a different range and `--out <path>` to choose the file. The bundle starts with your CLI version and `verifier` settings, with sensitive values removed. Look through it before you share it, because a seller's or provider's error text can appear in a log. It can also name sellers with a `DIFF` that isn't on-chain yet, so send it to us privately and don't post it publicly.
 
 ## Next
 

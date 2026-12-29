@@ -13,7 +13,7 @@ import { channelView } from './view.js'
 const [A, B] = ['0x1000000000000000000000000000000000000001', '0x2000000000000000000000000000000000000002'] as const
 const NOW = 100_000
 const own = (audits: SignedAudit[] = []): OwnState => ({
-  version: 1, auditor: A, epoch: EPOCH, startedAt: 1, confirming: [], answers: [],
+  version: 1, auditor: A, epoch: EPOCH, startedAt: 1, confirming: [], answers: [], unfetched: {},
   audits: audits.map((audit) => ({ audit, shared: true, model: 'kimi-k3', key: 'kimi-k3', runId: 'run', evidencePath: '/e.json', packagePath: null })),
 })
 const store = (ownPostAt: number, audits: SignedAudit[]): ChannelStore => ({

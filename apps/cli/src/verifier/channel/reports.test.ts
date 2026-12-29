@@ -5,8 +5,8 @@ import { readModuleReports } from '../module-reports.js'
 import type { ReportEvent } from '../pending-confirmations.js'
 import type { V2ReportSource } from '../run-chain.js'
 import { firstFlagReader, createPublishedFlagReader } from '../same-check.js'
-import { ANSWER_SECONDS, auditsToSend, mayAuditorSend, needsChannel } from './bundle.js'
-import { isChannelReport, openKbfAudits, withChannelReports, type ChannelReports, type SignedKbfAudit } from './reports.js'
+import { auditsToSend, isThirdOpinion, mayAuditorSend, needsChannel } from './bundle.js'
+import { ANSWER_SECONDS, LAPSE_SECONDS, isChannelReport, openKbfAudits, withChannelReports, type ChannelReports, type SignedKbfAudit } from './reports.js'
 import { randomHash } from './state.test-support.js'
 
 const MODEL = 'kimi-k3'
@@ -51,14 +51,14 @@ function chain(sent: ReadonlyArray<{ audit: SignedKbfAudit; at: number }> = []):
 const channel = (overrides: Partial<ChannelReports> = {}): ChannelReports => {
   const audits = overrides.audits ?? []
   return {
-    audits, answers: [], turns: [], sharedAt: Object.fromEntries(audits.map((entry) => [entry.evidenceHash, entry.finishedAt])),
+    now: NOW, audits, answers: [], turns: [], sharedAt: Object.fromEntries(audits.map((entry) => [entry.evidenceHash, entry.finishedAt])),
     lastPostAt: new Map([[A, NOW], [B, NOW], [C, NOW]]), ...overrides,
   }
 }
 const answer = (auditor: string, answeredAt: number): ChannelReports['answers'][number] => ({
   kind: 'kbf', auditor, to: A, modelHash: modelHash(MODEL), agentId: '1', serviceHash: serviceHash(MODEL), verdict: VERIFIER_VERDICT.UNDETERMINED, checks: 0, answeredAt,
 })
-const withChannel = (source: V2ReportSource, reports: ChannelReports) => withChannelReports(source, reports, { epoch: BigInt(EPOCH), startedAt: START })
+const withChannel = (source: V2ReportSource, reports: ChannelReports) => withChannelReports(source, reports, { epoch: BigInt(EPOCH), startedAt: START, endsAt: END })
 const read = (source: V2ReportSource, now = NOW) => readModuleReports(source, { epoch: EPOCH, epochStartedAt: START, now, auditor: B, auditedModels: [MODEL] })
 const confirmer = async (source: V2ReportSource, now = NOW) => (await read(source, now)).pending[0]?.confirmer ?? null
 
@@ -126,6 +126,37 @@ test('a confirmer that took a report on keeps it when the one it stands in for c
   assert.equal(await asked({ turns, answers: [answer(other, NOW)] }), first, 'or stayed undecided')
   assert.equal(await asked({ turns: [turn(other, NOW - 12 * 3_600)] }), first, 'or its time is up')
   assert.equal(await asked({ turns: [{ ...turn(other, NOW), agentId: '2' }] }), first, 'another seller\'s turn')
+  // Counted from the report it would be this one's turn again.
+  assert.equal(await asked({ turns: [turn(first, NOW - 12 * 3_600)] }), other, 'once its time is up the next one is asked')
+  assert.equal(await asked({ turns: [turn(first, NOW - 24 * 3_600)] }), first, 'and it again when that one takes nothing on')
+  assert.equal(await asked({ turns: [turn(first, NOW - 12 * 3_600)], answers: [answer(other, NOW)] }), first, 'or when nobody else is left')
+})
+
+test('an overdue audit that nobody could send counts for two more hours, then the next auditor is asked', async () => {
+  const lost = audit(A, NOW - 100_000)
+  const alone = chain([{ audit: audit(B, NOW - 90_000), at: NOW - 13_000 }])
+  const offline = new Map([[A, NOW - 90_000], [B, NOW], [C, NOW]])
+  const lapsesAt = lost.finishedAt + ANSWER_SECONDS + LAPSE_SECONDS
+  const at = async (now: number) => confirmer(withChannel(alone, channel({ now, audits: [lost], lastPostAt: offline })))
+  assert.equal(await at(lapsesAt - 1), null)
+  assert.equal(await at(lapsesAt), C)
+  assert.deepEqual(await withChannel(alone, channel({ now: lapsesAt, audits: [lost] })).queryModelAudits({ auditor: A }), [])
+})
+
+test('what two auditors settled before an audit was shared makes it a third opinion', async () => {
+  const third = async (last: SignedKbfAudit, before: SignedKbfAudit[], source = chain()) => (
+    isThirdOpinion(last, await read(withChannel(source, channel({ audits: [last, ...before] }))))
+  )
+  const [first, second] = [audit(A, NOW - 7_200), audit(C, NOW - 600)]
+  const same = audit(B, NOW - 60, VERIFIER_VERDICT.SAME)
+  assert.equal(await third(same, [first]), false, 'the answer to the DIFF')
+  assert.equal(await third(same, [first, second]), true, 'it would clear the DIFF that the two confirm')
+  assert.equal(await third(second, [first, audit(B, NOW - 700, VERIFIER_VERDICT.SAME)]), true, 'the two disagree')
+  assert.equal(await third(first, [second, same]), false, 'they came later')
+  assert.equal(await third(audit(B, NOW - 7_300, VERIFIER_VERDICT.SAME), [], chain([{ audit: first, at: NOW - 50 }, { audit: second, at: NOW - 50 }])), true, 'on-chain it is settled for good')
+  assert.equal(await third(same, [first, audit(C, NOW - 600, VERIFIER_VERDICT.DIFF, '1', 2)]), false, 'two checks, each waiting for a second auditor')
+  assert.equal(await third(audit(B, NOW - 60, VERIFIER_VERDICT.SAME, '2'), [first, second]), false, 'another seller')
+  assert.equal(await third(audit(A, NOW - 60, VERIFIER_VERDICT.SAME), [first, second]), false, 'its own report is not another opinion')
 })
 
 test('both opinions of a channel DIFF end the asking, whichever way the second one goes', async () => {
@@ -148,7 +179,7 @@ test('a model is held for a DIFF nobody reported yet, and for an answer to the c
 
 test('audits of a model go out together once every DIFF is answered, or the overdue one alone', async () => {
   const ready = async (audits: SignedKbfAudit[], now: number, answers: ChannelReports['answers'] = []) => {
-    const { reports } = await read(withChannel(chain(), channel({ audits, answers })), now)
+    const { reports } = await read(withChannel(chain(), channel({ now, audits, answers })), now)
     return auditsToSend(audits, reports, now, END).map((bundle) => bundle.audits)
   }
   const first = audit(A, START + 1_000)

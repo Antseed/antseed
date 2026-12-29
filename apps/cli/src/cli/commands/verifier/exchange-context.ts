@@ -32,7 +32,7 @@ export interface ExchangeContext {
   /** What the channel says now, this auditor's own state included. */
   view: () => Promise<ChannelView>
   /**
-   * Posts this auditor's state and reads the others' again. After every change of `own`, and after every upload: those take
+   * Posts this auditor's state and reads the others' again. After every change of `own`, every upload and every fetch: those take
    * minutes, and an auditor without a post for an hour counts as offline, to itself too.
    */
   share: () => Promise<void>

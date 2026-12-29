@@ -308,9 +308,9 @@ test('a DIFF names its check and goes out with its evidence published; without a
 /** A built-in audited model: only their waiting reports have a confirmer. */
 const channelWith = (usable: boolean, heldModels: string[] = [], sharedAt: number | null = null): ChannelView => ({
   usable, progress: new Map(), workedOn: new Set(),
-  reports: { audits: [], answers: [], turns: [], sharedAt: sharedAt === null ? {} : Object.fromEntries(heldModels.map((model) => [model, sharedAt])), lastPostAt: new Map() },
+  reports: { now: 0, audits: [], answers: [], turns: [], sharedAt: sharedAt === null ? {} : Object.fromEntries(heldModels.map((model) => [model, sharedAt])), lastPostAt: new Map() },
   own: {
-    version: 1, auditor: OTHER_AUDITOR, epoch: 7, startedAt: 0, confirming: [], answers: [],
+    version: 1, auditor: OTHER_AUDITOR, epoch: 7, startedAt: 0, confirming: [], answers: [], unfetched: {},
     audits: heldModels.map((model) => ({ model, key: model, audit: { kind: 'kbf', evidenceHash: model, finishedAt: sharedAt } })) as ChannelView['own']['audits'],
   },
 })

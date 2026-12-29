@@ -26,12 +26,25 @@ export function isOnline(lastPostAt: number | undefined, now: number): boolean {
   return lastPostAt !== undefined && now - lastPostAt < ONLINE_SECONDS
 }
 
+/** How long an audit waits for an answer before it goes out alone. */
+export const ANSWER_SECONDS = 24 * 60 * 60
+
+/** When the audit has waited long enough for an answer. */
+export function overdueAt(audit: Pick<SignedAudit, 'finishedAt'>, epochEndsAt: number): number {
+  return Math.min(audit.finishedAt + ANSWER_SECONDS, epochEndsAt - ANSWER_SECONDS)
+}
+
+/** How long an overdue audit still counts as a report. By then two auditors have had their hour to send it. */
+export const LAPSE_SECONDS = 2 * 60 * 60
+
 export type SignedKbfAudit = Extract<SignedAudit, { kind: 'kbf' }>
 export type KbfAnswer = Extract<ConfirmAnswer, { serviceHash: string }> & { kind: 'kbf' }
 export type KbfTurn = Extract<ConfirmTurn, { serviceHash: string }> & { kind: 'kbf' }
 
 /** What the channel says about KBF this epoch. */
 export interface ChannelReports {
+  /** Unix seconds. */
+  now: number
   /** Signed audits not known to be on-chain. */
   audits: readonly SignedKbfAudit[]
   /** Confirmations that decided nothing, each with the auditor that gave it. */
@@ -46,9 +59,12 @@ export interface ChannelReports {
 
 /**
  * `source` with the channel's reports after the contract's. An audit that is on-chain counts once, from when it was
- * shared; one whose auditor has a newer report of the same seller on-chain no longer counts.
+ * shared; one whose auditor has a newer report of the same seller on-chain no longer counts. Nor does one that is overdue
+ * and that nobody could send (`LAPSE_SECONDS`): what waits for a confirmation is then what the chain says.
  */
-export function withChannelReports(source: V2ReportSource, channel: ChannelReports, epoch: { epoch: bigint; startedAt: number }): V2ReportSource {
+export function withChannelReports(
+  source: V2ReportSource, channel: ChannelReports, epoch: { epoch: bigint; startedAt: number; endsAt: number },
+): V2ReportSource {
   const payouts = new Map<string, Promise<string>>()
   const payoutOf = (auditor: string): Promise<string> => {
     const payout = payouts.get(auditor) ?? source.payoutOf(auditor)
@@ -57,7 +73,8 @@ export function withChannelReports(source: V2ReportSource, channel: ChannelRepor
   }
   const epochStart = () => source.firstBlockAtOrAfter(epoch.startedAt, source.deploymentBlock ?? 0)
 
-  const openAudits = async () => openKbfAudits(source, channel.audits, await epochStart())
+  const counted = channel.audits.filter((audit) => channel.now < overdueAt(audit, epoch.endsAt) + LAPSE_SECONDS)
+  const openAudits = async () => openKbfAudits(source, counted, await epochStart())
 
   const reportsOf = async (audit: SignedKbfAudit, required: number): Promise<ReportEvent[]> => {
     const reporter = await payoutOf(audit.auditor)

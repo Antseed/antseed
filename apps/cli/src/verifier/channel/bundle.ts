@@ -1,16 +1,15 @@
 import { VERIFIER_VERDICT } from '@antseed/node/payments'
 import type { ModelAuditSellerResultV1 } from '../model-audit.js'
-import { isDiffAnswered, reportKey, type EpochReport } from '../pending-confirmations.js'
+import type { ModuleReports } from '../module-reports.js'
+import { epochReports, isDiffAnswered, isSettled, reportKey, voterOf, type EpochReport } from '../pending-confirmations.js'
 import { normalized } from '../utils.js'
-import type { SignedAudit } from './messages.js'
-import type { SignedKbfAudit } from './reports.js'
+import { ANSWER_SECONDS, overdueAt, type SignedKbfAudit } from './reports.js'
 
 /**
  * Which audits go through the auditor channel, and when they are sent. A model with a DIFF waits as a whole until another
  * auditor has answered it, so that a seller learns of a DIFF only once both reports are on-chain together. After a day,
  * or a day before the epoch ends, the first audit goes out alone and the confirmation takes place on-chain.
  */
-export const ANSWER_SECONDS = 24 * 60 * 60
 
 /** How long each auditor has to send a bundle before the next one may too. */
 const SENDER_TURN_SECONDS = 60 * 60
@@ -28,9 +27,22 @@ export function needsChannel(rows: readonly Row[], now: number, epochEndsAt: num
     || (now < epochEndsAt - ANSWER_SECONDS && rows.some((row) => row.verdict === 'DIFF' && !row.confirmation?.sameCheck))
 }
 
-/** When the audit has waited long enough for an answer. */
-export function overdueAt(audit: Pick<SignedAudit, 'finishedAt'>, epochEndsAt: number): number {
-  return Math.min(audit.finishedAt + ANSWER_SECONDS, epochEndsAt - ANSWER_SECONDS)
+/**
+ * Whether two other auditors had settled one of the audit's sellers before this audit was shared, or on-chain. Such a third
+ * opinion is never sent, however early it was decided: a late SAME would clear the DIFF that the two confirmed.
+ */
+export function isThirdOpinion(
+  audit: SignedKbfAudit,
+  { events: all, opinionEvents: events = all, payoutByAuditor, revoked }: Pick<ModuleReports, 'events' | 'opinionEvents' | 'payoutByAuditor' | 'revoked'>,
+): boolean {
+  const voter = payoutByAuditor.get(audit.auditor) ?? audit.auditor
+  // On-chain reports first, then the channel's by the time they were shared.
+  const shared = events.findIndex((event) => event.transactionHash === audit.evidenceHash)
+  const reports = epochReports((shared < 0 ? events : events.slice(0, shared)).filter((event) => voterOf(event) !== voter), { revoked })
+  return audit.serviceResults.some((row) => {
+    const report = reports.get(reportKey(BigInt(row.agentId), row.serviceHash, audit.modelHash))
+    return report !== undefined && isSettled(report)
+  })
 }
 
 /** Signed audits of one model that go out together, oldest first, and since when they are ready. */

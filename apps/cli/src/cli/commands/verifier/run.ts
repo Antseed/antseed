@@ -373,7 +373,7 @@ export async function loadRunHandovers(input: {
   }
 }
 
-/** Those of this auditor's `models` that a stand-in took over and is auditing now (`ChannelView.workedOn`). */
+/** Those of `models` that another auditor is auditing now (`ChannelView.workedOn`). */
 async function takenOverModels(input: Parameters<typeof sharedReportReader>[0], models: readonly string[]): Promise<string[]> {
   if (input.epochWindow.source !== 'onchain') return []
   const { channel } = await sharedReportReader(input)
@@ -417,7 +417,7 @@ async function sharedReportReader({ config, epochWindow, dataDir, auditor }: {
   const source = modelReportReader(config, epochWindow, dataDir)
   const epoch = BigInt(epochWindow.epoch)
   const channel = await loadChannelView({ suite: requiredV2Suite(config), config: config.verifier, dataDir, epoch, auditor })
-  return { source: channel ? withChannelReports(source, channel.reports, { epoch, startedAt: epochWindow.startedAt }) : source, channel }
+  return { source: channel ? withChannelReports(source, channel.reports, { epoch, startedAt: epochWindow.startedAt, endsAt: epochWindow.endsAt }) : source, channel }
 }
 
 /** This epoch's disputed sellers for the overview; none when the epoch is not on-chain or no verification contracts are configured. */
@@ -888,6 +888,7 @@ export async function runVerifierRound(
       }
       const epochWindow = await resolveEpoch()
       const clock = chainClock(config)
+      const evidenceDir = config.verifier?.evidenceDir ?? join(globalOptions.dataDir, 'verifier', 'evidence')
       let assignedModels: string[] | null = null
       let approvedAuditors: string[] | undefined
       let takenOver: string[] = []
@@ -941,15 +942,20 @@ export async function runVerifierRound(
         const handovers = await loadRunHandovers({
           config, auditor: auditor.address, epochWindow, approvedAuditors, now: await clock(), dataDir: globalOptions.dataDir,
         })
-        for (const entry of handovers) console.log(chalk.cyan(`Stand-in: ${describeHandover(entry)}`))
-        takenOver = await takenOverModels({ config, auditor: auditor.address, epochWindow, dataDir: globalOptions.dataDir }, assignment.models)
-        for (const model of takenOver) console.log(chalk.cyan(`Leaving ${model} out: another auditor took it over and is auditing it`))
         const own = new Set(assignment.models.map((model) => model.toLowerCase()))
-        assignedModels = [...assignment.models.filter((model) => !takenOver.includes(model)), ...handovers.map((entry) => entry.model).filter((model) => !own.has(model.toLowerCase()))]
+        const standIns = handovers.map((entry) => entry.model).filter((model) => !own.has(model.toLowerCase()))
+        // A stand-in that has begun goes on, or it and an assigned auditor that comes back would both leave the model out.
+        const begun = new Set((await listAuditWindows(evidenceDir, epochWindow.epoch)).filter(({ state }) => state === 'open').map(({ model }) => model.toLowerCase()))
+        takenOver = await takenOverModels(
+          { config, auditor: auditor.address, epochWindow, dataDir: globalOptions.dataDir },
+          [...assignment.models, ...standIns.filter((model) => !begun.has(model.toLowerCase()))],
+        )
+        for (const entry of handovers) if (!takenOver.includes(entry.model)) console.log(chalk.cyan(`Stand-in: ${describeHandover(entry)}`))
+        for (const model of takenOver) console.log(chalk.cyan(`Leaving ${model} out: another auditor took it over and is auditing it`))
+        assignedModels = [...assignment.models, ...standIns].filter((model) => !takenOver.includes(model))
       }
       const selectedPeerId = options.peer ? normalizeVerifierPeerId(options.peer) : null
       const banksDir = config.verifier?.banksDir ?? join(globalOptions.dataDir, 'verifier', 'banks')
-      const evidenceDir = config.verifier?.evidenceDir ?? join(globalOptions.dataDir, 'verifier', 'evidence')
       const requestedResumeManifest = options.resumeRun
         ? await readVerifierRunManifest(evidenceDir, options.resumeRun)
         : null

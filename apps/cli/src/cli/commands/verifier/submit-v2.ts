@@ -27,9 +27,9 @@ import { projectModel } from '../../../verifier/publish/projection.js'
 import type { DroppedRow, ModuleGuards } from '../../../verifier/publish/v2-common.js'
 import { v2ReportSource, type V2ReportSource } from '../../../verifier/run-chain.js'
 import { isLocalUrl } from '../../../verifier/test-publication.js'
-import { needsChannel, overdueAt } from '../../../verifier/channel/bundle.js'
+import { needsChannel } from '../../../verifier/channel/bundle.js'
 import type { HeldAudit } from '../../../verifier/channel/own-state.js'
-import { withChannelReports } from '../../../verifier/channel/reports.js'
+import { overdueAt, withChannelReports } from '../../../verifier/channel/reports.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { requireCryptoConfig } from '../../payment-utils.js'
@@ -271,7 +271,7 @@ export async function prepareV2Audits(
 
   const chain = v2ReportSource(suite, epoch, { dataDir: input.dataDir ?? null })
   // As if the channel's reports were on-chain already: what is confirmed, held back or already reported follows from both.
-  const source = input.channel ? withChannelReports(chain, input.channel.reports, { epoch, startedAt: epochStartedAt }) : chain
+  const source = input.channel ? withChannelReports(chain, input.channel.reports, { epoch, startedAt: epochStartedAt, endsAt: epochEndsAt }) : chain
   const secondsLeftInEpoch = epochEndsAt - await chainNow(suite.provider)
   const readReports = async (from = source): Promise<ModuleReports> => readModuleReports(from, {
     epoch, epochStartedAt, now: await chainNow(suite.provider), auditor: address,

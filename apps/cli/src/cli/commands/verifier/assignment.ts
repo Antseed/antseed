@@ -55,7 +55,7 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
       const [now, audits] = await Promise.all([
         chainNow(client.provider),
         loadEpochModelAudits({
-          reader: channel ? withChannelReports(client, channel.reports, { epoch: BigInt(resolved.window.epoch), startedAt: resolved.window.startedAt }) : client,
+          reader: channel ? withChannelReports(client, channel.reports, { epoch: BigInt(resolved.window.epoch), startedAt: resolved.window.startedAt, endsAt: resolved.window.endsAt }) : client,
           epoch: resolved.window.epoch,
           epochStartedAt: resolved.window.startedAt,
           deploymentBlock: client.deploymentBlock,

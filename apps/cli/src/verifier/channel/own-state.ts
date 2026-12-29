@@ -28,6 +28,8 @@ const OwnStateSchema = z.object({
   audits: z.array(HeldAuditSchema),
   confirming: z.array(ConfirmTurnSchema),
   answers: z.array(ConfirmAnswerSchema),
+  /** Links of other auditors' evidence that could not be fetched, to when. */
+  unfetched: z.record(z.string(), z.number()).default({}),
 })
 
 export type HeldAudit = z.infer<typeof HeldAuditSchema>

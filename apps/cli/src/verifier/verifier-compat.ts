@@ -29,8 +29,7 @@ import type { VerifierCLIConfig } from '../config/types.js'
 import { assignAuditModelsRoundRobin, confirmationAssignments } from './audit-assignment.js'
 import { MINIMUM_REAL_RESULTS_PERCENT, SILENT_AFTER_SECONDS, auditHandovers } from './audit-handover.js'
 import { MIN_SECONDS_FOR_ANOTHER_ROUND } from './audit-window.js'
-import { ANSWER_SECONDS } from './channel/bundle.js'
-import { ONLINE_SECONDS } from './channel/reports.js'
+import { ANSWER_SECONDS, LAPSE_SECONDS, ONLINE_SECONDS } from './channel/reports.js'
 import { confirmationsHoldingSubmit } from './confirmation-hold.js'
 import {
   AUDITOR_FAILURE_ATTEMPTS,
@@ -253,7 +252,7 @@ export function verifierRulesFingerprint(input: {
     // A result that answers another auditor's waiting DIFF: sent as DIFF only when one of these checks flagged in
     // both, as SAME only when a check that flagged there passed here, otherwise not at all; made at least
     // `minDelaySeconds` after that report. What the rule gives for fixed checks (flagged, passed, verdict).
-    auditorChannel: { answerSeconds: ANSWER_SECONDS, onlineSeconds: ONLINE_SECONDS, silentAfterSeconds: SILENT_AFTER_SECONDS },
+    auditorChannel: { answerSeconds: ANSWER_SECONDS, lapseSeconds: LAPSE_SECONDS, onlineSeconds: ONLINE_SECONDS, silentAfterSeconds: SILENT_AFTER_SECONDS },
     confirmation: {
       checks: AUDIT_CHECK_IDS,
       minDelaySeconds: CONFIRMATION_MIN_DELAY_SECONDS,

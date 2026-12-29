@@ -39,6 +39,7 @@ export function channelView(own: OwnState, store: ChannelStore, now: number): Ch
     usable,
     own,
     reports: {
+      now,
       audits: all.flatMap(([, state]) => state.audits.filter((audit): audit is SignedKbfAudit => audit.kind === 'kbf')),
       answers: kbf((state) => state.answers),
       turns: kbf((state) => state.confirming),

@@ -13,7 +13,7 @@ import { listAuditWindows } from '../../../verifier/audit-window.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
 import { postState, type AuditorChannel } from '../../../verifier/channel/channel.js'
 import type { AuditorState } from '../../../verifier/channel/messages.js'
-import { ChannelNetwork } from '../../../verifier/channel/network.js'
+import { ChannelNetwork, type OutOfReach } from '../../../verifier/channel/network.js'
 import { loadOwnState, ownStateDirectory, saveOwnState, type HeldAudit, type OwnState } from '../../../verifier/channel/own-state.js'
 import { channelEnabled, channelNetworkOptions } from '../../../verifier/channel/settings.js'
 import { channelStorePath, loadChannelStore } from '../../../verifier/channel/store.js'
@@ -183,14 +183,16 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
     await save()
   }
   let unshared: HeldAudit[] = []
+  let outOfReach: OutOfReach[] = []
   /** Swaps posts with everyone in reach, this auditor's newest among them. That another auditor then has the post is what shows that the channel works. */
   const share = async () => {
     const at = await now()
     for (const held of own.audits) if (!held.shared) held.audit.finishedAt = at
     await save()
     const posted = await postState(channel, await currentState(own, evidenceDir, at), at)
+    outOfReach = posted.outOfReach
     if (posted.dropped > 0) console.warn(chalk.yellow(`${posted.dropped} entries did not fit into this post; the next one carries them.`))
-    if (posted.unreached.length > 0) console.log(chalk.dim(`${posted.unreached.length} auditor(s) cannot read this auditor's posts yet: they were never in reach.`))
+    if (posted.unreached.length > 0) console.log(chalk.dim(`${posted.unreached.length} auditor(s) cannot read this auditor's posts yet: they were never in reach${whyOutOfReach(outOfReach.filter(({ auditor: other }) => posted.unreached.includes(other)))}.`))
     await noteShared()
   }
   const context: ExchangeContext = {
@@ -221,7 +223,7 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
     for (const module of MODULES) await attempt('share finished audits', () => module.hold(context))
     for (const module of MODULES) await attempt('send the audits that are ready', () => module.send(context))
   } else {
-    console.log(chalk.dim('Auditor channel: no other auditor heard from this one in the last hour, so `verifier submit` sends every audit that was not shared yet as it is.'))
+    console.log(chalk.dim(`Auditor channel: no other auditor heard from this one in the last hour${whyOutOfReach(outOfReach)}, so \`verifier submit\` sends every audit that was not shared yet as it is.`))
   }
   for (const { packagePath } of unshared) {
     if (packagePath && !own.audits.some((held) => held.packagePath === packagePath)) await rm(packagePath, { force: true })
@@ -231,12 +233,18 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   return failed
 }
 
+/** Printed only where nobody was in touch: an auditor without an open port is never found, and calls by itself. */
+function whyOutOfReach(entries: readonly OutOfReach[]): string {
+  if (entries.length === 0) return ''
+  return ` (${entries.map(({ auditor, reason }) => `${auditor.slice(0, 10)}…: ${reason === 'not found' ? 'not found in the DHT' : 'no answer'}`).join(', ')})`
+}
+
 async function openOwnState(directory: string, auditor: string, epoch: number, now: number): Promise<OwnState> {
   const own = await loadOwnState(directory, epoch)
   if (own?.auditor === auditor) return own
   // Another epoch's or auditor's: nothing of it can still be sent from here.
   await rm(directory, { recursive: true, force: true })
-  return { version: 1, auditor, epoch, startedAt: now, audits: [], confirming: [], answers: [] }
+  return { version: 1, auditor, epoch, startedAt: now, audits: [], confirming: [], answers: [], unfetched: {} }
 }
 
 async function currentState(own: OwnState, evidenceDir: string, now: number): Promise<AuditorState> {
