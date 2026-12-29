@@ -306,8 +306,8 @@ function isReadOnlyStage(stage: ShellStage): boolean {
 // `grep foo file | wc -l` and `git log | head` auto-allow while a pipe into
 // `sh`, `node` and the like does not.
 function isReadOnlyPipeline(stages: ShellStage[], isReadOnlyFirstStage: (stage: ShellStage) => boolean): boolean {
-  const [first, ...rest] = stages;
-  return first !== undefined && isReadOnlyFirstStage(first) && rest.every(isReadOnlyStage);
+  return stages.length > 0
+    && stages.every((stage, index) => (index === 0 ? isReadOnlyFirstStage(stage) : isReadOnlyStage(stage)));
 }
 
 const GIT_CONFIG_READ_FLAGS = new Set([
@@ -477,7 +477,10 @@ const GIT_TRANSPORT_REMOTES = new Map<string, (args: string[]) => string[]>([
   ['archive', (args) => args.flatMap((word, i) => (
     word.startsWith('--remote=') ? [word.slice('--remote='.length)] : word === '--remote' ? [args[i + 1] ?? ''] : []
   ))],
-  ['remote', ([action, ...rest]) => (action === 'add' || action === 'set-url' ? operands(rest) : [])],
+  // `remote add` and `set-url` only edit local config; `remote add -f` also fetches.
+  ['remote', ([action, ...rest]) => (
+    action === 'add' && rest.some((word) => word === '-f' || word === '--fetch') ? operands(rest) : []
+  )],
   ['submodule', (args) => {
     const add = args.indexOf('add');
     return add === -1 ? [] : operands(args.slice(add + 1));

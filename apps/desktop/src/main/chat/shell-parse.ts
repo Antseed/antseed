@@ -19,17 +19,36 @@ export type ShellStage = {
 
 const GLOB_CHARS = '*?[';
 
+// Characters that end the command or start one the lexer does not follow,
+// when unquoted: chaining and background (`;`, `&`, so also `&&`, `&>`, `>&`,
+// `|&`), subshells and extglobs (`(`, `)`), and backtick command substitution.
+const UNQUOTED_STOP_CHARS = new Set([';', '&', '(', ')', '`']);
+
 /**
  * Splits a command into pipe stages and each stage into the words its program
- * receives, honouring single and double quotes and backslash escapes, so a `|`
- * or a space inside quotes stays part of a word. Returns null for anything
- * whose commands or arguments can't be read off the text: an open quote, a
- * dangling backslash at the end, command or process substitution, a comment,
- * chaining or background (`;`, `&`, `||`), a subshell, a newline or an empty
- * stage.
+ * receives, following bash's quoting: single quotes keep everything, double
+ * quotes keep all but `$`, a backtick and `\`, and an unquoted backslash makes
+ * the next character literal. Only a space or a tab separates words. Returns
+ * null for anything whose commands or arguments can't be read off the text:
+ *
+ * - command, process or arithmetic substitution (a backtick, `$(`, `$((`,
+ *   `<(`, `>(`) outside single quotes;
+ * - ANSI-C or locale quoting (`$'…'`, `$"…"`), whose escapes this lexer does
+ *   not decode;
+ * - chaining or background in any form (`;`, `&`, `&&`, `||`, `&>`, `|&`),
+ *   subshells and groups with `(`/`)`, a comment;
+ * - a newline, a carriage return or a NUL anywhere (so no here-doc and no
+ *   line continuation), an open quote, a dangling backslash, an empty stage.
+ *
+ * What it keeps but flags: any redirect (`<`, `>`, `>>`, `2>file`, here-string
+ * `<<<`) sets `redirects`; a `$` outside single quotes (parameter expansion,
+ * `${x:=…}` included), a brace, or a glob that can expand to an option sets
+ * `expands`. The policy never auto-allows or saves a flagged stage. A tilde
+ * expands to a directory path, which can't become an option, and a
+ * non-interactive shell does no history (`!`) expansion, so both stay literal.
  */
 export function parsePipeline(command: string): ShellStage[] | null {
-  if (/[\r\n]/.test(command)) return null;
+  if (/[\r\n\0]/.test(command)) return null;
   const stages: ShellStage[] = [];
   let words: string[] = [];
   let redirects = false;
@@ -85,7 +104,9 @@ export function parsePipeline(command: string): ShellStage[] | null {
       }
       continue;
     }
-    if (ch === "'" || ch === '"') {
+    if (ch === '$' && (next === "'" || next === '"')) {
+      return null;
+    } else if (ch === "'" || ch === '"') {
       quote = ch;
       inWord = true;
     } else if (ch === '\\') {
@@ -94,7 +115,7 @@ export function parsePipeline(command: string): ShellStage[] | null {
       word += next;
       inWord = true;
       i += 1;
-    } else if (/\s/.test(ch)) {
+    } else if (ch === ' ' || ch === '\t') {
       endWord();
     } else if (ch === '|') {
       if (next === '|' || !endStage()) return null;
@@ -102,7 +123,7 @@ export function parsePipeline(command: string): ShellStage[] | null {
       if (next === '(') return null;
       endWord();
       redirects = true;
-    } else if (';&()`'.includes(ch) || (ch === '#' && !inWord) || (ch === '$' && next === '(')) {
+    } else if (UNQUOTED_STOP_CHARS.has(ch) || (ch === '#' && !inWord) || (ch === '$' && next === '(')) {
       return null;
     } else {
       if (ch === '$') expands = true;

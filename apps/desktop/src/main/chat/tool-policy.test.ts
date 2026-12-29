@@ -15,6 +15,13 @@ function describeBash(command: string) {
   return describeToolApproval('bash', { command }, SCOPE_ID);
 }
 
+/** The command gets this permission class; returns its approval for further checks. */
+function assertPermissionKey(command: string, key: string) {
+  const approval = describeBash(command);
+  assert.equal(approval.permissionKey, key, `expected ${command} to classify as ${key}, got ${approval.permissionKey}`);
+  return approval;
+}
+
 /** The command is never auto-allowed: the user is asked (or a saved grant applies). */
 function assertRequiresApproval(command: string): void {
   const approval = describeBash(command);
@@ -114,12 +121,7 @@ test('benign awk/sed/find invocations stay auto-allowed', () => {
     "find . -type f -print",
   ];
   for (const command of benign) {
-    const approval = describeBash(command);
-    assert.equal(
-      approval.permissionKey,
-      'bash:read',
-      `expected ${command} to classify as bash:read, got ${approval.permissionKey}`,
-    );
+    assertPermissionKey(command, 'bash:read');
   }
 });
 
@@ -171,8 +173,7 @@ test('read-only git commands piped into a non-read command are not auto-allowed'
 
 test('read-only git commands piped into read commands stay auto-allowed', () => {
   for (const command of ['git log | head', 'git diff | grep foo', 'git log --oneline | head -n 5 | wc -l']) {
-    const approval = describeBash(command);
-    assert.equal(approval.permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);
+    assertPermissionKey(command, 'bash:git-read');
   }
 });
 
@@ -206,12 +207,12 @@ test('quoted or escaped spellings of a file-writing git option get the same clas
     'git log --out\\put=notes.txt',
     "git diff '--output' notes.txt",
   ]) {
-    assert.equal(describeBash(command).permissionKey, plain, `expected ${command} to classify as ${plain}`);
+    assertPermissionKey(command, plain);
   }
   const extDiff = describeBash('git diff --ext-diff').permissionKey;
   assert.equal(isToolPermissionAutoAllowed(extDiff), false);
   for (const command of ['git diff "--ext-diff"', "git diff '--ext-diff'", 'git diff --ext"-"diff']) {
-    assert.equal(describeBash(command).permissionKey, extDiff, `expected ${command} to classify as ${extDiff}`);
+    assertPermissionKey(command, extDiff);
   }
 });
 
@@ -243,7 +244,7 @@ test('git reads with quoted format strings and patterns stay auto-allowed', () =
     "git log --oneline | grep -E 'fix(desktop)|feat' | wc -l",
     'git log -- "src/some dir/file.ts"',
   ]) {
-    assert.equal(describeBash(command).permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);
+    assertPermissionKey(command, 'bash:git-read');
   }
 });
 
@@ -268,8 +269,7 @@ test('a saved "always allow git changes" grant covers standalone git changes and
   const saved = new Set(['bash:git-write']);
   const isSaved = async (key: string) => saved.has(key);
   for (const command of ['git commit -m "fix: x"', 'git checkout -b feat/x', 'git config core.pager less']) {
-    const approval = describeBash(command);
-    assert.equal(approval.permissionKey, 'bash:git-write', `expected ${command} to classify as bash:git-write`);
+    const approval = assertPermissionKey(command, 'bash:git-write');
     assert.equal(await isToolCallPreapproved(approval, isSaved), true, `expected the grant to cover ${command}`);
   }
   for (const command of [
@@ -332,7 +332,7 @@ test('sed in-place edits in any spelling are not auto-allowed', () => {
     "sed 's|/usr|/opt|g' f",
     "sed -n '1~2{p;}' f",
   ]) {
-    assert.equal(describeBash(command).permissionKey, 'bash:read', `expected ${command} to classify as bash:read`);
+    assertPermissionKey(command, 'bash:read');
   }
 });
 
@@ -352,7 +352,7 @@ test('awk, find and rg options that run or write are not auto-allowed in any spe
     assertRequiresApproval(command);
   }
   for (const command of ["awk -F, '{print $2}' f", "awk -v n=3 'NR <= n' f", "rg --pre-glob '*.gz' x src", "grep -n '=>' src/a.ts"]) {
-    assert.equal(describeBash(command).permissionKey, 'bash:read', `expected ${command} to classify as bash:read`);
+    assertPermissionKey(command, 'bash:read');
   }
 });
 
@@ -422,15 +422,14 @@ test('git commands over an ssh transport stay network commands', () => {
     'git push ssh://git@example.com/org/repo.git main',
     'git push git@example.com:org/repo.git main',
     'git fetch user@example.com:repo.git',
-    'git remote add origin git@example.com:org/repo.git',
+    'git remote add -f origin git@example.com:org/repo.git',
+    'git remote add --fetch origin ssh://example.com/repo.git',
     'git -C sub pull ssh://example.com/repo.git',
-    'git remote set-url origin ssh://example.com/repo.git',
     'git submodule add git@example.com:org/lib.git lib',
     'git archive --remote=git@example.com:org/repo.git HEAD',
     'git ls-remote git@example.com:org/repo.git',
   ]) {
-    const approval = describeBash(command);
-    assert.equal(approval.permissionKey, 'bash:network', `expected ${command} to classify as bash:network`);
+    const approval = assertPermissionKey(command, 'bash:network');
     assert.equal(approval.canAlwaysAllow, true);
   }
   for (const command of [
@@ -441,14 +440,23 @@ test('git commands over an ssh transport stay network commands', () => {
     'git tag -m git@example.com:org/repo.git v1',
     'git commit -m "add curl and ssh docs"',
     'git clone https://example.com/org/repo.git',
+    // Only edit local config: no fetch happens.
+    'git remote add origin git@example.com:org/repo.git',
+    'git remote set-url origin ssh://example.com/repo.git',
+    'git remote set-url --push origin git@example.com:org/repo.git',
   ]) {
-    assert.equal(describeBash(command).permissionKey, 'bash:git-write', `expected ${command} to classify as bash:git-write`);
+    assertPermissionKey(command, 'bash:git-write');
   }
 });
 
 test('a network-only grant does not preapprove a local git command that names an ssh locator', async () => {
   const isSaved = async (key: string) => key === 'bash:network';
-  for (const command of ["git commit -m 'git@example.com:org/repo.git'", 'git tag -m ssh://example.com/x v1']) {
+  for (const command of [
+    "git commit -m 'git@example.com:org/repo.git'",
+    'git tag -m ssh://example.com/x v1',
+    'git remote add origin git@example.com:org/repo.git',
+    'git remote set-url origin ssh://example.com/repo.git',
+  ]) {
     assert.equal(await isToolCallPreapproved(describeBash(command), isSaved), false, `expected ${command} to prompt`);
   }
   assert.equal(await isToolCallPreapproved(describeBash('git clone git@example.com:org/repo.git'), isSaved), true);
@@ -456,10 +464,10 @@ test('a network-only grant does not preapprove a local git command that names an
 
 test('git remote show reads locally only with -n; the live form is a network command', () => {
   for (const command of ['git remote show -n origin', "git remote 'show' -n origin", 'git remote show "-n" origin', 'git remote show origin -n']) {
-    assert.equal(describeBash(command).permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);
+    assertPermissionKey(command, 'bash:git-read');
   }
   for (const command of ['git remote show origin', "git remote 'show' origin", 'git remote "show" "origin"', 'git -C sub remote show origin']) {
-    assert.equal(describeBash(command).permissionKey, 'bash:network', `expected ${command} to classify as bash:network`);
+    assertPermissionKey(command, 'bash:network');
   }
 });
 
@@ -473,10 +481,101 @@ test('git transport options that run another program always ask', () => {
     "git ls-remote --upload-pack='sh -c id' origin",
     "git archive --exec='sh -c id' --remote=origin HEAD",
   ]) {
-    const approval = describeBash(command);
-    assert.equal(approval.permissionKey, 'bash:other', `expected ${command} to classify as bash:other`);
+    assertPermissionKey(command, 'bash:other');
   }
   assert.equal(describeBash('git push -u origin main').permissionKey, 'bash:git-write');
+});
+
+// Every bash construct that can run a command or change the arguments a program
+// receives. Each read-looking command must ask every time (`bash:other`): the
+// lexer either rejects it or flags the stage. Classification only; nothing runs.
+const SHELL_CONSTRUCTS_THAT_ALWAYS_ASK: [construct: string, command: string][] = [
+  ['backtick substitution', 'ls `id`'],
+  ['backtick inside a word', 'ls a`id`b'],
+  ['backtick in double quotes', 'echo "`id`"'],
+  ['command substitution', 'ls $(id)'],
+  ['command substitution in double quotes', 'echo "x$(id)"'],
+  ['arithmetic expansion', 'echo $((1+2))'],
+  ['old arithmetic expansion', 'echo $[1+2]'],
+  ['input process substitution', 'cat <(id)'],
+  ['output process substitution', 'ls >(id)'],
+  ['substitution inside a parameter default', 'echo ${x:-$(id)}'],
+  ['backtick inside a quoted parameter default', 'echo "${x:-`id`}"'],
+  ['parameter expansion', 'echo $HOME'],
+  ['braced parameter in double quotes', 'cat "${HOME}/x"'],
+  ['assigning parameter expansion', 'git log ${x:=--output=f}'],
+  ['indirect expansion', 'echo ${!x}'],
+  ['brace expansion', 'echo {a,b}'],
+  ['brace sequence', 'cat f{1..3}'],
+  ['option brace expansion', 'git log --{output,x}=f'],
+  ['ANSI-C quoting', "git log $'--output=x'"],
+  ['ANSI-C quoting with an escaped quote', "echo $'\\'' | sh"],
+  ['locale quoting', 'echo $"x"'],
+  ['here-doc', 'cat <<EOF\nx\nEOF'],
+  ['here-doc marker alone', 'cat << EOF'],
+  ['here-string', 'cat <<< x'],
+  ['input redirect', 'cat < f'],
+  ['output redirect', 'ls > f'],
+  ['append redirect', 'ls >> f'],
+  ['clobber redirect', 'ls >| f'],
+  ['stderr redirect', 'ls 2>f'],
+  ['numbered output redirect', 'git log 1>f'],
+  ['numbered input redirect', 'cat 0<f'],
+  ['fd duplication', 'ls 2>&1'],
+  ['fd duplication to stderr', 'ls >&2'],
+  ['redirect both streams', 'ls &> f'],
+  ['line continuation', 'ls \\\nid'],
+  ['newline', 'ls\nid'],
+  ['carriage return', 'ls\rid'],
+  ['NUL', 'ls\0id'],
+  ['semicolon', 'ls; id'],
+  ['semicolon without space', 'ls ;id'],
+  ['case terminator', 'ls ;; id'],
+  ['and list', 'ls && id'],
+  ['or list', 'ls || id'],
+  ['background', 'ls & id'],
+  ['trailing background', 'ls &'],
+  ['pipe stderr too', 'ls |& cat'],
+  ['subshell', '(ls)'],
+  ['group', '{ ls; }'],
+  ['extglob', 'ls !(x)'],
+  ['comment', 'ls # x'],
+  ['glob at the start of a word', 'ls *'],
+  ['option-like glob', 'git diff -*'],
+  ['question-mark glob', 'cat ?x'],
+  ['bracket glob', 'find [a-z]* -name x'],
+  ['env prefix', 'PATH=./bin ls'],
+  ['non-breaking space is not a separator', 'ls -la'],
+  ['open single quote', "echo 'x"],
+  ['open double quote', 'echo "x'],
+  ['dangling backslash', 'ls \\'],
+  ['empty stage', 'ls | | cat'],
+];
+
+test('every bash construct that can run or expand something asks every time', () => {
+  for (const [construct, command] of SHELL_CONSTRUCTS_THAT_ALWAYS_ASK) {
+    const approval = describeBash(command);
+    assert.equal(approval.permissionKey, 'bash:other', `${construct}: expected ${JSON.stringify(command)} to classify as bash:other, got ${approval.permissionKey}`);
+    assert.equal(approval.canAlwaysAllow, false, `${construct}: must not be saveable`);
+  }
+});
+
+test('quoted or escaped expansion characters stay literal', () => {
+  // The shell passes these through unchanged, so the read stays a read.
+  for (const command of [
+    'ls \\`id\\`',
+    "echo '`id`'",
+    "echo '$(id)'",
+    "grep '${x}' f",
+    'echo "\\`id\\`"',
+    'echo "\\$(id)"',
+    "grep '<(x)' f",
+    "grep 'a;b&c' f",
+    'cat ~/notes.txt',
+    'find . ! -name x',
+  ]) {
+    assertPermissionKey(command, 'bash:read');
+  }
 });
 
 test('git config reads stay auto-allowed', () => {
@@ -491,7 +590,7 @@ test('git config reads stay auto-allowed', () => {
     'git config get user.name',
     'git config list',
   ]) {
-    assert.equal(describeBash(command).permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);
+    assertPermissionKey(command, 'bash:git-read');
   }
 });
 
@@ -510,7 +609,7 @@ test('git config writes are git changes even when a read option follows the key'
     'git config set user.name x',
     'git config',
   ]) {
-    assert.equal(describeBash(command).permissionKey, 'bash:git-write', `expected ${command} to classify as bash:git-write`);
+    assertPermissionKey(command, 'bash:git-write');
   }
 });
 
@@ -528,7 +627,7 @@ test('git branch and git remote auto-allow only their listing forms', () => {
     'git remote show -n origin',
     'git remote get-url origin',
   ]) {
-    assert.equal(describeBash(command).permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);
+    assertPermissionKey(command, 'bash:git-read');
   }
   for (const command of [
     'git branch new-feature',
@@ -543,7 +642,7 @@ test('git branch and git remote auto-allow only their listing forms', () => {
     'git remote rename origin old',
     'git remote prune origin',
   ]) {
-    assert.equal(describeBash(command).permissionKey, 'bash:git-write', `expected ${command} to classify as bash:git-write`);
+    assertPermissionKey(command, 'bash:git-write');
   }
 });
 
