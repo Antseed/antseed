@@ -1,14 +1,15 @@
 import { VERIFIER_VERDICT } from '@antseed/node/payments'
 import type { ModelAuditSellerResultV1 } from '../model-audit.js'
 import type { ModuleReports } from '../module-reports.js'
-import { epochReports, isDiffAnswered, isSettled, reportKey, voterOf, type EpochReport } from '../pending-confirmations.js'
+import { epochReports, isDiffAnswered, isSettled, reportKey, voterOf } from '../pending-confirmations.js'
 import { normalized } from '../utils.js'
 import { ANSWER_SECONDS, overdueAt, type SignedKbfAudit } from './reports.js'
 
 /**
  * Which audits go through the auditor channel, and when they are sent. A model with a DIFF waits as a whole until another
- * auditor has answered it, so that a seller learns of a DIFF only once both reports are on-chain together. After a day,
- * or a day before the epoch ends, the first audit goes out alone and the confirmation takes place on-chain.
+ * auditor has answered it, so that a seller learns of a DIFF only once both reports are on-chain together. Once nobody is
+ * left who could answer, after a day, or a day before the epoch ends, the first audit goes out alone; a confirmation then
+ * takes place on-chain.
  */
 
 /** How long each auditor has to send a bundle before the next one may too. */
@@ -52,25 +53,32 @@ export interface AuditBundle {
 }
 
 /**
- * The signed audits to send now, one bundle per model: all of a model's once each of their DIFFs is answered by `reports`
- * (the chain's and the channel's together); otherwise, once one is overdue, that one with every audit that waits for
- * nothing.
+ * The signed audits to send now, one bundle per model: all of a model's once each of their DIFFs is answered by the
+ * reports (the chain's and the channel's together) or has nobody left who could answer it; otherwise, once one is overdue,
+ * that one with every audit that waits for nothing.
  */
 export function auditsToSend(
-  audits: readonly SignedKbfAudit[], reports: ReadonlyMap<string, EpochReport>, now: number, epochEndsAt: number,
+  audits: readonly SignedKbfAudit[], { reports, pending }: Pick<ModuleReports, 'reports' | 'pending'>, now: number, epochEndsAt: number,
 ): AuditBundle[] {
-  const isAnswered = (audit: SignedKbfAudit) => audit.serviceResults.every((row) => {
+  const unanswerable = new Set(pending.filter(({ nobodyLeft }) => nobodyLeft).map((entry) => reportKey(entry.agentId, entry.serviceHash, entry.modelHash)))
+  const waitsForNothing = (audit: SignedKbfAudit, orNobodyLeft: boolean) => audit.serviceResults.every((row) => {
     if (row.verdict !== VERIFIER_VERDICT.DIFF) return true
-    const report = reports.get(reportKey(BigInt(row.agentId), row.serviceHash, audit.modelHash))
-    return report !== undefined && isDiffAnswered(report, row.checks)
+    const key = reportKey(BigInt(row.agentId), row.serviceHash, audit.modelHash)
+    const report = reports.get(key)
+    return report !== undefined && (isDiffAnswered(report, row.checks) || (orNobodyLeft && unanswerable.has(key)))
   })
+  const isAnswered = (audit: SignedKbfAudit) => waitsForNothing(audit, true)
   const models = new Map<string, SignedKbfAudit[]>()
   for (const audit of [...audits].sort((left, right) => left.finishedAt - right.finishedAt)) {
     const model = normalized(audit.modelHash)
     models.set(model, [...models.get(model) ?? [], audit])
   }
   return [...models.values()].flatMap((model) => {
-    if (model.every(isAnswered)) return [{ audits: model, readyAt: model.at(-1)!.finishedAt }]
+    if (model.every(isAnswered)) {
+      // When the last one that could answer dropped out is not recorded, so the others' turns to send start once it is overdue.
+      const isSettledNow = model.every((audit) => waitsForNothing(audit, false))
+      return [{ audits: model, readyAt: isSettledNow ? model.at(-1)!.finishedAt : overdueAt(model[0]!, epochEndsAt) }]
+    }
     const overdue = (audit: SignedKbfAudit) => now >= overdueAt(audit, epochEndsAt)
     if (!model.some(overdue)) return []
     return [{ audits: model.filter((audit) => overdue(audit) || isAnswered(audit)), readyAt: overdueAt(model[0]!, epochEndsAt) }]

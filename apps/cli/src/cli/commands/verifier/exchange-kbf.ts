@@ -298,7 +298,7 @@ async function readyBundles(context: ExchangeContext, view: ChannelView): Promis
     if (audit.epoch !== Number(window.epoch) || hasLapsed(audit, now, window.endsAt) || isThirdOpinion(audit, reports)) continue
     if (await suite.auditorRegistry.canActAt(audit.auditor, window.epoch, AUDITOR_ROLE.KBF)) audits.push(audit)
   }
-  return auditsToSend(audits, reports.reports, now, window.endsAt).filter((bundle) => mayAuditorSend(bundle, auditor, online, now))
+  return auditsToSend(audits, reports, now, window.endsAt).filter((bundle) => mayAuditorSend(bundle, auditor, online, now))
 }
 
 /** Has the shape of a link: an audit is simulated before its evidence becomes public. */
