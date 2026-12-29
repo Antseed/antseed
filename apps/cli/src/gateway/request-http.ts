@@ -1,5 +1,6 @@
 import type * as http from 'node:http'
 import { parseJsonObject } from '@antseed/api-adapter'
+import { GATEWAY_CONTROL_HEADER } from '../routing-policy/policy.js'
 import type { RequestError } from './store.js'
 import { PAYMENT_REQUIRED_HEADER, X402_VERSION, encodeHeaderJson, type PaymentRequired, type PaymentRequirements } from './x402.js'
 
@@ -11,6 +12,11 @@ import { PAYMENT_REQUIRED_HEADER, X402_VERSION, encodeHeaderJson, type PaymentRe
 export const GATEWAY_INTERNAL_KEY_HEADER = 'x-antseed-gateway-key'
 /** Sent with it by `X402Requests`: the tag of the request that it sells. */
 export const GATEWAY_SALE_HEADER = 'x-antseed-gateway-sale'
+
+/** Headers that make a `/v1` call count as `keyId` (loopback only, with the control secret). */
+export function internalKeyHeaders(keyId: string, controlSecret: string): Record<string, string> {
+  return { [GATEWAY_INTERNAL_KEY_HEADER]: keyId, [GATEWAY_CONTROL_HEADER]: controlSecret }
+}
 
 /** Sold to clients without an API key, too (see x402-requests.ts). */
 export const CHAT_COMPLETIONS_PATH = '/v1/chat/completions'

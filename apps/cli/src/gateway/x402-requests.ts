@@ -5,12 +5,12 @@ import { ANTSEED_FAULT_ATTRIBUTION_HEADER, DEFAULT_BUYER_IDENTITY, modelRouteTot
 import { z } from 'zod'
 import type { BuyerBalances, RoutePreviewResponse } from '../proxy/buyer-proxy.js'
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
-import { GATEWAY_CONTROL_HEADER, type RoutingPolicy } from '../routing-policy/policy.js'
+import type { RoutingPolicy } from '../routing-policy/policy.js'
 import { newRequestTag } from './accounting.js'
 import { buyerJson, defaultBuyerClient, withIdentity } from './buyer-control.js'
 import { errorMessage } from './errors.js'
 import { decimalToUsdc, parseUsdToUsdc } from './money.js'
-import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, GATEWAY_SALE_HEADER, firstHeader, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError, sendPaymentRequired } from './request-http.js'
+import { CHAT_COMPLETIONS_PATH, GATEWAY_SALE_HEADER, firstHeader, internalKeyHeaders, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError, sendPaymentRequired } from './request-http.js'
 import { END_USER_HEADER } from './request-shaping.js'
 import type { GatewayServerOptions } from './server.js'
 import type { ApiKeyRecord, GatewayStore, RequestPaymentRecord } from './store.js'
@@ -137,7 +137,7 @@ interface GatewayAnswer { status: number; headers: http.IncomingHttpHeaders; bod
  * scheme in its `upfront` flow, settled before the request goes to a seller.
  * See https://github.com/x402-foundation/x402/blob/main/specs/schemes/exact/scheme_exact_canton.md
  *
- * `sell` sends each request to the gateway's own API as the key of the sales (see GATEWAY_INTERNAL_KEY_HEADER), so it
+ * `sell` sends each request to the gateway's own API as the key of the sales (see `internalKeyHeaders`), so it
  * is checked, routed, accounted and logged like any other of that key. It does so twice: before the payment settles, to
  * learn whether the request would be served and to hold its room (`reserve` answers that), and then for the answer.
  */
@@ -361,8 +361,7 @@ export class X402Requests {
     if (!port) throw new Error('the gateway is stopping')
     const headers = {
       'content-type': 'application/json',
-      [GATEWAY_INTERNAL_KEY_HEADER]: this._config.keyId,
-      [GATEWAY_CONTROL_HEADER]: controlSecret ?? '',
+      ...internalKeyHeaders(this._config.keyId, controlSecret ?? ''),
       [GATEWAY_SALE_HEADER]: tag,
       [END_USER_HEADER]: payer,
     }
