@@ -1071,6 +1071,17 @@ describe('buyer requests to colony pools', () => {
     await cached.handler.sendRequest(peer, chatRequest('v6', true), { onResponseChunk: () => {} });
     expect(cached.deliveries()).toEqual(['assigned', { inputTokens: 10n, cachedInputTokens: 8n, outputTokens: 5n }]);
 
+    // Cache hits under prompt_tokens_details beside fresh input_tokens: the older reading of the same authenticated
+    // plaintext (cache hits on top) is kept beside, so an older pool seller's charge can be judged by it.
+    const subset = { input_tokens: 10, output_tokens: 5, prompt_tokens_details: { cached_tokens: 8 } };
+    const older = { inputTokens: 18n, cachedInputTokens: 8n, outputTokens: 5n };
+    const buffered = fakePool({ payments: true, usage: subset });
+    await buffered.handler.sendRequest(peer, chatRequest('v7'));
+    expect(buffered.deliveries()).toEqual(['assigned', { inputTokens: 10n, cachedInputTokens: 8n, outputTokens: 5n, beforeDetailsSubset: older }]);
+    const subsetStream = fakePool({ payments: true, usage: subset });
+    await subsetStream.handler.sendRequest(peer, chatRequest('v8', true), { onResponseChunk: () => {} });
+    expect(subsetStream.deliveries()).toEqual(['assigned', { inputTokens: 10n, cachedInputTokens: 8n, outputTokens: 5n, beforeDetailsSubset: older }]);
+
     const tampered = fakePool({ payments: true, tamper: 'ciphertext' });
     await expect(tampered.handler.sendRequest(peer, chatRequest('v3'))).rejects.toThrow();
     expect(tampered.deliveries()).toEqual(['assigned', 'failed']);

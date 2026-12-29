@@ -1,8 +1,8 @@
-import { parseJsonObject, extractUsage, UsageTally, type TokenUsage } from '@antseed/api-adapter';
+import { parseJsonObject, extractUsage, UsageTally, type TokenUsage, type UsageReader } from '@antseed/api-adapter';
 import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
 import { hasExtendedTokenPricing } from '@antseed/protocol/token-pricing';
 
-export { UsageTally, type TokenUsage };
+export { UsageTally, type TokenUsage, type UsageReader };
 export type ResponseUsage = TokenUsage;
 
 /**
@@ -12,12 +12,12 @@ export type ResponseUsage = TokenUsage;
  * cache-write or tier `pricing`: older peers, which read each event alone, never
  * trade at those.
  */
-export function parseResponseUsage(body: Uint8Array, pricing?: ServiceTokenPricing | null): ResponseUsage {
+export function parseResponseUsage(body: Uint8Array, pricing?: ServiceTokenPricing | null, read: UsageReader = extractUsage): ResponseUsage {
   const parsed = parseJsonObject(body);
   if (parsed) {
-    return extractUsage(parsed);
+    return read(parsed);
   }
-  return streamUsage(readStreamEvents(new TextDecoder().decode(body)), hasExtendedTokenPricing(pricing));
+  return streamUsage(readStreamEvents(new TextDecoder().decode(body)), hasExtendedTokenPricing(pricing), read);
 }
 
 /**
@@ -26,8 +26,8 @@ export function parseResponseUsage(body: Uint8Array, pricing?: ServiceTokenPrici
  * `message_delta` that repeats less. Output is the largest count any event reports. A report marked
  * `estimated` counts only when the stream reports nothing else.
  */
-export function streamUsage(events: Iterable<StreamEvent>, mergeSplit = false): ResponseUsage {
-  const tally = new UsageTally(mergeSplit);
+export function streamUsage(events: Iterable<StreamEvent>, mergeSplit = false, read: UsageReader = extractUsage): ResponseUsage {
+  const tally = new UsageTally(mergeSplit, false, read);
   for (const event of events) {
     for (const value of event.values) tally.add(value);
   }

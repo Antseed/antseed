@@ -295,6 +295,20 @@ export interface ProviderResponseFacts {
 }
 
 export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
+  return readUsage(parsed, true);
+}
+
+/**
+ * Usage as releases before this one read it: `prompt_tokens_details.cached_tokens` beside a
+ * fresh-only `input_tokens` (no `prompt_tokens`, no `input_tokens_details.cached_tokens`) was
+ * added on top of the input instead of read as part of it. Only the buyer uses it, to accept an
+ * older seller's charge for that shape; nothing bills by it.
+ */
+export function extractUsageBeforeDetailsSubset(parsed: Record<string, unknown>): TokenUsage {
+  return readUsage(parsed, false);
+}
+
+function readUsage(parsed: Record<string, unknown>, promptDetailsSelectSubset: boolean): TokenUsage {
   // Direct shape: { usage: {...} } (OpenAI Chat, Anthropic Messages non-streaming)
   // Nested shapes:
   //   - { response: { usage: {...} } } — OpenAI Responses SSE `response.completed`
@@ -333,8 +347,12 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
   //     alongside input_tokens, where input_tokens is already fresh-only.
   //     fresh = input_tokens; total logical input = fresh + cached.
   // Some providers (e.g. Venice) emit BOTH fields for the same cache hit.
-  // Discriminate by the input field, not the cache field: prompt_tokens or
-  // input_tokens_details.cached_tokens always implies subset semantics.
+  // The input is read as a total (subset shape) when prompt_tokens is non-null,
+  // or when either details object has a cached_tokens member, even one that is
+  // null: a details object is how the subset shapes report their cache hits,
+  // so its presence says the input count already holds them, whatever the
+  // value. A top-level cache count (cache_read_input_tokens,
+  // prompt_cache_hit_tokens) alone never selects the subset shape.
   const promptDetails = usage.prompt_tokens_details && typeof usage.prompt_tokens_details === 'object'
     ? (usage.prompt_tokens_details as Record<string, unknown>)
     : {};
@@ -344,7 +362,9 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
   const subsetCached = toNonNegativeInt(promptDetails.cached_tokens ?? inputDetails.cached_tokens);
   const separateCached = toNonNegativeInt(usage.cache_read_input_tokens ?? usage.prompt_cache_hit_tokens);
 
-  const isSubsetShape = hasPromptTokens || inputDetails.cached_tokens !== undefined;
+  const isSubsetShape = hasPromptTokens
+    || (promptDetailsSelectSubset && promptDetails.cached_tokens !== undefined)
+    || inputDetails.cached_tokens !== undefined;
   const reportedCached = Math.max(subsetCached, separateCached);
   const rawInput = isSubsetShape ? baseInput : baseInput + cacheCreationInputTokens;
   // In the subset shape the cache hits are part of the input count, so they
@@ -371,6 +391,9 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
 
 const isObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
+/** Reads one usage object: `extractUsage`, or an older release's reading of it. */
+export type UsageReader = (parsed: Record<string, unknown>) => TokenUsage;
+
 const emptyUsage = (): TokenUsage => ({ inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 });
 
 /**
@@ -392,7 +415,7 @@ export class UsageTally {
   private readonly finalFields: Record<string, unknown> = {};
   private readonly estimatedFields: Record<string, unknown> = {};
 
-  constructor(private readonly mergeSplit = false, private readonly lastInput = false) {}
+  constructor(private readonly mergeSplit = false, private readonly lastInput = false, private readonly read: UsageReader = extractUsage) {}
 
   /** Count one parsed event (or a buffered body): its usage, if it reports any tokens. */
   add(value: unknown): void {
@@ -403,7 +426,7 @@ export class UsageTally {
     const merge = this.mergeSplit && !isObject(value.response) && !('prompt_tokens' in reported);
     const fields = estimated ? this.estimatedFields : this.finalFields;
     const named = merge ? Object.entries(reported).filter(([, count]) => count != null) : [];
-    const usage = extractUsage(merge ? { usage: { ...fields, ...Object.fromEntries(named) } } : value);
+    const usage = this.read(merge ? { usage: { ...fields, ...Object.fromEntries(named) } } : value);
     const hasInput = usage.inputTokens > 0;
     if (!hasInput && usage.outputTokens <= 0) return;
     const total = estimated ? this.estimated : this.final;
