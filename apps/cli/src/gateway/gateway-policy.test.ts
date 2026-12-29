@@ -10,7 +10,8 @@ import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEAD
 import { GatewayAccounting } from './accounting.js'
 import { OBSERVABILITY_SETTING } from './observability.js'
 import { GATEWAY_ROUTING_SETTING } from './policy-resolver.js'
-import { GATEWAY_INTERNAL_KEY_HEADER, GatewayServer } from './server.js'
+import { GATEWAY_INTERNAL_KEY_HEADER } from './request-http.js'
+import { GatewayServer } from './server.js'
 import { SpendFeedPoller } from './spend-feed.js'
 import { GatewayStore } from './store.js'
 
