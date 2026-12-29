@@ -1147,7 +1147,7 @@ describe('provider-openai-responses plugin', () => {
         expect(statSync(authFile).mode & 0o777).toBe(0o600);
       }
       // Each write created a temp file of its own beside auth.json: new ('wx', never reused) and owner-only from the start.
-      const temps = fsCalls.opened.filter(({ path }) => path.startsWith(`${authFile}.`) && path.endsWith('.tmp'));
+      const temps = fsCalls.opened.filter(({ path }) => dirname(path) === dirname(authFile) && path.endsWith('.tmp'));
       expect(temps).toHaveLength(2);
       expect(new Set(temps.map(({ path }) => path)).size).toBe(2);
       for (const temp of temps) expect(temp).toMatchObject({ flags: 'wx', mode: 0o600 });
