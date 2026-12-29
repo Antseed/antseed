@@ -157,11 +157,7 @@ export class ChannelsClient extends BaseEvmClient {
 
   /** The resolved underlying channels address. Triggers the probe if not yet resolved. */
   get readAddress(): Promise<string> {
-    return this._readAddressValue();
-  }
-
-  private async _readAddressValue(): Promise<string> {
-    return (await this._getReadAddress()).address;
+    return this._getReadAddress().then(({ address }) => address);
   }
 
   /**
@@ -238,7 +234,7 @@ export class ChannelsClient extends BaseEvmClient {
   }
 
   async getSession(channelId: string): Promise<ChannelInfo> {
-    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     const result = await contract.getFunction('channels')(channelId);
     return {
       buyer: result[0],
@@ -254,27 +250,27 @@ export class ChannelsClient extends BaseEvmClient {
   }
 
   async domainSeparator(): Promise<string> {
-    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     return contract.getFunction('domainSeparator')() as Promise<string>;
   }
 
   async getFirstSignCap(): Promise<bigint> {
-    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     return contract.getFunction('FIRST_SIGN_CAP')() as Promise<bigint>;
   }
 
   async getTopUpSettledThresholdBps(): Promise<bigint> {
-    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     return contract.getFunction('TOP_UP_SETTLED_THRESHOLD_BPS')() as Promise<bigint>;
   }
 
   async computeChannelId(buyer: string, seller: string, salt: string): Promise<string> {
-    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     return contract.getFunction('computeChannelId')(buyer, seller, salt) as Promise<string>;
   }
 
   async getAgentStats(agentId: number): Promise<AgentStats> {
-    const contract = new Contract(await this._readAddressValue(), CHANNELS_ABI, this._provider);
+    const contract = new Contract(await this.readAddress, CHANNELS_ABI, this._provider);
     const result = await contract.getFunction('getAgentStats')(agentId);
     return {
       channelCount: Number(result[0]),
@@ -293,7 +289,7 @@ export class ChannelsClient extends BaseEvmClient {
     const eventTopic = iface.getEvent('CloseRequested')!.topicHash;
 
     const logs = await this._provider.getLogs({
-      address: await this._readAddressValue(),
+      address: await this.readAddress,
       topics: [eventTopic],
       fromBlock,
       toBlock,
