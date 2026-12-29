@@ -7,7 +7,7 @@ import type { BuyerBalances, RoutePreviewResponse } from '../proxy/buyer-proxy.j
 import { ChainReadCache } from '../proxy/chain-read-cache.js'
 import { GATEWAY_CONTROL_HEADER, type RoutingPolicy } from '../routing-policy/policy.js'
 import { newRequestTag } from './accounting.js'
-import { buyerJson, defaultBuyerClient, withIdentity } from './console-api/handlers/network-buyer.js'
+import { buyerJson, defaultBuyerClient, withIdentity } from './buyer-control.js'
 import { errorMessage } from './errors.js'
 import { decimalToUsdc, parseUsdToUsdc } from './money.js'
 import { END_USER_HEADER } from './request-shaping.js'
