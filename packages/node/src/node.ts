@@ -125,7 +125,7 @@ import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-rele
 import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { formatPublicAddress, parsePublicAddress } from "./discovery/public-address.js";
 import { isBlockedHost, isPrivateDiscoveryNetwork } from "./discovery/address-guard.js";
-import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
+import { announcedNameErrors, MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
 import { BuyerPaymentManager, type BuyerPaymentConfig } from "./payments/buyer-payment-manager.js";
 import { BuyerPaymentNegotiator } from "./payments/buyer-payment-negotiator.js";
@@ -2490,6 +2490,14 @@ export class AntseedNode extends EventEmitter {
     debugLog(`[Node] Starting seller — DHT port=${dhtPort}, signaling port=${signalingPort}`);
     assertSingleRoutingService(this._providers);
     assertSameNameUpstreamsAgree(this._providers);
+    const announcedName = (providerName: string): string =>
+      announcedProviderName(identity.privateKey, providerName, this._config.announceProviderIds === true);
+    // The announcer only logs a listing it cannot sign and retries, as it does when the DHT fails. A name
+    // buyers would reject stays wrong until the operator changes it, so it fails the start instead.
+    const nameErrors = announcedNameErrors(this._providers.map((p) => ({ provider: announcedName(p.name), services: p.services })));
+    if (nameErrors.length > 0) {
+      throw new Error(`The seller cannot start: buyers would reject its listing. ${nameErrors.map((error) => `${error.field}: ${error.message}`).join("; ")}`);
+    }
 
     const dataDir = this._config.dataDir ?? join(homedir(), ".antseed");
     try {
@@ -2604,8 +2612,6 @@ export class AntseedNode extends EventEmitter {
       // One set: providers (two colony pools, say) can contribute the same
       // capability, and metadata with a duplicate fails validation.
       const builtin = builtinPeerCapabilities(this._depositRelayer !== null);
-      const announcedName = (providerName: string): string =>
-        announcedProviderName(identity.privateKey, providerName, this._config.announceProviderIds === true);
       const baseCapabilities = uniqueCapabilities([
         ...(this._connectionManager.supportsWebRtc ? [CONNECTION_CAPABILITY_WEBRTC_V1] : []),
         ...(this._config.capabilities ?? []),

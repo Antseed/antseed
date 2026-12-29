@@ -236,13 +236,13 @@ describe('validateMetadata', () => {
 
     it('rejects provider names with outer whitespace, control characters or no text', () => {
       for (const provider of [' openai', 'openai ', '\topenai', 'openai\u00a0', 'open\nai', ' ', '']) {
-        expect(errorsFor({ provider })).toEqual([`providers[0].provider: Provider name ${badName}`]);
+        expect(errorsFor({ provider })).toEqual([`providers[0].provider: Provider name ${JSON.stringify(provider)} ${badName}`]);
       }
     });
 
     it('rejects provider names that differ only in letter case', () => {
-      expect(errorsFor({ provider: 'OpenAI' }, { provider: 'openai' }))
-        .toEqual(['providers[1].provider: Provider name differs from another one only in letter case or whitespace']);
+      expect(errorsFor({ provider: 'openai' }, { provider: 'OpenAI' }))
+        .toEqual(['providers[1].provider: Provider name "OpenAI" differs from "openai" only in letter case or whitespace; use one exact spelling']);
     });
 
     it('accepts a single capitalized provider name and upstreams that share one exact name', () => {
@@ -252,7 +252,7 @@ describe('validateMetadata', () => {
 
     it('rejects service names with outer whitespace, control characters or no text', () => {
       for (const service of [' model-a', 'model-a ', 'model\u0000a', ' ', '']) {
-        expect(errorsFor({ provider: 'openai', services: [service] })).toEqual([`providers[0].services[0]: Service name ${badName}`]);
+        expect(errorsFor({ provider: 'openai', services: [service] })).toEqual([`providers[0].services[0]: Service name ${JSON.stringify(service)} ${badName}`]);
       }
     });
 

@@ -114,4 +114,41 @@ describe('seller providers', () => {
     expect(stopA).toHaveBeenCalledTimes(1);
     expect(stopB).toHaveBeenCalledTimes(1);
   });
+
+  describe('are checked by the names buyers will see before the seller reports a start', () => {
+    /** Not the node itself, so a start that wrongly succeeds does not print the node's key. */
+    const start = async (providers: Provider[]) => { await startSeller(providers); return 'started'; };
+    const named = (...names: string[]) => names.map((name) => provider(name, { services: ['test-model'] }));
+    /** The provider names of the listing the first announcement publishes, without a refresh by the test. */
+    const published = async (node: AntseedNode): Promise<string[]> => {
+      const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
+      return vi.waitFor(() => {
+        const metadata = announcer.getLatestMetadata();
+        if (!metadata) throw new Error('nothing published');
+        return metadata.providers.map((p) => p.provider);
+      }, { timeout: 5_000 });
+    };
+
+    it.each([[['OpenAI']], [['openai', 'openai']]])('starts and publishes %j', async (names) => {
+      expect(await published(await startSeller(named(...names)))).toEqual(names);
+    });
+
+    it('refuses to start when two names differ only in letter case, and names both', async () => {
+      await expect(start(named('openai', 'OpenAI'))).rejects.toThrow(
+        /buyers would reject its listing.*providers\[1\]\.provider: Provider name "OpenAI" differs from "openai" only in letter case or whitespace/,
+      );
+    });
+
+    it('refuses to start with a service name buyers cannot match, and names it', async () => {
+      await expect(start([provider('openai', { services: ['model-a', 'model-b '] })])).rejects.toThrow(
+        /providers\[0\]\.services\[1\]: Service name "model-b " must not be empty, start or end with whitespace/,
+      );
+    });
+
+    it('starts when provider IDs replace names that differ only in letter case', async () => {
+      const names = await published(await startSeller(named('openai', 'OpenAI'), true));
+      expect(names).toHaveLength(2);
+      expect(new Set(names).size).toBe(1);
+    });
+  });
 });

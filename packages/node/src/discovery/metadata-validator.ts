@@ -89,16 +89,41 @@ function isValidGithubRepository(value: string): boolean {
     && GITHUB_REPOSITORY_PATTERN.test(value);
 }
 
-/** Why a provider or service name is not one buyers can match as it is written; null when it is. */
-function announcedNameProblem(name: string): string | null {
-  return name === "" || name !== name.trim() || /\p{Cc}/u.test(name)
-    ? "must not be empty, start or end with whitespace, or contain control characters"
-    : null;
-}
-
 export interface ValidationError {
   field: string;
   message: string;
+}
+
+function announcedNameProblem(kind: string, name: string): string | null {
+  return name === "" || name !== name.trim() || /\p{Cc}/u.test(name)
+    ? `${kind} name ${JSON.stringify(name)} must not be empty, start or end with whitespace, or contain control characters`
+    : null;
+}
+
+/**
+ * The provider and service names buyers cannot match as they are written. Provider names are
+ * matched in any letter case, so each needs one spelling; several upstreams may share one exact name.
+ */
+export function announcedNameErrors(providers: readonly { provider: string; services: readonly string[] }[]): ValidationError[] {
+  const errors: ValidationError[] = [];
+  const spellings = new Map<string, string>();
+  for (const [i, { provider, services }] of providers.entries()) {
+    const field = `providers[${i}].provider`;
+    const problem = announcedNameProblem("Provider", provider);
+    if (problem) errors.push({ field, message: problem });
+
+    const key = provider.trim().toLowerCase();
+    const first = spellings.get(key) ?? provider;
+    spellings.set(key, first);
+    if (first !== provider) {
+      errors.push({ field, message: `Provider name ${JSON.stringify(provider)} differs from ${JSON.stringify(first)} only in letter case or whitespace; use one exact spelling` });
+    }
+    for (const [j, service] of services.entries()) {
+      const serviceProblem = announcedNameProblem("Service", service);
+      if (serviceProblem) errors.push({ field: `providers[${i}].services[${j}]`, message: serviceProblem });
+    }
+  }
+  return errors;
 }
 
 /**
@@ -391,21 +416,11 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
     });
   }
 
+  errors.push(...announcedNameErrors(metadata.providers));
+
   // each provider
-  const providerSpellings = new Map<string, string>();
   for (let i = 0; i < metadata.providers.length; i++) {
     const p = metadata.providers[i]!;
-
-    // Provider names are matched in any letter case. Several upstreams may share one exact name.
-    const providerNameProblem = announcedNameProblem(p.provider);
-    if (providerNameProblem) {
-      errors.push({ field: `providers[${i}].provider`, message: `Provider name ${providerNameProblem}` });
-    }
-    const providerKey = p.provider.trim().toLowerCase();
-    if ((providerSpellings.get(providerKey) ?? p.provider) !== p.provider) {
-      errors.push({ field: `providers[${i}].provider`, message: "Provider name differs from another one only in letter case or whitespace" });
-    }
-    providerSpellings.set(providerKey, p.provider);
     const hasWildcardServices = p.services.length === 0;
 
     // services count
@@ -416,13 +431,9 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
       });
     }
 
-    // service names
+    // service name length
     for (let j = 0; j < p.services.length; j++) {
       const service = p.services[j]!;
-      const serviceNameProblem = announcedNameProblem(service);
-      if (serviceNameProblem) {
-        errors.push({ field: `providers[${i}].services[${j}]`, message: `Service name ${serviceNameProblem}` });
-      }
       if (service.length > MAX_SERVICE_NAME_LENGTH) {
         errors.push({
           field: `providers[${i}].services[${j}]`,
