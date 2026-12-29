@@ -90,7 +90,7 @@ import {
 import { parseResponseUsage, type TokenUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
-import { usageForBilling } from '@antseed/buyer-core';
+import { largestPromptForChecks, usageForBilling } from '@antseed/buyer-core';
 import { OUTPUT_IMAGE_TOKEN_EQUIVALENT } from '@antseed/protocol/signatures';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
@@ -2202,8 +2202,9 @@ export class SellerRequestHandler {
     }
 
     const inputTokens = this._estimatedPromptTokens(request);
+    const largestPrompt = pricing.contextTiers && largestPromptForChecks(request.body, inputTokens);
     return {
-      cost: computeMaxCostUsdc(inputTokens, maxOutputTokens, pricing),
+      cost: computeMaxCostUsdc(inputTokens, maxOutputTokens, pricing, largestPrompt),
       inputTokens,
       maxOutputTokens,
     };

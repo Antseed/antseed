@@ -137,6 +137,21 @@ describe('requestInputLimit', () => {
     expect(requestInputLimit(body).prompt).toBe(estimateRequestPromptTokens(body) * 2);
   });
 
+  // The estimate of a long prompt reads 8 samples of 8 KB.
+  it.each([
+    ['blanks where it is sampled, prose between', ' ', 'The seller checks every request before it goes to the nearest provider. ', 0.9],
+    ['prose where it is sampled, numbers between', 'The seller checks it. ', '481.5162,342.0042,815.1623,420.0815,162.3420,81.5162\n', 2.22],
+  ])('reads the whole of a long prompt: %s', (_name, sampled, between, most) => {
+    const text = [...between.repeat(1_150_000 / between.length)];
+    for (let i = 0; i < 8; i += 1) {
+      const start = Math.max(0, Math.floor(i * (text.length - 8_192) / 7) - 1_000);
+      text.splice(start, 10_000, ...sampled.repeat(10_000 / sampled.length + 1).slice(0, 10_000));
+    }
+    const body = chat(text.join(''));
+    expect(estimateRequestPromptTokens(body)).toBeLessThan(estimateTokensFromBytes(body) * 0.8);
+    expect(requestInputLimit(body).prompt).toBeGreaterThanOrEqual(estimateTokensFromBytes(body) * most);
+  });
+
   it('counts an image as the largest one an upstream reads, however it is sent, and never by its bytes', () => {
     const own = requestInputLimit(chat([{ type: 'image_url' }]));
     for (const url of [PNG, 'https://example.com/seed.png']) {

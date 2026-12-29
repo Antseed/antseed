@@ -165,14 +165,39 @@ export function estimateRequestPromptTokens(body: Uint8Array, parsed = parseJson
 }
 
 /**
- * What an upstream may count character by character, far above the estimate: unbroken runs such as
- * base64, digits, marks, and scripts other than Latin, Greek, Cyrillic, kana and Chinese.
+ * The characters of a text that aren't blank, and how many tokens those come to that an upstream may count
+ * one by one, far above the estimate (`dense`): digits, marks, unbroken runs such as base64, and scripts
+ * other than Latin, Greek, Cyrillic, kana and Chinese. Reads every byte once, a few milliseconds a megabyte,
+ * so it also sees what lies between the samples of an estimate.
  */
-const DENSE_TEXT = /[\w+/=-]{64}|[^\sA-Za-z\u00C0-\u04FF\u3040-\u30FF\u4E00-\u9FFF]/gu;
-function countDenseText(bytes: Uint8Array): number {
-  const text = decoder.decode(bytes);
-  return text.length - text.replace(DENSE_TEXT, '').length;
+function countText(bytes: Uint8Array): { visible: number; dense: number } {
+  let [visible, dense, run, denseInRun] = [0, 0, 0, 0];
+  for (let i = 0; i < bytes.length; i += 1) {
+    const byte = bytes[i]!;
+    // The later bytes of a character.
+    if (byte >= 0x80 && byte < 0xc0) continue;
+    const letter = (byte | 0x20) >= 0x61 && (byte | 0x20) <= 0x7a;
+    // Letters, digits and + / = - _
+    const inRun = letter || (byte >= 0x30 && byte <= 0x39) || byte === 0x2b || byte === 0x2f || byte === 0x3d || byte === 0x2d || byte === 0x5f;
+    if (!inRun) run = denseInRun = 0;
+    if (byte <= 0x20) continue;
+    visible += 1;
+    // By the first byte of the character: U+00C0 to U+04FF, kana, and U+4000 to U+9FFF.
+    const sparse = letter || (byte >= 0xc3 && byte <= 0xd3) || (byte === 0xe3 && bytes[i + 1]! >= 0x81 && bytes[i + 1]! <= 0x83) || (byte >= 0xe4 && byte <= 0xe9);
+    if (!sparse) dense += byte >= 0xf0 ? 2 : 1;
+    if (!inRun) continue;
+    run += 1;
+    if (!sparse) denseInRun += 1;
+    if (run === 64) {
+      dense += run - denseInRun;
+      run = denseInRun = 0;
+    }
+  }
+  return { visible, dense };
 }
+
+/** No text of a prompt comes to fewer tokens than this in the checks at context tiers, whatever its estimate: half its characters that aren't blank. */
+const promptFloor = (visible: number): number => Math.ceil(visible / 2);
 
 /** Tools the upstream runs itself, by their type in the Messages and Responses APIs. The client runs bash, text editor, computer and memory tools. */
 const UPSTREAM_TOOLS = /^(web_search|web_fetch|file_search|code_interpreter|code_execution|mcp)(_|$)/;
@@ -187,19 +212,33 @@ export interface RequestInputLimit {
   counted?: number;
 }
 
+/** `withoutImages`, or the body as sent when it is not a JSON object or nested too deeply to write again. */
+function textOf(body: Uint8Array, request: Record<string, unknown> | null): { body: Uint8Array; images: number } {
+  try {
+    if (request) return withoutImages(request, body);
+  } catch { /* by its bytes */ }
+  return { body, images: 0 };
+}
+
+/**
+ * How large a prompt of `estimate` tokens may come out, for a seller's check before it starts work at
+ * context tiers: with the margin of an estimate, and never below what its whole text says.
+ */
+export function largestPromptForChecks(body: Uint8Array, estimate: number): number {
+  return Math.max(estimate * PROMPT_ESTIMATE_TIER_MARGIN, promptFloor(countText(textOf(body, parseJsonObject(body)).body).visible));
+}
+
 /**
  * How much input an answer to this request can be billed for at a cache-write price or context tiers.
  * The buyer writes the request, so no figure in the answer changes it. An agent that serves a request
  * can't have such prices, so what the seller adds to it is a prompt of its own, not an agent's turns.
  */
 export function requestInputLimit(body: Uint8Array, request = parseJsonObject(body)): RequestInputLimit {
-  let sent = { body, images: 0 };
-  try {
-    if (request) sent = withoutImages(request, body);
-  } catch { /* by its bytes */ }
+  const sent = textOf(body, request);
   const estimate = estimateTokensFromBytesSampled(sent.body);
   const images = sent.images * MAX_IMAGE_TOKENS;
-  const prompt = Math.max(estimate * PROMPT_ESTIMATE_TIER_MARGIN, estimate + estimateTokensFromBytesSampled(sent.body, countDenseText)) + images;
+  const { visible, dense } = countText(sent.body);
+  const prompt = Math.max(estimate * PROMPT_ESTIMATE_TIER_MARGIN, estimate + dense, promptFloor(visible)) + images;
   const conversation = request?.conversation;
   const namesStoredInput = request !== null && (isFilled(request.previous_response_id)
     || isFilled(isRecord(conversation) ? conversation.id : conversation)

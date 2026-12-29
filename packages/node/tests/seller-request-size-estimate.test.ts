@@ -5,6 +5,7 @@ import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import { MessageType } from '../src/types/protocol.js';
+import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import { VerificationMux } from '../src/verification/index.js';
@@ -36,11 +37,11 @@ const withScreenshot = (part: Record<string, unknown>) => chat([{ type: 'text', 
 /** A text-only chat of the same size: its bytes are tokens upstream, so it must still count in full. */
 const LONG_TEXT = chat('seed '.repeat(400_000));
 
-function provider(): Provider {
+function provider(pricing: ServiceTokenPricing = PRICE): Provider {
   return {
     name: 'p',
     services: ['test-model'],
-    pricing: { defaults: PRICE },
+    pricing: { defaults: PRICE, services: { 'test-model': pricing } },
     maxConcurrency: 1,
     handleRequest: vi.fn(async (request: SerializedHttpRequest) => ({
       requestId: request.requestId,
@@ -80,10 +81,10 @@ function paymentManager(reserveMax: bigint) {
 }
 
 /** Serves one request and returns the status the buyer is answered. */
-async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint }) {
+async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint; pricing?: ServiceTokenPricing }) {
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
-    providers: [provider()],
+    providers: [provider(options.pricing)],
     sellerPaymentManager: paymentManager(options.reserveMax ?? 1_000_000_000n) as any,
     sessionTracker: null,
     channelsClient: {} as any,
@@ -92,7 +93,7 @@ async function serve(body: Uint8Array, options: { limiter?: SellerBuyerLimiter; 
     sellerBuyerLimiter: options.limiter ?? null,
     ...(options.reserveEstimateOverdraftUsdc !== undefined ? { reserveEstimateOverdraftUsdc: options.reserveEstimateOverdraftUsdc } : {}),
   });
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
+  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => options.pricing !== undefined) };
   const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
   await mux.handleFrame({
     type: MessageType.HttpRequest,
@@ -196,6 +197,16 @@ describe('seller pre-request size estimate', () => {
 
     it.each(IMAGE_SHAPED_TEXT)('refuses image-shaped text in %s the reserve cannot cover', async (_shape, body) => {
       expect(await serve(body, reserve)).toBe(402);
+    });
+
+    it('counts the whole of a long prompt at context tiers, also what lies between the samples of its estimate', async () => {
+      const pricing = { ...PRICE, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 10, outputUsdPerMillion: 10 }] };
+      const text = [...'seed '.repeat(230_000)];
+      for (let i = 0; i < 8; i += 1) text.fill(' ', Math.floor(i * (text.length - 8_192) / 7) - 1_000 * i, Math.floor(i * (text.length - 8_192) / 7) + 9_000);
+      // Half of its 860,000 characters that aren't blank come to $4.30 at the tier. An image is no text.
+      expect(await serve(chat(text.join('')), { ...reserve, reserveMax: 1_000_000n, pricing })).toBe(402);
+      expect(await serve(chat(text.join('')), { ...reserve, reserveMax: 5_000_000n, pricing })).toBe(200);
+      expect(await serve(withScreenshot(SCREENSHOT_PARTS[0]![1]), { ...reserve, pricing })).toBe(200);
     });
   });
 });
