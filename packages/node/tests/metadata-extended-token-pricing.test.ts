@@ -118,15 +118,15 @@ describe('metadata v22: cache-write prices and context tiers', () => {
     }
   });
 
-  const above10: Array<[string, ServiceTokenPricing]> = [
-    ['a tier', { ...FLAT, contextTiers: [{ aboveInputTokens: 32_000, inputUsdPerMillion: 10.1, outputUsdPerMillion: 2 }] }],
-    ['a cache-write price', { ...FLAT, cacheWriteUsdPerMillion: 10.1 }],
+  const tooDear: Array<[string, number, ServiceTokenPricing]> = [
+    ['a tier', 10, { ...FLAT, contextTiers: [{ aboveInputTokens: 32_000, inputUsdPerMillion: 10.1, outputUsdPerMillion: 2 }] }],
+    ['a cache-write price', 2, { ...FLAT, cacheWriteUsdPerMillion: 2.1 }],
   ];
-  it.each(above10)('neither announces %s above 10 times its base price nor reads one from a seller, not even at its base price', async (_name, dear) => {
+  it.each(tooDear)('neither announces %s above %i times its base price nor reads one from a seller, not even at its base price', async (_name, times, dear) => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const announced = (await announce(['flat', 'long'], { flat: FLAT, long: dear })).getMetadataForVersion(22);
     expect(announced?.providers[0]!.services ?? []).not.toContain('long');
-    expect(warn.mock.calls.join()).toContain('must be at most 10 times');
+    expect(warn.mock.calls.join()).toContain(`must be at most ${times} times`);
     warn.mockRestore();
 
     const found = async (long: ServiceTokenPricing) => {

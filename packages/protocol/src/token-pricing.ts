@@ -11,9 +11,9 @@ export const MAX_CONTEXT_PRICING_TIERS = 4;
 export const MAX_CONTEXT_TIER_THRESHOLD = 10_000_000;
 /** Largest cache-write or tier price, in USD per million tokens. */
 export const MAX_EXTENDED_USD_PER_MILLION = 1_000_000;
-/** A tier's input and output prices are at most this multiple of the service's own, a cache-write price of its level's input price. */
-export const MAX_EXTENDED_PRICE_MULTIPLE = 10;
-/** A buyer accepts a cache-write price up to this multiple of its input cap. */
+/** A tier's input and output prices are at most this multiple of the service's own. */
+export const MAX_CONTEXT_TIER_PRICE_MULTIPLE = 10;
+/** A cache-write price is at most this multiple of its level's input price, and a buyer accepts one up to this multiple of its input cap. */
 export const CACHE_WRITE_CAP_INPUT_MULTIPLE = 2;
 
 /** Whether a price needs a buyer that knows cache-write prices and context tiers. */
@@ -47,13 +47,13 @@ export function pricingLevels(pricing: ServiceTokenPricing): PricingLevel[] {
 export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path: string): string[] {
   if (!hasExtendedTokenPricing(pricing)) return [];
   const problems: string[] = [];
-  // `base` is the price at `baseField` that this one is a multiple of. A base of 0 allows only 0.
-  const checkPrice = (value: unknown, field: string, base?: unknown, baseField?: string): void => {
+  // At most `times` the price `base`, which is at `baseField`. A base of 0 allows only 0.
+  const checkPrice = (value: unknown, field: string, base?: unknown, baseField?: string, times = MAX_CONTEXT_TIER_PRICE_MULTIPLE): void => {
     if (typeof value !== 'number' || !(value >= 0 && value <= MAX_EXTENDED_USD_PER_MILLION)) {
       problems.push(`${path}.${field} must be a number from 0 to ${MAX_EXTENDED_USD_PER_MILLION}`);
     // As float32, like the prices a buyer reads, with a millionth more for the rounding of the two.
-    } else if (typeof base === 'number' && Math.fround(value) > Math.fround(base) * MAX_EXTENDED_PRICE_MULTIPLE * 1.000001) {
-      problems.push(`${path}.${field} (${value}) must be at most ${MAX_EXTENDED_PRICE_MULTIPLE} times ${path}.${baseField} (${base})`);
+    } else if (typeof base === 'number' && Math.fround(value) > Math.fround(base) * times * 1.000001) {
+      problems.push(`${path}.${field} (${value}) must be at most ${times} times ${path}.${baseField} (${base})`);
     }
   };
   // As float32, which is how prices are signed and billed: a price too small for it is free.
@@ -63,7 +63,7 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
   if (!isPaid(pricing)) {
     problems.push(`${path} has a cache-write price or context tiers on a free base price`);
   }
-  if (pricing.cacheWriteUsdPerMillion !== undefined) checkPrice(pricing.cacheWriteUsdPerMillion, 'cacheWriteUsdPerMillion', pricing.inputUsdPerMillion, 'inputUsdPerMillion');
+  if (pricing.cacheWriteUsdPerMillion !== undefined) checkPrice(pricing.cacheWriteUsdPerMillion, 'cacheWriteUsdPerMillion', pricing.inputUsdPerMillion, 'inputUsdPerMillion', CACHE_WRITE_CAP_INPUT_MULTIPLE);
   if (pricing.contextTiers === undefined) return problems;
   const tiers: unknown = pricing.contextTiers;
   if (!Array.isArray(tiers) || tiers.length < 1 || tiers.length > MAX_CONTEXT_PRICING_TIERS) {
@@ -88,7 +88,7 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
     checkPrice(tier.outputUsdPerMillion, `${field}.outputUsdPerMillion`, pricing.outputUsdPerMillion, 'outputUsdPerMillion');
     // The service is paid, and a level without either price would look free wherever a request's own prices are read.
     if (!isPaid(tier)) problems.push(`${path}.${field} must have an input or output price above 0`);
-    if (tier.cacheWriteUsdPerMillion !== undefined) checkPrice(tier.cacheWriteUsdPerMillion, `${field}.cacheWriteUsdPerMillion`, tier.inputUsdPerMillion, `${field}.inputUsdPerMillion`);
+    if (tier.cacheWriteUsdPerMillion !== undefined) checkPrice(tier.cacheWriteUsdPerMillion, `${field}.cacheWriteUsdPerMillion`, tier.inputUsdPerMillion, `${field}.inputUsdPerMillion`, CACHE_WRITE_CAP_INPUT_MULTIPLE);
     if (tier.cachedInputUsdPerMillion !== undefined) {
       checkPrice(tier.cachedInputUsdPerMillion, `${field}.cachedInputUsdPerMillion`);
       if (typeof tier.cachedInputUsdPerMillion === 'number' && typeof tier.inputUsdPerMillion === 'number' && tier.cachedInputUsdPerMillion > tier.inputUsdPerMillion) {

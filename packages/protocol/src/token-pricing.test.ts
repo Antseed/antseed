@@ -22,24 +22,27 @@ describe('extendedTokenPricingProblems', () => {
     expect(extendedTokenPricingProblems({ ...BASE, cacheWriteUsdPerMillion: 3.75, contextTiers: [TIER] }, 'p')).toEqual([]);
   });
 
-  // [the price, its field, the price it is held to, that one's field]
+  // [the price, its field, the price it is held to, that one's field, how many times it]
   const above = [
-    ['a tier input price', { ...BASE, contextTiers: [{ ...TIER, inputUsdPerMillion: 30.1 }] }, 'contextTiers[0].inputUsdPerMillion', 30.1, 'inputUsdPerMillion', 3],
-    ['a tier output price', { ...BASE, contextTiers: [TIER, { ...TIER, aboveInputTokens: 300_000, outputUsdPerMillion: 151 }] }, 'contextTiers[1].outputUsdPerMillion', 151, 'outputUsdPerMillion', 15],
-    ['a cache-write price', { ...BASE, cacheWriteUsdPerMillion: 30.1 }, 'cacheWriteUsdPerMillion', 30.1, 'inputUsdPerMillion', 3],
-    ["a tier's cache-write price", { ...BASE, contextTiers: [{ ...TIER, cacheWriteUsdPerMillion: 60.1 }] }, 'contextTiers[0].cacheWriteUsdPerMillion', 60.1, 'contextTiers[0].inputUsdPerMillion', 6],
-    ['a tier input price over free input', { inputUsdPerMillion: 0, outputUsdPerMillion: 15, contextTiers: [TIER] }, 'contextTiers[0].inputUsdPerMillion', 6, 'inputUsdPerMillion', 0],
-    ['a tier output price over free output', { inputUsdPerMillion: 3, outputUsdPerMillion: 0, contextTiers: [TIER] }, 'contextTiers[0].outputUsdPerMillion', 22.5, 'outputUsdPerMillion', 0],
-    ['a cache-write price over free input', { inputUsdPerMillion: 0, outputUsdPerMillion: 15, cacheWriteUsdPerMillion: 1 }, 'cacheWriteUsdPerMillion', 1, 'inputUsdPerMillion', 0],
+    ['a tier input price', { ...BASE, contextTiers: [{ ...TIER, inputUsdPerMillion: 30.1 }] }, 'contextTiers[0].inputUsdPerMillion', 30.1, 'inputUsdPerMillion', 3, 10],
+    ['a tier output price', { ...BASE, contextTiers: [TIER, { ...TIER, aboveInputTokens: 300_000, outputUsdPerMillion: 151 }] }, 'contextTiers[1].outputUsdPerMillion', 151, 'outputUsdPerMillion', 15, 10],
+    ['a cache-write price', { ...BASE, cacheWriteUsdPerMillion: 6.1 }, 'cacheWriteUsdPerMillion', 6.1, 'inputUsdPerMillion', 3, 2],
+    ["a tier's cache-write price", { ...BASE, contextTiers: [{ ...TIER, cacheWriteUsdPerMillion: 12.1 }] }, 'contextTiers[0].cacheWriteUsdPerMillion', 12.1, 'contextTiers[0].inputUsdPerMillion', 6, 2],
+    ['a tier input price over free input', { inputUsdPerMillion: 0, outputUsdPerMillion: 15, contextTiers: [TIER] }, 'contextTiers[0].inputUsdPerMillion', 6, 'inputUsdPerMillion', 0, 10],
+    ['a tier output price over free output', { inputUsdPerMillion: 3, outputUsdPerMillion: 0, contextTiers: [TIER] }, 'contextTiers[0].outputUsdPerMillion', 22.5, 'outputUsdPerMillion', 0, 10],
+    ['a cache-write price over free input', { inputUsdPerMillion: 0, outputUsdPerMillion: 15, cacheWriteUsdPerMillion: 1 }, 'cacheWriteUsdPerMillion', 1, 'inputUsdPerMillion', 0, 2],
   ] as const;
-  it.each(above)('refuses %s above 10 times the price it is held to, and names both', (_name, pricing, field, price, heldTo, base) => {
-    expect(extendedTokenPricingProblems(pricing as ServiceTokenPricing, 'p')).toEqual([`p.${field} (${price}) must be at most 10 times p.${heldTo} (${base})`]);
+  it.each(above)('refuses %s too many times the price it is held to, and names both', (_name, pricing, field, price, heldTo, base, times) => {
+    expect(extendedTokenPricingProblems(pricing as ServiceTokenPricing, 'p')).toEqual([`p.${field} (${price}) must be at most ${times} times p.${heldTo} (${base})`]);
   });
 
-  it('accepts exactly 10 times, whatever float32 makes of the two prices, and a side that is free at every level', () => {
+  it('accepts a tier of exactly 10 times and cache writes of exactly 2 times, whatever float32 makes of the two prices, and a side that is free at every level', () => {
     for (let cents = 1; cents <= 2_000; cents += 1) {
       const [base, most] = [cents / 100, cents / 10];
-      const pricing = { inputUsdPerMillion: base, outputUsdPerMillion: base, cacheWriteUsdPerMillion: most, contextTiers: [{ aboveInputTokens: 1, inputUsdPerMillion: most, outputUsdPerMillion: most }] };
+      const pricing = {
+        inputUsdPerMillion: base, outputUsdPerMillion: base, cacheWriteUsdPerMillion: cents / 50,
+        contextTiers: [{ aboveInputTokens: 1, inputUsdPerMillion: most, outputUsdPerMillion: most, cacheWriteUsdPerMillion: cents / 5 }],
+      };
       expect(extendedTokenPricingProblems(pricing, 'p')).toEqual([]);
       // As a buyer reads it from the signed document.
       const read = JSON.parse(JSON.stringify(pricing), (_key, value: unknown) => (typeof value === 'number' ? Math.fround(value) : value)) as ServiceTokenPricing;
