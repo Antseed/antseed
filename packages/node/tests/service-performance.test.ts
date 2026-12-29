@@ -114,6 +114,11 @@ describe('StreamOutcome', () => {
       // Named only by its event line: the data carries no type.
       'event: response.failed\ndata: {"response":{"status":"failed"}}\n\n',
       'event: error\ndata: socket hang up\n\n',
+      'data: {"error":"upstream overloaded"}\n\n',
+      'data: {"error":null}\n\n',
+      'data: {"error":{}}\n\n',
+      'data: {"error":[]}\n\n',
+      'data: {"error":""}\n\n',
     ]) {
       const outcome = new StreamOutcome();
       outcome.observe(sse('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'), 1);
@@ -122,6 +127,8 @@ describe('StreamOutcome', () => {
     }
     const fine = new StreamOutcome();
     fine.observe(sse('data: {"choices":[{"delta":{"content":"the word \\"error\\": is fine here"}}]}\n\n'), 1);
+    fine.observe(sse('data: {"choices":[{"delta":{"content":"a"}}],"error":null}\n\ndata: {"choices":[{"delta":{"content":"b"}}],"error":""}\n\n'), 2);
+    fine.observe(sse('data: {"type":"response.completed","response":{"status":"completed","error":null}}\n\n'), 3);
     expect(fine.failed).toBe(false);
   });
 

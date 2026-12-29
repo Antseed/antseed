@@ -56,6 +56,23 @@ describe('estimatePromptTokensForChecks', () => {
   });
 });
 
+describe('usageForBilling of a stream with no usage figure that carries an error', () => {
+  // The buyer and the seller may run different releases: a changed reading here is a charge they disagree on.
+  it.each([
+    [{ message: 'boom' }, false],
+    [{}, false],
+    [null, true],
+    [[], true],
+    ['', true],
+    ['boom', true],
+  ])('reads an error of %j as every release does (estimated: %s)', (error, estimated) => {
+    const body = encoder.encode(`data: {"choices":[{"delta":{"content":"The sky is blue."}}]}\n\ndata: ${JSON.stringify({ error })}\n\ndata: [DONE]\n\n`);
+    const billed = usageForBilling(encoder.encode('{"model":"m","messages":[]}'), { statusCode: 200, body });
+    expect(billed.estimated).toBe(estimated);
+    expect(billed.usage.outputTokens > 0).toBe(estimated);
+  });
+});
+
 describe('usageForBilling of an answer with no usage figure and encrypted reasoning', () => {
   /** A made-up encrypted reasoning item: base64-like text the model never wrote as such. */
   const sealed = (() => {

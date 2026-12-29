@@ -62,7 +62,14 @@ describe('WorkerStreamEndHold', () => {
     const stringError = 'data: {"error":"rate limited"}\n\n';
     expect(hold([delta, stringError])).toEqual({ passed: delta, held: stringError });
 
+    for (const error of [null, {}, [], '']) {
+      const emptyError = `data: ${JSON.stringify({ error })}\n\n`;
+      expect(hold([delta, emptyError])).toEqual({ passed: delta, held: emptyError });
+    }
+
     const nonTerminalDeltas = [
+      'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}],"error":null}\n\n',
+      'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}],"error":""}\n\n',
       'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":null}}\n\n',
       'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":""}}\n\n',
     ];

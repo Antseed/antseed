@@ -141,10 +141,23 @@ export function isStreamErrorType(type: unknown): boolean {
   return type === 'error' || type === 'response.failed';
 }
 
-/** Whether a parsed stream event reports a failure: an error event in the OpenAI chat, OpenAI Responses or Anthropic Messages stream. */
+/**
+ * Whether a parsed stream event reports a failure: an error event in the OpenAI chat, OpenAI Responses or
+ * Anthropic Messages stream, or one whose own `error` field does (`hasErrorField`).
+ */
 export function isStreamError(event: Record<string, unknown>): boolean {
-  const error = event.error;
-  return isStreamErrorType(event.type) || (Boolean(error) && typeof error === 'object' && !Array.isArray(error));
+  return isStreamErrorType(event.type) || hasErrorField(event);
+}
+
+/**
+ * Whether an event's top-level `error` reports a failure. Any object, list or text does, also an empty `{}` or
+ * `[]`. `null` and `""` are how a normal event says it has none, so they do only when the event has nothing else.
+ * An `error` further in (`response.error`) is never read.
+ */
+function hasErrorField(event: Record<string, unknown>): boolean {
+  const { error } = event;
+  if (error !== null && error !== '') return Boolean(error);
+  return Object.values(event).every((value) => value === null || value === '');
 }
 
 /**
@@ -954,13 +967,13 @@ export function extractErrorMessage(parsed: Record<string, unknown>): string {
 
 /**
  * Whether an SSE event reports a failure, in any of the standards: an `event: error` frame (a seller's
- * relay sends plain text, a vendor JSON), an event of type `error`, or a chunk with an `error` field.
+ * relay sends plain text, a vendor JSON), an event of type `error`, or a chunk whose `error` field says so.
  */
 export function isSseFailure(event: ParsedSseEvent, parsed: unknown): boolean {
   if (event.event === 'error') return true;
-  if (!parsed || typeof parsed !== 'object') return false;
-  const { type, error } = parsed as Record<string, unknown>;
-  return type === 'error' || Boolean(error);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  const data = parsed as Record<string, unknown>;
+  return data.type === 'error' || hasErrorField(data);
 }
 
 export function makeStreamingStartResponse(response: SerializedHttpResponse): SerializedHttpResponse {

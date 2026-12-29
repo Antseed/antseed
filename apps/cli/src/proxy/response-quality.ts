@@ -353,9 +353,9 @@ export type StreamAnswerState = 'answered' | 'empty' | 'no_events' | 'unfinished
  * - `finished`: its protocol's last frame came (`[DONE]`, `message_stop`, `response.completed` or
  *   `response.incomplete`), and no more of the answer after it.
  * - `stopped`: every part of the answer has its stop reason, but the last frame is missing.
- * - `failed`: it carried an error in a complete event, so the client was told.
+ * - `failed`: it carried an error in a complete event that says something, so the client was told.
  * - `cut_off`: none of these, or some of the answer came in an event clients cannot read. An error in an event with no blank line after it, or on one of several
- *   lines of an event, counts here: clients drop such an event or cannot parse it.
+ *   lines of an event, or with nothing in it (`{"error":null}`), counts here: clients drop it or cannot read it.
  * - `unknown`: nothing this can judge: no SSE, another format, or parts too large or too many to read.
  */
 export type StreamEnding = 'finished' | 'stopped' | 'failed' | 'cut_off' | 'unknown'
@@ -374,9 +374,9 @@ export interface SseStreamSummary {
   /**
    * The stream reported a failure partway through: an `event: error` frame
    * (what a seller sends when its provider throws after the stream started),
-   * an Anthropic or Responses error event, or a chunk carrying an `error`
-   * object. Such a stream ends normally on the wire, but it is not a
-   * completed answer.
+   * an Anthropic or Responses error event, or a chunk whose `error` field
+   * reports one (`isStreamError`). Such a stream ends normally on the wire,
+   * but it is not a completed answer.
    */
   readonly hasError: boolean
   /** What a client got from it (`StreamAnswerState`). For answer attribution; only `unfinished`, read on the seller's own stream, also counts against the seller. */
@@ -506,7 +506,7 @@ export class SseStreamTracker {
   /** `LineReading.open` of the last event read by its lines. */
   private linesOpen = false
   private hasError = false
-  /** The error came in a complete event that clients can read. */
+  /** The error came in a complete event that clients can read as one. */
   private errorDelivered = false
   private finishReason: FinishReason | null = null
   private sawResponsesToolCall = false
@@ -762,7 +762,7 @@ export class SseStreamTracker {
     if (pending?.kind === 'json') {
       if (isStreamError(pending.event)) {
         this.hasError = true
-        if (closed) this.errorDelivered = true
+        if (closed && tellsError(pending.event)) this.errorDelivered = true
       }
       if (closed) {
         this.feedEvent(pending.event, name)
@@ -943,6 +943,12 @@ export class SseStreamTracker {
     this.unread = true
     this.noteAnswer()
   }
+}
+
+/** Whether clients take an error event for one: an `error` with nothing in it is no error to many of them. */
+function tellsError(event: Json): boolean {
+  const error = event['error']
+  return isStreamErrorType(event['type']) || (error !== null && typeof error === 'object' ? Object.keys(error).length > 0 : Boolean(error))
 }
 
 /** One parsed event with its type: its own, or the one its `event:` line gives it (`typeFromEventName`). */

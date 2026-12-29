@@ -276,6 +276,10 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     EXPECT_FAILED[to](translate(from, to, [frames.join('')]), 'upstream failed');
   });
 
+  it.each([null, {}, [], ''])('reports an error of %j, also when the stream says it finished after it', (error) => {
+    EXPECT_FAILED[to](translate(from, to, [...source.text, frame({ error }), ...source.finish]), 'Upstream error');
+  });
+
   it('reads a stream whose reads split frames and characters', () => {
     const text = 'Réponse — 答え 🙂';
     const answer = source.text.map((frame) => frame.replace('The answer is', text));

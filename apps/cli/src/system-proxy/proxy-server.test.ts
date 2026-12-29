@@ -1440,6 +1440,18 @@ test('ConversationSseAdapter: emits error event and suppresses finished_successf
   assert.match(emptyOut, /"error":"Buyer proxy returned an error\."/)
   assert.equal(emptyOut.includes('"status":"finished_successfully"'), false, emptyOut)
 
+  for (const error of ['null', '{}', '[]', '""']) {
+    const text = new ConversationSseAdapter(ctx)
+      .feed(Buffer.from(`${deltaChunk}data: {"error":${error}}\n\ndata: [DONE]\n\n`), true).join('')
+    assert.match(text, /"error":"Buyer proxy returned an error\."/, error)
+    assert.equal(text.includes('"status":"finished_successfully"'), false, text)
+  }
+  for (const error of ['null', '""']) {
+    const text = new ConversationSseAdapter(ctx)
+      .feed(Buffer.from(`data: {"error":${error},"choices":[{"delta":{"content":"whole"},"finish_reason":"stop"}]}\n\n`), true).join('')
+    assert.match(text, /"status":"finished_successfully"/, `an error of ${error} beside the answer is none`)
+  }
+
   const eventErrorAdapter = new ConversationSseAdapter(ctx)
   const eventErrorOut = [
     ...eventErrorAdapter.feed(Buffer.from('event: error\ndata: Upstream stream failed\n\n'), false),

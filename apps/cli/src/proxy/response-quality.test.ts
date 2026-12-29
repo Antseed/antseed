@@ -82,6 +82,9 @@ test('a stream that reports an error partway through is detected', () => {
   assert.equal(hasStreamError(SSE_TYPE, sse({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }, '[DONE]')), false)
   assert.equal(hasStreamError(SSE_TYPE, sse({ choices: [{ delta: { content: 'ok' } }], error: null })), false)
   assert.equal(hasStreamError(JSON_TYPE, json({ error: { message: 'not a stream' } })), false)
+  for (const error of [null, {}, [], '', 'boom']) assert.equal(hasStreamError(SSE_TYPE, sse({ choices: [{ delta: { content: 'a' } }] }, { error }, '[DONE]')), true, JSON.stringify(error))
+  assert.equal(hasStreamError(SSE_TYPE, sse({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }], error: '' }, '[DONE]')), false)
+  assert.equal(hasStreamError(SSE_TYPE, sse({ type: 'response.completed', response: { status: 'completed', error: null } })), false)
 })
 
 test('an error at the end of a stream larger than 4 MiB is still detected', () => {
@@ -664,6 +667,13 @@ test('how a stream ended for its client', () => {
     ['an error event', half + 'event: error\ndata: upstream failed\n\n', 'failed'],
     ['an error after the finish reason', half + stop + error, 'failed'],
     ['an error after [DONE]', half + stop + done + error, 'failed'],
+    ['an error that is text', half + 'data: {"error":"boom"}\n\n' + stop + done, 'failed'],
+    ...['null', '{}', '[]', '""'].map((empty): [string, string, string] => [`an error of ${empty}`, half + `data: {"error":${empty}}\n\n` + stop + done, 'cut_off']),
+    ['an error of null, then one that says something', half + 'data: {"error":null}\n\n' + error, 'failed'],
+    ['an error event with an empty error', half + 'event: error\ndata: {"type":"error","error":{}}\n\n', 'failed'],
+    ['chat, whole with an error of null in every chunk', (half + stop).replaceAll('{"choices"', '{"error":null,"choices"') + done, 'finished'],
+    ['chat, whole with an error of "" in every chunk', (half + stop).replaceAll('{"choices"', '{"error":"","choices"') + done, 'finished'],
+    ['Responses, whole with an error of null in its response', responses + completed.replace('"status"', '"error":null,"status"'), 'finished'],
     ['an error event with no blank line after it', half + 'event: error\ndata: upstream failed', 'cut_off'],
     ['an error event with no data', half + 'event: error\n\n', 'cut_off'],
     ['an error event cut in its data', half + 'event: error\ndata: {"type":"err', 'cut_off'],

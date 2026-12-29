@@ -11196,6 +11196,40 @@ test('a translated stream whose end came before the last of its text is never a 
   }
 })
 
+test('a native stream or a translated stream with an empty error in it is never a whole one', async (t) => {
+  const sellers = {
+    'openai-chat-completions': { path: '/v1/chat/completions', half: CHAT_HALF, stop: CHAT_STOP + DONE },
+    'anthropic-messages': { path: '/v1/messages', half: MESSAGES_HALF, stop: messagesStop('end_turn') + namedEvent('message_stop') },
+    'openai-responses': { path: '/v1/responses', half: RESPONSES_HALF, stop: namedEvent('response.completed', { response: { id: 'r1', status: 'completed', error: null, output: [] } }) },
+  } as const
+  const protocols = Object.keys(sellers) as Array<keyof typeof sellers>
+  for (const seller of protocols) {
+    const { half, stop } = sellers[seller]
+    for (const client of protocols) {
+      const { path } = sellers[client]
+      for (const error of ['null', '{}', '[]', '""']) {
+        await t.test(`${seller} to ${client}, ${error}`, async () => {
+          const run = await streamOverHttp({ seller, path, frames: `${half}data: {"error":${error}}\n\n${stop}` })
+          // Clients read an empty error as none, so only a broken connection tells one that gets the seller's own bytes.
+          assert.equal(run.ended, seller === client ? 'broken off' : 'told')
+          assert.equal(run.telemetry, 'failed')
+          assert.equal(run.failureReason, 'seller_dropped_mid_answer')
+          assert.ok(!run.routerResults.includes(true), 'no success for the seller')
+          assert.equal(run.clientLeft, false)
+        })
+      }
+      await t.test(`${seller} to ${client}, whole with an empty error field on each event`, async () => {
+        for (const error of ['null', '""']) {
+          const run = await streamOverHttp({ seller, path, frames: (half + stop).replaceAll('data: {', `data: {"error":${error},`) })
+          assert.equal(run.ended, 'whole', error)
+          assert.equal(run.telemetry, 'success', error)
+          assert.ok(!run.routerResults.includes(false), 'no failure for the seller')
+        }
+      })
+    }
+  }
+})
+
 test('a broken stream that cannot be flushed is destroyed at once', async (t) => {
   const timeouts = t.mock.method(globalThis, 'setTimeout')
   let flushes = 0

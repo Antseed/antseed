@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createStreamingAdapter, isStreamError, isStreamErrorType, SseLineScanner } from '../src/index.js';
+import { isSseFailure } from '../src/utils.js';
 
 describe('stream errors', () => {
   it('names an Anthropic error event and a failed OpenAI Responses event', () => {
@@ -9,14 +10,39 @@ describe('stream errors', () => {
     expect(isStreamErrorType(undefined)).toBe(false);
   });
 
-  it('reads an error event in every protocol, and an error object on any event', () => {
+  it('reads an error event in every protocol, and an error on any event', () => {
     expect(isStreamError({ type: 'error', error: { type: 'overloaded_error' } })).toBe(true);
     expect(isStreamError({ type: 'response.failed', response: { status: 'failed' } })).toBe(true);
     expect(isStreamError({ error: { message: 'boom' } })).toBe(true);
     expect(isStreamError({ choices: [{ delta: { content: 'ok' } }], error: null })).toBe(false);
-    expect(isStreamError({ error: 'a string is no error object' })).toBe(false);
-    expect(isStreamError({ error: [] })).toBe(false);
+    expect(isStreamError({ error: 'model crashed' })).toBe(true);
     expect(isStreamError({ type: 'response.completed' })).toBe(false);
+  });
+
+  const chunk = { id: 'c1', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: null }] };
+  it.each([
+    // Its only field, with nothing in it: there is nothing else the event can be.
+    [{ error: null }, true],
+    [{ error: '' }, true],
+    [{ error: {} }, true],
+    [{ error: [] }, true],
+    [{ error: null, message: '', code: null }, true],
+    // Beside a normal event's own fields, `null` and `""` say that there is no error.
+    [{ ...chunk, error: null }, false],
+    [{ ...chunk, error: '' }, false],
+    [{ type: 'ping', error: null }, false],
+    [{ ...chunk, error: {} }, true],
+    [{ ...chunk, error: [] }, true],
+    [{ ...chunk, error: ['boom'] }, true],
+    [{ ...chunk, error: 'boom' }, true],
+    [{ error: false }, false],
+    [{}, false],
+    // A Responses answer that went well has an `error` of `null` in its `response`.
+    [{ type: 'response.completed', response: { status: 'completed', error: null } }, false],
+    [{ response: { status: 'completed', error: null } }, false],
+  ])('reads %j as an error: %s, with either reader', (event, failed) => {
+    expect(isStreamError(event)).toBe(failed);
+    expect(isSseFailure({ event: null, data: JSON.stringify(event) }, event)).toBe(failed);
   });
 });
 

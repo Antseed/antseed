@@ -3,7 +3,7 @@ import * as https from 'node:https'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 import { randomUUID } from 'node:crypto'
-import { parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
+import { isStreamError, parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
 import { SYSTEM_PROXY_SOURCE_HEADER, SYSTEM_ROUTED_MODEL_HEADER } from '../proxy/request-utils.js'
 import type { CertCache } from './cert-cache.js'
 import type {
@@ -1165,25 +1165,13 @@ function parseJsonObject(value: string | Buffer): Record<string, unknown> | null
 }
 
 function extractChatErrorMessage(parsed: Record<string, unknown>): string | null {
+  if (!isStreamError(parsed)) return null
   const error = parsed['error']
-  if (error !== undefined && error !== null && error !== false) {
-    if (typeof error === 'string') {
-      const message = error.trim()
-      return message.length > 0 ? message : 'Buyer proxy returned an error.'
-    }
-    if (typeof error === 'object' && !Array.isArray(error)) {
-      const raw = (error as Record<string, unknown>)['message']
-      const message = typeof raw === 'string' ? raw.trim() : ''
-      return message.length > 0 ? message : 'Buyer proxy returned an error.'
-    }
-    return 'Buyer proxy returned an error.'
-  }
-  if (parsed['type'] === 'error') {
-    const raw = parsed['message']
-    const message = typeof raw === 'string' ? raw.trim() : ''
-    return message.length > 0 ? message : 'Buyer proxy returned an error.'
-  }
-  return null
+  const raw = typeof error === 'string' && error.length > 0
+    ? error
+    : (error && typeof error === 'object' ? (error as Record<string, unknown>)['message'] : parsed['message'])
+  const message = typeof raw === 'string' ? raw.trim() : ''
+  return message.length > 0 ? message : 'Buyer proxy returned an error.'
 }
 
 function extractChatTextDelta(parsed: Record<string, unknown>): string {

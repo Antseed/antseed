@@ -722,6 +722,8 @@ test('a client that left takes up a finished stream again, and gets a new one wh
     { label: 'native, whole', rest: whole, kept: true },
     { label: 'native, half', rest: half },
     { label: 'native, an error event', rest: half + error },
+    ...['null', '{}', '[]', '""'].flatMap((empty) => ['/v1/chat/completions', '/v1/messages'].map((path) => (
+      { label: `an error of ${empty} before the end, ${path}`, path, rest: whole.replace(half, `${half}data: {"error":${empty}}\n\n`) }))),
     { label: 'native, connection lost', rest: half, throws: lost },
     { label: 'native, a worker stream the buyer rejected', rest: half + error, throws: () => peerFault('failed verification', 'peer-protocol-violation') },
     { label: 'native, a first event with no blank line after it', first: ': keepalive\n\n', rest: half.trimEnd() },
