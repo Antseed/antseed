@@ -4,6 +4,7 @@
 // gets two buttons.
 
 import type { ToolApprovalDecision, ToolApprovalRequest } from '../chat/permissions.js';
+import { effectiveToolApprovalDecision } from '../chat/tool-policy.js';
 import type { TgReplyMarkup } from './bot-api.js';
 
 type ToolApprovalButton = 'a1' | 'ap' | 'd';
@@ -49,10 +50,7 @@ export function parseToolApprovalCallback(
   const decision = BUTTON_DECISIONS.get(match?.[1] ?? '');
   const approvalId = match?.[2];
   if (!decision || !approvalId) return null;
-  return {
-    approvalId,
-    decision: decision === 'always_allow' && !canAlwaysAllow(approvalId) ? 'allow_once' : decision,
-  };
+  return { approvalId, decision: effectiveToolApprovalDecision(decision, canAlwaysAllow(approvalId)) };
 }
 
 const DECISION_LABELS: Record<ToolApprovalDecision, string> = {

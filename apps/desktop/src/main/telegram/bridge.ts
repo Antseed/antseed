@@ -168,8 +168,8 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
   /** Disabled for the session after the first hard sendMessageDraft failure. */
   let draftsSupported = true;
   const pendingApprovals = new Map<string, PendingApproval>();
-  // Whether each open approval can be always-allowed, by approval id.
-  const approvalCanAlwaysAllow = new Map<string, boolean>();
+  // The open approvals that can be always-allowed, by approval id.
+  const saveableApprovals = new Set<string>();
   /** Conversations this bridge created — used to claim bus events. */
   const bridgeConversationIds = new Set<string>();
   /** Snapshot behind the /model keyboard; gen invalidates stale keyboards. */
@@ -305,19 +305,19 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
     const text = `⚙️ The agent wants to run a tool:\n\n${detail}`;
     // Saved before the send settles, so a press that beats it still knows
     // whether this approval can be always-allowed.
-    approvalCanAlwaysAllow.set(payload.id, payload.canAlwaysAllow);
+    if (payload.canAlwaysAllow) saveableApprovals.add(payload.id);
     void sendToOwner(text, toolApprovalKeyboard(payload)).then((sent) => {
       if (sent) {
         pendingApprovals.set(payload.id, { chatId, messageId: sent.message_id, title: payload.title });
       } else {
-        approvalCanAlwaysAllow.delete(payload.id);
+        saveableApprovals.delete(payload.id);
       }
     });
   };
 
   const handleToolApprovalCleared = (payload: { id?: unknown }): void => {
     const id = typeof payload?.id === 'string' ? payload.id : '';
-    approvalCanAlwaysAllow.delete(id);
+    saveableApprovals.delete(id);
     const pending = pendingApprovals.get(id);
     if (!pending) return;
     pendingApprovals.delete(id);
@@ -610,7 +610,7 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
       await handleModelPick(query, Number(modelMatch[1]), Number(modelMatch[2]));
       return;
     }
-    const press = parseToolApprovalCallback(query.data, (id) => approvalCanAlwaysAllow.get(id) === true);
+    const press = parseToolApprovalCallback(query.data, (id) => saveableApprovals.has(id));
     if (!press) {
       await client.answerCallbackQuery(query.id).catch(() => {});
       return;
@@ -618,7 +618,7 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
     const { approvalId, decision } = press;
     const pending = pendingApprovals.get(approvalId);
     pendingApprovals.delete(approvalId);
-    approvalCanAlwaysAllow.delete(approvalId);
+    saveableApprovals.delete(approvalId);
     const resolved = engine.resolveToolApproval(approvalId, decision);
     await client.answerCallbackQuery(
       query.id,
@@ -795,7 +795,7 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
       client = null;
       lastError = null;
       pendingApprovals.clear();
-      approvalCanAlwaysAllow.clear();
+      saveableApprovals.clear();
       bridgeConversationIds.clear();
       await clearTelegramSettings();
       if (username) log(`Disconnected bot @${username}.`);

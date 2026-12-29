@@ -53,6 +53,7 @@ import {
 import {
   effectivePermissionMode,
   describeToolApproval,
+  effectiveToolApprovalDecision,
   isToolCallPreapproved,
   requiresToolApproval,
 } from './tool-policy.js';
@@ -367,7 +368,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           return undefined;
         }
 
-        const decision = await requestToolApproval({
+        const decision = effectiveToolApprovalDecision(await requestToolApproval({
           id: randomUUID(),
           conversationId,
           toolCallId: event.toolCallId,
@@ -377,11 +378,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           modelId: serviceId,
           modelName: modelLabel,
           ...description,
-        });
+        }), description.canAlwaysAllow);
 
         if (decision === 'always_allow') {
-          // A class that always asks is allowed this once and never saved.
-          if (!description.canAlwaysAllow) return undefined;
           try {
             await allowToolForModel(permissionModel, description.permissionKey);
           } catch (error) {
