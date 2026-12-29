@@ -357,14 +357,14 @@ describe('seller health', () => {
     const book = new SellerHealthBook();
     const a = seller('a', 0, 0);
     // A's streams start after 1 s, at 50 tokens a second. Its answers without a stream are 1,000 tokens in 40 s:
-    // 20 s of generation, so 20 s count as their start, and the shared first-token time climbs to 16.8 s.
+    // 20 s of generation, so 20 s count as their start, and the shared first-token time climbs to 17.1 s.
     for (let i = 0; i < 2; i += 1) streamedAt(book, a, 50, 1_000);
-    unstreamed(book, a, 1_000, 40_000, 5);
+    unstreamed(book, a, 1_000, 40_000, 10);
     const stats = book.stats(a.peerId, a.serviceId, NOW)!;
-    expect(stats.firstTokenMs!).toBeCloseTo(16_807, 0);
+    expect(stats.firstTokenMs!).toBeCloseTo(17_102, 0);
     // A stream of A's that has not started after the 30 s minimum is late: its streams still start after 1 s.
     expect(adaptiveFirstTokenTimeoutMs(stats, 400, true)).toBe(30_000);
-    // An answer without a stream is timed on all of it: 4 x (16.8 s + 8 s for 400 tokens).
+    // An answer without a stream is timed on all of it: 4 x (17.1 s + 8 s for 400 tokens).
     expect(adaptiveFirstTokenTimeoutMs(stats, 400, false)).toBe(Math.round(4 * (stats.firstTokenMs! + 8_000)));
   });
 
@@ -397,14 +397,14 @@ describe('seller health', () => {
   it('network start-time fallback follows the request mode so unmeasured sellers do not jump ahead on buffered requests', () => {
     const book = new SellerHealthBook();
     const known = seller('a', 0, 0), unknown = seller('b', 0, 0);
-    // Known seller streams at 50 tok/s after 0.5 s, then answers five slow-start buffered replies (1,000 tokens in 40 s).
+    // Known seller streams at 50 tok/s after 0.5 s, then answers ten slow-start buffered replies (1,000 tokens in 40 s).
     streamedAt(book, known, 50, 500);
-    unstreamed(book, known, 1_000, 40_000, 5);
+    unstreamed(book, known, 1_000, 40_000, 10);
     const knownStats = book.stats(known.peerId, known.serviceId, NOW)!;
     expect(knownStats.firstTokenMs!).toBeGreaterThan(15_000);
     expect(knownStats.streamFirstTokenMs).toBeCloseTo(500);
 
-    // Buffered request: unmeasured seller inherits the blended start median (~16.7 s), not 0.5 s, so known stays first.
+    // Buffered request: unmeasured seller inherits the blended start median (~15.7 s), not 0.5 s, so known stays first.
     const buffered = for500Tokens(book, [unknown, known], { spreadTolerance: 0 }, false);
     expect(buffered.seconds(unknown)).toBeCloseTo(knownStats.firstTokenMs! / 1000 + 500 / 50);
     expect(buffered.order).toEqual(['a', 'b']);
@@ -658,5 +658,127 @@ describe('seller health', () => {
     expect(result.scores.get(closedLeader)!.score).toBeLessThan(result.scores.get(openAlternative)!.score);
     expect(result.pool).toEqual([openAlternative]);
     expect(result.ordered.map((s) => s.peerId[0])).toEqual(['b', 'a']);
+  });
+});
+
+describe('seller first-token time after a slow answer', () => {
+  const MINUTE = 60_000;
+  const stream = (book: SellerHealthBook, s: Seller, firstTokenMs: number | null, at = NOW, times = 1): void => {
+    for (let i = 0; i < times; i += 1) book.recordSuccess(s.peerId, s.serviceId, at, { firstTokenMs, streamed: true, streamMs: 4_000, outputTokens: 200 });
+  };
+  /** Routes a stream at `at`, with the production spread and no probes, while the other seller keeps answering. */
+  const route = (book: SellerHealthBook, sellers: Seller[], at = NOW, streamed = true) =>
+    order(sellers, book, { now: at }, { ...SHAPE, streamed });
+  const poolOf = (result: ReturnType<typeof route>) => result.pool.map((s) => s.peerId[0]).sort();
+
+  it('one slow answer does not put a fast seller behind a slower one, streamed or not', () => {
+    const fast = seller('a', 0.1, 0.3), slower = seller('b', 0.1, 0.3);
+    for (const streamed of [true, false]) {
+      const book = new SellerHealthBook();
+      const answer = (s: Seller, firstTokenMs: number, times: number): void => {
+        for (let i = 0; i < times; i += 1) book.recordSuccess(s.peerId, s.serviceId, NOW, { firstTokenMs, streamed });
+      };
+      answer(fast, 200, 10);
+      answer(slower, 1_000, 10);
+      answer(fast, 15_000, 1);
+      const result = route(book, [slower, fast], NOW, streamed);
+      expect(result.ordered.map((s) => s.peerId[0])).toEqual(['a', 'b']);
+      expect(poolOf(result)).toEqual(['a', 'b']);
+    }
+  });
+
+  it('several slow answers at once, as requests held together give, still leave a fast seller its share of the traffic', () => {
+    const book = new SellerHealthBook();
+    const fast = seller('a', 0.1, 0.3), slower = seller('b', 0.1, 0.3);
+    stream(book, fast, 200, NOW, 10);
+    stream(book, slower, 1_000, NOW, 10);
+    stream(book, fast, 15_000, NOW, 3);
+    expect(poolOf(route(book, [slower, fast]))).toEqual(['a', 'b']);
+  });
+
+  it('a seller that turns slow falls behind and out of the traffic within a few answers', () => {
+    const book = new SellerHealthBook();
+    const turned = seller('a', 0.1, 0.3), steady = seller('b', 0.1, 0.3);
+    stream(book, turned, 200, NOW, 10);
+    stream(book, steady, 1_000, NOW, 10);
+    stream(book, turned, 15_000, NOW, 4);
+    expect(route(book, [turned, steady]).ordered.map((s) => s.peerId[0])).toEqual(['b', 'a']);
+    stream(book, turned, 15_000, NOW, 6);
+    expect(poolOf(route(book, [turned, steady]))).toEqual(['b']);
+  });
+
+  it('a seller whose only answer was slow gets traffic again long before its record expires, and keeps it once it is fast', () => {
+    const book = new SellerHealthBook();
+    const starved = seller('a', 0.1, 0.3), other = seller('b', 0.1, 0.3);
+    stream(book, starved, 15_000);
+    stream(book, other, 500);
+    expect(poolOf(route(book, [starved, other]))).toEqual(['b']);
+    // Only the other seller is used from here on. A restart in between keeps the age of the slow answer.
+    const later = NOW + 90 * MINUTE;
+    stream(book, other, 500, later);
+    const restored = SellerHealthBook.parse(JSON.parse(JSON.stringify(book.serialize(later))), later);
+    expect(poolOf(route(restored, [starved, other], later))).toEqual(['a', 'b']);
+    // The first answer it gives then replaces the old one, which must not lock it out again.
+    stream(restored, starved, 500, later);
+    expect(poolOf(route(restored, [starved, other], later))).toEqual(['a', 'b']);
+  });
+
+  it('an answer without a first-token time does not make the old slow one count as new', () => {
+    const book = new SellerHealthBook();
+    const starved = seller('a', 0.1, 0.3), other = seller('b', 0.1, 0.3);
+    stream(book, starved, 15_000);
+    const later = NOW + 90 * MINUTE;
+    stream(book, other, 500, later);
+    // Sent while its payment channel was opening: a success with no time for its start.
+    stream(book, starved, null, later);
+    expect(poolOf(route(book, [starved, other], later))).toEqual(['a', 'b']);
+  });
+
+  it('answers without a stream do not keep an old slow stream start alive', () => {
+    const book = new SellerHealthBook();
+    const starved = seller('a', 0.1, 0.3), other = seller('b', 0.1, 0.3);
+    stream(book, starved, 15_000);
+    const later = NOW + 90 * MINUTE;
+    stream(book, other, 500, later);
+    book.recordSuccess(starved.peerId, starved.serviceId, later, { firstTokenMs: 500, streamed: false });
+    expect(poolOf(route(book, [starved, other], later))).toEqual(['a', 'b']);
+  });
+
+  it('a seller that is slow every time stays behind a fast one, and falls back again after each new try', () => {
+    const book = new SellerHealthBook();
+    const slow = seller('a', 0.1, 0.3), fast = seller('b', 0.1, 0.3);
+    stream(book, slow, 15_000, NOW, 5);
+    for (let at = NOW; at <= NOW + 240 * MINUTE; at += 5 * MINUTE) {
+      stream(book, fast, 500, at);
+      const result = route(book, [slow, fast], at);
+      expect(result.ordered.map((s) => s.peerId[0])).toEqual(['b', 'a']);
+      if (!result.pool.includes(slow)) continue;
+      stream(book, slow, 15_000, at);
+      expect(poolOf(route(book, [slow, fast], at))).toEqual(['b']);
+    }
+  });
+
+  it('an old slow start fades to the time the seller reports when that is slower than its peers', () => {
+    const book = new SellerHealthBook();
+    const slow = seller('a', 0.1, 0.3, { reported: { requests: 100, successRate: 1, firstTokenMsP50: 9_000 } });
+    const fast = seller('b', 0.1, 0.3);
+    stream(book, slow, 15_000);
+    const later = NOW + 600 * MINUTE;
+    stream(book, fast, 500, later);
+    expect(route(book, [slow, fast], later).scores.get(slow)!.observedFirstTokenMs).toBeCloseTo(9_000, 0);
+  });
+
+  it('only a slow start fades, and the answer timeout keeps counting the recorded one', () => {
+    const book = new SellerHealthBook();
+    const slow = seller('a', 0.1, 0.3), fast = seller('b', 0.1, 0.3);
+    stream(book, slow, 20_000, NOW, 2);
+    stream(book, fast, 500, NOW, 2);
+    const later = NOW + 120 * MINUTE;
+    stream(book, slow, 20_000, later);
+    expect(route(book, [slow, fast], later).scores.get(fast)!.observedFirstTokenMs).toBeCloseTo(500);
+    const idle = book.stats(slow.peerId, slow.serviceId, later)!;
+    expect(adaptiveFirstTokenTimeoutMs({ ...idle, successes: 2 }, 200, true)).toBe(80_000);
+    const muchLater = later + 120 * MINUTE;
+    expect(adaptiveFirstTokenTimeoutMs({ ...book.stats(slow.peerId, slow.serviceId, muchLater)!, successes: 2 }, 200, true)).toBe(80_000);
   });
 });
