@@ -1,7 +1,7 @@
 import { extractUsage, parseJsonObject, saysItFailed, type ServiceApiProtocol } from '@antseed/api-adapter';
 import { usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import { parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
-import { inspectResponse, type RequestFormat } from './tools.js';
+import { answerEvents, failureEvent, parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
+import { inspectResponse, stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
 
 type Json = Record<string, unknown>;
 
@@ -28,14 +28,46 @@ const parseObject = (body: Uint8Array | string): Json | undefined => parseJsonOb
 const fields = (event: string, name: 'data' | 'event'): string[] =>
   [...event.matchAll(/^(data|event):([^\r\n]*)/gm)].filter((line) => line[1] === name).map((line) => line[2]!.trim());
 
-/** A line of an event's data, other than a `[DONE]`. */
-const DATA_LINE = /^data:(?! *\[DONE\])[^\r\n]*(\r?\n)/gm;
-
 /** An SSE event's payload, without a `[DONE]` next to it. One that names no type has the type its event is named. */
 const payloadOf = (event: string): Json | undefined => {
   const payload = parseObject(fields(event, 'data').filter((line) => line !== '[DONE]').join('\n'));
   return payload && { type: fields(event, 'event').pop(), ...payload };
 };
+
+/** `event` with `payload` as its data, in one line. Its other lines stay, and a `[DONE]` next to the data follows in an event of its own: readers take an event's data as one JSON value. */
+function withPayload(event: string, payload: Json): string {
+  let line = `data: ${JSON.stringify(payload)}`;
+  const text = event.replace(/^data:[^\r\n]*(\r\n?|\n|$)/gm, (_line, eol: string) => {
+    const first = line && line + eol;
+    line = '';
+    return first;
+  });
+  const eol = /\r\n?|\n/.exec(event)?.[0] ?? '\n';
+  return fields(event, 'data').includes('[DONE]') ? `${text}data: [DONE]${eol}${eol}` : text;
+}
+
+/** Whether an event of a Responses stream has a call of one of the agent's tools. The tool's name alone is none: an upstream can repeat the request's tools in its events. */
+export function hasInternalCall(event: string): boolean {
+  const payload = payloadOf(event);
+  // Data that can't be read is not taken apart: a name in it hides it.
+  if (!payload) return event.includes(`"name":"${TOOL_PREFIX}`) || event.includes(`"name": "${TOOL_PREFIX}`);
+  const { output } = isObject(payload.response) ? payload.response : payload;
+  return [payload.item, ...(Array.isArray(output) ? output : [])]
+    .some((item) => isObject(item) && item.type === 'function_call' && String(item.name).startsWith(TOOL_PREFIX));
+}
+
+/** An event of a Responses stream that repeats the request, with the buyer's own `instructions` and without the agent's tools. Any other stays as it is. */
+export function withoutAgentRequest(event: string, instructions: unknown): string {
+  const payload = payloadOf(event);
+  const response = isObject(payload?.response) ? payload.response : payload;
+  if (!payload || !response) return event;
+  const tools = Array.isArray(response.tools) ? response.tools.filter((tool) => !(isObject(tool) && String(tool.name).startsWith(TOOL_PREFIX))) : undefined;
+  const repeatsTools = tools !== undefined && tools.length < (response.tools as unknown[]).length;
+  const repeatsPrompt = Boolean(response.instructions) && response.instructions !== instructions;
+  if (repeatsTools) response.tools = tools;
+  if (repeatsPrompt) response.instructions = instructions ?? null;
+  return repeatsTools || repeatsPrompt ? withPayload(event, payload) : event;
+}
 
 /** Whether an SSE event opens an answer, by its own name or type: its text can quote either. */
 export const isStart = (event: string): boolean => [fields(event, 'event').pop(), payloadOf(event)?.type].some((type) => type === 'message_start' || type === 'response.created');
@@ -73,11 +105,14 @@ function reportsTokens(payload: Json | undefined): boolean {
   return inputTokens > 0 || outputTokens > 0;
 }
 
+/** Whether a JSON answer says that the call failed. */
+const saysFailure = (json: Json, format: RequestFormat): boolean => isFailureType(json.type) || saysItFailed(json, PROTOCOLS[format]) || (format === 'openai-responses' && !isFinal(json));
+
 /** The payloads of a call that completed: it reports tokens and no failure, and a stream has an end signal and no data after its last blank line. A bare CR line ending is not enough: the reader buyer and seller bill by ends a line at LF only. */
 function completedCall(statusCode: number, text: string, format: RequestFormat): Json[] | undefined {
   const json = parseObject(text);
   if (statusCode >= 400 || /\r(?!\n)/.test(text)) return undefined;
-  if (json) return !isFailureType(json.type) && !hasFailedChoice(json) && !saysItFailed(json, PROTOCOLS[format]) && reportsTokens(json) && (format !== 'openai-responses' || isFinal(json)) ? [json] : undefined;
+  if (json) return !saysFailure(json, format) && !hasFailedChoice(json) && reportsTokens(json) ? [json] : undefined;
   const events = text.split(SSE_EVENT_DELIMITER);
   const payloads: Json[] = [];
   let isDone = false;
@@ -90,7 +125,7 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
     if (parts.some(isFailure) || fields(event, 'event').some(isFailureType)) return undefined;
     if (payload) payloads.push(payload);
     isMetered ||= parts.some(reportsTokens);
-    isDone ||= format === 'openai' && lines.join('\n') === '[DONE]';
+    isDone ||= format === 'openai' && lines.includes('[DONE]') && (Boolean(payload) || lines.every((line) => line === '[DONE]'));
   }
   // Without a `[DONE]`, every chat choice has to finish.
   const choices = payloads.flatMap((payload) => (Array.isArray(payload.choices) ? payload.choices.filter(isObject) : []));
@@ -100,7 +135,7 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
 }
 
 /** Whether a call's answer ends the loop: it doesn't only call the agent's tools, also with arguments that are cut off. One that can't be read does not. */
-function isAnswer(body: Uint8Array, format: RequestFormat): boolean {
+export function isAnswer(body: Uint8Array, format: RequestFormat): boolean {
   try {
     const parsed = JSON.stringify(parseSSEResponse(body, format), (key, value: unknown) => (key === 'arguments' ? '{}' : value));
     return inspectResponse(JSON.parse(parsed) as Json, format).type === 'done';
@@ -173,6 +208,8 @@ export class LoopUsage {
  */
 export class AnswerEnd {
   private readonly _held: { chunk: SerializedHttpResponseChunk; payload?: Json; isReadable: boolean }[] = [];
+  /** Whether the call streamed anything, forwarded or not. */
+  isUsed = false;
 
   constructor(
     private readonly _requestId: string,
@@ -188,18 +225,32 @@ export class AnswerEnd {
     this._callbacks.onResponseChunk(chunk);
   }
 
+  /** Send a call's JSON body to a buyer whose stream has begun: as the events it stands for, or as a failure if it is no answer. Returns what was sent. */
+  deliver({ statusCode, body }: SerializedHttpResponse): Uint8Array {
+    const json = statusCode < 400 ? parseObject(body) : undefined;
+    const text = json && !saysFailure(json, this._format) ? answerEvents(stripInternalToolCalls(json, this._format), this._format) : failureEvent(this._format);
+    // A blank line first, in case the round before did not end in one.
+    for (const event of `\n\n${text}`.split(/(?<=\n\n)/)) this.event(event);
+    this.marker({ requestId: this._requestId, data: new Uint8Array(0), done: true });
+    return encoder.encode(text);
+  }
+
   event(event: string): void {
     const chunk = { requestId: this._requestId, data: encoder.encode(event), done: false };
     if (!this._hold) return this._send(chunk);
-    const data = fields(event, 'data').join('\n');
+    const lines = fields(event, 'data');
+    const isDone = lines.includes('[DONE]');
     const payload = payloadOf(event);
     // A Messages stop reason comes with the last usage report, before the end.
-    const isLast = isEnd(payload, this._format) || (isObject(payload?.delta) && isReason(payload.delta.stop_reason));
-    const reports = this._format === 'openai' && isObject(payload?.usage);
+    const hasStopReason = (each?: Json): boolean => isObject(each?.delta) && isReason(each.delta.stop_reason);
+    const isLast = isEnd(payload, this._format) || hasStopReason(payload);
+    const reports = isObject(payload?.usage) && (this._format === 'openai' || payload.type === 'message_delta');
     const hasChoices = Array.isArray(payload?.choices) && payload.choices.length > 0;
-    this._held.push({ chunk, payload, isReadable: Boolean(payload) || data === '' || data === '[DONE]' });
+    // Content after a usage report without a stop reason: the answer goes on.
+    const goesOn = /^content_block_/.test(String(payload?.type)) && !this._held.some((each) => hasStopReason(each.payload));
+    this._held.push({ chunk, payload, isReadable: Boolean(payload) || lines.every((line) => line === '' || line === '[DONE]') });
     // A choice that finishes is not the end: other choices may go on.
-    const holds = hasChoices ? isLast && reports : isLast || reports || data === '[DONE]' || this._held.length > 1;
+    const holds = isDone || (hasChoices ? isLast && reports : !goesOn && (isLast || reports || this._held.length > 1));
     if (!holds) this.release();
   }
 
@@ -220,10 +271,7 @@ export class AnswerEnd {
       if (total && each === last && each.payload) {
         const holder: Json = usageHolder(each.payload) ?? (each.payload.response as Json | undefined) ?? each.payload;
         holder.usage = usageOf(total, this._format, holder.usage);
-        // One data line takes the place of the event's data lines. Its other lines stay.
-        const event = decoder.decode(each.chunk.data);
-        const first = event.search(DATA_LINE);
-        this._send({ ...each.chunk, data: encoder.encode(event.replace(DATA_LINE, (_line, eol: string, at: number) => (at === first ? `data: ${JSON.stringify(each.payload)}${eol}` : ''))) });
+        this._send({ ...each.chunk, data: encoder.encode(withPayload(decoder.decode(each.chunk.data), each.payload)) });
       } else this._send(each.chunk);
     }
   }

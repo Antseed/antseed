@@ -20,7 +20,7 @@ import {
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
 import { TOOL_PREFIX } from './tools.js';
-import { AnswerEnd, isStart, LoopUsage } from './usage.js';
+import { AnswerEnd, hasInternalCall, isAnswer, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -146,6 +146,7 @@ function forwardChunkAsEvents(
  * Used during streaming to decide whether to forward events to the buyer.
  */
 function eventHasInternalToolCall(event: string, format: RequestFormat): boolean {
+  if (format === 'openai-responses') return hasInternalCall(event);
   if (format === 'openai') {
     // OpenAI: look for "name":"antseed_" in tool_calls deltas
     for (const line of event.split(/\r\n|\r|\n/)) {
@@ -158,7 +159,7 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
       } catch { /* ignore */ }
     }
   } else {
-    // Anthropic & Responses API: look for antseed_ name in content blocks or output items
+    // Anthropic: look for antseed_ name in content blocks
     if (event.includes(`"name":"${TOOL_PREFIX}`) || event.includes(`"name": "${TOOL_PREFIX}`)) return true;
   }
   return false;
@@ -168,7 +169,7 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
 function prepareBody(
   req: SerializedHttpRequest,
   resolve: AgentResolver,
-): { body: Record<string, unknown>; agent: ResolvedAgent; reqTag: string } | null {
+): { body: Record<string, unknown>; agent: ResolvedAgent; reqTag: string; buyerInstructions: unknown } | null {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
@@ -180,6 +181,7 @@ function prepareBody(
   if (!agent) return null;
 
   const { definition, tools } = agent;
+  const buyerInstructions = body.instructions;
   const willInjectTools = tools.length > 0 && !isToolChoiceForced(body);
   const reqTag = `[AntAgent] ${req.method} ${req.path} (reqId=${req.requestId.slice(0, 8)})`;
   debugLog(`${reqTag}: resolved agent "${definition.name}" with ${tools.length} tool(s): ${tools.map(t => t.name).join(', ') || 'none'}${willInjectTools ? '' : ' (tools skipped)'}`);
@@ -188,7 +190,7 @@ function prepareBody(
   body = injectSystemPrompt(body, systemPrompt, detectRequestFormat(req.path));
   body = injectTools(body, tools, detectRequestFormat(req.path));
 
-  return { body, agent, reqTag };
+  return { body, agent, reqTag, buyerInstructions };
 }
 
 /**
@@ -272,20 +274,30 @@ export async function runAgentLoopStream(
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequestStream!(req, callbacks);
 
-  const { agent, reqTag } = prepared;
+  const { agent, reqTag, buyerInstructions } = prepared;
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   const usage = new LoopUsage(format);
   const sent: Uint8Array[] = [];
   let headersSent = false;
+  /** The headers of the event stream the buyer receives, once it started. */
+  let streamHeaders: Record<string, string> | undefined;
   let messageStartSent = false;
   const onResponseStart = (res: SerializedHttpResponse): void => {
     if (headersSent) return;
     headersSent = true;
+    if (!Object.entries(res.headers).some(([name, value]) => name.toLowerCase() === 'content-type' && value.includes('json'))) streamHeaders = res.headers;
     sent.push(res.body);
     callbacks.onResponseStart(res);
   };
+  /** End the loop with a call's response. One without events, after a round that was streamed, is delivered as events. */
+  const finish = (requestBody: Uint8Array, response: SerializedHttpResponse, end: AnswerEnd, isHidden = false): SerializedHttpResponse => {
+    if (!streamHeaders || end.isUsed || usage.calls === 0) return usage.finish(requestBody, response, end, undefined, isHidden);
+    return usage.finish(requestBody, { ...response, headers: streamHeaders, body: end.deliver(response) }, end, undefined, !isAnswer(response.body, format));
+  };
+  /** What of a call's event the buyer may see. */
+  const visible = (event: string): string => (format === 'openai-responses' ? withoutAgentRequest(event, buyerInstructions) : event);
 
   for (let i = 0; i < maxIterations; i++) {
     debugLog(`${reqTag}: stream iteration ${i + 1}/${maxIterations}`);
@@ -315,12 +327,13 @@ export async function runAgentLoopStream(
         if (messageStartSent) return;
         messageStartSent = true;
       }
-      end.event(event);
+      end.event(visible(event));
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
         onResponseStart,
         onResponseChunk: (chunk) => {
+          end.isUsed ||= chunk.done || chunk.data.length > 0;
           // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
           if (suppressingChunks) return;
           forwardChunkAsEvents(chunk, eventBuffer, forwardEvent, (c) => {
@@ -358,12 +371,12 @@ export async function runAgentLoopStream(
       responseBody = parseSSEResponse(streamResponse.body, format);
     } catch {
       // Can't parse — treat as done
-      return usage.finish(augReq.body, streamResponse, end);
+      return finish(augReq.body, streamResponse, end);
     }
 
     const action = inspectResponse(responseBody, format);
     if (action.type === 'done') {
-      const response = usage.finish(augReq.body, streamResponse, end, undefined, suppressingChunks);
+      const response = finish(augReq.body, streamResponse, end, suppressingChunks);
       if (suppressingChunks) {
         // We suppressed chunks (detected internal tool call) but inspectResponse
         // resolved as done (e.g. mixed buyer+internal calls). Close the buyer's stream.
@@ -397,16 +410,17 @@ export async function runAgentLoopStream(
   const end = new AnswerEnd(req.requestId, callbacks, format, usage.calls > 0, sent);
   const forwardFinalEvent = (event: string): void => {
     if (messageStartSent && isStart(event)) return;
-    end.event(event);
+    end.event(visible(event));
   };
   const response = await inner.handleRequestStream!(finalReq, {
     onResponseStart,
     onResponseChunk: (chunk) => {
+      end.isUsed ||= chunk.done || chunk.data.length > 0;
       forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { end.marker(c); });
     },
   }).catch((err: unknown) => {
     end.release();
     throw err;
   });
-  return usage.finish(finalReq.body, response, end);
+  return finish(finalReq.body, response, end);
 }

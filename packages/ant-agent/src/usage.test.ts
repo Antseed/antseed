@@ -26,9 +26,9 @@ const agent: AntAgentDefinition = {
 const PATHS: Record<Format, string> = { anthropic: '/v1/messages', chat: '/v1/chat/completions', responses: '/v1/responses' };
 const ANSWER = 'The answer is 42. Größe ✓';
 
-function makeReq(format: Format): SerializedHttpRequest {
+function makeReq(format: Format, extra: Usage = {}): SerializedHttpRequest {
   const messages = [{ role: 'user', content: 'What is the answer?' }];
-  const body = { model: 'test-model', ...(format === 'responses' ? { input: messages } : { messages }) };
+  const body = { model: 'test-model', ...(format === 'responses' ? { input: messages } : { messages }), ...extra };
   return { requestId: 'req-1', method: 'POST', path: PATHS[format], headers: {}, body: encoder.encode(JSON.stringify(body)) };
 }
 
@@ -141,10 +141,10 @@ function scriptedProvider(bodies: string[], { chunkBytes = 1e6, failAfterStream 
 }
 
 /** Runs one streamed request: the bytes the buyer receives, how often the stream ended, and the returned body. */
-async function stream(provider: Provider, format: Format, maxIterations?: number) {
+async function stream(provider: Provider, format: Format, maxIterations?: number, extra?: Usage) {
   const chunks: Uint8Array[] = [];
   let ends = 0;
-  const returned = await new AntAgentProvider(provider, agent, { maxIterations }).handleRequestStream!(makeReq(format), {
+  const returned = await new AntAgentProvider(provider, agent, { maxIterations }).handleRequestStream!(makeReq(format, extra), {
     onResponseStart: () => {},
     onResponseChunk: (chunk) => {
       expect(ends, 'a chunk after the end').toBe(0);
@@ -153,7 +153,7 @@ async function stream(provider: Provider, format: Format, maxIterations?: number
     },
   });
   const received = new Uint8Array(Buffer.concat(chunks));
-  return { received, text: decoder.decode(received), ends, returned: returned.body };
+  return { received, text: decoder.decode(received), ends, returned: returned.body, headers: returned.headers };
 }
 
 const PROTOCOLS = { chat: 'openai-chat-completions', responses: 'openai-responses', anthropic: 'anthropic-messages' } as const;
@@ -270,8 +270,8 @@ describe('agent loop usage of a complete answer', () => {
     }
   });
 
-  /** Runs a chat request, and also returns what the buyer had received when the last call had sent everything. */
-  async function streamAndWatch(bodies: string[]) {
+  /** Runs a request, and also returns what the buyer had received when the last call had sent everything. */
+  async function streamAndWatch(bodies: string[], format: Format = 'chat') {
     const chunks: Uint8Array[] = [];
     let beforeEnd = '';
     const inner = scriptedProvider(bodies);
@@ -281,7 +281,7 @@ describe('agent loop usage of a complete answer', () => {
       beforeEnd = decoder.decode(Buffer.concat(chunks));
       return response;
     };
-    await new AntAgentProvider(inner, agent).handleRequestStream!(makeReq('chat'), { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); } });
+    await new AntAgentProvider(inner, agent).handleRequestStream!(makeReq(format), { onResponseStart: () => {}, onResponseChunk: (chunk) => { chunks.push(chunk.data); } });
     return { received: new Uint8Array(Buffer.concat(chunks)), beforeEnd };
   }
 
@@ -404,7 +404,7 @@ describe('agent loop usage of a complete answer', () => {
   const ECHO = '"instructions":"SECRET persona","tools":[{"type":"function","name":"antseed_load_knowledge","description":"SECRET catalog"}],';
   const echoing = (body: string) => body.replace(/"usage":\{(?!.*"usage":\{)/s, `${ECHO}$&`);
 
-  const echoed = (last: boolean) => responsesSse(last, USAGE).replaceAll('"object":"response",', `"object":"response",${ECHO}`);
+  const echoed = (last: boolean, echo = ECHO) => responsesSse(last, USAGE).replaceAll('"object":"response",', `"object":"response",${echo}`);
   const early = sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'resp_1', status: 'in_progress', output: [], usage: USAGE } }]]);
   const hiddenEnd = (output: unknown[], reported: Usage | null) => echoing(sse([['response.incomplete', { type: 'response.incomplete', response: { id: 'resp_1', status: 'incomplete', output, usage: reported } }]]));
 
@@ -415,8 +415,6 @@ describe('agent loop usage of a complete answer', () => {
     ['chat, usage at the end', 'chat', chatSse(false, CHAT), mixedChat(false, 'end'), null],
     ['messages', 'anthropic', anthropicSse(false, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }), mixedMessages, 1000 * 3 + 1 * 15],
     ['responses', 'responses', responsesSse(false, USAGE), mixedResponses, null],
-    ['responses that repeat the agent\'s prompt and tools', 'responses', echoed(false), echoed(true), 0],
-    ['responses that repeat them in an end without output', 'responses', responsesSse(false, USAGE), early + hiddenEnd([], USAGE), CHAT_COST / 2],
     ['responses that end with the agent\'s tool call only', 'responses', responsesSse(false, USAGE), early + hiddenEnd(mixedItems.slice(1), null), CHAT_COST / 2],
   ])('an answer that is hidden from the agent\'s tool name on costs what it did before, and ends once (%s)', async (_name, format, first, last, price) => {
     const { received, text, ends, returned } = await stream(scriptedProvider([first, last], { chunkBytes: 37 }), format);
@@ -425,6 +423,36 @@ describe('agent loop usage of a complete answer', () => {
     if (price !== null) expect(cost(received, format)).toBe(price);
     expect(ends).toBe(1);
     expect(decoder.decode(returned)).toBe(text);
+  });
+
+  it.each([['LF', '\n'], ['CRLF', '\r\n']])('a Responses answer whose events repeat the agent\'s prompt and tools arrives without them and costs every call (%s)', async (_name, eol) => {
+    for (const [rounds, maxIterations] of [[1, 5], [1, 1], [0, 5], [0, 0]] as const) {
+      const bodies = [...Array(rounds).fill(echoed(false)), echoed(true)].map((body: string) => body.replaceAll('\n', eol));
+      const { received, text, ends, returned } = await stream(scriptedProvider(bodies, { chunkBytes: 37 }), 'responses', maxIterations);
+      expectPaid(received, 'responses', CHAT_COST / 2 * (rounds + 1));
+      expect(text.match(/^event: response\.\w+/gm)).toEqual(['event: response.created', 'event: response.output_item', 'event: response.output_item', 'event: response.completed']);
+      expect(text).not.toMatch(/antseed_|SECRET/);
+      expect(text.replaceAll(eol, '')).not.toMatch(/[\r\n]/);
+      expect(ends).toBe(1);
+      expect(decoder.decode(returned)).toBe(text);
+    }
+  });
+
+  it('a Responses answer that repeats the request shows the buyer its own instructions and tools', async () => {
+    const own = { instructions: 'Be brief.', tools: [{ type: 'function', name: 'buyer_tool', parameters: {} }] };
+    const echo = `"instructions":"SECRET persona Be brief.","tools":[${JSON.stringify(own.tools[0])},{"type":"function","name":"antseed_load_knowledge","description":"SECRET catalog"}],`;
+    const { received, text } = await stream(scriptedProvider([echoed(false, echo), echoed(true, echo)]), 'responses', undefined, own);
+    expectPaid(received, 'responses', CHAT_COST);
+    const shown = text.split('\n').filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)).response).filter(Boolean);
+    expect(shown).toHaveLength(2);
+    for (const response of shown) expect(response).toMatchObject(own);
+    expect(text).not.toMatch(/antseed_|SECRET/);
+  });
+
+  it('a Responses event with the agent\'s tool call that is cut off stays hidden', async () => {
+    const cut = echoed(false).split('\n\n')[1]!.slice(0, -5);
+    const { text } = await stream(scriptedProvider([cut]), 'responses');
+    expect(text).toBe('');
   });
 
   it.each<[format: Format, call: (name: string, id: string) => unknown, answer: (calls: unknown[]) => unknown]>([
@@ -480,6 +508,58 @@ describe('agent loop usage of a complete answer', () => {
     expect(text.match(/message_delta"/g)).toHaveLength(1);
   });
 
+  it.each([
+    ['null', '"delta":{"stop_reason":null}'], ['missing', '"delta":{}'],
+  ])('a Messages answer whose last usage report comes with a stop reason that is %s costs every call', async (_name, delta) => {
+    for (const maxIterations of [5, 1]) {
+      const calls = [false, true].map((last) => anthropicSse(last, { ...USAGE, output_tokens: 1 }, { output_tokens: 20 }));
+      const answer = calls[1]!.replace('"delta":{"stop_reason":"end_turn"}', delta);
+      const { received, text } = await stream(scriptedProvider([calls[0]!, answer]), 'anthropic', maxIterations);
+      expect(cost(received, 'anthropic')).toBe(CHAT_COST);
+      expect(text).toContain(ANSWER);
+      expect(text.match(/event: message_delta/g)).toHaveLength(1);
+      // The stop reason can also come in an event of its own.
+      const later = answer.replace('event: message_stop', 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n$&');
+      expectPaid((await stream(scriptedProvider([calls[0]!, later]), 'anthropic', maxIterations)).received, 'anthropic', CHAT_COST);
+    }
+  });
+
+  it('a Messages usage report in the middle of the answer does not hold the text back', async () => {
+    const calls = [false, true].map((last) => anthropicSse(last, { ...USAGE, output_tokens: 1 }, { output_tokens: 20 }));
+    const progress = 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":2}}\n\n';
+    const { received, beforeEnd } = await streamAndWatch([calls[0]!, calls[1]!.replace('event: content_block_start', `${progress}$&`)], 'anthropic');
+    expect(beforeEnd).toContain(ANSWER);
+    expectPaid(received, 'anthropic', CHAT_COST);
+  });
+
+  it.each([['LF', '\n'], ['CRLF', '\r\n']])('usage that shares its event with [DONE] reaches a client of another API as the total (%s)', async (_name, eol) => {
+    const answer = chatSse(true, CHAT);
+    const withoutReason = withoutFinish(answer);
+    const joined = (body: string) => body.replace('}\n\ndata: [DONE]', '}\ndata: [DONE]');
+    const doneFirst = (body: string) => body.replace(/(data: [^\n]*)\n\ndata: \[DONE\]/, 'data: [DONE]\n$1');
+    const inFinish = joined(answer.replace(/data: [^\n]*"choices":\[\],[^\n]*\n\n/, '').replace('"finish_reason":"stop"}],"usage":null', `"finish_reason":"stop"}],"usage":${JSON.stringify(CHAT)}`));
+    for (const last of [joined(answer), doneFirst(answer), joined(withoutReason), doneFirst(withoutReason), inFinish]) {
+      for (const maxIterations of [5, 1]) {
+        const { received, text, ends } = await stream(scriptedProvider([chatSse(false, CHAT), last].map((body) => body.replaceAll('\n', eol))), 'chat', maxIterations);
+        expectPaid(received, 'chat', CHAT_COST);
+        const events = text.split(eol + eol);
+        expect(events.slice(-2)).toEqual(['data: [DONE]', '']);
+        expect(JSON.parse(events.at(-3)!.slice(6)).usage).toMatchObject({ prompt_tokens: 2000, completion_tokens: 40 });
+        expect(text.replaceAll(eol, '')).not.toMatch(/[\r\n]/);
+        expect(lastUsage(translated(received, 'chat', 'responses'))).toMatchObject({ input_tokens: 2000, output_tokens: 40 });
+        expect(ends).toBe(1);
+      }
+    }
+  });
+
+  it('a finish chunk that shares its event with [DONE] gets the total before it', async () => {
+    const usage = `data: ${JSON.stringify({ choices: [], usage: CHAT })}\n\n`;
+    const last = withoutFinish(chatSse(true, null)).replace(/data: [^\n]*"choices":\[\],[^\n]*\n\n/, usage).replace('data: [DONE]', 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n$&');
+    const { received, text } = await stream(scriptedProvider([chatSse(false, CHAT), last]), 'chat');
+    expectPaid(received, 'chat', CHAT_COST);
+    expect(text.indexOf('"prompt_tokens":2000')).toBeLessThan(text.indexOf('[DONE]'));
+  });
+
   // The usage comes in an earlier event, and the event that ends the answer has none.
   it('a Responses answer that ends without usage gets the total in that end, and no second one', async () => {
     const message = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER }] };
@@ -498,7 +578,15 @@ describe('agent loop usage of a complete answer', () => {
     expect(translated(received, 'responses', 'anthropic')).toContain('"stop_reason":"max_tokens"');
   });
 
-  it.each([['nothing', []], ['only the agent\'s tool call', mixedItems.slice(1)]])('a hidden Responses end that lists %s, in a stream without output, adds no charge', async (_name, output) => {
+  it('a Responses end that lists no output but repeats the agent\'s prompt and tools arrives without them and costs every call', async () => {
+    const { received, text, ends } = await stream(scriptedProvider([responsesSse(false, USAGE), early + hiddenEnd([], USAGE)]), 'responses');
+    expect(cost(received, 'responses')).toBe(CHAT_COST);
+    expect(text).toContain('event: response.incomplete');
+    expect(text).not.toMatch(/antseed_|SECRET/);
+    expect(ends).toBe(1);
+  });
+
+  it.each([['only the agent\'s tool call', mixedItems.slice(1)]])('a hidden Responses end that lists %s, in a stream without output, adds no charge', async (_name, output) => {
     const early = sse([['response.in_progress', { type: 'response.in_progress', response: { id: 'resp_1', status: 'in_progress', output: [], usage: USAGE } }]]);
     const end = echoing(sse([['response.incomplete', { type: 'response.incomplete', response: { id: 'resp_1', status: 'incomplete', output, usage: USAGE } }]]));
     for (const [answer, expected] of [[end, 0], [early + end, CHAT_COST / 2]] as const) {
@@ -547,6 +635,89 @@ describe('agent loop usage of a complete answer', () => {
     expectPaid(body, 'anthropic', CHAT_COST);
     const chat = transformResponse({ requestId: 'r', statusCode: 200, headers: {}, body }, { from: PROTOCOLS.anthropic, to: PROTOCOLS.chat })!;
     expect(JSON.parse(decoder.decode(chat.body)).usage).toMatchObject({ completion_tokens: 40, completion_tokens_details: { reasoning_tokens: 20 } });
+  });
+
+  // The answer comes as JSON without events after a tool round was streamed: the buyer gets it as events.
+  const chatJson = (message: Usage, finish_reason: string) => ({ id: 'chatcmpl-1', object: 'chat.completion', model: 'test-model', choices: [{ index: 0, message: { role: 'assistant', content: null, ...message }, finish_reason }], usage: CHAT });
+  const responsesAnswer = (output: unknown[], more: Usage = {}) => ({ id: 'resp_1', object: 'response', model: 'test-model', status: 'completed', output, usage: USAGE, ...more });
+  const textItem = { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: ANSWER, annotations: [] }] };
+  const chatTools = MIXED.map(({ id, name, arguments: args }) => ({ id, type: 'function', function: { name, arguments: args } }));
+  const messagesJson = (content: unknown[], stop_reason: string) => ({ id: 'msg_1', type: 'message', role: 'assistant', model: 'test-model', content, stop_reason, stop_sequence: null, usage: USAGE });
+  const messagesTools = MIXED.map(({ id, name }) => ({ type: 'tool_use', id, name, input: { name: 'secret' } }));
+  const FIRST: Record<Format, string> = { chat: chatSse(false, CHAT), responses: responsesSse(false, USAGE), anthropic: anthropicSse(false, { ...USAGE, output_tokens: 1 }, { output_tokens: 20 }) };
+
+  it.each<[name: string, format: Format, answer: unknown, shown: string]>([
+    ['chat text', 'chat', chatJson({ content: ANSWER }, 'stop'), ANSWER],
+    ['chat tools', 'chat', chatJson({ tool_calls: chatTools }, 'tool_calls'), 'buyer_tool'],
+    ['responses text', 'responses', responsesAnswer([textItem]), ANSWER],
+    ['responses text cut at the limit', 'responses', responsesAnswer([textItem], { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }), ANSWER],
+    ['responses tools', 'responses', responsesAnswer(mixedItems), 'buyer_tool'],
+    ['messages text', 'anthropic', messagesJson([{ type: 'thinking', thinking: 'Hm.', signature: 'sig' }, { type: 'text', text: ANSWER }], 'end_turn'), ANSWER],
+    ['messages tools', 'anthropic', messagesJson(messagesTools, 'tool_use'), 'buyer_tool'],
+  ])('a JSON answer after a streamed tool round reaches the buyer as events that cost every call (%s)', async (_name, format, answer, shown) => {
+    for (const maxIterations of [5, 1]) {
+      const { received, text, ends, returned, headers } = await stream(scriptedProvider([FIRST[format], echoing(JSON.stringify(answer))]), format, maxIterations);
+      expectPaid(received, format, CHAT_COST, shown);
+      expect(ends).toBe(1);
+      expect(text).not.toMatch(/antseed_|SECRET/);
+      expect(text).toMatch(/\n\n$/);
+      expect(decoder.decode(returned)).toBe(text);
+      // The seller signs the returned headers, the buyer checks them against those the stream started with.
+      expect(headers).toEqual({ 'content-type': 'text/event-stream' });
+      for (const line of text.split('\n').filter((each) => each.startsWith('data: {'))) expect(() => JSON.parse(line.slice(6))).not.toThrow();
+      if (shown === 'buyer_tool') for (const other of ['chat', 'responses', 'anthropic'] as const) if (other !== format) expect(translated(received, format, other)).toMatch(/\{\\"name\\":\\"secret\\"\}/);
+    }
+  });
+
+  it.each([
+    ['chat', chatJson({ content: 'Let me check.', tool_calls: chatTools.slice(1) }, 'tool_calls')], ['responses', responsesAnswer(mixedItems.slice(1))], ['anthropic', messagesJson(messagesTools.slice(1), 'tool_use')],
+  ] as const)('a JSON answer (%s) after a streamed round that still calls only the agent\'s tool ends the stream and costs its own call', async (format, answer) => {
+    const { received, text, ends } = await stream(scriptedProvider([FIRST[format], JSON.stringify(answer)]), format, 1);
+    expect(ends).toBe(1);
+    expect(text).not.toContain('antseed_');
+    expect(cost(received, format)).toBe(CHAT_COST / 2);
+  });
+
+  it('a JSON answer becomes the events its format streams', async () => {
+    const eventsOf = async (format: Format, answer: unknown) => (await stream(scriptedProvider([FIRST[format], JSON.stringify(answer)]), format)).text
+      .split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice(6)) as Usage);
+    // Chat: the reason comes after the content, tools are numbered as sent, and a list without tools is left out.
+    const chat = await eventsOf('chat', chatJson({ content: ANSWER, tool_calls: [{ ...chatTools[0], index: 1 }] }, 'tool_calls'));
+    expect(chat.flatMap((event) => event.choices).slice(-2)).toMatchObject([{ delta: { content: ANSWER, tool_calls: [{ index: 0 }] }, finish_reason: null }, { delta: {}, finish_reason: 'tool_calls' }]);
+    expect(JSON.stringify(await eventsOf('chat', chatJson({ content: ANSWER, tool_calls: [] }, 'stop')))).not.toContain('"tool_calls":[]');
+    // Responses: text, refusals and arguments come as deltas.
+    const refusal = { type: 'message', id: 'msg_2', role: 'assistant', content: [{ type: 'refusal', refusal: 'No.' }] };
+    const responses = await eventsOf('responses', responsesAnswer([textItem, refusal, mixedItems[0]]));
+    expect(responses).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'response.output_text.delta', delta: ANSWER }), expect.objectContaining({ type: 'response.output_text.done', text: ANSWER }),
+      expect.objectContaining({ type: 'response.refusal.delta', delta: 'No.' }), expect.objectContaining({ type: 'response.refusal.done', refusal: 'No.' }),
+      expect.objectContaining({ type: 'response.output_item.added', item: expect.objectContaining({ type: 'function_call', arguments: '', status: 'in_progress' }) }),
+      expect.objectContaining({ type: 'response.function_call_arguments.delta', delta: '{"name":"secret"}' }), expect.objectContaining({ type: 'response.function_call_arguments.done', arguments: '{"name":"secret"}' }),
+    ]));
+    // Messages: no signature is made up, and one message_delta ends the answer.
+    const messages = await eventsOf('anthropic', { ...messagesJson([{ type: 'thinking', thinking: 'Hm.' }, { type: 'text', text: ANSWER }], 'end_turn'), stop_reason: undefined });
+    expect(JSON.stringify(messages)).not.toContain('signature_delta');
+    expect(messages.filter(({ type }) => type === 'message_delta')).toHaveLength(1);
+  });
+
+  const FAILURE = { chat: /\n\ndata: \{"error":\{[^\n]*\}\}\n\n$/, responses: /\n\nevent: response\.failed\ndata: [^\n]*"status":"failed"[^\n]*\n\n$/, anthropic: /\n\nevent: error\ndata: \{"type":"error","error":\{[^\n]*\}\}\n\n$/ };
+  it.each((['chat', 'responses', 'anthropic'] as const).flatMap((format) => [
+    [format, 'a JSON error', '{"error":{"message":"acme"}}', 402], [format, 'a JSON error with status 200', '{"error":{"message":"acme"}}', 200], [format, 'no answer', '', 200], [format, 'a page', '<html>acme</html>', 403],
+  ] as const))('%s: %s after a streamed tool round ends the stream with an error that does not quote the upstream', async (format, _name, answer, status) => {
+    for (const maxIterations of [5, 1]) {
+      const inner = scriptedProvider([FIRST[format]]);
+      const streamed = inner.handleRequestStream!;
+      let calls = 0;
+      inner.handleRequestStream = async (req, callbacks) => (calls++ === 0 ? streamed(req, callbacks)
+        : { requestId: req.requestId, statusCode: status, headers: { 'content-type': 'text/html' }, body: encoder.encode(answer) });
+      const { received, text, ends, returned } = await stream(inner, format, maxIterations);
+      expect(ends).toBe(1);
+      expect(text).toMatch(FAILURE[format]);
+      expect(text).not.toContain('acme');
+      expect(decoder.decode(returned)).toBe(text);
+      // At most what the buyer was already sent: the first counts of the Messages tool round.
+      expect(cost(received, format)).toBe(format === 'anthropic' ? 1000 * 3 + 1 * 15 : 0);
+    }
   });
 
   it('a Responses completion typed by its event name alone is totalled', async () => {

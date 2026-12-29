@@ -494,11 +494,15 @@ describe('the price a stream shows after an early estimate', () => {
     ['a Responses answer', '/v1/responses', [responses], 3300],
     ['an agent answer of two calls', '/v1/chat/completions', [toolRound, chatAnswer], 6600],
     ['an agent answer whose last usage follows [DONE] in one event', '/v1/chat/completions', [toolRound, doneFirst], 6600],
+    ['an agent answer whose last call answers in JSON', '/v1/chat/completions', [toolRound, JSON.stringify({ id: 'c', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1000, completion_tokens: 20 } })], 6600],
   ] as const)('is what the seller bills: %s', async (_name, path, bodies, billed) => {
     let call = 0;
     const upstream = makeProvider(3, 15, { name: 'upstream', services: ['m'] });
     upstream.handleRequestStream = async (request, callbacks) => {
-      const response = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(Buffer.from(bodies[call++]!)) };
+      const body = bodies[call++]!;
+      const isJson = body.startsWith('{');
+      const response = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': isJson ? 'application/json' : 'text/event-stream' }, body: new Uint8Array(Buffer.from(body)) };
+      if (isJson) return response;
       callbacks.onResponseStart({ ...response, body: new Uint8Array(0) });
       for (let at = 0; at < response.body.length; at += 37) callbacks.onResponseChunk({ requestId: request.requestId, data: response.body.slice(at, at + 37), done: false });
       callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
@@ -514,9 +518,11 @@ describe('the price a stream shows after an early estimate', () => {
       requestId: 'r1', method: 'POST', path, headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(JSON.stringify({ model: 'm', stream: true, messages: [{ role: 'user', content: 'q' }], input: 'q' })),
     }) });
-    const text = Buffer.concat(frames.map((frame) => decodeFrame(frame)!.message)
-      .filter(({ type }) => type === MessageType.HttpResponseChunk || type === MessageType.HttpResponseEnd)
-      .map(({ payload }) => decodeHttpResponseChunk(payload).data)).toString();
+    const chunks = frames.map((frame) => decodeFrame(frame)!.message)
+      .filter(({ type }) => type === MessageType.HttpResponseChunk || type === MessageType.HttpResponseEnd).map(({ payload }) => decodeHttpResponseChunk(payload));
+    const text = Buffer.concat(chunks.map(({ data }) => data)).toString();
+    expect(chunks.filter(({ done }) => done)).toHaveLength(1);
+    if (path === '/v1/chat/completions') expect(text).toContain('"content":"ok"');
     const shown = [...text.matchAll(/"estimated_cost":([\d.e-]+)/g)].map((match) => Number(match[1]));
     expect(recordSpend.mock.calls.map(([channel, amount]) => [channel, amount])).toEqual([['session-1', BigInt(billed)]]);
     expect(shown.at(-1)).toBe(billed / 1e6);
