@@ -6,7 +6,7 @@ import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { VerificationMux } from '../src/verification/index.js';
 import { ServicePerformanceTracker } from '../src/health/service-performance.js';
-import { StreamOutcome } from '../src/health/stream-outcome.js';
+import { bufferedChatFailure, StreamOutcome } from '../src/health/stream-outcome.js';
 import { decodeMetadata, encodeMetadata, encodeMetadataForSigning, getMetadataCodec } from '../src/discovery/metadata-codec.js';
 import { validateMetadata } from '../src/discovery/metadata-validator.js';
 import { mergeProviderAnnouncements, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
@@ -104,6 +104,21 @@ describe('StreamOutcome', () => {
     responses.observe(sse('event: response.created\ndata: {"type":"response.created"}\n\n'), 1);
     responses.observe(sse('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Hi"}\n\n'), 5);
     expect(responses.firstTokenAt).toBe(5);
+  });
+
+  it.each([
+    ['data: {"code":"busy","message":"failed"}', true],
+    ['data: {"code":"busy",\r\ndata: "message":"failed"}', true],
+    ['data: {"metadata":\ndata: {"code":"busy","message":"failed"}\ndata: }', false],
+    ['data: {"choices":[{"delta":{"content":"error"}}]}', false],
+    ['data: {"choices":[{"finish_reason":"stop"}]}', false],
+  ] as const)('agrees on buffered and split chat frames after a token: %s', (frame, failed) => {
+    const bytes = sse('data: {"choices":[{"delta":{"content":"hi"}}]}\r\n\r\n' + frame);
+    const live = new StreamOutcome('all');
+    for (const byte of bytes) live.observe(Uint8Array.of(byte));
+    live.finish();
+    expect(live.failed).toBe(failed);
+    expect(bufferedChatFailure(bytes, 'all') !== null).toBe(failed);
   });
 
   it('marks a 200 stream failed when it reports an error, from the upstream or the relay', () => {
@@ -417,6 +432,32 @@ describe('seller request handler', () => {
       ...overrides,
     };
   }
+
+  it('checks the single probe choice but counts a partial buyer failure once', async () => {
+    const body = new TextEncoder().encode(JSON.stringify({ choices: [
+      { index: 0, finish_reason: 'stop' },
+      { index: 1, finish_reason: 'error' },
+      { index: 2, error: { code: 10042 } },
+    ] }));
+    expect(bufferedChatFailure(body, 'first')).toBeNull();
+    expect(bufferedChatFailure(body, 'all')).toMatchObject({ code: '10042' });
+    const tracker = new ServicePerformanceTracker();
+    await serve(provider({
+      handleRequest: async ({ requestId }) => ({ requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body }),
+    }), tracker);
+    expect(tracker.performance('openai', 'test-model')).toMatchObject({ requests: 1, successRate: 0 });
+  });
+
+  it('counts a buffered 200 chat error as a failed performance sample', async () => {
+    const tracker = new ServicePerformanceTracker();
+    await serve(provider({
+      handleRequest: async ({ requestId }) => ({
+        requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode('{"error":{"message":"unavailable"}}'),
+      }),
+    }), tracker);
+    expect(tracker.performance('openai', 'test-model')).toMatchObject({ requests: 1, successRate: 0 });
+  });
 
   it('records a streamed answer\'s first-token time and an upstream failure', async () => {
     const tracker = new ServicePerformanceTracker();

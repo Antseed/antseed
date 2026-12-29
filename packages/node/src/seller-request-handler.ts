@@ -81,7 +81,6 @@ import { announcedProviderId } from './discovery/provider-id.js';
 import { isNativeVideoProtocol } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
-  chatResponseFailure,
   detectRequestServiceApiProtocol,
   selectTargetProtocolForRequest,
 } from '@antseed/api-adapter';
@@ -95,7 +94,7 @@ import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type Bil
 import { FreeRouteLimiter } from './free-route-limiter.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
-import { StreamOutcome } from './health/stream-outcome.js';
+import { bufferedChatFailure, StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
 
 type ProviderTokenPricing = import('./interfaces/seller-provider.js').ProviderTokenPricingUsdPerMillion;
@@ -1153,7 +1152,8 @@ export class SellerRequestHandler {
       let responseStartedAt = startTime;
       // First generated token and in-stream failures of a streamed answer, for the performance this seller announces.
       const chat = detectRequestServiceApiProtocol(request) === 'openai-chat-completions';
-      const streamOutcome = new StreamOutcome(chat);
+      const streamOutcome = new StreamOutcome(chat ? 'all' : undefined);
+      let chatFailed = false;
       let responseForAuth: SerializedHttpResponse | null = null;
       let streamAuthStatusCode = 0;
       let streamAuthHeaders: Record<string, string> | null = null;
@@ -1276,8 +1276,8 @@ export class SellerRequestHandler {
           const billable = videoRoute?.action !== 'retrieve';
           if (streamedResponseStarted) streamOutcome.finish();
           // A failed chat reply must not cancel a concurrent probe. Send no error text.
-          const chatFailed = chat && statusCode >= 200 && statusCode < 300
-            && (streamedResponseStarted ? streamOutcome.failed : chatResponseFailure(upstreamBody) !== null);
+          chatFailed = chat && statusCode >= 200 && statusCode < 300
+            && (streamedResponseStarted ? streamOutcome.failed : bufferedChatFailure(upstreamBody, 'all') !== null);
           if (chatFailed) {
             this._deps.emit('provider:failure', { provider, service: requestedModel, billable });
           } else {
@@ -1431,7 +1431,7 @@ export class SellerRequestHandler {
           if (!providerAnswered) streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
-            ok: failureMessage === null && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
+            ok: failureMessage === null && !chatFailed && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
             ...(firstTokenAt !== null ? { firstTokenMs: firstTokenAt - startTime, streamMs: finishedAt - firstTokenAt } : {}),
             outputTokens: responseUsage.outputTokens,
           }, finishedAt);

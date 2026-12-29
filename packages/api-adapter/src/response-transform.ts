@@ -15,12 +15,10 @@ import {
   extractErrorMessage,
   headerValue,
   isNonEmptyString,
-  isSseFailure,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
   parseSseBlock,
-  parseSseBuffer,
   reasoningUsageFields,
   type ReportedUsage,
 } from './utils.js';
@@ -141,43 +139,40 @@ function responseError(parsed: Record<string, unknown>, eventName: string | null
     && !['choices', 'output', 'content'].some((field) => field in parsed);
   const error = frameErrorOf(parsed, eventName) ?? (flat ? parsed : null);
   if (!error) return null;
-  const code = isNonEmptyString(error.code) ? error.code : undefined;
+  // A numeric code inside an error identifies a provider failure, not the HTTP status.
+  const code = isNonEmptyString(error.code) ? error.code
+    : isRecord(parsed.error) && Number.isFinite(error.code) ? String(error.code) : undefined;
   const type = isNonEmptyString(error.type) ? error.type : undefined;
   const message = isNonEmptyString(error.message) ? error.message : undefined;
   return code || type || message ? { code, type, message } : null;
 }
 
 /**
- * Reads a chat reply (JSON or buffered SSE) or one already parsed stream frame.
+ * Reads a parsed chat reply or one JSON frame from a chat stream.
+ * Probes check the first choice. A buyer request can ask for several and fails if any reports an error.
  * Returns null when no failure is recognized, or {} for a failure without details
  * such as an error finish reason. The fields are raw upstream errors for
  * classification only. Never log them or include them in health diagnostics.
  */
-export function chatResponseFailure(body: Uint8Array | Record<string, unknown>): ResponseError | null {
-  if (!(body instanceof Uint8Array)) return chatFrameFailure(body);
-  const text = decoder.decode(body).trimStart();
-  if (text.startsWith('{')) {
-    const parsed = parseJsonObject(text);
-    return parsed ? chatFrameFailure(parsed) : null;
-  }
-  // A provider can enable streaming even for a one-token probe.
-  for (const event of parseSseBuffer(text + '\n\n').events) {
-    const parsed = event.data.trimStart().startsWith('{') ? parseJsonObject(event.data) : null;
-    const error = parsed && chatFrameFailure(parsed, event.event);
-    if (error) return error;
-    if (isSseFailure(event, parsed)) return {};
-  }
-  return null;
-}
-
-function chatFrameFailure(parsed: Record<string, unknown>, eventName: string | null = null): ResponseError | null {
+export function chatResponseFailure(
+  parsed: Record<string, unknown>,
+  eventName: string | null = null,
+  choices: 'first' | 'all' = 'first',
+): ResponseError | null {
   const error = responseError(parsed, eventName);
   if (error) return error;
 
-  const choice: unknown = Array.isArray(parsed.choices) ? parsed.choices[0] : undefined;
-  if (!isRecord(choice)) return null;
-  const choiceError = choice.error ? responseError(choice) : null;
-  return choiceError ?? (choice.finish_reason === 'error' ? {} : null);
+  if (!Array.isArray(parsed.choices)) return null;
+  let failed = false;
+  for (const choice of parsed.choices) {
+    if (isRecord(choice)) {
+      const details = choice.error ? responseError(choice) : null;
+      if (details) return details;
+      if (choice.finish_reason === 'error') failed = true;
+    }
+    if (choices === 'first') break;
+  }
+  return failed ? {} : null;
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {

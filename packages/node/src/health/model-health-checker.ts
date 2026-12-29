@@ -1,4 +1,4 @@
-import { chatResponseFailure } from '@antseed/api-adapter';
+import { bufferedChatFailure } from './stream-outcome.js';
 import type { ServiceHealth, ServiceHealthReason, ServiceHealthSource, ServiceHealthState } from '../discovery/peer-metadata.js';
 import { serviceHealthOf } from '../discovery/peer-metadata.js';
 import { PROVIDER_BUSY_HEADER, type Provider, type ServiceHealthStatus, type UpstreamAccountStatus } from '../interfaces/seller-provider.js';
@@ -491,7 +491,7 @@ export class ModelHealthChecker {
       outcome = isBusyAnswer(response) ? 'inconclusive' : classifyProbeStatus(response.statusCode);
       reason = reasonForStatus(response.statusCode);
       const chatFailure = outcome === 'healthy' && response.statusCode < 300 && protocol === 'openai-chat-completions'
-        ? chatResponseFailure(response.body) : null;
+        ? bufferedChatFailure(response.body, 'first') : null;
       if (chatFailure) {
         outcome = 'unhealthy';
         // Partial completion text can mention billing without the account being out of credit.

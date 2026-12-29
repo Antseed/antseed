@@ -189,6 +189,9 @@ describe('ModelHealthChecker', () => {
 
   it.each([
     { error: { message: 'model unavailable' } },
+    { error: { code: 402 } },
+    { error: { code: 10042 } },
+    { choices: [{ error: { code: 429 } }] },
     { choices: [{ error: { message: 'generation failed' } }] },
     { choices: [{ finish_reason: 'error' }] },
   ])('does not recover a failing service on an HTTP 200 probe reporting %j', async (error) => {
@@ -203,7 +206,7 @@ describe('ModelHealthChecker', () => {
     await checker.runSweep();
     expect(statusOf(provider, 'model-a')).toBe('failing');
     await checker.runSweep();
-    expect(checker.getSnapshot()[0]).toMatchObject({ status: 'failing', consecutiveFailures: 2 });
+    expect(checker.getSnapshot()[0]).toMatchObject({ status: 'failing', consecutiveFailures: 2, reason: 'upstream_error', lastStatusCode: 200 });
     await checker.runSweep();
     expect(statusOf(provider, 'model-a')).toBe('healthy');
   });
@@ -249,10 +252,14 @@ describe('ModelHealthChecker', () => {
   });
 
   it.each([
-    ['data: {"error":{"type":"insufficient_quota"}}', 'out_of_credit'],
-    ['event: error\ndata: {"message":"unavailable"}', 'upstream_error'],
-    ['data: {"choices":[{"finish_reason":"error"}]}', 'upstream_error'],
-  ])('counts a streamed probe failure and recovers on a clean stream: %s', async (frame, reason) => {
+    ['data: {"error":{"type":"insufficient_quota"}}', 'out_of_credit', '\n\n'],
+    ['data: {"code":"busy","message":"unavailable"}', 'upstream_error', '\n'],
+    ['data: {"error":{"type":"insufficient_quota"}}', 'out_of_credit', '\r\r'],
+    ['data: {"error":{"message":"unavailable"}}', 'upstream_error', '\r\n\r\n'],
+    ['event: error\ndata: {"message":"insufficient_quota"}', 'out_of_credit', '\n\n'],
+    ['event: error\ndata: {"message":"unavailable"}', 'upstream_error', '\n\n'],
+    ['data: {"choices":[{"finish_reason":"error"}]}', 'upstream_error', '\n\n'],
+  ])('counts a streamed probe failure and recovers on a clean stream: %s', async (frame, reason, separator) => {
     let attempt = 0;
     const provider = makeProvider({
       services: ['model-a'],
@@ -261,7 +268,7 @@ describe('ModelHealthChecker', () => {
         const end = attempt === 2 ? frame : 'data: {"choices":[{"finish_reason":"length"}]}';
         return {
           requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' },
-          body: new TextEncoder().encode('data: {"choices":[{"delta":{"content":"extra usage"}}]}\n\n' + end + '\n\ndata: [DONE]\n\n'),
+          body: new TextEncoder().encode(['data: {"choices":[{"delta":{"content":"extra usage"}}]}', end, 'data: [DONE]', ''].join(separator)),
         };
       },
     });
