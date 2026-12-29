@@ -50,7 +50,7 @@ test('policyExclusionReasons explains every exclusion in plain words', () => {
     ['cached input price $0.2 over cap $0.1'],
   )
   assert.deepEqual(
-    policyExclusionReasons({ maxImageUsdPerImage: 0.02, maxInputUsdPerMillion: 0 }, facts({ imageUsdPerImage: 0.04 })),
+    policyExclusionReasons({ maxImageUsdPerImage: 0.02, maxInputUsdPerMillion: 5 }, facts({ imageUsdPerImage: 0.04 })),
     ['image price $0.04 over cap $0.02'],
   )
   assert.deepEqual(
@@ -75,6 +75,36 @@ test('an input cap also caps cached input when the policy sets no cached-input c
   assert.deepEqual(
     policyExclusionReasons({ maxInputUsdPerMillion: 5, maxCachedInputUsdPerMillion: 0.5 }, facts({ cachedInputUsdPerMillion: 0.75 })),
     ['cached input price $0.75 over cap $0.5'],
+  )
+})
+
+test('token price caps apply to an image offer that announces token prices', () => {
+  const caps = { maxInputUsdPerMillion: 1, maxOutputUsdPerMillion: 2, maxImageUsdPerImage: 0.05 }
+  const image = (tokens: Partial<PolicyPeerFacts>): PolicyPeerFacts =>
+    facts({ imageUsdPerImage: 0.04, inputUsdPerMillion: null, outputUsdPerMillion: null, ...tokens })
+
+  assert.deepEqual(
+    policyExclusionReasons(caps, image({ inputUsdPerMillion: 900, outputUsdPerMillion: 900 })),
+    ['input price $900 over cap $1', 'output price $900 over cap $2'],
+  )
+  assert.deepEqual(
+    policyExclusionReasons(caps, image({ inputUsdPerMillion: 900, outputUsdPerMillion: 0 })),
+    ['input price $900 over cap $1'],
+  )
+  assert.deepEqual(
+    policyExclusionReasons(caps, image({ inputUsdPerMillion: 0, outputUsdPerMillion: 900 })),
+    ['output price $900 over cap $2'],
+  )
+  assert.deepEqual(
+    policyExclusionReasons(caps, image({ inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 900 })),
+    ['cached input price $900 over input cap $1'],
+  )
+  // No announced token price, token prices within the caps, or no token caps: allowed.
+  assert.deepEqual(policyExclusionReasons(caps, image({})), [])
+  assert.deepEqual(policyExclusionReasons(caps, image({ inputUsdPerMillion: 1, outputUsdPerMillion: 2 })), [])
+  assert.deepEqual(
+    policyExclusionReasons({ maxImageUsdPerImage: 0.05 }, image({ inputUsdPerMillion: 900, outputUsdPerMillion: 900 })),
+    [],
   )
 })
 

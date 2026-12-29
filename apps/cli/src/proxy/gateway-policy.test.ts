@@ -1635,6 +1635,29 @@ function draw(h: Harness, headers: Record<string, string> = {}, model = 'img-mod
   })
 }
 
+test('token price caps refuse an image seller whose token prices exceed them, pinned or automatic', async (t) => {
+  const policy = withPolicy({ maxInputUsdPerMillion: 1, maxOutputUsdPerMillion: 2, maxImageUsdPerImage: 0.05 })
+  const expensiveTokens = makeImagePeer('a', 0.04, 900)
+  const withinCaps = makeImagePeer('b', 0.04, 1)
+  const noTokenPrice: PeerInfo = { ...makeImagePeer('c', 0.04, 0), providerPricing: undefined }
+
+  const onlyExpensive = await startHarness(t, [expensiveTokens])
+  assert.equal((await draw(onlyExpensive, policy)).status, 502)
+  const pinned = await draw(onlyExpensive, { ...policy, 'x-antseed-pin-peer': expensiveTokens.peerId })
+  assert.equal(pinned.status, 403)
+  const { error } = await pinned.json() as { error: { code: string; message: string } }
+  assert.equal(error.code, 'peer_not_allowed')
+  assert.match(error.message, /input price \$900 over cap \$1; output price \$900 over cap \$2/)
+  assert.deepEqual(onlyExpensive.dispatched, [])
+
+  for (const seller of [withinCaps, noTokenPrice]) {
+    const h = await startHarness(t, [expensiveTokens, seller])
+    assert.equal((await draw(h, policy)).status, 200, seller.displayName)
+    assert.equal((await draw(h, { ...policy, 'x-antseed-pin-peer': seller.peerId })).status, 200, seller.displayName)
+    assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [seller.peerId, seller.peerId])
+  }
+})
+
 test('under free-only price caps paid sellers are refused on every path and free ones serve', async (t) => {
   const freeText = makePeer('e', { input: 0, output: 0, trust: 60 })
   const paidText = makePeer('a', { input: 1, output: 1, trust: 95 })

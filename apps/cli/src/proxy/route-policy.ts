@@ -158,18 +158,19 @@ function pricingExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerFacts):
   if (isImageOffer) {
     reasons.push(...priceCapReasons('image', facts.imageUsdPerImage, policy.maxImageUsdPerImage, true))
   }
-  if (!isImageOffer || freeOnly) {
-    const requireKnownTokenPrices = !isImageOffer
-    reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, requireKnownTokenPrices))
-    reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, requireKnownTokenPrices))
-    // Cached input is input: without its own cap, the input cap bounds it. A
-    // seller without a cached-input price never charges a cached rate, so the
-    // cap only bites when one is advertised.
-    if (policy.maxCachedInputUsdPerMillion !== undefined) {
-      reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxCachedInputUsdPerMillion, false))
-    } else {
-      reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxInputUsdPerMillion, false, requireKnownTokenPrices ? 'input cap' : 'cap'))
-    }
+  // An image answer is billed for its tokens on top of its images, so the token
+  // caps apply to it too. An image offer may announce no token price: then only
+  // its images are billed.
+  const requireKnownTokenPrices = !isImageOffer
+  reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, requireKnownTokenPrices))
+  reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, requireKnownTokenPrices))
+  // Cached input is input: without its own cap, the input cap bounds it. A
+  // seller without a cached-input price never charges a cached rate, so the
+  // cap only bites when one is advertised.
+  if (policy.maxCachedInputUsdPerMillion !== undefined) {
+    reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxCachedInputUsdPerMillion, false))
+  } else {
+    reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxInputUsdPerMillion, false, 'input cap'))
   }
   if (freeOnly && facts.freeBillingRoute === false && reasons.length === 0) {
     reasons.push('billing route is not free, free sellers only')
