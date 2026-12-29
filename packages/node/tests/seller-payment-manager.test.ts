@@ -3658,7 +3658,7 @@ describe('SellerPaymentManager', () => {
           // The seller still closes the channel with what the buyer signed, stored with its bytes.
           const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose-hash');
           await mgr.settleSession(buyerIdentity.peerId);
-          expect(close).toHaveBeenCalledWith(expect.anything(), channelId, 1_000_000n, metadata, '0xdead');
+          expect(close).toHaveBeenCalledWith(expect.anything(), channelId, 1_000_000n, metadata, storedSig('de'));
         } finally {
           probe.mockRestore();
         }
@@ -3694,7 +3694,7 @@ describe('SellerPaymentManager', () => {
           // Probed again for the auth rather than kept the startup guess.
           expect(probe.mock.calls.length).toBeGreaterThan(probesAtStart);
           const stored = store.getChannel(channelId)!;
-          expect([stored.status, stored.authMax, stored.latestSpendingAuthSig]).toEqual([CHANNEL_STATUS.ACTIVE, '1000000', '0xdead']);
+          expect([stored.status, stored.authMax, stored.latestSpendingAuthSig]).toEqual([CHANNEL_STATUS.ACTIVE, '1000000', storedSig('de')]);
           expect(mgr.hasSession(buyerIdentity.peerId)).toBe(true);
         } finally {
           probe.mockRestore();
