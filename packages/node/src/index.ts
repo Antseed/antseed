@@ -1,6 +1,7 @@
 // Main facade
 export {
   AntseedNode,
+  DEFAULT_SELLER_SHUTDOWN_DRAIN_MS,
   type NodeConfig,
   type NodePaymentsConfig,
   type NodeRelayerConfig,

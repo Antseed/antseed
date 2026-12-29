@@ -121,6 +121,8 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     createResponse?: 'rejected';
     /** Hold each video create at the provider until releaseCreate(). */
     holdCreates?: boolean;
+    /** The provider fails this create (1 for the first) once it is released. */
+    failCreateNumber?: number;
     availableBalance?: bigint;
     /** Available deposits the seller's own read sees, when it differs from the buyer's (funds withdrawn or spent meanwhile). */
     sellerAvailableBalance?: bigint;
@@ -278,9 +280,9 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       },
       handleRequest: vi.fn(async (request: SerializedHttpRequest) => {
         if (request.path.endsWith('/video/queue')) {
-          providerCreates.push(request);
+          const createNumber = providerCreates.push(request);
           if (options.holdCreates) await new Promise<void>((resolve) => { heldCreates.push(resolve); });
-          if (request.path === '/fails') throw new Error('upstream unavailable');
+          if (createNumber === options.failCreateNumber) throw new Error('upstream unavailable');
           if (options.createResponse === 'rejected') {
             return { requestId: request.requestId, statusCode: 400, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ error: 'content policy' })) };
           }
@@ -753,39 +755,83 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.seller.isOneOffChannel(channelId)).toBe(true);
   });
 
-  it.each(['accepts', 'fails'])('handles a video create the provider %s after the wait is over, while the connection is still open, as an answer on time', async (outcome) => {
-    const h = setup({ holdCreates: true });
-    await openChannelWithChat(h);
-    const create = h.send(h.videoRequest('video-1'));
+  it.each([
+    ['accepts', 0, 'flat'], ['accepts', 0, 'cheap'], ['accepts', 20, 'flat'], ['accepts', 20, 'cheap'], ['fails', 0, 'flat'], ['fails', 0, 'cheap'],
+  ] as const)('sends no answer and records no job when the provider %s a video create after a drain of %i ms, while the connection is still open (%s)', async (outcome, shutdownDrainTimeoutMs, videoPricing) => {
+    const h = setup({ holdCreates: true, videoPricing, ...(outcome === 'fails' ? { failCreateNumber: 1 } : {}) });
+    const answers: unknown[] = [];
+    void h.send(h.videoRequest('video-1')).then((answer) => answers.push(answer), () => {});
     await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
     const { channelId } = onlyOneOff(h);
     // The stop is past its wait and records the last usage; the connection closes only after that.
     let recorded!: () => void;
-    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 0 });
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs });
     const stopFreeUsage = vi.fn(() => new Promise<void>((resolve) => { recorded = resolve; }));
     Object.assign(node, {
       _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller,
       _sellerFreeUsageManager: { stop: stopFreeUsage, drainPendingUsage: async () => {} },
     });
+    const recordJob = vi.spyOn(ResourceOwnershipStore.prototype, 'recordAcceptedCreate');
     const stopping = node.stop();
     await vi.waitFor(() => expect(stopFreeUsage).toHaveBeenCalled());
-    if (outcome === 'fails') h.providerCreates[0]!.path = '/fails';
+    // Given back at the cutoff, not when the provider answers.
+    await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 }));
     h.releaseCreate();
-    const answer = await Promise.race([create, new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000))]);
+    await h.settle();
 
-    expect(answer?.statusCode).toBe(outcome === 'accepts' ? 200 : 500);
-    if (outcome === 'accepts') {
-      expect(Buffer.from(answer!.body).toString()).toContain('job-1');
-      expect(h.close).not.toHaveBeenCalled();
-    } else {
-      await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 }));
-    }
+    expect(answers).toEqual([]);
+    expect(recordJob).not.toHaveBeenCalled();
+    expect(h.topUp).not.toHaveBeenCalled();
+    expect(h.close).toHaveBeenCalledOnce();
     recorded();
     await stopping;
   });
 
-  it.each(['fails', 'accepts'])('gives back the reserve of a cheap video whose create the provider %s only after the stop has closed its connection', async (outcome) => {
+  it.each(['cheap', 'flat'] as const)('gives back the reserve of a %s video whose create the provider never answers, before the stop is over', async (videoPricing) => {
+    const h = setup({ holdCreates: true, videoPricing });
+    void h.send(h.videoRequest('video-1')).catch(() => {});
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    const { channelId } = onlyOneOff(h);
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 20 });
+    Object.assign(node, { _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller });
+    await node.stop();
+
+    expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
+    expect(h.topUp).not.toHaveBeenCalled();
+  });
+
+  it('gives back the reserve of a cheap video at the next start, when the seller ended before its create was accepted', async () => {
     const h = setup({ holdCreates: true, videoPricing: 'cheap' });
+    void h.send(h.videoRequest('video-1')).catch(() => {});
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    const { channelId } = onlyOneOff(h);
+    // The first chain read after the start fails: until the next one, the channel takes no other create.
+    vi.mocked(h.seller.channelsClient.getSession).mockRejectedValueOnce(new Error('rpc unavailable'));
+    const restarted = h.restartSeller();
+    await restarted.validateHydratedChannels();
+    const usable = await restarted.fundOneOffCreate(channelId);
+    await restarted.checkTimeouts();
+
+    expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
+    expect(usable).toBe(false);
+    expect(restarted.getChannel(channelId)).toMatchObject({ status: 'settled', settledAmount: '0' });
+  });
+
+  it('keeps the channel of a cheap video job the provider accepted when the seller starts again', async () => {
+    const h = setup({ videoPricing: 'cheap' });
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(200);
+    await h.settle();
+    const { channelId } = onlyOneOff(h);
+    const restarted = h.restartSeller();
+    await restarted.validateHydratedChannels();
+
+    expect(h.close).not.toHaveBeenCalled();
+    expect(restarted.isOneOffChannel(channelId)).toBe(true);
+    expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 1 });
+  });
+
+  it.each(['fails', 'accepts'])('gives back the reserve of a cheap video whose create the provider %s only after the stop has closed its connection', async (outcome) => {
+    const h = setup({ holdCreates: true, videoPricing: 'cheap', ...(outcome === 'fails' ? { failCreateNumber: 1 } : {}) });
     void h.send(h.videoRequest('video-1')).catch(() => {});
     await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
     const { channelId } = onlyOneOff(h);
@@ -801,7 +847,6 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     });
     const stopping = node.stop();
     await vi.waitFor(() => expect(providerStopped).toBeDefined());
-    if (outcome === 'fails') h.providerCreates[0]!.path = '/fails';
     h.releaseCreate();
 
     await vi.waitFor(() => expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 }));
@@ -810,7 +855,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
   });
 
   it('takes no fee for a video create the provider accepts only after its connection was closed, while the stop waits for another close', async () => {
-    const h = setup({ holdCreates: true });
+    const h = setup({ holdCreates: true, failCreateNumber: 1 });
     await openChannelWithChat(h);
     // One create fails: its channel is being closed at zero, which the stop waits for.
     const close = h.close.getMockImplementation()!;
@@ -819,7 +864,6 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     h.close.mockImplementationOnce(async (...args: unknown[]) => { await mined; return close(...args); });
     const failing = h.send(h.videoRequest('video-1'));
     await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
-    h.providerCreates[0]!.path = '/fails';
     h.releaseCreate();
     expect((await failing).statusCode).toBe(500);
     expect(h.close).toHaveBeenCalledOnce();

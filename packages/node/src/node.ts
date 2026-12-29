@@ -621,6 +621,8 @@ const BUYER_CHANNEL_RECONCILE_INTERVAL_MS = 5 * 60_000;
  * after it is kept in the channel store and resubmitted on the next start.
  */
 const SELLER_STOP_TOP_UP_WAIT_MS = 5_000;
+/** On a stop, requests in flight and their final SpendingAuths get this long before connections close, unless `shutdownDrainTimeoutMs` says otherwise. */
+export const DEFAULT_SELLER_SHUTDOWN_DRAIN_MS = 60_000;
 /**
  * How long a stop waits for the last free usage records. Transactions are sent
  * one after another, about two a second: this covers some 60 buyers whose
@@ -1024,6 +1026,47 @@ export class AntseedNode extends EventEmitter {
     return this._stopPromise;
   }
 
+  /**
+   * Lets the requests being served, the buyers' last signatures and the bytes still to be sent finish,
+   * all within the drain timeout. Returns how long the stop may still wait for top-ups and unused closes.
+   */
+  private async _drainSeller(handler: SellerRequestHandler): Promise<number> {
+    const timeoutMs = this._config.shutdownDrainTimeoutMs ?? DEFAULT_SELLER_SHUTDOWN_DRAIN_MS;
+    const deadline = Date.now() + timeoutMs;
+    this._sellerPaymentManager?.beginDrain();
+    const draining = handler.drain(timeoutMs);
+    void this.pauseAdvertising('shutting-down').catch((err: unknown) => {
+      debugWarn(`[Node] Could not refresh shutdown metadata: ${String(err)}`);
+    });
+    if (!await draining) {
+      debugWarn(`[Node] Seller drain timed out after ${timeoutMs}ms; closing remaining requests`);
+      return SELLER_STOP_TOP_UP_WAIT_MS;
+    }
+    const drainedAt = Date.now();
+    const signaturesMs = Math.max(0, deadline - drainedAt);
+    const isBuyerConnected = (peerId: string): boolean => {
+      const state = this.getPeerConnectionState(peerId as PeerId);
+      return state === ConnectionState.Open || state === ConnectionState.Authenticated;
+    };
+    await Promise.all([
+      this._sellerPaymentManager?.drainPendingPayments(signaturesMs, isBuyerConnected),
+      this._sellerFreeUsageManager?.drainPendingUsage(signaturesMs, isBuyerConnected),
+    ]);
+    // The payments behind a running top-up were waited for just now: not the same time again after the drain.
+    const topUpWaitMs = Math.max(0, SELLER_STOP_TOP_UP_WAIT_MS - (Date.now() - drainedAt));
+    const outgoing = deadline > Date.now() ? [...this._connectionManager?.connections.values() ?? []] : [];
+    await Promise.all(outgoing.map(async (connection) => {
+      try {
+        if (!await connection.drainOutgoing(Math.max(0, deadline - Date.now()))) {
+          debugWarn('[Node] Shutdown deadline reached before outgoing transport buffers drained');
+        }
+      } catch (err) {
+        debugWarn(`[Node] Could not drain outgoing transport: ${String(err)}`);
+      }
+    }));
+    return topUpWaitMs;
+  }
+
   private async _stop(): Promise<void> {
     // Before the drain below: an RPC probe still in flight can report ready
     // after it and would otherwise start a pass against the closing store.
@@ -1041,43 +1084,7 @@ export class AntseedNode extends EventEmitter {
       debugWarn(`[Node] Failed to stop buyer identity "${context.name}": ${err instanceof Error ? err.message : err}`);
     })));
 
-    let topUpWaitMs = SELLER_STOP_TOP_UP_WAIT_MS;
-    if (this._sellerHandler) {
-      const timeoutMs = this._config.shutdownDrainTimeoutMs ?? 60_000;
-      const deadline = Date.now() + timeoutMs;
-      this._sellerPaymentManager?.beginDrain();
-      const draining = this._sellerHandler.drain(timeoutMs);
-      void this.pauseAdvertising('shutting-down').catch((err: unknown) => {
-        debugWarn(`[Node] Could not refresh shutdown metadata: ${String(err)}`);
-      });
-      const completed = await draining;
-      if (!completed) {
-        debugWarn(`[Node] Seller drain timed out after ${timeoutMs}ms; closing remaining requests`);
-      } else {
-        const drainedAt = Date.now();
-        const signaturesMs = Math.max(0, deadline - drainedAt);
-        const isBuyerConnected = (peerId: string): boolean => {
-          const state = this._connectionManager?.getConnection(peerId as PeerId)?.state;
-          return state === ConnectionState.Open || state === ConnectionState.Authenticated;
-        };
-        await Promise.all([
-          this._sellerPaymentManager?.drainPendingPayments(signaturesMs, isBuyerConnected),
-          this._sellerFreeUsageManager?.drainPendingUsage(signaturesMs, isBuyerConnected),
-        ]);
-        // The payments behind a running top-up were waited for just now: not the same time again below.
-        topUpWaitMs = Math.max(0, topUpWaitMs - (Date.now() - drainedAt));
-        const outgoing = deadline > Date.now() ? [...this._connectionManager?.connections.values() ?? []] : [];
-        await Promise.all(outgoing.map(async (connection) => {
-          try {
-            if (!await connection.drainOutgoing(Math.max(0, deadline - Date.now()))) {
-              debugWarn('[Node] Shutdown deadline reached before outgoing transport buffers drained');
-            }
-          } catch (err) {
-            debugWarn(`[Node] Could not drain outgoing transport: ${String(err)}`);
-          }
-        }));
-      }
-    }
+    const topUpWaitMs = this._sellerHandler ? await this._drainSeller(this._sellerHandler) : SELLER_STOP_TOP_UP_WAIT_MS;
 
     // Give in-transit NeedAuth messages time to arrive on the DataChannel,
     // then wait for their handlers to finish. This ensures the seller has a

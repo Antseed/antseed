@@ -10,7 +10,7 @@ import type {
   CloseChannelRejectCode,
 } from '../types/protocol.js';
 import { DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS, VIDEO_JOB_HOLD_CODES } from '../types/protocol.js';
-import { withTimeout } from '../discovery/verification-utils.js';
+import { withTimeout } from '../utils/with-timeout.js';
 import { ChannelsClient, type ChannelInfo } from './evm/channels-client.js';
 import {
   SPENDING_AUTH_TYPES,
@@ -464,7 +464,7 @@ export class SellerPaymentManager {
    *  before a retry succeeds, we keep the most recent higher ceiling because it
    *  subsumes the older request. */
   private readonly _pendingTopUp = new Map<string, PendingTopUp>();
-  /** Channels whose stored top-up is still to be checked since startup (a one-off channel's, or one whose RPC read failed): the periodic check restores it. */
+  /** Channels whose stored top-up is still to be checked since startup (a one-off channel's, or one whose RPC read failed), and one-off channels whose create was not accepted before it: the periodic check restores or closes them. */
   private readonly _topUpRestoreDeferred = new Set<string>();
   /** Channels a restart left with spend above the deposit -> until when the buyer is asked to send again what was lost (null: not asked yet). */
   private readonly _restartAsks = new Map<string, number | null>();
@@ -628,6 +628,8 @@ export class SellerPaymentManager {
       this._oneOffChannelIds.add(channel.sessionId);
       // A channel whose create has started may be a running job, which must not count: nothing here tells them apart.
       if (channel.requestCount === 0) this._unacceptedOneOffs.set(channel.sessionId, channel.peerId);
+      // Its create was not accepted before the stop: the first check closes it.
+      if (channel.createPending) this._topUpRestoreDeferred.add(channel.sessionId);
       this._acceptedCumulative.set(channel.sessionId, BigInt(channel.authMax || '0'));
       this._spent.set(channel.sessionId, BigInt(channel.tokensDelivered || '0'));
       this._reserveMax.set(channel.sessionId, BigInt(channel.previousConsumption || '0'));
@@ -1651,9 +1653,13 @@ export class SellerPaymentManager {
    * settleable from the opening reserve, and topUp() locks the rest of the price.
    */
   markOneOffCreateAccepted(channelId: string): void {
-    this._unacceptedOneOffs.delete(channelId);
     const held = this._heldOneOffTopUps.get(channelId);
     const channel = this._channelStore.getChannel(channelId);
+    if (channel?.createPending) {
+      channel.createPending = false;
+      this._channelStore.upsertChannel(channel);
+    }
+    this._unacceptedOneOffs.delete(channelId);
     if (!held || held.toppingUp || !channel || !this._oneOffChannelIds.has(channelId)) return;
     this._acceptedCumulative.set(channelId, held.auth.cumulativeAmount);
     this._latestAuth.set(channelId, held.auth);
@@ -1711,6 +1717,20 @@ export class SellerPaymentManager {
       closing.then(done, done);
     }
     return closing;
+  }
+
+  /**
+   * The stop cut off what was still running: every one-off channel whose create is not accepted yet is
+   * closed at zero now, without waiting for its provider. A close that does not get through before the
+   * seller exits is made at the next start (`createPending`).
+   */
+  closeUnacceptedOneOffs(): void {
+    for (const channelId of this._unacceptedOneOffs.keys()) {
+      if (!this._oneOffChannelIds.has(channelId) || this._closingChannels.has(channelId)) continue;
+      void this.closeOneOffChannel(channelId, 'cut off by the shutdown').catch((err) => {
+        debugWarn(`[SellerPayment] Failed to close one-off channel ${channelId.slice(0, 18)}...: ${this._formatError(err)}`);
+      });
+    }
   }
 
   private async _closeOneOffChannel(channelId: string, reason: string): Promise<boolean> {
@@ -1906,6 +1926,7 @@ export class SellerPaymentManager {
       latestBuyerSig: payload.spendingAuthSig,
       latestSpendingAuthSig: null,
       latestMetadata: payload.metadata,
+      createPending: true,
       ...(batch ? {
         reserveMaxAmount: finalReserve.toString(),
         latestReserveAuthSig: batch.reserveAuthSig,
@@ -1977,6 +1998,8 @@ export class SellerPaymentManager {
   async fundOneOffCreate(channelId: string): Promise<boolean> {
     const channel = this._channelStore.getChannel(channelId);
     if (!channel || !this._oneOffChannelIds.has(channelId)) return false;
+    // Being closed, or left over from before a restart and about to be.
+    if (this._topUpRestoreDeferred.has(channelId) || this._closingChannels.has(channelId) || this._pendingOneOffCloses.has(channelId)) return false;
     const held = this._heldOneOffTopUps.get(channelId);
     // Needing a top-up and holding none means the held part was lost: the channel only closes now.
     if (!held || held.toppingUp) return !channel.latestReserveAuthSig || !!channel.latestSpendingAuthSig;

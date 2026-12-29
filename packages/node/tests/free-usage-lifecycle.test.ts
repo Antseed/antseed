@@ -7,7 +7,7 @@ vi.mock('../src/utils/debug.js', async (importOriginal) => ({
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { keccak256, verifyTypedData } from 'ethers';
+import { id, keccak256, verifyTypedData } from 'ethers';
 import { BuyerFreeUsageManager } from '../src/payments/buyer-free-usage-manager.js';
 import { SellerFreeUsageManager } from '../src/payments/seller-free-usage-manager.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS } from '../src/payments/channel-store.js';
@@ -20,6 +20,7 @@ import {
   decodeNeedFreeUsageAuth,
 } from '../src/p2p/payment-codec.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
+import { stubWalletRpc } from './helpers/stub-wallet-rpc.js';
 import { AntseedNode } from '../src/node.js';
 import { ConnectionState } from '../src/types/connection.js';
 import { MessageType, type FreeUsageAuthPayload, type FreeUsageOpenPayload } from '../src/types/protocol.js';
@@ -1299,16 +1300,20 @@ describe('FreeUsage P2P lifecycle', () => {
 
 describe('free usage while the seller stops', () => {
   /** A seller whose buyer signs `signAfterMs` after it is asked (null: never), and whose last free answers end during the drain. */
-  async function stoppingSeller(options: { signAfterMs: number | null; answers?: number; connected?: () => boolean }) {
+  async function stoppingSeller(options: { signAfterMs: number | null; answers?: number; connected?: () => boolean; realClient?: boolean }) {
     const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
     const sellerManager = new SellerFreeUsageManager(seller, sellerConfig());
-    const client = installMockClient(sellerManager);
+    // The real one is only watched: see stubWalletRpc.
+    const client = options.realClient ? Object.assign(sellerManager.client, { open: vi.fn(sellerManager.client.open) }) as unknown as ReturnType<typeof installMockClient> : installMockClient(sellerManager);
     const buyerMux = new PaymentMux({ send: (frame: Uint8Array) => {
       const auth = decodeFreeUsageAuth(decodeSentFrame(frame).payload);
       setTimeout(() => sellerManager.handleAuth(buyer.peerId, auth, sellerMux), options.signAfterMs!);
     } } as any);
+    /** The sequences the seller acknowledged; 0 is the open. */
+    const acked: string[] = [];
     const sellerMux = new PaymentMux({ send: (frame: Uint8Array) => {
       const message = decodeSentFrame(frame);
+      if (message.type === MessageType.FreeUsageAck) acked.push(decodeFreeUsageAck(message.payload).acceptedSequence!);
       if (message.type !== MessageType.NeedFreeUsageAuth || options.signAfterMs === null) return;
       void buyerManager.handleNeedAuth(seller.peerId, decodeNeedFreeUsageAuth(message.payload), buyerMux);
     } } as any);
@@ -1335,7 +1340,7 @@ describe('free usage while the seller stops', () => {
       },
     });
     const sequences = (write: { mock: { calls: unknown[][] } }) => write.mock.calls.map((call) => call[2]);
-    return { node, client, sellerManager, sellerMux, recorded: () => sequences(client.record), closed: () => sequences(client.close) };
+    return { node, client, sellerManager, sellerMux, acked, recorded: () => sequences(client.record), closed: () => sequences(client.close) };
   }
 
   /** The same, with 17 answers signed before the stop: the first 16 fill a batch, so record 16 is being mined while 17 waits. */
@@ -1396,8 +1401,8 @@ describe('free usage while the seller stops', () => {
     }
   });
 
-  it('still sends a signature that came after its turn in the last flush, when its buyer then leaves', async () => {
-    const { node, client, sellerManager, sellerMux, closed } = await stoppingSeller({ signAfterMs: 0, answers: 0 });
+  it.each(['stays', 'then leaves'])('acknowledges no signature that comes after its turn in the last flush, when its buyer %s', async (buyerThen) => {
+    const { node, client, sellerManager, sellerMux, acked, recorded, closed } = await stoppingSeller({ signAfterMs: 0, answers: 0 });
     const answer = () => sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
     const sessions = (sellerManager as any)._sessions as Map<string, any>;
     const session = sessions.get(buyer.peerId);
@@ -1411,13 +1416,42 @@ describe('free usage while the seller stops', () => {
 
     const stopping = node.stop();
     await vi.waitFor(() => expect(session.openedOnChain && session.pendingRecord === null && mined !== undefined).toBe(true));
+    const signed = vi.spyOn(sellerManager, 'handleAuth');
     answer();
-    await vi.waitFor(() => expect(session.acceptedSequence).toBe(2n));
-    sellerManager.onPeerDisconnect(buyer.peerId);
+    await vi.waitFor(() => expect(signed).toHaveBeenCalledOnce());
     await flushAsync();
-    expect(closed()).toEqual([2n]);
+    if (buyerThen === 'then leaves') sellerManager.onPeerDisconnect(buyer.peerId);
+    await flushAsync();
     mined();
     await stopping;
+    expect(recorded().sort()).toEqual([1n, 1n]);
+    expect(closed()).toEqual([]);
+    expect(acked).toEqual(['0', '1']);
+  });
+
+  it.each([
+    ['open', []], ['record', ['open']], ['close', ['open']],
+  ] as const)('sends no %s that still waits for its gas estimate when the time for the last flush is over', async (held, sentBefore) => {
+    const { sellerManager, sellerMux } = await stoppingSeller({ signAfterMs: 0, answers: 0, realClient: true });
+    const selectors = {
+      open: id('open(address,bytes32,uint256,bytes)').slice(0, 10),
+      record: id('record(bytes32,uint256,bytes,uint256,bytes)').slice(0, 10),
+      close: id('close(bytes32,uint256,bytes,uint256,bytes)').slice(0, 10),
+    };
+    let release: (() => void) | undefined;
+    const sent = stubWalletRpc(sellerManager.client, async (method, params) => {
+      if (method === 'eth_estimateGas' && params[0].data.startsWith(selectors[held])) await new Promise<void>((resolve) => { release = resolve; });
+    });
+    sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
+    await vi.waitFor(() => expect([...(sellerManager as any)._sessions.values()][0].pendingRecord).not.toBeNull());
+    if (held === 'close') sellerManager.onPeerDisconnect(buyer.peerId);
+
+    const stopping = sellerManager.stop(500);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    await stopping;
+    release!();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(sent.map((tx) => tx.data.slice(0, 10))).toEqual(sentBefore.map((write) => selectors[write]));
   });
 
   it('starts no record when the open before it is mined only after the stop is over', async () => {

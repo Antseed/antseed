@@ -346,7 +346,7 @@ export class SellerRequestHandler {
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** Set once shutdown begins: new requests get 503 while the ones in flight finish. */
   private _draining = false;
-  /** Set when the drain deadline passed: late frames and billing are dropped. */
+  /** Set when the drain deadline passed: late frames, video jobs and billing are dropped. */
   private _aborted = false;
   /** Requests being served, which shutdown waits for. */
   private readonly _pendingRequests = new Set<Promise<void>>();
@@ -374,6 +374,8 @@ export class SellerRequestHandler {
         new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
       ]);
       this._aborted = !completed;
+      // From here on no create can be accepted, so what is locked for one goes back, whatever its provider still does.
+      if (!completed) this._deps.sellerPaymentManager?.closeUnacceptedOneOffs();
       return completed;
     } finally {
       clearTimeout(timer);
@@ -1238,11 +1240,9 @@ export class SellerRequestHandler {
       let unitCostUsdc = 0n;
       // The provider returned an answer: it is told once whether the answer's end reached the buyer's connection.
       let providerAnswered = false;
-      let deliveryReported = false;
-      let answerEndSent = false;
+      let answerEndSent: boolean | undefined;
       const reportDelivery = (endSent: boolean): void => {
-        if (!providerAnswered || deliveryReported) return;
-        deliveryReported = true;
+        if (!providerAnswered || answerEndSent !== undefined) return;
         answerEndSent = endSent;
         this._reportDelivery(provider, request, mux, endSent);
       };
@@ -1298,9 +1298,6 @@ export class SellerRequestHandler {
             return;
           }
         }
-        // A video create still ends as usual after the deadline, its job recorded or its channel closed at zero, but only
-        // while its connection is open: a buyer that can't get the job's id must not pay for it.
-        const cutOff = (): boolean => this._aborted && (videoRoute?.action !== 'create' || isEnded(conn.state));
         // The last moment to refuse: the provider has seen nothing yet.
         if (this._draining) {
           this._closeOneOffBestEffort(oneOffChannelId, 'seller shutting down');
@@ -1348,7 +1345,8 @@ export class SellerRequestHandler {
             },
           }, isDownload);
           providerAnswered = true;
-          if (cutOff()) return this._closeOneOffBestEffort(oneOffChannelId, 'video create cut off by the shutdown');
+          // Too late: a video create's channel was closed at the deadline, so its job is not recorded either.
+          if (this._aborted) return;
           // Before the answer's end reaches the buyer, which may then credit its worker.
           if (colonyPoolRoute && billedChannelId && response.statusCode < 400) {
             const worker = sealedResponseWorker(response.body);
@@ -1436,7 +1434,7 @@ export class SellerRequestHandler {
             }));
           }
         } catch (err) {
-          if (cutOff()) return this._closeOneOffBestEffort(oneOffChannelId, 'video create cut off by the shutdown');
+          if (this._aborted) return;
           const message = err instanceof Error ? err.message : "Internal error";
           // An exception can quote the upstream's answer; content-free mode keeps only that it failed.
           failureMessage = isContentFreeLogging() ? 'provider call failed' : message;

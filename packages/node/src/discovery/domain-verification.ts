@@ -1,5 +1,6 @@
 import { resolveTxt } from "node:dns/promises";
 import { fetchPublicProof } from '../reputation/public-json.js';
+import { withTimeout } from '../utils/with-timeout.js';
 
 import type { DomainVerificationClaim, DomainVerificationMethod, PeerMetadata } from "./peer-metadata.js";
 import {
@@ -8,7 +9,6 @@ import {
   formatError,
   normalizePeerId,
   readBodyWithLimit,
-  withTimeout,
   withTimeoutSignal,
 } from "./verification-utils.js";
 

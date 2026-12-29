@@ -7,6 +7,8 @@ export interface FreeUsageClientConfig {
   fallbackRpcUrls?: string[];
   contractAddress: string;
   evmChainId?: number;
+  /** Runs right before a transaction is first sent, once its nonce, gas and fees are read; when it throws, nothing is sent. */
+  beforeSend?: () => void;
 }
 
 export interface FreeUsageAgentStats {
@@ -37,8 +39,11 @@ const FREE_USAGE_ABI = [
 ] as const;
 
 export class FreeUsageClient extends BaseEvmClient {
+  private readonly _beforeSend: (() => void) | undefined;
+
   constructor(config: FreeUsageClientConfig) {
     super(config.rpcUrl, config.contractAddress, config.fallbackRpcUrls, config.evmChainId);
+    this._beforeSend = config.beforeSend;
   }
 
   async open(
@@ -48,7 +53,7 @@ export class FreeUsageClient extends BaseEvmClient {
     deadline: bigint,
     buyerSig: string,
   ): Promise<string> {
-    return this._execWrite(signer, FREE_USAGE_ABI, 'open', buyer, salt, deadline, buyerSig);
+    return this._execWriteChecked(signer, null, this._beforeSend, FREE_USAGE_ABI, 'open', buyer, salt, deadline, buyerSig);
   }
 
   async record(
@@ -59,7 +64,7 @@ export class FreeUsageClient extends BaseEvmClient {
     deadline: bigint,
     buyerSig: string,
   ): Promise<string> {
-    return this._execWrite(signer, FREE_USAGE_ABI, 'record', channelId, sequence, metadata, deadline, buyerSig);
+    return this._execWriteChecked(signer, null, this._beforeSend, FREE_USAGE_ABI, 'record', channelId, sequence, metadata, deadline, buyerSig);
   }
 
   async close(
@@ -70,7 +75,7 @@ export class FreeUsageClient extends BaseEvmClient {
     deadline: bigint,
     buyerSig: string,
   ): Promise<string> {
-    return this._execWrite(signer, FREE_USAGE_ABI, 'close', channelId, sequence, metadata, deadline, buyerSig);
+    return this._execWriteChecked(signer, null, this._beforeSend, FREE_USAGE_ABI, 'close', channelId, sequence, metadata, deadline, buyerSig);
   }
 
   async getSession(channelId: string): Promise<FreeUsageChannelInfo> {

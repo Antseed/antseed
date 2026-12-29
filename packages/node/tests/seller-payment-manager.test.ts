@@ -11,8 +11,9 @@ import type { Identity } from '../src/p2p/identity.js';
 import type { SpendingAuthPayload } from '../src/types/protocol.js';
 import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
-import { AbiCoder, id, keccak256, Transaction, Wallet, type JsonRpcProvider, type TransactionReceipt } from 'ethers';
+import { AbiCoder, id, keccak256, Wallet } from 'ethers';
 import { AntseedNode } from '../src/node.js';
+import { stubWalletRpc } from './helpers/stub-wallet-rpc.js';
 import { appendWorkerTail } from '@antseed/protocol/worker-attribution';
 import { signSpendingAuth, signReserveAuth, makeChannelsDomain, computeMetadataHash, encodeMetadata, ZERO_METADATA, ZERO_METADATA_HASH } from '../src/payments/evm/signatures.js';
 import type { SpendingAuthMessage, ReserveAuthMessage, SpendingAuthMetadata } from '../src/payments/evm/signatures.js';
@@ -325,42 +326,23 @@ describe('SellerPaymentManager', () => {
     vi.mocked(client.reserve).mockRestore();
     vi.mocked(client.close).mockRestore();
 
-    // The real wallet and chain client; only the RPC is a stub.
-    const block = {
-      number: '0x1', hash: '0x' + '11'.repeat(32), parentHash: '0x' + '22'.repeat(32), timestamp: '0x1', nonce: '0x0000000000000000', difficulty: '0x0',
-      gasLimit: '0x1c9c380', gasUsed: '0x0', miner: '0x' + '00'.repeat(20), extraData: '0x', baseFeePerGas: '0x4c4b40', transactions: [],
-    };
-    const sent: Transaction[] = [];
     let release: (() => void) | undefined;
     const held = () => new Promise<void>((resolve) => { release = resolve; });
     let blockReads = 0;
-    vi.spyOn(client.provider as JsonRpcProvider, 'send').mockImplementation(async (method, params) => {
-      switch (method) {
-        case 'eth_getTransactionCount': return '0x7';
-        case 'eth_estimateGas':
-          if (waitsFor === 'the gas estimate' && !release) await held();
-          return '0x5208';
-        case 'eth_getBlockByNumber':
-          blockReads += 1;
-          if (waitsFor !== 'the gas estimate' && blockReads === 1) {
-            // Longer than ethers keeps an answer, so the wallet reads again.
-            await new Promise((resolve) => setTimeout(resolve, 300));
-            throw new Error('RPC unavailable');
-          }
-          if (waitsFor !== 'the gas estimate' && blockReads === 2) await held();
-          return block;
-        case 'eth_gasPrice': case 'eth_maxPriorityFeePerGas': return '0xf4240';
-        case 'eth_feeHistory': return { reward: [] };
-        case 'eth_blockNumber': return '0x1';
-        case 'eth_sendRawTransaction': {
-          const tx = Transaction.from((params as string[])[0]!);
-          sent.push(tx);
-          return tx.hash;
-        }
-        default: throw new Error(`unexpected ${method}`);
+    const sent = stubWalletRpc(client, async (method) => {
+      if (waitsFor === 'the gas estimate') {
+        if (method === 'eth_estimateGas' && !release) await held();
+        return;
       }
+      if (method !== 'eth_getBlockByNumber') return;
+      blockReads += 1;
+      if (blockReads === 1) {
+        // Longer than ethers keeps an answer, so the wallet reads again.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        throw new Error('RPC unavailable');
+      }
+      if (blockReads === 2) await held();
     });
-    vi.spyOn(client.provider, 'getTransactionReceipt').mockImplementation(async (hash) => ({ hash, status: 1 }) as unknown as TransactionReceipt);
 
     const channelId = makeChannelId(80);
     const auth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true, salt: channelId, reserveMaxAmount: '800000' });

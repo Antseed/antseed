@@ -81,6 +81,8 @@ export interface StoredChannel {
   workerCreditDue?: string | null;
   /** Seller side: the AntseedChannels contract the channel was reserved on. */
   channelsAddress?: string | null;
+  /** Seller side, one-off channels: true until the create is accepted. A seller that starts with one closes it at zero. */
+  createPending?: boolean;
   createdAt: number;
   updatedAt: number;
 }

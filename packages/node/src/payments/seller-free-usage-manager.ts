@@ -9,7 +9,7 @@ import type {
 } from '../types/protocol.js';
 import { peerIdToAddress } from '../types/peer.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
-import { withTimeout } from '../discovery/verification-utils.js';
+import { withTimeout } from '../utils/with-timeout.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
 import { FreeUsageClient } from './evm/free-usage-client.js';
 import type { SellerFreeTierLimiter } from './seller-free-tier-limiter.js';
@@ -112,10 +112,10 @@ export class SellerFreeUsageManager {
   private readonly _closingSessions = new Map<string, { buyerPeerId: string; session: SellerFreeUsageSession }>();
   /** Sessions a flush of all has not come to yet. */
   private readonly _flushQueue = new Set<SellerFreeUsageSession>();
-  /** Set when the node stops: no flush is scheduled after the final one. */
+  /** Set when the node stops: no flush is scheduled after the final one, so no signature is accepted either. */
   private _stopped = false;
   private readonly _buyerLocks = new Map<string, Promise<void>>();
-  /** Set by a stop with a time limit: no open, record or close starts from then on. One already handed to the wallet can still go out. */
+  /** Set by a stop with a time limit: no open, record or close is sent from then on. */
   private _flushDeadline = Infinity;
 
   constructor(
@@ -133,6 +133,9 @@ export class SellerFreeUsageManager {
       ...(config.fallbackRpcUrls ? { fallbackRpcUrls: config.fallbackRpcUrls } : {}),
       contractAddress: config.freeUsageContractAddress,
       evmChainId: config.chainId,
+      beforeSend: () => {
+        if (Date.now() >= this._flushDeadline) throw new Error('the time for the last flush is over');
+      },
     });
   }
 
@@ -183,14 +186,20 @@ export class SellerFreeUsageManager {
   /** Shutdown drain: gives connected buyers the usual catch-up time (at most `timeoutMs`) to sign for the free usage they were asked about. */
   async drainPendingUsage(timeoutMs: number, isBuyerConnected: (peerId: string) => boolean): Promise<void> {
     const deadline = Date.now() + Math.min(CLOSE_CATCH_UP_WAIT_MS, timeoutMs);
-    const unsigned = (): boolean => [...this._sessions].some(([peerId, session]) => session.expectedUsageBySequence.size > 0 && isBuyerConnected(peerId));
+    const unsigned = (): boolean => {
+      for (const [peerId, session] of this._sessions) {
+        if (session.expectedUsageBySequence.size > 0 && isBuyerConnected(peerId)) return true;
+      }
+      return false;
+    };
     while (Date.now() < deadline && unsigned()) await new Promise((resolve) => setTimeout(resolve, 10));
   }
 
   /**
    * Flushes every pending record one last time and schedules no retry afterwards, so a stopped
-   * node sends no further transactions. With `timeoutMs` it waits at most that long, and starts
-   * no open, record or close after that.
+   * node sends no further transactions. A signature that comes later is refused, not acknowledged:
+   * nothing would record it. With `timeoutMs` it waits at most that long, and sends no open, record
+   * or close after that; one already sent can still be mined.
    */
   async stop(timeoutMs?: number): Promise<void> {
     this._stopped = true;
@@ -383,6 +392,7 @@ export class SellerFreeUsageManager {
       });
       return;
     }
+    if (this._stopped) throw new Error(`the seller has stopped recording, sequence ${sequence} is not accepted`);
 
     const metadataHash = keccak256(payload.metadata);
     if (metadataHash.toLowerCase() !== payload.metadataHash.toLowerCase()) {
