@@ -403,7 +403,7 @@ The flow is standard x402 v2:
 
 If a paid request fails, the client sends it again with the same `PAYMENT-SIGNATURE`. A `400`, `413` or `422` usually says what to change in it first. One payment buys up to five tries, also after a restart of the gateway, until you change the price. x402 client libraries sign a new payment for every call, so the client has to keep the header itself.
 
-After the last try, or once a payment has bought a complete answer, even an empty one, the client gets a `402` with `duplicate_settlement`. The gateway keeps no answers: one that is lost on its way to the client can't be sent again.
+A complete answer, even an empty one, uses the payment up. The gateway keeps it for a day, or until you change the price: if it got lost on its way, the client sends the same request with the same `PAYMENT-SIGNATURE` and gets it again, without another seller being paid. While the first request is still being answered, the client gets a `503` and has to wait. Other requests with a used payment, and any after the last try, get a `402` with `duplicate_settlement`.
 
 The gateway can't refund a payment: a client left without an answer has to ask you. It names the `transaction` from its `PAYMENT-RESPONSE` header or, if it never got one, its party ID and the time. Before you refund it:
 
@@ -450,7 +450,7 @@ The gateway tells the buyer which identity pays with the `x-antseed-buyer-identi
 
 ## Where state lives
 
-- `<data-dir>/gateway/gateway.db`: hashed keys, the request log and spend (SQLite).
+- `<data-dir>/gateway/gateway.db`: hashed keys, the request log, spend and, for a day, the answers to [sold requests](#x402-requests) (SQLite).
 - `<data-dir>/gateway/stream-resume/`: compressed copies of large streamed answers in flight (see [Dropped connections](#dropped-connections)), one folder per running gateway process. A gateway removes the folders of processes that are no longer running when it starts; nothing to back up.
 - `<data-dir>/buyer-identities/<name>/`: each extra identity's wallet key, or a reference to it.
 

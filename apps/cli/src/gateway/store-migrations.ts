@@ -556,14 +556,19 @@ export const MIGRATIONS: readonly string[] = [
   // x402 payments for requests sold without an API key. `transaction_id` is unique because one ledger
   // transaction buys one request, whatever header the payment comes in. One without a receipt was sent to
   // the facilitator, and its outcome is not known; one with no tries left is used. No row is pruned with the
-  // request log: a settled payment is still owed a request, and a used one must not buy another.
+  // request log: a settled payment is still owed a request, and a used one must not buy another. The answer
+  // that it bought is kept for a day, with a hash of the request.
   `
   CREATE TABLE request_payments (
     id TEXT PRIMARY KEY,
     payer TEXT NOT NULL,
     tries_left INTEGER NOT NULL,
     transaction_id TEXT UNIQUE,
-    receipt TEXT
+    receipt TEXT,
+    answered_at INTEGER,
+    request_hash TEXT,
+    answer BLOB
   );
+  CREATE INDEX request_payments_answered ON request_payments(answered_at) WHERE answered_at IS NOT NULL;
   `,
 ]

@@ -333,7 +333,14 @@ export interface LedgerEntryInput {
 }
 
 /** An x402 payment for a sold request. It has no receipt while its outcome is not known, and no tries left once it is used. */
-export type RequestPaymentRecord = { payer: string; triesLeft: number; receipt: SettlementResponse | null }
+export interface RequestPaymentRecord {
+  payer: string
+  triesLeft: number
+  receipt: SettlementResponse | null
+  /** The request that it has bought an answer to, and the answer; both null again after a day. */
+  requestHash: string | null
+  answer: Buffer | null
+}
 
 export interface VideoCommitmentRecord {
   job: string
@@ -814,7 +821,8 @@ export class GatewayStore {
   // ── Payments for sold requests ──────────────────────────────────────────
 
   requestPayment(id: string): RequestPaymentRecord | null {
-    const row = this._stmt('SELECT payer, tries_left AS triesLeft, receipt FROM request_payments WHERE id = ?').get(id) as { payer: string; triesLeft: number; receipt: string | null } | undefined
+    const row = this._stmt('SELECT payer, tries_left AS triesLeft, receipt, request_hash AS requestHash, answer FROM request_payments WHERE id = ?')
+      .get(id) as (Omit<RequestPaymentRecord, 'receipt'> & { receipt: string | null }) | undefined
     return row ? { ...row, receipt: row.receipt && JSON.parse(row.receipt) } : null
   }
 
@@ -830,6 +838,11 @@ export class GatewayStore {
 
   setRequestPaymentTries(id: string, triesLeft: number): void {
     this._stmt('UPDATE request_payments SET tries_left = ? WHERE id = ?').run(triesLeft, id)
+  }
+
+  /** Uses up a payment for the answer to a request. */
+  answerRequestPayment(id: string, requestHash: string, answer: Buffer): void {
+    this._stmt('UPDATE request_payments SET tries_left = 0, answered_at = ?, request_hash = ?, answer = ? WHERE id = ?').run(this._now(), requestHash, answer, id)
   }
 
   deleteRequestPayment(id: string): void {
@@ -1649,8 +1662,10 @@ export class GatewayStore {
    * zeros when a request's attribution moved (a pinned seller replaced by the
    * one that served it). Only the rollup is analyzed: statistics of the log
    * and the ledger would take seconds and could change their queries' plans.
+   * It also drops the answers of sold requests that are older than a day.
    */
   runMaintenance(): void {
+    this._stmt('UPDATE request_payments SET answered_at = NULL, request_hash = NULL, answer = NULL WHERE answered_at < ?').run(this._now() - 24 * HOUR_MS)
     this._db.pragma(`analysis_limit = ${ANALYSIS_LIMIT}`)
     this._db.exec('ANALYZE usage_hourly')
     const before = Math.floor(this._now() / HOUR_MS) * HOUR_MS

@@ -30,6 +30,8 @@ const FEE = { feePayer: 'facilitator::1220cc', synchronizerId: 'global-domain::1
 /** What a buyer says besides the sellers that it could ask: a new payment channel takes up to $1 of its credits. */
 const PREVIEW = { protocol: 'openai-chat-completions', maxReserveAmountUsdc: '1000000' }
 const FREE_SELLER = { peerId: 'a'.repeat(40), eligible: true, inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+/** For a payment that has bought an answer: the same request would get that one again. */
+const OTHER_REQUEST = { max_tokens: 5 }
 const receiptOf = (payment: string) => ({ success: true, transaction: `update-of-${payment}`, network: 'canton:mainnet', payer: 'payer::1220ee' })
 
 type Answer = (res: http.ServerResponse, req: http.IncomingMessage, body: string) => unknown
@@ -204,7 +206,7 @@ test('a request without an API key is answered once its payment on Canton settle
   const [{ tag, model, status }] = store.listRequests({ q: 'payer-of-tx-1' }) as [RequestLogRow]
   assert.deepEqual([model, status], ['deepseek-v4-flash', 200])
   assert.ok(logged.includes(`gateway sold a request: tag=${tag} payer=payer-of-tx-1 tx=update-of-tx-1`))
-  assert.equal((await ask('tx-1')).required!.error, 'duplicate_settlement')
+  assert.equal((await ask('tx-1', OTHER_REQUEST)).required!.error, 'duplicate_settlement')
   assert.equal(served.length, 1)
 
   // A request with a key needs no payment. One with a wrong key is still refused, and so is any other without one.
@@ -337,7 +339,7 @@ test('a payment with an unknown outcome is answered 503, never 402', async (t) =
   for (const index of lost.keys()) {
     const { status, receipt } = await ask(`tx-${index}`)
     assert.deepEqual([status, receipt], [200, receiptOf(`tx-${index}`)])
-    assert.equal((await ask(`tx-${index}`)).status, 402)
+    assert.equal((await ask(`tx-${index}`, OTHER_REQUEST)).status, 402)
   }
   assert.equal(served.length, lost.length)
 })
@@ -387,8 +389,7 @@ test('a payment whose request failed buys it again at the same price, also after
   const { status, receipt } = await ask('tx-1')
   assert.deepEqual([status, receipt], [200, receiptOf('tx-1')])
   answers.supported = supported
-  await restart()
-  assert.equal((await ask('tx-1')).status, 402)
+  assert.equal((await ask('tx-1', OTHER_REQUEST)).status, 402)
   assert.equal(settled.length, 2)
 
   // A gateway that stops sells nothing more, even on a connection that is still open.
@@ -443,7 +444,7 @@ test('only a whole chat message uses a payment', async (t) => {
     const { status, error } = await ask(`tx-${payments}`)
     assert.deepEqual([status, error.code], [503, 'request_failed'])
     answers.buyer = buyer
-    assert.deepEqual([(await ask(`tx-${payments}`)).status, (await ask(`tx-${payments}`)).status], [200, 402])
+    assert.deepEqual([(await ask(`tx-${payments}`)).status, (await ask(`tx-${payments}`, OTHER_REQUEST)).status], [200, 402])
   }
   // The buyer goes away before it answers, or in the middle of its answer.
   await failsWith((res) => res.destroy())
@@ -470,14 +471,38 @@ test('only a whole chat message uses a payment', async (t) => {
   assert.equal((await ask('tx-new')).status, 503)
   assert.match(logged.at(-1)!, /disk full$/)
   store.database.exec('DROP TRIGGER full')
-  assert.deepEqual([(await ask('tx-new')).status, (await ask('tx-new')).status], [200, 402])
+  assert.deepEqual([(await ask('tx-new')).status, (await ask('tx-new', OTHER_REQUEST)).status], [200, 402])
   // A message can be empty. Some providers leave out its content when the model used all of its tokens to reason.
   for (const [content, finish_reason] of [['', 'stop'], [null, 'stop'], [undefined, 'length']]) {
     payments += 1
     answers.buyer = (res) => json(res, 200, { choices: [{ message: { role: 'assistant', content }, finish_reason }] })
-    assert.deepEqual([(await ask(`tx-${payments}`)).status, (await ask(`tx-${payments}`)).status], [200, 402])
+    assert.deepEqual([(await ask(`tx-${payments}`)).status, (await ask(`tx-${payments}`, OTHER_REQUEST)).status], [200, 402])
   }
   assert.equal(settled.length, payments + 1)
+})
+
+test('an answer is kept for a day, so that a client that lost it gets it again and no seller is paid twice', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { store, answers, logged, served, settled, restart, ask } = await sell(t)
+  const request = { messages: [{ role: 'user', content: 'Between us' }] }
+  const { answer } = await ask('tx-1', request)
+  const row = store.database.prepare('SELECT * FROM request_payments').get() as object
+  assert.ok(!Object.values(row).some((value) => String(value).includes('Between us')))
+
+  // Neither the facilitator nor the buyer is needed.
+  for (const step of ['supported', 'verify', 'settle', 'preview', 'buyer'] as const) answers[step] = (res) => res.destroy()
+  await restart()
+  const again = await ask('tx-1', request)
+  assert.deepEqual([again.status, again.answer, again.receipt], [200, answer, receiptOf('tx-1')])
+  assert.match(logged.at(-1)!, /^gateway sent the answer to a sold request again: payer=payer-of-tx-1 tx=update-of-tx-1$/)
+  t.mock.timers.tick(24 * 60 * 60 * 1000)
+  await restart()
+  assert.equal((await ask('tx-1', request)).status, 200)
+  t.mock.timers.tick(1)
+  await restart()
+  answers.supported = (res) => json(res, 200, { kinds: [{ scheme: 'exact', network: 'canton:mainnet', extra: FEE }] })
+  assert.equal((await ask('tx-1', request)).required!.error, 'duplicate_settlement')
+  assert.deepEqual([served.length, settled.length], [1, 1])
 })
 
 test('a client learns what to change in its request, and only the operator why another one failed', async (t) => {
@@ -509,80 +534,54 @@ test('a client learns what to change in its request, and only the operator why a
   }
 })
 
-test('a client that leaves before it pays keeps its money, and one that leaves later its payment', async (t) => {
+test('a client that leaves before it pays keeps its money, and one that leaves later gets its answer when it comes back', async (t) => {
   // Room for one request.
-  const { store, key, answers, served, settled, spendFeed, open, ask, holdBack, triesLeft } = await sell(t, 300_000)
-  const { buyer, settle } = answers
-  /** Resolves once the gateway has called a method. */
-  const called = (prototype: any, name: string) => new Promise<void>((resolve) => {
-    const method = prototype[name]
-    t.mock.method(prototype, name, function (this: unknown, ...args: unknown[]) {
-      method.apply(this, args)
-      resolve()
-    }, { times: 1 })
+  const { store, key, served, settled, spendFeed, open, ask, holdBack } = await sell(t, 300_000)
+  /** What the gateway answers the last client with. */
+  let response!: http.ServerResponse
+  let ended!: () => void
+  const original = X402Requests.prototype.sell
+  t.mock.method(X402Requests.prototype, 'sell', async function (this: X402Requests, ...args: Parameters<typeof original>) {
+    response = args[1]
+    await original.apply(this, args)
+    ended()
   })
-  const ended = () => called(X402Requests.prototype, '_end')
+  const over = () => new Promise<void>((resolve) => { ended = resolve })
   const leave = async (req: http.ClientRequest) => {
-    const noticed = called(AbortController.prototype, 'abort')
+    const noticed = once(response, 'close')
     req.on('error', () => {}).destroy()
     await noticed
   }
   // One that leaves before its request has room leaves none of it held.
   spendFeed.state = 'unreachable'
-  const over = ended()
   const early = open('tx-1')
   spendFeed.refresh = async () => {
     await leave(early)
-    // The sale must not end before the gateway has taken the room.
-    await new Promise(setImmediate)
     spendFeed.state = 'reporting'
   }
-  await over
+  await over()
 
-  for (const [step, paid] of [['verify', 0], ['preview', 0], ['settle', 1]] as const) {
+  for (const [step, paid] of [['verify', 0], ['preview', 0], ['settle', 1], ['buyer', 2]] as const) {
+    const payment = `tx-${paid}`
     const reached = holdBack(step)
-    const leaving = open('tx-1')
-    const answer = await reached
+    const leaving = open(payment)
+    const proceed = await reached
     await leave(leaving)
-    const over = ended()
-    answer()
-    await over
-    assert.equal(settled.length, paid)
+    // A client that is back before its request has ended has to wait.
+    const waiting = over()
+    assert.equal((await ask(payment)).status, 503)
+    await waiting
+    const done = over()
+    proceed()
+    await done
+    assert.deepEqual([settled.length, served.length], [paid, paid])
+    store.updateKey(key.id, { limits: { daily: 300_000 * (paid + 1), monthly: null, total: null } })
   }
-  // Nobody was asked for an answer.
-  assert.equal(triesLeft('tx-1'), 5)
-
-  // Nor when it leaves just before its request would go to the buyer.
-  answers.settle = (...args) => {
-    answers.settle = settle
-    spendFeed.state = 'unreachable'
-    settle(...args)
+  for (const payment of ['tx-1', 'tx-2']) {
+    const { status, receipt } = await ask(payment)
+    assert.deepEqual([status, receipt], [200, receiptOf(payment)])
   }
-  const late = open('tx-2').on('error', () => {})
-  await new Promise<void>((resolve) => {
-    spendFeed.refresh = async () => {
-      const over = ended()
-      late.destroy()
-      await over
-      spendFeed.state = 'reporting'
-      resolve()
-    }
-  })
-  await ask(null)
-  assert.equal(served.length, 0)
-  assert.equal(triesLeft('tx-2'), 5)
-
-  // A seller stops, and the client can send its request again. Until then the seller may ask for its money.
-  const working = new Promise<http.IncomingMessage>((resolve) => { answers.buyer = (_res, req) => resolve(req) })
-  const cancelled = open('tx-1')
-  const request = await working
-  await Promise.all([once(request.socket, 'close'), leave(cancelled)])
-  answers.buyer = buyer
-  assert.equal(triesLeft('tx-1'), 4)
-  assert.equal((await ask('tx-1')).status, 503)
-  store.updateKey(key.id, { limits: { daily: 900_000, monthly: null, total: null } })
-  for (const payment of ['tx-1', 'tx-2']) assert.equal((await ask(payment)).status, 200)
-  assert.equal(settled.length, 2)
+  assert.deepEqual([settled.length, served.length], [2, 2])
 })
 
 test('nobody else gets the room of a request that is being paid for, so whoever pays is served', async (t) => {

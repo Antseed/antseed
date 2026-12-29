@@ -171,8 +171,6 @@ export class X402Requests {
     const askToPay = async (reason: string): Promise<void> => {
       sendPaymentRequired(req, res, CHAT_COMPLETIONS_PATH, `One ${quote.model} request`, await this._requirements(quote), reason)
     }
-    const left = new AbortController()
-    res.once('close', () => left.abort())
     let sale: Sale | null = null
     try {
       const signature = firstHeader(req.headers[PAYMENT_SIGNATURE_HEADER])
@@ -181,21 +179,28 @@ export class X402Requests {
       // An SDK that tries again by itself would pay again: x402 libraries sign a new payment for every call.
       res.setHeader('x-should-retry', 'false')
       sale = this._start(quote, payment)
+      const { paymentId, stored } = sale
+      const requestHash = sha256(quote.body)
+      if (stored?.requestHash === requestHash) {
+        // Its client did not get the answer, or lost it.
+        gateway.onLog?.(`gateway sent the answer to a sold request again: payer=${stored.payer} tx=${stored.receipt?.transaction}`)
+        res.writeHead(200, { 'content-type': 'application/json', [PAYMENT_RESPONSE_HEADER]: encodeHeaderJson(stored.receipt) }).end(stored.answer)
+        return
+      }
       const refusal = await this._check(sale)
       if (refusal) return await askToPay(refusal)
-      // Not aborted when the client leaves: room taken for it after `_end` would stay held.
       const reservation = await this._askGateway(sale, gateway)
       if (reservation.status !== 204) throw failureOf(reservation)
-      // A client that has left does not pay.
-      if (left.signal.aborted) return
+      // A client that has left does not pay. One that leaves later can come back for its answer.
+      if (res.destroyed) return
       const settlement = await this._settle(sale)
       res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
       if (!settlement.success) return await askToPay(settlement.errorReason ?? 'unexpected_settle_error')
       gateway.onLog?.(`gateway sold a request: tag=${sale.tag} payer=${sale.payer} tx=${settlement.transaction}`)
-      const answer = await this._askGateway(sale, gateway, left.signal)
+      const answer = await this._askGateway(sale, gateway)
       const { status, headers } = answer
-      // Recorded before it is sent: nobody who has an answer can get another one.
-      if (status === 200 && isChatAnswer(answer.body)) this._store.setRequestPaymentTries(sale.paymentId, 0)
+      // Recorded before it is sent: nobody who has an answer can buy another one with its payment.
+      if (status === 200 && isChatAnswer(answer.body)) this._store.answerRequestPayment(paymentId, requestHash, answer.body)
       // What a seller says is wrong with the request is for its client to change; other failures are the operator's to know.
       else if (![400, 413, 422].includes(status) || headers[ANTSEED_FAULT_ATTRIBUTION_HEADER] !== 'peer') throw failureOf(answer)
       res.writeHead(status, { 'content-type': headers['content-type'] ?? 'application/json' }).end(answer.body)
@@ -207,10 +212,10 @@ export class X402Requests {
     }
   }
 
-  /** The sale with this tag. Throws once it has ended: nothing is bought for a client that has left. */
+  /** The sale with this tag. Throws once it has ended. */
   get(tag: string): Sale {
     const sale = this._sales.get(tag)
-    if (!sale) throw new Error('the client of a sold request has left')
+    if (!sale) throw new Error('the sale of this request has ended')
     return sale
   }
 
@@ -247,8 +252,6 @@ export class X402Requests {
 
   /** Counts a try before the buyer gets the request, so that it counts even if the gateway does not live to see the answer. */
   countTry(sale: Sale): void {
-    // The client may have left since.
-    this.get(sale.tag)
     this._store.setRequestPaymentTries(sale.paymentId, (sale.stored?.triesLeft ?? MAX_TRIES) - 1)
     sale.sent = true
   }
@@ -290,10 +293,11 @@ export class X402Requests {
 
   /** Starts to sell a request for a payment. Throws when it has to wait. */
   private _start(quote: Quote, payment: PaymentPayload<unknown>): Sale {
-    const paymentId = createHash('sha256').update(JSON.stringify([quote.priceUsdc, payment])).digest('hex')
+    const paymentId = sha256(JSON.stringify([quote.priceUsdc, payment]))
     if (this._count((sale) => sale.paymentId === paymentId) > 0) throw new Error('another request uses its payment')
     if (this._sales.size >= MAX_SALES) throw new Error(`there are ${MAX_SALES} other requests`)
-    const sale = { ...quote, tag: newRequestTag(), payment, paymentId, payer: '', stored: null, reserved: false, sellers: [], needsCredits: false, sent: false }
+    const stored = this._store.requestPayment(paymentId)
+    const sale = { ...quote, tag: newRequestTag(), payment, paymentId, payer: '', stored, reserved: false, sellers: [], needsCredits: false, sent: false }
     this._sales.set(sale.tag, sale)
     return sale
   }
@@ -312,7 +316,6 @@ export class X402Requests {
 
   /** What is wrong with the payment of a sale, or null when it can be settled; its payer is known then. */
   private async _check(sale: Sale): Promise<string | null> {
-    sale.stored = this._store.requestPayment(sale.paymentId)
     if (sale.stored) {
       // It passed before it was sent to be settled, and by now it may have settled or expired.
       if (sale.stored.triesLeft === 0) return DUPLICATE
@@ -348,7 +351,7 @@ export class X402Requests {
   }
 
   /** Sends a sold request to the gateway itself, as the key of the sales. */
-  private async _askGateway({ tag, payer, body }: Sale, { port, listenHost, controlSecret }: Gateway, signal?: AbortSignal): Promise<GatewayAnswer> {
+  private async _askGateway({ tag, payer, body }: Sale, { port, listenHost, controlSecret }: Gateway): Promise<GatewayAnswer> {
     // Without a port, this would go to port 80, with the control secret.
     if (!port) throw new Error('the gateway is stopping')
     const headers = {
@@ -360,7 +363,7 @@ export class X402Requests {
     }
     const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
       // A new connection: the gateway could just be closing one that was kept open.
-      http.request({ host: listenHost?.startsWith('::') ? '::1' : '127.0.0.1', port, agent: false, method: 'POST', path: CHAT_COMPLETIONS_PATH, headers, signal }, resolve).on('error', reject).end(body)
+      http.request({ host: listenHost?.startsWith('::') ? '::1' : '127.0.0.1', port, agent: false, method: 'POST', path: CHAT_COMPLETIONS_PATH, headers }, resolve).on('error', reject).end(body)
     })
     const answer = await readBody(response, MAX_ANSWER_BYTES)
     if (!answer) throw new Error(`the answer is longer than ${MAX_ANSWER_BYTES} bytes`)
@@ -405,6 +408,10 @@ export class X402Requests {
       return found
     }
   }
+}
+
+function sha256(data: string | Buffer): string {
+  return createHash('sha256').update(data).digest('hex')
 }
 
 /** Why a sold request has no answer that its client could use. */

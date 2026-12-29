@@ -340,7 +340,7 @@ export class GatewayServer {
     return this._port
   }
 
-  /** The store's housekeeping (the rollup's planner statistics and empty rows); never fatal. */
+  /** The store's housekeeping (the rollup's planner statistics and empty rows, old answers of sold requests); never fatal. */
   private _maintain(): void {
     try {
       this._options.store.runMaintenance()
