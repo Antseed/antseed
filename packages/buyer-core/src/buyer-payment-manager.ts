@@ -625,15 +625,44 @@ export class BuyerPaymentManager {
     }
   }
 
-  /** Adopt an authorization durably written outside this manager. */
-  adoptPersistedAuthorization(channel: StoredChannel): void {
+  /**
+   * `channel`, an authorization signed outside this manager, with what is stored of that channel's verified cost,
+   * worker credit and dispute: only another channel starts without them.
+   */
+  withKnownChannelState(channel: StoredChannel): StoredChannel {
+    const { peerId, sessionId } = channel;
+    if (this.getActiveSession(peerId)?.sessionId !== sessionId) {
+      return { ...channel, workerCreditDue: this._channelStore.getChannel(sessionId)?.workerCreditDue ?? null };
+    }
+    const verifiedCost = this.getVerifiedCost(peerId);
+    const workerCreditDue = encodeWorkerCredit({ due: this._workerCreditDue.get(peerId) ?? new Map(), verifiedCost }, BigInt(channel.authMax));
+    return withVerifiedCost({ ...channel, workerCreditDue }, this._disputedChannels.has(peerId), verifiedCost);
+  }
+
+  /**
+   * Adopt an authorization durably written outside this manager. `sameChannel`: for the channel that was the seller's
+   * active one already, so what the buyer verified, still owes and refused on it stands.
+   */
+  adoptPersistedAuthorization(channel: StoredChannel, sameChannel = false): void {
     if (
       channel.role !== CHANNEL_ROLE.BUYER
       || channel.buyerEvmAddr.toLowerCase() !== this._identity.wallet.address.toLowerCase()
     ) {
       throw buyerFault('Cannot adopt an authorization owned by another buyer', 'buyer-session-state');
     }
+    const { peerId } = channel;
+    const known = sameChannel ? {
+      verifiedCost: this.getVerifiedCost(peerId),
+      ledger: this._requestLedgers.get(peerId),
+      credit: this._workerCreditDue.get(peerId),
+      disputed: this._disputedChannels.has(peerId),
+    } : null;
     this._hydrateChannel(channel, false);
+    if (!known) return;
+    if (known.ledger) this._requestLedgers.set(peerId, known.ledger);
+    if (known.credit) this._workerCreditDue.set(peerId, known.credit);
+    if (known.disputed) this._disputedChannels.add(peerId);
+    this._setVerifiedCost(peerId, known.verifiedCost);
   }
 
   private _hydrateChannel(channel: StoredChannel, persistServiceMetadata: boolean): void {
@@ -648,16 +677,14 @@ export class BuyerPaymentManager {
     if (persistServiceMetadata && !this._disableMetadataV2Services) {
       this._persistServiceMetadata(channel.sessionId, metadata);
     }
-    // Hydrate verifiedCost to authMax so _maxSignable can grow beyond maxPerRequestUsdc.
-    // Without this, maxSignable = 0 + maxPerRequestUsdc after restart, permanently capping
-    // the cumulative and causing non-monotonic SpendingAuth rejections on the seller.
+    // The stored verified cost is restored, also below the signed amount: headroom signed ahead
+    // still covers the next answers, instead of reading as used (the signed amount stays the floor
+    // of what is signed). With none stored, it equals the signed amount, or the row is from a version
+    // that stored none on ordinary channels: that one reads as fully verified, since from zero the
+    // channel could never sign past maxPerRequestUsdc. Worker credit still owed is stored with the
+    // verified cost it was counted against: a later signing pays it from what is signed past that.
     this._verifiedCost.set(peerId, persistedCumulative);
     this._dropRequestRecords(peerId);
-    // Worker credit still owed survives the restart with the verified cost it
-    // was counted against: a later signing pays it from what is signed past that.
-    // Stored with this authorization, that cost is restored even below it: the
-    // headroom signed ahead then still covers the next worker answer, instead
-    // of reading as used (the signed amount stays the floor of what is signed).
     const credit = decodeWorkerCredit(channel.workerCreditDue);
     if (credit) {
       if (credit.due.size > 0) this._workerCreditDue.set(peerId, credit.due);
@@ -892,8 +919,9 @@ export class BuyerPaymentManager {
   }
 
   /** The buyer refused (part of) an answer: from here on, only verified cost is signed on the seller's channel. */
-  private _disputeChannel(sellerPeerId: string): void {
-    if (this._disputedChannels.has(sellerPeerId)) return;
+  disputeChannel(sellerPeerId: string): void {
+    // Without a channel, no total can hold the charge.
+    if (this._disputedChannels.has(sellerPeerId) || !this.getActiveSession(sellerPeerId)) return;
     this._disputedChannels.add(sellerPeerId);
     this._storeVerifiedCost(sellerPeerId);
   }
@@ -2214,7 +2242,7 @@ export class BuyerPaymentManager {
     // A worker request evicted unpaid is never paid: its late answer owes nothing.
     ledger.set(requestId, this._workerDeliveries.isForgotten(sellerPeerId, requestId) ? { ...delivered, costUsdc: 0n } : { ...delivered });
     this._priceFromWorkerUsage(sellerPeerId, requestId);
-    if (delivered.refused) this._disputeChannel(sellerPeerId);
+    if (delivered.refused) this.disputeChannel(sellerPeerId);
   }
 
   /**
@@ -2726,12 +2754,15 @@ export class BuyerPaymentManager {
       }
       const pricing = this._requestPricing(sellerPeerId, payload.requestId, buyerService, requestBilling);
       if (!this._claimsNoMoreThanOwed(payload, record, pricing, requestBilling)) {
-        // It bills the refused images too. The others are owed, so it is judged, and paid, at the buyer's own count.
+        // It bills the refused images too. The others are owed, so it is judged, and paid, at the buyer's own count,
+        // but for no more than it asks.
+        const claimed = BigInt(payload.lastRequestCost!);
+        const lastRequestCost = (claimed < record.costUsdc ? claimed : record.costUsdc).toString();
         debugWarn(
           `[BuyerPayment] NeedAuth from ${sellerPeerId.slice(0, 12)}... bills refused images of request ${payload.requestId}: ` +
-          `paying ${record.costUsdc} of ${payload.lastRequestCost}`,
+          `paying ${lastRequestCost} of ${claimed}`,
         );
-        payload = { ...payload, ...ownClaim(record) };
+        payload = { ...payload, ...ownClaim(record), lastRequestCost };
       }
     }
     if (record && hasPositiveCost(payload.lastRequestCost) !== record.costUsdc > 0n) {
@@ -2757,10 +2788,13 @@ export class BuyerPaymentManager {
       record = undefined;
     }
 
-    // A verified worker answer whose cost the buyer already signed ahead of
-    // (headroom from a seller prompt or a top-up): nothing new to sign, but it
-    // is counted below and its worker credited from that headroom.
-    const coveredByHeadroom = requiredCumulativeAmount <= currentCumulative && record !== undefined && workerDelivery !== undefined;
+    // The claim for an answer still owed whose cost the buyer already signed
+    // ahead of (headroom from a seller prompt or a top-up): nothing new to sign,
+    // but once judged like any claim it is counted below, so that a restart
+    // does not forget it, and its worker is credited from that headroom. A total
+    // below the claim's own cost can't include the answer: that frame is stale.
+    const coveredByHeadroom = requiredCumulativeAmount <= currentCumulative && record !== undefined
+      && (workerDelivery !== undefined || requiredCumulativeAmount >= BigInt(payload.lastRequestCost ?? '0'));
     // Reject stale/lower NeedAuth (monotonicity guard)
     if (requiredCumulativeAmount <= currentCumulative && !coveredByHeadroom) {
       // A catch-up prompt (no response cost) for what is already signed but

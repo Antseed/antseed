@@ -72,11 +72,14 @@ export interface StoredChannel {
    */
   oneOffVideoJob?: string | null;
   /**
-   * Buyer side, colony pools: verified worker answers counted on this channel
-   * whose cost is not yet credited to their workers, with the verified cost
-   * they were counted against and the amount the SpendingAuth signed (JSON).
-   * Written with each SpendingAuth on a pool's channel, so a restarted buyer
-   * still credits them and uses the headroom it had signed ahead.
+   * Buyer side, session channels: what a restarted buyer must know beyond the
+   * signed amount (JSON). `verifiedCost` is the cost verified on the channel,
+   * and `cumulative` the signed amount it was stored with. `refused` marks a
+   * channel on which the buyer refused images, so it signs only verified cost
+   * there. `due` lists a colony pool's verified worker answers whose cost is
+   * not yet credited to their workers. Null when verified cost equals the
+   * signed amount and nothing else is to remember, and on ordinary channels
+   * stored by older versions.
    */
   workerCreditDue?: string | null;
   /** Seller side: the AntseedChannels contract the channel was reserved on. */

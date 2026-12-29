@@ -713,6 +713,48 @@ describe('a payment write that awaited while the seller channel moved on', () =>
       return { oldChannelId, newChannelId: replacement.newChannelId(), outcome, sentAfterRetire: [] };
     }
 
+    it.each(['before it', 'while it is stored'])('an external authorization for the same channel keeps what is known of it, with an answer refused %s', async (order) => {
+      setupNegotiator();
+      const channelId = await openChannel(pmux);
+      const prompt = (id: string, required: string) => manager.handleNeedAuth(SELLER, {
+        channelId: id, requiredCumulativeAmount: required, currentAcceptedCumulative: '0', deposit: RESERVE.toString(),
+      }, pmux);
+      await prompt(channelId, '1000');
+      const { metadataHash, metadata, spendingAuthSig } = manager.latestSpendingAuth(SELLER)!;
+      const apply = (id: string) => negotiator.applyExternalSpendingAuth(PEER, conn, btoa(JSON.stringify({
+        channelId: id, cumulativeAmount: '1000', metadataHash, metadata, spendingAuthSig,
+      })));
+      vi.spyOn(manager, 'isLockConfirmed').mockReturnValue(true);
+      const refuse = () => manager.recordDeliveredResponse(SELLER, 'wrong', { costUsdc: 0n, refused: 'all' });
+      manager.recordDeliveredResponse(SELLER, 'owed', { costUsdc: 1_500n });
+      if (order === 'before it') refuse();
+      else {
+        const commit = store.commitAuthorization.bind(store);
+        vi.spyOn(store, 'commitAuthorization').mockImplementationOnce((...args) => {
+          refuse();
+          return commit(...args);
+        });
+      }
+
+      await apply(channelId);
+      expect(manager.getVerifiedCost(SELLER)).toBe(0n);
+      expect(JSON.parse(store.getChannel(channelId)!.workerCreditDue!)).toMatchObject({ verifiedCost: '0', cumulative: '1000', refused: true });
+      await prompt(channelId, '41000');
+      expect(manager.getCumulativeAmount(SELLER)).toBe(1_000n);
+      // The answer received before is still owed.
+      await manager.extendCurrentSpendingAuth(SELLER, 1n, pmux, 41_000n);
+      expect(manager.getCumulativeAmount(SELLER)).toBe(1_500n);
+
+      // Another channel's total holds none of it.
+      manager.retireSession(SELLER, CHANNEL_STATUS.SETTLED, 1_500n);
+      const other = hexlify(randomBytes(32));
+      await apply(other);
+      expect(manager.getActiveSession(SELLER)?.sessionId).toBe(other);
+      expect(manager.getVerifiedCost(SELLER)).toBe(1_000n);
+      await prompt(other, '2000');
+      expect(manager.getCumulativeAmount(SELLER)).toBe(2_000n);
+    });
+
     it('402 catch-up held at the on-chain read of the channel', async () => {
       setupNegotiator();
       const oldChannelId = await oldChannel(pmux);

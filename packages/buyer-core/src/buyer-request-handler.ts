@@ -548,16 +548,26 @@ export class BuyerRequestHandler {
         if (settled) return;
         debugWarn(`[BuyerRequest] Request ${req.requestId.slice(0, 8)} aborted by caller`);
         const callerGaveUp = (abortSignal?.reason as { name?: unknown } | undefined)?.name === 'AbortError';
-        abandon(new Error(`Request ${req.requestId} aborted`), callerGaveUp);
+        abandon(new Error(`Request ${req.requestId} aborted`), { callerGaveUp });
         mux.cancelProxyRequest(req.requestId);
       };
-      /** End the request without an answer. What arrived is judged first, as what the seller may bill for it. */
-      const abandon = (error: Error, callerGaveUp = false): void => {
+      /** What arrived of a stream, in plaintext, taken out of its buffer. */
+      const takeStreamed = (): SerializedHttpResponse => ({
+        ...(stream?.start ?? { requestId: req.requestId, statusCode: 200, headers: {} }),
+        body: stream?.kind === 'buffered'
+          ? stream.buffer.takeUint8Array(stream.start.statusCode < 400 && !stream.sealed ? stream.start.body : undefined)
+          : new Uint8Array(0),
+      });
+      /**
+       * End the request without an answer. What arrived is judged first, as what the seller may bill for it.
+       * `frameDropped`: a frame was turned down unread, so what arrived is not all there.
+       */
+      const abandon = (error: Error, { callerGaveUp = false, frameDropped = false } = {}): void => {
         if (!beginSettlement()) return;
         // That can store a refusal, which can fail: the request ends all the same, with that failure.
         let outcome: unknown = error;
         try {
-          recordAbandonedAnswer(callerGaveUp);
+          recordAbandonedAnswer(callerGaveUp, frameDropped);
         } catch (failure) {
           outcome = failure;
         } finally {
@@ -565,17 +575,15 @@ export class BuyerRequestHandler {
           reject(outcome);
         }
       };
-      const recordAbandonedAnswer = (callerGaveUp: boolean): void => {
+      const recordAbandonedAnswer = (callerGaveUp: boolean, frameDropped: boolean): void => {
         if (!requestSent || !negotiator || isFreeService) return;
-        if (!callerGaveUp && requestedImageSize(plainReq) === undefined) return;
-        const partial = arrived ?? {
-          ...(stream?.start ?? { requestId: req.requestId, statusCode: 200, headers: {} }),
-          body: stream?.kind === 'buffered'
-            ? stream.buffer.takeUint8Array(stream.start.statusCode < 400 && !stream.sealed ? stream.start.body : undefined)
-            : new Uint8Array(0),
-        };
-        if (isCoveredByFreeAllowance(partial)) return;
+        const sized = requestedImageSize(plainReq) !== undefined;
+        if (!callerGaveUp && !sized) return;
+        const partial = arrived ?? takeStreamed();
         const mismatch = imageSizeMismatchOf(partial);
+        // A frame turned down unread may have held an image of the wrong size: the channel is treated as if it did.
+        if (mismatch || (frameDropped && sized)) negotiator.bpm.disputeChannel(peer.peerId);
+        if (isCoveredByFreeAllowance(partial)) return;
         // An ordinary seller is not told, so it may finish the generation and bill it (a colony pool is told,
         // but may have finished first): bound that by what the request allows. Only when the caller gave the
         // request up (see RequestExecutionOptions.signal): a timeout or a closed connection is the seller's
@@ -631,7 +639,7 @@ export class BuyerRequestHandler {
         resolve(cleaned);
       };
 
-      const fail = (error: Error): void => abandon(error);
+      const fail = (error: Error): void => abandon(error, { frameDropped: true });
       const failStreamBufferLimit = (): void => {
         mux.cancelProxyRequest(req.requestId);
         fail(buyerFault(
@@ -772,6 +780,15 @@ export class BuyerRequestHandler {
               if (!session.usageConsistent) throw new Error('usage mismatch');
             } catch {
               fail(peerFault(`Worker response for ${req.requestId} failed verification`, 'peer-protocol-violation'));
+              return;
+            }
+          }
+          if (stream !== null && negotiator && !isFreeService) {
+            // It takes the place of a stream: images of the wrong size that came with that one are refused all the same.
+            try {
+              if (imageSizeMismatchOf(takeStreamed())) negotiator.bpm.disputeChannel(peer.peerId);
+            } catch (error) {
+              fail(error as Error);
               return;
             }
           }
@@ -1117,6 +1134,8 @@ export class BuyerRequestHandler {
     if (isCoveredByFreeAllowance(response)) {
       debugLog(`[BuyerRequest] ${peer.peerId.slice(0, 12)}... served ${service ?? 'request'} from its free allowance`);
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
+      // Nothing is owed for it, but on a paid channel the seller's total may still hold a charge for it.
+      if (imageSizeMismatch) negotiator.bpm.disputeChannel(peer.peerId);
       return;
     }
     negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs, sentPricing, imageSizeMismatch);

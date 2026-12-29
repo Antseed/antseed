@@ -1990,7 +1990,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     beforeEach(() => { vi.useFakeTimers(); });
     afterEach(() => { vi.useRealTimers(); });
 
-    function realPayments() {
+    function realPayments(config: ConstructorParameters<typeof BuyerRequestHandler>[0] = {}) {
       const wallet = Wallet.createRandom();
       const identity = { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), wallet };
       const store = { getActiveChannelByPeerAndBuyer: (): unknown => null, getActiveChannelsByBuyer: () => [], getChannel: () => null, upsertChannel: vi.fn() };
@@ -2003,7 +2003,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       const recorded = vi.spyOn(bpm, 'recordDeliveredResponse');
       const sendProxyRequest = vi.fn<ProxyMux['sendProxyRequest']>();
       const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() };
-      const handler = new BuyerRequestHandler({}, {
+      const handler = new BuyerRequestHandler(config, {
         localPeerId: identity.peerId, negotiator, verificationStorage: null, verificationSampler: null,
         getConnection: async () => connection as never,
         getMux: () => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never),
@@ -2084,6 +2084,82 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       expect(bpm.getRequestBilling('image-request')).toBeDefined();
       vi.advanceTimersByTime(PAST_CACHE_MS);
       expect(bpm.getRequestBilling('image-request')).toBeUndefined();
+    });
+
+    describe('on a paid channel', () => {
+      /** Send the request on an open channel, then have the seller ask for 40000 without naming a request: what the buyer signs. */
+      async function signedAfter(
+        answer: (onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void) => void,
+        { callbacks, size = '1536x1024', config, signal }: { callbacks?: object; size?: string; config?: Parameters<typeof realPayments>[0]; signal?: AbortSignal } = {},
+      ): Promise<bigint> {
+        const { handler, bpm, store, sendProxyRequest } = realPayments(config);
+        let row: unknown = null;
+        Object.assign(store, { getActiveChannelByPeerAndBuyer: () => row, getChannel: () => row, upsertChannel: (next: unknown) => { row = next; }, replaceMetadataServiceTotals: vi.fn() });
+        const mux = { sendSpendingAuth: vi.fn() } as never;
+        const channelId = await bpm.authorizeSpending(pricedPeer.peerId, mux, 10_000n, tokenPrice);
+        await bpm.handleAuthAck(pricedPeer.peerId, { channelId });
+        sendProxyRequest.mockImplementation((_request, onResponse, onChunk) => answer(onResponse as never, onChunk as never));
+        await handler.sendRequest(pricedPeer, imageRequest(size), callbacks as never, signal ? { signal } : undefined).catch(() => {});
+        await bpm.handleNeedAuth(pricedPeer.peerId, { channelId, requiredCumulativeAmount: '40000', currentAcceptedCumulative: '0', deposit: '10000000' }, mux);
+        return bpm.getCumulativeAmount(pricedPeer.peerId);
+      }
+      const covered = { 'x-antseed-free-tier': 'covered' };
+      const start = (onResponse: ProxyAnswer, body = new Uint8Array(0), headers = {}) => onResponse({
+        requestId: 'image-request', statusCode: 200, body,
+        headers: { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1', ...headers },
+      }, { streamingStart: true });
+      const chunk = (data: Uint8Array) => ({ requestId: 'image-request', data, done: false });
+
+      it.each([
+        ['an error', 500, false],
+        ['an error, and the caller aborts on it', 500, true],
+        ['an empty answer', 200, false],
+      ])('signs nothing for a wrong image whose stream %s replaced', async (_name, status, aborts) => {
+        for (const [width, height, signed] of [[1280, 720, 0n], [1536, 1024, 40_000n]] as const) {
+          const abort = new AbortController();
+          const callbacks = {
+            onResponseStart: (_start: unknown, { streaming }: { streaming: boolean }) => { if (aborts && !streaming) abort.abort(); },
+            onResponseChunk: vi.fn(),
+          };
+          expect(await signedAfter((onResponse, onChunk) => {
+            start(onResponse);
+            onChunk(chunk(imageEvents(width, height)));
+            onResponse(response(status, {}), { streamingStart: false });
+          }, { callbacks, signal: abort.signal })).toBe(signed);
+        }
+      });
+
+      const event = imageEvents(1280, 720);
+      it.each<[string, Parameters<typeof signedAfter>[0], object]>([
+        ['its opening frame is over the size limit', (onResponse) => start(onResponse, event), { maxStreamBufferBytes: 64 }],
+        ['the event is over the size limit', (onResponse, onChunk) => { start(onResponse); onChunk(chunk(event)); }, { maxStreamBufferBytes: 64 }],
+        ['the end of the event is over the size limit', (onResponse, onChunk) => {
+          start(onResponse);
+          onChunk(chunk(event.slice(0, -1)));
+          onChunk(chunk(event.slice(-1)));
+        }, { maxStreamBufferBytes: event.length - 1 }],
+        ['the event is over the time limit', (onResponse, onChunk) => {
+          start(onResponse);
+          vi.advanceTimersByTime(2_000);
+          onChunk(chunk(event));
+        }, { maxStreamDurationMs: 1_000 }],
+      ])('signs nothing for a wrong image it broke off unread: %s', async (_name, answer, config) => {
+        expect(await signedAfter(answer, { config })).toBe(0n);
+        // With no size to miss, nothing can have been wrong.
+        expect(await signedAfter(answer, { config, size: 'auto' })).toBe(40_000n);
+      });
+
+      it('signs nothing for a wrong image the seller says its free allowance covered', async () => {
+        const whole = (width: number, height: number) => ({ ...response(200, { data: [{ b64_json: png(width, height) }] }), headers: { 'content-type': 'application/json', ...covered } });
+        expect(await signedAfter((onResponse) => onResponse(whole(1280, 720), { streamingStart: false }))).toBe(0n);
+        expect(await signedAfter((onResponse) => onResponse(whole(1536, 1024), { streamingStart: false }))).toBe(40_000n);
+        const abort = new AbortController();
+        expect(await signedAfter((onResponse, onChunk) => {
+          start(onResponse, undefined, covered);
+          onChunk(chunk(event));
+          abort.abort();
+        }, { signal: abort.signal })).toBe(0n);
+      });
     });
 
     describe('an answer that ends early', () => {

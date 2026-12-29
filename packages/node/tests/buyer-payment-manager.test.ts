@@ -2933,6 +2933,8 @@ describe('BuyerPaymentManager', () => {
       ['three of four images', { right: 3n, cost: 4n * IMAGE, paid: 3n * IMAGE }],
       ['one of two images, at more than its price', { right: 1n, cost: 55_000n, paid: IMAGE }],
       ['three of four images and tokens that would cover the fourth', { right: 3n, tokens: 8_000n, reported: 8_000n, cost: 4n * IMAGE + 120_000n, paid: 3n * IMAGE + 120_000n }],
+      ['one of two images and its tokens, at less than both cost', { right: 1n, tokens: 1_000n, cost: 45_000n, paid: 45_000n }],
+      ['one of two images and many tokens, at far less than both cost', { right: 1n, tokens: 8_000n, cost: 2n * IMAGE, paid: 2n * IMAGE }],
       ['three of four images, and the few more tokens it counted', { right: 3n, tokens: 1_000n, reported: 1_200n, cost: 3n * IMAGE + 18_000n, paid: 3n * IMAGE + 18_000n }],
       ['three of four images, and far more tokens than it used', { right: 3n, tokens: 1_000n, reported: 3_000n, cost: 3n * IMAGE + 45_000n, paid: 3n * IMAGE + 15_000n }],
     ])('pays the accepted images of a mixed answer at their exact price: %s', async (_name, { right, tokens = 0n, reported = 0n, cost, paid }) => {
@@ -2949,6 +2951,8 @@ describe('BuyerPaymentManager', () => {
       }, mux);
       expect(signed()).toBe(paid);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(paid);
+      await prompt(channelId, cost + 2n * IMAGE);
+      expect(signed()).toBe(paid);
     });
 
     /** Holds the buyer's next signature until `release`. */
@@ -3032,6 +3036,35 @@ describe('BuyerPaymentManager', () => {
       await claim(channelId, 'chat', 1_000n, IMAGE + 1_000n);
       expect(signed()).toBe(IMAGE);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(1_000n);
+    });
+
+    it.each(['before', 'after', 'without'])('still pays later answers when earlier ones were covered by headroom, with a restart %s the refusal', async (order) => {
+      const channelId = await openChannel();
+      await prompt(channelId, IMAGE);
+      receiveImages('right', 1n);
+      mux.sentSpendingAuths.length = 0;
+      // Counted once, however often it is claimed, and nothing more is signed for it.
+      await claim(channelId, 'right', IMAGE, IMAGE, 1n);
+      await claim(channelId, 'right', IMAGE, IMAGE, 1n);
+      expect(mux.sentSpendingAuths).toEqual([]);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE);
+      if (order === 'before') restart();
+      receiveImages('wrong', 0n, 'all');
+      if (order === 'after') restart();
+      receiveChat('chat', 1_000n);
+      await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, IMAGE + 1_000n);
+      expect(signed()).toBe(IMAGE + 1_000n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE + 1_000n);
+    });
+
+    it('counts nothing for a claim below the signed amount that the buyer cannot verify', async () => {
+      const channelId = await openChannel();
+      await prompt(channelId, 2n * IMAGE);
+      receiveImages('right', 1n);
+      await claim(channelId, 'never-sent', IMAGE, IMAGE, 1n);
+      await claim(channelId, 'right', IMAGE, IMAGE, 2n);
+      await claim(channelId, 'right', IMAGE, IMAGE - 1n, 1n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
     });
 
     it('stores no verified cost while it is all that is signed, and takes a channel stored without one as fully verified', async () => {
