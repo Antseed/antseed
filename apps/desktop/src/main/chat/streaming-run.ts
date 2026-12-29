@@ -44,6 +44,7 @@ import {
 } from './stream-stop.js';
 import {
   allowToolForModel,
+  effectiveToolApprovalDecision,
   getModelPermissionMode,
   isToolAllowedForModel,
   normalizePermissionMode,
@@ -54,7 +55,7 @@ import {
 import {
   effectivePermissionMode,
   describeToolApproval,
-  isToolPermissionAutoAllowed,
+  isToolCallPreapproved,
   requiresToolApproval,
 } from './tool-policy.js';
 import {
@@ -377,16 +378,13 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           ? event.input as Record<string, unknown>
           : {};
         const description = describeToolApproval(event.toolName, input, permissionModel);
-        if (isToolPermissionAutoAllowed(description.permissionKey)) {
-          return undefined;
-        }
-        if (await isToolAllowedForModel(permissionModel, description.permissionKey)) {
+        if (await isToolCallPreapproved(description, (key) => isToolAllowedForModel(permissionModel, key))) {
           return undefined;
         }
 
         // Again: a Stop during that lookup found no approval to cancel.
         if (stopped?.aborted) return { block: true, reason: STOPPED };
-        const decision = await requestToolApproval({
+        const decision = effectiveToolApprovalDecision(await requestToolApproval({
           id: randomUUID(),
           conversationId,
           toolCallId: event.toolCallId,
@@ -396,7 +394,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           modelId: serviceId,
           modelName: modelLabel,
           ...description,
-        });
+        }), description.canAlwaysAllow);
 
         if (decision === 'always_allow') {
           try {
