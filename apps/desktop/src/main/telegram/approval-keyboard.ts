@@ -10,6 +10,12 @@ type ToolApprovalButton = 'a1' | 'ap' | 'd';
 
 const CALLBACK_PATTERN = /^apr:(a1|ap|d):(.+)$/;
 
+const BUTTON_DECISIONS = new Map<string, ToolApprovalDecision>([
+  ['a1', 'allow_once'],
+  ['ap', 'always_allow'],
+  ['d', 'deny'],
+] satisfies [ToolApprovalButton, ToolApprovalDecision][]);
+
 function callbackData(button: ToolApprovalButton, approvalId: string): string {
   return `apr:${button}:${approvalId}`;
 }
@@ -38,15 +44,21 @@ export function parseToolApprovalCallback(
   canAlwaysAllow: (approvalId: string) => boolean,
 ): { approvalId: string; decision: ToolApprovalDecision } | null {
   const match = CALLBACK_PATTERN.exec(data ?? '');
-  const button = match?.[1];
+  const decision = BUTTON_DECISIONS.get(match?.[1] ?? '');
   const approvalId = match?.[2];
-  if (!button || !approvalId) return null;
-  const decision: ToolApprovalDecision = button === 'd'
-    ? 'deny'
-    : button === 'ap' && canAlwaysAllow(approvalId) ? 'always_allow' : 'allow_once';
-  return { approvalId, decision };
+  if (!decision || !approvalId) return null;
+  return {
+    approvalId,
+    decision: decision === 'always_allow' && !canAlwaysAllow(approvalId) ? 'allow_once' : decision,
+  };
 }
 
+const DECISION_LABELS: Record<ToolApprovalDecision, string> = {
+  allow_once: 'allowed once',
+  always_allow: 'always allowed',
+  deny: 'denied',
+};
+
 export function toolApprovalDecisionLabel(decision: ToolApprovalDecision): string {
-  return decision === 'deny' ? 'denied' : decision === 'allow_once' ? 'allowed once' : 'always allowed';
+  return DECISION_LABELS[decision];
 }
