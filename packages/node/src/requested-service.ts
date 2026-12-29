@@ -4,7 +4,7 @@ import {
   IMAGE_PRICE_ATTRIBUTES, IMAGE_REQUEST_FIELDS, MAX_MULTIPART_TEXT_FIELD_BYTES, headerValue, SPEECH_REQUEST_FIELDS, VIDEO_CREATE_FIELDS, VIDEO_SOURCE_FIELDS,
   extractRequestBodyFields, parseFormDataDisposition, parseJsonObject,
 } from '@antseed/api-adapter';
-import { estimatePromptTokensForChecks } from '@antseed/buyer-core';
+import { promptForChecks } from '@antseed/buyer-core';
 import type { SerializedHttpRequest } from './types/http.js';
 
 /*
@@ -54,9 +54,11 @@ export type BilledRequestBody =
     maxOutputTokens?: number;
     /**
      * For a JSON body: its estimated prompt tokens, each image counted as a flat allowance
-     * (`estimatePromptTokensForChecks`), read here for the same reason.
+     * (`promptForChecks`), read here for the same reason.
      */
     promptTokens?: number;
+    /** How large that prompt may come out at context tiers. */
+    largestPrompt?: number;
   }
   | { service: null; refusal: ServiceRefusal };
 
@@ -156,7 +158,7 @@ function billedJson(bytes: Uint8Array): BilledRequestBody {
   const billed = written(service, 'application/json', new TextEncoder().encode(text), bytes.length);
   return billed.service === null
     ? billed
-    : { ...billed, maxOutputTokens: requestedMaxOutputTokens(body), promptTokens: estimatePromptTokensForChecks(body, billed.body) };
+    : { ...billed, maxOutputTokens: requestedMaxOutputTokens(body), ...promptForChecks(billed.body, body) };
 }
 
 /** The most output tokens a JSON request body asks for, by any of the names the APIs sellers serve give it; 0 when it names no limit. */

@@ -17,7 +17,7 @@ import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { computeUsageCostUsdc, estimateTokensFromBytesSampled } from '../src/payments/pricing.js';
 import { createStreamingAdapter } from '@antseed/api-adapter';
-import { estimateRequestPromptTokens, parseResponseUsage, requestInputLimit, requestSentPricing } from '@antseed/buyer-core';
+import { estimateRequestPromptTokens, parseResponseUsage, promptForChecks, requestSentPricing } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
@@ -576,36 +576,21 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       ['a table of numbers', chat(table), 210_000],
       ['50 large images', chat(Array.from({ length: 50 }, () => image)), 239_200],
       ['a short request in a stored conversation', chat('Hi', { previous_response_id: 'resp_1' }), 210_000],
+      ['a short request and what a tool of the upstream added', chat('Hi', { tools: [{ type: 'web_search' }] }), 210_000],
     ])('owes the tier for %s', (_name, request, input) => {
       expect(owed(PRICED, request, input)).toBe(input * 2);
-    });
-
-    it('owes a prompt of the seller\'s own in full, up to 32,768 tokens', () => {
-      expect(owed(PRICED, chat('Hi'), 32_000)).toBe(32_000);
-    });
-
-    it('owes what a tool of the upstream added in full, at the tier of the request', () => {
-      expect(owed(PRICED, chat('Hi', { tools: [{ type: 'web_search' }] }), 210_000)).toBe(210_000);
     });
 
     it('counts an inline image as an image beside what a tool of the upstream added, or a stored conversation', () => {
       // Any answer has room for 32,768 tokens, and 200,000 a second.
       const size = (extra: object) => sizeOf(chat([{ type: 'image_url' }], extra)) + 5_160 + 32_768 + 200_000;
       const [search, stored] = [{ tools: [{ type: 'web_search' }] }, { previous_response_id: 'resp_1' }];
-      expect(owed(PRICED, chat([image], search), 900_000_000)).toBe(size(search));
-      expect(owed(PRICED, chat([image], stored), 900_000_000)).toBe(size(stored) * 2);
+      for (const extra of [search, stored]) expect(owed(PRICED, chat([image], extra), 900_000_000)).toBe(size(extra) * 2);
     });
 
-    it('owes no more than the request and a prompt of the seller come to, at the tier of the request', () => {
+    it('owes no more than the request and a prompt of the seller come to', () => {
       expect(owed(PRICED, chat('Hi'), 900_000_000, 900_000_000)).toBe((sizeOf(chat('Hi')) + 32_768) * 2);
       expect(owed(PRICED, chat([image]), 900_000_000)).toBe(sizeOf(chat([{ type: 'image_url' }])) + 5_160 + 32_768);
-    });
-
-    it('owes for a cancelled request the tier that its whole answer can reach', async () => {
-      await openChannel(PRICED);
-      const body = encoder.encode(JSON.stringify(chat(table, { max_tokens: 10 })));
-      expect(promptOf(body) * 2).toBeLessThan(200_000);
-      expect(cancelled(body, '')).toBe(BigInt(reachOf(body) * 4 + 10));
     });
   });
 
@@ -621,7 +606,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   const request = (content: unknown, maxTokens?: number) => encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: maxTokens, messages: [{ role: 'user', content }] }));
   const promptOf = (body: Uint8Array) => estimateRequestPromptTokens(body, JSON.parse(new TextDecoder().decode(body)));
   /** The most the prompt can come to once the upstream counts it. */
-  const reachOf = (body: Uint8Array) => requestInputLimit(body).prompt;
+  const reachOf = (body: Uint8Array) => promptForChecks(body).largestPrompt;
   const arrivedOf = (partial: string) => estimateTokensFromBytesSampled(encoder.encode(partial));
   /** A stream comment of about this many tokens, which shows the client nothing. */
   const padding = (tokens: number) => `: ${'a '.repeat(tokens)}\n\n`;

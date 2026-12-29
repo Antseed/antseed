@@ -313,16 +313,35 @@ describe('a service with tiers and a price per image', () => {
   }, 60_000);
 });
 
+describe('an answer billed for more input than its request has', () => {
+  // $4 up to 16,000 input tokens, $24 above.
+  const PRICED: ServiceTokenPricing = { inputUsdPerMillion: 4, outputUsdPerMillion: 4, contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 24, outputUsdPerMillion: 24 }] };
+  it.each<[string, object, number]>([
+    ['what a web search of the upstream found', { input: 'What is new?', tools: [{ type: 'web_search' }] }, 20_000],
+    ['a prompt of the seller', { input: 'What is new?' }, 20_000],
+    ['a stored item the request names', { input: [{ type: 'item_reference', id: 'msg_1' }, { role: 'user', content: 'Summarize.' }] }, 20_000],
+  ])('is recorded, verified and signed at the same amount: %s', async (_name, request, input) => {
+    const stack = stackFor({ announced: { ...announced(PRICED), providerServiceApiProtocols: { venice: { services: { 'chat-model': ['openai-responses'] } } } }, sellerPricing: { defaults: FLAT, services: { 'chat-model': PRICED } }, provider: { serviceApiProtocols: { 'chat-model': ['openai-responses'] } } },
+      { input_tokens: input, output_tokens: 100 }, 1_000, undefined, { object: 'response', status: 'completed', output: [] });
+    const cost = BigInt((input + 100) * 24);
+    expect((await stack.send({ ...stack.chat('short'), path: '/v1/responses', body: Buffer.from(JSON.stringify({ model: 'chat-model', max_output_tokens: 100, ...request })) })).statusCode).toBe(200);
+    await stack.settle();
+    expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([cost, cost]);
+    await close(stack);
+    expect(stack.totalSigned()).toBe(cost);
+  }, 60_000);
+});
+
 describe('an answer cut off at a tiered price', () => {
   const chunk = (event: object) => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
   // 4 MB of text in all.
   const words = Array.from({ length: 90 }, () => ({ choices: [{ index: 0, delta: { content: 'Seeds store a young plant, its food and a coat. '.repeat(1_000) } }] }));
   const claim = { choices: [], usage: { prompt_tokens: 900_000_000, completion_tokens: 900_000_000 } };
   it.each([
-    // The 70 tokens the prompt can come to as cache writes, and 4 turns of 10 output tokens.
-    ['4 MB of text', words, 168n],
+    // The 64 tokens the prompt can come to as cache writes, and 4 turns of 10 output tokens.
+    ['4 MB of text', words, 160n],
     // Counts a cancelled answer reported don't count.
-    ['4 MB of text and a report of 900,000,000 tokens', [claim, ...words], 168n],
+    ['4 MB of text and a report of 900,000,000 tokens', [claim, ...words], 160n],
   ])('signs at most one window over what the request allows, though %s arrived', async (_name, events, allowed) => {
     const abort = new AbortController();
     const headers = { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' };

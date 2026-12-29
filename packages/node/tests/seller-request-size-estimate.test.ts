@@ -199,14 +199,12 @@ describe('seller pre-request size estimate', () => {
       expect(await serve(body, reserve)).toBe(402);
     });
 
-    it('counts the whole of a long prompt at context tiers, also what lies between the samples of its estimate', async () => {
-      const pricing = { ...PRICE, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 10, outputUsdPerMillion: 10 }] };
-      const text = [...'seed '.repeat(230_000)];
-      for (let i = 0; i < 8; i += 1) text.fill(' ', Math.floor(i * (text.length - 8_192) / 7) - 1_000 * i, Math.floor(i * (text.length - 8_192) / 7) + 9_000);
-      // Half of its 860,000 characters that aren't blank come to $4.30 at the tier. An image is no text.
-      expect(await serve(chat(text.join('')), { ...reserve, reserveMax: 1_000_000n, pricing })).toBe(402);
-      expect(await serve(chat(text.join('')), { ...reserve, reserveMax: 5_000_000n, pricing })).toBe(200);
-      expect(await serve(withScreenshot(SCREENSHOT_PARTS[0]![1]), { ...reserve, pricing })).toBe(200);
+    it('allows for images as large as an upstream counts them at context tiers', async () => {
+      const pricing = { ...PRICE, contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 10, outputUsdPerMillion: 10 }] };
+      const images = (count: number) => chat(Array.from({ length: count }, () => ({ type: 'image_url', image_url: { url: 'https://example.com/seed.png' } })));
+      // Four at 5,160 tokens reach the tier, three don't.
+      expect(await serve(images(3), { ...reserve, pricing })).toBe(200);
+      expect(await serve(images(4), { ...reserve, pricing })).toBe(402);
     });
   });
 });

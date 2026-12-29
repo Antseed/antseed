@@ -99,22 +99,13 @@ function isImagePart(part: Record<string, unknown>): boolean {
   }
 }
 
-/** A link to content, not the content itself (a `data:` URL or plain base64). */
-const isLink = (value: unknown): boolean => isString(value) && /^(?!data:)[a-z][a-z\d+.-]*:/i.test(value);
-
 /**
- * Whether a content part names a file or video it doesn't carry, by id or link: Chat `file` and `video_url`,
- * Responses `input_file` and `input_video`, or Anthropic `document`.
+ * Whether a content part is a file or video, whose tokens its size doesn't bound: by id or link the request
+ * doesn't carry it, and inline it may be compressed. An Anthropic `document` made of text or parts does count.
  */
-function isFileReference(part: Record<string, unknown>): boolean {
-  switch (part.type) {
-    case 'file': return isRecord(part.file) && (isFilled(part.file.file_id) || isLink(part.file.file_data));
-    case 'video_url':
-    case 'input_video': return isLink(isRecord(part.video_url) ? part.video_url.url : part.video_url);
-    case 'input_file': return isFilled(part.file_id) || isFilled(part.file_url);
-    case 'document': return isRecord(part.source) && ['url', 'file'].includes(part.source.type as string);
-    default: return false;
-  }
+function isFilePart(part: Record<string, unknown>): boolean {
+  return ['file', 'input_file', 'video_url', 'input_video', 'container_upload'].includes(part.type as string)
+    || (part.type === 'document' && isRecord(part.source) && !['text', 'content'].includes(part.source.type as string));
 }
 
 /**
@@ -170,53 +161,14 @@ export function estimateRequestPromptTokens(body: Uint8Array, parsed = parseJson
   return estimateTokensFromBytesSampled(body);
 }
 
-/**
- * The characters of a text that aren't blank, and how many tokens those come to that an upstream may count
- * one by one, far above the estimate (`dense`): digits, marks, unbroken runs such as base64, and scripts
- * other than Latin, Greek, Cyrillic, kana and Chinese. Reads every byte once, a few milliseconds a megabyte,
- * so it also sees what lies between the samples of an estimate.
- */
-function countText(bytes: Uint8Array): { visible: number; dense: number } {
-  let [visible, dense, run, denseInRun] = [0, 0, 0, 0];
-  for (let i = 0; i < bytes.length; i += 1) {
-    const byte = bytes[i]!;
-    // The later bytes of a character.
-    if (byte >= 0x80 && byte < 0xc0) continue;
-    const letter = (byte | 0x20) >= 0x61 && (byte | 0x20) <= 0x7a;
-    // Letters, digits and + / = - _
-    const inRun = letter || (byte >= 0x30 && byte <= 0x39) || byte === 0x2b || byte === 0x2f || byte === 0x3d || byte === 0x2d || byte === 0x5f;
-    if (!inRun) run = denseInRun = 0;
-    if (byte <= 0x20) continue;
-    visible += 1;
-    // By the first byte of the character: U+00C0 to U+04FF, kana, and U+4000 to U+9FFF.
-    const sparse = letter || (byte >= 0xc3 && byte <= 0xd3) || (byte === 0xe3 && bytes[i + 1]! >= 0x81 && bytes[i + 1]! <= 0x83) || (byte >= 0xe4 && byte <= 0xe9);
-    if (!sparse) dense += byte >= 0xf0 ? 2 : 1;
-    if (!inRun) continue;
-    run += 1;
-    if (!sparse) denseInRun += 1;
-    if (run === 64) {
-      dense += run - denseInRun;
-      run = denseInRun = 0;
-    }
-  }
-  return { visible, dense };
-}
-
-/** No text of a prompt comes to fewer tokens than this in the checks at context tiers, whatever its estimate: half its characters that aren't blank. */
-const promptFloor = (visible: number): number => Math.ceil(visible / 2);
-
 /** Tools the upstream runs itself, by their type in the Messages and Responses APIs. The client runs bash, text editor, computer and memory tools. */
 const UPSTREAM_TOOLS = /^(web_search|web_fetch|file_search|code_interpreter|code_execution|mcp)(_|$)/;
 
 /** The input an answer can be billed for at a cache-write price or context tiers, by the request alone (see `requestInputLimit`). */
 export interface RequestInputLimit {
-  /** The most the request itself comes to once the upstream counts it: the context tier it can reach. */
-  prompt: number;
-  /** Its size in bytes, each image counted as its tokens. */
+  /** What the request itself comes to at most: its bytes, since no token is shorter, and each image as the largest one. */
   size: number;
-  /** Whether it names input it doesn't carry: a stored conversation, prompt or item, or a file other than an image by id or link. Any tier can apply then. */
-  namesStoredInput: boolean;
-  /** The most input that counts for its answer. Absent when the upstream can add more: the bound of any answer (`boundedUsage`) holds. */
+  /** The most input that counts for its answer. Absent when its size doesn't tell: the bound of any answer (`boundedUsage`) holds. */
   counted?: number;
 }
 
@@ -229,11 +181,13 @@ function textOf(body: Uint8Array, request: Record<string, unknown> | null): { bo
 }
 
 /**
- * How large a prompt of `estimate` tokens may come out, for a seller's check before it starts work at
- * context tiers: with the margin of an estimate, and never below what its whole text says.
+ * A prompt for checks without an answer's count: `estimateRequestPromptTokens`, and how large it may come out
+ * at context tiers (twice its text's estimate, and each image as the largest one).
  */
-export function largestPromptForChecks(body: Uint8Array, estimate: number): number {
-  return Math.max(estimate * PROMPT_ESTIMATE_TIER_MARGIN, promptFloor(countText(textOf(body, parseJsonObject(body)).body).visible));
+export function promptForChecks(body: Uint8Array, request = parseJsonObject(body)): { promptTokens: number; largestPrompt: number } {
+  const sent = textOf(body, request);
+  const text = estimateTokensFromBytesSampled(sent.body);
+  return { promptTokens: text + sent.images * ATTACHMENT_TOKENS, largestPrompt: text * PROMPT_ESTIMATE_TIER_MARGIN + sent.images * MAX_IMAGE_TOKENS };
 }
 
 /**
@@ -243,29 +197,24 @@ export function largestPromptForChecks(body: Uint8Array, estimate: number): numb
  */
 export function requestInputLimit(body: Uint8Array, request = parseJsonObject(body)): RequestInputLimit {
   const sent = textOf(body, request);
-  const estimate = estimateTokensFromBytesSampled(sent.body);
-  const images = sent.images * MAX_IMAGE_TOKENS;
-  const { visible, dense } = countText(sent.body);
-  const prompt = Math.max(estimate * PROMPT_ESTIMATE_TIER_MARGIN, estimate + dense, promptFloor(visible)) + images;
+  const size = sent.body.length + sent.images * MAX_IMAGE_TOKENS;
   const conversation = request?.conversation;
-  const namesStoredInput = request !== null && (isFilled(request.previous_response_id)
+  const isUnknown = request !== null && (isFilled(request.previous_response_id)
     || isFilled(isRecord(conversation) ? conversation.id : conversation)
     || (isRecord(request.prompt) && isFilled(request.prompt.id))
     || [request.input].flat().some((item) => isRecord(item) && item.type === 'item_reference' && isFilled(item.id))
-    || contentParts(request).some(isFileReference));
-  const upstreamAdds = namesStoredInput || isRecord(request?.web_search_options)
-    || [request?.tools].flat().some((tool) => isRecord(tool) && isString(tool.type) && UPSTREAM_TOOLS.test(tool.type))
-    || [request?.mcp_servers].flat().some(isRecord);
-  // No token is shorter than a byte.
-  const size = sent.body.length + images;
-  return { prompt, size, namesStoredInput, ...(upstreamAdds ? {} : { counted: size + ADDED_INPUT_TOKEN_ALLOWANCE }) };
+    || contentParts(request).some(isFilePart)
+    || isRecord(request.web_search_options)
+    || [request.tools].flat().some((tool) => isRecord(tool) && isString(tool.type) && UPSTREAM_TOOLS.test(tool.type))
+    || [request.mcp_servers].flat().some(isRecord));
+  return { size, ...(isUnknown ? {} : { counted: size + ADDED_INPUT_TOKEN_ALLOWANCE }) };
 }
 
 /** `requestInputLimit` of an image request, by what the buyer read of it: the pictures of an edit are in its body, a form or JSON. */
 export function imageInputLimit(facts: ImageRequestFacts, request: Record<string, unknown> | null): RequestInputLimit {
   const pictures = facts.inputImages || [request?.image, request?.images, request?.mask].flat().filter(Boolean).length;
-  const prompt = (facts.promptTokens ?? 0) * PROMPT_ESTIMATE_TIER_MARGIN + pictures * MAX_IMAGE_TOKENS;
-  return { prompt, size: prompt, namesStoredInput: false, counted: prompt + ADDED_INPUT_TOKEN_ALLOWANCE };
+  const size = (facts.promptTokens ?? 0) * PROMPT_ESTIMATE_TIER_MARGIN + pictures * MAX_IMAGE_TOKENS;
+  return { size, counted: size + ADDED_INPUT_TOKEN_ALLOWANCE };
 }
 
 const positive = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);

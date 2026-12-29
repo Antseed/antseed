@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { boundedUsage, estimatePromptTokensForChecks, estimateRequestPromptTokens, requestInputLimit, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, estimatePromptTokensForChecks, estimateRequestPromptTokens, promptForChecks, requestInputLimit, usageForBilling } from './estimated-usage.js';
 import { computeUsageCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 
 const encoder = new TextEncoder();
@@ -116,47 +116,20 @@ describe('requestInputLimit', () => {
   const chat = (content: unknown, extra: object = {}) => bytes({ model: 'm', messages: [{ role: 'user', content }], ...extra });
   const PNG = `data:image/png;base64,${'iVBORw0KGgo'.repeat(40_000)}`;
 
-  // [content, the most tokens an upstream counts for each token of our estimate]: the highest of three open tokenizers.
-  it.each([
-    ['server log', '2026-01-05T14:03:27.518Z INFO [7f0c1e2a-93b4-4d51-8e6f-0a2b4c6d8e90] GET /api/v1/items/481516 200 42ms\n', 2.21],
-    ['table of numbers', '481.5162,342.0042,815.1623,420.0815,162.3420,81.5162\n', 2.22],
-    ['hex', `${'9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'}\n`, 4.79],
-    ['Hindi', 'विक्रेता प्रत्येक अनुरोध को निकटतम प्रदाता को भेजने से पहले उसकी जाँच करता है। ', 4.05],
-    ['Thai', 'ผู้ขายจะตรวจสอบทุกคำขอก่อนส่งต่อไปยังผู้ให้บริการที่ใกล้ที่สุด ', 2.61],
-  ])('reaches what an upstream counts for text it splits finely: %s', (_name, text, most) => {
-    const body = chat(text.repeat(2_000));
-    expect(requestInputLimit(body).prompt).toBeGreaterThanOrEqual(estimateRequestPromptTokens(body) * most);
-  });
-
-  it.each([
-    ['prose', 'The seller checks every request before it goes to the nearest provider. '],
-    ['code', 'if (level.cachedInputPrice === undefined) return level.inputPrice;\n'],
-    ['Chinese', '卖家在把每个请求转发给最近的供应商之前都会先进行检查。'],
-  ])('reaches twice the estimate, and no more, for %s', (_name, text) => {
-    const body = chat(text.repeat(2_000));
-    expect(requestInputLimit(body).prompt).toBe(estimateRequestPromptTokens(body) * 2);
-  });
-
-  // The estimate of a long prompt reads 8 samples of 8 KB.
-  it.each([
-    ['blanks where it is sampled, prose between', ' ', 'The seller checks every request before it goes to the nearest provider. ', 0.9],
-    ['prose where it is sampled, numbers between', 'The seller checks it. ', '481.5162,342.0042,815.1623,420.0815,162.3420,81.5162\n', 2.22],
-  ])('reads the whole of a long prompt: %s', (_name, sampled, between, most) => {
-    const text = [...between.repeat(1_150_000 / between.length)];
-    for (let i = 0; i < 8; i += 1) {
-      const start = Math.max(0, Math.floor(i * (text.length - 8_192) / 7) - 1_000);
-      text.splice(start, 10_000, ...sampled.repeat(10_000 / sampled.length + 1).slice(0, 10_000));
+  it('counts the bytes of a request, and 32,768 tokens a seller may add', () => {
+    for (const body of [chat('Hi'), chat('9f86d081'.repeat(500_000)), new TextEncoder().encode('no JSON')]) {
+      expect(requestInputLimit(body)).toEqual({ size: body.length, counted: body.length + 32_768 });
     }
-    const body = chat(text.join(''));
-    expect(estimateRequestPromptTokens(body)).toBeLessThan(estimateTokensFromBytes(body) * 0.8);
-    expect(requestInputLimit(body).prompt).toBeGreaterThanOrEqual(estimateTokensFromBytes(body) * most);
   });
 
   it('counts an image as the largest one an upstream reads, however it is sent, and never by its bytes', () => {
-    const own = requestInputLimit(chat([{ type: 'image_url' }]));
+    const { size } = requestInputLimit(chat([{ type: 'image_url' }]));
     for (const url of [PNG, 'https://example.com/seed.png']) {
-      const limit = requestInputLimit(chat([{ type: 'image_url', image_url: { url } }]));
-      expect(limit).toEqual({ prompt: own.prompt + 5_160, size: own.size + 5_160, namesStoredInput: false, counted: own.counted! + 5_160 });
+      const body = chat([{ type: 'image_url', image_url: { url } }]);
+      expect(requestInputLimit(body)).toEqual({ size: size + 5_160, counted: size + 5_160 + 32_768 });
+      // A check without an answer's count goes by twice the estimate.
+      const text = estimateRequestPromptTokens(chat([{ type: 'image_url' }]));
+      expect(promptForChecks(body)).toEqual({ promptTokens: text + 1_290, largestPrompt: text * 2 + 5_160 });
     }
   });
 
@@ -175,14 +148,8 @@ describe('requestInputLimit', () => {
     ['a Responses code interpreter output', { input: [{ type: 'code_interpreter_call', id: 'ci_1', code: 'plot()', outputs: [{ type: 'image', url: PNG }] }] }],
   ])('counts the image in %s as an image', (_name, request) => {
     const body = bytes(request);
-    expect(requestInputLimit(body).prompt).toBeGreaterThanOrEqual(5_160);
-    expect(requestInputLimit(body).prompt).toBeLessThan(5_160 + 400);
-  });
-
-  it('counts the bytes of a request and 32,768 tokens a seller may add, and an unbroken text of megabytes', () => {
-    const body = chat('QUJD'.repeat(2_500_000));
-    expect(requestInputLimit(body)).toMatchObject({ namesStoredInput: false, counted: body.length + 32_768 });
-    expect(requestInputLimit(body).prompt).toBeGreaterThan(10_000_000);
+    expect(requestInputLimit(body).size).toBeGreaterThanOrEqual(5_160);
+    expect(requestInputLimit(body).size).toBeLessThan(5_160 + 400);
   });
 
   it.each([
@@ -192,33 +159,28 @@ describe('requestInputLimit', () => {
     ['a stored prompt', { prompt: { id: 'pmpt_1', version: '2' } }],
     ['a stored item', { input: [{ type: 'item_reference', id: 'msg_1' }] }],
     ['a Chat file by id', { messages: [{ role: 'user', content: [{ type: 'file', file: { file_id: 'file_1' } }] }] }],
+    ['a Chat file sent inline', { messages: [{ role: 'user', content: [{ type: 'file', file: { file_data: 'data:application/pdf;base64,QUJD' } }] }] }],
+    ['a Responses file sent inline', { input: [{ role: 'user', content: [{ type: 'input_file', filename: 'a.pdf', file_data: 'data:application/pdf;base64,QUJD' }] }] }],
+    ['a Messages document sent inline', { messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'QUJD' } }] }] }],
     ['a Chat file by link', { messages: [{ role: 'user', content: [{ type: 'file', file: { filename: 'a.pdf', file_data: 'https://example.com/a.pdf' } }] }] }],
     ['a Chat video by link', { messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: 'https://example.com/a.mp4' } }] }] }],
     ['a Responses video by link', { input: [{ role: 'user', content: [{ type: 'input_video', video_url: 'https://example.com/a.mp4' }] }] }],
     ['a Responses file by link', { input: [{ role: 'user', content: [{ type: 'input_file', file_url: 'https://example.com/a.pdf' }] }] }],
+    ['an uploaded file for the container', { messages: [{ role: 'user', content: [{ type: 'container_upload', file_id: 'file_1' }] }] }],
     ['a document by link in a tool result', { messages: [{ role: 'user', content: [{ type: 'tool_result', content: [{ type: 'document', source: { type: 'url', url: 'https://example.com/a.pdf' } }] }] }] }],
-  ])('names stored input: %s', (_name, request) => {
-    expect(requestInputLimit(bytes(request))).toEqual({ prompt: expect.any(Number), size: expect.any(Number), namesStoredInput: true });
-  });
-
-  it.each([
     ['web search', { tools: [{ type: 'web_search_20260318', name: 'web_search' }] }],
     ['file search', { tools: [{ type: 'file_search', vector_store_ids: ['vs_1'] }] }],
     ['an MCP server', { mcp_servers: [{ type: 'url', url: 'https://example.com/mcp', name: 'a' }] }],
     ['Chat web search', { web_search_options: {} }],
-  ])('leaves room for what a tool of the upstream adds: %s', (_name, extra) => {
-    expect(requestInputLimit(chat('Hi', extra))).toEqual({ prompt: expect.any(Number), size: expect.any(Number), namesStoredInput: false });
+  ])('leaves input its size does not tell to the bound of any answer: %s', (_name, request) => {
+    expect(requestInputLimit(bytes(request))).toEqual({ size: bytes(request).length });
   });
 
-  it('names nothing and leaves no such room for empty ids, images, inline files and tools the client runs', () => {
+  it('counts a request with empty ids, images by id, documents of text and tools the client runs by its size', () => {
     const tools = [...['bash_20250124', 'text_editor_20250728', 'computer_20251124', 'computer_toolset_20260801', 'memory_20250818', 'custom'].map((type) => ({ type, name: 'web_search' })), { type: 'function', function: { name: 'web_search' } }, { name: 'mcp' }];
-    const content = [{ type: 'input_image', file_id: 'file_1' }, { type: 'image', source: { type: 'file', file_id: 'file_1' } }, { type: 'file', file: { file_data: 'data:application/pdf;base64,QUJD' } }, { type: 'file', file: { file_data: 'QUJD' } }, { type: 'video_url', video_url: { url: 'data:video/mp4;base64,QUJD' } }, { type: 'document', source: { type: 'base64', data: 'QUJD' } }];
+    const content = [{ type: 'input_image', file_id: 'file_1' }, { type: 'image', source: { type: 'file', file_id: 'file_1' } }, { type: 'document', source: { type: 'text', data: 'Hi' } }, { type: 'document', source: { type: 'content', content: 'Hi' } }];
     const limit = requestInputLimit(chat(content, { tools, previous_response_id: '', conversation: null, mcp_servers: [], prompt: { id: '' }, input: [{ type: 'item_reference', id: '' }] }));
-    expect(limit).toEqual({ prompt: expect.any(Number), size: expect.any(Number), namesStoredInput: false, counted: expect.any(Number) });
-  });
-
-  it('goes by the bytes of a body that is no JSON object', () => {
-    expect(requestInputLimit(new TextEncoder().encode('Hi'))).toMatchObject({ namesStoredInput: false, counted: 2 + 32_768 });
+    expect(limit.counted).toBe(limit.size + 32_768);
   });
 });
 

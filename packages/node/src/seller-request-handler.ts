@@ -90,7 +90,7 @@ import {
 import { parseResponseUsage, type TokenUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
-import { largestPromptForChecks, usageForBilling } from '@antseed/buyer-core';
+import { usageForBilling } from '@antseed/buyer-core';
 import { OUTPUT_IMAGE_TOKEN_EQUIVALENT } from '@antseed/protocol/signatures';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
@@ -2201,10 +2201,9 @@ export class SellerRequestHandler {
       return null;
     }
 
-    const inputTokens = this._estimatedPromptTokens(request);
-    const largestPrompt = pricing.contextTiers && largestPromptForChecks(request.body, inputTokens);
+    const { promptTokens: inputTokens, largestPrompt } = this._estimatedPrompt(request);
     return {
-      cost: computeMaxCostUsdc(inputTokens, maxOutputTokens, pricing, largestPrompt),
+      cost: computeMaxCostUsdc(inputTokens, maxOutputTokens, pricing, pricing.contextTiers && largestPrompt),
       inputTokens,
       maxOutputTokens,
     };
@@ -2223,7 +2222,7 @@ export class SellerRequestHandler {
     if (costEstimate && costEstimate.inputTokens > 0) {
       return costEstimate.inputTokens + (costEstimate.maxOutputTokens || DEFAULT_OUTPUT_RESERVATION_TOKENS);
     }
-    return this._estimatedPromptTokens(request) + (this._requestedMaxOutputTokens(request) || DEFAULT_OUTPUT_RESERVATION_TOKENS);
+    return this._estimatedPrompt(request).promptTokens + (this._requestedMaxOutputTokens(request) || DEFAULT_OUTPUT_RESERVATION_TOKENS);
   }
 
   /**
@@ -2231,10 +2230,10 @@ export class SellerRequestHandler {
    * was estimated as it was read, with each inline image counted as a flat allowance: its base64 is
    * megabytes of body but not of tokens. Any other body counts its bytes.
    */
-  private _estimatedPromptTokens(request: SerializedHttpRequest): number {
+  private _estimatedPrompt(request: SerializedHttpRequest): { promptTokens: number; largestPrompt?: number } {
     const billed = this._requestedServices.get(request);
-    if (billed && billed.service !== null && billed.body === request.body && billed.promptTokens !== undefined) return billed.promptTokens;
-    return estimateTokensFromBytesSampled(request.body);
+    if (billed && billed.service !== null && billed.body === request.body && billed.promptTokens !== undefined) return { promptTokens: billed.promptTokens, largestPrompt: billed.largestPrompt };
+    return { promptTokens: estimateTokensFromBytesSampled(request.body) };
   }
 
   /**
