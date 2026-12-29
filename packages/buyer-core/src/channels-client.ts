@@ -1,5 +1,5 @@
 import { type AbstractSigner, Contract, ethers } from 'ethers';
-import { BaseEvmClient } from './base-evm-client.js';
+import { BaseEvmClient, isContractRevert } from './base-evm-client.js';
 
 export interface ChannelsClientConfig {
   rpcUrl: string;
@@ -56,31 +56,6 @@ export interface CloseRequestedEvent {
   buyer: string;
 }
 
-/** JSON-RPC's error code for a call that reverted (EIP-1474 extension used by geth, anvil and others). */
-const JSON_RPC_REVERT_CODE = 3;
-
-/**
- * Whether a failed `eth_call` is the contract reverting, rather than the
- * request failing. ethers v6 reports every JSON-RPC error envelope on
- * `eth_call` as CALL_EXCEPTION, rate limits and "header not found" included,
- * with the node's error under `info.error`: only revert data, the revert code
- * or a revert message make one a revert.
- */
-function isContractRevert(err: unknown): boolean {
-  const e = err as {
-    code?: unknown;
-    data?: unknown;
-    info?: { error?: { code?: unknown; message?: unknown } };
-  } | null;
-  if (e?.code !== 'CALL_EXCEPTION') return false;
-  const rpcError = e.info?.error;
-  // Not from a JSON-RPC error envelope: ethers raised the revert itself.
-  if (!rpcError) return true;
-  if (rpcError.code === JSON_RPC_REVERT_CODE) return true;
-  if (typeof e.data === 'string' && e.data !== '0x') return true;
-  return typeof rpcError.message === 'string' && /revert/i.test(rpcError.message);
-}
-
 /** The channels contract reads go to, and whether the facade probe answered. */
 export interface ReadAddress {
   address: string;
@@ -113,61 +88,53 @@ export class ChannelsClient extends BaseEvmClient {
    *   2. Probe returns `0x`, the contract reverts, or the payload is no
    *      address word (wrong length, non-string) → confirmed non-facade.
    *      These are all "selector isn't implemented" signals.
-   *   3. The request fails (network timeout, RPC 5xx, a JSON-RPC error such
-   *      as a rate limit or "header not found") → temporary fallback: the
-   *      configured address with `resolved: false`.
+   *   3. The request fails on every RPC backend (network timeout, RPC 5xx, a
+   *      JSON-RPC error such as a rate limit or "header not found") →
+   *      temporary fallback: the configured address with `resolved: false`.
    *
-   * Only a confirmed result (`resolved: true`) is cached; after a temporary
-   * fallback the next call probes again. `readAddress` returns the fallback
-   * address as it is. A caller that must know whether the configured contract
-   * is a facade (a seller's own on-chain address and EIP-712 domain depend on
-   * it) uses this method and checks `resolved` before using the address.
+   * One probe runs at a time and callers share it. Only a confirmed result
+   * (`resolved: true`) is cached; after a temporary fallback the next call
+   * probes again. `readAddress` returns the fallback address as it is. A caller
+   * that must know whether the configured contract is a facade (a seller's own
+   * on-chain address and EIP-712 domain depend on it) uses this method and
+   * checks `resolved` before using the address.
    */
   resolveReadAddress(): Promise<ReadAddress> {
     if (this._readAddressPromise) return this._readAddressPromise;
-
-    const configured = this._contractAddress;
-    const attempt = (async (): Promise<ReadAddress> => {
-      const iface = new ethers.Interface(SELLER_FACADE_PROBE_ABI);
-      const callData = iface.encodeFunctionData('channelsAddress');
-      let raw: string;
-      try {
-        raw = await this._provider.call({
-          to: configured,
-          data: callData,
-        });
-      } catch (err) {
-        // A revert: the contract doesn't implement the selector, so no facade.
-        // Anything else is a transient network/RPC error: unresolved.
-        return { address: configured, resolved: isContractRevert(err) };
-      }
-      // Treat any non-66-char response (including `0x`, tuples, malformed
-      // payloads) as "selector not implemented": no facade.
-      if (typeof raw !== 'string' || raw.length !== 66) {
-        return { address: configured, resolved: true };
-      }
-      const [underlying] = iface.decodeFunctionResult('channelsAddress', raw) as unknown as [string];
-      const address = underlying.toLowerCase() === configured.toLowerCase() ? configured : underlying;
-      return { address, resolved: true };
-    })();
-
-    // Memoize only a probe that answered; after an unresolved one the next
-    // caller probes again.
-    const resultPromise = attempt.then((result) => {
-      if (!result.resolved && this._readAddressPromise === resultPromise) {
-        this._readAddressPromise = null;
-      }
+    const shared = this._probeReadAddress().then((result) => {
+      if (!result.resolved) this._forgetProbe(shared);
       return result;
     });
-    // If `attempt` itself rejects (shouldn't, since we catch above, but
-    // defence in depth), clear the memo.
-    resultPromise.catch(() => {
-      if (this._readAddressPromise === resultPromise) {
-        this._readAddressPromise = null;
-      }
-    });
-    this._readAddressPromise = resultPromise;
-    return resultPromise;
+    // `_probeReadAddress` catches what the RPC throws; anything else is not cached either.
+    shared.catch(() => this._forgetProbe(shared));
+    this._readAddressPromise = shared;
+    return shared;
+  }
+
+  private _forgetProbe(probe: Promise<ReadAddress>): void {
+    if (this._readAddressPromise === probe) this._readAddressPromise = null;
+  }
+
+  /** One `channelsAddress()` call to the configured contract, classified as `resolveReadAddress` describes. */
+  private async _probeReadAddress(): Promise<ReadAddress> {
+    const configured = this._contractAddress;
+    const iface = new ethers.Interface(SELLER_FACADE_PROBE_ABI);
+    let raw: string;
+    try {
+      raw = await this._provider.call({ to: configured, data: iface.encodeFunctionData('channelsAddress') });
+    } catch (err) {
+      // A revert: the contract doesn't implement the selector, so no facade.
+      // Anything else failed on every backend: unresolved.
+      return { address: configured, resolved: isContractRevert(err) };
+    }
+    // Treat any non-66-char response (including `0x`, tuples, malformed
+    // payloads) as "selector not implemented": no facade.
+    if (typeof raw !== 'string' || raw.length !== 66) {
+      return { address: configured, resolved: true };
+    }
+    const [underlying] = iface.decodeFunctionResult('channelsAddress', raw) as unknown as [string];
+    const address = underlying.toLowerCase() === configured.toLowerCase() ? configured : underlying;
+    return { address, resolved: true };
   }
 
   /** The underlying channels address only. Triggers the probe if not yet resolved. */
