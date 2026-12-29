@@ -13,7 +13,9 @@
  * - An endpoint that answers 429 / JSON-RPC -32005 / 5xx / 401 / 403 / 404 /
  *   a network error is skipped for an exponentially growing, jittered period
  *   and the call moves to the next endpoint. Any other HTTP error moves the
- *   call on without the back-off. When every endpoint is backing off the
+ *   call on without the back-off, and so does any failure but a rate limit of
+ *   a read of another block than the latest: an endpoint without an archive
+ *   refuses those and serves the rest. When every endpoint is backing off the
  *   call fails at once with `RpcUnavailableError` without touching the
  *   network, so callers serve cached data instead of hammering.
  * - Requests are paced per endpoint so a burst never exceeds a few per second.
@@ -383,6 +385,7 @@ export class ChainRpcProvider extends JsonRpcProvider {
     /** An endpoint answered but refused this request (e.g. 413 on a large aggregate). */
     let refusal: string | null = null
     let attempted = false
+    const otherBlock = readsOtherBlock(payload)
     for (const endpoint of this.endpoints) {
       if (endpoint.openUntil > this.now()) continue
       attempted = true
@@ -399,14 +402,18 @@ export class ChainRpcProvider extends JsonRpcProvider {
       try {
         response = await this.transport(endpoint.url, body)
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        unavailable = { message: `${endpoint.label} did not answer: ${replaceHttpUrls(message, () => endpoint.label)}`, retryAt: null }
+        const message = `${endpoint.label} did not answer: ${replaceHttpUrls(error instanceof Error ? error.message : String(error), () => endpoint.label)}`
+        if (otherBlock) {
+          refusal = message
+          continue
+        }
+        unavailable = { message, retryAt: null }
         this.trip(endpoint, null)
         continue
       }
       const { status, body: responseBody, retryAfterMs } = response
       const rateLimited = status === 429 || isRateLimited(responseBody)
-      if (rateLimited || status >= 500 || status === 401 || status === 403 || status === 404) {
+      if (rateLimited || (!otherBlock && (status >= 500 || status === 401 || status === 403 || status === 404))) {
         if (rateLimited) this.counters.rateLimited++
         this.trip(endpoint, retryAfterMs ?? null)
         const detail = rateLimited ? 'is rate limiting requests' : `responded with HTTP ${status}`
@@ -490,6 +497,13 @@ export class ChainRpcProvider extends JsonRpcProvider {
     for (const call of this.queue.splice(0)) call.reject(new Error('provider destroyed'))
     super.destroy()
   }
+}
+
+/** Whether a request reads the chain at another block than the latest. */
+function readsOtherBlock(payload: object): boolean {
+  const { method, params } = payload as { method?: string; params?: unknown }
+  if (!Array.isArray(params) || !['eth_call', 'eth_getCode', 'eth_getBlockByNumber'].includes(method ?? '')) return false
+  return (params[method === 'eth_getBlockByNumber' ? 0 : 1] ?? 'latest') !== 'latest'
 }
 
 function isRateLimited(body: unknown): boolean {
