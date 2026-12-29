@@ -82,7 +82,7 @@ A router counts as a model in the key's policy: a key limited to certain models 
 | `GET` | `/v1/key` | Usage and limits of the calling key |
 | `POST` | `/v1/key/topup` | Fund the calling key's wallet with x402 |
 
-Other paths return `404`. An unknown, revoked or expired key returns `401`, and so does a missing one, unless you [sell the request](#x402-requests). For other errors, see [Troubleshooting](/docs/gateway/troubleshooting).
+Other paths return `404`. An unknown, revoked or expired key returns `401`. So does a missing one, except for chat requests on a gateway that [sells them](#x402-requests). For other errors, see [Troubleshooting](/docs/gateway/troubleshooting).
 
 Video routes sit at the gateway's root, not under `/v1`. Queue a job, then poll retrieve with its `queue_id` (fal: `request_id`) until the answer is `video/mp4` instead of a JSON status:
 
@@ -358,14 +358,18 @@ With a facilitator, the gateway answers `200` or `402` and never `202`.
 
 A client without an API key, such as an AI agent, can buy a single chat request with an [x402](https://github.com/x402-foundation/x402) payment on the Canton Network. You set the price, and the payment goes straight to your Canton party. This is off by default.
 
-Create the key these requests run under. `--new-identity` gives it a workspace and a wallet of its own. The key's limits and price caps bound what the requests can cost you, and nothing is sold while no seller fits them. Allow only sellers you trust: a seller reports the tokens it bills, so one could buy your requests itself and bill more than their price:
+Create the key these requests run under. Its wallet pays the sellers, and its limits and routing policy apply:
 
 ```bash
-antseed gateway key create --label "Paid requests" --new-identity --daily-limit 5
+antseed gateway key create --label "Paid requests" --daily-limit 5
 antseed gateway key policy set <keyId> --max-input-price 0.3 --max-output-price 1.2 --allow-peer <peerId>
 ```
 
-[Fund](/docs/gateway/funding) the workspace that the first command names, here `paid-requests`, not Default. Select it in the console, open **Wallet & Funding**, and click **Add funds**, **Quick deposit** and **Pay from a connected wallet instead**: this puts USDC on Base straight into its credits. While the gateway sells requests with this key, it uses it for nothing else: a chat or other paid request sent with it gets `403 key_sells_requests`.
+Allow only sellers you trust, because a seller reports the tokens it bills.
+
+The key needs a spend limit, because a seller is paid before you are. If a payment then fails to settle, the client doesn't get the answer, which waits a day for another payment by the same payer. A payer with four unpaid answers gets no more, but one client can have many Canton parties, so only the key's limit bounds what unpaid and failed answers can cost you.
+
+Leave room in that limit. Each request [holds](/docs/gateway/budgets#how-spend-is-counted) the buyer's `payments.maxPerRequestUsdc` ($0.30 by default) until a minute after it ends, so a limit of $5 is enough for about 16 at once.
 
 Describe the sale in a file, and start the gateway with `--x402-requests <file>`:
 
@@ -382,16 +386,12 @@ Describe the sale in a file, and start the gateway with `--x402-requests <file>`
 }
 ```
 
-On an installed server, put the file in `/etc/antseed`, readable by the `antseed` user, and add `ANTSEED_X402_REQUESTS=<file>` to `/etc/antseed/gateway.env`. The gateway reads the file and `payments.maxPerRequestUsdc` when it starts, so restart it after you change one of them.
+On an installed server, put the file in `/etc/antseed`, readable by the `antseed` user, and add `ANTSEED_X402_REQUESTS=<file>` to `/etc/antseed/gateway.env`. Restart the gateway after you change the file.
 
 - **Payment:** `token` is taken at one US dollar. `payTo` needs a transfer preapproval for it, and should not be used by another x402 service: a payment doesn't say which service it is for.
-- **Price:** each model has a fixed price per request. Here, one seller's answer is estimated at up to $0.0096: 24,000 input tokens (one per byte) at $0.30 per million, and 2,000 output tokens at $1.20. It costs more if a seller reports more tokens. $0.02 covers two answers, but one payment can cost you more: it buys up to five tries, and in each the buyer can pay two sellers, if the first one's answer was empty or got lost. Only the key's limits and the credits in its wallet bound that.
-- **Credits:** clients pay before a seller gets their request, so it is sold only while the key's wallet can pay for it. It goes to one of the two best sellers that fit, and to the other if the first fails. Each may take `payments.maxReserveAmountUsdc` ($1 by default) of the wallet's credits, to open a payment channel or to top one up. So keep $2 of credits for every request, until a minute after it ends. With less, a request goes to one seller. With none to spare, it goes to those whose open channels have room for all requests in flight, as long as none of these counts on credits. One that ended less than a minute ago takes room too, until the buyer has signed for that seller's answer. With neither credits nor room, requests are sold only while one of the sellers that fit is free. To know in time, set **Low credits below (USD)** under [Alerts](/docs/gateway/alerts) in the key's own workspace: an alert in Default watches another wallet.
-- **Wallet:** the key can't share its wallet with another active key, or use the default one, because other requests could take the credits while a client pays. Until you change that, only free sellers answer. Opening **Chat** in the key's workspace creates such a key: revoke it on the **Keys** page.
-- **Sellers:** a request is sold only while one of the sellers that fit can be expected to answer it. That leaves out a seller that is full, keeps failing, gave no answer to its last request less than five minutes ago, asked the key's wallet to come back later, or fails a verification that the key or the buyer asks for. It also leaves out one that is [free only for its stakers](/docs/staked-free-tier#programs-per-model), even if the wallet has a stake. A buyer that is pinned to one seller sells nothing: run `antseed buyer connection clear`, and allow only that seller in the key's policy. The buyer learns a seller's minimum per request only from its answer. If the log says that `minBudgetPerRequest` exceeds the buyer's `maxPerRequestUsdc`, raise that limit or block the seller.
-- **Limits:** a request that a paid seller may answer holds `payments.maxPerRequestUsdc` ($0.30 by default) under every spend limit of the key, its owner and its workspace, from just before its payment settles until a minute after it ends. It goes to a paid seller only while that fits, covers the seller's answer, estimated as above, and is no less than the buyer's own `maxPerRequestUsdc`. While nothing is spent, a daily limit of $5 has room for 16 requests at once, and for fewer as the day's spend adds up. With a limit of $0, only free sellers answer, and no room is held. In any case, one payer can have four requests at a time, and all payers together 100.
+- **Price:** each model has a fixed price per request. Here, an answer is estimated to cost you up to $0.0096: 24,000 input tokens (one per byte) at $0.30 per million, and 2,000 output tokens at $1.20. It costs more if a seller reports more tokens.
 - **Facilitator:** for example `https://facilitator.ftptech.xyz`. It has to list `exact` for this network in `GET /supported`, with `feePayer` and `synchronizerId` in `extra`, and to name the `payer` when it verifies a payment. It has to answer a payment that it settled before with `invalid_exact_canton_payment_already_settled` and the `transaction`: the gateway asks again when an answer got lost.
-- **Requests:** text only, on `/v1/chat/completions`, with `model`, `messages` and `max_tokens`, and optionally `temperature` and `top_p`. Others are refused before any payment, and so are streamed answers.
+- **Requests:** text only, on `/v1/chat/completions`, with `model`, `messages` and `max_tokens`, and optionally `temperature` and `top_p`. Others are refused, and so are streamed answers. The gateway works on up to 100 paid requests at once.
 - **Address:** `--host` has to be `127.0.0.1` (the default), `::1`, `0.0.0.0` or `::`, because the gateway sends each sold request to itself. It doesn't start with another one.
 - **Your own nginx:** set `large_client_header_buffers 4 32k`. A payment is a header of about 10 KB.
 - **Cloudflare:** it [cuts a connection](/docs/gateway/server#keep-long-running-requests-alive-through-a-proxy) after about 100 quiet seconds, and a client gets nothing until its whole answer is there. Behind it, also with a tunnel, choose a `maxOutputTokens` that sellers can generate in well under that time.
@@ -399,29 +399,12 @@ On an installed server, put the file in `/etc/antseed`, readable by the `antseed
 The flow is standard x402 v2:
 
 1. The client sends a request without an `Authorization` header and gets `402` with the price in a `PAYMENT-REQUIRED` header.
-2. It sends the request again with a signed `PAYMENT-SIGNATURE` header.
-3. Once the payment settles on Canton, the request goes to a seller. The answer has a `PAYMENT-RESPONSE` header.
+2. It sends the request again with a signed `PAYMENT-SIGNATURE` header. The gateway checks the payment and gets the answer from a seller.
+3. Once the payment settles on Canton, the client gets the answer, with a `PAYMENT-RESPONSE` header.
 
-If a paid request fails, the client sends it again with the same `PAYMENT-SIGNATURE`. A `400`, `413` or `422` usually says what to change in it first. Within a day, one payment buys up to five tries, also after a restart of the gateway, as long as you sell the request at the same price. x402 client libraries sign a new payment for every call, so the client has to keep the header itself.
+If no seller answers, the client pays nothing. After a `402`, the client signs a new payment. After a `503` or a lost connection, it sends the same request with the same `PAYMENT-SIGNATURE` again. x402 client libraries sign a new payment for every call, so the client has to keep that header itself. If the payment has settled, the client gets its answer, for up to a day and as long as the file still sells the request. The client signs a new payment only if the old one has expired without charging its wallet.
 
-A complete answer, even an empty one, uses the payment up. If it got lost on its way, the client sends the same request with the same `PAYMENT-SIGNATURE` and gets it again, without another seller being paid. That works for a day, too, as long as you sell the request at the same price. While the first request is still being answered, the client gets a `503` and has to wait. Other requests with a used payment, and any after the last try or after a day, get a `402` with `duplicate_settlement`.
-
-The gateway can't refund a payment: a client left without an answer has to ask you. It names the `transaction` from its `PAYMENT-RESPONSE` header or, if it never got one, its party ID and the time.
-
-For a day, the payment can still buy its answer, so don't refund it yet. Fix what the log says is wrong, and have the client send the same request again with the same `PAYMENT-SIGNATURE`. If the log says `a payment sent before is refused now`, ask whoever runs the facilitator: it hasn't confirmed yet that the payment settled.
-
-Wait until the transfer is 25 hours old: the last request that its payment bought may still be running after a day. Refund it then, if:
-
-1. The transfer is in your wallet.
-2. Every try failed. Each has a `gateway sold a request` line in the gateway's log, with the transaction, the payer and the request's tag. It failed if the request log shows a status other than `200` for that tag, or the gateway's log has a `gateway did not answer a sold request` line for it.
-
-If no `gateway sold a request` line names the transaction, the facilitator's answer may have got lost when the payment settled. The missing line alone proves nothing. Refund such a transfer, also after 25 hours, if:
-
-1. The facilitator or the ledger confirms the transaction, with this payer and your price.
-2. The gateway's log has a `gateway did not answer a sold request` line for the payer at the time of the transfer, or shows that the gateway stopped then.
-3. No later try got an answer. The request log names the payer as the end user: each of the payer's requests with status `200` since then has a `gateway sold a request` line with another transaction.
-
-So keep both logs for at least two days.
+The gateway logs each sale as `gateway sold a request: payer=… tx=…`. If your Canton wallet shows a payment that isn't in the log a day later, its client got no answer: refund it.
 
 ## Advanced: buyer identities {#buyer-identities}
 
@@ -461,7 +444,7 @@ The gateway tells the buyer which identity pays with the `x-antseed-buyer-identi
 
 ## Where state lives
 
-- `<data-dir>/gateway/gateway.db`: hashed keys, the request log, spend and, for about a day, the answers to [sold requests](#x402-requests) (SQLite).
+- `<data-dir>/gateway/gateway.db`: hashed keys, the request log, spend and, for one to two days, the answers to [sold requests](#x402-requests) (SQLite).
 - `<data-dir>/gateway/stream-resume/`: compressed copies of large streamed answers in flight (see [Dropped connections](#dropped-connections)), one folder per running gateway process. A gateway removes the folders of processes that are no longer running when it starts; nothing to back up.
 - `<data-dir>/buyer-identities/<name>/`: each extra identity's wallet key, or a reference to it.
 
