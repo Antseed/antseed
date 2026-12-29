@@ -66,6 +66,7 @@ import {
   type RouteRequestShape,
   type PeerInfo,
   requestSentPricing,
+  selectTokenPricing,
   EXTENDED_TOKEN_PRICING_METADATA_VERSION,
   hasExtendedTokenPricing,
   METADATA_VERSION,
@@ -2117,8 +2118,12 @@ export class BuyerProxy {
     const freeBillingRoute = includeFreeOnly
       ? isOfferFreeByPrice(peer, offer, options.targetProtocol)
       : undefined
+    // The catalogue leaves the token prices of a speech or video service out, but its other protocols bill them.
+    const priced = offer && options.targetProtocol && options.targetProtocol !== offer.protocol && !hasTokenPrices(offer)
+      ? selectTokenPricing(peer, offer.provider, offer.serviceId) ?? offer
+      : offer
     // Caps judge the most the offer can charge, whatever the request's length.
-    const highest = offer && hasTokenPrices(offer) ? highestTokenPrices(offer) : offer
+    const highest = priced && hasTokenPrices(priced) ? highestTokenPrices(priced) : priced
     return {
       peerId: peer.peerId,
       trustScore: modelTrust.trust,
@@ -2128,7 +2133,7 @@ export class BuyerProxy {
       outputUsdPerMillion: highest?.outputUsdPerMillion ?? null,
       cachedInputUsdPerMillion: highest?.cachedInputUsdPerMillion ?? null,
       cacheWriteUsdPerMillion: highest?.cacheWriteUsdPerMillion ?? null,
-      extendedTokenPricing: offer !== null && hasTokenPrices(offer) && hasExtendedTokenPricing(offer),
+      extendedTokenPricing: priced !== null && hasTokenPrices(priced) && hasExtendedTokenPricing(priced),
       imageUsdPerImage: imageOfferForRequest ? (offer.maxImageUsdPerImage ?? offer.minImageUsdPerImage ?? null) : null,
       ...(freeBillingRoute !== undefined ? { freeBillingRoute } : {}),
       unverifiedReason: this._unverifiedReason(peer),
@@ -6690,7 +6695,9 @@ export class BuyerProxy {
     }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
+    let usageCut = false
     const nodeRequestOptions = {
+      onUsageCut: () => { usageCut = true },
       signal: sellerClock.signal,
       pinned,
       onSellerStart: sellerClock.startAttempt,
@@ -6816,7 +6823,7 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(responseForClient)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
+        const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer, usageCut)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
         const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
@@ -6836,7 +6843,7 @@ export class BuyerProxy {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
           const fullTelemetry = started && started.body.length > 0
-            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
+            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer, usageCut)
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
@@ -6965,7 +6972,7 @@ export class BuyerProxy {
           log(`${prefix}: ${summarizeErrorResponse(response)}`)
         }
 
-        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer)
+        const telemetry = computeResponseTelemetry(requestForPeer, upstreamResponse, selectedPeer, usageCut)
         const answerTrace = response.statusCode < 400 ? traceFor(res) : undefined
         if (answerTrace) {
           answerTrace.noteUsage(telemetry.usage)

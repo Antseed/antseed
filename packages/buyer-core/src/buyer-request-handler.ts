@@ -123,6 +123,11 @@ export interface RequestExecutionOptions {
    * throws stops it before anything is negotiated.
    */
   onPaymentWait?: () => void;
+  /**
+   * Called before the request returns when the buyer counts less than the answer reports, at cache-write or
+   * long-context prices: what it will sign for the answer is not known yet.
+   */
+  onUsageCut?: () => void;
 }
 
 export interface BuyerRequestHandlerConfig {
@@ -925,7 +930,8 @@ export class BuyerRequestHandler {
             // A live stream's answer keeps only the chunks, but usage the seller bills (an Anthropic
             // message_start's input and cache tokens) can sit in its opening frame: read the full wire
             // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
-            this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime, sentPricing);
+            const isCut = this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime, sentPricing);
+            if (isCut) options?.onUsageCut?.();
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
@@ -1058,14 +1064,14 @@ export class BuyerRequestHandler {
     service: string | undefined,
     elapsedMs: number,
     sentPricing: SelectedBillingRoute['tokenPricing'] | null,
-  ): void {
+  ): boolean | undefined {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
       debugLog(`[BuyerRequest] ${peer.peerId.slice(0, 12)}... served ${service ?? 'request'} from its free allowance`);
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;
     }
-    negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs, sentPricing);
+    return negotiator.estimateCostFromResponse(peer, response, service, requestId, request.body, elapsedMs, sentPricing);
   }
 
   private _prepareDirectFreeUsageOpen(peer: BuyerPeerView, conn: BuyerConnection, freeTierDelegations: string | null): void {
@@ -1278,7 +1284,8 @@ function selectProtocolForService(
   return billingProtocols[0] ?? "openai-chat-completions";
 }
 
-function selectTokenPricing(
+/** The token price `provider` bills `service` at. */
+export function selectTokenPricing(
   peer: BuyerPeerView,
   provider: string,
   service: string,

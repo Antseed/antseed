@@ -145,6 +145,14 @@ test('a long request with cache writes shows the tier it is billed at and the co
   // 150k fresh at $6, 40k cache hits at $0.60, 20k cache writes at $7.50 and 1k output at $22.50.
   assert.deepEqual(shown({ input_tokens: 150_000, cache_read_input_tokens: 40_000, cache_creation_input_tokens: 20_000, output_tokens: 1_000 }), { cost: 1.0965, input: 6, cached: 0.6 })
   assert.deepEqual(shown({ input_tokens: 1_000, output_tokens: 0 }), { cost: 0.003, input: 3, cached: 0.3 })
+  // When the buyer counts less than the answer reports, neither its tier nor its cost is known yet.
+  const cut = computeResponseTelemetry(messages, answer({ input_tokens: 250_000, output_tokens: 1_000 }), tiered, true)
+  assert.deepEqual([cut.estimatedCostUsd, cut.pricing.inputUsdPerMillion, cut.usage.inputTokens], [null, null, 250_000])
+  // Prices the answer came with are not passed on either.
+  const sent = { 'x-antseed-input-usd-per-million': '0', 'x-antseed-output-usd-per-million': '0', 'X-Antseed-Cached-Input-Usd-Per-Million': '0' }
+  const named = attachAntseedTelemetryHeaders(sent, tiered, cut, 'r1', 10)
+  assert.deepEqual(Object.keys(named).filter((name) => /usd/i.test(name)), [])
+  assert.equal(named['x-antseed-extended-pricing'], '1')
   // A stream starts before its tier is known, so it says its base prices are not the whole story. A seller can't.
   assert.equal(attachStreamingAntseedHeaders({}, tiered, messages)['x-antseed-extended-pricing'], '1')
   // The same on an answer the seller sent whole, whose usage a gateway reads by the same rules.

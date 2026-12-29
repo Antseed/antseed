@@ -107,6 +107,8 @@ export function computeResponseTelemetry(
   request: SerializedHttpRequest,
   response: Pick<SerializedHttpResponse, 'statusCode' | 'headers' | 'body'>,
   selectedPeer: PeerInfo,
+  /** The buyer counted less than the answer reports (`onUsageCut`): its tier and its cost are not known yet. */
+  usageCut = false,
 ): ResponseTelemetry {
   const provider = pickProviderForPeer(selectedPeer, request)
   const service = extractRequestedService(request)
@@ -115,7 +117,7 @@ export function computeResponseTelemetry(
   const { usage: billed, estimated } = usageForBilling(request.body, response, advertised)
   const totalTokens = billed.inputTokens + billed.outputTokens
   // The prices this request is billed at: those of its context tier, when it reaches one.
-  const pricing = resolvedPricing(advertised && selectPricingLevel(advertised, billed.inputTokens))
+  const pricing = resolvedPricing(advertised && !usageCut ? selectPricingLevel(advertised, billed.inputTokens) : null)
   const usage: TokenUsageSummary = { ...billed, totalTokens, source: estimated || totalTokens === 0 ? 'estimated' : 'usage' }
 
   let estimatedCostUsd: number | null = null
@@ -152,12 +154,12 @@ export const ROUTER_PEER_ID_HEADER = 'x-antseed-router-peer-id'
 export const ROUTER_SERVICE_HEADER = 'x-antseed-router-service'
 export const ROUTER_RANK_HEADER = 'x-antseed-router-rank'
 
-/** What a whole answer cost, as the buyer signs for it. */
+/** What the tokens of a whole answer cost, as it reports them. Absent when the buyer counts fewer at cache-write or long-context prices. */
 export const COST_HEADER = 'x-antseed-estimated-cost-usd'
 
 /**
  * On every answer of a service with cache-write or long-context prices: its usage is read by their rules. The price
- * headers of a stream are its base prices, which can't give its cost. A whole answer carries its cost too.
+ * headers of a stream are its base prices, which can't give its cost. A whole answer carries its cost too, when it is known.
  */
 export const EXTENDED_PRICING_HEADER = 'x-antseed-extended-pricing'
 
@@ -186,6 +188,10 @@ export function attachAntseedTelemetryHeaders(
   latencyMs: number,
 ): Record<string, string> {
   const headers: Record<string, string> = withoutRouterHeaders(upstreamHeaders)
+  // The buyer names no prices for usage it cut (`usageCut`), so it passes on none the answer came with either.
+  if (telemetry.extendedPricing && telemetry.pricing.inputUsdPerMillion === null) {
+    for (const name of Object.keys(headers)) if (/^x-antseed-(input|output|cached-input)-usd-per-million$/i.test(name)) delete headers[name]
+  }
   headers['x-antseed-request-id'] = requestId
   headers['x-antseed-latency-ms'] = String(Math.max(0, Math.floor(latencyMs)))
   setPeerIdentityHeaders(headers, selectedPeer)

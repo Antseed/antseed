@@ -42,7 +42,7 @@ import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSample
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { hasExtendedTokenPricing, selectPricingLevel } from '@antseed/protocol/token-pricing';
-import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
+import { extractUsageBeforeDetailsSubset, nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
@@ -1276,7 +1276,7 @@ export class BuyerPaymentNegotiator {
      * Undefined: the price the request's billing entry or the session holds.
      */
     sentPricing?: ServicePricing | null,
-  ): void {
+  ): boolean | undefined {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeUsageCostUsdc; image unit billing is an optional surcharge.
     const billingEntry = requestId ? this._bpm.getRequestBilling(requestId) : undefined;
@@ -1339,8 +1339,9 @@ export class BuyerPaymentNegotiator {
     // A chat request has image facts too: only one with a price per image is an image request.
     const inputLimit = !requestBody || !hasExtendedTokenPricing(pricing) ? null
       : unitBilling && requestFacts?.kind === 'image' ? imageInputLimit(requestFacts.image, parsedRequest) : requestInputLimit(requestBody, parsedRequest);
+    const maxOutputTokens = requestedMaxOutputTokens(parsedRequest);
     const usage = requestBody
-      ? boundedUsage(reportedUsage, inputLimit?.size ?? requestBody.length, elapsedMs, requestedMaxOutputTokens(parsedRequest), inputLimit?.counted)
+      ? boundedUsage(reportedUsage, inputLimit?.size ?? requestBody.length, elapsedMs, maxOutputTokens, inputLimit?.counted)
       : reportedUsage;
     if (usage !== reportedUsage) {
       debugWarn(
@@ -1360,6 +1361,21 @@ export class BuyerPaymentNegotiator {
       : 0n;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
+    // A seller on an older release adds `prompt_tokens_details.cached_tokens` beside `input_tokens`
+    // on top of the input. Its charge for such an answer is judged by its own reading, the higher
+    // one, so mixed versions keep working; a current seller bills the lower one. No older seller has
+    // cache-write or long-context prices.
+    let olderSellerCostUsdc: bigint | undefined;
+    if (pricing && !hasExtendedTokenPricing(pricing) && !unitBilling && requestBody) {
+      const olderUsage = boundedUsage(
+        usageForBilling(requestBody, response, pricing, extractUsageBeforeDetailsSubset).usage,
+        requestBody.length,
+        elapsedMs,
+        maxOutputTokens,
+      );
+      const olderCost = computeUsageCostUsdc(olderUsage, pricing);
+      if (olderCost > costUsdc) olderSellerCostUsdc = olderCost;
+    }
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
 
     // What the seller may charge for this response, with its NeedAuth or
@@ -1367,6 +1383,7 @@ export class BuyerPaymentNegotiator {
     // delivered response: nothing is owed for it, either way.
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
+      ...(olderSellerCostUsdc !== undefined ? { olderSellerCostUsdc } : {}),
       service,
       ...(sentPricing !== undefined ? { sentPricing } : {}),
       usage: {
@@ -1397,6 +1414,8 @@ export class BuyerPaymentNegotiator {
     );
 
     this._bpm.recordAndPersistTokens(peer.peerId, usage.inputTokens, usage.outputTokens);
+    // See `onUsageCut`.
+    return usage !== reportedUsage && hasExtendedTokenPricing(pricing);
   }
 
   // parseCostHeaders removed — cost data now flows through NeedAuth on PaymentMux.
