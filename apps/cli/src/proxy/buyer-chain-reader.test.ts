@@ -29,7 +29,7 @@ test('the four balance reads of a wallet leave as one eth_call, then come from t
   rpc.usdc.set(BUYER, 3_000_000n)
   rpc.deposits.set(BUYER, { available: 1_500_000n, reserved: 250_000n })
   const [balance, usdc, limit, operator] = await all(reader)
-  assert.deepEqual(balance, { available: 1_500_000n, reserved: 250_000n })
+  assert.deepEqual(balance, { available: 1_500_000n, reserved: 250_000n, lastActivityAt: 0n })
   assert.equal(usdc, 3_000_000n)
   assert.equal(limit, 100_000_000n)
   assert.equal(operator, '0x' + '0'.repeat(40))
@@ -74,7 +74,7 @@ test('a failed refresh serves the last balances and flags the wallet stale', asy
   rpc.rateLimit(Number.POSITIVE_INFINITY)
   advance(BALANCE_TTL_MS)
   const [balance] = await all(reader)
-  assert.deepEqual(balance, { available: 7n, reserved: 0n })
+  assert.deepEqual(balance, { available: 7n, reserved: 0n, lastActivityAt: 0n })
   assert.equal(reader.isStale(BUYER), true)
 })
 

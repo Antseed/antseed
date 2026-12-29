@@ -428,6 +428,8 @@ export interface Wallet {
   /** Credits deposited in AntseedDeposits and available to spend. */
   available: Usdc
   reserved: Usdc
+  /** When the deposits last took a deposit, lock or charge of this wallet (unix seconds): tells equal balances apart. */
+  lastActivityAt?: number
   /** USDC sitting in the wallet itself, not yet swept into deposits. */
   walletUsdc: Usdc
   creditLimit: Usdc | null
