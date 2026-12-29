@@ -83,15 +83,18 @@ const isFilled = (value: unknown): boolean => isString(value) && value !== '';
 
 /**
  * Whether a content part is an image in the form its API defines: OpenAI Chat `image_url` (a URL
- * string or `{ url }`), OpenAI Responses `input_image` (`image_url` or `file_id`) or Anthropic
- * Messages `image` (a `source` of a known type). An upstream resizes an image before it reads it, so
+ * string or `{ url }`), OpenAI Responses `input_image` and `computer_screenshot` (`image_url` or `file_id`),
+ * `image_generation_call` and the `image` of a code interpreter, or Anthropic Messages `image` (a `source`
+ * of a known type). An upstream resizes an image before it reads it, so
  * its tokens stay near the flat allowance however large its encoding is.
  */
 function isImagePart(part: Record<string, unknown>): boolean {
   switch (part.type) {
     case 'image_url': return isString(part.image_url) || (isRecord(part.image_url) && isString(part.image_url.url));
-    case 'input_image': return isString(part.image_url) || isString(part.file_id);
-    case 'image': return isRecord(part.source) && ['base64', 'url', 'file'].includes(part.source.type as string);
+    case 'input_image':
+    case 'computer_screenshot': return isString(part.image_url) || isString(part.file_id);
+    case 'image_generation_call': return isString(part.result);
+    case 'image': return isString(part.url) || isRecord(part.source) && ['base64', 'url', 'file'].includes(part.source.type as string);
     default: return false;
   }
 }
@@ -115,29 +118,24 @@ function isFileReference(part: Record<string, unknown>): boolean {
 }
 
 /**
- * The content parts of a chat request, found only where the APIs put them: in each message
- * (`messages[].content[]`, Responses `input[].content[]`), in an Anthropic tool result inside them,
- * and in a Responses tool output (`input[].output[]`). An object shaped like an image anywhere else
- * (a tool's input or schema, a default, application data) is text the model reads, and counts as text.
+ * The content parts of a chat request, found only where the APIs put them: in each message, tool result
+ * and document made of parts, in the output of a Responses item, and the images of an earlier answer sent
+ * back. An object shaped like an image anywhere else (a tool's input or schema, a default, application
+ * data) is text the model reads, and counts as text.
  */
 function contentParts(request: Record<string, unknown>): Record<string, unknown>[] {
   const found: Record<string, unknown>[] = [];
-  const addFrom = (parts: unknown, nested: boolean): void => {
-    if (!Array.isArray(parts)) return;
-    for (const part of parts) {
+  // The deepest is a document in a tool result: message, tool result, document, part.
+  const addFrom = (parts: unknown, levels: number): void => {
+    for (const part of [parts].flat()) {
       if (!isRecord(part)) continue;
-      if (nested && part.type === 'tool_result') addFrom(part.content, false);
-      else found.push(part);
+      found.push(part);
+      if (levels === 1) continue;
+      for (const inner of [part.content, part.output, part.outputs, part.images, isRecord(part.source) && part.source.content]) addFrom(inner, levels - 1);
     }
   };
-  for (const list of [request.messages, request.input]) {
-    if (!Array.isArray(list)) continue;
-    for (const item of list) {
-      if (!isRecord(item)) continue;
-      addFrom(item.content, true);
-      if (item.type === 'function_call_output') addFrom(item.output, false);
-    }
-  }
+  addFrom(request.messages, 4);
+  addFrom(request.input, 4);
   return found;
 }
 

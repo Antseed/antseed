@@ -160,6 +160,25 @@ describe('requestInputLimit', () => {
     }
   });
 
+  // Every place the three APIs take image data in.
+  const inResult = (content: unknown) => ({ messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content }] }] });
+  const SOURCE = { type: 'base64', media_type: 'image/png', data: PNG };
+  it.each<[string, object]>([
+    ['a Chat answer sent back', { messages: [{ role: 'assistant', content: '', images: [{ type: 'image_url', image_url: { url: PNG } }] }] }],
+    ['a Messages tool result', inResult([{ type: 'image', source: SOURCE }])],
+    ['a Messages document', { messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'content', content: [{ type: 'image', source: SOURCE }] } }] }] }],
+    ['a Messages document in a tool result', inResult([{ type: 'document', source: { type: 'content', content: [{ type: 'image', source: SOURCE }] } }])],
+    ['a Responses function output', { input: [{ type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: PNG }] }] }],
+    ['a Responses custom tool output', { input: [{ type: 'custom_tool_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: PNG }] }] }],
+    ['a Responses computer output', { input: [{ type: 'computer_call_output', call_id: 'c1', output: { type: 'computer_screenshot', image_url: PNG } }] }],
+    ['a Responses image the model made', { input: [{ type: 'image_generation_call', id: 'ig_1', status: 'completed', result: PNG }] }],
+    ['a Responses code interpreter output', { input: [{ type: 'code_interpreter_call', id: 'ci_1', code: 'plot()', outputs: [{ type: 'image', url: PNG }] }] }],
+  ])('counts the image in %s as an image', (_name, request) => {
+    const body = bytes(request);
+    expect(requestInputLimit(body).prompt).toBeGreaterThanOrEqual(5_160);
+    expect(requestInputLimit(body).prompt).toBeLessThan(5_160 + 400);
+  });
+
   it('counts the bytes of a request and 32,768 tokens a seller may add, and an unbroken text of megabytes', () => {
     const body = chat('QUJD'.repeat(2_500_000));
     expect(requestInputLimit(body)).toMatchObject({ namesStoredInput: false, counted: body.length + 32_768 });
