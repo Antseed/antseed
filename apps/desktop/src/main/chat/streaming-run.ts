@@ -894,11 +894,20 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           registerGatewayProvider(modelRegistry, previous.api);
           return previous;
         };
+        const summarizeOn = async (model: typeof gatewayModel) => {
+          // On the agent only: the session's own `setModel` would save it as the chat's model.
+          session.agent.setModel(model);
+          if (!signal.aborted) await session.compact();
+        };
         signal.addEventListener('abort', stop, { once: true });
         try {
-          // On the agent only: the session's own `setModel` would save it as the chat's model.
-          session.agent.setModel(await summaryModel().catch(() => gatewayModel));
-          if (!signal.aborted) await session.compact();
+          const model = await summaryModel().catch(() => gatewayModel);
+          await summarizeOn(model).catch(async (error) => {
+            if (signal.aborted || model === gatewayModel) throw error;
+            // It is listed, but could not summarize. What a summary replaces may fit the chosen model when the whole chat does not.
+            appendSystemLog(`Could not summarize the chat on its previous model, trying the chosen one: ${asErrorMessage(error)}`);
+            await summarizeOn(gatewayModel);
+          });
         } catch (error) {
           if (!signal.aborted) appendSystemLog(`Could not summarize the chat, sending all of it: ${asErrorMessage(error)}`);
         } finally {

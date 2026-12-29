@@ -6,4 +6,4 @@
 - Desktop: deleting a chat now stops what it is still sending. Before, a message waiting for a summary was still sent and paid for, and the deleted chat's file came back.
 - Desktop: a message refused as too long is no longer sent a second time in the background, which cost a reply nobody saw. The next message summarizes the chat first.
 - Desktop: when summarizing fails, the next message still includes the chat's last reply.
-- Desktop: a long chat goes on after you switch to a model with a smaller context window: the model that gave the last reply summarizes it first. Before, the new model could refuse every message until you switched back.
+- Desktop: a long chat goes on after you switch to a model with a smaller context window: the model that gave the last reply summarizes it first, or the new one when that model can't. Before, the new model could refuse every message until you switched back.

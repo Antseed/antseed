@@ -64,6 +64,7 @@ type Seller = {
 };
 const SELLER = 'a'.repeat(40);
 const OTHER_SELLER = 'b'.repeat(40);
+const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
 /**
  * A stored chat of 20 long questions with short replies, on a local server that
@@ -91,6 +92,11 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
         ...(model === anthropic ? { supported_protocols: ['anthropic-messages'] } : {}),
         ...(outputs?.[model] ? { max_output_tokens: outputs[model] } : {}),
       })) });
+    }
+    if (req.url === '/v1/images/generations') {
+      requests.push('image');
+      await sleep(replyMs);
+      return json(200, { data: [{ b64_json: PIXEL }] });
     }
     if (req.url !== '/v1/chat/completions' && req.url !== '/v1/messages') {
       await sleep(previewMs[previews.push(String(req.url)) - 1] ?? 0);
@@ -229,7 +235,10 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
       await store.setModel(id, 'm');
     },
     stop: () => engine.abort(id),
-    remove: () => handlers.get('chat:ai-delete-conversation')!(null, id),
+    id,
+    /** Deletes this chat, or what the window sends in place of its id. */
+    remove: (...sent: unknown[]) => handlers.get('chat:ai-delete-conversation')!(null, ...(sent.length ? sent : [id])) as Promise<{ ok: boolean }>,
+    generateImage: () => handlers.get('chat:generate-image')!(null, { conversationId: id, prompt: 'draw a cat', model: 'an-image-model' }) as Promise<{ ok: boolean }>,
     /** The chat's new messages, read again as after a restart. */
     reopened: async () => (await new PiConversationStore().get(id))!.messages
       .map((message) => (typeof message.content === 'string' ? message.content : message.content.map((block) => ('text' in block ? block.text ?? '' : '')).join('')))
@@ -316,6 +325,32 @@ test('deleting a chat while its message is being prepared sends nothing and leav
   assert.equal((await deleted).stopReason?.kind, 'aborted');
   await sleep(100);
   assert.deepEqual(chat.requests, []);
+  assert.equal(existsSync(chat.file), false);
+});
+
+test('Delete without a chat id is refused and stops no other chat or image', async (t) => {
+  for (const blank of [undefined, null, '', '   ', 7, {}]) {
+    const chat = await longChat(t, { used: 100_000, replyMs: 100 });
+    const reply = chat.send('question A');
+    await until(() => chat.requests.includes('question A'));
+    const deleted = await chat.remove(blank);
+    assert.equal((await reply).ok, true, String(blank));
+    assert.equal(deleted.ok, false, String(blank));
+    const image = chat.generateImage();
+    await until(() => chat.requests.includes('image'));
+    const deletedAgain = await chat.remove(blank);
+    assert.equal((await image).ok, true, String(blank));
+    assert.equal(deletedAgain.ok, false, String(blank));
+    assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A'], String(blank));
+  }
+});
+
+test('Delete takes an id with spaces around it as that chat, to stop it and to remove its file', async (t) => {
+  const chat = await longChat(t, { used: 100_000, replyMs: 200 });
+  const reply = chat.send('question A');
+  await until(() => chat.requests.includes('question A'));
+  assert.equal((await chat.remove(` ${chat.id} `)).ok, true);
+  assert.equal((await reply).stopReason?.kind, 'aborted');
   assert.equal(existsSync(chat.file), false);
 });
 
@@ -417,7 +452,8 @@ test('in Private, the summary on the old model asks for Private sellers like the
     gateway.privacy = 'private';
     await chat.choose('small');
     assert.equal((await chat.send('question B')).ok, offered);
-    assert.deepEqual(chat.sent, ['question A on m', 'summary on m (Private)', 'question B on small (Private)']);
+    // All of the chat is too long for the new model's summary too.
+    assert.deepEqual(chat.sent, ['question A on m', 'summary on m (Private)', ...(offered ? [] : ['summary on small (Private)']), 'question B on small (Private)']);
   }
 });
 
@@ -438,19 +474,51 @@ test('when the old model is gone or has no chat API, the new one is asked, and t
   }
 });
 
-test('with a pinned seller, only the seller that gave the last reply gets the chat for its summary, also when it is gone', async (t) => {
+test('when the old model is listed but cannot summarize, the new one does, once, for the same sellers', async (t) => {
+  const small = `${OTHER_SELLER}@small`;
+  for (const [next, by, mode] of [['small', 'm', ''], ['small', 'm', ' (Private)'], [small, `${SELLER}@m`, ''], [small, `${SELLER}@m`, ' (Private)']] as const) {
+    let gone = false;
+    // All of the chat is too long for the small model; the part a summary replaces is not.
+    const chat = await longChat(t, { old: 7, windows: { m: 200_000, small: 64_000 }, strict: true, unserved: (model) => gone && model.endsWith('m') });
+    await chat.send('question A');
+    gone = true;
+    if (mode) gateway.privacy = 'private';
+    await chat.choose(next);
+    assert.equal((await chat.send('question B')).ok, true, next + mode);
+    assert.equal((await chat.send('question C')).ok, true, next + mode);
+    assert.deepEqual(chat.sent.slice(1), [`summary on ${by}${mode}`, `summary on ${next}${mode}`, `question B on ${next}${mode}`, `question C on ${next}${mode}`]);
+    assert.deepEqual(await chat.models(), [next, 'm', next, next]);
+  }
+});
+
+test('Stop during the summary on the old model, or on the new one after it, asks no other model and sends nothing', async (t) => {
+  for (const unserved of [false, true]) {
+    const chat = await longChat(t, { old: 7, counted: 63_000, windows: { m: 200_000, small: 64_000 }, summaryMs: [300], unserved: (model) => unserved && model === 'm' });
+    await chat.choose('small');
+    const stopped = chat.send('question A');
+    const summaries = unserved ? ['summary on m', 'summary on small'] : ['summary on m'];
+    await until(() => chat.sent.length === summaries.length);
+    await chat.stop();
+    assert.equal((await stopped).stopReason?.kind, 'aborted');
+    await sleep(400);
+    assert.deepEqual(chat.sent, summaries);
+    assert.deepEqual(await chat.reopened(), ['question A']);
+  }
+});
+
+test('with a pinned seller, only it and the seller that gave the last reply get the chat for its summary, also when it is gone', async (t) => {
   for (const [before, offered] of [['m', true], [`${SELLER}@m`, true], ['m', false]] as const) {
     const chat = await longChat(t, { windows: { m: 200_000, small: 64_000 }, unserved: (model) => model === `${SELLER}@m` && !offered });
     await chat.choose(before);
     await chat.send('question A');
     await chat.choose(`${OTHER_SELLER}@small`);
     assert.equal((await chat.send('question B')).ok, offered);
-    assert.deepEqual(chat.sent.slice(1), [`summary on ${SELLER}@m`, `question B on ${OTHER_SELLER}@small`]);
+    assert.deepEqual(chat.sent.slice(1), [`summary on ${SELLER}@m`, ...(offered ? [] : [`summary on ${OTHER_SELLER}@small`]), `question B on ${OTHER_SELLER}@small`]);
     if (offered) continue;
     // Nothing is lost: with the old model from any seller, the chat goes on.
     await chat.choose('m');
     assert.equal((await chat.send('question C')).ok, true);
-    assert.deepEqual(chat.sent.slice(3), ['summary on m', 'question C on m']);
+    assert.deepEqual(chat.sent.slice(4), ['summary on m', 'question C on m']);
   }
 });
 
@@ -553,7 +621,7 @@ test('a chat waiting for a tool approval is freed by Delete, Stop and a new mess
 });
 
 const PICTURE = path.join(home, 'shot.png');
-writeFileSync(PICTURE, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+writeFileSync(PICTURE, Buffer.from(PIXEL, 'base64'));
 const tool = (name: string, args: object) => ({ name, arguments: args });
 const PREVIEW = tool('open_browser_preview', { url: 'http://localhost:3000' });
 const MEDIA = tool('show_media', { path: PICTURE });
@@ -571,7 +639,7 @@ test('Delete, Stop and a new message during an open approval also skip the other
       chat.engine.resolveToolApproval(chat.approvals[allowed]!, 'allow_once');
     }
     await until(() => chat.approvals.length === 3);
-    await ended(how === 'Delete' ? chat.remove() : how === 'Stop' ? chat.stop() : chat.send('question B'));
+    await ended<unknown>(how === 'Delete' ? chat.remove() : how === 'Stop' ? chat.stop() : chat.send('question B'));
     await ended(waiting);
     await sleep(300);
     assert.deepEqual(chat.shown.filter((event) => event.startsWith('browser-preview:open')), [], how);

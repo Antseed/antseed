@@ -414,7 +414,10 @@ export function registerPiChatHandlers({
     }
   });
 
-  ipcMain.handle('chat:ai-delete-conversation', async (_event, id: string) => {
+  ipcMain.handle('chat:ai-delete-conversation', async (_event, conversationId: unknown) => {
+    // Without an id, `abortConversations` stops every chat.
+    const id = typeof conversationId === 'string' ? conversationId.trim() : '';
+    if (!id) return { ok: false, error: 'Conversation not found' };
     // First: a chat still running would go on sending, and write its file again.
     await abortConversations(id);
     await store.delete(id);
