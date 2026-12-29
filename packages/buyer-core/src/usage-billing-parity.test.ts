@@ -31,18 +31,19 @@ function buyerCharge(body: Uint8Array): bigint {
 }
 
 describe('buyer and seller charge the same answer the same', () => {
-  // Each shape with the fresh and cached input it bills: every one prices to 1,000 input tokens and 50 output.
-  const shapes: Array<[string, Record<string, unknown>, { fresh: number; cached: number }]> = [
-    ['OpenAI Chat, cached subset', { prompt_tokens: 1_000, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 800 } }, { fresh: 200, cached: 800 }],
-    ['prompt_cache_hit_tokens beside prompt_tokens', { prompt_tokens: 1_000, completion_tokens: 50, prompt_cache_hit_tokens: 800, prompt_cache_miss_tokens: 200 }, { fresh: 200, cached: 800 }],
-    ['Anthropic, cache reads and writes apart from the input', { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 800, cache_creation_input_tokens: 100 }, { fresh: 200, cached: 800 }],
-    ['Responses, input_tokens_details', { input_tokens: 1_000, output_tokens: 50, input_tokens_details: { cached_tokens: 800 } }, { fresh: 200, cached: 800 }],
-    ['prompt_tokens_details beside input_tokens', { input_tokens: 1_000, output_tokens: 50, prompt_tokens_details: { cached_tokens: 800 } }, { fresh: 200, cached: 800 }],
-    ['cached count above the prompt size', { prompt_tokens: 1_000, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 10_000_000 } }, { fresh: 0, cached: 1_000 }],
+  // Each shape prices to 1,000 input tokens, 800 of them cached, and 50 output; only a row whose cached
+  // count is capped gives its own.
+  const shapes: Array<[string, Record<string, unknown>, expectedCached?: number]> = [
+    ['OpenAI Chat, cached subset', { prompt_tokens: 1_000, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 800 } }],
+    ['prompt_cache_hit_tokens beside prompt_tokens', { prompt_tokens: 1_000, completion_tokens: 50, prompt_cache_hit_tokens: 800, prompt_cache_miss_tokens: 200 }],
+    ['Anthropic, cache reads and writes apart from the input', { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 800, cache_creation_input_tokens: 100 }],
+    ['Responses, input_tokens_details', { input_tokens: 1_000, output_tokens: 50, input_tokens_details: { cached_tokens: 800 } }],
+    ['prompt_tokens_details beside input_tokens', { input_tokens: 1_000, output_tokens: 50, prompt_tokens_details: { cached_tokens: 800 } }],
+    ['cached count above the prompt size', { prompt_tokens: 1_000, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 10_000_000 } }, 1_000],
   ];
 
-  it.each(shapes)('%s', (_shape, usage, expected) => {
-    const charge = computeCostUsdc(expected.fresh, 50, PRICING, expected.cached);
+  it.each(shapes)('%s', (_shape, usage, expectedCached = 800) => {
+    const charge = computeCostUsdc(1_000 - expectedCached, 50, PRICING, expectedCached);
     for (const body of [json(usage), sse(usage)]) {
       expect(sellerCharge(body)).toBe(charge);
       expect(buyerCharge(body)).toBe(charge);
