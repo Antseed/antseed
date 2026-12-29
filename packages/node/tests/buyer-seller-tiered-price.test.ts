@@ -87,6 +87,13 @@ async function close(stack: BuyerSellerStack): Promise<void> {
   await stack.settle();
 }
 
+/** The replaced channel and the one after it each signed and settled one answer of `cost`: the refused attempt on neither. */
+async function expectPaidOnBoth(stack: BuyerSellerStack, cost: bigint): Promise<void> {
+  await close(stack);
+  expect([...stack.signedByChannel().values()]).toEqual([cost, cost]);
+  expect([...stack.chain.values()].map((channel) => [channel.settled, channel.status])).toEqual([[cost, 2], [cost, 2]]);
+}
+
 describe('the tiers and the cache-write price a request was sent for', () => {
   const trackOthers = ({ buyer }: BuyerSellerStack) => {
     for (let i = 0; i < 600; i += 1) buyer.trackRequestBilling(`other-${i}`, { context: { service: 'other' } } as never);
@@ -134,12 +141,15 @@ describe('the tiers and the cache-write price a request was sent for', () => {
   }, 60_000);
 
   it('pays the retry of a request whose channel was replaced in full', async () => {
-    const stack = stackFor({ sellerAnswers: exhaustedOnce('second') });
+    let runs = 0;
+    const stack = stackFor({ sellerAnswers: exhaustedOnce('second') }, LONG, 0, () => { runs += 1; });
     expect((await stack.send(longChat(stack, 'first'))).statusCode).toBe(200);
     await stack.settle();
     expect((await stack.send(longChat(stack, 'second'))).statusCode).toBe(200);
     await stack.settle();
-    expect([stack.chain.size, stack.buyerVerified()]).toEqual([2, LONG_COST]);
+    await expectPaidOnBoth(stack, LONG_COST);
+    // The first request, the refused attempt and its retry.
+    expect(runs).toBe(3);
   }, 60_000);
 });
 
@@ -267,7 +277,7 @@ describe('a tiered seller and requests in flight', () => {
 
 describe('a service with tiers and a price per image', () => {
   const unitModel = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.04 }] };
-  const imageSeller = (options: Partial<BuyerSellerStackOptions> = {}, delayMs = 0, inputTokens = 1_000) => stackFor({
+  const imageSeller = (options: Partial<BuyerSellerStackOptions> = {}, delayMs = 0, inputTokens = 1_000, whileAnswering?: () => void) => stackFor({
     ...options,
     announced: {
       ...announced(TIERED),
@@ -275,7 +285,7 @@ describe('a service with tiers and a price per image', () => {
       providerServiceUnitBillingModels: { venice: { services: { 'chat-model': { 'openai-images': unitModel } } } },
     },
     provider: { serviceApiProtocols: { 'chat-model': ['openai-images'] }, serviceUnitBillingModels: { 'chat-model': { 'openai-images': unitModel } } },
-  }, { input_tokens: inputTokens, output_tokens: 500 }, delayMs, undefined, { created: 1, data: [{ b64_json: 'AA==' }] });
+  }, { input_tokens: inputTokens, output_tokens: 500 }, delayMs, whileAnswering, { created: 1, data: [{ b64_json: 'AA==' }] });
   const image = (requestId: string): SerializedHttpRequest => ({
     requestId, method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json' },
     body: Buffer.from(JSON.stringify({ model: 'chat-model', prompt: 'a cat', n: 1 })),
@@ -304,12 +314,14 @@ describe('a service with tiers and a price per image', () => {
   }, 60_000);
 
   it('pays the tokens and the image of a retry whose channel was replaced', async () => {
-    const stack = imageSeller({ sellerAnswers: exhaustedOnce('second') });
+    let runs = 0;
+    const stack = imageSeller({ sellerAnswers: exhaustedOnce('second') }, 0, 1_000, () => { runs += 1; });
     expect((await stack.send(image('first'))).statusCode).toBe(200);
     await stack.settle();
     expect((await stack.send(image('second'))).statusCode).toBe(200);
     await stack.settle();
-    expect([stack.chain.size, stack.buyerVerified()]).toEqual([2, IMAGE_COST]);
+    await expectPaidOnBoth(stack, IMAGE_COST);
+    expect(runs).toBe(3);
   }, 60_000);
 });
 
