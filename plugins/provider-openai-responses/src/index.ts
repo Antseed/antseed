@@ -177,8 +177,9 @@ function writeAuthContext(authFilePath: string, persisted: AuthFileShape, auth: 
     last_refresh: new Date().toISOString(),
   };
 
-  // Owner-only, through a temp file of this write's own, so a concurrent refresh never shares it.
-  writeJsonFileAtomic(dirname(authFilePath), basename(authFilePath), next);
+  // Owner-only, through a temp file of this write's own, so a concurrent refresh never shares it. Codex's directory may
+  // not be listable; failing after the new tokens are in place would only block the retry that needs them.
+  writeJsonFileAtomic(dirname(authFilePath), basename(authFilePath), next, { bestEffortDirectorySync: true });
 }
 
 async function refreshAuthContext(authFilePath: string): Promise<AuthContext> {

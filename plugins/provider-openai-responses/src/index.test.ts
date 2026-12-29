@@ -4,6 +4,23 @@ import { dirname, join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+// Records the files the auth write opens, and fails opening one directory on request.
+const fsCalls = vi.hoisted(() => ({ opened: [] as Array<{ path: string; flags: unknown; mode: unknown }>, failOpen: null as string | null }));
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>();
+  return {
+    ...fs,
+    openSync: (...args: Parameters<typeof fs.openSync>) => {
+      const [path, flags, mode] = args;
+      fsCalls.opened.push({ path: String(path), flags, mode });
+      if (fsCalls.failOpen === String(path)) {
+        throw Object.assign(new Error(`EACCES: permission denied, open '${String(path)}'`), { code: 'EACCES' });
+      }
+      return fs.openSync(...args);
+    },
+  };
+});
+
 import plugin, {
   decodeJwtPayload,
   getJwtExpiration,
@@ -35,6 +52,8 @@ function readAuthFile(path: string): Record<string, unknown> {
 afterEach(() => {
   vi.restoreAllMocks();
   globalThis.fetch = originalFetch;
+  fsCalls.opened = [];
+  fsCalls.failOpen = null;
 });
 
 describe('provider-openai-responses plugin', () => {
@@ -1127,7 +1146,45 @@ describe('provider-openai-responses plugin', () => {
       if (process.platform !== 'win32') {
         expect(statSync(authFile).mode & 0o777).toBe(0o600);
       }
+      // Each write created a temp file of its own beside auth.json: new ('wx', never reused) and owner-only from the start.
+      const temps = fsCalls.opened.filter(({ path }) => path.startsWith(`${authFile}.`) && path.endsWith('.tmp'));
+      expect(temps).toHaveLength(2);
+      expect(new Set(temps.map(({ path }) => path)).size).toBe(2);
+      for (const temp of temps) expect(temp).toMatchObject({ flags: 'wx', mode: 0o600 });
       expect(readdirSync(dirname(authFile))).toEqual(['auth.json']);
+    } finally {
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    }
+  });
+
+  it('keeps refreshed tokens when the auth directory can be written but not listed', async () => {
+    const expiredToken = makeJwt({
+      exp: Math.floor((Date.now() - 60_000) / 1000),
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-old' },
+    });
+    const freshToken = makeJwt({
+      exp: Math.floor((Date.now() + 3600_000) / 1000),
+      'https://api.openai.com/auth': { chatgpt_account_id: 'acct-new' },
+    });
+    const authFile = writeAuthFile({
+      tokens: { access_token: expiredToken, refresh_token: 'refresh-1', account_id: 'acct-old' },
+    });
+    // Opening the directory to sync the rename fails, after the new file is in place.
+    fsCalls.failOpen = dirname(authFile);
+    globalThis.fetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify({
+      access_token: freshToken,
+      refresh_token: 'refresh-2',
+      expires_in: 3600,
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+
+    try {
+      const refreshed = await refreshAuthContext(authFile);
+      expect(refreshed.accessToken).toBe(freshToken);
+      if (process.platform !== 'win32') {
+        expect(fsCalls.opened.some(({ path }) => path === dirname(authFile))).toBe(true);
+      }
+      const saved = readAuthFile(authFile);
+      expect((saved.tokens as Record<string, unknown>).refresh_token).toBe('refresh-2');
     } finally {
       rmSync(dirname(authFile), { recursive: true, force: true });
     }
