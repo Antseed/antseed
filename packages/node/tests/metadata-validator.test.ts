@@ -222,6 +222,45 @@ describe('validateMetadata', () => {
     expect(errors.some((e) => e.field.includes('servicePricing'))).toBe(true);
   });
 
+  describe('provider and service names', () => {
+    const errorsFor = (...listings: { provider: string; services?: string[] }[]) => validateMetadata(validMetadata({
+      providers: listings.map(({ provider, services = ['model-a'] }) => ({
+        provider,
+        services,
+        defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        maxConcurrency: 10,
+        currentLoad: 0,
+      })),
+    })).map((error) => `${error.field}: ${error.message}`);
+    const badName = 'must not be empty, start or end with whitespace, or contain control characters';
+
+    it('rejects provider names with outer whitespace, control characters or no text', () => {
+      for (const provider of [' openai', 'openai ', '\topenai', 'openai\u00a0', 'open\nai', ' ', '']) {
+        expect(errorsFor({ provider })).toEqual([`providers[0].provider: Provider name ${badName}`]);
+      }
+    });
+
+    it('rejects provider names that differ only in letter case', () => {
+      expect(errorsFor({ provider: 'OpenAI' }, { provider: 'openai' }))
+        .toEqual(['providers[1].provider: Provider name differs from another one only in letter case or whitespace']);
+    });
+
+    it('accepts a single capitalized provider name and upstreams that share one exact name', () => {
+      expect(errorsFor({ provider: 'OpenAI' })).toEqual([]);
+      expect(errorsFor({ provider: 'OpenAI' }, { provider: 'OpenAI' }, { provider: 'anthropic' })).toEqual([]);
+    });
+
+    it('rejects service names with outer whitespace, control characters or no text', () => {
+      for (const service of [' model-a', 'model-a ', 'model\u0000a', ' ', '']) {
+        expect(errorsFor({ provider: 'openai', services: [service] })).toEqual([`providers[0].services[0]: Service name ${badName}`]);
+      }
+    });
+
+    it('accepts service names that differ only in letter case, which are separate services', () => {
+      expect(errorsFor({ provider: 'openai', services: ['model-a', 'Model-A'] })).toEqual([]);
+    });
+  });
+
   it('should reject negative default input price', () => {
     const errors = validateMetadata(
       validMetadata({

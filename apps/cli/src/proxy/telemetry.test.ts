@@ -72,6 +72,23 @@ test('responses say whether the served service also charges per unit', () => {
   assert.equal(attachAntseedTelemetryHeaders({}, peer, computeResponseTelemetry(request, { statusCode: 200, headers: {}, body }, peer), 'r1', 10)['x-antseed-unit-priced'], '0')
 })
 
+test('prices are read from a provider announced with capital letters', () => {
+  const capitalized = {
+    ...peer,
+    providers: ['OpenAI'],
+    providerPricing: { OpenAI: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 6 }, services: { k3: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+    providerServiceUnitBillingModels: { OpenAI: { services: { k3: { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } } } },
+  } as unknown as PeerInfo
+  for (const sent of [request, { ...request, headers: { ...request.headers, 'x-antseed-provider': 'OpenAI' } }]) {
+    const telemetry = computeResponseTelemetry(sent, { statusCode: 200, headers: {}, body }, capitalized)
+    for (const headers of [attachAntseedTelemetryHeaders({}, capitalized, telemetry, 'r1', 10), attachStreamingAntseedHeaders({}, capitalized, sent)]) {
+      assert.equal(headers['x-antseed-unit-priced'], '1')
+      assert.equal(headers['x-antseed-input-usd-per-million'], '1')
+      assert.equal(headers['x-antseed-output-usd-per-million'], '2')
+    }
+  }
+})
+
 const zeroUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
 const sealed = 'Zm9yIGV4YW1wbGUgb25seQ'.repeat(200)
 const answer = (message: Record<string, unknown>) => Buffer.from(JSON.stringify({ id: 'x', object: 'chat.completion', choices: [{ index: 0, message, finish_reason: 'stop' }], usage: zeroUsage }))

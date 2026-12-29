@@ -89,6 +89,13 @@ function isValidGithubRepository(value: string): boolean {
     && GITHUB_REPOSITORY_PATTERN.test(value);
 }
 
+/** Why a provider or service name is not one buyers can match as it is written; null when it is. */
+function announcedNameProblem(name: string): string | null {
+  return name === "" || name !== name.trim() || /\p{Cc}/u.test(name)
+    ? "must not be empty, start or end with whitespace, or contain control characters"
+    : null;
+}
+
 export interface ValidationError {
   field: string;
   message: string;
@@ -385,8 +392,20 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
   }
 
   // each provider
+  const providerSpellings = new Map<string, string>();
   for (let i = 0; i < metadata.providers.length; i++) {
     const p = metadata.providers[i]!;
+
+    // Provider names are matched in any letter case. Several upstreams may share one exact name.
+    const providerNameProblem = announcedNameProblem(p.provider);
+    if (providerNameProblem) {
+      errors.push({ field: `providers[${i}].provider`, message: `Provider name ${providerNameProblem}` });
+    }
+    const providerKey = p.provider.trim().toLowerCase();
+    if ((providerSpellings.get(providerKey) ?? p.provider) !== p.provider) {
+      errors.push({ field: `providers[${i}].provider`, message: "Provider name differs from another one only in letter case or whitespace" });
+    }
+    providerSpellings.set(providerKey, p.provider);
     const hasWildcardServices = p.services.length === 0;
 
     // services count
@@ -397,9 +416,13 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
       });
     }
 
-    // service name length
+    // service names
     for (let j = 0; j < p.services.length; j++) {
       const service = p.services[j]!;
+      const serviceNameProblem = announcedNameProblem(service);
+      if (serviceNameProblem) {
+        errors.push({ field: `providers[${i}].services[${j}]`, message: `Service name ${serviceNameProblem}` });
+      }
       if (service.length > MAX_SERVICE_NAME_LENGTH) {
         errors.push({
           field: `providers[${i}].services[${j}]`,
