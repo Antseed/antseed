@@ -462,7 +462,7 @@ test('a network-only grant does not preapprove a local git command that names an
   assert.equal(await isToolCallPreapproved(describeBash('git clone git@example.com:org/repo.git'), isSaved), true);
 });
 
-test('a git command with a glob is never auto-allowed or saveable', () => {
+test('a git command with a glob outside read pathspecs is never auto-allowed or saveable', () => {
   // `git config a*` can expand to `a.key value` and write; a glob never names
   // its argument count, so no git stage with one is judged by its words.
   for (const command of [
@@ -471,13 +471,66 @@ test('a git command with a glob is never auto-allowed or saveable', () => {
     'git config [a]lias.x',
     'git branch --list feat/*',
     'git remote show -n o*',
-    'git log -- src/*.ts',
     'git add src/*.ts',
     'git commit -m x src/*',
+    // A glob before `--`, or a `--` that may be an option's value.
+    'git log src/*.ts',
+    'git log * -- x',
+    'git log --grep -- *',
+    'git log -n -- *',
+    'git diff -- src/*.ts --output=x',
+    // Not a pathspec read.
+    'git config -- core.p*',
+    'git branch -- feat/*',
   ]) {
     const approval = assertPermissionKey(command, 'bash:other');
     assert.equal(approval.canAlwaysAllow, false);
   }
+});
+
+test('globs after `--` stay reads in git commands whose trailing operands are pathspecs', () => {
+  for (const command of [
+    'git log -- src/*.ts',
+    'git log --oneline -- *.md',
+    'git log -p --follow -- src/**/x?.ts',
+    'git diff -- *.ts',
+    'git diff --cached --stat -- "src dir"/*.ts',
+    'git show HEAD -- src/[ab].ts',
+    'git status --short -- src/*',
+    'git ls-files -- *.json',
+    'git log --format=%h -- *.ts | head',
+  ]) {
+    assertPermissionKey(command, 'bash:git-read');
+  }
+});
+
+test('a git option given twice or with its opposite always asks', async () => {
+  for (const command of [
+    // Repeated repository options, in both spellings and orders.
+    'git push --repo=git@example.com:org/a.git --repo=origin',
+    'git push --repo origin --repo git@example.com:org/a.git',
+    'git push --repo=origin --repo git@example.com:org/a.git',
+    'git archive --remote=origin --remote=git@example.com:org/a.git HEAD',
+    'git archive --remote git@example.com:org/a.git --remote origin HEAD',
+    // Repeated values, short and long.
+    'git clone -b main --branch dev git@example.com:org/a.git',
+    'git push -o a --push-option b origin main',
+    // Conflicting forms, both orders.
+    'git remote add -f --no-fetch origin git@example.com:org/a.git',
+    'git remote add --no-fetch -f origin git@example.com:org/a.git',
+    'git remote add --fetch --no-fetch origin git@example.com:org/a.git',
+    'git remote add --no-fetch --fetch origin git@example.com:org/a.git',
+    'git fetch -n --tags git@example.com:org/a.git',
+    'git clone --checkout -n git@example.com:org/a.git',
+    'git push --recurse-submodules=check --no-recurse-submodules git@example.com:org/a.git',
+  ]) {
+    const approval = assertPermissionKey(command, 'bash:other');
+    assert.equal(await isToolCallPreapproved(approval, networkOnly), false, `expected ${command} to prompt`);
+    assert.equal(await isToolCallPreapproved(approval, gitChangesOnly), false, `expected ${command} to prompt`);
+  }
+  // One spelling each still classifies.
+  assertPermissionKey('git remote add -f origin git@example.com:org/a.git', 'bash:network');
+  assertPermissionKey('git remote add --no-fetch origin git@example.com:org/a.git', 'bash:git-write');
 });
 
 test('push and the other transport actions judge only their repository operand', async () => {
