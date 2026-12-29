@@ -579,6 +579,14 @@ export class GatewayAccounting {
     hold.timer.unref?.()
   }
 
+  /** Holds room for the last requests of a key before a restart: their cost, and the credits that they took, may not show yet. */
+  resumeHolds(keyId: string): void {
+    for (const { tag, ...request } of this._store.requestsEndedSince(keyId, this._now() - this._settleGraceMs)) {
+      this._holds.set(tag, { ...request, amountUsdc: this._options.holdUsdc, finished: false, timer: null })
+      this.finish(tag)
+    }
+  }
+
   /**
    * Settle spend events reported by the buyer. Unknown tags belong to other
    * clients; an event signed by a different identity than the key's is ignored.

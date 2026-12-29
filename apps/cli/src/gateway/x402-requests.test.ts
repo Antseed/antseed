@@ -976,6 +976,26 @@ test('no two requests count on the same credits', async (t) => {
   assert.equal((await ask('tx-4')).status, 200)
 })
 
+test('a restart does not free the credits that the last request may have taken', async (t) => {
+  const { store, wallet, settled, ask, restart } = await sell(t)
+  wallet.balance = { available: '1.000000' }
+  assert.equal((await ask('tx-1')).status, 200)
+  const endAt = store.database.prepare('UPDATE gateway_requests SET finished_at = ?')
+  // One that was still being answered has no end.
+  for (const end of [Date.now(), null]) {
+    endAt.run(end)
+    await restart()
+    assert.deepEqual([(await ask('tx-2')).status, settled.length], [503, 1])
+  }
+  // Its channel can pay for the next one.
+  wallet.channelRoom = { ['a'.repeat(40)]: 300_000 }
+  assert.equal((await ask('tx-2')).status, 200)
+  wallet.channelRoom = {}
+  endAt.run(Date.now() - 60_000)
+  await restart()
+  assert.equal((await ask('tx-3')).status, 200)
+})
+
 test('what the operator changes while a payment settles applies to its request, which can be sent again', async (t) => {
   // Room for four.
   const limits = { daily: 1_200_000, monthly: null, total: null }

@@ -305,6 +305,7 @@ export class GatewayServer {
       this._server!.listen(this._options.listenPort ?? 0, this._options.listenHost ?? '127.0.0.1', () => resolve())
     })
     this._port = (this._server.address() as AddressInfo).port
+    if (this._options.x402Requests) this._options.accounting.resumeHolds(this._options.x402Requests.keyId)
     this._maintain()
     this._backfillRollups()
     void this.pruneRequestLog()
