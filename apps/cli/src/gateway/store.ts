@@ -1462,12 +1462,12 @@ export class GatewayStore {
   }
 
   /** The requests of a key that ended since `since`, or did not end before a restart. */
-  requestsEndedSince(keyId: string, since: number): Array<{ tag: string; keyId: string; memberId: string | null; workspaceId: string }> {
+  requestsEndedSince(keyId: string, since: number): Array<{ tag: string; keyId: string; memberId: string | null; workspaceId: string; buyerIdentity: string }> {
     // None takes an hour. Without this, SQLite would read every row of the key.
     return this._stmt(`
-      SELECT tag, key_id AS keyId, member_id AS memberId, workspace_id AS workspaceId FROM gateway_requests
+      SELECT tag, key_id AS keyId, member_id AS memberId, workspace_id AS workspaceId, buyer_identity AS buyerIdentity FROM gateway_requests
       WHERE key_id = ? AND started_at >= ? AND (finished_at IS NULL OR finished_at >= ?)
-    `).all(keyId, since - HOUR_MS, since) as Array<{ tag: string; keyId: string; memberId: string | null; workspaceId: string }>
+    `).all(keyId, since - HOUR_MS, since) as Array<{ tag: string; keyId: string; memberId: string | null; workspaceId: string; buyerIdentity: string }>
   }
 
   /** `error` is kept for failed requests (code ≤ 100, message ≤ 500 characters). */

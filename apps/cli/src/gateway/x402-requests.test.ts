@@ -7,6 +7,7 @@ import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { x402RequestsConfig } from '../cli/commands/gateway/shared.js'
+import { SPEND_ATTRIBUTION_HEADER, type AttributedSpendEvent } from '../proxy/spend-attribution.js'
 import { FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir, waitFor } from './console-api/test-support.js'
@@ -103,9 +104,10 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
   const file = join(dir, 'x402-requests.json')
   writeFileSync(file, JSON.stringify({ ...FILE, keyId: key.id, facilitator: `http://127.0.0.1:${portOf(facilitator)}` }))
   let port = 0
+  let accounting!: GatewayAccounting
   const start = async () => {
     const store = new GatewayStore(dir)
-    const accounting = new GatewayAccounting(store, { holdUsdc: 300_000 })
+    accounting = new GatewayAccounting(store, { holdUsdc: 300_000 })
     const gateway = new GatewayServer({
       store,
       accounting,
@@ -167,7 +169,23 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
     }
   })
   const triesLeft = (payment: string) => store.database.prepare('SELECT tries_left FROM request_payments WHERE transaction_id = ?').pluck().get(`update-of-${payment}`)
-  return { store, key, salesSecret, secret, paid, capabilities, answers, wallet, logged, served, settled, spendFeed, probe, restart, open, ask, holdBack, triesLeft }
+  let seq = 0
+  /** Tells the gateway what the buyer has signed for its last request: the cost of the answer, unless a test says something else. */
+  const sign = (spend: Partial<AttributedSpendEvent> = {}) => accounting.ingest('boot', [{
+    seq: ++seq,
+    tag: String(served.at(-1)!.headers[SPEND_ATTRIBUTION_HEADER]),
+    requestId: 'request',
+    buyerIdentity: 'team-a',
+    sellerPeerId: 'a'.repeat(40),
+    amountUsdc: '10000',
+    inputTokens: '10',
+    cachedInputTokens: '0',
+    outputTokens: '5',
+    outputImages: '0',
+    at: Date.now() - 1,
+    ...spend,
+  }])
+  return { store, key, salesSecret, secret, paid, capabilities, answers, wallet, logged, served, settled, spendFeed, probe, restart, open, ask, holdBack, triesLeft, sign }
 }
 
 test('a request without an API key is answered once its payment on Canton settles', async (t) => {
@@ -580,6 +598,7 @@ test('a client that leaves before it pays keeps its money, and one that leaves l
   spendFeed.state = 'unreachable'
   const early = open('tx-1')
   spendFeed.refresh = async () => {
+    spendFeed.refresh = async () => {}
     await leave(early)
     spendFeed.state = 'reporting'
   }
@@ -837,12 +856,15 @@ test('nobody pays while other requests can use the credits that a paid seller ne
     assert.deepEqual([(await ask('tx-new')).status, settled.length], [503, 0])
     assert.match(logged.at(-1)!, reason)
   }
+  // Workspaces can share a wallet.
+  const workspace = store.createWorkspace({ name: 'Other', buyerIdentity: key.buyerIdentity })
   for (const stop of [
     (id: string) => store.revokeKey(id),
     (id: string) => store.updateKey(id, { expiresAt: Date.now() - 1 }),
   ]) {
-    const { key: other } = store.createKey({ label: 'Other', buyerIdentity: key.buyerIdentity, limits: key.limits, expiresAt: Date.now() + 60_000 })
+    const { key: other, secret } = store.createKey({ label: 'Other', workspaceId: workspace.id, limits: key.limits, expiresAt: Date.now() + 60_000 })
     await refused(/another active key uses the wallet of its key/)
+    assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
     stop(other.id)
   }
   const pays = store.database.prepare('UPDATE api_keys SET buyer_identity = ? WHERE id = ?')
@@ -854,16 +876,16 @@ test('nobody pays while other requests can use the credits that a paid seller ne
   answers.preview = preview
   pays.run(key.buyerIdentity, key.id)
   assert.equal((await ask('tx-2')).status, 200)
-  // Both still count, each for two channels, but not a request that another wallet pays for.
+  // Those of the other keys still count too, each for two channels, but not one that another wallet paid for.
   assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
-  wallet.balance = { available: '4.000000' }
+  wallet.balance = { available: '6.000000' }
   assert.equal((await ask('tx-3')).status, 503)
-  wallet.balance = { available: '5.000000' }
+  wallet.balance = { available: '7.000000' }
   assert.equal((await ask('tx-3')).status, 200)
 })
 
 test('a request can be paid from the open channel of its seller, without credits for a new one', async (t) => {
-  const { answers, wallet, logged, served, settled, ask, holdBack } = await sell(t)
+  const { answers, wallet, logged, served, settled, ask, holdBack, sign } = await sell(t)
   const [first, second, third, fourth] = ['a', 'b', 'c', 'd'].map((peerId) => peerId.repeat(40)) as [string, string, string, string]
   answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [first, second, third, fourth].map((peerId) => ({ peerId, eligible: true })) })
   const sellersOf = (request: (typeof served)[number]) => decodePolicyHeader(String(request.headers['x-antseed-routing-policy']))
@@ -876,22 +898,61 @@ test('a request can be paid from the open channel of its seller, without credits
   wallet.balance = { available: '1.000000' }
   assert.equal((await ask('tx-1')).status, 200)
   assert.deepEqual(sellersOf(served.at(-1)!), { allowedPeerIds: [first] })
+  sign()
   wallet.balance = { available: '0.000000' }
   await refused()
   wallet.channelRoom = { [first]: 990_000 }
   assert.equal((await ask('tx-2')).status, 200)
   assert.deepEqual(sellersOf(served.at(-1)!), { allowedPeerIds: [first] })
-  // Each request that is answered may cost $0.30. One that has ended is paid.
+  sign()
+  // Each request in flight may cost $0.30.
   const settling = holdBack('settle')
   const paying = ask('tx-3')
   const settle = await settling
   wallet.channelRoom = { [first]: 599_999 }
   await refused()
-  wallet.channelRoom = { [first]: 600_000, [third]: 700_000, [fourth]: 800_000 }
+  // The other sellers may still charge for the first two, as far as the gateway knows.
+  wallet.channelRoom = { [first]: 600_000, [second]: 1_199_999, [third]: 1_200_000, [fourth]: 1_300_000 }
   assert.equal((await ask('tx-4')).status, 200)
   assert.deepEqual(sellersOf(served.at(-1)!), { allowedPeerIds: [first, third] })
   settle()
   assert.equal((await paying).status, 200)
+})
+
+test('a channel has no room for a request while an earlier answer may still take it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { wallet, spendFeed, settled, ask, holdBack, sign } = await sell(t)
+  wallet.balance = { available: '0.000000' }
+  // Not quite enough for two requests, which may cost $0.30 each.
+  wallet.channelRoom = { ['a'.repeat(40)]: 599_999 }
+  assert.equal((await ask('tx-1')).status, 200)
+  const refused = async (payments: number) => assert.deepEqual([(await ask('tx-new')).status, settled.length], [503, payments])
+  // The seller has not asked for its money yet.
+  await refused(1)
+  for (const spend of [
+    // The buyer signs for more than the answer: room that the seller asked for, a router's fee, or a sum for no request in particular.
+    { inputTokens: '0', outputTokens: '0' },
+    { purpose: 'routing' },
+    { requestId: null },
+    // It signs for the answer of another seller, which it asked first.
+    { sellerPeerId: 'b'.repeat(40) },
+    // It signs for the answer at the moment when the gateway asks for the room.
+    { at: Date.now() },
+  ] as const) {
+    sign(spend)
+    await refused(1)
+  }
+  // The gateway learns what is signed before each sale.
+  spendFeed.refresh = async () => { sign() }
+  assert.equal((await ask('tx-2')).status, 200)
+  // A request that has cost something, and is still being answered, may cost more: the buyer can try another seller.
+  const answering = holdBack('buyer')
+  const paying = ask('tx-3')
+  const answer = await answering
+  await refused(3)
+  answer()
+  assert.equal((await paying).status, 200)
+  assert.equal((await ask('tx-4')).status, 200)
 })
 
 test('an open channel is not used, and maybe topped up, while another request counts on the credits', async (t) => {
@@ -982,7 +1043,7 @@ test('no two requests count on the same credits', async (t) => {
 })
 
 test('a restart does not free the credits that the last request may have taken', async (t) => {
-  const { store, wallet, settled, ask, restart } = await sell(t)
+  const { store, wallet, settled, ask, restart, sign } = await sell(t)
   wallet.balance = { available: '1.000000' }
   assert.equal((await ask('tx-1')).status, 200)
   const endAt = store.database.prepare('UPDATE gateway_requests SET finished_at = ?')
@@ -992,8 +1053,10 @@ test('a restart does not free the credits that the last request may have taken',
     await restart()
     assert.deepEqual([(await ask('tx-2')).status, settled.length], [503, 1])
   }
-  // Its channel can pay for the next one.
-  wallet.channelRoom = { ['a'.repeat(40)]: 300_000 }
+  // Its channel can pay for the next one once the buyer has signed for it.
+  wallet.channelRoom = { ['a'.repeat(40)]: 599_999 }
+  assert.equal((await ask('tx-2')).status, 503)
+  sign()
   assert.equal((await ask('tx-2')).status, 200)
   wallet.channelRoom = {}
   endAt.run(Date.now() - 60_000)

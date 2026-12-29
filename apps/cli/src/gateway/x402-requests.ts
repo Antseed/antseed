@@ -230,12 +230,15 @@ export class X402Requests {
     try {
       // It could ask other sellers.
       if (gateway.buyerPolicyUnsupported?.()) throw new Error('the buyer has not confirmed that it applies routing policies')
+      // What the buyer has signed for until now, its channels show when they are read below.
+      await gateway.refreshSpendFeed()
+      const askedAt = Date.now()
       const { free, paid, reserves, room } = await this._findSellers(sale.model, key, policy, gateway)
-      // Nothing waits from here on, so no two requests count on the same credits. One that has just ended counts too: the
-      // balance that the buyer tells can be from before its channel.
-      const { count, inFlightUsdc } = accounting.openRequests(key.id)
-      const spare = reserves - PAID_SELLERS_PER_TRY * (count - 1)
-      const hasRoom = ({ peerId }: Seller): boolean => (room.get(peerId) ?? 0) >= inFlightUsdc
+      // Nothing waits from here on, so no two requests count on the same credits, or on the same room in a channel. One that
+      // has just ended counts too: the balance can be from before its channel, and its channel can still have to pay for it.
+      const spare = reserves - PAID_SELLERS_PER_TRY * (accounting.openRequests(key.buyerIdentity) - 1)
+      const hasRoom = ({ peerId }: Seller): boolean =>
+        (room.get(peerId) ?? 0) >= accounting.openRequests(key.buyerIdentity, { peerId, since: askedAt }) * accounting.holdUsdc
       let payable: Seller[] = []
       if (spare > 0) payable = paid.slice(0, Math.min(spare, PAID_SELLERS_PER_TRY))
       // An open channel can pay without credits, but a top-up of it could take those that another request counts on.

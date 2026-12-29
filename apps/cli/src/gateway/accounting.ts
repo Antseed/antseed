@@ -122,9 +122,12 @@ type Hold = {
   keyId: string
   memberId: string | null
   workspaceId: string
+  buyerIdentity: string
   amountUsdc: number
   finished: boolean
   timer: ReturnType<typeof setTimeout> | null
+  /** What the buyer last signed for an answer. */
+  signed?: AttributedSpendEvent
   /** A video create whose stored reservation has not been resolved yet (see `admit`). */
   reserved?: boolean
   /** A video create still waiting for its price: it holds the whole room it was told about. */
@@ -197,6 +200,11 @@ export class GatewayAccounting {
     this._loadVideoCommitments()
   }
 
+  /** What each request holds, as the config said when the gateway started. */
+  get holdUsdc(): number {
+    return this._options.holdUsdc
+  }
+
   /** In-flight holds plus accepted videos not yet charged, optionally leaving one video job out. */
   heldUsdc(keyId: string, excludeVideoJob?: string, withoutVideoCreates = false): number {
     return heldTotal(this.heldBreakdown(keyId, excludeVideoJob, withoutVideoCreates))
@@ -216,18 +224,21 @@ export class GatewayAccounting {
     return heldTotal(this._held((hold) => hold.workspaceId === workspaceId, excludeVideoJob, withoutVideoCreates))
   }
 
-  /** The key's requests that a seller may still charge for: how many, with those that ended in the last minute, and what those in flight hold. */
-  openRequests(keyId: string): { count: number; inFlightUsdc: number } {
-    const open = { count: 0, inFlightUsdc: 0 }
+  /**
+   * How many requests a wallet may still have to pay for: those in flight, and those that ended in the last minute.
+   * With `seller`, without those that ended and whose answer from this seller the buyer had signed for before `since`.
+   */
+  openRequests(buyerIdentity: string, seller?: { peerId: string; since: number }): number {
+    let count = 0
     for (const hold of this._holds.values()) {
-      if (hold.keyId !== keyId) continue
-      open.count += 1
-      if (!hold.finished) open.inFlightUsdc += hold.amountUsdc
+      if (hold.buyerIdentity !== buyerIdentity) continue
+      if (seller && hold.finished && hold.signed?.sellerPeerId === seller.peerId && hold.signed.at < seller.since) continue
+      count += 1
     }
-    return open
+    return count
   }
 
-  private _held(match: (hold: Omit<Hold, 'finished' | 'timer'>) => boolean, excludeVideoJob?: string, withoutVideoCreates = false): HeldBreakdown {
+  private _held(match: (hold: Omit<Hold, 'buyerIdentity' | 'finished' | 'timer'>) => boolean, excludeVideoJob?: string, withoutVideoCreates = false): HeldBreakdown {
     const held: HeldBreakdown = { requestsUsdc: 0, videoUsdc: 0 }
     for (const hold of this._holds.values()) {
       if (!match(hold) || (withoutVideoCreates && hold.videoCreate)) continue
@@ -510,7 +521,7 @@ export class GatewayAccounting {
     const own = videoJob ? this._videoCommitments.get(videoJob) : undefined
     if (own && own.keyId === key.id && own.expiresAt > now) {
       const tag = newRequestTag()
-      this._holds.set(tag, { keyId: key.id, memberId: key.ownerMemberId, workspaceId: key.workspaceId, amountUsdc: 0, finished: false, timer: null, videoJob })
+      this._holds.set(tag, { keyId: key.id, memberId: key.ownerMemberId, workspaceId: key.workspaceId, buyerIdentity: key.buyerIdentity, amountUsdc: 0, finished: false, timer: null, videoJob })
       return { ok: true, tag, remainingUsdc: null }
     }
     let remainingUsdc: number | null = null
@@ -540,6 +551,7 @@ export class GatewayAccounting {
       keyId: key.id,
       memberId: key.ownerMemberId,
       workspaceId: key.workspaceId,
+      buyerIdentity: key.buyerIdentity,
       amountUsdc: videoCreate && remainingUsdc !== null ? remainingUsdc : this._options.holdUsdc,
       finished: false,
       timer: null,
@@ -624,7 +636,11 @@ export class GatewayAccounting {
       // The rest stays until the grace period ends: one request can sign
       // several deltas, and later ones still need to be covered.
       const hold = this._holds.get(event.tag)
-      if (hold) hold.amountUsdc = Math.max(0, hold.amountUsdc - parseBaseUnits(event.amountUsdc))
+      if (!hold) continue
+      hold.amountUsdc = Math.max(0, hold.amountUsdc - parseBaseUnits(event.amountUsdc))
+      // Only what is signed for an answer names its request and counts tokens; more room for the seller counts none.
+      const tokens = parseBaseUnits(event.inputTokens) + parseBaseUnits(event.outputTokens)
+      if (event.requestId !== null && event.purpose !== 'routing' && tokens > 0) hold.signed = event
     }
     return recorded
   }
