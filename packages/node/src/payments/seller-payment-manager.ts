@@ -361,9 +361,11 @@ interface PaymentAddresses {
  * domain a payment is checked or submitted in is unknown. Transient: the
  * work is retried once the RPC answers, and counts as no failed attempt.
  */
+const CHANNELS_DOMAIN_UNRESOLVED_MESSAGE = 'the channels contract could not be probed; try again shortly';
+
 class ChannelsDomainUnresolvedError extends Error {
   constructor() {
-    super('the channels contract could not be probed; try again shortly');
+    super(CHANNELS_DOMAIN_UNRESOLVED_MESSAGE);
   }
 }
 
@@ -482,6 +484,12 @@ export class SellerPaymentManager {
   private readonly _topUpRestoreDeferred = new Set<string>();
   /** Channels a restart left with spend above the deposit -> until when the buyer is asked to send again what was lost (null: not asked yet). */
   private readonly _restartAsks = new Map<string, number | null>();
+  /**
+   * Channels whose buyer asked on-chain to close, whose close waits for the
+   * signed metadata of their stored auth (channels contract unprobed): every
+   * periodic pass closes them as soon as it can, idle or not.
+   */
+  private readonly _deferredCloseRequests = new Set<string>();
   /** Channels with a background topUp() running, and those asked for another meanwhile. */
   private readonly _topUpsRunning = new Map<string, Promise<void>>();
   /** SpendingAuths parked above the ceiling until a mining top-up lands, per channel. */
@@ -1060,7 +1068,8 @@ export class SellerPaymentManager {
    */
   private async _closeAfterParkedAuths(channelId: string, retries: number): Promise<CloseResult> {
     await this._waitForOverCeilingAuths(channelId, OVER_CEILING_AUTH_WAIT_MS);
-    if (this._signedMetadataMissing(channelId) && !await this._restoreSignedMetadata(channelId)) {
+    const repair = this._restoreSignedMetadataIfMissing(channelId);
+    if (repair && !(await repair)) {
       return { closed: false, error: new ChannelsDomainUnresolvedError() };
     }
     const { amount, metadata, sig } = this._getSettleParams(channelId);
@@ -1767,8 +1776,9 @@ export class SellerPaymentManager {
       this._forgetChannel(channelId, channel.peerId);
       return false;
     }
-    if (this._signedMetadataMissing(channelId)) {
-      if (!await this._restoreSignedMetadata(channelId)) {
+    const repair = this._restoreSignedMetadataIfMissing(channelId);
+    if (repair) {
+      if (!(await repair)) {
         // Closed on a later pass, once the domain its auth was signed in is known.
         this._pendingOneOffCloses.set(channelId, reason);
         return false;
@@ -2576,7 +2586,8 @@ export class SellerPaymentManager {
     reason: string,
     { respectMinSettleDelta = true, onChainSettled }: { respectMinSettleDelta?: boolean; onChainSettled?: bigint } = {},
   ): Promise<void> {
-    if (this._signedMetadataMissing(channelId) && !await this._restoreSignedMetadata(channelId)) {
+    const repair = this._restoreSignedMetadataIfMissing(channelId);
+    if (repair && !(await repair)) {
       debugLog(`[SellerPayment] Deferring settle after ${reason}: channel=${channelId.slice(0, 18)}... its auth's signed metadata waits for the channels contract probe`);
       return;
     }
@@ -2679,7 +2690,8 @@ export class SellerPaymentManager {
           }
           // Submit what is pending now: a higher ReserveAuth may have replaced
           // it during the read, and settle with the latest authorization.
-          if (this._signedMetadataMissing(channelId) && !await this._restoreSignedMetadata(channelId)) {
+          const repair = this._restoreSignedMetadataIfMissing(channelId);
+          if (repair && !(await repair)) {
             // Submitted once the domain the auth was signed in is known: a newer request retries it.
             debugLog(`[SellerPayment] Deferring topUp: channel=${channelId.slice(0, 18)}... its auth's signed metadata waits for the channels contract probe`);
             break;
@@ -3112,27 +3124,31 @@ export class SellerPaymentManager {
       ...this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER, CHANNEL_KIND.ONE_OFF),
     ];
     for (const channel of channels) {
-      if (this._signedMetadataMissing(channel.sessionId)) await this._restoreSignedMetadata(channel.sessionId);
+      await this._restoreSignedMetadataIfMissing(channel.sessionId);
     }
   }
 
   /**
-   * The channel's latest auth was stored without the metadata bytes it was
-   * signed over. Until they are restored it cannot be submitted: the contract
-   * checks the signature over the bytes sent with it. Synchronous, so a caller
-   * that finds nothing to restore (`missing && !await restore`) keeps its
-   * synchronous run to the submission.
+   * Restore the metadata of a channel's latest auth when it was stored without
+   * the bytes it was signed over: until then the auth cannot be submitted, as
+   * the contract checks the signature over the bytes sent with it. Undefined
+   * when nothing is missing, without awaiting anything, so a caller keeps its
+   * synchronous run to the submission; otherwise resolves false while the
+   * channels contract is unprobed (the caller defers and retries on a later
+   * pass), true once restored. Callers use it as
+   * `const repair = ...; if (repair && !(await repair)) defer`.
    */
-  private _signedMetadataMissing(channelId: string): boolean {
+  private _restoreSignedMetadataIfMissing(channelId: string): Promise<boolean> | undefined {
     const auth = this._latestAuth.get(channelId);
-    return auth !== undefined && auth.spendingAuthSig.length > 0 && !auth.metadata;
+    const missing = auth !== undefined && auth.spendingAuthSig.length > 0 && !auth.metadata;
+    return missing ? this._restoreSignedMetadata(channelId) : undefined;
   }
 
   /**
    * Restore the metadata of a channel's latest auth stored without it (see
    * `_storedAuthMetadata`). False while the channels contract is unprobed: the
    * domain to find them in is unknown, so the auth stays unsubmittable and
-   * startup's repair is retried here, before each settle, top-up or close.
+   * startup's repair is retried before each settle, top-up or close.
    */
   private async _restoreSignedMetadata(channelId: string): Promise<boolean> {
     const auth = this._latestAuth.get(channelId);
@@ -3200,8 +3216,9 @@ export class SellerPaymentManager {
       return;
     }
 
-    if (this._signedMetadataMissing(channelId)) {
-      if (!await this._restoreSignedMetadata(channelId)) {
+    const repair = this._restoreSignedMetadataIfMissing(channelId);
+    if (repair) {
+      if (!(await repair)) {
         // Not a failed attempt: closed on a later pass, once the domain its
         // auth was signed in is known.
         debugWarn(`[SellerPayment] Deferring close of ${channelId.slice(0, 18)}...: its auth's signed metadata waits for the channels contract probe`);
@@ -3286,6 +3303,7 @@ export class SellerPaymentManager {
     this._channelWorkers.delete(channelId);
     this._closeRetryCount.delete(channelId);
     if (!keepPendingOneOffClose) this._pendingOneOffCloses.delete(channelId);
+    this._deferredCloseRequests.delete(channelId);
     this._reserveMax.delete(channelId);
     this._pendingTopUp.delete(channelId);
     this._restartAsks.delete(channelId);
@@ -3426,6 +3444,12 @@ export class SellerPaymentManager {
         const accepted = this._acceptedCumulative.get(channel.sessionId)
           || (this._restorePersistedSpendingAuth(channel) ?? 0n);
         if (this._mustStopServingForPendingClose(onChainState.channel)) this._endRestartAsk(channel.sessionId);
+        // A close the buyer asked for and this seller deferred: the buyer can
+        // withdraw once the grace period ends, so it waits for no idle timer.
+        if (this._deferredCloseRequests.has(channel.sessionId) && onChainState.status === 'active') {
+          await this.handleCloseRequested(channel.sessionId);
+          continue;
+        }
         if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
           this._restorePendingTopUp(channel, onChainState.channel.deposit, Number(onChainState.channel.deadline));
         }
@@ -3630,7 +3654,8 @@ export class SellerPaymentManager {
     try {
       if (accepted > 0n) {
         // The buyer retries the replacement once the auth's signed metadata is known.
-        if (this._signedMetadataMissing(channelId) && !await this._restoreSignedMetadata(channelId)) return false;
+        const repair = this._restoreSignedMetadataIfMissing(channelId);
+        if (repair && !(await repair)) return false;
         const { amount, metadata, sig } = this._getSettleParams(channelId);
         const closeResult = await this._submitClose(
           channelId,
@@ -4057,6 +4082,10 @@ export class SellerPaymentManager {
       debugLog(`[SellerPayment] Declining close of ${payload.channelId.slice(0, 18)}... — ${code}: ${reason}`);
       return { version: 1, channelId: payload.channelId, status: 'rejected', code, reason, ...extra };
     };
+    // Not the buyer's fault: the same close is retried once the RPC answers.
+    const rejectUnresolvedDomain = () => reject('close_failed', CHANNELS_DOMAIN_UNRESOLVED_MESSAGE, {
+      retryAfterMs: CLOSE_RETRY_AFTER_MS,
+    });
 
     let session = this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER);
     if (!session) {
@@ -4101,9 +4130,7 @@ export class SellerPaymentManager {
     try {
       buyerAuth = await this._verifyBuyerCloseAuth(session, payload);
     } catch (err) {
-      if (err instanceof ChannelsDomainUnresolvedError) {
-        return reject('close_failed', err.message, { retryAfterMs: CLOSE_RETRY_AFTER_MS });
-      }
+      if (err instanceof ChannelsDomainUnresolvedError) return rejectUnresolvedDomain();
       return reject('invalid_auth', err instanceof Error ? err.message : String(err));
     }
     if (buyerAuth) {
@@ -4161,9 +4188,8 @@ export class SellerPaymentManager {
 
     // A stored auth whose signed metadata is still unknown cannot be submitted,
     // nor dropped for a close at the settled amount: the buyer retries.
-    if (this._signedMetadataMissing(channelId) && !await this._restoreSignedMetadata(channelId)) {
-      return reject('close_failed', new ChannelsDomainUnresolvedError().message, { retryAfterMs: CLOSE_RETRY_AFTER_MS });
-    }
+    const repair = this._restoreSignedMetadataIfMissing(channelId);
+    if (repair && !(await repair)) return rejectUnresolvedDomain();
 
     // The contract rejects a finalAmount at or below what is already settled
     // (InvalidAmount) and skips signature verification when they are equal, so
@@ -4345,10 +4371,15 @@ export class SellerPaymentManager {
       return;
     }
     const accepted = this._acceptedCumulative.get(channelId) ?? 0n;
+    this._deferredCloseRequests.delete(channelId);
 
     if (accepted > 0n) {
-      if (this._signedMetadataMissing(channelId) && !await this._restoreSignedMetadata(channelId)) {
-        // checkTimeouts closes it once the domain its auth was signed in is known.
+      const repair = this._restoreSignedMetadataIfMissing(channelId);
+      if (repair && !(await repair)) {
+        // The buyer can withdraw once the grace period ends: checkTimeouts
+        // tries again on every pass, whatever the channel's idle time, once
+        // the domain its auth was signed in is known.
+        this._deferredCloseRequests.add(channelId);
         debugWarn(`[SellerPayment] Deferring close after CloseRequested for ${channelId.slice(0, 18)}...: its auth's signed metadata waits for the channels contract probe`);
         return;
       }
