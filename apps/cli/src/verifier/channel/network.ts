@@ -17,6 +17,7 @@ const MAX_CALLS = 64
 /**
  * How long a meeting waits in all: for the DHT, the calls and the announcement. What is not done by then goes on without it,
  * so an auditor behind many wrong addresses or slow DHT nodes is still found, and nobody can hold up a post with those.
+ * Without a port nothing goes on after a one-shot `exchange`, so until a first contact it waits for the DHT before this.
  */
 const MAX_WAIT_MS = 10_000
 /** Half of the time the router keeps the port open. */
@@ -82,6 +83,8 @@ export class ChannelNetwork {
   private opening: Promise<void> | null = null
   private closed = false
   private meeting: Meeting | null = null
+  /** Whether calling has reached any auditor yet. */
+  private inTouch = false
 
   private constructor(private readonly options: ChannelNetworkOptions) {
     // The DHT never uses this id.
@@ -108,13 +111,15 @@ export class ChannelNetwork {
 
   /**
    * Calls every other auditor and swaps posts with it. From now on, only these auditors are answered. Returns those not
-   * reached within `MAX_WAIT_MS`; the calls to them go on until the next meeting.
+   * reached in time (`MAX_WAIT_MS`); the calls to them go on until the next meeting.
    */
   async meet(meeting: Meeting): Promise<OutOfReach[]> {
     this.meeting = meeting
     const { wallet, auditors, topicOf } = meeting
     const lookup = this.dht.lookupEach(auditors.map(topicOf)).catch(() => [])
     const outOfReach = new Map<string, OutOfReach>()
+    let contacted!: () => void
+    const contact = new Promise<void>((resolve) => { contacted = resolve })
     const calls = auditors.map(async (auditor, index) => {
       const last = meeting.addresses[auditor]
       outOfReach.set(auditor, { auditor, reason: last ? 'no answer' : 'not found' })
@@ -123,12 +128,17 @@ export class ChannelNetwork {
         if (addresses.length > 0 && outOfReach.has(auditor)) outOfReach.set(auditor, { auditor, reason: 'no answer' })
         return addresses
       })
-      if (await this.call(meeting, auditor, last ? [last] : [], found)) outOfReach.delete(auditor)
+      if (!await this.call(meeting, auditor, last ? [last] : [], found)) return
+      outOfReach.delete(auditor)
+      this.inTouch = true
+      contacted()
     })
     const announced = this.openPort().then(() => this.announce(topicOf(wallet.address)))
+    const done = Promise.all([...calls, announced])
+    if (this.options.port === null && !this.inTouch) await Promise.race([lookup, contact, done])
     let timer: NodeJS.Timeout | undefined
     const waited = new Promise((resolve) => { timer = setTimeout(resolve, MAX_WAIT_MS) })
-    await Promise.race([Promise.all([...calls, announced]), waited])
+    await Promise.race([done, waited])
     clearTimeout(timer)
     return [...outOfReach.values()]
   }
