@@ -25,8 +25,8 @@ function fakeSuite(options: { attested?: string; attestedLevel?: number; validUn
         owner: options.attested ?? OWNER, level: options.attestedLevel ?? TEE_LEVEL.NODE, auditedEpoch: 8n, validUntilEpoch: options.validUntilEpoch ?? 10n,
       }),
       hasReported: async (_agentId: bigint, _revoke: boolean, reporter: string) => { asked.push(reporter); return options.reported ?? false },
-      simulateAttestation: async () => { calls.simulated += 1 },
-      submitTeeAttestation: async (_signer: unknown, input: { expectedOwner: string }) => { calls.sent += 1; calls.owner = input.expectedOwner; return { hash: '0x' + '01'.repeat(32) } },
+      simulateSubmit: async () => { calls.simulated += 1 },
+      submitTeeAttestations: async (_signer: unknown, [audit]: Array<{ owner: string }>) => { calls.sent += 1; calls.owner = audit!.owner; return { hash: '0x' + '01'.repeat(32) } },
       errorName: () => null,
     },
   } as unknown as VerificationV2Suite

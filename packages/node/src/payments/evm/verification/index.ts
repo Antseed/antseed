@@ -30,9 +30,10 @@ export type { PendingAuditorReward } from './verification-rewards-client.js';
 export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_CHECK, KBF_V2_CHECK_COUNT, kbfV2CheckFlag } from './kbf-audits-v2-client.js';
 export type { AuditorRegistrySetEvent, KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, ModelAuditSubmission } from './kbf-audits-v2-client.js';
 export {
-  BILLING_AUDIT_TYPES, MODEL_AUDIT_TYPES, hashBillingAudit, hashModelAudit, signBillingAudit, signModelAudit, signedAuditBatches,
+  BILLING_AUDIT_TYPES, MODEL_AUDIT_TYPES, TEE_AUDIT_TYPES, hashBillingAudit, hashModelAudit, hashTeeAudit,
+  signBillingAudit, signModelAudit, signTeeAudit, signedAuditBatches,
 } from './signed-audits.js';
-export type { BillingAuditMessage, ModelAuditMessage, SignedBillingAudit, SignedModelAudit } from './signed-audits.js';
+export type { BillingAuditMessage, ModelAuditMessage, SignedBillingAudit, SignedModelAudit, TeeAuditMessage } from './signed-audits.js';
 export { EpochBoundariesClient, EPOCH_BOUNDARIES_ABI, encodeBlockHeader, fetchBlockHeader, sendRawRpc } from './epoch-boundaries-client.js';
 export type { EpochBoundaryProof, RpcBlockHeader } from './epoch-boundaries-client.js';
 export {
@@ -57,7 +58,7 @@ export type {
   ServiceBillingAuditedEvent,
 } from './billing-audits-client.js';
 export { TeeAttestationAuditsClient, TEE_ATTESTATION_AUDITS_ABI, TEE_LEVEL } from './tee-attestation-audits-client.js';
-export type { TeeAttestationInput, TeeLatestAttestation, TeeLevelValue } from './tee-attestation-audits-client.js';
+export type { TeeAuditSubmission, TeeLatestAttestation, TeeLevelValue } from './tee-attestation-audits-client.js';
 export { VerificationV2Suite, VerificationV2WiringError } from './suite.js';
 export type { VerificationV2SuiteConfig } from './suite.js';
 export { buildLivePolicyPlan, resolveLivePolicyState, readLiveVerificationPolicyState } from './live-policy.js';

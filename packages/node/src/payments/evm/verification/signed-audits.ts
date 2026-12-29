@@ -2,6 +2,7 @@ import { TypedDataEncoder, type AbstractSigner, type BigNumberish, type TypedDat
 import { RESULTS_PER_AUDIT_TRANSACTION, sortServiceResults } from './common.js';
 import type { BillingServiceResult } from './billing-audits-client.js';
 import type { KbfV2ServiceResult } from './kbf-audits-v2-client.js';
+import type { TeeAuditSubmission } from './tee-attestation-audits-client.js';
 
 /**
  * EIP-712 data of the audits one auditor signs and another may send, per module. Kept equal to the contracts by
@@ -42,6 +43,20 @@ export const BILLING_AUDIT_TYPES = {
   ],
 };
 
+/** `AntseedTeeAttestationAudits.TEE_AUDIT_TYPEHASH`. */
+export const TEE_AUDIT_TYPES = {
+  TeeAudit: [
+    { name: 'auditor', type: 'address' },
+    { name: 'epoch', type: 'uint256' },
+    { name: 'round', type: 'uint256' },
+    { name: 'agentId', type: 'uint256' },
+    { name: 'owner', type: 'address' },
+    { name: 'level', type: 'uint8' },
+    { name: 'imageDigest', type: 'bytes32' },
+    { name: 'evidenceHash', type: 'bytes32' },
+  ],
+};
+
 /** What a KBF auditor reports, and signs for another to send. Ids may be decimal strings, as in an audit read from JSON. */
 export interface ModelAuditMessage {
   auditor: string;
@@ -56,6 +71,21 @@ export interface ModelAuditMessage {
 export interface BillingAuditMessage extends Omit<ModelAuditMessage, 'serviceResults'> {
   /** In contract order (`sortServiceResults`). The order is signed, so nobody may change it afterwards. */
   serviceResults: ReadonlyArray<{ agentId: BigNumberish; serviceHash: string; verdict: number; faultFlags: number }>;
+}
+
+/** What a TEE auditor reports, and signs for another to send. It counts only in this epoch and this round of the agent. */
+export interface TeeAuditMessage {
+  auditor: string;
+  epoch: BigNumberish;
+  round: BigNumberish;
+  agentId: BigNumberish;
+  /** The agent's owner; for a NONE, the owner its unexpired attestation was confirmed for. */
+  owner: string;
+  /** `TEE_LEVEL`. */
+  level: number;
+  /** The zero hash for a NONE. */
+  imageDigest: string;
+  evidenceHash: string;
 }
 
 export interface SignedModelAudit extends ModelAuditMessage {
@@ -74,6 +104,11 @@ export function hashModelAudit(domain: TypedDataDomain, audit: ModelAuditMessage
 /** As `hashModelAudit`, for a billing audit. */
 export function hashBillingAudit(domain: TypedDataDomain, audit: BillingAuditMessage): string {
   return TypedDataEncoder.hash(domain, BILLING_AUDIT_TYPES, audit);
+}
+
+/** As `hashModelAudit`, for a TEE report. */
+export function hashTeeAudit(domain: TypedDataDomain, audit: TeeAuditMessage): string {
+  return TypedDataEncoder.hash(domain, TEE_AUDIT_TYPES, audit);
 }
 
 /** Signs `input` as an audit of `signer`. The evidence link is not signed: whoever sends the audit adds it. */
@@ -106,6 +141,17 @@ export async function signBillingAudit(
     serviceResults: sortServiceResults(input.results).map(({ agentId, serviceHash, verdict, faultFlags }) => ({ agentId, serviceHash, verdict, faultFlags })),
   };
   return { ...message, signature: await signer.signTypedData(domain, BILLING_AUDIT_TYPES, message) };
+}
+
+/** Signs `input` as a TEE report of `signer`. Nothing in it can be filled in later: it has no evidence link. */
+export async function signTeeAudit(
+  signer: AbstractSigner,
+  domain: TypedDataDomain,
+  input: Omit<TeeAuditMessage, 'auditor'>,
+): Promise<TeeAuditSubmission> {
+  const { epoch, round, agentId, owner, level, imageDigest, evidenceHash } = input;
+  const message = { auditor: await signer.getAddress(), epoch, round, agentId, owner, level, imageDigest, evidenceHash };
+  return { ...message, signature: await signer.signTypedData(domain, TEE_AUDIT_TYPES, message) };
 }
 
 /**

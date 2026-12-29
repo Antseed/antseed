@@ -1,10 +1,12 @@
 import { getAddress, type AbstractSigner } from 'ethers';
+import type { TeeAuditMessage } from './signed-audits.js';
 import { VerificationContractClient, big, type VerificationContractClientConfig, type VerificationWriteResult } from './contract-client.js';
 
 /**
  * `AntseedTeeAttestationAudits`: auditors with the TEE role report the attestation level they verified
  * for an agent. `quorum` matching reports of one (epoch, agent, owner, level, image digest, round)
- * confirm it; reports are deduplicated per payout address. A NONE quorum revokes a live attestation.
+ * confirm it, one per payout address: its next attestation in the round replaces the last one, and the same one again
+ * reverts (`AlreadyReported`). A NONE is a vote of its own, and a NONE quorum revokes a live attestation.
  * The epoch, round and owner are compare-and-set guards read right before sending (`StaleEpoch`,
  * `StaleRound`, `StaleOwner`). The module only gives a bonus, never a cut, and audits earn no credits.
  */
@@ -34,7 +36,7 @@ export const TEE_ATTESTATION_AUDITS_ABI = [
   'function rewards() view returns (address)',
   'function sellerPools() view returns (address)',
   'function setAuditorRegistry(address newRegistry)',
-  'function submitTeeAttestation(uint256 expectedEpoch, uint256 expectedRound, uint256 agentId, address expectedOwner, uint8 level, bytes32 imageDigest, bytes32 evidenceHash)',
+  'function submitTeeAttestations((address auditor, uint256 epoch, uint256 round, uint256 agentId, address owner, uint8 level, bytes32 imageDigest, bytes32 evidenceHash, bytes signature)[] audits)',
   'function validityEpochs() view returns (uint8)',
   'event AuditorRegistrySet(address indexed auditorRegistry)',
   'event ParamsSet(uint16 nodeSellerBonusBps, uint16 fullStackSellerBonusBps, uint8 validityEpochs, uint8 quorum)',
@@ -59,14 +61,10 @@ export const TEE_ATTESTATION_AUDITS_ABI = [
 export const TEE_LEVEL = { NONE: 0, NODE: 1, FULL_STACK: 2 } as const;
 export type TeeLevelValue = (typeof TEE_LEVEL)[keyof typeof TEE_LEVEL];
 
-export interface TeeAttestationInput {
-  expectedEpoch: bigint;
-  expectedRound: bigint;
-  agentId: bigint;
-  expectedOwner: string;
-  level: TeeLevelValue;
-  imageDigest: string;
-  evidenceHash: string;
+/** One report as `submitTeeAttestations` takes it. */
+export interface TeeAuditSubmission extends TeeAuditMessage {
+  /** Its auditor's (`signTeeAudit`), or `0x` when the auditor itself sends it. */
+  signature: string;
 }
 
 export interface TeeLatestAttestation {
@@ -88,7 +86,7 @@ export class TeeAttestationAuditsClient extends VerificationContractClient {
   async requiredRole(): Promise<number> { return Number(await this.readOne('requiredRole')); }
   /** The agent's report round: it grows with every revocation, clear, quorum change, lost auditor role and auditor registry swap. */
   async currentRound(agentId: number | bigint): Promise<bigint> { return this.readOne<bigint>('currentRound', big(agentId)); }
-  /** Whether `reporter` (an auditor's payout address) already reported for the agent's round, as a revocation or not. */
+  /** Whether `reporter` (an auditor's payout address) already reported for the agent's round, as a revocation or not. Another level or image can still follow. */
   async hasReported(agentId: number | bigint, revoke: boolean, reporter: string): Promise<boolean> {
     return Boolean(await this.readOne('hasReported', big(agentId), revoke, reporter));
   }
@@ -110,13 +108,15 @@ export class TeeAttestationAuditsClient extends VerificationContractClient {
   /** The FULL_STACK bonus, the same for seller and buyer points. */
   async fullStackSellerBonusBps(): Promise<number> { return Number(await this.readOne('fullStackSellerBonusBps')); }
 
-  private args(input: TeeAttestationInput): unknown[] {
-    return [input.expectedEpoch, input.expectedRound, input.agentId, input.expectedOwner, input.level, input.imageDigest, input.evidenceHash];
+  /** `eth_call` of `submitTeeAttestations` as `from`: throws the revert a send would hit. */
+  async simulateSubmit(from: string, audits: readonly TeeAuditSubmission[]): Promise<void> {
+    await this.simulate(from, 'submitTeeAttestations', audits);
   }
-  async simulateAttestation(from: string, input: TeeAttestationInput): Promise<void> {
-    await this.simulate(from, 'submitTeeAttestation', ...this.args(input));
-  }
-  submitTeeAttestation(signer: AbstractSigner, input: TeeAttestationInput): Promise<VerificationWriteResult> {
-    return this.write(signer, 'submitTeeAttestation', ...this.args(input));
+  /**
+   * Sends reports in one transaction, all or none: the signer's own, and others that their auditors signed. The signer
+   * must be a TEE auditor itself.
+   */
+  submitTeeAttestations(signer: AbstractSigner, audits: readonly TeeAuditSubmission[]): Promise<VerificationWriteResult> {
+    return this.write(signer, 'submitTeeAttestations', audits);
   }
 }

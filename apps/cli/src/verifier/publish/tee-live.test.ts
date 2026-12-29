@@ -65,7 +65,7 @@ function fakeSuite(options: {
   const ownerByAgent = new Map(
     Object.entries(options.ownerByAgent ?? { '7': PEER_ADDRESS }).map(([id, owner]) => [id, getAddress(owner)]),
   )
-  const calls = { simulated: 0, sent: [] as Array<{ level: number; imageDigest: string; evidenceHash: string; expectedOwner: string }> }
+  const calls = { simulated: 0, sent: [] as Array<{ level: number; imageDigest: string; evidenceHash: string; owner: string }> }
   const provider = {
     getCode: async () => '0x',
     call: async (tx: { to?: string; data?: string }) => {
@@ -97,9 +97,9 @@ function fakeSuite(options: {
         options.askedPayouts?.push(reporter)
         return !revoke && (options.reported ?? []).includes(agentId)
       },
-      simulateAttestation: async () => { calls.simulated += 1 },
-      submitTeeAttestation: async (_signer: unknown, input: { level: number; imageDigest: string; evidenceHash: string; expectedOwner: string }) => {
-        calls.sent.push(input)
+      simulateSubmit: async () => { calls.simulated += 1 },
+      submitTeeAttestations: async (_signer: unknown, audits: typeof calls.sent) => {
+        calls.sent.push(...audits)
         return { hash: '0x' + '01'.repeat(32) }
       },
       errorName: () => null,
@@ -304,7 +304,7 @@ test('--agent names an agent the peer moved to another wallet: its check can rev
     assert.equal(revoked.result.status, 'sent', revoked.result.reason)
     assert.equal(revoked.result.record?.owner, PEER_ADDRESS)
     assert.equal(revoked.result.agentId, 7n)
-    assert.deepEqual(revoked.calls.sent.map((sent) => [sent.level, sent.expectedOwner]), [[TEE_LEVEL.NONE, PEER_ADDRESS]])
+    assert.deepEqual(revoked.calls.sent.map((sent) => [sent.level, sent.owner]), [[TEE_LEVEL.NONE, PEER_ADDRESS]])
   }
 
   const passed = await attest(passing(), {})

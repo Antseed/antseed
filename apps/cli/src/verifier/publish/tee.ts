@@ -53,7 +53,7 @@ export async function ownAgentRefusal(
 }
 
 /**
- * Publishes one TEE attestation report (`submitTeeAttestation`). The epoch, the agent's round and its owner are
+ * Publishes one TEE attestation report (`submitTeeAttestations`). The epoch, the agent's round and its owner are
  * compare-and-set guards on chain, read right before sending. Skipped when: the module is not configured; this auditor
  * lacks the TEE role; the agent is the auditor's own (`ownAgentRefusal`); this payout already reported the same kind
  * (attest or revoke) in the round; or the verdict is NONE for an agent with no unexpired attestation (a seller that
@@ -162,21 +162,21 @@ export async function submitTeeAttestation(input: {
   if (await tee.hasReported(agentId, revoke, state.payout)) {
     return { level, ...outcome('already', `this payout already reported agent ${agentId} in round ${state.round}`) }
   }
-  const attestation = {
-    expectedEpoch: state.epoch, expectedRound: state.round, agentId, expectedOwner: state.owner,
-    level, imageDigest, evidenceHash: input.evidenceHash,
+  const audit = {
+    auditor: self, epoch: state.epoch, round: state.round, agentId, owner: state.owner,
+    level, imageDigest, evidenceHash: input.evidenceHash, signature: '0x',
   }
   try {
-    await tee.simulateAttestation(self, attestation)
+    await tee.simulateSubmit(self, [audit])
   } catch (error) {
-    return { level, ...outcome('refused', `submitTeeAttestation would revert: ${revertReason(error, (e) => tee.errorName(e))}`) }
+    return { level, ...outcome('refused', `submitTeeAttestations would revert: ${revertReason(error, (e) => tee.errorName(e))}`) }
   }
   // The guards again, right before sending: a stale epoch, round or owner reverts on chain anyway, but costs gas.
   const again = await read()
   if (again.epoch !== state.epoch || again.round !== state.round || again.owner !== state.owner) {
     return { level, ...outcome('refused', 'the epoch, round or owner changed while preparing; run again') }
   }
-  const sent = await tee.submitTeeAttestation(input.signer, attestation)
+  const sent = await tee.submitTeeAttestations(input.signer, [audit])
   return { level, ...outcome('sent', `reported level ${level} for agent ${agentId} (round ${state.round})`, sent.hash) }
 }
 

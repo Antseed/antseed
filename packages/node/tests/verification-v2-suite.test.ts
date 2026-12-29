@@ -31,11 +31,13 @@ import {
   billingFlag,
   hashBillingAudit,
   hashModelAudit,
+  hashTeeAudit,
   kbfV2CheckFlag,
   modelHash,
   serviceHash,
   signBillingAudit,
   signModelAudit,
+  signTeeAudit,
   signedAuditBatches,
   sortServiceResults,
   validateAuditorProfile,
@@ -569,8 +571,8 @@ describe('V2 client reads', () => {
 });
 
 describe('TeeAttestationAuditsClient', () => {
-  const input = {
-    expectedEpoch: 7n, expectedRound: 3n, agentId: 5n, expectedOwner: OTHER,
+  const report = {
+    epoch: 7n, round: 3n, agentId: 5n, owner: OTHER,
     level: TEE_LEVEL.FULL_STACK, imageDigest: hash('ab'), evidenceHash: hash('cd'),
   };
 
@@ -597,17 +599,29 @@ describe('TeeAttestationAuditsClient', () => {
       .toEqual([2, 2, 0, 2_500]);
   });
 
-  it('simulates from the auditor exactly what it sends', async () => {
+  it('simulates from the auditor exactly what it sends: its own report without a signature, another\'s as it was signed', async () => {
     const tee = new TeeAttestationAuditsClient({ ...RPC, contractAddress: TEE });
+    const other = Wallet.createRandom();
+    const domain = await tee.signingDomain();
+    expect(domain).toEqual({ name: 'AntseedVerification', version: '1', chainId: 31337n, verifyingContract: TEE });
+    const signed = await signTeeAudit(other, domain, report);
+    expect(recoverAddress(hashTeeAudit(domain, signed), signed.signature)).toBe(other.address);
+    // An audit read back from JSON has its ids as decimal strings.
+    expect(hashTeeAudit(domain, { ...signed, epoch: '7', round: '3', agentId: '5' })).toBe(hashTeeAudit(domain, signed));
+    const audits = [{ ...report, auditor: GATE, signature: '0x' }, signed];
+
     const call = vi.spyOn(tee.provider, 'call').mockResolvedValue('0x');
-    await tee.simulateAttestation(GATE, input);
+    await tee.simulateSubmit(GATE, audits);
     expect(call.mock.calls[0]![0]).toMatchObject({ from: GATE, to: TEE });
     const decoded = tee.iface.parseTransaction({ data: String(call.mock.calls[0]![0].data) })!;
-    expect([decoded.name, decoded.args.toArray()]).toEqual(['submitTeeAttestation', [7n, 3n, 5n, OTHER, 2n, hash('ab'), hash('cd')]]);
+    expect([decoded.name, decoded.args.toArray(true)]).toEqual(['submitTeeAttestations', [[
+      [GATE, 7n, 3n, 5n, OTHER, 2n, hash('ab'), hash('cd'), '0x'],
+      [other.address, 7n, 3n, 5n, OTHER, 2n, hash('ab'), hash('cd'), signed.signature],
+    ]]]);
 
     const write = vi.fn(async (..._args: unknown[]) => ({ hash: hash('11'), blockNumber: 1, logs: [] }));
     Object.assign(tee, { write });
-    await tee.submitTeeAttestation(Wallet.createRandom(), input);
+    await tee.submitTeeAttestations(Wallet.createRandom(), audits);
     const [, method, ...args] = write.mock.calls[0]!;
     expect(tee.iface.encodeFunctionData(method as string, args)).toBe(call.mock.calls[0]![0].data);
   });
