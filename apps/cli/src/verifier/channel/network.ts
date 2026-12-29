@@ -14,6 +14,11 @@ const MAX_CONNECTIONS = 512
 const MAX_ADDRESSES = 1_024
 /** How many of them at the same time. */
 const MAX_CALLS = 64
+/**
+ * How long a meeting waits for its calls. Those not done by then go on without it, so an auditor behind many wrong
+ * addresses is still found, and nobody can hold up a post by adding them.
+ */
+const MAX_WAIT_MS = 5_000
 /** Half of the time the router keeps the port open. */
 const PORT_RENEWAL_MS = 60 * 60_000
 
@@ -32,10 +37,11 @@ export interface ChannelNetworkOptions {
   swapTimeoutMs?: number
 }
 
-export interface MeetResult {
+/** An auditor that calling did not reach. It may still call by itself, as one without an open port does. */
+export interface OutOfReach {
   auditor: string
-  /** Why nothing was swapped with this auditor on a call to it, or null when it was. It may still call by itself. */
-  error: string | null
+  /** `not found`: no address of it is known, in the DHT or from before. `no answer`: none of them led to it so far. */
+  reason: 'not found' | 'no answer'
 }
 
 export interface Meeting {
@@ -100,18 +106,27 @@ export class ChannelNetwork {
     return (this.server?.address() as AddressInfo | null)?.port ?? null
   }
 
-  /** Calls every other auditor and swaps posts with it. From now on, only these auditors are answered. */
-  async meet(meeting: Meeting): Promise<MeetResult[]> {
+  /**
+   * Calls every other auditor and swaps posts with it. From now on, only these auditors are answered. Returns those not
+   * reached within `MAX_WAIT_MS`; the calls to them go on until the next meeting.
+   */
+  async meet(meeting: Meeting): Promise<OutOfReach[]> {
     this.meeting = meeting
     const { wallet, auditors, topicOf } = meeting
-    if (this.closed) return auditors.map((auditor) => ({ auditor, error: 'the channel is closed' }))
     const opening = this.openPort()
     const found = await this.dht.lookupEach(auditors.map(topicOf)).catch(() => [])
-    const [results] = await Promise.all([
-      Promise.all(auditors.map(async (auditor, index) => ({ auditor, error: await this.call(meeting, auditor, found[index] ?? []) }))),
-      opening.then(() => this.announce(topicOf(wallet.address))),
-    ])
-    return results
+    const outOfReach = new Map<string, OutOfReach>()
+    const calls = Promise.all(auditors.map(async (auditor, index) => {
+      const last = meeting.addresses[auditor]
+      const addresses = callOrder(last ? [last] : [], (found[index] ?? []).filter(({ host }) => this.options.dht.allowPrivateIPs || !isForbiddenIp(host)))
+      outOfReach.set(auditor, { auditor, reason: addresses.length === 0 ? 'not found' : 'no answer' })
+      if (await this.call(meeting, auditor, addresses)) outOfReach.delete(auditor)
+    }))
+    let timer: NodeJS.Timeout | undefined
+    const waited = new Promise((resolve) => { timer = setTimeout(resolve, MAX_WAIT_MS) })
+    await Promise.all([Promise.race([calls, waited]), opening.then(() => this.announce(topicOf(wallet.address)))])
+    clearTimeout(timer)
+    return [...outOfReach.values()]
   }
 
   async close(): Promise<void> {
@@ -191,19 +206,15 @@ export class ChannelNetwork {
   }
 
   /**
-   * Calls the addresses until posts were swapped at one of them. Returns why that failed, or null. That the auditor itself
+   * Calls the addresses until posts were swapped at one of them, and returns whether they were. That the auditor itself
    * answers is not enough: someone in between can pass its answer on and then nothing more.
    */
-  private async call(meeting: Meeting, auditor: string, found: readonly DHTPeerEndpoint[]): Promise<string | null> {
-    const last = meeting.addresses[auditor]
-    const addresses = callOrder(last ? [last] : [], found.filter(({ host }) => this.options.dht.allowPrivateIPs || !isForbiddenIp(host)))
-    if (addresses.length === 0) return 'not found in the DHT'
-    if (this.closed) return 'the channel is closed'
+  private async call(meeting: Meeting, auditor: string, addresses: DHTPeerEndpoint[]): Promise<boolean> {
     const sockets = new Set<Socket>()
     let swapped = false
-    let error = 'did not answer'
     const callNext = async (): Promise<void> => {
-      while (!swapped && !this.closed) {
+      // The next meeting calls this auditor itself.
+      while (!swapped && !this.closed && this.meeting === meeting) {
         const address = addresses.shift()
         if (!address) return
         const socket = this.track(connect({ ...address, noDelay: true }))
@@ -216,8 +227,8 @@ export class ChannelNetwork {
           swapped = true
           for (const other of sockets) if (other !== socket) other.destroy()
           await meeting.reached(auditor, address)
-        } catch (cause) {
-          error = (cause as Error).message
+        } catch {
+          // Someone in between, or the connection broke: the next address.
         } finally {
           sockets.delete(socket)
           socket.destroySoon()
@@ -225,7 +236,7 @@ export class ChannelNetwork {
       }
     }
     await Promise.all(Array.from({ length: Math.min(MAX_CALLS, addresses.length) }, callNext))
-    return swapped ? null : error
+    return swapped
   }
 
   private swap(meeting: Meeting, session: Session): Promise<void> {

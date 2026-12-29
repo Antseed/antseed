@@ -38,8 +38,14 @@ export function channelStorePath(dataDir: string, chainId: number, registry: str
 
 /** The stored posts of `epoch`; empty without a readable file. Public keys and addresses carry over from earlier epochs. */
 export async function loadChannelStore(path: string, epoch: number): Promise<ChannelStore> {
-  const stored = await readJsonIfExists(path).catch(() => null)
-  const { data } = ChannelStoreSchema.safeParse(stored)
+  return storeOfEpoch(await readStore(path), epoch)
+}
+
+async function readStore(path: string): Promise<ChannelStore | undefined> {
+  return ChannelStoreSchema.safeParse(await readJsonIfExists(path).catch(() => null)).data
+}
+
+function storeOfEpoch(data: ChannelStore | undefined, epoch: number): ChannelStore {
   const current = data?.epoch === epoch ? data : null
   return {
     version: 1, epoch, posts: current?.posts ?? {}, publicKeys: data?.publicKeys ?? {}, addresses: data?.addresses ?? {}, sealed: current?.sealed ?? {},
@@ -52,12 +58,15 @@ const LOCK_WAIT_MS = 30_000
 
 /**
  * Changes the store on disk and returns it, one change after the other: posts are swapped with several auditors at once,
- * and `verifier watch` answers callers while another process of the same auditor posts.
+ * and `verifier watch` answers callers while another process of the same auditor posts. A change for an epoch before the
+ * stored one is left out: a swap that began in the old epoch can end after the first post of the new one.
  */
 export async function updateChannelStore(path: string, epoch: number, change: (store: ChannelStore) => void): Promise<ChannelStore> {
   const lock = await lockStore(path)
   try {
-    const store = await loadChannelStore(path, epoch)
+    const stored = await readStore(path)
+    const store = storeOfEpoch(stored, epoch)
+    if (stored && stored.epoch > epoch) return store
     change(store)
     await saveChannelStore(path, store)
     return store
