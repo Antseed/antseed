@@ -31,4 +31,5 @@
 - Verifier (`@antseed/cli`): a damaged audit window, submit ledger or list of retries given up no longer stops every `run` and `submit`: it is kept under another name and started again.
 - Verifier (`@antseed/cli`): the reference for Gemini 4 Argon is asked at Google Vertex, since OpenRouter no longer lists Google AI Studio for it.
 - Verifier (`@antseed/cli`): a model's audit window waits, for up to 3 hours, until the buyer has found the sellers audited since the last epoch began. A buyer that had just started, or a computer that had slept, could open it with one seller, and the others got no audit that epoch.
+- Verifier (`@antseed/cli`): a seller is no longer judged on requests that your own buyer refused because too little of its deposit was free (HTTP 402). Its audit ends and is tried again, and `verifier run` pauses before the next seller that needs a payment channel until enough money is free.
 - Verifier (`@antseed/cli`): a connection that died while the computer slept fails its request instead of ending the whole `verifier run` with `setTypeOfService EINVAL`.

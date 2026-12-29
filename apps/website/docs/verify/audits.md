@@ -191,6 +191,8 @@ Before sending anything, `verifier run` stops with a list of problems and how to
 - the chain can't be reached, so the run could not be submitted;
 - your buyer deposit can't cover a payment channel for every seller you don't have one with yet (each reserves `payments.maxReserveAmountUsdc`, $1 by default).
 
+The money can also run short during a run, since a reserve stays locked until its seller settles the channel. The run then pauses before the next seller that needs a new channel, says how much is free and how much is locked, and goes on by itself once enough is free. To speed that up, close channels you no longer need with `antseed buyer channels close <channelId>`, or deposit more.
+
 Each model is then checked on its own, once its questions are ready. A model isn't audited when:
 
 - its bank for the epoch can't be loaded (move `<banks>/<model>/epochs/<epoch>` aside and run again to build a new one);
@@ -420,7 +422,7 @@ Every tick runs `verifier run` (your models, plus the confirmations you're respo
 Every `watch` tick does this. By hand, run the same `antseed verifier run` command again; it continues the epoch. It first prints a plan built from the epoch's earlier runs:
 
 - **Finished:** SAME or DIFF. Not asked again.
-- **Retry, our side:** a payment channel timed out, or the deposit or the epoch's question set was missing. Retried up to 3 times per epoch. A seller our buyer refuses is not retried, since every attempt would fail the same way. An UNDETERMINED caused on our side is never submitted: it says nothing about the seller's model.
+- **Retry, our side:** a payment channel timed out, the epoch's question set was missing, or too little of the deposit was free for one of the audit's requests. Retried up to 3 times per epoch. A seller our buyer refuses is not retried, since every attempt would fail the same way. An UNDETERMINED caused on our side is never submitted: it says nothing about the seller's model.
 - **Retry, seller or unclear:** the seller was unreachable, sent no answer for 10 minutes or sent bad answers. Retried once per epoch, at least 30 minutes after the audit that failed, so a short outage doesn't use up the retry; audits closer together than that count as one. A longer outage (an upstream usage limit, a failing health check) can still fail the retry, and the seller then stays `UNDETERMINED` for the epoch. A retry keeps the answers the seller already gave. An audit that failed on our side doesn't use up the seller's retry.
 - **Close call:** a close call whose extra questions couldn't be asked yet.
 - **New:** a model not audited yet this epoch. Its first run opens its audit window.
