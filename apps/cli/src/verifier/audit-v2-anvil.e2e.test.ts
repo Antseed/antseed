@@ -157,6 +157,8 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
       await t.test(name, async (_inner: TestContext) => {
         await revert(provider, base)
         base = await snapshot(provider)
+        // This process counts the nonces it used, also when a scenario starts from the older chain again.
+        for (const { address } of world.auditorWallets) await provider.send('anvil_setNonce', [address, `0x${(count * 1_000).toString(16)}`])
         // Each scenario's auditors start with no runs and no ledgers.
         world.tag = tag
         world.auditors = await Promise.all(world.auditorWallets.map((wallet, index) => makeAuditor(world, `auditor-${index + 1}`, wallet)))
@@ -168,8 +170,6 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await scenario('two keys with one payout address are one vote, and their credits go to that address', sharedPayoutScenario)
     await scenario('two signed DIFFs that a third auditor sends in one transaction are recorded at once, for their signers', signedAuditsScenario)
     const localScenario = (name: string, body: (channel: LocalChannel) => Promise<void>) => scenario(`exchange: ${name}`, async (current) => {
-      // This process counts the nonces it used, also when a scenario starts from the older chain again.
-      for (const { address } of current.auditorWallets) await provider.send('anvil_setNonce', [address, `0x${(count * 1_000).toString(16)}`])
       await withMockIpfs(current, () => body(localChannel(current)))
     })
     await localScenario('evidence out of reach holds the other audits up until the first one is overdue', evidenceGoneScenario)
@@ -232,6 +232,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await billingScenario('evidence that shows a FAULT waits until the FAULT is shared, and then for its answer', faultBesideAnswerScenario)
     await billingScenario('a DIFF and a billing FAULT of one auditor are shared together, or neither of them', togetherScenario)
     await billingScenario('a first auditor whose upload fails shares neither its DIFF nor its FAULT, so nobody sends one alone', togetherFirstScenario)
+    await billingScenario('a model audit overtaken during the upload of its billing audit takes that one back too', togetherOvertakenScenario)
     await billingScenario('all parts of a model are shared at once when its billing audits show a DIFF', togetherPartsScenario)
     await billingScenario('a billing FAULT signed before the owner changed its check is not sent, and prepared again', checkChangedScenario)
     await scenario('auditor channel: a billing FAULT holds the model on both contracts, and a second auditor that agrees sends both', modules(connected(faultConfirmedScenario)))
@@ -1486,6 +1487,32 @@ async function togetherFirstScenario({ world, step, own }: LocalChannel): Promis
   assert.deepEqual(own(first).audits.map(({ audit }) => audit.kind).sort(), ['billing', 'kbf'])
   await step(first, 'send')
   await assertNothingSent(world)
+}
+
+async function togetherOvertakenScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second, third] = rotationOf(world)
+  const [reported, overbilling, swapped] = world.sellers as [Seller, Seller, Seller]
+  await writeRun(world, first, 'first', { DIFF: [reported] })
+  await step(first, 'hold')
+  await warpBy(world, CONFIRMATION_SECONDS)
+  await writeAudits(world, second, 'second', [
+    await billedAudit(second, reported), await billedAudit(second, overbilling, true), { ...await billedAudit(second, swapped), verdict: 'DIFF' },
+  ])
+  const { fetch } = globalThis
+  let uploads = 0
+  // The second upload, the billing audit's, takes two hours, and the next auditor confirms the DIFF the model audit answers.
+  globalThis.fetch = async (input, init) => {
+    if (!String(input).includes('uploads.pinata.cloud') || ++uploads < 2) return fetch(input, init)
+    globalThis.fetch = fetch
+    await warpBy(world, 2 * 3_600)
+    await writeRun(world, third, 'third', { DIFF: [reported] })
+    for (const name of ['hold', 'send'] as const) await step(third, name, { offline: [second] })
+    return fetch(input, init)
+  }
+  await assert.rejects(step(second, 'hold'), /not shared/)
+  assert.deepEqual([own(second).audits, await packagesOf(world, second)], [[], []], 'the billing evidence alone would show the new DIFF')
+  await step(second, 'hold')
+  assert.deepEqual(own(second).audits.map(({ audit }) => audit.kind).sort(), ['billing', 'kbf'])
 }
 
 async function togetherPartsScenario({ world, step, own }: LocalChannel): Promise<void> {

@@ -13,6 +13,8 @@ export interface AuditToHold {
   item: PreparedItem
   /** Signs it and uploads its evidence encrypted. */
   sign: () => Promise<OwnState['audits'][number]>
+  /** Throws when it may no longer be shared as it is. */
+  checkAgain: () => Promise<void>
 }
 
 /** What one `verifier exchange` works with. */

@@ -181,7 +181,7 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
   }
 
   async function holdItems(context: ExchangeContext, runId: string, items: readonly Item[]): Promise<void> {
-    const all = items.map((item): AuditToHold => ({ item, sign: () => signItem(context, runId, item) }))
+    const all = items.map((item): AuditToHold => ({ item, sign: () => signItem(context, runId, item), checkAgain: () => checkAgain(context, item) }))
     const ready = all.filter(({ item }) => !item.unsharedDiffs)
     const modelOf = ({ item }: AuditToHold) => normalized(item.audit.modelHash)
     // Each audit by itself, except where a billing audit waits: its model is shared as a whole.
@@ -220,6 +220,8 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
         if (context.signal?.aborted) return
         signed.push(await sign())
       }
+      // The uploads after an audit's own may have taken long too.
+      if (group.length > 1) for (const { checkAgain } of group) await checkAgain()
       context.own.audits.push(...signed)
       await context.save()
     } finally {
@@ -230,23 +232,27 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
   }
 
   /**
+   * Throws when an audit can't be shared any more. The uploads take a while, and the others go on meanwhile. That its model
+   * goes to the others stays decided: the part with the DIFF may be with them already.
+   */
+  async function checkAgain(context: ExchangeContext, { audit }: Item): Promise<void> {
+    const { items } = await preparedItems(context, audit.model)
+    if (!items.some((item) => item.audit.evidenceHash === audit.evidenceHash)) {
+      throw new Error('not shared: meanwhile a run took the model up again, or its results or the other auditors\' findings changed')
+    }
+  }
+
+  /**
    * Signs an audit. Its evidence is uploaded encrypted, for whoever sends the audit; its questions retire now, since the
    * evidence is published at a time this auditor may not choose.
    */
-  async function signItem(context: ExchangeContext, runId: string, { audit, results }: Item): Promise<HeldAudit> {
+  async function signItem(context: ExchangeContext, runId: string, item: Item): Promise<HeldAudit> {
+    const { audit, results } = item
     const { suite, signer, target, evidenceDir, ownDirectory } = context
     const domain = await spec.client(suite).signingDomain()
-    // The uploads take a while, this audit's and those before it, and the others go on meanwhile. That its model goes to
-    // the others stays decided: the part with the DIFF may be with them already.
-    const checkAgain = async () => {
-      const { items } = await preparedItems(context, audit.model)
-      if (!items.some((item) => item.audit.evidenceHash === audit.evidenceHash)) {
-        throw new Error('not shared: meanwhile a run took the model up again, or its results or the other auditors\' findings changed')
-      }
-    }
     const earlier = context.unshared.find((held) => held.audit.evidenceHash === normalized(audit.evidenceHash) && isSignedByAuditor(domain, held.audit))
     if (earlier) {
-      await checkAgain()
+      await checkAgain(context, item)
       return earlier
     }
     await writeModelAuditEvidence(audit)
@@ -257,7 +263,7 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
       const { uri } = await upload(encryptedPublication(file, hash), target)
       return { uri: `${uri}/${EVIDENCE_FILE_NAME}`, key, hash }
     })() : null
-    await checkAgain()
+    await checkAgain(context, item)
     await retireQuestions(context, runId, audit)
     const signed = await spec.sign(signer, domain, {
       expectedEpoch: audit.expectedEpoch, modelHash: audit.modelHash, evidenceHash: audit.evidenceHash, results,
