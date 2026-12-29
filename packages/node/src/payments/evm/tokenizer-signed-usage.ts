@@ -1,5 +1,5 @@
 import { decodeHttpResponse } from '@antseed/protocol/request-codec';
-import { promptTokensOfBody } from './tokenizer-usage.js';
+import { promptTokensOfBody, promptTokensOfBodyBeforeDetailsSubset } from './tokenizer-usage.js';
 
 /** What the verifier's tokenizer pre-check reads from one response a seller signed. */
 export interface SignedInputUsage {
@@ -25,13 +25,29 @@ export interface SignedInputUsage {
 
 /** Reads a seller's signed input usage from the response preimage its ResponseAuth covers (binary HTTP codec). */
 export function signedResponseInputUsage(responsePreimage: Uint8Array): SignedInputUsage {
-  let response: ReturnType<typeof decodeHttpResponse>;
+  const body = okBody(responsePreimage);
+  return body ? responseBodyInputUsage(body) : NO_USAGE;
+}
+
+/**
+ * The input tokens of the same signed response as releases before this one read them
+ * (`promptTokensOfBodyBeforeDetailsSubset`), under the same conditions as `signedResponseInputUsage`. Evidence those
+ * releases stored holds this count; it differs from the current one only for `input_tokens` beside
+ * `prompt_tokens_details.cached_tokens`.
+ */
+export function signedResponseInputTokensBeforeDetailsSubset(responsePreimage: Uint8Array): number | null {
+  const body = okBody(responsePreimage);
+  return body ? bodyInputUsage(body, promptTokensOfBodyBeforeDetailsSubset).inputTokens : null;
+}
+
+/** The body of a 200 response preimage; null when it cannot be decoded or is another status. */
+function okBody(responsePreimage: Uint8Array): Uint8Array | null {
   try {
-    response = decodeHttpResponse(responsePreimage);
+    const response = decodeHttpResponse(responsePreimage);
+    return response.statusCode === 200 ? response.body : null;
   } catch {
-    return NO_USAGE;
+    return null;
   }
-  return response.statusCode === 200 ? responseBodyInputUsage(response.body) : NO_USAGE;
 }
 
 const NO_USAGE: SignedInputUsage = Object.freeze({ inputTokens: null, cachedInput: false, cache: Object.freeze({}) });
@@ -44,6 +60,10 @@ const NO_USAGE: SignedInputUsage = Object.freeze({ inputTokens: null, cachedInpu
  * first choice, as gateways send once the status is out) has no count either, whatever usage it carries.
  */
 export function responseBodyInputUsage(body: Uint8Array): SignedInputUsage {
+  return bodyInputUsage(body, promptTokensOfBody);
+}
+
+function bodyInputUsage(body: Uint8Array, readTokens: (body: Uint8Array) => number | null): SignedInputUsage {
   let parsed: unknown;
   try {
     parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(body));
@@ -55,7 +75,7 @@ export function responseBodyInputUsage(body: Uint8Array): SignedInputUsage {
   const first: unknown = Array.isArray(envelope.choices) ? envelope.choices[0] : undefined;
   const answered = typeof first === 'object' && first !== null;
   if (envelope.error !== undefined && envelope.error !== null && !answered) return NO_USAGE;
-  const tokens = promptTokensOfBody(body);
+  const tokens = readTokens(body);
   const cache = cacheMembers((parsed as { usage?: unknown }).usage);
   return { inputTokens: tokens !== null && tokens > 0 ? tokens : null, cachedInput: Object.keys(cache).length > 0, cache };
 }
