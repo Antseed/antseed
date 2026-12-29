@@ -1,6 +1,6 @@
 import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
-import { parseResponseUsage, readStreamEvents, type ResponseUsage } from './response-usage.js';
+import { parseResponseUsage, readStreamEvents, type ResponseUsage, type UsageReader } from './response-usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -236,8 +236,10 @@ export function boundedUsage(
 export function usageForBilling(
   requestBody: Uint8Array,
   response: { statusCode: number; body: Uint8Array },
+  /** How the answer's usage figure is read; only the buyer's check of an older seller's charge passes another. */
+  read?: UsageReader,
 ): { usage: ResponseUsage; estimated: boolean } {
-  const usage = parseResponseUsage(response.body);
+  const usage = parseResponseUsage(response.body, read);
   if (response.statusCode >= 400 || usage.inputTokens + usage.outputTokens > 0) return { usage, estimated: false };
   const estimate = estimateChatAnswerUsage(requestBody, response.body);
   return estimate ? { usage: estimate, estimated: true } : { usage, estimated: false };
