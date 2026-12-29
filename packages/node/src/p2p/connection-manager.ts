@@ -24,6 +24,7 @@ import {
   type ConnectionAuthEnvelope,
   type TcpEncAckMessage,
   type TcpEncOffer,
+  type VerifyConnectionAuthResult,
   NonceReplayGuard,
   buildConnectionAuthEnvelope,
   buildSdpAuthEnvelope,
@@ -1185,13 +1186,20 @@ export class ConnectionManager extends EventEmitter {
       const wireEncPub = intro.type === "intro" && typeof intro.enc?.pub === "string"
         ? intro.enc.pub
         : null;
-      const verified = verifyConnectionAuthEnvelope({
-        type: intro.type,
-        auth: intro.auth,
-        wireCapabilities: intro.capabilities,
-        wireEncPub,
-        replayGuard: this._introReplayGuard,
-      });
+      let verified: VerifyConnectionAuthResult;
+      try {
+        verified = verifyConnectionAuthEnvelope({
+          type: intro.type,
+          auth: intro.auth,
+          wireCapabilities: intro.capabilities,
+          wireEncPub,
+          replayGuard: this._introReplayGuard,
+        });
+      } catch {
+        // This runs in a socket callback: a throw here would end the listening process.
+        socket.destroy();
+        return;
+      }
       if (!verified.ok || !verified.peerId) {
         socket.destroy();
         return;
