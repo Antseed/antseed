@@ -2,6 +2,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HttpMetadataResolver, type HttpMetadataResolverConfig } from '../src/discovery/http-metadata-resolver.js';
+import { fetchUnpooled } from '../src/discovery/unpooled-http.js';
 
 const BODY = JSON.stringify({ peerId: 'a'.repeat(40) });
 const OK = `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${BODY.length}\r\n\r\n${BODY}`;
@@ -154,10 +155,37 @@ describe('metadata request', () => {
   ])('answers null for %s, closes the connection and asks the next address', async (_what, answer) => {
     const odd = await serve((socket) => socket.write(answer, 'latin1'));
     const next = await serve((socket) => socket.write(OK));
-    const buyer = resolver({ maxConcurrent: 1, timeoutMs: 1_000 });
-    expect(await buyer.resolve({ host: '127.0.0.1', port: odd.port })).toBeNull();
-    expect(await buyer.resolve({ host: '127.0.0.1', port: next.port })).not.toBeNull();
+    const buyer = resolver({ maxConcurrent: 1, timeoutMs: 3_000 });
+    const startedAt = Date.now();
+    const [refused, answered] = await Promise.all([odd, next].map(({ port }) => buyer.resolve({ host: '127.0.0.1', port })));
+    expect(refused).toBeNull();
+    expect(answered).not.toBeNull();
+    expect(Date.now() - startedAt, 'the next address does not wait for the time limit').toBeLessThan(1_500);
     await vi.waitFor(() => expect(odd.open.size).toBe(0), { timeout: 1_500 });
+  });
+
+  it('rejects when the connection closes without an answer', async () => {
+    const { port } = await serve((socket) => socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n'));
+    const { signal } = new AbortController();
+    await expect(fetchUnpooled(`http://127.0.0.1:${port}/metadata`, { headers: {}, signal })).rejects.toThrow('without an answer');
+  });
+
+  it('opens no connection when the signal is already aborted', async () => {
+    const { port } = await serve((socket) => socket.write(OK));
+    const connect = vi.spyOn(net.Socket.prototype, 'connect');
+    const signal = AbortSignal.abort();
+    await expect(fetchUnpooled(`http://127.0.0.1:${port}/metadata`, { headers: {}, signal })).rejects.toThrow('aborted');
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('refuses port 0 and allows the default port', async () => {
+    const request = vi.spyOn(http, 'request').mockImplementation(() => { throw new Error('requested'); });
+    const { signal } = new AbortController();
+    await expect(fetchUnpooled('http://127.0.0.1:0/metadata', { headers: {}, signal })).rejects.toThrow('refused port');
+    expect(request).not.toHaveBeenCalled();
+    for (const url of ['http://127.0.0.1/metadata', 'http://127.0.0.1:80/metadata']) {
+      await expect(fetchUnpooled(url, { headers: {}, signal })).rejects.toThrow('requested');
+    }
   });
 
   it.each([
