@@ -395,12 +395,26 @@ describe('V2 client writes', () => {
   });
 
   it('puts whole signed audits into transactions of at most 40 results, in order', () => {
-    const audit = (results: number) => ({ serviceResults: Array.from({ length: results }, () => null) });
+    let seller = 0;
+    const audit = (results: number) => ({ serviceResults: Array.from({ length: results }, () => ({ agentId: (seller += 1), serviceHash: hash('01') })) });
     const sizes = (...results: number[]) => signedAuditBatches(results.map(audit)).map((batch) => batch.map((entry) => entry.serviceResults.length));
     expect(RESULTS_PER_AUDIT_TRANSACTION).toBe(40);
     expect(sizes()).toEqual([]);
     expect(sizes(20, 20, 1)).toEqual([[20, 20], [1]]);
     expect(sizes(30, 40, 5, 41, 3)).toEqual([[30], [40], [5], [41], [3]]);
+  });
+
+  it('keeps the audits of one seller in one transaction, as far as they fit', () => {
+    const audit = (name: string, first: number, results: number) => ({
+      name, serviceResults: Array.from({ length: results }, (_, index) => ({ agentId: String(first + index), serviceHash: hash('01') })),
+    });
+    const batches = (...audits: Array<ReturnType<typeof audit>>) => signedAuditBatches(audits).map((batch) => batch.map(({ name }) => name));
+    const [diffs, rest, confirmation] = [audit('diffs', 1, 2), audit('rest', 100, 40), audit('confirmation', 1, 2)];
+    expect(batches(diffs, rest, confirmation)).toEqual([['diffs', 'confirmation'], ['rest']]);
+    // A third audit joins two that share no seller.
+    expect(batches(audit('a', 1, 10), audit('other', 100, 30), audit('b', 20, 5), audit('both', 10, 11))).toEqual([['a', 'b', 'both'], ['other']]);
+    // Too large for one transaction: split, in order.
+    expect(batches(audit('first', 1, 30), audit('second', 1, 30))).toEqual([['first'], ['second']]);
   });
 });
 
