@@ -16,7 +16,8 @@ import {
   formatAnts,
   formatUsdc,
 } from '../../payment-utils.js'
-import { inParts, readChannelStates } from '../../../gateway/console-api/handlers/wallet-chain.js'
+import { inParts, readChannelStates, sellersInUse } from '../../../gateway/console-api/handlers/wallet-chain.js'
+import { formatWait, secondsUntilChannelWithdrawReady } from './channel-withdraw.js'
 import { daemonJson } from './daemon.js'
 import { pastEpochs } from '../emissions.js'
 
@@ -303,9 +304,7 @@ async function readOnChainChannelState(config: AntseedConfig, rows: DaemonChanne
     const crypto = requireCryptoConfig(config)
     const states: Awaited<ReturnType<typeof readChannelStates>> = new Map()
     await inParts(rows, async (part) => {
-      // A retired row is not looked up on a contract its seller names: nothing there can return this wallet's funds.
-      const sellers = new Map(part.filter((row) => isCurrentChannelStatus(row.status)).map((row) => [row.channelId, row.seller]))
-      const read = await readChannelStates(crypto, part.map((row) => row.channelId), sellers).catch(() => [])
+      const read = await readChannelStates(crypto, part.map((row) => row.channelId), sellersInUse(part)).catch(() => [])
       for (const [channelId, info] of read) states.set(channelId, info)
     })
     for (const row of rows) {
@@ -504,8 +503,14 @@ export function registerBuyerActivityCommand(buyerCmd: Command): void {
           }
           console.log(`  ${name.padEnd(24)} ${effectiveStatus(row).padEnd(12)} ${lockedAmount}`)
           // An on-chain close cannot return the reserve from a contract only the seller names, and the seller is not asked to close a session the buyer retired.
-          const only = onChainStatus.get(row.channelId)?.contract === null ? 'close' : isCurrentChannelStatus(row.status) ? null : 'request-close'
-          console.log(chalk.dim(`    ${row.channelId}${only ? `  (only \`${only}\` closes this one)` : ''}`))
+          const chain = onChainStatus.get(row.channelId)
+          let next = ''
+          if (chain?.contract === null) next = '  (only `close` closes this one)'
+          else if (chain && chain.closeRequestedAt > 0) {
+            const wait = secondsUntilChannelWithdrawReady(BigInt(chain.closeRequestedAt), Math.floor(Date.now() / 1000))
+            next = `  (close requested, \`withdraw\` it ${wait === 0 ? 'now' : `in ${formatWait(wait)}`})`
+          } else if (!isCurrentChannelStatus(row.status)) next = '  (only `request-close` closes this one)'
+          console.log(chalk.dim(`    ${row.channelId}${next}`))
         }
         if (activeRows.length > MAX_CHANNEL_ROWS) {
           console.log(chalk.dim(`  … ${activeRows.length - MAX_CHANNEL_ROWS} more — see \`antseed buyer activity --json\``))

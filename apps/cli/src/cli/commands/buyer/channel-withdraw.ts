@@ -61,7 +61,7 @@ export function secondsUntilChannelWithdrawReady(
   return Math.max(0, readyAt - nowSeconds);
 }
 
-function formatWait(seconds: number): string {
+export function formatWait(seconds: number): string {
   const minutes = Math.ceil(seconds / 60);
   if (minutes <= 1) return 'about 1 minute';
   return `about ${minutes} minutes`;

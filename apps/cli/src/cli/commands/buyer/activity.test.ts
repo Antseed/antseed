@@ -106,8 +106,22 @@ test('buyer activity lists a channel the buyer retired while the chain holds it 
   // Not the settled channel, nor the one the seller never opened.
   assert.deepEqual(output.match(/0x0{60}\d{4}/g), [id(3), id(1), id(2)])
   assert.doesNotMatch(output, /could not be checked/)
-  // `channels close` refuses the ones the buyer retired.
-  assert.deepEqual(output.match(/0x\S+(?=  \(only `request-close` closes this one\))/g), [id(3), id(2)])
+  // `channels close` refuses the ones the buyer retired, and the close of 3 is requested already.
+  assert.deepEqual(output.match(/0x\S+(?=  \(only `request-close` closes this one\))/g), [id(2)])
+})
+
+test('buyer activity points to the withdrawal, not to another close request, once a close is requested', async (context) => {
+  const now = BigInt(Math.floor(Date.now() / 1000))
+  const output = await activity(context, [row(1, 'ghost'), row(2, 'ghost'), row(3, 'active')], {
+    [id(1)]: { status: 1, closeRequestedAt: now - 901n },
+    [id(2)]: { status: 1, closeRequestedAt: now - 300n },
+    [id(3)]: { status: 1, closeRequestedAt: now - 901n },
+  })
+  assert.deepEqual(output.match(/0x\S+  \(.*\)/g)?.sort(), [
+    `${id(1)}  (close requested, \`withdraw\` it now)`,
+    `${id(2)}  (close requested, \`withdraw\` it in about 10 minutes)`,
+    `${id(3)}  (close requested, \`withdraw\` it now)`,
+  ])
 })
 
 test('buyer activity says when channels could not be checked, and keeps the buyer\'s own list', async (context) => {
