@@ -38,6 +38,7 @@ contract StakeBackedAccountingMock {
     uint256 public currentEpoch;
     uint256 public firstRewardedEpoch;
     address public pointsPolicy;
+    address public poolWeightPolicy;
     mapping(uint256 => mapping(uint256 => uint256)) public agentPoolPointsByEpoch;
 
     function setSellerPools(StakeBackedPoolsMock pools) external {
@@ -54,6 +55,10 @@ contract StakeBackedAccountingMock {
 
     function setPointsPolicy(address policy) external {
         pointsPolicy = policy;
+    }
+
+    function setPoolWeightPolicy(address policy) external {
+        poolWeightPolicy = policy;
     }
 
     function setUsage(uint256 epoch, uint256 agentId, uint256 points) external {
@@ -93,8 +98,13 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         accounting.setSellerPools(pools);
     }
 
+    /// The policy under test; a later version of the policy runs these tests by overriding it.
+    function _newPolicy() internal virtual returns (AntseedStakeBackedUsagePolicy) {
+        return new AntseedStakeBackedUsagePolicy(address(accounting), owner);
+    }
+
     function _deploy() internal {
-        policy = new AntseedStakeBackedUsagePolicy(address(accounting), owner);
+        policy = _newPolicy();
         _order(neutral, address(policy));
     }
 
