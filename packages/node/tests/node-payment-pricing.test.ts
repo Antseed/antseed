@@ -5,12 +5,13 @@ import type { FreeRouteLimiter } from '../src/free-route-limiter.js';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
 import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
-import { BuyerRequestHandler, DEFAULT_BUYER_REQUEST_TIMEOUT_MS } from '../src/buyer-request-handler.js';
+import { BuyerRequestHandler, type BuyerRequestHandlerConfig } from '../src/buyer-request-handler.js';
+import { ProxyMux } from '../src/proxy/proxy-mux.js';
 import { ConnectionState } from '../src/types/connection.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import type { PeerInfo } from '../src/types/peer.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
-import { decodeHttpResponse, encodeHttpRequest, encodeHttpResponseChunk } from '../src/proxy/request-codec.js';
+import { decodeHttpRequest, decodeHttpResponse, encodeHttpRequest, encodeHttpResponseChunk } from '../src/proxy/request-codec.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED } from '../src/types/protocol.js';
 import { ANTSEED_ATTEST_PATH, type Prover, type SellerRequest } from '../src/interfaces/plugin.js';
@@ -455,10 +456,17 @@ function makeConn(sentFrames: Uint8Array[]): any {
   };
 }
 
-/** The latest response sent for `requestId`. A streamed answer's chunks are their own frames; its start is the response. */
+/** Every response sent for `requestId`, oldest first. A streamed answer's chunks are their own frames; its start is the response. */
+function responsesFor(frames: Uint8Array[], requestId: string) {
+  return frames.flatMap((frame) => {
+    const message = decodeFrame(frame).message;
+    return message?.type === MessageType.HttpResponse ? [decodeHttpResponse(message.payload)] : [];
+  }).filter(response => response.requestId === requestId);
+}
+
+/** The latest response sent for `requestId`, if any. */
 function responseFor(frames: Uint8Array[], requestId: string) {
-  return frames.map(frame => decodeFrame(frame).message!).filter(message => message.type === MessageType.HttpResponse)
-    .map(message => decodeHttpResponse(message.payload)).reverse().find(response => response.requestId === requestId)!;
+  return responsesFor(frames, requestId).at(-1);
 }
 
 const formBoundary = 'form-boundary';
@@ -3294,8 +3302,46 @@ describe('unpaid requests in flight on a session channel', () => {
       },
     };
     const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false, sellerBuyerLimiter: sellerBuyerLimiter as any });
-    const conn = Object.assign(new EventEmitter(), { state: ConnectionState.Open as ConnectionState, send: (frame: Uint8Array) => { frames.push(frame); }, hasRemoteCapability: () => false, remoteAddress: '203.0.113.7' });
+    // The seller's side of the buyer's connection: what it sends is kept, and handed to the buyer's mux once there is one.
+    let buyerMux: ProxyMux | null = null;
+    const conn = Object.assign(new EventEmitter(), {
+      state: ConnectionState.Open as ConnectionState,
+      send: (frame: Uint8Array) => {
+        frames.push(frame);
+        const message = decodeFrame(frame).message;
+        if (buyerMux && message) void buyerMux.handleFrame(message);
+      },
+      hasRemoteCapability: () => false,
+      remoteAddress: '203.0.113.7',
+    });
     const { mux } = handler.handleConnection(conn as any, 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
+    /** Per request id, how many times the buyer sent it. */
+    const attempts = new Map<string, number>();
+    /** A buyer on this connection, with its own mux; it runs no payments, so the test signs for it. */
+    const buyer = (config: BuyerRequestHandlerConfig) => {
+      const toSeller = new ProxyMux({
+        send: (data: Uint8Array) => {
+          const message = decodeFrame(data).message;
+          if (!message) return;
+          if (message.type === MessageType.HttpRequest) {
+            const { requestId } = decodeHttpRequest(message.payload);
+            attempts.set(requestId, (attempts.get(requestId) ?? 0) + 1);
+          }
+          void mux.handleFrame(message);
+        },
+      } as any);
+      buyerMux = toSeller;
+      return new BuyerRequestHandler(config, {
+        localPeerId: 'b'.repeat(40),
+        negotiator: null,
+        verificationStorage: null,
+        verificationSampler: null,
+        getConnection: async () => ({ state: ConnectionState.Open }) as any,
+        getMux: () => toSeller as any,
+        getVerificationMux: () => ({}) as any,
+        registerPaymentMux: () => {},
+      });
+    };
     let messageId = 0;
     const jsonBody = () => new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'hi' }], ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}) }));
     /** Hands the seller `request` and resolves with its response. */
@@ -3311,8 +3357,12 @@ describe('unpaid requests in flight on a session channel', () => {
     const send = (requestId: string, multipart = false) => deliver(chatRequest(requestId, multipart));
     const internals = handler as unknown as { _inFlightRequestBytes: { usedBytes: number }; _inFlightReleaseWaiters: Map<string, Set<unknown>> };
     return {
-      spm, handler, handleRequest, send, deliver, chatRequest,
+      spm, handler, handleRequest, send, deliver, chatRequest, buyer,
       spent: () => spent,
+      /** How many times the buyer sent `requestId`. */
+      attempts: (requestId: string) => attempts.get(requestId) ?? 0,
+      /** How many times the seller turned `requestId` away with a 429. */
+      refusals: (requestId: string) => responsesFor(frames, requestId).filter(response => response.statusCode === 429).length,
       /** Request body bytes the seller holds, and the buyer-limit reservations still open. */
       held: () => ({ bytes: internals._inFlightRequestBytes.usedBytes, reservations: openReservations }),
       /** Requests registered to be woken by a release on a channel. */
@@ -3389,59 +3439,87 @@ describe('unpaid requests in flight on a session channel', () => {
     expect(await statuses(next)).toEqual([200, 200, 200, 200]);
   });
 
-  it('keeps a request waiting for a first answer that takes longer than the catch-up wait', () => onFakeClock(async () => {
+  it('answers a request that does not fit with a retryable 429 after only the short catch-up wait', () => onFakeClock(async () => {
     const harness = setup({ maxTokens: 40_000, buyerSigns: true });
     const pending = ['a', 'b', 'c'].map(id => harness.send(id));
     await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(2));
-    // The buyer cannot pay before an answer is complete, however long that takes.
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+    let answered = false;
+    void pending[2].then(() => { answered = true; });
+    // It waits a few seconds for a first payment already on its way, then is turned away, not held.
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(answered).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    const refused = await pending[2];
+    expect(refused?.statusCode).toBe(429);
+    expect(refused?.headers['retry-after']).toBe('1');
+    expect(JSON.parse(new TextDecoder().decode(refused?.body))).toMatchObject({ error: { code: 'channel_reserve_in_flight' } });
     harness.openGate();
-    await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(2));
-    harness.sign();
-    expect(await statuses(pending)).toEqual([200, 200, 200]);
-    expect(harness.handleRequest).toHaveBeenCalledTimes(3);
-  }));
-
-  it('refuses a waiting request with a retryable 429 that reaches a default buyer before its own deadline', () => onFakeClock(async () => {
-    const harness = setup({ maxTokens: 40_000, buyerSigns: true });
-    const pending = ['a', 'b'].map(id => harness.send(id));
-    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(2));
-    // A buyer with the default request timeout, whose timer starts as it sends.
-    const buyer = new BuyerRequestHandler({}, {
-      localPeerId: 'b'.repeat(40),
-      negotiator: null,
-      verificationStorage: null,
-      verificationSampler: null,
-      getConnection: vi.fn(async () => ({ state: ConnectionState.Open }) as any),
-      getMux: vi.fn(() => ({
-        sendProxyRequest: (request: SerializedHttpRequest, onResponse: (response: unknown, meta: { streamingStart: boolean }) => void) => {
-          void harness.deliver(request).then(response => { if (response) onResponse(response, { streamingStart: false }); });
-        },
-        cancelProxyRequest: vi.fn(),
-      }) as any),
-      getVerificationMux: vi.fn(() => ({}) as any),
-      registerPaymentMux: vi.fn(),
-    });
-    const peer: PeerInfo = { peerId: 'a'.repeat(40) as PeerInfo['peerId'], lastSeen: Date.now(), providers: ['openai'] };
-    const answer = buyer.sendRequest(peer, harness.chatRequest('c')).catch((error: Error) => error);
-    let settled = false;
-    void answer.then(() => { settled = true; });
-    // Well into the wait the request is still waiting for the first answers.
-    await vi.advanceTimersByTimeAsync(DEFAULT_BUYER_REQUEST_TIMEOUT_MS - 90_000);
-    expect(settled).toBe(false);
-    await vi.advanceTimersByTimeAsync(90_000);
-    const refused = await answer;
-    expect(refused).not.toBeInstanceOf(Error);
-    if (refused instanceof Error) return;
-    expect(refused.statusCode).toBe(429);
-    expect(refused.headers['retry-after']).toBe('1');
-    expect(JSON.parse(new TextDecoder().decode(refused.body))).toMatchObject({ error: { code: 'channel_reserve_in_flight' } });
+    await Promise.all(pending);
     expect(harness.handleRequest).toHaveBeenCalledTimes(2);
-    harness.openGate();
-    expect(await statuses(pending)).toEqual([200, 200]);
     expect(harness.spm.settleSession).not.toHaveBeenCalled();
   }));
+
+  describe('a buyer whose request the seller turns away until the first answer is paid', () => {
+    const peer: PeerInfo = { peerId: 'a'.repeat(40) as PeerInfo['peerId'], lastSeen: 0, providers: ['openai'] };
+    // The buyer's limit for each answer to start; the first answers take 40 s, and the last request's own answer 25 s.
+    const requestTimeoutMs = 60_000;
+    function slowFirstAnswers() {
+      const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+      harness.respondWith(async request => {
+        if (request.requestId === 'c') await new Promise(resolve => setTimeout(resolve, 25_000));
+        return answer(request.requestId, 200, { prompt_tokens: 10, completion_tokens: 10 });
+      });
+      return { harness, buyer: harness.buyer({ requestTimeoutMs }) };
+    }
+
+    it.each([
+      { route: 'a pinned route', options: { pinned: true } },
+      { route: 'an automatic route', options: {} },
+    ])('retries it on the same seller, with a fresh deadline each time, until it is served on $route', ({ options }) => onFakeClock(async () => {
+      const { harness, buyer } = slowFirstAnswers();
+      const answers = ['a', 'b', 'c'].map(id => buyer.sendRequest(peer, harness.chatRequest(id), undefined, options));
+      await vi.advanceTimersByTimeAsync(40_000);
+      harness.openGate();
+      await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(2));
+      harness.sign();
+      // Its own answer takes 25 s more: past the buyer's limit counted from the first attempt, within its own.
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect((await Promise.all(answers)).map(response => response.statusCode)).toEqual([200, 200, 200]);
+      // The seller turned the last request away several times while the first answers ran.
+      expect(harness.refusals('c')).toBeGreaterThan(3);
+    }));
+
+    it('stops retrying once the caller gives the request up', () => onFakeClock(async () => {
+      const { harness, buyer } = slowFirstAnswers();
+      const stop = new AbortController();
+      const first = ['a', 'b'].map(id => buyer.sendRequest(peer, harness.chatRequest(id)));
+      const last = buyer.sendRequest(peer, harness.chatRequest('c'), undefined, { signal: stop.signal }).catch((error: Error) => error);
+      await vi.advanceTimersByTimeAsync(12_000);
+      const sent = harness.attempts('c');
+      expect(sent).toBeGreaterThan(1);
+      stop.abort();
+      expect(await last).toBeInstanceOf(Error);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(harness.attempts('c')).toBe(sent);
+      harness.openGate();
+      await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(2));
+      expect((await Promise.all(first)).map(response => response.statusCode)).toEqual([200, 200]);
+      expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+    }));
+
+    it('returns the 429 once its time budget is spent', () => onFakeClock(async () => {
+      const { harness, buyer } = slowFirstAnswers();
+      const first = ['a', 'b'].map(id => buyer.sendRequest(peer, harness.chatRequest(id)).catch((error: Error) => error));
+      const last = buyer.sendRequest(peer, harness.chatRequest('c'));
+      await vi.advanceTimersByTimeAsync(requestTimeoutMs + 10_000);
+      const refused = await last;
+      expect(refused.statusCode).toBe(429);
+      expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+      harness.openGate();
+      await Promise.all(first);
+    }));
+  });
+
 
   it.each([
     { how: 'the buyer cancels it', end: (harness: ReturnType<typeof setup>) => harness.cancel('c') },
@@ -3471,9 +3549,9 @@ describe('unpaid requests in flight on a session channel', () => {
     await vi.waitFor(() => expect(harness.releaseWaiters()).toBe(2));
     harness.fail('a');
     await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(3));
-    await new Promise(resolve => setTimeout(resolve, 20));
-    expect(harness.handleRequest).toHaveBeenCalledTimes(3);
+    // The other was woken by the same release before the winner reached the provider, and waits again, unanswered.
     expect(harness.releaseWaiters()).toBe(1);
+    expect(harness.refusals('c') + harness.refusals('d')).toBe(0);
     // The one still waiting is served once the buyer pays for the first answers.
     harness.openGate();
     // The failed request records no cost; the two served ones do.

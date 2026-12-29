@@ -142,8 +142,20 @@ export interface BuyerRequestHandlerConfig {
   maxVideoDownloadBytes?: number;
 }
 
-/** How long a buyer waits for a seller's first response when its config sets no request timeout. */
-export const DEFAULT_BUYER_REQUEST_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
+/**
+ * A seller's retryable 429: the paid requests still running on a payment channel the buyer has not
+ * paid on yet already use its reserve. It lifts once the buyer pays for the first answer, so the
+ * request is retried on the same seller.
+ */
+export const CHANNEL_RESERVE_IN_FLIGHT_CODE = 'channel_reserve_in_flight';
+/** Most attempts at a request the seller answers with CHANNEL_RESERVE_IN_FLIGHT_CODE. */
+const RESERVE_IN_FLIGHT_MAX_ATTEMPTS = 60;
+/** Attempts still made once the buyer has no other request running on that seller. */
+const RESERVE_IN_FLIGHT_IDLE_ATTEMPTS = 2;
+/** The pause before such a retry when the seller names none, and the longest one taken. */
+const RESERVE_IN_FLIGHT_DEFAULT_RETRY_MS = 1_000;
+const RESERVE_IN_FLIGHT_MAX_RETRY_MS = 5_000;
 const DEFAULT_MAX_STREAM_BUFFER_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STREAM_DURATION_MS = 30 * 60_000;
 const DEFAULT_RESPONSE_AUTH_GRACE_MS = 30_000;
@@ -450,7 +462,7 @@ export class BuyerRequestHandler {
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       const session = sealed;
-      const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_BUYER_REQUEST_TIMEOUT_MS;
+      const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
       const configuredMaxBuffer = this._config.maxStreamBufferBytes;
       const maxStreamBufferBytes =
         configuredMaxBuffer !== undefined && Number.isFinite(configuredMaxBuffer)
@@ -924,7 +936,28 @@ export class BuyerRequestHandler {
         bpm?.endPaidRequest(peer.peerId, paidRequestId, answered, attemptSent);
       }
     };
-    const response = await executeCountedRequest();
+    // Before the buyer's first payment on a channel, a seller turns away a request that would take
+    // the unpaid work running on it past the reserve (a retryable 429): the buyer pays as each answer
+    // completes, so the same seller takes it once the first answer is paid. Retried on that seller,
+    // on every route, after its `retry-after`, with a fresh response deadline for each attempt, while
+    // the request's time budget lasts and the caller has not given it up; then the 429 is returned.
+    const retryBudgetEndsAt = Date.now() + (this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+    // Only this buyer's own requests running on the seller can fill that reserve: once none has run
+    // for a couple of attempts, the 429 is returned rather than retried for the whole budget.
+    const executeWithReserveRetry = async (): Promise<SerializedHttpResponse> => {
+      let attemptsWithNothingElseRunning = 0;
+      for (let attempt = 1; ; attempt++) {
+        const answer = await executeCountedRequest();
+        if (!isChannelReserveInFlight(answer) || attempt >= RESERVE_IN_FLIGHT_MAX_ATTEMPTS) return answer;
+        if (mux.activeRequestCount() === 0 && ++attemptsWithNothingElseRunning > RESERVE_IN_FLIGHT_IDLE_ATTEMPTS) return answer;
+        const delayMs = reserveInFlightRetryMs(answer);
+        if (Date.now() + delayMs >= retryBudgetEndsAt) return answer;
+        debugLog(`[BuyerRequest] ${peer.peerId.slice(0, 12)}... has unpaid requests in flight on its channel; retrying ${req.requestId.slice(0, 8)} in ${delayMs}ms (attempt ${attempt + 1})`);
+        if (!await abortableDelay(delayMs, options?.signal)) throw new Error(`Request ${req.requestId} aborted`);
+        startTime = Date.now();
+      }
+    };
+    const response = await executeWithReserveRetry();
 
     // A seller demanded payment while this buyer runs no payment machinery
     // (payments disabled or unconfigured). Forwarding the raw seller 402 would
@@ -975,7 +1008,7 @@ export class BuyerRequestHandler {
           return adaptPeerResponse(result.response);
         }
         startTime = Date.now();
-        const retriedResponse = await executeCountedRequest();
+        const retriedResponse = await executeWithReserveRetry();
         const previous = catchUpState(paymentResponse);
         const current = catchUpState(retriedResponse);
         if (current == null || previous == null) {
@@ -1327,6 +1360,42 @@ type VideoDelivery = 'delivered' | 'unrecorded' | null;
 function withVideoDelivered(response: SerializedHttpResponse, delivery: VideoDelivery): SerializedHttpResponse {
   if (delivery === null) return response;
   return { ...response, headers: { ...response.headers, [VIDEO_DELIVERED_HEADER]: delivery === 'delivered' ? '1' : VIDEO_DELIVERY_UNRECORDED } };
+}
+
+/** True for a seller's 429 that the unpaid requests in flight on the channel use its reserve. */
+function isChannelReserveInFlight(response: SerializedHttpResponse): boolean {
+  if (response.statusCode !== 429) return false;
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(response.body)) as { error?: { code?: unknown } | unknown };
+    const error = parsed?.error;
+    return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === CHANNEL_RESERVE_IN_FLIGHT_CODE;
+  } catch {
+    return false;
+  }
+}
+
+/** The pause a CHANNEL_RESERVE_IN_FLIGHT_CODE answer asks for, in whole seconds, capped. */
+function reserveInFlightRetryMs(response: SerializedHttpResponse): number {
+  const header = (response.headers['retry-after'] ?? response.headers['Retry-After'])?.trim();
+  const seconds = header && /^\d+$/.test(header) ? Number(header) : null;
+  if (seconds === null) return RESERVE_IN_FLIGHT_DEFAULT_RETRY_MS;
+  return Math.min(RESERVE_IN_FLIGHT_MAX_RETRY_MS, seconds * 1_000);
+}
+
+/** Resolves true after `ms`, or false as soon as `signal` aborts (at once when it already has). */
+function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /** True when a 402 body carries the seller's payment_required contract (flat or wrapped). */
