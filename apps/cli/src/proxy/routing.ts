@@ -437,8 +437,7 @@ function selectAdvertisedServiceByProtocol(
   requestedService: string,
   includeFailing: boolean,
   voice: unknown,
-  preferFreeRoutes: boolean,
-  withinPriceCaps: RoutePlanOptions['withinPriceCaps'],
+  isPreferredByPrice: (offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null) => boolean,
   requiredParameters: readonly string[],
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
@@ -482,21 +481,9 @@ function selectAdvertisedServiceByProtocol(
     )
     if (capable.length > 0) pool = capable
   }
-  if (preferFreeRoutes) {
-    // Filter out paid offers before ranking so a paid provider or alias on the
-    // same seller cannot tie-break ahead of a free one and drop the peer.
-    const free = pool.filter((candidate) => isRouteFreeByPrice(
-      peer,
-      candidate.plan.provider,
-      candidate.offer.serviceId,
-      candidate.plan.selection.targetProtocol,
-    ))
-    if (free.length > 0) pool = free
-  }
-  if (withinPriceCaps && pool.length > 1) {
-    // Likewise, a cheaper offer over one of the caps must not hide one within them all.
-    const within = pool.filter((candidate) => withinPriceCaps(peer, candidate.offer, candidate.plan.selection.targetProtocol))
-    if (within.length > 0) pool = within
+  if (pool.length > 1) {
+    const preferred = pool.filter((candidate) => isPreferredByPrice(candidate.offer, candidate.plan.selection.targetProtocol))
+    if (preferred.length > 0) pool = preferred
   }
   const selectedOffer = selectLowestPricedNetworkServiceOffer(pool.map((candidate) => candidate.offer))
   return pool.find((candidate) => candidate.offer === selectedOffer)?.plan ?? null
@@ -532,6 +519,11 @@ export function resolvePeerRoutePlan(
   // otherwise still reaches the seller, which explains the failure if the
   // upstream is still down.
   const healthPasses = serviceFilterMode === 'lenient' ? [false, true] : [false]
+  // Applied before ranking: a paid provider or alias of the same seller must not
+  // tie-break ahead of a free one, nor a cheaper offer over a cap hide one within them all.
+  const isPreferredByPrice = (offer: NetworkServiceOffer, targetProtocol: ServiceApiProtocol | null): boolean =>
+    (!preferFreeRoutes || isOfferFreeByPrice(peer, offer, targetProtocol))
+    && (!withinPriceCaps || withinPriceCaps(peer, offer, targetProtocol))
 
   if (!requestProtocol) {
     if (requestedService) {
@@ -546,8 +538,7 @@ export function resolvePeerRoutePlan(
             : offers
           const activePool = capable.length > 0 ? capable : offers
           const isCapable = capable.length > 0
-          const preferred = activePool.filter((offer) => (!preferFreeRoutes || isOfferFreeByPrice(peer, offer))
-            && (!withinPriceCaps || withinPriceCaps(peer, offer, null)))
+          const preferred = activePool.filter((offer) => isPreferredByPrice(offer, null))
           const chosen = pickAdvertisedServiceOffer(requestedService, preferred.length > 0 ? preferred : activePool)
           if (!chosen) continue
           const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
@@ -574,8 +565,7 @@ export function resolvePeerRoutePlan(
         requestedService,
         includeFailing,
         voice,
-        preferFreeRoutes,
-        withinPriceCaps,
+        isPreferredByPrice,
         requiredParameters,
       )
       if (exactPlan) return exactPlan

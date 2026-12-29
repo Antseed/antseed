@@ -709,6 +709,17 @@ function withRoutedModel(request: SerializedHttpRequest, serviceId: string): Ser
     : request
 }
 
+/** What an offer costs, as the policy's price caps judge it. */
+function offerPriceFacts(offer: NetworkServiceOffer | null, targetProtocol: ServiceApiProtocol | null | undefined) {
+  const isImage = targetProtocol ? targetProtocol === 'openai-images' : offer?.type === 'image'
+  return {
+    inputUsdPerMillion: offer?.inputUsdPerMillion ?? null,
+    outputUsdPerMillion: offer?.outputUsdPerMillion ?? null,
+    cachedInputUsdPerMillion: offer?.cachedInputUsdPerMillion ?? null,
+    imageUsdPerImage: isImage ? (offer?.maxImageUsdPerImage ?? offer?.minImageUsdPerImage ?? null) : null,
+  }
+}
+
 function peerAllowedByPolicy(
   policyRouter: BuyerPolicyRouter | null | undefined,
   request: SerializedHttpRequest,
@@ -2086,8 +2097,6 @@ export class BuyerProxy {
     // verdict on the offer's model cuts it to 10%.
     const modelTrust = this._modelTrust(peer, offer?.serviceId ?? null)
     const includeFreeOnly = options.includeFreeOnlyPricing === true && offer !== null
-    const imageOfferForRequest = offer !== null
-      && (options.targetProtocol ? options.targetProtocol === 'openai-images' : offer.type === 'image')
     const freeBillingRoute = includeFreeOnly
       ? isOfferFreeByPrice(peer, offer, options.targetProtocol)
       : undefined
@@ -2096,24 +2105,37 @@ export class BuyerProxy {
       trustScore: modelTrust.trust,
       ...(modelTrust.cut ? { trustPenalty: diffTrustPenalty(modelTrust.raw) } : {}),
       reputation: score,
-      inputUsdPerMillion: offer?.inputUsdPerMillion ?? null,
-      outputUsdPerMillion: offer?.outputUsdPerMillion ?? null,
-      cachedInputUsdPerMillion: offer?.cachedInputUsdPerMillion ?? null,
-      imageUsdPerImage: imageOfferForRequest ? (offer.maxImageUsdPerImage ?? offer.minImageUsdPerImage ?? null) : null,
+      ...offerPriceFacts(offer, options.targetProtocol),
       ...(freeBillingRoute !== undefined ? { freeBillingRoute } : {}),
       unverifiedReason: this._unverifiedReason(peer),
       ...this._teeFacts(peer),
     }
   }
 
-  /** How the policy's price caps choose among one seller's offers, the same for every kind of request. */
+  /** How the policy's price caps and the buyer's own choose among one seller's offers, the same for every kind of request. */
   private _priceRouteOptions(policy: RoutingPolicy | null): Pick<RoutePlanOptions, 'preferFreeRoutes' | 'withinPriceCaps'> {
-    if (!policy) return {}
-    if (isFreeOnlyPolicy(policy)) return { preferFreeRoutes: true }
+    const preferFreeRoutes = isFreeOnlyPolicy(policy)
     return {
+      preferFreeRoutes,
       withinPriceCaps: (peer, offer, targetProtocol) =>
-        pricingExclusionReasons(policy, this._policyFacts(peer, offer, { targetProtocol })).length === 0,
+        (!policy || preferFreeRoutes || pricingExclusionReasons(policy, offerPriceFacts(offer, targetProtocol)).length === 0)
+        && this._offerWithinBuyerPrices(peer, offer),
     }
+  }
+
+  /** Whether the buyer's own price limits, which its router plugin applies, allow this offer. */
+  private _offerWithinBuyerPrices(peer: PeerInfo, offer: NetworkServiceOffer): boolean {
+    const router = this._node.router as BuyerPolicyRouter | null | undefined
+    if (!router?.allowsPeerForPricing && !router?.allowsPeerForPolicy) return true
+    // The router judges requests, so ask about one for this service through this provider.
+    const request: SerializedHttpRequest = {
+      requestId: 'price-check',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json', 'x-antseed-provider': offer.provider },
+      body: new TextEncoder().encode(JSON.stringify({ model: offer.serviceId })),
+    }
+    return router.allowsPeerForPricing?.(request, peer) ?? peerAllowedByPolicy(router, request, peer)
   }
 
   /**
@@ -4795,6 +4817,7 @@ export class BuyerProxy {
       // The whole buyer level, as routing applies it: a seller below the buyer's
       // minimum trust can't be routed to, so listing it offers a model that fails.
       && policyExclusionReasons(this._buyerPolicy(), facts).length === 0
+      && this._offerWithinBuyerPrices(peer, offer)
   }
 
   private async _handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -6121,6 +6144,8 @@ export class BuyerProxy {
       }))
     }
     const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
+    // As in automatic routing, priced through the provider this pin sends through, not the router's own pick.
+    const pinnedPolicyRequest = selectedPlan ? withProviderHeader(pinnedRequest, selectedPlan.provider) : pinnedRequest
     // A hard pin cannot escape the gateway's policy: an excluded seller is
     // refused rather than silently swapped for another. Only the gateway
     // policy and the buyer's hard limits judge a pin, never the buyer's
@@ -6138,7 +6163,6 @@ export class BuyerProxy {
       })
       const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
       if (freeOnly && selectedPlan) {
-        const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
         const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
         if (nativeBillingReason) reasons.push(nativeBillingReason)
       }
@@ -6154,7 +6178,7 @@ export class BuyerProxy {
         }))
       }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+    if (!peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `

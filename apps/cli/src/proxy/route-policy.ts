@@ -150,8 +150,11 @@ export function policyExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerF
   return reasons
 }
 
+export type OfferPriceFacts = Pick<PolicyPeerFacts,
+  'inputUsdPerMillion' | 'outputUsdPerMillion' | 'cachedInputUsdPerMillion' | 'imageUsdPerImage' | 'freeBillingRoute'>
+
 /** Why the policy's price caps exclude this offer; empty when they do not. */
-export function pricingExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerFacts): string[] {
+export function pricingExclusionReasons(policy: RoutingPolicy, facts: OfferPriceFacts): string[] {
   const freeOnly = isFreeOnlyPolicy(policy)
   if (freeOnly && facts.freeBillingRoute === true) return []
   const reasons: string[] = []
