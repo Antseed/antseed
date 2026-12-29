@@ -137,25 +137,25 @@ export function describedProtocols(pathRewrite: Record<string, string> | undefin
     : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesVeniceThinking));
 }
 
-/** Each text format's request path. */
-const TEXT_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
-  'openai-chat-completions': '/v1/chat/completions',
-  'openai-responses': '/v1/responses',
-  'anthropic-messages': '/v1/messages',
+/** Each text format's request paths, as the relay tells the formats apart. */
+const TEXT_PATHS: Partial<Record<ServiceApiProtocol, readonly string[]>> = {
+  'openai-chat-completions': ['/v1/chat/completions'],
+  'openai-responses': ['/v1/responses'],
+  'anthropic-messages': ['/v1/messages', '/v1/complete'],
 };
 
 /**
  * Whether the listing describes the deployment, so the weights and token limits, that answers every
- * `protocol` request: it is `/v1/models`, and no rewrite takes the format's path elsewhere, also not
+ * `protocol` request: it is `/v1/models`, and no rewrite takes a path of the format elsewhere, also not
  * with a query, a path under it (`/v1/responses/compact`) or in other letter case, which the relay
  * tells apart. The relay sends a query that no rewrite names to `/v1`, so a listing under another
  * prefix never covers all requests.
  */
 export function listingDescribesDeployment(protocol: ServiceApiProtocol, pathRewrite: Record<string, string> | undefined): boolean {
-  const path = TEXT_PATHS[protocol];
-  return path !== undefined
+  const paths = TEXT_PATHS[protocol];
+  return paths !== undefined
     && modelsListingPath(pathRewrite) === '/v1/models'
-    && Object.entries(pathRewrite ?? {}).every(([from, to]) => !from.toLowerCase().startsWith(path) || to === path || to === from);
+    && Object.entries(pathRewrite ?? {}).every(([from, to]) => paths.every((path) => !from.toLowerCase().startsWith(path) || to === path || to === from));
 }
 
 /** Whether the body injection sets an output cap, which replaces the buyer's, so the model's own is not announced. */

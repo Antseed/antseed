@@ -591,6 +591,20 @@ describe('token limits from the upstream model listing', () => {
     ]) expect(await start(rewrite), JSON.stringify(rewrite)).toEqual({ chat: limits, configured });
   });
 
+  it('fills no limit for a Messages service when a rewrite takes its /v1/complete path elsewhere', async () => {
+    mockFetch(() => json(limitsListing));
+    for (const from of ['/v1/complete', '/V1/Complete']) {
+      const provider = await startedProvider({
+        ...generic,
+        ANTSEED_ALLOWED_SERVICES: 'messages',
+        ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"messages":"groq-style"}',
+        ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"messages":["anthropic-messages"]}',
+        OPENAI_PATH_REWRITE_JSON: JSON.stringify({ [from]: '/v3/complete' }),
+      });
+      expect(provider.serviceCapabilities?.messages, from).toBeUndefined();
+    }
+  });
+
   it('keeps levels and limits when a rewrite only strips a query', async () => {
     mockFetch(() => json(limitsListing));
     const provider = await startedProvider({
@@ -668,6 +682,7 @@ describe('token limits from the upstream model listing', () => {
     expect(provider.serviceCapabilities?.['venice-sd35']).toEqual({ outputs: ['image'], inputs: ['text'] });
     expect(veniceModelTokenLimits(null)).toBeNull();
     expect(veniceModelTokenLimits({ model_spec: { availableContextTokens: null }, context_length: 2048 })).toEqual({ contextWindow: 2048, maxOutputTokens: undefined });
+    expect(veniceModelTokenLimits({ model_spec: { availableContextTokens: 1024 }, context_length: 2048 })).toEqual({ contextWindow: 1024, maxOutputTokens: undefined });
   });
 
   it('logs one line when the listing fails, and leaves capabilities unchanged', async () => {
