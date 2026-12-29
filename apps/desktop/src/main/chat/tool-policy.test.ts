@@ -215,8 +215,70 @@ test('git commands that write files, set config or run helpers are not auto-allo
 });
 
 test('git config reads stay auto-allowed', () => {
-  for (const command of ['git config --get user.name', 'git config --list', 'git config -l', 'git config --get-regexp alias']) {
+  for (const command of [
+    'git config --get user.name',
+    'git config --list',
+    'git config -l',
+    'git config --get-regexp alias',
+    'git config user.name',
+    'git config --global core.autocrlf',
+    'git config --file .gitmodules --get submodule.x.url',
+    'git config get user.name',
+    'git config list',
+  ]) {
     assert.equal(describeBash(command).permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);
+  }
+});
+
+test('git config writes are git changes even when a read option follows the key', () => {
+  // git reads the words after the key as its new value, so `--get` there is a value.
+  for (const command of [
+    'git config core.pager --get',
+    'git config core.pager -l',
+    'git config core.pager less',
+    'git config --global core.pager less',
+    'git config --unset user.name',
+    'git config --add alias.x status',
+    'git config --edit',
+    'git config --replace-all user.name x',
+    'git config --get',
+    'git config set user.name x',
+    'git config',
+  ]) {
+    assert.equal(describeBash(command).permissionKey, 'bash:git-write', `expected ${command} to classify as bash:git-write`);
+  }
+});
+
+test('git branch and git remote auto-allow only their listing forms', () => {
+  for (const command of [
+    'git branch',
+    'git branch -a',
+    'git branch -vv',
+    'git branch --list feat/*',
+    'git branch --show-current',
+    'git branch --merged main',
+    'git branch --contains',
+    'git remote',
+    'git remote -v',
+    'git remote show origin',
+    'git remote get-url origin',
+  ]) {
+    assert.equal(describeBash(command).permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);
+  }
+  for (const command of [
+    'git branch new-feature',
+    'git branch -d old',
+    'git branch -D old',
+    'git branch -m old new',
+    'git branch --set-upstream-to=origin/main',
+    'git branch -v new-feature',
+    'git remote add evil https://example.com/x.git',
+    'git remote set-url origin https://example.com/x.git',
+    'git remote remove origin',
+    'git remote rename origin old',
+    'git remote prune origin',
+  ]) {
+    assert.equal(describeBash(command).permissionKey, 'bash:git-write', `expected ${command} to classify as bash:git-write`);
   }
 });
 

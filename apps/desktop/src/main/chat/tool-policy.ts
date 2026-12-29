@@ -42,11 +42,6 @@ function firstShellWord(command: string): string {
   return path.basename(match?.[1] || '').toLowerCase();
 }
 
-function firstGitSubcommand(command: string): string {
-  const match = /^\s*(?:env\s+)?(?:\w+=\S+\s+)*git\s+([\w-]+)/.exec(command);
-  return (match?.[1] || '').toLowerCase();
-}
-
 function hasShellWriteOperator(command: string): boolean {
   return /(^|[^<>])>{1,2}([^>]|$)|\btee\b/.test(command);
 }
@@ -110,21 +105,134 @@ function isReadOnlyShellCommand(command: string): boolean {
   return segments.every(isReadOnlySegment);
 }
 
-const READ_ONLY_GIT_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show', 'branch', 'rev-parse', 'ls-files', 'remote', 'config']);
-const GIT_CONFIG_READS = /^git\s+config\s+(?:get|list)(?:\s|$)|\s(?:--get(?:-all|-regexp|-urlmatch)?|--list|-l)(?:\s|$)/;
-const GIT_CONFIG_WRITES = /\s(?:--add|--unset(?:-all)?|--replace-all|--edit|-e|--rename-section|--remove-section)(?:\s|$)/;
+// Splits a pipe stage into words, dropping the quotes around quoted parts.
+// Returns null when a quote is left open.
+function shellWords(segment: string): string[] | null {
+  const words = segment.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [];
+  if (words.join('').length !== segment.replace(/\s+/g, '').length) return null;
+  return words.map((word) => word.replace(/"([^"]*)"|'([^']*)'/g, '$1$2'));
+}
+
+// `--type=bool` -> `--type`. An option written without `=` takes its value
+// from the next word.
+function optionName(word: string): string {
+  return word.split('=', 1)[0] ?? word;
+}
+
+const GIT_CONFIG_READ_FLAGS = new Set([
+  '--global', '--system', '--local', '--worktree', '--includes', '--no-includes',
+  '--show-origin', '--show-scope', '--name-only', '--null', '-z',
+  '--bool', '--int', '--bool-or-int', '--path', '--expiry-date',
+  // Options of the `git config get` subcommand.
+  '--all', '--regexp', '--show-names',
+]);
+// Options that take the next word as their value unless written `--opt=value`.
+const GIT_CONFIG_VALUE_OPTIONS = new Set(['--file', '-f', '--blob', '--type', '--default', '--value', '--url']);
+type PositionalCount = { min: number; max: number };
+const GIT_CONFIG_READ_SUBCOMMANDS = new Map<string, PositionalCount>([
+  ['get', { min: 1, max: 1 }],
+  ['list', { min: 0, max: 0 }],
+]);
+// Read modes and how many positionals (key, value pattern or URL) each takes.
+const GIT_CONFIG_READ_MODES = new Map<string, PositionalCount>([
+  ['--get', { min: 1, max: 2 }],
+  ['--get-all', { min: 1, max: 2 }],
+  ['--get-regexp', { min: 1, max: 2 }],
+  ['--get-urlmatch', { min: 2, max: 2 }],
+  ['--list', { min: 0, max: 0 }],
+  ['-l', { min: 0, max: 0 }],
+]);
+
+// `git config` reads when every option comes before the positionals and is a
+// read mode, a scope or a format option, and the positionals fit the mode: a
+// plain `git config <key>` reads, while a second word after the key is the
+// value it writes (git takes `git config core.pager --get` as a write).
+function isGitConfigRead(args: string[]): boolean {
+  const words = [...args];
+  const subcommand = GIT_CONFIG_READ_SUBCOMMANDS.get(words[0] ?? '');
+  if (subcommand) words.shift();
+  let mode = subcommand ?? { min: 1, max: 1 };
+  while (words[0]?.startsWith('-')) {
+    const option = words.shift() ?? '';
+    const readMode = subcommand ? undefined : GIT_CONFIG_READ_MODES.get(option);
+    if (readMode) {
+      mode = readMode;
+    } else if (GIT_CONFIG_VALUE_OPTIONS.has(optionName(option))) {
+      if (!option.includes('=')) words.shift();
+    } else if (!GIT_CONFIG_READ_FLAGS.has(option)) {
+      return false;
+    }
+  }
+  return words.length >= mode.min
+    && words.length <= mode.max
+    && words.every((word) => !word.startsWith('-'));
+}
+
+const GIT_BRANCH_LIST_FLAGS = new Set([
+  '-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '--show-current',
+  '--color', '--no-color', '--column', '--no-column', '-i', '--ignore-case', '--omit-empty',
+]);
+const GIT_BRANCH_COMMIT_FILTERS = new Set(['--contains', '--no-contains', '--merged', '--no-merged', '--points-at']);
+const GIT_BRANCH_VALUE_OPTIONS = new Set(['--sort', '--format']);
+
+// `git branch` reads only in list mode: listing flags, an optional commit after
+// a filter such as `--merged`, and name patterns only after `--list`/`-l`.
+// Any other word creates, deletes, renames or sets up a branch.
+function isGitBranchList(args: string[]): boolean {
+  const words = [...args];
+  let listMode = false;
+  for (let word = words.shift(); word !== undefined; word = words.shift()) {
+    const hasValue = word.includes('=');
+    if (word === '--list' || word === '-l') {
+      listMode = true;
+    } else if (GIT_BRANCH_COMMIT_FILTERS.has(optionName(word))) {
+      if (!hasValue && words[0] !== undefined && !words[0].startsWith('-')) words.shift();
+    } else if (GIT_BRANCH_VALUE_OPTIONS.has(optionName(word))) {
+      if (!hasValue) words.shift();
+    } else if (!GIT_BRANCH_LIST_FLAGS.has(word) && !(listMode && !word.startsWith('-'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `git remote` reads as `git remote [-v]`, `git remote show <name>` and
+// `git remote get-url [--push|--all] <name>`; add, set-url, remove, rename,
+// prune and the rest change the remotes.
+function isGitRemoteRead(args: string[]): boolean {
+  const [action, ...rest] = args;
+  if (action === undefined) return true;
+  if (action === '-v' || action === '--verbose') return rest.length === 0;
+  const options = action === 'get-url' ? new Set(['--push', '--all']) : action === 'show' ? new Set(['-n']) : null;
+  if (!options) return false;
+  const names = rest.filter((word) => !options.has(word));
+  return names.length >= 1 && names.every((word) => !word.startsWith('-'));
+}
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Map<string, (args: string[]) => boolean>([
+  ['status', () => true],
+  ['diff', () => true],
+  ['log', () => true],
+  ['show', () => true],
+  ['rev-parse', () => true],
+  ['ls-files', () => true],
+  ['branch', isGitBranchList],
+  ['remote', isGitRemoteRead],
+  ['config', isGitConfigRead],
+]);
 
 // A plain `git <read-only subcommand>`: no env or `-c` before it (those can set
 // a pager, an external diff or another program git runs), no shell redirect, no
 // option that writes a file (`--output`) or runs a configured diff program
-// (`--ext-diff`), and `git config` only in a form that reads.
+// (`--ext-diff`), and `branch`, `remote` and `config` only in a form that reads.
 function isReadOnlyGitSegment(segment: string): boolean {
-  if (!/^git\s/.test(segment)) return false;
-  const subcommand = firstGitSubcommand(segment);
-  if (!READ_ONLY_GIT_SUBCOMMANDS.has(subcommand)) return false;
+  const words = shellWords(segment);
+  if (!words || words[0] !== 'git') return false;
+  const [, subcommand = '', ...args] = words;
+  const isRead = READ_ONLY_GIT_SUBCOMMANDS.get(subcommand);
+  if (!isRead) return false;
   if (hasShellWriteOperator(segment) || /\s--(?:output|ext-diff)(?:[\s=]|$)/.test(segment)) return false;
-  if (subcommand === 'config') return GIT_CONFIG_READS.test(segment) && !GIT_CONFIG_WRITES.test(segment);
-  return true;
+  return isRead(args);
 }
 
 // The first pipe stage is a read-only git command and every later stage passes
