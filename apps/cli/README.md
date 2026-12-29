@@ -945,7 +945,17 @@ every tick that submits when the contract is configured. `--all` checks a seller
 address already attested in the current round again only once a day, and `--peer` always. If
 its level or image changed, the new report replaces the earlier one; the same result is not
 sent again. A NONE is a vote of its own that neither replaces an attestation nor is replaced
-by one. You can't report on a seller owned by you, by your
+by one.
+
+A NONE (an attested seller failed the check) goes to the other auditors first, since one alone
+only warns the seller. `verifier exchange` shares it, every other auditor in reach with the TEE
+role checks the seller once with its own buyer, and two NONEs go on-chain in one transaction.
+Without a second one, its author checks the seller again after 24 hours: it drops the NONE if
+the seller passes and sends it alone if not. If the agent's round changed meanwhile, the author
+drops it and checks again. Without another auditor in reach, with a NONE on-chain already, or in
+the epoch's last 24 hours, it is sent right away.
+
+You can't report on a seller owned by you, by your
 payout address or by another key with that payout address; `tee attest` doesn't check such a seller.
 
 `tee submit` takes a JSON file with these fields:
