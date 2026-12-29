@@ -44,6 +44,9 @@ const CLOSED_REPOSITORIES = new Set([
   'Qwen/Qwen3-TTS',
 ]);
 
+/** Venice ids of modified models whose `modelSource` is the original model's repository, so it says nothing about their own weights. */
+const LINKED_TO_ORIGINAL = new Set(['e2ee-deepseek-v4-1-flash-1017-abliterated']);
+
 /** Whether a catalog names a public Hugging Face repository, given as `owner/name` or as its URL. */
 function hasPublicWeights(repository) {
   const id = /^(?:https:\/\/huggingface\.co\/)?([^/:]+\/[^/:]+?)\/?$/.exec(repository ?? '')?.[1];
@@ -84,7 +87,8 @@ function tagsFromVenice(model) {
   if (spec.traits?.includes('fastest') || /\b(fast|flash|turbo|lightning|spark|highspeed)\b/i.test(name)) {
     tags.add('Fast');
   }
-  if (hasPublicWeights(spec.modelSource) || explicitlyOpenWeights(spec.description)) tags.add('Open weights');
+  const linked = !LINKED_TO_ORIGINAL.has(model.id) && hasPublicWeights(spec.modelSource);
+  if (linked || explicitlyOpenWeights(spec.description)) tags.add('Open weights');
   return tags;
 }
 

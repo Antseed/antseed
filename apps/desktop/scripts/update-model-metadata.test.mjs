@@ -39,9 +39,12 @@ test('the generator tags open weights from the repository a catalog names, not o
     ],
     [
       { id: 'linked', model_spec: { name: 'linked', modelSource: 'https://huggingface.co/zai-org/GLM-5.3-Flash' } },
+      // Both name the original's repository, but only one of them is what it holds.
+      { id: 'e2ee-deepseek-v4-1-flash-1017', model_spec: { name: 'original', modelSource: 'https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017' } },
+      { id: 'e2ee-deepseek-v4-1-flash-1017-abliterated', model_spec: { name: 'modified', modelSource: 'https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017' } },
       { id: 'vendor-page', model_spec: { name: 'vendor-page', modelSource: 'https://example.com/docs/model' } },
     ],
   );
   const open = Object.keys(models).filter((id) => models[id].tags.includes('Open weights'));
-  assert.deepEqual(open, ['described', 'glm-5.3', 'linked']);
+  assert.deepEqual(open, ['described', 'e2ee-deepseek-v4-1-flash-1017', 'glm-5.3', 'linked']);
 });
