@@ -1220,7 +1220,11 @@ export class BuyerPaymentNegotiator {
     const pricing = sentPricing !== undefined
       ? sentPricing
       : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
-    if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
+    const refused = imageSizeMismatch ? { refused: 'some' as const } : {};
+    if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') {
+      if (imageSizeMismatch) this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, { costUsdc: 0n, cutOff: true, ...refused });
+      return;
+    }
     const inputTokens = estimateTokensFromBytesSampled(request.body);
     const outputLimit = requestedMaxOutputTokens(request.body);
     const usage = boundedUsage({
@@ -1237,6 +1241,7 @@ export class BuyerPaymentNegotiator {
     this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, {
       costUsdc,
       cutOff: true,
+      ...refused,
       ...(sentPricing !== undefined ? { sentPricing } : {}),
     });
   }
@@ -1295,6 +1300,7 @@ export class BuyerPaymentNegotiator {
       return;
     }
     let unitBilling: FinalUnitBillingResult | null = null;
+    let sizeMismatch = imageSizeMismatch ?? undefined;
     if (unitModel && billingEntry && requestFacts) {
       try {
         unitBilling = computeFinalUnitBilling(unitModel, billingEntry.context, response, requestFacts);
@@ -1303,22 +1309,26 @@ export class BuyerPaymentNegotiator {
         if (requestId) {
           this._bpm.recordObservedUnitUsage(requestId, observed.usage);
         }
-        this._bpm.recordAndPersistTokens(
-          peer.peerId,
-          observed.tokenUsage.inputTokens,
-          observed.tokenUsage.outputTokens,
-        );
         debugWarn(
           `[BuyerNegotiator] Refusing payment authorization for unpriceable response from ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`,
         );
-        // An answer refused for its size is still recorded, below, as owing nothing.
-        if (!imageSizeMismatch?.everyImage) return;
+        sizeMismatch ??= observed.imageSizeMismatch;
+        // An answer refused whole for its size owes nothing whatever its price: it is recorded below, as any such answer.
+        if (!sizeMismatch?.everyImage) {
+          // Images refused beside others are still in the seller's total. What the others cost is unknown, so nothing is
+          // owed for them here, and nothing the seller reports can show that it left the refused ones out.
+          if (sizeMismatch && requestId && response.statusCode < 400) {
+            this._bpm.recordDeliveredResponse(peer.peerId, requestId, { costUsdc: 0n, service, refused: 'some' });
+          }
+          this._bpm.recordAndPersistTokens(peer.peerId, observed.tokenUsage.inputTokens, observed.tokenUsage.outputTokens);
+          return;
+        }
       }
     }
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
-    const sizeMismatch = imageSizeMismatch ?? unitBilling?.imageSizeMismatch;
+    sizeMismatch ??= unitBilling?.imageSizeMismatch;
     if (sizeMismatch) {
       debugWarn(`[BuyerNegotiator] Not paying ${peer.peerId.slice(0, 12)}... for ${sizeMismatch.returned.length} image(s): ${describeImageSizeMismatch(sizeMismatch)}`);
     }

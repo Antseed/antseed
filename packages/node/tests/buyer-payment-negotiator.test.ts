@@ -1481,6 +1481,47 @@ describe('BuyerPaymentNegotiator', () => {
       expect(bpm.recordAndPersistTokens).toHaveBeenLastCalledWith(peer.peerId, 0, 0);
     });
 
+    it.each([
+      ['some of its images are', ['1536x1024', '1280x720'], '1536x1024', { costUsdc: 0n, refused: 'some' }, [100, 200]],
+      // Its caller read the size from the request itself; the billing entry holds none, so the image counts there.
+      ['every image is', ['1280x720'], undefined, { costUsdc: 0n, refused: 'all' }, [0, 0]],
+    ] as const)('refuses an answer it cannot price when %s of another size than asked for, and counts its tokens once', (_name, sizes, trackedSize, refused, tokens) => {
+      const png = (size: string): string => {
+        const [width, height] = size.split('x').map(Number) as [number, number];
+        const bytes = Buffer.alloc(33);
+        Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes);
+        bytes.writeUInt32BE(width, 16);
+        bytes.writeUInt32BE(height, 20);
+        return bytes.toString('base64');
+      };
+      (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue({
+        context: { sellerPeerId: peer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: { model: 'image', size: '1536x1024' }, unitLimits: { output_images: 2 } },
+        requestFacts: { kind: 'image', image: { model: 'image', ...(trackedSize ? { size: trackedSize } : {}), requestedImages: 2 } },
+        // Priced for another size only: a positive usage matches nothing.
+        unitModel: { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04, match: { size: '1024x1024' } }] },
+      });
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'unpriced', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ data: sizes.map((size) => ({ b64_json: png(size) })), usage: { input_tokens: 100, output_tokens: 200 } })),
+      }, 'image', 'unpriced', undefined, undefined, undefined, trackedSize ? null : {
+        requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true,
+      });
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledOnce();
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'unpriced', expect.objectContaining(refused));
+      expect((bpm.recordAndPersistTokens as ReturnType<typeof vi.fn>).mock.calls).toEqual([[peer.peerId, ...tokens]]);
+    });
+
+    it('refuses the wrong images of an answer the caller cut off', () => {
+      (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue({
+        context: { sellerPeerId: peer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: {} },
+        unitModel: { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] },
+      });
+      negotiator.estimateCostFromPartialResponse(peer, { requestId: 'cut', body: enc.encode('{}') }, {
+        requestId: 'cut', statusCode: 200, headers: {}, body: new Uint8Array(0),
+      }, 'image', undefined, { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: false });
+      expect(bpm.recordDeliveredResponse).toHaveBeenCalledWith(peer.peerId, 'cut', { costUsdc: 0n, cutOff: true, refused: 'some' });
+    });
+
     it('does not throw or authorize when delivered image usage matches no billing tier', () => {
       (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue({
         context: {

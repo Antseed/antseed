@@ -79,20 +79,27 @@ export function imageSizeMismatch(size: string | undefined, images: readonly unk
   return returned.length > 0 ? { requested, returned, everyImage: returned.length === images.length } : null;
 }
 
-/** `imageSizeMismatch` of a successful answer to an OpenAI Images request; null for any other request or answer. */
-export function answerImageSizeMismatch(
-  request: Pick<SerializedHttpRequest, 'method' | 'path' | 'headers' | 'body'>,
-  response: Pick<SerializedHttpResponse, 'statusCode' | 'body'>,
-): ImageSizeMismatch | null {
-  if (response.statusCode < 200 || response.statusCode >= 300) return null;
-  if (detectRequestServiceApiProtocol(request) !== 'openai-images') return null;
+type ImageRequest = Pick<SerializedHttpRequest, 'method' | 'path' | 'headers' | 'body'>;
+
+/** The `WIDTHxHEIGHT` size an OpenAI Images request asks for; undefined for any other request or size. */
+export function requestedImageSize(request: ImageRequest): string | undefined {
+  if (detectRequestServiceApiProtocol(request) !== 'openai-images') return undefined;
   const { size } = extractImageRequestFacts({
     path: request.path,
     method: request.method,
     body: extractRequestBodyFields(request.headers, request.body) ?? undefined,
   });
-  if (!parseExplicitImageSize(size)) return null;
-  return imageSizeMismatch(size, readImageAnswer(response.body).images ?? []);
+  return parseExplicitImageSize(size) ? size : undefined;
+}
+
+/** `imageSizeMismatch` of a successful answer to an OpenAI Images request; null for any other request or answer. */
+export function answerImageSizeMismatch(
+  request: ImageRequest,
+  response: Pick<SerializedHttpResponse, 'statusCode' | 'body'>,
+): ImageSizeMismatch | null {
+  if (response.statusCode < 200 || response.statusCode >= 300) return null;
+  const size = requestedImageSize(request);
+  return size === undefined ? null : imageSizeMismatch(size, readImageAnswer(response.body).images ?? []);
 }
 
 export function describeImageSizeMismatch({ requested, returned }: ImageSizeMismatch): string {

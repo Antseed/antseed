@@ -80,10 +80,11 @@ function gifDimensions(view: DataView): ImageDimensions | null {
 
 function webpDimensions(view: DataView): ImageDimensions | null {
   if (!hasText(view, 0, 'RIFF') || !hasText(view, 8, 'WEBP')) return null;
-  // The first chunk's name (12), its size (16) and its payload (20). The file's size (4) counts from 'WEBP' on.
+  // The first chunk's name (12), its size (16) and its payload (20), padded to an even size. The file's size (4)
+  // counts from 'WEBP' on.
   if (view.byteLength < 20) return null;
   const chunkSize = view.getUint32(16, true);
-  if (view.getUint32(4, true) < 12 + chunkSize) return null;
+  if (view.getUint32(4, true) < 12 + chunkSize + (chunkSize & 1)) return null;
   if (hasText(view, 12, 'VP8 ') && chunkSize >= 10 && view.byteLength >= 30) {
     // Lossy: a key frame (the first bit is 0) with its start code; the top two bits of each side are a scale.
     if ((view.getUint8(20) & 1) !== 0 || !hasText(view, 23, '\x9d\x01\x2a')) return null;
@@ -124,7 +125,7 @@ function jpegDimensions(view: DataView): ImageDimensions | null {
       // Precision, height, width and the number of components, then three bytes for each.
       if (offset + 8 > view.byteLength) return null;
       const components = view.getUint8(offset + 7);
-      if (components === 0 || length < 8 + 3 * components) return null;
+      if (components === 0 || length !== 8 + 3 * components) return null;
       return { width: view.getUint16(offset + 5), height: view.getUint16(offset + 3) };
     }
     offset += length;

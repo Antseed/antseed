@@ -94,6 +94,8 @@ describe('readImageDimensions', () => {
     ['a lossless WebP of a version that does not exist', riff('VP8L', [0x2f, 0, 0, 0, 0x20])],
     ['an extended WebP whose chunk ends before its size', riff('VP8X', Array<number>(10).fill(0), 9)],
     ['a JPEG frame header with no room for its components', bytes(SOI, [0xff, 0xc0, 0, 10, 8, ...be16(720), ...be16(1280), 1, 1, 0x11, 0])],
+    ['a WebP file with no room for its odd chunk\'s padding', riff('VP8L', [0x2f, ...le16(1279), ...le16(180)], 5, 17)],
+    ['a JPEG frame header longer than its components', bytes(SOI, segment(0xc0, [8, ...be16(720), ...be16(1280), 1, 1, 0x11, 0, 0]))],
     ['a JPEG frame header without components', bytes(SOI, segment(0xc0, [8, ...be16(720), ...be16(1280), 0]))],
     ['a GIF cut before its height', gif('GIF89a', 320, 200).subarray(0, 8)],
   ])('reads no size from %s', (_name, data) => {

@@ -1515,8 +1515,9 @@ export class SellerRequestHandler {
             outputTokens: responseUsage.outputTokens,
             service: this._extractRequestedService(request) ?? undefined,
             // A stream keeps its 200 when it errors later; one that errored before any output and
-            // reported no tokens served nothing worth a channel on-chain until a later request does.
-            failed: statusCode >= 400 || (
+            // reported no tokens served nothing worth a channel on-chain until a later request does. Nor did
+            // one whose every image was refused for its size.
+            failed: statusCode >= 400 || refusedImages !== null || (
               (failureMessage !== null || streamOutcome.failed)
               && streamOutcome.firstTokenAt === null
               && responseUsage.inputTokens === 0 && responseUsage.outputTokens === 0

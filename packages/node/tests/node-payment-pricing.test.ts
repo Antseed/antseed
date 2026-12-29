@@ -350,6 +350,29 @@ describe('completed-request seller payments', () => {
         expect(servicePerformance.record).toHaveBeenCalledWith('alpha', 'image', expect.objectContaining({ ok: false }), expect.anything());
         for (const buyer of sessionTracker.getActiveSessions()) await sessionTracker.finalizeSession(buyer.buyerPeerId, 'test over');
       });
+
+      it.each([[1280, 720, true], [1536, 1024, false]])('reports a free stream of a %dx%d image as failed: %s', async (width, height, failed) => {
+        const provider = makeProvider(0, 0, { name: 'free-tier', services: ['image'], serviceApiProtocols: { image: ['openai-images'] } });
+        provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+          const answer = await streamed([{ type: 'image_generation.completed', b64_json: png(width, height), usage: { input_tokens: 50, output_tokens: 4160 } }])(request);
+          callbacks.onResponseStart({ ...answer, body: new Uint8Array(0) });
+          callbacks.onResponseChunk({ requestId: request.requestId, data: answer.body, done: false });
+          callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+          return answer;
+        });
+        const reportUsageRequest = vi.fn();
+        const handler = makeSellerRequestHandler({
+          providers: [provider], sellerPaymentManager: null, sellerFreeUsageManager: { reportUsageRequest } as any,
+          sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false,
+        });
+        const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any;
+        const { mux } = handler.handleConnection(makeConn([]), 'b'.repeat(40), paymentMux);
+        await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
+          requestId: 'free-image', method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json' },
+          body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }),
+        }) });
+        expect(reportUsageRequest).toHaveBeenCalledWith('b'.repeat(40), paymentMux, expect.objectContaining({ requestId: 'free-image', failed }));
+      });
     });
 
     /** An MP3: three 417-byte MPEG-1 layer III frames (128 kbps, 44.1 kHz). */

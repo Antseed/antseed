@@ -1930,6 +1930,47 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     expect(await run({ onResponseStart: vi.fn(), onResponseChunk: vi.fn() })).toBe(200);
   });
 
+  describe('streamed to a caller with one callback', () => {
+    const run = async (body: Uint8Array, opening: number, callbacks: object, request = imageRequest('1536x1024')) => {
+      const { handler, negotiator, sendProxyRequest } = makeHandler([]);
+      sendProxyRequest.mockImplementation(((_request: SerializedHttpRequest, onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void) =>
+        answerStream(onResponse, onChunk, body, opening)) as never);
+      const answer = await handler.sendRequest(imagePeer, request, callbacks as never);
+      const [, metered] = negotiator.estimateCostFromResponse.mock.calls[0] as unknown as [unknown, SerializedHttpResponse];
+      expect(metered.statusCode).toBe(200);
+      expect(Buffer.from(metered.body).equals(body)).toBe(true);
+      return answer;
+    };
+
+    it('that takes chunks: judges the opening frame no callback showed it, and returns it', async () => {
+      const wrong = imageEvents(1280, 720);
+      const right = imageEvents(1536, 1024);
+      for (const opening of [wrong.length, 0]) {
+        const chunks: Uint8Array[] = [];
+        const answer = await run(wrong, opening, { onResponseChunk: ({ data }: SerializedHttpResponseChunk) => { chunks.push(data); } });
+        // Only chunks that held bytes of it stop it from being replaced.
+        expect(answer.statusCode, String(opening)).toBe(opening === 0 ? 200 : 502);
+        expect(Buffer.concat(chunks).length).toBe(wrong.length - opening);
+      }
+      const answer = await run(right, right.length, { onResponseChunk: vi.fn() });
+      expect(answer.statusCode).toBe(200);
+      expect(Buffer.from(answer.body).equals(right)).toBe(true);
+    });
+
+    it('that takes the start: shows it the status the answer ends with', async () => {
+      for (const [width, height, status] of [[1280, 720, 502], [1536, 1024, 200]] as const) {
+        const onResponseStart = vi.fn();
+        const answer = await run(imageEvents(width, height), 0, { onResponseStart });
+        expect(answer.statusCode).toBe(status);
+        expect(onResponseStart.mock.calls.map(([start, meta]) => [start.statusCode, start.body, meta])).toEqual([[status, answer.body, { streaming: false }]]);
+      }
+      // With no size to miss, the start is shown as it comes.
+      const onResponseStart = vi.fn();
+      expect((await run(imageEvents(1280, 720), 0, { onResponseStart }, imageRequest('auto'))).statusCode).toBe(200);
+      expect(onResponseStart.mock.calls.map(([start, meta]) => [start.statusCode, meta])).toEqual([[200, { streaming: true }]]);
+    });
+  });
+
   it('shows the callbacks the error in place of a whole wrong answer, and meters the answer itself', async () => {
     const { handler, negotiator } = makeHandler([smaller]);
     const calls: string[] = [];
@@ -1952,12 +1993,12 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     function realPayments() {
       const wallet = Wallet.createRandom();
       const identity = { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), wallet };
-      const store = { getActiveChannelByPeerAndBuyer: () => null, getActiveChannelsByBuyer: () => [], getChannel: () => null } as never;
+      const store = { getActiveChannelByPeerAndBuyer: (): unknown => null, getActiveChannelsByBuyer: () => [], getChannel: () => null, upsertChannel: vi.fn() };
       const bpm = new BuyerPaymentManager(identity, {
         rpcUrl: 'http://127.0.0.1:8545', depositsContractAddress: `0x${'dd'.repeat(20)}`, channelsContractAddress: `0x${'cc'.repeat(20)}`,
         usdcAddress: `0x${'ee'.repeat(20)}`, identityRegistryAddress: `0x${'ff'.repeat(20)}`, chainId: 31337,
         defaultAuthDurationSecs: 3600, maxPerRequestUsdc: 1_000_000n, maxReserveAmountUsdc: 10_000_000n, dataDir: '/nonexistent',
-      }, store);
+      }, store as never);
       const negotiator = new BuyerPaymentNegotiator(identity as never, bpm, null, null, null, {} as never, { emit: vi.fn() } as never);
       const recorded = vi.spyOn(bpm, 'recordDeliveredResponse');
       const sendProxyRequest = vi.fn<ProxyMux['sendProxyRequest']>();
@@ -1974,7 +2015,7 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
           bpm.trackRequestBillingContext(`other-${i}`, { sellerPeerId: imagePeer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: {} });
         }
       };
-      return { handler, negotiator, bpm, recorded, sendProxyRequest, flood };
+      return { handler, negotiator, bpm, store, recorded, sendProxyRequest, flood };
     }
 
     it.each<[string, (flood: () => void, keepAlive: () => void) => void]>([
@@ -2001,6 +2042,50 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       }
     });
 
+    it.each<[string, Array<[number, number]>, object]>([
+      ['a right image', [[1536, 1024]], { costUsdc: 44_210n, usage: { unitUsage: { units: { output_images: 1 } } } }],
+      ['a right and a wrong image', [[1536, 1024], [1280, 720]], { costUsdc: 44_210n, refused: 'some', usage: { unitUsage: { units: { output_images: 1 } } } }],
+      ['a wrong image', [[1280, 720]], { costUsdc: 0n, refused: 'all' }],
+    ])('prices %s in full after a 402 that replaced the channel', async (_name, sizes, expected) => {
+      const { handler, negotiator, bpm, recorded, sendProxyRequest } = realPayments();
+      const answers = [response(402, { error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000' }), response(200, {
+        data: sizes.map(([width, height]) => ({ b64_json: png(width, height) })), usage: { input_tokens: 50, output_tokens: 4160 },
+      })];
+      sendProxyRequest.mockImplementation((_request, onResponse) => onResponse(answers.shift()!, { streamingStart: false }));
+      vi.spyOn(negotiator, 'handle402').mockImplementation(async () => {
+        bpm.retireSession(pricedPeer.peerId, 'ghost');
+        return { action: 'retry' } as never;
+      });
+      const request = imageRequest('1536x1024');
+      await handler.sendRequest(pricedPeer, { ...request, body: Buffer.from(JSON.stringify({ model: 'image', prompt: 'A tree', size: '1536x1024', n: sizes.length })) });
+      expect(recorded.mock.calls.at(-1)![2]).toMatchObject(expected);
+    });
+
+    it('ends an aborted request, and frees what it held, when its refusal cannot be stored', async () => {
+      const { handler, bpm, store, sendProxyRequest } = realPayments();
+      sendProxyRequest.mockImplementation((_request, onResponse, onChunk) => {
+        onResponse({
+          requestId: 'image-request', statusCode: 200, body: new Uint8Array(0),
+          headers: { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' },
+        }, { streamingStart: true });
+        (onChunk as (chunk: SerializedHttpResponseChunk) => void)({ requestId: 'image-request', data: imageEvents(1280, 720), done: false });
+      });
+      const abort = new AbortController();
+      const outcome = handler.sendRequest(pricedPeer, imageRequest('1536x1024'), { onResponseStart: vi.fn(), onResponseChunk: vi.fn() }, { signal: abort.signal })
+        .then(() => 'answered', (error: Error) => error.message);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sendProxyRequest).toHaveBeenCalledOnce();
+      store.getActiveChannelByPeerAndBuyer = () => ({ sessionId: 'channel', authMax: '0', workerCreditDue: null });
+      store.upsertChannel.mockImplementation(() => { throw new Error('disk full'); });
+      abort.abort();
+      expect(await Promise.race([outcome, vi.advanceTimersByTimeAsync(1_000).then(() => 'still running')])).toBe('disk full');
+      expect(store.upsertChannel).toHaveBeenCalledOnce();
+      // No longer held: it expires like any other.
+      expect(bpm.getRequestBilling('image-request')).toBeDefined();
+      vi.advanceTimersByTime(PAST_CACHE_MS);
+      expect(bpm.getRequestBilling('image-request')).toBeUndefined();
+    });
+
     it('refuses a wrong image after a 402 whose payment outlived the billing cache', async () => {
       const { handler, negotiator, bpm, recorded, sendProxyRequest } = realPayments();
       const answers = [response(402, { error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000' }), response(200, {
@@ -2020,12 +2105,15 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     });
   });
 
-  it('keeps the receipt of the answer it delivered when the refused seller\'s receipt comes later', async () => {
+  it.each([
+    ['comes later', [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1]],
+    ['comes later and the other seller sends none', []],
+  ])('keeps the receipt of the answer it delivered when the refused seller\'s receipt %s', async (_name, secondCapabilities) => {
     const inserted: Array<ResponseAuthContext | undefined> = [];
     const right = response(200, { data: [{ b64_json: png(1536, 1024) }] });
-    const [first, second] = ['5', '7'].map((digit) => ({
-      ...imagePeer, peerId: toPeerId(digit.repeat(40)), capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
-    }) as BuyerPeerView) as [BuyerPeerView, BuyerPeerView];
+    const first = { ...imagePeer, capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1] } as BuyerPeerView;
+    const second = { ...imagePeer, peerId: toPeerId('7'.repeat(40)), capabilities: secondCapabilities } as BuyerPeerView;
+    const delivered = secondCapabilities.length > 0 ? [second.peerId] : [];
     const receipts: Array<(receipt: unknown) => void> = [];
     const answers = [smaller, right];
     const handler = new BuyerRequestHandler({}, {
@@ -2048,10 +2136,11 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
 
     expect((await handler.sendRequest(first, imageRequest('1536x1024'))).statusCode).toBe(502);
     expect((await handler.sendRequest(second, imageRequest('1536x1024'))).statusCode).toBe(200);
-    receipts[1]!(receiptOf(second));
-    await vi.waitFor(() => expect(inserted).toHaveLength(1));
+    expect(receipts).toHaveLength(1 + delivered.length);
+    receipts[1]?.(receiptOf(second));
+    await vi.waitFor(() => expect(inserted).toHaveLength(delivered.length));
     receipts[0]!(receiptOf(first));
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(inserted.map((context) => context?.sellerPeerId)).toEqual([second.peerId]);
+    expect(inserted.map((context) => context?.sellerPeerId)).toEqual(delivered);
   });
 });
