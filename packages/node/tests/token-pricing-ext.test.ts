@@ -588,6 +588,14 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       expect(owed(PRICED, chat('Hi', { tools: [{ type: 'web_search' }] }), 210_000)).toBe(210_000);
     });
 
+    it('counts an inline image as an image beside what a tool of the upstream added, or a stored conversation', () => {
+      // Any answer has room for 32,768 tokens, and 200,000 a second.
+      const size = (extra: object) => sizeOf(chat([{ type: 'image_url' }], extra)) + 5_160 + 32_768 + 200_000;
+      const [search, stored] = [{ tools: [{ type: 'web_search' }] }, { previous_response_id: 'resp_1' }];
+      expect(owed(PRICED, chat([image], search), 900_000_000)).toBe(size(search));
+      expect(owed(PRICED, chat([image], stored), 900_000_000)).toBe(size(stored) * 2);
+    });
+
     it('owes no more than the request and a prompt of the seller come to, at the tier of the request', () => {
       expect(owed(PRICED, chat('Hi'), 900_000_000, 900_000_000)).toBe((sizeOf(chat('Hi')) + 32_768) * 2);
       expect(owed(PRICED, chat([image]), 900_000_000)).toBe(sizeOf(chat([{ type: 'image_url' }])) + 5_160 + 32_768);

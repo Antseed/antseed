@@ -156,7 +156,7 @@ describe('requestInputLimit', () => {
     const own = requestInputLimit(chat([{ type: 'image_url' }]));
     for (const url of [PNG, 'https://example.com/seed.png']) {
       const limit = requestInputLimit(chat([{ type: 'image_url', image_url: { url } }]));
-      expect(limit).toEqual({ prompt: own.prompt + 5_160, namesStoredInput: false, counted: own.counted! + 5_160 });
+      expect(limit).toEqual({ prompt: own.prompt + 5_160, size: own.size + 5_160, namesStoredInput: false, counted: own.counted! + 5_160 });
     }
   });
 
@@ -198,7 +198,7 @@ describe('requestInputLimit', () => {
     ['a Responses file by link', { input: [{ role: 'user', content: [{ type: 'input_file', file_url: 'https://example.com/a.pdf' }] }] }],
     ['a document by link in a tool result', { messages: [{ role: 'user', content: [{ type: 'tool_result', content: [{ type: 'document', source: { type: 'url', url: 'https://example.com/a.pdf' } }] }] }] }],
   ])('names stored input: %s', (_name, request) => {
-    expect(requestInputLimit(bytes(request))).toEqual({ prompt: expect.any(Number), namesStoredInput: true });
+    expect(requestInputLimit(bytes(request))).toEqual({ prompt: expect.any(Number), size: expect.any(Number), namesStoredInput: true });
   });
 
   it.each([
@@ -207,14 +207,14 @@ describe('requestInputLimit', () => {
     ['an MCP server', { mcp_servers: [{ type: 'url', url: 'https://example.com/mcp', name: 'a' }] }],
     ['Chat web search', { web_search_options: {} }],
   ])('leaves room for what a tool of the upstream adds: %s', (_name, extra) => {
-    expect(requestInputLimit(chat('Hi', extra))).toEqual({ prompt: expect.any(Number), namesStoredInput: false });
+    expect(requestInputLimit(chat('Hi', extra))).toEqual({ prompt: expect.any(Number), size: expect.any(Number), namesStoredInput: false });
   });
 
   it('names nothing and leaves no such room for empty ids, images, inline files and tools the client runs', () => {
     const tools = [...['bash_20250124', 'text_editor_20250728', 'computer_20251124', 'computer_toolset_20260801', 'memory_20250818', 'custom'].map((type) => ({ type, name: 'web_search' })), { type: 'function', function: { name: 'web_search' } }, { name: 'mcp' }];
     const content = [{ type: 'input_image', file_id: 'file_1' }, { type: 'image', source: { type: 'file', file_id: 'file_1' } }, { type: 'file', file: { file_data: 'data:application/pdf;base64,QUJD' } }, { type: 'file', file: { file_data: 'QUJD' } }, { type: 'video_url', video_url: { url: 'data:video/mp4;base64,QUJD' } }, { type: 'document', source: { type: 'base64', data: 'QUJD' } }];
     const limit = requestInputLimit(chat(content, { tools, previous_response_id: '', conversation: null, mcp_servers: [], prompt: { id: '' }, input: [{ type: 'item_reference', id: '' }] }));
-    expect(limit).toEqual({ prompt: expect.any(Number), namesStoredInput: false, counted: expect.any(Number) });
+    expect(limit).toEqual({ prompt: expect.any(Number), size: expect.any(Number), namesStoredInput: false, counted: expect.any(Number) });
   });
 
   it('goes by the bytes of a body that is no JSON object', () => {

@@ -1341,7 +1341,7 @@ export class BuyerPaymentNegotiator {
     const parsedRequest = requestBody ? tryParseJsonObject(requestBody) : null;
     const inputLimit = requestBody && hasExtendedTokenPricing(pricing) ? requestInputLimit(requestBody, parsedRequest) : null;
     const usage = requestBody
-      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, requestedMaxOutputTokens(parsedRequest), inputLimit?.counted)
+      ? boundedUsage(reportedUsage, inputLimit?.size ?? requestBody.length, elapsedMs, requestedMaxOutputTokens(parsedRequest), inputLimit?.counted)
       : reportedUsage;
     if (usage !== reportedUsage) {
       debugWarn(

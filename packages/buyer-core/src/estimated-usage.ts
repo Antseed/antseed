@@ -212,6 +212,8 @@ const UPSTREAM_TOOLS = /^(web_search|web_fetch|file_search|code_interpreter|code
 export interface RequestInputLimit {
   /** The most the request itself comes to once the upstream counts it: the context tier it can reach. */
   prompt: number;
+  /** Its size in bytes, each image counted as its tokens. */
+  size: number;
   /** Whether it names input it doesn't carry: a stored conversation, prompt or item, or a file other than an image by id or link. Any tier can apply then. */
   namesStoredInput: boolean;
   /** The most input that counts for its answer. Absent when the upstream can add more: the bound of any answer (`boundedUsage`) holds. */
@@ -255,7 +257,8 @@ export function requestInputLimit(body: Uint8Array, request = parseJsonObject(bo
     || [request?.tools].flat().some((tool) => isRecord(tool) && isString(tool.type) && UPSTREAM_TOOLS.test(tool.type))
     || [request?.mcp_servers].flat().some(isRecord);
   // No token is shorter than a byte.
-  return { prompt, namesStoredInput, ...(upstreamAdds ? {} : { counted: sent.body.length + images + ADDED_INPUT_TOKEN_ALLOWANCE }) };
+  const size = sent.body.length + images;
+  return { prompt, size, namesStoredInput, ...(upstreamAdds ? {} : { counted: size + ADDED_INPUT_TOKEN_ALLOWANCE }) };
 }
 
 const positive = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
