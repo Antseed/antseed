@@ -100,73 +100,60 @@ export class ChannelsClient extends BaseEvmClient {
    *
    * The fallback in case 3 is a guess, not an answer: `resolved` is false on
    * it, so a caller that must know whether the contract is a facade (the
-   * seller's own on-chain address depends on it) can tell.
+   * seller's own on-chain address depends on it) can tell. `resolved` is true
+   * in cases 1 and 2.
    */
-  private _getReadAddress(): Promise<ReadAddress> {
+  resolveReadAddress(): Promise<ReadAddress> {
     if (this._readAddressPromise) return this._readAddressPromise;
 
-    const attempt = (async (): Promise<{ value: string; cache: boolean }> => {
+    const configured = this._contractAddress;
+    const attempt = (async (): Promise<ReadAddress> => {
       const iface = new ethers.Interface(SELLER_FACADE_PROBE_ABI);
       const callData = iface.encodeFunctionData('channelsAddress');
       let raw: string;
       try {
         raw = await this._provider.call({
-          to: this._contractAddress,
+          to: configured,
           data: callData,
         });
       } catch (err) {
         const code = (err as { code?: string } | null)?.code;
-        if (code === 'CALL_EXCEPTION') {
-          // Contract didn't implement the selector — cache non-facade.
-          return { value: this._contractAddress, cache: true };
-        }
-        // Transient network/RPC error — don't cache.
-        return { value: this._contractAddress, cache: false };
+        // A revert: the contract doesn't implement the selector, so no facade.
+        // Anything else is a transient network/RPC error: unresolved.
+        return { address: configured, resolved: code === 'CALL_EXCEPTION' };
       }
       // Treat any non-66-char response (including `0x`, tuples, malformed
-      // payloads) as "selector not implemented" — safe to cache as non-facade.
+      // payloads) as "selector not implemented": no facade.
       if (typeof raw !== 'string' || raw.length !== 66) {
-        return { value: this._contractAddress, cache: true };
+        return { address: configured, resolved: true };
       }
-      const [resolved] = iface.decodeFunctionResult('channelsAddress', raw) as unknown as [string];
-      const value = resolved.toLowerCase() === this._contractAddress.toLowerCase()
-        ? this._contractAddress
-        : resolved;
-      return { value, cache: true };
+      const [underlying] = iface.decodeFunctionResult('channelsAddress', raw) as unknown as [string];
+      const address = underlying.toLowerCase() === configured.toLowerCase() ? configured : underlying;
+      return { address, resolved: true };
     })();
 
-    // Memoize the promise that resolves to the *value* only when the probe
-    // reports a cacheable outcome. Otherwise clear the memo post-resolution
-    // so the next caller re-probes.
-    const valuePromise = attempt.then(({ value, cache }) => {
-      if (!cache && this._readAddressPromise === valuePromise) {
+    // Memoize only a probe that answered; after an unresolved one the next
+    // caller probes again.
+    const resultPromise = attempt.then((result) => {
+      if (!result.resolved && this._readAddressPromise === resultPromise) {
         this._readAddressPromise = null;
       }
-      return { address: value, resolved: cache };
+      return result;
     });
     // If `attempt` itself rejects (shouldn't, since we catch above, but
     // defence in depth), clear the memo.
-    valuePromise.catch(() => {
-      if (this._readAddressPromise === valuePromise) {
+    resultPromise.catch(() => {
+      if (this._readAddressPromise === resultPromise) {
         this._readAddressPromise = null;
       }
     });
-    this._readAddressPromise = valuePromise;
-    return valuePromise;
+    this._readAddressPromise = resultPromise;
+    return resultPromise;
   }
 
-  /** The resolved underlying channels address. Triggers the probe if not yet resolved. */
+  /** The underlying channels address only. Triggers the probe if not yet resolved. */
   get readAddress(): Promise<string> {
-    return this._getReadAddress().then(({ address }) => address);
-  }
-
-  /**
-   * The underlying channels address, and whether the probe answered. When the
-   * RPC failed, `address` is the configured contract and `resolved` is false:
-   * whether it is a seller facade is still unknown.
-   */
-  resolveReadAddress(): Promise<ReadAddress> {
-    return this._getReadAddress();
+    return this.resolveReadAddress().then(({ address }) => address);
   }
 
   async reserve(
