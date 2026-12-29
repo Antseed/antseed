@@ -58,8 +58,12 @@ describe('metadata request', () => {
     expect(servers.map(({ seen }) => seen.connections)).toEqual([1, 1, 1, 1, 1]);
   });
 
-  it('asks an IPv6 address', async () => {
-    const { port, seen } = await serve((socket) => socket.write(OK), '::1');
+  it('asks an IPv6 address', async (ctx) => {
+    const { port, seen } = await serve((socket) => socket.write(OK), '::1').catch((err: NodeJS.ErrnoException) => {
+      // This host has no IPv6 loopback.
+      if (err.code === 'EADDRNOTAVAIL' || err.code === 'EAFNOSUPPORT') ctx.skip();
+      throw err;
+    });
     expect(await resolver().resolve({ host: '::1', port })).not.toBeNull();
     expect(seen.request).toMatch(/^GET \/metadata HTTP\/1\.1\r\n/);
     expect(seen.request.toLowerCase()).toContain(`host: [::1]:${port}\r\n`);
