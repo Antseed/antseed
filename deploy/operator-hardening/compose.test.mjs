@@ -328,6 +328,7 @@ test('vpn service enforces read-only Gluetun firewall kill-switch, DoT port bind
     'vpn must mount wg0.conf read-only from required SECRETS_DIR outside the checkout',
   );
   assert.ok(vpn.tmpfs.some((mount) => mount.startsWith('/run:') && mount.includes('noexec') && mount.includes('nosuid')));
+  assert.deepEqual(vpn.dns, ['127.0.0.1'], 'vpn must direct Docker embedded DNS to Gluetun inside the VPN namespace');
   assert.deepEqual(vpn.networks, ['default', 'engine_net']);
   assert.deepEqual(vpn.extra_hosts, ['engine:${ENGINE_IPV4:-172.30.0.10}']);
   assert.deepEqual(vpn.healthcheck.test, ['CMD', '/gluetun-entrypoint', 'healthcheck']);
@@ -408,6 +409,8 @@ test('operator hardening guide matches isolated bridge, external secrets, rootfu
   assert.match(guideText, /LimitCORE=0/, 'guide must apply core dump limit in Proxmox process launch path');
   assert.match(guideText, /\/proc\/\$pid\/limits/, 'guide must verify running Proxmox process core limits');
   assert.match(guideText, /end-to-end buyer handshake/i, 'guide must verify an end-to-end buyer handshake for forwarded sellers');
+  assert.match(guideText, /vpn_dns=\[127\.0\.0\.1\]/, 'guide must verify vpn HostConfig.Dns points to 127.0.0.1');
+  assert.match(guideText, /port 53 or port 853/, 'guide must verify tunnel-down DNS fails closed with no host uplink leak');
   assert.match(
     composeText,
     /antseed seller forward.*not routed by this template alone[\s\S]*TLS terminator/i,

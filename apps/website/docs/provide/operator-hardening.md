@@ -176,7 +176,7 @@ pct exec 210 -- bash -c '
 
 Use the compose template at [`deploy/operator-hardening/docker-compose.vpn.yml`](https://github.com/Antseed/antseed/blob/main/deploy/operator-hardening/docker-compose.vpn.yml):
 
-- **`vpn`** runs digest-pinned Gluetun with WireGuard, a firewall kill switch, and a healthcheck. It attaches to `default` for the WireGuard tunnel and `engine_net` (`internal: true`, `com.docker.network.bridge.gateway_mode_ipv4: isolated`) to reach the inference engine. The `extra_hosts` entry lets the seller resolve `engine` while Gluetun manages DNS. See the template for the exact settings Gluetun needs to run with a read-only root filesystem.
+- **`vpn`** runs digest-pinned Gluetun with WireGuard, a firewall kill switch, and a healthcheck. It attaches to `default` for the WireGuard tunnel and `engine_net` (`internal: true`, `com.docker.network.bridge.gateway_mode_ipv4: isolated`) to reach the inference engine. Setting `dns: ["127.0.0.1"]` keeps the container root filesystem read-only (where Docker Engine 28 mounts `/etc/resolv.conf` read-only) while forcing Docker's embedded resolver to forward external DNS lookups to Gluetun's DoT listener inside `vpn`'s kill-switched namespace instead of the host's resolver; use a numeric WireGuard `Endpoint` IP in `wg0.conf` so tunnel bootstrap needs no pre-tunnel DNS. The `extra_hosts` entry lets the seller resolve `engine` directly without DNS. See the template for the exact settings Gluetun needs to run with a read-only root filesystem.
 - **`seller`** shares `vpn`'s network namespace (`network_mode: "service:vpn"`), waits for `vpn` to pass its healthcheck (`condition: service_healthy`), starts `seller start --no-dashboard` with `ANTSEED_CONTENT_FREE_LOGS=1` and `ANTSEED_SKIP_PLUGIN_UPDATE_CHECK=1`, and reaches the engine at `LOCAL_LLM_BASE_URL=http://engine:8080`. Omit `baseUrl` on your `local-llm` provider in `config.json` (or set it to `http://engine:8080`), because `config.json`'s `baseUrl` overrides `LOCAL_LLM_BASE_URL`. Keep `HOME=/home/antseed` separate from `ANTSEED_DATA_DIR=/var/lib/antseed` and bake `@antseed/provider-local-llm` into `/home/antseed/.antseed/plugins` owned by `10001:10001` (matching the `seller` service's `user: "10001:10001"` setting) so startup needs no runtime npm installs and image upgrades are never shadowed by stale plugins on the persistent data volume.
 - **`engine`** runs your OpenAI-compatible local inference image attached **only** to `engine_net`. Setting both `internal: true` and `com.docker.network.bridge.gateway_mode_ipv4: isolated` (requires Docker Engine 28 or newer) removes the host IP from the bridge, so host processes cannot reach `engine` directly and `engine` cannot reach host-bound listeners or the internet, while `seller` and `engine` communicate over the isolated L2 bridge. The container runs read-only with `HF_HUB_OFFLINE=1`, read-only `/weights`, `cap_drop: [ALL]`, `no-new-privileges:true`, `ulimits.core: 0`, and `logging.driver: none`, and avoids overriding `entrypoint` so distroless images work unchanged.
 
@@ -239,18 +239,43 @@ docker compose -f deploy/operator-hardening/docker-compose.vpn.yml --env-file /e
 
 5. Verify reachability from outside the tunnel by probing `<vpn-exit-ip>:<forwarded-tcp-port>` from an external host (for example `nc -vz <vpn-exit-ip> <forwarded-tcp-port>`) and confirming an end-to-end buyer handshake succeeds.
 
-### Verify container and bridge isolation
+### Verify container, bridge, and DNS isolation
 
-Verify from the host that `engine` is attached only to `engine_net`, that `engine_net` is marked `internal=true` with `gateway_mode_ipv4=isolated`, and that `engine`'s root filesystem is read-only (works on distroless images without a shell):
+Verify from the host that `engine` is attached only to `engine_net`, that `engine_net` is marked `internal=true` with `gateway_mode_ipv4=isolated`, that `engine`'s root filesystem is read-only, and that `vpn` pins DNS to `127.0.0.1` (works on distroless images without a shell):
 
 ```bash
+VPN_ID=$(docker compose -f deploy/operator-hardening/docker-compose.vpn.yml --env-file /etc/antseed-vpn/stack.env ps -q vpn)
 ENGINE_ID=$(docker compose -f deploy/operator-hardening/docker-compose.vpn.yml --env-file /etc/antseed-vpn/stack.env ps -q engine)
 docker inspect -f 'networks={{range $k, $_ := .NetworkSettings.Networks}}{{$k}} {{end}}readonly={{.HostConfig.ReadonlyRootfs}}' "$ENGINE_ID"
 NET_NAME=$(docker inspect -f '{{range $k, $_ := .NetworkSettings.Networks}}{{$k}}{{end}}' "$ENGINE_ID")
 docker network inspect -f 'internal={{.Internal}} gateway_mode_ipv4={{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}' "$NET_NAME"
+docker inspect -f 'vpn_dns={{.HostConfig.Dns}}' "$VPN_ID"
 ```
 
-The container inspection prints the Compose project's `engine_net` network name and `readonly=true`. The network inspection prints `internal=true` and `gateway_mode_ipv4=isolated`. To confirm the host boundary end to end, test `curl --connect-timeout 3 http://172.30.0.10:8080` from the host: the connection fails because the host has no IP or route on `engine_net`, while `seller` reaches `http://engine:8080` over the isolated bridge and advertises your `local-llm` models.
+The container inspection prints the Compose project's `engine_net` network name and `readonly=true`. The network inspection prints `internal=true` and `gateway_mode_ipv4=isolated`, and the VPN inspection prints `vpn_dns=[127.0.0.1]`. To confirm the host boundary end to end, test `curl --connect-timeout 3 http://172.30.0.10:8080` from the host: the connection fails because the host has no IP or route on `engine_net`, while `seller` reaches `http://engine:8080` over the isolated bridge and advertises your `local-llm` models.
+
+Verify that seller DNS routes through the VPN and fails closed when the tunnel drops:
+
+```bash
+# 1. With the tunnel up, confirm an external hostname resolves from seller's shared namespace:
+docker compose -f deploy/operator-hardening/docker-compose.vpn.yml --env-file /etc/antseed-vpn/stack.env \
+  exec seller node -e "require('node:dns').promises.lookup('mainnet.base.org').then(console.log)"
+
+# 2. In a second terminal on the host, watch your physical uplink for any DNS or DoT leak:
+sudo tcpdump -n -i <your-host-uplink> 'port 53 or port 853'
+
+# 3. Drop the WireGuard interface inside vpn's network namespace (works on scratch images)
+#    and immediately test a fresh, uncached hostname from seller before Gluetun's healthcheck restarts wg0:
+VPN_ID=$(docker compose -f deploy/operator-hardening/docker-compose.vpn.yml --env-file /etc/antseed-vpn/stack.env ps -q vpn)
+sudo nsenter -t "$(docker inspect -f '{{.State.Pid}}' "$VPN_ID")" -n ip link set wg0 down; \
+docker compose -f deploy/operator-hardening/docker-compose.vpn.yml --env-file /etc/antseed-vpn/stack.env \
+  exec seller node -e "require('node:dns').promises.lookup('sepolia.base.org').then(console.log)"
+
+# 4. Restore the tunnel and reattach seller to vpn's network namespace after verifying the
+#    lookup failed with zero packets on <your-host-uplink>:
+docker compose -f deploy/operator-hardening/docker-compose.vpn.yml --env-file /etc/antseed-vpn/stack.env \
+  up -d --force-recreate vpn seller
+```
 
 ## See also
 

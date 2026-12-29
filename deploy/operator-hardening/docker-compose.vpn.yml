@@ -36,7 +36,12 @@ services:
       # WireGuard link with a Layer-4 TLS terminator in vpn's namespace + FIREWALL_VPN_INPUT_PORTS,
       # or a dedicated private bridge allowed by FIREWALL_INPUT_PORTS).
       # FIREWALL_VPN_INPUT_PORTS: "<forwarded-tcp-port>,<forwarded-udp-port>"
-    # Resolves "engine" on engine_net even while Gluetun's DOT server owns /etc/resolv.conf.
+    # Docker Engine 28 mounts /etc/resolv.conf read-only when read_only: true is set, so Gluetun
+    # cannot rewrite it. Setting dns to 127.0.0.1 instructs Docker's embedded resolver (127.0.0.11)
+    # to forward external lookups to Gluetun's DoT listener inside vpn's network namespace instead
+    # of inheriting the host's /etc/resolv.conf.
+    dns: ["127.0.0.1"]
+    # Resolves "engine" on engine_net even while Gluetun's DOT server handles external DNS.
     extra_hosts:
       - "engine:${ENGINE_IPV4:-172.30.0.10}"
     networks:
