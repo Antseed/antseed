@@ -7,6 +7,8 @@ import type { ContextPricingTier, PricingLevel, ServiceTokenPricing } from './pe
 
 /** Most long-context tiers one service may announce. */
 export const MAX_CONTEXT_PRICING_TIERS = 4;
+/** Smallest tier threshold, in input tokens: a tier is for long requests. */
+export const MIN_CONTEXT_TIER_THRESHOLD = 16_000;
 /** Largest tier threshold, in input tokens. */
 export const MAX_CONTEXT_TIER_THRESHOLD = 10_000_000;
 /** Largest cache-write or tier price, in USD per million tokens. */
@@ -54,14 +56,21 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
     // The signature covers a float32, and wouldn't tell this price from none or from a free one.
     } else if (value > 0 && Math.fround(value) === 0) {
       problems.push(`${path}.${field} (${value}) is signed as 0: set 0 or a higher price`);
-    // As float32, like the prices a buyer reads, with a millionth more for the rounding of the two.
-    } else if (typeof base === 'number' && Math.fround(value) > Math.fround(base) * times * 1.000001) {
+    // As float32, like the prices a buyer reads, with 0.001% more for the rounding of the two.
+    } else if (typeof base === 'number' && Math.fround(value) > Math.fround(base) * times * 1.00001) {
       problems.push(`${path}.${field} (${value}) must be at most ${times} times ${path}.${baseField} (${base})`);
+    }
+  };
+  const checkCachedPrice = ({ cachedInputUsdPerMillion: cached, inputUsdPerMillion: input }: Partial<PricingLevel>, level = ''): void => {
+    if (cached === undefined) return;
+    checkPrice(cached, `${level}cachedInputUsdPerMillion`);
+    if (typeof cached === 'number' && typeof input === 'number' && cached > input) {
+      problems.push(`${path}.${level}cachedInputUsdPerMillion must not be above its input price`);
     }
   };
   checkPrice(pricing.inputUsdPerMillion, 'inputUsdPerMillion');
   checkPrice(pricing.outputUsdPerMillion, 'outputUsdPerMillion');
-  if (pricing.cachedInputUsdPerMillion !== undefined) checkPrice(pricing.cachedInputUsdPerMillion, 'cachedInputUsdPerMillion');
+  checkCachedPrice(pricing);
   // As float32, which is how prices are signed and billed: a price too small for it is free.
   const isPaid = (level: Partial<PricingLevel>): boolean => [level.inputUsdPerMillion, level.outputUsdPerMillion]
     // A price of another type has its own message, and may not convert to a number.
@@ -75,7 +84,7 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
   if (!Array.isArray(tiers) || tiers.length < 1 || tiers.length > MAX_CONTEXT_PRICING_TIERS) {
     return [...problems, `${path}.contextTiers must be a list of 1 to ${MAX_CONTEXT_PRICING_TIERS} tiers`];
   }
-  let previous = 0;
+  let least = MIN_CONTEXT_TIER_THRESHOLD;
   // By index: forEach skips the holes of a sparse array.
   for (let i = 0; i < tiers.length; i += 1) {
     const field = `contextTiers[${i}]`;
@@ -85,22 +94,17 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
       continue;
     }
     const above = tier.aboveInputTokens as number;
-    if (!Number.isSafeInteger(above) || above <= previous || above > MAX_CONTEXT_TIER_THRESHOLD) {
-      problems.push(`${path}.${field}.aboveInputTokens must be a whole number above ${previous} and at most ${MAX_CONTEXT_TIER_THRESHOLD}`);
+    if (!Number.isSafeInteger(above) || above < least || above > MAX_CONTEXT_TIER_THRESHOLD) {
+      problems.push(`${path}.${field}.aboveInputTokens must be a whole number from ${least} to ${MAX_CONTEXT_TIER_THRESHOLD}`);
     } else {
-      previous = above;
+      least = above + 1;
     }
     checkPrice(tier.inputUsdPerMillion, `${field}.inputUsdPerMillion`, pricing.inputUsdPerMillion, 'inputUsdPerMillion');
     checkPrice(tier.outputUsdPerMillion, `${field}.outputUsdPerMillion`, pricing.outputUsdPerMillion, 'outputUsdPerMillion');
     // The service is paid, and a level without either price would look free wherever a request's own prices are read.
     if (!isPaid(tier)) problems.push(`${path}.${field} must have an input or output price above 0`);
     if (tier.cacheWriteUsdPerMillion !== undefined) checkPrice(tier.cacheWriteUsdPerMillion, `${field}.cacheWriteUsdPerMillion`, tier.inputUsdPerMillion, `${field}.inputUsdPerMillion`, CACHE_WRITE_CAP_INPUT_MULTIPLE);
-    if (tier.cachedInputUsdPerMillion !== undefined) {
-      checkPrice(tier.cachedInputUsdPerMillion, `${field}.cachedInputUsdPerMillion`);
-      if (typeof tier.cachedInputUsdPerMillion === 'number' && typeof tier.inputUsdPerMillion === 'number' && tier.cachedInputUsdPerMillion > tier.inputUsdPerMillion) {
-        problems.push(`${path}.${field}.cachedInputUsdPerMillion must not be above its input price`);
-      }
-    }
+    checkCachedPrice(tier, `${field}.`);
   }
   return problems;
 }
