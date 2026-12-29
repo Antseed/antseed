@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { extractImageRequestFacts, extractProviderResponseFacts, extractRequestBodyFields, extractUsage } from '../src/utils.js';
+import { extractImageRequestFacts, extractProviderResponseFacts, extractRequestBodyFields, extractUsage, extractUsageBeforeDetailsSubset } from '../src/utils.js';
 
 describe('extractUsage', () => {
   it('returns zeros for empty usage', () => {
@@ -239,6 +239,19 @@ describe('extractUsage', () => {
       },
     });
     expect(result).toEqual({ inputTokens: 1000, outputTokens: 50, freshInputTokens: 400, cachedInputTokens: 600 });
+  });
+
+  it('keeps the older reading of prompt_tokens_details beside input_tokens for checking an older seller\'s charge', () => {
+    const usage = { input_tokens: 1000, output_tokens: 50, prompt_tokens_details: { cached_tokens: 800 } };
+    expect(extractUsageBeforeDetailsSubset({ usage })).toEqual({ inputTokens: 1800, outputTokens: 50, freshInputTokens: 1000, cachedInputTokens: 800 });
+    // Every other shape reads the same both ways.
+    for (const other of [
+      { prompt_tokens: 1000, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 800 } },
+      { input_tokens: 1000, output_tokens: 50, input_tokens_details: { cached_tokens: 800 } },
+      { input_tokens: 200, output_tokens: 50, cache_read_input_tokens: 800, cache_creation_input_tokens: 100 },
+    ]) {
+      expect(extractUsageBeforeDetailsSubset({ usage: other })).toEqual(extractUsage({ usage: other }));
+    }
   });
 
   it('keeps fresh + cached equal to the input in the separate shape', () => {

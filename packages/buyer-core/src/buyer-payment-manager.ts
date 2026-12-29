@@ -216,6 +216,12 @@ export interface DeliveredResponse {
    * out, its connection closed, or the buyer cannot price it.
    */
   costUsdc: bigint;
+  /**
+   * Above `costUsdc`, the cost of the same answer as an older seller reads its usage
+   * (`extractUsageBeforeDetailsSubset`): the most its NeedAuth claim for the response counts as
+   * verified. Set only when that reading costs more. The buyer's own signing still pays `costUsdc`.
+   */
+  olderSellerCostUsdc?: bigint;
   /** The attempt ended after it was sent, with no answer. */
   cutOff?: boolean;
   /** Its cost is counted already (no claim can count it again); only its usage is still to be attributed. */
@@ -967,6 +973,8 @@ export class BuyerPaymentManager {
       ? computeUsageCostUsdc(usage, pricing)
       : usage.inputTokens + usage.outputTokens + usage.cachedInputTokens > 0n ? record.costUsdc : 0n;
     record.costUsdc = authenticated < record.costUsdc ? authenticated : record.costUsdc;
+    // The worker's authenticated usage is the whole of what is owed; no older reading of the answer counts.
+    delete record.olderSellerCostUsdc;
     record.usage = { inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens, outputTokens: usage.outputTokens };
   }
 
@@ -2062,7 +2070,7 @@ export class BuyerPaymentManager {
       }
     }
     // A worker request evicted unpaid is never paid: its late answer owes nothing.
-    ledger.set(requestId, this._workerDeliveries.isForgotten(sellerPeerId, requestId) ? { ...delivered, costUsdc: 0n } : { ...delivered });
+    ledger.set(requestId, this._workerDeliveries.isForgotten(sellerPeerId, requestId) ? { ...delivered, costUsdc: 0n, olderSellerCostUsdc: undefined } : { ...delivered });
     this._priceFromWorkerUsage(sellerPeerId, requestId);
   }
 
@@ -2744,8 +2752,11 @@ export class BuyerPaymentManager {
     // claim more than the response shows (an agent's internal tool turns, a
     // different usage report), so the frame is not refused: the rest is signed
     // only while it fits the overdraft window, like any prompt.
+    // An older seller reads one usage shape higher than this buyer does
+    // (`olderSellerCostUsdc`); its claim is judged against that reading, so the
+    // difference does not use up the overdraft window and stall it.
     const verifiableCost = record
-      ? this._costCeilingWithTolerance(record.costUsdc, requestBilling)
+      ? this._costCeilingWithTolerance(record.olderSellerCostUsdc ?? record.costUsdc, requestBilling)
       : 0n;
     if (verifiedCostDelta > verifiableCost) {
       debugWarn(

@@ -41,7 +41,7 @@ import { boundedUsage, chatOutputLimit, usageForBilling } from './estimated-usag
 import { computeCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
-import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
+import { extractUsageBeforeDetailsSubset, nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
@@ -1329,6 +1329,20 @@ export class BuyerPaymentNegotiator {
       : 0n;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
+    // A seller on an older release adds `prompt_tokens_details.cached_tokens` beside `input_tokens`
+    // on top of the input. Its charge for such an answer is judged by its own reading, the higher
+    // one, so mixed versions keep working; a current seller bills the lower one.
+    let olderSellerCostUsdc: bigint | undefined;
+    if (pricing && !unitBilling && requestBody) {
+      const olderUsage = boundedUsage(
+        usageForBilling(requestBody, response, extractUsageBeforeDetailsSubset).usage,
+        requestBody.length,
+        elapsedMs,
+        requestedMaxOutputTokens(requestBody),
+      );
+      const olderCost = computeCostUsdc(olderUsage.freshInputTokens, olderUsage.outputTokens, pricing, olderUsage.cachedInputTokens);
+      if (olderCost > costUsdc) olderSellerCostUsdc = olderCost;
+    }
     if (costUsdc <= 0n && !pricing && !unitBilling) return;
 
     // What the seller may charge for this response, with its NeedAuth or
@@ -1336,6 +1350,7 @@ export class BuyerPaymentNegotiator {
     // delivered response: nothing is owed for it, either way.
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
+      ...(olderSellerCostUsdc !== undefined ? { olderSellerCostUsdc } : {}),
       service,
       ...(sentPricing !== undefined ? { sentPricing } : {}),
       usage: {
