@@ -54,11 +54,11 @@ function createMockPaymentMux(): PaymentMux & { sentNeedAuths: unknown[] } {
   return mux as unknown as PaymentMux & { sentNeedAuths: unknown[] };
 }
 
-function metadataFor(inputTokens: bigint): SpendingAuthMetadata {
+function metadataFor(requests: bigint): SpendingAuthMetadata {
   return {
-    cumulativeInputTokens: inputTokens,
+    cumulativeInputTokens: 0n,
     cumulativeOutputTokens: 0n,
-    cumulativeRequestCount: 0n,
+    cumulativeRequestCount: requests,
   };
 }
 

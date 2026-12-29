@@ -4,6 +4,8 @@ slug: /quickstart
 description: Run an Antseed gateway, claim its console, add funds, create an API key and send your first request.
 ---
 
+import AgentSetup from './_agent-setup.mdx';
+
 # Quickstart
 
 This guide takes you from nothing to a working API request through your own Antseed gateway. The gateway gives you an OpenAI- and Anthropic-compatible API, API keys with budgets, and a web console at `/console` where you manage everything.
@@ -14,6 +16,10 @@ Pick where the gateway runs, then follow the common steps.
 - **On your computer**: quickest to try. Keys only work while your computer is on, and only on that computer unless you publish it with a [tunnel](/docs/tunnels).
 
 You can start on your computer and [move the gateway to a server](/docs/gateway/migrate) later, keeping its keys, members and wallets.
+
+## Fastest: let your coding agent set it up
+
+<AgentSetup />
 
 ## On your computer
 
