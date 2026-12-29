@@ -6,7 +6,7 @@ import { BUDGET_PERIODS, type BudgetLimits, type BudgetPeriod } from '../../../g
 import { formatUsdc, optionalUsdcToDecimalString, parseUsdToUsdc } from '../../../gateway/money.js'
 import { GatewayStore, type ApiKeyRecord, type MemberRecord, type WorkspaceRecord } from '../../../gateway/store.js'
 import type { GatewayTopupConfig } from '../../../gateway/runtime.js'
-import { readX402Requests, type X402RequestsConfig } from '../../../gateway/x402-requests.js'
+import { LOOPBACK_ADDRESSES, readX402Requests, type X402RequestsConfig } from '../../../gateway/x402-requests.js'
 import { AuthDb } from '../../../gateway/auth/db.js'
 import { loadConfig } from '../../../config/loader.js'
 import { portInUse } from '../../../gateway/bundle.js'
@@ -255,7 +255,7 @@ export function x402RequestsConfig(options: { x402Requests?: string; host?: stri
   const file = options.x402Requests ?? process.env['ANTSEED_X402_REQUESTS']
   if (!file) return undefined
   // The gateway sends each sold request to itself, and takes it only over loopback.
-  if (options.host && !['127.0.0.1', '::1', '0.0.0.0', '::'].includes(options.host)) throw new Error(`Selling requests needs --host 127.0.0.1, ::1, 0.0.0.0 or ::, not ${options.host}.`)
+  if (options.host && !LOOPBACK_ADDRESSES.has(options.host)) throw new Error(`Selling requests needs --host 127.0.0.1, ::1, 0.0.0.0 or ::, not ${options.host}.`)
   return readX402Requests(file)
 }
 

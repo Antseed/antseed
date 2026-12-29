@@ -36,6 +36,14 @@ const ALREADY_SETTLED = 'invalid_exact_canton_payment_already_settled'
 /** The refusal of a payment that was sent to be settled for another request, or that has bought another answer. */
 const DUPLICATE = 'duplicate_settlement'
 
+/** Where a gateway that sells can listen, and where it reaches itself then. */
+export const LOOPBACK_ADDRESSES: ReadonlyMap<string, string> = new Map([
+  ['127.0.0.1', '127.0.0.1'],
+  ['0.0.0.0', '127.0.0.1'],
+  ['::1', '::1'],
+  ['::', '::1'],
+])
+
 const ConfigSchema = z.strictObject({
   /** The API key sold requests run under: its spend limits and routing policy apply. */
   keyId: z.string(),
@@ -287,7 +295,7 @@ export class X402Requests {
     if (!port()) throw new Error('the gateway is stopping')
     const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
       // A new connection: the gateway could just be closing one that was kept open.
-      http.request({ host: listenHost?.startsWith('::') ? '::1' : '127.0.0.1', port: port(), agent: false, method: 'POST', path: CHAT_COMPLETIONS_PATH, headers }, resolve).on('error', reject).end(body)
+      http.request({ host: LOOPBACK_ADDRESSES.get(listenHost ?? '') ?? '127.0.0.1', port: port(), agent: false, method: 'POST', path: CHAT_COMPLETIONS_PATH, headers }, resolve).on('error', reject).end(body)
     })
     const answer = await readBody(response, MAX_ANSWER_BYTES)
     if (!answer) throw new Error(`the answer is longer than ${MAX_ANSWER_BYTES} bytes`)
