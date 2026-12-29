@@ -323,7 +323,7 @@ test('hundreds of wrong DHT entries do not keep an auditor from another it never
 
 test('an auditor behind many silent addresses holds up a post for seconds only, and is still found', async (t) => {
   const dht = await localDht(t)
-  const [a, b, hidden] = [await auditor(t, dht, false, { connectTimeoutMs: 3_000 }), await auditor(t, dht), await auditor(t, dht)]
+  const [a, b, hidden] = [await auditor(t, dht, false, { connectTimeoutMs: 4_000 }), await auditor(t, dht), await auditor(t, dht)]
   const all = [a, b, hidden]
   await readPosts(channel(hidden, all), NOW)
   await postState(channel(b, all), state({ progressAt: 5 }), NOW)
@@ -334,13 +334,13 @@ test('an auditor behind many silent addresses holds up a post for seconds only, 
   })))
   const real = { host: LOCALHOST, port: hidden.network.port! }
   t.mock.method(DHTNode.prototype, 'lookupEach', async () => [[{ host: LOCALHOST, port: b.network.port! }], [...wrong, real]])
-  // The addresses are called in the order given: the real one last, after 9 s.
+  // The addresses are called in the order given: the real one last, after 12 s.
   let random = 0
   t.mock.method(Math, 'random', () => (random += 1e-6))
 
   const started = Date.now()
   assert.deepEqual((await postState(channel(a, all), state(), NOW)).outOfReach, [{ auditor: hidden.address, reason: 'no answer' }])
-  assert.ok(Date.now() - started < 8_000, `took ${Date.now() - started} ms`)
+  assert.ok(Date.now() - started < 11_500, `took ${Date.now() - started} ms`)
   assert.equal((await storeOf(a)).posts[b.address]?.state.progressAt, 5)
 
   while (!(await storeOf(a)).addresses[hidden.address] && Date.now() - started < 20_000) await delay(50)
@@ -348,6 +348,28 @@ test('an auditor behind many silent addresses holds up a post for seconds only, 
   const again = Date.now()
   assert.deepEqual((await postState(channel(a, all), state(), NOW)).outOfReach, [])
   assert.ok(Date.now() - again < 2_000, 'the address that worked comes first')
+})
+
+test('slow DHT nodes hold up a post for seconds only, and nobody who was reached before', async (t) => {
+  const dht = await localDht(t)
+  const [a, b, late] = [await auditor(t, dht), await auditor(t, dht), await auditor(t, dht)]
+  const all = [a, b, late]
+  await readPosts(channel(b, [a, b]), NOW)
+  await readPosts(channel(late, all), NOW)
+  await postState(channel(a, [a, b]), state(), NOW)
+  assert.ok((await storeOf(a)).addresses[b.address])
+
+  const real = { host: LOCALHOST, port: late.network.port! }
+  t.mock.method(DHTNode.prototype, 'lookupEach', async () => { await delay(12_000); return [[], [real]] })
+  t.mock.method(DHTNode.prototype, 'announce', () => delay(12_000))
+  const started = Date.now()
+  const posting = postState(channel(a, all), state({ progressAt: 5 }), NOW + 1)
+  while ((await storeOf(b)).posts[a.address]?.state.progressAt !== 5 && Date.now() - started < 5_000) await delay(20)
+  assert.ok(Date.now() - started < 5_000, 'the saved address is called at once')
+  assert.deepEqual((await posting).outOfReach, [{ auditor: late.address, reason: 'not found' }])
+  assert.ok(Date.now() - started < 11_500, `took ${Date.now() - started} ms`)
+  while (!(await storeOf(a)).addresses[late.address] && Date.now() - started < 20_000) await delay(50)
+  assert.deepEqual((await storeOf(a)).addresses[late.address], real, 'what the DHT finds later is still called')
 })
 
 test('someone in between who passes the handshake on and then nothing more does not keep auditors apart', async (t) => {
