@@ -87,8 +87,9 @@ export function writeJsonFileAtomic(dir: string, name: string, data: unknown, op
     unsyncedDirectories.delete(entry);
   }
   const file = join(dir, name);
-  // This write's own temporary file, created new: another writer of the same record can't truncate or reuse it.
-  const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
+  // This write's own temporary file, created new: another writer of the same record can't truncate or reuse it. Its name
+  // doesn't grow with the record's, so a record whose name the file system takes never fails on a name too long.
+  const temp = join(dir, `.${randomBytes(6).toString('hex')}.tmp`);
   const fd = openSync(temp, 'wx', 0o600);
   try {
     try {
