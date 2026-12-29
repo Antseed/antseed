@@ -762,14 +762,24 @@ describe('seller first-token time after a slow answer', () => {
     }
   });
 
-  it('an old slow start fades to the time the seller reports when that is slower than its peers', () => {
+  it('a slow time a seller reports does not keep it out after its own slow answer has faded', () => {
     const book = new SellerHealthBook();
-    const slow = seller('a', 0.1, 0.3, { reported: { requests: 100, successRate: 1, firstTokenMsP50: 9_000 } });
-    const fast = seller('b', 0.1, 0.3);
+    // The 9 s are the median over all its buyers. Conversations carry an affinity key, so none of them probes it.
+    const slow = seller('a', 0.1, 0.3, { channelOpen: true, reported: { requests: 100, successRate: 1, firstTokenMsP50: 9_000 } });
+    const fast = seller('b', 0.1, 0.3, { channelOpen: true });
     stream(book, slow, 15_000);
-    const later = NOW + 600 * MINUTE;
-    stream(book, fast, 500, later);
-    expect(route(book, [slow, fast], later).scores.get(slow)!.observedFirstTokenMs).toBeCloseTo(9_000, 0);
+    stream(book, fast, 500, NOW, 10);
+    const poolAt = (minutes: number) => {
+      const at = NOW + minutes * MINUTE;
+      stream(book, fast, 500, at);
+      return poolOf(order([slow, fast], book, { now: at, affinityKey: `chat-${minutes}`, explorationRate: 1 }, { inputTokens: 1_000, outputTokens: 50, streamed: true }));
+    };
+    expect(poolAt(30)).toEqual(['b']);
+    expect(poolAt(180)).toEqual(['a', 'b']);
+    // Until the buyer has measured it, what it reports still counts.
+    const unmeasured = route(new SellerHealthBook(), [slow]).scores.get(slow)!;
+    expect(unmeasured.observedFirstTokenMs).toBeNull();
+    expect(unmeasured.expectedSeconds).toBeCloseTo(9 + 200 / 50);
   });
 
   it('only a slow start fades, and the answer timeout keeps counting the recorded one', () => {
@@ -902,5 +912,74 @@ describe('seller first-token time after a slow answer', () => {
     };
     for (const malformed of [undefined, null, 7, {}, { ms: -1, at: NOW }, { ms: 'slow', at: NOW }, { ms: 5, at: null }]) expect(counted(malformed)).toBeCloseTo(15_000);
     expect(counted({ ms: 9_000, at: NOW + 60 * MINUTE })).toBeCloseTo(9_000);
+  });
+
+  it('one fast answer after a pause does not hide that a slow seller is still slow', () => {
+    for (const streamed of [true, false]) {
+      const book = new SellerHealthBook();
+      const slow = seller('a', 0.1, 0.3), steady = seller('b', 0.1, 0.3);
+      const answer = (s: Seller, firstTokenMs: number, at: number): void =>
+        book.recordSuccess(s.peerId, s.serviceId, at, { firstTokenMs, streamed });
+      for (let i = 0; i < 10; i += 1) { answer(slow, 20_000, NOW); answer(steady, 8_000, NOW); }
+      const later = NOW + 60 * MINUTE;
+      answer(steady, 8_000, later);
+      const ranked = (from: SellerHealthBook) => route(from, [slow, steady], later, streamed).ordered.map((s) => s.peerId[0]);
+      answer(slow, 1_000, later);
+      expect(ranked(book)).toEqual(['a', 'b']);
+      const restored = SellerHealthBook.parse(JSON.parse(JSON.stringify(book.serialize(later))), later);
+      for (const current of [book, restored]) {
+        for (let i = 0; i < 2; i += 1) {
+          current.recordSuccess(slow.peerId, slow.serviceId, later, { firstTokenMs: 20_000, streamed });
+          expect(ranked(current)).toEqual(['b', 'a']);
+        }
+      }
+    }
+  });
+
+  it('answers a bit faster than before are not taken for a recovery after one very fast one', () => {
+    const book = new SellerHealthBook();
+    const slow = seller('a', 0.1, 0.3), steady = seller('b', 0.1, 0.3);
+    stream(book, slow, 30_000, NOW, 10);
+    stream(book, steady, 5_000, NOW, 10);
+    const later = NOW + 60 * MINUTE;
+    stream(book, steady, 5_000, later, 3);
+    stream(book, slow, 1_000, later);
+    stream(book, slow, 9_000, later, 2);
+    expect(route(book, [slow, steady], later).ordered.map((s) => s.peerId[0])).toEqual(['b', 'a']);
+  });
+
+  it('a slow seller that really recovered stays ahead after a few fast answers, also when one is slow later', () => {
+    const book = new SellerHealthBook();
+    const recovered = seller('a', 0.1, 0.3), steady = seller('b', 0.1, 0.3);
+    stream(book, recovered, 20_000, NOW, 10);
+    const later = NOW + 60 * MINUTE;
+    stream(book, steady, 8_000, later, 10);
+    stream(book, recovered, 1_000, later, 8);
+    expect(route(book, [recovered, steady], later).scores.get(recovered)!.observedFirstTokenMs).toBeLessThan(1_100);
+    stream(book, recovered, 20_000, later);
+    expect(route(book, [recovered, steady], later).ordered.map((s) => s.peerId[0])).toEqual(['a', 'b']);
+  });
+
+  it('a record saved before routing kept its own start ages from when it was saved, not from later answers without one', () => {
+    const slow = seller('a', 0.1, 0.3), fast = seller('b', 0.1, 0.3);
+    const legacy = [[`${slow.peerId}|model-x`, {
+      successes: 5, failures: 0, decayedAt: NOW, firstTokenMs: 15_000, streamFirstTokenMs: 15_000, tokensPerSecond: 50,
+      lastSuccessAt: NOW, lastFailureAt: 0, lastFailureReason: null,
+    }]];
+    const later = NOW + 60 * MINUTE;
+    const faded = 500 + 14_500 * 0.5 ** 4;
+    for (const [timing, streamed] of [
+      [{ firstTokenMs: 1_000, streamed: false }, true],
+      [{ firstTokenMs: null, streamed: true }, true],
+      [{ firstTokenMs: null, streamed: false }, false],
+    ] as const) {
+      const book = SellerHealthBook.parse(legacy, NOW);
+      stream(book, fast, 500, later);
+      book.recordSuccess(slow.peerId, slow.serviceId, later, timing);
+      const reloaded = SellerHealthBook.parse(JSON.parse(JSON.stringify(book.serialize(later))), later);
+      for (const from of [book, reloaded]) {
+        expect(route(from, [slow, fast], later, streamed).scores.get(slow)!.observedFirstTokenMs).toBeCloseTo(faded);
+      }
+    }
   });
 });
