@@ -376,14 +376,14 @@ export class X402Requests {
   }
 
   /** The sellers that the buyer would ask for `model`, best first, and what the wallet of the key has for the paid ones. */
-  private async _findSellers(model: string, key: ApiKeyRecord, policy: RoutingPolicy, { buyerPort, controlSecret }: GatewayServerOptions): Promise<Sellers> {
+  private async _findSellers(model: string, key: ApiKeyRecord, policy: RoutingPolicy, { accounting, buyerPort, controlSecret }: GatewayServerOptions): Promise<Sellers> {
     const buyer = defaultBuyerClient({ buyerPort, controlSecret: controlSecret ?? '' })
     const query = new URLSearchParams({ model, protocol: 'openai-chat-completions' })
     // Fails if the buyer can't load the key's wallet: it would refuse the request too.
-    const { protocol, pinnedPeerId, maxReserveAmountUsdc, candidates } = await buyerJson(buyer, withIdentity(`/_antseed/route-preview?${query}`, key.buyerIdentity), { policy, timeoutMs: PREVIEW_TIMEOUT_MS }) as Pick<RoutePreviewResponse, 'candidates'> & Partial<RoutePreviewResponse>
+    const { protocol, pinnedPeerId, maxPerRequestUsdc, maxReserveAmountUsdc, candidates } = await buyerJson(buyer, withIdentity(`/_antseed/route-preview?${query}`, key.buyerIdentity), { policy, timeoutMs: PREVIEW_TIMEOUT_MS }) as Pick<RoutePreviewResponse, 'candidates'> & Partial<RoutePreviewResponse>
     const channelUsdc = Number(maxReserveAmountUsdc)
     // An older buyer ignores the protocol: its candidates may only answer requests of other APIs.
-    if (protocol !== query.get('protocol') || !channelUsdc) throw new Error('the buyer is too old to say who answers chat completions and what a channel takes: update it')
+    if (protocol !== query.get('protocol') || !maxPerRequestUsdc || !channelUsdc) throw new Error('the buyer is too old to say who answers chat completions and what they may cost: update it')
     // Pinned, the buyer asks no other seller, and doesn't remember when that one asks it to come back later.
     if (pinnedPeerId) throw new Error('the buyer is pinned to one seller: remove the pin, and allow only that seller in the policy of the key')
     const allowed = candidates.filter(({ eligible }) => eligible)
@@ -397,6 +397,8 @@ export class X402Requests {
     const paid = sellers.filter((seller) => !isFree(seller))
     if (paid.length === 0) return found
     try {
+      // The request could cost more than what the key's limits have room for.
+      if (Number(maxPerRequestUsdc) > accounting.holdUsdc) throw new Error("the buyer's payments.maxPerRequestUsdc is higher than the gateway's: set the same for both, and restart the gateway")
       // Other requests could take the credits while a client pays. Those of the default wallet may not even pass the gateway.
       if (key.buyerIdentity === DEFAULT_BUYER_IDENTITY) throw new Error('its key needs a wallet of its own: create the key with --new-identity')
       if (this._store.hasOtherActiveKeyForIdentity(key.buyerIdentity, key.id)) throw new Error('another active key uses the wallet of its key: revoke that one')

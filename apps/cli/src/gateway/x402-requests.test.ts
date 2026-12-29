@@ -28,8 +28,8 @@ const FILE = {
   maxOutputTokens: 500,
 }
 const FEE = { feePayer: 'facilitator::1220cc', synchronizerId: 'global-domain::1220dd' }
-/** What a buyer says besides the sellers that it could ask: a new payment channel takes up to $1 of its credits. */
-const PREVIEW = { protocol: 'openai-chat-completions', maxReserveAmountUsdc: '1000000' }
+/** What a buyer says besides the sellers that it could ask: a request may cost $0.30, and a new payment channel takes up to $1 of its credits. */
+const PREVIEW = { protocol: 'openai-chat-completions', maxPerRequestUsdc: '300000', maxReserveAmountUsdc: '1000000' }
 const FREE_SELLER = { peerId: 'a'.repeat(40), eligible: true, inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
 /** For a payment that has bought an answer: the same request would get that one again. */
 const OTHER_REQUEST = { max_tokens: 5 }
@@ -779,7 +779,7 @@ test('nobody pays while requests cannot be served, and only the operator learns 
   }
   await refused(/no seller for deepseek-v4-flash that the key allows$/)
   assert.deepEqual(asked, ['/_antseed/route-preview?model=deepseek-v4-flash&protocol=openai-chat-completions&identity=team-a', { allowedPeerIds }])
-  // Those that it knows would not answer, or it asks no seller but one. An older buyer has no preview, or one that ignores the protocol and says nothing of channels.
+  // Those that it knows would not answer, or it asks no seller but one. An older buyer has no preview, or one that ignores the protocol and names no limits.
   const candidates = [{ peerId: 'a'.repeat(40), eligible: true }]
   const unavailable = ['asked this wallet to come back later', 'is free only for its stakers', 'asked this wallet to come back later'].map((unavailable) => ({ ...FREE_SELLER, unavailable }))
   for (const [status, preview, reason] of [
@@ -788,6 +788,9 @@ test('nobody pays while requests cannot be served, and only the operator learns 
     [404, {}, /HTTP 404/],
     [200, { ...PREVIEW, protocol: undefined, candidates }, /too old.*update it$/],
     [200, { ...PREVIEW, maxReserveAmountUsdc: null, candidates }, /too old.*update it$/],
+    [200, { ...PREVIEW, maxPerRequestUsdc: undefined, candidates }, /too old.*update it$/],
+    // A request may cost more than what the gateway holds for it against the limits of the key.
+    [200, { ...PREVIEW, maxPerRequestUsdc: '300001', candidates }, /maxPerRequestUsdc is higher than the gateway's/],
   ] as const) {
     answers.preview = (res) => json(res, status, preview)
     await refused(reason)
@@ -809,13 +812,14 @@ test('a request goes only to sellers that the buyer can pay, and nobody pays whi
     ({ peerId: peerId.repeat(40), eligible: true, inputUsdPerMillion: price, outputUsdPerMillion: price, cachedInputUsdPerMillion: cached })
   const [first, second] = [seller('a', 0.3), seller('b', 0.3)]
   let payments = 0
-  for (const [sellers, available, candidates, maxReserveAmountUsdc = '1000000'] of [
+  for (const [sellers, available, candidates, limits] of [
     ['ab', '2.000000', [first, second, seller('c', 0.3)]],
     // What a channel takes is up to the running buyer: it can be restarted alone, with another limit.
     ['', '2.250000', [first, second]],
-    ['a', '2.250000', [first, second], '750000'],
-    // A free seller needs no credits.
+    ['a', '2.250000', [first, second], { maxReserveAmountUsdc: '750000' }],
+    // A free seller needs no credits, and has no limit.
     ['abd', '9.000000', [first, seller('d', 0), second, seller('c', 0.3)]],
+    ['b', '9.000000', [first, seller('b', 0)], { maxPerRequestUsdc: '600000' }],
     ['b', '0.000000', [first, seller('b', 0)]],
     ['', '0.000000', [first, { ...second, inputUsdPerMillion: 0 }]],
     ['', '0.000000', [first, { ...second, outputUsdPerMillion: 0 }]],
@@ -824,9 +828,9 @@ test('a request goes only to sellers that the buyer can pay, and nobody pays whi
     ['', '0.000000', [first, { ...seller('b', 0), eligible: false }]],
     ['', '0.000000', [first, { ...seller('b', 0), unavailable: 'is free only for its stakers' }]],
     ['b', '9.000000', [{ ...first, unavailable: 'did not answer the last request' }, seller('b', 0)]],
-  ] as Array<[string, string, object[], string?]>) {
+  ] as Array<[string, string, object[], object?]>) {
     wallet.balance = { available }
-    answers.preview = (res) => json(res, 200, { ...PREVIEW, maxReserveAmountUsdc, candidates })
+    answers.preview = (res) => json(res, 200, { ...PREVIEW, ...limits, candidates })
     const { status } = await ask(`tx-${payments}`)
     if (sellers) {
       payments += 1

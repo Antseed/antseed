@@ -283,11 +283,11 @@ test('route-preview shares routing logic and explains ineligible sellers', async
   assert.equal(bad.status, 400)
 })
 
-test('route-preview names the pinned seller, which gets every request, and what a channel can reserve', async (t) => {
-  const h = await startHarness(t, [cheap, pricey], { pinnedPeerId: pricey.peerId, maxReserveAmountUsdc: '750000' })
+test('route-preview names the pinned seller, which gets every request, and what a request and a channel can take', async (t) => {
+  const h = await startHarness(t, [cheap, pricey], { pinnedPeerId: pricey.peerId, maxPerRequestUsdc: '600000', maxReserveAmountUsdc: '750000' })
   const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({}) })
-  const { pinnedPeerId, maxReserveAmountUsdc } = await preview.json() as RoutePreviewResponse
-  assert.deepEqual([pinnedPeerId, maxReserveAmountUsdc], [pricey.peerId, '750000'])
+  const { pinnedPeerId, maxPerRequestUsdc, maxReserveAmountUsdc } = await preview.json() as RoutePreviewResponse
+  assert.deepEqual([pinnedPeerId, maxPerRequestUsdc, maxReserveAmountUsdc], [pricey.peerId, '600000', '750000'])
 })
 
 test('route-preview for one API judges a seller by the provider that a request of that API uses', async (t) => {

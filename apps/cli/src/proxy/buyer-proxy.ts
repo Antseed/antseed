@@ -306,6 +306,8 @@ export interface BuyerProxyConfig {
    * buyer.state.json (`settings`), so `verifier run` can check it audits under the same limits.
    */
   maxPricing?: TokenPricingUsdPerMillion
+  /** `payments.maxPerRequestUsdc` (USDC base units), which one request may cost; only told by the route preview. */
+  maxPerRequestUsdc?: string
   /** `payments.maxReserveAmountUsdc` (USDC base units) each new payment channel reserves; recorded like `maxPricing`. */
   maxReserveAmountUsdc?: string
   /** Chain reads behind `GET /_antseed/balances`; absent when payments are disabled. */
@@ -426,7 +428,9 @@ export interface RoutePreviewResponse {
   protocol: ServiceApiProtocol | null
   /** The one seller that gets every request, which the candidates do not show. */
   pinnedPeerId: string | null
-  /** The most that a new payment channel reserves, as this buyer was started; its config file can say something else by now. */
+  /** The most that a request may cost, as this buyer was started; its config file, or the gateway's, can say something else by now. */
+  maxPerRequestUsdc: string | null
+  /** The most that a new payment channel reserves, likewise. */
   maxReserveAmountUsdc: string | null
   candidates: RoutePreviewCandidate[]
   /**
@@ -1783,6 +1787,7 @@ export class BuyerProxy {
 
   private readonly _minPeerReputation: number | null
   private readonly _maxPricing: TokenPricingUsdPerMillion | null
+  private readonly _maxPerRequestUsdc: string | null
   private readonly _maxReserveAmountUsdc: string | null
   /** Gateway control secret, read lazily (the gateway may create it after the buyer starts). */
   private _controlSecret: string | null = null
@@ -1803,6 +1808,7 @@ export class BuyerProxy {
     this._maxVideoDownloadBytes = config.maxVideoDownloadBytes ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES
     this._minPeerReputation = config.minPeerReputation ?? null
     this._maxPricing = config.maxPricing ? { ...config.maxPricing } : null
+    this._maxPerRequestUsdc = config.maxPerRequestUsdc ?? null
     this._maxReserveAmountUsdc = config.maxReserveAmountUsdc ?? null
     this._balanceReader = config.balanceReader ?? null
     this._restartHandler = config.onRestartRequested ?? null
@@ -2825,6 +2831,7 @@ export class BuyerProxy {
       model,
       protocol,
       pinnedPeerId: this._pinnedPeer,
+      maxPerRequestUsdc: this._maxPerRequestUsdc,
       maxReserveAmountUsdc: this._maxReserveAmountUsdc,
       candidates: await this._routePreview(model, policy, protocol, name === undefined ? undefined : identity),
       buyer: this._buyerPolicy(),
