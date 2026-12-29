@@ -152,25 +152,30 @@ describe('requestInputLimit', () => {
     expect(requestInputLimit(body).size).toBeLessThan(5_160 + 400);
   });
 
-  // Only the image's own data is left out: text beside it counts, wherever parts are read, and a message is no image.
+  // Only the image's own data is left out: all else counts, wherever parts are read.
   const TEXT = 'The seller checks every request. '.repeat(4_000);
   const IMAGES = [{ type: 'image_url', image_url: '' }, { type: 'image_url', image_url: { url: PNG } }, { type: 'input_image', image_url: PNG }, { type: 'computer_screenshot', file_id: 'file_1' },
-    { type: 'image_generation_call', result: PNG }, { type: 'image', url: PNG }, { type: 'image', source: SOURCE }, { type: 'image', source: { ...SOURCE, content: TEXT } }];
+    { type: 'image_generation_call', result: PNG }, { type: 'image', url: PNG }, { type: 'image', source: SOURCE },
+    { type: 'image_url', image_url: { url: PNG, detail: TEXT } }, { type: 'image', source: { ...SOURCE, content: TEXT } }];
   it.each<[string, (part: object) => object]>([
     ['a message', (part) => ({ messages: [{ role: 'user', ...part, content: TEXT }] })],
+    ['a turn with tool calls', (part) => ({ messages: [{ role: 'assistant', ...part, content: null, tool_calls: [{ id: 't1', type: 'function', function: { name: 'f', arguments: TEXT } }] }] })],
+    ['a turn with a function call', (part) => ({ messages: [{ role: 'assistant', ...part, content: null, function_call: { name: 'f', arguments: TEXT } }] })],
+    ['a turn with reasoning', (part) => ({ messages: [{ role: 'assistant', ...part, content: null, reasoning_content: TEXT }] })],
     ['a content part', (part) => ({ messages: [{ role: 'user', content: [{ ...part, text: TEXT }] }] })],
     ['an image sent back', (part) => ({ messages: [{ role: 'assistant', content: '', images: [{ ...part, text: TEXT }] }] })],
     ['a tool result', (part) => inResult([{ ...part, text: TEXT }])],
     ['a document', (part) => ({ messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'content', content: [{ ...part, text: TEXT }] } }] }] })],
     ['a document in a tool result', (part) => inResult([{ type: 'document', source: { type: 'content', content: [{ ...part, text: TEXT }] } }])],
     ['a Responses item', (part) => ({ input: [{ ...part, content: TEXT }] })],
+    ['a Responses item with a revised prompt', (part) => ({ input: [{ ...part, revised_prompt: TEXT }] })],
     ['a Responses output', (part) => ({ input: [{ type: 'computer_call_output', call_id: 'c1', output: { ...part, text: TEXT } }] })],
-    ['a code interpreter output', (part) => ({ input: [{ type: 'code_interpreter_call', id: 'ci_1', outputs: [{ ...part, text: TEXT }] }] })],
-  ])('counts the text beside the fields of an image in %s', (_name, place) => {
+    ['a code interpreter output', (part) => ({ input: [{ type: 'code_interpreter_call', id: 'ci_1', outputs: [{ ...part, logs: TEXT }] }] })],
+  ])('counts all but the data of an image in %s', (_name, place) => {
     const alone = promptForChecks(bytes(place({}))).promptTokens;
     for (const image of IMAGES) {
       const body = bytes(place(image));
-      expect(requestInputLimit(body).size).toBeGreaterThan(TEXT.length * ('source' in image && 'content' in image.source ? 2 : 1));
+      expect(requestInputLimit(body).size).toBeGreaterThan(TEXT.length * (JSON.stringify(image).includes(TEXT) ? 2 : 1));
       expect(promptForChecks(body).promptTokens).toBeGreaterThanOrEqual(alone);
     }
   });
@@ -199,10 +204,10 @@ describe('requestInputLimit', () => {
     expect(requestInputLimit(bytes(request))).toEqual({ size: bytes(request).length });
   });
 
-  it('counts a request with empty ids, images by id, documents of text and tools the client runs by its size', () => {
+  it('counts a request with empty ids, images by id, documents of text, a message typed as a file and tools the client runs by its size', () => {
     const tools = [...['bash_20250124', 'text_editor_20250728', 'computer_20251124', 'computer_toolset_20260801', 'memory_20250818', 'custom'].map((type) => ({ type, name: 'web_search' })), { type: 'function', function: { name: 'web_search' } }, { name: 'mcp' }];
     const content = [{ type: 'input_image', file_id: 'file_1' }, { type: 'image', source: { type: 'file', file_id: 'file_1' } }, { type: 'document', source: { type: 'text', data: 'Hi' } }, { type: 'document', source: { type: 'content', content: 'Hi' } }];
-    const limit = requestInputLimit(chat(content, { tools, previous_response_id: '', conversation: null, mcp_servers: [], prompt: { id: '' }, input: [{ type: 'item_reference', id: '' }] }));
+    const limit = requestInputLimit(chat(content, { tools, previous_response_id: '', conversation: null, mcp_servers: [], prompt: { id: '' }, input: [{ type: 'item_reference', id: '' }, { role: 'user', type: 'file', content: 'Hi' }] }));
     expect(limit.counted).toBe(limit.size + 32_768);
   });
 });

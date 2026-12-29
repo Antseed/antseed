@@ -82,22 +82,27 @@ const isString = (value: unknown): value is string => typeof value === 'string';
 const isFilled = (value: unknown): boolean => isString(value) && value !== '';
 
 /**
- * The field a content part has its image in, in the form its API defines: OpenAI Chat `image_url` (a URL
- * string or `{ url }`), OpenAI Responses `input_image` and `computer_screenshot` (`image_url` or `file_id`),
- * `image_generation_call` and the `image` of a code interpreter, or Anthropic Messages `image` (a `source`
- * of a known type). An upstream resizes an image before it reads it, so
- * its tokens stay near the flat allowance however large its encoding is. A message is no image.
+ * Where a content part has the data of its image (an object and its field), in the form its API defines:
+ * OpenAI Chat `image_url` (a URL string or `{ url }`), OpenAI Responses `input_image` and
+ * `computer_screenshot` (`image_url` or `file_id`), `image_generation_call` and the `image` of a code
+ * interpreter, or Anthropic Messages `image` (a `source` of a known type). An upstream resizes an image
+ * before it reads it, so its tokens stay near the flat allowance however large its encoding is.
  */
-function imageField(part: Record<string, unknown>): string | undefined {
-  if (part.role !== undefined) return undefined;
+function imageData(part: Record<string, unknown>): [holder: object, field: string] | undefined {
+  const at = (holder: unknown, field: string): [object, string] | undefined => isRecord(holder) && isString(holder[field]) ? [holder, field] : undefined;
   switch (part.type) {
-    case 'image_url': return isString(part.image_url) || (isRecord(part.image_url) && isString(part.image_url.url)) ? 'image_url' : undefined;
+    case 'image_url': {
+      const url = at(part.image_url, 'url');
+      // An `image_url` with nothing but its `url` goes whole.
+      return url && Object.keys(url[0]).length === 1 ? [part, 'image_url'] : url ?? at(part, 'image_url');
+    }
     case 'input_image':
-    case 'computer_screenshot': return ['image_url', 'file_id'].find((field) => isString(part[field]));
-    case 'image_generation_call': return isString(part.result) ? 'result' : undefined;
-    case 'image':
-      if (isString(part.url)) return 'url';
-      return isRecord(part.source) && part.source.content === undefined && ['base64', 'url', 'file'].includes(part.source.type as string) ? 'source' : undefined;
+    case 'computer_screenshot': return at(part, 'image_url') ?? at(part, 'file_id');
+    case 'image_generation_call': return at(part, 'result');
+    case 'image': {
+      const type = isRecord(part.source) ? part.source.type : undefined;
+      return at(part, 'url') ?? at(part.source, type === 'base64' ? 'data' : type === 'file' ? 'file_id' : 'url');
+    }
     default: return undefined;
   }
 }
@@ -112,7 +117,7 @@ function isFilePart(part: Record<string, unknown>): boolean {
 }
 
 /**
- * The content parts of a chat request, found only where the APIs put them: in each message, tool result
+ * The content parts of a chat request (a message is none), found only where the APIs put them: in each message, tool result
  * and document made of parts, in the output of a Responses item, and the images of an earlier answer sent
  * back. An object shaped like an image anywhere else (a tool's input or schema, a default, application
  * data) is text the model reads, and counts as text.
@@ -123,7 +128,7 @@ function contentParts(request: Record<string, unknown>): Record<string, unknown>
   const addFrom = (parts: unknown, levels: number): void => {
     for (const part of Array.isArray(parts) ? parts : [parts]) {
       if (!isRecord(part)) continue;
-      found.push(part);
+      if (part.role === undefined) found.push(part);
       if (levels === 1) continue;
       for (const inner of [part.content, part.output, part.outputs, part.images, isRecord(part.source) && part.source.content]) addFrom(inner, levels - 1);
     }
@@ -133,13 +138,13 @@ function contentParts(request: Record<string, unknown>): Record<string, unknown>
   return found;
 }
 
-/** A chat request as sent, with the field of each image left out, and how many there are. The body as sent when it is not a JSON object or nested too deeply to write again. */
+/** A chat request as sent, with only the data of each image left out, and how many there are. The body as sent when it is not a JSON object or nested too deeply to write again. */
 function withoutImages(body: Uint8Array, request: Record<string, unknown> | null): { body: Uint8Array; images: number } {
   try {
     const images = new Map<unknown, string>();
     for (const part of request ? contentParts(request) : []) {
-      const field = imageField(part);
-      if (field) images.set(part, field);
+      const data = imageData(part);
+      if (data) images.set(...data);
     }
     if (images.size > 0) {
       const text = JSON.stringify(request, function (this: unknown, key: string, value: unknown) { return images.get(this) === key ? undefined : value; });
