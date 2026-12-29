@@ -31,7 +31,7 @@ import {
 import { asErrorMessage } from '../utils.js';
 import { TurnSlot } from './turn-slot.js';
 import { setUpTurnConversation } from './conversation-setup.js';
-import { toolApprovalDecision, toolApprovalDecisionLabel, toolApprovalKeyboard } from './approval-keyboard.js';
+import { parseToolApprovalCallback, toolApprovalDecisionLabel, toolApprovalKeyboard } from './approval-keyboard.js';
 
 function telegramModelPickerText(hasModels: boolean): string {
   return hasModels
@@ -610,17 +610,12 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
       await handleModelPick(query, Number(modelMatch[1]), Number(modelMatch[2]));
       return;
     }
-    const match = /^apr:(a1|ap|d):(.+)$/.exec(query.data ?? '');
-    const decisionCode = match?.[1];
-    const approvalId = match?.[2];
-    if (!decisionCode || !approvalId) {
+    const press = parseToolApprovalCallback(query.data, (id) => approvalCanAlwaysAllow.get(id) === true);
+    if (!press) {
       await client.answerCallbackQuery(query.id).catch(() => {});
       return;
     }
-    const decision = toolApprovalDecision(
-      decisionCode as 'a1' | 'ap' | 'd',
-      approvalCanAlwaysAllow.get(approvalId) === true,
-    );
+    const { approvalId, decision } = press;
     const pending = pendingApprovals.get(approvalId);
     pendingApprovals.delete(approvalId);
     approvalCanAlwaysAllow.delete(approvalId);
