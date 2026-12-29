@@ -2992,6 +2992,69 @@ describe('BuyerPaymentManager', () => {
       expect(metadata.services).toMatchObject([{ ...counts, cumulativeCachedInputTokens: BigInt(signs[1]) }]);
     });
 
+    // Fresh input 3, cached 0.3 and output 15 per token: this buyer counted 1000 cached input and 1000 output tokens.
+    const receiveMixed = () => {
+      receiveImages('mixed', 1n, 'some');
+      manager.recordDeliveredResponse(sellerPeerId, 'mixed', {
+        costUsdc: IMAGE + 15_300n, imageCostUsdc: IMAGE, service: 'image', refused: 'some',
+        sentPricing: { inputUsdPerMillion: 3, cachedInputUsdPerMillion: 0.3, outputUsdPerMillion: 15 },
+        usage: { inputTokens: 1_000n, cachedInputTokens: 1_000n, outputTokens: 1_000n, unitUsage: images(1n) },
+      });
+    };
+    const claimMixed = (channelId: string, cost: bigint, tokens: Record<string, string>) => manager.handleNeedAuth(sellerPeerId, {
+      channelId, requestId: 'mixed', requiredCumulativeAmount: cost.toString(), currentAcceptedCumulative: '0', deposit: '10000000',
+      lastRequestCost: cost.toString(), cachedInputTokens: '0', outputTokens: '0', ...tokens,
+      billingUsage: { version: 1, units: { output_images: '1' } },
+    }, mux);
+    const imageOnly = {
+      cumulativeInputTokens: 0n, cumulativeOutputTokens: OUTPUT_IMAGE_TOKEN_EQUIVALENT, cumulativeRequestCount: 1n, cumulativeOutputImages: 1n,
+    };
+    const signedMetadata = () => decodeSpendingAuthMetadata(manager.latestSpendingAuth(sellerPeerId)!.metadata);
+
+    it.each<[string, (channelId: string) => Promise<unknown>]>([
+      ['for that answer', () => manager.signPerRequestAuth(sellerPeerId, {
+        inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'mixed', service: 'image', unitUsage: images(1n),
+        reportedInputTokens: 1_000n, reportedCachedInputTokens: 1_000n, reportedOutputTokens: 1_000n,
+      })],
+      ['for another answer', async () => {
+        manager.recordDeliveredResponse(sellerPeerId, 'free', { costUsdc: 0n });
+        await manager.signPerRequestAuth(sellerPeerId, { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'gone', sellerClaimedCost: 0n });
+      }],
+    ])('signs only the tokens paid for when what was signed ahead covers a mixed answer, with the next signing %s', async (_name, signNext) => {
+      const channelId = await openChannel();
+      await prompt(channelId, 50_000n);
+      expect(signed()).toBe(50_000n);
+      receiveMixed();
+      await claimMixed(channelId, 43_000n, { inputTokens: '1000', freshInputTokens: '1000' });
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE);
+      await signNext(channelId);
+      expect(signedMetadata()).toMatchObject(imageOnly);
+      expect(signedMetadata().services.reduce((sum, { cumulativeCachedInputTokens }) => sum + cumulativeCachedInputTokens, 0n)).toBe(0n);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE);
+      expect(signed()).toBe(50_000n);
+    });
+
+    it('signs no input a claim for a mixed answer states in total and bills in no part', async () => {
+      const channelId = await openChannel();
+      receiveMixed();
+      await claimMixed(channelId, IMAGE, { inputTokens: '1000', freshInputTokens: '0' });
+      expect(signed()).toBe(IMAGE);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE);
+      expect(signedMetadata()).toMatchObject(imageOnly);
+    });
+
+    it('signs the cached input of a mixed answer in the total too when its seller counts it apart, and pays the claim in full', async () => {
+      const channelId = await openChannel();
+      receiveMixed();
+      // Within the cost tolerance: 1010 cached input tokens at 0.3 are 303.
+      const cost = IMAGE + 15_303n;
+      await claimMixed(channelId, cost, { inputTokens: '0', freshInputTokens: '0', cachedInputTokens: '1010', outputTokens: '1000' });
+      expect(signed()).toBe(cost);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(cost);
+      expect(signedMetadata()).toMatchObject({ cumulativeInputTokens: 1_000n, cumulativeOutputTokens: 1_000n + OUTPUT_IMAGE_TOKEN_EQUIVALENT });
+      expect(signedMetadata().services[0]!.cumulativeCachedInputTokens).toBe(1_000n);
+    });
+
     describe('from an older seller, which reads its usage higher', () => {
       const OLDER = 3n * IMAGE;
       const worker = '0x' + '77'.repeat(20);

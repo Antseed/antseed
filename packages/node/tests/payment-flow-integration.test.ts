@@ -11,7 +11,7 @@ import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator
 import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import type { PeerInfo } from '../src/types/peer.js';
-import { decodeSpendingAuthMetadata } from '@antseed/protocol/signatures';
+import { decodeSpendingAuthMetadata, makeChannelsDomain, signSpendingAuth } from '@antseed/protocol/signatures';
 import type { SpendingAuthPayload, AuthAckPayload } from '../src/types/protocol.js';
 import type { Identity } from '../src/p2p/identity.js';
 import { bytesToHex } from '../src/utils/hex.js';
@@ -195,8 +195,12 @@ describe('Full Payment Flow Integration', () => {
     buyer.recordAndPersistTokens(sellerPeerId, 11, 100);
 
     // The seller checks the signature, for this channel: another channel's does not pass.
-    const { spendingAuthSig: _sig, ...unsigned } = latest;
-    expect(await seller.handleSpendingAuth(buyerPeerId, { ...unsigned, spendingAuthSig: admitted[0]!.payload.spendingAuthSig }, sellerSide)).toBe('rejected');
+    const signedFor = (id: string) => signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, SESSIONS_CONTRACT), {
+      channelId: id, cumulativeAmount: 1_000n, metadataHash: latest.metadataHash,
+    });
+    expect(await signedFor(channelId)).toBe(latest.spendingAuthSig);
+    const elsewhere = await signedFor('0x' + '99'.repeat(32));
+    expect(await seller.handleSpendingAuth(buyerPeerId, { ...latest, spendingAuthSig: elsewhere }, sellerSide)).toBe('rejected');
     // Only an acknowledgment that comes now lets the replay finish.
     buyer.clearLockConfirmation(sellerPeerId);
     const acknowledge = vi.spyOn(sellerSide, 'sendAuthAck');
