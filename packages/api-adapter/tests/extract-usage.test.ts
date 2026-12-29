@@ -96,7 +96,7 @@ describe('extractUsage', () => {
       },
     });
     expect(result.freshInputTokens).toBe(0);
-    expect(result.cachedInputTokens).toBe(100);
+    expect(result.cachedInputTokens).toBe(50);
   });
 
   it('unwraps OpenAI Responses SSE shape (response.completed event)', () => {
@@ -209,6 +209,24 @@ describe('extractUsage', () => {
     });
     expect(result.freshInputTokens).toBe(200);   // 1000 - 800
     expect(result.cachedInputTokens).toBe(800);
+  });
+
+  it.each([
+    ['prompt_tokens_details.cached_tokens', { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 10_000_000 } }],
+    ['prompt_cache_hit_tokens beside prompt_tokens', { prompt_tokens: 100, completion_tokens: 5, prompt_cache_hit_tokens: 10_000_000 }],
+    ['cache_read_input_tokens beside prompt_tokens', { prompt_tokens: 100, completion_tokens: 5, cache_read_input_tokens: 10_000_000 }],
+    ['input_tokens_details.cached_tokens beside input_tokens', { input_tokens: 100, output_tokens: 5, input_tokens_details: { cached_tokens: 10_000_000 } }],
+    ['input_tokens_details beside cache_read_input_tokens', { input_tokens: 100, output_tokens: 5, cache_read_input_tokens: 10_000_000, input_tokens_details: { cached_tokens: 0 } }],
+  ])('caps cached tokens at the prompt size in the subset shape (%s)', (_shape, usage) => {
+    const result = extractUsage({ usage });
+    expect(result).toEqual({ inputTokens: 100, outputTokens: 5, freshInputTokens: 0, cachedInputTokens: 100 });
+    expect(result.freshInputTokens + result.cachedInputTokens).toBe(result.inputTokens);
+  });
+
+  it('keeps fresh + cached equal to the input in the separate shape', () => {
+    const result = extractUsage({ usage: { input_tokens: 100, output_tokens: 5, cache_read_input_tokens: 10_000_000 } });
+    expect(result.freshInputTokens + result.cachedInputTokens).toBe(result.inputTokens);
+    expect(result.cachedInputTokens).toBeLessThanOrEqual(result.inputTokens);
   });
 });
 

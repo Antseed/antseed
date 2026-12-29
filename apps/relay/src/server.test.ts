@@ -92,6 +92,23 @@ describe('RelayServer bridge', () => {
     expect((err as Error).message).toContain('400');
   });
 
+  it.each([
+    ['an HTTP request', ''],
+    ['a WebSocket upgrade', 'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'],
+  ])('answers 400 to %s whose target is not a parsable URL', async (_kind, extraHeaders) => {
+    const socket = net.connect(relayPort, '127.0.0.1');
+    await once(socket, 'connect');
+    socket.on('error', () => {});
+    const chunks: Buffer[] = [];
+    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.write(`GET // HTTP/1.1\r\nHost: 127.0.0.1\r\n${extraHeaders}\r\n`);
+    await once(socket, 'close');
+    expect(Buffer.concat(chunks).toString('latin1')).toMatch(/^HTTP\/1\.1 400 /);
+    // The relay keeps serving afterwards.
+    const res = await fetch(`http://127.0.0.1:${relayPort}/healthz`);
+    expect(res.status).toBe(200);
+  }, 2_000);
+
   it('enforces per-IP bridge cap', async () => {
     const a = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${PEER_ID}`);
     const b = new WebSocket(`ws://127.0.0.1:${relayPort}/bridge/${PEER_ID}`);
