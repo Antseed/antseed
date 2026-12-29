@@ -23,7 +23,7 @@ import {
 import { epochQuestionSetPath } from '../../../verifier/probe-bank.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
 import { loadEpochCarriedTests, loadEpochRetryCandidates } from './run.js'
-import { decisionsAfterGuards, heldModels, mergeDecisions, submitV2, v2SubmissionSource, withLedgerKey, type SubmitV2Input } from './submit-v2.js'
+import { decisionsAfterGuards, heldModels, mergeDecisions, prepareV2Audits, submitV2, v2SubmissionSource, withLedgerKey, type SubmitV2Input } from './submit-v2.js'
 
 function manifest(runId: string, epoch: string, overrides: Partial<VerifierRunManifestV1> = {}): VerifierRunManifestV1 {
   return {
@@ -972,6 +972,22 @@ test('KBF V2 audits that cannot be prepared never stop the billing audits, and t
 
   const alone = await prepareFixtureRun(t, '7')
   await assert.rejects(submitFixture(alone, mockV2Suite({ epoch: 7n, kbfReadFails: () => true }).suite), /kbf rpc down/)
+})
+
+test('one contract\'s audits are prepared without reading the other one\'s reports, and a failure is thrown', async (t) => {
+  const fixture = await billingRuns(t, [{ epoch: '7' }])
+  const prepare = async (kind: 'kbf' | 'billing', chain: Partial<Parameters<typeof mockV2Suite>[0]>) => {
+    const { suite } = mockV2Suite({ epoch: 7n, billing: {}, ...chain })
+    return (await prepareV2Audits(kind, {
+      config: fixture.config, suite, evidenceDir: fixture.evidenceDir, banksDir: fixture.banksDir, address: fixture.auditor.address,
+      signer: fixture.auditor, testTiming: null, target: null, dryRun: false,
+    }, await longEpoch(fixture.evidenceDir), new Set())).map(({ label }) => label)
+  }
+  const billingDown = { billing: { serviceEvents: () => { throw new Error('rpc down') } } }
+  assert.deepEqual(await prepare('kbf', billingDown), ['KBF V2'])
+  assert.deepEqual(await prepare('billing', { kbfReadFails: () => true }), ['billing'])
+  await assert.rejects(prepare('billing', billingDown), /rpc down/)
+  await assert.rejects(prepare('kbf', { kbfReadFails: () => true }), /kbf rpc down/)
 })
 
 test('an auditor with the billing role alone sends its billing audits while the KBF V2 reports cannot be read', async (t) => {

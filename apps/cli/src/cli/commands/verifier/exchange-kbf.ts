@@ -111,7 +111,7 @@ async function takeTurns(context: ExchangeContext): Promise<void> {
 }
 
 /** This auditor's finished audits as they can go out now, of the models no run is working on; `only` of one model. */
-async function preparedItems(context: ExchangeContext, only?: string): Promise<{ runId: string; items: PreparedItem[]; channel: ChannelView | null }> {
+async function preparedItems(context: ExchangeContext, only?: string): Promise<{ runId: string; items: Array<PreparedItem<'kbf'>>; channel: ChannelView | null }> {
   const { suite, evidenceDir, testTiming, window, auditor: address } = context
   const none = { runId: '', items: [], channel: null }
   const working = await context.workingModels()
@@ -122,23 +122,23 @@ async function preparedItems(context: ExchangeContext, only?: string): Promise<{
   const channel = await context.view()
   const others = only ? submission.manifest.modelOrder.map((model) => model.toLowerCase()).filter((model) => model !== only.toLowerCase()) : []
   const items = await prepareV2Audits(
-    { ...context, address, dryRun: false, channel }, { window, submission }, new Set([...working, ...others]),
+    'kbf', { ...context, address, dryRun: false, channel }, { window, submission }, new Set([...working, ...others]),
   )
   return { runId: submission.manifest.runId, items, channel }
 }
 
 /** Those of them that go to the other auditors first. */
-async function itemsToShare(context: ExchangeContext): Promise<{ runId: string; items: PreparedItem[] }> {
+async function itemsToShare(context: ExchangeContext): Promise<{ runId: string; items: Array<PreparedItem<'kbf'>> }> {
   const { runId, items, channel } = await preparedItems(context)
   const { shared } = await splitForChannel(items, channel, context.window.endsAt, context.suite)
   // A newer result on a seller of a signed audit waits until that audit is sent, so the older one never follows it.
   const signed = new Set(heldAudits(context).flatMap(({ audit }) => audit.serviceResults.map((row) => `${audit.modelHash}:${resultTimeKey(BigInt(row.agentId), row.serviceHash)}`)))
-  const isSigned = ({ audit, results }: PreparedItem) => results.some((row) => signed.has(`${normalized(audit.modelHash)}:${resultTimeKey(row.agentId, row.serviceHash)}`))
+  const isSigned = ({ audit, results }: PreparedItem<'kbf'>) => results.some((row) => signed.has(`${normalized(audit.modelHash)}:${resultTimeKey(row.agentId, row.serviceHash)}`))
   return { runId, items: shared.filter((item) => !isSigned(item)) }
 }
 
 /** The results that decide nothing about a DIFF only the channel has: they stay there, and the next auditor is asked. */
-function undecidedAnswers({ audit, results }: PreparedItem) {
+function undecidedAnswers({ audit, results }: PreparedItem<'kbf'>) {
   return audit.evidence.results.flatMap((row) => {
     const result = results.find((entry) => String(entry.agentId) === String(row.agentId) && normalized(entry.serviceHash) === normalized(row.serviceHash))
     if (!result || result.verdict !== VERIFIER_VERDICT.UNDETERMINED || !answersChannel(row)) return []
@@ -149,7 +149,7 @@ function undecidedAnswers({ audit, results }: PreparedItem) {
   })
 }
 
-async function holdItems(context: ExchangeContext, runId: string, items: readonly PreparedItem[]): Promise<void> {
+async function holdItems(context: ExchangeContext, runId: string, items: ReadonlyArray<PreparedItem<'kbf'>>): Promise<void> {
   const failures: string[] = []
   for (const item of items) {
     if (context.signal?.aborted) break
@@ -168,7 +168,7 @@ async function holdItems(context: ExchangeContext, runId: string, items: readonl
  * Signs an audit and holds it. Its evidence is uploaded encrypted, for whoever sends the audit; its questions retire now,
  * since the evidence is published at a time this auditor may not choose.
  */
-async function holdItem(context: ExchangeContext, runId: string, { audit, results }: PreparedItem): Promise<void> {
+async function holdItem(context: ExchangeContext, runId: string, { audit, results }: PreparedItem<'kbf'>): Promise<void> {
   const { suite, signer, target, evidenceDir, ownDirectory } = context
   const domain = await suite.kbf.signingDomain()
   // The uploads take a while, this audit's and those before it, and the others go on meanwhile. That its model goes to

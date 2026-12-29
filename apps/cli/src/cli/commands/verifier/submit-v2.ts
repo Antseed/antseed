@@ -32,7 +32,7 @@ import { v2ConfiguredSources, type V2ReportSource } from '../../../verifier/run-
 import { isLocalUrl } from '../../../verifier/test-publication.js'
 import { needsChannel } from '../../../verifier/channel/bundle.js'
 import type { HeldAudit } from '../../../verifier/channel/own-state.js'
-import { modelsInChannel, overdueAt, withChannelReports } from '../../../verifier/channel/reports.js'
+import { auditKind, modelsInChannel, overdueAt, withChannelReports, type ServiceAuditKind } from '../../../verifier/channel/reports.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { requireCryptoConfig } from '../../payment-utils.js'
@@ -264,9 +264,11 @@ interface ReadyItem<Label extends V2ReportSource['label'], Row> {
   send: (audit: PreparedModelAudit, evidenceUri: string) => Promise<{ transactionHash: string; blockNumber: number | null }>
 }
 
-/** A KBF V2 audit ready to send, or to be shared in the auditor channel first. */
-export type PreparedItem = ReadyItem<'KBF V2', KbfV2ServiceResult>
-type SendItem = PreparedItem | ReadyItem<'billing', BillingServiceResult>
+/** An audit ready to send, or to be shared in the auditor channel first. */
+export type PreparedItem<K extends ServiceAuditKind = ServiceAuditKind> = {
+  kbf: ReadyItem<'KBF V2', KbfV2ServiceResult>
+  billing: ReadyItem<'billing', BillingServiceResult>
+}[K]
 
 /** Everything one contract takes of one epoch's runs. */
 interface Batch {
@@ -280,7 +282,7 @@ interface Batch {
   epochStartedAt: number
   ledgerPath: string
   ledger: ModelAuditLedgerV1
-  items: SendItem[]
+  items: PreparedItem[]
   prepared: PreparedModelAudit[]
   decided: ReturnType<typeof decisionsAfterGuards>
   /** Audits the contract refused as a whole (the epoch moved on, or the role is gone): each one fails the submit. */
@@ -398,7 +400,7 @@ async function holdForChannel(input: SubmitV2Input, of: {
   const unsent = [...models].map((model) => `${model}: shared with the other auditors, not sent yet`)
   if (billing && input.channel) {
     const inChannel = modelsInChannel(of.reports?.events ?? [])
-    const waits = ({ audit }: SendItem) => models.has(audit.model) || inChannel.has(normalized(audit.modelHash)) || (of.kbfFailed && input.channel!.usable)
+    const waits = ({ audit }: PreparedItem) => models.has(audit.model) || inChannel.has(normalized(audit.modelHash)) || (of.kbfFailed && input.channel!.usable)
     for (const { audit } of billing.items.filter(waits)) {
       console.log(chalk.cyan(`${audit.model}: its billing audit waits until the model audit the auditors share is on-chain`))
       unsent.push(`billing: ${audit.key}: waits for the model audit in the auditor channel`)
@@ -409,18 +411,19 @@ async function holdForChannel(input: SubmitV2Input, of: {
 }
 
 /**
- * The KBF V2 audits of the epoch's runs that can go out now, for `exchange`: closes finished audit windows, takes the rows
- * through the guards and writes nothing else. `skipModels` (lower case) are left alone.
+ * One contract's audits of the epoch's runs that can go out now, for `exchange`: closes finished audit windows, takes the
+ * rows through the guards and writes nothing else. `skipModels` (lower case) are left alone.
  */
-export async function prepareV2Audits(
+export async function prepareV2Audits<K extends ServiceAuditKind>(
+  kind: K,
   input: Omit<SubmitV2Input, 'prefetched' | 'confirm'>,
   { window, submission }: { window: EpochWindow; submission: V2SubmissionSource },
   skipModels: ReadonlySet<string>,
-): Promise<PreparedItem[]> {
+): Promise<Array<PreparedItem<K>>> {
   const { batches } = await prepareEpoch(input, {
-    submission, window, billingOnly: false, kbfOnly: true, skipModels, leaveUnsent: () => {}, result: { tally: null, billing: [], dropped: [] },
+    submission, window, billingOnly: false, only: kind, skipModels, leaveUnsent: () => {}, result: { tally: null, billing: [], dropped: [] },
   })
-  return batches.flatMap(({ items }) => items.filter((item): item is PreparedItem => item.label === 'KBF V2'))
+  return batches.flatMap(({ items }) => items.filter((item): item is PreparedItem<K> => auditKind(item) === kind))
 }
 
 /** `source` with the auditor channel's reports, as if they were on-chain already: what is confirmed, held back or already reported follows from both. */
@@ -441,15 +444,15 @@ async function prepareEpoch(input: SubmitV2Input, of: {
   submission: V2SubmissionSource
   window: EpochWindow
   billingOnly: boolean
-  /** Prepares no billing audits. */
-  kbfOnly?: true
+  /** Prepares the audits of this contract alone, and throws whatever goes wrong with them. */
+  only?: ServiceAuditKind
   /** Models (lower case) that are left alone, on every contract. */
   skipModels: ReadonlySet<string>
   leaveUnsent: Batch['leaveUnsent']
   result: SubmitV2Result
 }): Promise<{ batches: Batch[]; kbfReports: ModuleReports | null; kbfError?: unknown }> {
   const { suite, evidenceDir, banksDir, address } = input
-  const { submission, window, billingOnly, kbfOnly = false, skipModels, leaveUnsent, result } = of
+  const { submission, window, billingOnly, only, skipModels, leaveUnsent, result } = of
   const { runIds } = submission
   const isPrepared = (model: string) => !skipModels.has(model.toLowerCase())
   const manifest: VerifierRunManifestV1 = {
@@ -567,7 +570,7 @@ async function prepareEpoch(input: SubmitV2Input, of: {
     const taken = { models: { ...ledger.models, ...Object.fromEntries(waiting.map(({ key, audit }) => (
       [key, { status: 'submitted' as const, evidenceHash: audit.evidenceHash }]
     ))) } }
-    const items: SendItem[] = []
+    const items: PreparedItem[] = []
     const outcomes: ModelOutcome[] = []
     const refused: string[] = []
     for (const audit of prepared) {
@@ -590,7 +593,7 @@ async function prepareEpoch(input: SubmitV2Input, of: {
       if (ready.items.length === 0) console.log(chalk.dim(note(`${audit.key}: ${ready.reason}`)))
     }
     leaveUnsent(refused.map(note))
-    const recovered = input.dryRun || kbfOnly ? 0 : await recoverUnqueued({
+    const recovered = input.dryRun || only ? 0 : await recoverUnqueued({
       source: chain, reports, items, auditor: address, epoch, epochStartedAt: window.startedAt, ledger, ledgerPath,
     })
     return {
@@ -608,6 +611,7 @@ async function prepareEpoch(input: SubmitV2Input, of: {
   let kbfError: unknown
   for (const [index, source] of sources.entries()) {
     const chain = chains[index]!
+    if (only && only !== auditKind(source)) continue
     if (source.label !== 'billing') {
       if (billingOnly) {
         console.log(chalk.dim(`KBF V2: ${address} has no KBF role in epoch ${epoch}; no KBF V2 audit is sent for it`))
@@ -617,13 +621,12 @@ async function prepareEpoch(input: SubmitV2Input, of: {
         batches.push(await prepareBatch(source, chain))
       } catch (error) {
         // The billing audits have a ledger and evidence of their own: they still go out, and the error is thrown after them.
-        if (sources.length === 1 || input.dryRun || kbfOnly) throw error
+        if (sources.length === 1 || input.dryRun || only) throw error
         kbfError = error
         leaveUnsent([`the KBF V2 audits of epoch ${epoch} could not be prepared (${asError(error).message}); the next submit tries again`])
       }
       continue
     }
-    if (kbfOnly) continue
     // Whatever goes wrong here leaves the KBF V2 audits as they are.
     try {
       if (!await suite.auditorRegistry.canActAt(address, epoch, AUDITOR_ROLE.BILLING)) {
@@ -637,6 +640,7 @@ async function prepareEpoch(input: SubmitV2Input, of: {
       }
       batches.push(await prepareBatch(source, chain))
     } catch (error) {
+      if (only) throw error
       const reason = `the billing audits of epoch ${epoch} could not be prepared (${asError(error).message}); the next submit tries again`
       console.warn(chalk.yellow(reason))
       leaveUnsent([reason])
@@ -645,12 +649,12 @@ async function prepareEpoch(input: SubmitV2Input, of: {
   }
   if (kbfError !== undefined) return { batches, kbfReports: await reportsOnce(kbfSource).catch(() => null), kbfError }
   // Without the KBF role nothing here rests on KBF V2's reports, so a failed read of them never costs the billing audits.
-  return { batches, kbfReports: billingOnly ? null : await reportsOnce(kbfSource) }
+  return { batches, kbfReports: billingOnly || only ? null : await reportsOnce(kbfSource) }
 }
 
 /** What one contract sends of one prepared audit. */
 interface ReadyItems {
-  items: SendItem[]
+  items: PreparedItem[]
   dropped: readonly DroppedRow[]
   reason: string | null
   closed?: true
