@@ -126,8 +126,8 @@ interface Sellers {
   room: ReadonlyMap<string, number>
 }
 
-/** The gateway that sells: its options, and the port that it listens on. */
-type Gateway = GatewayServerOptions & { port: number }
+/** The gateway that sells, and the port that it listens on. */
+type Gateway = Pick<GatewayServerOptions, 'accounting' | 'controlSecret' | 'listenHost' | 'onLog'> & { port: number }
 
 /** The gateway's own answer to a sold request. */
 interface GatewayAnswer { status: number; headers: http.IncomingHttpHeaders; body: Buffer }

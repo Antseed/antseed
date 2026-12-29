@@ -437,7 +437,8 @@ export class GatewayServer {
     const sales = this._options.x402Requests
     // A request that names no API key can be bought; one with a wrong key is still refused.
     if (sales && route.prefix === CHAT_COMPLETIONS_PATH && !req.headers.authorization && !req.headers[GATEWAY_INTERNAL_KEY_HEADER]) {
-      await sales.sell(req, res, { ...this._options, port: this._port })
+      const { accounting, controlSecret, listenHost, onLog } = this._options
+      await sales.sell(req, res, { accounting, controlSecret, listenHost, onLog, port: this._port })
       return
     }
     const authenticated = this._authenticate(req, res, `${method} ${path}`)
