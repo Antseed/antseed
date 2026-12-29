@@ -1,7 +1,7 @@
 import type { Command } from 'commander';
 import chalk from 'chalk';
 import ora from 'ora';
-import type { ChannelInfo, ChannelsClient, CloseChannelResultPayload, StoredChannel } from '@antseed/node';
+import type { ChannelsClient, CloseChannelResultPayload, StoredChannel } from '@antseed/node';
 import { CHANNEL_KIND, CHANNEL_STATUS } from '@antseed/node/payments';
 import { getGlobalOptions } from '../types.js';
 import { loadConfig } from '../../../config/loader.js';
@@ -89,17 +89,9 @@ function resolveOnChainChannel(dataDir: string, address: string, channelIdOrPref
   }
 }
 
-/** The buyer's channel on the only contract that can return its reserve. */
-async function readOwnChannel(config: AntseedConfig, address: string, channelId: string): Promise<{ channelsClient: ChannelsClient; onChain: ChannelInfo }> {
-  const channelsClient = createChannelsClient(config, { channelsContractAddress: await channelsContract(requireCryptoConfig(config)) });
-  const onChain = await channelsClient.getSession(channelId);
-  if (onChain.status === 0) {
-    throw new Error('No channel with this id is recorded on the channels contract in use.');
-  }
-  if (onChain.buyer.toLowerCase() !== address.toLowerCase()) {
-    throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);
-  }
-  return { channelsClient, onChain };
+/** A client for the only contract that can return a reserve: the one the deposits contract accepts, whatever is configured. */
+async function createExitClient(config: AntseedConfig): Promise<ChannelsClient> {
+  return createChannelsClient(config, { channelsContractAddress: await channelsContract(requireCryptoConfig(config)) });
 }
 
 /**
@@ -229,7 +221,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
 
   channelsCmd
     .command('request-close <channelId>')
-    .description('Request timeout close for a buyer payment channel the chain holds open, so reserved funds can be withdrawn after the grace period. Takes a listed id or prefix, or any full channel id')
+    .description('Request timeout close for a buyer payment channel that is still open on-chain so reserved funds can be withdrawn after the grace period. Takes a listed id or prefix, or any full channel id')
     .option('--identity <name>', 'exit with this buyer identity\'s wallet (e.g. a gateway workspace\'s) instead of the default one')
     .option('--json', 'output as JSON', false)
     .action(async (channelId: string, options) => {
@@ -241,12 +233,17 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
 
       const localChannel = resolveOnChainChannel(globalOpts.dataDir, address, channelId);
 
-      // The chain decides, not the local status: a retired row can still be open, with its reserve locked.
       const spinner = ora(`Requesting timeout close for channel ${shortId(localChannel.sessionId, 18)}...`).start();
       try {
-        const { channelsClient, onChain } = await readOwnChannel(config, address, localChannel.sessionId);
+        const channelsClient = await createExitClient(config);
+        const onChain = await channelsClient.getSession(localChannel.sessionId);
+        // The chain decides, not the stored status, which can say settled before the seller's close lands.
+        // The status comes first: a channel the chain does not know has no buyer to compare.
         if (onChain.status !== ON_CHAIN_STATUS_ACTIVE) {
           throw new Error(`On-chain channel is ${CHANNEL_STATUS_LABELS[onChain.status] ?? `status ${onChain.status}`}, not active.`);
+        }
+        if (onChain.buyer.toLowerCase() !== address.toLowerCase()) {
+          throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);
         }
         if (onChain.closeRequestedAt > 0n) {
           const waitSeconds = secondsUntilChannelWithdrawReady(
@@ -307,9 +304,13 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
 
       const spinner = ora(`Withdrawing reserved funds for channel ${shortId(localChannel.sessionId, 18)}...`).start();
       try {
-        const { channelsClient, onChain } = await readOwnChannel(config, address, localChannel.sessionId);
+        const channelsClient = await createExitClient(config);
+        const onChain = await channelsClient.getSession(localChannel.sessionId);
         if (onChain.status !== ON_CHAIN_STATUS_ACTIVE) {
           throw new Error(`On-chain channel is ${CHANNEL_STATUS_LABELS[onChain.status] ?? `status ${onChain.status}`}; nothing active remains to withdraw.`);
+        }
+        if (onChain.buyer.toLowerCase() !== address.toLowerCase()) {
+          throw new Error(`Configured wallet ${address} is not the on-chain buyer for this channel.`);
         }
         if (onChain.closeRequestedAt <= 0n) {
           throw new Error(`Close has not been requested yet. Run \`antseed buyer channels request-close ${localChannel.sessionId}${identityFlag}\` first.`);

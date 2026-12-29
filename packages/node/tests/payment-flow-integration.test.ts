@@ -149,6 +149,8 @@ describe('Full Payment Flow Integration', () => {
 
     buyer.handleAuthAck(sellerPeerId, sellerMux.sentAuthAcks[0]!);
     expect(buyer.isAuthorized(sellerPeerId)).toBe(true);
+    // The seller served the usage these tests sign for: it accepts signed counts only up to what it served.
+    seller.recordSpend(sessionId, 0n, { inputTokens: 1_000, outputTokens: 1_000 });
 
     return { sessionId };
   }
@@ -558,12 +560,12 @@ describe('Settlement edge cases', () => {
     await seller.handleSpendingAuth(buyerPeerId, initialAuth, sellerMux);
     buyer.handleAuthAck(sellerPeerId, sellerMux.sentAuthAcks[0]!);
 
+    seller.recordSpend(sessionId, 200n, { inputTokens: 100, outputTokens: 100 });
     const { payload: auth1 } = await buyer.signPerRequestAuth(
       sellerPeerId,
       { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, sellerClaimedCost: 200n },
     );
     expect(await seller.handleSpendingAuth(buyerPeerId, auth1, sellerMux)).toBe('accepted');
-    seller.recordSpend(sessionId, 200n);
 
     seller.onBuyerDisconnect(buyerPeerId);
     await new Promise((r) => setTimeout(r, 50));

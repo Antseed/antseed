@@ -9,7 +9,7 @@ import { openChannelStore } from '../../payment-utils.js';
 import { createBuyerIdentity } from '../../../buyer-identities/store.js';
 import { registerBuyerChannelsCommand } from './channels.js';
 import { registerBuyerWithdrawCommand } from './withdraw.js';
-import { buyerChannel, buyerCommandHarness, MISSING_ON_CHAIN, onChain, stubChannelsContract } from './test-helpers.js';
+import { MISSING_ON_CHAIN, buyerChannel, buyerCommandHarness, onChain, stubChannelsContract } from './test-helpers.js';
 import {
   CHANNEL_CLOSE_GRACE_PERIOD_SECONDS,
   resolveBuyerChannelById,
@@ -140,50 +140,6 @@ for (const operation of ['list', 'request-close', 'withdraw', 'close'] as const)
   });
 }
 
-// The store retires a row when the buyer gives up on it, which does not close the channel: the chain decides.
-for (const status of ['ghost', 'settled', 'timeout'] as const) {
-  test(`channels request-close starts the exit for a ${status} row the chain holds open`, async (context) => {
-    const harness = await buyerCommandHarness(context);
-    const id = '0x' + 'b1'.repeat(32);
-    harness.seed(buyerChannel(id, harness.buyer, { status }));
-    const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
-    context.mock.method(process, 'exit', (code?: string | number | null) => { throw new Error(`Unexpected process.exit(${code})`); });
-
-    const { stdout } = await harness.run(registerBuyerChannelsCommand, ['channels', 'request-close', '0xb1b1', '--json'], { [id]: onChain(harness.buyer, 1) });
-
-    assert.deepEqual(JSON.parse(stdout), { channelId: id, transaction: 'close-tx', withdrawAfterSeconds: CHANNEL_CLOSE_GRACE_PERIOD_SECONDS });
-    assert.equal(requestClose.mock.callCount(), 1);
-    assert.equal(requestClose.mock.calls[0]!.arguments[1], id);
-  });
-}
-
-for (const [status, label] of [[2, 'settled'], [3, 'timed out']] as const) {
-  test(`channels request-close refuses a retired row the chain shows ${label}`, async (context) => {
-    const harness = await buyerCommandHarness(context);
-    const id = '0x' + 'b2'.repeat(32);
-    harness.seed(buyerChannel(id, harness.buyer, { status: 'ghost' }));
-    const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
-
-    const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', 'request-close', id], { [id]: onChain(harness.buyer, status) }));
-
-    // Refused by the chain read, not by the local status.
-    assert.match(message, new RegExp(`On-chain channel is ${label}, not active`));
-    assert.equal(requestClose.mock.callCount(), 0);
-  });
-}
-
-test('channels request-close says when no channel with the id is recorded on-chain', async (context) => {
-  const harness = await buyerCommandHarness(context);
-  const id = '0x' + 'b3'.repeat(32);
-  harness.seed(buyerChannel(id, harness.buyer, { status: 'ghost' }));
-  const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
-
-  const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', 'request-close', id], { [id]: MISSING_ON_CHAIN }));
-
-  assert.match(message, /No channel with this id is recorded on the channels contract in use/);
-  assert.equal(requestClose.mock.callCount(), 0);
-});
-
 // The chain can hold a reserve for a channel this data directory has no row for; its full id is enough to exit it.
 test('channels request-close starts the exit for a full channel id the store has no row for', async (context) => {
   const harness = await buyerCommandHarness(context);
@@ -243,7 +199,7 @@ test('channels withdraw says when no channel with the id is recorded on-chain', 
 
   const message = await runFailing(context, () => harness.run(registerBuyerChannelsCommand, ['channels', 'withdraw', id], { [id]: MISSING_ON_CHAIN }));
 
-  assert.match(message, /No channel with this id is recorded on the channels contract in use/);
+  assert.match(message, /On-chain channel is none; nothing active remains to withdraw/);
   assert.equal(withdraw.mock.callCount(), 0);
 });
 
@@ -411,6 +367,42 @@ test('channels request-close when another wallet is authorized names it and send
   assert.match(printed, new RegExp(`Only the authorized wallet ${OTHER_WALLET}`));
   assert.equal(requestClose.mock.callCount(), 0);
 });
+
+// The buyer's record can be ahead of the chain: a refused video's channel is stored as settled before the seller's close lands.
+for (const status of ['settled', 'timeout', 'ghost'] as const) {
+  test(`channels request-close goes out for a channel stored as ${status} that is still open on-chain`, async (context) => {
+    const harness = await buyerCommandHarness(context);
+    const id = '0x' + 'd1'.repeat(32);
+    harness.seed(buyerChannel(id, harness.buyer, { status, channelKind: 'one_off', oneOffRequestId: 'video-1' }));
+    const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
+    context.mock.method(process, 'exit', (code?: string | number | null) => { throw new Error(`process.exit(${code})`); });
+
+    const { stdout } = await harness.run(registerBuyerChannelsCommand, ['channels', 'request-close', id, '--json'], { [id]: onChain(harness.buyer, 1) });
+
+    assert.equal(JSON.parse(stdout).transaction, 'close-tx');
+    assert.deepEqual(requestClose.mock.calls.map((call) => call.arguments[1]), [id]);
+  });
+}
+
+for (const [label, state] of [
+  ['settled', (buyer: string) => onChain(buyer, 2)],
+  ['timed out', (buyer: string) => onChain(buyer, 3)],
+  ['none', () => MISSING_ON_CHAIN],
+] as const) {
+  test(`channels request-close names the on-chain status "${label}" and sends nothing`, async (context) => {
+    const harness = await buyerCommandHarness(context);
+    const id = '0x' + 'd2'.repeat(32);
+    harness.seed(buyerChannel(id, harness.buyer, { status: 'settled' }));
+    const requestClose = context.mock.method(ChannelsClient.prototype, 'requestClose', async () => 'close-tx');
+
+    const printed = await runFailing(context, () => harness.run(
+      registerBuyerChannelsCommand, ['channels', 'request-close', id], { [id]: state(harness.buyer) },
+    ));
+
+    assert.match(printed, new RegExp(`On-chain channel is ${label}, not active`));
+    assert.equal(requestClose.mock.callCount(), 0);
+  });
+}
 
 test('buyer withdraw with no authorized wallet says how to set one and sends nothing', async (context) => {
   const harness = await buyerCommandHarness(context);
