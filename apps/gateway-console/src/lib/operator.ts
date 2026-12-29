@@ -320,7 +320,7 @@ export class OperatorPreflightError extends Error {
  * signing, whatever the gateway knows. `read` asks a contract for an address.
  */
 export async function acceptedChannels(deposits: `0x${string}` | null, read: (address: `0x${string}`, getter: 'registry' | 'channels' | 'channelsContract') => Promise<`0x${string}`>): Promise<`0x${string}`> {
-  const accepted = deposits && await read(deposits, 'registry').then((registry) => read(registry, 'channels'), () => read(deposits, 'channelsContract')).catch(() => null)
+  const accepted = deposits && await read(deposits, 'registry').then((registry) => (isSetAddress(registry) ? read(registry, 'channels') : registry), () => read(deposits, 'channelsContract')).catch(() => null)
   if (!accepted || !isSetAddress(accepted)) throw new OperatorPreflightError('Could not read which contract holds this channel, so nothing was sent. Try again.', false)
   return accepted
 }

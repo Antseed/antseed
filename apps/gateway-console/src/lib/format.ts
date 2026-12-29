@@ -1,3 +1,4 @@
+import { usdcAmountToBaseUnits } from '@antseed/wallet-config'
 import type { LimitPeriod, SpendLimits, Usdc } from '../api/types'
 
 const USDC_DECIMALS = 6
@@ -9,12 +10,19 @@ export function usdcToNumber(value: Usdc | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0
 }
 
+/** A wire USDC decimal string in base units, to calculate with (invalid or missing → 0). */
+export function usdcToBaseUnits(value: Usdc | null | undefined): bigint {
+  return usdcAmountToBaseUnits(value ?? '') ?? 0n
+}
+
 /**
  * Dollar display: cents normally, up to 4 decimals for sub-cent amounts so
- * small per-request costs never read as $0.00.
+ * small per-request costs never read as $0.00. A bigint is base units (never
+ * negative) and is rounded down, so it never says more than there is.
  */
-export function formatUsd(value: Usdc | number | null | undefined, options: { compact?: boolean } = {}): string {
+export function formatUsd(value: Usdc | number | bigint | null | undefined, options: { compact?: boolean } = {}): string {
   if (value === null || value === undefined) return '—'
+  if (typeof value === 'bigint') return formatUsd(Number(value < 100n ? value : value - value % (value < 10_000n ? 100n : 10_000n)) / 1e6, options)
   const amount = typeof value === 'number' ? value : usdcToNumber(value)
   const sign = amount < 0 ? '-' : ''
   const abs = Math.abs(amount)

@@ -176,7 +176,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
 }
 
 function BalancePanel({ wallet, workspaceId, onWithdraw }: { wallet: WalletInfo; workspaceId: string; onWithdraw: () => void }) {
-  const channels = useOpenChannels(workspaceId, true, wallet.reserved)
+  const channels = useOpenChannels(workspaceId, true, wallet)
   // Beside the channels, which are read again as often: either can be the older one, also when the two match.
   useVisiblePolling(qk.wallet(workspaceId))
   // Takes you to the channels and to the action: one open channel opens its menu (Close channel), several focus the first.

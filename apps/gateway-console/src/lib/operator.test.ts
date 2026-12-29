@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { BaseError, ContractFunctionExecutionError, ContractFunctionRevertedError, encodeErrorResult } from 'viem'
+import type { ChainInfo } from '../api/types'
 import { seed } from '../mock/data'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, UNKNOWN_OPERATOR } from '../mock/operator'
 import { DEPOSITS_OPERATOR_ABI } from '../wallet/operator-abi'
+import { contractAddress } from './chain'
 import {
   authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, acceptedChannels, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected, selfWithdrawSweepNotice, SWEEP_RESTART_GRACE_MS,
   type OperatorState,
@@ -220,5 +222,43 @@ describe('acceptedChannels', () => {
     for (const [deposits, read] of [[DEPOSITS, chain({ [`${DEPOSITS} registry`]: REGISTRY })], [DEPOSITS, registered(ZERO)], [DEPOSITS, chain({})], [null, registered(A)]] as const) {
       await expect(acceptedChannels(deposits, read)).rejects.toBeInstanceOf(OperatorPreflightError)
     }
+  })
+
+  it('ignores a stale configured channels address, re-reads per call, and fails closed when unset or reverting', async () => {
+    const STALE = `0x${'f1'.repeat(20)}` as const
+    const chainInfo: ChainInfo = {
+      chainId: 8453,
+      name: 'base-mainnet',
+      rpcUrl: null,
+      explorerUrl: null,
+      contracts: { deposits: DEPOSITS, channels: STALE },
+    }
+    let current: `0x${string}` = A
+    const calls: string[] = []
+    const liveRead = async (address: `0x${string}`, getter: 'registry' | 'channels' | 'channelsContract'): Promise<`0x${string}`> => {
+      calls.push(`${address}:${getter}`)
+      if (address === DEPOSITS && getter === 'registry') return REGISTRY
+      if (address === REGISTRY && getter === 'channels') return current
+      throw new Error('execution reverted')
+    }
+
+    const deposits = contractAddress(chainInfo, 'deposits')
+    expect(await acceptedChannels(deposits, liveRead)).toBe(A)
+    current = B
+    expect(await acceptedChannels(deposits, liveRead)).toBe(B)
+    expect(calls).toEqual([`${DEPOSITS}:registry`, `${REGISTRY}:channels`, `${DEPOSITS}:registry`, `${REGISTRY}:channels`])
+
+    // Fails closed with refresh=false when registry or channels is unset or reverts, even if legacy channelsContract exists.
+    const failureCases = [
+      chain({ [`${DEPOSITS} registry`]: ZERO }),
+      chain({ [`${DEPOSITS} registry`]: REGISTRY, [`${REGISTRY} channels`]: ZERO }),
+      chain({ [`${DEPOSITS} registry`]: REGISTRY, [`${DEPOSITS} channelsContract`]: STALE }),
+      chain({ [`${DEPOSITS} channelsContract`]: ZERO }),
+      chain({}),
+    ]
+    for (const read of failureCases) {
+      await expect(acceptedChannels(deposits, read)).rejects.toMatchObject({ name: 'OperatorPreflightError', refresh: false })
+    }
+    await expect(acceptedChannels(ZERO, liveRead)).rejects.toMatchObject({ name: 'OperatorPreflightError', refresh: false })
   })
 })

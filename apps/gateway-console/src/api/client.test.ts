@@ -50,8 +50,10 @@ describe('console API client', () => {
     const confirmed = await createApiClient(fakeFetch(json(200, []))).wallet.channels('ws_1')
     const waiting = json(200, [])
     waiting.headers.set('x-antseed-channels-landing', '1')
+    waiting.headers.set('x-antseed-channels-balance', '9 5')
     const landing = await createApiClient(fakeFetch(waiting)).wallet.channels('ws_1')
     expect([unconfirmed, confirmed, landing].map((data) => [data.unconfirmed, data.landing])).toEqual([[true, false], [false, false], [false, true]])
+    expect([confirmed.balance, landing.balance]).toEqual([undefined, '9 5'])
     const interval = channelsQuery('ws_1', false).refetchInterval as (query: unknown) => number | false
     expect([unconfirmed, confirmed, landing].map((data) => interval({ state: { data } }))).toEqual([5_000, false, 30_000])
   })

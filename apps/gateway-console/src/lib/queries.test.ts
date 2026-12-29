@@ -7,9 +7,9 @@ import { channelsQuery } from './queries'
 const channel = (extra: Partial<Channel>) => ({ status: 'active', reserved: '1.000000', spent: '1.000000', settled: '0.000000', closeRequestedAt: null, contract: '0xc0', ...extra }) as Channel
 
 /** What the balance shows for these channels beside a wallet with this reserve, and when the list is asked for again. */
-function shown(channels: Channel[], reserved?: string, list = { unconfirmed: false, landing: false }): [string, number | false] {
+function shown(channels: Channel[], reserved?: string, list: { unconfirmed: boolean; landing: boolean; balance?: string } = { unconfirmed: false, landing: false }, stale = false): [string, number | false] {
   const queryClient = new QueryClient()
-  const options = channelsQuery('ws', false, reserved)
+  const options = channelsQuery('ws', false, reserved === undefined ? undefined : { available: '9.000000', reserved, stale })
   queryClient.setQueryData(options.queryKey, { channels, ...list })
   const { data } = new QueryObserver(queryClient, { ...options, enabled: false }).getCurrentResult()
   const interval = options.refetchInterval as (query: unknown) => number | false
@@ -33,6 +33,17 @@ it('shows spend as exact only while the channels add up to what the wallet has r
   // A closed and an equal new channel leave the same total, so the list is read again beside any wallet. The table compares nothing.
   expect(shown([channel({})])[1]).toBe(false)
   expect(formatFromChannels(1.2, undefined)).toBe('About $1.20')
+})
+
+it('does not show spend as exact beside a wallet read at another balance', () => {
+  const list = { unconfirmed: false, landing: false }
+  expect(shown([channel({})], '1.000000', { ...list, balance: '9000000 1000000' })[0]).toBe('$1.00')
+  // A top-up took $1 from the available balance: as much is reserved as before, but the list does not show that $1 as settled.
+  expect(shown([channel({})], '1.000000', { ...list, balance: '10000000 1000000' })[0]).toBe('About $1.00')
+  // The gateway could not tell.
+  expect(shown([channel({})], '1.000000', { ...list, balance: 'unknown' })[0]).toBe('About $1.00')
+  // The wallet's own figures are old. The list is still asked for again.
+  expect(shown([channel({})], '1.000000', { ...list, balance: '9000000 1000000' }, true)).toEqual(['About $1.00', 30_000])
 })
 
 it('does not show spend as exact when more is signed than the reserve of a closing channel holds', () => {

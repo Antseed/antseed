@@ -8,7 +8,7 @@
  * Both transactions must come from the workspace's authorized wallet.
  */
 import type { Channel, Usdc } from '../api/types'
-import { formatUsd, usdcToNumber } from './format'
+import { formatUsd, usdcToBaseUnits, usdcToNumber } from './format'
 
 /** AntseedChannels' grace period between a close request and the withdrawal (mirrors the gateway's CHANNEL_CLOSE_GRACE_MS). */
 export const CHANNEL_CLOSE_GRACE_MS = 15 * 60_000
@@ -75,63 +75,76 @@ export function channelStatusTone(channel: Pick<Channel, 'status' | 'contract'>)
   return 'neutral'
 }
 
-/** Unspent reserve that comes back on close: reserved minus spent, never negative. */
-export function unspent(channel: Pick<Channel, 'reserved' | 'spent'>): number {
-  return Math.max(0, usdcToNumber(channel.reserved) - usdcToNumber(channel.spent))
+const positive = (amount: bigint): bigint => (amount > 0n ? amount : 0n)
+
+/** Unspent reserve that comes back on close, in base units: reserved minus spent, never negative. */
+export function unspent(channel: Pick<Channel, 'reserved' | 'spent'>): bigint {
+  return positive(usdcToBaseUnits(channel.reserved) - usdcToBaseUnits(channel.spent))
 }
 
-/** The most a close returns: what the chain still holds, if the seller settles nothing more. */
-export function heldOnChain(channel: Pick<Channel, 'reserved' | 'spent' | 'settled'>): number {
-  return channel.settled === null ? unspent(channel) : Math.max(0, usdcToNumber(channel.reserved) - usdcToNumber(channel.settled))
+/** The most a close returns, in base units: what the chain still holds, if the seller settles nothing more. */
+export function heldOnChain(channel: Pick<Channel, 'reserved' | 'spent' | 'settled'>): bigint {
+  return channel.settled === null ? unspent(channel) : positive(usdcToBaseUnits(channel.reserved) - usdcToBaseUnits(channel.settled))
 }
 
-/** What a close returns: "$0.70", "$0.70–$1.00", or "up to $1.00" when all of it is signed but not settled. "—" on a contract that cannot return it. */
+/**
+ * What a close returns: "$0.70", "$0.70–$1.00", "up to $1.00" when all of it can still be settled, or "About $0.70" when the
+ * chain was not read. "—" on a contract that cannot return it.
+ */
 export function formatReturns(channel: Pick<Channel, 'reserved' | 'spent' | 'settled' | 'contract'>): string {
   if (!canExitOnChain(channel)) return '—'
-  const most = formatUsd(heldOnChain(channel))
-  // The seller can have settled more than the buyer's row knew of.
-  const least = formatUsd(Math.min(unspent(channel), heldOnChain(channel)))
-  if (least === most) return most
-  return unspent(channel) === 0 ? `up to ${most}` : `${least}–${most}`
+  const held = heldOnChain(channel)
+  const most = formatUsd(held)
+  if (channel.settled === null) return `About ${most}`
+  // Settled past what the buyer's row has signed: the row misses signatures, and the seller can hold one for all of it.
+  const least = usdcToBaseUnits(channel.settled) > usdcToBaseUnits(channel.spent) ? 0n : unspent(channel)
+  if (least >= held) return most
+  return least === 0n || formatUsd(least) === most ? `up to ${most}` : `${formatUsd(least)}–${most}`
 }
 
-/** Channels whose grace period ended, the first of them, and the most withdrawing them returns. */
-export function withdrawableSummary(channels: Channel[]): { count: number; amount: number; first: Channel | undefined } {
+/** Channels whose grace period ended, the first of them, and the most withdrawing them returns, in base units. */
+export function withdrawableSummary(channels: Channel[]): { count: number; amount: bigint; first: Channel | undefined } {
   const ready = channels.filter((channel) => channelAction(channel, true) === 'withdraw')
-  return { count: ready.length, amount: ready.reduce((sum, channel) => sum + heldOnChain(channel), 0), first: ready[0] }
+  return { count: ready.length, amount: ready.reduce((sum, channel) => sum + heldOnChain(channel), 0n), first: ready[0] }
 }
 
 /** Open and charged from the wallet's deposits, which a contract only its seller names cannot do. */
 const isInDeposits = (channel: Channel): boolean => isOpenChannel(channel) && channel.contract !== null
 
 /**
- * Spend the buyer authorized but the seller has not settled on chain yet: it
- * is charged from the channel's reserve at the next settlement. A channel the
- * chain was not read for counts as nothing settled, which overstates pending
- * (conservative), as the desktop does. Once a close is requested the reserve
- * cannot be raised, so no more than it can be charged.
+ * Spend the buyer authorized but the seller has not settled on chain yet, in
+ * base units: it is charged from the channel's reserve at the next settlement.
+ * A channel the chain was not read for counts as nothing settled, which
+ * overstates pending (conservative), as the desktop does. Once a close is
+ * requested the reserve cannot be raised, so no more than it can be charged.
  */
+export function pendingBaseUnits(channels: Channel[]): bigint {
+  return channels.filter(isInDeposits).reduce((sum, channel) => {
+    const [spent, reserved] = [usdcToBaseUnits(channel.spent), usdcToBaseUnits(channel.reserved)]
+    const signed = channel.closeRequestedAt !== null && spent > reserved ? reserved : spent
+    return sum + positive(signed - usdcToBaseUnits(channel.settled))
+  }, 0n)
+}
+
+/** `pendingBaseUnits` in dollars, to show. */
 export function pendingSpend(channels: Channel[]): number {
-  return channels.filter(isInDeposits).reduce((sum, { spent, reserved, settled, closeRequestedAt }) => {
-    const signed = closeRequestedAt === null ? usdcToNumber(spent) : Math.min(usdcToNumber(spent), usdcToNumber(reserved))
-    return sum + Math.max(0, signed - usdcToNumber(settled ?? '0'))
-  }, 0)
+  return Number(pendingBaseUnits(channels)) / 1e6
 }
 
 /**
- * Whether `pendingSpend` is exact beside a wallet with this reserve. The channels must be all of those behind it, as of the
- * same moment: the deposits contract reserves what they hold. And where a close is requested, a last signature above the
- * reserve cannot be settled, so the seller can take only what an earlier one allows, which is not known here.
+ * Whether the pending spend is exact beside a wallet with this reserve. The channels must be all of those behind it: the
+ * deposits contract reserves what they hold. And each must have signed no less than is settled, or the row misses signatures,
+ * and no more than its reserve: the seller cannot settle such a last signature, only an earlier one, which is not known here.
  */
 export function isPendingExact(channels: Channel[], reserved: Usdc): boolean {
   const open = channels.filter(isInDeposits)
-  const held = open.reduce((sum, channel) => sum + heldOnChain(channel), 0)
-  const known = open.every((channel) => channel.settled !== null && (channel.closeRequestedAt === null || usdcToNumber(channel.spent) <= usdcToNumber(channel.reserved)))
-  return known && Math.round(held * 1e6) === Math.round(usdcToNumber(reserved) * 1e6)
+  const known = open.every(({ settled, spent, reserved: deposit }) => settled !== null
+    && usdcToBaseUnits(settled) <= usdcToBaseUnits(spent) && usdcToBaseUnits(spent) <= usdcToBaseUnits(deposit))
+  return known && open.reduce((sum, channel) => sum + heldOnChain(channel), 0n) === usdcToBaseUnits(reserved)
 }
 
 /** An amount worked out from the channel list: "About $1.20" unless the list is `exact`. */
-export function formatFromChannels(amount: number, list: { exact: boolean } | undefined): string {
+export function formatFromChannels(amount: number | bigint, list: { exact: boolean } | undefined): string {
   return `${list?.exact ? '' : 'About '}${formatUsd(amount)}`
 }
 

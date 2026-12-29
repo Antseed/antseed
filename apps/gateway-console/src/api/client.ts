@@ -257,13 +257,16 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
         post<OperatorAuthorization>(`/workspaces/${id(workspaceId)}/wallet/operator-auth`, { operator }),
       /** `fresh` re-reads the channels from the chain now (after a close request or withdrawal). */
       channels: async (workspaceId: string, all = false, fresh = false) => {
-        let unconfirmed = false
-        let landing = false
+        /** `balance`: what the wallet had when they were read; absent without open ones and from an older gateway. */
+        const read: { unconfirmed: boolean; landing: boolean; balance?: string } = { unconfirmed: false, landing: false }
         const channels = await request<Channel[]>('GET', `/workspaces/${id(workspaceId)}/channels`, {
           query: { all: all ? 1 : undefined, fresh: fresh ? 1 : undefined },
-          onResponse: ({ headers }) => { unconfirmed = headers.has('x-antseed-channels-unconfirmed'); landing = headers.has('x-antseed-channels-landing') },
+          onResponse: ({ headers }) => {
+            const balance = headers.get('x-antseed-channels-balance')
+            Object.assign(read, { unconfirmed: headers.has('x-antseed-channels-unconfirmed'), landing: headers.has('x-antseed-channels-landing'), ...(balance ? { balance } : {}) })
+          },
         })
-        return { channels, unconfirmed, landing }
+        return { channels, ...read }
       },
       closeChannel: (workspaceId: string, peerId: string, channelId: string) => post<{ ok: true }>(`/workspaces/${id(workspaceId)}/channels/close`, { peerId, channelId }),
       /** `fresh` re-reads the rewards from the chain now (after a claim). */
