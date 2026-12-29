@@ -121,16 +121,17 @@ function isReadOnlySedScript(script: string): boolean {
  * no `-e`, the first operand is the script and the rest are input files.
  */
 export function isReadOnlySedInvocation(args: string[]): boolean {
-  const words = [...args];
   const scripts: string[] = [];
   let firstOperand: string | undefined;
-  for (let word = words.shift(); word !== undefined; word = words.shift()) {
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i] ?? '';
     if (word === '--') {
-      firstOperand ??= words[0];
+      firstOperand ??= args[i + 1];
       break;
     }
     if (word === '--expression') {
-      const script = words.shift();
+      i += 1;
+      const script = args[i];
       if (script === undefined) return false;
       scripts.push(script);
     } else if (word.startsWith('--expression=')) {
@@ -143,7 +144,12 @@ export function isReadOnlySedInvocation(args: string[]): boolean {
       const flags = scriptAt === -1 ? cluster : cluster.slice(0, scriptAt);
       if (![...flags].every((flag) => SED_SHORT_FLAGS.includes(flag))) return false;
       if (scriptAt !== -1) {
-        const script = cluster.slice(scriptAt + 1) || words.shift();
+        // The rest of the cluster is the script, or else the next word.
+        let script: string | undefined = cluster.slice(scriptAt + 1);
+        if (!script) {
+          i += 1;
+          script = args[i];
+        }
         if (script === undefined) return false;
         scripts.push(script);
       }

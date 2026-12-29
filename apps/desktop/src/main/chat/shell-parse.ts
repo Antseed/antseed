@@ -5,8 +5,10 @@
 export type ShellStage = {
   /**
    * The stage's words as tokens, quotes and escapes decoded. They are the
-   * program's final argv only when neither flag below is set: a redirect, an
-   * expansion or a glob can change, add or remove arguments.
+   * program's final argv only when none of the three flags below is set:
+   * `redirects` (a redirect target is not an argument, and `2>f` leaves `2`
+   * here), `expands` (the shell computes a word's value) and `globs` (the
+   * shell may turn a word into any number of file names).
    */
   words: string[];
   /**
@@ -69,19 +71,17 @@ export function parsePipeline(command: string): ShellStage[] | null {
   let inWord = false;
   let globAtStart = false;
   let hasGlob = false;
-  let hasBrace = false;
   let quote: '"' | "'" | null = null;
 
   const endWord = () => {
     if (!inWord) return;
-    if (hasBrace || (hasGlob && (globAtStart || word.startsWith('-')))) expands = true;
+    if (hasGlob && (globAtStart || word.startsWith('-'))) expands = true;
     if (hasGlob) globs = true;
     words.push(word);
     word = '';
     inWord = false;
     globAtStart = false;
     hasGlob = false;
-    hasBrace = false;
   };
   const endStage = (): boolean => {
     endWord();
@@ -141,7 +141,8 @@ export function parsePipeline(command: string): ShellStage[] | null {
       return null;
     } else {
       if (ch === '$') expands = true;
-      if (ch === '{' || ch === '}') hasBrace = true;
+      // Brace expansion can turn the word into several.
+      if (ch === '{' || ch === '}') expands = true;
       if (GLOB_CHARS.includes(ch)) {
         if (!inWord) globAtStart = true;
         hasGlob = true;
