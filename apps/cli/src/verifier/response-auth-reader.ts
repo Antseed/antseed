@@ -2,10 +2,14 @@ import { access } from 'node:fs/promises'
 import { join } from 'node:path'
 import { keccak256 } from 'ethers'
 import {
+  RECEIPT_STORE_FAILED,
   VerificationStorage,
+  describeReceiptStoreFailure,
+  isReceiptStoreBusy,
   encodeResponseAuthSigningPayload,
   type StoredResponseAuth,
 } from '@antseed/node'
+import { BUYER_ERROR_HEADER } from '../proxy/telemetry.js'
 import { normalized, sleep } from './utils.js'
 
 export const DEFAULT_RESPONSE_AUTH_WAIT_TIMEOUT_MS = 35_000
@@ -42,6 +46,13 @@ export interface ResponseAuthReader {
     timeoutMs?: number
     signal?: AbortSignal
   }): Promise<ResponseAuthEvidenceStatus>
+  /**
+   * Aborts, with the error that says so, once receipts can't be kept or read at all: no seller is to blame, and nobody is
+   * asked any more. One seller that sends no receipt is `missing`.
+   */
+  failed?: AbortSignal
+  /** Told every error the buyer proxy answers an audit request with: it may be that it can't keep receipts. */
+  noteProxyError?(headers: Headers, body: string): void
   close(): void
 }
 
@@ -56,7 +67,16 @@ export async function openResponseAuthReader(input: {
   } catch {
     throw new Error(`buyer verification database not found at ${path}; start antseed buyer first`)
   }
-  const storage = new VerificationStorage(path)
+  let storage: VerificationStorage | null = null
+  try {
+    storage = new VerificationStorage(path)
+    storage.check()
+  } catch (error) {
+    if (!storage || !isReceiptStoreBusy(error)) {
+      storage?.close()
+      throw new Error(`no seller is asked: ${describeReceiptStoreFailure(error)}`)
+    }
+  }
   return createResponseAuthReader(storage, input.timeoutMs, input.sleepFn)
 }
 
@@ -65,7 +85,30 @@ export function createResponseAuthReader(
   defaultTimeoutMs = DEFAULT_RESPONSE_AUTH_WAIT_TIMEOUT_MS,
   sleepFn: (delayMs: number) => Promise<void> = sleep,
 ): ResponseAuthReader {
+  const failure = new AbortController()
+  const fail = (message: string) => failure.abort(new Error(`the audit was stopped: ${message}`))
+  /** The receipt, or null while there is none; a damaged database ends every audit. */
+  const read = (requestId: string): StoredResponseAuth | null => {
+    try {
+      return storage.getResponseAuth(requestId)
+    } catch (error) {
+      if (!isReceiptStoreBusy(error)) fail(describeReceiptStoreFailure(error))
+      return null
+    }
+  }
   return {
+    failed: failure.signal,
+    noteProxyError(headers, body) {
+      // Only the buyer sets this header; a seller could send the same body, and would end the audits of all with it.
+      if (headers.get(BUYER_ERROR_HEADER) !== RECEIPT_STORE_FAILED) return
+      let message: string | undefined
+      try {
+        message = (JSON.parse(body) as { error?: { message?: string } }).error?.message
+      } catch {
+        // The header says enough.
+      }
+      fail(message ?? describeReceiptStoreFailure('it takes no receipts'))
+    },
     async waitForVerified(input) {
       const timeoutMs = input.timeoutMs ?? defaultTimeoutMs
       const deadline = Date.now() + timeoutMs
@@ -79,8 +122,17 @@ export function createResponseAuthReader(
             failureReason: 'seller audit deadline exceeded while waiting for ResponseAuth',
           }
         }
-        const record = storage.getResponseAuth(input.requestId)
+        const record = read(input.requestId)
         if (record) return validateStoredResponseAuth(record, input)
+        if (failure.signal.aborted) {
+          return {
+            requestId: input.requestId,
+            status: 'missing',
+            responseAuth: null,
+            signedPreimages: null,
+            failureReason: (failure.signal.reason as Error).message,
+          }
+        }
         if (Date.now() >= deadline) {
           return {
             requestId: input.requestId,

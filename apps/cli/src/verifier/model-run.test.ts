@@ -28,6 +28,8 @@ import {
   type PeerInfo,
   type StoredResponseAuth,
 } from '@antseed/node'
+import { RECEIPT_STORE_FAILED } from '@antseed/node'
+import { failureBlame } from './failure-blame.js'
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/node/worker-e2e'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { writeJsonAtomic } from './atomic-files.js'
@@ -1488,6 +1490,7 @@ async function auditWithDiscovery(
     /** Each checkpoint write takes this much longer: the auditor's own time between batches. */
     checkpointDelayMs?: number
     reference?: KbfReferenceV1
+    reader?: ResponseAuthReader
   } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-thinking-'))
@@ -1532,7 +1535,7 @@ async function auditWithDiscovery(
         requestTimeoutMs: 10_000,
         auditTimeoutMs: options.auditTimeoutMs ?? 10_000,
         ...(options.auditMaxTimeoutMs ? { auditMaxTimeoutMs: options.auditMaxTimeoutMs } : {}),
-        responseAuthReader: verifiedReader(),
+        responseAuthReader: options.reader ?? verifiedReader(),
         batchConcurrency: options.batchConcurrency ?? 2,
         batchConcurrencyPromotionLatencyMs: 30_000,
         batchLimiter: new ConcurrencyLimiter(2),
@@ -1735,6 +1738,19 @@ test('one failed discovery strategy does not end the discovery', async () => {
   assert.equal(discovery.strategy, 'reasoning-effort-minimal')
   assert.deepEqual(discovery.attempts.map((attempt) => attempt.status), [502, null])
   assert.equal(run.result.status, 'SAME')
+})
+
+test('once the buyer keeps no receipts, an audit stops after its first request and is not the seller\'s failure', async () => {
+  const reader = createResponseAuthReader({ getResponseAuth: () => null })
+  let asked = 0
+  const seller: FakeSeller = () => {
+    asked += 1
+    return Response.json({ error: { type: 'server_error', code: RECEIPT_STORE_FAILED, message: 'the buyer\'s receipt database (verification.db) does not work' } }, { status: 503, headers: { 'x-antseed-buyer-error': RECEIPT_STORE_FAILED } })
+  }
+  await assert.rejects(auditWithDiscovery(seller, { reader }), (error: Error) => failureBlame(null, error.message) === 'auditor')
+  assert.equal(asked, 1)
+  await assert.rejects(auditWithDiscovery(seller, { reader }), /receipt database/)
+  assert.equal(asked, 1, 'the next audit asks nothing')
 })
 
 test('a failed discovery is not reused by the next audit of the seller', async () => {
