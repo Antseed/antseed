@@ -946,17 +946,20 @@ describe('buyer requests to colony pools', () => {
     expect(pool.wire.map((req) => req.path)).toEqual(['/v1/chat/completions']);
     expect(dec(pool.wire[0]!.body)).toContain(PROMPT);
 
-    // Only the pool offers qwen, which a request asks of the pool: refused, and nothing is sent.
-    await expect(pool.handler.sendRequest(mixedPeer, naming('y2', 'openai', 'qwen'))).rejects.toThrow('Provider "openai"');
-    expect(pool.wire).toHaveLength(1);
-    // Another ordinary provider offers phi at a flat price: sent, but encrypted, since the seller places it.
+    // The named provider offers neither qwen, which only the pool has, nor phi, which another ordinary provider sells at a
+    // flat price. The seller places both, possibly at its pool, so they go out encrypted.
     const services = mixedPeer.providerServiceApiProtocols!;
     const withPhi = { ...mixedPeer, providers: [...mixedPeer.providers, 'other'], providerServiceApiProtocols: { ...services, other: { services: { phi: ['openai-chat-completions' as const] } } } };
-    const placed = fakePool();
-    await placed.handler.sendRequest(withPhi, naming('y2b', 'openai', 'phi'));
-    expect([placed.wire[0]!.path, placed.wire.some((req) => dec(req.body).includes(PROMPT))]).toEqual([WORKER_ASSIGN_PATH, false]);
+    for (const model of ['qwen', 'phi']) {
+      const fallback = fakePool();
+      await fallback.handler.sendRequest(withPhi, naming(`y2-${model}`, 'openai', model));
+      expect(fallback.wire.some((req) => dec(req.body).includes(PROMPT))).toBe(false);
+      // The assignment is left to the seller to place rather than asked of the ordinary provider.
+      expect(fallback.wire[0]!.path).toBe(WORKER_ASSIGN_PATH);
+      expect(fallback.wire[0]!.headers['x-antseed-provider']).toBeUndefined();
+    }
     const noHook = fakePool({ noHook: true });
-    await expect(noHook.handler.sendRequest(mixedPeer, naming('y3', 'openai', 'qwen'))).rejects.toThrow(/needs worker encryption/);
+    for (const model of ['qwen', 'phi']) await expect(noHook.handler.sendRequest(withPhi, naming(`y3-${model}`, 'openai', model))).rejects.toThrow(/needs worker encryption/);
     // A pin the seller does not announce is replaced by the ordinary provider offering the model, so that route decides.
     const oldPin = await noHook.handler.sendRequest(mixedPeer, naming('y4', 'unknown', 'llama'));
     expect(JSON.parse(dec(oldPin.body)).choices[0].message.content).toBe('plain answer');

@@ -6,7 +6,7 @@
 ### Changed
 
 - Buyer proxy: `buyer.maxPricing` is also enforced by the proxy itself, for every price a service can charge: its long-context tiers count, and its cache-write price may be up to twice the input cap. If such a service names no cached-input price, the cached-input cap judges its input price, which is what cache hits cost. An installed router plugin that knows only the base prices can't let a dearer seller through.
-- Buyer: a request that names a seller's provider without the model is refused before it is sent if another provider of that seller has it with a cache-write price or context tiers, or is a colony pool. Leave out the `x-antseed-provider` header to let the buyer pick the provider.
+- Buyer: a request that names a seller's provider without the model is refused before it is sent if another provider of that seller has it with a cache-write price or context tiers. Leave out the `x-antseed-provider` header to let the buyer pick the provider.
 - Buyer proxy: the first start after this update doesn't use the seller list an older version saved, which lacks services with the new prices. It discovers sellers first, so the first requests can take a few seconds longer. `antseed verifier run` asks you to restart a buyer that still runs an older version.
 
 ### Fixed
