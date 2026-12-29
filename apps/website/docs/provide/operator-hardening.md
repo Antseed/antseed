@@ -57,7 +57,7 @@ Run the seller and inference engine inside a dedicated non-admin macOS account o
 Keep the local inference server unreachable from the internet and your LAN:
 
 - On a single host, bind the inference server to `127.0.0.1:8080` rather than `0.0.0.0`.
-- In Docker, attach the inference engine only to an `internal: true` bridge network (`engine_net`) that has no default gateway.
+- In Docker (Engine 28 or newer), attach the inference engine only to a bridge network (`engine_net`) that sets both `internal: true` and `com.docker.network.bridge.gateway_mode_ipv4: isolated`, so the bridge has no default gateway and no host bridge IP.
 - Mount model weights read-only, set `HF_HUB_OFFLINE=1` so the engine does not download files at runtime, disable core dumps (`ulimit -c 0`), and run the seller with `ANTSEED_CONTENT_FREE_LOGS=1` and `--no-dashboard`.
 
 ## macOS setup
@@ -143,51 +143,79 @@ Enable the Proxmox container firewall on `eth0` with default-drop inbound rules 
 
 Use the compose template at [`deploy/operator-hardening/docker-compose.vpn.yml`](https://github.com/Antseed/antseed/blob/main/deploy/operator-hardening/docker-compose.vpn.yml):
 
-- **`vpn`** runs digest-pinned Gluetun (`qmcgaw/gluetun:v3.40.0`) with `FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=on`, `DOT=on`, `PUID=0`/`PGID=0`, `PUBLICIP_FILE=/tmp/ip`, `cap_add: [NET_ADMIN, NET_BIND_SERVICE]`, `/tmp` and `/run` tmpfs mounts (for `servers.json`, `wireguard-go`, and `iptables-legacy`), and `/gluetun-entrypoint healthcheck` so the read-only container can start WireGuard and bind its local DoT listener on port `53` without writing `/etc/passwd`. It attaches to `default` (for the WireGuard tunnel) and `engine_net` (`internal: true`, `172.30.0.0/24`), so Gluetun's local-network firewall rules allow direct traffic to `engine_net` while blocking non-VPN internet egress, and maps `engine` to `172.30.0.10` in `extra_hosts` so name resolution works while Gluetun's DoT server owns `/etc/resolv.conf`.
+- **`vpn`** runs digest-pinned Gluetun (`qmcgaw/gluetun:v3.40.0`) with `FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=on`, `DOT=on`, `PUID=0`/`PGID=0`, `PUBLICIP_FILE=/tmp/ip`, `cap_add: [NET_ADMIN, NET_BIND_SERVICE]`, `/tmp` and `/run` tmpfs mounts (for `servers.json`, `wireguard-go`, and `iptables-legacy`), and `/gluetun-entrypoint healthcheck` so the read-only container can start WireGuard and bind its local DoT listener on port `53` without writing `/etc/passwd`. It attaches to `default` (for the WireGuard tunnel) and `engine_net` (`internal: true`, `com.docker.network.bridge.gateway_mode_ipv4: isolated`, `172.30.0.0/24`), so Gluetun's local-network firewall rules allow direct L2 traffic to `engine_net` while blocking non-VPN internet egress, and maps `engine` to `172.30.0.10` in `extra_hosts` so name resolution works while Gluetun's DoT server owns `/etc/resolv.conf`.
 - **`seller`** shares `vpn`'s network namespace (`network_mode: "service:vpn"`), waits for `vpn` to pass its healthcheck (`condition: service_healthy`), starts `seller start --no-dashboard` with `ANTSEED_CONTENT_FREE_LOGS=1` and `ANTSEED_SKIP_PLUGIN_UPDATE_CHECK=1`, and reaches the engine at `LOCAL_LLM_BASE_URL=http://engine:8080`. Omit `baseUrl` on your `local-llm` provider in `config.json` (or set it to `http://engine:8080`), because `config.json`'s `baseUrl` overrides `LOCAL_LLM_BASE_URL`. Keep `HOME=/home/antseed` separate from `ANTSEED_DATA_DIR=/var/lib/antseed` and bake `@antseed/provider-local-llm` into `/home/antseed/.antseed/plugins` (owned by `10001:10001`, matching `deploy/tee-seller/Dockerfile`) so startup needs no runtime npm installs and image upgrades are never shadowed by stale plugins on the persistent data volume.
-- **`engine`** runs your OpenAI-compatible local inference image attached **only** to `engine_net` (`internal: true`), so it has no default gateway and zero internet egress. It runs read-only with `HF_HUB_OFFLINE=1`, read-only `/weights`, `cap_drop: [ALL]`, `no-new-privileges:true`, `ulimits.core: 0`, and `logging.driver: none`, and avoids overriding `entrypoint` so distroless images work unchanged.
+- **`engine`** runs your OpenAI-compatible local inference image attached **only** to `engine_net`. Setting both `internal: true` and `com.docker.network.bridge.gateway_mode_ipv4: isolated` (requires Docker Engine 28 or newer) removes the host IP from the bridge, so host processes cannot reach `engine` directly and `engine` cannot reach host-bound listeners or the internet, while `seller` and `engine` communicate over the isolated L2 bridge. The container runs read-only with `HF_HUB_OFFLINE=1`, read-only `/weights`, `cap_drop: [ALL]`, `no-new-privileges:true`, `ulimits.core: 0`, and `logging.driver: none`, and avoids overriding `entrypoint` so distroless images work unchanged.
+
+If your host runs Docker Engine older than 28 and rejects `com.docker.network.bridge.gateway_mode_ipv4: isolated`, remove `driver_opts` from `engine_net` and add host `iptables` or `nftables` rules that drop `INPUT` and `OUTPUT` traffic on the `engine_net` bridge interface.
 
 :::warning Keep `ANTSEED_DATA_DIR` on a persistent volume
 The template mounts the named volume `antseed_data` at `/var/lib/antseed` for `ANTSEED_DATA_DIR`, while keeping `HOME` at `/home/antseed` inside the immutable image. Never replace `antseed_data` with `tmpfs`: a container restart would delete `identity.key` and unsettled payment channels in `payments/sessions.db`. To keep `identity.key` encrypted at rest, see [Protecting wallet keys](/docs/gateway/wallet-keys/).
 :::
 
-Both `seller` and `engine` run as UID/GID `10001:10001`. Set ownership and permissions before starting the stack:
+This template requires **rootful Docker** (Engine 28 or newer), where container UID `0` maps to host UID `0` and container UID `10001` maps to host UID `10001`. Keep `wg0.conf`, `config.json`, and `stack.env` in a host directory outside the repository (such as `/etc/antseed-vpn`) so operator credentials never sit inside a git checkout. Set directory and file permissions before starting the stack:
 
 ```bash
-# 1. Install your WireGuard config and seller config atomically with 0600 permissions
-#    (vpn runs as UID 0 with cap_drop: [ALL], so wg0.conf must be owned by 0:0 on rootful Docker;
-#    on rootless Docker, use `install -m 0600` without `-o 0 -g 0` so container UID 0 maps to your host user)
-sudo install -o 0 -g 0 -m 0600 /path/to/wg0.conf deploy/operator-hardening/wg0.conf
-sudo install -o 10001 -g 10001 -m 0600 /path/to/seller-config.json deploy/operator-hardening/config.json
+# 1. Create a host directory outside the repository (0711 allows traversal without listing)
+#    and install wg0.conf (for vpn UID 0) and config.json (for seller UID 10001) with 0600 mode
+sudo install -d -o 0 -g 0 -m 0711 /etc/antseed-vpn
+sudo install -o 0 -g 0 -m 0600 /path/to/wg0.conf /etc/antseed-vpn/wg0.conf
+sudo install -o 10001 -g 10001 -m 0600 /path/to/seller-config.json /etc/antseed-vpn/config.json
 
 # Make sure UID 10001 can read host model weights (and owns /home/antseed/.antseed/plugins and /var/lib/antseed in your seller image)
 chmod -R a+rX /srv/models/weights
 
-# 2. Pin each image by its 64-hex digest and set WEIGHTS_DIR in .env
-cat <<'EOF' > deploy/operator-hardening/.env
+# 2. Pin each image by its 64-hex digest and point SECRETS_DIR and WEIGHTS_DIR at host paths outside the repo
+#    (stack.env holds only image digests and directory paths, never private keys or API credentials)
+sudo tee /etc/antseed-vpn/stack.env >/dev/null <<'EOF'
+SECRETS_DIR=/etc/antseed-vpn
 ANTSEED_SELLER_IMAGE=<registry>/<your-antseed-seller-image>
 ANTSEED_SELLER_IMAGE_SHA256=<64-hex-seller-digest>
 LOCAL_LLM_IMAGE=<registry>/<your-local-llm-image>
 LOCAL_LLM_IMAGE_SHA256=<64-hex-engine-digest>
 WEIGHTS_DIR=/srv/models/weights
 EOF
+sudo chmod 0644 /etc/antseed-vpn/stack.env
 
 # 3. Start the isolated stack
-docker compose -f deploy/operator-hardening/docker-compose.vpn.yml up -d
+docker compose -f deploy/operator-hardening/docker-compose.vpn.yml --env-file /etc/antseed-vpn/stack.env up -d
 ```
 
-If you run a direct inbound P2P seller over a WireGuard provider that supports inbound port forwarding, uncomment `FIREWALL_VPN_INPUT_PORTS` on `vpn` and list your forwarded DHT and signaling ports. Leave it commented out for outbound colony pool workers or sellers behind `antseed seller forward`.
+### Direct inbound P2P over VPN port forwarding
 
-Verify from the host that `engine` is attached only to `engine_net`, that `engine_net` is marked `internal=true`, and that `engine`'s root filesystem is read-only (works on distroless images without a shell):
+Leave `FIREWALL_VPN_INPUT_PORTS` commented out for outbound colony pool workers or sellers behind `antseed seller forward`. If you run a direct inbound P2P seller over a WireGuard provider that supports inbound port forwarding (such as AirVPN or ProtonVPN), match your seller listeners to the provider-assigned ports:
+
+1. Obtain the assigned inbound TCP port (and UDP port, if your provider forwards UDP separately) from your WireGuard provider.
+2. Set `network.signalingPort` (and `network.dhtPort` if forwarding UDP DHT) in `/etc/antseed-vpn/config.json` to match those assigned port numbers. The seller defaults to UDP `6881` and TCP `6882`, and Gluetun does not remap ports. Providers that forward both TCP and UDP on one port can use the same number for both keys.
+3. Uncomment `FIREWALL_VPN_INPUT_PORTS` on `vpn` in `deploy/operator-hardening/docker-compose.vpn.yml` and list those exact assigned port numbers (comma-separated when using more than one port).
+4. Set `seller.publicAddress` in `/etc/antseed-vpn/config.json` to `<vpn-exit-ip>:<forwarded-tcp-port>` so buyers dial the forwarded endpoint:
+
+   ```json
+   {
+     "network": {
+       "signalingPort": 41234,
+       "dhtPort": 41235
+     },
+     "seller": {
+       "publicAddress": "<vpn-exit-ip>:41234"
+     }
+   }
+   ```
+
+5. Verify reachability from outside the tunnel by probing `<vpn-exit-ip>:<forwarded-tcp-port>` from an external host (for example `nc -vz <vpn-exit-ip> <forwarded-tcp-port>`) or confirming inbound buyer handshakes succeed.
+
+### Verify container and bridge isolation
+
+Verify from the host that `engine` is attached only to `engine_net`, that `engine_net` is marked `internal=true` with `gateway_mode_ipv4=isolated`, and that `engine`'s root filesystem is read-only (works on distroless images without a shell):
 
 ```bash
-ENGINE_ID=$(docker compose -f deploy/operator-hardening/docker-compose.vpn.yml ps -q engine)
+ENGINE_ID=$(docker compose -f deploy/operator-hardening/docker-compose.vpn.yml --env-file /etc/antseed-vpn/stack.env ps -q engine)
 docker inspect -f 'networks={{range $k, $_ := .NetworkSettings.Networks}}{{$k}} {{end}}readonly={{.HostConfig.ReadonlyRootfs}}' "$ENGINE_ID"
 NET_NAME=$(docker inspect -f '{{range $k, $_ := .NetworkSettings.Networks}}{{$k}}{{end}}' "$ENGINE_ID")
-docker network inspect -f 'internal={{.Internal}}' "$NET_NAME"
+docker network inspect -f 'internal={{.Internal}} gateway_mode_ipv4={{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}' "$NET_NAME"
 ```
 
-The first command prints only the Compose project's `engine_net` network name with `readonly=true`, and the second prints `internal=true`.
+The container inspection prints the Compose project's `engine_net` network name and `readonly=true`. The network inspection prints `internal=true` and `gateway_mode_ipv4=isolated`. To confirm the host boundary end to end, test `curl --connect-timeout 3 http://172.30.0.10:8080` from the host: the connection fails because the host has no IP or route on `engine_net`, while `seller` reaches `http://engine:8080` over the isolated bridge and advertises your `local-llm` models.
 
 ## See also
 

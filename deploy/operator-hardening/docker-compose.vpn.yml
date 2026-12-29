@@ -1,6 +1,7 @@
-# Every image runs by digest. In .env, set the seller and local inference engine image names
-# (ANTSEED_SELLER_IMAGE, LOCAL_LLM_IMAGE), their 64-hex digests (ANTSEED_SELLER_IMAGE_SHA256,
-# LOCAL_LLM_IMAGE_SHA256), and WEIGHTS_DIR.
+# Every image runs by digest. In an env file outside this repository (passed with --env-file), set
+# SECRETS_DIR, the seller and local inference engine image names (ANTSEED_SELLER_IMAGE,
+# LOCAL_LLM_IMAGE), their 64-hex digests (ANTSEED_SELLER_IMAGE_SHA256, LOCAL_LLM_IMAGE_SHA256),
+# and WEIGHTS_DIR.
 # This file writes "@sha256:" itself, because Compose can require a variable but cannot check what it
 # holds: an image variable alone could carry a tag, and a tag can be moved to other code.
 services:
@@ -25,9 +26,10 @@ services:
       DOT: "on"
       STORAGE_FILEPATH: /tmp/servers.json
       # Optional: only needed for a direct inbound P2P seller on a WireGuard provider that supports
-      # port forwarding (Mullvad discontinued port forwarding in 2023). Omit for outbound colony pool
-      # workers or sellers fronted by `antseed seller forward`.
-      # FIREWALL_VPN_INPUT_PORTS: "6881,6882"
+      # port forwarding (Mullvad discontinued port forwarding in 2023). List the provider-assigned
+      # port(s) here and match network.signalingPort (and network.dhtPort if forwarding UDP) in
+      # config.json. Omit for outbound colony pool workers or sellers fronted by `antseed seller forward`.
+      # FIREWALL_VPN_INPUT_PORTS: "<forwarded-tcp-port>,<forwarded-udp-port>"
     # Resolves "engine" on engine_net even while Gluetun's DOT server owns /etc/resolv.conf.
     extra_hosts:
       - "engine:${ENGINE_IPV4:-172.30.0.10}"
@@ -41,7 +43,7 @@ services:
       retries: 5
       start_period: 15s
     volumes:
-      - ./wg0.conf:/gluetun/wireguard/wg0.conf:ro
+      - "${SECRETS_DIR:?Set SECRETS_DIR to an absolute directory outside the repository containing wg0.conf and config.json}/wg0.conf:/gluetun/wireguard/wg0.conf:ro"
     # /run tmpfs lets userspace wireguard-go (/var/run/wireguard) and iptables-legacy (/run/xtables.lock) run under read_only.
     tmpfs:
       - "/tmp:rw,noexec,nosuid,size=16m"
@@ -77,7 +79,7 @@ services:
     volumes:
       # Persistent volume: never mount ANTSEED_DATA_DIR on tmpfs, or restarts wipe identity.key and unsettled payments/sessions.db channels.
       - antseed_data:/var/lib/antseed
-      - ./config.json:/etc/antseed/config.json:ro
+      - "${SECRETS_DIR:?Set SECRETS_DIR to an absolute directory outside the repository containing wg0.conf and config.json}/config.json:/etc/antseed/config.json:ro"
     tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
     ulimits: { core: 0 }
     logging: { driver: none }
@@ -104,7 +106,10 @@ services:
 
 networks:
   engine_net:
+    driver: bridge
     internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
     ipam:
       config:
         - subnet: "${ENGINE_SUBNET:-172.30.0.0/24}"
