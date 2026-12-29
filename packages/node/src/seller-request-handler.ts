@@ -1251,9 +1251,10 @@ export class SellerRequestHandler {
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
           // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
           const isCompaction = isResponsesCompactPath(request.path);
-          let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? undefined : {
-            // A worker's slot is held only while its buyer can still take the answer.
-            signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
+          // A worker's slot is held only while its buyer can still take the answer.
+          const signal = isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined;
+          let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? { signal, holdWhole: true } : {
+            signal,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
               if (isDownload) downloadHash = createStreamingResponseHash(streamResponseStart, VIDEO_DOWNLOAD_HARD_MAX_BYTES);
@@ -2257,17 +2258,29 @@ export class SellerRequestHandler {
     return body ? requestedMaxOutputTokens(body) : null;
   }
 
+  /**
+   * Runs `request` on `provider` and returns its answer as the buyer may see it. With stream
+   * callbacks, a streaming provider's answer is forwarded as it comes. With `holdWhole`, nothing is
+   * forwarded: the provider still streams and hears the buyer's `signal` (a colony pool drops a
+   * cancelled request), but its answer is returned whole for the seller to check before sending.
+   */
   private async _executeRequest(
     provider: Provider,
     request: SerializedHttpRequest,
     sellerCost?: SellerCost,
-    streamCallbacks?: ProviderStreamCallbacks,
+    streamCallbacks?: ProviderStreamCallbacks | { signal: AbortSignal | undefined; holdWhole: true },
     isDownload = false,
   ): Promise<SerializedHttpResponse> {
     // Every provider's response goes through here, so no plugin can expose its
     // upstream's own headers or costs: the body's cost is the seller's price.
     const withHeaders = (response: SerializedHttpResponse): SerializedHttpResponse =>
       ({ ...response, headers: exposedResponseHeaders(response.headers) });
+    if (streamCallbacks && 'holdWhole' in streamCallbacks) {
+      const held = provider.handleRequestStream
+        ? await provider.handleRequestStream(request, { signal: streamCallbacks.signal, onResponseStart: () => {}, onResponseChunk: () => {} })
+        : await provider.handleRequest(request);
+      return withExposedBody(request, withHeaders(withoutStreamingMarker(held)), sellerCost);
+    }
     // A video download (a retrieval the router recognized, not just the buyer's header)
     // is the provider's own bytes, hashed as they pass; it carries no usage.
     if (streamCallbacks && provider.handleRequestStream) {
