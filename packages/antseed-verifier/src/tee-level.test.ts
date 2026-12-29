@@ -129,6 +129,11 @@ describe('teeLevelFromVerify', () => {
       'connect EHOSTUNREACH 10.0.0.1:443',
       'connect ENETUNREACH 10.0.0.1:443',
       'network error',
+      // A 200 with data that is out of date, or a wrong clock on the auditor's side.
+      'TCBInfo expired',
+      'TCBInfo issue date is in the future',
+      'QE Identity expired',
+      'QE Identity issue date is in the future',
     ]) {
       const detail = `quote verification failed: ${error}`
       expect(teeLevelFromVerify({ ok: false, claims: [node(false, detail)] }), error)

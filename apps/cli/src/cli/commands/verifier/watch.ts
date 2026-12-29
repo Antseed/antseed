@@ -41,8 +41,8 @@ const EXCHANGE_INTERVAL_MS = 10 * 60_000
 /**
  * The steps of every tick: `run`, `exchange` (with the auditor channel on), then `submit`, or only `run` with
  * `--no-submit`. The optional contracts add steps to a submitting tick. With the epoch boundaries it starts with
- * `epoch record`: a boundary is provable for only minutes. With the TEE attestation module it ends with `tee`:
- * unreachable sellers never delay the model audits.
+ * `epoch record`: a boundary is provable for only minutes. With the TEE attestation module it ends with `tee`, so
+ * unreachable sellers delay none of that tick's model audits, only the next exchange and tick.
  */
 export function watchSteps(
   options: Pick<WatchOptions, 'submit'>, on: { channel?: boolean; boundaries?: boolean; tee?: boolean } = {},

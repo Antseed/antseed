@@ -17,8 +17,8 @@ import { GPU_CAP_ID, NODE_TEE_CAP_ID, PROVIDER_TEE_CAP_ID, SELLER_BOUND_CAP_ID, 
  *
  * A NONE is a revocation vote only when the round judged a quote: `inconclusive` marks a NONE the
  * round could not decide (the seller unreachable, an HTTP error, a malformed answer, no quote, no
- * connection binding on the buyer's side, the
- * quote's collateral or the token's signing keys not reachable, a passing node claim whose `seller-bound` claim is missing or
+ * connection binding on the buyer's side, no build record for an image that is not on the approved list, the
+ * quote's collateral not reachable or out of date, the token's signing keys not reachable, a passing node claim whose `seller-bound` claim is missing or
  * failed, a passing node claim without an image digest, or a provider or GPU claim that failed only because a service it
  * is checked against was out of reach, so the round can't tell NODE from FULL_STACK). Nothing is reported for an
  * inconclusive verdict.
@@ -49,23 +49,29 @@ const NETWORK_ERROR = String.raw`fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|
 /** jose's errors when it could not fetch or read the signing keys. */
 const KEY_SET_ERROR = String.raw`Expected 200 OK from the JSON Web Key Set|Failed to parse the JSON Web Key Set|JSON Web Key Set (?:malformed|members)|.*(?:${NETWORK_ERROR}|ERR_JWKS_TIMEOUT|\bHTTP (?:429|5\d\d)\b)`
 
-/** A TDX quote or Confidential Space token that could not be checked: its collateral or Google's keys were out of reach. */
+/** A TDX quote or Confidential Space token that could not be checked: its collateral was out of reach or out of date, or Google's keys were out of reach. */
 const UNREACHABLE_COLLATERAL: readonly RegExp[] = [
   // @phala/dcap-qvl's HTTP errors. Only a 404 for the platform's own certificate or TCB info judges the platform the quote
   // names; the CRLs and the QE identity are the same for every platform.
   /^quote verification failed: Failed to fetch (?:(?:PCK CRL|QE identity|https?:\/\/\S+): \d{3}|(?:TCB info|PCK certificate from \S+): (?!404)\d{3})$/i,
   // A 200 from the PCCS without the issuer chain its answer needs.
   /^quote verification failed: Missing (?:SGX-)?[\w-]+-Issuer-Chain$/i,
+  // Out-of-date collateral from the PCCS, or a wrong clock here. The seller's prover sends no collateral of its own.
+  /^quote verification failed: (?:TCBInfo|QE Identity) (?:expired|issue date is in the future)$/i,
   new RegExp(`^quote verification failed: (?!Failed to fetch ).*(?:${NETWORK_ERROR})`, 'i'),
   // "Extension Header Parameter" errors quote a name the seller put in its token, so they never count, whatever it says.
   new RegExp(`^Confidential Space token verification failed: (?!Extension Header Parameter )(?:${KEY_SET_ERROR})`, 'i'),
 ]
 
+/** An image that is not on the approved list, from a seller that sent no build record: its lookup of the record may have failed. */
+const NO_IMAGE_RECORD = /is not an approved Antseed TEE seller image \(the seller sent no build record\)$/
+
 /**
  * Node-claim details that say nothing about the seller's TEE: the round never got a quote to judge
  * (`runVerify`'s transport failures, the cap's missing quote), the buyer had no connection binding
- * of its own to check the quote or token against, or the quote or Confidential Space token could not
- * be checked because its collateral or Google's signing keys were out of reach. A
+ * of its own to check the quote or token against, the seller sent no build record for an image that
+ * is not on the approved list, or the quote or Confidential Space token could not be checked because
+ * its collateral was out of reach or out of date, or Google's signing keys were out of reach. A
  * quote or token that was checked and failed is not here, nor is a token naming a key Google does
  * not publish (`no applicable key found`): the seller picks that key id.
  */
@@ -77,6 +83,7 @@ const INCONCLUSIVE_DETAILS: readonly RegExp[] = [
   /^seller returned no TDX quote$/,
   /^TDX quote was not verified$/,
   /^no connection binding:/,
+  NO_IMAGE_RECORD,
   ...UNREACHABLE_COLLATERAL,
 ]
 

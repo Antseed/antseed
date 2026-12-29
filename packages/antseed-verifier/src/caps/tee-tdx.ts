@@ -321,9 +321,15 @@ function acceptedImages(policy: ApprovedNodeBuilds | undefined, p: ParsedTdxQuot
   return [...(policy?.images ?? []), ...(p.builtImages ?? [])].filter((i) => !REVOKED_SELLER_IMAGES.includes(i.digest))
 }
 
-/** A failed image check, with why the seller's build record (if it sent one) approved nothing. */
+/**
+ * A failed image check, with why the seller's build record approved nothing. An unknown image without a record may only
+ * mean that the seller could not fetch it (`NO_IMAGE_RECORD` in tee-level.ts); a revoked image is judged either way.
+ */
 function withBuildRecord(error: string, p: ParsedTdxQuote): string {
-  return p.imageBuildError ? `${error} (${p.imageBuildError})` : error
+  if (p.imageBuildError) return `${error} (${p.imageBuildError})`
+  if (p.builtImages || !error.endsWith('is not an approved Antseed TEE seller image')) return error
+  const revoked = REVOKED_SELLER_IMAGES.some((digest) => error.startsWith(`image ${digest.slice(0, 19)}…`))
+  return `${error} (${revoked ? 'revoked' : 'the seller sent no build record'})`
 }
 
 /**

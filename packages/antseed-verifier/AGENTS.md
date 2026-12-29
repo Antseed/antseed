@@ -1,6 +1,6 @@
 # @antseed/antseed-verifier
 
-TEE attestation as one plugin: the default export is the buyer verifier and `prover` is the seller half. Nothing imports it statically. The CLI loads the npm copy at the exact version in `apps/cli/src/plugins/registry.ts`, and the desktop bundles `dist`, so a change without a version bump reaches no user. The CLI's `commands/verifier` is model verification, not this package.
+TEE attestation as one plugin: the default export is the buyer verifier and `prover` is the seller half. The CLI loads the npm copy at the exact version in `apps/cli/src/plugins/registry.ts`, and the desktop bundles `dist`, so a change without a version bump reaches no user. Only `tee-level` is imported statically: `apps/cli/src/verifier/publish/tee-live.ts` reads the plugin's claims with it, so a CLI release needs a published version that has it, and the registry pin on that version. The CLI's `commands/verifier` is model verification, not this package.
 
 ## Inside
 
