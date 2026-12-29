@@ -1,7 +1,7 @@
 import type {JSX} from 'react';
 import {AUDIENCE_OFFER, FirstScreen} from '../../parts/FirstScreen';
 import {CommandChip} from '../../parts/CommandChip';
-import {AGENT_PROMPT} from '../home/hero/data';
+import {agentPrompt} from '@site/src/lib/agentPrompt';
 
 /** The first screen: keep your coding app, lose the limits. */
 export default function Top(): JSX.Element {
@@ -13,7 +13,7 @@ export default function Top(): JSX.Element {
       eyebrow="For coding apps"
       title={['Coding,', 'without the usage limits.']}
       sub="Keep Claude Code, Codex, or OpenCode. Point it at your local endpoint and pay a fraction of the plan price, with no hourly, weekly, or monthly limits."
-      actions={<CommandChip command={AGENT_PROMPT} shell={false} />}
+      actions={<CommandChip command={agentPrompt(null)} shell={false} />}
       note="Paste this into your coding app on your Mac or Linux computer (on Windows, inside WSL) and it sets Antseed up for you. Free models to start, no account."
       painting={{
         day: '/site/assets/colony/join-day.webp',
