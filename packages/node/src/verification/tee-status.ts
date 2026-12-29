@@ -10,6 +10,21 @@ export const TEE_PROVIDER_CLAIM = 'antseed-verifier:seller-provider-tee-genuine'
 /** Reported with a passing seller node: the https origins its measured config sends prompts to, comma-separated. */
 export const TEE_UPSTREAMS_CLAIM = 'antseed-verifier:seller-node-upstreams'
 
+export const MAX_ATTESTED_CONFIG_JSON_LENGTH = 262_144
+export const MAX_ATTESTED_BODY_INJECT_LENGTH = 8_192
+
+export interface AttestedSellerConfig {
+  platform: 'dstack' | 'confidential-space'
+  /**
+   * A fixed list of fields of the attested seller config, as JSON: per provider in `seller.providers`
+   * its `plugin`, `baseUrl` (origin only, absent when not configured), `fallbackUpstreams` (`baseUrl` as origin, `upstreamModel`
+   * per service) and `services` (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`).
+   */
+  configJson: string
+  bodyInject?: string
+  bodyInjectOmitted?: boolean
+}
+
 export interface TeeClaim {
   claim: string
   ok: boolean
@@ -24,6 +39,7 @@ export interface TeeEvidence {
   expiresAt: number
   sellerNodeVerified: boolean
   claims: TeeClaim[]
+  sellerConfig?: AttestedSellerConfig
   reason?: string
   checking?: boolean
   unavailable?: boolean
@@ -78,4 +94,56 @@ export function isFreshSellerNodeEvidence(evidence: TeeEvidence | undefined, now
 
 export function teeControlFileName(port: number): string {
   return `buyer-verification-${port}.json`
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+/**
+ * Validate and copy an untrusted `metadata.sellerConfig` payload from a verifier plugin.
+ *
+ * Caps enforced:
+ * - `configJson`: non-empty JSON object string of at most `MAX_ATTESTED_CONFIG_JSON_LENGTH` (262,144) chars.
+ * - `bodyInject`: optional non-empty string of at most `MAX_ATTESTED_BODY_INJECT_LENGTH` (8,192) chars.
+ *   Oversized strings preserve `configJson`, omit `bodyInject`, and set `bodyInjectOmitted: true`.
+ *
+ * Never throws; returns `undefined` for malformed or oversized `configJson` without affecting `sellerNodeVerified`.
+ */
+export function parseAttestedSellerConfig(raw: unknown): AttestedSellerConfig | undefined {
+  try {
+    if (!isPlainObject(raw)) return undefined
+    const platform = raw['platform']
+    if (platform !== 'dstack' && platform !== 'confidential-space') return undefined
+
+    const configJson = raw['configJson']
+    if (typeof configJson !== 'string' || configJson.length === 0 || configJson.length > MAX_ATTESTED_CONFIG_JSON_LENGTH) {
+      return undefined
+    }
+    const parsedConfig: unknown = JSON.parse(configJson)
+    if (!isPlainObject(parsedConfig)) return undefined
+
+    const rawBodyInjectOmitted = raw['bodyInjectOmitted']
+    if (rawBodyInjectOmitted !== undefined && typeof rawBodyInjectOmitted !== 'boolean') {
+      return undefined
+    }
+
+    const rawBodyInject = raw['bodyInject']
+    if (rawBodyInject !== undefined) {
+      if (typeof rawBodyInject !== 'string' || rawBodyInject.length === 0) return undefined
+      if (rawBodyInjectOmitted === true) return undefined
+      if (rawBodyInject.length > MAX_ATTESTED_BODY_INJECT_LENGTH) {
+        return { platform, configJson, bodyInjectOmitted: true }
+      }
+      return { platform, configJson, bodyInject: rawBodyInject }
+    }
+    if (rawBodyInjectOmitted === true) {
+      return { platform, configJson, bodyInjectOmitted: true }
+    }
+    return { platform, configJson }
+  } catch {
+    return undefined
+  }
 }
