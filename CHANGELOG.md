@@ -6,10 +6,6 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-### Fixed
-
-- Node seller and API adapter: explicit errors in OpenAI-compatible chat replies and streams now fail health checks even on HTTP 2xx. A buyer request with the same error no longer clears the model’s failure count.
-
 ## 2026-12-28 — CLI 0.1.293, Node 0.2.215
 
 ### Packages
