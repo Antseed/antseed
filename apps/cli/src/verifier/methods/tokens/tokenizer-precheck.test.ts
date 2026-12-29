@@ -1484,6 +1484,26 @@ test('the only seller of a model that is off the reference is asked its question
   assert.doesNotThrow(() => validateAuditMatchesSummary(evidence, result))
 })
 
+test('evidence stored before prompt_tokens_details beside input_tokens was read as part of the input can still be submitted', async () => {
+  // A seller that reports fresh-only input_tokens with its cache hits under prompt_tokens_details, the same on every
+  // ask, so the cache cancels out. A CLI from before the change stored each count with the 30 cached tokens added.
+  const { result, evidence } = await audit({ usage: (content) => ({ input_tokens: 300 + MODEL_TOKENIZER(content), output_tokens: 3, prompt_tokens_details: { cached_tokens: 30 } }) })
+  assert.equal(result.tokenizerPrecheck!.outcome, 'match')
+  assert.doesNotThrow(() => validateAuditMatchesSummary(evidence, result))
+  const storedWith = (added: number) => {
+    const copy = structuredClone(evidence)
+    for (const round of copy.tokenizerPrecheck!.rounds) {
+      for (const ask of round.seller) {
+        for (const request of [ask.base, ...(ask.probed ? [ask.probed] : [])]) request.signedInputTokens! += added
+      }
+    }
+    return copy
+  }
+  assert.doesNotThrow(() => validateAuditMatchesSummary(storedWith(30), result))
+  // A count that is neither reading of the signed bytes is still refused.
+  assert.throws(() => validateAuditMatchesSummary(storedWith(31), result), /not the ones in its signed responses/)
+})
+
 test('a signed response with cached input and no count leaves a result that can be submitted', async () => {
   // A cheating seller could otherwise send this once and keep every verdict of its questions from being sent.
   // It is submitted on its questions: the pre-check had no result, which blocks no SAME.

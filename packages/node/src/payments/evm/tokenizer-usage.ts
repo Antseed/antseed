@@ -14,6 +14,19 @@
  * a usage value that is neither a whole number nor null (null is absent).
  */
 export function promptTokensOfBody(body: Uint8Array): number | null {
+  return readPromptTokens(body, DETAILS_KEYS);
+}
+
+/**
+ * The prompt tokens as releases before this one read them (`extractUsageBeforeDetailsSubset`): only
+ * `input_tokens_details.cached_tokens` made `input_tokens` a total, so `prompt_tokens_details.cached_tokens` beside
+ * it was added on top, as the larger of it and the cache reads. Only for checking evidence those releases stored.
+ */
+export function promptTokensOfBodyBeforeDetailsSubset(body: Uint8Array): number | null {
+  return readPromptTokens(body, ['input_tokens_details']);
+}
+
+function readPromptTokens(body: Uint8Array, subsetDetails: readonly DetailsKey[]): number | null {
   const usage: Usage = { seen: new Set(), numbers: new Map(), entered: false, ambiguous: false };
   let depth = 0;
   let inString = false;
@@ -80,9 +93,12 @@ export function promptTokensOfBody(body: Uint8Array): number | null {
   const input = usage.numbers.get('input_tokens');
   if (input === undefined) return null;
   // `extractUsage` only checks that `cached_tokens` is there, so null counts too.
-  if (usage.seen.has('input_tokens_details.cached_tokens') || usage.seen.has('prompt_tokens_details.cached_tokens')) return input;
-  const cached = usage.numbers.get('cache_read_input_tokens') ?? usage.numbers.get('prompt_cache_hit_tokens') ?? 0;
-  return input + (usage.numbers.get('cache_creation_input_tokens') ?? 0) + cached;
+  if (subsetDetails.some((details) => usage.seen.has(`${details}.cached_tokens`))) return input;
+  const separate = usage.numbers.get('cache_read_input_tokens') ?? usage.numbers.get('prompt_cache_hit_tokens') ?? 0;
+  // A details count left out of `subsetDetails` (the older reading) is added on top, as the larger of the two.
+  const details = DETAILS_KEYS.filter((key) => !subsetDetails.includes(key))
+    .reduce((most, key) => Math.max(most, usage.numbers.get(`${key}.cached_tokens`) ?? 0), 0);
+  return input + (usage.numbers.get('cache_creation_input_tokens') ?? 0) + Math.max(details, separate);
 }
 
 /**

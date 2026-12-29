@@ -1,7 +1,7 @@
 import { randomInt } from 'node:crypto'
 import { canonicalJsonStringify } from '@antseed/fingerprints'
 import { encodeHttpResponse } from '@antseed/node'
-import { PROBE_GUARD_RANGES, isSafeProbe, signedResponseInputUsage } from '@antseed/node/payments'
+import { PROBE_GUARD_RANGES, isSafeProbe, signedResponseInputTokensBeforeDetailsSubset, signedResponseInputUsage } from '@antseed/node/payments'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import {
   costOfRequests,
@@ -1092,11 +1092,22 @@ function signedFor(request: TokenizerSellerRequestV1, content: string, usage: Re
   return exchange !== null && requestAsksOnly(exchange.requestBody, content)
 }
 
-/** Whether a stored request's count and cache flag are the ones its kept signed response gives. */
+/**
+ * Whether a stored request's count and cache flag are the ones its kept signed response gives. The count may also be
+ * the one a CLI from before `prompt_tokens_details.cached_tokens` beside `input_tokens` was read as part of the input
+ * stored for the same signed bytes, so evidence written before that upgrade still holds.
+ */
 function signedAsStored(request: TokenizerSellerRequestV1, signed: ReturnType<typeof signedUsage>): boolean {
   // A stored cache is the signed one; a record from before it was kept has none, and then never cancels.
   const cacheAsSigned = request.cache === undefined || canonicalJsonStringify(request.cache) === canonicalJsonStringify(signed.cache)
-  return signed.inputTokens === request.signedInputTokens && signed.cachedInput === request.cachedInput && cacheAsSigned
+  const countAsSigned = signed.inputTokens === request.signedInputTokens || olderSignedInputTokens(request) === request.signedInputTokens
+  return countAsSigned && signed.cachedInput === request.cachedInput && cacheAsSigned
+}
+
+/** A stored request's signed input tokens as a CLI from before the details subset read them; null with no verified response. */
+function olderSignedInputTokens(request: TokenizerSellerRequestV1): number | null {
+  const preimages = request.responseAuth?.status === 'verified' ? request.responseAuth.signedPreimages : null
+  return preimages ? signedResponseInputTokensBeforeDetailsSubset(Buffer.from(preimages.responseBase64, 'base64')) : null
 }
 
 /**
@@ -1394,6 +1405,8 @@ const SAMPLE_USAGE_BODIES: readonly string[] = [
   '{"usage":{"prompt_tokens":1e3}}',
   '{"usage":{"prompt_tokens":0,"completion_tokens":0}}',
   '{"usage":{"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":108}}}',
+  // Fresh-only input_tokens beside prompt_tokens_details: the cached tokens are part of the input, not added to it.
+  '{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":30},"cache_read_input_tokens":20}}',
   '{"usage":{"prompt_tokens":802,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":770}}}',
   '{"choices":[]}',
   '{"usage":{"prompt_tokens":0,"prompt_tokens_details":{"cached_tokens":12}}}',
