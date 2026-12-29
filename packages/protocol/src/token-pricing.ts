@@ -64,7 +64,7 @@ export function extendedTokenPricingProblems(pricing: ServiceTokenPricing, path:
   const checkCachedPrice = ({ cachedInputUsdPerMillion: cached, inputUsdPerMillion: input }: Partial<PricingLevel>, level = ''): void => {
     if (cached === undefined) return;
     checkPrice(cached, `${level}cachedInputUsdPerMillion`);
-    if (typeof cached === 'number' && typeof input === 'number' && cached > input) {
+    if (typeof cached === 'number' && typeof input === 'number' && Math.fround(cached) > Math.fround(input)) {
       problems.push(`${path}.${level}cachedInputUsdPerMillion must not be above its input price`);
     }
   };

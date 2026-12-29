@@ -49,6 +49,8 @@ describe('extendedTokenPricingProblems', () => {
       expect(extendedTokenPricingProblems(read, 'p')).toEqual([]);
     }
     expect(extendedTokenPricingProblems({ inputUsdPerMillion: 3, outputUsdPerMillion: 0, contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 6, outputUsdPerMillion: 0 }] }, 'p')).toEqual([]);
+    // The same price once signed as float32.
+    expect(extendedTokenPricingProblems({ inputUsdPerMillion: 0.3, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.30000001, cacheWriteUsdPerMillion: 0.3 }, 'p')).toEqual([]);
     // 2 times 1.23456789, rounded to 6 digits.
     expect(extendedTokenPricingProblems({ inputUsdPerMillion: 1.23456789, outputUsdPerMillion: 1, cacheWriteUsdPerMillion: 2.46914 }, 'p')).toEqual([]);
   });
