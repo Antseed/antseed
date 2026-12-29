@@ -15,8 +15,10 @@ export interface MulticallRequest {
 }
 
 function batchCapacityError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /out of gas|gas required exceeds allowance|exceeds (?:the )?(?:block )?gas limit|(?:request|response|payload|batch)(?: size)? (?:is )?too large|(?:request|response|payload|batch) size (?:limit|exceeded)|HTTP 413\b/i.test(message);
+  // ethers says only "missing revert data" for an RPC's own error on an eth_call, and keeps that error in `info`.
+  const info = (error as { info?: { error?: { message?: unknown }; responseStatus?: unknown } } | null)?.info;
+  const message = [error instanceof Error ? error.message : error, info?.error?.message, info?.responseStatus && `HTTP ${info.responseStatus}`].join('\n');
+  return /out of gas|gas required exceeds allowance|exceeds (?:the )?(?:block )?gas limit|(?:request|response|payload|batch|content|body|entity)(?: size)? (?:is )?too large|(?:request|response|payload|batch) size (?:limit|exceeded)|(?:HTTP|server response) 413\b/i.test(message);
 }
 
 function contractRevert(error: unknown): boolean {
@@ -31,7 +33,7 @@ function contractRevert(error: unknown): boolean {
 export async function multicallRead(
   provider: AbstractProvider,
   requests: MulticallRequest[],
-  options: { chunkSize?: number; concurrency?: number; address?: string; blockTag?: number | string; /** Skip the `eth_getCode` probe; the caller knows Multicall3 is deployed. */ assumeDeployed?: boolean } = {},
+  options: { chunkSize?: number; concurrency?: number; address?: string; blockTag?: number | string; /** Skip the `eth_getCode` probe; the caller knows Multicall3 is deployed. */ assumeDeployed?: boolean; /** A chunk was refused as too large, so its calls may be answered at different blocks. */ onSplit?: () => void } = {},
 ): Promise<Array<unknown[] | null>> {
   if (requests.length === 0) return [];
   const chunkSize = options.chunkSize ?? 80;
@@ -83,6 +85,7 @@ export async function multicallRead(
       returned = await multicall.getFunction('aggregate3').staticCall(calls, overrides) as Array<{ success: boolean; returnData: string }>;
     } catch (error) {
       if (!batchCapacityError(error)) throw error;
+      options.onSplit?.();
       if (chunk.length === 1) return;
       const half = Math.ceil(chunk.length / 2);
       await run(offset, half);
