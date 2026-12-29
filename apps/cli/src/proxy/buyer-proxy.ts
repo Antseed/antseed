@@ -306,7 +306,7 @@ export interface BuyerProxyConfig {
    * buyer.state.json (`settings`), so `verifier run` can check it audits under the same limits.
    */
   maxPricing?: TokenPricingUsdPerMillion
-  /** `payments.maxPerRequestUsdc` (USDC base units), which one request may cost; only told by the route preview. */
+  /** `payments.maxPerRequestUsdc` (USDC base units), what is signed for a request beyond its estimated cost; only told by the route preview. */
   maxPerRequestUsdc?: string
   /** `payments.maxReserveAmountUsdc` (USDC base units) each new payment channel reserves; recorded like `maxPricing`. */
   maxReserveAmountUsdc?: string
@@ -428,7 +428,7 @@ export interface RoutePreviewResponse {
   protocol: ServiceApiProtocol | null
   /** The one seller that gets every request, which the candidates do not show. */
   pinnedPeerId: string | null
-  /** The most that a request may cost, as this buyer was started; its config file, or the gateway's, can say something else by now. */
+  /** The most that is signed for a request beyond its estimated cost, as this buyer was started; its config file, or the gateway's, can say something else by now. */
   maxPerRequestUsdc: string | null
   /** The most that a new payment channel reserves, likewise. */
   maxReserveAmountUsdc: string | null

@@ -31,6 +31,7 @@ const FEE = { feePayer: 'facilitator::1220cc', synchronizerId: 'global-domain::1
 /** What a buyer says besides the sellers that it could ask: a request may cost $0.30, and a new payment channel takes up to $1 of its credits. */
 const PREVIEW = { protocol: 'openai-chat-completions', maxPerRequestUsdc: '300000', maxReserveAmountUsdc: '1000000' }
 const FREE_SELLER = { peerId: 'a'.repeat(40), eligible: true, inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+const PAID_SELLER = { ...FREE_SELLER, inputUsdPerMillion: 0.3, outputUsdPerMillion: 1.2 }
 /** For a payment that has bought an answer: the same request would get that one again. */
 const OTHER_REQUEST = { max_tokens: 5 }
 const receiptOf = (payment: string) => ({ success: true, transaction: `update-of-${payment}`, network: 'canton:mainnet', payer: 'payer::1220ee' })
@@ -52,7 +53,7 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
   const capabilities = ['free-only-routing']
   const answers: Record<'preview' | 'buyer' | 'supported' | 'verify' | 'settle', Answer> = {
     // The sellers that the buyer could ask.
-    preview: (res) => json(res, 200, { ...PREVIEW, candidates: [{ eligible: false }, { peerId: 'a'.repeat(40), eligible: true }] }),
+    preview: (res) => json(res, 200, { ...PREVIEW, candidates: [{ eligible: false }, PAID_SELLER] }),
     buyer: (res) => json(res, 200, { choices: [{ message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }] }),
     supported: (res) => json(res, 200, { kinds: [
       { scheme: 'exact', network: 'canton:testnet', extra: { feePayer: 'tester::1220ff', synchronizerId: 'test-domain::1220ff' } },
@@ -785,7 +786,7 @@ test('nobody pays while requests cannot be served, and only the operator learns 
   await refused(/no seller for deepseek-v4-flash that the key allows$/)
   assert.deepEqual(asked, ['/_antseed/route-preview?model=deepseek-v4-flash&protocol=openai-chat-completions&identity=team-a', { allowedPeerIds }])
   // Those that it knows would not answer, or it asks no seller but one. An older buyer has no preview, or one that ignores the protocol and names no limits.
-  const candidates = [{ peerId: 'a'.repeat(40), eligible: true }]
+  const candidates = [PAID_SELLER]
   const unavailable = ['asked this wallet to come back later', 'is free only for its stakers', 'asked this wallet to come back later'].map((unavailable) => ({ ...FREE_SELLER, unavailable }))
   for (const [status, preview, reason] of [
     [200, { ...PREVIEW, candidates: unavailable }, /now: each asked this wallet to come back later or is free only for its stakers$/],
@@ -796,6 +797,7 @@ test('nobody pays while requests cannot be served, and only the operator learns 
     [200, { ...PREVIEW, maxPerRequestUsdc: undefined, candidates }, /too old.*update it$/],
     // A request may cost more than what the gateway holds for it against the limits of the key.
     [200, { ...PREVIEW, maxPerRequestUsdc: '300001', candidates }, /maxPerRequestUsdc is higher than the gateway's/],
+    [200, { ...PREVIEW, candidates: [{ ...PAID_SELLER, outputUsdPerMillion: 600 }] }, /could cost more than payments\.maxPerRequestUsdc: lower /],
   ] as const) {
     answers.preview = (res) => json(res, status, preview)
     await refused(reason)
@@ -825,6 +827,10 @@ test('a request goes only to sellers that the buyer can pay, and nobody pays whi
     // A free seller needs no credits, and has no limit.
     ['abd', '9.000000', [first, seller('d', 0), second, seller('c', 0.3)]],
     ['b', '9.000000', [first, seller('b', 0)], { maxPerRequestUsdc: '600000' }],
+    // For the 4,000 bytes and 500 tokens that are sold, the first ones could charge more than $0.30, or nobody knows how much.
+    ['b', '99.000000', [{ ...first, inputUsdPerMillion: 75 }, { ...second, inputUsdPerMillion: 75, outputUsdPerMillion: 0 }]],
+    ['b', '99.000000', [{ ...first, cachedInputUsdPerMillion: 75 }, second]],
+    ['b', '99.000000', [{ ...first, inputUsdPerMillion: null }, { ...first, outputUsdPerMillion: null }, second]],
     ['b', '0.000000', [first, seller('b', 0)]],
     ['', '0.000000', [first, { ...second, inputUsdPerMillion: 0 }]],
     ['', '0.000000', [first, { ...second, outputUsdPerMillion: 0 }]],
@@ -896,7 +902,7 @@ test('nobody pays while other requests can use the credits that a paid seller ne
 test('a request can be paid from the open channel of its seller, without credits for a new one', async (t) => {
   const { answers, wallet, logged, served, settled, ask, holdBack, sign } = await sell(t)
   const [first, second, third, fourth] = ['a', 'b', 'c', 'd'].map((peerId) => peerId.repeat(40)) as [string, string, string, string]
-  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [first, second, third, fourth].map((peerId) => ({ peerId, eligible: true })) })
+  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [first, second, third, fourth].map((peerId) => ({ ...PAID_SELLER, peerId })) })
   const sellersOf = (request: (typeof served)[number]) => decodePolicyHeader(String(request.headers['x-antseed-routing-policy']))
   const refused = async () => {
     const before = settled.length
@@ -967,7 +973,7 @@ test('a channel has no room for a request while an earlier answer may still take
 test('an open channel is not used, and maybe topped up, while another request counts on the credits', async (t) => {
   const { answers, wallet, served, settled, ask, holdBack } = await sell(t)
   const [first, second] = ['a', 'b'].map((peerId) => peerId.repeat(40)) as [string, string]
-  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [first, second].map((peerId) => ({ peerId, eligible: true })) })
+  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [first, second].map((peerId) => ({ ...PAID_SELLER, peerId })) })
   wallet.balance = { available: '1.000000' }
   wallet.channelRoom = { [second]: 990_000 }
   // It goes to the first seller, which has no channel yet.

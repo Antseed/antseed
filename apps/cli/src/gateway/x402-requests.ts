@@ -396,8 +396,13 @@ export class X402Requests {
     const paid = sellers.filter((seller) => !isFree(seller))
     if (paid.length === 0) return found
     try {
-      // The request could cost more than what the key's limits have room for.
+      // The gateway holds the same amount for each request, so that has to cover what the buyer may sign for one in advance,
+      // and what an answer can cost. Dollars per million tokens are USDC base units per token.
       if (Number(maxPerRequestUsdc) > accounting.holdUsdc) throw new Error("the buyer's payments.maxPerRequestUsdc is higher than the gateway's: set the same for both, and restart the gateway")
+      const { maxInputBytes, maxOutputTokens } = this._config
+      const covered = paid.filter(({ inputUsdPerMillion, cachedInputUsdPerMillion, outputUsdPerMillion }) =>
+        maxInputBytes * Math.max(inputUsdPerMillion ?? Infinity, cachedInputUsdPerMillion ?? 0) + maxOutputTokens * (outputUsdPerMillion ?? Infinity) <= accounting.holdUsdc)
+      if (covered.length === 0) throw new Error('an answer could cost more than payments.maxPerRequestUsdc: lower maxInputBytes or maxOutputTokens, or raise that setting for both the gateway and the buyer')
       // Other requests could take the credits while a client pays. Those of the default wallet may not even pass the gateway.
       if (key.buyerIdentity === DEFAULT_BUYER_IDENTITY) throw new Error('its key needs a wallet of its own: create the key with --new-identity')
       if (this._store.hasOtherActiveKeyForIdentity(key.buyerIdentity, key.id)) throw new Error('another active key uses the wallet of its key: revoke that one')
@@ -406,7 +411,7 @@ export class X402Requests {
         this._channelRoom(key.buyerIdentity),
       ])
       if (stale) throw new Error('the buyer could not read its credits')
-      return { free, paid, reserves: Math.floor((decimalToUsdc(available ?? null) ?? 0) / channelUsdc), room }
+      return { free, paid: covered, reserves: Math.floor((decimalToUsdc(available ?? null) ?? 0) / channelUsdc), room }
     } catch (error) {
       // Free sellers need nothing of the wallet.
       if (free.length === 0) throw error
