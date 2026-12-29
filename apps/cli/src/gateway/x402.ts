@@ -19,7 +19,7 @@ export const DEFAULT_MAX_TIMEOUT_SECONDS = 300
 /** The least validity a payment must have left for a facilitator to land it. */
 export const MIN_REMAINING_VALIDITY_SECS = 6
 /** Failures of a settlement that leave open whether the payment settled. */
-const UNKNOWN_OUTCOMES = new Set(['settlement_pending', 'unexpected_settle_error'])
+const UNKNOWN_OUTCOMES = new Set(['settlement_pending', 'unexpected_settle_error', 'unexpected_canton_ledger_error'])
 
 export interface X402Asset {
   /** CAIP-2 network id, e.g. `eip155:8453` for Base. */
@@ -249,7 +249,7 @@ export class X402Facilitator {
   async verifyOrThrow(payment: PaymentPayload<unknown>, requirements: PaymentRequirements): Promise<{ isValid: boolean; invalidReason?: string; payer?: string }> {
     const { status, body } = await this._post('verify', payment, requirements)
     const answer = body as { isValid: boolean; invalidReason?: string; payer?: string }
-    if (typeof answer.isValid === 'boolean') return answer
+    if (typeof answer.isValid === 'boolean' && status !== 429 && status < 500) return answer
     // A payment that the facilitator cannot read is no better the next time.
     if (status === 400) return { isValid: false, invalidReason: 'invalid_payload' }
     throw new Error(`Facilitator /verify answered ${status}: no outcome`)

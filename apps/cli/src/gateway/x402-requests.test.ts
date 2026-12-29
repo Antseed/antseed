@@ -289,6 +289,8 @@ test('nobody pays for a request that gets no answer, and only the operator learn
   for (const [answer, reason] of [
     [(res) => res.destroy(), /Facilitator \/verify gave no answer: /],
     [(res) => json(res, 404, { error: 'not found' }), /Facilitator \/verify answered 404: no outcome$/],
+    [(res) => json(res, 429, { isValid: false }), /Facilitator \/verify answered 429: no outcome$/],
+    [(res) => json(res, 503, { isValid: false }), /Facilitator \/verify answered 503: no outcome$/],
     [(res) => json(res, 200, { isValid: true }), /names no payer$/],
   ] as Array<[Answer, RegExp]>) {
     answers.verify = answer
@@ -421,6 +423,7 @@ test('a payment with an unknown outcome is answered 503, never 402', async (t) =
   const lost: Answer[] = [
     (res) => json(res, 200, { success: false, errorReason: 'settlement_pending' }),
     (res) => json(res, 200, { success: false, errorReason: 'unexpected_settle_error' }),
+    (res) => json(res, 200, { success: false, errorReason: 'unexpected_canton_ledger_error' }),
     (res) => json(res, 200, { success: false, errorReason: null }),
     (res) => json(res, 200, { success: true, transaction: '' }),
     (res) => json(res, 400, { errorReason: 'rate_limited' }),
