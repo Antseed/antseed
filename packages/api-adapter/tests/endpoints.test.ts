@@ -7,9 +7,16 @@ describe('serviceApiEndpointProtocol', () => {
     ['POST', '/v1/chat/completions', 'openai-chat-completions'],
     ['POST', '/v1/responses', 'openai-responses'],
     ['POST', '/v1/responses/compact', 'openai-responses'],
+    ['POST', '/v1/completions', 'openai-completions'],
+    ['POST', '/v1/images/generations', 'openai-images'],
     ['POST', '/v1/IMAGES/EDITS', 'openai-images'],
+    ['POST', '/v1/systemone', 'typesafe-systemone'],
+    // Every native video path the buyer sends (fal-video also carries the Runware and Alibaba plugins).
+    ['POST', '/fal/v1/video/queue', 'fal-video'],
     ['POST', '/fal/v1/video/retrieve', 'fal-video'],
     ['POST', '/api/v1/video/queue', 'venice-video'],
+    ['POST', '/api/v1/video/retrieve', 'venice-video'],
+    ['GET', '/v1/routing/models?service=router', 'irp-suggest'],
     ['POST', '/v1/routing/rank', 'irp-suggest'],
     ['POST', '/v1/audio/speech', 'openai-audio-speech'],
   ])('finds %s %s as an endpoint of %s', (method, path, protocol) => {
@@ -32,6 +39,8 @@ describe('serviceApiEndpointProtocol', () => {
     ['post', '/v1/chat/completions'],
     ['POST', '/v1/chat/completions/'],
     ['POST', '/v1/audio/transcriptions'],
+    ['POST', '/api/v1/video/complete'],
+    ['GET', '/api/v1/video/retrieve'],
   ])('finds no protocol for %s %s', (method, path) => {
     expect(serviceApiEndpointProtocol(method, path)).toBeNull();
   });
