@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { BaseError, ContractFunctionExecutionError, ContractFunctionRevertedError, createPublicClient, encodeErrorResult, encodeFunctionData, getAddress, http } from 'viem'
+import { BaseError, ContractFunctionExecutionError, ContractFunctionRevertedError, createPublicClient, decodeFunctionData, encodeErrorResult, encodeFunctionData, encodeFunctionResult, getAddress, http, multicall3Abi } from 'viem'
+import { base } from 'viem/chains'
 import type { ChainInfo } from '../api/types'
 import { seed } from '../mock/data'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, UNKNOWN_OPERATOR } from '../mock/operator'
@@ -240,6 +241,34 @@ describe('acceptedChannels', () => {
         const { id, params } = JSON.parse(String(init!.body)) as { id: number; params: [{ data: string }] }
         const own = params[0].data === encodeFunctionData({ abi: ACCEPTED_CHANNELS_ABI, functionName: 'channelsContract' })
         return Response.json({ jsonrpc: '2.0', id, ...(own ? { result: `0x${A.slice(2).padStart(64, '0')}` } : answer) })
+      } }) })
+      const read = (address: `0x${string}`, functionName: 'registry' | 'channels' | 'channelsContract') => client.readContract({ address, abi: ACCEPTED_CHANNELS_ABI, functionName })
+      expect(await acceptedChannels(DEPOSITS, read).catch(() => null), JSON.stringify(answer)).toBe(expected && getAddress(expected))
+    }
+  })
+
+  it('recognizes a deposits contract without a registry in a batched read too', async () => {
+    // As the console reads the chain: calls made together go out as one, which answers for each whether it failed.
+    const answers: Array<[object, `0x${string}` | null]> = [
+      [{ success: false, returnData: '0x' }, A],
+      [{ success: true, returnData: '0x' }, A],
+      [{ success: false, returnData: '0x990a094b' }, null],
+      [{ success: true, returnData: '0x1234' }, null],
+      // The whole batch fails: that says nothing about the contract.
+      [{ error: { code: -32603, message: 'internal error' } }, null],
+      [{ error: { code: -32603, message: 'internal error', data: '0x' } }, null],
+      [{ error: { code: -32005, message: 'rate limited' } }, null],
+      [{ status: 502 }, null],
+    ]
+    for (const [answer, expected] of answers) {
+      const client = createPublicClient({ chain: base, batch: { multicall: { wait: 16 } }, transport: http('http://rpc.example.test', { retryCount: 0, fetchFn: async (_url, init) => {
+        const { id, params } = JSON.parse(String(init!.body)) as { id: number; params: [{ data: `0x${string}` }] }
+        const calls = decodeFunctionData({ abi: multicall3Abi, data: params[0].data }).args![0] as ReadonlyArray<{ callData: string }>
+        const own = calls.every(({ callData }) => callData === encodeFunctionData({ abi: ACCEPTED_CHANNELS_ABI, functionName: 'channelsContract' }))
+        if (!own && 'status' in answer) return new Response('bad gateway', { status: 502 })
+        if (!own && 'error' in answer) return Response.json({ jsonrpc: '2.0', id, ...answer })
+        const reply = (own ? { success: true, returnData: `0x${A.slice(2).padStart(64, '0')}` } : answer) as { success: boolean; returnData: `0x${string}` }
+        return Response.json({ jsonrpc: '2.0', id, result: encodeFunctionResult({ abi: multicall3Abi, functionName: 'aggregate3', result: calls.map(() => reply) }) })
       } }) })
       const read = (address: `0x${string}`, functionName: 'registry' | 'channels' | 'channelsContract') => client.readContract({ address, abi: ACCEPTED_CHANNELS_ABI, functionName })
       expect(await acceptedChannels(DEPOSITS, read).catch(() => null), JSON.stringify(answer)).toBe(expected && getAddress(expected))

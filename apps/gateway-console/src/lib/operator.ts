@@ -317,15 +317,17 @@ export class OperatorPreflightError extends Error {
 
 /**
  * Whether a contract answered that it has no such getter: it returns nothing, or reverts without a reason. Told by the error's
- * text and data: viem names an RPC's internal error a revert, and does not name one a node reports as -32000.
+ * text and data: viem names an RPC's internal error a revert, and does not name one a node reports as -32000. A revert inside
+ * a Multicall3 batch has no text, only its data.
  */
 function hasNoGetter(error: unknown): boolean {
   const chain: Array<{ name?: string; raw?: unknown; data?: unknown; cause?: unknown }> = []
   for (let cause = error; cause instanceof Error; cause = cause.cause) chain.push(cause)
   if (chain.some(({ name }) => name === 'ContractFunctionZeroDataError')) return true
   const { details, message } = (chain[0] ?? {}) as { details?: string; message?: string }
+  if (chain.some(({ raw, data }) => [raw, data].some((value) => typeof value === 'string' && value !== '0x'))) return false
+  if (!details && chain.some(({ name, raw }) => name === 'ContractFunctionRevertedError' && raw === '0x')) return true
   return /^(?:execution )?reverted$/i.test((details ?? message ?? '').trim())
-    && !chain.some(({ raw, data }) => [raw, data].some((value) => typeof value === 'string' && value !== '0x'))
 }
 
 /**
