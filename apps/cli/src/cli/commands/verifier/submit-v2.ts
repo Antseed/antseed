@@ -755,7 +755,7 @@ export function heldModels(channel: ChannelView | null | undefined, now: number,
     const finishedAt = channel!.reports.sharedAt[audit.evidenceHash]
     return channel!.usable || (finishedAt !== undefined && now < overdueAt({ finishedAt }, epochEndsAt))
   }
-  return new Set(channel?.own.audits.filter((held) => held.audit.kind === 'kbf' && waits(held)).map(({ model }) => model.toLowerCase()))
+  return new Set(channel?.own.audits.filter((held) => held.audit.kind !== 'tee' && waits(held)).map(({ model }) => model.toLowerCase()))
 }
 
 /**
@@ -769,7 +769,7 @@ export async function splitForChannel<T extends Pick<PreparedItem, 'audit'>>(
   const now = await chainNow(suite.provider)
   const models = new Set([
     ...items.filter(({ audit }) => needsChannel(audit.evidence.results, now, epochEndsAt)).map(({ audit }) => normalized(audit.modelHash)),
-    ...channel.own.audits.flatMap(({ audit }) => (audit.kind === 'kbf' ? [audit.modelHash] : [])),
+    ...channel.own.audits.flatMap(({ audit }) => (audit.kind === 'tee' ? [] : [audit.modelHash])),
   ])
   const isShared = ({ audit }: T) => models.has(normalized(audit.modelHash))
   return { items: items.filter((item) => !isShared(item)), shared: items.filter(isShared) }
