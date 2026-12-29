@@ -190,6 +190,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
+import { OutageRecovery } from './outage-recovery.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
@@ -585,6 +586,16 @@ function requestShape(request: SerializedHttpRequest): RouteRequestShape {
     streamed: requestWantsStreaming(request.headers, request.body, fields),
   }
 }
+
+/** The start time assumed of other sellers when the buyer has measured none of them. */
+const UNKNOWN_FIRST_TOKEN_MS = 15_000
+
+/** The median of what the buyer saw the other sellers of a request take to start answering. */
+function typicalFirstTokenMs(measured: Array<number | null | undefined>): number {
+  const known = measured.filter((ms): ms is number => ms != null).sort((a, b) => a - b)
+  return known[Math.floor(known.length / 2)] ?? UNKNOWN_FIRST_TOKEN_MS
+}
+
 /**
  * One dispatch's clock for the seller: when the attempt the seller answers went out, and the
  * seller's own deadline from its usual time (`attemptTimeoutMs`; none without it).
@@ -1694,6 +1705,8 @@ export class BuyerProxy {
   private _peerHealth: Map<string, PeerHealthEntry> = new Map()
   /** Decides whether a failure is the peer's fault at all. */
   private readonly _attribution = new PeerAttributionTracker()
+  /** Brings a seller that was set aside back soon after it is up again. */
+  private readonly _outages = new OutageRecovery()
   /**
    * What this buyer has seen of each seller and model: how often requests
    * succeed and how fast answers come. Automatic routing ranks by it.
@@ -2170,20 +2183,31 @@ export class BuyerProxy {
   private _attemptTimeoutMs(
     timedLike: { peerId: string; serviceId: string },
     shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed'>,
+    /** What other sellers usually take, for a seller the buyer has too little data on. */
+    othersFirstTokenMs: number | null = null,
   ): number | null {
     const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
-    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true)
+    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true, othersFirstTokenMs)
   }
 
   /** A seller answered: count the success and how fast the answer came. */
   private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample): void {
-    this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
+    const now = this._now()
+    this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), now, timing)
+    for (const [service, count] of this._outages.answered(peerId, now)) {
+      this._sellerHealth.forgiveFailures(peerId, service, now, count)
+    }
     this._schedulePeerStatePersist()
   }
 
-  /** A seller failed a request: count it against that seller and model. */
-  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1): void {
-    this._sellerHealth.recordFailure(peerId, this._healthServiceKey(serviceId), this._now(), reason, weight)
+  /**
+   * A seller failed a request: count it against that seller and model. `outage`: a dropped request, a timeout or a
+   * seller error, which an answer after the seller was set aside takes back.
+   */
+  private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1, outage = false): void {
+    const service = this._healthServiceKey(serviceId)
+    this._sellerHealth.recordFailure(peerId, service, this._now(), reason, weight)
+    if (outage) this._outages.countFailure(peerId, service, weight)
     this._schedulePeerStatePersist()
   }
 
@@ -3497,6 +3521,8 @@ export class BuyerProxy {
     peerId: string,
     reason: PeerFailureReason,
     fault: FaultAttribution = 'unknown',
+    /** How long the request took to fail. */
+    tookMs = Number.POSITIVE_INFINITY,
   ): void {
     const now = this._now()
     const { verdict, rollbackPeerIds } = this._attribution.classify({
@@ -3515,6 +3541,7 @@ export class BuyerProxy {
     }
 
     if (verdict.escalate && isCoolingDown(entry, now)) {
+      this._outages.setAside(peerId, entry.failureStreak, tookMs, now)
       const seconds = Math.round((entry.cooldownUntil - now) / 1000)
       log(
         `Peer ${peerId.slice(0, 12)}... cooling down for ${seconds}s after `
@@ -3538,7 +3565,7 @@ export class BuyerProxy {
    * exempts them: a failing `/v1/models` says nothing about the peer's ability
    * to serve inference.
    */
-  private _recordPeerResponseHealth(peerId: string, statusCode: number, path: string, options?: { streamFailed?: boolean }): void {
+  private _recordPeerResponseHealth(peerId: string, statusCode: number, path: string, options?: { streamFailed?: boolean; tookMs?: number }): void {
     if (isControlPlaneServicesPath(path)) {
       if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId)
       return
@@ -3572,7 +3599,7 @@ export class BuyerProxy {
       // and buyer connectivity proof, but never clear a cooldown — the peer is
       // still failing.
       this._rememberPeerAnswerWithoutRecovery(peerId)
-      this._recordPeerFailure(peerId, reason, 'peer')
+      this._recordPeerFailure(peerId, reason, 'peer', options?.tookMs)
     }
   }
 
@@ -4047,6 +4074,7 @@ export class BuyerProxy {
       // the peer another chance, not asserting that it answered.
       this._rollbackPeerHealth([normalized], 'cleared by request')
       this._sellerHealth.forget(normalized)
+      this._outages.forget(normalized)
       this._queuePeerStateWrite()
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, peerId: normalized }))
@@ -5666,7 +5694,8 @@ export class BuyerProxy {
         plan = planRoutes(selection)
       }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
-      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
+      const { candidates, verdicts, effectivePolicy, selections } = plan
+      let { explored, firstPick } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
       const requireTee = effectivePolicy?.requireTee === true
       if (candidates.length === 0) {
@@ -5761,6 +5790,28 @@ export class BuyerProxy {
         }))
       }
 
+      // One request may try a cooling seller early, to notice that it is back. The usual first seller
+      // is right behind it. Never a turn that has a seller's prompt cache to lose, a route chain, a
+      // request that needs a new channel, or a video or image, which is not tried on two sellers.
+      const usual = candidates[0]!
+      if (!preferredConversationPeerId && !(affinityKey && !routingConversationKey) && !nativeVideo && requestProtocol !== 'openai-images' && !requireTee && !requireVerified
+        && !isCoolingDown(this._peerHealth.get(usual.peer.peerId), this._now())) {
+        const now = this._now()
+        const probe = candidates.find((candidate) => isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
+          && this._outages.isProbeDue(candidate.peer.peerId, now)
+          && selections.get(candidate)?.channel !== 'new'
+          && selections.get(candidate)?.routeChainPosition == null
+          && !this._isRateLimited(serializedReq.headers[BUYER_IDENTITY_HEADER], candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
+        if (probe) {
+          this._outages.startProbe(probe.peer.peerId, now)
+          candidates.splice(candidates.indexOf(probe), 1)
+          candidates.unshift(probe)
+          explored = probe
+          firstPick = 'exploration'
+          log(`Peer ${probe.peer.peerId.slice(0, 12)}... is cooling down; trying one request to see whether it is back.`)
+        }
+      }
+
       let lastRetry: PeerDispatchResult | null = null
       let lastVerificationError: string | null = null
       // Set once a seller refused for lack of deposits: every other paid
@@ -5781,7 +5832,7 @@ export class BuyerProxy {
           if (peerId === servedBy) continue
           if (servedBy === null && (!failure.sellerOnly || !buyerHealthy)) continue
           const detail = servedBy ? `${failure.description} (peer ${servedBy.slice(0, 12)}... served it)` : failure.description
-          this._recordSellerFailure(peerId, serviceId, detail, failure.weight)
+          this._recordSellerFailure(peerId, serviceId, detail, failure.weight, failure.sellerOnly)
           log(`Peer ${peerId.slice(0, 12)}... ${detail}; counted against its ${serviceId} health.`)
         }
       }
@@ -5870,11 +5921,16 @@ export class BuyerProxy {
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
-              // seller it stands in for would. Video and image generations keep
+              // seller it stands in for would, and a seller with too little data
+              // is given what the others usually take. Video and image generations keep
               // the full timeout: an abandoned one still runs, and is paid for,
               // on the seller while the next seller generates it again.
               attemptTimeoutMs: unmarkedAfter && !nativeVideo && requestProtocol !== 'openai-images'
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
+                ? this._attemptTimeoutMs(
+                  selected === explored ? candidates[index + 1]! : selected,
+                  shape,
+                  typicalFirstTokenMs(candidates.map((other) => (other === selected ? null : selections.get(other)?.firstTokenMs))),
+                )
                 : null,
               teeBinding,
             },
@@ -6210,7 +6266,7 @@ export class BuyerProxy {
     // any failure. Failures only the seller can cause still count against it.
     if (!result.done && !isBuyerFault(result) && this._attribution.isBuyerHealthy(this._now())) {
       const failure = classifyFailedAttempt(result)
-      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight)
+      if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight, true)
     }
     return result
   }
@@ -6852,7 +6908,7 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
+            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null, tookMs: latencyMs },
           )
         }
 
@@ -6864,7 +6920,7 @@ export class BuyerProxy {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
-              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
+              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason), 1, true)
             }
           } else if (streamedOk && !requestSignal.aborted) {
             // An answer that could not be timed still gives its speed, from the first frame to the end.
@@ -6958,7 +7014,7 @@ export class BuyerProxy {
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
+          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path, { tookMs: latencyMs })
         }
 
         return finishBufferedResponse(response, {
@@ -7100,6 +7156,7 @@ export class BuyerProxy {
         selectedPeer.peerId,
         fault === 'buyer' ? 'buyer-local' : 'request-failed',
         fault,
+        latencyMs,
       )
 
       if (hadSentHeaders) {

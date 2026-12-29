@@ -133,11 +133,14 @@ export class PeerAttributionTracker {
     // Gate 1b: several distinct peers failing at once means the common factor
     // is us. Trip suppression and undo what this outage already recorded. A
     // failure known to be the seller's is no sign of an outage on our side: it
-    // neither counts towards one nor renews one.
+    // neither counts towards one nor renews one. An answer from a peer that is
+    // not failing shows our connection worked at that time, so only failures
+    // after the last one can be the outage: sellers that are down while others
+    // keep answering are judged on their own.
     if (countsTowardCorrelation) {
-      const distinctPeers = new Set(
-        this._recentFailures.filter((f) => f.countsTowardCorrelation).map((f) => f.peerId),
-      )
+      const failures = this._recentFailures.filter((f) => f.countsTowardCorrelation)
+      const connectedAt = this._lastSuccessOutside(new Set(failures.map((f) => f.peerId)), now)
+      const distinctPeers = new Set(failures.filter((f) => f.at > connectedAt).map((f) => f.peerId))
       if (distinctPeers.size >= CORRELATED_DISTINCT_PEERS) {
         this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
         this._lastSuppressedBy = 'correlated-failure'
@@ -221,6 +224,15 @@ export class PeerAttributionTracker {
       if (now - at <= CORROBORATION_WINDOW_MS && at <= now) return true
     }
     return false
+  }
+
+  /** When a peer outside `peerIds` last answered; 0 if none did. An answer stamped after `now` (the clock stepped back) shows nothing. */
+  private _lastSuccessOutside(peerIds: ReadonlySet<string>, now: number): number {
+    let last = 0
+    for (const [peerId, at] of this._lastSuccessByPeer) {
+      if (at > last && at <= now && !peerIds.has(peerId)) last = at
+    }
+    return last
   }
 
   private _pruneFailures(now: number): void {

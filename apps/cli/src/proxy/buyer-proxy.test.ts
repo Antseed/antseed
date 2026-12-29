@@ -7530,6 +7530,114 @@ function recordedFirstTokenMs(proxy: BuyerProxy): Array<SellerSuccessSample['fir
   }
   return times
 }
+/** `cheap` leads until it goes down; `pricier` always answers. `take` returns the sellers asked since the last call. */
+function makeRestartingSeller() {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  const state = { down: false, whileFailing: () => {} }
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    if (peer.peerId === cheap.peerId && state.down) {
+      state.whileFailing()
+      throw new Error('connect ECONNREFUSED')
+    }
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const send = async (request = modelRequest()): Promise<string[]> => {
+    attempts.length = 0
+    assert.equal((await invokeProxy(proxy, request)).statusCode, 200, 'the client never sees the outage')
+    return [...attempts]
+  }
+  /** Three failures five seconds apart set `cheap` aside; returns when the last one was. */
+  const goDown = async (): Promise<void> => {
+    await send()
+    ;(proxy as any)._rememberSuccessfulPeer(pricier.peerId)
+    state.down = true
+    for (let i = 0; i < 3; i += 1) {
+      clock.advance(5_000)
+      // Named, so the third failure comes although routing ranks it last by then.
+      await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': cheap.peerId }, body: { model: 'gpt-5', messages: [] } }))
+    }
+    assert.ok(healthOf(proxy, cheap)?.cooldownUntil > clock.now())
+  }
+  return { clock, proxy, cheap, pricier, state, send, goDown }
+}
+
+test('a restarted seller is noticed by one early request and gets its place back at once', async () => {
+  const { clock, proxy, cheap, pricier, state, send, goDown } = makeRestartingSeller()
+  await goDown()
+  assert.deepEqual(await send(), [pricier.peerId], 'not tried right after it failed')
+
+  clock.advance(10_000)
+  assert.deepEqual(await send(), [cheap.peerId, pricier.peerId], 'still down: the request moves on')
+  assert.deepEqual(await send(), [pricier.peerId])
+  clock.advance(19_999)
+  assert.deepEqual(await send(), [pricier.peerId], 'each failure doubles the wait')
+
+  state.down = false
+  clock.advance(1)
+  assert.deepEqual(await send(), [cheap.peerId])
+  assert.equal(healthOf(proxy, cheap)?.cooldownUntil, 0)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures < 0.01, true, 'the outage is forgiven')
+  assert.deepEqual(await send(), [cheap.peerId], 'it leads again')
+})
+
+test('a seller that hung before failing waits out its cooldown', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const { clock, cheap, pricier, state, send, goDown, proxy } = makeRestartingSeller()
+  state.whileFailing = () => { t.mock.timers.setTime(Date.now() + 30_000) }
+  await goDown()
+  state.down = false
+  clock.advance(29_000)
+  assert.ok(healthOf(proxy, cheap)?.cooldownUntil > clock.now())
+  assert.deepEqual(await send(), [pricier.peerId])
+})
+
+test('a turn with a prompt cache to lose, or one that needs a new channel, does not try a cooling seller early', async () => {
+  const { clock, proxy, cheap, pricier, send, goDown } = makeRestartingSeller()
+  await goDown()
+  clock.advance(10_000)
+  const body = { model: 'gpt-5', messages: [] }
+  assert.deepEqual(await send(makeProxyRequest({ headers: { 'x-antseed-prefer-peer': pricier.peerId }, body })), [pricier.peerId])
+  assert.deepEqual(await send(makeProxyRequest({ body: { ...body, prompt_cache_key: 'cache-1' } })), [pricier.peerId])
+  const channels = [{ peerId: pricier.peerId }]
+  ;(proxy as any)._node.getActiveBuyerChannels = () => channels
+  assert.deepEqual(await send(), [pricier.peerId])
+  channels.push({ peerId: cheap.peerId })
+  assert.deepEqual(await send(), [cheap.peerId, pricier.peerId])
+})
+
+test('a stream from a hanging seller the buyer has no data on is given up after a minute, and the last seller is not', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  let answerLast = (): void => {}
+  ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: { requestId: string }, _callbacks: RequestStreamCallbacks, options: NodeRequestOptions) => {
+    attempts.push(peer.peerId)
+    return new Promise((resolve, reject) => {
+      options.signal?.addEventListener('abort', () => reject(options.signal!.reason))
+      if (peer.peerId === pricier.peerId) answerLast = () => resolve(jsonResponse(request.requestId, 200, answer()))
+    })
+  }
+  const settle = async (): Promise<void> => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)) }
+  const pending = invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], stream: true } }))
+  await settle()
+  t.mock.timers.tick(59_999)
+  await settle()
+  assert.deepEqual(attempts, [cheap.peerId], 'a slow or busy seller keeps its minute')
+  t.mock.timers.tick(100)
+  await settle()
+  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  t.mock.timers.tick(200_000)
+  await settle()
+  answerLast()
+  assert.equal((await pending).statusCode, 200)
+})
+
 /** What the payment wait below adds when it is wrongly timed as the seller's. */
 const PAYMENT_WAIT_MS = 400
 /** The seller's own time to answer. */

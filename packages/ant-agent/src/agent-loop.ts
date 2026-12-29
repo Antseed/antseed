@@ -181,6 +181,15 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
   return false;
 }
 
+/**
+ * A follow-up call answered whole (the upstream refused it, or did not stream) after the buyer's stream began. It has
+ * no end chunk to forward, so returning it would leave the buyer waiting until its own timeout. Thrown instead: the
+ * node then ends the stream with an error, as for any provider that fails mid-stream.
+ */
+function unstreamedFollowUp(response: SerializedHttpResponse): Error {
+  return new Error(`Agent follow-up call was answered without a stream (HTTP ${response.statusCode})`);
+}
+
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
 function prepareBody(
   req: SerializedHttpRequest,
@@ -311,6 +320,7 @@ export async function runAgentLoopStream(
     // For all formats: suppress antseed_* tool call events.
     let streamResponse: SerializedHttpResponse;
     let suppressingChunks = false;
+    let streamed = false;
     const eventBuffer = createSseEventBuffer();
     const forwardEvent = (event: string): void => {
       if (suppressingChunks) return;
@@ -332,6 +342,7 @@ export async function runAgentLoopStream(
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
         onResponseStart: (res) => {
+          streamed = true;
           if (!headersSent) {
             callbacks.onResponseStart(res);
             headersSent = true;
@@ -367,6 +378,8 @@ export async function runAgentLoopStream(
       callbacks.onResponseChunk({ requestId: req.requestId, data: responseBody, done: true });
       return cleanedResponse;
     }
+
+    if (headersSent && !streamed) throw unstreamedFollowUp(streamResponse);
 
     // Parse the buffered SSE response to check for tool calls
     let responseBody: Record<string, unknown>;
@@ -413,8 +426,10 @@ export async function runAgentLoopStream(
     if (format === 'openai-responses' && messageStartSent && eventHasResponseCreated(event)) return;
     callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(event), done: false });
   };
-  return inner.handleRequestStream!(finalReq, {
+  let finalStreamed = false;
+  const finalResponse = await inner.handleRequestStream!(finalReq, {
     onResponseStart: (res) => {
+      finalStreamed = true;
       if (!headersSent) {
         callbacks.onResponseStart(res);
       }
@@ -423,4 +438,6 @@ export async function runAgentLoopStream(
       forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { callbacks.onResponseChunk(c); });
     },
   });
+  if (headersSent && !finalStreamed) throw unstreamedFollowUp(finalResponse);
+  return finalResponse;
 }

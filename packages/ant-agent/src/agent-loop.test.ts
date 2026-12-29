@@ -313,3 +313,76 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     expect(text).toContain('Final answer');
   });
 });
+
+describe('runAgentLoopStream — a follow-up call answered without a stream', () => {
+  /** First call streams a tool call; the follow-up is answered whole, as the relay answers a non-SSE upstream reply. */
+  const thenWhole = (statusCode: number, body: Record<string, unknown>): Provider => {
+    const inner = streamFake([ITER1_SSE], [[]]);
+    const stream = inner.handleRequestStream!.bind(inner);
+    let call = 0;
+    return {
+      ...inner,
+      handleRequestStream: async (req, callbacks) => {
+        call += 1;
+        if (call === 1) {
+          callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+          return stream(req, callbacks);
+        }
+        return {
+          requestId: req.requestId,
+          statusCode,
+          headers: { 'content-type': 'application/json' },
+          body: encoder.encode(JSON.stringify(body)),
+        };
+      },
+    };
+  };
+
+  /** Ends the buyer's stream as the seller's request handler does: an error event and the end when the provider throws. */
+  const runAsSeller = async (inner: Provider, maxIterations: number): Promise<{ text: string; doneCount: number }> => {
+    const payloads: string[] = [];
+    let started = false;
+    let doneCount = 0;
+    const onResponseChunk: ProviderStreamCallbacks['onResponseChunk'] = (chunk) => {
+      payloads.push(decoder.decode(chunk.data));
+      if (chunk.done) doneCount += 1;
+    };
+    const resolved = { definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] };
+    try {
+      await runAgentLoopStream(inner, makeReq(), () => resolved, {
+        onResponseStart: () => { started = true; },
+        onResponseChunk,
+      }, { maxIterations });
+    } catch {
+      expect(started).toBe(true);
+      onResponseChunk({ requestId: 'req-1', data: encoder.encode('event: error\ndata: failed\n\n'), done: false });
+      onResponseChunk({ requestId: 'req-1', data: new Uint8Array(0), done: true });
+    }
+    return { text: payloads.join(''), doneCount };
+  };
+
+  for (const [where, maxIterations] of [['in the loop', 5], ['in the final call', 1]] as const) {
+    it.each([400, 429, 500, 200])(`ends the buyer's stream with an error on a whole %i ${where}`, async (statusCode) => {
+      const { text, doneCount } = await runAsSeller(thenWhole(statusCode, { error: { message: 'account detail' } }), maxIterations);
+      expect(doneCount).toBe(1);
+      expect(text).toContain('Hello buyer');
+      expect(text).toContain('event: error');
+      expect(text).not.toContain('account detail');
+    });
+  }
+
+  it('still returns a whole error to the first call as it is', async () => {
+    const inner: Provider = {
+      ...streamFake([], []),
+      handleRequestStream: async (req) => ({
+        requestId: req.requestId, statusCode: 429, headers: { 'content-type': 'application/json' }, body: encoder.encode('{"error":{}}'),
+      }),
+    };
+    const resolved = { definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] };
+    const response = await runAgentLoopStream(inner, makeReq(), () => resolved, {
+      onResponseStart: () => { throw new Error('unexpected start'); },
+      onResponseChunk: () => { throw new Error('unexpected chunk'); },
+    });
+    expect(response.statusCode).toBe(429);
+  });
+});
