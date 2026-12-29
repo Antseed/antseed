@@ -1,4 +1,5 @@
-import { AbiCoder, keccak256, verifyTypedData } from 'ethers';
+import { AbiCoder, keccak256 } from 'ethers';
+import { recoverContractSigner } from './contract-signature.js';
 import type { Identity } from '../p2p/identity.js';
 import type { PaymentMux } from '../p2p/payment-mux.js';
 import type {
@@ -288,13 +289,13 @@ export class SellerFreeUsageManager {
       throw new Error('free usage open expired');
     }
 
-    const recovered = verifyTypedData(
+    const recovered = recoverContractSigner(
       this._domain,
       FREE_USAGE_OPEN_TYPES,
       { channelId: payload.channelId, deadline: BigInt(payload.deadline) },
       payload.openSig,
     );
-    if (recovered.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
+    if (recovered?.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
       throw new Error(`invalid FreeUsageOpen signer recovered=${recovered} expected=${buyerEvmAddr}`);
     }
 
@@ -410,7 +411,7 @@ export class SellerFreeUsageManager {
         `got(in=${signedUsage.cumulativeInputTokens},out=${signedUsage.cumulativeOutputTokens},requests=${signedUsage.cumulativeRequestCount})`,
       );
     }
-    const recovered = verifyTypedData(
+    const recovered = recoverContractSigner(
       this._domain,
       FREE_USAGE_AUTH_TYPES,
       {
@@ -421,7 +422,7 @@ export class SellerFreeUsageManager {
       },
       payload.usageSig,
     );
-    if (recovered.toLowerCase() !== session.buyerEvmAddr.toLowerCase()) {
+    if (recovered?.toLowerCase() !== session.buyerEvmAddr.toLowerCase()) {
       throw new Error(`invalid FreeUsageAuth signer recovered=${recovered} expected=${session.buyerEvmAddr}`);
     }
 

@@ -1002,6 +1002,50 @@ describe('FreeUsage P2P lifecycle', () => {
     expect(sellerConn.frames).toHaveLength(0);
   });
 
+  // ethers recovers the buyer from a signature whose `v` is 0 or 1; AntseedFreeUsage's ECDSA reverts on it.
+  function withRawRecoveryByte(signature: string): string {
+    const bytes = Buffer.from(signature.slice(2), 'hex');
+    bytes[64] = bytes[64]! - 27;
+    return `0x${bytes.toString('hex')}`;
+  }
+
+  it('seller rejects a FreeUsageOpen whose signature has a raw recovery byte', async () => {
+    const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
+    const sellerManager = new SellerFreeUsageManager(seller, sellerConfig());
+    installMockClient(sellerManager);
+    const sellerConn = makeConn();
+    const sellerMux = new PaymentMux(sellerConn.conn as any);
+    const openPayload = await prepareOpen(buyerManager);
+
+    sellerManager.handleOpen(buyer.peerId, { ...openPayload, openSig: withRawRecoveryByte(openPayload.openSig) }, sellerMux);
+    await flushAsync();
+
+    expect(sellerManager.hasSession(buyer.peerId)).toBe(false);
+    expect(sellerConn.frames).toHaveLength(0);
+  });
+
+  it('seller rejects a FreeUsageAuth whose signature has a raw recovery byte', async () => {
+    const ctx = await openFreeChannel({ recordBatchSize: 1 });
+    ctx.sellerConn.frames.length = 0;
+    ctx.buyerConn.frames.length = 0;
+    ctx.sellerManager.reportUsageRequest(buyer.peerId, ctx.sellerMux, { requestId: 'req-raw-v', inputTokens: 12, outputTokens: 7, service: 'gpt-free' });
+    ctx.buyerManager.trackRequestService('req-raw-v', 'gpt-free');
+    await ctx.buyerManager.handleNeedAuth(seller.peerId, decodeNeedFreeUsageAuth(decodeSentFrame(ctx.sellerConn.frames[0]!).payload), ctx.buyerMux);
+    const authPayload = decodeFreeUsageAuth(decodeSentFrame(ctx.buyerConn.frames[0]!).payload);
+    ctx.sellerConn.frames.length = 0;
+
+    ctx.sellerManager.handleAuth(buyer.peerId, { ...authPayload, usageSig: withRawRecoveryByte(authPayload.usageSig) }, ctx.sellerMux);
+    await flushAsync();
+    expect(ctx.client.record).not.toHaveBeenCalled();
+    expect(ctx.sellerConn.frames).toHaveLength(0);
+
+    // The contract-form signature is recorded.
+    ctx.sellerManager.handleAuth(buyer.peerId, authPayload, ctx.sellerMux);
+    await vi.waitFor(() => {
+      expect(ctx.client.record).toHaveBeenCalledOnce();
+    });
+  });
+
   it('seller sends no transaction for free usage opens that are never followed by usage', async () => {
     // Opens consume no quota, so a stream of fresh keys must cost the seller no gas.
     const sellerManager = new SellerFreeUsageManager(seller, sellerConfig({ recordBatchSize: 1 }));

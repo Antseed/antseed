@@ -8,6 +8,13 @@
 # The $ANTS page moved from /ants-token/ to /ants/ with the site redesign.
 /ants-token     /ants/  301
 /ants-token/    /ants/  301
+# The AI VPN blog post was removed, and with it the two tags only it had.
+/blog/virtual-private-router-vpr   /blog/anonymous-vs-private-ai/  301
+/blog/virtual-private-router-vpr/  /blog/anonymous-vs-private-ai/  301
+/blog/tags/ai-vpn       /blog/  301
+/blog/tags/ai-vpn/      /blog/  301
+/blog/tags/vpn-for-ai   /blog/  301
+/blog/tags/vpn-for-ai/  /blog/  301
 # The setup skill under an ad's tag (/r/free-pie/skill.md): the homepage copies this link when the visitor came from a
 # tagged ad, so fetches of the skill can be counted per tag. A rewrite, not a redirect: the agent gets the file itself.
 # The Pages Function at the repo root's functions/r/[tag]/[file].ts serves this path and counts the fetch; a Function wins over _redirects, so this rule only
