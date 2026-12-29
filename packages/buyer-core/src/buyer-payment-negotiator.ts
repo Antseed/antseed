@@ -41,7 +41,7 @@ import { boundedUsage, chatOutputLimit, estimateRequestPromptTokens, usageForBil
 import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
-import { hasExtendedTokenPricing, selectPricingLevel } from '@antseed/protocol/token-pricing';
+import { selectPricingLevel } from '@antseed/protocol/token-pricing';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -1216,10 +1216,9 @@ export class BuyerPaymentNegotiator {
    * honestly bill: the prompt at the dearest price it could fall under plus the
    * output the request allows or, without an output limit, what had arrived, within
    * the bound of a full answer (`boundedUsage`). The time to the abort is no bound:
-   * the generation may go on after it. Beside a cache-write price or context tiers,
-   * input the answer had already reported counts too when it costs more, and that is
-   * bounded as a whole answer's is.
-   * Unit-billed and video requests are priced only on delivery.
+   * the generation may go on after it. Token counts the answer had already reported
+   * don't count: only a whole answer's do. Unit-billed and video requests are priced
+   * only on delivery.
    */
   estimateCostFromPartialResponse(
     peer: BuyerPeerView,
@@ -1228,8 +1227,6 @@ export class BuyerPaymentNegotiator {
     service?: string,
     /** The price the request was sent for (see `estimateCostFromResponse`). */
     sentPricing?: ServicePricing | null,
-    /** How long the buyer waited until it gave up; bounds the input the answer may have reported (`boundedUsage`). */
-    elapsedMs?: number,
   ): void {
     const billingEntry = this._bpm.getRequestBilling(request.requestId);
     const pricing = sentPricing !== undefined
@@ -1238,22 +1235,19 @@ export class BuyerPaymentNegotiator {
     if (partial.statusCode >= 400 || !pricing || billingEntry?.unitModel || billingEntry?.requestFacts?.kind === 'video') return;
     const parsed = tryParseJsonObject(request.body);
     const outputLimit = requestedMaxOutputTokens(parsed);
-    const reported = hasExtendedTokenPricing(pricing) ? parseResponseUsage(partial.body, pricing) : null;
     const promptTokens = estimateRequestPromptTokens(request.body, parsed);
-    // An upstream may count a large inline image higher than the estimate does, so allow for all its bytes. Not with
-    // context tiers: those bytes would reach a tier the prompt never does.
-    const mostPromptTokens = pricing.contextTiers ? promptTokens : Math.max(promptTokens, estimateTokensFromBytesSampled(request.body));
+    // An upstream may count a large inline image higher than the estimate does, so allow for all its bytes.
+    const mostPromptTokens = Math.max(promptTokens, estimateTokensFromBytesSampled(request.body));
     const { inputTokens, outputTokens } = boundedUsage({
       inputTokens: mostPromptTokens,
       freshInputTokens: mostPromptTokens,
       cachedInputTokens: 0,
-      outputTokens: Math.max(estimateTokensFromBytesSampled(partial.body), outputLimit, reported?.outputTokens ?? 0),
+      outputTokens: Math.max(estimateTokensFromBytesSampled(partial.body), outputLimit),
     }, request.body.length, undefined, outputLimit);
-    let costUsdc = computeMaxCostUsdc(inputTokens, outputTokens, pricing);
-    if (reported) {
-      const reportedCost = boundedUsageCostUsdc({ ...boundedUsage(reported, request.body.length, elapsedMs), outputTokens }, reported, pricing);
-      if (reportedCost > costUsdc) costUsdc = reportedCost;
-    }
+    // At the base prices only: those bytes would reach a context tier the prompt never does.
+    const atBase = computeMaxCostUsdc(inputTokens, outputTokens, { ...pricing, contextTiers: undefined });
+    const estimated = computeMaxCostUsdc(Math.min(promptTokens, inputTokens), outputTokens, pricing);
+    const costUsdc = atBase > estimated ? atBase : estimated;
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
       `cut off after ${partial.body.length}b`,

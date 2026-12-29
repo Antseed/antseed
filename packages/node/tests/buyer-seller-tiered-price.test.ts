@@ -308,8 +308,8 @@ describe('an answer cut off at a tiered price', () => {
   it.each([
     // Twice the prompt's 32 estimated tokens as cache writes, and 4 turns of 10 output tokens.
     ['4 MB of text', words, 160n],
-    // The request's 96 bytes and at most 32,768 tokens on top, as in a whole answer, and the same output.
-    ['4 MB of text and a claimed input of 900,000,000 tokens', [claim, ...words], 32_944n],
+    // Counts a cancelled answer reported don't count.
+    ['4 MB of text and a report of 900,000,000 tokens', [claim, ...words], 160n],
   ])('signs at most one window over what the request allows, though %s arrived', async (_name, events, allowed) => {
     const abort = new AbortController();
     const headers = { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' };

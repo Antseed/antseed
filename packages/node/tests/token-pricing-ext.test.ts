@@ -17,7 +17,7 @@ import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { computeUsageCostUsdc, estimateTokensFromBytesSampled } from '../src/payments/pricing.js';
 import { createStreamingAdapter } from '@antseed/api-adapter';
-import { boundedUsage, estimateRequestPromptTokens, parseResponseUsage, requestSentPricing } from '@antseed/buyer-core';
+import { estimateRequestPromptTokens, parseResponseUsage, requestSentPricing } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
@@ -512,7 +512,8 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     expect((await serve(p, capable, undefined, {}, announcer)).response.statusCode).toBe(200);
   });
 
-  for (const [name, url] of [['as a link', 'https://example.com/seed.png'], ['inline', `data:image/png;base64,${'A'.repeat(400_000)}`]] as const) {
+  // Inline, all its bytes count too, about 67,000 tokens, but only at the base price of $1.
+  for (const [name, url, least, most] of [['as a link', 'https://example.com/seed.png', 9_160n, 20_000n], ['inline', `data:image/png;base64,${'A'.repeat(400_000)}`, 90_000n, 100_000n]] as const) {
     it(`counts an image sent ${name} as an image when it bounds what a cancelled request may still be billed`, async () => {
       // Over a thousand tokens, enough for the first tier, however few or many bytes it is sent as.
       const pricing: ServiceTokenPricing = { ...FLAT, contextTiers: [
@@ -525,24 +526,24 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
       const request = { requestId: 'req-1', method: 'POST', path: '/v1/chat/completions', headers: {}, body };
       buyer.beginPaidRequest(SELLER.peerId);
-      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, request, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE, undefined, 1_000);
+      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, request, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE);
       buyer.endPaidRequest(SELLER.peerId, 'req-1');
       await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: '900000', requiredCumulativeAmount: '900000', currentAcceptedCumulative: '0', deposit: String(RESERVE) }, mux);
       // Twice the 1,290 or more input tokens at $2 and 1,000 output tokens at $4, with the 1.4 a claim may exceed an estimate by.
       const verified = buyer.getVerifiedCost(SELLER.peerId);
-      expect(verified).toBeGreaterThanOrEqual(9_160n);
-      expect(verified).toBeLessThan(20_000n);
+      expect(verified).toBeGreaterThanOrEqual(least);
+      expect(verified).toBeLessThan(most);
     });
   }
 
-  for (const [name, pricing] of [['a flat price', FLAT], ['a cache-write price', { ...FLAT, cacheWriteUsdPerMillion: 1.25 }]] as const) {
+  for (const [name, pricing] of [['a flat price', FLAT], ['a cache-write price', { ...FLAT, cacheWriteUsdPerMillion: 1.25 }], ['context tiers', TIERED]] as const) {
     it(`covers the bill for a cancelled request at ${name} whose inline image the upstream counts higher than the estimate`, async () => {
       await openChannel(pricing);
       const body = encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: 1_000, messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${'A'.repeat(400_000)}` } }] }] }));
       const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
       Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
       buyer.beginPaidRequest(SELLER.peerId);
-      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE, undefined, 1_000);
+      negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE);
       buyer.endPaidRequest(SELLER.peerId, 'req-1');
       // 5,000 tokens for a large image and 1,000 out.
       await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: '6000', requiredCumulativeAmount: '6000', currentAcceptedCumulative: '0', deposit: String(RESERVE), inputTokens: '5000', outputTokens: '1000' }, mux);
@@ -550,104 +551,79 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
   }
 
-  const reports5000: Array<[string, string]> = [
-    ['Messages', anthropicStream({ input_tokens: 5_000 }, 10)[0]!],
-    ['Chat', `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Hello' } }], usage: { prompt_tokens: 5_000, completion_tokens: 1 } })}\n\n`],
-  ];
-  const cancelled = (body: Uint8Array, partial: string, elapsedMs: number) => {
+  const cancelled = (body: Uint8Array, partial: string) => {
     const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
     Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
     const deliver = vi.spyOn(buyer, 'recordDeliveredResponse');
     buyer.beginPaidRequest(SELLER.peerId);
-    negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: encoder.encode(partial) }, SERVICE, undefined, elapsedMs);
+    negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', body }, { requestId: 'req-1', statusCode: 200, headers: {}, body: encoder.encode(partial) }, SERVICE);
     buyer.endPaidRequest(SELLER.peerId, 'req-1');
     return deliver.mock.calls[0]![2].costUsdc;
   };
   const request = (content: unknown, maxTokens?: number) => encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: maxTokens, messages: [{ role: 'user', content }] }));
-  const image = [{ type: 'image_url', image_url: { url: `data:image/png;base64,${'A'.repeat(400_000)}` } }];
-  const inlineImage = request(image, 100);
-  /** An image the upstream counts as 5,000 tokens, not the 1,290 of the estimate, reaches it. */
-  const steep: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 80, outputUsdPerMillion: 1 }] };
-
-  it.each(reports5000)('signs the whole bill of a cancelled %s answer that had already reported the input that reaches a tier', async (_name, partial) => {
-    // The default window: a bill above what the buyer allowed for would stay unpaid past it.
-    (buyer as unknown as { _config: { maxPerRequestUsdc: bigint } })._config.maxPerRequestUsdc = 300_000n;
-    await openChannel(steep);
-    cancelled(inlineImage, partial, 1_000);
-    await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: '400010', requiredCumulativeAmount: '400010', currentAcceptedCumulative: '0', deposit: String(RESERVE), inputTokens: '5000', outputTokens: '10' }, mux);
-    expect([buyer.getVerifiedCost(SELLER.peerId), BigInt(sent.at(-1)!.cumulativeAmount)]).toEqual([400_010n, 400_010n]);
-  });
-
-  it.each([
-    ['at once', 0, 32_768],
-    ['after a second', 1_000, 232_768],
-  ])('holds the input a cancelled answer reported to what a whole answer may report, cancelled %s', async (_name, elapsedMs, added) => {
-    await openChannel(steep);
-    const cost = cancelled(REQUEST_BODY, anthropicStream({ input_tokens: 900_000_000 }, 1)[0]!, elapsedMs);
-    // Each byte of the request and what a seller may add to it in that time, at the tier, and the 1,000 tokens of output the request allows.
-    expect(cost).toBe(BigInt((REQUEST_BODY.length + added) * 80 + 1_000));
-  });
-
-  /** 5,000 input tokens reported reach the tier, where output costs $100 instead of $1. */
-  const dearOutput: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 80, outputUsdPerMillion: 100 }] };
-  const noLimit = request('hi');
+  const promptOf = (body: Uint8Array) => estimateRequestPromptTokens(body, JSON.parse(new TextDecoder().decode(body)));
+  const arrivedOf = (partial: string) => estimateTokensFromBytesSampled(encoder.encode(partial));
   /** A stream comment of about this many tokens, which shows the client nothing. */
   const padding = (tokens: number) => `: ${'a '.repeat(tokens)}\n\n`;
+  const TIER: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 8, outputUsdPerMillion: 10 }] };
 
-  // The 1,000 output tokens the request allows, or 128,000 without a limit, four times over for a seller-side agent.
-  it.each(reports5000.flatMap(([name, partial]) => [[name, 'an output limit', partial, REQUEST_BODY, 1_000], [name, 'no output limit', partial, noLimit, 128_000]] as const))(
-    'never counts the output of a cancelled %s answer with %s for more than a whole answer could cost', async (_name, _limit, partial, body, limit) => {
-      await openChannel(dearOutput);
-      const whole = computeUsageCostUsdc(boundedUsage({ inputTokens: 5_000, freshInputTokens: 5_000, cachedInputTokens: 0, outputTokens: 900_000_000 }, body.length, undefined, limit), dearOutput);
-      expect(whole).toBe(BigInt(5_000 * 80 + limit * 4 * 100));
-      expect(cancelled(body, partial + padding(1_000_000), 1_000)).toBe(whole);
+  const reported = (input: number, output: number): Array<[string, string]> => [
+    ['Messages', `${anthropicStream({ input_tokens: input }, 10)[0]!}event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: {}, usage: { output_tokens: output } })}\n\n`],
+    ['Chat', `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Hello' } }], usage: { prompt_tokens: input, completion_tokens: output } })}\n\n`],
+  ];
+  // [the price, what a token of the estimated prompt counts for]: twice for tiers, whose estimate has that margin.
+  const counted: Array<[string, ServiceTokenPricing, (body: Uint8Array) => number]> = [
+    ['a flat price', FLAT, (body) => estimateTokensFromBytesSampled(body)],
+    ['a cache-write price', { ...FLAT, cacheWriteUsdPerMillion: 2 }, (body) => estimateTokensFromBytesSampled(body) * 2],
+    ['context tiers', TIER, (body) => promptOf(body) * 2],
+  ];
+  it.each(reported(500_000, 512_000).flatMap(([format, partial]) => counted.flatMap(([price, pricing, input]) => ([['an output limit', 4_096], ['no output limit', undefined]] as const)
+    .map(([limit, maxTokens]) => [format, price, limit, partial, pricing, input, maxTokens] as const))))(
+    'counts a cancelled %s answer at %s with %s by the request, what arrived and that limit, not by the tokens it reported', async (_format, _price, _limit, partial, pricing, input, maxTokens) => {
+      await openChannel(pricing);
+      const body = request('hi', maxTokens);
+      expect(cancelled(body, partial)).toBe(BigInt(input(body) + Math.max(arrivedOf(partial), maxTokens ?? 0)));
     });
 
-  it('never counts it for more either when only the estimate of the prompt reaches a tier', async () => {
-    await openChannel(dearOutput);
-    const body = request('word '.repeat(2_500), 1_000);
-    const prompt = estimateRequestPromptTokens(body, JSON.parse(new TextDecoder().decode(body)));
-    expect(prompt).toBeGreaterThan(2_000);
-    expect(prompt).toBeLessThan(4_000);
-    // Twice the estimate at the tier, and four times the output limit.
-    expect(cancelled(body, padding(200_000), 1_000)).toBe(BigInt(prompt * 2 * 80 + 4_000 * 100));
-  });
+  // The 1,000 output tokens the request allows, or 128,000 without a limit, four times over for a seller-side agent.
+  it.each([['an output limit', 1_000, 1_000], ['no output limit', undefined, 128_000]] as const)(
+    'never counts more output for a cancelled answer with %s than a whole answer may have, also at a tier', async (_limit, maxTokens, limit) => {
+      await openChannel(TIER);
+      const body = request('word '.repeat(2_500), maxTokens);
+      expect(promptOf(body)).toBeGreaterThan(2_000);
+      expect(promptOf(body)).toBeLessThan(4_000);
+      // Twice the estimate reaches the tier.
+      expect(cancelled(body, padding(1_000_000))).toBe(BigInt(promptOf(body) * 2 * 8 + limit * 4 * 10));
+    });
 
-  // [the request, its prices, input reported, tokens arrived, the seller's bill for [input, output], what the buyer signs]
-  const cancels: Array<[string, Uint8Array, ServiceTokenPricing, number, number, [number, number], bigint, bigint]> = [
-    // A whole answer has at most 400 output tokens: 32,100, then 1.4 times that and the $0.30 window.
-    ['at most what a whole answer allows, for output that is mostly stream framing', request('Hi', 100),
-      { ...FLAT, contextTiers: [{ aboveInputTokens: 1, inputUsdPerMillion: 1, outputUsdPerMillion: 80 }] }, 100, 5_000, [100, 5_000], 400_100n, 344_940n],
-    ['the whole bill of a seller that went on after the cancel, without an output limit', request(image),
-      { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 1, outputUsdPerMillion: 8 }] }, 5_000, 70_000, [5_000, 120_000], 965_000n, 965_000n],
+  const long = request('word '.repeat(4_000));
+  // [the request, its prices, tokens arrived, the seller's bill for [input, output], what the buyer signs]
+  const cancels: Array<[string, Uint8Array, ServiceTokenPricing, number, [number, number], bigint, (allowed: number) => number]> = [
+    // A whole answer has at most 4,000 output tokens: what that allows, then 1.4 times it and the $0.30 window.
+    ['at most what a whole answer allows, for output that is mostly stream framing', request('Hi', 1_000),
+      { ...FLAT, contextTiers: [{ aboveInputTokens: 1, inputUsdPerMillion: 1, outputUsdPerMillion: 10 }] }, 50_000, [100, 50_000], 500_100n, (prompt) => (prompt * 2 + 40_000) * 1.4 + 300_000],
+    ['the whole bill of a seller that went on after the cancel, without an output limit', long,
+      { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 1, outputUsdPerMillion: 8 }] }, 70_000, [5_000, 120_000], 965_000n, () => 965_000],
   ];
-  it.each(cancels)('signs %s', async (_name, body, pricing, input, arrived, [billedInput, billedOutput], bill, signed) => {
+  it.each(cancels)('signs %s', async (_name, body, pricing, arrived, [billedInput, billedOutput], bill, signed) => {
     (buyer as unknown as { _config: { maxPerRequestUsdc: bigint } })._config.maxPerRequestUsdc = 300_000n;
     await openChannel(pricing);
-    cancelled(body, anthropicStream({ input_tokens: input }, 1)[0]! + padding(arrived), 1_000);
+    cancelled(body, padding(arrived));
     await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: String(bill), requiredCumulativeAmount: String(bill), currentAcceptedCumulative: '0', deposit: String(RESERVE), inputTokens: String(billedInput), outputTokens: String(billedOutput) }, mux);
-    expect(BigInt(sent.at(-1)!.cumulativeAmount)).toBe(signed);
+    expect(Number(sent.at(-1)!.cumulativeAmount)).toBe(Math.ceil(signed(promptOf(body))));
   });
 
   it.each([
-    ['an output limit', 20_000, 20_000],
-    ['no output limit', undefined, undefined],
-  ])('counts a long cancelled answer with %s in full', async (_limit, maxTokens, allowed) => {
-    await openChannel(dearOutput);
+    ['an output limit', 20_000],
+    ['no output limit', undefined],
+  ])('counts a long cancelled answer with %s in full', async (_limit, maxTokens) => {
+    await openChannel(TIER);
     const body = request('hi', maxTokens);
-    const deltas = Array.from({ length: 1_000 }, () => `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'The quick brown fox jumps over the lazy dog. ' } })}\n\n`).join('');
-    const partial = reports5000[0]![1] + deltas;
-    // About 10,000 tokens of text written in a minute; the bytes around them count too.
-    const arrived = estimateTokensFromBytesSampled(encoder.encode(partial));
-    expect(arrived).toBeGreaterThan(20_000);
-    expect(cancelled(body, partial, 60_000)).toBe(BigInt(5_000 * 80 + Math.max(arrived, allowed ?? 0) * 100));
+    const partial = Array.from({ length: 1_000 }, () => `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'The quick brown fox jumps over the lazy dog. ' } })}\n\n`).join('');
+    // About 10,000 tokens of text; the bytes around them count too.
+    expect(arrivedOf(partial)).toBeGreaterThan(20_000);
+    expect(cancelled(body, partial)).toBe(BigInt(promptOf(body) * 2 + arrivedOf(partial)));
   });
-
-  it.each(reports5000.flatMap(([name, partial]) => [[name, 'an inline image', partial, inlineImage, 100], [name, 'text', partial, REQUEST_BODY, 1_000]] as const))(
-    'counts a cancelled %s answer to %s at a flat price by its bytes and output limit, whatever it reported', async (_name, _prompt, partial, body, outputTokens) => {
-      await openChannel(FLAT);
-      expect(cancelled(body, partial, 1_000)).toBe(BigInt(estimateTokensFromBytesSampled(body) + outputTokens));
-    });
 
   it('bills half a base unit up, and the buyer prices and signs the same', async () => {
     // Exactly 984.5 base units, which is 984.4999999999999 after a round trip through USD.
