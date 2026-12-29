@@ -100,8 +100,8 @@ import {
   type StreamingResponseOutcome,
   transformRequest,
   transformResponseWithOutcome,
-  takesToolResultImages,
-  withoutAdapterReasoning,
+  withoutAdapterReasoningItems,
+  withoutAdapterThinkingBlocks,
 } from './service-api-adapter.js'
 import {
   DEBUG,
@@ -2323,7 +2323,7 @@ export class BuyerProxy {
       const nativeBillingReason = freeOnlyPlan
         ? this._nativeBillingExclusion(peer, policyRequest, plan.selection?.requiresTransform === true)
         : null
-      const prices = hasTokenPrices(offer) ? pricesOf(offer, plan.selection?.targetProtocol ?? requestProtocol) : null
+      const prices = hasTokenPrices(offer) ? pricesOf(offer) : null
       routeCandidates.push({
         plan,
         offer,
@@ -6558,7 +6558,7 @@ export class BuyerProxy {
         chatCacheControl: strategy.chatCacheControl,
         structuredOutput: findExactAdvertisedServiceOffer(selectedPeer, selectedRoutePlan.provider, latencyServiceId ?? '', true)?.capabilities?.structuredOutput,
         // A text-only seller would reject a tool image now and on every later turn. A cached list can be malformed.
-        toolResultImages: takesToolResultImages(selectedRoutePlan.inputs),
+        toolResultImages: Array.isArray(selectedRoutePlan.inputs) && selectedRoutePlan.inputs.includes('image'),
       })
       if (!transformed) {
         res.writeHead(502, { 'content-type': 'text/plain' })
@@ -6587,8 +6587,15 @@ export class BuyerProxy {
           return { done: true, outcome: 'completed' }
         }
       }
-    } else {
-      requestForPeer = withoutAdapterReasoning(requestForPeer, requestProtocol)
+    } else if (requestProtocol === 'openai-responses') {
+      // Earlier turns of the thread may have been translated from a chat seller. A Responses seller cannot
+      // resolve the reasoning items the adapter made there, so they are dropped; nothing else changes.
+      requestForPeer = withoutAdapterReasoningItems(requestForPeer)
+    } else if (requestProtocol === 'anthropic-messages') {
+      // The same for a Messages seller: the signature of a thinking block the adapter made from a chat
+      // model's reasoning is one that seller cannot verify. Unsigned and provider-signed blocks pass
+      // untouched.
+      requestForPeer = withoutAdapterThinkingBlocks(requestForPeer)
     }
 
     if (freeOnly && !isRequestFreeByPrice(selectedPeer, requestForPeer)) {

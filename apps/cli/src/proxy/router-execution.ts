@@ -118,7 +118,7 @@ export function eligibleRouterCandidates(
     const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     const targetProtocol = plan.selection?.targetProtocol ?? protocol
     if (!allowsPeer(policyRequest, peer, targetProtocol)) continue
-    const { billed, compared: { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion } } = pricesOf(selectedOffer, targetProtocol)
+    const { billed, compared: { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion } } = pricesOf(selectedOffer)
     allowed.push({ peer, billed, candidate: {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
       inputUsdPerMillion, outputUsdPerMillion,
