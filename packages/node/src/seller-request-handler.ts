@@ -360,6 +360,7 @@ export class SellerRequestHandler {
   private readonly _controlLimiter = new FreeRouteLimiter({ maxPerPeer: CONTROL_RATE_MAX_PER_WINDOW });
   /** The provider and service pairs already reported as sending no usage figure; each is reported once. */
   private readonly _usageMissingReported = new Set<string>();
+  private readonly _compactionWithheldReported = new Set<string>();
   private _metadataRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   /** Request bodies in memory on every connection: uploads still arriving and requests being served. */
   private readonly _inFlightRequestBytes: ByteBudget;
@@ -1351,7 +1352,7 @@ export class SellerRequestHandler {
             } else if (!isServedFree && statusCode < 400 && isCompaction && responseUsage.inputTokens + responseUsage.outputTokens === 0) {
               // No estimate reads a compaction's encrypted output: without a usage figure it is withheld, never served free.
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}" for a compaction: refusing it`);
-              this._reportUsageMissing(provider.name, requestedModel);
+              this._reportCompactionWithheld(provider.name, requestedModel);
               response = jsonErrorResponse(request.requestId, 502, 'usage_missing', 'The upstream reported no usage for this compaction, so it cannot be billed.');
               statusCode = response.statusCode;
               responseBody = response.body;
@@ -1822,6 +1823,18 @@ export class SellerRequestHandler {
     if (this._usageMissingReported.has(key)) return;
     this._usageMissingReported.add(key);
     this._deps.emit('provider:usage-missing', { provider, service });
+  }
+
+  /**
+   * Tell the operator, once per provider and service, that the upstream answered a compaction with
+   * no usage figure: such a compaction is withheld from the buyer and nothing is charged, since no
+   * estimate can price it. Kept apart from `_reportUsageMissing`, which says answers are billed by estimate.
+   */
+  private _reportCompactionWithheld(provider: string, service: string): void {
+    const key = `${provider}\u0000${service}`;
+    if (this._compactionWithheldReported.has(key)) return;
+    this._compactionWithheldReported.add(key);
+    this._deps.emit('provider:compaction-withheld', { provider, service });
   }
 
   /**

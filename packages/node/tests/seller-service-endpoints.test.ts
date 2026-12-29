@@ -136,4 +136,27 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     expect(code).toBe('usage_missing');
     expect(spent).toBe(0n);
   });
+
+  // A withheld compaction is no estimate: the operator is told it was withheld, and a later answer billed by estimate is still reported.
+  it('reports a withheld compaction apart from an answer billed by estimate', async () => {
+    const target = provider('p', ['openai-responses', 'openai-chat-completions']);
+    vi.mocked(target.handleRequest).mockImplementation(async (request) => ({
+      requestId: request.requestId,
+      statusCode: 200,
+      headers: { 'content-type': 'application/json' },
+      body: encoder.encode(JSON.stringify(request.path === '/v1/responses/compact'
+        ? { id: 'x', object: 'response.compaction', output: [{ type: 'compaction', encrypted_content: 'abc' }] }
+        : { id: 'y', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'Seeds grow into plants.' }, finish_reason: 'stop' }] })),
+    }));
+    const emit = vi.fn((..._args: unknown[]) => false);
+    const { responses, spent } = await servePaid(target, { path: '/v1/responses/compact', body: MODEL_BODY, emit, then: [{ path: '/v1/chat/completions', body: MODEL_BODY }] });
+    expect(responses.map((response) => response.statusCode)).toEqual([502, 200]);
+    // Only the estimated chat answer is charged.
+    expect(spent).toBeGreaterThan(0n);
+    const reports = emit.mock.calls.filter(([event]) => event === 'provider:compaction-withheld' || event === 'provider:usage-missing');
+    expect(reports).toEqual([
+      ['provider:compaction-withheld', { provider: 'p', service: SERVICE }],
+      ['provider:usage-missing', { provider: 'p', service: SERVICE }],
+    ]);
+  });
 });

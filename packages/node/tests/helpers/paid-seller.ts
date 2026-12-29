@@ -47,10 +47,12 @@ export interface PaidRequest {
   session?: boolean;
   emit?: (event: string, ...args: unknown[]) => boolean;
   times?: number;
+  /** Further requests sent after it, on the same handler and channel. */
+  then?: Array<Pick<PaidRequest, 'body' | 'method' | 'path'>>;
 }
 
 /** Serves one request (or `times` of it) on a paid channel and returns the answer, the spend recorded and the NeedAuth sent. */
-export async function servePaid(provider: Provider, { body, method = 'POST', path = '/v1/chat/completions', contentType = 'application/json', session = true, emit = () => false, times = 1 }: PaidRequest) {
+export async function servePaid(provider: Provider, { body, method = 'POST', path = '/v1/chat/completions', contentType = 'application/json', session = true, emit = () => false, times = 1, then = [] }: PaidRequest) {
   const { manager, spent } = paymentManager(session);
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
@@ -65,18 +67,22 @@ export async function servePaid(provider: Provider, { body, method = 'POST', pat
   const sendNeedAuth = vi.fn();
   const sendPaymentRequired = vi.fn();
   const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth, sendPaymentRequired } as any, new VerificationMux(conn as any));
-  for (let n = 1; n <= times; n++) {
+  const requests = [...Array.from({ length: times }, () => ({ method, path, body })), ...then.map((next) => ({ method: next.method ?? 'POST', path: next.path ?? '/v1/chat/completions', body: next.body }))];
+  for (const [index, next] of requests.entries()) {
     await mux.handleFrame({
       type: MessageType.HttpRequest,
-      messageId: n,
-      payload: encodeHttpRequest({ requestId: `req-${n}`, method, path, headers: { 'content-type': contentType }, body }),
+      messageId: index + 1,
+      payload: encodeHttpRequest({ requestId: `req-${index + 1}`, method: next.method, path: next.path, headers: { 'content-type': contentType }, body: next.body }),
     });
   }
-  const frame = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message).find((message) => message.type === MessageType.HttpResponse)!;
+  const frames = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message).filter((message) => message.type === MessageType.HttpResponse);
+  const frame = frames[0]!;
   const chunks = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message).filter((message) => message.type === MessageType.HttpResponseChunk).map((message) => new TextDecoder().decode(decodeHttpResponseChunk(message.payload).data));
   const response = decodeHttpResponse(frame.payload);
   return {
     response,
+    /** Every whole answer sent, in order. */
+    responses: frames.map((message) => decodeHttpResponse(message.payload)),
     /** The error code of a refusal, if the answer is one. */
     code: response.statusCode >= 400 ? errorCode(response.body) : undefined,
     chunks,
