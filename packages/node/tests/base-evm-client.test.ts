@@ -485,6 +485,8 @@ describe('BaseEvmClient._waitForReceipt', () => {
 });
 
 describe('BaseEvmClient writes with a check before they are sent', () => {
+  /** ethers answers the same read from its cache for 250 ms, which would hide a repeated one. */
+  const pastReadCache = () => new Promise<void>((resolve) => setTimeout(resolve, 300));
   const setup = (key: string, beforeSend: () => void) => {
     const client = new FreeUsageClient({ rpcUrl: 'http://127.0.0.1:1', contractAddress: '0x' + 'aa'.repeat(20), evmChainId: 31337, beforeSend });
     const wallet = new Wallet('0x' + key.repeat(32)).connect(client.provider);
@@ -500,7 +502,10 @@ describe('BaseEvmClient writes with a check before they are sent', () => {
   ])('reads nothing between the check and the broadcast: %s', async (_what, managed, legacy) => {
     const calls: string[] = [];
     const { client, wallet, open } = setup(managed ? (legacy ? 'a1' : 'a2') : (legacy ? 'a3' : 'a4'), () => { calls.push('check'); });
-    const sent = stubWalletRpc(client, (method) => { calls.push(method); }, legacy);
+    const sent = stubWalletRpc(client, async (method) => {
+      calls.push(method);
+      if (method === 'eth_getTransactionCount' || method === 'eth_gasPrice') await pastReadCache();
+    }, legacy);
     const signer = managed ? new NonceManager(wallet) : wallet;
     for (let i = 0; i < 2; i += 1) {
       calls.length = 0;
@@ -524,7 +529,7 @@ describe('BaseEvmClient writes with a check before they are sent', () => {
       if (method === 'eth_estimateGas') await held;
     });
     const writes = Array.from({ length: 6 }, () => open(wallet).catch((err: Error) => err.message));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await pastReadCache();
     over = true;
     release();
     expect(await Promise.all(writes)).toEqual(Array(6).fill('over'));
