@@ -430,6 +430,7 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
     });
   }
 
+  // For every supported metadata version: a version exempt from the name rules would let a listing avoid them by announcing it.
   errors.push(...announcedNameErrors(metadata.providers));
 
   // each provider

@@ -2505,6 +2505,7 @@ export class AntseedNode extends EventEmitter {
         serviceUnitBillingModels: p.serviceUnitBillingModels,
         serviceCapabilities: p.serviceCapabilities,
         serviceHealth: announcedServiceHealth(p),
+        servicePerformance: this._servicePerformance.snapshot(p.name, p.services),
       } : {}),
     })));
     if (nameErrors.length > 0) {

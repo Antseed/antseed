@@ -1,9 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AntseedNode } from '../src/node.js';
 import type { PeerAnnouncer } from '../src/discovery/announcer.js';
+import { DHTNode } from '../src/discovery/dht-node.js';
+import { ServicePerformanceTracker } from '../src/health/service-performance.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { peerServiceUsesWorkerE2E, WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from '@antseed/buyer-core/worker-e2e';
 
@@ -153,6 +155,20 @@ describe('seller providers', () => {
       await expect(start([provider('openai', { services: [], ...described })])).rejects.toThrow(/providers\[0\]\.serviceApiProtocols: Service name "model-b " must not/);
       // The announcer drops entries for services a provider with a service list does not offer.
       expect(await published(await startSeller([provider('openai', described)]))).toEqual(['openai']);
+    });
+
+    it('checks the measured performance it would announce too, before it opens storage or a port', async () => {
+      // The tracker reports only listed services today, so a provider without a list has none: this stands in for one that does.
+      const snapshot = vi.spyOn(ServicePerformanceTracker.prototype, 'snapshot').mockReturnValue({ ' model-a': { requests: 1, successRate: 1 } });
+      const startDht = vi.spyOn(DHTNode.prototype, 'start');
+      try {
+        await expect(start([provider('openai', { services: [] })])).rejects.toThrow(/providers\[0\]\.servicePerformance: Service name " model-a" must not/);
+        expect(startDht).not.toHaveBeenCalled();
+        expect(existsSync(join(dirs.at(-1)!, 'metering.db'))).toBe(false);
+      } finally {
+        snapshot.mockRestore();
+        startDht.mockRestore();
+      }
     });
 
     it('starts when provider IDs replace names that differ only in letter case', async () => {
