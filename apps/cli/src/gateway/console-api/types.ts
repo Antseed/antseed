@@ -1482,7 +1482,7 @@ export interface SellerRecommendation {
   summary: string
   /** Why it matters and what to do; null when there is nothing to do. */
   detail: string | null
-  /** A command to run or lines for the model's `capabilities` in config.json. */
+  /** A command or config.json line to copy, only when it comes from the seller's own data: never an example value. */
   snippet: string | null
   /** The models it is about. */
   models: string[]

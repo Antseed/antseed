@@ -44,7 +44,7 @@ test('image edits: only image models that take images and do not list the parame
   assert.equal(find(items, 'image-edits')!.group, 'fix')
   assert.equal(find(items, 'image-edits')!.snippet, '"supportedParameters": ["image", "size", "n"]')
   const different = run([image('a', { inputs: ['image'], supportedParameters: ['size'] }), image('b', { inputs: ['image'], supportedParameters: ['seed'] })])
-  assert.equal(find(different, 'image-edits')!.snippet, '"supportedParameters": ["image"]', 'one model\'s list is not suggested for another')
+  assert.equal(find(different, 'image-edits')!.snippet, null, 'one model\'s list is not suggested for another')
   assert.equal(find(run([image('fine', { inputs: ['image'], supportedParameters: ['image'] })]), 'image-edits')!.group, 'ok')
 })
 
@@ -52,6 +52,15 @@ test('reasoning levels: asked of reasoning models only, and an empty list is an 
   const items = run([chat('unlisted', { reasoning: true }), chat('none', { reasoning: true, reasoningEfforts: [] }), chat('unknown')])
   assert.deepEqual(find(items, 'reasoning-levels')!.models, ['unlisted'])
   assert.equal(find(run([chat('unknown')]), 'reasoning-levels'), undefined)
+})
+
+test('reasoning levels: a known reasoning model counts when the seller says nothing, not when it says no', () => {
+  const listed = chat('model-a', { reasoning: true, reasoningEfforts: ['low'] })
+  const item = find(run([listed, chat('claude-opus-4.6')]), 'reasoning-levels')!
+  assert.deepEqual([item.group, item.models], ['new', ['claude-opus-4.6']])
+  assert.match(item.detail!, /reasoning to true/)
+  assert.equal(find(run([listed, chat('claude-opus-4.6', { reasoning: false })]), 'reasoning-levels')!.group, 'ok')
+  assert.doesNotMatch(find(run([chat('model-b', { reasoning: true })]), 'reasoning-levels')!.detail!, /reasoning to true/)
 })
 
 test('JSON output, precision and limits: per model, once per name, text models only', () => {
@@ -64,6 +73,16 @@ test('JSON output, precision and limits: per model, once per name, text models o
   assert.deepEqual(find(items, 'listing')!.models, ['gpt-oss-120b'])
   assert.equal(find(items, 'listing')!.summary, 'Not stated: context window, maximum output and tool use')
   assert.equal(find(run([chat('claude-opus-4.6')]), 'precision'), undefined, 'a closed model has no precision to state')
+})
+
+test('values only the upstream knows are never offered to copy, and the fields are named', () => {
+  const items = run([chat('gpt-oss-120b', { reasoning: true })])
+  const fields = { 'reasoning-levels': ['reasoningEfforts'], 'json-output': ['structuredOutput'], precision: ['quantization'], listing: ['contextWindow', 'maxOutputTokens', 'toolUse'] }
+  assert.deepEqual(items.map((item) => item.id), Object.keys(fields))
+  for (const item of items) {
+    assert.equal(item.snippet, null, item.id)
+    for (const field of fields[item.id as keyof typeof fields]) assert.ok(item.detail!.includes(field), `${item.id} names ${field}`)
+  }
 })
 
 test('the seller records what the checks read, and an older state file is unknown, not empty', () => {

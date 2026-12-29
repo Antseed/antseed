@@ -18,32 +18,32 @@ const MOCK_RECOMMENDATIONS: SellerRecommendation[] = [
   {
     id: 'image-edits', group: 'fix', models: ['qwen-image'],
     title: 'Buyers skip qwen-image for image edits', summary: 'Image input isn’t listed as a parameter',
-    detail: 'Automatic routing only sends edits to sellers that list image as a supported parameter. If edits work, add it to the model’s capabilities in config.json, keep the parameters you already list, then restart. If they don’t, remove image from its inputs.',
+    detail: 'Automatic routing only sends edits to sellers that list image as a supported parameter. If edits work, add image to supportedParameters in the model’s capabilities in config.json, keep the parameters you already list, then restart. If they don’t, remove image from its inputs.',
     snippet: '"supportedParameters": ["image", "size", "n"]',
   },
   {
     id: 'reasoning-levels', group: 'new', models: ['glm-5.3', 'kimi-k3'],
     title: 'List the reasoning levels of 2 models', summary: 'Buyers can’t tell which levels they accept',
-    detail: 'List only the levels your upstream documents, in the model’s capabilities in config.json, then restart. Use [] for a model that has none.',
-    snippet: '"reasoningEfforts": ["low", "medium", "high"]',
+    detail: 'Antseed couldn’t get these from your upstream. Set them from its documentation: reasoningEfforts in each model’s capabilities in config.json, then restart. Leave the list empty for a model that has none.',
+    snippet: null,
   },
   {
     id: 'json-output', group: 'new', models: ['glm-5.3', 'deepseek-v4.1', 'llama-4-maverick'],
     title: 'Say whether 3 models support JSON output', summary: 'Some requests lose their JSON format without it',
-    detail: 'When a request is translated for your API, the buyer keeps its JSON format only if you announce support. Add this to each model that really supports JSON schemas, in its capabilities in config.json, then restart. Use false for one that doesn’t.',
-    snippet: '"structuredOutput": true',
+    detail: 'When a request is translated for your API, the buyer keeps its JSON format only if you announce support. Look each model up in your upstream’s documentation, then set structuredOutput in its capabilities in config.json: true if it supports JSON schemas, false if it doesn’t. Then restart.',
+    snippet: null,
   },
   {
     id: 'precision', group: 'new', models: ['kimi-k3'],
     title: 'Say which precision kimi-k3 runs at', summary: 'Optional. Only if you know it',
-    detail: 'Only list a precision if you run the weights or your upstream tells you. Use its own label, such as bf16, fp8, int4 or q4_k_m, in the model’s capabilities in config.json, then restart. If you don’t know it, hide this.',
-    snippet: '"quantization": "fp8"',
+    detail: 'Only state a precision if you run the weights or your upstream documents it. Set quantization in the model’s capabilities in config.json to that exact label, in lowercase, then restart. If you don’t know it, hide this.',
+    snippet: null,
   },
   {
     id: 'listing', group: 'improve', models: ['glm-5.3', 'llama-4-maverick'],
     title: 'Complete the listing of 2 models', summary: 'Not stated: context window, maximum output and tool use',
-    detail: 'Buyers treat what you don’t state as unknown. Add your upstream’s own values to each model’s capabilities in config.json, then restart. Leave out what you don’t know.',
-    snippet: '"contextWindow": 128000,\n"maxOutputTokens": 8192,\n"toolUse": true',
+    detail: 'Buyers treat what you don’t state as unknown. Set contextWindow, maxOutputTokens and toolUse in each model’s capabilities in config.json to the values in your upstream’s documentation, then restart. Leave out what it doesn’t say.',
+    snippet: null,
   },
 ]
 

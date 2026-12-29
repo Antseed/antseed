@@ -103,27 +103,34 @@ function imageEditCheck(services: readonly AnnouncedService[]): SellerRecommenda
   const names = namesOf(missing)
   // One line fits every model only when they list the same parameters.
   const lists = new Set(missing.map((entry) => JSON.stringify(entry.capabilities.supportedParameters ?? [])))
-  const parameters = ['image', ...(lists.size === 1 ? missing[0]!.capabilities.supportedParameters ?? [] : [])]
+  const parameters = ['image', ...(missing[0]!.capabilities.supportedParameters ?? [])]
   return {
     id: 'image-edits', group: 'fix', models: names,
     title: `Buyers skip ${subject(names)} for image edits`,
     summary: 'Image input isn’t listed as a parameter',
-    detail: 'Automatic routing only sends edits to sellers that list image as a supported parameter. If edits work, add it to the model’s capabilities in config.json, keep the parameters you already list, then restart. If they don’t, remove image from its inputs.',
-    snippet: `"supportedParameters": [${parameters.map((name) => JSON.stringify(name)).join(', ')}]`,
+    detail: 'Automatic routing only sends edits to sellers that list image as a supported parameter. If edits work, add image to supportedParameters in the model’s capabilities in config.json, keep the parameters you already list, then restart. If they don’t, remove image from its inputs.',
+    snippet: lists.size === 1 ? `"supportedParameters": [${parameters.map((name) => JSON.stringify(name)).join(', ')}]` : null,
   }
 }
 
+/** A model the seller says reasons, or lists levels for, or says nothing about while the model registry knows it reasons. */
+function reasons({ service, capabilities }: AnnouncedService): boolean {
+  return capabilities.reasoning ?? (capabilities.reasoningEfforts !== undefined || modelTagsFor(service).includes('Reasoning'))
+}
+
 function reasoningCheck(text: readonly AnnouncedService[]): SellerRecommendation | null {
-  const reasoning = text.filter((entry) => entry.capabilities.reasoning === true)
+  const reasoning = text.filter(reasons)
   if (reasoning.length === 0) return null
-  const missing = namesOf(reasoning.filter((entry) => entry.capabilities.reasoningEfforts === undefined))
+  const unlisted = reasoning.filter((entry) => entry.capabilities.reasoningEfforts === undefined)
+  const missing = namesOf(unlisted)
+  const unstated = unlisted.some((entry) => entry.capabilities.reasoning === undefined)
   if (missing.length === 0) return passed('reasoning-levels', namesOf(reasoning), 'Reasoning levels are listed', 'Buyers see which levels each reasoning model accepts')
   return {
     id: 'reasoning-levels', group: 'new', models: missing,
     title: `List the reasoning levels of ${subject(missing)}`,
     summary: `Buyers can’t tell which levels ${missing.length === 1 ? 'it accepts' : 'they accept'}`,
-    detail: 'List only the levels your upstream documents, in the model’s capabilities in config.json, then restart. Use [] for a model that has none.',
-    snippet: '"reasoningEfforts": ["low", "medium", "high"]',
+    detail: `Antseed couldn’t get these from your upstream. Set them from its documentation: reasoningEfforts${unstated ? ', and reasoning to true,' : ''} in each model’s capabilities in config.json, then restart. ${unstated ? 'If a model doesn’t reason at your upstream, set reasoning to false instead.' : 'Leave the list empty for a model that has none.'}`,
+    snippet: null,
   }
 }
 
@@ -135,8 +142,8 @@ function jsonCheck(text: readonly AnnouncedService[]): SellerRecommendation | nu
     id: 'json-output', group: 'new', models: missing,
     title: `Say whether ${subject(missing)} ${missing.length === 1 ? 'supports' : 'support'} JSON output`,
     summary: 'Some requests lose their JSON format without it',
-    detail: 'When a request is translated for your API, the buyer keeps its JSON format only if you announce support. Add this to each model that really supports JSON schemas, in its capabilities in config.json, then restart. Use false for one that doesn’t.',
-    snippet: '"structuredOutput": true',
+    detail: 'When a request is translated for your API, the buyer keeps its JSON format only if you announce support. Look each model up in your upstream’s documentation, then set structuredOutput in its capabilities in config.json: true if it supports JSON schemas, false if it doesn’t. Then restart.',
+    snippet: null,
   }
 }
 
@@ -148,15 +155,15 @@ function precisionCheck(text: readonly AnnouncedService[]): SellerRecommendation
     id: 'precision', group: 'new', models: missing,
     title: `Say which precision ${subject(missing)} ${missing.length === 1 ? 'runs' : 'run'} at`,
     summary: 'Optional. Only if you know it',
-    detail: 'Only list a precision if you run the weights or your upstream tells you. Use its own label, such as bf16, fp8, int4 or q4_k_m, in the model’s capabilities in config.json, then restart. If you don’t know it, hide this.',
-    snippet: '"quantization": "fp8"',
+    detail: 'Only state a precision if you run the weights or your upstream documents it. Set quantization in the model’s capabilities in config.json to that exact label, in lowercase, then restart. If you don’t know it, hide this.',
+    snippet: null,
   }
 }
 
 const LISTING_FIELDS = [
-  { key: 'contextWindow', label: 'context window', example: '"contextWindow": 128000' },
-  { key: 'maxOutputTokens', label: 'maximum output', example: '"maxOutputTokens": 8192' },
-  { key: 'toolUse', label: 'tool use', example: '"toolUse": true' },
+  { key: 'contextWindow', label: 'context window' },
+  { key: 'maxOutputTokens', label: 'maximum output' },
+  { key: 'toolUse', label: 'tool use' },
 ] as const
 
 function listingCheck(text: readonly AnnouncedService[]): SellerRecommendation | null {
@@ -168,8 +175,8 @@ function listingCheck(text: readonly AnnouncedService[]): SellerRecommendation |
     id: 'listing', group: 'improve', models: missing,
     title: `Complete the listing of ${subject(missing)}`,
     summary: `Not stated: ${listed(absent.map(({ label }) => label))}`,
-    detail: 'Buyers treat what you don’t state as unknown. Add your upstream’s own values to each model’s capabilities in config.json, then restart. Leave out what you don’t know.',
-    snippet: absent.map(({ example }) => example).join(',\n'),
+    detail: `Buyers treat what you don’t state as unknown. Set ${listed(absent.map(({ key }) => key))} in each model’s capabilities in config.json to the values in your upstream’s documentation, then restart. Leave out what it doesn’t say.`,
+    snippet: null,
   }
 }
 
