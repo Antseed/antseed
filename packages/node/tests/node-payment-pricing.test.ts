@@ -1590,6 +1590,7 @@ describe('SellerRequestHandler payment pricing selection', () => {
   it.each([
     ['throws', [], true, true],
     ['sends an error event', ['event: error\ndata: {"error":{"message":"upstream down"}}\n\n'], false, true],
+    ['delivers text alongside a failed choice', ['data: {"choices":[{"delta":{"content":"Hello"}},{"finish_reason":"error"}]}\n\n'], false, false],
     ['delivers text before it throws', [`data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello' } }] })}\n\n`], true, false],
   ] as Array<[string, string[], boolean, boolean]>)('reports whether a free stream that started with 200 and %s failed', async (_case, events, thenThrow, failed) => {
     const provider = makeProvider(0, 0, { name: 'free-tier', services: ['local-test'] });

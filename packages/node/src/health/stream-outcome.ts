@@ -183,7 +183,8 @@ export class StreamOutcome {
     this._parsedAnyLine = true;
     const failure = this._failureOf(event);
     if (failure) this._lineFailure ??= failure;
-    else if (!hasFirstToken && carriesGeneratedOutput(event)) {
+    // One chat choice can deliver output while another fails in the same event.
+    if (!hasFirstToken && carriesGeneratedOutput(event)) {
       this._lineFirstTokenAt = now;
     }
     return true;
@@ -203,10 +204,10 @@ export class StreamOutcome {
       if (event) {
         const failure = this._failureOf(event);
         if (failure) this.failure ??= failure;
-        else if (!namedError && this.firstTokenAt === null && carriesGeneratedOutput(event)) this.firstTokenAt = this._lastDataLineNow;
+        if (!namedError && this.firstTokenAt === null && carriesGeneratedOutput(event)) this.firstTokenAt = this._lastDataLineNow;
       } else if (this._linesStandAlone()) {
         this.failure ??= this._lineFailure;
-        if (this.firstTokenAt === null && this._lineFirstTokenAt !== null) this.firstTokenAt = this._lineFirstTokenAt;
+        if (!namedError && this.firstTokenAt === null && this._lineFirstTokenAt !== null) this.firstTokenAt = this._lineFirstTokenAt;
       }
     }
     if (namedError) this.failure ??= {};

@@ -173,6 +173,19 @@ describe('StreamOutcome', () => {
     expect(live.failed).toBe(true);
   });
 
+  it.each(['\n\n', '\n'])('keeps first-token timing when another choice fails (separator %j)', (separator) => {
+    const output = { delta: { content: 'Hello' } };
+    const failure = { finish_reason: 'error' };
+    for (const choices of [[output, failure], [failure, output]]) {
+      const outcome = new StreamOutcome('all');
+      outcome.observe(sse(`data: ${JSON.stringify({ choices })}${separator}`), 10);
+      outcome.observe(sse('data: [DONE]\n\n'), 20);
+      outcome.finish();
+      expect(outcome.failed).toBe(true);
+      expect(outcome.firstTokenAt).toBe(10);
+    }
+  });
+
   it('marks a 200 stream failed when it reports an error, from the upstream or the relay', () => {
     for (const text of [
       'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n',
