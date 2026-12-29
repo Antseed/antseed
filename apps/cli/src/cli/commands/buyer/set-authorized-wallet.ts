@@ -51,7 +51,7 @@ interface SetAuthorizedWalletOptions {
  */
 export async function loadAuthorizingIdentity(dataDir: string, name: string | undefined): Promise<Pick<CryptoContext, 'wallet' | 'address'> & { identityHex?: string }> {
   const { DEFAULT_BUYER_IDENTITY } = await import('@antseed/node');
-  if (!name || name === DEFAULT_BUYER_IDENTITY) {
+  if (name === undefined || name === DEFAULT_BUYER_IDENTITY) {
     const { loadCryptoContext } = await import('../../payment-utils.js');
     const context = await loadCryptoContext(dataDir);
     return { wallet: context.wallet, address: context.address };

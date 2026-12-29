@@ -1,4 +1,4 @@
-import type { Command } from 'commander';
+import { InvalidArgumentError, type Command } from 'commander';
 import chalk from 'chalk';
 import ora from 'ora';
 import type { ChannelsClient, CloseChannelResultPayload, StoredChannel } from '@antseed/node';
@@ -87,6 +87,12 @@ function resolveOnChainChannel(dataDir: string, address: string, channelIdOrPref
   } finally {
     store.close();
   }
+}
+
+/** Refuses the empty name an unset shell variable leaves, which must not mean the default wallet. */
+function identityName(value: string): string {
+  if (!value.trim()) throw new InvalidArgumentError('Name a buyer identity.');
+  return value;
 }
 
 /** A client for the only contract that can return a reserve: the one the deposits contract accepts, whatever is configured. */
@@ -222,7 +228,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
   channelsCmd
     .command('request-close <channelId>')
     .description('Request timeout close for a buyer payment channel that is still open on-chain so reserved funds can be withdrawn after the grace period. Takes a listed id or prefix, or any full channel id')
-    .option('--identity <name>', 'exit with this buyer identity\'s wallet (e.g. a gateway workspace\'s) instead of the default one')
+    .option('--identity <name>', 'exit with this buyer identity\'s wallet (e.g. a gateway workspace\'s) instead of the default one', identityName)
     .option('--json', 'output as JSON', false)
     .action(async (channelId: string, options) => {
       const json = channelsJsonRequested(options, channelsCmd);
@@ -291,7 +297,7 @@ export function registerBuyerChannelWithdrawCommands(channelsCmd: Command, buyer
   channelsCmd
     .command('withdraw <channelId>')
     .description('Withdraw/release reserved buyer funds after a channel timeout close grace period has elapsed. Takes a listed id or prefix, or any full channel id')
-    .option('--identity <name>', 'exit with this buyer identity\'s wallet (e.g. a gateway workspace\'s) instead of the default one')
+    .option('--identity <name>', 'exit with this buyer identity\'s wallet (e.g. a gateway workspace\'s) instead of the default one', identityName)
     .option('--json', 'output as JSON', false)
     .action(async (channelId: string, options) => {
       const json = channelsJsonRequested(options, channelsCmd);
