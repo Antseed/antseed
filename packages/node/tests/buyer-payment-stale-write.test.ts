@@ -1045,11 +1045,45 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         expect(store.getMetadataServiceTotals(channelId)).toMatchObject([{ serviceId, cumulativeAmount: 2_000n }]);
       });
 
+      /** Metadata of a version this buyer does not read, crediting worker A 500. */
+      const olderVersion = appendWorkerTail(
+        AbiCoder.defaultAbiCoder().encode(Array(8).fill('uint256'), [3, 0, 0, 0, 0, 0, 0, 0]), [{ worker: A, cumulativeAmount: 500n }],
+      );
+
+      it('that signs more in metadata of an older version goes on the same with and without a restart', async () => {
+        const next: SpendingAuthPayload[] = [];
+        for (const restarted of [false, true]) {
+          const { channelId, apply } = await withSigned1000();
+          await apply(channelId, newer);
+          manager.recordAndPersistTokens(SELLER, 11, 100);
+          await apply(channelId, { cumulativeAmount: '3000', metadata: olderVersion, spendingAuthSig: '0x' + '44'.repeat(65) });
+          if (restarted) restart();
+          await manager.resendCurrentSpendingAuth(SELLER, mux);
+          next.push(mux.sent.at(-1)!);
+          expect(signedUsage().total).toEqual([11, 100, 1]);
+          manager.retireSession(SELLER, CHANNEL_STATUS.SETTLED, 3_000n);
+        }
+        expect(next.map(({ cumulativeAmount }) => cumulativeAmount)).toEqual(['3000', '3000']);
+        expect(next[1]!.metadata).toBe(next[0]!.metadata);
+        expect(decodeWorkerTail(next[0]!.metadata)).toEqual([{ worker: getAddress(A), cumulativeAmount: 500n }]);
+      });
+
+      it('stored metadata that is no metadata keeps no channel from loading', async () => {
+        const { channelId } = await withSigned1000();
+        const other = 'c'.repeat(40);
+        const channel = store.getChannel(channelId)!;
+        store.upsertChannel({ ...channel, sessionId: hexlify(randomBytes(32)), peerId: other, latestMetadata: '0x123' });
+        store.upsertChannel({ ...channel, latestMetadata: credited(500n, 0n) });
+        restart();
+        expect(manager.getCumulativeAmount(other)).toBe(1_000n);
+        expect(manager.getCumulativeAmount(SELLER)).toBe(1_000n);
+        await manager.resendCurrentSpendingAuth(SELLER, mux);
+        expect(decodeWorkerTail(mux.sent.at(-1)!.metadata)).toEqual([{ worker: getAddress(A), cumulativeAmount: 500n }]);
+      });
+
       it('metadata of an older version keeps its worker credit over a restart, and its signature through a reserve sent again', async () => {
         const { channelId } = await withSigned1000();
-        const metadata = appendWorkerTail(
-          AbiCoder.defaultAbiCoder().encode(Array(8).fill('uint256'), [3, 0, 0, 0, 0, 0, 0, 0]), [{ worker: A, cumulativeAmount: 500n }],
-        );
+        const metadata = olderVersion;
         expect(() => decodeSpendingAuthMetadata(metadata)).toThrow('version 3');
         store.upsertChannel({ ...store.getChannel(channelId)!, latestMetadata: metadata });
         restart();
@@ -1079,6 +1113,8 @@ describe('a payment write that awaited while the seller channel moved on', () =>
           await manager.resendCurrentSpendingAuth(SELLER, mux);
           expect(store.getChannel(channelId)).toMatchObject({ tokensDelivered: '11', previousConsumption: '100', requestCount: 1 });
           expect(signedUsage().total).toEqual(imported ? [50, 60, 2] : [0, 0, 0]);
+          // The services' totals are of what is signed, which can be more than was received here.
+          expect(store.getMetadataServiceTotals(channelId).map(({ cumulativeRequestCount }) => cumulativeRequestCount)).toEqual(imported ? [2n] : []);
           restart();
           expect(manager.getResponseTokenTotals(SELLER)).toEqual({ input: 11, output: 100, requests: 1 });
         }

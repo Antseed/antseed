@@ -422,6 +422,15 @@ function decodedMetadata(encoded: string | null): SpendingAuthMetadata | null {
   }
 }
 
+/** The workers stored metadata credits, whatever its version; null when it credits none, or is no metadata at all. */
+function readableWorkerTail(encoded: string | null): SpendingAuthMetadata['workers'] | null {
+  try {
+    return encoded ? decodeWorkerTail(encoded) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Whether `incoming`, signed for `amount`, credits a worker less than `stored` does, or more in all than it signs: a pool's seller keeps no such authorization. */
 function losesWorkerCredit(stored: string | null, incoming: string | null, amount: bigint): boolean {
   try {
@@ -873,17 +882,12 @@ export class BuyerPaymentManager {
       credit: this._workerCreditDue.get(peerId),
       disputed: this._disputedChannels.has(peerId),
       responses: this._responseTokenTotals.get(peerId),
-      metadata: this._metadata.get(peerId),
     } : null;
     this._hydrateChannel(known && sameReserve ? {
       ...channel,
       reserveSalt: undefined, initialReserveAmount: undefined, reserveMaxAmount: undefined, reserveAuthPending: undefined, confirmedReserveAmount: undefined,
     } : channel, false);
     if (!known) return;
-    // The usage signed is the authorization's own, as after a restart. Only where that does not read does the one known stand.
-    if (known.metadata && !decodedMetadata(channel.latestMetadata)) {
-      this._metadata.set(peerId, { ...known.metadata, workers: this._metadata.get(peerId)?.workers });
-    }
     if (known.ledger) this._requestLedgers.set(peerId, known.ledger);
     if (known.credit) this._workerCreditDue.set(peerId, known.credit);
     if (known.disputed) this._disputedChannels.add(peerId);
@@ -900,7 +904,7 @@ export class BuyerPaymentManager {
     const stored = this._channelStore.getChannelMetadata(channel);
     const signed = decodedMetadata(channel.latestMetadata);
     if (signed) return this._sanitizeMetadata({ ...signed, services: signed.services?.length ? signed.services : stored.services });
-    const workers = channel.latestMetadata ? decodeWorkerTail(channel.latestMetadata) : null;
+    const workers = readableWorkerTail(channel.latestMetadata);
     return this._sanitizeMetadata(workers ? { ...stored, workers } : stored);
   }
 

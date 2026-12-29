@@ -2000,6 +2000,7 @@ describe('BuyerPaymentManager', () => {
     manager.trackRequestService('needauth-persist-fail', 'gpt-test');
     manager.recordDeliveredResponse(sellerPeerId, 'needauth-persist-fail', { costUsdc: 141n });
     mux.sentSpendingAuths.length = 0;
+    const before = store.getChannel(channelId)!.latestMetadata!;
     const originalCommit = store.commitAuthorization.bind(store);
     Object.assign(store, {
       commitAuthorization: vi.fn()
@@ -2024,7 +2025,8 @@ describe('BuyerPaymentManager', () => {
     expect(mux.sentSpendingAuths).toHaveLength(0);
     expect(manager.getCumulativeAmount(sellerPeerId)).toBe(0n);
     expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
-    expect(store.getChannelMetadata(store.getChannel(channelId)!).cumulativeRequestCount).toBe(0n);
+    expect(store.getChannel(channelId)!.latestMetadata).toBe(before);
+    expect(decodeSpendingAuthMetadata(before).cumulativeRequestCount).toBe(0n);
     expect(spendEvents).toHaveLength(0);
 
     await manager.handleNeedAuth(sellerPeerId, needAuth, mux);
