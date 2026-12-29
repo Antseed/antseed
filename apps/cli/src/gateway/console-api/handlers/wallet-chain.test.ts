@@ -177,7 +177,7 @@ test('a channel says what its wallet had in the deposits only when one call read
     assert.deepEqual([...states.values()].map(({ status, deposit }) => [status, deposit]), [[1, 5n], [1, 5n]])
     return balanceBeside(states)
   }
-  assert.deepEqual([await read(6), await read(5), balanceBeside(new Map())], ['9 5 7', 'unknown', null])
+  assert.deepEqual([await read(8), await read(7), balanceBeside(new Map())], ['9 5 7', 'unknown', null])
 })
 
 test('an RPC that cannot read a finalized block is not asked again for a while', async (context) => {

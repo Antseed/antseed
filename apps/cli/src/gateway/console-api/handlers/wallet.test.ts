@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
-import { after, before, test } from 'node:test'
-import { Wallet, verifyMessage, verifyTypedData } from 'ethers'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { after, before, test, type TestContext } from 'node:test'
+import { Interface, Wallet, toQuantity, verifyMessage, verifyTypedData } from 'ethers'
 import { makeDepositsDomain, SET_OPERATOR_TYPES } from '@antseed/node'
 import type { AntsChainConfig, RewardsView } from '@antseed/ants'
+import { resetSharedChainProviders } from '../../../proxy/chain-rpc.js'
 import { ConsoleError, ConsoleRouter, type Principal } from '../router.js'
 import type { Channel, ChainInfo, DepositWatch, Rewards, Wallet as ConsoleWallet } from '../types.js'
 import {
@@ -404,6 +407,83 @@ test('GET channels shows no reserve that never landed once its deadline passed, 
   state = { ...state, status: 1, deposit: 1_000_000n }
   now += 30_001
   assert.deepEqual(await list(), [[['active', '1.000000']], { 'x-antseed-channels-balance': 'unknown' }])
+})
+
+/** A chain with one channel, whose latest block and what it holds the test sets. Each block's hash is `hashes[number]`. */
+async function startChain(context: TestContext, latest: { number: number; time: number; settled: bigint; deposit: bigint }) {
+  const abi = new Interface([
+    'function registry() view returns (address)',
+    'function channels() view returns (address)',
+    'function getBuyerBalance(address) view returns (uint256, uint256, uint256)',
+    'function channels(bytes32) view returns (address, address, uint128, uint128, bytes32, uint256, uint256, uint256, uint8)',
+    'function aggregate3(tuple(address target, bool allowFailure, bytes callData)[] calls) payable returns (tuple(bool success, bytes returnData)[])',
+    'function getCurrentBlockTimestamp() view returns (uint256)',
+    'function getBlockNumber() view returns (uint256)',
+    'function getLastBlockHash() view returns (bytes32)',
+  ])
+  const state = { latest, hashes: {} as Record<number, string>, blocksFail: false }
+  const hashOf = (number: number): string => state.hashes[number] ?? `0x${number.toString(16).padStart(64, 'a')}`
+  const answer = (data: string): string => {
+    const { name, inputs } = abi.parseTransaction({ data })!.fragment
+    if (name === 'aggregate3') return abi.encodeFunctionResult(name, [[...abi.decodeFunctionData(name, data)[0] as Array<{ callData: string }>].map(({ callData }) => [true, answer(callData)])])
+    const { number, time, settled, deposit } = state.latest
+    if (name === 'channels' && inputs.length > 0) return abi.encodeFunctionResult('channels(bytes32)', [OPERATOR, OPERATOR, deposit, settled, `0x${'00'.repeat(32)}`, 0n, 0n, 0n, 1])
+    const values: Record<string, unknown[]> = { getBuyerBalance: [2_000_000n, 1_000_000n, 1_000n], getCurrentBlockTimestamp: [time], getBlockNumber: [number], getLastBlockHash: [hashOf(number - 1)] }
+    return abi.encodeFunctionResult(name === 'channels' ? 'channels()' : name, values[name] ?? [OPERATOR])
+  }
+  const server = createServer(async (req, res) => {
+    const { id, method, params } = JSON.parse(Buffer.concat(await req.toArray()).toString('utf8')) as { id: number; method: string; params: [unknown, string?] }
+    const reply = (): object => {
+      if (method === 'eth_chainId') return { result: '0x2105' }
+      if (method === 'eth_getCode') return { result: '0x01' }
+      if (method === 'eth_call') {
+        // Asked by hash, only that very block answers.
+        if (params[1] !== 'latest' && params[1] !== hashOf(state.latest.number)) return { error: { code: -32000, message: 'header not found' } }
+        return { result: answer((params[0] as { data: string }).data) }
+      }
+      const number = Number(params[0])
+      if (state.blocksFail || number > state.latest.number) return { result: null }
+      const word = `0x${'00'.repeat(32)}`
+      return { result: { number: toQuantity(number), hash: hashOf(number), parentHash: hashOf(number - 1), timestamp: toQuantity(state.latest.time), nonce: '0x0000000000000000', difficulty: '0x0', gasLimit: '0x1', gasUsed: '0x0', miner: OPERATOR, extraData: '0x', baseFeePerGas: '0x1', stateRoot: word, receiptsRoot: word, transactions: [] } }
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, ...reply() }))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  resetSharedChainProviders()
+  context.after(() => { resetSharedChainProviders(); server.close(); server.closeAllConnections() })
+  return { state, chain: { chainId: 'base-mainnet', evmChainId: 8453, rpcUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, depositsContractAddress: OPERATOR } as AntsChainConfig }
+}
+
+test('GET channels names the balance its list goes with only while the block it was read at is in the chain', async (context) => {
+  // A block's replacement can hold the same balance, changed at the same time, with more of it settled.
+  const first = { settled: 0n, deposit: 1_000_000n }
+  const replacement = { settled: 900_000n, deposit: 1_900_000n }
+  // Read one block after the last change, and in the very block of it.
+  for (const [number, time] of [[101, 1_002], [100, 1_000]] as const) {
+    const { state, chain } = await startChain(context, { number, time, ...first })
+    let now = 1_700_000_000_000
+    const row = { channelId: `0x${'0c'.repeat(32)}`, peerId: PEER_A, seller: OPERATOR, status: 'active', cumulativeSigned: '900000', deadline: 1_800_000_000 }
+    const router = setup({ buyer: async () => new Response(JSON.stringify({ channels: [row] })), resolveChain: async () => chain, readChannelStates: undefined }, () => now)
+    const list = async () => {
+      // ethers answers the same question from memory for 250 ms.
+      await new Promise((resolve) => setTimeout(resolve, 260))
+      const { body, headers } = await listChannels(router, '/workspaces/ws_team/channels')
+      return [body[0]?.settled, headers?.['x-antseed-channels-balance']]
+    }
+    const named = '2000000 1000000 1000'
+    assert.deepEqual(await list(), ['0.000000', named])
+    // The chain goes on, and the list is still the one read before.
+    state.latest = { ...state.latest, number: 105, time: 1_010 }
+    assert.deepEqual(await list(), ['0.000000', named])
+    state.hashes[100] = `0x${'bb'.repeat(32)}`
+    Object.assign(state.latest, replacement)
+    assert.deepEqual(await list(), ['0.000000', 'unknown'])
+    now += 30_001
+    assert.deepEqual(await list(), ['0.900000', named])
+    // Not known, so not claimed.
+    state.blocksFail = true
+    assert.deepEqual(await list(), ['0.900000', 'unknown'])
+  }
 })
 
 test('applyChannelChainState lists a retired row only while the chain holds something for it', () => {

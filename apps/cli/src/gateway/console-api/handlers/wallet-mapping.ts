@@ -143,6 +143,8 @@ export interface ChannelChainState {
   missingAt?: number
   /** What its buyer had in the deposits when it was read: available, reserved and the time of the last change. Absent when not known. */
   balance?: string
+  /** A block that balance and all before it depend on, by its hash: another one with the same balance does not have it. Absent when not known. */
+  block?: { number: number; hash: string }
 }
 
 /** A channel with one of these holds funds, and a buyer row with one is still in use. */
@@ -184,9 +186,12 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   }
 }
 
+/** Open, with its reserve in the deposits: a contract only its seller names holds nothing there. */
+export const isInDeposits = (state: ChannelChainState): boolean => state.status === 1 && state.contract !== null
+
 /** The `available reserved lastActivityAt` (base units, unix seconds) that go with all these open channels; 'unknown' when they were not read beside the same balance, null without any. */
 export function balanceBeside(states: ReadonlyMap<string, ChannelChainState>): string | null {
-  const balances = new Set([...states.values()].filter((state) => state.status === 1 && state.contract !== null).map((state) => state.balance))
+  const balances = new Set([...states.values()].filter(isInDeposits).map((state) => state.balance))
   const [balance] = balances
   if (balances.size === 0) return null
   return balances.size === 1 && balance ? balance : 'unknown'

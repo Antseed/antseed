@@ -278,6 +278,7 @@ test('readChannelStates does not stamp outer-chunk balance onto middle chunks wh
             if (callData.startsWith(SEL_BALANCE)) {
               return [true, ABI.encodeFunctionResult('getBuyerBalance', replicaB ? [5_000_000n, 5_000_000n, 1002n] : [10_000_000n, 5_000_000n, 1000n])]
             }
+            if (!callData.startsWith(SEL_CHANNELS)) return [false, '0x']
             const [channelId] = ABI.decodeFunctionData('channels(bytes32)', callData) as unknown as [string]
             if (channelId === cid(26)) {
               return [true, encodeChannel(replicaB ? { deposit: 10_000_000n, settled: 5_000_000n, status: 1 } : { deposit: 5_000_000n, settled: 0n, status: 1 })]

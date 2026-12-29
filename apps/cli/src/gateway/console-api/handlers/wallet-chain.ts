@@ -8,7 +8,7 @@ import { AntsContext, rewards, type AntsChainConfig, type RewardsView } from '@a
 import { MULTICALL3_ADDRESS, multicallRead } from '@antseed/node/payments'
 import { Contract, Interface, isError, ZeroAddress, type AbstractProvider } from 'ethers'
 import { sharedChainProvider, type ChainRpcProvider } from '../../../proxy/chain-rpc.js'
-import { OPEN_STATUSES, type ChannelChainState } from './wallet-mapping.js'
+import { balanceBeside, isInDeposits, OPEN_STATUSES, type ChannelChainState } from './wallet-mapping.js'
 
 /** Rewards move once per epoch; five minutes keeps a page refresh from re-reading them. */
 export const REWARDS_TTL_MS = 5 * 60_000
@@ -69,6 +69,8 @@ const CHANNELS_READ_IFACE = new Interface([
 
 const SELLER_FACADE_IFACE = new Interface(['function channelsAddress() view returns (address)'])
 
+const BLOCK_READ_IFACE = new Interface(['function getBlockNumber() view returns (uint256)', 'function getLastBlockHash() view returns (bytes32)'])
+
 const BLOCK_TIME = { target: MULTICALL3_ADDRESS, iface: new Interface(['function getCurrentBlockTimestamp() view returns (uint256)']), method: 'getCurrentBlockTimestamp' }
 
 /** Channels per read, and so per Multicall3 call. */
@@ -84,7 +86,11 @@ async function readChannelsAt(provider: AbstractProvider, address: string, chann
   const time = batched ? undefined : await provider.getBlock(blockTag).then((block) => block?.timestamp, () => undefined)
   const clock = batched ? [BLOCK_TIME] : []
   // Only one call that answers for all of them says what the wallet had beside each: apart, they can see different blocks.
-  const balance = wallet && batched ? [{ target: wallet.deposits, iface: DEPOSITS_READ_IFACE, method: 'getBuyerBalance', args: [wallet.buyer] }] : []
+  const balance = wallet && batched ? [
+    { target: wallet.deposits, iface: DEPOSITS_READ_IFACE, method: 'getBuyerBalance', args: [wallet.buyer] },
+    { target: MULTICALL3_ADDRESS, iface: BLOCK_READ_IFACE, method: 'getBlockNumber' },
+    { target: MULTICALL3_ADDRESS, iface: BLOCK_READ_IFACE, method: 'getLastBlockHash' },
+  ] : []
   // Between two reads of its block's time: where an RPC makes the batch split, one of them still shares the channel's
   // block (while three calls fit in one), so the earlier one is never later than that block.
   const calls = [...balance, ...clock, ...channelIds.flatMap((channelId) => [{
@@ -97,6 +103,18 @@ async function readChannelsAt(provider: AbstractProvider, address: string, chann
   let inOneCall = calls.length <= chunkSize
   const results = await multicallRead(provider, calls, { chunkSize, assumeDeployed: batched, onSplit: () => { inOneCall = false }, ...at })
   const beside = balance.length > 0 && inOneCall ? results[0]?.join(' ') : undefined
+  let block: ChannelChainState['block']
+  if (beside) {
+    const [changedAt, readAt, number] = [results[0]![2], results[balance.length]?.[0], Number(results[1]?.[0])]
+    if (blockTag !== 'latest') block = { number, hash: blockTag }
+    // The block before the one read has the last change, so its hash stands for it.
+    else if (readAt && (changedAt as bigint) < (readAt as bigint)) block = { number: number - 1, hash: String(results[2]?.[0]) }
+    else {
+      // The last change is in the very block read, which does not know its own hash: read that block again by it.
+      const again = await provider.getBlock(number).then((own) => own?.hash ? readChannelsAt(provider, address, channelIds, { blockTag: own.hash, wallet }) : undefined).catch(() => undefined)
+      if (again) return again
+    }
+  }
   const states = new Map<string, ChannelChainState>()
   channelIds.forEach((channelId, index) => {
     const position = balance.length + clock.length + index * (1 + clock.length)
@@ -106,7 +124,7 @@ async function readChannelsAt(provider: AbstractProvider, address: string, chann
     states.set(channelId, {
       contract: address, deposit: result[2] as bigint, settled: result[3] as bigint, closeRequestedAt: result[7] as bigint, status: Number(result[8]),
       ...(before && after ? { blockTime: Math.min(Number(before), Number(after)) } : {}),
-      ...(beside ? { balance: beside } : {}),
+      ...(beside ? { balance: beside, ...(block ? { block } : {}) } : {}),
     })
   })
   return states
@@ -239,6 +257,26 @@ export async function readChannelStates(
     for (const channelIds of bySeller.values()) for (const channelId of channelIds) states.delete(channelId)
   }
   return states
+}
+
+/** A list waits this long to hear whether its blocks are still in the chain. */
+const IN_CHAIN_TIMEOUT_MS = 3_000
+
+/**
+ * The `balanceBeside` of these channels, or 'unknown' unless the blocks they were read at are still in the chain: one that
+ * replaced such a block can have the same balance with more of it settled.
+ */
+export async function balanceInChain(resolveChain: () => Promise<ChannelsChain>, states: ReadonlyMap<string, ChannelChainState>): Promise<string | null> {
+  const balance = balanceBeside(states)
+  if (!balance || balance === 'unknown') return balance
+  const blocks = new Map([...states.values()].filter(isInDeposits).map(({ block }) => [block?.hash, block?.number]))
+  const inChain = async (): Promise<boolean> => {
+    if (blocks.has(undefined)) return false
+    const provider = gatewayChainProvider(await resolveChain())
+    return (await Promise.all([...blocks].map(async ([hash, number]) => (await provider.getBlock(number!))?.hash === hash))).every(Boolean)
+  }
+  const late = new Promise<false>((resolve) => { setTimeout(() => resolve(false), IN_CHAIN_TIMEOUT_MS).unref() })
+  return await Promise.race([inChain().catch(() => false), late]) ? balance : 'unknown'
 }
 
 /** An RPC that could not read a finalized block is not asked for one again until then. */
