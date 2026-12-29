@@ -26,8 +26,8 @@ const PATTERNS: ReadonlyArray<[kind: number, pattern: RegExp]> = [
 
 /** White space per token. Shorter runs count nothing, as in tokenx: a space between words, indentation. */
 const SPACES_PER_TOKEN = 32;
-/** Tokenizers rarely merge white space outside ASCII. */
-const WIDE_SPACES_PER_TOKEN = 4;
+/** One outside ASCII counts as this many: tokenizers rarely merge those. */
+const WIDE_SPACE_WEIGHT = 8;
 
 /** The kind of each code unit, filled as they are met; 0 is not met yet. */
 const kinds = new Uint8Array(0x10000);
@@ -50,12 +50,19 @@ export function countTokensFast(text: string): number {
   while (at < text.length) {
     const start = at;
     const first = kindAt(text, at);
-    if (first <= PUNCTUATION) {
-      do at += 1; while (kindAt(text, at) === first);
+    if (first <= WIDE_SPACE) {
+      let spaces = 0;
+      for (let kind = first; kind === SPACE || kind === WIDE_SPACE; kind = kindAt(text, at)) {
+        spaces += kind === SPACE ? 1 : WIDE_SPACE_WEIGHT;
+        at += 1;
+      }
+      tokens += Math.floor(spaces / SPACES_PER_TOKEN);
+      continue;
+    }
+    if (first === PUNCTUATION) {
+      do at += 1; while (kindAt(text, at) === PUNCTUATION);
       const length = at - start;
-      if (first === SPACE) tokens += Math.floor(length / SPACES_PER_TOKEN);
-      else if (first === WIDE_SPACE) tokens += Math.floor(length / WIDE_SPACES_PER_TOKEN);
-      else tokens += length <= 3 ? 1 : Math.ceil(length / 2);
+      tokens += length <= 3 ? 1 : Math.ceil(length / 2);
       continue;
     }
     let seen = 0;

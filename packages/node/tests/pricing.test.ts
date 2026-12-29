@@ -85,6 +85,9 @@ describe('pricing utilities', () => {
       expect(count(' '.repeat(32_000))).toBe(1_000);
       expect(count('Bonjour\u00a0!')).toBe(3);
       expect(count('\u00a0'.repeat(1_000))).toBe(250);
+      expect(count('Bonjour \u00a0!')).toBe(3);
+      expect(count(' \u00a0'.repeat(16_000))).toBe(4_500);
+      expect(count(`${' '.repeat(31)}\u00a0\u00a0\u00a0`.repeat(3_200))).toBe(5_500);
     });
   });
 

@@ -49,6 +49,8 @@ const UNEVEN_PROMPTS: Array<[string, Uint8Array]> = [
   ['digits', chat(` ${'7'.repeat(1_000_000)} `)],
   ['spaces', chat(' '.repeat(2_000_000))],
   ['no-break spaces', chat('\u00a0'.repeat(1_000_000))],
+  ['alternating spaces and no-break spaces', chat(' \u00a0'.repeat(500_000))],
+  ['wide spacing with a few no-break spaces', chat(`${' '.repeat(31)}\u00a0\u00a0\u00a0`.repeat(30_000))],
 ];
 
 function provider(price = PRICE): Provider {
