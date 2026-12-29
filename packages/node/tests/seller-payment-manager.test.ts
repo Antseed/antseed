@@ -3526,8 +3526,8 @@ describe('SellerPaymentManager', () => {
       const CUSTOM_ADDR = '0x' + 'c5'.repeat(20);
       // `0x`: the contract has no channelsAddress(), so it is no facade.
       const noFacade = '0x';
-      /** The close a periodic pass starts runs in the background once no request is being served. */
-      const closeStarted = () => new Promise((resolve) => setTimeout(resolve, 50));
+      /** The close a periodic pass starts runs in the background once no request is being served: wait for it to end. */
+      const closeFinished = async (mgr: SellerPaymentManager, channelId: string) => { await mgr['_idleCloses'].get(channelId); };
       const closeRequested = () => ({ closeRequestedAt: BigInt(Math.floor(Date.now() / 1000)) });
       let probe: ReturnType<typeof mockTimedOutProbe>;
       beforeEach(() => { probe = mockTimedOutProbe(); });
@@ -3611,14 +3611,14 @@ describe('SellerPaymentManager', () => {
 
         // Still down: the next pass closes nothing, and the channel stays.
         await mgr.checkTimeouts();
-        await closeStarted();
+        await closeFinished(mgr, channelId);
         expect(close).not.toHaveBeenCalled();
         expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
 
         // The channel was just active, so no idle timer would close it yet.
         probe.mockResolvedValue(noFacade);
         await mgr.checkTimeouts();
-        await closeStarted();
+        await closeFinished(mgr, channelId);
 
         expect(close).toHaveBeenCalledTimes(1);
         const [, closedChannel, amount, metadata, closeSig] = close.mock.calls[0]!;
@@ -3636,13 +3636,13 @@ describe('SellerPaymentManager', () => {
 
         // The first pass after recovery submits, and the transaction fails.
         await mgr.checkTimeouts();
-        await closeStarted();
+        await closeFinished(mgr, channelId);
         expect(close).toHaveBeenCalledTimes(1);
         expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
 
         // The chain still shows the close request: the next pass closes it.
         await mgr.checkTimeouts();
-        await closeStarted();
+        await closeFinished(mgr, channelId);
 
         expect(close).toHaveBeenCalledTimes(2);
         const [, closedChannel, amount, metadata, closeSig] = close.mock.calls[1]!;
@@ -3757,7 +3757,7 @@ describe('SellerPaymentManager', () => {
         );
 
         await mgr.checkTimeouts();
-        await closeStarted();
+        await closeFinished(mgr, channelId);
 
         expect(close).toHaveBeenCalledTimes(1);
         const [, closedChannel, amount, metadata, closeSig] = close.mock.calls[0]!;
@@ -3780,8 +3780,12 @@ describe('SellerPaymentManager', () => {
           makeOnChainChannel(buyerIdentity, sellerIdentity, { settled: 0n, ...closeRequested() }),
         );
 
+        const inFlightChecks = vi.spyOn(mgr, 'hasInFlightRequests');
         await mgr.checkTimeouts();
-        await closeStarted();
+        // The close has started and polled the running request again: it waits for it.
+        const checksAtStart = inFlightChecks.mock.calls.length;
+        expect(mgr['_idleCloses'].has(channelId)).toBe(true);
+        await vi.waitFor(() => expect(inFlightChecks.mock.calls.length).toBeGreaterThan(checksAtStart));
         expect(close).not.toHaveBeenCalled();
         // No new work is admitted on it meanwhile.
         expect(mgr.isChannelBlocked(channelId)).toBe(true);
