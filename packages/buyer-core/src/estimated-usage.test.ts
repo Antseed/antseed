@@ -193,7 +193,7 @@ describe('requestInputLimit', () => {
     ['a Messages document sent inline', { messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'QUJD' } }] }] }],
     ['a Chat file by link', { messages: [{ role: 'user', content: [{ type: 'file', file: { filename: 'a.pdf', file_data: 'https://example.com/a.pdf' } }] }] }],
     ['a Chat video by link', { messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: 'https://example.com/a.mp4' } }] }] }],
-    ['a Responses video by link', { input: [{ role: 'user', content: [{ type: 'input_video', video_url: 'https://example.com/a.mp4' }] }] }],
+    ['a Responses video by id', { input: [{ role: 'user', content: [{ type: 'input_video_reference', execution: 'server', file_id: 'file_1' }] }] }],
     ['a Responses file by link', { input: [{ role: 'user', content: [{ type: 'input_file', file_url: 'https://example.com/a.pdf' }] }] }],
     ['an uploaded file for the container', { messages: [{ role: 'user', content: [{ type: 'container_upload', file_id: 'file_1' }] }] }],
     ['a document by link in a tool result', { messages: [{ role: 'user', content: [{ type: 'tool_result', content: [{ type: 'document', source: { type: 'url', url: 'https://example.com/a.pdf' } }] }] }] }],

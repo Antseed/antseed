@@ -112,7 +112,7 @@ function imageData(part: Record<string, unknown>): [holder: object, field: strin
  * doesn't carry it, and inline it may be compressed. An Anthropic `document` made of text or parts does count.
  */
 function isFilePart(part: Record<string, unknown>): boolean {
-  return ['file', 'input_file', 'video_url', 'input_video', 'container_upload'].includes(part.type as string)
+  return ['file', 'input_file', 'video_url', 'input_video_reference', 'container_upload'].includes(part.type as string)
     || (part.type === 'document' && isRecord(part.source) && !['text', 'content'].includes(part.source.type as string));
 }
 
