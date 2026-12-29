@@ -376,11 +376,11 @@ describe('routing with seller-reported performance', () => {
 
   it('lets the buyer\'s own record take over', () => {
     const book = new SellerHealthBook();
-    for (let i = 0; i < 20; i += 1) book.recordSuccess(base.peerId, 'm1', NOW, { firstTokenMs: 2_000, streamed: true });
+    for (let i = 0; i < 20; i += 1) book.recordSuccess(base.peerId, 'm1', NOW, { firstTokenMs: 1_000, streamed: true });
     const stats = book.stats(base.peerId, 'm1', NOW);
     const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.3, firstTokenMsP50: 100 } }, stats, shape, network, NOW);
     expect(score.successProbability).toBeGreaterThan(0.9);
-    expect(score.expectedSeconds).toBeCloseTo(2 + 500 / 50);
+    expect(score.expectedSeconds).toBeCloseTo(1 + 500 / 50);
   });
 
   it('tries a seller reporting failures after one reporting success, at the same price', () => {
