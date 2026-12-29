@@ -59,8 +59,15 @@ describe('cache-write prices and context tiers', () => {
   it('rounds a cache write at the input price as if it had not been reported', () => {
     const flat = { inputUsdPerMillion: 0.3, outputUsdPerMillion: 0.3 };
     for (const pricing of [flat, { ...flat, cacheWriteUsdPerMillion: 0.3 }]) {
-      expect(computeCostUsdc(1_035, 0, pricing, 0, 1_027)).toBe(computeCostUsdc(1_035, 0, flat));
+      expect(computeCostUsdc(1_035, 0, pricing, 0, 1_027)).toBe(computeCostUsdc(1_035, 0, pricing));
     }
+  });
+
+  it('rounds half a base unit up beside a cache-write price of any size or context tiers, and a flat price as before', () => {
+    const flat = { inputUsdPerMillion: 1.5, outputUsdPerMillion: 1 };
+    const contextTiers = [{ aboveInputTokens: 1_000, inputUsdPerMillion: 3, outputUsdPerMillion: 1 }];
+    // 83 x 1.50 = 124.5
+    expect([flat, { ...flat, cacheWriteUsdPerMillion: 0.5 }, { ...flat, cacheWriteUsdPerMillion: 1.5 }, { ...flat, contextTiers }].map((pricing) => computeCostUsdc(83, 0, pricing))).toEqual([124n, 125n, 125n, 125n]);
   });
 
   it('rounds half a base unit up, though its amount in USD is not exact', () => {

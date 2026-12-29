@@ -67,7 +67,7 @@ function stackFor(options: Partial<BuyerSellerStackOptions>, usage: object = LON
 /** A request as long as the input its answer reports. */
 const longChat = (stack: BuyerSellerStack, requestId: string): SerializedHttpRequest => ({
   ...stack.chat(requestId),
-  body: Buffer.from(JSON.stringify({ model: 'chat-model', max_tokens: 100, messages: [{ role: 'user', content: 'Hi '.repeat(90_000) }] })),
+  body: Buffer.from(JSON.stringify({ model: 'chat-model', max_tokens: 100, messages: [{ role: 'user', content: 'Hi '.repeat(130_000) }] })),
 });
 
 /** The seller's first answer to `requestId` says its channel is used up, and asks another price. */
@@ -267,7 +267,7 @@ describe('a tiered seller and requests in flight', () => {
 
 describe('a service with tiers and a price per image', () => {
   const unitModel = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.04 }] };
-  const imageSeller = (options: Partial<BuyerSellerStackOptions> = {}, delayMs = 0) => stackFor({
+  const imageSeller = (options: Partial<BuyerSellerStackOptions> = {}, delayMs = 0, inputTokens = 1_000) => stackFor({
     ...options,
     announced: {
       ...announced(TIERED),
@@ -275,7 +275,7 @@ describe('a service with tiers and a price per image', () => {
       providerServiceUnitBillingModels: { venice: { services: { 'chat-model': { 'openai-images': unitModel } } } },
     },
     provider: { serviceApiProtocols: { 'chat-model': ['openai-images'] }, serviceUnitBillingModels: { 'chat-model': { 'openai-images': unitModel } } },
-  }, { input_tokens: 1_000, output_tokens: 500 }, delayMs, undefined, { created: 1, data: [{ b64_json: 'AA==' }] });
+  }, { input_tokens: inputTokens, output_tokens: 500 }, delayMs, undefined, { created: 1, data: [{ b64_json: 'AA==' }] });
   const image = (requestId: string): SerializedHttpRequest => ({
     requestId, method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json' },
     body: Buffer.from(JSON.stringify({ model: 'chat-model', prompt: 'a cat', n: 1 })),
@@ -290,6 +290,19 @@ describe('a service with tiers and a price per image', () => {
     expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([IMAGE_COST, IMAGE_COST]);
   }, 60_000);
 
+  const picture = 'iVBORw0KGgo'.repeat(90_000);
+  const field = (name: string, value: string) => `--b\r\ncontent-disposition: form-data; name=${name}\r\n\r\n${value}\r\n`;
+  it.each([
+    ['a form with one', 1, 'multipart/form-data; boundary=b', `${field('model', 'chat-model')}${field('prompt', 'a cat')}${field('"image"; filename="a.png"', picture)}--b--\r\n`],
+    ['JSON with one and a mask', 2, 'application/json', JSON.stringify({ model: 'chat-model', prompt: 'a cat', images: [{ image_url: `data:image/png;base64,${picture}` }], mask: { file_id: 'file_1' } })],
+  ])('counts the pictures of an edit as pictures, not by their bytes: %s', async (_name, pictures, contentType, body) => {
+    const stack = imageSeller({}, 0, 900_000_000);
+    await stack.send({ ...image('edit'), path: '/v1/images/edits', headers: { 'content-type': contentType }, body: Buffer.from(body) });
+    await stack.settle();
+    // Twice the 2 tokens of the prompt, 5,160 a picture and 32,768 the seller may add, all at the base price of $1. A claim may be 1.4 times that.
+    expect(stack.buyerVerified()).toBe(BigInt(Math.ceil((4 + pictures * 5_160 + 32_768 + 1_000 + 40_000) * 1.4)));
+  }, 60_000);
+
   it('pays the tokens and the image of a retry whose channel was replaced', async () => {
     const stack = imageSeller({ sellerAnswers: exhaustedOnce('second') });
     expect((await stack.send(image('first'))).statusCode).toBe(200);
@@ -300,16 +313,35 @@ describe('a service with tiers and a price per image', () => {
   }, 60_000);
 });
 
+describe('an answer billed for more input than its request has', () => {
+  // $4 up to 16,000 input tokens, $24 above.
+  const PRICED: ServiceTokenPricing = { inputUsdPerMillion: 4, outputUsdPerMillion: 4, contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 24, outputUsdPerMillion: 24 }] };
+  it.each<[string, object, number]>([
+    ['what a web search of the upstream found', { input: 'What is new?', tools: [{ type: 'web_search' }] }, 20_000],
+    ['a prompt of the seller', { input: 'What is new?' }, 20_000],
+    ['a stored item the request names', { input: [{ type: 'item_reference', id: 'msg_1' }, { role: 'user', content: 'Summarize.' }] }, 20_000],
+  ])('is recorded, verified and signed at the same amount: %s', async (_name, request, input) => {
+    const stack = stackFor({ announced: { ...announced(PRICED), providerServiceApiProtocols: { venice: { services: { 'chat-model': ['openai-responses'] } } } }, sellerPricing: { defaults: FLAT, services: { 'chat-model': PRICED } }, provider: { serviceApiProtocols: { 'chat-model': ['openai-responses'] } } },
+      { input_tokens: input, output_tokens: 100 }, 1_000, undefined, { object: 'response', status: 'completed', output: [] });
+    const cost = BigInt((input + 100) * 24);
+    expect((await stack.send({ ...stack.chat('short'), path: '/v1/responses', body: Buffer.from(JSON.stringify({ model: 'chat-model', max_output_tokens: 100, ...request })) })).statusCode).toBe(200);
+    await stack.settle();
+    expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([cost, cost]);
+    await close(stack);
+    expect(stack.totalSigned()).toBe(cost);
+  }, 60_000);
+});
+
 describe('an answer cut off at a tiered price', () => {
   const chunk = (event: object) => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
   // 4 MB of text in all.
   const words = Array.from({ length: 90 }, () => ({ choices: [{ index: 0, delta: { content: 'Seeds store a young plant, its food and a coat. '.repeat(1_000) } }] }));
   const claim = { choices: [], usage: { prompt_tokens: 900_000_000, completion_tokens: 900_000_000 } };
   it.each([
-    // Twice the prompt's 32 estimated tokens as cache writes, and 4 turns of 10 output tokens.
+    // The 64 tokens the prompt can come to as cache writes, and 4 turns of 10 output tokens.
     ['4 MB of text', words, 160n],
-    // The request's 96 bytes and at most 32,768 tokens on top, as in a whole answer, and the same output.
-    ['4 MB of text and a claimed input of 900,000,000 tokens', [claim, ...words], 32_944n],
+    // Counts a cancelled answer reported don't count.
+    ['4 MB of text and a report of 900,000,000 tokens', [claim, ...words], 160n],
   ])('signs at most one window over what the request allows, though %s arrived', async (_name, events, allowed) => {
     const abort = new AbortController();
     const headers = { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' };
@@ -335,5 +367,105 @@ describe('an answer cut off at a tiered price', () => {
     await close(stack);
     expect(deliver.mock.calls.map(([, , { cutOff, costUsdc }]) => [cutOff, costUsdc])).toEqual([[true, allowed]]);
     expect(stack.totalSigned()).toBeLessThanOrEqual(allowed + WINDOW);
+  }, 60_000);
+});
+
+describe('different requests on one channel', () => {
+  // Digits that leave a fraction in most sums. Each answer has 101 output tokens.
+  const PRICED: ServiceTokenPricing = {
+    inputUsdPerMillion: 0.7, outputUsdPerMillion: 2.99, cachedInputUsdPerMillion: 0.15, cacheWriteUsdPerMillion: 1.33,
+    contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 1.33, outputUsdPerMillion: 4.5, cachedInputUsdPerMillion: 0.3, cacheWriteUsdPerMillion: 2.25 }],
+  };
+  const SIZES = {
+    // 16,000 in all: 10,001 × $0.70 + 1,999 × $0.15 + 4,000 × $1.33 + 101 × $2.99 = 12,922.54
+    below: { plain: 10_001, read: 1_999, written: 4_000, cost: 12_923n },
+    // 20,005 in all: 10,001 × $1.33 + 4,003 × $0.30 + 6,001 × $2.25 + 101 × $4.50 = 28,458.98
+    above: { plain: 10_001, read: 4_003, written: 6_001, cost: 28_459n },
+  };
+  const APIS = { chat: '/v1/chat/completions', messages: '/v1/messages', responses: '/v1/responses' };
+  const KINDS = Object.keys(APIS).flatMap((api) => Object.keys(SIZES).map((size) => `${api} ${size}`)) as Array<`${keyof typeof APIS} ${keyof typeof SIZES}`>;
+  const ROUND_COST = 3n * (SIZES.below.cost + SIZES.above.cost);
+  const protocols = { 'chat-model': ['openai-chat-completions', 'anthropic-messages', 'openai-responses'] as const };
+
+  /** What the upstream answers a request whose id starts with its kind: a Messages stream names its cache writes at the end only. */
+  function answerTo({ requestId }: SerializedHttpRequest) {
+    const [api, size] = requestId.split(' ') as [keyof typeof APIS, keyof typeof SIZES];
+    const { plain, read, written } = SIZES[size];
+    const details = { cached_tokens: read, cache_write_tokens: written };
+    const body = {
+      chat: { choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: plain + read + written, completion_tokens: 101, prompt_tokens_details: details } },
+      messages: [
+        { type: 'message_start', message: { usage: { input_tokens: plain, cache_read_input_tokens: read, output_tokens: 1 } } },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { cache_creation_input_tokens: written, output_tokens: 101 } },
+      ],
+      responses: { status: 'completed', output: [], usage: { input_tokens: plain + read + written, output_tokens: 101, input_tokens_details: details } },
+    }[api];
+    const text = Array.isArray(body) ? body.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('') : JSON.stringify(body);
+    return { requestId, statusCode: 200, headers: { 'content-type': Array.isArray(body) ? 'text/event-stream' : 'application/json' }, body: Buffer.from(text) };
+  }
+  const sellerOf = (options: Partial<BuyerSellerStackOptions> = {}, pricing = { defaults: FLAT, services: { 'chat-model': PRICED } }) => stackFor({
+    sellerPricing: pricing,
+    ...options,
+    announced: { ...announced(pricing.services['chat-model']), providerServiceApiProtocols: { venice: { services: { 'chat-model': [...protocols['chat-model']] } } } },
+    provider: {
+      maxConcurrency: 16, getCapacity: () => ({ current: 0, max: 16 }), serviceApiProtocols: { 'chat-model': [...protocols['chat-model']] },
+      handleRequest: async (request: SerializedHttpRequest) => answerTo(request), ...options.provider,
+    },
+  });
+  const ask = async (stack: BuyerSellerStack, id: string) => {
+    const content = 'word '.repeat(20_000);
+    const response = await stack.send({
+      ...stack.chat(id), path: APIS[id.split(' ')[0] as keyof typeof APIS],
+      body: Buffer.from(JSON.stringify({ model: 'chat-model', max_tokens: 200, ...(id.startsWith('responses') ? { input: content } : { messages: [{ role: 'user', content }] }) })),
+    });
+    expect(response.statusCode, id).toBe(200);
+  };
+  const settledOnChain = (stack: BuyerSellerStack) => [...stack.chain.values()].map(({ settled }) => settled);
+
+  it('settles exactly what twelve of them at once cost', async () => {
+    const stack = sellerOf();
+    await ask(stack, KINDS[0]!);
+    await Promise.all([1, 2].flatMap((n) => KINDS.map((kind) => ask(stack, `${kind} ${n}`))));
+    await stack.settle();
+    const cost = SIZES.below.cost + 2n * ROUND_COST;
+    expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([cost, cost]);
+    await close(stack);
+    expect([stack.totalSigned(), settledOnChain(stack)]).toEqual([cost, [cost]]);
+  }, 60_000);
+
+  it('settles exactly what they cost over two channels that each outgrow their reserve', async () => {
+    const stack = sellerOf({ maxReserveAmountUsdc: 100_000n });
+    for (const channel of [1, 2]) {
+      for (const kind of KINDS) await ask(stack, `${kind} ${channel}`);
+      await stack.settle();
+      await close(stack);
+    }
+    expect([stack.totalSigned(), settledOnChain(stack)]).toEqual([2n * ROUND_COST, [ROUND_COST, ROUND_COST]]);
+    expect(stack.topUp).toHaveBeenCalledTimes(2);
+  }, 60_000);
+
+  it('bills a request at the price it was sent for when the seller changes it meanwhile', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    const pricing = { defaults: FLAT, services: { 'chat-model': FLAT as ServiceTokenPricing } };
+    const stack = sellerOf({ provider: { handleRequest: async (request: SerializedHttpRequest) => {
+      if (request.requestId.endsWith('before')) { started(); await held; }
+      return answerTo(request);
+    } } }, pricing);
+    const before = ask(stack, 'chat above before');
+    await running;
+    pricing.services['chat-model'] = PRICED;
+    Object.assign(stack.peer, announced(PRICED));
+    await ask(stack, 'chat above after');
+    release();
+    await before;
+    await stack.settle();
+    // At the flat price: 20,005 × $1 + 101 × $2.
+    const cost = 20_207n + SIZES.above.cost;
+    expect([stack.sellerBilled(), stack.buyerVerified()]).toEqual([cost, cost]);
+    await close(stack);
+    expect([stack.totalSigned(), settledOnChain(stack)]).toEqual([cost, [cost]]);
   }, 60_000);
 });

@@ -105,7 +105,7 @@ function costBaseUnits(
   pricing: ServicePricing,
   cachedInputTokens = 0,
   cacheWriteInputTokens = 0,
-): { baseUnits: number; hasWritePrice: boolean } {
+): number {
   const level = selectPricingLevel(pricing, freshInputTokens + cachedInputTokens);
   const writePrice = level.cacheWriteUsdPerMillion ?? level.inputUsdPerMillion;
   const hasWritePrice = writePrice !== level.inputUsdPerMillion;
@@ -114,7 +114,7 @@ function costBaseUnits(
   const freshCost = (freshInputTokens - writes) * level.inputUsdPerMillion + writes * writePrice;
   const cachedCost = cachedInputTokens * (level.cachedInputUsdPerMillion ?? level.inputUsdPerMillion);
   const outputCost = outputTokens * level.outputUsdPerMillion;
-  return { baseUnits: freshCost + cachedCost + outputCost, hasWritePrice };
+  return freshCost + cachedCost + outputCost;
 }
 
 /** What a request is billed, in USDC base units (6 decimals). */
@@ -125,23 +125,28 @@ export function computeCostUsdc(
   cachedInputTokens = 0,
   cacheWriteInputTokens = 0,
 ): bigint {
-  const { baseUnits, hasWritePrice } = costBaseUnits(freshInputTokens, outputTokens, pricing, cachedInputTokens, cacheWriteInputTokens);
-  // Without a cache-write price the sum goes through USD, as older peers bill it: that can round half a unit down.
-  return BigInt(Math.max(0, Math.round(hasWritePrice ? baseUnits : (baseUnits / 1_000_000) * 1_000_000)));
+  const baseUnits = costBaseUnits(freshInputTokens, outputTokens, pricing, cachedInputTokens, cacheWriteInputTokens);
+  // At a flat price the sum goes through USD, as older peers bill it: that can round half a unit down.
+  return BigInt(Math.max(0, Math.round(hasExtendedTokenPricing(pricing) ? baseUnits : (baseUnits / 1_000_000) * 1_000_000)));
 }
 
 /** An estimated prompt can come out this many times larger once the upstream counts it. */
-const PROMPT_ESTIMATE_TIER_MARGIN = 2;
+export const PROMPT_ESTIMATE_TIER_MARGIN = 2;
 
 /**
  * The most a request can cost when only its prompt estimate and its largest
  * output are known: all input at the dearest of the input, cached and
  * cache-write prices. With context tiers the prompt may come out larger than
  * its estimate, each level it could reach is priced for the most input that
- * falls under it, and the dearest counts.
+ * falls under it, and the dearest counts. `largestPrompt` says how large it may
+ * come out where the caller knows better.
  */
-export function computeMaxCostUsdc(inputTokens: number, outputTokens: number, pricing: ServicePricing): bigint {
-  const largestPrompt = pricing.contextTiers ? inputTokens * PROMPT_ESTIMATE_TIER_MARGIN : inputTokens;
+export function computeMaxCostUsdc(
+  inputTokens: number,
+  outputTokens: number,
+  pricing: ServicePricing,
+  largestPrompt = pricing.contextTiers ? inputTokens * PROMPT_ESTIMATE_TIER_MARGIN : inputTokens,
+): bigint {
   const tiers = pricing.contextTiers?.filter((tier) => largestPrompt > tier.aboveInputTokens) ?? [];
   let most = 0n;
   for (const [i, level] of [pricing, ...tiers].entries()) {
@@ -153,7 +158,7 @@ export function computeMaxCostUsdc(inputTokens: number, outputTokens: number, pr
     };
     // Rounded up beside a cache-write price or tiers, so it is never below what the seller bills.
     const cost = hasExtendedTokenPricing(pricing)
-      ? BigInt(Math.ceil(costBaseUnits(mostInput, outputTokens, dearest).baseUnits))
+      ? BigInt(Math.ceil(costBaseUnits(mostInput, outputTokens, dearest)))
       : computeCostUsdc(mostInput, outputTokens, dearest);
     if (cost > most) most = cost;
   }

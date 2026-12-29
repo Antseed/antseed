@@ -515,6 +515,9 @@ test('the dashboard does not turn on a model whose cache-write price or context 
   assert.throws(() => applySellerSettingsPatch(raw('colony-pool', { cacheWriteUsdPerMillion: 2 }), turnOn), /a\/off has a cache-write price or context tiers, which a colony pool can't sell/)
   for (const plugin of ['fal-image', '@antseed/provider-irp-router']) assert.throws(() => applySellerSettingsPatch(raw(plugin, { contextTiers }), turnOn), /a\/off has a cache-write price or context tiers, which its plugin can't bill/)
   for (const plugin of ['openai', '@example/provider-own']) assert.deepEqual(applySellerSettingsPatch(raw(plugin, { contextTiers }), turnOn), ['services', 'pricing'])
+  // A base price cut below a tenth of its tier's.
+  const dearTier = { contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 6 }] }
+  assert.throws(() => applySellerSettingsPatch(raw('openai', dearTier, true), { pricing: [{ provider: 'a', service: 'off', inputUsdPerMillion: 0.5 }] }), /contextTiers\[0\]\.inputUsdPerMillion \(6\) must be at most 10 times .*off\.pricing\.inputUsdPerMillion \(0\.5\)/)
   // What is off, or a problem saved earlier, blocks no other edit.
   const cut = { pricing: [{ provider: 'a', service: 'm', inputUsdPerMillion: 0.5 }] }
   for (const enabled of [false, true]) assert.deepEqual(applySellerSettingsPatch(raw('colony-pool', { cacheWriteUsdPerMillion: 2 }, enabled), cut), ['pricing'])

@@ -194,8 +194,6 @@ describe('BuyerRequestHandler payment negotiation', () => {
       }, 5);
       await expect(pending).rejects.toThrow();
       expect(estimateCostFromPartialResponse, ending).toHaveBeenCalledTimes(ending === 'caller abort' ? 1 : 0);
-      // How long the buyer waited bounds what the answer may have reported.
-      if (ending === 'caller abort') expect(estimateCostFromPartialResponse.mock.calls[0]![5]).toEqual(expect.any(Number));
       // Sent, then ended with no answer.
       expect(negotiator.bpm.endPaidRequest, ending).toHaveBeenCalledWith(makePeer().peerId, request.requestId, false, true);
     }

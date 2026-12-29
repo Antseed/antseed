@@ -75,7 +75,7 @@ export { openAiError } from './openai-error.js';
 export { rankScores, rankWorkers, type RankCandidate } from './worker-ranking.js';
 export { COLONY_POOL_LEDGER_FILE, COLONY_POOL_LEDGER_POINTER_FILE } from './colony-pool-ledger.js';
 export { asJsonObject, jsonObject, readBounded, readJsonObject } from './bounded-read.js';
-export { readDurableJsonRecord, readJsonRecord, readJsonRecordStrict, writeJsonFileAtomic } from './json-file.js';
+export { readDurableJsonRecord, readJsonRecord, readJsonRecordStrict, writeJsonFileAtomic, type WriteJsonFileOptions } from './json-file.js';
 export { imageAnswer, imageAnswerTooLarge, ImageRequestError, imageDataUrl, imageRequestService, MAX_IMAGE_ANSWER_BYTES, readImageEditForm, type BilledImageForm } from './image-request.js';
 export { classifyRunwareCreate, isRunwareModelId, RUNWARE_ACCOUNT_ERROR_CODES, RUNWARE_DEFAULT_BASE_URL, readRunwareAccountStatus, runwareApiUrl, runwareCreateStatus, runwareData, runwareErrorKind, runwareErrorReason, runwareErrors, runwareTasks, type RunwareCreateAnswer, type RunwareError } from './runware.js';
 export { ANTHROPIC_DEFAULT_VERSION, anthropicMessagesRelay, anthropicRejectedSamplingFields } from './anthropic-messages.js';
