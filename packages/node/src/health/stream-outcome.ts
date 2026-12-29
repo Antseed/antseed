@@ -1,4 +1,4 @@
-import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter';
+import { chatResponseFailure, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter';
 
 /** The most characters of one SSE event kept while joining multiline `data:` payloads (matches buyer tracker). */
 const MAX_EVENT_CHARS = 4 * 1024 * 1024;
@@ -33,6 +33,12 @@ export class StreamOutcome {
   private _hasNonJsonLine = false;
   private _lineFailed = false;
   private _lineFirstTokenAt: number | null = null;
+
+  constructor(private readonly _chat = false) {}
+
+  private _isFailure(event: Record<string, unknown>): boolean {
+    return isStreamError(event) || (this._chat && chatResponseFailure(event) !== null);
+  }
 
   observe(data: Uint8Array, now = Date.now()): void {
     if (data.length === 0 || (this.failed && this.firstTokenAt !== null)) return;
@@ -160,7 +166,7 @@ export class StreamOutcome {
       return false;
     }
     this._parsedAnyLine = true;
-    if (isStreamError(event)) this._lineFailed = true;
+    if (this._isFailure(event)) this._lineFailed = true;
     else if (!hasFirstToken && carriesGeneratedOutput(event)) {
       this._lineFirstTokenAt = now;
     }
@@ -178,7 +184,7 @@ export class StreamOutcome {
     if (this._dataLines > 0 && !isStreamErrorType(this._event)) {
       const event = this._dataOverflowed ? null : this._parseEvent(this._data, this.firstTokenAt !== null);
       if (event) {
-        if (isStreamError(event)) this.failed = true;
+        if (this._isFailure(event)) this.failed = true;
         else if (this.firstTokenAt === null && carriesGeneratedOutput(event)) this.firstTokenAt = this._lastDataLineNow;
       } else if (this._linesStandAlone()) {
         if (this._lineFailed) this.failed = true;

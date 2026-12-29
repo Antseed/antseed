@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Node seller and API adapter: OpenAI-compatible chat health checks now count explicit errors in HTTP 2xx replies as failed probes. These replies no longer clear a model’s failure count.
+- Node seller and API adapter: explicit errors in OpenAI-compatible chat replies and streams now fail health checks even on HTTP 2xx. A buyer request with the same error no longer clears the model’s failure count.
 
 ## 2026-12-24 — CLI 0.1.288, Node 0.2.210
 

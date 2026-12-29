@@ -15,10 +15,12 @@ import {
   extractErrorMessage,
   headerValue,
   isNonEmptyString,
+  isSseFailure,
   NO_ANSWER_ERROR,
   openAIChatFinishReason,
   parseJsonObject,
   parseSseBlock,
+  parseSseBuffer,
   reasoningUsageFields,
   type ReportedUsage,
 } from './utils.js';
@@ -133,26 +135,43 @@ function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol)
 
 type ResponseError = { code?: string; type?: string; message?: string };
 
-function responseError(parsed: Record<string, unknown>): ResponseError | null {
+function responseError(parsed: Record<string, unknown>, eventName: string | null = null): ResponseError | null {
   // A bare `{"code":...,"message":...}` sent in place of an answer.
   const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
     && !['choices', 'output', 'content'].some((field) => field in parsed);
-  const error = frameErrorOf(parsed, null) ?? (flat ? parsed : null);
+  const error = frameErrorOf(parsed, eventName) ?? (flat ? parsed : null);
   if (!error) return null;
-  const { code, type, message } = error;
-  if (![code, type, message].some(isNonEmptyString)) return null;
-  return {
-    code: isNonEmptyString(code) ? code : undefined,
-    type: isNonEmptyString(type) ? type : undefined,
-    message: isNonEmptyString(message) ? message : undefined,
-  };
+  const code = isNonEmptyString(error.code) ? error.code : undefined;
+  const type = isNonEmptyString(error.type) ? error.type : undefined;
+  const message = isNonEmptyString(error.message) ? error.message : undefined;
+  return code || type || message ? { code, type, message } : null;
 }
 
-// A finish reason alone signals failure but supplies no error text. Never include generated content.
-export function chatResponseFailure(body: Uint8Array): ResponseError | null {
-  const parsed = parseJsonObject(body);
-  if (!parsed) return null;
-  const error = responseError(parsed);
+/**
+ * Reads a chat reply (JSON or buffered SSE) or one already parsed stream frame.
+ * Returns null when no failure is recognized, or {} for a failure without details
+ * such as an error finish reason. The fields are raw upstream errors for
+ * classification only. Never log them or include them in health diagnostics.
+ */
+export function chatResponseFailure(body: Uint8Array | Record<string, unknown>): ResponseError | null {
+  if (!(body instanceof Uint8Array)) return chatFrameFailure(body);
+  const text = decoder.decode(body).trimStart();
+  if (text.startsWith('{')) {
+    const parsed = parseJsonObject(text);
+    return parsed ? chatFrameFailure(parsed) : null;
+  }
+  // A provider can enable streaming even for a one-token probe.
+  for (const event of parseSseBuffer(text + '\n\n').events) {
+    const parsed = event.data.trimStart().startsWith('{') ? parseJsonObject(event.data) : null;
+    const error = parsed && chatFrameFailure(parsed, event.event);
+    if (error) return error;
+    if (isSseFailure(event, parsed)) return {};
+  }
+  return null;
+}
+
+function chatFrameFailure(parsed: Record<string, unknown>, eventName: string | null = null): ResponseError | null {
+  const error = responseError(parsed, eventName);
   if (error) return error;
 
   const choice: unknown = Array.isArray(parsed.choices) ? parsed.choices[0] : undefined;

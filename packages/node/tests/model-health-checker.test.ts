@@ -248,6 +248,31 @@ describe('ModelHealthChecker', () => {
     expect(onUpstreamAccount).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['data: {"error":{"type":"insufficient_quota"}}', 'out_of_credit'],
+    ['event: error\ndata: {"message":"unavailable"}', 'upstream_error'],
+    ['data: {"choices":[{"finish_reason":"error"}]}', 'upstream_error'],
+  ])('counts a streamed probe failure and recovers on a clean stream: %s', async (frame, reason) => {
+    let attempt = 0;
+    const provider = makeProvider({
+      services: ['model-a'],
+      onRequest: async ({ requestId }) => {
+        if (++attempt === 1) return jsonResponse(requestId, 503);
+        const end = attempt === 2 ? frame : 'data: {"choices":[{"finish_reason":"length"}]}';
+        return {
+          requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' },
+          body: new TextEncoder().encode('data: {"choices":[{"delta":{"content":"extra usage"}}]}\n\n' + end + '\n\ndata: [DONE]\n\n'),
+        };
+      },
+    });
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
+    await checker.runSweep();
+    await checker.runSweep();
+    expect(checker.getSnapshot()[0]).toMatchObject({ status: 'failing', consecutiveFailures: 2, reason, lastDetail: 'HTTP 200: chat probe failed' });
+    await checker.runSweep();
+    expect(checker.getSnapshot()[0]).toMatchObject({ status: 'healthy', consecutiveFailures: 0 });
+  });
+
   it('recognizes a 200 chat quota error identified only by type', async () => {
     const provider = makeProvider({
       services: ['model-a'],

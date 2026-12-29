@@ -582,7 +582,7 @@ export class ModelHealthChecker {
     }
   }
 
-  /** A live request threw before the upstream answered (network error, timeout). */
+  /** A live request threw or the upstream reported a failure in a successful HTTP response. */
   reportUpstreamFailure(provider: Provider, service: string, billable = true): void {
     const target = this._findTarget(provider);
     if (!target || this._stopped || !target.provider.services.includes(service)) return;

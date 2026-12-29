@@ -34,6 +34,8 @@ The dashboard has:
 - **Payments**: settled and delivered USDC and channel counts from the local channel ledger.
 - **Market**, **Reputation**, **Promote** and **Settings** pages: see below.
 
+An OpenAI-compatible chat service can return HTTP 200 and still report an error in the reply or partway through a stream. A health check that gets such a reply counts as a failure and shows `HTTP 200: chat probe failed`. The same error on a buyer's request leaves the failure count in place.
+
 When a newer Antseed is out, a line at the top says so and how this seller updates: the command for how it was installed (for example `npm install -g @antseed/cli@latest`), then restart the seller; in a container, deploy an image with the new `@antseed/cli`. The dashboard never installs it. **Dismiss** hides it until the next version.
 
 ![The seller dashboard: requests, revenue, active channels and gas today, requests per day, and model health with a failing model](/img/docs/seller/status.webp)
