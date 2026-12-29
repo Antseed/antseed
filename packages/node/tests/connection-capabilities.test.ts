@@ -1,5 +1,5 @@
 import net, { type Socket } from 'node:net';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BuyerIdentityContext } from '../src/buyer-identity-context.js';
 import { buildConnectionAuthEnvelope } from '../src/p2p/connection-auth.js';
 import { ConnectionManager, type PeerConnection } from '../src/p2p/connection-manager.js';
@@ -184,39 +184,46 @@ describe('connection capabilities', () => {
     seller.setLocalIdentity(sellerIdentity);
     await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
 
-    const ctx = await BuyerIdentityContext.create({
-      name: 'secondary',
-      identity: buyerIdentity,
-      paymentConfig: {
-        rpcUrl: 'http://127.0.0.1:1',
-        depositsContractAddress: `0x${'dd'.repeat(20)}`,
-        channelsContractAddress: `0x${'cc'.repeat(20)}`,
-        usdcAddress: `0x${'ee'.repeat(20)}`,
-        identityRegistryAddress: `0x${'ff'.repeat(20)}`,
-        workersContractAddress: `0x${'ab'.repeat(20)}`,
-        chainId: 31337,
-        defaultAuthDurationSecs: 3600,
-        maxPerRequestUsdc: 1_000_000n,
-        maxReserveAmountUsdc: 10_000_000n,
-        dataDir: '/nonexistent',
-      },
-      freeUsage: null,
-      requestHandler: {},
-      allowPrivateAddresses: true,
-      emit: () => {},
-      shared: {
-        channelStore: null,
-        depositsClient: null,
-        channelsClient: null,
-        sellerAddressResolver: null,
-        verificationStorage: null,
-        verificationSampler: null,
-        peerCapabilities: new Map(),
-        isChainReachable: () => true,
-        onChainReadFailure: () => {},
-      },
-    });
+    // Keep the native WebRTC addon out of Vitest's threaded worker pool while exercising
+    // the real TCP ConnectionManager handshake and capability options forwarded by BuyerIdentityContext.
+    const initSpy = vi.spyOn(ConnectionManager, 'init').mockImplementation(
+      async (iceConfig, options) => new ConnectionManager(iceConfig, options),
+    );
+    let ctx: BuyerIdentityContext | null = null;
     try {
+      ctx = await BuyerIdentityContext.create({
+        name: 'secondary',
+        identity: buyerIdentity,
+        paymentConfig: {
+          rpcUrl: 'http://127.0.0.1:1',
+          depositsContractAddress: `0x${'dd'.repeat(20)}`,
+          channelsContractAddress: `0x${'cc'.repeat(20)}`,
+          usdcAddress: `0x${'ee'.repeat(20)}`,
+          identityRegistryAddress: `0x${'ff'.repeat(20)}`,
+          workersContractAddress: `0x${'ab'.repeat(20)}`,
+          chainId: 31337,
+          defaultAuthDurationSecs: 3600,
+          maxPerRequestUsdc: 1_000_000n,
+          maxReserveAmountUsdc: 10_000_000n,
+          dataDir: '/nonexistent',
+        },
+        freeUsage: null,
+        requestHandler: {},
+        allowPrivateAddresses: true,
+        emit: () => {},
+        shared: {
+          channelStore: null,
+          depositsClient: null,
+          channelsClient: null,
+          sellerAddressResolver: null,
+          verificationStorage: null,
+          verificationSampler: null,
+          peerCapabilities: new Map(),
+          isChainReachable: () => true,
+          onChainReadFailure: () => {},
+        },
+      });
+      expect(initSpy).toHaveBeenCalledTimes(1);
       const inbound = waitForConnection(seller);
       await ctx.connect({
         peerId: sellerIdentity.peerId,
@@ -227,7 +234,8 @@ describe('connection capabilities', () => {
       const conn = await inbound;
       expect(conn.hasRemoteCapability(CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1)).toBe(true);
     } finally {
-      await ctx.stop();
+      initSpy.mockRestore();
+      if (ctx) await ctx.stop();
     }
   });
 });

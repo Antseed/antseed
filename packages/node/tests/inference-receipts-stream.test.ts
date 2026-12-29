@@ -126,9 +126,12 @@ describe('inference receipts for streamed answers', () => {
     });
     stacks.push(stack);
 
+    const stripEstimatedCost = (sse: string): string => sse.replace(/,"estimated_cost":[0-9.]+/g, '');
     for (let n = 1; n <= 2; n += 1) {
+      const expectedEvents = messageStream(`live answer to live-${n}`);
       let sawStart = false;
-      const chunks: string[] = [];
+      let startBody = '';
+      const chunkBodies: string[] = [];
       const response = await stack.send(
         {
           ...stack.chat(`live-${n}`),
@@ -139,16 +142,18 @@ describe('inference receipts for streamed answers', () => {
         {
           onResponseStart: (res) => {
             sawStart = true;
-            chunks.push(new TextDecoder().decode(res.body));
+            startBody = new TextDecoder().decode(res.body);
           },
           onResponseChunk: (chunk) => {
-            chunks.push(new TextDecoder().decode(chunk.data));
+            chunkBodies.push(new TextDecoder().decode(chunk.data));
           },
         },
       );
       expect(response.statusCode).toBe(200);
       expect(sawStart).toBe(true);
-      expect(chunks.join('')).toContain(`live answer to live-${n}`);
+      expect(stripEstimatedCost(startBody)).toBe(expectedEvents[0]);
+      expect(chunkBodies.join('')).not.toContain('event: message_start');
+      expect(stripEstimatedCost(startBody + chunkBodies.join(''))).toBe(expectedEvents.join(''));
       await stack.settle();
     }
 
@@ -163,5 +168,63 @@ describe('inference receipts for streamed answers', () => {
       expect(proof.receipt.servedAt).toBe(stack.chainTimestampSecs);
       expect(receiptRootFromProof(hashInferenceReceipt(proof.receipt), proof.receipt.index, proof.siblings)).toBe(readReceiptRoot(proof.metadata));
     }
+  }, 60_000);
+
+  it('hashes the opening stream headers when the provider returns different final headers', async () => {
+    const mismatchedHeaderStream: Stream = async (request, callbacks) => {
+      const events = messageStream(`header-check ${request.requestId}`);
+      const start: SerializedHttpResponse = {
+        requestId: request.requestId,
+        statusCode: 200,
+        headers: {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-store',
+          [ANTSEED_STREAMING_RESPONSE_HEADER]: '1',
+        },
+        body: new Uint8Array(0),
+      };
+      callbacks.onResponseStart(start);
+      for (const data of events) await callbacks.onResponseChunk({ requestId: request.requestId, data: encoder.encode(data), done: false });
+      await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+      // Provider returns different exposed headers than those sent at stream start (omitting cache-control, adding a late x-antseed header).
+      return {
+        requestId: request.requestId,
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream', 'x-antseed-late': '1' },
+        body: encoder.encode(events.join('')),
+      };
+    };
+
+    const stack = setupBuyerSellerStack({
+      sellerPricing: { defaults: PRICE },
+      announced: {
+        providerPricing: { venice: { defaults: PRICE, services: { 'chat-model': PRICE } } },
+        providerServiceApiProtocols: { venice: { services: { 'chat-model': ['anthropic-messages'] } } },
+      },
+      usage: { promptTokens: 0, cachedTokens: 0, completionTokens: 0 },
+      maxPerRequestUsdc: 300_000n,
+      maxReserveAmountUsdc: 1_000_000n,
+      provider: { serviceApiProtocols: { 'chat-model': ['anthropic-messages'] }, handleRequestStream: mismatchedHeaderStream },
+      workersContractAddress: WORKERS,
+      buyerCapabilities: [CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1],
+    });
+    stacks.push(stack);
+
+    const response = await stack.send({
+      ...stack.chat('hdr-mismatch-1'),
+      path: '/v1/messages',
+      body: encoder.encode(JSON.stringify({ model: 'chat-model', stream: true, max_tokens: 1_000, messages: [{ role: 'user', content: 'hi' }] })),
+    });
+    expect(response.statusCode).toBe(200);
+    await stack.settle();
+
+    const channelId = stack.channelId();
+    expect(stack.sellerBilled()).toBe(STREAM_COST);
+    expect(stack.totalSigned()).toBe(STREAM_COST);
+    expect(stack.seller.getInferenceReceiptCount(channelId)).toBe(1);
+    const proof = stack.seller.getInferenceProof(channelId, 1)!;
+    expect(proof.receipt.cost).toBe(STREAM_COST);
+    expect(proof.receipt.servedAt).toBe(stack.chainTimestampSecs);
+    expect(receiptRootFromProof(hashInferenceReceipt(proof.receipt), proof.receipt.index, proof.siblings)).toBe(readReceiptRoot(proof.metadata));
   }, 60_000);
 });

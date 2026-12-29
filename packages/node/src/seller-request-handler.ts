@@ -1307,8 +1307,10 @@ export class SellerRequestHandler {
             });
           }
           responseBody = response.body ?? new Uint8Array(0);
-          responseForAuth = response;
-          if (downloadHash) responseForAuth = { ...response, streamedBody: downloadHash.finish() };
+          responseForAuth = streamedResponseStarted && streamAuthHeaders !== null
+            ? { ...response, statusCode: streamAuthStatusCode, headers: streamAuthHeaders }
+            : response;
+          if (downloadHash) responseForAuth = { ...responseForAuth, streamedBody: downloadHash.finish() };
           if (statusCode >= 400) {
             const errBody = new TextDecoder().decode(responseBody).slice(0, 200);
             debugWarn(`[SellerHandler] Provider error response: status=${statusCode} provider="${provider.name}" model="${requestedModel}" buyer=${buyerPeerId.slice(0, 12)}... (${Date.now() - startTime}ms) body=${errBody}`);

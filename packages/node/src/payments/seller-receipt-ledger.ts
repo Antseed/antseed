@@ -328,9 +328,7 @@ export class SellerReceiptLedger {
         // Keep the stored anchor readable for proof() (which rebuilds from rows) while
         // preventing any new receipts or anchor overwrites on this channel.
         channel = { tree: emptyReceiptTree(), root: EMPTY_RECEIPT_ROOT, anchor, pending: [], lost: true, corrupted: true };
-        this._channels.set(channelId, channel);
-        if (this._channels.size > MAX_CACHED_CHANNELS) this._channels.delete(this._channels.keys().next().value!);
-        return channel;
+        return this._cache(channelId, channel);
       }
       channel = { tree: validTree, root, anchor, pending: [], lost: false, corrupted: false };
     } else {
@@ -354,8 +352,15 @@ export class SellerReceiptLedger {
         break;
       }
     }
+    return this._cache(channelId, channel);
+  }
+
+  private _cache(channelId: string, channel: ChannelReceipts): ChannelReceipts {
     this._channels.set(channelId, channel);
-    if (this._channels.size > MAX_CACHED_CHANNELS) this._channels.delete(this._channels.keys().next().value!);
+    if (this._channels.size > MAX_CACHED_CHANNELS) {
+      const oldest = this._channels.keys().next().value;
+      if (oldest !== undefined) this._channels.delete(oldest);
+    }
     return channel;
   }
 }
