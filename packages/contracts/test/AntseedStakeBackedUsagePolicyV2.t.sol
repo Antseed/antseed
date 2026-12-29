@@ -527,13 +527,18 @@ contract AntseedStakeBackedUsagePolicyV2Test is Test {
         assertEq(_buyerPoints(small, 100 * USD), 100 * USD);
     }
 
-    function test_revertingPoolWeightPolicyReverts() public {
+    function test_poolWeightPolicyThatFailsForThePolicyFallsBackToThePoolsPower() public {
+        // A pool weight policy that answers the accounting and reverts for any other caller must
+        // not cost the settlement its seller points: the buyer is scaled by the raw power.
         StakeBackedV2PoolWeightPolicyMock weightPolicy = new StakeBackedV2PoolWeightPolicyMock();
+        weightPolicy.setShareBps(2_000);
         weightPolicy.setReverts(true);
         accounting.setPoolWeightPolicy(address(weightPolicy));
         _enable(REFERENCE);
-        vm.expectRevert("weight policy failure");
-        policy.points(bytes32(0), buyer, large, 100 * USD, 100 * USD);
+        (uint256 sellerPoints, uint256 buyerPoints) = _points(large, 100 * USD, 100 * USD);
+        assertEq(sellerPoints, 100 * USD);
+        // 1,000 references of raw power, where the counted power would have been 200.
+        assertEq(buyerPoints, 100 * USD / 1000);
     }
 
     function test_usageBeforeTheFirstRewardedEpochIsScaledByTheBookingEpochsWeight() public {

@@ -66,8 +66,11 @@ import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.s
 ///         Pool weight. `w` is worked out again here from the accounting's pool weight policy,
 ///         when one is set, and the pool's power for the epoch the usage is booked under. That
 ///         policy must return the same weight to the accounting and to this contract for the
-///         same pool, epoch and power. It is not called when no buyer points are left to scale
-///         or no reference is set; when it is called and reverts, `points` reverts.
+///         same pool, epoch and power: check it before registering this policy or setting a pool
+///         weight policy beside it. It is not called when no buyer points are left to scale or
+///         no reference is set. If it reverts for this contract, the pool's raw power is used in
+///         its place, so the settlement keeps its seller points and its buyers are scaled by a
+///         weight the accounting may not have booked with.
 ///
 ///         Stake. Stake figures are position weights, so a restaked reward's weight bonus
 ///         counts. Committed stake can still be withdrawn early, at the seller pools' early-exit
@@ -308,7 +311,14 @@ contract AntseedStakeBackedUsagePolicyV2 is IAntseedPointsModifier, Ownable2Step
             : pool.pools.poolWeightAtEpoch(pool.agentId, pool.bookingEpoch);
         IAntseedPoolWeightPolicy poolWeightPolicy = pool.accounting.poolWeightPolicy();
         if (address(poolWeightPolicy) != address(0)) {
-            poolWeight = poolWeightPolicy.poolWeight(pool.agentId, pool.bookingEpoch, poolWeight);
+            // The accounting has already read this weight and would have skipped the settlement had
+            // the read failed there. A policy that fails for this caller only must not void the
+            // seller's points too, so the pool's raw power stands in.
+            try poolWeightPolicy.poolWeight(pool.agentId, pool.bookingEpoch, poolWeight) returns (
+                uint256 countedWeight
+            ) {
+                poolWeight = countedWeight;
+            } catch { }
         }
         if (poolWeight <= referenceWeight) return buyerPoints;
         return Math.mulDiv(buyerPoints, referenceWeight, poolWeight);

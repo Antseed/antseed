@@ -48,6 +48,21 @@ contract StakeBackedV2HalfPowerPolicy is IAntseedPoolWeightPolicy {
     }
 }
 
+/// A pool weight policy that counts half of a pool's power for the accounting and reverts for any
+/// other caller.
+contract StakeBackedV2AccountingOnlyWeightPolicy is IAntseedPoolWeightPolicy {
+    address internal immutable _accounting;
+
+    constructor(address accounting) {
+        _accounting = accounting;
+    }
+
+    function poolWeight(uint256, uint256, uint256 poolPower) external view returns (uint256) {
+        require(msg.sender == _accounting, "accounting only");
+        return poolPower / 2;
+    }
+}
+
 /// Every scenario of the first version's cap, run against the second version with no buyer
 /// reference weight set.
 contract AntseedStakeBackedUsageV2CapScenariosTest is AntseedStakeBackedUsageScenariosTest {
@@ -289,6 +304,20 @@ contract AntseedStakeBackedUsageV2ScenariosTest is Test {
             accounting.weightedPoolPointsByEpoch(epoch, smallAgent),
             BUYERS_PER_POOL * 10 * USD * (pools.poolWeightAtEpoch(smallAgent, epoch) / 2)
         );
+    }
+
+    function test_poolWeightPolicyThatAnswersOnlyTheAccountingKeepsTheSettlement() public {
+        accounting.setPoolWeightPolicy(address(new StakeBackedV2AccountingOnlyWeightPolicy(address(accounting))));
+        uint256 epoch = _enableFlat();
+        address buyer = _buyer(large, 0);
+        _use(buyer, large, 10 * USD);
+        // The seller's points are booked, with the half power the accounting was given.
+        uint256 countedWeight = pools.poolWeightAtEpoch(largeAgent, epoch) / 2;
+        assertEq(accounting.agentPoolPointsByEpoch(epoch, largeAgent), 10 * USD);
+        assertEq(accounting.weightedPoolPointsByEpoch(epoch, largeAgent), 10 * USD * countedWeight);
+        // The policy could not read that weight and scaled the buyer by the raw power instead,
+        // so the buyer is booked with half the reference.
+        assertApproxEqRel(accounting.weightedBuyerPointsByEpoch(epoch, buyer), 10 * USD * flatWeight / 2, ROUNDING);
     }
 
     // ═════════════════════════════════════════════════════════════════
