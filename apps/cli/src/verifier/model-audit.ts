@@ -233,7 +233,7 @@ export interface ModelAuditEvidenceV1 {
   /** Every close-call rule a result in this evidence was decided by. */
   extensionRules?: KbfExtensionRule[]
   results: ModelAuditSellerResultV1[]
-  /** Not the confirmations left out: the DIFF they answer may not be on-chain yet. */
+  /** Not the confirmations left out, nor what waits for one: the DIFF they answer may not be on-chain yet. */
   excluded: ExcludedSellerAuditV1[]
   /**
    * A dry run's shortened waits (`verifier.testTiming`) from its run manifest, so a reader tells its timing from the
@@ -505,7 +505,7 @@ export async function prepareModelAudits(input: {
     let referenceModel: string | null = null
     for (let result of summary.results) {
       const exclude = (reason: string, code: string): void => {
-        leaveOut(result, result.auditId, reason, result.confirmsDiff)
+        leaveOut(result, result.auditId, reason, result.confirmsDiff || code === 'confirmation-waiting')
         decide(model, result, 'excluded', code)
       }
       const agentId = parseAgentId(result.agentId)
