@@ -462,6 +462,58 @@ test('a network-only grant does not preapprove a local git command that names an
   assert.equal(await isToolCallPreapproved(describeBash('git clone git@example.com:org/repo.git'), isSaved), true);
 });
 
+test('a git command with a glob is never auto-allowed or saveable', () => {
+  // `git config a*` can expand to `a.key value` and write; a glob never names
+  // its argument count, so no git stage with one is judged by its words.
+  for (const command of [
+    'git config core.p*',
+    'git config user.na?e',
+    'git config [a]lias.x',
+    'git branch --list feat/*',
+    'git remote show -n o*',
+    'git log -- src/*.ts',
+    'git add src/*.ts',
+    'git commit -m x src/*',
+  ]) {
+    const approval = assertPermissionKey(command, 'bash:other');
+    assert.equal(approval.canAlwaysAllow, false);
+  }
+});
+
+test('push and the other transport actions judge only their repository operand', async () => {
+  // Named remote, with refspecs or values that look like ssh remotes: a git change.
+  for (const command of [
+    'git push origin git@example.com:org/repo.git',
+    'git push origin main:refs/heads/user@host:x',
+    'git push -o user@host:x origin main',
+    'git fetch origin user@host:refs/x',
+    'git pull origin git@example.com:org/repo.git',
+    'git clone -b user@host:x https://example.com/x.git',
+    'git ls-remote origin user@host:x',
+    // An option the rule doesn't know might take a value: not identified.
+    'git push --made-up-option git@example.com:org/repo.git main',
+    'git fetch --made-up-option ssh://example.com/x.git',
+    // A repository operand wins over `--repo`.
+    'git push --repo=ssh://example.com/x.git origin main',
+  ]) {
+    assertPermissionKey(command, 'bash:git-write');
+  }
+  // The repository operand, past options that take values, or `--repo`.
+  for (const command of [
+    'git push -o ci.skip git@example.com:org/repo.git main',
+    'git push --repo git@example.com:org/repo.git',
+    'git push --repo=ssh://example.com/x.git',
+    'git fetch --depth 1 git@example.com:org/repo.git main',
+    'git clone -b main --depth 1 git@example.com:org/repo.git dir',
+    'git clone -- git@example.com:org/repo.git',
+    'git pull --rebase -X theirs ssh://example.com/x.git main',
+  ]) {
+    assertPermissionKey(command, 'bash:network');
+  }
+  const isSaved = async (key: string) => key === 'bash:network';
+  assert.equal(await isToolCallPreapproved(describeBash('git push origin git@example.com:org/repo.git'), isSaved), false);
+});
+
 test('git remote show reads locally only with -n; the live form is a network command', () => {
   for (const command of ['git remote show -n origin', "git remote 'show' -n origin", 'git remote show "-n" origin', 'git remote show origin -n']) {
     assertPermissionKey(command, 'bash:git-read');
@@ -618,7 +670,8 @@ test('git branch and git remote auto-allow only their listing forms', () => {
     'git branch',
     'git branch -a',
     'git branch -vv',
-    'git branch --list feat/*',
+    // Quoted, git matches the pattern itself; unquoted, the shell globs it.
+    "git branch --list 'feat/*'",
     'git branch --show-current',
     'git branch --merged main',
     'git branch --contains',

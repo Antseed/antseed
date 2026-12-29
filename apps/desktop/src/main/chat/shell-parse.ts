@@ -3,7 +3,11 @@
 // program actually receives rather than the text as written.
 
 export type ShellStage = {
-  /** The arguments the program receives, quotes removed. */
+  /**
+   * The stage's words as tokens, quotes and escapes decoded. They are the
+   * program's final argv only when neither flag below is set: a redirect, an
+   * expansion or a glob can change, add or remove arguments.
+   */
   words: string[];
   /**
    * An unquoted `>` or `<`: the shell connects a file, so the program's input,
@@ -15,6 +19,12 @@ export type ShellStage = {
    * an option), so the program may receive other arguments than `words`.
    */
   expands: boolean;
+  /**
+   * Any unquoted `*`, `?` or `[`: the shell may replace the word with any
+   * number of file names, so the argument count is unknown even when no name
+   * can look like an option (`src/*`).
+   */
+  globs: boolean;
 };
 
 const GLOB_CHARS = '*?[';
@@ -43,7 +53,8 @@ const UNQUOTED_STOP_CHARS = new Set([';', '&', '(', ')', '`']);
  * What it keeps but flags: any redirect (`<`, `>`, `>>`, `2>file`, here-string
  * `<<<`) sets `redirects`; a `$` outside single quotes (parameter expansion,
  * `${x:=…}` included), a brace, or a glob that can expand to an option sets
- * `expands`. The policy never auto-allows or saves a flagged stage. A tilde
+ * `expands`; any glob sets `globs`. The policy never auto-allows or saves a
+ * stage with `redirects` or `expands`, nor a git stage with `globs`. A tilde
  * expands to a directory path, which can't become an option, and a
  * non-interactive shell does no history (`!`) expansion, so both stay literal.
  */
@@ -53,6 +64,7 @@ export function parsePipeline(command: string): ShellStage[] | null {
   let words: string[] = [];
   let redirects = false;
   let expands = false;
+  let globs = false;
   let word = '';
   let inWord = false;
   let globAtStart = false;
@@ -63,6 +75,7 @@ export function parsePipeline(command: string): ShellStage[] | null {
   const endWord = () => {
     if (!inWord) return;
     if (hasBrace || (hasGlob && (globAtStart || word.startsWith('-')))) expands = true;
+    if (hasGlob) globs = true;
     words.push(word);
     word = '';
     inWord = false;
@@ -73,10 +86,11 @@ export function parsePipeline(command: string): ShellStage[] | null {
   const endStage = (): boolean => {
     endWord();
     if (words.length === 0) return false;
-    stages.push({ words, redirects, expands });
+    stages.push({ words, redirects, expands, globs });
     words = [];
     redirects = false;
     expands = false;
+    globs = false;
     return true;
   };
 

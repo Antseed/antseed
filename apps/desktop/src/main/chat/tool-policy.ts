@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { ChatPermissionMode, ToolApprovalRequest } from './permissions.js';
+import { isReadOnlySedInvocation } from './sed-script.js';
 import { parsePipeline, type ShellStage } from './shell-parse.js';
 
 const RISKY_TOOLS = new Set(['bash', 'edit', 'write', 'start_dev_server', 'web_fetch']);
@@ -84,160 +85,6 @@ const FIND_UNSAFE_PREDICATES = new Set([
 
 // ripgrep options that run another program.
 const RG_PROGRAM_OPTIONS = new Set(['--pre', '--hostname-bin']);
-
-// sed options that only change how it reads and prints: short flags that may
-// be combined (`-nE`), and their long names. `-e`/`--expression` take a script.
-const SED_SHORT_FLAGS = 'nErszu';
-const SED_LONG_FLAGS = new Set([
-  '--quiet', '--silent', '--regexp-extended', '--separate', '--null-data',
-  '--zero-terminated', '--unbuffered', '--posix', '--debug', '--sandbox',
-]);
-// sed commands that only print, delete from the output or move text between
-// the pattern and hold spaces. `s` and `y` are parsed on their own; `w`, `W`,
-// `e`, `r`, `R` and every other command are not read-only (or not known).
-const SED_PRINT_COMMANDS = 'pPdDqQ=lnNgGhHxz';
-
-// The script of a read-only sed: `[addr[,addr]][!]cmd` separated by `;`, with
-// `s///` and `y///` flags that never write (`w`) or run (`e`) anything.
-function isReadOnlySedScript(script: string): boolean {
-  let i = 0;
-  let depth = 0;
-  // Reads up to and past the closing delimiter of a regex or replacement.
-  const skipDelimited = (delim: string): boolean => {
-    while (i < script.length) {
-      const ch = script[i];
-      if (ch === '\\') {
-        i += 2;
-      } else if (ch === delim) {
-        i += 1;
-        return true;
-      } else {
-        i += 1;
-      }
-    }
-    return false;
-  };
-  const skipDigits = () => {
-    while (/[0-9]/.test(script[i] ?? '')) i += 1;
-  };
-  const skipSpaces = () => {
-    while (/\s/.test(script[i] ?? '')) i += 1;
-  };
-  // An address, if one starts here; false when it is malformed.
-  const skipAddress = (): boolean => {
-    const ch = script[i] ?? '';
-    if (/[0-9]/.test(ch)) {
-      skipDigits();
-      if (script[i] === '~') {
-        i += 1;
-        skipDigits();
-      }
-    } else if (ch === '$') {
-      i += 1;
-    } else if (ch === '/' || ch === '\\') {
-      const delim = ch === '/' ? '/' : script[i + 1] ?? '';
-      if (!delim || delim === '\\') return false;
-      i += ch === '/' ? 1 : 2;
-      if (!skipDelimited(delim)) return false;
-      while (/[IM]/.test(script[i] ?? '')) i += 1;
-    }
-    return true;
-  };
-
-  while (i < script.length) {
-    skipSpaces();
-    if (script[i] === ';') {
-      i += 1;
-      continue;
-    }
-    if (i >= script.length) break;
-    if (!skipAddress()) return false;
-    skipSpaces();
-    if (script[i] === ',') {
-      i += 1;
-      skipSpaces();
-      if (script[i] === '+' || script[i] === '~') {
-        i += 1;
-        skipDigits();
-      } else if (!skipAddress()) {
-        return false;
-      }
-    }
-    skipSpaces();
-    if (script[i] === '!') i += 1;
-    skipSpaces();
-    const command = script[i] ?? '';
-    i += 1;
-    if (command === '{') {
-      depth += 1;
-      continue;
-    }
-    if (command === '}') {
-      depth -= 1;
-      if (depth < 0) return false;
-    } else if (command === 's' || command === 'y') {
-      const delim = script[i] ?? '';
-      if (!delim || delim === '\\' || /\s/.test(delim)) return false;
-      i += 1;
-      if (!skipDelimited(delim) || !skipDelimited(delim)) return false;
-      if (command === 's') {
-        while (/[gpiImM0-9]/.test(script[i] ?? '')) i += 1;
-      }
-    } else if (command && SED_PRINT_COMMANDS.includes(command)) {
-      if ('qQl'.includes(command)) {
-        skipSpaces();
-        skipDigits();
-      }
-    } else {
-      return false;
-    }
-    skipSpaces();
-    // A command ends at `;`, `}` or the end of the script.
-    if (i < script.length && script[i] !== ';' && script[i] !== '}') return false;
-  }
-  return depth === 0;
-}
-
-// sed reads when it takes only print options (no `-i`/`--in-place` in any
-// spelling, no `-f` script file) and every script is a read-only script.
-function isReadOnlySedInvocation(args: string[]): boolean {
-  const words = [...args];
-  const scripts: string[] = [];
-  const operands: string[] = [];
-  for (let word = words.shift(); word !== undefined; word = words.shift()) {
-    if (word === '--') {
-      operands.push(...words);
-      break;
-    }
-    if (word === '--expression') {
-      const script = words.shift();
-      if (script === undefined) return false;
-      scripts.push(script);
-    } else if (word.startsWith('--expression=')) {
-      scripts.push(word.slice('--expression='.length));
-    } else if (word.startsWith('--')) {
-      if (!SED_LONG_FLAGS.has(word)) return false;
-    } else if (word.startsWith('-') && word.length > 1) {
-      const cluster = word.slice(1);
-      const scriptAt = cluster.indexOf('e');
-      const flags = scriptAt === -1 ? cluster : cluster.slice(0, scriptAt);
-      if (![...flags].every((flag) => SED_SHORT_FLAGS.includes(flag))) return false;
-      if (scriptAt !== -1) {
-        const script = cluster.slice(scriptAt + 1) || words.shift();
-        if (script === undefined) return false;
-        scripts.push(script);
-      }
-    } else {
-      operands.push(word);
-    }
-  }
-  if (scripts.length === 0) {
-    const script = operands.shift();
-    if (script === undefined) return false;
-    scripts.push(script);
-  }
-  return scripts.every(isReadOnlySedScript);
-}
 
 // awk reads when it takes only `-F` and `-v` and its program has no pipe, no
 // output redirect, no `system()`, no `getline` and no gawk `@load`/`@include`.
@@ -426,10 +273,16 @@ const GIT_FILE_OR_PROGRAM_OPTIONS = new Set(['--output', '--ext-diff']);
 // A plain `git <read-only subcommand>`, judged on the arguments git receives:
 // no env or `-c` before it (those can set a pager, an external diff or another
 // program git runs), no shell redirect or computed word, none of the options
-// above, and `branch`, `remote` and `config` only in a form that reads.
+// above, and `branch`, `remote` and `config` only in a form that reads. No
+// glob either: it can turn one word into several, and `config`, `branch` and
+// `remote` read or write by how many arguments they get.
+//
+// Not covered: `diff`, `log -p` and `show` run a textconv or external diff
+// driver when git config and `.gitattributes` name one, as they did before
+// this check existed. Setting that config takes a command the user approves.
 function isReadOnlyGitStage(stage: ShellStage): boolean {
   const [program, subcommand = '', ...args] = stage.words;
-  if (program !== 'git' || !isSimpleStage(stage)) return false;
+  if (program !== 'git' || !isSimpleStage(stage) || stage.globs) return false;
   const isRead = READ_ONLY_GIT_SUBCOMMANDS.get(subcommand);
   return isRead !== undefined
     && !args.some((word) => GIT_FILE_OR_PROGRAM_OPTIONS.has(optionName(word)))
@@ -449,7 +302,9 @@ type GitInvocation = { subcommand: string; args: string[] };
 // for anything else.
 function gitInvocation(stage: ShellStage): GitInvocation | null {
   const [program, ...args] = stage.words;
-  if (program !== 'git') return null;
+  // A glob can turn one word into several, and git reads `config`, `branch`
+  // and `remote` arguments by their count: never saveable.
+  if (program !== 'git' || stage.globs) return null;
   for (let word = args.shift(); word !== undefined; word = args.shift()) {
     if (word === '-C') {
       if (args.shift() === undefined) return null;
@@ -462,45 +317,162 @@ function gitInvocation(stage: ShellStage): GitInvocation | null {
   return null;
 }
 
-function operands(args: string[]): string[] {
-  return args.filter((word) => !word.startsWith('-'));
+// The options of a git action: those that take the next word as their value
+// (unless written `--opt=value`) and those that take none.
+type GitOptionSpec = { values: readonly string[]; flags: readonly string[] };
+
+// The operands of a git action, or undefined when an option the spec doesn't
+// know comes up: it might take a value, so the operands can't be told apart.
+function gitOperands(args: string[], { values, flags }: GitOptionSpec): string[] | undefined {
+  const found: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i] ?? '';
+    if (word === '--') return [...found, ...args.slice(i + 1)];
+    if (!word.startsWith('-') || word === '-') {
+      found.push(word);
+    } else if (word.startsWith('--') && word.includes('=')) {
+      const name = optionName(word);
+      if (!values.includes(name) && !flags.includes(name)) return undefined;
+    } else if (values.includes(word)) {
+      i += 1;
+    } else if (!flags.includes(word)) {
+      return undefined;
+    }
+  }
+  return found;
 }
 
-// The git actions that contact a remote, and the words that name it: an
-// ssh remote among them makes the command a network command.
-const GIT_TRANSPORT_REMOTES = new Map<string, (args: string[]) => string[]>([
-  ['clone', operands],
-  ['fetch', operands],
-  ['pull', operands],
-  ['push', operands],
-  ['ls-remote', operands],
-  ['archive', (args) => args.flatMap((word, i) => (
-    word.startsWith('--remote=') ? [word.slice('--remote='.length)] : word === '--remote' ? [args[i + 1] ?? ''] : []
-  ))],
-  // `remote add` and `set-url` only edit local config; `remote add -f` also fetches.
-  ['remote', ([action, ...rest]) => (
-    action === 'add' && rest.some((word) => word === '-f' || word === '--fetch') ? operands(rest) : []
-  )],
-  ['submodule', (args) => {
-    const add = args.indexOf('add');
-    return add === -1 ? [] : operands(args.slice(add + 1));
+function optionValue(args: string[], option: string): string | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i] ?? '';
+    if (word === option) return args[i + 1];
+    if (word.startsWith(`${option}=`)) return word.slice(option.length + 1);
+  }
+  return undefined;
+}
+
+const FETCH_OPTIONS: GitOptionSpec = {
+  values: [
+    '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--refmap', '-o', '--server-option',
+    '-j', '--jobs', '--negotiation-tip', '--filter', '--recurse-submodules-default', '--submodule-prefix',
+  ],
+  flags: [
+    '--all', '-a', '--append', '--atomic', '--unshallow', '--update-shallow', '--dry-run', '--porcelain',
+    '-f', '--force', '-k', '--keep', '--multiple', '--prefetch', '-p', '--prune', '-P', '--prune-tags',
+    '-n', '--no-tags', '-t', '--tags', '--recurse-submodules', '--no-recurse-submodules', '-u',
+    '--update-head-ok', '-q', '--quiet', '-v', '--verbose', '--progress', '--no-progress',
+    '--write-fetch-head', '--no-write-fetch-head', '--set-upstream', '--auto-maintenance',
+    '--no-auto-maintenance', '--auto-gc', '--no-auto-gc', '--show-forced-updates',
+    '--no-show-forced-updates', '-4', '-6', '--ipv4', '--ipv6',
+  ],
+};
+
+/**
+ * A git action that contacts a remote. `repository` names the repository it
+ * contacts (undefined when it can't be told apart from the other arguments);
+ * an ssh repository makes the command a network command. `programOptions` run
+ * another program or set config for a new repository, so they always ask.
+ */
+type GitTransportRule = {
+  repository: (args: string[]) => string | undefined;
+  programOptions: readonly string[];
+};
+
+const GIT_TRANSPORT_RULES = new Map<string, GitTransportRule>([
+  ['clone', {
+    repository: (args) => gitOperands(args, {
+      values: [
+        '-b', '--branch', '-o', '--origin', '--depth', '--reference', '--reference-if-able',
+        '--separate-git-dir', '-j', '--jobs', '--filter', '--shallow-since', '--shallow-exclude',
+        '--bundle-uri', '--server-option', '--revision',
+      ],
+      flags: [
+        '-l', '--local', '--no-local', '-s', '--shared', '--no-hardlinks', '-q', '--quiet', '-v',
+        '--verbose', '-n', '--no-checkout', '--bare', '--mirror', '--dissociate', '--progress',
+        '--no-tags', '--tags', '--single-branch', '--no-single-branch', '--recurse-submodules',
+        '--recursive', '--shallow-submodules', '--no-shallow-submodules', '--remote-submodules',
+        '--no-remote-submodules', '--sparse', '--also-filter-submodules', '--reject-shallow',
+        '--no-reject-shallow',
+      ],
+    })?.[0],
+    programOptions: ['-u', '--upload-pack', '-c', '--config', '--template'],
+  }],
+  ['fetch', {
+    repository: (args) => gitOperands(args, FETCH_OPTIONS)?.[0],
+    programOptions: ['--upload-pack'],
+  }],
+  ['pull', {
+    repository: (args) => gitOperands(args, {
+      values: [...FETCH_OPTIONS.values, '-s', '--strategy', '-X', '--strategy-option'],
+      flags: [
+        ...FETCH_OPTIONS.flags, '--rebase', '--no-rebase', '-r', '--ff', '--no-ff', '--ff-only',
+        '--squash', '--no-squash', '--commit', '--no-commit', '--edit', '--no-edit', '-e', '--stat',
+        '--no-stat', '--autostash', '--no-autostash', '--verify', '--no-verify', '--signoff',
+        '--no-signoff', '--allow-unrelated-histories', '--log', '--no-log',
+      ],
+    })?.[0],
+    programOptions: ['--upload-pack'],
+  }],
+  ['push', {
+    // The repository operand, else `--repo`; refspecs never count.
+    repository: (args) => {
+      const operands = gitOperands(args, {
+        values: ['--repo', '-o', '--push-option'],
+        flags: [
+          '--all', '--branches', '--mirror', '--tags', '--follow-tags', '--no-follow-tags', '--atomic',
+          '--no-atomic', '-n', '--dry-run', '--porcelain', '--delete', '-d', '--prune', '-u',
+          '--set-upstream', '--thin', '--no-thin', '-q', '--quiet', '-v', '--verbose', '--progress',
+          '--no-progress', '--verify', '--no-verify', '--force-with-lease', '--no-force-with-lease',
+          '--force-if-includes', '--no-force-if-includes', '-f', '--force', '--signed', '--no-signed',
+          '--recurse-submodules', '--no-recurse-submodules', '-4', '-6', '--ipv4', '--ipv6',
+        ],
+      });
+      return operands && (operands[0] ?? optionValue(args, '--repo'));
+    },
+    programOptions: ['--receive-pack', '--exec'],
+  }],
+  ['ls-remote', {
+    repository: (args) => gitOperands(args, {
+      values: ['-o', '--server-option', '--sort'],
+      flags: [
+        '--heads', '--tags', '-h', '-t', '--branches', '-b', '--refs', '-q', '--quiet',
+        '--exit-code', '--get-url', '--symref',
+      ],
+    })?.[0],
+    programOptions: ['--upload-pack', '--exec'],
+  }],
+  ['archive', {
+    repository: (args) => optionValue(args, '--remote'),
+    programOptions: ['--exec'],
+  }],
+  // `remote add` and `set-url` only edit local config; `remote add -f` also
+  // fetches from the URL, its second operand.
+  ['remote', {
+    repository: ([action, ...rest]) => {
+      if (action !== 'add' || !rest.some((word) => word === '-f' || word === '--fetch')) return undefined;
+      return gitOperands(rest, {
+        values: ['-t', '-m'],
+        flags: ['-f', '--fetch', '--tags', '--no-tags', '--mirror'],
+      })?.[1];
+    },
+    programOptions: [],
+  }],
+  // `git submodule [--quiet] add [<options>] [--] <repository> [<path>]` clones it.
+  ['submodule', {
+    repository: (args) => {
+      const add = args.indexOf('add');
+      if (add === -1 || args.slice(0, add).some((word) => !word.startsWith('-'))) return undefined;
+      return gitOperands(args.slice(add + 1), {
+        values: ['-b', '--branch', '--name', '--reference', '--depth'],
+        flags: ['-f', '--force', '--dissociate', '-q', '--quiet'],
+      })?.[0];
+    },
+    programOptions: [],
   }],
 ]);
 
-// Options of transport actions that run another program or set config for
-// the new repository (`--upload-pack`, `--receive-pack`, `--exec`, clone's
-// `-c`/`--config`/`--template`): they ask every time.
-const GIT_TRANSPORT_PROGRAM_OPTIONS = new Map<string, readonly string[]>([
-  ['clone', ['-u', '--upload-pack', '-c', '--config', '--template']],
-  ['fetch', ['--upload-pack']],
-  ['pull', ['--upload-pack']],
-  ['push', ['--receive-pack', '--exec']],
-  ['ls-remote', ['--upload-pack', '--exec']],
-  ['archive', ['--exec']],
-]);
-
 function hasGitProgramOption({ subcommand, args }: GitInvocation): boolean {
-  const options = GIT_TRANSPORT_PROGRAM_OPTIONS.get(subcommand) ?? [];
+  const options = GIT_TRANSPORT_RULES.get(subcommand)?.programOptions ?? [];
   return args.some((word) => options.some((option) => (
     option.startsWith('--') ? optionName(word) === option : word.startsWith(option) && !word.startsWith('--')
   )));
@@ -514,11 +486,13 @@ function isGitSshRemote(word: string): boolean {
 }
 
 // A git command that goes over the network the network grant covers: a
-// transport action whose remote operand is an ssh remote, or `git remote
-// show` without `-n` (its `-n` form reads locally and is auto-allowed).
+// transport action whose repository is an ssh remote, or `git remote show`
+// without `-n` (its `-n` form reads locally and is auto-allowed). When the
+// repository can't be identified, the command stays a git change.
 function isGitNetworkInvocation({ subcommand, args }: GitInvocation): boolean {
   if (subcommand === 'remote' && args[0] === 'show') return true;
-  return (GIT_TRANSPORT_REMOTES.get(subcommand)?.(args) ?? []).some(isGitSshRemote);
+  const repository = GIT_TRANSPORT_RULES.get(subcommand)?.repository(args);
+  return repository !== undefined && isGitSshRemote(repository);
 }
 
 // Programs that run another command given as their arguments or read a script,
