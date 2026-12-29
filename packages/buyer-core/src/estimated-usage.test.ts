@@ -171,6 +171,9 @@ describe('requestInputLimit', () => {
     ['a conversation', { conversation: 'conv_1' }],
     ['a conversation object', { conversation: { id: 'conv_1' } }],
     ['a Chat file by id', { messages: [{ role: 'user', content: [{ type: 'file', file: { file_id: 'file_1' } }] }] }],
+    ['a Chat file by link', { messages: [{ role: 'user', content: [{ type: 'file', file: { filename: 'a.pdf', file_data: 'https://example.com/a.pdf' } }] }] }],
+    ['a Chat video by link', { messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: 'https://example.com/a.mp4' } }] }] }],
+    ['a Responses video by link', { input: [{ role: 'user', content: [{ type: 'input_video', video_url: 'https://example.com/a.mp4' }] }] }],
     ['a Responses file by link', { input: [{ role: 'user', content: [{ type: 'input_file', file_url: 'https://example.com/a.pdf' }] }] }],
     ['a document by link in a tool result', { messages: [{ role: 'user', content: [{ type: 'tool_result', content: [{ type: 'document', source: { type: 'url', url: 'https://example.com/a.pdf' } }] }] }] }],
   ])('names stored input: %s', (_name, request) => {
@@ -188,7 +191,7 @@ describe('requestInputLimit', () => {
 
   it('names nothing and leaves no such room for empty ids, images, inline files and tools the client runs', () => {
     const tools = [...['bash_20250124', 'text_editor_20250728', 'computer_20251124', 'computer_toolset_20260801', 'memory_20250818', 'custom'].map((type) => ({ type, name: 'web_search' })), { type: 'function', function: { name: 'web_search' } }, { name: 'mcp' }];
-    const content = [{ type: 'input_image', file_id: 'file_1' }, { type: 'image', source: { type: 'file', file_id: 'file_1' } }, { type: 'file', file: { file_data: 'data:application/pdf;base64,QUJD' } }, { type: 'document', source: { type: 'base64', data: 'QUJD' } }];
+    const content = [{ type: 'input_image', file_id: 'file_1' }, { type: 'image', source: { type: 'file', file_id: 'file_1' } }, { type: 'file', file: { file_data: 'data:application/pdf;base64,QUJD' } }, { type: 'file', file: { file_data: 'QUJD' } }, { type: 'video_url', video_url: { url: 'data:video/mp4;base64,QUJD' } }, { type: 'document', source: { type: 'base64', data: 'QUJD' } }];
     const limit = requestInputLimit(chat(content, { tools, previous_response_id: '', conversation: null, mcp_servers: [] }));
     expect(limit).toEqual({ prompt: expect.any(Number), namesStoredInput: false, counted: expect.any(Number) });
   });

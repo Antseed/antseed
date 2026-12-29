@@ -96,10 +96,18 @@ function isImagePart(part: Record<string, unknown>): boolean {
   }
 }
 
-/** Whether a content part names a file it doesn't carry: OpenAI Chat `file`, Responses `input_file` or Anthropic `document`, by id or link. */
+/** A link to content, not the content itself (a `data:` URL or plain base64). */
+const isLink = (value: unknown): boolean => isString(value) && /^(?!data:)[a-z][a-z\d+.-]*:/i.test(value);
+
+/**
+ * Whether a content part names a file or video it doesn't carry, by id or link: Chat `file` and `video_url`,
+ * Responses `input_file` and `input_video`, or Anthropic `document`.
+ */
 function isFileReference(part: Record<string, unknown>): boolean {
   switch (part.type) {
-    case 'file': return isRecord(part.file) && isFilled(part.file.file_id);
+    case 'file': return isRecord(part.file) && (isFilled(part.file.file_id) || isLink(part.file.file_data));
+    case 'video_url':
+    case 'input_video': return isLink(isRecord(part.video_url) ? part.video_url.url : part.video_url);
     case 'input_file': return isFilled(part.file_id) || isFilled(part.file_url);
     case 'document': return isRecord(part.source) && ['url', 'file'].includes(part.source.type as string);
     default: return false;
