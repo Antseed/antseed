@@ -6,6 +6,39 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-28 — CLI 0.1.293, Node 0.2.215
+
+### Packages
+
+- `@antseed/cli@0.1.293`
+- `@antseed/node@0.2.215`
+- `@antseed/ants@0.1.101`
+- `@antseed/antseed-verifier@0.1.17`
+- `@antseed/api-adapter@0.1.82`
+- `@antseed/buyer-core@0.1.76`
+- `@antseed/payments@0.1.142`
+- `@antseed/provider-alibaba-video@0.1.32`
+- `@antseed/provider-fal-image@0.1.28`
+- `@antseed/provider-fal-video@0.1.44`
+- `@antseed/provider-runware-image@0.1.14`
+- `@antseed/provider-runware-video@0.1.13`
+- `@antseed/provider-venice-video@0.1.45`
+- `@antseed/web-sdk@0.1.70`
+
+### Added
+
+- Buyer and TEE verifier (`@antseed/cli`, `@antseed/node`, `@antseed/antseed-verifier`): the buyer proxy now honors `x-antseed-require-tee` on direct loopback requests without an `Origin` header (always stripping the header before forwarding, narrowing any routing policy to require passing seller-node TEE attestation, and failing closed when the header cannot be honored or verification fails). A passing seller-node attestation can now carry a fixed list of fields of the seller's attested config (`sellerConfig`: platform; per provider its plugin, the origin of its configured address (absent when the seller uses the plugin's default) and of its fallback upstreams, and per service the upstream model names, extra protocols and whether it is enabled; and `OPENAI_BODY_INJECT_JSON` when within bounds, with `bodyInjectOmitted: true` when it exceeds 8,192 characters). The buyer proxy returns it only for one seller: from `GET /_antseed/verification?peerId=<peerId>` and from `POST /_antseed/verification/check` for the checked seller, never from a plain `GET /_antseed/verification`. Verification evidence now comes from the last check to start among those that reached a verdict, under any buyer identity, so a newer rejection hides an older config, also while a retry of it cannot finish. When the pass shown for a seller is dropped, because a reconnect forces a new check or a refresh of it cannot finish, no older result takes its place: the seller shows no result until a newer check finishes.
+
+### Changed
+
+- Docs: Install and Quickstart open with the fastest setup, the line to paste into a coding agent, `Set up Antseed for me: https://antseed.com/skill.md`, before the manual steps.
+- Setup skill (`join-buyer`, `antseed.com/skill.md`): the first free request, the first picture and the check of each tool send fixed prompts straight to the gateway, so setup no longer sends details of the user's project to a seller. They use a temporary key with a $0 spend limit, which the gateway sends to free sellers only, so they cost nothing on a wallet with funds. Running setup again keeps the saved API keys and their limits instead of replacing them. Codex gets its own `codex-antseed` command, so plain `codex` and its config stay as they were. API keys stay out of the agent's chat: the agent says where the key is saved, and masks the server installer's `admin` key. Setup asks before it switches Hermes or OpenClaw to Antseed, and sets Cursor up only on a gateway with a public HTTPS address, because Cursor cannot reach `localhost`.
+- Website: the blog post "LLM APIs Without an Account" now describes Antseed as it works today: free models answer with no funds, setup starts from the paste line for a coding agent or the manual steps in the Quickstart, the gateway runs at `localhost:8379` (with the base URL for OpenAI and for Anthropic clients), and card funding is through the Gateway Console or Antseed Desktop. Its closing link goes to the setup skill and the Quickstart instead of /get-started.
+
+### Fixed
+
+- api-adapter and buyer-core: a usage report whose cached input count is larger than its prompt count (OpenAI `prompt_tokens` with `cached_tokens`, `input_tokens_details.cached_tokens` or `prompt_cache_hit_tokens`) now counts at most the prompt as cached, so fresh plus cached input always equals the input. The buyer also never prices more cached or fresh input than the input it counts, whatever usage an answer reports.
+
 ## 2026-12-28 — CLI 0.1.292, Node 0.2.214
 
 ### Packages
