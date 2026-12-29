@@ -3772,9 +3772,7 @@ export class SellerPaymentManager {
     const { sessionId: channelId, peerId } = channel;
     this._blockedChannels.add(channelId);
     if (this._idleCloses.has(channelId) || this._closingChannels.has(channelId)) return;
-    // Assigned before the close first awaits, so its `finally` sees it.
-    let close: Promise<void> | undefined;
-    close = (async () => {
+    const close = (async () => {
       try {
         await this._drainForClose(peerId, channelId, onChainSettled);
         if (this._channelStore.getActiveChannelByPeer(peerId, CHANNEL_ROLE.SELLER)?.sessionId !== channelId) return;
@@ -3787,11 +3785,11 @@ export class SellerPaymentManager {
         }
       } catch (err) {
         debugWarn(`[SellerPayment] Failed to close ${channelId.slice(0, 18)}... after its close request: ${this._formatError(err)}`);
-      } finally {
-        // Ends with the close, so the next pass can start another.
-        if (this._idleCloses.get(channelId) === close) this._idleCloses.delete(channelId);
       }
-    })();
+    })().finally(() => {
+      // Ends with the close, so the next pass can start another.
+      if (this._idleCloses.get(channelId) === close) this._idleCloses.delete(channelId);
+    });
     this._idleCloses.set(channelId, close);
   }
 
