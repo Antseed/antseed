@@ -119,7 +119,7 @@ test('markFinal does not trip shared provider backoff on HTTP 403 finalized read
   assert.equal(String(ABI.decodeFunctionResult('getOperator', operatorRaw)[0]).toLowerCase(), BUYER)
 })
 
-test('ChannelStateReader accepts status 0 after a dropped reserve once blockTime passes the channel deadline', async () => {
+test('ChannelStateReader accepts status 0 after a dropped reserve once a finalized block passes the channel deadline', async () => {
   const channelId = cid(1)
   const deadline = 1_700_000_500
   let now = 1_700_000_100_000
@@ -132,7 +132,7 @@ test('ChannelStateReader accepts status 0 after a dropped reserve once blockTime
   assert.equal(first.confirmed, true)
   assert.equal(first.states.get(channelId)?.status, 1)
 
-  current = { status: 0, deposit: 0n, settled: 0n, closeRequestedAt: 0n, contract: CANONICAL, blockTime: deadline + 3_600 }
+  current = { status: 0, deposit: 0n, settled: 0n, closeRequestedAt: 0n, contract: CANONICAL, blockTime: deadline + 3_600, missingAt: deadline + 1_800 }
   now = (deadline + 3_600) * 1_000
   reader.expire()
   const second = await reader.read(body, chain)
@@ -311,7 +311,7 @@ test('an answer from a seller\'s own contract does not stand in for the contract
   assert.equal(keyPendingSpend(body, res.states), 8_000_000n)
 })
 
-test('ChannelStateReader does not replace an open canonical channel state with a seller-contract answer on temporary canonical lag', async () => {
+test('an open channel stays as the contract in use had it when a later read misses it', async () => {
   const channelId = cid(6)
   let next: ChannelChainState = { status: 1, deposit: 25_000_000n, settled: 0n, closeRequestedAt: 0n, contract: CANONICAL }
   const reader = new ChannelStateReader(async (_chain, ids) => new Map(ids.map((id) => [id, next])), () => 1_700_000_000_000)

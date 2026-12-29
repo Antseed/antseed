@@ -83,17 +83,20 @@ async function readChannelsAt(provider: AbstractProvider, address: string, chann
   // Without Multicall3 the block's time is read first, so it is never later than the block a channel is read at.
   const time = batched ? undefined : await provider.getBlock(blockTag).then((block) => block?.timestamp, () => undefined)
   const clock = batched ? [BLOCK_TIME] : []
-  const balance = wallet ? [{ target: wallet.deposits, iface: DEPOSITS_READ_IFACE, method: 'getBuyerBalance', args: [wallet.buyer] }] : []
+  // Only one call that answers for all of them says what the wallet had beside each: apart, they can see different blocks.
+  const balance = wallet && batched ? [{ target: wallet.deposits, iface: DEPOSITS_READ_IFACE, method: 'getBuyerBalance', args: [wallet.buyer] }] : []
   // Between two reads of its block's time: where an RPC makes the batch split, one of them still shares the channel's
   // block (while three calls fit in one), so the earlier one is never later than that block.
-  const results = await multicallRead(provider, [...balance, ...clock, ...channelIds.flatMap((channelId) => [{
+  const calls = [...balance, ...clock, ...channelIds.flatMap((channelId) => [{
     target: address,
     iface: CHANNELS_READ_IFACE,
     method: 'channels',
     args: [channelId],
-  }, ...clock]), ...balance], { chunkSize: PART * 2 + 1 + balance.length * 2, assumeDeployed: batched, ...at })
-  // The same before and after: no channel of this buyer changed what the deposits hold in between.
-  const [first, last] = [results[0]?.join(' '), results.at(-1)?.join(' ')]
+  }, ...clock])]
+  const chunkSize = PART * 2 + 1 + balance.length
+  let inOneCall = calls.length <= chunkSize
+  const results = await multicallRead(provider, calls, { chunkSize, assumeDeployed: batched, onSplit: () => { inOneCall = false }, ...at })
+  const beside = balance.length > 0 && inOneCall ? results[0]?.join(' ') : undefined
   const states = new Map<string, ChannelChainState>()
   channelIds.forEach((channelId, index) => {
     const position = balance.length + clock.length + index * (1 + clock.length)
@@ -103,22 +106,26 @@ async function readChannelsAt(provider: AbstractProvider, address: string, chann
     states.set(channelId, {
       contract: address, deposit: result[2] as bigint, settled: result[3] as bigint, closeRequestedAt: result[7] as bigint, status: Number(result[8]),
       ...(before && after ? { blockTime: Math.min(Number(before), Number(after)) } : {}),
-      ...(wallet && first && first === last ? { balance: first } : {}),
+      ...(beside ? { balance: beside } : {}),
     })
   })
   return states
 }
 
-async function fourAtOnce<T>(items: T[], run: (item: T) => Promise<void>): Promise<void> {
+export async function fourAtOnce<T>(items: T[], run: (item: T) => Promise<void>): Promise<void> {
   const left = [...items]
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let item = left.shift(); item !== undefined; item = left.shift()) await run(item)
   }))
 }
 
+export function toParts<T>(channels: T[]): T[][] {
+  return Array.from({ length: Math.ceil(channels.length / PART) }, (_, index) => channels.slice(index * PART, (index + 1) * PART))
+}
+
 /** Eighty channels at a time, four at once, so a part that is slow or fails holds up only its own. */
 export function inParts<T>(channels: T[], read: (part: T[]) => Promise<void>): Promise<void> {
-  return fourAtOnce(Array.from({ length: Math.ceil(channels.length / PART) }, (_, index) => channels.slice(index * PART, (index + 1) * PART)), read)
+  return fourAtOnce(toParts(channels), read)
 }
 
 type ChannelsChain = Pick<AntsChainConfig, 'evmChainId' | 'rpcUrl' | 'fallbackRpcUrls' | 'depositsContractAddress'>
@@ -142,12 +149,12 @@ export async function channelsContract(chain: ChannelsChain, provider: AbstractP
   })
 }
 
-/** A contract without the method reverts or returns nothing. ethers calls an RPC's own error a revert too, but with no revert data. */
+/** A contract without the method returns nothing or reverts without a reason. ethers calls an RPC's own error a revert too. */
 function hasNoSuchMethod(error: unknown): boolean {
-  if (isError(error, 'BAD_DATA')) return true
+  if (isError(error, 'BAD_DATA')) return error.value === '0x'
   if (!isError(error, 'CALL_EXCEPTION')) return false
   const { message } = (error.info?.['error'] ?? {}) as { message?: unknown }
-  return (error.data ?? null) !== null || /revert/i.test(String(message ?? ''))
+  return error.data === '0x' || ((error.data ?? null) === null && /^(?:execution )?reverted$/i.test(String(message ?? '').trim()))
 }
 
 /** Looked up once per chain object: whoever reads a history in parts passes the same one to each. */
@@ -163,11 +170,16 @@ function contractInUse(chain: ChannelsChain, provider: AbstractProvider): Promis
   return found
 }
 
-/** A contract its seller names can take as long as it likes to answer. */
-const SELLER_LOOKUP_TIMEOUT_MS = 5_000
+/** A contract its seller names can take as long as it likes to answer: the lookups of one read share this time. */
+const SELLER_LOOKUPS_TIMEOUT_MS = 5_000
 
-function beforeTimeout<T>(lookup: Promise<T>): Promise<T> {
-  return Promise.race([lookup, new Promise<never>((_, reject) => { setTimeout(() => reject(new Error('The seller\'s contract did not answer in time.')), SELLER_LOOKUP_TIMEOUT_MS).unref() })])
+function sellerLookups(): <T>(lookup: () => Promise<T>) => Promise<T> {
+  let over = false
+  const end = new Promise<never>((_, reject) => {
+    setTimeout(() => { over = true; reject(new Error('The sellers\' contracts did not answer in time.')) }, SELLER_LOOKUPS_TIMEOUT_MS).unref()
+  })
+  end.catch(() => {})
+  return (lookup) => over ? end : Promise.race([end, lookup()])
 }
 
 /** The sellers to look up by channel id: not a retired channel's, as nothing on a contract its seller names can return this wallet's funds. */
@@ -206,15 +218,16 @@ export async function readChannelStates(
   }
   if (bySeller.size === 0) return states
   const facadeSellers = [...bySeller.keys()]
+  const inTime = sellerLookups()
   try {
     // A seller that is not a facade reverts or returns nothing: null here.
-    const probes = await beforeTimeout(multicallRead(provider, facadeSellers.map((seller) => ({ target: seller, iface: SELLER_FACADE_IFACE, method: 'channelsAddress' }))))
+    const probes = await inTime(() => multicallRead(provider, facadeSellers.map((seller) => ({ target: seller, iface: SELLER_FACADE_IFACE, method: 'channelsAddress' }))))
     await fourAtOnce([...facadeSellers.entries()], async ([index, seller]) => {
       const underlying = probes[index]?.[0]
       if (typeof underlying !== 'string' || underlying === ZeroAddress || underlying.toLowerCase() === canonical.toLowerCase()) return
       // The canonical miss says nothing for a facade's channel: only its own contract's answer counts.
       const facadeChannelIds = bySeller.get(seller)!
-      const found = await beforeTimeout(readChannelsAt(provider, underlying, facadeChannelIds)).catch(() => undefined) // left out; the other sellers still count
+      const found = await inTime(() => readChannelsAt(provider, underlying, facadeChannelIds)).catch(() => undefined) // left out; the other sellers still count
       for (const channelId of facadeChannelIds) {
         const [missed, state] = [states.get(channelId)?.blockTime, found?.get(channelId)]
         states.delete(channelId)
@@ -233,7 +246,8 @@ const finalizedRetryAt = new WeakMap<AbstractProvider, number>()
 const FINALIZED_RETRY_MS = 10 * 60_000
 
 /**
- * Marks the channels that a finalized block has as ended too, and says until when one had no record of the missing ones:
+ * Marks the channels that a finalized block has as ended too, and says until when one had no record of the missing ones
+ * (those it does have are left out):
  * the others can change back, when the block that changed them is dropped. The channel itself does not say when it ended:
  * `settledAt` is left as it was by a withdrawal and by a close that settles nothing more. An RPC that cannot read that
  * block marks none, so they are read again.
@@ -247,6 +261,8 @@ export async function markFinal(chain: ChannelsChain, states: Map<string, Channe
       const then = finalized.get(channelId)
       if (state.status > 1 && then && then.status > 1) state.final = true
       if (state.status === 0 && state.blockTime && then?.status === 0 && then.blockTime) state.missingAt = then.blockTime
+      // An older block has it, so the latest read came from a node that lags: left out, as not read.
+      if (state.status === 0 && then && then.status > 0) states.delete(channelId)
     }
   } catch (error) {
     // Every endpoint backing off says nothing about finalized blocks.

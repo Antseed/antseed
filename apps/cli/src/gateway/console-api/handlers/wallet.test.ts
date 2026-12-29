@@ -211,8 +211,8 @@ test('balance mapping normalizes decimals and drops a zero operator', () => {
   assert.equal(decimalUsdc('garbage'), '0.000000')
   assert.equal(baseUnitsToUsdc('1500000'), '1.500000')
   assert.equal(baseUnitsToUsdc('123456789012345678901'), '123456789012345.678901')
-  const mapped = mapBalances({ address: DEFAULT_WALLET.address, available: '1', reserved: 0, walletUsdc: '2.25', creditLimit: null, operator: `0x${'0'.repeat(40)}` })
-  assert.deepEqual(mapped, { address: DEFAULT_WALLET.address, available: '1.000000', reserved: '0.000000', walletUsdc: '2.250000', creditLimit: null, operator: null })
+  const mapped = mapBalances({ address: DEFAULT_WALLET.address, available: '1', reserved: 0, lastActivityAt: 9, walletUsdc: '2.25', creditLimit: null, operator: `0x${'0'.repeat(40)}` })
+  assert.deepEqual(mapped, { address: DEFAULT_WALLET.address, available: '1.000000', reserved: '0.000000', lastActivityAt: 9, walletUsdc: '2.250000', creditLimit: null, operator: null })
 })
 
 test('deposit watch mapping', () => {

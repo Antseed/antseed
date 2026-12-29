@@ -5,7 +5,7 @@
  * up on can stay open on chain with its reserve locked.
  */
 import type { AntsChainConfig } from '@antseed/ants'
-import { inParts, sellersInUse } from './console-api/handlers/wallet-chain.js'
+import { fourAtOnce, sellersInUse, toParts } from './console-api/handlers/wallet-chain.js'
 import { record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 
 const READ_TTL_MS = 30_000
@@ -17,7 +17,7 @@ type States = Map<string, ChannelChainState>
 type ReadStates = (chain: AntsChainConfig, ids: string[], sellers: ReadonlyMap<string, string>, onRead: (found: States) => void, buyer?: string | null) => Promise<States>
 interface Row { channelId: string; seller: string; status: string; deadline: number }
 /** Channels read together. Their answers count from when the last one is in: a scan slower than the interval would never be complete otherwise. */
-interface Pass { round: number; endedAt?: number }
+interface Pass { round: number; partsLeft: number; endedAt?: number }
 /** The last state read, and the latest read: the row's status then, its pass and whether it failed. */
 interface Known { state?: ChannelChainState; status: string; pass: Pass; failed: boolean }
 
@@ -48,6 +48,7 @@ export class ChannelStateReader {
    */
   async read(channelsBody: unknown, resolveChain: () => Promise<AntsChainConfig>, buyer?: string | null): Promise<{ states: States; confirmed: boolean; landing: boolean }> {
     const at = this.now()
+    const round = this.round
     const list = record(channelsBody)['channels']
     const rows: Row[] = (Array.isArray(list) ? list : []).map(record).map((row) => ({
       channelId: String(row['channelId'] ?? row['sessionId'] ?? ''), seller: String(row['seller'] ?? ''), status: String(row['status']), deadline: Number(row['deadline'] ?? 0),
@@ -58,24 +59,16 @@ export class ChannelStateReader {
       if (!known) return false
       return known.state?.final || isPast(known.state?.missingAt, row) || (known.pass.round === this.round && known.status === row.status && (known.pass.endedAt ?? at) >= at - READ_TTL_MS)
     }
-    const due = rows.filter((row) => !isRead(row))
-    const unasked = due.filter(({ channelId }) => !this.inFlight.has(channelId))
-    if (unasked.length > 0) {
-      const pass: Pass = { round: this.round }
-      // Its own copy: the contract in use is looked up once for each.
-      const chain = resolveChain().then((resolved) => ({ ...resolved }))
-      const loads: Array<Promise<void>> = []
-      // The next part begins once this one has the contract in use: a seller's own contract can be slow.
-      const done = inParts(unasked, (part) => new Promise((next) => { loads.push(this.load(part, chain, pass, buyer, next)) }))
-        .then(() => Promise.all(loads))
-        .then(() => {
-          pass.endedAt = this.now()
-          for (const { channelId } of unasked) this.inFlight.delete(channelId)
-        })
-      for (const { channelId } of unasked) this.inFlight.set(channelId, done)
-    }
-    const done = new Set(due.map(({ channelId }) => this.inFlight.get(channelId)))
-    await Promise.race([Promise.all(done), new Promise((resolve) => { setTimeout(resolve, MAX_WAIT_MS).unref() })])
+    const waited = new Promise<false>((resolve) => { setTimeout(() => resolve(false), MAX_WAIT_MS).unref() })
+    let inTime = true
+    do {
+      const due = rows.filter((row) => !isRead(row))
+      const unasked = due.filter(({ channelId }) => !this.inFlight.has(channelId))
+      if (unasked.length > 0) this.start(unasked, resolveChain, buyer)
+      const done = new Set(due.map(({ channelId }) => this.inFlight.get(channelId)))
+      inTime = await Promise.race([Promise.all(done).then(() => true), waited])
+      // What was already on its way when `expire` was called does not count: a read that began after it asks for those again.
+    } while (inTime && round === this.round && rows.some((row) => !isRead(row) && this.known.get(row.channelId)?.pass.round !== round))
     const states: States = new Map()
     let confirmed = true
     let landing = false
@@ -89,6 +82,26 @@ export class ChannelStateReader {
       landing ||= state !== undefined && (state.status === 0 || state.contract === null) && row.deadline > 0 && !isPast(state.blockTime, row)
     }
     return { states, confirmed, landing }
+  }
+
+  private start(rows: Row[], resolveChain: () => Promise<AntsChainConfig>, buyer: string | null | undefined): void {
+    // Its own copy: the contract in use is looked up once for each.
+    const chain = resolveChain().then((resolved) => ({ ...resolved }))
+    const parts = toParts(rows).map((part) => {
+      let end = (): void => {}
+      const ended = new Promise<void>((resolve) => { end = resolve })
+      for (const { channelId } of part) this.inFlight.set(channelId, ended)
+      return { part, end }
+    })
+    const pass: Pass = { round: this.round, partsLeft: parts.length }
+    // The next part begins once this one has the contract in use: a seller's own contract can be slow.
+    void fourAtOnce(parts, ({ part, end }) => new Promise((next) => {
+      void this.load(part, chain, pass, buyer, next).then(() => {
+        for (const { channelId } of part) this.inFlight.delete(channelId)
+        if (--pass.partsLeft === 0) pass.endedAt = this.now()
+        end()
+      })
+    }))
   }
 
   private async load(rows: Row[], chain: Promise<AntsChainConfig>, pass: Pass, buyer: string | null | undefined, next: () => void): Promise<void> {
@@ -108,9 +121,10 @@ export class ChannelStateReader {
   private keep(row: Row, state: ChannelChainState | undefined, pass: Pass): void {
     const last = lastState(this.known.get(row.channelId), row)
     // The chain never deletes a channel: "no record" of one seen before is a wrong read, also when a contract only the seller names
-    // has one then. Unless the contract in use has changed since, or the block of its reserve was dropped and it can no longer land.
+    // has one then. Unless the contract in use has changed since, or the block of its reserve was dropped and it can no longer land:
+    // for one seen on the contract in use, a finalized block has to say so.
     const missing = state?.contract === null ? Boolean(last?.contract) || state.status === 0 : state?.status === 0 && (last?.contract ?? state.contract) === state.contract
-    const failed = !state || (last !== undefined && missing && !isPast(state.blockTime, row))
+    const failed = !state || (last !== undefined && missing && !isPast(last.contract ? state.missingAt : state.blockTime, row))
     this.known.set(row.channelId, { state: failed ? last : state, status: row.status, pass, failed })
   }
 }

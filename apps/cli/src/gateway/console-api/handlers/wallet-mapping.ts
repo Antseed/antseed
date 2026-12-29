@@ -57,6 +57,7 @@ export function mapBalances(body: unknown): Omit<Wallet, 'buyerIdentity' | 'depo
     address: typeof raw['address'] === 'string' ? raw['address'] : '',
     available: decimalUsdc(raw['available']),
     reserved: decimalUsdc(raw['reserved']),
+    ...(typeof raw['lastActivityAt'] === 'number' ? { lastActivityAt: raw['lastActivityAt'] } : {}),
     walletUsdc: decimalUsdc(raw['walletUsdc']),
     creditLimit: creditLimit === null || creditLimit === undefined ? null : decimalUsdc(creditLimit),
     operator: optionalAddress(raw['operator']),
@@ -183,12 +184,12 @@ export function applyChannelChainState(channel: Channel, state: ChannelChainStat
   }
 }
 
-/** The `available reserved` (base units) that go with all these open channels; 'unknown' when they were not read beside the same balance, null without any. */
+/** The `available reserved lastActivityAt` (base units, unix seconds) that go with all these open channels; 'unknown' when they were not read beside the same balance, null without any. */
 export function balanceBeside(states: ReadonlyMap<string, ChannelChainState>): string | null {
   const balances = new Set([...states.values()].filter((state) => state.status === 1 && state.contract !== null).map((state) => state.balance))
   const [balance] = balances
   if (balances.size === 0) return null
-  return balances.size === 1 && balance ? balance.split(' ').slice(0, 2).join(' ') : 'unknown'
+  return balances.size === 1 && balance ? balance : 'unknown'
 }
 
 /** The rows of a `GET /_antseed/channels` body, as the chain has them where `states` says. */

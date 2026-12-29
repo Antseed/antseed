@@ -157,17 +157,17 @@ test('a fresh read uses the contract the registry names now, though an older loo
   assert.equal((await read()).states.get(id(1))?.deposit, 5n)
 })
 
-test('a channel says what its wallet had in the deposits only when that did not change while it was read', async () => {
+test('a channel says what its wallet had in the deposits only when one call read both', async () => {
   const balanceOf = new Interface(['function getBuyerBalance(address) view returns (uint256, uint256, uint256)'])
-  const read = async (changes: boolean) => {
-    let asked = 0n
+  const read = async (limit: number) => {
     const provider = {
       getCode: async () => '0x01',
       call: async ({ data }: { data: string }) => {
         if (!data.startsWith(MULTICALL.getFunction('aggregate3')!.selector)) return AbiCoder.defaultAbiCoder().encode(['address'], [CANONICAL])
         const calls = [...MULTICALL.decodeFunctionData('aggregate3', data)[0]] as Array<{ callData: string }>
+        if (calls.length > limit) throw new Error('request too large')
         return MULTICALL.encodeFunctionResult('aggregate3', [calls.map(({ callData }) => [true, callData.startsWith(balanceOf.getFunction('getBuyerBalance')!.selector)
-          ? balanceOf.encodeFunctionResult('getBuyerBalance', [9n, 5n, changes ? asked++ : 7n])
+          ? balanceOf.encodeFunctionResult('getBuyerBalance', [9n, 5n, 7n])
           : callData === TIME.encodeFunctionData('getCurrentBlockTimestamp')
             ? TIME.encodeFunctionResult('getCurrentBlockTimestamp', [1_000n])
             : CHANNELS.encodeFunctionResult('channels', [CANONICAL, CANONICAL, 5n, 0n, id(0), 0n, 0n, 0n, 1])])])
@@ -177,7 +177,7 @@ test('a channel says what its wallet had in the deposits only when that did not 
     assert.deepEqual([...states.values()].map(({ status, deposit }) => [status, deposit]), [[1, 5n], [1, 5n]])
     return balanceBeside(states)
   }
-  assert.deepEqual([await read(false), await read(true), balanceBeside(new Map())], ['9 5', 'unknown', null])
+  assert.deepEqual([await read(6), await read(5), balanceBeside(new Map())], ['9 5 7', 'unknown', null])
 })
 
 test('an RPC that cannot read a finalized block is not asked again for a while', async (context) => {

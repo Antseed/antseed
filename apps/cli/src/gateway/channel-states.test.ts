@@ -211,12 +211,11 @@ test('a read that began before a transaction does not answer for after it, thoug
   const after = reader.read(rows('settled'), CHAIN)
   await new Promise((resolve) => setImmediate(resolve))
   answers[0]!()
-  assert.equal((await before).confirmed, false)
-  assert.deepEqual(await after, { states: new Map(), confirmed: false, landing: false })
-  const next = reader.read(rows('settled'), CHAIN)
+  // The old answer does not count, so the chain is asked again at once.
   await new Promise((resolve) => setImmediate(resolve))
   answers[1]!()
-  const { states, confirmed } = await next
+  assert.equal((await before).confirmed, false)
+  const { states, confirmed } = await after
   assert.deepEqual([states.get('c1')?.status, confirmed, answers.length], [2, true, 2])
 })
 
