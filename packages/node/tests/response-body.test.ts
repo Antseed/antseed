@@ -81,6 +81,15 @@ describe('ExposedSseStream', () => {
       + 'data: [DONE]\n\n');
   });
 
+  it('prices an event whose JSON spans several data lines next to [DONE]', () => {
+    const report = 'data: {"choices":[],"usage":\ndata: {"prompt_tokens":600,"completion_tokens":300,"cost":0.01}}\n';
+    const priced = `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 600, completion_tokens: 300, estimated_cost: 0.0018 } })}\n`;
+    for (const [text, expected] of [[`${report}data: [DONE]\n\n`, `${priced}data: [DONE]\n\n`], [`data: [DONE]\n${report}\n`, `data: [DONE]\n${priced}\n`]] as const) {
+      const stream = new ExposedSseStream(cost);
+      expect(decode(stream.push(encode(text))) + decode(stream.flush())).toBe(expected);
+    }
+  });
+
   it('sends a single-line event as soon as its line ends', () => {
     const stream = new ExposedSseStream(cost);
     expect(decode(stream.push(encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n')))).toBe('data: {"choices":[{"delta":{"content":"ok"}}]}\n');

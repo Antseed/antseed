@@ -159,15 +159,15 @@ export class ExposedSseStream {
     return [this._rewrite(parsed) ? dataLine(parsed, line) : line];
   }
 
-  /** A held event, its data lines joined and rewritten as one when they form JSON. */
+  /** A held event, its data lines joined and rewritten as one when they form JSON. A `[DONE]` next to them is no part of it and stays. */
   private _event(lines: SseLine[]): SseLine[] {
-    const data = lines.filter((line) => line.text.startsWith('data:'));
+    const data = lines.filter((line) => line.text.startsWith('data:') && dataValue(line.text).trim() !== '[DONE]');
     const parsed = parseJson(data.map((line) => dataValue(line.text)).join('\n'));
     if (parsed === undefined || !this._rewrite(parsed)) return lines;
     return lines.flatMap((line) => {
       // The merged line ends the way the event's data did.
       if (line === data[0]) return [dataLine(parsed, data[data.length - 1]!)];
-      return line.text.startsWith('data:') ? [] : [line];
+      return data.includes(line) ? [] : [line];
     });
   }
 
