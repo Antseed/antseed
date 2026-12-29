@@ -25,10 +25,13 @@ function withProviders(providers: Obj): Obj {
 }
 
 describe('checkAppCompose', () => {
-  it('accepts the reference compose and reports its image and upstream', () => {
-    expect(checkCompose(referenceCompose())).toEqual({
+  it('accepts the reference compose and reports its image, upstream, and configJson', () => {
+    const compose = referenceCompose()
+    const [inlineCfg] = Object.values(compose['configs']) as { content: string }[]
+    expect(checkCompose(compose)).toEqual({
       image: TEST_IMAGE,
       upstreams: [{ provider: 'inference', plugin: 'openai', origin: 'https://upstream.example' }],
+      configJson: inlineCfg!.content,
     })
   })
 
@@ -207,5 +210,21 @@ describe('checkAppCompose', () => {
     expect(checkCompose(withProviders({
       o: { plugin: 'openai', services: {}, pathRewrite: { '/v1/chat/completions': ':8443/v1' }, fallbackUpstreams: [{ baseUrl: 'https://backup.example' }] },
     }))).toMatchObject({ error: expect.stringMatching(/pathRewrite/) })
+  })
+
+  it('extracts literal OPENAI_BODY_INJECT_JSON when non-empty and omits it when unset or empty without exposing secrets', () => {
+    const inject = '{"custom_flag":true,"nested":{"k":"v"}}'
+    const withInject = checkCompose(withService((s) => {
+      s['environment']['OPENAI_BODY_INJECT_JSON'] = inject
+    }))
+    expect(withInject).not.toHaveProperty('error')
+    expect(withInject).toMatchObject({ bodyInject: inject })
+    expect(withInject).not.toHaveProperty('secrets')
+
+    const withEmpty = checkCompose(withService((s) => {
+      s['environment']['OPENAI_BODY_INJECT_JSON'] = ''
+    }))
+    expect(withEmpty).not.toHaveProperty('error')
+    expect(withEmpty).not.toHaveProperty('bodyInject')
   })
 })

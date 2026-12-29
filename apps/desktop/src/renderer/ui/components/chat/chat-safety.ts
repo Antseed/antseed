@@ -12,7 +12,8 @@ type MatchCandidate = {
   priority: number;
 };
 
-const ZERO_WIDTH_CHARS = /[\u200B-\u200D\uFEFF]/g;
+export const ZERO_WIDTH_CHAR_RANGES = '\\u200B-\\u200D\\uFEFF';
+const ZERO_WIDTH_CHARS = new RegExp(`[${ZERO_WIDTH_CHAR_RANGES}]`, 'g');
 const EVM_ADDRESS_PATTERN = /\b0x[a-fA-F0-9]{40}\b/g;
 const BITCOIN_ADDRESS_PATTERN = /\b(?:bc1[ac-hj-np-z02-9]{25,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b/gi;
 const COSMOS_ADDRESS_PATTERN = /\b[a-z]{2,16}1[0-9a-z]{38,58}\b/gi;
@@ -22,7 +23,7 @@ const COSMOS_ADDRESS_PATTERN = /\b[a-z]{2,16}1[0-9a-z]{38,58}\b/gi;
 // still trigger the safety gate; recall matters more than precision here.
 const SOLANA_ADDRESS_PATTERN = /\b(?=[1-9A-HJ-NP-Za-km-z]{32,44}\b)(?=[1-9A-HJ-NP-Za-km-z]*\d)[1-9A-HJ-NP-Za-km-z]{32,44}\b/g;
 
-function stripZeroWidthChars(text: string): string {
+export function stripZeroWidthChars(text: string): string {
   return text.replace(ZERO_WIDTH_CHARS, '');
 }
 
