@@ -66,17 +66,6 @@ const READ_ONLY_SHELL_COMMANDS = new Set([
   'echo', 'printf', 'which', 'whereis', 'type',
 ]);
 
-// Shell constructs that can smuggle a second, unclassified command past a
-// first-word allowlist: command/process substitution, newlines (multi-statement
-// scripts), and chaining/background operators. A command containing any of these
-// is never eligible for the silent auto-allow path — it must be classified by
-// its riskiest reachable command, which forces an explicit prompt.
-function hasUnsafeShellComposition(command: string): boolean {
-  return /[\r\n]/.test(command)
-    || /\$\(|`|<\(|>\(/.test(command)
-    || /[;&]/.test(command);
-}
-
 // Several allowlisted commands are general-purpose interpreters or have
 // file-writing flags, so the first-word match alone is not sufficient. These
 // guards reject intra-command escape forms that would otherwise smuggle a
@@ -92,25 +81,139 @@ function isReadOnlySegment(segment: string): boolean {
     && !/\bawk\b[^\n]*(?:\bsystem\s*\(|\bgetline\b|\{[^}]*(?:\|\s*["']|["']\s*\|))/.test(segment);
 }
 
-function pipeStages(command: string): string[] {
-  return command.split('|').map((segment) => segment.trim()).filter(Boolean);
+type ShellStage = {
+  /** The stage as written, for the checks that read its text. */
+  text: string;
+  /** The arguments the program receives, quotes removed. */
+  words: string[];
+  /** An unquoted `>`: the shell writes the output to a file. */
+  redirects: boolean;
+  /**
+   * A word the shell computes (`$VAR`, a brace, or a glob that can expand to
+   * an option), so the program may receive other arguments than `words`.
+   */
+  expands: boolean;
+};
+
+const GLOB_CHARS = '*?[';
+
+// Splits a command into pipe stages and each stage into the words its program
+// receives, honouring single and double quotes, so a `|` or a space inside
+// quotes stays part of a word. Returns null for anything whose commands or
+// arguments can't be read off the text: an open quote, a backslash escape,
+// command or process substitution, a comment, chaining or background (`;`,
+// `&`, `||`), a subshell, a newline or an empty stage. Such a command is never
+// auto-allowed; it gets an explicit prompt.
+function parsePipeline(command: string): ShellStage[] | null {
+  if (/[\r\n]/.test(command)) return null;
+  const stages: ShellStage[] = [];
+  let stageStart = 0;
+  let words: string[] = [];
+  let redirects = false;
+  let expands = false;
+  let word = '';
+  let inWord = false;
+  let globAtStart = false;
+  let hasGlob = false;
+  let hasBrace = false;
+  let quote: '"' | "'" | null = null;
+
+  const endWord = () => {
+    if (!inWord) return;
+    if (hasBrace || (hasGlob && (globAtStart || word.startsWith('-')))) expands = true;
+    words.push(word);
+    word = '';
+    inWord = false;
+    globAtStart = false;
+    hasGlob = false;
+    hasBrace = false;
+  };
+  const endStage = (end: number): boolean => {
+    endWord();
+    if (words.length === 0) return false;
+    stages.push({ text: command.slice(stageStart, end).trim(), words, redirects, expands });
+    stageStart = end + 1;
+    words = [];
+    redirects = false;
+    expands = false;
+    return true;
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i] ?? '';
+    const next = command[i + 1];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else word += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === '`' || (ch === '$' && next === '(')) return null;
+      if (ch === '$') expands = true;
+      // In double quotes a backslash escapes only `$`, a backtick, `"` and itself.
+      if (ch === '\\' && next !== undefined && '$`"\\'.includes(next)) {
+        word += next;
+        i += 1;
+      } else {
+        word += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inWord = true;
+    } else if (ch === '\\') {
+      // Outside quotes a backslash makes the next character literal.
+      if (next === undefined) return null;
+      word += next;
+      inWord = true;
+      i += 1;
+    } else if (/\s/.test(ch)) {
+      endWord();
+    } else if (ch === '|') {
+      if (next === '|' || !endStage(i)) return null;
+    } else if (ch === '>' || ch === '<') {
+      if (next === '(') return null;
+      endWord();
+      if (ch === '>') redirects = true;
+    } else if (';&()`'.includes(ch) || (ch === '#' && !inWord) || (ch === '$' && next === '(')) {
+      return null;
+    } else {
+      if (ch === '$') expands = true;
+      if (ch === '{' || ch === '}') hasBrace = true;
+      if (GLOB_CHARS.includes(ch)) {
+        if (!inWord) globAtStart = true;
+        hasGlob = true;
+      }
+      word += ch;
+      inWord = true;
+    }
+  }
+  if (quote || !endStage(command.length)) return null;
+  return stages;
 }
 
-function isReadOnlyShellCommand(command: string): boolean {
-  if (hasUnsafeShellComposition(command)) return false;
-  // Pipes are allowed only when every stage is itself read-only (e.g.
-  // `grep foo file | wc -l`), so a pipe into `sh`/`node`/etc. cannot auto-allow.
-  const segments = pipeStages(command);
-  if (segments.length === 0) return false;
-  return segments.every(isReadOnlySegment);
+// The checks run on the text as written and on the arguments the program gets,
+// so a quoted or escaped spelling (`-ex'ec'`, `-ex\ec`) gets the same answer.
+function isReadOnlyStage(stage: ShellStage): boolean {
+  return !stage.redirects
+    && isReadOnlySegment(stage.text)
+    && isReadOnlySegment(stage.words.join(' '));
 }
 
-// Splits a pipe stage into words, dropping the quotes around quoted parts.
-// Returns null when a quote is left open.
-function shellWords(segment: string): string[] | null {
-  const words = segment.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [];
-  if (words.join('').length !== segment.replace(/\s+/g, '').length) return null;
-  return words.map((word) => word.replace(/"([^"]*)"|'([^']*)'/g, '$1$2'));
+// The one read-only pipeline check for shell and git commands: the first stage
+// passes its own check and every later stage the plain read check, so
+// `grep foo file | wc -l` and `git log | head` auto-allow while a pipe into
+// `sh`, `node` and the like does not.
+function isReadOnlyPipeline(command: string, isReadOnlyFirstStage: (stage: ShellStage) => boolean): boolean {
+  const stages = parsePipeline(command);
+  if (!stages) return false;
+  const [first, ...rest] = stages;
+  return first !== undefined && isReadOnlyFirstStage(first) && rest.every(isReadOnlyStage);
 }
 
 // `--type=bool` -> `--type`. An option written without `=` takes its value
@@ -221,27 +324,21 @@ const READ_ONLY_GIT_SUBCOMMANDS = new Map<string, (args: string[]) => boolean>([
   ['config', isGitConfigRead],
 ]);
 
-// A plain `git <read-only subcommand>`: no env or `-c` before it (those can set
-// a pager, an external diff or another program git runs), no shell redirect, no
-// option that writes a file (`--output`) or runs a configured diff program
-// (`--ext-diff`), and `branch`, `remote` and `config` only in a form that reads.
-function isReadOnlyGitSegment(segment: string): boolean {
-  const words = shellWords(segment);
-  if (!words || words[0] !== 'git') return false;
-  const [, subcommand = '', ...args] = words;
-  const isRead = READ_ONLY_GIT_SUBCOMMANDS.get(subcommand);
-  if (!isRead) return false;
-  if (hasShellWriteOperator(segment) || /\s--(?:output|ext-diff)(?:[\s=]|$)/.test(segment)) return false;
-  return isRead(args);
-}
+// Options of read-only subcommands that write a file (`--output`) or run a
+// configured diff program (`--ext-diff`). Git accepts no abbreviation of them.
+const GIT_FILE_OR_PROGRAM_OPTIONS = new Set(['--output', '--ext-diff']);
 
-// The first pipe stage is a read-only git command and every later stage passes
-// the same check as the plain read path, so `git log | head` auto-allows and
-// `git log | sh` does not.
-function isReadOnlyGitCommand(command: string): boolean {
-  if (hasUnsafeShellComposition(command)) return false;
-  const [first, ...rest] = pipeStages(command);
-  return first !== undefined && isReadOnlyGitSegment(first) && rest.every(isReadOnlySegment);
+// A plain `git <read-only subcommand>`, judged on the arguments git receives:
+// no env or `-c` before it (those can set a pager, an external diff or another
+// program git runs), no shell redirect or computed word, none of the options
+// above, and `branch`, `remote` and `config` only in a form that reads.
+function isReadOnlyGitStage(stage: ShellStage): boolean {
+  const [program, subcommand = '', ...args] = stage.words;
+  if (program !== 'git' || stage.redirects || stage.expands) return false;
+  const isRead = READ_ONLY_GIT_SUBCOMMANDS.get(subcommand);
+  return isRead !== undefined
+    && !args.some((word) => GIT_FILE_OR_PROGRAM_OPTIONS.has(optionName(word)))
+    && isRead(args);
 }
 
 function isFileChangingShellCommand(command: string): boolean {
@@ -275,7 +372,8 @@ function classifyBashCommand(command: string, scopeId?: string | null): BashPerm
   }
 
   if (word === 'git') {
-    if (isReadOnlyGitCommand(normalized)) {
+    // The original text: git options and subcommands are case-sensitive.
+    if (isReadOnlyPipeline(command, isReadOnlyGitStage)) {
       return {
         key: 'bash:git-read',
         label: 'read-only git commands',
@@ -293,7 +391,7 @@ function classifyBashCommand(command: string, scopeId?: string | null): BashPerm
     };
   }
 
-  if (isReadOnlyShellCommand(normalized)) {
+  if (isReadOnlyPipeline(normalized, isReadOnlyStage)) {
     return {
       key: 'bash:read',
       label: 'read-only shell commands',

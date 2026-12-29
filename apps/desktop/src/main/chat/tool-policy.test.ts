@@ -214,6 +214,86 @@ test('git commands that write files, set config or run helpers are not auto-allo
   }
 });
 
+test('quoted or escaped spellings of a file-writing git option get the same class as the plain one', () => {
+  // The shell removes the quotes, so git receives `--output=notes.txt` from all of these.
+  const plain = describeBash('git log --output=notes.txt').permissionKey;
+  assert.equal(isToolPermissionAutoAllowed(plain), false);
+  for (const command of [
+    "git log '--output=notes.txt'",
+    'git log "--output=notes.txt"',
+    "git log --out'put'=notes.txt",
+    'git log --out""put=notes.txt',
+    'git log --out\\put=notes.txt',
+    "git diff '--output' notes.txt",
+  ]) {
+    assert.equal(describeBash(command).permissionKey, plain, `expected ${command} to classify as ${plain}`);
+  }
+  const extDiff = describeBash('git diff --ext-diff').permissionKey;
+  assert.equal(isToolPermissionAutoAllowed(extDiff), false);
+  for (const command of ['git diff "--ext-diff"', "git diff '--ext-diff'", 'git diff --ext"-"diff']) {
+    assert.equal(describeBash(command).permissionKey, extDiff, `expected ${command} to classify as ${extDiff}`);
+  }
+});
+
+test('git reads whose arguments the shell computes are not auto-allowed', () => {
+  for (const command of [
+    'git log $OPTS',
+    'git log "$OPTS"',
+    'git log --{output,x}=notes.txt',
+    'git log --out*',
+    'git diff *',
+    'git log # comment',
+    'git log "--format=$(id)"',
+    "git log '--format=%h' 2>/dev/null",
+    "git log --format='%h > %s' > notes.txt",
+    "git log --format='%h",
+  ]) {
+    const approval = describeBash(command);
+    assert.equal(
+      isToolPermissionAutoAllowed(approval.permissionKey),
+      false,
+      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
+    );
+  }
+});
+
+test('git reads with quoted format strings and patterns stay auto-allowed', () => {
+  for (const command of [
+    "git log --format='%h %s' | head",
+    'git log --format="%h %s" -n 5',
+    "git log --format='%h | %s' | head -n 3",
+    "git log --pretty=format:'%h;%an & %s'",
+    "git log --grep 'fix|feat' --oneline",
+    "git diff | grep 'a|b'",
+    "git log --oneline | grep -E 'fix(desktop)|feat' | wc -l",
+    'git log -- "src/some dir/file.ts"',
+  ]) {
+    assert.equal(describeBash(command).permissionKey, 'bash:git-read', `expected ${command} to classify as bash:git-read`);
+  }
+});
+
+test('quoted pipes in shell reads are not taken as stages', () => {
+  assert.equal(describeBash("grep -E 'foo|bar' src/file.ts | wc -l").permissionKey, 'bash:read');
+  assert.equal(describeBash('rg "a|b" src').permissionKey, 'bash:read');
+  assert.equal(isToolPermissionAutoAllowed(describeBash("grep 'x' file || node x.js").permissionKey), false);
+});
+
+test('quoted or escaped spellings of a blocked shell option are not auto-allowed', () => {
+  for (const command of [
+    "find . -ex'ec' sh -c id {} +",
+    'find . -ex\\ec sh -c id {} +',
+    'find . "-delete"',
+    "git log | find . -ex'ec' sh {} +",
+  ]) {
+    const approval = describeBash(command);
+    assert.equal(
+      isToolPermissionAutoAllowed(approval.permissionKey),
+      false,
+      `expected ${command} to require explicit approval, got ${approval.permissionKey}`,
+    );
+  }
+});
+
 test('git config reads stay auto-allowed', () => {
   for (const command of [
     'git config --get user.name',
