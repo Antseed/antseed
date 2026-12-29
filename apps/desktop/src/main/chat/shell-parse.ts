@@ -154,3 +154,18 @@ export function parsePipeline(command: string): ShellStage[] | null {
   if (quote || !endStage()) return null;
   return stages;
 }
+
+/**
+ * A stage whose program and arguments are exactly its words: no redirect, no
+ * word the shell computes, and no `NAME=value` prefix that sets the program's
+ * environment (`PATH`, `LD_PRELOAD`, `GIT_*` and the like).
+ */
+export function isSimpleStage(stage: ShellStage): boolean {
+  const [program = ''] = stage.words;
+  return !stage.redirects && !stage.expands && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(program);
+}
+
+/** `--type=bool` -> `--type`. An option written without `=` takes its value from the next word. */
+export function optionName(word: string): string {
+  return word.split('=', 1)[0] ?? word;
+}

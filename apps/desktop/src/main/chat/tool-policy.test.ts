@@ -527,6 +527,14 @@ test('attached option values are parsed, and unknown transport options always as
     ['git pull -Xtheirs ssh://example.com/x.git main', 'git pull -X theirs ssh://example.com/x.git main'],
     ['git push -oci.skip git@example.com:org/repo.git main', 'git push -o ci.skip git@example.com:org/repo.git main'],
     ['git ls-remote -oversion=2 git@example.com:org/repo.git', 'git ls-remote -o version=2 git@example.com:org/repo.git'],
+    ['git push --recurse-submodules=check git@example.com:org/repo.git main', 'git push --recurse-submodules check git@example.com:org/repo.git main'],
+    ['git clone --ref-format=files git@example.com:org/repo.git', 'git clone --ref-format files git@example.com:org/repo.git'],
+    ['git fetch --negotiation-include=main git@example.com:org/repo.git', 'git fetch --negotiation-include main git@example.com:org/repo.git'],
+    ['git pull --cleanup=strip git@example.com:org/repo.git', 'git pull --cleanup strip git@example.com:org/repo.git'],
+    ['git ls-remote --sort=refname git@example.com:org/repo.git', 'git ls-remote --sort refname git@example.com:org/repo.git'],
+    ['git archive --remote=git@example.com:org/repo.git HEAD', 'git archive --remote git@example.com:org/repo.git HEAD'],
+    ['git remote add -f -tmain origin git@example.com:org/repo.git', 'git remote add -f -t main origin git@example.com:org/repo.git'],
+    ['git submodule add -bmain git@example.com:org/lib.git lib', 'git submodule add -b main git@example.com:org/lib.git lib'],
   ];
   for (const [attached, separate] of spellings) {
     for (const command of [attached, separate]) {
@@ -551,6 +559,33 @@ test('attached option values are parsed, and unknown transport options always as
     const approval = assertPermissionKey(command, 'bash:other');
     assert.equal(await isToolCallPreapproved(approval, networkOnly), false, `expected ${command} to prompt`);
     assert.equal(await isToolCallPreapproved(approval, gitChangesOnly), false, `expected ${command} to prompt`);
+  }
+});
+
+test('a value taken by an option is never taken for the repository', () => {
+  // Required values are skipped whether attached or not, so the repository
+  // operand that follows is the one judged. Optional values (`pull -j`,
+  // `push --signed`, `clone --recurse-submodules`) are only ever attached, so
+  // the word after them is the repository.
+  for (const command of [
+    'git push --recurse-submodules git@example.com:org/repo.git origin main',
+    'git push --recurse-submodules=git@example.com:org/repo.git origin main',
+    'git fetch --depth git@example.com:org/repo.git origin',
+    'git clone --branch git@example.com:org/repo.git https://example.com/x.git',
+    'git pull -s git@example.com:org/repo.git origin',
+    'git ls-remote -o git@example.com:org/repo.git origin',
+  ]) {
+    assertPermissionKey(command, 'bash:git-write');
+  }
+  for (const command of [
+    'git pull -j git@example.com:org/repo.git main',
+    'git pull --rebase git@example.com:org/repo.git main',
+    'git push --signed git@example.com:org/repo.git main',
+    'git clone --recurse-submodules git@example.com:org/repo.git',
+    'git remote add --mirror=fetch -f origin git@example.com:org/repo.git',
+    'git fetch -m git@example.com:org/a.git origin',
+  ]) {
+    assertPermissionKey(command, 'bash:network');
   }
 });
 
