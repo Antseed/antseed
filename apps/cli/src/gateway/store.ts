@@ -822,9 +822,10 @@ export class GatewayStore {
 
   requestPayment(id: string): RequestPaymentRecord | null {
     const row = this._stmt(`
-      SELECT payer, CASE WHEN created_at < ? THEN 0 ELSE tries_left END AS triesLeft, receipt, request_hash AS requestHash, answer
-      FROM request_payments WHERE id = ?
-    `).get(this._now() - SOLD_REQUEST_TTL_MS, id) as (Omit<RequestPaymentRecord, 'receipt'> & { receipt: string | null }) | undefined
+      SELECT payer, receipt, CASE WHEN created_at >= @since THEN tries_left ELSE 0 END AS triesLeft,
+        CASE WHEN answered_at >= @since THEN request_hash END AS requestHash, CASE WHEN answered_at >= @since THEN answer END AS answer
+      FROM request_payments WHERE id = @id
+    `).get({ id, since: this._now() - SOLD_REQUEST_TTL_MS }) as (Omit<RequestPaymentRecord, 'receipt'> & { receipt: string | null }) | undefined
     return row ? { ...row, receipt: row.receipt && JSON.parse(row.receipt) } : null
   }
 
