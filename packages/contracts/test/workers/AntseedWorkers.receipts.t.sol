@@ -789,7 +789,7 @@ contract AntseedWorkersReceiptsTest is WorkersFixture {
         receipts[0].servedAt = uint48(vm.getBlockTimestamp());
         (level,,,,) = workers.deviceBehind(receipts[0]);
         assertEq(level, 3);
-        receipts[0].channelId = channels.computeChannelId(buyer, seller2, keccak256("s1"));
+        receipts[0].channelId = _reserveFor(seller2, keccak256("s1"));
         (level,,,,) = workers.deviceBehind(receipts[0]);
         assertEq(level, 0);
     }

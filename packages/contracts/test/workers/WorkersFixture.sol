@@ -424,10 +424,14 @@ abstract contract WorkersFixture is Test {
     }
 
     function _reserve(bytes32 salt) internal returns (bytes32 id) {
-        id = channels.computeChannelId(buyer, seller, salt);
+        return _reserveFor(seller, salt);
+    }
+
+    function _reserveFor(address who, bytes32 salt) internal returns (bytes32 id) {
+        id = channels.computeChannelId(buyer, who, salt);
         uint256 deadline = vm.getBlockTimestamp() + 1 hours;
         bytes memory sig = _reserveSig(id, deadline);
-        vm.prank(seller);
+        vm.prank(who);
         channels.reserve(buyer, salt, RESERVE_AMT, deadline, sig);
     }
 
