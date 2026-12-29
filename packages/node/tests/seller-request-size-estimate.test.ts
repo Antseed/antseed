@@ -140,6 +140,9 @@ const IMAGE_SHAPED_TEXT: Array<[string, Uint8Array]> = [
   ] }))],
   ['a tool schema', encoder.encode(JSON.stringify({ model: 'test-model', max_tokens: 1_000, messages: [{ role: 'user', content: 'Hi.' }],
     tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object', properties: { img: { type: 'image_url', image_url: { url: 'x' }, description: LONG_TEXT_VALUE } } } } }] }))],
+  ['a message with the fields of an image', encoder.encode(JSON.stringify({ model: 'test-model', max_tokens: 1_000, messages: [
+    { role: 'user', type: 'image_url', image_url: '', content: LONG_TEXT_VALUE },
+  ] }))],
   ['a message field outside its content', encoder.encode(JSON.stringify({ model: 'test-model', max_tokens: 1_000, messages: [
     { role: 'user', content: 'Hi.', metadata: { type: 'input_image', image_url: LONG_TEXT_VALUE } },
   ] }))],

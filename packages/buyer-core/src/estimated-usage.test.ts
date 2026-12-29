@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { boundedUsage, estimatePromptTokensForChecks, estimateRequestPromptTokens, promptForChecks, requestInputLimit, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, estimateRequestPromptTokens, promptForChecks, requestInputLimit, usageForBilling } from './estimated-usage.js';
 import { computeUsageCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 
 const encoder = new TextEncoder();
@@ -10,9 +10,9 @@ const request = (written: Record<string, unknown>) => {
   const body = encoder.encode(JSON.stringify(written));
   return { value: JSON.parse(new TextDecoder().decode(body)) as Record<string, unknown>, body };
 };
-const estimate = ({ value, body }: { value: Record<string, unknown>; body: Uint8Array }) => estimatePromptTokensForChecks(value, body);
+const estimate = ({ value, body }: { value: Record<string, unknown>; body: Uint8Array }) => estimateRequestPromptTokens(body, value);
 
-describe('estimatePromptTokensForChecks', () => {
+describe('estimateRequestPromptTokens', () => {
   it('estimates a request without images from its bytes, as before', () => {
     const plain = request({ model: 'm', messages: [{ role: 'user', content: 'seed '.repeat(50_000) }] });
     expect(estimate(plain)).toBe(estimateTokensFromBytesSampled(plain.body));
@@ -150,6 +150,29 @@ describe('requestInputLimit', () => {
     const body = bytes(request);
     expect(requestInputLimit(body).size).toBeGreaterThanOrEqual(5_160);
     expect(requestInputLimit(body).size).toBeLessThan(5_160 + 400);
+  });
+
+  // Only the image's own data is left out: text beside it counts, wherever parts are read, and a message is no image.
+  const TEXT = 'The seller checks every request. '.repeat(4_000);
+  const IMAGES = [{ type: 'image_url', image_url: '' }, { type: 'image_url', image_url: { url: PNG } }, { type: 'input_image', image_url: PNG }, { type: 'computer_screenshot', file_id: 'file_1' },
+    { type: 'image_generation_call', result: PNG }, { type: 'image', url: PNG }, { type: 'image', source: SOURCE }, { type: 'image', source: { ...SOURCE, content: TEXT } }];
+  it.each<[string, (part: object) => object]>([
+    ['a message', (part) => ({ messages: [{ role: 'user', ...part, content: TEXT }] })],
+    ['a content part', (part) => ({ messages: [{ role: 'user', content: [{ ...part, text: TEXT }] }] })],
+    ['an image sent back', (part) => ({ messages: [{ role: 'assistant', content: '', images: [{ ...part, text: TEXT }] }] })],
+    ['a tool result', (part) => inResult([{ ...part, text: TEXT }])],
+    ['a document', (part) => ({ messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'content', content: [{ ...part, text: TEXT }] } }] }] })],
+    ['a document in a tool result', (part) => inResult([{ type: 'document', source: { type: 'content', content: [{ ...part, text: TEXT }] } }])],
+    ['a Responses item', (part) => ({ input: [{ ...part, content: TEXT }] })],
+    ['a Responses output', (part) => ({ input: [{ type: 'computer_call_output', call_id: 'c1', output: { ...part, text: TEXT } }] })],
+    ['a code interpreter output', (part) => ({ input: [{ type: 'code_interpreter_call', id: 'ci_1', outputs: [{ ...part, text: TEXT }] }] })],
+  ])('counts the text beside the fields of an image in %s', (_name, place) => {
+    const alone = promptForChecks(bytes(place({}))).promptTokens;
+    for (const image of IMAGES) {
+      const body = bytes(place(image));
+      expect(requestInputLimit(body).size).toBeGreaterThan(TEXT.length * ('source' in image && 'content' in image.source ? 2 : 1));
+      expect(promptForChecks(body).promptTokens).toBeGreaterThanOrEqual(alone);
+    }
   });
 
   it.each([
