@@ -971,7 +971,7 @@ export class ResponsesSseNormalizer {
   private readonly decoder = new TextDecoder()
   private responseId: string | null = null
   private messageItemId: string | null = null
-  /** Its last event, or an error, was passed on. */
+  /** Its last event, or an error, was passed on in a form clients can read. */
   private ended = false
 
   constructor(
@@ -1006,7 +1006,8 @@ export class ResponsesSseNormalizer {
   private normalizeBlock(block: string): string {
     const frame = parseSseBlock(block)
     const event = frame?.event?.trim()
-    const type = event || (frame && parseJsonObject(frame.data)?.['type'])
+    const readable = frame ? parseJsonObject(frame.data) : null
+    const type = readable && (event || readable['type'])
     if (type === 'error' || type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') this.ended = true
     if (!frame || !event) {
       return `${block}\n\n`

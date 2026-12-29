@@ -171,7 +171,9 @@ class AnswerContent {
       this.stopReason(asObject(response['incomplete_details'])?.['reason'])
       return
     }
-    if ((event['type'] === 'response.output_text.delta' || event['type'] === 'response.refusal.delta') && hasText(event['delta'])) {
+    // Text, a refusal, or the arguments of a tool call; not the model's reasoning.
+    const type = event['type']
+    if (typeof type === 'string' && type.startsWith('response.') && type.endsWith('.delta') && !type.startsWith('response.reasoning') && hasText(event['delta'])) {
       this.recognised = true
       this.answered = true
     }
@@ -208,6 +210,8 @@ class ChatChoices {
   /** Whether each choice seen has finished; only more of its answer reopens a finished one, not a usage or empty chunk. */
   private readonly finishedByIndex = new Map<number, boolean>()
   overflowed = false
+  /** A choice carried more of its answer after its finish reason. */
+  continued = false
 
   /** One choice of a streamed chunk: its `index`, its `finish_reason` and whether it carried any of the answer. */
   feed(rawIndex: unknown, finishReason: unknown, hasAnswer: boolean): void {
@@ -216,6 +220,7 @@ class ChatChoices {
       this.overflowed = true
       return
     }
+    if (hasAnswer && this.finishedByIndex.get(index)) this.continued = true
     if (isStopReason(finishReason)) this.finishedByIndex.set(index, true)
     else if (hasAnswer || !this.finishedByIndex.has(index)) this.finishedByIndex.set(index, false)
   }
@@ -225,8 +230,19 @@ class ChatChoices {
   }
 }
 
-/** Event types of an Anthropic message stream: one of them makes the stream recognised, even with no content block in it. */
+/** Event types of an Anthropic message stream. */
 const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta', 'content_block_stop'])
+
+type StreamProtocol = 'chat' | 'messages' | 'responses'
+
+/** The protocol whose stream an event belongs to, if it is one of those this reads. A chat chunk with no choice in it (only usage) does not say. */
+function protocolOf(event: Json): StreamProtocol | null {
+  if (Array.isArray(event['choices'])) return event['choices'].some(asObject) ? 'chat' : null
+  const type = typeof event['type'] === 'string' ? event['type'] : ''
+  if (type === 'message' || ANTHROPIC_STREAM_EVENTS.has(type)) return 'messages'
+  const response = event['object'] === 'response' ? event : asObject(event['response'])
+  return type.startsWith('response.') || Array.isArray(response?.['output']) ? 'responses' : null
+}
 
 /**
  * The type an event has from its `event:` line, when its data leaves its own
@@ -305,11 +321,12 @@ function isSseContentType(contentType: string | undefined): boolean {
  * is not: `unfinished` (recognised, with or without content, but no complete
  * end event: a finish reason on each of a chat stream's choices, a chat
  * stream's `[DONE]`, Anthropic's stop reason or `message_stop`, or the
- * Responses API's last event, with no more of the answer after it; also a
- * stream of keepalive comments alone), `empty` (ended with no text, refusal or tool call, and not cut at
- * the output cap), `no_events` (no complete event with a JSON payload at
- * all) or `answered`. A stream in a format this does not recognise counts as
- * `answered`.
+ * Responses API's last event, with no more of the answer after it; also one
+ * with nothing but comments and lines that carry no data, or whose last event
+ * lost some of the answer because no blank line ends it), `empty` (ended with
+ * no text, refusal or tool call, and not cut at the output cap), `no_events`
+ * (no complete event with a JSON payload at all) or `answered`. A stream in a
+ * format this does not recognise counts as `answered`.
  */
 export type StreamAnswerState = 'answered' | 'empty' | 'no_events' | 'unfinished'
 
@@ -421,6 +438,8 @@ type LineReading = {
   error: boolean
   /** One of them was too large to buffer: unread content counts as present. */
   unread: boolean
+  /** One of them was `[DONE]`. */
+  done: boolean
   content: AnswerContent
   finishReason: FinishReason | null
 }
@@ -445,16 +464,20 @@ export class SseStreamTracker {
   private readonly loose = new AnswerContent()
   private summary: SseStreamSummary | null = null
   private sawEvent = false
-  private anthropicStream = false
-  private chatStream = false
+  /** The protocol of its first event that has one: only that protocol's end ends it. */
+  private protocol: StreamProtocol | null = null
   private ended = false
+  private continued = false
   /** It ended with its protocol's last frame, not only a stop reason. */
   private sawLastFrame = false
   /** A complete event was too large to read, and its name does not say what it was. */
   private unread = false
-  private sawComment = false
-  /** It had a line that is no comment. */
-  private sawField = false
+  /** It had a comment or a field that brings no data (`event`, `id`, `retry`). */
+  private sawMetadata = false
+  /** It had any other line. */
+  private sawOther = false
+  /** Its last event had no blank line after it, so clients drop it, and some of the answer with it. */
+  private lostLastEvent = false
   private hasError = false
   /** The error came in a complete event that clients can read. */
   private errorDelivered = false
@@ -485,6 +508,11 @@ export class SseStreamTracker {
     if (text.length > 0) this.feedText(text)
   }
 
+  /** More of the answer came after it had ended. An adapter that translates the stream keeps its first end, and drops the rest. */
+  get continuedAfterEnd(): boolean {
+    return this.continued || this.choices.continued
+  }
+
   /** Ends the stream and says what it amounted to; later calls return the same summary. */
   finish(): SseStreamSummary {
     if (this.summary) return this.summary
@@ -494,7 +522,7 @@ export class SseStreamTracker {
     // A last event cut off before its blank line did not arrive whole, but what it carried did.
     const name = this.eventName.trim()
     if (isStreamErrorType(name)) this.hasError = true
-    if (this.fieldName !== '') this.sawField = true
+    this.noteField()
     this.finishCurrentDataLine(false)
     this.consumePendingEvent(name, false)
     this.data.reset()
@@ -515,23 +543,26 @@ export class SseStreamTracker {
   }
 
   private streamState(): StreamAnswerState {
-    if (!this.sawEvent) return this.sawComment && !this.sawField ? 'unfinished' : 'no_events'
-    if (!(this.content.recognised || this.anthropicStream)) return 'answered'
-    if (!this.ended && !this.choices.ended && !this.unread) return 'unfinished'
+    if (this.lostLastEvent && !this.unread && !this.choices.overflowed) return 'unfinished'
+    if (!this.sawEvent) return this.sawMetadata && !this.sawOther ? 'unfinished' : 'no_events'
+    if (this.protocol === null) return 'answered'
+    if (!this.ended && !(this.protocol === 'chat' && this.choices.ended) && !this.unread) return 'unfinished'
     // A cut at the output cap is not judged empty: the request's own max_tokens may have caused it.
-    return this.content.answered || this.content.truncated ? 'answered' : 'empty'
+    // Nor is a Responses stream that never said what its output was.
+    if (this.content.answered || this.content.truncated) return 'answered'
+    return this.content.recognised || this.protocol === 'messages' ? 'empty' : 'answered'
   }
 
   private ending(state: StreamAnswerState): StreamEnding {
     if (this.hasError) return this.errorDelivered ? 'failed' : 'cut_off'
     if (state === 'unfinished') return 'cut_off'
-    const judged = state !== 'no_events' && (this.content.recognised || this.anthropicStream)
-    if (!judged || this.unread || this.choices.overflowed) return 'unknown'
+    if (this.protocol === null || this.unread || this.choices.overflowed) return 'unknown'
     return this.sawLastFrame ? 'finished' : 'stopped'
   }
 
   /** The event just read ended the stream (`last`: with its protocol's last frame) or, with `ended` false, carried more of the answer: it goes on. */
   private noteEnd(ended: boolean, last: boolean): void {
+    if (this.ended && !ended) this.continued = true
     this.ended = ended
     this.sawLastFrame = ended && (last || this.sawLastFrame)
   }
@@ -594,6 +625,7 @@ export class SseStreamTracker {
           hasNonJsonLine: false,
           error: false,
           unread: false,
+          done: false,
           content: new AnswerContent(),
           finishReason: null,
         }
@@ -608,7 +640,7 @@ export class SseStreamTracker {
       this.eventName = ''
     } else {
       // A comment (`:` first), or a field this does not read.
-      if (this.fieldName === '') this.sawComment = true
+      if (this.fieldName === '') this.sawMetadata = true
       this.lineState = 'ignore'
     }
   }
@@ -617,10 +649,16 @@ export class SseStreamTracker {
     if (this.lineState === 'start' && this.fieldName === '') this.dispatch()
     else if (this.lineState === 'event' && isStreamErrorType(this.eventName.trim())) this.hasError = true
     else if (this.lineState === 'data') this.finishCurrentDataLine(true)
-    if (this.fieldName !== '') this.sawField = true
+    this.noteField()
     this.lineState = 'start'
     this.fieldName = ''
     this.expectOptionalSpace = false
+  }
+
+  /** Notes the current line's field. */
+  private noteField(): void {
+    if (this.fieldName === 'event' || this.fieldName === 'id' || this.fieldName === 'retry') this.sawMetadata = true
+    else if (this.fieldName !== '') this.sawOther = true
   }
 
   /** The data of the event being read, decoded. */
@@ -663,18 +701,27 @@ export class SseStreamTracker {
         this.feedEvent(pending.event, name)
       } else {
         const event = typedEvent(pending.event, name)
-        this.loose.feed(event)
+        const part = new AnswerContent()
+        part.feed(event)
+        this.loose.merge(part)
+        // After a stream's end, a last chunk with only its usage is no loss.
+        if (part.answered || (this.protocol === null && protocolOf(event) !== null)) this.lostLastEvent = true
         this.finishReason = finishReasonOfEvent(event) ?? this.finishReason
       }
       return
     }
     if (pending?.kind === 'done') {
       // Only a chat stream ends with it.
-      if (closed && this.chatStream) this.noteEnd(true, true)
+      if (closed && this.protocol === 'chat') this.noteEnd(true, true)
       return
     }
     if (this.linesStandAlone(pending, name)) {
       const lines = this.lines
+      if (!closed && this.protocol === null) {
+        // Cut in the middle of its JSON; or one object per line, for clients that read lines, and none of them its end.
+        if (lines?.parsedAny) this.lostLastEvent = lines.content.recognised && !lines.done && lines.finishReason === null
+        else this.lostLastEvent = this.data.text.startsWith('{')
+      }
       if (!lines) return
       if (lines.error) this.hasError = true
       this.loose.merge(lines.content)
@@ -739,6 +786,7 @@ export class SseStreamTracker {
     }
     const text = line.text.trim()
     // A `[DONE]` among other lines ends nothing: clients read the lines joined, which is not `[DONE]`.
+    if (text === '[DONE]') lines.done = true
     if (text === '' || text === '[DONE]') return false
     // Not a whole JSON object on its own: part of one event spread over lines.
     const event = text.startsWith('{') ? parseJsonObject(text) : null
@@ -757,12 +805,12 @@ export class SseStreamTracker {
   private feedEvent(data: Json, eventName: string): void {
     const event = typedEvent(data, eventName)
     this.sawEvent = true
-    if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
-    if (Array.isArray(event['choices'])) this.chatStream = true
+    const protocol = protocolOf(event)
+    this.protocol ??= protocol
     const part = new AnswerContent(this.choices)
     part.feed(event)
     this.content.merge(part)
-    if (endsStream(event)) this.noteEnd(true, event['type'] !== 'message_delta')
+    if (protocol === this.protocol && endsStream(event)) this.noteEnd(true, event['type'] !== 'message_delta')
     else if (part.answered) this.noteEnd(false, false)
     const reason = finishReasonOfEvent(event)
     if (reason) this.finishReason = reason
@@ -779,6 +827,7 @@ export class SseStreamTracker {
    * never falsely blames its seller.
    */
   private dispatchOverflow(eventName: string): void {
+    this.protocol ??= protocolOf({ type: eventName })
     if (isStreamErrorType(eventName)) {
       this.hasError = true
       this.sawEvent = true
@@ -804,12 +853,10 @@ export class SseStreamTracker {
       return
     }
     if (type === 'message_stop') {
-      this.anthropicStream = true
       this.noteEnd(true, true)
       return
     }
     if (type !== null) {
-      if (ANTHROPIC_STREAM_EVENTS.has(type)) this.anthropicStream = true
       if (type.startsWith('response.')) this.content.recognised = true
       if (type !== 'response.created' && type !== 'response.in_progress' && type !== 'message_start') {
         this.content.answered = true

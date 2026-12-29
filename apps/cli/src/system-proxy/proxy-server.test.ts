@@ -1372,6 +1372,9 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
     for (const [label, body, withTrailer, errors, failures] of [
       ['the stream itself says nothing', partial, true, 1, 0],
       ['the stream already said it', partial + failed, true, 0, 1],
+      ['an error event whose data loses its name', partial + 'event: error\ndata: [DONE]\n\n', true, 1, 0],
+      ['a failure event whose data loses its name', partial + 'event: response.failed\ndata: [DONE]\n\n', true, 1, 0],
+      ['a last event clients cannot read', partial + 'event: response.completed\ndata: {\n\n', true, 1, 0],
       ['no trailer', partial, false, 0, 0],
     ] as const) {
       frames = body

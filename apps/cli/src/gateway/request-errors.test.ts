@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import * as http from 'node:http'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { peerFault, VIDEO_PRICE_HEADER, type PeerInfo, type RequestStreamCallbacks, type SerializedHttpRequest } from '@antseed/node'
+import { peerFault, VIDEO_PRICE_HEADER, type PeerInfo, type RequestStreamCallbacks, type SerializedHttpRequest, type ServiceApiProtocol } from '@antseed/node'
 import { GatewayAccounting, videoJobKey } from './accounting.js'
 import { OtlpExporter, type RequestSpan } from './observability.js'
 import { GatewayServer, parseErrorBody } from './server.js'
@@ -711,21 +711,35 @@ test('a client that left takes up a finished stream again, and gets a new one wh
   const half = chunk({ content: 'half' })
   const whole = half + chunk({}, 'stop') + 'data: [DONE]\n\n'
   const error = 'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"upstream failed"}}\n\n'
-  const cases: Array<{ label: string; path?: string; rest: string; throws?: () => Error; kept?: boolean }> = [
+  const lost = () => new Error('Connection to seller closed during request')
+  const event = (type: string, value: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...value })}\n\n`
+  const created = event('response.created', { response: { id: 'r1', status: 'in_progress' } })
+  const text = event('response.output_text.delta', { delta: 'half' })
+  const usage = 'data: {"choices":[],"usage":{"completion_tokens":10}}\n\n'
+  const completed = event('response.completed', { response: { status: 'completed', output: [] } })
+  const native = { path: '/v1/responses', seller: 'openai-responses', first: created } as const
+  const cases: Array<{ label: string; path?: string; seller?: ServiceApiProtocol; first?: string; rest: string; throws?: () => Error; kept?: boolean }> = [
     { label: 'native, whole', rest: whole, kept: true },
     { label: 'native, half', rest: half },
     { label: 'native, an error event', rest: half + error },
-    { label: 'native, connection lost', rest: half, throws: () => new Error('Connection to seller closed during request') },
+    { label: 'native, connection lost', rest: half, throws: lost },
     { label: 'native, a worker stream the buyer rejected', rest: half + error, throws: () => peerFault('failed verification', 'peer-protocol-violation') },
+    { label: 'native, a first event with no blank line after it', first: ': keepalive\n\n', rest: half.trimEnd() },
+    { label: 'native, only keepalives and a retry time', first: ': keepalive\n\n', rest: 'retry: 1000\n\n' },
+    { label: 'native Responses, only its first event', ...native, rest: '' },
+    { label: 'native Responses, a usage chunk and [DONE]', ...native, rest: text + usage + 'data: [DONE]\n\n', throws: lost },
+    { label: 'native Responses, tool arguments after the end', ...native, rest: text + completed + event('response.function_call_arguments.delta', { delta: 'tail' }), throws: lost },
+    { label: 'translated, more text after the finish reason', path: '/v1/messages', rest: half + chunk({}, 'stop') + chunk({ content: 'tail' }) },
+    { label: 'translated, more text after the finish reason, connection lost', path: '/v1/messages', rest: half + chunk({}, 'stop') + chunk({ content: 'tail' }), throws: lost },
     { label: 'translated, whole', path: '/v1/messages', rest: whole, kept: true },
     { label: 'translated, half', path: '/v1/messages', rest: half },
     { label: 'translated, an error event', path: '/v1/messages', rest: half + error },
     { label: 'translated to Responses, nothing in it', path: '/v1/responses', rest: chunk({}, 'stop') + 'data: [DONE]\n\n' },
   ]
-  for (const { label, path = '/v1/chat/completions', rest, throws, kept = false } of cases) {
+  for (const { label, path = '/v1/chat/completions', seller = 'openai-chat-completions', first = opening, rest, throws, kept = false } of cases) {
     await t.test(label, async () => {
       const { store, dir, cleanup } = tempDataDir()
-      const peer = { peerId: 'b'.repeat(40), lastSeen: Date.now(), providers: ['openai'], providerServiceApiProtocols: { openai: { services: { 'open-model': ['openai-chat-completions'] } } } } as unknown as PeerInfo
+      const peer = { peerId: 'b'.repeat(40), lastSeen: Date.now(), providers: ['openai'], providerServiceApiProtocols: { openai: { services: { 'open-model': [seller] } } } } as unknown as PeerInfo
       let calls = 0
       let release!: () => void
       const clientLeft = new Promise<void>((resolve) => { release = resolve })
@@ -739,9 +753,9 @@ test('a client that left takes up a finished stream again, and gets a new one wh
             const head = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
             const send = (text: string, done = false) => callbacks.onResponseChunk?.({ requestId: sent.requestId, data: Buffer.from(text), done })
             callbacks.onResponseStart?.(head, { streaming: true })
-            send(opening)
+            send(first)
             if (calls === 1) await clientLeft
-            send(calls === 1 ? rest : whole.replace('half', 'fresh'))
+            send(calls === 1 ? rest : (seller === 'openai-responses' ? text + completed : whole).replace('half', 'fresh'))
             if (calls === 1 && throws) throw throws()
             send('', true)
             return { ...head, body: Buffer.from(rest) }
