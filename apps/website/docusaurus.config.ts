@@ -15,7 +15,7 @@ import desktopPkg from '../desktop/package.json';
 const IS_PREVIEW = process.env.SITE_PREVIEW === '1';
 
 /** Google Tag Manager container for antseed.com; none on previews. */
-const GTM_CONTAINER_ID = IS_PREVIEW ? undefined : (process.env.GTM_CONTAINER_ID ?? 'GTM-NHCLBQQK');
+const GTM_CONTAINER_ID = IS_PREVIEW ? undefined : (process.env.GTM_CONTAINER_ID ?? 'GTM-W3BD395F');
 
 const config: Config = {
   title: 'Antseed',
