@@ -28,7 +28,8 @@ import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type EndedCha
 import { EndedChannelDispatcher } from './ended-channel-dispatcher.js';
 import { classifyOnChainChannel, matchesChannelParties, type OnChainChannelState } from './channel-session-state.js';
 import { decodeWorkerTail, workerTailProblem } from '@antseed/protocol/worker-attribution';
-import { isContractSignature, type WorkerPayment } from '../colony-pool/worker-payment.js';
+import type { WorkerPayment } from '../colony-pool/worker-payment.js';
+import { isContractSignature, recoverContractSigner } from './contract-signature.js';
 
 export interface SellerPaymentConfig {
   rpcUrl: string;
@@ -115,7 +116,7 @@ export interface EndedChannelAuth {
  * here again.
  */
 function storedWorkerTailAuth(channel: StoredChannel | null | undefined, workers: readonly string[]): EndedChannelAuth | null {
-  const signature = channel?.latestSpendingAuthSig;
+  const signature = settleableStoredSig(channel);
   const metadata = channel?.latestMetadata;
   if (!channel || !signature || !metadata || !channel.authMax) return null;
   const cumulativeAmount = BigInt(channel.authMax);
@@ -126,6 +127,17 @@ function storedWorkerTailAuth(channel: StoredChannel | null | undefined, workers
     return null;
   }
   return { cumulativeAmount, metadata, signature };
+}
+
+/**
+ * The SpendingAuth signature `channel` stored, when the Channels contract can
+ * settle with it. A seller once stored signatures it only checked with ethers,
+ * which also takes a `v` of 0 or 1: such a one settles nothing, so the amount
+ * it signs is not counted as accepted.
+ */
+function settleableStoredSig(channel: StoredChannel | null | undefined): string | null {
+  const signature = channel?.latestSpendingAuthSig;
+  return signature && isContractSignature(signature) ? signature : null;
 }
 
 /** A buyer's opening reserve() that failed: the buyer was not served on this channel. */
@@ -604,9 +616,10 @@ export class SellerPaymentManager {
       }
       if (BigInt(channel.tokensDelivered) > storedReserveMax) this._restartAsks.set(channel.sessionId, null);
       // Hydrate latest auth sigs so close() works after restart
-      if (channel.latestSpendingAuthSig) {
+      const storedSig = settleableStoredSig(channel);
+      if (storedSig) {
         this._latestAuth.set(channel.sessionId, {
-          spendingAuthSig: channel.latestSpendingAuthSig,
+          spendingAuthSig: storedSig,
           cumulativeAmount: BigInt(channel.authMax),
           metadataHash: '',
           metadata: channel.latestMetadata ?? '',
@@ -624,9 +637,10 @@ export class SellerPaymentManager {
       this._acceptedCumulative.set(channel.sessionId, BigInt(channel.authMax || '0'));
       this._spent.set(channel.sessionId, BigInt(channel.tokensDelivered || '0'));
       this._reserveMax.set(channel.sessionId, BigInt(channel.previousConsumption || '0'));
-      if (channel.latestSpendingAuthSig) {
+      const storedSig = settleableStoredSig(channel);
+      if (storedSig) {
         this._latestAuth.set(channel.sessionId, {
-          spendingAuthSig: channel.latestSpendingAuthSig,
+          spendingAuthSig: storedSig,
           cumulativeAmount: BigInt(channel.authMax),
           metadataHash: '',
           metadata: channel.latestMetadata ?? '',
@@ -881,14 +895,15 @@ export class SellerPaymentManager {
    */
   private _restorePersistedSpendingAuth(channel: StoredChannel): bigint | null {
     const persistedCumulative = BigInt(channel.authMax || '0');
-    if (persistedCumulative <= 0n || !channel.latestSpendingAuthSig) {
+    const storedSig = settleableStoredSig(channel);
+    if (persistedCumulative <= 0n || !storedSig) {
       return null;
     }
 
     this._acceptedCumulative.set(channel.sessionId, persistedCumulative);
     this._meteredTokens.set(channel.sessionId, { input: 0n, output: 0n, sinceRestart: true });
     this._latestAuth.set(channel.sessionId, {
-      spendingAuthSig: channel.latestSpendingAuthSig,
+      spendingAuthSig: storedSig,
       cumulativeAmount: persistedCumulative,
       metadataHash: '',
       metadata: channel.latestMetadata ?? '',
@@ -1176,8 +1191,8 @@ export class SellerPaymentManager {
           maxAmount: reserveMaxAmount,
           deadline: BigInt(reserveDeadline),
         };
-        const reserveRecovered = verifyTypedData(channelsDomain, RESERVE_AUTH_TYPES, reserveMsg, payload.spendingAuthSig);
-        if (reserveRecovered.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
+        const reserveRecovered = recoverContractSigner(channelsDomain, RESERVE_AUTH_TYPES, reserveMsg, payload.spendingAuthSig);
+        if (reserveRecovered?.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
           debugWarn(`[SellerPayment] Invalid ReserveAuth signature: recovered=${reserveRecovered} expected=${buyerEvmAddr}`);
           return 'rejected';
         }
@@ -1278,8 +1293,8 @@ export class SellerPaymentManager {
           maxAmount: newMaxAmount,
           deadline: BigInt(topUpDeadline),
         };
-        const recovered = verifyTypedData(channelsDomain, RESERVE_AUTH_TYPES, reserveMsg, payload.spendingAuthSig);
-        if (recovered.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
+        const recovered = recoverContractSigner(channelsDomain, RESERVE_AUTH_TYPES, reserveMsg, payload.spendingAuthSig);
+        if (recovered?.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
           debugWarn(`[SellerPayment] Invalid top-up ReserveAuth signature: recovered=${recovered} expected=${buyerEvmAddr}`);
           return 'rejected';
         }
@@ -1305,14 +1320,9 @@ export class SellerPaymentManager {
           cumulativeAmount,
           metadataHash: payload.metadataHash,
         };
-        const metadataRecovered = verifyTypedData(channelsDomain, SPENDING_AUTH_TYPES, metadataMsg, payload.spendingAuthSig);
-        if (metadataRecovered.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
+        const metadataRecovered = recoverContractSigner(channelsDomain, SPENDING_AUTH_TYPES, metadataMsg, payload.spendingAuthSig);
+        if (metadataRecovered?.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
           debugWarn(`[SellerPayment] Invalid SpendingAuth signature: recovered=${metadataRecovered} expected=${buyerEvmAddr}`);
-          return 'rejected';
-        }
-        // ethers also recovers a `v` of 0 or 1 or a high `s`, which AntseedChannels reverts on.
-        if (!isContractSignature(payload.spendingAuthSig)) {
-          debugWarn(`[SellerPayment] Rejecting SpendingAuth whose signature the Channels contract would refuse channel=${channelId.slice(0, 18)}...`);
           return 'rejected';
         }
 
@@ -1556,19 +1566,19 @@ export class SellerPaymentManager {
       debugWarn(`[SellerPayment] Invalid reserve batch for channel ${channelId.slice(0, 18)}...`);
       return null;
     }
-    const spendingRecovered = verifyTypedData(channelsDomain, SPENDING_AUTH_TYPES, {
+    const spendingRecovered = recoverContractSigner(channelsDomain, SPENDING_AUTH_TYPES, {
       channelId,
       cumulativeAmount,
       metadataHash: batch.metadataHash,
     }, batch.spendingAuthSig);
-    const topUpRecovered = verifyTypedData(channelsDomain, RESERVE_AUTH_TYPES, {
+    const topUpRecovered = recoverContractSigner(channelsDomain, RESERVE_AUTH_TYPES, {
       channelId,
       maxAmount: finalReserveMax,
       deadline: BigInt(batch.deadline),
     }, batch.reserveAuthSig);
     if (
-      spendingRecovered.toLowerCase() !== buyerEvmAddr.toLowerCase()
-      || topUpRecovered.toLowerCase() !== buyerEvmAddr.toLowerCase()
+      spendingRecovered?.toLowerCase() !== buyerEvmAddr.toLowerCase()
+      || topUpRecovered?.toLowerCase() !== buyerEvmAddr.toLowerCase()
     ) {
       debugWarn(`[SellerPayment] Invalid reserve batch signatures for channel ${channelId.slice(0, 18)}...`);
       return null;
@@ -1853,12 +1863,12 @@ export class SellerPaymentManager {
       debugWarn(`[SellerPayment] One-off opening reserve ${openingReserve} does not match plan ${plan.openingReserveAmount}`);
       return 'rejected';
     }
-    const reserveRecovered = verifyTypedData(channelsDomain, RESERVE_AUTH_TYPES, {
+    const reserveRecovered = recoverContractSigner(channelsDomain, RESERVE_AUTH_TYPES, {
       channelId,
       maxAmount: openingReserve,
       deadline: BigInt(reserveDeadline),
     }, payload.spendingAuthSig);
-    if (reserveRecovered.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
+    if (reserveRecovered?.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
       debugWarn(`[SellerPayment] Invalid one-off ReserveAuth signature: recovered=${reserveRecovered} expected=${buyerEvmAddr}`);
       return 'rejected';
     }
@@ -2150,12 +2160,12 @@ export class SellerPaymentManager {
     if (toppingUp) await toppingUp.catch(() => false);
     const channel = this._channelStore.getChannel(channelId);
     if (!channel || channel.peerId !== buyerPeerId || channel.status !== CHANNEL_STATUS.ACTIVE) return 'rejected';
-    const recovered = verifyTypedData(channelsDomain, SPENDING_AUTH_TYPES, {
+    const recovered = recoverContractSigner(channelsDomain, SPENDING_AUTH_TYPES, {
       channelId,
       cumulativeAmount,
       metadataHash: payload.metadataHash,
     }, payload.spendingAuthSig);
-    if (recovered.toLowerCase() !== peerIdToAddress(buyerPeerId).toLowerCase()) {
+    if (recovered?.toLowerCase() !== peerIdToAddress(buyerPeerId).toLowerCase()) {
       debugWarn(`[SellerPayment] Invalid one-off SpendingAuth signature for ${channelId.slice(0, 18)}...`);
       return 'rejected';
     }
@@ -2930,8 +2940,8 @@ export class SellerPaymentManager {
       cumulativeAmount,
       metadataHash: payload.metadataHash,
     };
-    const metadataRecovered = verifyTypedData(channelsDomain, SPENDING_AUTH_TYPES, metadataMsg, payload.spendingAuthSig);
-    if (metadataRecovered.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
+    const metadataRecovered = recoverContractSigner(channelsDomain, SPENDING_AUTH_TYPES, metadataMsg, payload.spendingAuthSig);
+    if (metadataRecovered?.toLowerCase() !== buyerEvmAddr.toLowerCase()) {
       debugWarn(`[SellerPayment] Invalid recovered SpendingAuth during channel recovery: recovered=${metadataRecovered} expected=${buyerEvmAddr}`);
       return false;
     }
@@ -3550,7 +3560,7 @@ export class SellerPaymentManager {
 
         const attempts = this._timedOutCloseAttempts.get(channelId) ?? 0;
         const authAmount = BigInt(channel.authMax || '0');
-        const authSig = channel.latestSpendingAuthSig;
+        const authSig = settleableStoredSig(channel);
         const authUsable = attempts < TIMED_OUT_AUTH_CLOSE_ATTEMPTS
           && authAmount > state.channel.settled
           && authAmount <= state.channel.deposit;
@@ -4265,16 +4275,16 @@ export class SellerPaymentManager {
     // Not the buyer's fault: the auth is unchecked, and the same close can be retried.
     if (!addresses) throw new ChannelsDomainUnresolvedError();
     const channelsDomain = makeChannelsDomain(this._config.chainId, addresses.channels);
-    const recovered = verifyTypedData(
+    const recovered = recoverContractSigner(
       channelsDomain,
       SPENDING_AUTH_TYPES,
       { channelId: session.sessionId, cumulativeAmount: amount, metadataHash },
       spendingAuthSig,
     );
+    if (recovered === null) throw new Error('signature is not in the form the Channels contract accepts');
     if (recovered.toLowerCase() !== session.buyerEvmAddr.toLowerCase()) {
       throw new Error(`signature recovers to ${recovered}, not the channel buyer`);
     }
-    if (!isContractSignature(spendingAuthSig)) throw new Error('signature is not in the form the Channels contract accepts');
 
     return { spendingAuthSig, cumulativeAmount: amount, metadataHash, metadata };
   }
@@ -4382,9 +4392,8 @@ export class SellerPaymentManager {
 
       for (const event of events) {
         // Only handle channels this seller is actively tracking
-        if (this._acceptedCumulative.has(event.channelId) || this._channelStore.getChannel(event.channelId)?.status === CHANNEL_STATUS.ACTIVE) {
-          await this.handleCloseRequested(event.channelId);
-        }
+        const channelId = this._trackedChannelId(event.channelId);
+        if (channelId) await this.handleCloseRequested(channelId);
       }
 
       return latestBlock + 1;
@@ -4392,6 +4401,21 @@ export class SellerPaymentManager {
       debugWarn(`[SellerPayment] Failed to poll CloseRequested events: ${this._formatError(err)}`);
       return fromBlock; // Retry from same block on next poll
     }
+  }
+
+  /**
+   * The spelling this seller tracks a chain-reported channel id under, or
+   * null when it does not track the channel. The chain reports ids in
+   * lowercase hex, while a channel is stored as the buyer first named it, and
+   * a bytes32 in any hex case is the same channel on-chain.
+   */
+  private _trackedChannelId(chainChannelId: string): string | null {
+    if (this._acceptedCumulative.has(chainChannelId)) return chainChannelId;
+    const stored = this._channelStore.getChannelIgnoringCase(chainChannelId);
+    if (!stored) return null;
+    return this._acceptedCumulative.has(stored.sessionId) || stored.status === CHANNEL_STATUS.ACTIVE
+      ? stored.sessionId
+      : null;
   }
 
   // ── Lifecycle ─────────────────────────────────────────────────

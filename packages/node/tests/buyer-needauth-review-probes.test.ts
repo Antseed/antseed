@@ -148,9 +148,9 @@ describe('review probes: buyer NeedAuth accounting', () => {
   }
 
   /** The buyer's 402 retry. */
-  async function buyerExtends(target: bigint, inFlight = 1): Promise<void> {
+  async function buyerExtends(target: bigint): Promise<void> {
     const before = sent.length;
-    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, target, undefined, inFlight);
+    await manager.extendCurrentSpendingAuth(sellerPeerId, 10_000n, mux, target);
     landTopUps(before);
   }
 
@@ -212,7 +212,7 @@ describe('review probes: buyer NeedAuth accounting', () => {
         log.push(`402 spent=${spent} signed=${signed()}`);
         if (attempt >= 2) { failedRequests += 1; return; }
         slack += 10_000n;
-        await buyerExtends(spent, inFlight.length + 1);
+        await buyerExtends(spent);
       }
       send(id);
       inFlight.push({ id, cost: BigInt(1_000 + Math.floor(random() * 200_000)) });
