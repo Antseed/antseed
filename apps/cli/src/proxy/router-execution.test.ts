@@ -3,6 +3,7 @@ import test from 'node:test'
 import { DEFAULT_MODEL_ROUTING_PREFERENCES, type PeerInfo, type SerializedHttpRequest } from '@antseed/node'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { RouterCannotRankError } from '@antseed/router-core'
+import { extractRequestedService } from './request-utils.js'
 import { eligibleRouterCandidates, executeRouterSelection, requestForRecommendation, resolveRouterRecommendations, RoutingModelsCache } from './router-execution.js'
 
 const peer = {
@@ -346,4 +347,61 @@ test('one seller advertising a model under several names is sent to the router o
     assert.deepEqual(sent, [{ serviceId: 'glm-5-3', peerId: aliased.peerId }, { serviceId: 'glm-5-3', peerId: other.peerId }])
     assert.deepEqual(routes, [{ serviceId: 'glm-5-3', peerId: aliased.peerId, provider: 'openai' }])
   }
+})
+
+test('a long prompt is rewritten once per model however many sellers offer it, and each offer is still judged on its own model and provider', () => {
+  const models = Array.from({ length: 10 }, (_, index) => `model-${index}`)
+  const sellers = Array.from({ length: 50 }, (_, index) => ({
+    ...peer, peerId: index.toString(16).padStart(40, '0') as PeerInfo['peerId'],
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: Object.fromEntries(models.map(model => [model, { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }])) } },
+    providerServiceApiProtocols: { openai: { services: Object.fromEntries(models.map(model => [model, ['openai-chat-completions']])) } },
+  }) as PeerInfo)
+  const long = { ...request, body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'x'.repeat(500 * 1024) }] })) }
+  const bodies = new Map<Uint8Array, number>()
+  const build = () => eligibleRouterCandidates(long, sellers, [], null, (policyRequest, seller) => {
+    bodies.set(policyRequest.body, (bodies.get(policyRequest.body) ?? 0) + 1)
+    assert.equal(policyRequest.headers['x-antseed-provider'], 'openai')
+    return seller !== sellers[1]
+  })
+  const found = build()
+  assert.equal(bodies.size, 10)
+  assert.deepEqual([...bodies.values()], models.map(() => 50))
+  assert.deepEqual([...bodies.keys()].map(body => JSON.parse(Buffer.from(body).toString()).model), models)
+  // The buyer's order is kept: seller by seller, not model by model.
+  assert.deepEqual(found.map(candidate => [candidate.peerId, candidate.serviceId]),
+    sellers.filter(seller => seller !== sellers[1]).flatMap(seller => models.map(model => [seller.peerId, model])))
+  // The best of a few runs, so a busy machine does not fail the limit.
+  const fastest = Math.min(...Array.from({ length: 5 }, () => { const started = performance.now(); build(); return performance.now() - started }))
+  assert.ok(fastest < 25, `took ${fastest.toFixed(1)} ms`)
+})
+
+test('likely sellers are dialed only when a ranking is bought: the last seller first, then the most trusted', async () => {
+  const sellers = [50, 90, 70, 80, 60].map((reputationScore, index) => ({ ...peer, peerId: String(index + 1).repeat(40) as PeerInfo['peerId'], reputationScore }) as PeerInfo)
+  const found = eligibleRouterCandidates(request, sellers, [], null, () => true)
+  const events: string[] = []
+  let reuse = false
+  const client: ModelRoutingClientApi = {
+    listModels: listAll,
+    async selectRoute(_request, _peers, context) {
+      if (!reuse) await context.sendRequest(peer, { ...request, requestId: 'rank' }, { signal: context.signal })
+      return [{ serviceId: 'model-a' }]
+    },
+  }
+  const args = { client, request, peers: [peer, ...sellers], candidates: found, conversationKey: null, signal: new AbortController().signal, selection: routerSelection,
+    node: { sendRequest: async () => { events.push('rank'); return { requestId: 'rank', statusCode: 200, headers: {}, body: new Uint8Array() } } },
+    preferredPeerId: sellers[4]!.peerId, dialAhead: (dialed: PeerInfo[]) => { events.push(dialed.map(entry => entry.peerId[0]).join('')) } }
+  await executeRouterSelection(args)
+  assert.deepEqual(events, ['524', 'rank'])
+  reuse = true
+  await executeRouterSelection(args)
+  assert.deepEqual(events, ['524', 'rank'])
+})
+
+test('the model a body names is read once, however many offers are checked against it', (context) => {
+  const parse = context.mock.method(JSON, 'parse')
+  const long = { ...request, body: Buffer.from(request.body) }
+  for (let index = 0; index < 50; index++) assert.equal(extractRequestedService({ ...long, headers: { ...long.headers } }), 'antseed')
+  assert.equal(extractRequestedService({ ...long, headers: { 'content-type': 'text/plain' } }), null)
+  assert.equal(parse.mock.callCount(), 1)
+  assert.equal(extractRequestedService({ ...long, body: Buffer.from('{"model":"other"}') }), 'other')
 })

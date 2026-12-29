@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { PeerInfo, SerializedHttpRequest } from '@antseed/node';
 import { LocalRouter } from './router.js';
 
@@ -47,6 +47,18 @@ function withEstablishedHistory(peer: PeerInfo): PeerInfo {
 }
 
 describe('LocalRouter', () => {
+  it('reads the model of one body once, however many offers are checked against it', () => {
+    const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
+    const request = makeRequest('model-x');
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      for (let index = 0; index < 50; index++) expect(router.allowsPeerForPolicy({ ...request }, makePeer())).toBe(true);
+      expect(parse).toHaveBeenCalledTimes(1);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   it('skips a peer whose self health check announces the requested model as failing', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } } });
     const pricing = { anthropic: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'model-x': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } };

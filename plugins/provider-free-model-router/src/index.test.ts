@@ -157,6 +157,55 @@ describe('FreeModelRouter', () => {
     expect(fetchMock.mock.calls.some(([input]) => new URL(String(input)).searchParams.get('offset') === '2')).toBe(true);
   });
 
+  /** A router with scores loaded, whose next score fetches wait for `release` (or their abort). */
+  async function staleRouter() {
+    let now = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const signals: AbortSignal[] = [];
+    let loaded = false;
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (loaded) {
+        signals.push(init!.signal!);
+        await Promise.race([gate, new Promise((_, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)))]);
+        return new Response(JSON.stringify({ data: [
+          { id: 'z-ai/glm-5.3-flash', benchmarks: { artificial_analysis: { intelligence: 1 } } },
+          { id: 'z-ai/glm-4.7-flash', benchmarks: { artificial_analysis: { intelligence: 99 } } },
+        ], meta: { has_more: false } }));
+      }
+      return new Response(JSON.stringify(scorePages[Number(new URL(String(input)).searchParams.get('offset')) ? 1 : 0]));
+    });
+    const router = new FreeModelRouter({ ...urls, fetch: fetchMock as unknown as typeof fetch, refreshMs: 1_000, now: () => now });
+    await router.init();
+    loaded = true;
+    fetchMock.mockClear();
+    now = 5_000;
+    const rank = async () => rankedIds((await router.handleRequest(request('POST', '/v1/routing/rank', rankBody([
+      candidate('small@a', 'glm-4.7-flash'), candidate('flash@b', 'GLM-5.3-Flash-EXL3'),
+    ])))).body);
+    return { router, rank, release, fetchMock, signals };
+  }
+  const soon = <T,>(work: Promise<T>) => Promise.race([work, new Promise<'blocked'>((resolve) => { setTimeout(() => resolve('blocked'), 500); })]);
+
+  it('ranks by stale scores at once while one background refresh runs, then by the new scores', async () => {
+    const { rank, release, fetchMock } = await staleRouter();
+    const stale = await soon(Promise.all([rank(), rank(), rank()]));
+    expect(stale).toEqual([['flash@b', 'small@a'], ['flash@b', 'small@a'], ['flash@b', 'small@a']]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    release();
+    await vi.waitFor(async () => expect(await rank()).toEqual(['small@a', 'flash@b']));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts a running refresh on stop and keeps the last scores', async () => {
+    const { router, rank, signals } = await staleRouter();
+    expect(await soon(rank())).toEqual(['flash@b', 'small@a']);
+    router.stop();
+    expect(signals.map((signal) => signal.aborted)).toEqual([true]);
+    expect(await soon(rank())).toEqual(['flash@b', 'small@a']);
+    expect(plugin.createProvider({}).stop).toBeTypeOf('function');
+  });
+
   it('ranks paid candidates after free ones, cheapest first, when asked', async () => {
     const router = new FreeModelRouter({ scoresUrl: '', includePaid: true });
     const response = await router.handleRequest(request('POST', '/v1/routing/rank', rankBody([

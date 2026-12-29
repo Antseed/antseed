@@ -37,7 +37,7 @@ curl -X POST http://127.0.0.1:8377/_antseed/route \
 4. **Same model, several sellers:** the buyer's order is kept, which already reflects trust, recent failures and cooldowns.
 5. **Seller override:** models in `FREE_ROUTER_MODELS` outrank every scored model, in the order given.
 
-Scores refresh every 6 hours. A failed refresh keeps the last good scores; if scores were never loaded, free candidates keep the buyer's order.
+Scores refresh every 6 hours, in the background: rankings use the current scores until the new ones arrive. A failed refresh keeps the last good scores; if scores were never loaded, free candidates keep the buyer's order.
 
 ## Use it in code
 

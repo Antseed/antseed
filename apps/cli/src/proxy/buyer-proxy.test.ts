@@ -2278,6 +2278,77 @@ test('the complete startup sweep is written when it ends, not after the batch in
   assert.deepEqual((await onDisk()).sort(), [first.peerId, later.peerId].sort())
 })
 
+test('the default router is dialed in the background while the proxy serves, and a failed dial is harmless', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-proxy-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.off('unhandledRejection', onUnhandled))
+  const { service } = chatRouterSelection('d', 5)
+  await writeFile(join(dir, 'buyer.state.json'), JSON.stringify({ defaultRouter: { service } }))
+  const router = makePeer('d', ['alpha'])
+  router.metadata = { providers: [{ provider: 'alpha', services: ['alpha-route'], serviceApiProtocols: { 'alpha-route': ['irp-suggest'] } }] } as unknown as PeerInfo['metadata']
+  const dials: Array<{ peerId: string; fail: (error: Error) => void }> = []
+  const discovered = new EventEmitter()
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: dir, backgroundRefreshIntervalMs: 60 * 60_000,
+    node: {
+      router: null, on: discovered.on.bind(discovered), startBackgroundPeerDiscoverySweep: () => {},
+      connectToPeer: (peer: PeerInfo) => new Promise<void>((_resolve, reject) => { dials.push({ peerId: peer.peerId, fail: reject }) }),
+    } as any })
+  ;(proxy as any)._refreshPeersNow = async () => []
+  const settle = () => new Promise((resolve) => setImmediate(resolve))
+  discovered.emit('peers:discovered', [router])
+  await settle()
+  assert.equal(dials.length, 0, 'nothing is dialed before the proxy owns its port')
+
+  await proxy.start()
+  let stopped = false
+  t.after(() => stopped ? undefined : proxy.stop())
+  discovered.emit('peers:discovered', [makePeer('e', ['openai']), router])
+  await settle()
+  assert.deepEqual(dials.map(dial => dial.peerId), [router.peerId], 'one dial at a time, to the router only')
+  dials[0]!.fail(new Error('unreachable'))
+  await settle()
+  assert.equal((proxy as any)._peerHealth.size, 0)
+  discovered.emit('peers:discovered', [router])
+  await settle()
+  assert.equal(dials.length, 2, 'the next peer refresh tries again')
+
+  await proxy.stop()
+  stopped = true
+  dials[1]!.fail(new Error('node stopped'))
+  await settle()
+  discovered.emit('peers:discovered', [router])
+  await settle()
+  assert.equal(dials.length, 2, 'nothing is dialed after stop')
+  assert.equal((proxy as any)._dialsAhead.size, 0)
+  assert.deepEqual(unhandled, [])
+})
+
+test('a routed request dials its likely sellers without waiting for them, within the limit', async () => {
+  const { proxy, peers, calls, client } = makeRankedRoutingFixture([200, 200, 200])
+  const router = peers[0]!
+  client.selectRoute = async (request, _peers, context) => {
+    await context.sendRequest(router, { ...request, requestId: `rank-${calls.requests.length}` }, { signal: context.signal })
+    return [{ serviceId: 'model-a', peerId: router.peerId }]
+  }
+  const dials: Array<[string, string | undefined]> = []
+  // Dials that never finish, and one that throws at once: neither holds up or fails the request.
+  ;(proxy as any)._node.connectToPeer = (peer: PeerInfo, identity?: string) => {
+    dials.push([peer.peerId, identity])
+    if (peer === peers[1]) throw new Error('no address')
+    return new Promise<void>(() => {})
+  }
+  ;(proxy as any)._dialsAheadOpen = true
+  const send = () => invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
+  assert.equal((await send()).statusCode, 200)
+  assert.deepEqual(dials, peers.map(peer => [peer.peerId, undefined]))
+  ;(proxy as any)._dialAhead(Array.from({ length: 20 }, (_, index) => ({ ...router, peerId: index.toString(16).padStart(40, '0') })))
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal((proxy as any)._dialsAhead.size, 8)
+})
+
 test('BuyerProxy starts incremental discovery on startup', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-proxy-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

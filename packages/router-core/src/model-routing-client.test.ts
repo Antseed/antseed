@@ -212,6 +212,45 @@ describe('ModelRoutingClient', () => {
     expect(state.sendRequest).toHaveBeenCalledTimes(1)
   })
 
+  it('reuses the turn when only machine context around the prompt changes, and ranks a new prompt', async () => {
+    const reminder = (text: string) => `<system-reminder>\n${text}\n</system-reminder>`
+    const environment = (text: string) => `<environment_context>\n  <cwd>/work</cwd>\n  ${text}\n</environment_context>`
+    const text = (...parts: string[]) => ({ role: 'user', content: parts.map(part => ({ type: 'text', text: part })) })
+    const prompt = 'Fix the failing test'
+    const toolCall = { role: 'assistant', content: [{ type: 'tool_use', id: 'tool-1', name: 'run_tests', input: {} }] }
+    const toolResult = { type: 'tool_result', tool_use_id: 'tool-1', content: '1 failed' }
+    const sameTurn: unknown[][] = [
+      [text(reminder('one'), prompt)],
+      [text(prompt), toolCall, { role: 'user', content: [toolResult, { type: 'text', text: reminder('two') }] }],
+      [text(prompt, reminder('three')), toolCall, { role: 'user', content: [toolResult] }, text(reminder('four'), environment('five'))],
+      [{ role: 'user', content: `${environment('six')}\n${prompt}` }, toolCall, { role: 'user', content: environment('seven') }],
+      [{ role: 'user', content: `${prompt}\n${reminder('eight')}` }],
+    ]
+    const state = setup()
+    const select = (messages: unknown[]) => state.client.selectRoute({ ...request(), path: '/v1/messages', body: encode({ model: 'antseed', messages }) }, [peer], state.context)
+    for (const messages of sameTurn) await select(messages)
+    expect(state.sendRequest).toHaveBeenCalledTimes(1)
+    // A new prompt beside the same context is a new turn, and so is text a wrapper never closes.
+    await select([text(prompt), toolCall, text(reminder('one'), 'Now update the docs')])
+    expect(state.sendRequest).toHaveBeenCalledTimes(2)
+    await select([text(prompt), toolCall, text('<system-reminder> is a tag I want to document')])
+    expect(state.sendRequest).toHaveBeenCalledTimes(3)
+  })
+
+  it('still routes a request whose only user text is machine context', async () => {
+    const state = setup()
+    await state.client.selectRoute(request('<system-reminder>one</system-reminder>'), [peer], state.context)
+    await state.client.selectRoute({ ...request(), path: '/v1/responses', body: encode({ model: 'antseed', input: '<environment_context>two</environment_context>' }) }, [peer], state.context)
+    expect(state.sendRequest).toHaveBeenCalledTimes(2)
+  })
+
+  it('reads a long prompt full of unclosed context tags in linear time', async () => {
+    const state = setup()
+    const started = performance.now()
+    await state.client.selectRoute(request('<system-reminder>'.repeat(60_000) + '<environment_context '.repeat(20_000)), [peer], state.context)
+    expect(performance.now() - started).toBeLessThan(1_000)
+  })
+
   it('reads Responses input without altering the downstream request', async () => {
     const state = setup()
     const responses = { ...request(), path: '/v1/responses', body: encode({ model: 'antseed', input: [{ role: 'user', content: [{ type: 'input_text', text: 'Through Responses' }] }] }) }

@@ -7,6 +7,8 @@ import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
 
 const MODELS_TIMEOUT_MS = 5_000
+/** Sellers dialed while a ranking is bought. */
+const DIAL_AHEAD_SELLERS = 3
 
 /**
  * Router model catalogs (free, per routing protocol) in a TanStack Query Core cache: reused for
@@ -74,6 +76,7 @@ export function eligibleRouterCandidates(
   // that all resolve to the same service. Keep one destination per seller, provider and service:
   // routing protocols require unique candidate IDs. The cheapest advertised offer wins.
   const candidatesByKey = new Map<string, ExecutionCandidate>()
+  const eligible: ExecutionCandidate[] = []
   const peerById = new Map<string, PeerInfo>(peers.map((peer) => [peer.peerId, peer]))
   const rawOffers = buildNetworkServiceOffers(peers)
   const offers = preferFreeRoutes
@@ -100,10 +103,6 @@ export function eligibleRouterCandidates(
       ? narrowOfferToFreeProtocols(peer, selectedRaw)
       : selectedRaw
     if (!selectedOffer || selectedOffer.inputUsdPerMillion === undefined || selectedOffer.outputUsdPerMillion === undefined) continue
-    const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
-    // Check peer policy against the model/provider we would actually send, not the automatic alias.
-    const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
-    if (!allowsPeer(policyRequest, peer)) continue
     const candidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
       inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,
@@ -118,6 +117,20 @@ export function eligibleRouterCandidates(
       hasLiveDiffVerdict(peer, plan.serviceId),
     )
     if (preferences && !isModelRouteEligible({ ...candidate, effectiveReputationScore }, preferences)) continue
+    eligible.push(candidate)
+  }
+  // Check peer policy against the model/provider we would actually send, not the automatic alias.
+  // A rewrite parses and encodes the whole prompt, so each model gets one, and only one is held at a time.
+  const allowed = new Set<ExecutionCandidate>()
+  for (const serviceId of new Set(eligible.map(candidate => candidate.serviceId))) {
+    const { body, headers } = overrideRoutedModelInBody(request.body, request.headers, serviceId)
+    for (const candidate of eligible) {
+      if (candidate.serviceId !== serviceId) continue
+      if (allowsPeer(withProviderHeader({ ...request, body, headers }, candidate.provider), candidate.peer)) allowed.add(candidate)
+    }
+  }
+  for (const candidate of eligible) {
+    if (!allowed.has(candidate)) continue
     const key = JSON.stringify([candidate.peerId, candidate.provider, candidate.serviceId])
     const existing = candidatesByKey.get(key)
     if (!existing || routeCandidatePrice(candidate) < routeCandidatePrice(existing)) candidatesByKey.set(key, candidate)
@@ -194,6 +207,10 @@ export async function executeRouterSelection(args: {
   channelBinding?: string;
   /** Under a free-only policy, refuse any rank request that buyer-core would classify as paid. */
   freeOnly?: boolean;
+  /** The conversation's last seller, dialed first. */
+  preferredPeerId?: string | null;
+  /** Connect to sellers in the background while a ranking is bought. Must not throw or wait. */
+  dialAhead?: (peers: PeerInfo[]) => void;
 }): Promise<RouteRecommendation[]> {
   const { node, client, request, peers, conversationKey, signal } = args
   const routingService = args.selection.service
@@ -210,9 +227,12 @@ export async function executeRouterSelection(args: {
         model.provider === candidate.provider && model.serviceId === candidate.serviceId))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
-    const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {
+    const rankable: PeerInfo[] = []
+    const candidates: RouteCandidate[] = allowed.flatMap(({ peer, ...candidate }) => {
       const model = routerModel(candidate.serviceId, candidatePricing(candidate))
-      return model ? [{ ...candidate, routerModel: model }] : []
+      if (!model) return []
+      rankable.push(peer)
+      return [{ ...candidate, routerModel: model }]
     })
     if (!candidates.length) throw new NoEligibleCandidatesError('None of the allowed models can be ranked by this router.')
     const routes = await untilAborted(signal, client.selectRoute(request, peers, {
@@ -229,6 +249,7 @@ export async function executeRouterSelection(args: {
           throw new Error('Routing service billing route is not free under free-only policy')
         }
         args.onRoutingRequest?.(stampedRequest.requestId)
+        args.dialAhead?.(likelySellers(rankable, args.preferredPeerId))
         return node.sendRequest(peer, stampedRequest, {
           ...options, signal,
           ...(args.buyerIdentity ? { buyerIdentity: args.buyerIdentity } : {}),
@@ -258,6 +279,12 @@ export async function executeRouterSelection(args: {
     }
     throw error
   }
+}
+
+/** The sellers a ranking will most likely pick: the conversation's last one, then the most trusted. */
+function likelySellers(peers: PeerInfo[], preferredPeerId?: string | null): PeerInfo[] {
+  const score = (peer: PeerInfo): number => peer.peerId === preferredPeerId ? Infinity : normalizedModelReputationScore(peer) ?? 0
+  return [...new Map(peers.map(peer => [peer.peerId, peer])).values()].sort((a, b) => score(b) - score(a)).slice(0, DIAL_AHEAD_SELLERS)
 }
 
 /** No candidate is left to rank once the buyer's, the key's and the router's model limits apply; nothing was paid. */

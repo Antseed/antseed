@@ -30,20 +30,43 @@ function contentText(content: unknown): string {
   return content.map(block => typeof block?.text === 'string' ? block.text : '').join('\n')
 }
 
+/** Context blocks coding tools put around or beside the user's prompt, and change between the steps of one turn. */
+const CONTEXT_TAG = /<(system-reminder|environment_context)(?:\s[^<>]*)?>/g
+
+/** `content`'s text without complete context blocks; the text around them is kept. */
+function promptText(content: unknown): string {
+  const text = contentText(content)
+  let prompt = ''
+  let end = 0
+  for (const tag of text.matchAll(CONTEXT_TAG)) {
+    if (tag.index < end) continue
+    const closing = `</${tag[1]}>`
+    const close = text.indexOf(closing, tag.index)
+    if (close < 0) break
+    prompt += text.slice(end, tag.index)
+    end = close + closing.length
+  }
+  return (prompt + text.slice(end)).trim()
+}
+
 /**
  * The latest user-written text in a Chat Completions, Messages or Responses body. User messages
- * without text (e.g. Anthropic `tool_result`-only turns) are skipped, so a tool loop keeps
- * resolving to the prompt that started it.
+ * without text (e.g. Anthropic `tool_result`-only turns) or with only machine context
+ * (`CONTEXT_TAG`) are skipped, so a tool loop keeps resolving to the prompt that started it.
+ * When all of it is machine context, that context counts as the text.
  */
 function latestUserText(body: Record<string, unknown>): string {
   const messages = Array.isArray(body.messages) ? body.messages : Array.isArray(body.input) ? body.input : []
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index]
-    if (message?.role !== 'user') continue
-    const text = contentText(message.content)
-    if (text.trim()) return text
+  for (const read of [promptText, contentText]) {
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index]
+      if (message?.role !== 'user') continue
+      const text = read(message.content)
+      if (text.trim()) return text
+    }
+    if (typeof body.input === 'string' && read(body.input).trim()) return read(body.input)
   }
-  return typeof body.input === 'string' ? body.input : ''
+  return ''
 }
 
 /** The routing protocol a target service advertises on its peer. */

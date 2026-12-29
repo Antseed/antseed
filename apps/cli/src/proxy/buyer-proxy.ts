@@ -361,6 +361,8 @@ export const BUYER_RESTART_EXIT_CODE = 75
 const CHAT_REQUEST_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses', 'anthropic-messages']
 
 const MIN_RESTART_INTERVAL_MS = 30_000
+/** Background dials running at once (`_dialAhead`). */
+const MAX_DIALS_AHEAD = 8
 const BALANCE_CACHE_TTL_MS = 15_000
 /** A balance up to this much past its TTL is answered at once while it refreshes. */
 const BALANCE_REVALIDATE_MS = 45_000
@@ -1645,6 +1647,9 @@ export class BuyerProxy {
   private _defaultRouter: DefaultRouterSelection | null = null
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
+  /** Background dials still running (`_dialAhead`), and whether new ones may start: only while this proxy serves. */
+  private readonly _dialsAhead = new Set<string>()
+  private _dialsAheadOpen = false
   private readonly _conversations = new ConversationStore()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
@@ -3009,6 +3014,8 @@ export class BuyerProxy {
     // time: the desktop and the gateway start a new one only after the old
     // one has exited, so no older version is left to write the file again.
     await removeLegacyConversationFiles(this._stateDir)
+    this._dialsAheadOpen = true
+    this._dialDefaultRouter()
     this._startBackgroundRefresh()
     this._startSuspendHeartbeat()
     // Trigger initial discovery immediately so the desktop can show services
@@ -3065,6 +3072,7 @@ export class BuyerProxy {
   }
 
   async stop(): Promise<void> {
+    this._dialsAheadOpen = false
     this._teeVerification.close()
     await this._teeControl.close()
     if (this._stateWatchDebounce) {
@@ -3121,7 +3129,7 @@ export class BuyerProxy {
         if (this._stateWatchDebounce) clearTimeout(this._stateWatchDebounce)
         this._stateWatchDebounce = setTimeout(() => {
           this._stateWatchDebounce = null
-          void this._reloadSessionOverrides().catch(() => {})
+          void this._reloadSessionOverrides().then(() => this._dialDefaultRouter()).catch(() => {})
         }, 50)
       })
       this._stateFileWatching = true
@@ -3388,6 +3396,7 @@ export class BuyerProxy {
     this._cachedPeers = merged
     this._teeVerification.observePeers(merged)
     this._checkTeeSellers(merged)
+    this._dialDefaultRouter()
     this._cacheLastUpdatedAtMs = Date.now()
     this._cacheMutationEpoch += 1
     this._peersPersistPending = true
@@ -3397,6 +3406,28 @@ export class BuyerProxy {
       this._queuePeerStateWrite()
     } else {
       this._schedulePeerStatePersist()
+    }
+  }
+
+  /** Keep a connection to the default router, so a routed request does not wait for its handshake. */
+  private _dialDefaultRouter(): void {
+    const service = this._defaultRouter?.service
+    const router = service && this._cachedPeers.find((peer) => peer.peerId === service.peerId)
+    if (router && routingProtocolOfTarget([router], service)) this._dialAhead([router])
+  }
+
+  /**
+   * Connect to peers a request will likely need, in the background. Sends no request and pays
+   * nothing; a failure only means that the request dials itself, and never counts against the peer.
+   */
+  private _dialAhead(peers: PeerInfo[], buyerIdentity?: string): void {
+    for (const peer of peers) {
+      const key = `${buyerIdentity ?? ''}:${peer.peerId}`
+      if (!this._dialsAheadOpen || this._dialsAhead.has(key) || this._dialsAhead.size >= MAX_DIALS_AHEAD) continue
+      this._dialsAhead.add(key)
+      void Promise.resolve().then(() => this._node.connectToPeer(peer, buyerIdentity))
+        .catch((error: unknown) => log(`Dialing ${peer.peerId.slice(0, 12)}... ahead failed: ${error instanceof Error ? error.message : String(error)}`))
+        .finally(() => this._dialsAhead.delete(key))
     }
   }
 
@@ -5221,6 +5252,8 @@ export class BuyerProxy {
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         freeOnly: isFreeOnlyPolicy(requestPolicy),
+        preferredPeerId: context.preferredConversationPeerId,
+        dialAhead: (sellers) => this._dialAhead(sellers, request.headers[BUYER_IDENTITY_HEADER]),
         ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
         ...(routerBinding ? { channelBinding: routerBinding } : {}),
         signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
