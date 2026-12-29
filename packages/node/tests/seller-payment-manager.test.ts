@@ -3526,6 +3526,9 @@ describe('SellerPaymentManager', () => {
       const CUSTOM_ADDR = '0x' + 'c5'.repeat(20);
       // `0x`: the contract has no channelsAddress(), so it is no facade.
       const noFacade = '0x';
+      /** The close a periodic pass starts runs in the background once no request is being served. */
+      const closeStarted = () => new Promise((resolve) => setTimeout(resolve, 50));
+      const closeRequested = () => ({ closeRequestedAt: BigInt(Math.floor(Date.now() / 1000)) });
       let probe: ReturnType<typeof mockTimedOutProbe>;
       beforeEach(() => { probe = mockTimedOutProbe(); });
       afterEach(() => { probe.mockRestore(); });
@@ -3608,11 +3611,14 @@ describe('SellerPaymentManager', () => {
 
         // Still down: the next pass closes nothing, and the channel stays.
         await mgr.checkTimeouts();
+        await closeStarted();
         expect(close).not.toHaveBeenCalled();
+        expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
 
         // The channel was just active, so no idle timer would close it yet.
         probe.mockResolvedValue(noFacade);
         await mgr.checkTimeouts();
+        await closeStarted();
 
         expect(close).toHaveBeenCalledTimes(1);
         const [, closedChannel, amount, metadata, closeSig] = close.mock.calls[0]!;
@@ -3630,11 +3636,13 @@ describe('SellerPaymentManager', () => {
 
         // The first pass after recovery submits, and the transaction fails.
         await mgr.checkTimeouts();
+        await closeStarted();
         expect(close).toHaveBeenCalledTimes(1);
         expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
 
         // The chain still shows the close request: the next pass closes it.
         await mgr.checkTimeouts();
+        await closeStarted();
 
         expect(close).toHaveBeenCalledTimes(2);
         const [, closedChannel, amount, metadata, closeSig] = close.mock.calls[1]!;
@@ -3664,6 +3672,91 @@ describe('SellerPaymentManager', () => {
         const [, toppedChannel, settleAmount, metadata, settleSig, newMax] = topUp.mock.calls[0]!;
         expect([toppedChannel, settleAmount, metadata, settleSig, newMax]).toEqual([channelId, 1_000_000n, zeroV4, sig, 4_000_000n]);
         expect(mgr.getReserveMax(channelId)).toBe(4_000_000n);
+      });
+
+      it('drops a stored top-up that expired during the outage instead of submitting it, and keeps the channel', async () => {
+        const channelId = makeChannelId(47);
+        const startedAt = Date.now();
+        const deadline = Math.floor(startedAt / 1000) + 5;
+        const topUp = vi.fn<Parameters<ChannelsClient['topUp']>, Promise<string>>(async () => {
+          throw new Error('execution reverted: ChannelExpired()');
+        });
+        const { mgr } = await startSeller(channelId, { deposit: 2_000_000n }, {
+          reserveMaxAmount: '4000000', latestReserveAuthSig: '0xreserve', latestReserveDeadline: deadline,
+        }, (started) => {
+          vi.spyOn(started.channelsClient, 'topUp').mockImplementation(topUp);
+          vi.spyOn(started.channelsClient, 'getTopUpSettledThresholdBps').mockResolvedValue(4_000n);
+        });
+        await mgr.waitForTopUp(channelId, 1_000);
+
+        // The RPC answers again only after the ReserveAuth's deadline.
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(startedAt + 10_000);
+        try {
+          probe.mockResolvedValue(noFacade);
+          await mgr.checkTimeouts();
+          await mgr.waitForTopUp(channelId, 1_000);
+        } finally {
+          clock.mockRestore();
+        }
+
+        expect(topUp).not.toHaveBeenCalled();
+        expect(store.getChannel(channelId)).toMatchObject({
+          status: CHANNEL_STATUS.ACTIVE, reserveMaxAmount: null, latestReserveAuthSig: null, latestReserveDeadline: null,
+        });
+        expect(mgr.isChannelBlocked(channelId)).toBe(false);
+        expect(mgr.getReserveMax(channelId)).toBe(2_000_000n);
+      });
+
+      it('closes at the on-chain settled amount when the chain settled past the stored auth', async () => {
+        probe.mockResolvedValue(noFacade);
+        const channelId = makeChannelId(48);
+        // Another process settled 1.5M; the stored auth is for 1.0M, which no close can submit.
+        const { mgr, close } = await startSeller(channelId, { settled: 1_500_000n });
+        vi.mocked(mgr.channelsClient.getSession).mockResolvedValue(
+          makeOnChainChannel(buyerIdentity, sellerIdentity, { settled: 1_500_000n, ...closeRequested() }),
+        );
+
+        await mgr.checkTimeouts();
+        await closeStarted();
+
+        expect(close).toHaveBeenCalledTimes(1);
+        const [, closedChannel, amount, metadata, closeSig] = close.mock.calls[0]!;
+        expect([closedChannel, amount, metadata, closeSig]).toEqual([channelId, 1_500_000n, '0x', '0x']);
+        expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.SETTLED);
+      });
+
+      it('lets a request being served bill and the buyer sign for it before closing a channel the periodic check finds asked to close', async () => {
+        probe.mockResolvedValue(noFacade);
+        const channelId = makeChannelId(49);
+        const { mgr, close } = await startSeller(channelId);
+        // A billable stream is running when the periodic check is the first to see the close request.
+        mgr.beginBillableRequest(buyerIdentity.peerId);
+        vi.mocked(mgr.channelsClient.getSession).mockResolvedValue(
+          makeOnChainChannel(buyerIdentity, sellerIdentity, { settled: 0n, ...closeRequested() }),
+        );
+
+        await mgr.checkTimeouts();
+        await closeStarted();
+        expect(close).not.toHaveBeenCalled();
+        // No new work is admitted on it meanwhile.
+        expect(mgr.isChannelBlocked(channelId)).toBe(true);
+
+        // The stream ends: its spend is recorded and the buyer signs for it.
+        mgr.recordSpend(channelId, 700_000n);
+        const meta: SpendingAuthMetadata = { cumulativeInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 0n };
+        const metadataHash = computeMetadataHash(meta);
+        const finalSig = await signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, CUSTOM_ADDR), {
+          channelId, cumulativeAmount: 1_200_000n, metadataHash,
+        });
+        await expect(mgr.handleSpendingAuth(buyerIdentity.peerId, {
+          channelId, cumulativeAmount: '1200000', metadataHash, metadata: encodeMetadata(meta), spendingAuthSig: finalSig,
+        }, mux)).resolves.toBe('accepted');
+        mgr.endBillableRequest(buyerIdentity.peerId);
+
+        await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+        const [, closedChannel, amount, metadata, closeSig] = close.mock.calls[0]!;
+        expect([closedChannel, amount, metadata, closeSig]).toEqual([channelId, 1_200_000n, encodeMetadata(meta), finalSig]);
+        expect(store.getChannel(channelId)!.tokensDelivered).toBe('1200000');
       });
     });
 

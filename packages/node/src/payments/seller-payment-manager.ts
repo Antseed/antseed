@@ -2703,6 +2703,18 @@ export class SellerPaymentManager {
           }
           const latest = this._pendingTopUp.get(channelId);
           if (!latest) break;
+          // Its ReserveAuth may have expired while it waited (a probe outage):
+          // topUp() would revert ChannelExpired, a permanent failure that
+          // closes the channel. Forget it instead; the channel goes on at its
+          // current deposit, and a newer stored top-up stays.
+          if (latest.deadline <= Math.floor(Date.now() / 1000)) {
+            debugWarn(`[SellerPayment] Dropping expired topUp: channel=${channelId.slice(0, 18)}... newMax=${latest.newMaxAmount} deadline=${latest.deadline}`);
+            this._pendingTopUp.delete(channelId);
+            if (this._channelStore.getChannel(channelId)?.latestReserveAuthSig === latest.reserveAuthSig) {
+              this._clearPersistedTopUp(channelId, latest.newMaxAmount);
+            }
+            break;
+          }
           const { amount, metadata, sig } = this._getSettleParams(channelId);
           this._topUpInFlight.set(channelId, latest.newMaxAmount);
           let outcome: Awaited<ReturnType<SellerPaymentManager['_retryPendingTopUp']>>;
@@ -3451,13 +3463,10 @@ export class SellerPaymentManager {
         const accepted = this._acceptedCumulative.get(channel.sessionId)
           || (this._restorePersistedSpendingAuth(channel) ?? 0n);
         if (this._mustStopServingForPendingClose(onChainState.channel)) this._endRestartAsk(channel.sessionId);
-        // The buyer asked on-chain to close, as startup checks: the event may
-        // never have reached this process (it was offline, or the poller
-        // started later), or its close was deferred or failed. The buyer can
-        // withdraw once the grace period ends, so it waits for no idle timer;
-        // read from the state this pass already has, it costs no extra call.
+        // The buyer asked on-chain to close, as startup checks; read from the
+        // state this pass already has, it costs no extra call.
         if (onChainState.status === 'active' && this._mustStopServingForPendingClose(onChainState.channel)) {
-          await this.handleCloseRequested(channel.sessionId);
+          await this._closeRequestedChannel(channel, accepted, onChainState.channel.settled);
           continue;
         }
         if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
@@ -3731,6 +3740,38 @@ export class SellerPaymentManager {
    * marks the channel closed and releases the remaining reserved deposit back
    * to the buyer.
    */
+  /**
+   * A channel the periodic check finds its buyer asked on-chain to close: the
+   * event may never have reached this process (it was offline, or the poller
+   * started later), or the close it started was deferred or failed. The buyer
+   * can withdraw once the grace period ends, so no idle timer waits, and every
+   * pass tries again until the channel ends.
+   *
+   * It admits no new request. With nothing signed it is cleaned up locally, as
+   * on the event. Otherwise the requests being served record their spend and
+   * the buyer's auths for them arrive (closeSessionWhenIdle) before it closes
+   * at the latest auth, or, when the chain has settled past that auth, at the
+   * settled amount, which needs no signature.
+   */
+  private async _closeRequestedChannel(channel: StoredChannel, accepted: bigint, onChainSettled: bigint): Promise<void> {
+    const { sessionId: channelId, peerId } = channel;
+    if (accepted === 0n) {
+      await this.handleCloseRequested(channelId);
+      return;
+    }
+    this._blockedChannels.add(channelId);
+    if (this._idleCloses.has(channelId) || this._closingChannels.has(channelId)) return;
+    if (this._getSettleParams(channelId).amount < onChainSettled) {
+      // A later pass decides once the requests being served have billed: their auths may reach past it.
+      if (this.hasInFlightRequests(peerId)) return;
+      await this._closeWithoutAuth(channelId, peerId, onChainSettled);
+      return;
+    }
+    void this.closeSessionWhenIdle(peerId).catch((err) => {
+      debugWarn(`[SellerPayment] Failed to close ${channelId.slice(0, 18)}... after its close request: ${this._formatError(err)}`);
+    });
+  }
+
   private async _closeWithoutAuth(channelId: string, peerId: string, onChainSettled: bigint): Promise<void> {
     const retries = this._closeRetryCount.get(channelId) ?? 0;
     if (retries >= SellerPaymentManager.MAX_CLOSE_RETRIES) {
