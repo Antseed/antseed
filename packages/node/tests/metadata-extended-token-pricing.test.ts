@@ -4,6 +4,7 @@ import { Wallet } from 'ethers';
 import { PeerAnnouncer, type AnnouncerConfig } from '../src/discovery/announcer.js';
 import { decodeMetadata, encodeMetadata, encodeMetadataForSigning, getMetadataCodec } from '../src/discovery/metadata-codec.js';
 import { validateMetadata } from '../src/discovery/metadata-validator.js';
+import { PeerLookup } from '../src/discovery/peer-lookup.js';
 import { mergeProviderAnnouncements, type PeerMetadata, type ServiceTokenPricing } from '../src/discovery/peer-metadata.js';
 import { hexToBytes, verifySignature } from '../src/p2p/identity.js';
 import { toPeerId } from '../src/types/peer.js';
@@ -115,6 +116,28 @@ describe('metadata v22: cache-write prices and context tiers', () => {
       expect(received.providers[0]!.services).toEqual(services);
       expect(verifySignature(received.peerId, hexToBytes(received.signature), encodeMetadataForSigning(received))).toBe(true);
     }
+  });
+
+  const above10: Array<[string, ServiceTokenPricing]> = [
+    ['a tier', { ...FLAT, contextTiers: [{ aboveInputTokens: 32_000, inputUsdPerMillion: 10.1, outputUsdPerMillion: 2 }] }],
+    ['a cache-write price', { ...FLAT, cacheWriteUsdPerMillion: 10.1 }],
+  ];
+  it.each(above10)('neither announces %s above 10 times its base price nor reads one from a seller, not even at its base price', async (_name, dear) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const announced = (await announce(['flat', 'long'], { flat: FLAT, long: dear })).getMetadataForVersion(22);
+    expect(announced?.providers[0]!.services ?? []).not.toContain('long');
+    expect(warn.mock.calls.join()).toContain('must be at most 10 times');
+    warn.mockRestore();
+
+    const found = async (long: ServiceTokenPricing) => {
+      const metadata = decodeMetadata(encodeMetadata({ ...seller(), providers: [{ ...seller().providers[0]!, servicePricing: { flat: FLAT, long } }] }));
+      const lookup = new PeerLookup({
+        dht: { lookup: async () => [{ host: '192.0.2.1', port: 6882 }] } as never, metadataResolver: { resolve: async () => metadata },
+        requireValidSignature: false, allowStaleMetadata: true, maxAnnouncementAgeMs: 60_000, maxResults: 50,
+      });
+      return (await lookup.findByPeerId(metadata.peerId)).length;
+    };
+    expect([await found(EXTENDED), await found(dear)]).toEqual([1, 0]);
   });
 
   it('announces the services a provider lists when it keeps the price of one it does not', async () => {
