@@ -274,7 +274,7 @@ test('config seller can price a service\'s cache writes and context tiers, keeps
   await program.parseAsync(['node', 'antseed', '--config', path, 'config', 'seller', 'add-service', 'inference', 'kimi-k2.6', '--output', '3']);
   const expected = { inputUsdPerMillion: 0.6, outputUsdPerMillion: 3, cacheWriteUsdPerMillion: 0.75, contextTiers };
   assert.deepEqual(readServices(path)['kimi-k2.6']!['pricing'], expected);
-  await assert.rejects(set(path, `${pricing}.contextTiers`, JSON.stringify([...contextTiers, ...contextTiers])), /contextTiers\[1\]\.aboveInputTokens must be a whole number above 200000/);
+  await assert.rejects(set(path, `${pricing}.contextTiers`, JSON.stringify([...contextTiers, ...contextTiers])), /contextTiers\[1\]\.aboveInputTokens must be a whole number from 200001 to 10000000/);
   await assert.rejects(set(path, 'seller.providers.inference.defaults.cacheWriteUsdPerMillion', '1'), /"cacheWriteUsdPerMillion" is not a field/);
   assert.deepEqual(readServices(path)['kimi-k2.6']!['pricing'], expected);
 });

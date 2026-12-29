@@ -1,6 +1,6 @@
-import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
+import { isEncryptedReasoning, isStreamError, parseJsonObject, type ImageRequestFacts } from '@antseed/api-adapter';
 import type { ServiceTokenPricing } from '@antseed/protocol/peer-metadata';
-import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
+import { estimateTokensFromBytes, estimateTokensFromBytesSampled, PROMPT_ESTIMATE_TIER_MARGIN } from './pricing.js';
 import { parseResponseUsage, readStreamEvents, type ResponseUsage } from './response-usage.js';
 
 const encoder = new TextEncoder();
@@ -16,6 +16,8 @@ const GENERATED_FIELDS = new Set(['content', 'text', 'reasoning_content', 'reaso
 const ATTACHMENT_PARTS = new Set(['image_url', 'input_audio', 'file', 'input_image', 'input_file', 'image', 'document']);
 /** What one attachment counts as: roughly what chat upstreams bill for an image. */
 const ATTACHMENT_TOKENS = 1_290;
+/** The most one image comes to: upstreams count a large one at up to 4,784. */
+const MAX_IMAGE_TOKENS = 4 * ATTACHMENT_TOKENS;
 /** The reasoning fields of a chat message or delta, which some upstreams fill with an encrypted item instead of text. */
 const REASONING_FIELDS = new Set(['reasoning_content', 'reasoning']);
 
@@ -77,72 +79,137 @@ function promptTokens(request: Record<string, unknown> | null, requestBody: Uint
 }
 
 const isString = (value: unknown): value is string => typeof value === 'string';
+const isFilled = (value: unknown): boolean => isString(value) && value !== '';
 
 /**
- * Whether a content part is an image in the form its API defines: OpenAI Chat `image_url` (a URL
- * string or `{ url }`), OpenAI Responses `input_image` (`image_url` or `file_id`) or Anthropic
- * Messages `image` (a `source` of a known type). An upstream resizes an image before it reads it, so
- * its tokens stay near the flat allowance however large its encoding is.
+ * Where a content part has the data of its image (an object and its field), in the form its API defines:
+ * OpenAI Chat `image_url` (a URL string or `{ url }`), OpenAI Responses `input_image` and
+ * `computer_screenshot` (`image_url` or `file_id`), `image_generation_call` and the `image` of a code
+ * interpreter, or Anthropic Messages `image` (a `source` of a known type). An upstream resizes an image
+ * before it reads it, so its tokens stay near the flat allowance however large its encoding is.
  */
-function isImagePart(part: Record<string, unknown>): boolean {
+function imageData(part: Record<string, unknown>): [holder: object, field: string] | undefined {
+  const at = (holder: unknown, field: string): [object, string] | undefined => isRecord(holder) && isString(holder[field]) ? [holder, field] : undefined;
   switch (part.type) {
-    case 'image_url': return isString(part.image_url) || (isRecord(part.image_url) && isString(part.image_url.url));
-    case 'input_image': return isString(part.image_url) || isString(part.file_id);
-    case 'image': return isRecord(part.source) && ['base64', 'url', 'file'].includes(part.source.type as string);
-    default: return false;
+    case 'image_url': {
+      const url = at(part.image_url, 'url');
+      // An `image_url` with nothing but its `url` goes whole.
+      return url && Object.keys(url[0]).length === 1 ? [part, 'image_url'] : url ?? at(part, 'image_url');
+    }
+    case 'input_image':
+    case 'computer_screenshot': return at(part, 'image_url') ?? at(part, 'file_id');
+    case 'image_generation_call': return at(part, 'result');
+    case 'image': {
+      const type = isRecord(part.source) ? part.source.type : undefined;
+      return at(part, 'url') ?? at(part.source, type === 'base64' ? 'data' : type === 'file' ? 'file_id' : 'url');
+    }
+    default: return undefined;
   }
 }
 
 /**
- * The image parts of a chat request, found only where the APIs put content: the parts of each message
- * (`messages[].content[]`, Responses `input[].content[]`), of an Anthropic tool result inside them,
- * and of a Responses tool output (`input[].output[]`). An object shaped like an image anywhere else
- * (a tool's input or schema, a default, application data) is text the model reads, and counts as text.
+ * Whether a content part is a file or video, whose tokens its size doesn't bound: by id or link the request
+ * doesn't carry it, and inline it may be compressed. An Anthropic `document` made of text or parts does count.
  */
-function imageParts(request: Record<string, unknown>): Set<object> {
-  const found = new Set<object>();
-  const addFrom = (parts: unknown, nested: boolean): void => {
-    if (!Array.isArray(parts)) return;
-    for (const part of parts) {
+function isFilePart(part: Record<string, unknown>): boolean {
+  return ['file', 'input_file', 'video_url', 'input_video_reference', 'container_upload'].includes(part.type as string)
+    || (part.type === 'document' && isRecord(part.source) && !['text', 'content'].includes(part.source.type as string));
+}
+
+/**
+ * The content parts of a chat request (a message is none), found only where the APIs put them: in each message, tool result
+ * and document made of parts, in the output of a Responses item, and the images of an earlier answer sent
+ * back. An object shaped like an image anywhere else (a tool's input or schema, a default, application
+ * data) is text the model reads, and counts as text.
+ */
+function contentParts(request: Record<string, unknown>): Record<string, unknown>[] {
+  const found: Record<string, unknown>[] = [];
+  // The deepest is a document a web fetch found: message, tool result, fetch result, document, part.
+  const addFrom = (parts: unknown, levels: number): void => {
+    for (const part of Array.isArray(parts) ? parts : [parts]) {
       if (!isRecord(part)) continue;
-      if (isImagePart(part)) found.add(part);
-      else if (nested && part.type === 'tool_result') addFrom(part.content, false);
+      if (part.role === undefined) found.push(part);
+      if (levels === 1) continue;
+      for (const inner of [part.content, part.output, part.outputs, part.images, isRecord(part.source) && part.source.content]) addFrom(inner, levels - 1);
     }
   };
-  for (const list of [request.messages, request.input]) {
-    if (!Array.isArray(list)) continue;
-    for (const item of list) {
-      if (!isRecord(item)) continue;
-      addFrom(item.content, true);
-      if (item.type === 'function_call_output') addFrom(item.output, false);
-    }
-  }
+  addFrom(request.messages, 5);
+  addFrom(request.input, 5);
   return found;
 }
 
+/** A chat request as sent, with only the data of each image left out, and how many there are. The body as sent when it is not a JSON object or nested too deeply to write again. */
+function withoutImages(body: Uint8Array, request: Record<string, unknown> | null): { body: Uint8Array; images: number } {
+  try {
+    const images = new Map<unknown, string>();
+    for (const part of request ? contentParts(request) : []) {
+      const data = imageData(part);
+      if (data) images.set(...data);
+    }
+    if (images.size > 0) {
+      const text = JSON.stringify(request, function (this: unknown, key: string, value: unknown) { return images.get(this) === key ? undefined : value; });
+      return { body: encoder.encode(text), images: images.size };
+    }
+  } catch { /* by its bytes */ }
+  return { body, images: 0 };
+}
+
 /**
- * The prompt tokens of a chat request, for checks before it goes upstream (buyer limits, whether a
- * reserve covers it): `request` is `body` parsed. Each image part counts the flat allowance, never its
+ * The prompt of a chat request, for checks before it goes upstream (buyer limits, whether a reserve covers
+ * it): `request` is `body` parsed. In `promptTokens`, each image part counts the flat allowance, never its
  * base64, which is megabytes of body but not of tokens. Everything else, audio, files, documents and
  * anything image-shaped outside a content part, counts by its bytes as before, so the estimate never
  * drops below what those can cost. The text is sampled (`estimateTokensFromBytesSampled`), and a body
- * without image parts is not written again.
+ * without image parts is not written again. `largestPrompt` is how large it may come out at context tiers:
+ * twice its text's estimate, and each image as the largest one.
  */
-export function estimatePromptTokensForChecks(request: Record<string, unknown>, body: Uint8Array): number {
-  const images = imageParts(request);
-  if (images.size === 0) return estimateTokensFromBytesSampled(body);
-  const text = JSON.stringify(request, (_key: string, value: unknown) => (
-    isRecord(value) && images.has(value) ? { type: value.type } : value
-  ));
-  return estimateTokensFromBytesSampled(encoder.encode(text)) + images.size * ATTACHMENT_TOKENS;
+export function promptForChecks(body: Uint8Array, request = parseJsonObject(body)): { promptTokens: number; largestPrompt: number } {
+  const sent = withoutImages(body, request);
+  const text = estimateTokensFromBytesSampled(sent.body);
+  return { promptTokens: text + sent.images * ATTACHMENT_TOKENS, largestPrompt: text * PROMPT_ESTIMATE_TIER_MARGIN + sent.images * MAX_IMAGE_TOKENS };
 }
 
-/** `estimatePromptTokensForChecks` of a request as sent: by its bytes alone when it is not a JSON object, or nested too deeply to write again. */
-export function estimateRequestPromptTokens(body: Uint8Array, parsed = parseJsonObject(body)): number {
-  try {
-    if (parsed) return estimatePromptTokensForChecks(parsed, body);
-  } catch { /* by its bytes */ }
-  return estimateTokensFromBytesSampled(body);
+/** The `promptTokens` of `promptForChecks`. */
+export function estimateRequestPromptTokens(body: Uint8Array, request = parseJsonObject(body)): number {
+  return promptForChecks(body, request).promptTokens;
+}
+
+/** Tools the upstream runs itself, by their type in the Messages and Responses APIs. The client runs bash, text editor, computer and memory tools. */
+const UPSTREAM_TOOLS = /^(web_search|web_fetch|file_search|code_interpreter|code_execution|mcp)(_|$)/;
+
+/** The input an answer can be billed for at a cache-write price or context tiers, by the request alone (see `requestInputLimit`). */
+export interface RequestInputLimit {
+  /** What the request itself comes to at most: its bytes, since no token is shorter, and each image as the largest one. */
+  size: number;
+  /** The most input that counts for its answer. Absent when its size doesn't tell: the bound of any answer (`boundedUsage`) holds. */
+  counted?: number;
+}
+
+/**
+ * How much input an answer to this request can be billed for at a cache-write price or context tiers.
+ * The buyer writes the request, so no figure in the answer changes it. An agent that serves a request
+ * can't have such prices, so what the seller adds to it is a prompt of its own, not an agent's turns.
+ */
+export function requestInputLimit(body: Uint8Array, request = parseJsonObject(body)): RequestInputLimit {
+  const sent = withoutImages(body, request);
+  const size = sent.body.length + sent.images * MAX_IMAGE_TOKENS;
+  const conversation = request?.conversation;
+  const isUnknown = request !== null && (isFilled(request.previous_response_id)
+    || isFilled(isRecord(conversation) ? conversation.id : conversation)
+    || (isRecord(request.prompt) && isFilled(request.prompt.id))
+    || [request.input].flat().some((item) => isRecord(item) && item.type === 'item_reference' && isFilled(item.id))
+    || contentParts(request).some(isFilePart)
+    || isRecord(request.web_search_options)
+    || [request.tools].flat().some((tool) => isRecord(tool) && isString(tool.type) && UPSTREAM_TOOLS.test(tool.type))
+    || [request.mcp_servers].flat().some(isRecord));
+  return { size, ...(isUnknown ? {} : { counted: size + ADDED_INPUT_TOKEN_ALLOWANCE }) };
+}
+
+/** `requestInputLimit` of an image request, by what the buyer read of it: the pictures of an edit are in its body, a form or JSON. */
+export function imageInputLimit(facts: ImageRequestFacts, request: Record<string, unknown> | null): RequestInputLimit {
+  const pictures = facts.inputImages || [request?.image, request?.images, request?.mask].flat().filter(Boolean).length;
+  const size = (facts.promptTokens ?? 0) * PROMPT_ESTIMATE_TIER_MARGIN + pictures * MAX_IMAGE_TOKENS;
+  return { size, counted: size + ADDED_INPUT_TOKEN_ALLOWANCE };
 }
 
 const positive = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
@@ -205,7 +272,7 @@ const MAX_ADDED_INPUT_TOKENS = 2_000_000;
  * (`elapsedMs`), cuts output no model could write in that time, and input
  * beyond the request's own bytes plus what the seller could add to it (its
  * system prompt, an agent's turns) in that time, never more than
- * MAX_ADDED_INPUT_TOKENS. Cached and fresh input are always parts of the
+ * MAX_ADDED_INPUT_TOKENS, or than `mostInput`. Cached and fresh input are always parts of the
  * input, never more than it, and cache writes a part of the fresh input. So a seller's usage figure alone can never make
  * the buyer owe more. Usage already within every bound comes back as the same
  * object.
@@ -215,12 +282,13 @@ export function boundedUsage(
   requestBytes: number,
   elapsedMs: number | undefined,
   requestedOutputLimit = 0,
+  mostInput = Infinity,
 ): ResponseUsage {
   const seconds = elapsedMs === undefined ? Infinity : Math.max(0, elapsedMs) / 1000;
   const timeLimit = Math.ceil(OUTPUT_TOKEN_ALLOWANCE + seconds * MAX_OUTPUT_TOKENS_PER_SECOND);
   const requestLimit = (requestedOutputLimit > 0 ? requestedOutputLimit : DEFAULT_OUTPUT_LIMIT) * AGENT_OUTPUT_MULTIPLIER;
   const maxOutput = Math.min(timeLimit, requestLimit);
-  const maxInput = Math.ceil(requestBytes + Math.min(ADDED_INPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND, MAX_ADDED_INPUT_TOKENS));
+  const maxInput = Math.min(mostInput, Math.ceil(requestBytes + Math.min(ADDED_INPUT_TOKEN_ALLOWANCE + seconds * MAX_ADDED_INPUT_TOKENS_PER_SECOND, MAX_ADDED_INPUT_TOKENS)));
   const withinBounds = usage.outputTokens <= maxOutput
     && usage.inputTokens <= maxInput
     && usage.cachedInputTokens <= usage.inputTokens

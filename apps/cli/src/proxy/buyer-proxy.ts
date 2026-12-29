@@ -2128,6 +2128,7 @@ export class BuyerProxy {
       outputUsdPerMillion: highest?.outputUsdPerMillion ?? null,
       cachedInputUsdPerMillion: highest?.cachedInputUsdPerMillion ?? null,
       cacheWriteUsdPerMillion: highest?.cacheWriteUsdPerMillion ?? null,
+      extendedTokenPricing: offer !== null && hasTokenPrices(offer) && hasExtendedTokenPricing(offer),
       imageUsdPerImage: imageOfferForRequest ? (offer.maxImageUsdPerImage ?? offer.minImageUsdPerImage ?? null) : null,
       ...(freeBillingRoute !== undefined ? { freeBillingRoute } : {}),
       unverifiedReason: this._unverifiedReason(peer),

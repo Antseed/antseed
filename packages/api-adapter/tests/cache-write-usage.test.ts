@@ -13,14 +13,15 @@ const decoder = new TextDecoder();
 /** 100 input tokens: 20 plain, 50 read from the cache and 30 written to it. */
 const SPLIT = { inputTokens: 100, outputTokens: 7, freshInputTokens: 50, cachedInputTokens: 50, cacheWriteInputTokens: 30 };
 
-const USAGE: Partial<Record<ServiceApiProtocol, Record<string, unknown>>> = {
-  [MESSAGES]: { input_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 7 },
-  [CHAT]: { prompt_tokens: 100, completion_tokens: 7, total_tokens: 107, prompt_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } },
-  [RESPONSES]: { input_tokens: 100, output_tokens: 7, total_tokens: 107, input_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 } },
-};
+/** 100 input tokens, as each API reports them. */
+const usageOf = (read: number, written: number): Partial<Record<ServiceApiProtocol, Record<string, unknown>>> => ({
+  [MESSAGES]: { input_tokens: 100 - read - written, cache_read_input_tokens: read, cache_creation_input_tokens: written, output_tokens: 7 },
+  [CHAT]: { prompt_tokens: 100, completion_tokens: 7, total_tokens: 107, prompt_tokens_details: { cached_tokens: read, cache_write_tokens: written } },
+  [RESPONSES]: { input_tokens: 100, output_tokens: 7, total_tokens: 107, input_tokens_details: { cached_tokens: read, cache_write_tokens: written } },
+});
+const USAGE = usageOf(50, 30);
 
-function sellerJson(protocol: ServiceApiProtocol): Record<string, unknown> {
-  const usage = USAGE[protocol];
+function sellerJson(protocol: ServiceApiProtocol, usage = USAGE[protocol]): Record<string, unknown> {
   if (protocol === MESSAGES) {
     return { id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [{ type: 'text', text: 'Done.' }], stop_reason: 'end_turn', stop_sequence: null, usage };
   }
@@ -57,10 +58,10 @@ function sellerStream(protocol: ServiceApiProtocol): string {
     + event('response.completed', { response: sellerJson(RESPONSES) });
 }
 
-function translate(from: ServiceApiProtocol, to: ServiceApiProtocol, streamRequested: boolean): string {
+function translate(from: ServiceApiProtocol, to: ServiceApiProtocol, streamRequested: boolean, usage = USAGE): string {
   const answer = transformResponse({
     requestId: 'req-cache-write', statusCode: 200, headers: { 'content-type': 'application/json' },
-    body: encoder.encode(JSON.stringify(sellerJson(from))),
+    body: encoder.encode(JSON.stringify(sellerJson(from, usage[from]))),
   }, { from, to, streamRequested });
   return decoder.decode(answer!.body);
 }
@@ -99,6 +100,15 @@ describe('cache counts of a translated answer', () => {
     if (to === MESSAGES) {
       const start = JSON.parse(stream.split('\n').find((line) => line.startsWith('data: '))!.slice(6)) as Record<string, any>;
       expect(start.message.usage).toEqual({ input_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 30, output_tokens: 0 });
+    }
+  });
+
+  it.each(PAIRS)('$from to $to keeps an input that is all reads or all writes', ({ from, to }) => {
+    for (const [read, written] of [[100, 0], [0, 100]] as const) {
+      const usage = usageOf(read, written);
+      for (const answer of [JSON.parse(translate(from, to, false, usage)) as Record<string, unknown>, { usage: clientUsage(translate(from, to, true, usage)) }]) {
+        expect({ cacheWriteInputTokens: 0, ...extractUsage(answer) }).toEqual({ inputTokens: 100, outputTokens: 7, freshInputTokens: written, cachedInputTokens: read, cacheWriteInputTokens: written });
+      }
     }
   });
 

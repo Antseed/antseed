@@ -109,6 +109,11 @@ function makeChannelId(n: number): string {
   return '0x' + n.toString(16).padStart(2, '0').repeat(32);
 }
 
+/** A stored signature placeholder in the form the Channels contract accepts (low s, v 27); `r` tells them apart. */
+function storedSig(rByte: string): string {
+  return '0x' + rByte.repeat(32) + '11'.repeat(32) + '1b';
+}
+
 function makeOnChainChannel(buyer: Identity, seller: Identity, overrides: Record<string, unknown> = {}) {
   return {
     buyer: buyer.wallet.address,
@@ -2903,7 +2908,7 @@ describe('SellerPaymentManager', () => {
   });
 
   describe('timed-out channel close retry', () => {
-    const AUTH_SIG = '0x' + 'aa'.repeat(65);
+    const AUTH_SIG = storedSig('aa');
 
     function storeTimedOutChannel(channelId: string): void {
       const now = Date.now();
@@ -3452,8 +3457,8 @@ describe('SellerPaymentManager', () => {
         settledAt: null,
         settledAmount: null,
         status: CHANNEL_STATUS.ACTIVE,
-        latestBuyerSig: '0xdead',
-        latestSpendingAuthSig: '0xdead',
+        latestBuyerSig: storedSig('de'),
+        latestSpendingAuthSig: storedSig('de'),
         latestMetadata: null,
         createdAt: now,
         updatedAt: now,
@@ -4247,7 +4252,7 @@ describe('SellerPaymentManager', () => {
       seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
         authMax: '600000',
         tokensDelivered: '100000',
-        latestSpendingAuthSig: '0xoldauth',
+        latestSpendingAuthSig: storedSig('01'),
       });
 
       const mgr = makeFreshManager();
@@ -4272,7 +4277,7 @@ describe('SellerPaymentManager', () => {
       seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
         authMax: '800000',
         tokensDelivered: '100000',
-        latestSpendingAuthSig: '0xceilingauth',
+        latestSpendingAuthSig: storedSig('ce'),
       });
       const mgr = makeFreshManager();
       vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(
@@ -4283,7 +4288,7 @@ describe('SellerPaymentManager', () => {
 
       // A colony pool pays the worker attribution it carries (signed at the reserve ceiling) on close.
       const settleParams = (mgr as unknown as { _getSettleParams: (id: string) => { amount: bigint; sig: string } })._getSettleParams(channelId);
-      expect(settleParams).toMatchObject({ amount: 800_000n, sig: '0xceilingauth' });
+      expect(settleParams).toMatchObject({ amount: 800_000n, sig: storedSig('ce') });
     });
 
     it('preserves valid auth when authMax > on-chain settled', async () => {
@@ -4292,7 +4297,7 @@ describe('SellerPaymentManager', () => {
       seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
         authMax: '1000000',
         tokensDelivered: '100000',
-        latestSpendingAuthSig: '0xvalidauth',
+        latestSpendingAuthSig: storedSig('0a'),
       });
 
       const mgr = makeFreshManager();
@@ -4312,7 +4317,7 @@ describe('SellerPaymentManager', () => {
       const channelId = makeChannelId(38);
       seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
         tokensDelivered: '800000',
-        latestSpendingAuthSig: '0xvalidauth',
+        latestSpendingAuthSig: storedSig('0a'),
       });
 
       const mgr = makeFreshManager();
@@ -4387,7 +4392,7 @@ describe('SellerPaymentManager', () => {
       const closeArgs = closeSpy.mock.calls[0]!;
       expect(closeArgs[1]).toBe(channelId);
       expect(closeArgs[2]).toBe(1_000_000n);
-      expect(closeArgs[4]).toBe('0xdead');
+      expect(closeArgs[4]).toBe(storedSig('de'));
       expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.SETTLED);
       expect(mgr.hasSession(buyerIdentity.peerId)).toBe(false);
     });
@@ -4481,7 +4486,7 @@ describe('SellerPaymentManager', () => {
         await mgr.checkTimeouts();
 
         expect(settle).not.toHaveBeenCalled();
-        expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, SIGNED, metadata, '0xdead']]);
+        expect(close.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, SIGNED, metadata, storedSig('de')]]);
         expect(store.getChannel(channelId)).toMatchObject({ status: CHANNEL_STATUS.SETTLED, settledAmount: SIGNED.toString() });
         expect(mgr.hasSession(buyerIdentity.peerId)).toBe(false);
       });
@@ -4507,7 +4512,7 @@ describe('SellerPaymentManager', () => {
 
         advance(1);
         await mgr.checkTimeouts();
-        expect(settle.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, SIGNED, metadata, '0xdead']]);
+        expect(settle.mock.calls.map((call) => call.slice(1))).toEqual([[channelId, SIGNED, metadata, storedSig('de')]]);
 
         // Past the retry spacing there is still nothing new to settle.
         advance(2 * MINUTE);
