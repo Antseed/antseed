@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { Wallet } from 'ethers';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
+import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
+import { computeCostUsdc } from '../src/payments/pricing.js';
+import { extractUsage, extractUsageBeforeDetailsSubset } from '@antseed/api-adapter';
 import { ChannelStore, CHANNEL_STATUS } from '../src/payments/channel-store.js';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
 import type { Identity } from '../src/p2p/identity.js';
@@ -440,6 +443,218 @@ describe('review probes: buyer NeedAuth accounting', () => {
     expect(signed(), 'close signed again').toBe(WINDOW + 120_000n);
     await sellerSends(claim('r1', 100_000n, WINDOW + 500_000n));
     expect(signed(), 'r1 charged after the reopen paid it').toBe(WINDOW + 120_000n);
+  });
+
+  it('an older seller that adds prompt_tokens_details.cached_tokens to input_tokens is still paid past the overdraft window', async () => {
+    // The seller's release reads this usage as 1,800,000 input tokens (800,000 cached); this buyer reads 1,000,000
+    // (800,000 of them cached). Each charge is about 400,000 above 1.4x the buyer's own cost, so without judging the
+    // older seller's claim by its own reading the gap uses up the 500,000 window by the second request and the
+    // seller answers 402 from then on.
+    shutdown();
+    await boot(1_000_000_000n);
+    const negotiator = new BuyerPaymentNegotiator(
+      {} as never, manager, null, null, null, {} as never, { emit: () => true },
+    );
+    const usage = { input_tokens: 1_000_000, output_tokens: 50, prompt_tokens_details: { cached_tokens: 800_000 } };
+    const body = new TextEncoder().encode(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'Hello' } }], usage }));
+    const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] }));
+    const priced = (read: typeof extractUsage): bigint => {
+      const { freshInputTokens, cachedInputTokens, outputTokens } = read({ usage });
+      return computeCostUsdc(freshInputTokens, outputTokens, PRICING, cachedInputTokens);
+    };
+    const olderSellerCharge = priced(extractUsageBeforeDetailsSubset);
+    expect(olderSellerCharge).toBeGreaterThan(BigInt(Math.ceil(Number(priced(extractUsage)) * 1.4)) + WINDOW / 2n);
+
+    let spent = 0n;
+    for (let index = 1; index <= 5; index += 1) {
+      // seller-request-handler: a request is served only once what it spent is signed (else 402).
+      expect(signed(), `request ${index} answered 402: spent ${spent}, signed ${signed()}`).toBeGreaterThanOrEqual(spent);
+      const requestId = `older-${index}`;
+      send(requestId);
+      negotiator.estimateCostFromResponse(
+        { peerId: sellerPeerId } as never,
+        { requestId, statusCode: 200, headers: {}, body },
+        undefined, requestId, requestBody, 60_000, PRICING,
+      );
+      manager.endPaidRequest(sellerPeerId, requestId);
+      spent += olderSellerCharge;
+      await sellerSends({
+        requestId,
+        lastRequestCost: olderSellerCharge.toString(),
+        inputTokens: '1800000',
+        freshInputTokens: '1000000',
+        cachedInputTokens: '800000',
+        outputTokens: '50',
+        requiredCumulativeAmount: spent.toString(),
+      });
+    }
+    expect(signed()).toBe(spent);
+  });
+
+  it('an older seller is paid for an all-cached answer that costs nothing at a zero cached price under the current reading', async () => {
+    // At a zero cached-input price, 600,000 input tokens all cached and no output cost 0 as this buyer reads them;
+    // the older seller reads the cache hits on top (600,000 fresh) and bills 600,000. Its claims, more than the
+    // 500,000 window, must still be signed.
+    shutdown();
+    await boot(1_000_000_000n);
+    const pricing = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+    const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
+    const usage = { input_tokens: 600_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 600_000 } };
+    const body = new TextEncoder().encode(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: '' } }], usage }));
+    const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] }));
+    const priced = (read: typeof extractUsage): bigint => {
+      const counts = read({ usage });
+      return computeCostUsdc(counts.freshInputTokens, counts.outputTokens, pricing, counts.cachedInputTokens);
+    };
+    expect(priced(extractUsage)).toBe(0n);
+    const olderSellerCharge = priced(extractUsageBeforeDetailsSubset);
+    expect(olderSellerCharge).toBe(600_000n);
+
+    let spent = 0n;
+    for (let index = 1; index <= 4; index += 1) {
+      expect(signed(), `request ${index} answered 402: spent ${spent}, signed ${signed()}`).toBeGreaterThanOrEqual(spent);
+      const requestId = `zero-${index}`;
+      send(requestId);
+      negotiator.estimateCostFromResponse(
+        { peerId: sellerPeerId } as never,
+        { requestId, statusCode: 200, headers: {}, body },
+        undefined, requestId, requestBody, 60_000, pricing,
+      );
+      manager.endPaidRequest(sellerPeerId, requestId);
+      spent += olderSellerCharge;
+      await sellerSends({
+        requestId,
+        lastRequestCost: olderSellerCharge.toString(),
+        inputTokens: '1200000',
+        freshInputTokens: '600000',
+        cachedInputTokens: '600000',
+        outputTokens: '0',
+        requiredCumulativeAmount: spent.toString(),
+      });
+    }
+    expect(signed()).toBe(spent);
+  });
+
+  it('a current seller that bills such an answer nothing settles it at no cost', async () => {
+    const pricing = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+    const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
+    const usage = { input_tokens: 600_000, output_tokens: 0, prompt_tokens_details: { cached_tokens: 600_000 } };
+    const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] }));
+    send('zero-current');
+    negotiator.estimateCostFromResponse(
+      { peerId: sellerPeerId } as never,
+      { requestId: 'zero-current', statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ usage })) },
+      undefined, 'zero-current', requestBody, 60_000, pricing,
+    );
+    manager.endPaidRequest(sellerPeerId, 'zero-current');
+    await sellerSends({ requestId: 'zero-current', lastRequestCost: '0', inputTokens: '600000', cachedInputTokens: '600000', outputTokens: '0', requiredCumulativeAmount: '0' });
+    expect(signed()).toBe(0n);
+    expect(verified()).toBe(0n);
+    // Nothing stays owed for it: the buyer's own signing pays nothing.
+    await buyerSigns('zero-current', 0n);
+    expect(signed()).toBe(0n);
+  });
+
+  it.each([
+    ['every image is the right size', undefined, 1_800_050n],
+    ['every image has the wrong size', true, 0n],
+    // Its tokens are owed, as this buyer counts them; the older reading is no reason to pay more.
+    ['some images have the wrong size', false, 1_000_050n],
+  ])('an older seller is paid by its own reading of an image answer only when none of it is refused: %s', async (_name, everyImage, paid) => {
+    shutdown();
+    await boot(1_000_000_000n);
+    const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
+    const usage = { input_tokens: 1_000_000, output_tokens: 50, prompt_tokens_details: { cached_tokens: 800_000 } };
+    const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'test-model', prompt: 'Hi', size: '1536x1024' }));
+    send('image');
+    negotiator.estimateCostFromResponse(
+      { peerId: sellerPeerId } as never,
+      { requestId: 'image', statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ usage })) },
+      undefined, 'image', requestBody, 60_000, PRICING,
+      everyImage === undefined ? null : { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage },
+    );
+    manager.endPaidRequest(sellerPeerId, 'image');
+    const olderClaim = {
+      requestId: 'image', lastRequestCost: '1800050', inputTokens: '1800000', freshInputTokens: '1000000', cachedInputTokens: '800000', outputTokens: '50',
+      requiredCumulativeAmount: '1800050',
+    };
+    await sellerSends(olderClaim);
+    await sellerSends(olderClaim);
+    expect(verified()).toBe(paid);
+    expect(signed()).toBe(paid);
+  });
+
+  it('an older colony-pool seller is paid by the worker\'s authenticated usage read its way, never past it', async () => {
+    // The worker authenticated 1,000,000 input tokens (800,000 cached) and 50 output under prompt_tokens_details:
+    // the buyer reads that 1,000,050 at $1 per million; an older pool seller bills 1,800,050 for it.
+    shutdown();
+    await boot(1_000_000_000n);
+    const worker = '0x1000000000000000000000000000000000000001';
+    const authenticated = {
+      inputTokens: 1_000_000n, cachedInputTokens: 800_000n, outputTokens: 50n,
+      beforeDetailsSubset: { inputTokens: 1_800_000n, cachedInputTokens: 800_000n, outputTokens: 50n },
+    };
+    const olderCharge = 1_800_050n;
+    const olderClaim = (requestId: string, cost: bigint, required: bigint): Partial<NeedAuthPayload> => ({
+      requestId, lastRequestCost: cost.toString(), inputTokens: '1800000', freshInputTokens: '1000000',
+      cachedInputTokens: '800000', outputTokens: '50', requiredCumulativeAmount: required.toString(),
+    });
+    let spent = 0n;
+    for (let index = 1; index <= 4; index += 1) {
+      expect(signed(), `request ${index} answered 402: spent ${spent}, signed ${signed()}`).toBeGreaterThanOrEqual(spent);
+      const requestId = `pool-${index}`;
+      manager.recordWorkerAttribution(sellerPeerId, requestId, worker);
+      send(requestId);
+      // The buyer's own price of the answer it parsed, then the worker's authenticated usage.
+      manager.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 1_000_050n, olderSellerCostUsdc: olderCharge });
+      manager.recordWorkerDelivery(sellerPeerId, requestId, authenticated, worker);
+      manager.endPaidRequest(sellerPeerId, requestId);
+      spent += olderCharge;
+      await sellerSends(olderClaim(requestId, olderCharge, spent));
+    }
+    expect(signed()).toBe(spent);
+
+    // A claim one unit past the older authenticated reading is refused.
+    manager.recordWorkerAttribution(sellerPeerId, 'pool-over', worker);
+    send('pool-over');
+    manager.recordDeliveredResponse(sellerPeerId, 'pool-over', { costUsdc: 1_000_050n, olderSellerCostUsdc: olderCharge });
+    manager.recordWorkerDelivery(sellerPeerId, 'pool-over', authenticated, worker);
+    manager.endPaidRequest(sellerPeerId, 'pool-over');
+    await sellerSends(olderClaim('pool-over', olderCharge + 1n, spent + olderCharge + 1n));
+    expect(signed()).toBe(spent);
+
+    // So is the older reading of an answer whose authenticated usage reads the same both ways, whatever the
+    // buyer's parsed copy says: the pool's clear usage is never the authority.
+    manager.recordWorkerAttribution(sellerPeerId, 'pool-plain', worker);
+    send('pool-plain');
+    manager.recordDeliveredResponse(sellerPeerId, 'pool-plain', { costUsdc: 1_000_050n, olderSellerCostUsdc: olderCharge });
+    manager.recordWorkerDelivery(sellerPeerId, 'pool-plain', { inputTokens: 1_000_000n, cachedInputTokens: 800_000n, outputTokens: 50n }, worker);
+    manager.endPaidRequest(sellerPeerId, 'pool-plain');
+    await sellerSends(olderClaim('pool-plain', olderCharge, spent + olderCharge));
+    expect(signed()).toBe(spent);
+  });
+
+  it('the older reading only raises the cap for that one answer, at the usual tolerance', async () => {
+    const negotiator = new BuyerPaymentNegotiator({} as never, manager, null, null, null, {} as never, { emit: () => true });
+    const requestBody = new TextEncoder().encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Hi' }] }));
+    const answer = (requestId: string, usage: Record<string, unknown>): void => {
+      send(requestId);
+      negotiator.estimateCostFromResponse(
+        { peerId: sellerPeerId } as never,
+        { requestId, statusCode: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ usage })) },
+        undefined, requestId, requestBody, 60_000, PRICING,
+      );
+      manager.endPaidRequest(sellerPeerId, requestId);
+    };
+    // The changed shape: a claim above 1.4x even the older reading (180,050) counts only up to it.
+    answer('older', { input_tokens: 100_000, output_tokens: 50, prompt_tokens_details: { cached_tokens: 80_000 } });
+    await sellerSends(claim('older', 400_000n, 400_000n));
+    expect(verified()).toBe(BigInt(Math.ceil(180_050 * 1.4)));
+    // Any other shape reads the same both ways, so its cap is the buyer's own cost as before.
+    const before = verified();
+    answer('other', { prompt_tokens: 100_000, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 80_000 } });
+    await sellerSends(claim('other', 400_000n, before + 400_000n));
+    expect(verified() - before).toBe(BigInt(Math.ceil(100_050 * 1.4)));
   });
 
   it('countWithoutSigning, then a seller prompt, then close: the counted cost is signed once', async () => {

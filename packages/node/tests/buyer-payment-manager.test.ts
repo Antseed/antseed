@@ -2992,6 +2992,61 @@ describe('BuyerPaymentManager', () => {
       expect(metadata.services).toMatchObject([{ ...counts, cumulativeCachedInputTokens: BigInt(signs[1]) }]);
     });
 
+    describe('from an older seller, which reads its usage higher', () => {
+      const OLDER = 3n * IMAGE;
+      const worker = '0x' + '77'.repeat(20);
+      /** The worker's own usage: 1000 input tokens (3000) as this buyer reads it, 40000 (OLDER) as an older seller does. */
+      const authenticated = {
+        inputTokens: 1_000n, cachedInputTokens: 0n, outputTokens: 0n,
+        beforeDetailsSubset: { inputTokens: 40_000n, cachedInputTokens: 0n, outputTokens: 0n },
+      };
+      const olderClaim = async (channelId: string) => {
+        const required = (signed() + OLDER).toString();
+        await manager.handleNeedAuth(sellerPeerId, {
+          channelId, requestId: 'answer', requiredCumulativeAmount: required, currentAcceptedCumulative: signed().toString(), deposit: '10000000',
+          lastRequestCost: OLDER.toString(), inputTokens: '40000', outputTokens: '0',
+        }, mux);
+        await prompt(channelId, BigInt(required));
+      };
+
+      it.each<[string, Partial<Parameters<BuyerPaymentManager['recordDeliveredResponse']>[2]>, bigint]>([
+        ['an ordinary answer is paid by that reading', {}, OLDER],
+        ['an answer refused whole is not paid', { refused: 'all', costUsdc: 0n }, 0n],
+        ['a partly refused answer is paid only what this buyer counts', { refused: 'some', imageCostUsdc: 0n }, 3_000n],
+        ['a partly refused answer this buyer cannot price is not paid', { refused: 'some', costUsdc: 0n }, 0n],
+        ['a partly refused answer that was cut off is not paid', { refused: 'some', costUsdc: 0n, cutOff: true, usage: undefined }, 0n],
+      ])('%s, as this buyer or a pool worker reported its usage', async (_name, delivered, paid) => {
+        const record = () => manager.recordDeliveredResponse(sellerPeerId, 'answer', {
+          costUsdc: 3_000n, olderSellerCostUsdc: OLDER, usage: { inputTokens: 1_000n, cachedInputTokens: 0n, outputTokens: 0n }, ...delivered,
+        });
+        const deliver = () => manager.recordWorkerDelivery(sellerPeerId, 'answer', authenticated, worker);
+        for (const steps of [[record], [record, deliver], [deliver, record]]) {
+          const channelId = await openChannel();
+          // The channel signs verified cost only, so what is signed below is what the answer earned.
+          manager.disputeChannel(sellerPeerId);
+          if (steps.length > 1) manager.recordWorkerAttribution(sellerPeerId, 'answer', worker);
+          for (const step of steps) step();
+          await olderClaim(channelId);
+          expect(manager.getVerifiedCost(sellerPeerId)).toBe(paid);
+          expect(signed()).toBe(paid);
+          manager.retireSession(sellerPeerId, CHANNEL_STATUS.SETTLED, paid);
+        }
+      });
+
+      it('no image of a mixed answer is paid for it, beyond the right ones', async () => {
+        const channelId = await openChannel();
+        receiveImages('mixed', 1n, 'some');
+        manager.recordDeliveredResponse(sellerPeerId, 'mixed', {
+          costUsdc: IMAGE, imageCostUsdc: IMAGE, olderSellerCostUsdc: 2n * IMAGE, service: 'image', refused: 'some',
+          usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n, unitUsage: images(1n) },
+        });
+        for (const count of [1n, 2n]) await claim(channelId, 'mixed', 2n * IMAGE, 2n * IMAGE, count);
+        await prompt(channelId, 2n * IMAGE);
+        expect(signed()).toBe(IMAGE);
+        expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE);
+      });
+    });
+
     /** Holds the buyer's next signature until `release`. */
     function pauseNextSignature() {
       let release!: () => void;

@@ -70,6 +70,11 @@ export interface WorkerUsage {
   inputTokens: bigint;
   cachedInputTokens: bigint;
   outputTokens: bigint;
+  /**
+   * The same authenticated usage as a pool seller on an older release bills it (`extractUsageBeforeDetailsSubset`),
+   * only where that differs: such a seller's charge is judged against it. Never the pool's clear usage.
+   */
+  beforeDetailsSubset?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint };
 }
 
 /** The buyer's latest SpendingAuth on a channel: a worker checks it pays for its earlier answers there. */
