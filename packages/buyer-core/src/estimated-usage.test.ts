@@ -141,6 +141,7 @@ describe('requestInputLimit', () => {
     ['a Messages tool result', inResult([{ type: 'image', source: SOURCE }])],
     ['a Messages document', { messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'content', content: [{ type: 'image', source: SOURCE }] } }] }] }],
     ['a Messages document in a tool result', inResult([{ type: 'document', source: { type: 'content', content: [{ type: 'image', source: SOURCE }] } }])],
+    ['a Messages document a web fetch found', { messages: [{ role: 'assistant', content: [{ type: 'web_fetch_tool_result', tool_use_id: 't1', content: { type: 'web_fetch_result', url: 'https://example.com', content: { type: 'document', source: { type: 'content', content: [{ type: 'image', source: SOURCE }] } } } }] }] }],
     ['a Responses function output', { input: [{ type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: PNG }] }] }],
     ['a Responses custom tool output', { input: [{ type: 'custom_tool_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: PNG }] }] }],
     ['a Responses computer output', { input: [{ type: 'computer_call_output', call_id: 'c1', output: { type: 'computer_screenshot', image_url: PNG } }] }],

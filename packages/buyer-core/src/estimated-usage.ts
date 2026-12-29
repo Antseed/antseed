@@ -124,7 +124,7 @@ function isFilePart(part: Record<string, unknown>): boolean {
  */
 function contentParts(request: Record<string, unknown>): Record<string, unknown>[] {
   const found: Record<string, unknown>[] = [];
-  // The deepest is a document in a tool result: message, tool result, document, part.
+  // The deepest is a document a web fetch found: message, tool result, fetch result, document, part.
   const addFrom = (parts: unknown, levels: number): void => {
     for (const part of Array.isArray(parts) ? parts : [parts]) {
       if (!isRecord(part)) continue;
@@ -133,8 +133,8 @@ function contentParts(request: Record<string, unknown>): Record<string, unknown>
       for (const inner of [part.content, part.output, part.outputs, part.images, isRecord(part.source) && part.source.content]) addFrom(inner, levels - 1);
     }
   };
-  addFrom(request.messages, 4);
-  addFrom(request.input, 4);
+  addFrom(request.messages, 5);
+  addFrom(request.input, 5);
   return found;
 }
 
