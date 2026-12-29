@@ -189,7 +189,8 @@ export async function announceLocalReasoning(
   const awaitingWindow = awaitingLimits.filter((service) => awaitsContextWindow(serviceCapabilities[service] ?? {}));
   const propsModels = new Set([...awaitingReasoning, ...awaitingWindow].map(upstreamModelOf));
   // Models that await only a window come last, so slow reads for it cannot use up the time of the others.
-  const models = [...new Set([...awaitingReasoning, ...awaitingQuantization, ...awaitingWindow].map(upstreamModelOf))];
+  const asking = new Set([...awaitingReasoning, ...awaitingQuantization, ...awaitingWindow]);
+  const models = [...new Set([...asking].map(upstreamModelOf))];
   // One probe outcome per model: what the server said, `missing`, or `unread`.
   const probed = new Map<string, LocalModelInfo | 'missing' | 'unread'>();
   const probe = async () => {
@@ -203,23 +204,26 @@ export async function announceLocalReasoning(
   const unread: string[] = []; // fixed labels of the endpoints that failed
   const failed = [...probed.keys()].filter((model) => probed.get(model) === 'unread');
   if (failed.length > 0) unread.push(failed.some((model) => propsModels.has(model)) ? '/props or /api/show' : '/api/show');
-  // A model nobody asked about awaits only an output cap: it is looked up in the listing, like one without either endpoint.
-  const probeOf = (service: string): LocalModelInfo | 'missing' | 'unread' => probed.get(upstreamModelOf(service)) ?? 'missing';
+  // A service that awaits only an output cap is looked up in the listing, whatever another service learned about its model.
+  const probeOf = (service: string) => (asking.has(service) ? probed.get(upstreamModelOf(service)) : undefined) ?? 'missing';
   let listed: Map<string, unknown> | undefined;
   if (awaitingLimits.some((service) => probeOf(service) === 'missing') && !signal.aborted) {
     const answer = await listedModels(base, headers, fetchImpl, signal).catch(() => 'unread' as const);
     if (answer === 'unread') unread.push('/v1/models (read for token limits)');
     else if (answer !== 'missing') listed = answer;
   }
-  // The listing never speaks for a model whose probe failed.
   const infoOf = (service: string): LocalModelInfo | undefined => {
     const info = probeOf(service);
-    if (info === 'missing') return listed && { tokenLimits: openAiModelEntryTokenLimits(listed.get(upstreamModelOf(service))) };
-    return info === 'unread' ? undefined : info;
+    return typeof info === 'object' ? info : undefined;
   };
   for (const service of awaitingReasoning) fillReasoningCapabilities(serviceCapabilities, service, infoOf(service)?.reasoning);
   for (const service of awaitingQuantization) fillQuantizationCapability(serviceCapabilities, service, infoOf(service)?.quantization);
-  for (const service of awaitingLimits) fillTokenLimitCapabilities(serviceCapabilities, service, infoOf(service)?.tokenLimits);
+  for (const service of awaitingLimits) {
+    // The listing never speaks for a model whose probe failed.
+    fillTokenLimitCapabilities(serviceCapabilities, service, probeOf(service) === 'missing'
+      ? openAiModelEntryTokenLimits(listed?.get(upstreamModelOf(service)))
+      : infoOf(service)?.tokenLimits);
+  }
   // One line for the server, however many models it could not answer for.
   if (unread.length > 0) warnUnreadListing(base, unread.join(' and '));
 }

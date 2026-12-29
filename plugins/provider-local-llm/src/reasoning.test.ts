@@ -497,6 +497,23 @@ describe('token limits from a local server', () => {
     }
   });
 
+  it('reads that cap from /v1/models also when another service asked the server about the same model', async () => {
+    mockServer({
+      props: () => json({ default_generation_settings: { n_ctx: 16384 } }),
+      models: () => json({ data: [{ id: 'example', max_model_len: 32768, max_completion_tokens: 8192 }] }),
+    });
+    const settled = { reasoning: false, quantization: 'q8_0' };
+    const provider = await startedProvider({
+      ANTSEED_ALLOWED_SERVICES: 'window,cap',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"window":"example","cap":"example"}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({ window: { ...settled, maxOutputTokens: 1024 }, cap: { ...settled, contextWindow: 16384 } }),
+    });
+    expect(provider.serviceCapabilities).toEqual({
+      window: { ...settled, contextWindow: 16384, maxOutputTokens: 1024 },
+      cap: { ...settled, contextWindow: 16384, maxOutputTokens: 8192 },
+    });
+  });
+
   it('keeps the window the seller configured, and still reads levels and the rest', async () => {
     mockServer({ props: () => json({ ...llamaProps, default_generation_settings: { n_ctx: 65536 } }), models: () => json({ data: [] }) });
     const provider = await startedProvider({
