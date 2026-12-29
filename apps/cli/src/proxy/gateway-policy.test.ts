@@ -2584,3 +2584,60 @@ test('deposits/transfer hands a checked transfer to the watcher, only for the ga
   assert.equal(refused.status, 409)
   assert.deepEqual(await refused.json(), { ok: false, code: 'credit-limit', maxBaseUnits: '3050000' })
 })
+
+test('a router that judges image requests by path lists and routes compliant image offers', async (t) => {
+  const single = makeImagePeer('a', 0.04, 3)
+  const byPathLimit = {
+    allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => {
+      const provider = req.headers['x-antseed-provider'] ?? ''
+      const input = peer.providerPricing?.[provider]?.defaults?.inputUsdPerMillion ?? Number.POSITIVE_INFINITY
+      return req.path.startsWith('/v1/images/') ? input <= 5 : input <= 1
+    },
+    onResult: () => {},
+  }
+  const hSingle = await startHarness(t, [single])
+  ;(hSingle.proxy as any)._node.router = byPathLimit
+  assert.equal((await draw(hSingle)).status, 200)
+  const listed = (await (await fetch(`${hSingle.url}/v1/models`)).json()) as { data: Array<{ id: string }> }
+  assert.deepEqual(listed.data.map((entry) => entry.id), ['img-model'])
+
+  const multi: PeerInfo = {
+    ...makeImagePeer('b', 0.04, 1),
+    providers: ['chat-only', 'image-only'],
+    providerPricing: { 'chat-only': { defaults: tokenPrice(1, 1) }, 'image-only': { defaults: tokenPrice(1, 1) } },
+    providerServiceApiProtocols: {
+      'chat-only': { services: { 'img-model': ['openai-images'] } },
+      'image-only': { services: { 'img-model': ['openai-images'] } },
+    },
+    providerServiceUnitBillingModels: {
+      'chat-only': { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } } },
+      'image-only': { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.01 }] } } } },
+    },
+  }
+  const hMulti = await startHarness(t, [multi])
+  ;(hMulti.proxy as any)._node.router = {
+    allowsPeerForPolicy: (req: SerializedHttpRequest) => req.headers['x-antseed-provider'] === (req.path.startsWith('/v1/images/') ? 'image-only' : 'chat-only'),
+    onResult: () => {},
+  }
+  assert.equal((await draw(hMulti)).status, 200)
+  assert.equal((await draw(hMulti, { 'x-antseed-pin-peer': multi.peerId })).status, 200)
+  assert.deepEqual(hMulti.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['image-only', 'image-only'])
+})
+
+test('a router that judges requests by path is asked about each kind of model at its own path, and about chat models at the chat one', async (t) => {
+  for (const [protocol, path] of [
+    ['openai-images', '/v1/images/generations'],
+    ['openai-audio-speech', '/v1/audio/speech'],
+    ['typesafe-systemone', '/v1/systemone'],
+    ['fal-video', '/fal/v1/video/queue'],
+    ['venice-video', '/api/v1/video/queue'],
+    // Reached through the chat API too, by translation.
+    ['anthropic-messages', '/v1/chat/completions'],
+    ['openai-responses', '/v1/chat/completions'],
+  ] as const) {
+    const h = await startHarness(t, [{ ...makePeer('a', { input: 1, output: 1, trust: 80 }), providerServiceApiProtocols: { openai: { services: { 'some-model': [protocol] } } } }])
+    ;(h.proxy as any)._node.router = { allowsPeerForPolicy: (req: SerializedHttpRequest) => req.path === path, onResult: () => {} }
+    const listed = (await (await fetch(`${h.url}/v1/models`)).json()) as { data: Array<{ id: string }> }
+    assert.deepEqual(listed.data.map((entry) => entry.id), ['some-model'], protocol)
+  }
+})
