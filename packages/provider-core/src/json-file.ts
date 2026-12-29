@@ -54,12 +54,21 @@ export function readDurableJsonRecord(dir: string, name: string): Record<string,
   return parseJsonRecord(text, name);
 }
 
+export interface WriteJsonFileOptions {
+  /**
+   * Don't fail once the new file is in place when its directory can't be synced after the rename: only whether the
+   * rename survives a power loss is unknown then. For a file in a directory the process may write but not list, such as
+   * another tool's login, where failing after the file changed would only hide that it did.
+   */
+  bestEffortDirectorySync?: boolean;
+}
+
 /**
  * Writes `data` as `name` in `dir`, readable by the owner only, through a temporary file so a crash never leaves half of
  * it, and on disk before it returns, so a record a caller acts on survives a power loss (also the directories it had to
- * create for it). Throws on failure.
+ * create for it). Throws on failure, except a failed directory sync after the rename with `bestEffortDirectorySync`.
  */
-export function writeJsonFileAtomic(dir: string, name: string, data: unknown): void {
+export function writeJsonFileAtomic(dir: string, name: string, data: unknown, options: WriteJsonFileOptions = {}): void {
   const created = mkdirSync(dir, { recursive: true });
   if (created !== undefined) {
     const first = resolve(created);
@@ -94,7 +103,11 @@ export function writeJsonFileAtomic(dir: string, name: string, data: unknown): v
     rmSync(temp, { force: true });
     throw err;
   }
-  syncDirectory(dir);
+  try {
+    syncDirectory(dir);
+  } catch (err) {
+    if (!options.bestEffortDirectorySync) throw err;
+  }
 }
 
 /** Puts a rename in `dir` on disk. Windows can't open a directory to sync it, and its file system journals the rename. */
