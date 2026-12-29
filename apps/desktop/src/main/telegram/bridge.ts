@@ -31,6 +31,7 @@ import {
 import { asErrorMessage } from '../utils.js';
 import { TurnSlot } from './turn-slot.js';
 import { setUpTurnConversation } from './conversation-setup.js';
+import { toolApprovalDecision, toolApprovalDecisionLabel, toolApprovalKeyboard } from './approval-keyboard.js';
 
 function telegramModelPickerText(hasModels: boolean): string {
   return hasModels
@@ -167,6 +168,8 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
   /** Disabled for the session after the first hard sendMessageDraft failure. */
   let draftsSupported = true;
   const pendingApprovals = new Map<string, PendingApproval>();
+  // Whether each open approval can be always-allowed, by approval id.
+  const approvalCanAlwaysAllow = new Map<string, boolean>();
   /** Conversations this bridge created — used to claim bus events. */
   const bridgeConversationIds = new Set<string>();
   /** Snapshot behind the /model keyboard; gen invalidates stale keyboards. */
@@ -300,23 +303,21 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
     if (chatId == null) return;
     const detail = [payload.title, payload.subject].filter(Boolean).join('\n');
     const text = `⚙️ The agent wants to run a tool:\n\n${detail}`;
-    const keyboard: TgReplyMarkup = {
-      inline_keyboard: [[
-        { text: 'Allow once', callback_data: `apr:a1:${payload.id}` },
-        { text: 'Deny', callback_data: `apr:d:${payload.id}` },
-      ], [
-        { text: payload.canAlwaysAllow ? payload.alwaysAllowLabel || 'Always allow' : 'Always allow', callback_data: `apr:ap:${payload.id}` },
-      ]],
-    };
-    void sendToOwner(text, keyboard).then((sent) => {
+    // Saved before the send settles, so a press that beats it still knows
+    // whether this approval can be always-allowed.
+    approvalCanAlwaysAllow.set(payload.id, payload.canAlwaysAllow);
+    void sendToOwner(text, toolApprovalKeyboard(payload)).then((sent) => {
       if (sent) {
         pendingApprovals.set(payload.id, { chatId, messageId: sent.message_id, title: payload.title });
+      } else {
+        approvalCanAlwaysAllow.delete(payload.id);
       }
     });
   };
 
   const handleToolApprovalCleared = (payload: { id?: unknown }): void => {
     const id = typeof payload?.id === 'string' ? payload.id : '';
+    approvalCanAlwaysAllow.delete(id);
     const pending = pendingApprovals.get(id);
     if (!pending) return;
     pendingApprovals.delete(id);
@@ -616,17 +617,20 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
       await client.answerCallbackQuery(query.id).catch(() => {});
       return;
     }
-    const decision = decisionCode === 'a1' ? 'allow_once' : decisionCode === 'ap' ? 'always_allow' : 'deny';
+    const decision = toolApprovalDecision(
+      decisionCode as 'a1' | 'ap' | 'd',
+      approvalCanAlwaysAllow.get(approvalId) === true,
+    );
     const pending = pendingApprovals.get(approvalId);
     pendingApprovals.delete(approvalId);
+    approvalCanAlwaysAllow.delete(approvalId);
     const resolved = engine.resolveToolApproval(approvalId, decision);
     await client.answerCallbackQuery(
       query.id,
       resolved ? (decision === 'deny' ? 'Denied' : 'Approved') : 'Already handled',
     ).catch(() => {});
     if (pending) {
-      const label = decision === 'deny' ? 'denied' : decision === 'allow_once' ? 'allowed once' : 'always allowed';
-      await client.editMessageText(pending.chatId, pending.messageId, `⚙️ ${pending.title} — ${label}.`).catch(() => {});
+      await client.editMessageText(pending.chatId, pending.messageId, `⚙️ ${pending.title} — ${toolApprovalDecisionLabel(decision)}.`).catch(() => {});
     }
   };
 
@@ -796,6 +800,7 @@ export function createTelegramBridge({ engine, appendLog, onStatusChanged }: Tel
       client = null;
       lastError = null;
       pendingApprovals.clear();
+      approvalCanAlwaysAllow.clear();
       bridgeConversationIds.clear();
       await clearTelegramSettings();
       if (username) log(`Disconnected bot @${username}.`);
