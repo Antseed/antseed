@@ -7,3 +7,5 @@
 - Desktop: a message refused as too long is no longer sent a second time in the background, which cost a reply nobody saw. The next message summarizes the chat first.
 - Desktop: when summarizing fails, the next message still includes the chat's last reply.
 - Desktop: a long chat goes on after you switch to a model with a smaller context window: the model that gave the last reply summarizes it first, or the new one when that model can't. Before, the new model could refuse every message until you switched back.
+- Desktop: a very long message no longer makes a chat fail on a model with a small context window, with a new summary paid for each time: the summary covers that message too. When the model refused the chat and no summary would help, the chat says to choose a model with a larger context window.
+- Desktop: a new message sent while an earlier one is still being prepared no longer has its tool request denied by itself.

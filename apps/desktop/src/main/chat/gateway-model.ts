@@ -7,7 +7,7 @@
 
 import type { ChatModel, ChatServiceProtocol } from '../../shared/chat-gateway-types.js';
 import { isContextOverflow, type AssistantMessage, type Model } from '@mariozechner/pi-ai';
-import { calculateContextTokens, estimateTokens, shouldCompact, type AgentSession } from '@mariozechner/pi-coding-agent';
+import { calculateContextTokens, estimateTokens, findCutPoint, shouldCompact, type AgentSession } from '@mariozechner/pi-coding-agent';
 import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/node/types';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { gatewayRequestHeaders } from '../gateway/request-headers.js';
@@ -131,17 +131,76 @@ export const lastTextReply = (session: AgentSession): { reply?: AssistantMessage
   return { reply: reply ?? last(session.messages.filter((message) => message.role === 'assistant')), sinceSummary: reply !== undefined };
 };
 
+/** This model's refusal of the chat as too long, if it has not answered since. */
+function refusedAsTooLong(session: AgentSession): AssistantMessage | undefined {
+  const last = repliesSinceSummary(session).filter((reply) => reply.provider === session.model?.provider && reply.model === session.model.id
+    && (isContextOverflow(reply) || !['error', 'aborted'].includes(reply.stopReason))).at(-1);
+  return last && isContextOverflow(last) ? last : undefined;
+}
+
 /** Whether the chat is summarized before its next message. It is pi's own check, except that the length comes from `lastCountedReply`, or without one from the messages. */
 export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2]): boolean {
   const { model, messages } = session;
   if (!model || !settings.enabled) return false;
-  // Refused as too long by this model, which has not answered since.
-  const last = repliesSinceSummary(session).filter((reply) => reply.provider === model.provider && reply.model === model.id
-    && (isContextOverflow(reply) || !['error', 'aborted'].includes(reply.stopReason))).at(-1);
-  if (last && isContextOverflow(last)) return true;
+  if (refusedAsTooLong(session)) return true;
   const counted = lastCountedReply(session);
   const since = messages.slice(counted ? messages.indexOf(counted) + 1 : 0).reduce((sum, message) => sum + estimateTokens(message), 0);
   return shouldCompact((counted ? calculateContextTokens(counted.usage) : 0) + since, model.contextWindow, settings);
+}
+
+/** What a chat's first summary is expected to take. */
+const SUMMARY_TOKENS = 1_000;
+
+/**
+ * How much of the chat the next summary, written by `writer`, leaves as it is (pi's `keepRecentTokens`), so that a question
+ * of `question` tokens fits after it. pi's own target keeps the whole message that crosses it: a very long one stays, and
+ * each new summary is paid for without making the chat fit.
+ *
+ * `nothing`: no summary helps, as nothing is left to summarize, or `writer` can't read enough at once.
+ * `too long`: the same, and the model already refused this chat. Not before: in Auto the window is the lowest any seller
+ * announces, or a default, and a refusal costs nothing.
+ */
+export function planSummary(session: AgentSession, writer: { contextWindow: number }, question: number): number | 'too long' | 'nothing' {
+  const model = session.model!;
+  const entries = session.sessionManager.getBranch();
+  const summarizedAt = entries.map((entry) => entry.type).lastIndexOf('compaction');
+  const summary = entries[summarizedAt];
+  // Where pi starts: at the first message the last summary kept.
+  const keptFrom = summary?.type === 'compaction' ? entries.findIndex((entry) => entry.id === summary.firstKeptEntryId) : 0;
+  const start = keptFrom < 0 ? summarizedAt + 1 : keptFrom;
+
+  const { systemPrompt, tools } = session.agent.state;
+  const summaryTokens = summary?.type === 'compaction' ? Math.ceil(summary.summary.length / 4) : SUMMARY_TOKENS;
+  const around = Math.ceil((systemPrompt.length + JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))).length) / 4) + summaryTokens + question;
+  /** The tokens of the messages from each entry on. */
+  const from = [0];
+  for (const entry of [...entries].reverse()) from.unshift(from[0]! + (entry.type === 'message' ? estimateTokens(entry.message) : 0));
+
+  const withReply = model.contextWindow - model.maxTokens;
+  let keep = session.settingsManager.getCompactionSettings().keepRecentTokens;
+  let limit = model.contextWindow;
+  const refused = refusedAsTooLong(session);
+  // The messages it refused.
+  const sent = from[start]! - from[entries.findIndex((entry) => entry.type === 'message' && entry.message === refused)]!;
+  if (refused && around - question + sent <= limit) {
+    // They seemed to fit: the seller counts more tokens, or the reply too.
+    keep = Math.min(keep, Math.floor(sent / 2));
+    limit = withReply;
+  }
+  const firstKept = (tokens: number) => findCutPoint(entries, start, entries.length, tokens).firstKeptEntryIndex;
+  let first = firstKept(keep);
+  while (around + from[first]! > withReply) {
+    // From the next question on, so a reply stays with its own; in the last turn, past the first message it keeps.
+    const kept = entries.findIndex((entry, index) => index >= first && entry.type === 'message');
+    const next = entries.findIndex((entry, index) => index > kept && entry.type === 'message' && entry.message.role === 'user');
+    const less = from[next < 0 ? kept + 1 : next]!;
+    const later = firstKept(less);
+    if (later <= first || summaryTokens + from[start]! - from[later]! > writer.contextWindow) break;
+    keep = less;
+    first = later;
+  }
+  if (around + from[first]! > limit) return refused ? 'too long' : 'nothing';
+  return entries.slice(start, first).some((entry) => entry.type === 'message') ? keep : 'nothing';
 }
 
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */

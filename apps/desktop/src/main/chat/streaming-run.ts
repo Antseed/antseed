@@ -18,10 +18,11 @@ import {
   AuthStorage,
   createAgentSession,
   DefaultResourceLoader,
+  estimateTokens,
   ModelRegistry,
   SettingsManager,
 } from '@mariozechner/pi-coding-agent';
-import type { AssistantMessage, AssistantMessageEvent, Message } from '@mariozechner/pi-ai';
+import type { AssistantMessage, AssistantMessageEvent, Message, UserMessage } from '@mariozechner/pi-ai';
 import { createBrowserPreviewTool, createStartDevServerTool } from './dev-tools.js';
 import { webFetchTool } from './web-fetch.js';
 import {
@@ -70,12 +71,13 @@ import {
   lastTextReply,
   makeGatewayModel,
   needsSummary,
+  planSummary,
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
 import { joinPinnedModel, modelAcceptsImages, modelReasons, normalizeSellerId, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
-import { registerGatewayProvider } from './gateway-provider.js';
+import { endedBy, registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
 import { resolveSystemPrompt } from './system-prompt.js';
@@ -120,6 +122,9 @@ import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
 import type { ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
+
+/** pi's estimate for an image. */
+const IMAGE_TOKENS = 1_200;
 
 /** What a stopped run's tools answer instead of running. */
 const STOPPED = 'Stopped by the user.';
@@ -876,13 +881,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
       const promptText = [trimmedMessage, attachmentPromptText].filter((part) => part.length > 0).join('\n\n');
       const images = effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined;
+      // The question as saved without being sent, with the privacy mode a stopped reply would name.
+      const question = (): UserMessage => Object.assign({ role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now() }, { meta: routeMeta() });
       if (needsSummary(session, compaction)) {
+        let plan: ReturnType<typeof planSummary> = 'nothing';
         const stop = () => {
           session.abortCompaction();
-          // The question stays in the chat, as after any Stop, with the privacy mode a stopped reply would name.
-          // Saved right away: later it could hide a newer message.
-          const question = { role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now(), meta: routeMeta() };
-          sessionManager.appendMessage(question);
+          // The question stays in the chat, as after any Stop. Saved right away: later it could hide a newer message.
+          sessionManager.appendMessage(question());
         };
         // Who writes the summary: the model chosen now, or the one that gave the last reply if its window is larger.
         const summaryModel = async () => {
@@ -904,19 +910,28 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           return previous;
         };
         const summarizeOn = async (model: typeof gatewayModel) => {
+          const attempt = new AbortController();
           // On the agent only: the session's own `setModel` would save it as the chat's model.
-          session.agent.setModel(model);
-          if (!signal.aborted) await session.compact();
+          session.agent.setModel(endedBy(model, attempt.signal));
+          try {
+            if (!signal.aborted) await session.compact();
+          } finally {
+            attempt.abort();
+          }
         };
         signal.addEventListener('abort', stop, { once: true });
         try {
           const model = await summaryModel().catch(() => gatewayModel);
-          await summarizeOn(model).catch(async (error) => {
-            if (signal.aborted || model === gatewayModel) throw error;
-            // It is listed, but could not summarize. What a summary replaces may fit the chosen model when the whole chat does not.
-            appendSystemLog(`Could not summarize the chat on its previous model, trying the chosen one: ${asErrorMessage(error)}`);
-            await summarizeOn(gatewayModel);
-          });
+          if (!signal.aborted) plan = planSummary(session, model, estimateTokens(question()) + IMAGE_TOKENS * (images?.length ?? 0));
+          if (typeof plan === 'number') {
+            settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan } });
+            await summarizeOn(model).catch(async (error) => {
+              if (signal.aborted || model === gatewayModel) throw error;
+              // It is listed, but could not summarize. What a summary replaces may fit the chosen model when the whole chat does not.
+              appendSystemLog(`Could not summarize the chat on its previous model, trying the chosen one: ${asErrorMessage(error)}`);
+              await summarizeOn(gatewayModel);
+            });
+          }
         } catch (error) {
           if (!signal.aborted) appendSystemLog(`Could not summarize the chat, sending all of it: ${asErrorMessage(error)}`);
         } finally {
@@ -924,6 +939,16 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           signal.removeEventListener('abort', stop);
         }
         if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
+        if (plan === 'too long') {
+          const error = `This chat is too long for ${modelLabel}, even with a summary. Choose a model with a larger context window, or send a shorter message.`;
+          // Kept in the chat as any refused message.
+          sessionManager.appendMessage(question());
+          sessionManager.appendMessage({
+            role: 'assistant', content: [], api: gatewayModel.api, provider: gatewayModel.provider, model: gatewayModel.id, stopReason: 'error', errorMessage: error, timestamp: Date.now(),
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          });
+          throw new Error(error);
+        }
       }
       const chatRun = trackChatRun((peerId, servedModel) => {
         const peerName = sellerName(peerId);

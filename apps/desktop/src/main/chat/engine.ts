@@ -175,7 +175,6 @@ export function registerPiChatHandlers({
 
   const clearActiveRun = (run: ActiveRun | null): void => {
     if (!run) return;
-    cancelPendingToolApprovalsForConversation(run.conversationId);
     try {
       run.unsubscribe();
     } catch {
@@ -186,7 +185,9 @@ export function registerPiChatHandlers({
     } catch {
       // Ignore disposal races.
     }
+    // A newer run of the chat keeps its place and its open approvals.
     if (activeRunsByConversation.get(run.conversationId) === run) {
+      cancelPendingToolApprovalsForConversation(run.conversationId);
       activeRunsByConversation.delete(run.conversationId);
     }
   };

@@ -63,6 +63,12 @@ type Seller = {
   counted?: number;
   /** Question B's reply breaks off after its first words, as it fails or waits for Stop, or question B is refused. */
   broken?: 'error' | 'aborted' | 'refused';
+  /** How the first summaries fail: with this status, after this long. The next ones are answered. */
+  summaryFailures?: Array<{ status: number; ms: number }>;
+  /** How long each old question is, in characters. */
+  sizes?: number[];
+  /** Characters per token, as the seller counts them. */
+  density?: number;
   /** The tools question A is answered with. */
   tools?: Array<{ name: string; arguments: object }>;
 };
@@ -75,7 +81,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [], anthropic, outputs, strict, uncounted, unnamed, named = SELLER, says = '', replyLength = 0, unanswered = 0, counted = 1_010, broken, tools }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [], anthropic, outputs, strict, uncounted, unnamed, named = SELLER, says = '', replyLength = 0, unanswered = 0, counted = 1_010, broken, summaryFailures = [], sizes, density = 4, tools }: Seller) {
   const requests: string[] = [];
   /** Each request with its model and whether it asks for Private sellers. */
   const sent: string[] = [];
@@ -122,7 +128,13 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     carried.push(raw);
     const model = body.model.split('@').at(-1)!;
     if (unserved?.(body.model, tee)) return json(400, { error: { message: 'no seller for this', type: 'invalid_request_error' } });
-    const tokens = Math.ceil(raw.length / 4);
+    const failure = summary ? summaryFailures[requests.filter((request) => request === 'summary').length - 1] : undefined;
+    if (failure) {
+      await sleep(failure.ms);
+      res.setHeader('retry-after-ms', '50');
+      return json(failure.status, { error: { message: 'no summary now', type: 'invalid_request_error' } });
+    }
+    const tokens = Math.ceil(raw.length / density);
     if (windows && tokens + (strict ? body.max_tokens : 0) > windows[model]!) {
       return json(400, { error: { message: `This model's maximum context length is ${windows[model]} tokens. However, you requested about ${tokens} tokens`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
     }
@@ -177,7 +189,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   if (!titleMs) manager.appendSessionInfo('Already named');
   const start = Date.now() - 1_000_000;
   for (let i = 0; i < old; i++) {
-    manager.appendMessage({ role: 'user', content: [{ type: 'text', text: `old ${i} `.padEnd(36_000, 'a') }], timestamp: start + i * 2_000 });
+    manager.appendMessage({ role: 'user', content: [{ type: 'text', text: `old ${i} `.padEnd(sizes?.[i] ?? 36_000, 'a') }], timestamp: start + i * 2_000 });
     manager.appendMessage({
       role: 'assistant', content: [{ type: 'text', text: `old reply ${i}` }], api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'stop', timestamp: start + i * 2_000 + 1_000,
       usage: { input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: i === old - 1 ? counted : 1_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
@@ -384,6 +396,96 @@ test('Delete, Stop, quitting and a new message just as the summary starts keep i
   }
 });
 
+test('when half of a summary fails, the other half is not asked for again, whatever then ends the fallback', async (t) => {
+  const failed = ['question A on m', 'summary on m', 'summary on m', 'summary on small', 'summary on small'];
+  for (const [how, more] of [
+    ['Delete', []], ['Stop', []], ['quitting', []],
+    ['a new message', ['summary on m', 'summary on m', 'question C on small']],
+    ['nothing', ['question B on small']],
+  ] as const) {
+    // The long reply is cut from its question, so pi asks for two summaries at once.
+    const chat = await longChat(t, { old: 5, replyLength: 100_000, windows: { m: 200_000, small: 64_000 }, summaryFailures: [{ status: 400, ms: 0 }, { status: 503, ms: 150 }], summaryMs: [400, 400] });
+    await chat.send('question A');
+    await chat.choose('small');
+    const reply = chat.send('question B');
+    await until(() => chat.sent.length === failed.length);
+    if (how === 'Delete') await chat.remove();
+    if (how === 'Stop') await chat.stop();
+    if (how === 'quitting') chat.engine.stopSummaries();
+    if (how === 'a new message') assert.equal((await chat.send('question C')).ok, true);
+    assert.equal((await reply).ok, how === 'nothing', how);
+    await sleep(500);
+    assert.deepEqual(chat.sent, [...failed, ...more], how);
+    assert.equal(existsSync(chat.file), how !== 'Delete', how);
+  }
+});
+
+test('a run replaced while it looks up the old model leaves the new one its open approval', async (t) => {
+  const ran = path.join(home, 'ran-after-replacement');
+  const chat = await longChat(t, { old: 7, counted: 65_000, windows: { m: 200_000, small: 64_000 }, previewMs: [0, 300], tools: [{ name: 'bash', arguments: { command: `touch ${ran}` } }] });
+  await chat.choose('small');
+  const replaced = chat.send('question B');
+  await until(() => chat.previews.length === 2);
+  const reply = chat.send('question A');
+  await until(() => chat.approvals.length === 1);
+  assert.equal((await replaced).stopReason?.kind, 'aborted');
+  assert.deepEqual(chat.shown.filter((event) => event.startsWith('chat:tool-approval-cleared')), []);
+  assert.equal(chat.engine.resolveToolApproval(chat.approvals[0]!, 'allow_once'), true);
+  assert.equal((await ended(reply)).ok, true);
+  assert.equal(existsSync(ran), true);
+});
+
+/** A summary that ends within the last turn: pi asks for what came before the turn and for the turn's start at once. */
+const HALVES = ['summary on m', 'summary on m'];
+
+test('a question too long to keep is summarized too, once, and the chat goes on', async (t) => {
+  for (const [last, strict] of [[50_000, false], [36_000, true]] as const) {
+    const chat = await longChat(t, { old: 6, sizes: [36_000, 36_000, 36_000, 36_000, 36_000, last], counted: 60_000, windows: { m: 200_000, small: 16_000 }, strict });
+    await chat.choose('small');
+    for (const question of ['question A', 'question B', 'question C']) assert.equal((await chat.send(question)).ok, true, `${question}, ${last}`);
+    assert.deepEqual(chat.sent, [...HALVES, 'question A on small', 'question B on small', 'question C on small'], String(last));
+  }
+});
+
+test('a chat refused although it seems to fit keeps less in its next summary', async (t) => {
+  // The seller counts twice the tokens the app expects.
+  const chat = await longChat(t, { old: 8, counted: 157_000, density: 2, windows: { m: 200_000, small: 64_000 } });
+  await chat.choose('small');
+  assert.equal((await chat.send('question A')).ok, false);
+  assert.equal((await chat.send('question B')).ok, true);
+  assert.equal((await chat.send('question C')).ok, true);
+  assert.deepEqual(chat.sent, ['summary on m', 'question A on small', 'summary on m', 'question B on small', 'question C on small']);
+});
+
+test('no summary is paid for a message that none makes fit, a model that refused one is not asked again, and a shorter message goes on', async (t) => {
+  const tooLong = async (chat: Awaited<ReturnType<typeof longChat>>, question: string) => {
+    const earlier = chat.sent.length;
+    const { ok, error } = await chat.send(question);
+    assert.equal(ok, false);
+    assert.match(error!, /model with a larger context window/);
+    assert.deepEqual(chat.sent.slice(earlier), []);
+  };
+  const long = await longChat(t, { old: 6, counted: 60_000, windows: { m: 200_000, small: 16_000 } });
+  await long.choose('small');
+  // Asked once: in Auto, another seller may take more than the announced window.
+  assert.equal((await long.send('question A '.padEnd(60_000, 'a'))).ok, false);
+  assert.deepEqual(long.sent, ['question A on small']);
+  await tooLong(long, 'question B '.padEnd(60_000, 'b'));
+  assert.equal((await long.reopened()).length, 2);
+  assert.equal((await long.send('question C')).ok, true);
+  assert.deepEqual(long.sent.slice(1), [...HALVES, 'question C on small']);
+
+  // This seller also counts the reply, which the app learns from its first refusal.
+  const strict = await longChat(t, { old: 6, counted: 60_000, windows: { m: 200_000, small: 16_000 }, strict: true });
+  await strict.choose('small');
+  assert.equal((await strict.send('question A '.padEnd(12_000, 'a'))).ok, false);
+  assert.deepEqual(strict.sent, [...HALVES, 'question A on small']);
+  // Also once the messages since then make the chat longer.
+  for (let again = 0; again < 4; again++) await tooLong(strict, 'question B '.padEnd(12_000, 'b'));
+  assert.equal((await strict.send('question C')).ok, true);
+  assert.deepEqual(strict.sent.slice(3), [...HALVES, 'question C on small']);
+});
+
 test('a run stopped just as its session is made does not write the file of a deleted chat again', async (t) => {
   const chat = await longChat(t, { used: 100_000 });
   let deleted = false;
@@ -442,10 +544,10 @@ test('a chat is summarized once its last reply passes the window minus the room 
 
 test('a reply in the same millisecond as a summary counts for the next one', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  const chat = await longChat(t, { windows: { m: 200_000 } });
+  // The seller counts more tokens than the app expects, so only the reply's count tells that the next one has no room.
+  const chat = await longChat(t, { old: 18, density: 3.5, windows: { m: 200_000 } });
   await chat.send('question A');
-  // Leaves no room for a reply after it, which only the reply's token count tells: an estimate misses the system prompt and tools.
-  assert.equal((await chat.send('question B '.padEnd(612_000, 'b'))).ok, true);
+  assert.equal((await chat.send('question B '.padEnd(540_000, 'b'))).ok, true);
   const earlier = chat.requests.length;
   assert.equal((await chat.send('question C')).ok, true);
   assert.deepEqual([...new Set(chat.requests.slice(earlier))], ['summary', 'question C']);
@@ -521,13 +623,15 @@ test('an image in between does not hide that the chat was refused as too long', 
 
 test('a chat too long for the model chosen next is summarized on the old one, once, and goes on', async (t) => {
   // The last chat still fits the new model, but not with the room a summary needs.
-  for (const [old, window, by] of [[20, 64_000, 'm'], [12, 64_000, 'm'], [20, 32_000, 'm'], [6, 64_000, 'm']] as const) {
+  for (const [old, window, requests] of [[20, 64_000, 1], [12, 64_000, 1],
+    // Too small to keep more than the last turn, so pi asks for the summary in two halves (`HALVES`).
+    [20, 32_000, 2], [6, 64_000, 1]] as const) {
     const chat = await longChat(t, { old, windows: { m: 200_000, small: window } });
     await chat.send('question A');
     await chat.choose('small');
     assert.equal((await chat.send('question B')).ok, true);
     assert.equal((await chat.send('question C')).ok, true);
-    assert.deepEqual(chat.sent, ['question A on m', `summary on ${by}`, 'question B on small', 'question C on small'], `${old}, ${window}`);
+    assert.deepEqual(chat.sent, ['question A on m', ...HALVES.slice(0, requests), 'question B on small', 'question C on small'], `${old}, ${window}`);
     // The prompt leaves the smaller window room for a full reply.
     const last = chat.bodies.at(-1)!;
     assert.ok(last.length / 4 + (JSON.parse(last) as { max_tokens: number }).max_tokens <= window, `${old}, ${window}`);

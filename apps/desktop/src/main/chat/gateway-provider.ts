@@ -89,6 +89,14 @@ function incompleteAsPiReadsIt(response: Record<string, unknown>): Record<string
 }
 
 /**
+ * `model` for requests that also end with `signal`. pi asks for a split summary's two halves at once and, when one
+ * fails, no longer stops the other. On the model, as pi registers one provider per API for all chats.
+ */
+export function endedBy(model: GatewayChatModel, signal: AbortSignal): GatewayChatModel {
+  return Object.assign({ ...model }, { endedBy: signal });
+}
+
+/**
  * Sends every request of this registry's gateway sessions over `api` asking
  * for at most the model's `maxTokens`, the seller's output limit: pi's
  * compaction asks for its own budget (a share of its compaction reserve),
@@ -102,6 +110,13 @@ export function registerGatewayProvider(modelRegistry: ModelRegistry, api: Gatew
   const stream = providerStream(api);
   modelRegistry.registerProvider(GATEWAY_PROVIDER_ID, {
     api,
-    streamSimple: (model, context, options) => stream(model, context, { ...options, maxTokens: Math.min(options?.maxTokens ?? model.maxTokens, model.maxTokens) }),
+    streamSimple: (model, context, options) => {
+      const signals = [options?.signal, (model as { endedBy?: AbortSignal }).endedBy].filter((signal) => signal !== undefined);
+      return stream(model, context, {
+        ...options,
+        maxTokens: Math.min(options?.maxTokens ?? model.maxTokens, model.maxTokens),
+        ...(signals.length > 0 ? { signal: AbortSignal.any(signals) } : {}),
+      });
+    },
   });
 }
