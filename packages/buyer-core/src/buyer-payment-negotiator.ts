@@ -162,7 +162,7 @@ function boundedUsageCostUsdc(usage: ResponseUsage, reported: ResponseUsage, pri
   const cost = computeUsageCostUsdc(usage, pricing);
   if (!pricing.contextTiers) return cost;
   const reportedLevel = selectPricingLevel(pricing, reported.freshInputTokens + reported.cachedInputTokens);
-  const atReportedLevel = computeUsageCostUsdc(usage, { ...reportedLevel, contextTiers: undefined });
+  const atReportedLevel = computeUsageCostUsdc(usage, { ...reportedLevel, contextTiers: [] });
   return atReportedLevel < cost ? atReportedLevel : cost;
 }
 

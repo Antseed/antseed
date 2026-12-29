@@ -635,6 +635,15 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     expect(await settle(pricing, served)).toEqual({ owed: 985n, verified: 985n, signed: 985n });
   });
 
+  it('bills half a base unit up with context tiers alone, and the buyer prices and signs the same', async () => {
+    const pricing: ServiceTokenPricing = { inputUsdPerMillion: 1.5, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 3, outputUsdPerMillion: 1 }] };
+    await openChannel(pricing);
+    // 163 x 1.50 + 2 = 246.5
+    const served = await serve(provider(pricing, anthropicStream({ input_tokens: 163 }, 2)), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], channelId);
+    expect(served.spent).toBe(247n);
+    expect(await settle(pricing, served)).toEqual({ owed: 247n, verified: 247n, signed: 247n });
+  });
+
   const other = { other: FLAT };
   const dearTier: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
   // The seller's upstreams in its order, as [name, prices]; the buyer names "a" and sees "b" at the flat price.
