@@ -225,7 +225,7 @@ describe('BuyerRequestHandler payment negotiation', () => {
     expect(recordDeliveredResponse.mock.calls[0]![2]).toEqual({ costUsdc: BigInt(estimateTokensFromBytesSampled(body)), cutOff: true, sentPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } });
   });
 
-  it('refuses a request that names a provider without the model while another provider of the seller has it', async () => {
+  it('refuses a request that names a provider without the model only when one that has it has a cache-write price or context tiers', async () => {
     const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
     const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
     const seller = (services: Record<string, Record<string, object>>, extra: object = {}) => ({
@@ -245,14 +245,19 @@ describe('BuyerRequestHandler payment negotiation', () => {
     const other = { other: pricing };
     const paid = seller({ A: other, b: { k3: pricing } });
     const refusal = /Provider "a" of .* does not offer "k3".*x-antseed-provider header.*refresh/;
-    expect(await send(paid, 'a')).toMatch(refusal);
-    // A paid image costs nothing per token.
-    const image = { ...chatRequest(), path: '/v1/images/generations', body: Buffer.from(JSON.stringify({ model: 'k3', prompt: 'a cat' })) };
+    const tiered = { ...pricing, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
+    expect(await send(seller({ A: other, b: { k3: { ...pricing, cacheWriteUsdPerMillion: 2 } } }), 'a')).toMatch(refusal);
+    expect(await send(seller({ A: other, b: { k3: pricing }, c: { k3: tiered } }), 'a')).toMatch(refusal);
+    expect(await send(seller({ A: other, b: { k3: free }, c: { k3: tiered } }), 'a')).toMatch(refusal);
+    // Sent as named, for the seller to place: flat prices, free models, and new prices of another model only.
+    for (const services of [{ k3: pricing }, { k3: free }, { k3: pricing, k4: tiered }]) expect(await send(seller({ A: other, b: services }), 'a')).toBe('a');
+    // A paid image costs nothing per token, but isn't free: without its provider's price per image it isn't sent.
+    const image = { ...chatRequest(), path: '/v1/images/generations', headers: { ...chatRequest().headers, 'x-antseed-provider': 'a' }, body: Buffer.from(JSON.stringify({ model: 'k3', prompt: 'a cat' })) };
     const perImage = { version: 1, components: [{ quantityType: 'output_images', unitSize: 1, priceUsd: 0.05 }] };
-    expect(await send(seller({ A: other, b: { k3: free } }, { providerServiceUnitBillingModels: { b: { services: { k3: { 'openai-images': perImage } } } } }), 'a', image)).toMatch(refusal);
-
-    // Free as listed, but the seller can fall back to a provider that isn't.
-    expect(await send(seller({ A: other, b: { k3: free } }), 'a')).toMatch(refusal);
+    const images = seller({ A: other, b: { k3: free } }, { providerServiceUnitBillingModels: { b: { services: { k3: { 'openai-images': perImage } } } } });
+    const { handler, sendProxyRequest } = makeHandler([ACCEPTED]);
+    await expect(handler.sendRequest(images, image)).rejects.toThrow(/without service unit billing metadata/);
+    expect(sendProxyRequest).not.toHaveBeenCalled();
 
     // Served: a name written another way that has the model, no name, a name the seller doesn't announce, and a model nobody lists.
     expect(await send(seller({ A: other, b: { k3: pricing }, a: { k3: pricing } }), 'A')).toBe('A');
