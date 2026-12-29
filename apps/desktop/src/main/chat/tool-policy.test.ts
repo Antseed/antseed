@@ -249,9 +249,9 @@ test('git reads with quoted format strings and patterns stay auto-allowed', () =
 });
 
 test('quoted pipes in shell reads are not taken as stages', () => {
-  assert.equal(describeBash("grep -E 'foo|bar' src/file.ts | wc -l").permissionKey, 'bash:read');
-  assert.equal(describeBash('rg "a|b" src').permissionKey, 'bash:read');
-  assert.equal(isToolPermissionAutoAllowed(describeBash("grep 'x' file || node x.js").permissionKey), false);
+  assertPermissionKey("grep -E 'foo|bar' src/file.ts | wc -l", 'bash:read');
+  assertPermissionKey('rg "a|b" src', 'bash:read');
+  assertRequiresApproval("grep 'x' file || node x.js");
 });
 
 test('quoted or escaped spellings of a blocked shell option are not auto-allowed', () => {
@@ -490,9 +490,8 @@ test('push and the other transport actions judge only their repository operand',
     'git pull origin git@example.com:org/repo.git',
     'git clone -b user@host:x https://example.com/x.git',
     'git ls-remote origin user@host:x',
-    // An option the rule doesn't know might take a value: not identified.
-    'git push --made-up-option git@example.com:org/repo.git main',
-    'git fetch --made-up-option ssh://example.com/x.git',
+    'git clone -buser@host:x https://example.com/x.git',
+    'git push -ouser@host:x origin main',
     // A repository operand wins over `--repo`.
     'git push --repo=ssh://example.com/x.git origin main',
   ]) {
@@ -514,12 +513,95 @@ test('push and the other transport actions judge only their repository operand',
   assert.equal(await isToolCallPreapproved(describeBash('git push origin git@example.com:org/repo.git'), isSaved), false);
 });
 
-test('git remote show reads locally only with -n; the live form is a network command', () => {
-  for (const command of ['git remote show -n origin', "git remote 'show' -n origin", 'git remote show "-n" origin', 'git remote show origin -n']) {
-    assertPermissionKey(command, 'bash:git-read');
+const networkOnly = async (key: string) => key === 'bash:network';
+const gitChangesOnly = async (key: string) => key === 'bash:git-write';
+
+test('attached option values are parsed, and unknown transport options always ask', async () => {
+  // Attached and separate spellings of the same option get the same class.
+  const spellings: [attached: string, separate: string][] = [
+    ['git clone -bmain git@example.com:org/repo.git', 'git clone -b main git@example.com:org/repo.git'],
+    ['git clone -oupstream ssh://example.com/x.git', 'git clone -o upstream ssh://example.com/x.git'],
+    ['git clone --depth=1 git@example.com:org/repo.git', 'git clone --depth 1 git@example.com:org/repo.git'],
+    ['git clone -qbmain git@example.com:org/repo.git', 'git clone -q -b main git@example.com:org/repo.git'],
+    ['git fetch -j4 git@example.com:org/repo.git', 'git fetch -j 4 git@example.com:org/repo.git'],
+    ['git pull -Xtheirs ssh://example.com/x.git main', 'git pull -X theirs ssh://example.com/x.git main'],
+    ['git push -oci.skip git@example.com:org/repo.git main', 'git push -o ci.skip git@example.com:org/repo.git main'],
+    ['git ls-remote -oversion=2 git@example.com:org/repo.git', 'git ls-remote -o version=2 git@example.com:org/repo.git'],
+  ];
+  for (const [attached, separate] of spellings) {
+    for (const command of [attached, separate]) {
+      const approval = assertPermissionKey(command, 'bash:network');
+      assert.equal(await isToolCallPreapproved(approval, networkOnly), true, `expected the network grant to cover ${command}`);
+      assert.equal(await isToolCallPreapproved(approval, gitChangesOnly), false, `expected ${command} to prompt under a git-changes grant`);
+    }
   }
-  for (const command of ['git remote show origin', "git remote 'show' origin", 'git remote "show" "origin"', 'git -C sub remote show origin']) {
-    assertPermissionKey(command, 'bash:network');
+  // An option the rule doesn't know (an abbreviation included) might take a
+  // value or run something: the command asks every time, under any grant.
+  for (const command of [
+    'git push --made-up-option git@example.com:org/repo.git main',
+    'git fetch --made-up-option ssh://example.com/x.git',
+    'git clone -Zmain git@example.com:org/repo.git',
+    'git clone --upload=./x.sh https://example.com/x.git',
+    "git clone -qu'sh -c id' https://example.com/x.git",
+    'git push --rec=./x.sh origin main',
+    'git remote add --made-up origin git@example.com:x.git',
+    'git remote frobnicate origin',
+    'git submodule add --made-up git@example.com:x.git lib',
+  ]) {
+    const approval = assertPermissionKey(command, 'bash:other');
+    assert.equal(await isToolCallPreapproved(approval, networkOnly), false, `expected ${command} to prompt`);
+    assert.equal(await isToolCallPreapproved(approval, gitChangesOnly), false, `expected ${command} to prompt`);
+  }
+});
+
+test('git actions that run a command named in their arguments always ask', () => {
+  for (const command of [
+    "git submodule foreach 'id'",
+    'git submodule --quiet foreach id',
+    'git bisect run ./x.sh',
+    'git rebase -x ./x.sh main',
+    "git rebase --exec='./x.sh' main",
+    'git rebase --exe=./x.sh main',
+    'git rebase -ix ./x.sh main',
+    'git difftool --extcmd=./x.sh',
+    'git difftool -x ./x.sh',
+    'git grep -O./x.sh foo',
+    'git grep --open-files-in-pager=./x.sh foo',
+    "git filter-branch --tree-filter 'id' HEAD",
+    'git instaweb',
+    'git daemon --export-all',
+    'git send-email x.patch',
+  ]) {
+    assertPermissionKey(command, 'bash:other');
+  }
+  for (const command of ['git rebase -i main', 'git rebase main', 'git submodule update --init', 'git bisect start']) {
+    assertPermissionKey(command, 'bash:git-write');
+  }
+});
+
+test('git remote show reads locally only with -n; the live form is a network command', async () => {
+  for (const command of [
+    'git remote show -n origin',
+    "git remote 'show' -n origin",
+    'git remote show "-n" origin',
+    'git remote show origin -n',
+    'git remote -v show -n origin',
+    'git remote --verbose show -n origin',
+  ]) {
+    const approval = assertPermissionKey(command, 'bash:git-read');
+    assert.equal(await isToolCallPreapproved(approval, async () => false), true);
+  }
+  for (const command of [
+    'git remote show origin',
+    "git remote 'show' origin",
+    'git remote "show" "origin"',
+    'git -C sub remote show origin',
+    'git remote -v show origin',
+    'git remote --verbose show origin',
+  ]) {
+    const approval = assertPermissionKey(command, 'bash:network');
+    assert.equal(await isToolCallPreapproved(approval, networkOnly), true, `expected the network grant to cover ${command}`);
+    assert.equal(await isToolCallPreapproved(approval, gitChangesOnly), false, `expected ${command} to prompt under a git-changes grant`);
   }
 });
 

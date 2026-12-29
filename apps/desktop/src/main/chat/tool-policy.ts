@@ -234,24 +234,104 @@ function isGitBranchList(args: string[]): boolean {
   return true;
 }
 
-// The `git remote` actions that read locally, the options each one takes and
-// the option it must have: `show` without `-n` asks the remote over the network.
-const GIT_REMOTE_READ_ACTIONS = new Map<string, { options: ReadonlySet<string>; required?: string }>([
-  ['get-url', { options: new Set(['--push', '--all']) }],
-  ['show', { options: new Set(['-n']), required: '-n' }],
+// The options of a git action: those that take a value (the next word, or
+// attached as `--opt=value` or `-ovalue`), those that take none, and those
+// that run another program or set config for a new repository.
+type GitOptionSpec = {
+  values: readonly string[];
+  flags: readonly string[];
+  programs?: readonly string[];
+};
+
+type GitArgs = { operands: string[]; options: Set<string> };
+
+// Parses a git action's arguments the way git's option parser does: long
+// options by full name (an abbreviation is unknown), short options alone or
+// clustered (`-qv`, `-bmain`). Returns null when an option is unknown (it
+// might take a value, so operands can't be told apart) or runs a program:
+// the caller then asks every time.
+function parseGitArgs(args: string[], { values, flags, programs = [] }: GitOptionSpec): GitArgs | null {
+  const parsed: GitArgs = { operands: [], options: new Set() };
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i] ?? '';
+    if (word === '--') {
+      parsed.operands.push(...args.slice(i + 1));
+      break;
+    }
+    if (!word.startsWith('-') || word === '-') {
+      parsed.operands.push(word);
+    } else if (word.startsWith('--')) {
+      const name = optionName(word);
+      if (programs.includes(name)) return null;
+      if (values.includes(name)) {
+        if (!word.includes('=')) i += 1;
+      } else if (!flags.includes(name)) {
+        return null;
+      }
+      parsed.options.add(name);
+    } else {
+      for (let j = 1; j < word.length; j += 1) {
+        const option = `-${word[j]}`;
+        if (programs.includes(option)) return null;
+        parsed.options.add(option);
+        if (values.includes(option)) {
+          // The rest of the cluster is the value, or else the next word.
+          if (j === word.length - 1) i += 1;
+          break;
+        }
+        if (!flags.includes(option)) return null;
+      }
+    }
+  }
+  return parsed;
+}
+
+// A git remote reached over ssh: an `ssh://` (or `git+ssh://`) URL or the
+// scp-like `user@host:path`, which git also takes as ssh. (Without `user@` it
+// reads the same as a refspec such as `main:main`, so that form is not caught.)
+function isGitSshRemote(word: string | undefined): boolean {
+  return word !== undefined
+    && (/^(?:git\+ssh|ssh\+git|ssh):\/\//i.test(word) || /^[\w.+-]+@[\w.-]+:(?!\/\/)/.test(word));
+}
+
+// Every `git remote` action and its options. An action or option not listed
+// here makes the command ask every time.
+const GIT_REMOTE_ACTIONS = new Map<string, GitOptionSpec>([
+  ['add', { values: ['-t', '-m'], flags: ['-f', '--fetch', '--tags', '--no-tags', '--mirror'] }],
+  ['rename', { values: [], flags: ['--progress', '--no-progress'] }],
+  ['remove', { values: [], flags: [] }],
+  ['rm', { values: [], flags: [] }],
+  ['set-head', { values: [], flags: ['-a', '--auto', '-d', '--delete'] }],
+  ['set-branches', { values: [], flags: ['--add'] }],
+  ['get-url', { values: [], flags: ['--push', '--all'] }],
+  ['set-url', { values: [], flags: ['--push', '--add', '--delete'] }],
+  ['show', { values: [], flags: ['-n'] }],
+  ['prune', { values: [], flags: ['-n', '--dry-run'] }],
+  ['update', { values: [], flags: ['-p', '--prune'] }],
 ]);
 
-// `git remote` reads as `git remote [-v]`, `git remote show -n <name>` and
-// `git remote get-url [--push|--all] <name>`; add, set-url, remove, rename,
-// prune and the rest change the remotes.
+type GitRemoteCommand = { action: string | undefined } & GitArgs;
+
+// `git remote [-v|--verbose] [<action> <args>]`, parsed once for the read,
+// network and change checks. Null when anything in it is not understood.
+function parseGitRemote(args: string[]): GitRemoteCommand | null {
+  let start = 0;
+  while (args[start] === '-v' || args[start] === '--verbose') start += 1;
+  const action = args[start];
+  if (action === undefined) return { action, operands: [], options: new Set() };
+  const spec = GIT_REMOTE_ACTIONS.get(action);
+  const parsed = spec ? parseGitArgs(args.slice(start + 1), spec) : null;
+  return parsed && { action, ...parsed };
+}
+
+// `git remote` reads locally as `git remote [-v]`, `git remote show -n <name>`
+// and `git remote get-url [--push|--all] <name>`.
 function isGitRemoteRead(args: string[]): boolean {
-  const [action, ...rest] = args;
-  if (action === undefined) return true;
-  if (action === '-v' || action === '--verbose') return rest.length === 0;
-  const read = GIT_REMOTE_READ_ACTIONS.get(action);
-  if (!read || (read.required && !rest.includes(read.required))) return false;
-  const names = rest.filter((word) => !read.options.has(word));
-  return names.length >= 1 && names.every((word) => !word.startsWith('-'));
+  const remote = parseGitRemote(args);
+  if (!remote) return false;
+  if (remote.action === undefined) return true;
+  if (remote.action === 'get-url') return remote.operands.length === 1;
+  return remote.action === 'show' && remote.options.has('-n') && remote.operands.length >= 1;
 }
 
 const READ_ONLY_GIT_SUBCOMMANDS = new Map<string, (args: string[]) => boolean>([
@@ -317,40 +397,6 @@ function gitInvocation(stage: ShellStage): GitInvocation | null {
   return null;
 }
 
-// The options of a git action: those that take the next word as their value
-// (unless written `--opt=value`) and those that take none.
-type GitOptionSpec = { values: readonly string[]; flags: readonly string[] };
-
-// The operands of a git action, or undefined when an option the spec doesn't
-// know comes up: it might take a value, so the operands can't be told apart.
-function gitOperands(args: string[], { values, flags }: GitOptionSpec): string[] | undefined {
-  const found: string[] = [];
-  for (let i = 0; i < args.length; i += 1) {
-    const word = args[i] ?? '';
-    if (word === '--') return [...found, ...args.slice(i + 1)];
-    if (!word.startsWith('-') || word === '-') {
-      found.push(word);
-    } else if (word.startsWith('--') && word.includes('=')) {
-      const name = optionName(word);
-      if (!values.includes(name) && !flags.includes(name)) return undefined;
-    } else if (values.includes(word)) {
-      i += 1;
-    } else if (!flags.includes(word)) {
-      return undefined;
-    }
-  }
-  return found;
-}
-
-function optionValue(args: string[], option: string): string | undefined {
-  for (let i = 0; i < args.length; i += 1) {
-    const word = args[i] ?? '';
-    if (word === option) return args[i + 1];
-    if (word.startsWith(`${option}=`)) return word.slice(option.length + 1);
-  }
-  return undefined;
-}
-
 const FETCH_OPTIONS: GitOptionSpec = {
   values: [
     '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--refmap', '-o', '--server-option',
@@ -365,134 +411,163 @@ const FETCH_OPTIONS: GitOptionSpec = {
     '--no-auto-maintenance', '--auto-gc', '--no-auto-gc', '--show-forced-updates',
     '--no-show-forced-updates', '-4', '-6', '--ipv4', '--ipv6',
   ],
+  programs: ['--upload-pack'],
 };
 
+const PULL_OPTIONS: GitOptionSpec = {
+  values: [...FETCH_OPTIONS.values, '-s', '--strategy', '-X', '--strategy-option'],
+  flags: [
+    ...FETCH_OPTIONS.flags, '--rebase', '--no-rebase', '-r', '--ff', '--no-ff', '--ff-only',
+    '--squash', '--no-squash', '--commit', '--no-commit', '--edit', '--no-edit', '-e', '--stat',
+    '--no-stat', '--autostash', '--no-autostash', '--verify', '--no-verify', '--signoff',
+    '--no-signoff', '--allow-unrelated-histories', '--log', '--no-log',
+  ],
+  programs: ['--upload-pack'],
+};
+
+const CLONE_OPTIONS: GitOptionSpec = {
+  values: [
+    '-b', '--branch', '-o', '--origin', '--depth', '--reference', '--reference-if-able',
+    '--separate-git-dir', '-j', '--jobs', '--filter', '--shallow-since', '--shallow-exclude',
+    '--bundle-uri', '--server-option', '--revision',
+  ],
+  flags: [
+    '-l', '--local', '--no-local', '-s', '--shared', '--no-hardlinks', '-q', '--quiet', '-v',
+    '--verbose', '-n', '--no-checkout', '--bare', '--mirror', '--dissociate', '--progress',
+    '--no-tags', '--tags', '--single-branch', '--no-single-branch', '--recurse-submodules',
+    '--recursive', '--shallow-submodules', '--no-shallow-submodules', '--remote-submodules',
+    '--no-remote-submodules', '--sparse', '--also-filter-submodules', '--reject-shallow',
+    '--no-reject-shallow',
+  ],
+  programs: ['-u', '--upload-pack', '-c', '--config', '--template'],
+};
+
+const PUSH_OPTIONS: GitOptionSpec = {
+  values: ['--repo', '-o', '--push-option'],
+  flags: [
+    '--all', '--branches', '--mirror', '--tags', '--follow-tags', '--no-follow-tags', '--atomic',
+    '--no-atomic', '-n', '--dry-run', '--porcelain', '--delete', '-d', '--prune', '-u',
+    '--set-upstream', '--thin', '--no-thin', '-q', '--quiet', '-v', '--verbose', '--progress',
+    '--no-progress', '--verify', '--no-verify', '--force-with-lease', '--no-force-with-lease',
+    '--force-if-includes', '--no-force-if-includes', '-f', '--force', '--signed', '--no-signed',
+    '--recurse-submodules', '--no-recurse-submodules', '-4', '-6', '--ipv4', '--ipv6',
+  ],
+  programs: ['--receive-pack', '--exec'],
+};
+
+const LS_REMOTE_OPTIONS: GitOptionSpec = {
+  values: ['-o', '--server-option', '--sort'],
+  flags: [
+    '--heads', '--tags', '-h', '-t', '--branches', '-b', '--refs', '-q', '--quiet',
+    '--exit-code', '--get-url', '--symref',
+  ],
+  programs: ['--upload-pack', '--exec'],
+};
+
+const ARCHIVE_OPTIONS: GitOptionSpec = {
+  values: ['--format', '-o', '--output', '--prefix', '--remote', '--add-file', '--add-virtual-file', '--mtime'],
+  flags: ['-l', '--list', '-v', '--verbose', '--worktree-attributes', ...'0123456789'.split('').map((n) => `-${n}`)],
+  programs: ['--exec'],
+};
+
+const SUBMODULE_ADD_OPTIONS: GitOptionSpec = {
+  values: ['-b', '--branch', '--name', '--reference', '--depth'],
+  flags: ['-f', '--force', '--dissociate', '-q', '--quiet'],
+};
+
+function optionValue(args: string[], option: string): string | undefined {
+  for (let i = 0; i < args.length; i += 1) {
+    const word = args[i] ?? '';
+    if (word === option) return args[i + 1];
+    if (word.startsWith(`${option}=`)) return word.slice(option.length + 1);
+  }
+  return undefined;
+}
+
 /**
- * A git action that contacts a remote. `repository` names the repository it
- * contacts (undefined when it can't be told apart from the other arguments);
- * an ssh repository makes the command a network command. `programOptions` run
- * another program or set config for a new repository, so they always ask.
+ * A git action that contacts a remote: its options, and the repositories it
+ * contacts given its parsed arguments. An ssh repository makes the command a
+ * network command; an unknown option makes it ask every time.
  */
 type GitTransportRule = {
-  repository: (args: string[]) => string | undefined;
-  programOptions: readonly string[];
+  options: GitOptionSpec;
+  repositories: (parsed: GitArgs, args: string[]) => (string | undefined)[];
 };
 
 const GIT_TRANSPORT_RULES = new Map<string, GitTransportRule>([
-  ['clone', {
-    repository: (args) => gitOperands(args, {
-      values: [
-        '-b', '--branch', '-o', '--origin', '--depth', '--reference', '--reference-if-able',
-        '--separate-git-dir', '-j', '--jobs', '--filter', '--shallow-since', '--shallow-exclude',
-        '--bundle-uri', '--server-option', '--revision',
-      ],
-      flags: [
-        '-l', '--local', '--no-local', '-s', '--shared', '--no-hardlinks', '-q', '--quiet', '-v',
-        '--verbose', '-n', '--no-checkout', '--bare', '--mirror', '--dissociate', '--progress',
-        '--no-tags', '--tags', '--single-branch', '--no-single-branch', '--recurse-submodules',
-        '--recursive', '--shallow-submodules', '--no-shallow-submodules', '--remote-submodules',
-        '--no-remote-submodules', '--sparse', '--also-filter-submodules', '--reject-shallow',
-        '--no-reject-shallow',
-      ],
-    })?.[0],
-    programOptions: ['-u', '--upload-pack', '-c', '--config', '--template'],
-  }],
+  ['clone', { options: CLONE_OPTIONS, repositories: ({ operands }) => [operands[0]] }],
+  // With `--multiple`, every operand is a repository.
   ['fetch', {
-    repository: (args) => gitOperands(args, FETCH_OPTIONS)?.[0],
-    programOptions: ['--upload-pack'],
+    options: FETCH_OPTIONS,
+    repositories: ({ operands, options }) => (options.has('--multiple') ? operands : [operands[0]]),
   }],
-  ['pull', {
-    repository: (args) => gitOperands(args, {
-      values: [...FETCH_OPTIONS.values, '-s', '--strategy', '-X', '--strategy-option'],
-      flags: [
-        ...FETCH_OPTIONS.flags, '--rebase', '--no-rebase', '-r', '--ff', '--no-ff', '--ff-only',
-        '--squash', '--no-squash', '--commit', '--no-commit', '--edit', '--no-edit', '-e', '--stat',
-        '--no-stat', '--autostash', '--no-autostash', '--verify', '--no-verify', '--signoff',
-        '--no-signoff', '--allow-unrelated-histories', '--log', '--no-log',
-      ],
-    })?.[0],
-    programOptions: ['--upload-pack'],
-  }],
-  ['push', {
-    // The repository operand, else `--repo`; refspecs never count.
-    repository: (args) => {
-      const operands = gitOperands(args, {
-        values: ['--repo', '-o', '--push-option'],
-        flags: [
-          '--all', '--branches', '--mirror', '--tags', '--follow-tags', '--no-follow-tags', '--atomic',
-          '--no-atomic', '-n', '--dry-run', '--porcelain', '--delete', '-d', '--prune', '-u',
-          '--set-upstream', '--thin', '--no-thin', '-q', '--quiet', '-v', '--verbose', '--progress',
-          '--no-progress', '--verify', '--no-verify', '--force-with-lease', '--no-force-with-lease',
-          '--force-if-includes', '--no-force-if-includes', '-f', '--force', '--signed', '--no-signed',
-          '--recurse-submodules', '--no-recurse-submodules', '-4', '-6', '--ipv4', '--ipv6',
-        ],
-      });
-      return operands && (operands[0] ?? optionValue(args, '--repo'));
-    },
-    programOptions: ['--receive-pack', '--exec'],
-  }],
-  ['ls-remote', {
-    repository: (args) => gitOperands(args, {
-      values: ['-o', '--server-option', '--sort'],
-      flags: [
-        '--heads', '--tags', '-h', '-t', '--branches', '-b', '--refs', '-q', '--quiet',
-        '--exit-code', '--get-url', '--symref',
-      ],
-    })?.[0],
-    programOptions: ['--upload-pack', '--exec'],
-  }],
-  ['archive', {
-    repository: (args) => optionValue(args, '--remote'),
-    programOptions: ['--exec'],
-  }],
-  // `remote add` and `set-url` only edit local config; `remote add -f` also
-  // fetches from the URL, its second operand.
-  ['remote', {
-    repository: ([action, ...rest]) => {
-      if (action !== 'add' || !rest.some((word) => word === '-f' || word === '--fetch')) return undefined;
-      return gitOperands(rest, {
-        values: ['-t', '-m'],
-        flags: ['-f', '--fetch', '--tags', '--no-tags', '--mirror'],
-      })?.[1];
-    },
-    programOptions: [],
-  }],
-  // `git submodule [--quiet] add [<options>] [--] <repository> [<path>]` clones it.
-  ['submodule', {
-    repository: (args) => {
-      const add = args.indexOf('add');
-      if (add === -1 || args.slice(0, add).some((word) => !word.startsWith('-'))) return undefined;
-      return gitOperands(args.slice(add + 1), {
-        values: ['-b', '--branch', '--name', '--reference', '--depth'],
-        flags: ['-f', '--force', '--dissociate', '-q', '--quiet'],
-      })?.[0];
-    },
-    programOptions: [],
-  }],
+  ['pull', { options: PULL_OPTIONS, repositories: ({ operands }) => [operands[0]] }],
+  // The repository operand wins over `--repo`; refspecs never count.
+  ['push', { options: PUSH_OPTIONS, repositories: ({ operands }, args) => [operands[0] ?? optionValue(args, '--repo')] }],
+  ['ls-remote', { options: LS_REMOTE_OPTIONS, repositories: ({ operands }) => [operands[0]] }],
+  ['archive', { options: ARCHIVE_OPTIONS, repositories: (_parsed, args) => [optionValue(args, '--remote')] }],
 ]);
 
-function hasGitProgramOption({ subcommand, args }: GitInvocation): boolean {
-  const options = GIT_TRANSPORT_RULES.get(subcommand)?.programOptions ?? [];
-  return args.some((word) => options.some((option) => (
-    option.startsWith('--') ? optionName(word) === option : word.startsWith(option) && !word.startsWith('--')
-  )));
+// Git actions whose arguments name a command git runs: they ask every time.
+// The rest of what runs is the user's own config (hooks, aliases, drivers).
+const GIT_PROGRAM_ACTIONS = new Map<string, (args: string[]) => boolean>([
+  ['submodule', (args) => args.includes('foreach')],
+  ['bisect', (args) => args[0] === 'run'],
+  ['rebase', (args) => mentionsGitOption(args, ['--exec'], 'x')],
+  ['difftool', (args) => mentionsGitOption(args, ['--extcmd'], 'x')],
+  ['grep', (args) => mentionsGitOption(args, ['--open-files-in-pager'], 'O')],
+  ['filter-branch', () => true],
+  ['filter-repo', () => true],
+  ['instaweb', () => true],
+  ['daemon', () => true],
+  ['shell', () => true],
+  ['send-email', () => true],
+  ['web--browse', () => true],
+  ['upload-pack', () => true],
+  ['receive-pack', () => true],
+  ['upload-archive', () => true],
+]);
+
+// Whether any word could be one of these long options (git also takes a
+// unique prefix, so any prefix counts) or a short-option cluster with `short`.
+function mentionsGitOption(args: string[], longOptions: readonly string[], short: string): boolean {
+  return args.some((word) => (
+    word.startsWith('--')
+      ? word.length > 2 && longOptions.some((option) => option.startsWith(optionName(word)))
+      : word.startsWith('-') && word.slice(1).includes(short)
+  ));
 }
 
-// A git remote reached over ssh: an `ssh://` (or `git+ssh://`) URL or the
-// scp-like `user@host:path`, which git also takes as ssh. (Without `user@` it
-// reads the same as a refspec such as `main:main`, so that form is not caught.)
-function isGitSshRemote(word: string): boolean {
-  return /^(?:git\+ssh|ssh\+git|ssh):\/\//i.test(word) || /^[\w.+-]+@[\w.-]+:(?!\/\/)/.test(word);
-}
+type GitChangeClass = 'network' | 'change' | 'ask';
 
-// A git command that goes over the network the network grant covers: a
-// transport action whose repository is an ssh remote, or `git remote show`
-// without `-n` (its `-n` form reads locally and is auto-allowed). When the
-// repository can't be identified, the command stays a git change.
-function isGitNetworkInvocation({ subcommand, args }: GitInvocation): boolean {
-  if (subcommand === 'remote' && args[0] === 'show') return true;
-  const repository = GIT_TRANSPORT_RULES.get(subcommand)?.repository(args);
-  return repository !== undefined && isGitSshRemote(repository);
+// How a saveable git command is classed: `network` for a command that goes
+// over the network the network grant covers (a transport action whose
+// repository is an ssh remote, `git remote show` without `-n`, `remote add -f`
+// of an ssh remote), `change` for every other git command git and this file
+// fully understand, and `ask` for anything not understood or that runs a
+// program named in its arguments.
+function classifyGitInvocation({ subcommand, args }: GitInvocation): GitChangeClass {
+  if (GIT_PROGRAM_ACTIONS.get(subcommand)?.(args)) return 'ask';
+  if (subcommand === 'remote') {
+    const remote = parseGitRemote(args);
+    if (!remote) return 'ask';
+    if (remote.action === 'show') return remote.options.has('-n') ? 'change' : 'network';
+    const fetches = remote.action === 'add' && (remote.options.has('-f') || remote.options.has('--fetch'));
+    return fetches && isGitSshRemote(remote.operands[1]) ? 'network' : 'change';
+  }
+  if (subcommand === 'submodule') {
+    let start = 0;
+    while (args[start] === '--quiet' || args[start] === '-q' || args[start] === '--cached') start += 1;
+    if (args[start] !== 'add') return args[start]?.startsWith('-') ? 'ask' : 'change';
+    const parsed = parseGitArgs(args.slice(start + 1), SUBMODULE_ADD_OPTIONS);
+    if (!parsed) return 'ask';
+    return isGitSshRemote(parsed.operands[0]) ? 'network' : 'change';
+  }
+  const rule = GIT_TRANSPORT_RULES.get(subcommand);
+  if (!rule) return 'change';
+  const parsed = parseGitArgs(args, rule.options);
+  if (!parsed) return 'ask';
+  return rule.repositories(parsed, args).some(isGitSshRemote) ? 'network' : 'change';
 }
 
 // Programs that run another command given as their arguments or read a script,
@@ -578,8 +653,9 @@ function classifyBashCommand(command: string, scopeId?: string | null): BashPerm
 
   if (program === 'git') {
     const git = gitInvocation(stage);
-    if (!git || hasGitProgramOption(git)) return otherShellCommand(scopeId);
-    if (isGitNetworkInvocation(git)) return networkShellCommand(scopeId);
+    const gitClass = git ? classifyGitInvocation(git) : 'ask';
+    if (gitClass === 'ask') return otherShellCommand(scopeId);
+    if (gitClass === 'network') return networkShellCommand(scopeId);
     return {
       key: 'bash:git-write',
       label: 'git change commands',
