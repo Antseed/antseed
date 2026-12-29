@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import chalk from 'chalk'
 import { getAddress, isError, recoverAddress, type AbstractSigner, type TypedDataDomain } from 'ethers'
-import { VERIFIER_VERDICT, signedAuditBatches, type KbfAuditsV2Client, type SignedBillingAudit, type SignedModelAudit, type VerificationV2Suite } from '@antseed/node/payments'
+import { VERIFIER_VERDICT, modelHash, signedAuditBatches, type KbfAuditsV2Client, type SignedBillingAudit, type SignedModelAudit, type VerificationV2Suite } from '@antseed/node/payments'
 import { fetchIpfsBytes } from '@antseed/model-verifier'
 import { acquirePidFileLock, LockHeldError, writeBytesAtomic } from '../../../verifier/atomic-files.js'
 import { answersChannel, auditsToSend, isThirdOpinion, mayAuditorSend, type AuditBundle } from '../../../verifier/channel/bundle.js'
@@ -10,7 +10,7 @@ import { EVIDENCE_FILE_NAME, decryptEvidence, encryptEvidence, encryptedPublicat
 import { SignedAuditSchema, type EvidenceFile, type SignedAudit } from '../../../verifier/channel/messages.js'
 import type { HeldAudit } from '../../../verifier/channel/own-state.js'
 import {
-  LAPSE_SECONDS, auditKind, flagsOf, hasLapsed, isOnline, openAudits, overdueAt, withChannelReports, type ServiceAuditKind, type SignedServiceAudit,
+  LAPSE_SECONDS, auditKind, flagsOf, hasLapsed, isOnline, openAudits, overdueAt, withChannelReports, type ServiceAnswer, type ServiceAuditKind, type SignedServiceAudit,
 } from '../../../verifier/channel/reports.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
 import { modelAuditLedgerPath, readModelAuditLedger, resultTimeKey, writeModelAuditEvidence, writeModelAuditLedger } from '../../../verifier/model-audit.js'
@@ -24,7 +24,7 @@ import { raisedByTest } from '../../../verifier/publish/projection.js'
 import { v2ConfiguredSources, type V2ReportSource } from '../../../verifier/run-chain.js'
 import { asError, normalized } from '../../../verifier/utils.js'
 import { dropHeld, removePackages, type AuditToHold, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
-import { pendingTransactionReason, prepareV2Audits, prepareV2Submission, refuseShortenedRuns, splitForChannel, verdictLabel, type PreparedItem } from './submit-v2.js'
+import { pendingTransactionReason, prepareV2Audits, prepareV2Submission, refuseShortenedRuns, splitForChannel, verdictLabel, type PreparedItem, type SubmitV2Result } from './submit-v2.js'
 import { packageAudit, pendingTransactionCount, publishedQuestions, upload } from './submit-workflow.js'
 
 /** A contract's client, as an exchange uses it. */
@@ -117,8 +117,8 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
   async function hold(context: ExchangeContext): Promise<void> {
     await takeTurns(context)
     // Answers first: the rest of their model is then prepared without them.
-    const { runId, items } = await itemsToShare(context)
-    const answers = items.flatMap((item) => undecidedAnswers(item))
+    const { runId, items, undecided } = await itemsToShare(context)
+    const answers = [...items.flatMap((item) => undecidedAnswers(item)), ...undecided]
     if (answers.length === 0) return holdItems(context, runId, items)
     const answeredAt = await context.now()
     context.own.answers.push(...answers.map((answer) => ({ ...answer, answeredAt })))
@@ -149,9 +149,11 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
   }
 
   /** This auditor's finished audits as they can go out now, of the models no run is working on; `only` of one model. */
-  async function preparedItems(context: ExchangeContext, only?: string): Promise<{ runId: string; items: Item[]; channel: ChannelView | null }> {
+  async function preparedItems(context: ExchangeContext, only?: string): Promise<{
+    runId: string; items: Item[]; undecided: SubmitV2Result['dropped']; channel: ChannelView | null
+  }> {
     const { suite, evidenceDir, testTiming, window, auditor: address } = context
-    const none = { runId: '', items: [], channel: null }
+    const none = { runId: '', items: [], undecided: [], channel: null }
     const working = await context.workingModels()
     if (!working) return none
     const { submission } = await prepareV2Submission({ suite, evidenceDir, testTiming })
@@ -159,21 +161,27 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
     refuseShortenedRuns(submission.manifest, context)
     const channel = await context.view()
     const others = only ? submission.manifest.modelOrder.map((model) => model.toLowerCase()).filter((model) => model !== only.toLowerCase()) : []
-    const items = await prepareV2Audits(
+    const { items, undecided } = await prepareV2Audits(
       kind, { ...context, address, dryRun: false, channel }, { window, submission }, new Set([...working, ...others]),
       new Set(context.billingWithDiff.map(({ item }) => normalized(item.audit.evidenceHash))),
     )
-    return { runId: submission.manifest.runId, items, channel }
+    return { runId: submission.manifest.runId, items, undecided, channel }
   }
 
-  /** Those of them that go to the other auditors first. */
-  async function itemsToShare(context: ExchangeContext): Promise<{ runId: string; items: Item[] }> {
-    const { runId, items, channel } = await preparedItems(context)
+  /** Those of them that go to the other auditors first, and the answers of those that are never sent. */
+  async function itemsToShare(context: ExchangeContext): Promise<{ runId: string; items: Item[]; undecided: Array<Omit<ServiceAnswer, 'answeredAt'>> }> {
+    const { runId, items, undecided, channel } = await preparedItems(context)
     const { shared } = await splitForChannel(items, channel, context.window.endsAt, context.suite)
     // A newer result on a seller of a signed audit waits until that audit is sent, so the older one never follows it.
     const signed = new Set(heldAudits(context).flatMap(({ audit }) => audit.serviceResults.map((row) => `${audit.modelHash}:${resultTimeKey(BigInt(row.agentId), row.serviceHash)}`)))
     const isSigned = ({ audit, results }: Item) => results.some((row) => signed.has(`${normalized(audit.modelHash)}:${resultTimeKey(row.agentId, row.serviceHash)}`))
-    return { runId, items: shared.filter((item) => !isSigned(item)) }
+    return {
+      runId, items: shared.filter((item) => !isSigned(item)),
+      undecided: undecided.flatMap(({ model, agentId, serviceHash, leavesOpen }) => (leavesOpen && answersChannel({ confirmation: leavesOpen }) ? [{
+        kind, modelHash: normalized(modelHash(model)), agentId: String(agentId), serviceHash: normalized(serviceHash),
+        to: getAddress(leavesOpen.auditor), verdict: VERIFIER_VERDICT.UNDETERMINED, checks: 0,
+      }] : [])),
+    }
   }
 
   /** The results that decide nothing about a DIFF only the channel has: they stay there, and the next auditor is asked. */

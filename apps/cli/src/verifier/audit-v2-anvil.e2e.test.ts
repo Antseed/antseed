@@ -239,6 +239,8 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await billingScenario('a model audit overtaken during the upload of its billing audit takes that one back too', togetherOvertakenScenario)
     await billingScenario('all parts of a model are shared at once when its billing audits show a DIFF', togetherPartsScenario)
     await billingScenario('a billing FAULT among more than 40 sellers goes out in one transaction with its confirmation', faultPartsScenario)
+    await billingScenario('a billing FAULT the second auditor neither confirms nor clears goes out alone when nobody else is in reach', (channel) => faultUndecidedScenario(channel, false))
+    await billingScenario('a billing FAULT that two auditors neither confirm nor clear goes out alone after the second of them', (channel) => faultUndecidedScenario(channel, true))
     await billingScenario('a billing FAULT signed before the owner changed its check is not sent, and prepared again', checkChangedScenario)
     await scenario('auditor channel: a billing FAULT holds the model on both contracts, and a second auditor that agrees sends both', modules(connected(faultConfirmedScenario)))
     await scenario('auditor channel: a damaged state is rebuilt with the audits of both contracts', modules(connected(faultDamagedScenario)))
@@ -1670,6 +1672,36 @@ async function faultPartsScenario({ world, step, own }: LocalChannel): Promise<v
   assert.equal(await billingVerdictOf(world, overbilling), BILLING_VERDICT.FAULT)
 }
 
+async function faultUndecidedScenario({ world, step, own }: LocalChannel, thirdInReach: boolean): Promise<void> {
+  const [first, second, third] = rotationOf(world)
+  const seller = world.sellers[1]!
+  await writeAudits(world, first, 'first', [await billedAudit(first, seller, 'input')])
+  await step(first, 'hold')
+  const reportedAt = own(first).audits[0]!.audit.finishedAt
+  await warpBy(world, CONFIRMATION_SECONDS)
+  // A confirmation that finds the seller's cache reads impossible instead: no answer on-chain, but one in the channel.
+  const otherCheck = async (auditor: Auditor, runId: string) => {
+    await writeAudits(world, auditor, runId, [await billedAudit(auditor, seller, 'cache', { checks: ['billing'], reportedAt })])
+    for (let exchanged = 0; exchanged < 2; exchanged += 1) {
+      await step(auditor, 'hold')
+      await step(auditor, 'send')
+    }
+    assert.deepEqual(own(auditor).answers.map(({ kind, to }) => [kind, to]), [['billing', first.wallet.address]])
+    assert.deepEqual(own(auditor).audits.filter(({ audit }) => audit.kind === 'billing'), [], 'its own FAULT is not shared')
+  }
+  await otherCheck(second, 'second')
+  await step(first, 'send')
+  assert.deepEqual(await auditsOn(world, 'billing'), [], 'the third auditor has not looked yet')
+  await step(second, 'hold', { onShare: async () => assert.fail('it has nothing more to say') })
+
+  if (thirdInReach) await otherCheck(third, 'third')
+  await step(first, 'send', { offline: thirdInReach ? [] : [third] })
+  assert.deepEqual((await auditsOn(world, 'billing')).map(({ auditor }) => auditor), [first.wallet.address])
+  const [report] = await world.suite.billing!.queryServiceBillingAudits({ agentId: seller.agentId }, world.deployBlock)
+  assert.deepEqual([report!.reports, report!.required], [1, 2])
+  assert.notEqual(await billingVerdictOf(world, seller), BILLING_VERDICT.FAULT)
+}
+
 async function checkChangedScenario({ step, own }: LocalChannel, world: ModulesWorld): Promise<void> {
   const [first, second] = rotationOf(world)
   const seller = world.sellers[1]!
@@ -2170,13 +2202,14 @@ async function billingRewardsScenario(world: ModulesWorld): Promise<void> {
  * `auditor`'s audit of a seller whose questions match: its signed bills are honest, so both billing tests pass, or count
  * more input than its prompts hold.
  */
-async function billedAudit(auditor: Auditor, seller: World['sellers'][number], overbills = false, confirming?: FixtureAudit['confirming']): Promise<FixtureAudit> {
+/** `overbills`: true or 'input' for too much input, 'cache' for impossible cache reads. */
+async function billedAudit(auditor: Auditor, seller: World['sellers'][number], overbills: boolean | 'input' | 'cache' = false, confirming?: FixtureAudit['confirming']): Promise<FixtureAudit> {
   const audit: FixtureAudit = {
     agentId: String(seller.agentId), seller: seller.wallet, model: MODEL, service: MODEL, reference: referenceFixture(MODEL, 20),
     ...(overbills ? { verdict: 'DIFF', questionsVerdict: 'SAME' } : { verdict: 'SAME' }), ...(confirming ? { confirming } : {}),
   }
   audit.billing = await signedBilling({
-    audit, behaviour: { protocols: ['anthropic-messages'], cache: 'exact', ...(overbills ? { inflateInput: 1_500, inflateFrom: 2 } : {}) },
+    audit, behaviour: { protocols: ['anthropic-messages'], cache: overbills === 'cache' ? 'blind' : 'exact', ...(overbills && overbills !== 'cache' ? { inflateInput: 1_500, inflateFrom: 2 } : {}) },
   })
   if (!overbills) audit.inputOverhead = await signedInputOverhead({ audit, auditor: auditor.wallet, overhead: 0 })
   return audit
