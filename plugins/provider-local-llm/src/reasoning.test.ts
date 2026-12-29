@@ -553,4 +553,28 @@ describe('token limits from a local server', () => {
     }
     expect(Date.now() - started).toBeLessThan(2_000);
   });
+
+  it('asks last about models that await only a window, so slow ones cannot use up the time of the others', async () => {
+    const slow = ['slow-1', 'slow-2', 'slow-3', 'slow-4'];
+    const fetchMock = vi.fn().mockImplementation(async (_input: string, init: RequestInit) => (String(init.body).includes('"fast"')
+      ? json({ details: { quantization_level: 'Q4_K_M' } })
+      : new Promise((_resolve, reject) => {
+        if (init.signal?.aborted) reject(init.signal.reason);
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      })));
+    const settled = { reasoning: false, maxOutputTokens: 1024 };
+    const capabilities = {
+      ...Object.fromEntries(slow.map((model) => [model, { ...settled, quantization: 'q8_0' }])),
+      fast: { ...settled, contextWindow: 8192 },
+    };
+    const services = [...slow, 'fast'];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await announceLocalReasoning('http://localhost:11434', {}, services, Object.fromEntries(services.map((s) => [s, ['openai-chat-completions' as const]])),
+        capabilities, (s) => s, fetchMock as unknown as typeof fetch, 50);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(capabilities.fast).toEqual({ ...settled, contextWindow: 8192, quantization: 'q4_k_m' });
+  });
 });

@@ -188,7 +188,8 @@ export async function announceLocalReasoning(
   const signal = AbortSignal.timeout(deadlineMs);
   const awaitingWindow = awaitingLimits.filter((service) => awaitsContextWindow(serviceCapabilities[service] ?? {}));
   const propsModels = new Set([...awaitingReasoning, ...awaitingWindow].map(upstreamModelOf));
-  const models = [...new Set([...propsModels, ...awaitingQuantization.map(upstreamModelOf)])];
+  // Models that await only a window come last, so slow reads for it cannot use up the time of the others.
+  const models = [...new Set([...awaitingReasoning, ...awaitingQuantization, ...awaitingWindow].map(upstreamModelOf))];
   // One probe outcome per model: what the server said, `missing`, or `unread`.
   const probed = new Map<string, LocalModelInfo | 'missing' | 'unread'>();
   const probe = async () => {
