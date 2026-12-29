@@ -383,6 +383,11 @@ export interface PendingConfirmation {
   mine: boolean
   /** Unix seconds when the confirmer took this on (`TakenTurn`), while that keeps its turn. */
   turnSince?: number
+  /**
+   * Another auditor reported on it too without settling it, and nobody is left to ask: every other one has reported, owns
+   * the seller, or is out of reach and in no turn it took on.
+   */
+  nobodyLeft: boolean
 }
 
 /** A confirmation an auditor took on when it was asked, as it told the others in the auditor channel. */
@@ -473,10 +478,11 @@ export function pendingConfirmations(input: {
       const lastPostAt = input.lastPostAt?.get(auditor)
       return lastPostAt === undefined ? !onChannelOnly : isOnline(lastPostAt, input.now)
     }
-    const eligible = disputed || twoOpinions ? [] : rotation.filter((auditor) => (
-      !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor) && isPresent(auditor)
+    const canStillReport = disputed || twoOpinions ? [] : rotation.filter((auditor) => (
+      !reported.has(payoutOf(auditor)) && !input.revoked?.has(auditor)
       && !isOwnAgent(input.agentOperators?.get(report.agentId), auditor, payoutOf(auditor))
     ))
+    const eligible = canStillReport.filter(isPresent)
     const windowSeconds = input.timing?.confirmationWindowSeconds ?? CONFIRMATION_WINDOW_SECONDS
     const key = reportKey(report.agentId, report.serviceHash, report.modelHash)
     const turns = (input.turns ?? [])
@@ -484,6 +490,7 @@ export function pendingConfirmations(input: {
       .sort((left, right) => right.since - left.since || left.auditor.localeCompare(right.auditor))
     const taken = turns.find((turn) => eligible.includes(turn.auditor) && input.now - turn.since < windowSeconds)
     const last = turns[0]
+    const isOnTurn = (auditor: string) => turns.some((turn) => turn.auditor === auditor && input.now - turn.since < windowSeconds)
     const confirmer = taken?.auditor ?? (last
       ? confirmerOnTurn(keysByPayout(rotationAfter(last.auditor, rotation, payoutOf).filter((auditor) => eligible.includes(auditor)), payoutOf),
         Math.min(last.since + windowSeconds, input.now), input.now, windowSeconds)
@@ -501,6 +508,7 @@ export function pendingConfirmations(input: {
       confirmer,
       mine: confirmer === me,
       ...(taken ? { turnSince: taken.since } : {}),
+      nobodyLeft: reporters.length > 1 && !canStillReport.some((auditor) => isPresent(auditor) || isOnTurn(auditor)),
     })
   }
   return pending.sort((left, right) => (

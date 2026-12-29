@@ -202,6 +202,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await channelScenario('a second auditor that agrees sends both audits at once, and nothing shows before', agreeScenario)
     await channelScenario('a second auditor that disagrees sends both audits, and the SAME stands', disagreeScenario)
     await channelScenario('a second auditor that stays undecided answers in the channel, and the third one is asked', undecidedScenario)
+    await channelScenario('undecided with nobody else in reach: the first audit goes out alone at once, unconfirmed', undecidedAloneScenario)
     await channelScenario('a second auditor that goes offline is passed over, and the third one confirms', secondOfflineScenario)
     await channelScenario('without an answer the first audit goes out alone after a day and is confirmed on-chain', nobodyAnswersScenario)
     await channelScenario('an audit whose auditor went offline is sent by another one', senderOfflineScenario)
@@ -662,18 +663,43 @@ async function disagreeScenario(world: World): Promise<void> {
   assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.SAME)
 }
 
-async function undecidedScenario(world: World): Promise<void> {
-  const { first, second, third, swapped, sharedAt } = await shareDiff(world)
+/** The second auditor audits the seller as often as a confirmation may, and decides nothing. */
+async function stayUndecided(world: World, second: Auditor, seller: Seller, sharedAt: number): Promise<void> {
   await exchange(world, second)
   await warpBy(world, CONFIRMATION_SECONDS)
   // An undecided confirmation is audited again before it counts as an answer.
   for (const attempt of [1, 2, 3]) {
-    await writeRun(world, second, `second-${attempt}`, { UNDETERMINED: [swapped] }, EPOCH, { checks: ['kbf'], reportedAt: sharedAt })
+    await writeRun(world, second, `second-${attempt}`, { UNDETERMINED: [seller] }, EPOCH, { checks: ['kbf'], reportedAt: sharedAt })
     await warpBy(world, 2 * 3_600)
   }
+}
+
+async function undecidedAloneScenario(world: World): Promise<void> {
+  const { first, second, swapped, sharedAt } = await shareDiff(world)
+  await stayUndecided(world, second, swapped, sharedAt)
+  await exchange(world, first)
+  assert.deepEqual(await world.suite.kbf.queryModelAudits({}, world.deployBlock), [], 'no answer yet')
+  await exchange(world, second)
+  assert.deepEqual(await world.suite.kbf.queryModelAudits({}, world.deployBlock), [], 'its author sends it')
+  await exchange(world, first)
+  await assertSentTogether(world, [first])
+  assert.deepEqual(await waitingReports(world, swapped), [[first.wallet.address, 1, 2]], 'one of two reports')
+  assert.notEqual(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
+
+  assert.deepEqual(await askedToConfirm(world, second), [])
   await exchange(world, second)
   submit(world, second)
-  assert.deepEqual(await world.suite.kbf.queryModelAudits({}, world.deployBlock), [], 'the answer stays in the channel')
+  assert.deepEqual(await waitingReports(world, swapped), [[first.wallet.address, 1, 2]], 'the undecided one says nothing on-chain')
+}
+
+async function undecidedScenario(world: World): Promise<void> {
+  const { first, second, third, swapped, sharedAt } = await shareDiff(world)
+  await stayUndecided(world, second, swapped, sharedAt)
+  await exchange(world, third)
+  await exchange(world, second)
+  submit(world, second)
+  await exchange(world, first)
+  assert.deepEqual(await world.suite.kbf.queryModelAudits({}, world.deployBlock), [], 'the answer stays in the channel, and the third one is waited for')
 
   await exchange(world, third)
   await writeRun(world, third, 'third', { DIFF: [swapped] })

@@ -91,7 +91,7 @@ import {
 } from './thinking-suppression.js'
 import { auditThinkingForBank } from './audit-thinking-table.js'
 import { readOutput } from './methods/shared/output-usage.js'
-import type { ResponseAuthReader } from './response-auth-reader.js'
+import { withAuditReader, type ResponseAuthReader } from './response-auth-reader.js'
 import type { TokenizerPrecheckSeller } from './methods/tokens/tokenizer-precheck.js'
 import { METHODS } from './methods/index.js'
 import { advertisedServices, findAdvertisedService } from './service-discovery.js'
@@ -1282,7 +1282,13 @@ function isFiniteNonNegative(value: number | undefined): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
 
-export async function verifyModelTarget(input: {
+export async function verifyModelTarget(input: ModelTargetInput): Promise<ModelVerificationTargetResult | ModelVerificationSkip> {
+  return withAuditReader(input.context.responseAuthReader, (responseAuthReader) => (
+    auditModelTarget({ ...input, context: { ...input.context, responseAuthReader } })
+  ))
+}
+
+interface ModelTargetInput {
   context: ProxyVerificationContext
   target: PeerInfo
   service: string
@@ -1310,7 +1316,9 @@ export async function verifyModelTarget(input: {
    * runs with FLIPS at no result (`flipsReferenceDecision`), so the tests that decided stand.
    */
   lastAuditorAttempt?: boolean
-}): Promise<ModelVerificationTargetResult | ModelVerificationSkip> {
+}
+
+async function auditModelTarget(input: ModelTargetInput): Promise<ModelVerificationTargetResult | ModelVerificationSkip> {
   const confirmingIdentity = input.confirming
     ? { checks: [...input.confirming.checks], ...(input.confirming.reportedAt !== undefined ? { reportedAt: input.confirming.reportedAt } : {}) }
     : null
@@ -1320,11 +1328,12 @@ export async function verifyModelTarget(input: {
     input.context.auditTimeoutMs,
     Math.max(input.context.auditTimeoutMs, input.context.auditMaxTimeoutMs ?? DEFAULT_AUDIT_MAX_TIMEOUT_MS),
   )
-  // Without receipts nothing the seller answers counts: the audit ends at once, and not on the seller's account.
-  const receiptsFailed = input.context.responseAuthReader.failed
-  receiptsFailed?.throwIfAborted()
-  const stopForReceipts = () => deadline.controller.abort()
-  receiptsFailed?.addEventListener('abort', stopForReceipts, { once: true })
+  // Without receipts nothing the seller answers counts, and without free deposit it is not asked: the audit ends at once,
+  // and not on the seller's account.
+  const buyerFailed = input.context.responseAuthReader.failed
+  buyerFailed?.throwIfAborted()
+  const stopForBuyer = () => deadline.controller.abort()
+  buyerFailed?.addEventListener('abort', stopForBuyer, { once: true })
   const auditId = input.auditId ?? canonicalHashBytes32({
     domain: 'antseed-verifier-provisional-audit-v1',
     peerId: input.target.peerId,
@@ -1412,8 +1421,9 @@ export async function verifyModelTarget(input: {
   }
   /** The audit's test records by slot: those it carries and keeps, then those it finds. */
   const found: { [Slot in CheckSlot]?: CheckRecords[Slot] } = {}
-  /** Keeps a record a test gave, when it has the test's shape. */
+  /** Keeps a record a test gave, when it has the test's shape. One the buyer cut short is not kept, or a retry would carry it. */
   const keep = (check: RecordCheck<CheckSlot>, record: CheckRecords[CheckSlot] | null): boolean => {
+    buyerFailed?.throwIfAborted()
     // Only a record every required write can hold: an unwritable diagnostic is dropped, never a failed audit.
     if (!record || (check.wellFormed && !check.wellFormed(record))) return false
     ;(found as Record<string, unknown>)[check.slot] = record
@@ -1615,9 +1625,9 @@ export async function verifyModelTarget(input: {
     return { sellerThinkingEvidence, discoveryCost, skip }
   })().finally(() => {
     deadline.close()
-    receiptsFailed?.removeEventListener('abort', stopForReceipts)
+    buyerFailed?.removeEventListener('abort', stopForBuyer)
   })
-  receiptsFailed?.throwIfAborted()
+  buyerFailed?.throwIfAborted()
   const { sellerThinkingEvidence, discoveryCost, skip } = live
   const flaggedSoFar = (): boolean => readingsOfEvidence({ ...records(), exchanges: [] }, null).some((reading) => reading.outcome === 'flag')
   // A skip with no flag is today's skip: the seller is not audited this run, and what ran before is paid for.
@@ -1942,7 +1952,7 @@ async function executeProxyProbeBatch(
         }),
       }
       if (!response.ok) {
-        context.responseAuthReader.noteProxyError?.(response.headers, responseText(responseBody))
+        context.responseAuthReader.noteProxyError?.(response, responseText(responseBody))
         lastFailure = `buyer proxy HTTP ${response.status}: ${responseText(responseBody).slice(0, 500)}`
         if (thinking && !thinkingOmitted
           && isKbfThinkingSuppressionRejection(response.status, responseText(responseBody))) {
@@ -2264,7 +2274,7 @@ async function discoverSellerThinking(
           }
         }
         const text = responseText(responseBody)
-        context.responseAuthReader.noteProxyError?.(response.headers, text)
+        context.responseAuthReader.noteProxyError?.(response, text)
         failure = { status: response.status, failure: sanitizeOutcomeSummary(text.slice(0, 300)) }
         if (!sampling.omit && isKbfSamplingFieldRejection(response.status, text)) {
           sampling.omit = true

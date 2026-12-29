@@ -16,7 +16,7 @@ import type { ChannelView } from '../../../verifier/channel/view.js'
 import { modelAuditLedgerPath, readModelAuditLedger, resultTimeKey, writeModelAuditEvidence, writeModelAuditLedger } from '../../../verifier/model-audit.js'
 import { configuredVerifierModels } from '../../../verifier/model-config.js'
 import { readModuleReports, type ModuleReports } from '../../../verifier/module-reports.js'
-import { reportKey, type EpochReport } from '../../../verifier/pending-confirmations.js'
+import { reportKey } from '../../../verifier/pending-confirmations.js'
 import type { PreparedVerificationPublication } from '../../../verifier/ipfs-publication.js'
 import { retireEpochQuestionSet } from '../../../verifier/probe-bank.js'
 import { revertReason } from '../../../verifier/publish/outcome.js'
@@ -348,13 +348,13 @@ export function serviceExchange<K extends ServiceAuditKind>(spec: ServiceExchang
     if (await suite.registry.currentEpoch() !== window.epoch) throw new Error('the epoch is over')
     const now = await context.now()
     const audits: SignedServiceAudit[] = []
-    const reports: Partial<Record<ServiceAuditKind, ReadonlyMap<string, EpochReport>>> = {}
+    const reports: Partial<Record<ServiceAuditKind, ModuleReports>> = {}
     let online: string[] = []
     for (const chain of await attachedSources(context)) {
       const ofChain = view.reports.audits.filter((audit) => audit.kind === auditKind(chain))
       if (ofChain.length === 0) continue
       const read = await reportsOf(context, view, chain)
-      reports[auditKind(chain)] = read.reports
+      reports[auditKind(chain)] = read
       if (auditKind(chain) === kind) online = read.auditors.filter((entry) => isOnline(view.reports.lastPostAt.get(entry), now))
       audits.push(...(await openAudits(chain, ofChain, await epochStartBlock(context, chain))).filter((audit) => (
         audit.epoch === Number(window.epoch) && read.auditors.includes(audit.auditor)

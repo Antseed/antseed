@@ -72,6 +72,7 @@ import { fetchIpfsText } from '@antseed/model-verifier'
 import { DIFF_HOLD_EPOCHS, diffHolds, type DiffHolds } from '../../../verifier/diff-hold.js'
 import { auditorRemovedMessage, createAuditorApprovalGate } from '../../../verifier/auditor-approval.js'
 import { asError, normalized } from '../../../verifier/utils.js'
+import { DepositGate, type BuyerDeposit } from '../../../verifier/deposit-gate.js'
 import { AuditNotStarted } from '../../../verifier/audit-method.js'
 import { testsOfRun } from '../../../verifier/audit-screens.js'
 import { flipsMasterIn } from '../../../verifier/methods/flips/flips-run.js'
@@ -2034,6 +2035,13 @@ export async function runVerifierRound(
         // Each seller's thinking suppression, discovered once per run (see `ProxyVerificationContext.sellerThinking`).
         const sellerThinking: NonNullable<ProxyVerificationContext['sellerThinking']> = new Map()
         const sellerLimiter = new KeyedSerialLimiter()
+        const depositGate = new DepositGate({
+          reserveUsdc: channelReserve(config, proxy.settings?.maxReserveAmountUsdc ?? null),
+          deposit: () => readBuyerDeposit(config, globalOptions.dataDir),
+          openChannels: () => sellersWithChannel(globalOptions.dataDir),
+          say: (line) => runProgress!.above(() => console.log(chalk.yellow(line))),
+          isOver: async () => await stopIfAuditorRemoved() || responseAuthReader!.failed?.aborted === true || await clock() >= epochWindow.endsAt,
+        })
         const statusQueue = new SerialOperationQueue()
         const eventQueue = new SerialOperationQueue()
         const updateStatus = async (mutate: (value: VerifierStatusV1) => void): Promise<void> => {
@@ -2165,12 +2173,13 @@ export async function runVerifierRound(
             runFile: (name) => (runFiles.has(name) ? Promise.resolve(runFiles.get(name)) : readJsonIfExists<unknown>(join(modelAuditsDirectory(evidenceDir, epoch, model, runId), name)).catch(() => null)),
             ...screens,
           })
+          const notStarted = async () => {
+            await updateStatus((value) => { value.queuedAudits -= 1 })
+            return { result: null, failure: null, skipped: null }
+          }
           const outcomes = await mapConcurrently(targets, maxConcurrentPeersPerModel, async (target) => {
-            if (await stopIfAuditorRemoved()) {
-              // Sellers not started yet are left alone; the ones already being audited finish.
-              await updateStatus((value) => { value.queuedAudits -= 1 })
-              return { result: null, failure: null, skipped: null }
-            }
+            // Sellers not started yet are left alone; the ones already being audited finish.
+            if (await stopIfAuditorRemoved()) return notStarted()
             if (target.pendingExtension) {
               // The first check ran in an earlier run; only its extra questions are left.
               await updateStatus((value) => { value.queuedAudits -= 1 })
@@ -2182,12 +2191,9 @@ export async function runVerifierRound(
               }
               return { result: target.pendingExtension.result, failure: null, skipped: null }
             }
-            return sellerLimiter.run(target.peer.peerId, async () => {
-              // The wait for the seller's slot can outlast another model's whole audit of it: ask again.
-              if (await stopIfAuditorRemoved()) {
-                await updateStatus((value) => { value.queuedAudits -= 1 })
-                return { result: null, failure: null, skipped: null }
-              }
+            return sellerLimiter.run(target.peer.peerId, async () => await depositGate.run(target.peer.peerId, async () => {
+              // The wait for the seller's slot or for free deposit can outlast another model's whole audit of it: ask again.
+              if (await stopIfAuditorRemoved()) return notStarted()
               const startedAt = new Date().toISOString()
               await updateStatus((value) => {
                 value.queuedAudits -= 1
@@ -2395,7 +2401,7 @@ export async function runVerifierRound(
                   ))
                 })
               }
-            })
+            }) ?? await notStarted())
           })
           const firstResults = outcomes.flatMap((outcome) => outcome.result ? [outcome.result] : [])
           const failures = outcomes.flatMap((outcome) => outcome.failure ? [outcome.failure] : [])
@@ -3063,6 +3069,29 @@ export async function publishedCloseCallsOf(
   return published
 }
 
+/** What a new payment channel reserves: the running buyer's setting, or this config's when it doesn't say. */
+function channelReserve(config: AntseedConfig, ofBuyer: bigint | null): bigint {
+  const configured = config.payments?.maxReserveAmountUsdc
+  return ofBuyer ?? (configured && /^\d+$/.test(configured) ? BigInt(configured) : DEFAULT_MAX_RESERVE_AMOUNT_USDC)
+}
+
+async function readBuyerDeposit(config: AntseedConfig, dataDir: string): Promise<BuyerDeposit> {
+  const { address } = await loadCryptoContext(dataDir)
+  const { available, reserved } = await createDepositsClient(config).getBuyerBalance(address)
+  return { availableUsdc: available, lockedUsdc: reserved }
+}
+
+/** The sellers (lower case) the buyer has an open payment channel with. */
+async function sellersWithChannel(dataDir: string): Promise<Set<string>> {
+  const { address } = await loadCryptoContext(dataDir)
+  const store = openChannelStore(dataDir)
+  try {
+    return new Set(store.getActiveChannelsByBuyer('buyer', address).map((channel) => channel.peerId.toLowerCase()))
+  } finally {
+    store.close()
+  }
+}
+
 /**
  * What would make this run fail on the auditor's side, checked once before any build: no on-chain
  * epoch (the chain can't be reached), or a deposit too small for the new payment channels to
@@ -3085,21 +3114,11 @@ async function collectRunWideProblems(input: {
   const sellers = [...new Set(input.sellerPeerIds.map((id) => id.toLowerCase()))]
   if (sellers.length > 0 && input.config.payments?.crypto) {
     try {
-      const { address } = await loadCryptoContext(input.dataDir)
-      const store = openChannelStore(input.dataDir)
-      let open: Set<string>
-      try {
-        open = new Set(store.getActiveChannelsByBuyer('buyer', address).map((channel) => channel.peerId.toLowerCase()))
-      } finally {
-        store.close()
-      }
-      const balance = await createDepositsClient(input.config).getBuyerBalance(address)
-      const configured = input.config.payments?.maxReserveAmountUsdc
-      const reserveUsdc = input.reserveUsdc
-        ?? (configured && /^\d+$/.test(configured) ? BigInt(configured) : DEFAULT_MAX_RESERVE_AMOUNT_USDC)
+      const open = await sellersWithChannel(input.dataDir)
+      const { availableUsdc } = await readBuyerDeposit(input.config, input.dataDir)
       const shortfall = depositShortfall({
-        availableUsdc: balance.available,
-        reserveUsdc,
+        availableUsdc,
+        reserveUsdc: channelReserve(input.config, input.reserveUsdc),
         newChannelCount: sellers.filter((seller) => !open.has(seller)).length,
       })
       if (shortfall) problems.push(`deposit: ${shortfall}`)

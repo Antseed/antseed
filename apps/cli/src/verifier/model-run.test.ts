@@ -41,6 +41,8 @@ import { INPUT_OVERHEAD_CHECK, boundedProbeClock } from './methods/input-overhea
 import { createIdleBudgetTracker } from './methods/shared/seller-clock.js'
 import type { SellerAudit } from './audit-method.js'
 import { writeJsonAtomic } from './atomic-files.js'
+import type { OutputCapScreen, OutputCapV1 } from './methods/output-cap/output-cap.js'
+import { askSellerSigned } from './methods/shared/signed-seller-request.js'
 import { kbfAuditBatches } from './kbf-batching.js'
 import {
   auditableSellerOffers,
@@ -1506,6 +1508,8 @@ async function auditWithDiscovery(
     checkpointDelayMs?: number
     reference?: KbfReferenceV1
     reader?: ResponseAuthReader
+    outputCap?: OutputCapScreen<KbfReferenceV1>
+    onCheckpoint?: (checkpoint: unknown) => void
   } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), 'antseed-verifier-thinking-'))
@@ -1557,8 +1561,10 @@ async function auditWithDiscovery(
         fetchFn,
         sleepFn: async () => undefined,
         sellerThinking: options.cache ?? new Map(),
-        ...(options.checkpointDelayMs ? {
+        ...(options.outputCap ? { outputCap: options.outputCap } : {}),
+        ...(options.checkpointDelayMs || options.onCheckpoint ? {
           writeCheckpoint: async (path: string, value: unknown) => {
+            options.onCheckpoint?.(value)
             await new Promise((resolve) => setTimeout(resolve, options.checkpointDelayMs))
             await writeJsonAtomic(path, value)
           },
@@ -1925,6 +1931,43 @@ test('once the buyer keeps no receipts, an audit stops after its first request a
   assert.equal(asked, 1)
   await assert.rejects(auditWithDiscovery(seller, { reader }), /receipt database/)
   assert.equal(asked, 1, 'the next audit asks nothing')
+})
+
+test('a request the buyer refuses for lack of free deposit ends its audit alone, as the auditor\'s own failure', async () => {
+  const refusal = () => Response.json(
+    { error: { type: 'api_error', code: 'antseed_buyer_fault', message: 'You are out of Antseed credits for this request.', param: 'insufficient_deposits' } },
+    { status: 402, headers: { 'x-antseed-fault-attribution': 'buyer' } },
+  )
+  const isOwnFailure = (error: Error) => /deposit is free/.test(error.message) && failureBlame(null, error.message) === 'auditor'
+  const reader = { ...createResponseAuthReader({ getResponseAuth: () => null }), ...verifiedReader() }
+  const honest: FakeSeller = (body) => ({ content: correctAnswers(body), reasoningTokens: 0 })
+
+  let batches = 0
+  const questions: FakeSeller = (body) => (!isDiscovery(body) && (batches += 1) === 2 ? refusal() : honest(body))
+  await assert.rejects(auditWithDiscovery(questions, { reader, batchConcurrency: 1 }), isOwnFailure)
+  assert.equal(batches, 2, 'nothing more is asked')
+
+  // A test after the questions, also when it asks another seller of the model.
+  const checkpoints: unknown[] = []
+  const outputCap: OutputCapScreen<KbfReferenceV1> = {
+    ready: async () => ({}) as never,
+    check: async () => {
+      const asked = await askSellerSigned({
+        proxyBaseUrl: 'http://127.0.0.1:8377', peerId: 'b'.repeat(40), service: 'GPT-5.6-SOL', responseAuthReader: reader,
+        limiter: new ConcurrencyLimiter(1), fetchFn: async () => refusal(),
+      }, {})
+      assert.equal(asked.statusCode, 402)
+      return { rule: 'output-cap-v1', outcome: 'inconclusive', reason: 'no reading', asks: [] } as unknown as OutputCapV1
+    },
+  }
+  await assert.rejects(auditWithDiscovery(honest, { reader, outputCap, onCheckpoint: (value) => checkpoints.push(value) }), isOwnFailure)
+  assert.ok(checkpoints.length > 0 && checkpoints.every((value) => Object.keys((value as { records: object }).records).length === 0), 'a retry asks the test again')
+
+  assert.equal(reader.failed!.aborted, false)
+  assert.equal((await auditWithDiscovery(honest, { reader })).result.status, 'SAME', 'the other audits go on')
+  // A seller's own 402 is its answer.
+  const refusing: FakeSeller = (body) => (isDiscovery(body) ? honest(body) : Response.json({ error: { code: 'antseed_buyer_fault' } }, { status: 402, headers: { 'x-antseed-fault-attribution': 'peer' } }))
+  assert.equal((await auditWithDiscovery(refusing, { reader })).result.status, 'UNDETERMINED')
 })
 
 test('a failed discovery is not reused by the next audit of the seller', async () => {
