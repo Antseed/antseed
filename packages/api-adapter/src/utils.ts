@@ -402,7 +402,7 @@ export class UsageTally {
     const estimated = reported.estimated === true;
     const merge = this.mergeSplit && !isObject(value.response) && !('prompt_tokens' in reported);
     const fields = estimated ? this.estimatedFields : this.finalFields;
-    const named = Object.entries(reported).filter(([, count]) => count != null);
+    const named = merge ? Object.entries(reported).filter(([, count]) => count != null) : [];
     const usage = extractUsage(merge ? { usage: { ...fields, ...Object.fromEntries(named) } } : value);
     const hasInput = usage.inputTokens > 0;
     if (!hasInput && usage.outputTokens <= 0) return;
