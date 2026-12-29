@@ -9,7 +9,7 @@ import { getGlobalOptions } from '../types.js'
 import { requireVerificationSuite } from '../../payment-utils.js'
 import { auditEpochReader } from './run.js'
 import { v2ReportSources, v2Rosters } from '../../../verifier/run-chain.js'
-import { auditHandovers, heldModelAudits, loadEpochModelAudits, type AuditHandover } from '../../../verifier/audit-handover.js'
+import { auditHandovers, loadEpochModelAudits, type AuditHandover } from '../../../verifier/audit-handover.js'
 import { withChannelReports } from '../../../verifier/channel/reports.js'
 import { loadChannelView } from '../../../verifier/channel/view.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
@@ -72,7 +72,7 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
             auditors,
             epoch: window.epoch,
             availableModels,
-            audits: [...audits[index] ?? [], ...channel && sources[index]?.label === 'billing' ? heldModelAudits(channel.reports, auditors, now) : []],
+            audits: audits[index] ?? [],
             epochStartedAt: window.startedAt,
             epochEndsAt: window.endsAt,
             now,

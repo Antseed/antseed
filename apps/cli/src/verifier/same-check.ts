@@ -492,15 +492,16 @@ export function waitingDiffs(
  * not hold; the caller treats that as unreadable.
  *
  * A report from the auditor channel has no published evidence yet, and auditors trust each other: its signed audit names
- * the checks.
+ * the check bits, so every test that can stand for one of them counts.
  */
 export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEvent, agentId: bigint, serviceHash: string) => Promise<FirstFlag> {
   const modelAuditReads = new Map<string, Promise<ModelAuditedEvent[]>>()
   const audits = new Map<string, Promise<PublishedModelAudit>>()
   const flags = new Map<string, Promise<FirstFlag>>()
+  const flagOf = reader.checkFlags ?? modelCheckFlag
   // The bits the evidence proves, never those its tests could stand for: a claimed bit nobody proved is not confirmed.
   const raisedOf = (check: AuditCheckId, billingFindings: readonly string[]) => (
-    reader.raisedFlags ? reader.raisedFlags(check, billingFindings) : (reader.checkFlags ?? modelCheckFlag)(check)
+    reader.raisedFlags ? reader.raisedFlags(check, billingFindings) : flagOf(check)
   )
   const readModelAudits = (report: ReportEvent): Promise<ModelAuditedEvent[]> => {
     const key = `${report.blockNumber}:${normalized(report.modelHash)}:${getAddress(report.auditor)}`
@@ -519,7 +520,8 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
         peerId: null,
         evidenceHash: report.transactionHash,
         reportedAt,
-        checks: AUDIT_CHECK_IDS.filter((check) => (modelCheckFlag(check) & named) !== 0),
+        checks: AUDIT_CHECK_IDS.filter((check) => (flagOf(check) & named) !== 0),
+        checkFlags: named,
       }))
     }
     const flagKey = `${report.transactionHash.toLowerCase()}:${report.logIndex}:${agentId}:${normalized(serviceHash)}:${named}`

@@ -1021,8 +1021,9 @@ test('a close call asked on a set a submit has since published is submitted UNDE
     const banksDir = join(directory, 'banks')
     const first = await writeCalibratedEpochSet({ banksDir, model: 'model-a', epoch: '7', reference: referenceFixture('model-a', 300) })
     const manifestOf = (runId: string, audits: FixtureAudit[]) => writeSignedAuditRun({ evidenceDir, banksDir, runId, epoch: '7', auditor, audits })
-    const prepare = async (manifest: Awaited<ReturnType<typeof manifestOf>>) => prepareModelAudits({
+    const prepare = async (manifest: Awaited<ReturnType<typeof manifestOf>>, hold: string | null = null) => prepareModelAudits({
       evidenceDir, banksDir, manifest, auditor: auditor.address, config: FIXTURE_CONFIG, resolveAgentOwner: async () => sellers[2]!.address,
+      confirmationHold: () => hold,
     })
     const waiting = /^close call waiting for its extra questions/
     const onFirst = await manifestOf('run-1', [{ ...audit('1', sellers[0]!, 'model-a'), reference: first.reference, closeCall: { firstWrong: 9 } }])
@@ -1043,18 +1044,23 @@ test('a close call asked on a set a submit has since published is submitted UNDE
     // A confirmation's close call on the published set is not submitted: the seller is audited again.
     const confirmation = await manifestOf('run-3', [{
       ...audit('3', sellers[1]!, 'model-a'), reference: first.reference, closeCall: { firstWrong: 9 }, confirmsDiff: true,
-    }])
-    const held = await prepare(confirmation)
+    }, audit('1', sellers[0]!, 'model-a')])
+    const another = 'a confirmation of another seller waits'
+    const held = await prepare(confirmation, another)
     assert.deepEqual(held.audits, [])
-    assert.match(held.excluded[0]!.reason, /^a confirmation whose extra questions were published before they could be asked: the seller is audited again/)
-    assert.deepEqual(held.heldBack, ['model-a 3: confirmation audited again on new questions'])
+    assert.match(held.excluded.find((entry) => entry.agentId === '3')!.reason, /^a confirmation whose extra questions were published before they could be asked: the seller is audited again/)
+    assert.ok(held.heldBack.includes('model-a 3: confirmation audited again on new questions'))
     // Its last attempt, as the merged epoch hands it on once the attempts are used up, is submitted UNDETERMINED.
     const summaryPath = confirmation.models[0]!.summaryPath
     const summary = JSON.parse(await readFile(summaryPath, 'utf8')) as { results: Array<Record<string, unknown>> }
-    summary.results[0] = { ...summary.results[0], outcomeReason: EXTRA_QUESTIONS_PUBLISHED }
+    const last = summary.results.find((result) => result['agentId'] === '3')!
+    last['outcomeReason'] = EXTRA_QUESTIONS_PUBLISHED
     await writeFile(summaryPath, JSON.stringify(summary))
-    const lastAttempt = await prepare(confirmation)
+    const lastAttempt = await prepare(confirmation, another)
     assert.deepEqual(lastAttempt.audits[0]?.results.map((result) => [result.agentId, result.verdict]), [[3n, VERIFIER_VERDICT.UNDETERMINED]])
+    // Its published evidence does not say that a DIFF waits, which the other auditors alone may know.
+    assert.deepEqual(lastAttempt.audits[0]?.evidence.excluded, [])
+    assert.deepEqual(lastAttempt.excluded.map(({ agentId, reason }) => [agentId, reason]), [['1', `held: ${another}`]])
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

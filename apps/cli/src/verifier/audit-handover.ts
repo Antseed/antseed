@@ -1,7 +1,7 @@
 import { getAddress } from 'ethers'
 import { VERIFIER_VERDICT, modelHash, type ModelAuditedEvent } from '@antseed/node/payments'
 import { auditorRotationForModel, type RoundRobinAssignmentInput } from './audit-assignment.js'
-import { isOnline, type ChannelReports } from './channel/reports.js'
+import { isOnline } from './channel/reports.js'
 import type { ReportEvent } from './pending-confirmations.js'
 import { normalized } from './utils.js'
 
@@ -176,16 +176,6 @@ export async function loadEpochModelAudits(input: {
     input.reader.queryServiceAudits(fromBlock, 'latest'),
   ])
   return countingModelAudits(modelAudits.filter((event) => event.epoch === epoch), serviceAudits)
-}
-
-/**
- * The models held in the auditor channel by those of `auditors` that are in reach. Their billing audits wait with them
- * (`submitV2`), so on the billing audits these models count as audited.
- */
-export function heldModelAudits(channel: Pick<ChannelReports, 'audits' | 'lastPostAt'>, auditors: readonly string[], now: number): ModelAuditRecord[] {
-  return channel.audits
-    .filter(({ auditor }) => auditors.includes(auditor) && isOnline(channel.lastPostAt.get(auditor), now))
-    .map(({ modelHash, auditor }) => ({ modelHash, auditor }))
 }
 
 export function describeHandover(entry: AuditHandover): string {

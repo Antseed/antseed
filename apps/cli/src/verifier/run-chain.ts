@@ -58,6 +58,8 @@ export interface V2ReportSource {
   recordedStatus(agentId: bigint, serviceHash: string): Promise<RecordedStatus>
   /** Reports a DIFF (a billing FAULT) needs, per check. */
   requiredDiffReports(): Promise<number>
+  /** The check bits the contract takes now, and those of them without a penalty; absent where every check has one. */
+  checkMasks?(): Promise<{ enabled: number; observe: number }>
   /** The contract's check bits a test's flag can stand for, 0 for a test it has none for (`PublishedFlagReader`). */
   checkFlags(check: AuditCheckId): number
   /** The bits a flagged test of published evidence really raised: `checkFlags` where a test stands for one bit (`PublishedFlagReader`). */
@@ -256,6 +258,10 @@ export function v2BillingSource(suite: VerificationV2Suite, epoch: bigint, optio
       }
     },
     requiredDiffReports: () => billing.requiredFaultReports(),
+    checkMasks: async () => {
+      const [enabled, observe] = await Promise.all([billing.enabledChecks(), billing.observeChecks()])
+      return { enabled, observe }
+    },
     checkFlags: billingCheckFlags,
     raisedFlags: raisedBillingFlags,
     confirmationRoster: async () => {

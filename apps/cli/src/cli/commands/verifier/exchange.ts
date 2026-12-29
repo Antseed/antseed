@@ -12,9 +12,10 @@ import { isPidFileLocked } from '../../../verifier/atomic-files.js'
 import { listAuditWindows } from '../../../verifier/audit-window.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
 import { postState, type AuditorChannel } from '../../../verifier/channel/channel.js'
-import type { AuditorState } from '../../../verifier/channel/messages.js'
+import type { AuditorState, SignedAudit } from '../../../verifier/channel/messages.js'
 import { ChannelNetwork, type OutOfReach } from '../../../verifier/channel/network.js'
 import { loadOwnState, ownStateDirectory, saveOwnState, type HeldAudit, type OwnState } from '../../../verifier/channel/own-state.js'
+import { hasLapsed } from '../../../verifier/channel/reports.js'
 import { channelEnabled, channelNetworkOptions } from '../../../verifier/channel/settings.js'
 import { channelStorePath, loadChannelStore } from '../../../verifier/channel/store.js'
 import { channelView } from '../../../verifier/channel/view.js'
@@ -24,17 +25,18 @@ import { asError } from '../../../verifier/utils.js'
 import { requireCryptoConfig, requireVerificationSuite } from '../../payment-utils.js'
 import { getGlobalOptions, type GlobalOptions } from '../types.js'
 import { resolveAuditorSigner, type AuditorSigner } from './auditor-identity.js'
-import { type ExchangeContext, type ExchangeModule } from './exchange-context.js'
+import { billingExchange } from './exchange-billing.js'
+import { removePackages, type ExchangeContext, type ExchangeModule } from './exchange-context.js'
 import { kbfExchange } from './exchange-kbf.js'
 import { verifierTestTiming } from './run.js'
-import { waitForSubmitLock } from './submit-workflow.js'
+import { pendingTransactionCount, waitForSubmitLock } from './submit-workflow.js'
 
 /**
  * `verifier exchange`: one round with the other auditors over the auditor channel. It reads their posts, signs and holds
  * this auditor's finished audits that need another auditor, posts its state, and sends the audits that are answered or
  * have waited long enough. `verifier watch` runs it on its own timer, also while a long `run` goes on.
  */
-const MODULES: readonly ExchangeModule[] = [kbfExchange]
+const MODULES: readonly ExchangeModule[] = [kbfExchange, billingExchange]
 
 export interface ExchangeOptions {
   publishIpfs?: boolean
@@ -46,8 +48,8 @@ export interface ExchangeOptions {
 export function registerVerifierExchangeCommand(verifier: Command): void {
   verifier
     .command('exchange')
-    .description('Exchange findings with the other auditors once: share finished audits with a DIFF, read theirs, and submit the ones that are answered (`verifier watch` does this by itself)')
-    .option('--no-publish-ipfs', 'do not publish audit evidence to IPFS; audits with a DIFF are then not shared either (by default it is pinned to Pinata; needs PINATA_JWT)')
+    .description('Exchange findings with the other auditors once: share finished audits with a DIFF or a billing FAULT, read theirs, and submit the ones that are answered (`verifier watch` does this by itself)')
+    .option('--no-publish-ipfs', 'do not publish audit evidence to IPFS; audits with a DIFF or a FAULT are then not shared either (by default it is pinned to Pinata; needs PINATA_JWT)')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore instead of verifier.keystore or the data-dir identity')
     .option('--skip-version-check', 'exchange even if the latest release audits differently from this CLI, or the check cannot be made')
@@ -155,14 +157,15 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   await suite.assertWiring()
   await suite.refreshAuditorRegistry?.()
   const epoch = await suite.registry.currentEpoch()
-  // An auditor with only the billing or the TEE role has no audits to exchange yet, but shows its progress and passes the
-  // others' posts on.
+  // An auditor with only the TEE role has no audits to exchange yet, but shows its progress and passes the others' posts on.
   const holds = async (role: number) => suite.auditorRegistry.canActAt(auditor, epoch, role)
-  const modules: ExchangeModule[] = []
-  for (const module of MODULES) if (await holds(module.role)) modules.push(module)
   if (!(await Promise.all(Object.values(AUDITOR_ROLE).map(holds))).includes(true)) {
     throw new Error(`${auditor} holds no auditor role in epoch ${epoch}`)
   }
+  // While the owner has the billing audits in no registry slot, an auditor of theirs still passes the others' posts on.
+  const attached = suite.billing !== null && await suite.billingAttached()
+  const modules: ExchangeModule[] = []
+  for (const module of MODULES) if ((module.role !== AUDITOR_ROLE.BILLING || attached) && await holds(module.role)) modules.push(module)
   if (!(signer instanceof BaseWallet)) throw new Error('the auditor channel needs the signer\'s own key')
   const [startedAt, endsAt] = (await Promise.all([suite.registry.epochStartTime(epoch), suite.registry.epochStartTime(epoch + 1n)])).map(Number) as [number, number]
   const now = () => chainNow(suite.provider)
@@ -180,11 +183,14 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   }
   // Read from disk each time: the others also swap posts by calling, at any moment.
   const stored = () => loadChannelStore(channelStorePath(input.dataDir, chainId, registry), own.epoch)
-  /** Notes which of the held audits another auditor has by now. */
+  /** Notes which of the held audits another auditor has by now. One that lapsed is shared again. */
   const noteShared = async () => {
-    const back = new Set((await stored()).posts[auditor]?.state.audits.map((audit) => audit.evidenceHash))
-    if (own.audits.every((held) => held.shared || !back.has(held.audit.evidenceHash))) return
-    for (const held of own.audits) if (back.has(held.audit.evidenceHash)) held.shared = true
+    const at = await now()
+    // Two contracts' audits of the same results have the same evidence.
+    const keyOf = ({ kind, evidenceHash }: SignedAudit) => `${kind}:${evidenceHash}`
+    const back = new Set((await stored()).posts[auditor]?.state.audits.filter((audit) => !hasLapsed(audit, at, endsAt)).map(keyOf))
+    if (own.audits.every((held) => held.shared || !back.has(keyOf(held.audit)))) return
+    for (const held of own.audits) if (back.has(keyOf(held.audit))) held.shared = true
     await save()
   }
   let unshared: HeldAudit[] = []
@@ -218,10 +224,14 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
     }
   }
   await noteShared()
+  // Read before `settle` looks what is on-chain, as there.
+  const isSending = own.audits.some((held) => !held.shared) && await pendingTransactionCount(suite, auditor) !== 0
   for (const module of modules) await attempt('check which of the held audits are on-chain', () => module.settle(context))
   // What no other auditor got is decided again on what the channel says now: another one may have answered in the meantime.
-  unshared = own.audits.filter((held) => !held.shared)
-  own.audits = own.audits.filter((held) => held.shared)
+  if (!isSending) {
+    unshared = own.audits.filter((held) => !held.shared)
+    own.audits = own.audits.filter((held) => held.shared)
+  }
   await attempt('post', share)
   if (input.signal?.aborted) return failed
   if ((await context.view()).usable) {
@@ -230,9 +240,7 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   } else {
     console.log(chalk.dim(`Auditor channel: no other auditor heard from this one in the last hour${whyOutOfReach(outOfReach)}, so \`verifier submit\` sends every audit that was not shared yet as it is.`))
   }
-  for (const { packagePath } of unshared) {
-    if (packagePath && !own.audits.some((held) => held.packagePath === packagePath)) await rm(packagePath, { force: true })
-  }
+  await removePackages(own, unshared)
   const { progress } = await context.view()
   console.log(chalk.dim(`Auditor channel: ${progress.size} of ${channel.auditors.length} auditor(s) posted this epoch; ${own.audits.length} of this auditor's audits wait there.`))
   return failed

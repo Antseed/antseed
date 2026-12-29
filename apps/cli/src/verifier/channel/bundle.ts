@@ -3,12 +3,13 @@ import type { ModelAuditSellerResultV1 } from '../model-audit.js'
 import type { ModuleReports } from '../module-reports.js'
 import { epochReports, isDiffAnswered, isSettled, reportKey, voterOf, type EpochReport } from '../pending-confirmations.js'
 import { normalized } from '../utils.js'
-import { ANSWER_SECONDS, overdueAt, type SignedKbfAudit } from './reports.js'
+import { ANSWER_SECONDS, flagsOf, overdueAt, type ServiceAuditKind, type SignedServiceAudit } from './reports.js'
 
 /**
- * Which audits go through the auditor channel, and when they are sent. A model with a DIFF waits as a whole until another
- * auditor has answered it, so that a seller learns of a DIFF only once both reports are on-chain together. After a day,
- * or a day before the epoch ends, the first audit goes out alone and the confirmation takes place on-chain.
+ * Which audits go through the auditor channel, and when they are sent. A model with a DIFF, or a billing FAULT (a DIFF on
+ * the billing audits), waits as a whole and on both contracts until another auditor has answered it, so that a seller learns
+ * of it only once both reports are on-chain together: either contract's evidence shows the whole audit. After a day, or a
+ * day before the epoch ends, the first audit goes out alone and the confirmation takes place on-chain.
  */
 
 /** How long each auditor has to send a bundle before the next one may too. */
@@ -32,7 +33,7 @@ export function needsChannel(rows: readonly Row[], now: number, epochEndsAt: num
  * opinion is never sent, however early it was decided: a late SAME would clear the DIFF that the two confirmed.
  */
 export function isThirdOpinion(
-  audit: SignedKbfAudit,
+  audit: SignedServiceAudit,
   { events: all, opinionEvents: events = all, payoutByAuditor, revoked }: Pick<ModuleReports, 'events' | 'opinionEvents' | 'payoutByAuditor' | 'revoked'>,
 ): boolean {
   const voter = payoutByAuditor.get(audit.auditor) ?? audit.auditor
@@ -46,32 +47,32 @@ export function isThirdOpinion(
 }
 
 /** Signed audits of one model that go out together, oldest first, and since when they are ready. */
-export interface AuditBundle {
-  audits: SignedKbfAudit[]
+export interface AuditBundle<A extends SignedServiceAudit = SignedServiceAudit> {
+  audits: A[]
   readyAt: number
 }
 
 /**
- * The signed audits to send now, one bundle per model: all of a model's once each of their DIFFs is answered by `reports`
- * (the chain's and the channel's together); otherwise, once one is overdue, that one with every audit that waits for
- * nothing.
+ * The signed audits to send now, one bundle per model: all of a model's once each of their DIFFs is answered by the
+ * `reports` of its contract (the chain's and the channel's together); otherwise, once one is overdue, that one with every
+ * audit that waits for nothing.
  */
-export function auditsToSend(
-  audits: readonly SignedKbfAudit[], reports: ReadonlyMap<string, EpochReport>, now: number, epochEndsAt: number,
-): AuditBundle[] {
-  const isAnswered = (audit: SignedKbfAudit) => audit.serviceResults.every((row) => {
+export function auditsToSend<A extends SignedServiceAudit>(
+  audits: readonly A[], reports: Readonly<Partial<Record<ServiceAuditKind, ReadonlyMap<string, EpochReport>>>>, now: number, epochEndsAt: number,
+): Array<AuditBundle<A>> {
+  const isAnswered = (audit: A) => audit.serviceResults.every((row) => {
     if (row.verdict !== VERIFIER_VERDICT.DIFF) return true
-    const report = reports.get(reportKey(BigInt(row.agentId), row.serviceHash, audit.modelHash))
-    return report !== undefined && isDiffAnswered(report, row.checks)
+    const report = reports[audit.kind]?.get(reportKey(BigInt(row.agentId), row.serviceHash, audit.modelHash))
+    return report !== undefined && isDiffAnswered(report, flagsOf(row))
   })
-  const models = new Map<string, SignedKbfAudit[]>()
+  const models = new Map<string, A[]>()
   for (const audit of [...audits].sort((left, right) => left.finishedAt - right.finishedAt)) {
     const model = normalized(audit.modelHash)
     models.set(model, [...models.get(model) ?? [], audit])
   }
   return [...models.values()].flatMap((model) => {
     if (model.every(isAnswered)) return [{ audits: model, readyAt: model.at(-1)!.finishedAt }]
-    const overdue = (audit: SignedKbfAudit) => now >= overdueAt(audit, epochEndsAt)
+    const overdue = (audit: A) => now >= overdueAt(audit, epochEndsAt)
     if (!model.some(overdue)) return []
     return [{ audits: model.filter((audit) => overdue(audit) || isAnswered(audit)), readyAt: overdueAt(model[0]!, epochEndsAt) }]
   })

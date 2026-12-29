@@ -19,12 +19,6 @@ export function isChannelReport(event: { blockNumber: number }): boolean {
   return event.blockNumber >= FIRST_CHANNEL_BLOCK
 }
 
-/** Hashes of the models with a signed audit that only the channel has, from its reports (`withChannelReports`). */
-export function modelsInChannel(events: ReadonlyArray<Pick<ReportEvent, 'blockNumber' | 'transactionHash' | 'modelHash'>>): Set<string> {
-  // An answer without a signed audit is on-chain nowhere, ever.
-  return new Set(events.filter((event) => isChannelReport(event) && event.transactionHash !== ZeroHash).map(({ modelHash }) => normalized(modelHash)))
-}
-
 /** An auditor is online while its newest post is younger than this. */
 export const ONLINE_SECONDS = 60 * 60
 
@@ -35,28 +29,52 @@ export function isOnline(lastPostAt: number | undefined, now: number): boolean {
 /** How long an audit waits for an answer before it goes out alone. */
 export const ANSWER_SECONDS = 24 * 60 * 60
 
-/** When the audit has waited long enough for an answer. */
-export function overdueAt(audit: Pick<SignedAudit, 'finishedAt'>, epochEndsAt: number): number {
-  return Math.min(audit.finishedAt + ANSWER_SECONDS, epochEndsAt - ANSWER_SECONDS)
+/** When the audit has waited long enough for an answer: one shared in the epoch's last day does not wait at all. */
+export function overdueAt({ finishedAt }: Pick<SignedAudit, 'finishedAt'>, epochEndsAt: number): number {
+  return Math.max(finishedAt, Math.min(finishedAt + ANSWER_SECONDS, epochEndsAt - ANSWER_SECONDS))
 }
 
-/** How long an overdue audit still counts as a report. By then two auditors have had their hour to send it. */
+/** How long an overdue audit can still be sent. By then two auditors have had their hour to do it. */
 export const LAPSE_SECONDS = 2 * 60 * 60
 
-export type SignedKbfAudit = Extract<SignedAudit, { kind: 'kbf' }>
-export type KbfAnswer = Extract<ConfirmAnswer, { serviceHash: string }> & { kind: 'kbf' }
-export type KbfTurn = Extract<ConfirmTurn, { serviceHash: string }> & { kind: 'kbf' }
+/**
+ * Whether nobody could send the audit in time. It is then out everywhere: it does not count, is not sent and is not held,
+ * and its auditor prepares it again from its results.
+ */
+export function hasLapsed(audit: Pick<SignedAudit, 'finishedAt'>, now: number, epochEndsAt: number): boolean {
+  return now >= overdueAt(audit, epochEndsAt) + LAPSE_SECONDS
+}
 
-/** What the channel says about KBF this epoch. */
+interface ServiceAudits {
+  kbf: Extract<SignedAudit, { kind: 'kbf' }>
+  billing: Extract<SignedAudit, { kind: 'billing' }>
+}
+/** The kinds of audits that report on a seller's services, each to a contract of its own (`V2ReportSource`). */
+export type ServiceAuditKind = keyof ServiceAudits
+export type SignedServiceAudit<K extends ServiceAuditKind = ServiceAuditKind> = ServiceAudits[K]
+export type ServiceAnswer = Extract<ConfirmAnswer, { serviceHash: string }>
+export type ServiceTurn = Extract<ConfirmTurn, { serviceHash: string }>
+
+/** The kind of audits a contract takes. */
+export function auditKind({ label }: Pick<V2ReportSource, 'label'>): ServiceAuditKind {
+  return label === 'billing' ? 'billing' : 'kbf'
+}
+
+/** A result's check bits, as its contract names them. */
+export function flagsOf(row: { checks: number } | { faultFlags: number }): number {
+  return 'checks' in row ? row.checks : row.faultFlags
+}
+
+/** What the channel says about the sellers' services this epoch, on every contract. */
 export interface ChannelReports {
   /** Unix seconds. */
   now: number
   /** Signed audits not known to be on-chain. */
-  audits: readonly SignedKbfAudit[]
+  audits: readonly SignedServiceAudit[]
   /** Confirmations that decided nothing, each with the auditor that gave it. */
-  answers: ReadonlyArray<KbfAnswer & { auditor: string }>
+  answers: ReadonlyArray<ServiceAnswer & { auditor: string }>
   /** Confirmations taken on, each with the auditor that did. */
-  turns: ReadonlyArray<KbfTurn & { auditor: string }>
+  turns: ReadonlyArray<ServiceTurn & { auditor: string }>
   /** Evidence hash of each audit the channel ever showed this epoch, to when it was shared. */
   sharedAt: Readonly<Record<string, number>>
   /** Every auditor that posted this epoch to its newest post; empty while the channel does not work. */
@@ -64,15 +82,13 @@ export interface ChannelReports {
 }
 
 /**
- * `source` with the channel's reports after the contract's. An audit that is on-chain counts once, from when it was
- * shared; one whose auditor has a newer report of the same seller on-chain no longer counts. Nor does one that is overdue
- * and that nobody could send (`LAPSE_SECONDS`): what waits for a confirmation is then what the chain says.
+ * `source` with the channel's reports of its kind after the contract's. An audit that is on-chain counts once, from when it
+ * was shared; one whose auditor has a newer report of the same seller on-chain no longer counts, nor does one that lapsed.
  */
 export function withChannelReports(
   source: V2ReportSource, channel: ChannelReports, epoch: { epoch: bigint; startedAt: number; endsAt: number },
 ): V2ReportSource {
-  // No billing audit goes through the channel yet.
-  if (source.label === 'billing') return source
+  const isOfKind = ({ kind }: { kind: ServiceAuditKind }) => kind === auditKind(source)
   const payouts = new Map<string, Promise<string>>()
   const payoutOf = (auditor: string): Promise<string> => {
     const payout = payouts.get(auditor) ?? source.payoutOf(auditor)
@@ -81,14 +97,14 @@ export function withChannelReports(
   }
   const epochStart = () => source.firstBlockAtOrAfter(epoch.startedAt, source.deploymentBlock ?? 0)
 
-  const counted = channel.audits.filter((audit) => channel.now < overdueAt(audit, epoch.endsAt) + LAPSE_SECONDS)
-  const openAudits = async () => openKbfAudits(source, counted, await epochStart())
+  const counted = channel.audits.filter((audit) => isOfKind(audit) && !hasLapsed(audit, channel.now, epoch.endsAt))
+  const openReports = async () => openAudits(source, counted, await epochStart())
 
-  const reportsOf = async (audit: SignedKbfAudit, required: number): Promise<ReportEvent[]> => {
+  const reportsOf = async (audit: SignedServiceAudit, required: number, observed: number | undefined): Promise<ReportEvent[]> => {
     const reporter = await payoutOf(audit.auditor)
     return Promise.all(audit.serviceResults.map(async (row, logIndex) => ({
       agentId: BigInt(row.agentId), serviceHash: row.serviceHash, modelHash: audit.modelHash, auditor: audit.auditor, reporter,
-      verdict: row.verdict as VerifierVerdict, checkFlags: row.checks,
+      verdict: row.verdict as VerifierVerdict, checkFlags: flagsOf(row) & ~(observed ?? 0), ...(observed === undefined ? {} : { observedFlags: flagsOf(row) & observed }),
       round: await source.reportRound(BigInt(row.agentId), row.serviceHash),
       reports: 1, required: row.verdict === VERIFIER_VERDICT.DIFF ? required : 1,
       blockNumber: FIRST_CHANNEL_BLOCK + audit.finishedAt, logIndex, transactionHash: audit.evidenceHash,
@@ -96,10 +112,10 @@ export function withChannelReports(
   }
   const answerReports = async (onChain: readonly ReportEvent[]): Promise<ReportEvent[]> => {
     const reported = new Set(onChain.map(subjectKey))
-    return Promise.all(channel.answers.filter((answer) => !reported.has(subjectKey(answer))).map(async (answer, logIndex) => ({
+    return Promise.all(channel.answers.filter((answer) => isOfKind(answer) && !reported.has(subjectKey(answer))).map(async (answer, logIndex) => ({
       agentId: BigInt(answer.agentId), serviceHash: answer.serviceHash, modelHash: answer.modelHash,
       auditor: answer.auditor, reporter: await payoutOf(answer.auditor),
-      verdict: VERIFIER_VERDICT.UNDETERMINED, checkFlags: 0,
+      verdict: VERIFIER_VERDICT.UNDETERMINED, checkFlags: 0, ...(answer.checks ? { observedFlags: answer.checks } : {}),
       round: await source.reportRound(BigInt(answer.agentId), answer.serviceHash),
       reports: 1, required: 1,
       blockNumber: FIRST_CHANNEL_BLOCK + answer.answeredAt, logIndex, transactionHash: ZeroHash,
@@ -109,7 +125,7 @@ export function withChannelReports(
   return {
     ...source,
     lastPostAt: channel.lastPostAt,
-    turns: channel.turns,
+    turns: channel.turns.filter(isOfKind),
     provider: {
       getNetwork: () => source.provider.getNetwork(),
       getBlock: async (block) => (
@@ -119,8 +135,10 @@ export function withChannelReports(
     async queryServiceAudits(fromBlock, toBlock = 'latest') {
       const events = await source.queryServiceAudits(fromBlock, toBlock)
       if (toBlock !== 'latest') return events
-      const [models, open, required] = await Promise.all([source.queryModelAudits({}, fromBlock), openAudits(), source.requiredDiffReports()])
-      const shared = await Promise.all([answerReports(events), ...open.map((audit) => reportsOf(audit, required))])
+      const [models, open, required, masks] = await Promise.all([
+        source.queryModelAudits({}, fromBlock), openReports(), source.requiredDiffReports(), source.checkMasks?.(),
+      ])
+      const shared = await Promise.all([answerReports(events), ...open.map((audit) => reportsOf(audit, required, masks?.observe))])
       return [
         ...withSharedTimes(events, models, channel.sharedAt),
         ...shared.flat().sort((left, right) => left.blockNumber - right.blockNumber),
@@ -129,7 +147,7 @@ export function withChannelReports(
     async queryModelAudits(filter, fromBlock = 0, toBlock = 'latest') {
       const events = isChannelReport({ blockNumber: fromBlock }) ? [] : await source.queryModelAudits(filter, fromBlock, toBlock)
       if (toBlock !== 'latest') return events
-      const open = (await openAudits()).filter((audit) => (
+      const open = (await openReports()).filter((audit) => (
         FIRST_CHANNEL_BLOCK + audit.finishedAt >= fromBlock
         && (!filter.model || normalized(filter.model) === normalized(audit.modelHash))
         && (!filter.auditor || getAddress(filter.auditor) === audit.auditor)
@@ -143,13 +161,24 @@ export function withChannelReports(
   }
 }
 
-/** Those of `audits` still to be sent: not on-chain yet, and without a newer report of their auditor there. */
-export async function openKbfAudits(source: V2ReportSource, audits: readonly SignedKbfAudit[], epochStartBlock: number): Promise<SignedKbfAudit[]> {
+/**
+ * Those of `audits` still to be sent: not on-chain yet, without a newer report of their auditor there, and with results that
+ * the contract's checks still allow. An audit signed before the owner changed a check is out everywhere, like a lapsed one.
+ */
+export async function openAudits<A extends SignedServiceAudit>(source: V2ReportSource, audits: readonly A[], epochStartBlock: number): Promise<A[]> {
   if (audits.length === 0) return []
-  const [models, services] = await Promise.all([source.queryModelAudits({}, epochStartBlock), source.queryServiceAudits(epochStartBlock)])
+  const [models, services, masks] = await Promise.all([
+    source.queryModelAudits({}, epochStartBlock), source.queryServiceAudits(epochStartBlock), source.checkMasks?.(),
+  ])
+  const isAllowed = (row: SignedServiceAudit['serviceResults'][number]) => {
+    if (!masks) return true
+    const flags = flagsOf(row)
+    const penalized = flags & ~masks.observe
+    return row.verdict === VERIFIER_VERDICT.DIFF ? penalized !== 0 && (flags & ~masks.enabled) === 0 : penalized === 0
+  }
   const onChain = new Set(models.map((event) => normalized(event.evidenceHash)))
   const open = await Promise.all(audits.map(async (audit) => (
-    !onChain.has(normalized(audit.evidenceHash)) && !await isSuperseded(source, audit, services)
+    !onChain.has(normalized(audit.evidenceHash)) && audit.serviceResults.every(isAllowed) && !await isSuperseded(source, audit, services)
   )))
   return audits.filter((_, index) => open[index])
 }
@@ -159,7 +188,7 @@ function subjectKey(event: { auditor: string; agentId: bigint | string; serviceH
 }
 
 /** An older signed audit never counts, and is never sent, after a newer report of its auditor on one of its sellers. */
-async function isSuperseded(source: V2ReportSource, audit: SignedKbfAudit, onChain: readonly ReportEvent[]): Promise<boolean> {
+async function isSuperseded(source: V2ReportSource, audit: SignedServiceAudit, onChain: readonly ReportEvent[]): Promise<boolean> {
   const own = new Set(audit.serviceResults.map((row) => subjectKey({ ...row, auditor: audit.auditor, modelHash: audit.modelHash })))
   const blocks = new Set(onChain.filter((event) => own.has(subjectKey(event))).map((event) => event.blockNumber))
   for (const blockNumber of blocks) {

@@ -39,7 +39,7 @@ test('while its own posts do not come back, others\' silence and audits mean not
   assert.deepEqual(view.reports.sharedAt, { '0xab': 5 }, 'a report keeps its time')
 })
 
-test('a model counts as worked on while another auditor in reach makes progress with it', () => {
+test('a model counts as worked on until the auditor that said so last makes no progress for 12 hours, in reach or not', () => {
   const model = randomHash()
   const workedOn = (postAt: number, theirs: Partial<AuditorState>, now = NOW, ownPostAt = now) => {
     const posts = { [A]: { id: 'a', createdAt: ownPostAt, state: state({ progressAt: now, working: [randomHash()] }) }, [B]: { id: 'b', createdAt: postAt, state: state(theirs) } }
@@ -48,7 +48,7 @@ test('a model counts as worked on while another auditor in reach makes progress 
   const working = [model]
   assert.deepEqual(workedOn(NOW, { working, progressAt: NOW - SILENT_AFTER_SECONDS + 1 }), [model], 'not this auditor\'s own')
   assert.deepEqual(workedOn(NOW, { working, progressAt: NOW - SILENT_AFTER_SECONDS }), [], 'no progress')
-  assert.deepEqual(workedOn(NOW - 3_600, { working, progressAt: NOW }), [], 'offline')
+  assert.deepEqual(workedOn(NOW - 3_700, { working, progressAt: NOW - 3_700 }), [model], 'its computer sleeps')
   assert.deepEqual(workedOn(NOW, { working, progressAt: NOW }, NOW, NOW - 3_600), [], 'the channel does not work')
 })
 

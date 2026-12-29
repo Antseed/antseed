@@ -60,5 +60,12 @@ export async function dropHeld(context: Pick<ExchangeContext, 'own' | 'save'>, w
   if (dropped.length === 0) return
   context.own.audits = context.own.audits.filter((held) => !which(held))
   await context.save()
-  for (const { packagePath } of dropped) if (packagePath) await rm(packagePath, { force: true })
+  await removePackages(context.own, dropped)
+}
+
+/** Removes the evidence packages of audits no longer held. Two contracts' audits of the same results share one. */
+export async function removePackages(own: OwnState, dropped: OwnState['audits']): Promise<void> {
+  for (const { packagePath } of dropped) {
+    if (packagePath && !own.audits.some((held) => held.packagePath === packagePath)) await rm(packagePath, { force: true })
+  }
 }

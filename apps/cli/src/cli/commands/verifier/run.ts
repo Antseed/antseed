@@ -36,7 +36,7 @@ import { resolveAuditEpochWindow, type AuditEpochWindow, type OnchainEpochReader
 import { assignFirstLooks, auditModelListHash, confirmationAssignments, type AuditAssignment } from '../../../verifier/audit-assignment.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
 import {
-  describeHandover, handoverModelsFor, heldModelAudits, loadEpochModelAudits, type AuditHandover,
+  describeHandover, handoverModelsFor, loadEpochModelAudits, type AuditHandover,
 } from '../../../verifier/audit-handover.js'
 import {
   createDepositsClient,
@@ -383,7 +383,7 @@ export async function loadRunHandovers(input: {
         auditors,
         epoch: input.epochWindow.epoch,
         availableModels: configuredVerifierModels(input.config.verifier),
-        audits: [...audits, ...channel && client.label === 'billing' ? heldModelAudits(channel.reports, auditors, input.now) : []],
+        audits,
         epochStartedAt: input.epochWindow.startedAt,
         epochEndsAt: input.epochWindow.endsAt,
         now: input.now,
@@ -461,7 +461,7 @@ export async function loadOthersOpinions(
   return read.filter((opinions) => opinions !== null)
 }
 
-/** The report sources that take part now, KBF V2's with what the auditor channel shows `auditor`, and what else it shows. */
+/** The report sources that take part now with what the auditor channel shows `auditor`, and what else it shows. */
 async function sharedReportSources({ config, epochWindow, dataDir, auditor }: {
   config: AntseedConfig; epochWindow: AuditEpochWindow; dataDir?: string; auditor: string
 }): Promise<{ sources: V2ReportSource[]; channel: ChannelView | null }> {

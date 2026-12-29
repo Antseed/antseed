@@ -11,7 +11,6 @@ import {
   describeHandover,
   handoverModelsFor,
   handoverStage,
-  heldModelAudits,
   loadEpochModelAudits,
   type HandoverInput,
 } from './audit-handover.js'
@@ -320,16 +319,4 @@ test('an auditor without progress in the channel for 12 hours loses its unfinish
   assert.equal(ofModelA({ ...progress([[assigned, 0], [third, now]]), audits: [audit('model-b', second)], lastPostAt: new Map([[third, now]]) })[0]?.standIn, second)
   // What it finished stays its own.
   assert.deepEqual(ofModelA({ ...progress([[assigned, 0], [second, now]]), audits: [audit('model-a', assigned)] }), [])
-})
-
-test('a model held in the channel counts as audited on billing while its auditor has the role and is in reach', () => {
-  const now = START + LENGTH * 0.6
-  const [assigned, second] = rotationOf('model-a') as [string, string]
-  const held = (lastPostAt: number, auditors = AUDITORS) => heldModelAudits(
-    { audits: [{ modelHash: modelHash('model-a'), auditor: assigned }] as never, lastPostAt: new Map([[assigned, lastPostAt]]) }, auditors, now,
-  )
-  const standIn = (audits: ReturnType<typeof held>) => auditHandovers(input({ now, audits: [...audits, audit('model-b', second)], availableModels: MODELS })).find((entry) => entry.model === 'model-a')?.standIn
-  assert.equal(standIn(held(now)), undefined)
-  assert.equal(standIn(held(now - 3_600)), second, 'gone for an hour, nobody sends its billing audit')
-  assert.deepEqual(held(now, [second]), [], 'without the billing role it has none')
 })

@@ -5,7 +5,7 @@ import { SILENT_AFTER_SECONDS } from '../audit-handover.js'
 import { chainNow } from '../chain-clock.js'
 import type { AuditorState } from './messages.js'
 import { loadOwnState, ownStateDirectory, type OwnState } from './own-state.js'
-import { isOnline, type ChannelReports, type SignedKbfAudit } from './reports.js'
+import { isOnline, type ChannelReports } from './reports.js'
 import { channelEnabled } from './settings.js'
 import { channelStorePath, loadChannelStore, type ChannelStore } from './store.js'
 
@@ -20,7 +20,7 @@ export interface ChannelView {
   reports: ChannelReports
   /** Every posting auditor to its last progress; empty unless `usable`. */
   progress: Map<string, number>
-  /** Hashes of the models that another auditor, in reach and making progress, is auditing. */
+  /** Hashes of the models that another auditor works on by its last post, also out of reach, until it makes no progress for `SILENT_AFTER_SECONDS`. */
   workedOn: Set<string>
 }
 
@@ -31,25 +31,23 @@ export function channelView(own: OwnState, store: ChannelStore, now: number): Ch
   type Reported = Pick<AuditorState, 'audits' | 'answers' | 'confirming'>
   const mine: Reported = { audits: own.audits.map(({ audit }) => audit), answers: own.answers, confirming: own.confirming }
   const all: Array<[string, Reported]> = usable ? [...others.map(([auditor, { state }]): [string, Reported] => [auditor, state]), [own.auditor, mine]] : []
-  /** Everyone's KBF entries of one kind, each with its auditor. */
-  const kbf = <T extends { kind: string }>(entriesOf: (state: Reported) => readonly T[]) => all.flatMap(([auditor, state]) => (
-    entriesOf(state).filter((entry): entry is Extract<T, { kind: 'kbf' }> & { kind: 'kbf' } => entry.kind === 'kbf').map((entry) => ({ ...entry, auditor }))
+  /** Everyone's entries on sellers' services, each with its auditor. */
+  const onServices = <T extends { kind: string }>(entriesOf: (state: Reported) => readonly T[]) => all.flatMap(([auditor, state]) => (
+    entriesOf(state).filter((entry): entry is Exclude<T, { kind: 'tee' }> => entry.kind !== 'tee').map((entry) => ({ ...entry, auditor }))
   ))
   return {
     usable,
     own,
     reports: {
       now,
-      audits: all.flatMap(([, state]) => state.audits.filter((audit): audit is SignedKbfAudit => audit.kind === 'kbf')),
-      answers: kbf((state) => state.answers),
-      turns: kbf((state) => state.confirming),
+      audits: all.flatMap(([, state]) => state.audits.filter((audit) => audit.kind !== 'tee')),
+      answers: onServices((state) => state.answers),
+      turns: onServices((state) => state.confirming),
       sharedAt: store.sharedAt,
       lastPostAt: new Map(posts.map(([auditor, { createdAt }]) => [auditor, createdAt])),
     },
     progress: new Map(posts.map(([auditor, { state }]) => [auditor, state.progressAt])),
-    workedOn: new Set(others.flatMap(([, { createdAt, state }]) => (
-      isOnline(createdAt, now) && now - state.progressAt < SILENT_AFTER_SECONDS ? state.working : []
-    ))),
+    workedOn: new Set(others.flatMap(([, { state }]) => (now - state.progressAt < SILENT_AFTER_SECONDS ? state.working : []))),
   }
 }
 
