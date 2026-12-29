@@ -188,7 +188,7 @@ export class LocalRouter implements Router {
     return this._maxPriceRejection(offer, this._resolveBuyerMaxPrice(provider, requestedService));
   }
 
-  /** The provider the request names. Of two spellings of it, the first that has the service bills the request. */
+  /** The provider the request names, or null when it lacks the service: another one bills it then. Of two spellings, the first that has it counts. */
   private _namedProvider(req: SerializedHttpRequest, peer: PeerInfo, requestedService: string | null): string | null {
     const named = Object.entries(req.headers).find(([name]) => name.toLowerCase() === 'x-antseed-provider')?.[1]?.trim().toLowerCase();
     if (!named) return null;
@@ -196,7 +196,7 @@ export class LocalRouter implements Router {
     const hasService = (provider: string): boolean => requestedService !== null && [
       peer.providerPricing, peer.providerServiceUnitBillingModels, peer.providerServiceApiProtocols, peer.providerServiceCategories,
     ].some((matrix) => Boolean(matrix?.[provider]?.services?.[requestedService]));
-    return spellings.find(hasService) ?? spellings[0] ?? null;
+    return spellings.find(hasService) ?? (requestedService === null ? spellings[0] : null) ?? null;
   }
 
   private _effectiveReputation(p: PeerInfo): number {

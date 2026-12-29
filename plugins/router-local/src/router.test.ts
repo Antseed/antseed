@@ -117,6 +117,25 @@ describe('LocalRouter', () => {
     expect(router.selectPeer(named('other'), [peer])).toBeNull();
   });
 
+  it('judges a named provider that lacks the model by the one that has it, which serves and bills it, in both checks', () => {
+    const router = new LocalRouter({ minReputation: 0, maxPricing: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 10 } } });
+    const named = (service: string): SerializedHttpRequest => ({ ...makeRequest(service), headers: { 'content-type': 'application/json', 'x-antseed-provider': 'first' } });
+    const both = (service: string, input: number) => {
+      const peer = makePeer({
+        providers: ['first', 'second'],
+        providerPricing: {
+          first: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-y': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+          second: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'model-x': { inputUsdPerMillion: input, outputUsdPerMillion: 2 * input } } },
+        },
+      });
+      return [router.selectPeer(named(service), [peer]) === peer, router.allowsPeerForPricing(named(service), peer)];
+    };
+    expect(both('model-x', 50)).toEqual([false, false]);
+    expect(both('model-x', 5)).toEqual([true, true]);
+    // The named provider has this one, whatever the other asks for its own.
+    expect(both('model-y', 50)).toEqual([true, true]);
+  });
+
   it('judges a named provider with two spellings by the one that has the model, which bills it', () => {
     const router = new LocalRouter({ maxPricing: { defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 } } });
     const price = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
