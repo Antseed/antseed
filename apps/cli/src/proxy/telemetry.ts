@@ -1,4 +1,4 @@
-import { computeUsageCostUsdc, hasExtendedTokenPricing, isExposedResponseHeader, requestSentPricing, selectPricingLevel, usageForBilling, type CountedAnswer, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
+import { computeUsageCostUsdc, hasExtendedTokenPricing, isExposedResponseHeader, requestSentPricing, selectPricingLevel, usageForBilling, type PeerInfo, type SerializedHttpRequest, type SerializedHttpResponse, type TokenPricingUsdPerMillion } from '@antseed/node'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
 import { pickProviderForPeer } from './routing.js'
 import { extractRequestedService } from './request-utils.js'
@@ -107,8 +107,8 @@ export function computeResponseTelemetry(
   request: SerializedHttpRequest,
   response: Pick<SerializedHttpResponse, 'statusCode' | 'headers' | 'body'>,
   selectedPeer: PeerInfo,
-  /** What the buyer counted itself (`onAnswerCounted`): it can be less than the seller reported, and in a lower tier. */
-  counted?: CountedAnswer,
+  /** The buyer counted less than the answer reports (`onUsageCut`): its tier and its cost are not known yet. */
+  usageCut = false,
 ): ResponseTelemetry {
   const provider = pickProviderForPeer(selectedPeer, request)
   const service = extractRequestedService(request)
@@ -117,7 +117,7 @@ export function computeResponseTelemetry(
   const { usage: billed, estimated } = usageForBilling(request.body, response, advertised)
   const totalTokens = billed.inputTokens + billed.outputTokens
   // The prices this request is billed at: those of its context tier, when it reaches one.
-  const pricing = resolvedPricing(advertised && selectPricingLevel(advertised, (counted?.usage ?? billed).inputTokens))
+  const pricing = resolvedPricing(advertised && !usageCut ? selectPricingLevel(advertised, billed.inputTokens) : null)
   const usage: TokenUsageSummary = { ...billed, totalTokens, source: estimated || totalTokens === 0 ? 'estimated' : 'usage' }
 
   let estimatedCostUsd: number | null = null
@@ -127,7 +127,7 @@ export function computeResponseTelemetry(
   } else if (advertised && pricing.inputUsdPerMillion !== null && pricing.outputUsdPerMillion !== null) {
     // Priced and rounded to base units as the buyer signs: a seller that advertises
     // no cached rate charges cache hits as fresh input.
-    estimatedCostUsd = Number(counted?.tokenCostUsdc ?? computeUsageCostUsdc(billed, advertised)) / 1_000_000
+    estimatedCostUsd = Number(computeUsageCostUsdc(billed, advertised)) / 1_000_000
   }
 
   return {
@@ -154,12 +154,12 @@ export const ROUTER_PEER_ID_HEADER = 'x-antseed-router-peer-id'
 export const ROUTER_SERVICE_HEADER = 'x-antseed-router-service'
 export const ROUTER_RANK_HEADER = 'x-antseed-router-rank'
 
-/** What a whole answer cost, as the buyer signs for it. */
+/** What the tokens of a whole answer cost, as it reports them. Absent when the buyer counts fewer at cache-write or long-context prices. */
 export const COST_HEADER = 'x-antseed-estimated-cost-usd'
 
 /**
  * On every answer of a service with cache-write or long-context prices: its usage is read by their rules. The price
- * headers of a stream are its base prices, which can't give its cost. A whole answer carries its cost too.
+ * headers of a stream are its base prices, which can't give its cost. A whole answer carries its cost too, when it is known.
  */
 export const EXTENDED_PRICING_HEADER = 'x-antseed-extended-pricing'
 

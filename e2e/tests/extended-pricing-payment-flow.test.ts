@@ -196,7 +196,7 @@ describe('cache-write prices and context tiers over the real path, from the sell
     expect(closes.map(({ args }) => args['finalAmount'])).toEqual([owed]);
   }, 120_000);
 
-  it('shows the cost it signs for an answer that reports more input than the buyer counts', async () => {
+  it('shows no cost for an answer that reports more input than the buyer counts', async () => {
     await network.setupRpc();
     const { port, discoveredSeller } = await network.setupProxyNetwork(await providerFromConfig(await startUpstream()));
     const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
@@ -205,9 +205,9 @@ describe('cache-write prices and context tiers over the real path, from the sell
       body: JSON.stringify({ model: `${discoveredSeller.peerId}@native`, max_tokens: 200, messages: [{ role: 'user', content: 'case:short' }] }),
     });
     expect(response.status, await response.text()).toBe(200);
-    const counted = network.buyerNode!.buyerPaymentManager!.getVerifiedCost(discoveredSeller.peerId);
-    // 60,000 × 3 + 100 × 12 as reported.
-    expect(counted).toBeLessThan(181_200n);
-    expect(Math.round(Number(response.headers.get('x-antseed-estimated-cost-usd')) * 1e6)).toBe(Number(counted));
+    const shown = ['extended-pricing', 'estimated-cost-usd', 'input-usd-per-million'].map((name) => response.headers.get(`x-antseed-${name}`));
+    expect(shown).toEqual(['1', null, null]);
+    // It is signed later: 60,000 × 3 + 100 × 12.
+    await vi.waitFor(() => expect(network.buyerNode!.buyerPaymentManager!.getCumulativeAmount(discoveredSeller.peerId)).toBe(181_200n), { timeout: 5_000, interval: 10 });
   }, 120_000);
 });

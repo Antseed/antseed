@@ -16,7 +16,7 @@ import type { BuyerConnection } from './interfaces.js';
 import type { ProxyMux } from './proxy-mux.js';
 import { PaymentMux } from './payment-mux.js';
 import { ConnectionState } from '@antseed/protocol/connection-state';
-import type { BuyerPaymentNegotiator, CountedAnswer, SelectedBillingRoute } from './buyer-payment-negotiator.js';
+import type { BuyerPaymentNegotiator, SelectedBillingRoute } from './buyer-payment-negotiator.js';
 import { debugLog, debugWarn } from './debug.js';
 import type { VerificationMux } from './verification-mux.js';
 import type { ResponseAuthSink } from './interfaces.js';
@@ -123,8 +123,11 @@ export interface RequestExecutionOptions {
    * throws stops it before anything is negotiated.
    */
   onPaymentWait?: () => void;
-  /** Called with what the buyer counts for an answer at cache-write or long-context prices, before the request returns. */
-  onAnswerCounted?: (counted: CountedAnswer) => void;
+  /**
+   * Called before the request returns when the buyer counts less than the answer reports, at cache-write or
+   * long-context prices: what it will sign for the answer is not known yet.
+   */
+  onUsageCut?: () => void;
 }
 
 export interface BuyerRequestHandlerConfig {
@@ -927,8 +930,8 @@ export class BuyerRequestHandler {
             // A live stream's answer keeps only the chunks, but usage the seller bills (an Anthropic
             // message_start's input and cache tokens) can sit in its opening frame: read the full wire
             // response. A worker's is sealed on the wire, and its plaintext is all in the answer.
-            const counted = this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime, sentPricing);
-            if (counted) options?.onAnswerCounted?.(counted);
+            const isCut = this._estimatePaidCost(negotiator, peer, plainReq, session ? answer : wireResponse ?? answer, requestedService, Date.now() - startTime, sentPricing);
+            if (isCut) options?.onUsageCut?.();
           }
         } finally {
           // Only after it is priced: a NeedAuth waiting on the verification must find what is owed for it.
@@ -1061,7 +1064,7 @@ export class BuyerRequestHandler {
     service: string | undefined,
     elapsedMs: number,
     sentPricing: SelectedBillingRoute['tokenPricing'] | null,
-  ): CountedAnswer | undefined {
+  ): boolean | undefined {
     const { requestId } = request;
     if (isCoveredByFreeAllowance(response)) {
       debugLog(`[BuyerRequest] ${peer.peerId.slice(0, 12)}... served ${service ?? 'request'} from its free allowance`);
