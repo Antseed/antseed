@@ -876,6 +876,46 @@ test('a request goes only to sellers that the buyer can pay, and nobody pays whi
   assert.equal(settled.length, payments)
 })
 
+test('nobody pays for the last place at a seller while another request that is paid for may take it', async (t) => {
+  const { answers, logged, served, settled, ask, holdBack } = await sell(t)
+  const show = (...sellers: Array<[peerId: string, inFlight: number, maxConcurrency: number | null]>) => {
+    const candidates = sellers.map(([peerId, inFlight, maxConcurrency]) => ({ ...(peerId === 'a' ? PAID_SELLER : FREE_SELLER), peerId: peerId.repeat(40), selection: { inFlight, maxConcurrency } }))
+    answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates })
+  }
+  const answeredBy = async (payment: string, sellers: string) => {
+    assert.equal((await ask(payment)).status, 200)
+    assert.deepEqual(decodePolicyHeader(String(served.at(-1)!.headers['x-antseed-routing-policy'])), { allowedPeerIds: [...sellers].map((peerId) => peerId.repeat(40)) })
+  }
+  const refused = async (asked: ReturnType<typeof ask>) => {
+    const before = settled.length
+    assert.deepEqual([(await asked).status, settled.length], [503, before])
+    assert.match(logged.at(-1)!, /other sold requests may take the last places at its sellers$/)
+  }
+  // Each has one place left.
+  show(['a', 1, 2], ['b', 0, 1])
+  const settling = holdBack('settle')
+  const first = ask('tx-1')
+  const settle = await settling
+  await refused(ask('tx-2'))
+  show(['a', 1, 2], ['b', 0, 1], ['c', 0, 1], ['d', 5, null])
+  await answeredBy('tx-2', 'cd')
+  // The buyer gets the first request while it is asked about another one.
+  show(['a', 1, 2])
+  const checking = holdBack('preview')
+  const third = ask('tx-3')
+  const check = await checking
+  const answering = holdBack('buyer')
+  settle()
+  const answer = await answering
+  check()
+  await refused(third)
+  // From then on, it counts the first one itself.
+  show(['a', 2, 3])
+  await answeredBy('tx-3', 'a')
+  answer()
+  assert.equal((await first).status, 200)
+})
+
 test('nobody pays while other requests can use the credits that a paid seller needs', async (t) => {
   const { store, key, secret, answers, wallet, logged, settled, ask } = await sell(t)
   const { preview } = answers

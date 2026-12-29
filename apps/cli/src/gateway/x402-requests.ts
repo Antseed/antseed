@@ -104,11 +104,10 @@ interface Sale extends Quote {
   payer: string
   /** What the store knew of the payment when the request came; null for a new one. */
   stored: RequestPaymentRecord | null
-  /**
-   * `reserved` once the gateway would serve the request: it has its room, and the buyer can pay for it. `handed-off` once
-   * the buyer gets it: a seller can be paid for it from then on.
-   */
-  phase: 'pending' | 'reserved' | 'handed-off'
+  /** `reserved` once the gateway would serve the request: it has its room, and the buyer can pay for it. */
+  phase: 'pending' | 'reserved'
+  /** When the buyer got the request: a seller can be paid for it from then on. */
+  handedOffAt: number | null
   /** The peer IDs of the sellers that may get the request, once it is reserved. */
   sellers: string[]
   /** Whether one of them may need a new channel. */
@@ -235,9 +234,19 @@ export class X402Requests {
       // What the buyer has signed for until now, its channels show when they are read below.
       await gateway.refreshSpendFeed()
       const askedAt = Date.now()
-      const { free, paid, reserves, room } = await this._findSellers(sale.model, key, policy, gateway)
-      // Nothing waits from here on, so no two requests count on the same credits, or on the same room in a channel. One that
-      // has just ended counts too: the balance can be from before its channel, and its channel can still have to pay for it.
+      const { free: allFree, paid: allPaid, reserves, room } = await this._findSellers(sale.model, key, policy, gateway)
+      // Nothing waits from here on, so no two requests count on the same place at a seller, on the same credits, or on the
+      // same room in a channel.
+      const hasPlace = ({ peerId, selection }: Seller): boolean => {
+        // The buyer did not have these when it was asked, so its count lacks them.
+        const others = this._count(({ sellers, handedOffAt }) => sellers.includes(peerId) && (handedOffAt ?? askedAt) >= askedAt)
+        return !selection?.maxConcurrency || selection.inFlight + others < selection.maxConcurrency
+      }
+      const free = allFree.filter(hasPlace).slice(0, FREE_SELLERS_PER_TRY)
+      const paid = allPaid.filter(hasPlace)
+      if (free.length + paid.length === 0) throw new Error('other sold requests may take the last places at its sellers')
+      // A request that has just ended counts too: the balance can be from before its channel, and its channel can still have
+      // to pay for it.
       const spare = reserves - PAID_SELLERS_PER_TRY * (accounting.openRequests(key.buyerIdentity) - 1)
       const hasRoom = ({ peerId }: Seller): boolean =>
         (room.get(peerId) ?? 0) >= accounting.openRequests(key.buyerIdentity, { peerId, since: askedAt }) * accounting.holdUsdc
@@ -260,7 +269,7 @@ export class X402Requests {
   /** Counts a try before the buyer gets the request, so that it counts even if the gateway does not live to see the answer. */
   countTry(sale: Sale): void {
     this._store.setRequestPaymentTries(sale.paymentId, (sale.stored?.triesLeft ?? MAX_TRIES) - 1)
-    sale.phase = 'handed-off'
+    sale.handedOffAt = Date.now()
   }
 
   /** The price of a request, or why it is not sold. */
@@ -304,7 +313,7 @@ export class X402Requests {
     if (this._count((sale) => sale.paymentId === paymentId) > 0) throw new Error('another request uses its payment')
     if (this._sales.size >= MAX_SALES) throw new Error(`there are ${MAX_SALES} other requests`)
     const stored = this._store.requestPayment(paymentId)
-    const sale: Sale = { ...quote, tag: newRequestTag(), payment, paymentId, payer: '', stored, phase: 'pending', sellers: [], needsCredits: false }
+    const sale: Sale = { ...quote, tag: newRequestTag(), payment, paymentId, payer: '', stored, phase: 'pending', handedOffAt: null, sellers: [], needsCredits: false }
     this._sales.set(sale.tag, sale)
     return sale
   }
@@ -315,10 +324,10 @@ export class X402Requests {
     return count
   }
 
-  private _end({ tag, phase }: Sale, { accounting }: Gateway): void {
+  private _end({ tag, handedOffAt }: Sale, { accounting }: Gateway): void {
     this._sales.delete(tag)
     // No seller can be paid for a request that the buyer did not get.
-    if (phase !== 'handed-off') accounting.release(tag)
+    if (handedOffAt === null) accounting.release(tag)
   }
 
   /** What is wrong with the payment of a sale, or null when it can be settled; its payer is known then. */
@@ -393,7 +402,7 @@ export class X402Requests {
     if (sellers.length === 0) throw new Error(`no seller would answer ${model} now: each ${[...new Set(allowed.map(({ unavailable }) => unavailable))].join(' or ')}`)
     // The total leaves out cached input, which a seller can charge for alone.
     const isFree = (seller: Seller): boolean => modelRouteTotalPrice(seller) === 0 && !seller.cachedInputUsdPerMillion
-    const free = sellers.filter(isFree).slice(0, FREE_SELLERS_PER_TRY)
+    const free = sellers.filter(isFree)
     const found: Sellers = { free, paid: [], reserves: 0, room: new Map() }
     const paid = sellers.filter((seller) => !isFree(seller))
     if (paid.length === 0) return found
