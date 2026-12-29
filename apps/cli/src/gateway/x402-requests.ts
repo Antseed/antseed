@@ -103,14 +103,15 @@ interface Sale extends Quote {
   payer: string
   /** What the store knew of the payment when the request came; null for a new one. */
   stored: RequestPaymentRecord | null
-  /** Whether the gateway would serve the request: it has its room, and the buyer can pay for it. */
-  reserved: boolean
+  /**
+   * `reserved` once the gateway would serve the request: it has its room, and the buyer can pay for it. `handed-off` once
+   * the buyer gets it: a seller can be paid for it from then on.
+   */
+  phase: 'pending' | 'reserved' | 'handed-off'
   /** The peer IDs of the sellers that may get the request, once it is reserved. */
   sellers: string[]
   /** Whether one of them may need a new channel. */
   needsCredits: boolean
-  /** Whether the request goes to the buyer: a seller can be paid for it from then on. */
-  sent: boolean
 }
 
 type Seller = RoutePreviewResponse['candidates'][number]
@@ -241,7 +242,7 @@ export class X402Requests {
       if (free.length + payable.length === 0) throw new Error('the buyer has too few credits')
       sale.needsCredits = !payable.every(hasRoom)
       sale.sellers = [...payable, ...free].map(({ peerId }) => peerId)
-      sale.reserved = true
+      sale.phase = 'reserved'
       res.writeHead(204).end()
     } catch (error) {
       // At once: another request may be waiting to learn whether there are credits for it.
@@ -253,7 +254,7 @@ export class X402Requests {
   /** Counts a try before the buyer gets the request, so that it counts even if the gateway does not live to see the answer. */
   countTry(sale: Sale): void {
     this._store.setRequestPaymentTries(sale.paymentId, (sale.stored?.triesLeft ?? MAX_TRIES) - 1)
-    sale.sent = true
+    sale.phase = 'handed-off'
   }
 
   /** The price of a request, or why it is not sold. */
@@ -297,7 +298,7 @@ export class X402Requests {
     if (this._count((sale) => sale.paymentId === paymentId) > 0) throw new Error('another request uses its payment')
     if (this._sales.size >= MAX_SALES) throw new Error(`there are ${MAX_SALES} other requests`)
     const stored = this._store.requestPayment(paymentId)
-    const sale = { ...quote, tag: newRequestTag(), payment, paymentId, payer: '', stored, reserved: false, sellers: [], needsCredits: false, sent: false }
+    const sale: Sale = { ...quote, tag: newRequestTag(), payment, paymentId, payer: '', stored, phase: 'pending', sellers: [], needsCredits: false }
     this._sales.set(sale.tag, sale)
     return sale
   }
@@ -308,10 +309,10 @@ export class X402Requests {
     return count
   }
 
-  private _end({ tag, sent }: Sale, { accounting }: Gateway): void {
+  private _end({ tag, phase }: Sale, { accounting }: Gateway): void {
     this._sales.delete(tag)
     // No seller can be paid for a request that the buyer did not get.
-    if (!sent) accounting.release(tag)
+    if (phase !== 'handed-off') accounting.release(tag)
   }
 
   /** What is wrong with the payment of a sale, or null when it can be settled; its payer is known then. */
