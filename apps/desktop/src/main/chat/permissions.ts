@@ -7,6 +7,16 @@ const CHAT_SETTINGS_FILE = path.join(CHAT_DATA_DIR, 'settings.json');
 export type ChatPermissionMode = 'manual' | 'full';
 export type ToolApprovalDecision = 'allow_once' | 'always_allow' | 'deny';
 
+/**
+ * What a decision does for an approval: "always allow" on one that can't be
+ * saved (a class that always asks, an old Telegram keyboard, a forged
+ * callback) allows it this once and saves nothing. The one place that rule
+ * lives, for the chat runner and the Telegram bridge.
+ */
+export function effectiveToolApprovalDecision(decision: ToolApprovalDecision, canAlwaysAllow: boolean): ToolApprovalDecision {
+  return decision === 'always_allow' && !canAlwaysAllow ? 'allow_once' : decision;
+}
+
 export type ToolApprovalRequest = {
   id: string;
   conversationId: string;

@@ -362,6 +362,13 @@ export { exposedResponseHeaders, isExposedResponseHeader } from './utils/respons
 export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
 export {
+  isBrowserContextHeader,
+  isIpLiteralHost,
+  isLocalOrigin,
+  isLoopbackHost,
+  nonLocalRequestReason,
+} from './utils/local-request-guard.js';
+export {
   signSpendingAuth,
   signReserveAuth,
   signFreeUsageOpen,
