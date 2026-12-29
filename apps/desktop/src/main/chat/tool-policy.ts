@@ -51,11 +51,6 @@ function scopeSuffix(scopeId: string | null | undefined): string {
   return hasScope(scopeId) ? 'for this model' : 'once';
 }
 
-function firstShellWord(command: string): string {
-  const match = /^\s*(?:env\s+)?(?:\w+=\S+\s+)*([\w./-]+)/.exec(command);
-  return path.basename(match?.[1] || '').toLowerCase();
-}
-
 function hasShellWriteOperator(command: string): boolean {
   return /(^|[^<>])>{1,2}([^>]|$)|\btee\b/.test(command);
 }
@@ -75,32 +70,228 @@ function isNetworkShellCommand(command: string): boolean {
   return /\b(?:curl|wget|ssh|scp|rsync|nc|netcat|telnet|ftp|sftp)\b/.test(command);
 }
 
-const READ_ONLY_SHELL_COMMANDS = new Set([
-  'pwd', 'ls', 'find', 'grep', 'rg', 'cat', 'head', 'tail', 'wc', 'sed', 'awk',
-  'echo', 'printf', 'which', 'whereis', 'type',
+// `--type=bool` -> `--type`. An option written without `=` takes its value
+// from the next word.
+function optionName(word: string): string {
+  return word.split('=', 1)[0] ?? word;
+}
+
+// find predicates that run a program, delete or write a file.
+const FIND_UNSAFE_PREDICATES = new Set([
+  '-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls',
 ]);
 
-// Several allowlisted commands are general-purpose interpreters or have
-// file-writing flags, so the first-word match alone is not sufficient. These
-// guards reject intra-command escape forms that would otherwise smuggle a
-// silent `bash:read` auto-allow (awk `system()`/`getline`, sed `e`/`w`
-// commands and flags, sed `-f` script-from-file, find `-exec*`/`-ok*`, and
-// find `-fprint*`/`-fls` arbitrary file write).
-function isReadOnlySegment(segment: string): boolean {
-  const word = firstShellWord(segment);
-  return READ_ONLY_SHELL_COMMANDS.has(word)
-    && !hasShellWriteOperator(segment)
-    && !/\bfind\b[^\n]*(?:\s-delete|\s-(?:exec|execdir|ok|okdir)\b|\s-fprint(?:f|0)?\b|\s-fls\b)/.test(segment)
-    && !/\bsed\b[^\n]*\s(?:-i(?:\s|$)|-f(?:\s|=)|['"](?:\s*(?:[0-9$~!,]+|\/[^\/'"]*\/)?\s*!?[ew](?:[\s'";}]|$)|[^'"]*(?:\/[gipm0-9]*[ew][gipm0-9]*(?:['"\s]|$)|[;{\s](?:[0-9$~!,]+|\/[^\/'"]*\/)?\s*!?[ew](?:[\s'";}]|$))))/.test(segment)
-    && !/\bawk\b[^\n]*(?:\bsystem\s*\(|\bgetline\b|\{[^}]*(?:\|\s*["']|["']\s*\|))/.test(segment);
+// ripgrep options that run another program.
+const RG_PROGRAM_OPTIONS = new Set(['--pre', '--hostname-bin']);
+
+// sed options that only change how it reads and prints: short flags that may
+// be combined (`-nE`), and their long names. `-e`/`--expression` take a script.
+const SED_SHORT_FLAGS = 'nErszu';
+const SED_LONG_FLAGS = new Set([
+  '--quiet', '--silent', '--regexp-extended', '--separate', '--null-data',
+  '--zero-terminated', '--unbuffered', '--posix', '--debug', '--sandbox',
+]);
+// sed commands that only print, delete from the output or move text between
+// the pattern and hold spaces. `s` and `y` are parsed on their own; `w`, `W`,
+// `e`, `r`, `R` and every other command are not read-only (or not known).
+const SED_PRINT_COMMANDS = 'pPdDqQ=lnNgGhHxz';
+
+// The script of a read-only sed: `[addr[,addr]][!]cmd` separated by `;`, with
+// `s///` and `y///` flags that never write (`w`) or run (`e`) anything.
+function isReadOnlySedScript(script: string): boolean {
+  let i = 0;
+  let depth = 0;
+  // Reads up to and past the closing delimiter of a regex or replacement.
+  const skipDelimited = (delim: string): boolean => {
+    while (i < script.length) {
+      const ch = script[i];
+      if (ch === '\\') {
+        i += 2;
+      } else if (ch === delim) {
+        i += 1;
+        return true;
+      } else {
+        i += 1;
+      }
+    }
+    return false;
+  };
+  const skipDigits = () => {
+    while (/[0-9]/.test(script[i] ?? '')) i += 1;
+  };
+  const skipSpaces = () => {
+    while (/\s/.test(script[i] ?? '')) i += 1;
+  };
+  // An address, if one starts here; false when it is malformed.
+  const skipAddress = (): boolean => {
+    const ch = script[i] ?? '';
+    if (/[0-9]/.test(ch)) {
+      skipDigits();
+      if (script[i] === '~') {
+        i += 1;
+        skipDigits();
+      }
+    } else if (ch === '$') {
+      i += 1;
+    } else if (ch === '/' || ch === '\\') {
+      const delim = ch === '/' ? '/' : script[i + 1] ?? '';
+      if (!delim || delim === '\\') return false;
+      i += ch === '/' ? 1 : 2;
+      if (!skipDelimited(delim)) return false;
+      while (/[IM]/.test(script[i] ?? '')) i += 1;
+    }
+    return true;
+  };
+
+  while (i < script.length) {
+    skipSpaces();
+    if (script[i] === ';') {
+      i += 1;
+      continue;
+    }
+    if (i >= script.length) break;
+    if (!skipAddress()) return false;
+    skipSpaces();
+    if (script[i] === ',') {
+      i += 1;
+      skipSpaces();
+      if (script[i] === '+' || script[i] === '~') {
+        i += 1;
+        skipDigits();
+      } else if (!skipAddress()) {
+        return false;
+      }
+    }
+    skipSpaces();
+    if (script[i] === '!') i += 1;
+    skipSpaces();
+    const command = script[i] ?? '';
+    i += 1;
+    if (command === '{') {
+      depth += 1;
+      continue;
+    }
+    if (command === '}') {
+      depth -= 1;
+      if (depth < 0) return false;
+    } else if (command === 's' || command === 'y') {
+      const delim = script[i] ?? '';
+      if (!delim || delim === '\\' || /\s/.test(delim)) return false;
+      i += 1;
+      if (!skipDelimited(delim) || !skipDelimited(delim)) return false;
+      if (command === 's') {
+        while (/[gpiImM0-9]/.test(script[i] ?? '')) i += 1;
+      }
+    } else if (command && SED_PRINT_COMMANDS.includes(command)) {
+      if ('qQl'.includes(command)) {
+        skipSpaces();
+        skipDigits();
+      }
+    } else {
+      return false;
+    }
+    skipSpaces();
+    // A command ends at `;`, `}` or the end of the script.
+    if (i < script.length && script[i] !== ';' && script[i] !== '}') return false;
+  }
+  return depth === 0;
 }
+
+// sed reads when it takes only print options (no `-i`/`--in-place` in any
+// spelling, no `-f` script file) and every script is a read-only script.
+function isReadOnlySedInvocation(args: string[]): boolean {
+  const words = [...args];
+  const scripts: string[] = [];
+  const operands: string[] = [];
+  for (let word = words.shift(); word !== undefined; word = words.shift()) {
+    if (word === '--') {
+      operands.push(...words);
+      break;
+    }
+    if (word === '--expression') {
+      const script = words.shift();
+      if (script === undefined) return false;
+      scripts.push(script);
+    } else if (word.startsWith('--expression=')) {
+      scripts.push(word.slice('--expression='.length));
+    } else if (word.startsWith('--')) {
+      if (!SED_LONG_FLAGS.has(word)) return false;
+    } else if (word.startsWith('-') && word.length > 1) {
+      const cluster = word.slice(1);
+      const scriptAt = cluster.indexOf('e');
+      const flags = scriptAt === -1 ? cluster : cluster.slice(0, scriptAt);
+      if (![...flags].every((flag) => SED_SHORT_FLAGS.includes(flag))) return false;
+      if (scriptAt !== -1) {
+        const script = cluster.slice(scriptAt + 1) || words.shift();
+        if (script === undefined) return false;
+        scripts.push(script);
+      }
+    } else {
+      operands.push(word);
+    }
+  }
+  if (scripts.length === 0) {
+    const script = operands.shift();
+    if (script === undefined) return false;
+    scripts.push(script);
+  }
+  return scripts.every(isReadOnlySedScript);
+}
+
+// awk reads when it takes only `-F` and `-v` and its program has no pipe, no
+// output redirect, no `system()`, no `getline` and no gawk `@load`/`@include`.
+function isReadOnlyAwkInvocation(args: string[]): boolean {
+  const words = [...args];
+  let program: string | undefined;
+  for (let word = words.shift(); word !== undefined; word = words.shift()) {
+    if (word === '--') {
+      program = words.shift();
+      break;
+    }
+    if (word === '-F' || word === '-v') {
+      if (words.shift() === undefined) return false;
+    } else if (/^-[Fv]./.test(word)) {
+      continue;
+    } else if (word.startsWith('-')) {
+      return false;
+    } else {
+      program = word;
+      break;
+    }
+  }
+  return program !== undefined && !/[|>@]|\bsystem\b|\bgetline\b/.test(program);
+}
+
+// The read-only shell commands, each with the check its arguments must pass.
+// The rest only read and print.
+const READ_ONLY_SHELL_COMMANDS = new Map<string, (args: string[]) => boolean>([
+  ['pwd', () => true],
+  ['ls', () => true],
+  ['cat', () => true],
+  ['head', () => true],
+  ['tail', () => true],
+  ['wc', () => true],
+  ['echo', () => true],
+  ['printf', () => true],
+  ['which', () => true],
+  ['whereis', () => true],
+  ['type', () => true],
+  ['grep', () => true],
+  ['rg', (args) => !args.some((word) => RG_PROGRAM_OPTIONS.has(optionName(word)))],
+  ['find', (args) => !args.some((word) => FIND_UNSAFE_PREDICATES.has(word))],
+  ['sed', isReadOnlySedInvocation],
+  ['awk', isReadOnlyAwkInvocation],
+]);
 
 type ShellStage = {
   /** The stage as written, for the checks that read its text. */
   text: string;
   /** The arguments the program receives, quotes removed. */
   words: string[];
-  /** An unquoted `>`: the shell writes the output to a file. */
+  /**
+   * An unquoted `>` or `<`: the shell connects a file, so the program's input,
+   * output or (with an option-like file name) arguments differ from `words`.
+   */
   redirects: boolean;
   /**
    * A word the shell computes (`$VAR`, a brace, or a glob that can expand to
@@ -112,12 +303,12 @@ type ShellStage = {
 const GLOB_CHARS = '*?[';
 
 // Splits a command into pipe stages and each stage into the words its program
-// receives, honouring single and double quotes, so a `|` or a space inside
-// quotes stays part of a word. Returns null for anything whose commands or
-// arguments can't be read off the text: an open quote, a backslash escape,
-// command or process substitution, a comment, chaining or background (`;`,
-// `&`, `||`), a subshell, a newline or an empty stage. Such a command is never
-// auto-allowed; it gets an explicit prompt.
+// receives, honouring single and double quotes and backslash escapes, so a `|`
+// or a space inside quotes stays part of a word. Returns null for anything
+// whose commands or arguments can't be read off the text: an open quote, a
+// dangling backslash at the end, command or process substitution, a comment,
+// chaining or background (`;`, `&`, `||`), a subshell, a newline or an empty
+// stage. Such a command is never auto-allowed or saved; it asks every time.
 function parsePipeline(command: string): ShellStage[] | null {
   if (/[\r\n]/.test(command)) return null;
   const stages: ShellStage[] = [];
@@ -193,7 +384,7 @@ function parsePipeline(command: string): ShellStage[] | null {
     } else if (ch === '>' || ch === '<') {
       if (next === '(') return null;
       endWord();
-      if (ch === '>') redirects = true;
+      redirects = true;
     } else if (';&()`'.includes(ch) || (ch === '#' && !inWord) || (ch === '$' && next === '(')) {
       return null;
     } else {
@@ -211,29 +402,30 @@ function parsePipeline(command: string): ShellStage[] | null {
   return stages;
 }
 
-// The checks run on the text as written and on the arguments the program gets,
-// so a quoted or escaped spelling (`-ex'ec'`, `-ex\ec`) gets the same answer.
+// A stage whose program and arguments are exactly its words: no redirect, no
+// word the shell computes, and no `NAME=value` prefix that sets the program's
+// environment (`PATH`, `LD_PRELOAD`, `GIT_*` and the like).
+function isSimpleStage(stage: ShellStage): boolean {
+  const [program = ''] = stage.words;
+  return !stage.redirects && !stage.expands && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(program);
+}
+
+// A read-only shell command, judged on the arguments it receives, so a quoted
+// or escaped spelling (`-ex'ec'`, `--in\-place`) gets the same answer. The
+// program is named exactly: `./cat` or `CAT` is another program.
 function isReadOnlyStage(stage: ShellStage): boolean {
-  return !stage.redirects
-    && isReadOnlySegment(stage.text)
-    && isReadOnlySegment(stage.words.join(' '));
+  const [program = '', ...args] = stage.words;
+  const isRead = READ_ONLY_SHELL_COMMANDS.get(program);
+  return isSimpleStage(stage) && isRead !== undefined && isRead(args);
 }
 
 // The one read-only pipeline check for shell and git commands: the first stage
 // passes its own check and every later stage the plain read check, so
 // `grep foo file | wc -l` and `git log | head` auto-allow while a pipe into
 // `sh`, `node` and the like does not.
-function isReadOnlyPipeline(command: string, isReadOnlyFirstStage: (stage: ShellStage) => boolean): boolean {
-  const stages = parsePipeline(command);
-  if (!stages) return false;
+function isReadOnlyPipeline(stages: ShellStage[], isReadOnlyFirstStage: (stage: ShellStage) => boolean): boolean {
   const [first, ...rest] = stages;
   return first !== undefined && isReadOnlyFirstStage(first) && rest.every(isReadOnlyStage);
-}
-
-// `--type=bool` -> `--type`. An option written without `=` takes its value
-// from the next word.
-function optionName(word: string): string {
-  return word.split('=', 1)[0] ?? word;
 }
 
 const GIT_CONFIG_READ_FLAGS = new Set([
@@ -354,20 +546,42 @@ const GIT_FILE_OR_PROGRAM_OPTIONS = new Set(['--output', '--ext-diff']);
 // above, and `branch`, `remote` and `config` only in a form that reads.
 function isReadOnlyGitStage(stage: ShellStage): boolean {
   const [program, subcommand = '', ...args] = stage.words;
-  if (program !== 'git' || stage.redirects || stage.expands) return false;
+  if (program !== 'git' || !isSimpleStage(stage)) return false;
   const isRead = READ_ONLY_GIT_SUBCOMMANDS.get(subcommand);
   return isRead !== undefined
     && !args.some((word) => GIT_FILE_OR_PROGRAM_OPTIONS.has(optionName(word)))
     && isRead(args);
 }
 
-// One git invocation and nothing else: no pipe, chaining, redirect or word the
-// shell computes, so a "git changes" grant covers only git itself.
-function isStandaloneGitCommand(command: string): boolean {
-  const stages = parsePipeline(command);
-  const stage = stages?.length === 1 ? stages[0] : undefined;
-  return stage !== undefined && stage.words[0] === 'git' && !stage.redirects && !stage.expands;
+// Global options a "git changes" grant may cover. `-c`, `--config-env`,
+// `--exec-path`, `--git-dir` and the rest can point git at another program or
+// another repository's config, so they ask every time.
+const GIT_CHANGE_GLOBAL_FLAGS = new Set(['--no-pager', '-P', '--no-optional-locks']);
+
+// A git change the user can save a grant for: one simple git command (the
+// caller has checked there is no pipe, chain, redirect or computed word) with
+// a subcommand and only the global options above or `-C <dir>`.
+function isGitChangeStage(stage: ShellStage): boolean {
+  const [program, ...args] = stage.words;
+  if (program !== 'git') return false;
+  for (let word = args.shift(); word !== undefined; word = args.shift()) {
+    if (word === '-C') {
+      if (args.shift() === undefined) return false;
+    } else if (!word.startsWith('-')) {
+      return true;
+    } else if (!GIT_CHANGE_GLOBAL_FLAGS.has(word)) {
+      return false;
+    }
+  }
+  return false;
 }
+
+// Programs that run another command given as their arguments or read a script,
+// so their own name says nothing about what runs. They ask every time.
+const COMMAND_RUNNERS = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'env', 'exec', 'eval', 'command', 'builtin',
+  'source', '.', 'xargs', 'nohup', 'nice', 'time', 'timeout', 'watch', 'script', 'parallel',
+]);
 
 function isFileChangingShellCommand(command: string): boolean {
   return hasShellWriteOperator(command)
@@ -385,9 +599,13 @@ function otherShellCommand(scopeId?: string | null): BashPermissionClass {
   };
 }
 
+// The order matters: a class that auto-allows needs every pipe stage proven
+// read-only, and a class the user can save ("always allow") is returned only
+// for one simple command whose program and arguments are all known. Anything
+// else (a pipeline with a non-read stage, chaining, a redirect, a computed
+// word, an env prefix, a command runner) asks every time.
 function classifyBashCommand(command: string, scopeId?: string | null): BashPermissionClass {
   const normalized = command.trim().toLowerCase();
-  const word = firstShellWord(command);
   const canAlwaysAllow = hasScope(scopeId);
 
   if (isSensitiveShellCommand(normalized)) {
@@ -400,47 +618,52 @@ function classifyBashCommand(command: string, scopeId?: string | null): BashPerm
     };
   }
 
+  // The original text: program names, git subcommands and options are case-sensitive.
+  const stages = parsePipeline(command);
+  if (!stages) return otherShellCommand(scopeId);
+
+  if (isReadOnlyPipeline(stages, isReadOnlyGitStage)) {
+    return {
+      key: 'bash:git-read',
+      label: 'read-only git commands',
+      title: 'Allow read-only git command?',
+      alwaysAllowLabel: `Always allow read-only git ${scopeSuffix(scopeId)}`,
+      canAlwaysAllow,
+    };
+  }
+
+  if (isReadOnlyPipeline(stages, isReadOnlyStage)) {
+    return {
+      key: 'bash:read',
+      label: 'read-only shell commands',
+      title: 'Allow read-only shell command?',
+      alwaysAllowLabel: `Always allow read-only shell ${scopeSuffix(scopeId)}`,
+      canAlwaysAllow,
+    };
+  }
+
+  const [stage] = stages;
+  if (stages.length !== 1 || !stage || !isSimpleStage(stage)) return otherShellCommand(scopeId);
+  const program = path.basename(stage.words[0] ?? '').toLowerCase();
+  if (COMMAND_RUNNERS.has(program)) return otherShellCommand(scopeId);
+
+  if (program === 'git') {
+    if (!isGitChangeStage(stage)) return otherShellCommand(scopeId);
+    return {
+      key: 'bash:git-write',
+      label: 'git change commands',
+      title: 'Allow git change command?',
+      alwaysAllowLabel: `Always allow git changes ${scopeSuffix(scopeId)}`,
+      canAlwaysAllow,
+    };
+  }
+
   if (isNetworkShellCommand(normalized)) {
     return {
       key: 'bash:network',
       label: 'network shell commands',
       title: 'Allow network shell command?',
       alwaysAllowLabel: `Always allow network commands ${scopeSuffix(scopeId)}`,
-      canAlwaysAllow,
-    };
-  }
-
-  if (word === 'git') {
-    // The original text: git options and subcommands are case-sensitive.
-    if (isReadOnlyPipeline(command, isReadOnlyGitStage)) {
-      return {
-        key: 'bash:git-read',
-        label: 'read-only git commands',
-        title: 'Allow read-only git command?',
-        alwaysAllowLabel: `Always allow read-only git ${scopeSuffix(scopeId)}`,
-        canAlwaysAllow,
-      };
-    }
-    if (isStandaloneGitCommand(command)) {
-      return {
-        key: 'bash:git-write',
-        label: 'git change commands',
-        title: 'Allow git change command?',
-        alwaysAllowLabel: `Always allow git changes ${scopeSuffix(scopeId)}`,
-        canAlwaysAllow,
-      };
-    }
-    // A git command piped into, chained with or redirected to something else:
-    // a saved "always allow git changes" must not cover the other part.
-    return otherShellCommand(scopeId);
-  }
-
-  if (isReadOnlyPipeline(normalized, isReadOnlyStage)) {
-    return {
-      key: 'bash:read',
-      label: 'read-only shell commands',
-      title: 'Allow read-only shell command?',
-      alwaysAllowLabel: `Always allow read-only shell ${scopeSuffix(scopeId)}`,
       canAlwaysAllow,
     };
   }
