@@ -155,12 +155,13 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   await suite.assertWiring()
   await suite.refreshAuditorRegistry?.()
   const epoch = await suite.registry.currentEpoch()
-  // An auditor without the KBF role has no audits to exchange yet, but shows its progress and passes the others' posts on.
+  // An auditor with only the billing or the TEE role has no audits to exchange yet, but shows its progress and passes the
+  // others' posts on.
   const holds = async (role: number) => suite.auditorRegistry.canActAt(auditor, epoch, role)
   const modules: ExchangeModule[] = []
   for (const module of MODULES) if (await holds(module.role)) modules.push(module)
-  if (modules.length === 0 && !await holds(AUDITOR_ROLE.BILLING)) {
-    throw new Error(`${auditor} holds neither the KBF nor the billing auditor role in epoch ${epoch}`)
+  if (!(await Promise.all(Object.values(AUDITOR_ROLE).map(holds))).includes(true)) {
+    throw new Error(`${auditor} holds no auditor role in epoch ${epoch}`)
   }
   if (!(signer instanceof BaseWallet)) throw new Error('the auditor channel needs the signer\'s own key')
   const [startedAt, endsAt] = (await Promise.all([suite.registry.epochStartTime(epoch), suite.registry.epochStartTime(epoch + 1n)])).map(Number) as [number, number]

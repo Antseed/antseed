@@ -1309,6 +1309,15 @@ async function channelDownScenario(world: World, disconnect: Disconnect): Promis
   assert.match(output, /no other auditor heard from this one in the last hour \(0x\w+…: not found in the DHT/)
   submit(world, auditor)
   assert.deepEqual(await waitingReports(world, swapped), [[auditor.wallet.address, 1, 2]])
+
+  // An auditor with only the TEE role takes part too, as the exchange step of its watch does; one without any role can't.
+  const { network, verifier: { channel } } = JSON.parse(await readFile(auditor.configPath, 'utf8')) as { network: unknown; verifier: { channel: unknown } }
+  for (const [name, wallet, status] of [['tee-only', world.listener, 0], ['no-role', testWallet(), 1]] as const) {
+    const other = await makeAuditor(world, name, wallet)
+    const config = JSON.parse(await readFile(other.configPath, 'utf8')) as { verifier: object }
+    await writeFile(other.configPath, JSON.stringify({ ...config, network, verifier: { ...config.verifier, channel } }))
+    assert.match((await exchange(world, other, { status })).output, status === 0 ? /no other auditor heard from this one/ : /holds no auditor role in epoch/)
+  }
 }
 
 async function watchScenario(world: World): Promise<void> {
