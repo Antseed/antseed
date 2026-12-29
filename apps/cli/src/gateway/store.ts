@@ -1300,6 +1300,10 @@ export class GatewayStore {
     return (this._stmt(sql).all(...params) as KeyRow[]).map(toKey)
   }
 
+  hasOtherActiveKeyForIdentity(buyerIdentity: string, keyId: string): boolean {
+    return this._stmt("SELECT 1 FROM api_keys WHERE buyer_identity = ? AND status = 'active' AND id <> ? LIMIT 1").get(buyerIdentity, keyId) !== undefined
+  }
+
   countActiveKeys(): number {
     return this._count("SELECT COUNT(*) AS count FROM api_keys WHERE status = 'active'")
   }
