@@ -7,7 +7,7 @@ description: "Which LLM APIs really work without an account? We checked ten, fro
 keywords: [llm api without account, ai api no signup, llm api no api key, free ai api without registration, openai compatible api no account, anonymous ai api, chatgpt api alternative no account]
 date: 2026-08-18
 last_update:
-  date: 2026-12-28
+  date: 2026-12-29
 ---
 
 import Head from '@docusaurus/Head';
@@ -18,6 +18,14 @@ export const llmApiFaqLd = {
   '@context': 'https://schema.org',
   '@type': 'FAQPage',
   mainEntity: [
+    {
+      '@type': 'Question',
+      name: 'Can I use Antseed without an account?',
+      acceptedAnswer: {
+        '@type': 'Answer',
+        text: "Yes. There is no signup, email or card. Your coding agent installs a gateway on your machine, your identity is a key generated locally, and models that a provider serves for free answer at $0.00 right away. Paid models need a funded balance. To start, paste this into your coding agent: Set up Antseed for me: https://antseed.com/skill.md",
+      },
+    },
     {
       '@type': 'Question',
       name: 'Is a keyless API the same as an anonymous AI API?',
@@ -135,8 +143,6 @@ The quickest way in is to paste one line into your coding agent (Claude Code, Co
 
 The agent installs the gateway, tries a free model if one is available and shows you the answer at $0.00, creates an API key for your tools and only then tells you how to add funds. There's no signup screen anywhere in this flow: the gateway runs on your machine, serves an OpenAI- and Anthropic-compatible API, and your identity is a key generated locally, so nothing about you is registered anywhere. OpenAI clients use `http://localhost:8379/v1` as the base URL. Anthropic clients use `http://localhost:8379`, because they add `/v1/messages` themselves. Give Anthropic clients the key as a bearer token (`authToken` in the SDK, `ANTHROPIC_AUTH_TOKEN` for Claude Code), not as `apiKey`, which the gateway rejects. [Calling the API](/docs/gateway/api/) has full examples.
 
-No coding agent, or you'd rather do it by hand? The [Quickstart](/docs/quickstart/) has the install command and every step after it.
-
 State the cost of admission plainly: free models cost you nothing but are limited, since providers that serve a model at $0 usually cap it, for example per address per day. Every other model needs a funded balance first. That's the trade for not needing a login.
 
 You fund the workspace's wallet by card in the Gateway Console or Antseed Desktop (between $1 and $200 a payment, not available in every region; US customers also have a Stripe-powered option), or by sending USDC on Base from an exchange or another wallet. You don't need to hold crypto first: a card payment delivers USDC for you. [Funding](/docs/gateway/funding) has the details. Each provider sets its own price per million input and output tokens, and you pay per request.
@@ -167,6 +173,12 @@ That last one matters more than it sounds. A roundup that recommends its own pro
 
 ## FAQ
 
+### Can I use Antseed without an account?
+
+Yes. There is no signup, email or card. Your coding agent installs a gateway on your machine, your identity is a key generated locally, and models that a provider serves for free answer at $0.00 right away. Paid models need a funded balance. To start, paste this into your coding agent:
+
+<CodeBlock>{agentPrompt(null)}</CodeBlock>
+
 ### Is a keyless API the same as an anonymous AI API?
 
 No. Keyless means you didn't create an account. Anonymous means the provider can't tie your requests back to you at all. A keyless endpoint still sees your IP address and can bucket your usage by it, which is an identifier in every practical sense, even without a login form.
@@ -192,5 +204,3 @@ It varies by provider and is rarely spelled out for free tiers. Absence of a log
 Nobody on this list is giving you anonymity for free. Every option, including ours, has you hand something over — an IP address, a rate-limit bucket, a browser session, or a funded wallet. The honest way to pick one is to decide which of those you'd rather give up, not to keep searching for the option that asks for nothing, because it doesn't exist. If no login, free models first and a wallet for the rest is the trade you'd take, paste this into your coding agent:
 
 <CodeBlock>{agentPrompt(null)}</CodeBlock>
-
-Or set it up yourself with the [Quickstart](/docs/quickstart/).
