@@ -4,5 +4,6 @@
 - CLI: After an answer whose images all have the wrong size, the buyer proxy tries the next seller, unless the request is pinned to one. A streamed or partly wrong answer counts against its seller.
 - CLI and Node: A seller whose upstream returns only images of another size than requested answers with an `image_size_mismatch` error and charges nothing, instead of delivering and billing them. A stream that already started is delivered, not charged, and counted as failed.
 - CLI, Node and web-sdk: After a restart, a buyer no longer counts an amount it signed ahead as cost it verified, except on channels stored by an earlier version. An answer that such an amount already covers now counts as verified when the seller reports its cost.
+- CLI, Node and web-sdk: An `x-antseed-spending-auth` header that is older than what the buyer already signed on its channel, or that names a channel that ended or was replaced, is refused instead of overwriting the newer state.
 - CLI, Node and web-sdk: When a request moves on to another seller, a late receipt from the first one no longer replaces the receipt of the answer that was delivered.
 - provider-fal-image: A size with leading zeros, such as `01536x01024`, is refused, as billing could not match it to a price.

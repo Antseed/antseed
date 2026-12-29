@@ -1462,6 +1462,8 @@ export class BuyerPaymentNegotiator {
 
     debugLog(`[BuyerNegotiator] External SpendingAuth: channel=${payload.channelId.slice(0, 18)}... amount=${payload.cumulativeAmount}`);
 
+    // Read before any wait: a channel that replaces it meanwhile is not overwritten.
+    const activeBefore = this._bpm.getActiveSession(peer.peerId)?.sessionId ?? null;
     const sellerEvmAddrExternal = await this._resolveSellerAddr(peer);
 
     // Store session so handleAuthAck can find it
@@ -1516,7 +1518,7 @@ export class BuyerPaymentNegotiator {
           : {}),
         createdAt: Date.now(),
         updatedAt: Date.now(),
-      });
+      }, activeBefore);
     }
 
     pmux.sendSpendingAuth(payload);

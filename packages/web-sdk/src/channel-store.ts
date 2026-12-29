@@ -21,6 +21,11 @@ export class MemoryChannelStore implements BuyerChannelStore {
     return channel ? cloneChannel(channel) : null;
   }
 
+  getChannelIgnoringCase(sessionId: string): StoredChannel | null {
+    const id = sessionId.toLowerCase();
+    return this.getChannel(sessionId) ?? this.latestMatching((c) => c.sessionId.toLowerCase() === id);
+  }
+
   getActiveChannelByPeerAndBuyer(
     peerId: string,
     role: ChannelRole,

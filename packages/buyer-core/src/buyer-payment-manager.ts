@@ -16,6 +16,7 @@ import {
   makeChannelsDomain,
   RESERVE_AUTH_TYPES,
   computeMetadataHash,
+  decodeSpendingAuthMetadata,
   encodeMetadata,
   OUTPUT_IMAGE_TOKEN_EQUIVALENT,
   ZERO_METADATA,
@@ -390,6 +391,25 @@ function storedVerifiedCost({ authMax, workerCreditDue }: StoredChannel): bigint
   return credit && (credit.cumulative === signed || credit.verifiedCost > signed) ? credit.verifiedCost : signed;
 }
 
+/** Whether `stored`, the metadata of a signed authorization, counts more usage or worker credit than `incoming`. */
+function countsMoreThan(stored: string | null, incoming: string | null): boolean {
+  if (!stored || stored.toLowerCase() === incoming?.toLowerCase()) return false;
+  const counts = (encoded: string | null): bigint[] => {
+    try {
+      const decoded = decodeSpendingAuthMetadata(encoded ?? '0x');
+      return [
+        decoded.cumulativeInputTokens, decoded.cumulativeOutputTokens, decoded.cumulativeRequestCount, decoded.cumulativeOutputImages,
+        decoded.cumulativeVideoGenerations, decoded.cumulativeVideoSeconds, decoded.cumulativeInputCharacters,
+        (decoded.workers ?? []).reduce((sum, { cumulativeAmount }) => sum + cumulativeAmount, 0n),
+      ];
+    } catch {
+      return [];
+    }
+  };
+  const other = counts(incoming);
+  return counts(stored).some((count, index) => count > (other[index] ?? 0n));
+}
+
 /** What a frame's reported tokens cost at `pricing`; nothing when the buyer knows no price. */
 function reportedTokenCost(payload: NeedAuthPayload, pricing: ServicePricing | null): bigint {
   if (!pricing) return 0n;
@@ -420,13 +440,13 @@ function withoutRefusedImages(claim: NeedAuthPayload, record: DeliveredResponse,
   const input = count(claim.inputTokens);
   const cached = count(claim.cachedInputTokens);
   const fresh = claim.freshInputTokens != null ? count(claim.freshInputTokens) : input > cached ? input - cached : 0n;
-  const paidCached = least(cached, seen.cachedInputTokens);
-  const seenInput = seen.inputTokens > seen.cachedInputTokens ? seen.inputTokens : seen.cachedInputTokens;
+  // Each priced component on its own: cached input claimed as fresh would raise the price.
+  const seenFresh = seen.inputTokens > seen.cachedInputTokens ? seen.inputTokens - seen.cachedInputTokens : 0n;
   const corrected: NeedAuthPayload = {
     ...claim,
     inputTokens: least(input, seen.inputTokens).toString(),
-    cachedInputTokens: paidCached.toString(),
-    freshInputTokens: least(fresh, seenInput - paidCached).toString(),
+    cachedInputTokens: least(cached, seen.cachedInputTokens).toString(),
+    freshInputTokens: least(fresh, seenFresh).toString(),
     outputTokens: least(count(claim.outputTokens), seen.outputTokens).toString(),
     billingUsage: seen.unitUsage ? unitUsageToBillingReport(seen.unitUsage) : undefined,
   };
@@ -655,26 +675,35 @@ export class BuyerPaymentManager {
     }
   }
 
-  /** The ID `channelId` is stored under: hex digits in either case name the same channel. */
+  /** The ID `channelId` is stored under, whatever its channel's status: hex digits in either case name the same channel. */
   storedChannelId(sellerPeerId: string, channelId: string): string {
     const canonical = channelId.toLowerCase();
     return [this._stateChannel.get(sellerPeerId), this.getActiveSession(sellerPeerId)?.sessionId].find((id) => id?.toLowerCase() === canonical)
-      ?? (this._channelStore.getChannel(channelId) ? channelId : canonical);
+      ?? (this._channelStore.getChannelIgnoringCase?.(channelId) ?? this._channelStore.getChannel(channelId))?.sessionId
+      ?? canonical;
   }
 
   /**
    * Store an authorization signed outside this manager, then adopt it. No other authorization for the seller is signed
-   * meanwhile. Rejects, with nothing adopted, when another channel took its place while it was stored.
+   * meanwhile. Rejects with nothing stored when it is stale (see `_isStaleExternal`), and with nothing adopted when
+   * another channel took its place while it was stored. `activeBefore`: the seller's active channel when it came in.
    */
-  async commitExternalAuthorization(external: StoredChannel): Promise<void> {
+  async commitExternalAuthorization(
+    external: StoredChannel,
+    activeBefore = this.getActiveSession(external.peerId)?.sessionId ?? null,
+  ): Promise<void> {
+    this._assertOwnAuthorization(external);
     const { peerId } = external;
     await this._withSellerLock(peerId, async () => {
-      const channel = this._withKnownChannelState(external);
+      const sessionId = this.storedChannelId(peerId, external.sessionId);
+      const stored = this._channelStore.getChannel(sessionId);
+      if (this._isStaleExternal({ ...external, sessionId }, stored, activeBefore)) throw writeDropped(peerId);
+      const channel = this._withKnownChannelState({ ...external, sessionId }, stored);
       const before = this._stateChannel.get(peerId);
       this._adopting.set(peerId, channel);
       try {
         if (this._channelStore.commitAuthorization) {
-          await this._channelStore.commitAuthorization(channel);
+          await this._channelStore.commitAuthorization(channel, stored ? this._channelStore.getChannelMetadata(stored).services : []);
         } else {
           this._channelStore.upsertChannel(channel);
           await this._channelStore.flush?.();
@@ -690,6 +719,21 @@ export class BuyerPaymentManager {
   }
 
   /**
+   * Whether storing `external` would undo something newer: its seller's channel was replaced since it came in, its own
+   * channel is stored but no longer the live one, or that channel has more signed, or more counted at the same amount.
+   */
+  private _isStaleExternal(external: StoredChannel, stored: StoredChannel | null, activeBefore: string | null): boolean {
+    const active = this.getActiveSession(external.peerId)?.sessionId ?? null;
+    if (active !== null && active !== activeBefore && active !== external.sessionId) return true;
+    if (!stored) return false;
+    if (active !== stored.sessionId) return true;
+    const amount = BigInt(external.authMax);
+    const inMemory = this._stateChannel.get(external.peerId) === stored.sessionId ? this.getCumulativeAmount(external.peerId) : 0n;
+    const signed = BigInt(stored.authMax) > inMemory ? BigInt(stored.authMax) : inMemory;
+    return amount < signed || (amount === signed && countsMoreThan(stored.latestMetadata, external.latestMetadata));
+  }
+
+  /**
    * A store can show an external authorization as the seller's active channel before its commit returns. What the buyer
    * records from then on is that channel's, so the channel is adopted first.
    */
@@ -700,30 +744,40 @@ export class BuyerPaymentManager {
     }
   }
 
-  /** `external` with what is known of its channel's verified cost, worker credit and dispute: only a new channel has none. */
-  private _withKnownChannelState(external: StoredChannel): StoredChannel {
+  /**
+   * `external` with what is known of its channel (`stored`): its response counters, verified cost, worker credit and
+   * dispute. Only a new channel has none. A reserve signed at the amount and metadata of the latest SpendingAuth leaves that one valid.
+   */
+  private _withKnownChannelState(external: StoredChannel, stored: StoredChannel | null): StoredChannel {
+    if (!stored) return { ...external, workerCreditDue: null };
     const { peerId } = external;
-    const channel = { ...external, sessionId: this.storedChannelId(peerId, external.sessionId), workerCreditDue: null };
+    const sameTotals = external.authMax === stored.authMax && external.latestMetadata === stored.latestMetadata;
+    const channel = {
+      ...external,
+      tokensDelivered: stored.tokensDelivered,
+      previousConsumption: stored.previousConsumption,
+      requestCount: stored.requestCount,
+      latestSpendingAuthSig: external.latestSpendingAuthSig ?? (sameTotals ? stored.latestSpendingAuthSig : null),
+    };
     const tracked = this._stateChannel.get(peerId) === channel.sessionId;
-    const stored = this._channelStore.getChannel(channel.sessionId);
-    if (!tracked && !stored) return channel;
-    const verifiedCost = tracked ? this.getVerifiedCost(peerId) : storedVerifiedCost(stored!);
-    const due = (tracked ? this._workerCreditDue.get(peerId) : decodeWorkerCredit(stored!.workerCreditDue)?.due) ?? new Map();
-    const disputed = (tracked && this._disputedChannels.has(peerId)) || hasStoredRefusal(stored?.workerCreditDue);
+    const verifiedCost = tracked ? this.getVerifiedCost(peerId) : storedVerifiedCost(stored);
+    const due = (tracked ? this._workerCreditDue.get(peerId) : decodeWorkerCredit(stored.workerCreditDue)?.due) ?? new Map();
+    const disputed = (tracked && this._disputedChannels.has(peerId)) || hasStoredRefusal(stored.workerCreditDue);
     return withVerifiedCost({ ...channel, workerCreditDue: encodeWorkerCredit({ due, verifiedCost }, BigInt(channel.authMax)) }, disputed, verifiedCost);
+  }
+
+  private _assertOwnAuthorization({ role, buyerEvmAddr }: StoredChannel): void {
+    if (role !== CHANNEL_ROLE.BUYER || buyerEvmAddr.toLowerCase() !== this._identity.wallet.address.toLowerCase()) {
+      throw buyerFault('Cannot adopt an authorization owned by another buyer', 'buyer-session-state');
+    }
   }
 
   /**
    * Adopt an authorization durably written outside this manager. When it is for the channel whose state this manager
-   * holds already, what the buyer verified, still owes and refused on it stands.
+   * holds already, what the buyer received, verified, still owes and refused on it stands.
    */
   adoptPersistedAuthorization(external: StoredChannel): void {
-    if (
-      external.role !== CHANNEL_ROLE.BUYER
-      || external.buyerEvmAddr.toLowerCase() !== this._identity.wallet.address.toLowerCase()
-    ) {
-      throw buyerFault('Cannot adopt an authorization owned by another buyer', 'buyer-session-state');
-    }
+    this._assertOwnAuthorization(external);
     const { peerId } = external;
     const channel = { ...external, sessionId: this.storedChannelId(peerId, external.sessionId) };
     const known = this._stateChannel.get(peerId) === channel.sessionId ? {
@@ -731,12 +785,14 @@ export class BuyerPaymentManager {
       ledger: this._requestLedgers.get(peerId),
       credit: this._workerCreditDue.get(peerId),
       disputed: this._disputedChannels.has(peerId),
+      responses: this._responseTokenTotals.get(peerId),
     } : null;
     this._hydrateChannel(channel, false);
     if (!known) return;
     if (known.ledger) this._requestLedgers.set(peerId, known.ledger);
     if (known.credit) this._workerCreditDue.set(peerId, known.credit);
     if (known.disputed) this._disputedChannels.add(peerId);
+    if (known.responses) this._responseTokenTotals.set(peerId, known.responses);
     this._setVerifiedCost(peerId, known.verifiedCost);
   }
 
@@ -3771,6 +3827,7 @@ export class BuyerPaymentManager {
    * so the persisted data is always up-to-date after each response.
    */
   recordAndPersistTokens(sellerPeerId: string, inputTokens: number, outputTokens: number): void {
+    this._adoptOnceVisible(sellerPeerId);
     const session = this.getActiveSession(sellerPeerId);
     if (!session) return;
 

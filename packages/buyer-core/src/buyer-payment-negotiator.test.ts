@@ -54,6 +54,7 @@ describe('BuyerPaymentNegotiator', () => {
     const bpm = Object.assign(Object.create(BuyerPaymentManager.prototype) as object, {
       _channelsDomain: domain,
       _identity: { wallet },
+      getActiveSession: () => null,
       storedChannelId: (_peerId: string, channelId: string) => channelId,
     });
     const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() } as unknown as BuyerConnection;

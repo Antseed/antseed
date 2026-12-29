@@ -25,6 +25,20 @@ afterEach(async () => {
 });
 
 describe('IndexedDbChannelStore', () => {
+  it('finds a channel in any status, however its ID is cased', async () => {
+    const databaseName = `antseed-test-${crypto.randomUUID()}`;
+    databases.push(databaseName);
+    const store = await IndexedDbChannelStore.open({ databaseName, indexedDB });
+    const [upper, lower] = [`0x${'AB'.repeat(32)}`, `0x${'ab'.repeat(32)}`];
+    store.upsertChannel({ ...sampleChannel(), sessionId: upper, status: CHANNEL_STATUS.GHOST });
+    expect(store.getChannelIgnoringCase(lower)?.sessionId).toBe(upper);
+    expect(store.getChannelIgnoringCase(`0x${'cd'.repeat(32)}`)).toBeNull();
+    store.upsertChannel({ ...sampleChannel(), sessionId: lower });
+    expect(store.getChannelIgnoringCase(lower)?.sessionId).toBe(lower);
+    expect(store.getChannelIgnoringCase(upper)?.sessionId).toBe(upper);
+    await store.close();
+  });
+
   it('atomically restores authorization and reserve recovery state', async () => {
     const databaseName = `antseed-test-${crypto.randomUUID()}`;
     databases.push(databaseName);

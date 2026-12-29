@@ -2956,6 +2956,25 @@ describe('BuyerPaymentManager', () => {
       expect(signed()).toBe(paid);
     });
 
+    it('pays no cached input claimed as fresh in a mixed answer', async () => {
+      const pricing = { inputUsdPerMillion: 3, cachedInputUsdPerMillion: 0.3, outputUsdPerMillion: 15 };
+      const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, pricing);
+      await manager.handleAuthAck(sellerPeerId, { channelId });
+      receiveImages('mixed', 1n, 'some');
+      // 1000 input tokens, all cached (300), and 1000 output tokens (15000).
+      manager.recordDeliveredResponse(sellerPeerId, 'mixed', {
+        costUsdc: IMAGE + 15_300n, imageCostUsdc: IMAGE, service: 'image', refused: 'some',
+        usage: { inputTokens: 1_000n, cachedInputTokens: 1_000n, outputTokens: 1_000n, unitUsage: images(1n) },
+      });
+      await manager.handleNeedAuth(sellerPeerId, {
+        channelId, requestId: 'mixed', requiredCumulativeAmount: '83000', currentAcceptedCumulative: '0', deposit: '10000000',
+        lastRequestCost: '83000', inputTokens: '1000', freshInputTokens: '1000', cachedInputTokens: '0', outputTokens: '0',
+        billingUsage: { version: 1, units: { output_images: '2' } },
+      }, mux);
+      expect(signed()).toBe(IMAGE);
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE);
+    });
+
     /** Holds the buyer's next signature until `release`. */
     function pauseNextSignature() {
       let release!: () => void;

@@ -115,6 +115,11 @@ export interface StoredChannelServiceTotal {
 export interface BuyerChannelStore {
   upsertChannel(channel: StoredChannel): void;
   getChannel(sessionId: string): StoredChannel | null;
+  /**
+   * The channel with this ID, in any status, however its hex digits are cased; the exact spelling wins. Without it,
+   * a channel that is not the active one is found only under its stored spelling.
+   */
+  getChannelIgnoringCase?(sessionId: string): StoredChannel | null;
   getActiveChannelByPeerAndBuyer(
     peerId: string,
     role: ChannelRole,
