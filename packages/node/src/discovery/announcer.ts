@@ -6,7 +6,7 @@ import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
 import { METADATA_VERSION } from "./peer-metadata.js";
-import { MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
+import { announcedNameProblem, MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
 import {
   MAX_DOMAIN_LENGTH,
   MAX_DOMAIN_VERIFICATION_CLAIMS,
@@ -83,6 +83,8 @@ export interface AnnouncerConfig {
   publicSignalingPort?: number;
   /** Extra peer capability strings to advertise (merged with the built-in set). */
   capabilities?: string[];
+  /** Told why service names were left out of the listing, when that changes. */
+  onNamesDropped?: (message: string) => void;
   /** Optional health monitor — if supplied, announce outcomes are recorded. */
   healthMonitor?: DHTHealthMonitor;
   /**
@@ -139,6 +141,7 @@ export class PeerAnnouncer {
   /** Order in which snapshots were taken, and the one served. */
   private _snapshotSeq = 0;
   private _storedSeq = 0;
+  private _droppedNames = "";
 
   constructor(config: AnnouncerConfig) {
     this.config = config;
@@ -334,8 +337,19 @@ export class PeerAnnouncer {
   private async _buildSignedMetadata(includeOnChainReputation = true): Promise<{ seq: number; signed: Map<number, PeerMetadata> }> {
     const reputation = includeOnChainReputation ? await this._onChainReputation() : null;
     const seq = ++this._snapshotSeq;
+    // A provider can add services while it runs: a bad name costs that service its place, not every provider the refresh.
+    const dropped: string[] = [];
     const providers: ProviderAnnouncement[] = this.config.providers
       .filter((provider) => provider.isAvailable?.() !== false)
+      .flatMap((p) => {
+        const services = p.services.filter((service) => {
+          const problem = announcedNameProblem("Service", service);
+          if (problem) dropped.push(`${p.provider}: ${problem}`);
+          return !problem;
+        });
+        // An empty list would announce every service.
+        return services.length === 0 && p.services.length > 0 ? [] : [{ ...p, services }];
+      })
       .map((p) => {
         const pricing = p.pricing ?? this.config.pricing.get(p.provider) ?? {
           defaults: {
@@ -379,6 +393,10 @@ export class PeerAnnouncer {
         }
         return providerAnnouncement;
       });
+
+    const droppedNames = dropped.join("; ");
+    if (droppedNames && droppedNames !== this._droppedNames) this.config.onNamesDropped?.(droppedNames);
+    this._droppedNames = droppedNames;
 
     const capabilities = builtinPeerCapabilities(this.config.relaysSweeps === true);
     if (this.config.capabilities && this.config.capabilities.length > 0) {

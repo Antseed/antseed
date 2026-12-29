@@ -94,10 +94,13 @@ export interface ValidationError {
   message: string;
 }
 
-function announcedNameProblem(kind: string, name: string): string | null {
-  return name === "" || name !== name.trim() || /\p{Cc}/u.test(name)
-    ? `${kind} name ${JSON.stringify(name)} must not be empty, start or end with whitespace, or contain control characters`
-    : null;
+/** Why buyers could not match or show a name as it is written; null when they can. Buyers join provider names with commas. */
+export function announcedNameProblem(kind: "Provider" | "Service", name: string): string | null {
+  const provider = kind === "Provider";
+  if (/^[\x20-\x7e]+$/.test(name) && name === name.trim() && (provider ? !name.includes(",") : name.length <= MAX_SERVICE_NAME_LENGTH)) return null;
+  // Escaped, since the characters at fault may not show.
+  const quoted = JSON.stringify(name).replace(/[^\x20-\x7e]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return `${kind} name ${quoted} must not be empty, ${provider ? "" : `longer than ${MAX_SERVICE_NAME_LENGTH} characters, `}start or end with whitespace, or contain ${provider ? "a comma or " : ""}anything but printable ASCII`;
 }
 
 /** The announced maps keyed by service. Each key is an offer to buyers, also when `services` does not list it. */
@@ -131,7 +134,9 @@ export function announcedNameErrors(
       if (serviceProblem) errors.push({ field: `providers[${i}].services[${j}]`, message: serviceProblem });
     }
     for (const map of SERVICE_MAPS) {
-      for (const service of Object.keys(announcement[map] ?? {})) {
+      for (const [service, described] of Object.entries(announcement[map] ?? {})) {
+        // An empty list announces nothing: the seller leaves it out, and a buyer rejects it as empty.
+        if (Array.isArray(described) && described.length === 0) continue;
         const serviceProblem = announcedNameProblem("Service", service);
         if (serviceProblem) errors.push({ field: `providers[${i}].${map}`, message: serviceProblem });
       }
@@ -444,17 +449,6 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
         field: `providers[${i}].services`,
         message: `Service count ${p.services.length} exceeds max ${MAX_SERVICES_PER_PROVIDER}`,
       });
-    }
-
-    // service name length
-    for (let j = 0; j < p.services.length; j++) {
-      const service = p.services[j]!;
-      if (service.length > MAX_SERVICE_NAME_LENGTH) {
-        errors.push({
-          field: `providers[${i}].services[${j}]`,
-          message: `Service name length ${service.length} exceeds max ${MAX_SERVICE_NAME_LENGTH}`,
-        });
-      }
     }
 
     // default pricing

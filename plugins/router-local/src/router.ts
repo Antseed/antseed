@@ -284,7 +284,10 @@ export class LocalRouter implements Router {
   }
 
   private _resolveBuyerMaxPrice(provider: string, service: string | null): TokenPricingUsdPerMillion {
-    const providerPricing = this._maxPricing.providers?.[provider];
+    // Sellers may announce a provider in another letter case than the buyer's cap names it.
+    const caps = this._maxPricing.providers ?? {};
+    const key = provider.toLowerCase();
+    const providerPricing = caps[provider] ?? Object.entries(caps).find(([name]) => name.toLowerCase() === key)?.[1];
 
     if (service) {
       const serviceOverride = providerPricing?.services?.[service];

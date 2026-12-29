@@ -146,7 +146,7 @@ export function resolveRouterRecommendations(routes: readonly RouteRecommendatio
       || (route.peerId !== undefined && (typeof route.peerId !== 'string' || !/^[0-9a-f]{40}$/.test(route.peerId)))) continue
     for (const candidate of candidates) {
       if (candidate.serviceId !== route.serviceId || (route.peerId !== undefined && candidate.peerId !== route.peerId)
-        || (route.provider !== undefined && candidate.provider !== route.provider)) continue
+        || (route.provider !== undefined && candidate.provider.toLowerCase() !== route.provider.toLowerCase())) continue
       const entry = { serviceId: route.serviceId, provider: candidate.provider, ...(route.peerId ? { peerId: route.peerId } : {}),
         ...(typeof route.reasoningEffort === 'string' && route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}) }
       const key = JSON.stringify([entry.peerId ?? null, entry.provider, entry.serviceId])
@@ -208,7 +208,7 @@ export async function executeRouterSelection(args: {
     const routerModel = routerModelResolver(await untilAborted(signal, modelsCache.get(client, routingService, peers, node)))
     const allowed = args.candidates
       .filter(candidate => allowedModels === undefined || allowedModels.some(model =>
-        model.provider === candidate.provider && model.serviceId === candidate.serviceId))
+        model.provider.toLowerCase() === candidate.provider.toLowerCase() && model.serviceId === candidate.serviceId))
     if (!allowed.length && allowedModels !== undefined) throw new NoEligibleCandidatesError('None of the allowed models is in this router’s model allow list.')
     // Send only models the router lists, within its price limits, named the way the router names them.
     const candidates: RouteCandidate[] = allowed.flatMap(({ peer: _peer, ...candidate }) => {

@@ -119,7 +119,7 @@ describe('seller providers', () => {
 
   describe('are checked by the names buyers will see before the seller reports a start', () => {
     /** Not the node itself, so a start that wrongly succeeds does not print the node's key. */
-    const start = async (providers: Provider[]) => { await startSeller(providers); return 'started'; };
+    const start = async (providers: Provider[], announceProviderIds?: boolean) => { await startSeller(providers, announceProviderIds); return 'started'; };
     const named = (...names: string[]) => names.map((name) => provider(name, { services: ['test-model'] }));
     /** The provider names of the listing the first announcement publishes, without a refresh by the test. */
     const published = async (node: AntseedNode): Promise<string[]> => {
@@ -143,7 +143,7 @@ describe('seller providers', () => {
 
     it('refuses to start with a service name buyers cannot match, and names it', async () => {
       await expect(start([provider('openai', { services: ['model-a', 'model-b '] })])).rejects.toThrow(
-        /providers\[0\]\.services\[1\]: Service name "model-b " must not be empty, start or end with whitespace/,
+        /providers\[0\]\.services\[1\]: Service name "model-b " must not be empty/,
       );
     });
 
@@ -175,6 +175,40 @@ describe('seller providers', () => {
       const names = await published(await startSeller(named('openai', 'OpenAI'), true));
       expect(names).toHaveLength(2);
       expect(new Set(names).size).toBe(1);
+    });
+
+    it('refuses to start with provider IDs when two upstreams would share one ID at different prices', async () => {
+      const priced = (name: string, usd: number) => provider(name, { services: ['test-model'], pricing: { defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } } });
+      await expect(start([priced('openai', 1), priced(' openai ', 100)], true)).rejects.toThrow(/sharing the name " openai " offer "test-model" with different pricing/);
+      // The ID hides a malformed name from buyers, but not from the seller.
+      await expect(start([priced('openai', 1), priced(' openai ', 1)], true)).rejects.toThrow(/providers\[1\]\.provider: Provider name " openai " must not/);
+    });
+
+    it('starts when a description with a bad service name is empty, which is not announced', async () => {
+      expect(await published(await startSeller([provider('openai', { services: [], serviceCategories: { ' model-a': [] } })]))).toEqual(['openai']);
+    });
+
+    it('leaves a bad service name added later out of the listing, says so once, and keeps the rest up to date', async () => {
+      const added = ['pool-model'];
+      const node = await startSeller([provider('honest', { services: ['good-model'] }), provider('pool', { services: added })]);
+      const dropped = vi.fn();
+      node.on('listing:names-dropped', dropped);
+      expect(await published(node)).toEqual(['honest', 'pool']);
+      const listed = async () => {
+        await node.refreshSellerMetadata();
+        const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
+        return announcer.getLatestMetadata()!.providers.map((p) => [p.provider, p.services]);
+      };
+      added.push('bad-model ', 'm'.repeat(65));
+      expect(await listed()).toEqual([['honest', ['good-model']], ['pool', ['pool-model']]]);
+      expect(await listed()).toHaveLength(2);
+      expect(dropped).toHaveBeenCalledOnce();
+      expect(dropped.mock.calls[0]![0].message).toMatch(/pool: Service name "bad-model " must not.*; pool: Service name "m{65}" must not/);
+      // An empty service list would announce every service, so a provider with no valid name is left out.
+      added.splice(0, 1);
+      expect(await listed()).toEqual([['honest', ['good-model']]]);
+      added.splice(0, added.length, 'pool-model');
+      expect(await listed()).toEqual([['honest', ['good-model']], ['pool', ['pool-model']]]);
     });
   });
 });

@@ -188,6 +188,16 @@ export function withoutRouterHeaders(headers: Record<string, string>): Record<st
     isExposedResponseHeader(name) && !BUYER_ROUTING_HEADERS.has(name.toLowerCase())))
 }
 
+/**
+ * `headers` as Node accepts them: `writeHead` throws on any other character, which would fail an
+ * answer the buyer has paid for over a name or header its seller chose.
+ */
+function sendableHeaders(headers: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(headers)
+    .filter(([name]) => /^[\w!#$%&'*+.^`|~-]+$/.test(name))
+    .map(([name, value]) => [name, value.replace(/[^\t\x20-\x7e\x80-\xff]/g, '?')]))
+}
+
 export function attachAntseedTelemetryHeaders(
   upstreamHeaders: Record<string, string>,
   selectedPeer: PeerInfo,
@@ -216,7 +226,7 @@ export function attachAntseedTelemetryHeaders(
   if (telemetry.estimatedCostUsd !== null && Number.isFinite(telemetry.estimatedCostUsd)) {
     headers['x-antseed-estimated-cost-usd'] = telemetry.estimatedCostUsd.toFixed(6)
   }
-  return headers
+  return sendableHeaders(headers)
 }
 
 /**
@@ -238,5 +248,5 @@ export function attachStreamingAntseedHeaders(
   const provider = announcedProvider(selectedPeer, pickProviderForPeer(selectedPeer, request))
   setPricingHeaders(headers, resolvePeerPricing(selectedPeer, provider, service))
   setUnitPricedHeader(headers, selectedPeer, provider, service)
-  return headers
+  return sendableHeaders(headers)
 }

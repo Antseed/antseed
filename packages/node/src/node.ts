@@ -125,7 +125,7 @@ import { endedColonyPool, settleEndedChannelHeld } from "./colony-pool/held-rele
 import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { formatPublicAddress, parsePublicAddress } from "./discovery/public-address.js";
 import { isBlockedHost, isPrivateDiscoveryNetwork } from "./discovery/address-guard.js";
-import { announcedNameErrors, MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
+import { announcedNameErrors, announcedNameProblem, MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
 import { BuyerPaymentManager, type BuyerPaymentConfig } from "./payments/buyer-payment-manager.js";
 import { BuyerPaymentNegotiator } from "./payments/buyer-payment-negotiator.js";
@@ -2508,6 +2508,13 @@ export class AntseedNode extends EventEmitter {
         servicePerformance: this._servicePerformance.snapshot(p.name, p.services),
       } : {}),
     })));
+    // A provider ID hides the configured name from the check above.
+    if (this._config.announceProviderIds) {
+      this._providers.forEach((p, i) => {
+        const message = announcedNameProblem("Provider", p.name);
+        if (message) nameErrors.push({ field: `providers[${i}].provider`, message });
+      });
+    }
     if (nameErrors.length > 0) {
       throw new Error(`The seller cannot start: buyers would reject its listing. ${nameErrors.map((error) => `${error.field}: ${error.message}`).join("; ")}`);
     }
@@ -2667,6 +2674,7 @@ export class AntseedNode extends EventEmitter {
         ...(this._config.publicAddress ? { publicAddress: this._config.publicAddress } : {}),
         ...(this._config.verifications ? { verifications: this._config.verifications } : {}),
         ...(extraCapabilities.length > 0 ? { capabilities: extraCapabilities } : {}),
+        onNamesDropped: (message) => this.emit("listing:names-dropped", { message }),
         region: "unknown",
         pricing: new Map(
           this._providers.map((p) => [

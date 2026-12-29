@@ -496,6 +496,20 @@ describe('LocalRouter', () => {
     expect(selected?.peerId).toBe(multiPeer.peerId);
   });
 
+  it('applies a provider price cap in any letter case', () => {
+    const at = (usd: number) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } });
+    const capped = (name: string) => new LocalRouter({ maxPricing: { ...at(100), providers: { [name]: at(1) } } });
+    const seller = (name: string, usd: number) => makePeer({ providers: [name], providerPricing: { [name]: at(usd) } });
+    for (const [cap, announced] of [['openai', 'OpenAI'], ['OpenAI', 'openai'], ['openai', 'openai']] as const) {
+      const named = { ...makeRequest('model-a'), headers: { ...makeRequest().headers, 'x-antseed-provider': 'openai' } };
+      for (const request of [makeRequest('model-a'), named]) {
+        expect(capped(cap).allowsPeerForPolicy(request, seller(announced, 50))).toBe(false);
+        expect(capped(cap).allowsPeerForPolicy(request, seller(announced, 1))).toBe(true);
+      }
+    }
+    expect(capped('other').allowsPeerForPolicy(makeRequest('model-a'), seller('OpenAI', 50))).toBe(true);
+  });
+
   it('returns null when no peers are available', () => {
     const router = new LocalRouter();
     expect(router.selectPeer(makeRequest(), [])).toBeNull();

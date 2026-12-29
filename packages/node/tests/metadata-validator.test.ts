@@ -234,11 +234,14 @@ describe('validateMetadata', () => {
     });
     const describeErrors = (metadata: Partial<PeerMetadata>) => validateMetadata(validMetadata(metadata)).map((error) => `${error.field}: ${error.message}`);
     const errorsFor = (...providers: (Partial<ProviderAnnouncement> & { provider: string })[]) => describeErrors(listing(...providers));
-    const badName = 'must not be empty, start or end with whitespace, or contain control characters';
+    /** The error for `name`, quoted with characters that may not show escaped. */
+    const badProvider = (name: string) => `Provider name ${quoted(name)} must not be empty, start or end with whitespace, or contain a comma or anything but printable ASCII`;
+    const badService = (name: string) => `Service name ${quoted(name)} must not be empty, longer than ${MAX_SERVICE_NAME_LENGTH} characters, start or end with whitespace, or contain anything but printable ASCII`;
+    const quoted = (name: string) => JSON.stringify(name).replace(/[^\x20-\x7e]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
     it('rejects provider names with outer whitespace, control characters or no text', () => {
       for (const provider of [' openai', 'openai ', '\topenai', 'openai\u00a0', 'open\nai', ' ', '']) {
-        expect(errorsFor({ provider })).toEqual([`providers[0].provider: Provider name ${JSON.stringify(provider)} ${badName}`]);
+        expect(errorsFor({ provider })).toEqual([`providers[0].provider: ${badProvider(provider)}`]);
       }
     });
 
@@ -254,7 +257,7 @@ describe('validateMetadata', () => {
 
     it('rejects service names with outer whitespace, control characters or no text', () => {
       for (const service of [' model-a', 'model-a ', 'model\u0000a', ' ', '']) {
-        expect(errorsFor({ provider: 'openai', services: [service] })).toEqual([`providers[0].services[0]: Service name ${JSON.stringify(service)} ${badName}`]);
+        expect(errorsFor({ provider: 'openai', services: [service] })).toEqual([`providers[0].services[0]: ${badService(service)}`]);
       }
     });
 
@@ -276,23 +279,34 @@ describe('validateMetadata', () => {
       const announce = (service: string) => errorsFor({ provider: 'openai', services: [], [map]: { [service]: Object.values(entries)[0] } });
       expect(announce('model-a')).toEqual([]);
       for (const service of [' model-a', 'model-a ', 'model\u0000a', ' ', '']) {
-        expect(announce(service)).toEqual([`providers[0].${map}: Service name ${JSON.stringify(service)} ${badName}`]);
+        expect(announce(service)).toEqual([`providers[0].${map}: ${badService(service)}`]);
       }
     });
 
     it('checks the service names priced by a provider with a service list', () => {
       const servicePricing = { 'model-a ': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } };
-      expect(errorsFor({ provider: 'openai', servicePricing })).toEqual([`providers[0].servicePricing: Service name "model-a " ${badName}`]);
+      expect(errorsFor({ provider: 'openai', servicePricing })).toEqual([`providers[0].servicePricing: ${badService('model-a ')}`]);
     });
 
     it('applies the same name rules to every metadata version, so an older one is no way around them', () => {
       for (const version of [10, 12, METADATA_VERSION]) {
         const errors = (...providers: Parameters<typeof listing>) => describeErrors({ version, ...listing(...providers) });
         expect(errors({ provider: 'openai' })).toEqual([]);
-        expect(errors({ provider: 'openai ' })).toEqual([`providers[0].provider: Provider name "openai " ${badName}`]);
-        expect(errors({ provider: 'openai', services: [' model-a'] })).toEqual([`providers[0].services[0]: Service name " model-a" ${badName}`]);
+        expect(errors({ provider: 'openai ' })).toEqual([`providers[0].provider: ${badProvider('openai ')}`]);
+        expect(errors({ provider: 'openai', services: [' model-a'] })).toEqual([`providers[0].services[0]: ${badService(' model-a')}`]);
         expect(errors({ provider: 'openai' }, { provider: 'OpenAI' })).toHaveLength(1);
       }
+    });
+
+    it('rejects names with characters that may not show or cannot go in a response header', () => {
+      for (const provider of ['\u200B', '\u180E', 'openai\u200B', 'open\u00A0ai', 'open\u0430i', 'openai,other']) {
+        expect(errorsFor({ provider })).toEqual([`providers[0].provider: ${badProvider(provider)}`]);
+      }
+      for (const service of ['model-a\u200B', 'model-a\u00AD', 'model-a\u202E', 'model\u2028a', 'm'.repeat(MAX_SERVICE_NAME_LENGTH + 1)]) {
+        expect(errorsFor({ provider: 'openai', services: [service] })).toEqual([`providers[0].services[0]: ${badService(service)}`]);
+      }
+      expect(badService('model-a\u200B')).toContain('"model-a\\u200b"');
+      expect(errorsFor({ provider: 'openai', services: ['org/Model A, v1.5:free'] })).toEqual([]);
     });
   });
 

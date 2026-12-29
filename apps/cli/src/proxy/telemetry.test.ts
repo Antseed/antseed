@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { validateHeaderName, validateHeaderValue } from 'node:http'
 import type { PeerInfo, SerializedHttpRequest } from '@antseed/node'
 import { ROUTER_PEER_ID_HEADER, withoutRouterHeaders, attachAntseedTelemetryHeaders, attachStreamingAntseedHeaders, computeResponseTelemetry, coveredByFreeAllowance } from './telemetry.js'
 import { ROUTE_SELECTION_HEADER } from './route-selection.js'
@@ -86,6 +87,23 @@ test('prices are read from a provider announced with capital letters', () => {
       assert.equal(headers['x-antseed-input-usd-per-million'], '1')
       assert.equal(headers['x-antseed-output-usd-per-million'], '2')
     }
+  }
+})
+
+test('names and seller headers never stop an answer from being sent', () => {
+  const odd = { ...peer, providers: ['openai', 'bonus\u200b'], publicAddress: 'seller.example\u2028:1' } as PeerInfo
+  const sent = { ...request, body: new TextEncoder().encode(JSON.stringify({ model: 'k3\u200b' })) }
+  const fromSeller = { 'x-antseed-note': 'a\u200bb\nc', 'x-antseed-b\u200bad': '1', 'x-antseed-kept': 'caf\u00e9' }
+  const telemetry = computeResponseTelemetry(sent, { statusCode: 200, headers: {}, body }, odd)
+  for (const headers of [attachAntseedTelemetryHeaders(fromSeller, odd, telemetry, 'r1', 10), attachStreamingAntseedHeaders(fromSeller, odd, sent)]) {
+    for (const [name, value] of Object.entries(headers)) {
+      validateHeaderName(name)
+      validateHeaderValue(name, value)
+    }
+    assert.equal(headers['x-antseed-service'], 'k3?')
+    assert.equal(headers['x-antseed-peer-providers'], 'openai,bonus?')
+    assert.equal(headers['x-antseed-note'], 'a?b?c')
+    assert.equal(headers['x-antseed-kept'], 'caf\u00e9')
   }
 })
 
