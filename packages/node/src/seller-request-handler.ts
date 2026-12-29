@@ -205,7 +205,7 @@ const PROVIDER_FAILURE_MESSAGE = 'The seller could not complete the request upst
  * The service a request is priced and billed as, or why it names none: as read from the body, with
  * the body the seller wrote for its provider, or named by the path, with the buyer's body passed on.
  */
-type RequestedService = BilledRequestBody | { service: string; contentType?: undefined; body?: undefined };
+type RequestedService = BilledRequestBody | { service: string; contentType?: undefined; body?: undefined; promptTokens?: undefined };
 
 
 function setTrustedHeader(headers: Record<string, string>, name: string, value: string): void {
@@ -608,23 +608,30 @@ export class SellerRequestHandler {
       // A video retrieve is paid by its job's create, never by the free tier:
       // status polls and downloads must not use up or report free usage.
       const isFreeTierRequest = isFreeService && !isVideoRetrieve;
-      let requestCostEstimate: ReturnType<SellerRequestHandler['_estimateRequestCostUsdc']> = null;
+      // Estimated when a check first needs it: a request refused before then never has its prompt counted.
+      let costEstimate: ReturnType<SellerRequestHandler['_estimateRequestCostUsdc']> | undefined;
+      const requestCostEstimate = () => {
+        if (costEstimate === undefined) {
+          costEstimate = requestBilling && !isVideoRetrieve
+            ? this._estimateRequestCostUsdc(request, requestBilling, requestPricing, unitBillingModel)
+            : null;
+        }
+        return costEstimate;
+      };
       try {
-        requestCostEstimate = requestBilling && !isVideoRetrieve
-          ? this._estimateRequestCostUsdc(request, requestBilling, requestPricing, unitBillingModel)
-          : null;
+        // Only a unit price can fail to match the request.
+        if (unitBillingModel) requestCostEstimate();
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         debugWarn(`[SellerHandler] Rejecting unbillable request: ${message}`);
         this._sendJsonError(mux, request.requestId, 503, 'billing_tier_unmatched', `Seller billing configuration cannot price this request: ${message}`);
         return;
       }
-      const estimatedRequestCost = requestCostEstimate?.cost ?? 0n;
       const requestedService = this._extractRequestedService(request);
       // Buyer limits: a request is admitted, with its estimated size held against them until it ends, before any payment step.
       // They count tokens, so requests billed by other units (video, speech, images) are outside them.
       if (this._deps.sellerBuyerLimiter && !videoRoute && !unitBillingModel) {
-        const estimatedUsage = this._estimateUsageTokens(request, requestCostEstimate);
+        const estimatedUsage = this._estimateUsageTokens(request, requestCostEstimate());
         const admission = this._deps.sellerBuyerLimiter.admit(buyerPeerId, provider.name, estimatedUsage, requestedService ?? undefined);
         if (!admission.admitted) {
           this._sendBuyerUsageLimited(mux, request.requestId, buyerPeerId, provider.name, admission.retryAfterSeconds);
@@ -647,7 +654,7 @@ export class SellerRequestHandler {
       if (!isFreeService && !videoRoute && !colonyPoolRoute && freeTierLimiter?.appliesTo(freeTierService, { paid: true })) {
         try {
           const outcome = await this._screenAndConsumeFreeTier(freeTierLimiter, {
-            buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, remoteAddress: conn.remoteAddress, paid: true,
+            buyerPeerId, service: freeTierService, delegationsHeader, request, remoteAddress: conn.remoteAddress, paid: true,
           });
           if (outcome.kind === 'refused') {
             // A request screening refuses is paid as usual and leaves the allowance untouched.
@@ -670,7 +677,7 @@ export class SellerRequestHandler {
         let outcome: FreeTierOutcome;
         try {
           outcome = await this._screenAndConsumeFreeTier(freeTierLimiter, {
-            buyerPeerId, service: freeTierService, delegationsHeader, body: request.body, remoteAddress: conn.remoteAddress, paid: false,
+            buyerPeerId, service: freeTierService, delegationsHeader, request, remoteAddress: conn.remoteAddress, paid: false,
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -760,6 +767,7 @@ export class SellerRequestHandler {
       // the channel terms in a 402; the buyer opens it and resends the request.
       let oneOffChannelId: string | null = null;
       if (videoRoute?.action === 'create' && !isFreeService && spm && this._deps.channelsClient) {
+        const estimatedRequestCost = requestCostEstimate()?.cost ?? 0n;
         const oneOff = spm.getOneOffChannelForRequest(buyerPeerId, request.requestId);
         if (!oneOff) {
           // Before the chain reads, and again with the plan: parallel creates can all pass the first check.
@@ -853,6 +861,7 @@ export class SellerRequestHandler {
       if (spm && !isServedFree && !oneOffChannelId) {
         const initialSession = spm.getChannelByPeer(buyerPeerId);
         if (initialSession) {
+          const estimatedRequestCost = requestCostEstimate()?.cost ?? 0n;
           // Drain any in-flight SpendingAuth processing (e.g. an on-chain top-up
           // that has queued later auths behind its per-buyer mutex) so we don't
           // 402 against a stale accepted cumulative.
@@ -1053,7 +1062,7 @@ export class SellerRequestHandler {
               } else if (estimatedCostExceedsLockedReserve) {
                 reason = 'insufficient locked reserve for estimated request';
               }
-              debugLog(`[SellerHandler] Session ${reason} for ${buyerPeerId.slice(0, 12)}... (spent=${spent} accepted=${accepted} target=${target} reserveMax=${reserveMax} remainingLockedReserve=${remainingLockedReserve} reserveEstimateOverdraft=${reserveEstimateOverdraft ?? 'disabled'} effectiveEstimateLimit=${effectiveEstimateLimit ?? 'disabled'} estimatedRequestCost=${estimatedRequestCost} estimatedInputTokens=${requestCostEstimate?.inputTokens ?? 0} estimatedMaxOutputTokens=${requestCostEstimate?.maxOutputTokens ?? 0}) — returning 402`);
+              debugLog(`[SellerHandler] Session ${reason} for ${buyerPeerId.slice(0, 12)}... (spent=${spent} accepted=${accepted} target=${target} reserveMax=${reserveMax} remainingLockedReserve=${remainingLockedReserve} reserveEstimateOverdraft=${reserveEstimateOverdraft ?? 'disabled'} effectiveEstimateLimit=${effectiveEstimateLimit ?? 'disabled'} estimatedRequestCost=${estimatedRequestCost} estimatedInputTokens=${requestCostEstimate()?.inputTokens ?? 0} estimatedMaxOutputTokens=${requestCostEstimate()?.maxOutputTokens ?? 0}) — returning 402`);
               // Default settleSession() performs final close(); do not use
               // settleOnly here because exhausted channels must release the
               // buyer's unused reserve before the buyer opens a replacement.
@@ -1081,8 +1090,8 @@ export class SellerRequestHandler {
                 ...(estimatedCostExceedsLockedReserve ? {
                   estimatedRequestCost: estimatedRequestCost.toString(),
                   remainingLockedReserve: remainingLockedReserve.toString(),
-                  estimatedInputTokens: String(requestCostEstimate?.inputTokens ?? 0),
-                  estimatedMaxOutputTokens: String(requestCostEstimate?.maxOutputTokens ?? 0),
+                  estimatedInputTokens: String(requestCostEstimate()?.inputTokens ?? 0),
+                  estimatedMaxOutputTokens: String(requestCostEstimate()?.maxOutputTokens ?? 0),
                 } : {}),
                 ...(requirements.inputUsdPerMillion != null ? { inputUsdPerMillion: requirements.inputUsdPerMillion } : {}),
                 ...(requirements.outputUsdPerMillion != null ? { outputUsdPerMillion: requirements.outputUsdPerMillion } : {}),
@@ -1113,6 +1122,9 @@ export class SellerRequestHandler {
           }
         }
       }
+
+      // Every check is done: an uncounted prompt must not keep the parsed body while the request is served.
+      if (billed.service !== null) delete billed.promptTokens;
 
       const buyerSupportsResponseAuth = conn.hasRemoteCapability(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1);
       // When the provider is handed a body the seller wrote, the buyer's is only needed for the hash
@@ -1799,7 +1811,7 @@ export class SellerRequestHandler {
       buyerPeerId: string;
       service: string;
       delegationsHeader: string | undefined;
-      body: Uint8Array;
+      request: SerializedHttpRequest;
       remoteAddress: string | null | undefined;
       paid: boolean;
     },
@@ -1813,8 +1825,8 @@ export class SellerRequestHandler {
       service,
       standing,
       paid: input.paid,
-      inputTokens: () => estimateTokensFromBytesFast(input.body),
-      body: () => tryParseJsonObject(input.body),
+      inputTokens: () => this._estimatedPromptTokens(input.request),
+      body: () => tryParseJsonObject(input.request.body),
     });
     const ip = input.remoteAddress ?? 'unknown';
     if (screen.refusal) {
@@ -2186,7 +2198,7 @@ export class SellerRequestHandler {
    */
   private _estimatedPromptTokens(request: SerializedHttpRequest): number {
     const billed = this._requestedServices.get(request);
-    if (billed && billed.service !== null && billed.body === request.body && billed.promptTokens !== undefined) return billed.promptTokens;
+    if (billed && billed.service !== null && billed.body === request.body && billed.promptTokens) return billed.promptTokens();
     return estimateTokensFromBytesFast(request.body);
   }
 

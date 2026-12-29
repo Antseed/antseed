@@ -232,6 +232,14 @@ describe('seller pre-request size estimate', () => {
       expect(await serve(chat('Hi.'), { freeTier: freeTier() })).toBe(200);
     });
 
+    it.each(SCREENSHOT_PARTS)('serves a short chat with %s, counting the image as an attachment', async (_shape, part) => {
+      expect(await serve(withScreenshot(part), { freeTier: freeTier() })).toBe(200);
+    });
+
+    it.each(LONG_ATTACHMENT_PARTS)('still counts %s by its size', async (_shape, part) => {
+      expect(await serve(withScreenshot(part), { freeTier: freeTier() })).toBe(403);
+    });
+
     it.each([['prose', LONG_TEXT] as [string, Uint8Array], ...UNEVEN_PROMPTS])('counts a long prompt of %s in full', async (_kind, body) => {
       expect(await serve(body, { freeTier: freeTier() })).toBe(403);
     });

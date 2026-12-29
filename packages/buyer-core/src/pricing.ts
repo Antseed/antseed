@@ -64,6 +64,9 @@ export function estimateTokensFromBytesFast(bytes: Uint8Array): number {
   return countTokensFast(textDecoder.decode(bytes));
 }
 
+/** @deprecated Use `estimateTokensFromBytesFast`. */
+export const estimateTokensFromBytesSampled = estimateTokensFromBytesFast;
+
 /** Estimate token count from a string using tokenx. */
 export function estimateTokensFromText(text: string): number {
   return estimateTokenCount(text);

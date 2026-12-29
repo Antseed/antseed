@@ -244,6 +244,7 @@ export {
   estimateCostFromBytes,
   estimateTokensFromBytes,
   estimateTokensFromBytesFast,
+  estimateTokensFromBytesSampled,
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,
 } from './pricing.js';

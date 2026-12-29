@@ -1,6 +1,7 @@
 import { isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
 import { estimateTokensFromBytes, estimateTokensFromBytesFast } from './pricing.js';
 import { parseResponseUsage, readStreamEvents, type ResponseUsage, type UsageReader } from './response-usage.js';
+import { countTokensFast } from './token-count.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -121,19 +122,19 @@ function imageParts(request: Record<string, unknown>): Set<object> {
 
 /**
  * The prompt tokens of a chat request, for checks before it goes upstream (buyer limits, whether a
- * reserve covers it): `request` is `body` parsed. Each image part counts the flat allowance, never its
- * base64, which is megabytes of body but not of tokens. Everything else, audio, files, documents and
- * anything image-shaped outside a content part, counts by its bytes as before, so the estimate never
- * drops below what those can cost. The text is counted in full (`estimateTokensFromBytesFast`), and a
- * body without image parts is not written again.
+ * reserve covers it): `request` is `body` parsed, and `body` its bytes or its JSON text. Each image
+ * part counts the flat allowance, never its base64, which is megabytes of body but not of tokens.
+ * Everything else, audio, files, documents and anything image-shaped outside a content part, counts by
+ * its bytes as before, so the estimate never drops below what those can cost. The text is counted in
+ * full (`countTokensFast`), and a body without image parts is not written again.
  */
-export function estimatePromptTokensForChecks(request: Record<string, unknown>, body: Uint8Array): number {
+export function estimatePromptTokensForChecks(request: Record<string, unknown>, body: Uint8Array | string): number {
   const images = imageParts(request);
-  if (images.size === 0) return estimateTokensFromBytesFast(body);
+  if (images.size === 0) return typeof body === 'string' ? countTokensFast(body) : estimateTokensFromBytesFast(body);
   const text = JSON.stringify(request, (_key: string, value: unknown) => (
     isRecord(value) && images.has(value) ? { type: value.type } : value
   ));
-  return estimateTokensFromBytesFast(encoder.encode(text)) + images.size * ATTACHMENT_TOKENS;
+  return countTokensFast(text) + images.size * ATTACHMENT_TOKENS;
 }
 
 const positive = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);

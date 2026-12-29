@@ -53,10 +53,10 @@ export type BilledRequestBody =
     /** For a JSON body: the most output tokens it asks for (`requestedMaxOutputTokens`), read here so no one parses the body for it again. */
     maxOutputTokens?: number;
     /**
-     * For a JSON body: its estimated prompt tokens, each image counted as a flat allowance
-     * (`estimatePromptTokensForChecks`), read here for the same reason.
+     * For a JSON body: counts its estimated prompt tokens, each image as a flat allowance
+     * (`estimatePromptTokensForChecks`), on the first call only. Until then it holds the parsed body.
      */
-    promptTokens?: number;
+    promptTokens?: () => number;
   }
   | { service: null; refusal: ServiceRefusal };
 
@@ -156,7 +156,18 @@ function billedJson(bytes: Uint8Array): BilledRequestBody {
   const billed = written(service, 'application/json', new TextEncoder().encode(text), bytes.length);
   return billed.service === null
     ? billed
-    : { ...billed, maxOutputTokens: requestedMaxOutputTokens(body), promptTokens: estimatePromptTokensForChecks(body, billed.body) };
+    : { ...billed, maxOutputTokens: requestedMaxOutputTokens(body), promptTokens: promptTokensOnce(body, text) };
+}
+
+/** Counts the prompt when first asked, so a request refused before any check needs it is never counted. */
+function promptTokensOnce(body: Record<string, unknown>, text: string): () => number {
+  let uncounted: { body: Record<string, unknown>; text: string } | null = { body, text };
+  let tokens = 0;
+  return () => {
+    if (uncounted) tokens = estimatePromptTokensForChecks(uncounted.body, uncounted.text);
+    uncounted = null;
+    return tokens;
+  };
 }
 
 /** The most output tokens a JSON request body asks for, by any of the names the APIs sellers serve give it; 0 when it names no limit. */
