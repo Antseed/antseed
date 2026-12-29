@@ -178,4 +178,47 @@ describe('ChainClock', () => {
     await vi.waitFor(() => expect(clock.lastChainSecs).toBe(1_800_000_005));
     expect(readBlockTimestamp).toHaveBeenCalledTimes(3);
   });
+
+  it('falls back to wall time when repeated RPC reads return a frozen block timestamp past maxNoProgressMs and recovers on strictly newer reads', async () => {
+    let wallMs = 1_800_000_000_000;
+    let chainTs = 1_799_999_995;
+    const readBlockTimestamp = vi.fn().mockImplementation(async () => chainTs);
+
+    const clock = new ChainClock(readBlockTimestamp, {
+      minRefreshIntervalMs: 10_000,
+      maxStalenessMs: 60_000,
+      maxNoProgressMs: 120_000,
+      nowMs: () => wallMs,
+    });
+
+    await clock.refresh(true);
+    expect(clock.nowSecs()).toBe(1_799_999_995);
+
+    // Repeated successful RPC reads with the exact same frozen block timestamp refresh
+    // observation recency, but do not extend progress past maxNoProgressMs.
+    for (let step = 1; step <= 4; step += 1) {
+      wallMs += 30_000;
+      await clock.refresh(true);
+      expect(clock.nowSecs()).toBe(1_799_999_995);
+    }
+    expect(readBlockTimestamp).toHaveBeenCalledTimes(5);
+
+    // One more refresh past the 120s no-progress limit: observation is still fresh (0ms old),
+    // yet nowSecs() must fail open to local wall seconds because the head stopped advancing.
+    wallMs += 1_000;
+    await clock.refresh(true);
+    expect(readBlockTimestamp).toHaveBeenCalledTimes(6);
+    expect(clock.nowSecs()).toBe(Math.floor(wallMs / 1000));
+
+    // Additional reads returning the same frozen timestamp still stay on wall time.
+    wallMs += 20_000;
+    await clock.refresh(true);
+    expect(clock.nowSecs()).toBe(Math.floor(wallMs / 1000));
+
+    // As soon as the RPC head advances to a strictly newer timestamp, ChainClock recovers.
+    chainTs = 1_800_000_140;
+    await clock.refresh(true);
+    expect(clock.lastChainSecs).toBe(1_800_000_140);
+    expect(clock.nowSecs()).toBe(1_800_000_140);
+  });
 });

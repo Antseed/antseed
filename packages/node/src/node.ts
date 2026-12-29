@@ -290,9 +290,12 @@ export interface NodePaymentsConfig {
   /** Deployed AntseedChannels contract address */
   channelsAddress?: string;
   /**
-   * AntseedWorkers contract address. When set, a seller signs an inference
-   * receipt for each paid response, and a buyer checks each one and signs the
-   * channel's receipt root with its payment. Unset: no receipts.
+   * AntseedWorkers contract address. When set, a direct seller signs an
+   * inference receipt for each eligible paid response billed on a regular
+   * direct-seller channel (excluding one-off video payments), and a buyer
+   * checks each one and signs the channel's receipt root with its payment.
+   * Both buyer and seller must be configured with the same contract address
+   * until chain-config wiring supplies a network default. Unset: no receipts.
    */
   workersAddress?: string;
   /** Optional deployed AntseedFreeUsage contract address */

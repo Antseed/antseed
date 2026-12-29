@@ -10,6 +10,7 @@
 import { vi } from 'vitest';
 import { keccak256 } from 'ethers';
 import { makeChannelsDomain, signSpendingAuth } from '@antseed/protocol/signatures';
+import { decodeNeedAuth } from '@antseed/protocol/payment-codec';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -20,6 +21,7 @@ import { SellerPaymentManager } from '../../src/payments/seller-payment-manager.
 import { ChannelStore } from '../../src/payments/channel-store.js';
 import { DepositsClient } from '../../src/payments/evm/deposits-client.js';
 import { PaymentMux } from '../../src/p2p/payment-mux.js';
+import { FrameDecoder } from '../../src/p2p/message-protocol.js';
 import { ProxyMux } from '../../src/proxy/proxy-mux.js';
 import { VerificationMux } from '../../src/verification/verification-mux.js';
 import { BuyerRequestHandler, type RequestExecutionOptions, type RequestStreamCallbacks } from '../../src/buyer-request-handler.js';
@@ -30,10 +32,10 @@ import type { PeerInfo } from '../../src/types/peer.js';
 import { identityFromPrivateKeyHex, type Identity } from '../../src/p2p/identity.js';
 import type { Provider } from '../../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '../../src/types/http.js';
-import type { CloseChannelResultPayload, SpendingAuthPayload } from '../../src/types/protocol.js';
-import { fakeChannelChain, type ChainChannel } from './fake-channel-chain.js';
+import { MessageType, type CloseChannelResultPayload, type NeedAuthPayload, type SpendingAuthPayload } from '../../src/types/protocol.js';
+import { fakeChannelChain, type ChainChannel, type CloseCall } from './fake-channel-chain.js';
 
-export type { ChainChannel };
+export type { ChainChannel, CloseCall };
 
 const FIRST_SIGN_CAP = 1_000_000n;
 
@@ -68,6 +70,8 @@ export interface BuyerSellerStackOptions {
   buyerCapabilities?: string[];
   /** Deliver frames coalesced into byte-stream chunks, as TCP can. Default: false. */
   coalesceFrames?: boolean;
+  /** Optional stubbed block timestamp getter for `fakeChannelChain`. */
+  getLatestBlockTimestamp?: () => number;
 }
 
 export interface BuyerSellerStack {
@@ -75,6 +79,16 @@ export interface BuyerSellerStack {
   chain: Map<string, ChainChannel>;
   /** Every SpendingAuth the buyer sent. */
   sentAuths: SpendingAuthPayload[];
+  /** Every outgoing NeedAuth frame emitted by the seller on the wire. */
+  sentNeedAuths: NeedAuthPayload[];
+  /** Exact arguments passed to every `channelsClient.close()` call, in order. */
+  closeCalls: CloseCall[];
+  /** The seller's `close()` spy on the fake chain. */
+  chainClose: ReturnType<typeof vi.fn>;
+  /** Spy for `channelsClient.getLatestBlockTimestamp()` across restarts. */
+  getLatestBlockTimestamp: ReturnType<typeof vi.fn>;
+  /** Current stubbed chain timestamp (Unix seconds). */
+  readonly chainTimestampSecs: number;
   buyer: BuyerPaymentManager;
   seller: SellerPaymentManager;
   sellerStore: ChannelStore;
@@ -143,11 +157,13 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   const sellerConfig = { ...common, ...workers, dataDir: join(directory, 'seller'), minBudgetPerRequest: '10000' };
   let seller = new SellerPaymentManager(sellerIdentity, sellerConfig, sellerStore);
 
-  const { chain, reserve, topUp } = fakeChannelChain(seller.channelsClient, {
+  const fakeChain = fakeChannelChain(seller.channelsClient, {
     buyerAddress: buyerIdentity.wallet.address,
     sellerAddress: sellerIdentity.wallet.address,
     firstSignCap: FIRST_SIGN_CAP,
+    ...(options.getLatestBlockTimestamp ? { getLatestBlockTimestamp: options.getLatestBlockTimestamp } : {}),
   });
+  const { chain, reserve, topUp, close: chainClose, closeCalls, getLatestBlockTimestamp } = fakeChain;
   if (options.depositUsdc !== undefined) {
     // An open channel holds its deposit; a closed one has paid out what it settled.
     const deposit = options.depositUsdc;
@@ -190,6 +206,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
 
   const buyerCapabilities = options.buyerCapabilities ?? [];
   const sentAuths: SpendingAuthPayload[] = [];
+  const sentNeedAuths: NeedAuthPayload[] = [];
   let buyerSide!: ReturnType<typeof connectionPair>['buyerSide'];
   let sellerSide!: ReturnType<typeof connectionPair>['sellerSide'];
   let negotiator!: BuyerPaymentNegotiator;
@@ -201,6 +218,16 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     buyerSide = pair.buyerSide;
     sellerSide = pair.sellerSide;
     (sellerSide as { hasRemoteCapability: (capability: string) => boolean }).hasRemoteCapability = (capability) => buyerCapabilities.includes(capability);
+    const outgoingDecoder = new FrameDecoder();
+    const rawSellerSend = sellerSide.send.bind(sellerSide);
+    sellerSide.send = (data: Uint8Array) => {
+      for (const frame of outgoingDecoder.feed(data)) {
+        if (frame.type === MessageType.NeedAuth) {
+          sentNeedAuths.push(decodeNeedAuth(frame.payload));
+        }
+      }
+      rawSellerSend(data);
+    };
 
     const sellerPayment = new PaymentMux(sellerSide);
     const sellerVerification = new VerificationMux(sellerSide);
@@ -270,7 +297,8 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   };
 
   return {
-    chain, sentAuths, reserve, topUp, chat, sellerStore,
+    chain, sentAuths, sentNeedAuths, closeCalls, chainClose, getLatestBlockTimestamp, reserve, topUp, chat, sellerStore,
+    get chainTimestampSecs() { return fakeChain.blockTimestampSecs; },
     get buyer() { return buyer; },
     get seller() { return seller; },
     buyerAddress: buyerIdentity.wallet.address,
@@ -286,12 +314,7 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
     restartSeller: () => {
       negotiator.cleanup();
       seller = new SellerPaymentManager(sellerIdentity, sellerConfig, sellerStore);
-      const restartedChain = fakeChannelChain(seller.channelsClient, {
-        buyerAddress: buyerIdentity.wallet.address,
-        sellerAddress: sellerIdentity.wallet.address,
-        firstSignCap: FIRST_SIGN_CAP,
-      });
-      for (const [id, ch] of chain) restartedChain.chain.set(id, ch);
+      fakeChain.attach(seller.channelsClient);
       wireAll();
       return seller;
     },

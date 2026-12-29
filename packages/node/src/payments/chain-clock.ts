@@ -3,9 +3,10 @@
  * inference receipts. Returning the exact observed chain timestamp rather than
  * projecting ahead with local wall time guarantees `servedAt <= settledAt` and
  * avoids NTP-skew rejections in `AntseedWorkers.inferenceSigned` /
- * `inferenceSettled`. Once an observation ages past `maxStalenessMs`, `nowSecs`
- * fails open to local wall seconds so idle gaps or RPC outages never produce
- * receipts outside buyer clock tolerance.
+ * `inferenceSettled`. Once an observation ages past `maxStalenessMs` or stops
+ * advancing past `maxNoProgressMs`, `nowSecs` fails open to local wall seconds
+ * so idle gaps, RPC outages, or a frozen RPC head never produce receipts
+ * outside buyer clock tolerance.
  */
 export interface ChainClockOptions {
   /** Minimum interval between automatic background refreshes (ms). Default: 10s. */
@@ -14,6 +15,8 @@ export interface ChainClockOptions {
   timeoutMs?: number;
   /** Max age of an observed chain timestamp before falling back to local wall time (ms). Default: 60s. */
   maxStalenessMs?: number;
+  /** Max time a chain timestamp may stop advancing before falling back to local wall time (ms). Default: 120s. */
+  maxNoProgressMs?: number;
   /** Clock source for throttling, staleness checks, and offline fallback (ms). Default: Date.now. */
   nowMs?: () => number;
 }
@@ -22,6 +25,8 @@ const DEFAULT_MIN_REFRESH_INTERVAL_MS = 10_000;
 const DEFAULT_TIMEOUT_MS = 2_500;
 /** Well below buyer RECEIPT_CLOCK_TOLERANCE_SECS (600s) and tight enough to avoid stale worker-registration boundaries. */
 const DEFAULT_MAX_STALENESS_MS = 60_000;
+/** Well below buyer RECEIPT_CLOCK_TOLERANCE_SECS (600s) while allowing brief idle/local-chain pauses. */
+const DEFAULT_MAX_NO_PROGRESS_MS = 120_000;
 const MAX_UINT48 = 0xffff_ffff_ffff;
 
 function positiveMs(value: number | undefined, fallback: number): number {
@@ -36,9 +41,11 @@ export class ChainClock {
   private readonly _minRefreshIntervalMs: number;
   private readonly _timeoutMs: number;
   private readonly _maxStalenessMs: number;
+  private readonly _maxNoProgressMs: number;
   private readonly _nowMs: () => number;
   private _lastChainSecs: number | null = null;
   private _lastObservedMs: number | null = null;
+  private _lastAdvancedMs: number | null = null;
   private _lastAttemptMs: number | null = null;
   private _inFlight: Promise<number | null> | null = null;
 
@@ -49,6 +56,7 @@ export class ChainClock {
     this._minRefreshIntervalMs = positiveMs(options.minRefreshIntervalMs, DEFAULT_MIN_REFRESH_INTERVAL_MS);
     this._timeoutMs = positiveMs(options.timeoutMs, DEFAULT_TIMEOUT_MS);
     this._maxStalenessMs = positiveMs(options.maxStalenessMs, DEFAULT_MAX_STALENESS_MS);
+    this._maxNoProgressMs = positiveMs(options.maxNoProgressMs, DEFAULT_MAX_NO_PROGRESS_MS);
     this._nowMs = options.nowMs ?? (() => Date.now());
   }
 
@@ -60,9 +68,15 @@ export class ChainClock {
   /** Record a chain block timestamp (monotonic: ignores lagging follower timestamps and non-uint48 values). */
   observe(chainTimestampSecs: number): void {
     if (!isValidChainTimestamp(chainTimestampSecs)) return;
-    if (this._lastChainSecs === null || chainTimestampSecs >= this._lastChainSecs) {
+    const now = this._nowMs();
+    if (this._lastChainSecs === null || chainTimestampSecs > this._lastChainSecs) {
       this._lastChainSecs = chainTimestampSecs;
-      this._lastObservedMs = this._nowMs();
+      this._lastObservedMs = now;
+      this._lastAdvancedMs = now;
+      return;
+    }
+    if (chainTimestampSecs === this._lastChainSecs) {
+      this._lastObservedMs = now;
     }
   }
 
@@ -74,10 +88,11 @@ export class ChainClock {
 
   /**
    * Synchronous receipt timestamp in Unix seconds.
-   * Uses the latest observed chain block timestamp while fresh (triggering a
-   * throttled background refresh once past `minRefreshIntervalMs`, including
-   * when unobserved after a startup outage), failing open to local wall time
-   * when unobserved or older than `maxStalenessMs`.
+   * Uses the latest observed chain block timestamp while fresh and advancing
+   * (triggering a throttled background refresh once past `minRefreshIntervalMs`,
+   * including when unobserved after a startup outage), failing open to local
+   * wall time when unobserved, older than `maxStalenessMs`, or stalled longer
+   * than `maxNoProgressMs`.
    */
   nowSecs(): number {
     const now = this._nowMs();
@@ -87,7 +102,9 @@ export class ChainClock {
     if (
       this._lastChainSecs !== null
       && this._lastObservedMs !== null
+      && this._lastAdvancedMs !== null
       && Math.abs(now - this._lastObservedMs) <= this._maxStalenessMs
+      && Math.abs(now - this._lastAdvancedMs) <= this._maxNoProgressMs
     ) {
       return this._lastChainSecs;
     }

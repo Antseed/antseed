@@ -83,10 +83,12 @@ describe('inference receipts for streamed answers', () => {
     expect(stack.sellerBilled()).toBe(STREAM_COST * 3n);
     expect(stack.totalSigned()).toBe(STREAM_COST * 3n);
     expect(stack.seller.getInferenceReceiptCount(channelId)).toBe(3);
+    expect(stack.getLatestBlockTimestamp).toHaveBeenCalled();
     const hashes = new Set<string>();
     for (let index = 1; index <= 3; index += 1) {
       const proof = stack.seller.getInferenceProof(channelId, index)!;
       expect(proof.receipt.cost).toBe(STREAM_COST);
+      expect(proof.receipt.servedAt).toBe(stack.chainTimestampSecs);
       expect(receiptRootFromProof(hashInferenceReceipt(proof.receipt), proof.receipt.index, proof.siblings)).toBe(readReceiptRoot(proof.metadata));
       hashes.add(proof.receipt.responseHash);
     }
@@ -154,9 +156,11 @@ describe('inference receipts for streamed answers', () => {
     expect(stack.sellerBilled()).toBe(STREAM_COST * 2n);
     expect(stack.totalSigned()).toBe(STREAM_COST * 2n);
     expect(stack.seller.getInferenceReceiptCount(channelId)).toBe(2);
+    expect(stack.getLatestBlockTimestamp).toHaveBeenCalled();
     for (let index = 1; index <= 2; index += 1) {
       const proof = stack.seller.getInferenceProof(channelId, index)!;
       expect(proof.receipt.cost).toBe(STREAM_COST);
+      expect(proof.receipt.servedAt).toBe(stack.chainTimestampSecs);
       expect(receiptRootFromProof(hashInferenceReceipt(proof.receipt), proof.receipt.index, proof.siblings)).toBe(readReceiptRoot(proof.metadata));
     }
   }, 60_000);

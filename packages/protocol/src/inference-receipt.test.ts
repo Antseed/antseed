@@ -346,6 +346,10 @@ describe('receipt payload', () => {
     expect(() => appendReceiptLeaf(emptyReceiptTree(), '0x1234')).toThrow('non-zero bytes32');
     expect(() => encodeReceiptProof(['0x1234', ...siblings.slice(1)])).toThrow('bytes32');
 
+    const sparse = [...siblings];
+    delete sparse[3];
+    expect(() => encodeReceiptProof(sparse)).toThrow('bytes32');
+
     const upperProof = `0x${encodeReceiptProof(siblings).slice(2).toUpperCase()}`;
     expect(decodeReceiptProof(upperProof)).toEqual(siblings);
   });

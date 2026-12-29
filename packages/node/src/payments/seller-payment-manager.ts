@@ -718,6 +718,7 @@ export class SellerPaymentManager {
           // and one above it settles if the buyer disconnects.
           const existingAuth = this._latestAuth.get(channel.sessionId);
           if (existingAuth && existingAuth.cumulativeAmount < onChainSettled) {
+            this._observeReceipts(channel.sessionId, existingAuth.metadata, existingAuth.cumulativeAmount, existingAuth.spendingAuthSig);
             this._latestAuth.delete(channel.sessionId);
             debugLog(`[SellerPayment] Reconciled spent for ${channel.sessionId.slice(0, 18)}...: local=${localSpent} → on-chain=${onChainSettled} (cleared stale auth, authCumulative=${existingAuth.cumulativeAmount})`);
           } else {
@@ -3192,6 +3193,8 @@ export class SellerPaymentManager {
   }
 
   private _forgetChannelState(channelId: string, { keepPendingOneOffClose = false } = {}): void {
+    const inMemoryAuth = this._latestAuth.get(channelId);
+    const isDirectSeller = this._isWalletSellerFor(channelId);
     this._acceptedCumulative.delete(channelId);
     this._spent.delete(channelId);
     this._meteredTokens.delete(channelId);
@@ -3209,7 +3212,7 @@ export class SellerPaymentManager {
     this._directSellerChannels.delete(channelId);
     this._unacceptedOneOffs.delete(channelId);
     this._heldOneOffTopUps.delete(channelId);
-    if (this._receiptLedger) {
+    if (this._receiptLedger && this._reconcilePersistedReceipts(channelId, inMemoryAuth, isDirectSeller)) {
       try {
         this._receiptLedger.forget(channelId);
       } catch (err) {
@@ -3217,6 +3220,63 @@ export class SellerPaymentManager {
       }
     }
     this._releaseAcceptedWaiters(channelId);
+  }
+
+  /**
+   * Extract the persisted verified SpendingAuth from a regular direct-seller
+   * ChannelStore row, or null when absent or not applicable to receipts.
+   */
+  private _persistedAcceptedAuthFrom(stored: StoredChannel | null): AcceptedAuth {
+    if (!stored || stored.role !== CHANNEL_ROLE.SELLER || stored.channelKind === CHANNEL_KIND.ONE_OFF) {
+      return null;
+    }
+    if (stored.sellerEvmAddr.toLowerCase() !== this._walletAddress) {
+      return null;
+    }
+    if (!stored.latestSpendingAuthSig || !stored.latestMetadata || !stored.authMax) {
+      return null;
+    }
+    return {
+      metadata: stored.latestMetadata,
+      cumulativeAmount: BigInt(stored.authMax),
+      signature: stored.latestSpendingAuthSig,
+    };
+  }
+
+  /**
+   * Reconcile the receipt ledger against the channel's persisted verified SpendingAuth
+   * before pruning pending rows on eviction/close. Returns false on error so the caller
+   * skips `forget()` and preserves unpruned rows for retry instead of deleting anchored leaves.
+   */
+  private _reconcilePersistedReceipts(
+    channelId: string,
+    inMemoryAuth: LatestAuth | undefined,
+    isDirectSeller: boolean,
+  ): boolean {
+    if (!this._receiptLedger) return true;
+    try {
+      const stored = this._channelStore.getChannel(channelId);
+      if (stored?.channelKind === CHANNEL_KIND.ONE_OFF) return true;
+      const auth = this._persistedAcceptedAuthFrom(stored) ?? (
+        !stored && isDirectSeller && inMemoryAuth?.spendingAuthSig && inMemoryAuth.metadata
+          ? {
+              metadata: inMemoryAuth.metadata,
+              cumulativeAmount: inMemoryAuth.cumulativeAmount,
+              signature: inMemoryAuth.spendingAuthSig,
+            }
+          : null
+      );
+      if (auth) {
+        this._receiptLedger.observe(channelId, auth);
+      }
+      return true;
+    } catch (err) {
+      debugWarn(
+        `[SellerPayment] Failed to reconcile persisted inference receipts for ${channelId.slice(0, 18)}...; ` +
+        `skipping prune: ${err instanceof Error ? err.message : err}`,
+      );
+      return false;
+    }
   }
 
   private _isWalletSellerFor(sessionId: string | undefined): boolean {
@@ -3802,7 +3862,7 @@ export class SellerPaymentManager {
    */
   getInferenceProof(sessionId: string, index: number): ReceiptProof | null {
     try {
-      return this._receiptLedger?.proof(sessionId, this._acceptedAuth(sessionId), index) ?? null;
+      return this._receiptLedger?.proof(sessionId, this._acceptedOrPersistedAuth(sessionId), index) ?? null;
     } catch (err) {
       debugWarn(`[SellerPayment] No inference proof for ${sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
       return null;
@@ -3812,11 +3872,15 @@ export class SellerPaymentManager {
   /** How many of a channel's inference receipts the buyer has signed in. */
   getInferenceReceiptCount(sessionId: string): number {
     try {
-      return this._receiptLedger?.acknowledgedCount(sessionId, this._acceptedAuth(sessionId)) ?? 0;
+      return this._receiptLedger?.acknowledgedCount(sessionId, this._acceptedOrPersistedAuth(sessionId)) ?? 0;
     } catch (err) {
       debugWarn(`[SellerPayment] Inference receipts of ${sessionId.slice(0, 18)}... not read: ${err instanceof Error ? err.message : err}`);
       return 0;
     }
+  }
+
+  private _acceptedOrPersistedAuth(sessionId: string): AcceptedAuth {
+    return this._acceptedAuth(sessionId) ?? this._persistedAcceptedAuthFrom(this._channelStore.getChannel(sessionId));
   }
 
   private _acceptedAuth(sessionId: string): AcceptedAuth {

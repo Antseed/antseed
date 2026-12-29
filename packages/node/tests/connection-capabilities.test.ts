@@ -118,16 +118,65 @@ describe('connection capabilities', () => {
     buyer.setLocalIdentity(buyerIdentity);
     await seller.startListening({ peerId: sellerIdentity.peerId, host: '127.0.0.1', port: 0 });
 
-    const inbound = waitForConnection(seller);
-    buyer.createConnection({
-      remotePeerId: sellerIdentity.peerId,
-      isInitiator: true,
-      endpoint: { host: '127.0.0.1', port: seller.getListeningPort()! },
+    // Capture the raw outgoing v2 intro line on the wire before seller-side filtering runs.
+    let rawIntroLine = '';
+    let captured = false;
+    const proxySockets: Socket[] = [];
+    const proxy = net.createServer((clientSock) => {
+      proxySockets.push(clientSock);
+      const upstream = net.connect({ host: '127.0.0.1', port: seller.getListeningPort()! });
+      proxySockets.push(upstream);
+      let headerBytes = Buffer.alloc(0);
+      clientSock.on('data', (chunk: Buffer) => {
+        if (!captured) {
+          headerBytes = Buffer.concat([headerBytes, chunk]);
+          const nl = headerBytes.indexOf(0x0a);
+          if (nl !== -1) {
+            rawIntroLine = headerBytes.subarray(0, nl).toString('utf8');
+            captured = true;
+          }
+        }
+        upstream.write(chunk);
+      });
+      upstream.on('data', (chunk: Buffer) => { clientSock.write(chunk); });
+      clientSock.on('error', () => upstream.destroy());
+      upstream.on('error', () => clientSock.destroy());
+      clientSock.on('close', () => upstream.destroy());
+      upstream.on('close', () => clientSock.destroy());
     });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const proxyPort = (proxy.address() as net.AddressInfo).port;
+    try {
+      const inbound = waitForConnection(seller);
+      buyer.createConnection({
+        remotePeerId: sellerIdentity.peerId,
+        isInitiator: true,
+        endpoint: { host: '127.0.0.1', port: proxyPort },
+      });
 
-    const conn = await inbound;
-    expect(conn.hasRemoteCapability(CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1)).toBe(true);
-    expect(conn.hasRemoteCapability(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1)).toBe(true);
+      const conn = await inbound;
+      expect(conn.hasRemoteCapability(CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1)).toBe(true);
+      expect(conn.hasRemoteCapability(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1)).toBe(true);
+
+      expect(captured).toBe(true);
+      const wireIntro = JSON.parse(rawIntroLine) as {
+        type: string;
+        auth: { v?: number };
+        capabilities: string[];
+        enc?: unknown;
+      };
+      expect(wireIntro.type).toBe('intro');
+      expect(wireIntro.auth.v).toBe(2);
+      expect(wireIntro.enc).toBeDefined();
+      expect(wireIntro.capabilities.filter((c) => c === CONNECTION_CAPABILITY_INFERENCE_RECEIPTS_V1)).toHaveLength(1);
+      expect(wireIntro.capabilities.filter((c) => c === CONNECTION_CAPABILITY_RESPONSE_AUTH_V1)).toHaveLength(1);
+      expect(wireIntro.capabilities).not.toContain('');
+      expect(wireIntro.capabilities).not.toContain('x'.repeat(129));
+      expect(new Set(wireIntro.capabilities).size).toBe(wireIntro.capabilities.length);
+    } finally {
+      for (const s of proxySockets) s.destroy();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
   });
 
   it('declares inference-receipts capability on secondary BuyerIdentityContext connections when workersContractAddress is configured', async () => {

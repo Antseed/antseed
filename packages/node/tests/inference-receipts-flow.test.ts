@@ -7,7 +7,7 @@
  * one inference with what AntseedWorkers.inferenceSigned takes.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Signature, keccak256, verifyTypedData } from 'ethers';
+import { Signature, ZeroHash, keccak256, verifyTypedData } from 'ethers';
 import {
   hashInferenceReceipt,
   makeWorkersDomain,
@@ -23,6 +23,7 @@ import {
   readReceiptRoot,
 } from '@antseed/protocol/signatures';
 import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
+import { DepositsClient } from '../src/payments/evm/deposits-client.js';
 import type { ReceiptRequest } from '../src/payments/seller-receipt-ledger.js';
 import { setupBuyerSellerStack, type BuyerSellerStack, type BuyerSellerStackOptions } from './helpers/buyer-seller-stack.js';
 
@@ -75,13 +76,20 @@ describe('inference receipts between a real buyer and seller', () => {
     expect(stack.sellerBilled()).toBe(REQUEST_COST * 5n);
     expect(stack.totalSigned()).toBe(REQUEST_COST * 5n);
     expect(stack.seller.getInferenceReceiptCount(channelId)).toBe(5);
+    expect(stack.getLatestBlockTimestamp).toHaveBeenCalled();
 
     const workersDomain = makeWorkersDomain(CHAIN_ID, WORKERS);
     const seen = new Set<string>();
     for (let index = 1; index <= 5; index += 1) {
       const proof = stack.seller.getInferenceProof(channelId, index)!;
       const { receipt } = proof;
-      expect(receipt).toMatchObject({ channelId, index: BigInt(index), worker: stack.sellerAddress, cost: REQUEST_COST });
+      expect(receipt).toMatchObject({
+        channelId,
+        index: BigInt(index),
+        worker: stack.sellerAddress,
+        cost: REQUEST_COST,
+        servedAt: stack.chainTimestampSecs,
+      });
       expect(receipt.cumulativeAmount).toBe(REQUEST_COST * BigInt(index));
       seen.add(receipt.requestHash);
 
@@ -178,11 +186,139 @@ describe('inference receipts between a real buyer and seller', () => {
     expect(pending).not.toBeNull();
     expect(stack.sellerStore.getInferenceReceipts(channelId, 1, 10).map((r) => r.index)).toEqual([1, 2]);
 
+    const lastAuth = stack.sentAuths.at(-1)!;
+    const expectedRoot = readReceiptRoot(lastAuth.metadata);
+    expect(expectedRoot).toBeDefined();
+    expect(expectedRoot).not.toBe(ZeroHash);
+
     const closeRes = await stack.close();
     expect(closeRes.status).toBe('closed');
+    expect(stack.chainClose).toHaveBeenCalledTimes(1);
+    expect(stack.closeCalls).toEqual([{
+      channelId,
+      finalAmount: REQUEST_COST,
+      metadata: lastAuth.metadata,
+      buyerSig: lastAuth.spendingAuthSig,
+    }]);
+    expect(readReceiptRoot(stack.closeCalls[0]!.metadata)).toBe(expectedRoot);
     // Pending row #2 is dropped on close; anchored row #1 remains provable.
     expect(stack.sellerStore.getInferenceReceipts(channelId, 1, 10).map((r) => r.index)).toEqual([1]);
     expect(stack.seller.getInferenceProof(channelId, 1)).not.toBeNull();
+  }, 60_000);
+
+  it('reconciles persisted SpendingAuth before pruning on startup eviction, and skips pruning when reconciliation fails', async () => {
+    const stack = setup();
+    await serve(stack, 1);
+    const channelId = stack.channelId();
+    const anchor1 = stack.sellerStore.getInferenceReceiptAnchor(channelId)!;
+    expect(anchor1.receiptCount).toBe(1);
+
+    await serve(stack, 1, 'second');
+    expect(stack.sellerStore.getInferenceReceiptAnchor(channelId)?.receiptCount).toBe(2);
+
+    // Seed an unacknowledged pending receipt #3.
+    const unacked = stack.seller.issueInferenceReceipt(channelId, {
+      requestId: 'unacked-pending-3',
+      requestHash: keccak256('0x33'),
+      responseHash: keccak256('0x44'),
+      cost: REQUEST_COST,
+      cumulativeAmount: REQUEST_COST * 3n,
+      servedAt: stack.chainTimestampSecs,
+    });
+    expect(unacked).not.toBeNull();
+    expect(stack.sellerStore.getInferenceReceipts(channelId, 1, 10).map((r) => r.index)).toEqual([1, 2, 3]);
+
+    // Roll back inference_receipt_anchors to anchor #1 to simulate a crash between
+    // payment_channels upsert (which already holds v6 auth for #2) and ledger.observe().
+    stack.sellerStore.setInferenceReceiptAnchor(anchor1);
+    expect(stack.sellerStore.getInferenceReceiptAnchor(channelId)?.receiptCount).toBe(1);
+
+    // Mark the channel as already ended/settled on-chain before restart.
+    stack.chain.get(channelId)!.status = 2;
+
+    stack.restartSeller();
+    await stack.seller.validateHydratedChannels();
+
+    // Startup eviction reconciled persisted SpendingAuth BEFORE calling forget():
+    // receipt #2 is now anchored and provable, while unacked #3 was pruned.
+    expect(stack.sellerStore.getInferenceReceiptAnchor(channelId)?.receiptCount).toBe(2);
+    expect(stack.sellerStore.getInferenceReceipts(channelId, 1, 10).map((r) => r.index)).toEqual([1, 2]);
+    expect(stack.seller.getInferenceReceiptCount(channelId)).toBe(2);
+    const proof2 = stack.seller.getInferenceProof(channelId, 2)!;
+    expect(proof2).not.toBeNull();
+    expect(proof2.receipt.index).toBe(2n);
+    expect(receiptRootFromProof(hashInferenceReceipt(proof2.receipt), 2n, proof2.siblings)).toBe(readReceiptRoot(proof2.metadata));
+
+    // If reconciliation throws during startup eviction, forget() must be skipped so rows survive for retry.
+    const stackFail = setup();
+    await serve(stackFail, 1);
+    const chFail = stackFail.channelId();
+    const failAnchor1 = stackFail.sellerStore.getInferenceReceiptAnchor(chFail)!;
+    await serve(stackFail, 1, 'second-fail');
+    stackFail.seller.issueInferenceReceipt(chFail, {
+      requestId: 'unacked-fail-3',
+      requestHash: keccak256('0x55'),
+      responseHash: keccak256('0x66'),
+      cost: REQUEST_COST,
+      cumulativeAmount: REQUEST_COST * 3n,
+      servedAt: stackFail.chainTimestampSecs,
+    });
+    stackFail.sellerStore.setInferenceReceiptAnchor(failAnchor1);
+    stackFail.chain.get(chFail)!.status = 2;
+
+    stackFail.restartSeller();
+    const anchorWriteSpy = vi.spyOn(stackFail.sellerStore, 'setInferenceReceiptAnchor').mockImplementationOnce(() => {
+      throw new Error('sqlite busy');
+    });
+    await stackFail.seller.validateHydratedChannels();
+    expect(anchorWriteSpy).toHaveBeenCalledTimes(1);
+    // Because reconciliation threw, forget() was skipped and all rows [1, 2, 3] remain intact.
+    expect(stackFail.sellerStore.getInferenceReceipts(chFail, 1, 10).map((r) => r.index)).toEqual([1, 2, 3]);
+
+    // Once the transient DB error clears, read APIs reconcile the persisted SpendingAuth and prove receipt #2.
+    anchorWriteSpy.mockRestore();
+    expect(stackFail.seller.getInferenceReceiptCount(chFail)).toBe(2);
+    const recoveredProof = stackFail.seller.getInferenceProof(chFail, 2)!;
+    expect(recoveredProof).not.toBeNull();
+    expect(recoveredProof.receipt.index).toBe(2n);
+    expect(receiptRootFromProof(hashInferenceReceipt(recoveredProof.receipt), 2n, recoveredProof.siblings)).toBe(
+      readReceiptRoot(recoveredProof.metadata),
+    );
+    expect(stackFail.sellerStore.getInferenceReceiptAnchor(chFail)?.receiptCount).toBe(2);
+  }, 60_000);
+
+  it('keeps one shared fake chain, call spies, and deposit balance across restartSeller() when opening a replacement channel', async () => {
+    const initialDeposit = 5_000_000n;
+    const stack = setup({ depositUsdc: initialDeposit });
+    await serve(stack, 1, 'before-restart');
+    const firstChannelId = stack.channelId();
+    expect(stack.reserve).toHaveBeenCalledTimes(1);
+    expect(stack.chain.has(firstChannelId)).toBe(true);
+
+    stack.restartSeller();
+
+    // Close the first channel and open a replacement channel on the restarted seller.
+    const closeRes = await stack.close();
+    expect(closeRes.status).toBe('closed');
+    expect(stack.chainClose).toHaveBeenCalledTimes(1);
+    expect(stack.chain.get(firstChannelId)?.status).toBe(2);
+
+    await serve(stack, 1, 'after-restart-replacement');
+    const secondChannelId = stack.channelId();
+    expect(secondChannelId).not.toBe(firstChannelId);
+    expect(stack.chain.has(secondChannelId)).toBe(true);
+    expect(stack.reserve).toHaveBeenCalledTimes(2);
+
+    const depositsClient = new DepositsClient({
+      rpcUrl: 'http://127.0.0.1:1',
+      contractAddress: '0x' + 'dd'.repeat(20),
+      usdcAddress: '0x' + 'ee'.repeat(20),
+      evmChainId: CHAIN_ID,
+    });
+    const balance = await depositsClient.getBuyerBalance(stack.buyerAddress);
+    const secondDeposit = stack.chain.get(secondChannelId)!.deposit;
+    expect(balance.reserved).toBe(secondDeposit);
+    expect(balance.available).toBe(initialDeposit - REQUEST_COST - secondDeposit);
   }, 60_000);
 
   it('rejects non-canonical high-s SpendingAuth during on-chain session recovery without anchoring receipts', async () => {
@@ -228,6 +364,13 @@ describe('inference receipts between a real buyer and seller', () => {
 
     expect(without.seller.getInferenceReceiptCount(without.channelId())).toBe(0);
     expect(without.sentAuths.every((auth) => readReceiptRoot(auth.metadata) === undefined)).toBe(true);
+    // Verify wire-level NeedAuth frames: opted-in receives receipts, opted-out receives none.
+    const withReceiptsPostResponse = withReceipts.sentNeedAuths.filter((n) => n.lastRequestCost !== undefined);
+    expect(withReceiptsPostResponse).toHaveLength(3);
+    expect(withReceiptsPostResponse.every((n) => n.receipt !== undefined)).toBe(true);
+    const withoutPostResponse = without.sentNeedAuths.filter((n) => n.lastRequestCost !== undefined);
+    expect(withoutPostResponse).toHaveLength(3);
+    expect(without.sentNeedAuths.every((n) => n.receipt === undefined)).toBe(true);
     // Receipts change the metadata the buyer signs, never an amount.
     expect(withReceipts.sentAuths.map((auth) => auth.cumulativeAmount)).toEqual(without.sentAuths.map((auth) => auth.cumulativeAmount));
     expect(withReceipts.totalSigned()).toBe(without.totalSigned());

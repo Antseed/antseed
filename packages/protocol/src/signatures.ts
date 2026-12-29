@@ -157,12 +157,12 @@ export interface ReceiveAuthorizationMessage {
  * rest (see decodeSpendingAuthMetadata). v4 is v5 without the character
  * counters.
  *
- * v6 is v5 with one word appended to the head, `bytes32 receiptRoot`: the root
- * of the channel's inference receipt tree (see inference-receipt.ts). It is
- * the tenth word of the encoding, after the offset of the services array, and
- * that is where the AntseedWorkers contract reads it. A buyer signs v6 only on
- * a channel whose seller issues receipts, from the first receipt it accepts;
- * every other channel keeps the v5 bytes.
+ * Metadata v6 adds `bytes32 receiptRoot` as the tenth ABI head word,
+ * immediately after the services offset. It is not appended after the services
+ * data or the optional worker-attribution tail. That tenth word is where the
+ * AntseedWorkers contract reads the root of the channel's inference receipt
+ * tree. A buyer signs v6 only on a channel whose seller issues receipts, from
+ * the first receipt it accepts; every other channel keeps the v5 bytes.
  *
  * cumulativeInputCharacters counts the `input` characters of speech requests
  * whose audio was delivered; a failed speech request adds none.
@@ -220,7 +220,7 @@ export const METADATA_VERSION = 5n;
 /** The previous SpendingAuth metadata version: v5 without the speech character counters. */
 export const METADATA_VERSION_V4 = 4n;
 
-/** SpendingAuth metadata that carries an inference receipt root: v5 with that word appended to the head. */
+/** SpendingAuth metadata that carries an inference receipt root: v5 with `bytes32 receiptRoot` as the tenth ABI head word. */
 export const METADATA_VERSION_RECEIPTS = 6n;
 
 /** Where the receipt root sits in v6 metadata: the tenth word. */

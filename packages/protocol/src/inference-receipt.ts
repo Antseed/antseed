@@ -245,8 +245,13 @@ export function receiptProof(leaves: readonly string[], index: bigint): string[]
 
 /** The 32 sibling hashes as one hex string, as a receipt payload carries them. */
 export function encodeReceiptProof(siblings: readonly string[]): string {
-  if (siblings.length !== RECEIPT_TREE_DEPTH || !siblings.every((s) => isHexString(s, 32))) {
+  if (siblings.length !== RECEIPT_TREE_DEPTH) {
     throw new Error(`A receipt proof has ${RECEIPT_TREE_DEPTH} bytes32 hashes`);
+  }
+  for (let i = 0; i < RECEIPT_TREE_DEPTH; i++) {
+    if (!(i in siblings) || !isHexString(siblings[i], 32)) {
+      throw new Error(`A receipt proof has ${RECEIPT_TREE_DEPTH} bytes32 hashes`);
+    }
   }
   return concat(siblings as string[]).toLowerCase();
 }
