@@ -434,6 +434,30 @@ test('a payment buys five tries at most, also across restarts', async (t) => {
   assert.equal(settled.length, 1)
 })
 
+test('a payment buys nothing after a day, so that the operator can refund it', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { paid, answers, served, settled, ask } = await sell(t)
+  const { buyer, settle } = answers
+  answers.buyer = (res) => json(res, 502, {})
+  for (const payment of ['tx-1', 'tx-2']) assert.equal((await ask(payment)).status, 503)
+  answers.buyer = buyer
+  // One that settled without the gateway getting to know it.
+  answers.settle = (res) => {
+    paid.add('tx-3')
+    res.destroy()
+  }
+  assert.equal((await ask('tx-3')).status, 503)
+  answers.settle = settle
+  t.mock.timers.tick(24 * 60 * 60 * 1000)
+  assert.equal((await ask('tx-1')).status, 200)
+  t.mock.timers.tick(1)
+  for (const payment of ['tx-2', 'tx-3']) {
+    const { status, required } = await ask(payment)
+    assert.deepEqual([status, required!.error], [402, 'duplicate_settlement'])
+  }
+  assert.deepEqual([served.length, settled.length], [3, 3])
+})
+
 test('only a whole chat message uses a payment', async (t) => {
   const { store, answers, logged, settled, ask } = await sell(t)
   const { buyer } = answers

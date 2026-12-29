@@ -32,10 +32,10 @@ const PREVIEW_TIMEOUT_MS = 35_000
 /** A longer response is no answer to a sold request, whose output is limited. */
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024
 /** Told to a client that gets no answer; the log says why. */
-const REQUEST_FAILED = `The request can't be answered now. Send it again, with the same PAYMENT-SIGNATURE if it had one: a payment buys up to ${MAX_TRIES} tries. Sign a new one only if your wallet was not charged.`
+const REQUEST_FAILED = `The request can't be answered now. Send it again, with the same PAYMENT-SIGNATURE if it had one: a payment buys up to ${MAX_TRIES} tries within a day. Sign a new one only if your wallet was not charged.`
 /** The answer of a facilitator that remembers settling the payment before. */
 const ALREADY_SETTLED = 'invalid_exact_canton_payment_already_settled'
-/** The refusal of a payment whose ledger transaction has bought an answer, or all its tries. */
+/** The refusal of a payment that buys nothing more: its ledger transaction has bought an answer or all its tries, or it is a day old. */
 const DUPLICATE = 'duplicate_settlement'
 
 const party = z.string().regex(/^\S+::\S+$/, 'Not a Canton party ID')

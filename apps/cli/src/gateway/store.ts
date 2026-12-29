@@ -332,7 +332,7 @@ export interface LedgerEntryInput {
   routingFee?: boolean
 }
 
-/** An x402 payment for a sold request. It has no receipt while its outcome is not known, and no tries left once it is used. */
+/** An x402 payment for a sold request. It has no receipt while its outcome is not known, and no tries left once it is used or a day old. */
 export interface RequestPaymentRecord {
   payer: string
   triesLeft: number
@@ -821,13 +821,15 @@ export class GatewayStore {
   // ── Payments for sold requests ──────────────────────────────────────────
 
   requestPayment(id: string): RequestPaymentRecord | null {
-    const row = this._stmt('SELECT payer, tries_left AS triesLeft, receipt, request_hash AS requestHash, answer FROM request_payments WHERE id = ?')
-      .get(id) as (Omit<RequestPaymentRecord, 'receipt'> & { receipt: string | null }) | undefined
+    const row = this._stmt(`
+      SELECT payer, CASE WHEN created_at < ? THEN 0 ELSE tries_left END AS triesLeft, receipt, request_hash AS requestHash, answer
+      FROM request_payments WHERE id = ?
+    `).get(this._now() - SOLD_REQUEST_TTL_MS, id) as (Omit<RequestPaymentRecord, 'receipt'> & { receipt: string | null }) | undefined
     return row ? { ...row, receipt: row.receipt && JSON.parse(row.receipt) } : null
   }
 
   addRequestPayment(id: string, payer: string, triesLeft: number): void {
-    this._stmt('INSERT INTO request_payments (id, payer, tries_left) VALUES (?, ?, ?)').run(id, payer, triesLeft)
+    this._stmt('INSERT INTO request_payments (id, payer, created_at, tries_left) VALUES (?, ?, ?, ?)').run(id, payer, this._now(), triesLeft)
   }
 
   /** False when another payment already has this ledger transaction. */
@@ -1665,7 +1667,7 @@ export class GatewayStore {
    * It also drops the answers of sold requests that are older than a day.
    */
   runMaintenance(): void {
-    this._stmt('UPDATE request_payments SET answered_at = NULL, request_hash = NULL, answer = NULL WHERE answered_at < ?').run(this._now() - 24 * HOUR_MS)
+    this._stmt('UPDATE request_payments SET answered_at = NULL, request_hash = NULL, answer = NULL WHERE answered_at < ?').run(this._now() - SOLD_REQUEST_TTL_MS)
     this._db.pragma(`analysis_limit = ${ANALYSIS_LIMIT}`)
     this._db.exec('ANALYZE usage_hourly')
     const before = Math.floor(this._now() / HOUR_MS) * HOUR_MS
@@ -3044,6 +3046,8 @@ const ROLLUP_COLUMNS: ScopeColumns = {
 }
 
 const HOUR_MS = ROLLUP_HOUR_MS
+/** How long a payment for a sold request can buy an answer, and how long that answer is kept. */
+const SOLD_REQUEST_TTL_MS = 24 * HOUR_MS
 /** The backfill aims at chunks of this long, so it never holds the event loop for long. */
 const BACKFILL_CHUNK_MS = 50
 const BACKFILL_FIRST_CHUNK = 1_000

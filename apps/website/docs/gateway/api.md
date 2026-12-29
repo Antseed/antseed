@@ -401,16 +401,18 @@ The flow is standard x402 v2:
 2. It sends the request again with a signed `PAYMENT-SIGNATURE` header.
 3. Once the payment settles on Canton, the request goes to a seller. The answer has a `PAYMENT-RESPONSE` header.
 
-If a paid request fails, the client sends it again with the same `PAYMENT-SIGNATURE`. A `400`, `413` or `422` usually says what to change in it first. One payment buys up to five tries, also after a restart of the gateway, until you change the price. x402 client libraries sign a new payment for every call, so the client has to keep the header itself.
+If a paid request fails, the client sends it again with the same `PAYMENT-SIGNATURE`. A `400`, `413` or `422` usually says what to change in it first. Within a day, one payment buys up to five tries, also after a restart of the gateway, until you change the price. x402 client libraries sign a new payment for every call, so the client has to keep the header itself.
 
-A complete answer, even an empty one, uses the payment up. The gateway keeps it for a day, or until you change the price: if it got lost on its way, the client sends the same request with the same `PAYMENT-SIGNATURE` and gets it again, without another seller being paid. While the first request is still being answered, the client gets a `503` and has to wait. Other requests with a used payment, and any after the last try, get a `402` with `duplicate_settlement`.
+A complete answer, even an empty one, uses the payment up. The gateway keeps it for a day, or until you change the price: if it got lost on its way, the client sends the same request with the same `PAYMENT-SIGNATURE` and gets it again, without another seller being paid. While the first request is still being answered, the client gets a `503` and has to wait. Other requests with a used payment, and any after the last try or after a day, get a `402` with `duplicate_settlement`.
 
-The gateway can't refund a payment: a client left without an answer has to ask you. It names the `transaction` from its `PAYMENT-RESPONSE` header or, if it never got one, its party ID and the time. Before you refund it:
+The gateway can't refund a payment: a client left without an answer has to ask you. It names the `transaction` from its `PAYMENT-RESPONSE` header or, if it never got one, its party ID and the time.
 
-1. Check that the transfer is in your wallet.
-2. Look for the transaction in the gateway's log. Each paid try has a `gateway sold a request` line with the payer and the request's tag. It was answered only if the request log shows status `200` for that tag and the gateway's log has no `gateway did not answer a sold request` line for it.
-3. If no try was answered, fix what the log says is wrong, and have the client send the same request again with the same `PAYMENT-SIGNATURE`. It may get its answer even if the log has no line for the payment, because the facilitator's reply can get lost.
-4. Refund the payment once that request gets a `402` with `duplicate_settlement` or `invalid_exact_canton_payment_already_settled`, or the log says `a payment sent before is refused now`. Until then, the payment can still buy an answer.
+For a day, the payment can still buy its answer, so don't refund it yet. Fix what the log says is wrong, and have the client send the same request again with the same `PAYMENT-SIGNATURE`. If the log says `a payment sent before is refused now`, ask whoever runs the facilitator: it hasn't confirmed yet that the payment settled.
+
+Wait until the transfer is 25 hours old: the last request that its payment bought may still be running after a day. Refund it then, if:
+
+1. The transfer is in your wallet.
+2. Every try failed. Each has a `gateway sold a request` line in the gateway's log, with the transaction, the payer and the request's tag. It failed if the request log shows a status other than `200` for that tag, or the gateway's log has a `gateway did not answer a sold request` line for it.
 
 ## Advanced: buyer identities {#buyer-identities}
 
