@@ -1120,6 +1120,11 @@ export class SellerPaymentManager {
           debugLog(`[SellerPayment] SpendingAuth for closed channel ${channelId.slice(0, 18)}... — rejected`);
           return 'rejected';
         }
+        // Opened, or being opened, for one video: it never becomes the buyer's session channel.
+        if (sameChannel?.channelKind === CHANNEL_KIND.ONE_OFF) {
+          debugWarn(`[SellerPayment] Rejecting SpendingAuth for ${channelId.slice(0, 18)}...: it is a one-off channel`);
+          return 'rejected';
+        }
         const hasReserveFields = payload.reserveSalt != null
           || payload.reserveMaxAmount != null
           || payload.reserveDeadline != null;
@@ -1942,23 +1947,28 @@ export class SellerPaymentManager {
     this._openingOneOffs.add(channelId);
     let broadcast = false;
     try {
-      await this._reserveWithBackpressureRetry(buyerPeerId, channelId, (beforeSend) => {
-        broadcast = false;
-        return this._channelsClient.reserve(
-          this._signer,
-          buyerEvmAddr,
-          payload.reserveSalt!,
-          openingReserve,
-          BigInt(reserveDeadline),
-          payload.spendingAuthSig,
-          (broadcasting) => {
-            beforeSend();
-            broadcast = broadcasting;
-          },
-        );
+      await this._reserveWithBackpressureRetry(buyerPeerId, channelId, async (beforeSend) => {
+        try {
+          return await this._channelsClient.reserve(
+            this._signer,
+            buyerEvmAddr,
+            payload.reserveSalt!,
+            openingReserve,
+            BigInt(reserveDeadline),
+            payload.spendingAuthSig,
+            (broadcasting) => {
+              beforeSend();
+              broadcast = broadcasting;
+            },
+          );
+        } catch (err) {
+          // Before the retry delay: a stop that begins during it ends the retries with nothing sent.
+          if (this._isRefusedTx(err)) broadcast = false;
+          throw err;
+        }
       });
     } catch (err) {
-      if (broadcast && !this._isRefusedTx(err)) {
+      if (broadcast) {
         // It can still be mined: the row stays, and the one-off check closes the channel once the chain shows it.
         this._heldOneOffTopUps.delete(channelId);
         this._topUpRestoreDeferred.add(channelId);
@@ -1990,10 +2000,17 @@ export class SellerPaymentManager {
 
   /** Forget a one-off channel whose reserve() can't be mined: it costs nobody anything, so it doesn't count against the buyer. */
   private _dropUnopenedOneOff(channelId: string): void {
-    this._forgetChannelState(channelId);
     this._oneOffChannelIds.delete(channelId);
     this._topUpRestoreDeferred.delete(channelId);
-    this._channelStore.deleteChannel(channelId);
+    const stored = this._channelStore.getChannel(channelId);
+    if (stored?.channelKind === CHANNEL_KIND.ONE_OFF && stored.createPending) {
+      this._forgetChannelState(channelId);
+      this._channelStore.deleteChannel(channelId);
+      return;
+    }
+    // Meanwhile the buyer opened a session channel under this id: its row and its accounting stay.
+    this._unacceptedOneOffs.delete(channelId);
+    this._heldOneOffTopUps.delete(channelId);
   }
 
   /** Whether a one-off channel the chain does not show can still appear: its reserve() was sent and its ReserveAuth has not expired. */

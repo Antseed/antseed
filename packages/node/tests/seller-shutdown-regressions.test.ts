@@ -625,13 +625,16 @@ describe('seller graceful shutdown regressions', () => {
     const deadline = options.reserveDeadline ?? Math.floor(Date.now() / 1000) + 3600;
     const spendingAuthSig = await signReserve(buyer, channelId, 800_000n, deadline);
     const sendAuthAck = vi.fn();
+    const reserveAuth = {
+      channelId, cumulativeAmount: '0', metadataHash: keccak256(encodeMetadata(ZERO_METADATA)), metadata: encodeMetadata(ZERO_METADATA),
+      spendingAuthSig, reserveSalt: salt, reserveMaxAmount: '800000', reserveDeadline: deadline,
+    };
     const open = (requestId = 'video') => {
       spm.registerOneOffPlan(buyer.peerId, requestId, { openingReserveAmount: '800000', requiredCumulativeAmount: '0', requestCost: '800000' });
-      return spm.handleSpendingAuth(buyer.peerId, {
-        channelId, cumulativeAmount: '0', metadataHash: keccak256(encodeMetadata(ZERO_METADATA)), metadata: encodeMetadata(ZERO_METADATA),
-        spendingAuthSig, reserveSalt: salt, reserveMaxAmount: '800000', reserveDeadline: deadline, oneOffRequestId: requestId,
-      }, { sendAuthAck } as any);
+      return spm.handleSpendingAuth(buyer.peerId, { ...reserveAuth, oneOffRequestId: requestId }, { sendAuthAck } as any);
     };
+    /** The same ReserveAuth, sent for a session channel. */
+    const openSession = () => spm.handleSpendingAuth(buyer.peerId, reserveAuth, { sendAuthAck } as any);
     /** The seller's next start: its store opened again, the same chain. */
     const restart = () => {
       const reopened = openStore();
@@ -645,7 +648,7 @@ describe('seller graceful shutdown regressions', () => {
         identity: seller, providers: [], sellerPaymentManager: spm, channelsClient: spm.channelsClient, sessionTracker: null, announcer: null, emit: () => false,
       }),
     });
-    return { buyer, seller, store, spm, real, fake, channelId, open, restart, node, sendAuthAck, onReserveFailed };
+    return { buyer, seller, store, spm, real, fake, channelId, open, openSession, restart, node, sendAuthAck, onReserveFailed };
   }
 
   it.each([
@@ -737,6 +740,135 @@ describe('seller graceful shutdown regressions', () => {
     h.fake.reserve.mockRejectedValue(new Error('execution reverted: ChannelExists'));
     expect(await h.open()).toBe('rejected');
     expect(h.store.getChannel(h.channelId)).toMatchObject({ authMax: '500000', latestSpendingAuthSig: '0xsigned', status: 'active' });
+  });
+
+  const IN_FLIGHT_LIMIT = new Error('in-flight transaction limit reached for delegated accounts');
+
+  it('keeps a session channel that opens while a one-off channel is asked for under its id', async () => {
+    const h = await sellerOpeningOneOff('session-first');
+    const land = h.fake.reserve.getMockImplementation()!;
+    const mine: Array<() => void> = [];
+    h.fake.reserve.mockImplementation(async (...args: unknown[]) => {
+      await new Promise<void>((resolve) => { mine.push(resolve); });
+      return land(...args);
+    });
+    const session = h.openSession();
+    await vi.waitFor(() => expect(mine).toHaveLength(1));
+    const oneOff = h.open();
+    await vi.waitFor(() => expect(mine).toHaveLength(2));
+    mine[0]!();
+    expect(await session).toBe('reserved');
+    h.spm.recordSpend(h.channelId, 100_000n);
+    mine[1]!();
+    expect(await oneOff).toBe('rejected');
+
+    expect(h.spm.getChannelByPeer(h.buyer.peerId)).toMatchObject({ sessionId: h.channelId, channelKind: CHANNEL_KIND.PAID });
+    expect(h.spm.hasSession(h.buyer.peerId)).toBe(true);
+    expect(h.spm.getReserveMax(h.channelId)).toBe(800_000n);
+    expect(h.spm.getCumulativeSpend(h.channelId)).toBe(100_000n);
+    expect(h.spm.isOneOffChannel(h.channelId)).toBe(false);
+  });
+
+  it('opens no session channel under the id of a one-off channel that is being opened', async () => {
+    const h = await sellerOpeningOneOff('one-off-first');
+    h.fake.reserve.mockRejectedValueOnce(IN_FLIGHT_LIMIT);
+    const oneOff = h.open();
+    await vi.waitFor(() => expect(h.fake.reserve).toHaveBeenCalledOnce());
+    // The one-off reserve waits to be sent again.
+    expect(await h.openSession()).toBe('rejected');
+    expect(await oneOff).toBe('reserved');
+    expect(h.store.getChannel(h.channelId)).toMatchObject({ channelKind: CHANNEL_KIND.ONE_OFF, createPending: true, status: 'active' });
+    expect(h.spm.hasSession(h.buyer.peerId)).toBe(false);
+  });
+
+  it('forgets a one-off channel whose reserve was refused when the stop begins before it is sent again', async () => {
+    const h = await sellerOpeningOneOff('refused-then-stop');
+    h.fake.reserve.mockImplementation(((...args: Parameters<typeof h.real.reserve>) => h.real.reserve(...args)) as any);
+    let refused = 0;
+    stubWalletRpc(h.spm.channelsClient, (method) => { if (method === 'eth_sendRawTransaction') { refused += 1; throw IN_FLIGHT_LIMIT; } });
+    const opening = h.open();
+    await vi.waitFor(() => expect(refused).toBe(1));
+    h.spm.beginDrain();
+    expect(await opening).toBe('rejected');
+    expect(refused).toBe(1);
+    expect(h.store.getChannel(h.channelId)).toBeNull();
+  });
+
+  /** Rejections nobody handles, which end the seller's process; collected here in place of the test runner's own listener. */
+  function collectUnhandled(): unknown[] {
+    const unhandled: unknown[] = [];
+    const before = process.listeners('unhandledRejection');
+    const collect = (reason: unknown): void => { unhandled.push(reason); };
+    process.removeAllListeners('unhandledRejection');
+    process.on('unhandledRejection', collect);
+    cleanups.push(() => {
+      process.off('unhandledRejection', collect);
+      for (const listener of before) process.on('unhandledRejection', listener);
+    });
+    return unhandled;
+  }
+  const turns = async (): Promise<void> => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+
+  it('ends quietly when the stop comes while the periodic check waits for a close', async () => {
+    const h = await sellerOpeningOneOff('periodic-check');
+    const { sent } = neverMined(h);
+    const unhandled = collectUnhandled();
+    const dataDir = join(tmpDir, 'periodic-node');
+    const node = new AntseedNode({ role: 'seller', dataDir, shutdownDrainTimeoutMs: 20, payments: { enabled: true, rpcUrl: 'http://127.0.0.1:1', channelsAddress: CHANNELS_ADDR, chainId: CHAIN_ID } as any });
+    const inner = node as any;
+    Object.assign(inner, { _identity: h.seller, _started: true });
+    const startupClient = vi.spyOn(SellerPaymentManager.prototype, 'channelsClient', 'get').mockReturnValue({ getBlockNumber: async () => 1 } as any);
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+    try {
+      await inner._initializePayments(dataDir);
+      startupClient.mockRestore();
+      Object.assign(inner._sellerPaymentManager, { _channelsClient: h.spm.channelsClient, pollCloseRequested: async () => 1 });
+      // An accepted video past its 24 hours, which the next check closes.
+      const old = Date.now() - 25 * 3600_000;
+      h.fake.chain.set(h.channelId, { deposit: 800_000n, settled: 0n, status: 1 });
+      inner._channelStore.upsertChannel({
+        sessionId: h.channelId, peerId: h.buyer.peerId, role: CHANNEL_ROLE.SELLER, channelKind: CHANNEL_KIND.ONE_OFF, oneOffRequestId: 'video',
+        sellerEvmAddr: h.seller.wallet.address, buyerEvmAddr: h.buyer.wallet.address, nonce: 0, authMax: '0', previousConsumption: '800000',
+        deadline: Math.floor(Date.now() / 1000) + 3600, previousSessionId: '', tokensDelivered: '0', requestCount: 1, reservedAt: old,
+        settledAt: null, settledAmount: null, status: 'active', createPending: false, createdAt: old, updatedAt: old,
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(sent).toHaveLength(1));
+      const stopping = node.stop();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await stopping;
+      await turns();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(unhandled).toEqual([]);
+  });
+
+  it('ends quietly when the stop comes while the close a buyer asked for is being mined', async () => {
+    const h = await sellerOpeningOneOff('close-request');
+    expect(await h.openSession()).toBe('reserved');
+    h.store.upsertChannel({
+      ...h.store.getChannel(h.channelId)!, authMax: '500000', tokensDelivered: '500000', requestCount: 1,
+      latestSpendingAuthSig: '0x' + '11'.repeat(64) + '1b', latestBuyerSig: '0x' + '11'.repeat(64) + '1b',
+    });
+    const { sent } = neverMined(h);
+    const unhandled = collectUnhandled();
+    const conn = new PeerConnection({ remotePeerId: h.buyer.peerId as PeerId, isInitiator: false });
+    (conn as any)._state = ConnectionState.Open;
+    const realSend = conn.send.bind(conn);
+    // Closed, it throws as the real one does.
+    const answers = vi.spyOn(conn, 'send').mockImplementation((data) => { if (conn.state !== ConnectionState.Open) realSend(data); });
+    const node = Object.assign(h.node(20), {
+      _connectionManager: { connections: new Map([[h.buyer.peerId, conn]]), getConnection: () => conn, closeAll: () => conn.close() },
+    });
+    (node as any)._handleIncomingConnection(conn);
+    new PaymentMux({ send: (frame: Uint8Array) => conn.emit('message', frame) } as any)
+      .sendCloseChannelRequest({ version: 1, channelId: h.channelId });
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    await node.stop();
+    await vi.waitFor(() => expect(answers).toHaveBeenCalled());
+    await turns();
+    expect(unhandled).toEqual([]);
   });
 
   /** The real client on an RPC that never shows a receipt; `sent` are the transactions it took. */

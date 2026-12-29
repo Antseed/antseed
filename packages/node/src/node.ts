@@ -2962,9 +2962,17 @@ export class AntseedNode extends EventEmitter {
           });
       });
       paymentMux.onCloseChannelRequest((payload) => {
+        // A stop, or the buyer, can close the connection while the close is still being mined.
+        const answer = (result: CloseChannelResultPayload): void => {
+          try {
+            paymentMux.sendCloseChannelResult(result);
+          } catch (err) {
+            debugWarn(`[Node] CloseChannelResult not sent to ${buyerPeerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`);
+          }
+        };
         void spm.handleCloseChannelRequest(buyerPeerId, payload, paymentMux)
           .then((result) => {
-            paymentMux.sendCloseChannelResult(result);
+            answer(result);
             if (result.status === 'closed') {
               this.emit('payment:channel-closed', {
                 buyerPeerId,
@@ -2976,7 +2984,7 @@ export class AntseedNode extends EventEmitter {
           })
           .catch((err) => {
             debugWarn(`[Node] CloseChannelRequest handler error for ${buyerPeerId.slice(0, 12)}...: ${formatRpcErrorForLog(err)}`);
-            paymentMux.sendCloseChannelResult({
+            answer({
               version: 1,
               channelId: payload.channelId,
               status: 'rejected',
@@ -3281,7 +3289,9 @@ export class AntseedNode extends EventEmitter {
 
       // Start periodic timeout checker + CloseRequested poller (every 60s)
       this._timeoutCheckerInterval = setInterval(() => {
-        void this._sellerPaymentManager?.checkTimeouts();
+        void this._sellerPaymentManager?.checkTimeouts().catch((err: unknown) => {
+          debugWarn(`[Node] Channel timeout check failed: ${err instanceof Error ? err.message : err}`);
+        });
         if (this._sellerPaymentManager) {
           void this._sellerPaymentManager.pollCloseRequested(this._closeRequestedFromBlock).then((nextBlock) => {
             this._closeRequestedFromBlock = nextBlock;

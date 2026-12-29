@@ -465,6 +465,34 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.buyer.getCumulativeAmount(h.peer.peerId)).toBe(CHAT_DELIVERED);
   });
 
+  it('bills a chat when one ReserveAuth is sent for a session channel and for a video channel at once', async () => {
+    const h = setup({ videoPricing: 'cheap' });
+    const land = h.reserve.getMockImplementation()!;
+    // Mined one after the other, a moment after they are sent.
+    h.reserve.mockImplementation(async (...args: unknown[]) => { await new Promise((resolve) => setTimeout(resolve, 100)); return land(...args); });
+    const mux = h.negotiator.getOrCreatePaymentMux(h.sellerIdentity.peerId, h.buyerConn as any);
+    const send = mux.sendSpendingAuth.bind(mux);
+    let channelId = '';
+    mux.sendSpendingAuth = (payload: SpendingAuthPayload) => {
+      if (payload.oneOffRequestId && !channelId) {
+        channelId = payload.channelId;
+        const { oneOffRequestId: _request, reserveBatch: _batch, ...session } = payload;
+        send(session);
+      }
+      send(payload);
+    };
+    void h.send(h.videoRequest('video-1')).catch(() => {});
+    await vi.waitFor(() => expect(h.reserve).toHaveBeenCalledTimes(2));
+    await Promise.allSettled(h.reserve.mock.results.map((result) => result.value));
+    await h.settle();
+    expect(h.sessionChannelId()).toBe(channelId);
+
+    const billed = vi.spyOn(h.seller, 'recordSpend');
+    expect((await h.send(h.chatRequest('chat-1'))).statusCode).toBe(200);
+    await h.settle();
+    expect(billed.mock.calls.map((call) => call.slice(0, 2))).toEqual([[channelId, CHAT_DELIVERED]]);
+  });
+
   it('charges each chat once through the seller NeedAuth the request handler made chargeable', async () => {
     const h = setup();
     const needAuth = vi.spyOn(h.buyer, 'handleNeedAuth');
