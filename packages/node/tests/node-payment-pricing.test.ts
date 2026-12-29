@@ -48,9 +48,7 @@ describe('completed-request seller payments', () => {
         headers: { 'content-type': 'application/json', ...routingHeaders },
         body: new TextEncoder().encode(JSON.stringify(body)), ...patch,
       }) });
-      // A streamed answer's chunks are their own frames; its start is the response.
-      return frames.map(frame => decodeFrame(frame).message!).filter(message => message.type === MessageType.HttpResponse)
-        .map(message => decodeHttpResponse(message.payload)).reverse().find(response => response.requestId === requestId)!;
+      return responseFor(frames, requestId);
     };
     return { provider, spm, paymentMux, send };
   }
@@ -451,6 +449,12 @@ function makeConn(sentFrames: Uint8Array[]): any {
     hasRemoteCapability: () => false,
     remoteAddress: '203.0.113.7',
   };
+}
+
+/** The latest response sent for `requestId`. A streamed answer's chunks are their own frames; its start is the response. */
+function responseFor(frames: Uint8Array[], requestId: string) {
+  return frames.map(frame => decodeFrame(frame).message!).filter(message => message.type === MessageType.HttpResponse)
+    .map(message => decodeHttpResponse(message.payload)).reverse().find(response => response.requestId === requestId)!;
 }
 
 function makeSellerRequestHandler(
@@ -3229,22 +3233,26 @@ describe('speech seller payments', () => {
   });
 });
 
-describe('requests in flight on a session channel', () => {
+describe('unpaid requests in flight on a session channel', () => {
   // $10 per million tokens each way: a request that asks for at most 40k
   // output tokens is estimated at a little over 400_000 (0.40 USDC).
   const reserve = 1_000_000n;
-  function setup(options: { maxTokens?: number } = {}) {
+  const boundary = 'form-boundary';
+  const answer = (requestId: string, statusCode: number, usage: { prompt_tokens: number; completion_tokens: number }) => ({
+    requestId, statusCode, headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage })),
+  });
+  function setup(options: { maxTokens?: number; buyerSigns?: boolean } = {}) {
     let spent = 0n;
     let accepted = 0n;
+    const paymentWaiters: Array<(reached: boolean) => void> = [];
     const provider = makeProvider(10, 10, { name: 'openai', services: ['test-model'] });
     let release!: () => void;
     let gate = new Promise<void>(resolve => { release = resolve; });
+    let respond = async (request: SerializedHttpRequest) => answer(request.requestId, 200, { prompt_tokens: 10, completion_tokens: 10 });
     const handleRequest = vi.fn(async (request: SerializedHttpRequest) => {
       await gate;
-      return {
-        requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
-        body: new TextEncoder().encode(JSON.stringify({ choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 10, completion_tokens: 10 } })),
-      };
+      return respond(request);
     });
     provider.handleRequest = handleRequest;
     const spm = makeSpmMock({
@@ -3252,31 +3260,41 @@ describe('requests in flight on a session channel', () => {
       getCumulativeSpend: () => spent,
       getAcceptedCumulative: () => accepted,
       recordSpend: vi.fn((_channel: string, amount: bigint) => { spent += amount; }),
+      // A buyer that signs as answers arrive is waited for; one that never signs is not.
+      awaitAcceptedAtLeast: vi.fn(async (_channel: string, target: bigint) => accepted >= target
+        || (options.buyerSigns === true && new Promise<boolean>(resolve => paymentWaiters.push(resolve)))),
     });
     const frames: Uint8Array[] = [];
     const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
     const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any);
     let messageId = 0;
-    const send = async (requestId: string) => {
+    const send = async (requestId: string, form = false) => {
       messageId += 1;
-      const body = { model: 'test-model', messages: [{ role: 'user', content: 'hi' }], ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}) };
+      const json = { model: 'test-model', messages: [{ role: 'user', content: 'hi' }], ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}) };
       await mux.handleFrame({ type: MessageType.HttpRequest, messageId, payload: encodeHttpRequest({
         requestId, method: 'POST', path: '/v1/chat/completions',
-        headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(JSON.stringify(body)),
+        headers: { 'content-type': form ? `multipart/form-data; boundary=${boundary}` : 'application/json' },
+        body: new TextEncoder().encode(form
+          ? `--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\ntest-model\r\n--${boundary}--\r\n`
+          : JSON.stringify(json)),
       }) });
-      return frames.map(frame => decodeFrame(frame).message!).filter(message => message.type === MessageType.HttpResponse)
-        .map(message => decodeHttpResponse(message.payload)).find(response => response.requestId === requestId)!;
+      return responseFor(frames, requestId);
     };
     return {
-      spm, handleRequest, send,
+      spm, handler, handleRequest, send,
       /** The buyer signs everything served so far. */
-      signAll: () => { accepted = spent; },
+      signAll: () => {
+        accepted = spent;
+        for (const resolve of paymentWaiters.splice(0)) resolve(accepted > 0n);
+      },
+      respondWith: (next: typeof respond) => { respond = next; },
       openGate: () => release(),
       closeGate: () => { gate = new Promise<void>(resolve => { release = resolve; }); },
     };
   }
+  const statuses = async (pending: Promise<{ statusCode: number }>[]) => (await Promise.all(pending)).map(response => response.statusCode).sort();
 
-  it('admits concurrent requests on a fresh channel only while their estimates fit the reserve', async () => {
+  it('admits a flood on a channel the buyer signed nothing on only while its estimates fit the reserve', async () => {
     const harness = setup({ maxTokens: 40_000 });
     const pending = ['a', 'b', 'c', 'd', 'e'].map(id => harness.send(id));
     // Two estimates fit in the reserve; the rest are refused before any reaches the provider.
@@ -3288,16 +3306,26 @@ describe('requests in flight on a session channel', () => {
     expect(refused.headers['retry-after']).toBeDefined();
     expect(JSON.parse(new TextDecoder().decode(refused.body))).toMatchObject({ error: { code: 'channel_reserve_in_flight' } });
     expect(harness.handleRequest).toHaveBeenCalledTimes(2);
-    // A refusal never closes the channel: the buyer retries once the work in flight ends.
+    // A refusal never closes the channel: an honest buyer's first payment lifts it.
     expect(harness.spm.settleSession).not.toHaveBeenCalled();
+  });
 
-    // The finished requests released what they held: the next batch fits again.
+  it('admits the waiting requests of a buyer that signs as answers arrive', async () => {
+    const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+    const pending = ['a', 'b', 'c', 'd', 'e'].map(id => harness.send(id));
+    await vi.waitFor(() => expect(harness.handleRequest.mock.calls.length).toBeGreaterThanOrEqual(2));
+    harness.openGate();
+    // The first answers are paid, and the requests that waited for that payment are served.
+    await vi.waitFor(() => expect(harness.spm.recordSpend.mock.calls.length).toBeGreaterThanOrEqual(2));
+    harness.signAll();
+    expect(await statuses(pending)).toEqual([200, 200, 200, 200, 200]);
+    // Once the buyer pays, its concurrent requests are admitted at once, as before.
     harness.signAll();
     harness.closeGate();
-    const next = ['f', 'g', 'h'].map(id => harness.send(id));
-    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(4));
+    const next = ['f', 'g', 'h', 'i'].map(id => harness.send(id));
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(9));
     harness.openGate();
-    expect((await Promise.all(next)).map(response => response.statusCode).sort()).toEqual([200, 200, 429]);
+    expect(await statuses(next)).toEqual([200, 200, 200, 200]);
   });
 
   it('holds a request that names no output limit at the default output reservation', async () => {
@@ -3306,9 +3334,47 @@ describe('requests in flight on a session channel', () => {
     const pending = Array.from({ length: 16 }, (_, index) => harness.send(`r-${index}`));
     await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(12));
     harness.openGate();
-    const statuses = (await Promise.all(pending)).map(response => response.statusCode);
-    expect(statuses.filter(status => status === 200)).toHaveLength(12);
-    expect(statuses.filter(status => status === 429)).toHaveLength(4);
+    const all = await statuses(pending);
+    expect(all.filter(status => status === 200)).toHaveLength(12);
+    expect(all.filter(status => status === 429)).toHaveLength(4);
+  });
+
+  it('holds a token-priced multipart request, whose output limit it cannot read, at the default output reservation', async () => {
+    const harness = setup();
+    const pending = Array.from({ length: 16 }, (_, index) => harness.send(`form-${index}`, true));
+    await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(12));
+    harness.openGate();
+    const all = await statuses(pending);
+    expect(all.filter(status => status === 200)).toHaveLength(12);
+    expect(all.filter(status => status === 429)).toHaveLength(4);
+  });
+
+  it('releases what a request held however it ends', async () => {
+    const harness = setup({ maxTokens: 40_000 });
+    const held = (harness.handler as unknown as { _inFlightEstimates: Map<string, bigint> })._inFlightEstimates;
+    harness.respondWith(async request => {
+      if (request.requestId.startsWith('throws')) throw new Error('upstream gone');
+      return answer(request.requestId, request.requestId.startsWith('fails') ? 500 : 200, { prompt_tokens: 10, completion_tokens: 10 });
+    });
+    // A provider error and an upstream error are not billed, and what they held is free again:
+    // the same pair fits a second time, and the request refused beside them held nothing.
+    for (const round of [1, 2]) {
+      harness.closeGate();
+      const pending = ['throws', 'fails', 'over'].map(id => harness.send(`${id}-${round}`));
+      await vi.waitFor(() => expect(harness.handleRequest).toHaveBeenCalledTimes(2 * round));
+      expect((await pending[2]).statusCode).toBe(429);
+      harness.openGate();
+      expect(await statuses(pending)).toEqual([429, 500, 500]);
+      expect(held.size).toBe(0);
+    }
+    expect(harness.spm.recordSpend.mock.calls.every(([, amount]: [string, bigint]) => amount === 0n)).toBe(true);
+    // A served answer's hold gives way to its recorded spend.
+    harness.closeGate();
+    const served = harness.send('served');
+    await vi.waitFor(() => expect(held.get('session-1')).toBeGreaterThan(0n));
+    harness.openGate();
+    expect((await served).statusCode).toBe(200);
+    expect(held.size).toBe(0);
   });
 
   it('serves one request at a time as before, each paid before the next', async () => {
