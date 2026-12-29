@@ -6,10 +6,9 @@
 /**
  * The prompt tokens a signed response body reports, read as the buyer reads
  * usage (`extractUsage`), inside the one top-level `usage` object: one `"prompt_tokens"` is the whole input; so is
- * one `"input_tokens"` when `input_tokens_details` has `cached_tokens` (a subset). Otherwise `input_tokens` is
- * fresh only, and the cache creation and the cached input are added: the larger of
- * `prompt_tokens_details.cached_tokens` and the cache reads (`cache_read_input_tokens`, else
- * `prompt_cache_hit_tokens`). Other nested breakdowns (e.g. Responses' per-item usage) and text are ignored.
+ * one `"input_tokens"` when `input_tokens_details` or `prompt_tokens_details` has `cached_tokens` (a subset).
+ * Otherwise `input_tokens` is fresh only, and the cache creation and the cache reads (`cache_read_input_tokens`,
+ * else `prompt_cache_hit_tokens`) are added. Other nested breakdowns (e.g. Responses' per-item usage) and text are ignored.
  * Null when the body has no usage to read, or when JSON.parse could read it differently: a member the reader looks
  * for twice (whatever its values; JSON.parse keeps the last), a member name with an escape where usage is read, or
  * a usage value that is neither a whole number nor null (null is absent).
@@ -81,9 +80,8 @@ export function promptTokensOfBody(body: Uint8Array): number | null {
   const input = usage.numbers.get('input_tokens');
   if (input === undefined) return null;
   // `extractUsage` only checks that `cached_tokens` is there, so null counts too.
-  if (usage.seen.has('input_tokens_details.cached_tokens')) return input;
-  const separate = usage.numbers.get('cache_read_input_tokens') ?? usage.numbers.get('prompt_cache_hit_tokens') ?? 0;
-  const cached = Math.max(usage.numbers.get('prompt_tokens_details.cached_tokens') ?? 0, separate);
+  if (usage.seen.has('input_tokens_details.cached_tokens') || usage.seen.has('prompt_tokens_details.cached_tokens')) return input;
+  const cached = usage.numbers.get('cache_read_input_tokens') ?? usage.numbers.get('prompt_cache_hit_tokens') ?? 0;
   return input + (usage.numbers.get('cache_creation_input_tokens') ?? 0) + cached;
 }
 

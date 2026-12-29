@@ -217,10 +217,28 @@ describe('extractUsage', () => {
     ['cache_read_input_tokens beside prompt_tokens', { prompt_tokens: 100, completion_tokens: 5, cache_read_input_tokens: 10_000_000 }],
     ['input_tokens_details.cached_tokens beside input_tokens', { input_tokens: 100, output_tokens: 5, input_tokens_details: { cached_tokens: 10_000_000 } }],
     ['input_tokens_details beside cache_read_input_tokens', { input_tokens: 100, output_tokens: 5, cache_read_input_tokens: 10_000_000, input_tokens_details: { cached_tokens: 0 } }],
+    ['prompt_tokens_details.cached_tokens beside input_tokens', { input_tokens: 100, output_tokens: 5, prompt_tokens_details: { cached_tokens: 10_000_000 } }],
   ])('caps cached tokens at the prompt size in the subset shape (%s)', (_shape, usage) => {
     const result = extractUsage({ usage });
     expect(result).toEqual({ inputTokens: 100, outputTokens: 5, freshInputTokens: 0, cachedInputTokens: 100 });
     expect(result.freshInputTokens + result.cachedInputTokens).toBe(result.inputTokens);
+  });
+
+  it('reads prompt_tokens_details.cached_tokens beside input_tokens as a subset of the input', () => {
+    const result = extractUsage({ usage: { input_tokens: 1000, output_tokens: 50, prompt_tokens_details: { cached_tokens: 800 } } });
+    expect(result).toEqual({ inputTokens: 1000, outputTokens: 50, freshInputTokens: 200, cachedInputTokens: 800 });
+  });
+
+  it('leaves cache writes out of the subset shape, where the prompt count already holds them', () => {
+    const result = extractUsage({
+      usage: {
+        prompt_tokens: 1000,
+        completion_tokens: 50,
+        prompt_tokens_details: { cached_tokens: 600 },
+        cache_creation_input_tokens: 300,
+      },
+    });
+    expect(result).toEqual({ inputTokens: 1000, outputTokens: 50, freshInputTokens: 400, cachedInputTokens: 600 });
   });
 
   it('keeps fresh + cached equal to the input in the separate shape', () => {

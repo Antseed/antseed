@@ -33,7 +33,8 @@ describe('promptTokensOfBody', () => {
     expect(read('{"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":4},"cache_read_input_tokens":4}}')).toBe(12);
     expect(read('{"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":null},"cache_read_input_tokens":4}}')).toBe(12);
     expect(read('{"usage":{"input_tokens":50,"cache_read_input_tokens":70,"input_tokens_details":{"reasoning":1}}}')).toBe(120);
-    expect(read('{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":30},"cache_read_input_tokens":20}}')).toBe(130);
+    expect(read('{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":30},"cache_read_input_tokens":20}}')).toBe(100);
+    expect(read('{"usage":{"input_tokens":100,"prompt_tokens_details":{"cached_tokens":null},"cache_read_input_tokens":20}}')).toBe(100);
   });
 
   it('agrees with the buyer (extractUsage) on every usage shape it reads', () => {
@@ -45,6 +46,7 @@ describe('promptTokensOfBody', () => {
       { input_tokens: 150, cache_creation_input_tokens: 50, cache_read_input_tokens: 600 },
       { input_tokens: 50, cache_read_input_tokens: 70, input_tokens_details: {} },
       { input_tokens: 100, prompt_tokens_details: { cached_tokens: 30 }, cache_read_input_tokens: 20 },
+      { input_tokens: 100, prompt_tokens_details: { cached_tokens: 30 } },
     ];
     for (const usage of shapes) {
       expect(read(JSON.stringify({ usage }))).toBe(extractUsage({ usage }).inputTokens);

@@ -328,8 +328,9 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
   //     alongside input_tokens, where input_tokens is already fresh-only.
   //     fresh = input_tokens; total logical input = fresh + cached.
   // Some providers (e.g. Venice) emit BOTH fields for the same cache hit.
-  // Discriminate by the input field, not the cache field: prompt_tokens or
-  // input_tokens_details.cached_tokens always implies subset semantics.
+  // Discriminate by the input field, not the cache field: prompt_tokens or a
+  // details object's cached_tokens (prompt_tokens_details or
+  // input_tokens_details) always implies subset semantics.
   const promptDetails = usage.prompt_tokens_details && typeof usage.prompt_tokens_details === 'object'
     ? (usage.prompt_tokens_details as Record<string, unknown>)
     : {};
@@ -339,7 +340,9 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
   const subsetCached = toNonNegativeInt(promptDetails.cached_tokens ?? inputDetails.cached_tokens);
   const separateCached = toNonNegativeInt(usage.cache_read_input_tokens ?? usage.prompt_cache_hit_tokens);
 
-  const isSubsetShape = hasPromptTokens || inputDetails.cached_tokens !== undefined;
+  const isSubsetShape = hasPromptTokens
+    || promptDetails.cached_tokens !== undefined
+    || inputDetails.cached_tokens !== undefined;
   const reportedCached = Math.max(subsetCached, separateCached);
   const rawInput = isSubsetShape ? baseInput : baseInput + cacheCreationInputTokens;
   // In the subset shape the cache hits are part of the input count, so they
