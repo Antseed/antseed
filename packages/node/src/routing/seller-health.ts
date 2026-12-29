@@ -5,9 +5,9 @@
  * model: how often requests succeed, how soon the answer starts and how fast
  * it streams. Observations fade with a half-life, so a seller that blipped
  * once barely moves and a seller that fixed itself recovers as soon as it
- * serves again — no timers. One slow answer moves a seller's first-token time
- * only a step, and a slow one fades while the seller gets no new sample, so it
- * is tried again. Trust stays a gate applied before this: every
+ * serves again — no timers. One slow answer moves the first-token time that
+ * ranks a seller only a step, and a slow one fades while the seller gets no
+ * new sample, so it is tried again. Trust stays a gate applied before this: every
  * seller the buyer has not used starts from the same prior, so with no
  * observations the order is plain price order.
  *
@@ -72,15 +72,23 @@ const NON_STREAMED_MAX_START_FLOOR_MS = 1_000
 const MAX_PROVEN_SPEED_STEP = 2
 const LATENCY_EMA_ALPHA = 0.3
 /**
- * One answer's start counts as at most this many times the recorded one, plus a second: a payment, a cold model or a
- * hiccup can hold a single answer for many seconds. A seller that stays slow still climbs with every answer.
+ * For ranking, one answer's start counts as at most this many times the recorded one, plus a second: a payment, a cold
+ * model or a hiccup can hold a single answer for many seconds. A seller that stays slow climbs with every answer.
  */
-const MAX_FIRST_TOKEN_STEP = 2
-const MAX_FIRST_TOKEN_STEP_EXTRA_MS = 1_000
+const MAX_START_STEP = 2
+const MAX_START_STEP_EXTRA_MS = 1_000
+/** A slow record fades half as fast after each new try that was as slow again, up to this many times. */
+const MAX_SLOW_RETRIES = 3
 const MIN_THROUGHPUT_TOKENS = 20
 const MAX_ENTRIES = 2_048
 /** Entries not observed for a day carry no weight worth keeping. */
 const RETENTION_MS = 24 * 60 * 60_000
+
+/**
+ * The first-token time that ranks a seller, when it last took a sample, and how many answers after a pause (of
+ * `SELLER_STALE_AFTER_MS` or more) in a row were about the same.
+ */
+export type RoutingStart = { ms: number; at: number; confirmed: number }
 
 export type SellerHealthStats = {
   /** Time-decayed count of successful requests. */
@@ -97,9 +105,13 @@ export type SellerHealthStats = {
    * not displace directly measured streaming latency.
    */
   streamFirstTokenMs?: number | null
-  /** When `firstTokenMs` and `streamFirstTokenMs` last took a sample; `lastSuccessAt` counts where it is missing. */
-  firstTokenAt?: number
-  streamFirstTokenAt?: number
+  /**
+   * The same two times as routing ranks by them: a single slow answer counts for a bounded step, and an old record
+   * gives way to a faster answer. The typical times above stay plain averages, because answer timeouts follow them.
+   * Missing in a record saved before these existed: the typical time then counts, as of the last success.
+   */
+  routingStart?: RoutingStart | null
+  routingStreamStart?: RoutingStart | null
   /** Typical output speed once the answer streams. */
   tokensPerSecond: number | null
   /**
@@ -154,16 +166,26 @@ function ageWeight(ageMs: number, halfLifeMs: number): number {
   return 0.5 ** (Math.max(0, ageMs) / halfLifeMs)
 }
 
-/** A first-token time after one more answer: a slow answer counts for a step, and a faster one displaces an old record. */
-function nextFirstTokenMs(previous: number | null, sample: number, ageMs: number, halfLifeMs: number): number {
-  if (previous === null) return sample
-  if (sample >= previous) return ema(previous, Math.min(sample, previous * MAX_FIRST_TOKEN_STEP + MAX_FIRST_TOKEN_STEP_EXTRA_MS))
-  const kept = (1 - LATENCY_EMA_ALPHA) * ageWeight(ageMs, halfLifeMs)
-  return previous * kept + sample * (1 - kept)
+function nextRoutingStart(previous: RoutingStart | null, sample: number, now: number, halfLifeMs: number): RoutingStart {
+  if (previous === null) return { ms: sample, at: now, confirmed: 0 }
+  const same = sample <= previous.ms * 2 && sample >= previous.ms / 2
+  const confirmed = same ? Math.min(MAX_SLOW_RETRIES, previous.confirmed + Number(now - previous.at >= SELLER_STALE_AFTER_MS)) : 0
+  if (sample >= previous.ms) {
+    return { ms: ema(previous.ms, Math.min(sample, previous.ms * MAX_START_STEP + MAX_START_STEP_EXTRA_MS)), at: now, confirmed }
+  }
+  const kept = (1 - LATENCY_EMA_ALPHA) * ageWeight(now - previous.at, halfLifeMs)
+  return { ms: previous.ms * kept + sample * (1 - kept), at: now, confirmed }
 }
 
 function finiteNonNegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function parseRoutingStart(value: unknown, now: number): RoutingStart | null {
+  const start = value as Partial<RoutingStart> | null | undefined
+  if (!finiteNonNegative(start?.ms) || !finiteNonNegative(start.at)) return null
+  const confirmed = finiteNonNegative(start.confirmed) ? Math.min(MAX_SLOW_RETRIES, start.confirmed) : 0
+  return { ms: start.ms, at: Math.min(start.at, now), confirmed }
 }
 
 function positiveThroughputOrNull(value: unknown): number | null {
@@ -178,12 +200,12 @@ export function sellerHealthKey(peerId: string, serviceId: string | null | undef
 export class SellerHealthBook {
   private readonly _entries = new Map<string, SellerHealthStats>()
 
-  constructor(private readonly _halfLifeMs = SELLER_HEALTH_HALF_LIFE_MS) {}
+  constructor(readonly halfLifeMs = SELLER_HEALTH_HALF_LIFE_MS) {}
 
   private _decayed(stats: SellerHealthStats, now: number): SellerHealthStats {
     const elapsed = now - stats.decayedAt
     if (elapsed <= 0) return stats
-    const factor = ageWeight(elapsed, this._halfLifeMs)
+    const factor = ageWeight(elapsed, this.halfLifeMs)
     return { ...stats, successes: stats.successes * factor, failures: stats.failures * factor, decayedAt: now }
   }
 
@@ -202,10 +224,6 @@ export class SellerHealthBook {
     this._update(peerId, serviceId, now, (stats) => {
       const next = { ...stats, successes: stats.successes + 1, lastSuccessAt: now }
       if (!timing) return next
-      const recordStart = (sample: number): void => {
-        next.firstTokenMs = nextFirstTokenMs(stats.firstTokenMs, sample, now - firstTokenAt(stats, false), this._halfLifeMs)
-        next.firstTokenAt = now
-      }
       const outputTokens = finiteNonNegative(timing.outputTokens) ? timing.outputTokens : 0
       // Time to the first frame for a stream, or time to the full reply otherwise.
       const initialResponseMs = finiteNonNegative(timing.firstTokenMs) ? timing.firstTokenMs : null
@@ -222,9 +240,10 @@ export class SellerHealthBook {
       }
       if (timing.streamed) {
         if (initialResponseMs !== null) {
-          recordStart(initialResponseMs)
-          next.streamFirstTokenMs = nextFirstTokenMs(stats.streamFirstTokenMs ?? null, initialResponseMs, now - firstTokenAt(stats, true), this._halfLifeMs)
-          next.streamFirstTokenAt = now
+          next.firstTokenMs = ema(stats.firstTokenMs, initialResponseMs)
+          next.streamFirstTokenMs = ema(stats.streamFirstTokenMs ?? null, initialResponseMs)
+          next.routingStart = nextRoutingStart(sharedStart(stats), initialResponseMs, now, this.halfLifeMs)
+          next.routingStreamStart = nextRoutingStart(streamStart(stats), initialResponseMs, now, this.halfLifeMs)
         }
         const measuredSample = throughputSample(outputTokens, streamMs)
         if (measuredSample !== null) next.tokensPerSecond = ema(stats.tokensPerSecond, measuredSample)
@@ -233,7 +252,9 @@ export class SellerHealthBook {
         // updated, to estimate when it started. Where that leaves nothing, a share of the answer counts.
         const generationMs = estimateGenerationMs(outputTokens, wholeAnswerTokensPerSecond(next))
         const leastStartMs = Math.min(wholeMs * NON_STREAMED_MIN_START_SHARE, NON_STREAMED_MAX_START_FLOOR_MS)
-        recordStart(Math.max(leastStartMs, wholeMs - generationMs))
+        const startMs = Math.max(leastStartMs, wholeMs - generationMs)
+        next.firstTokenMs = ema(stats.firstTokenMs, startMs)
+        next.routingStart = nextRoutingStart(sharedStart(stats), startMs, now, this.halfLifeMs)
       }
       return next
     })
@@ -338,8 +359,8 @@ export class SellerHealthBook {
         decayedAt,
         firstTokenMs,
         streamFirstTokenMs,
-        firstTokenAt: finiteNonNegative(value.firstTokenAt) ? Math.min(value.firstTokenAt, now) : lastSuccessAt,
-        streamFirstTokenAt: finiteNonNegative(value.streamFirstTokenAt) ? Math.min(value.streamFirstTokenAt, now) : lastSuccessAt,
+        routingStart: parseRoutingStart(value.routingStart, now),
+        routingStreamStart: parseRoutingStart(value.routingStreamStart, now),
         tokensPerSecond,
         provenTokensPerSecond: positiveThroughputOrNull(value.provenTokensPerSecond),
         lastSuccessAt,
@@ -419,8 +440,8 @@ export type AdaptiveRouteScore = {
 export type NetworkSpeed = {
   firstTokenMs: number
   tokensPerSecond: number
-  /** Typical among the sellers with a recent sample: what an old slow first-token time fades to. */
-  recentFirstTokenMs?: number | null
+  /** The fastest seller's first-token time, however old: what a slow one fades to. Without it, `firstTokenMs` is. */
+  fastestFirstTokenMs?: number | null
 }
 
 function median(values: number[]): number | null {
@@ -435,24 +456,29 @@ function observedFirstTokenMs(stats: SellerHealthStats | null, streamed = false)
   return (streamed ? stats?.streamFirstTokenMs : null) ?? stats?.firstTokenMs ?? null
 }
 
-/** When the figure `observedFirstTokenMs` gives was last measured. */
-function firstTokenAt(stats: SellerHealthStats, streamed: boolean): number {
-  return (streamed && stats.streamFirstTokenMs != null ? stats.streamFirstTokenAt : stats.firstTokenAt) ?? stats.lastSuccessAt
+function sharedStart(stats: SellerHealthStats): RoutingStart | null {
+  return stats.firstTokenMs === null ? null : stats.routingStart ?? { ms: stats.firstTokenMs, at: stats.lastSuccessAt, confirmed: 0 }
 }
 
-function medianFirstTokenMs(stats: Array<SellerHealthStats | null>, streamed: boolean): number | null {
-  return median(stats.flatMap((entry) => observedFirstTokenMs(entry, streamed) ?? []))
+function streamStart(stats: SellerHealthStats): RoutingStart | null {
+  return stats.streamFirstTokenMs == null ? null : stats.routingStreamStart ?? { ms: stats.streamFirstTokenMs, at: stats.lastSuccessAt, confirmed: 0 }
+}
+
+/** What routing recorded for a seller: for a streamed request, on its streams when it has any. */
+function recordedStart(stats: SellerHealthStats | null, streamed: boolean): RoutingStart | null {
+  return stats && ((streamed ? streamStart(stats) : null) ?? sharedStart(stats))
 }
 
 /**
- * The first-token time routing counts for a seller the buyer has measured. A slow one fades with its age to what is
- * typical now, or to what the seller reports when that is slower: a seller that gets no traffic because of it gives
- * no new sample, and would stay last until its record expires. Fading no further keeps a slow seller from leading.
+ * The first-token time routing counts for a seller the buyer has measured. A slow one fades with its age to that of
+ * the fastest seller, or to what the seller itself reports when that is slower: a seller that gets no traffic because
+ * of it gives no new sample, and would stay out until its record expires. A seller that is still slow is out again
+ * after its next answer, for longer each time. The fastest one is known however rarely the buyer sends requests, and
+ * one slow answer cannot raise it, as it could a median of a few sellers.
  */
-function countedFirstTokenMs(stats: SellerHealthStats | null, streamed: boolean, typicalMs: number, now: number): number | null {
-  const recorded = observedFirstTokenMs(stats, streamed)
-  if (!stats || recorded === null || recorded <= typicalMs) return recorded
-  return typicalMs + (recorded - typicalMs) * ageWeight(now - firstTokenAt(stats, streamed), SELLER_HEALTH_HALF_LIFE_MS)
+function countedFirstTokenMs(start: RoutingStart | null, floorMs: number, now: number, halfLifeMs: number): number | null {
+  if (start === null || start.ms <= floorMs) return start?.ms ?? null
+  return floorMs + (start.ms - floorMs) * ageWeight(now - start.at, halfLifeMs * 2 ** start.confirmed)
 }
 
 /**
@@ -482,8 +508,13 @@ function throughputSample(outputTokens: number, durationMs: number | null): numb
 
 /** Typical speed among sellers the buyer has measured, used for sellers it has not. */
 export function networkSpeed(stats: Array<SellerHealthStats | null>, streamed = false): NetworkSpeed {
+  const starts = stats.flatMap((entry) => recordedStart(entry, streamed)?.ms ?? [])
   return {
-    firstTokenMs: medianFirstTokenMs(stats, streamed) ?? DEFAULT_FIRST_TOKEN_MS,
+    fastestFirstTokenMs: starts.length > 0 ? Math.min(...starts) : null,
+    firstTokenMs: median(stats.flatMap((entry) => {
+      const ms = observedFirstTokenMs(entry, streamed)
+      return ms != null ? [ms] : []
+    })) ?? DEFAULT_FIRST_TOKEN_MS,
     tokensPerSecond: median(stats.flatMap((entry) => entry?.tokensPerSecond != null ? [entry.tokensPerSecond] : [])) ?? DEFAULT_TOKENS_PER_SECOND,
   }
 }
@@ -495,11 +526,17 @@ export function scoreAdaptiveRoute(
   network: NetworkSpeed,
   now: number,
   timeValueUsdPerSecond = DEFAULT_TIME_VALUE_USD_PER_SECOND,
+  /** The half-life of the book the stats come from. */
+  halfLifeMs = SELLER_HEALTH_HALF_LIFE_MS,
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
   const reportedFirstTokenMs = input.reported?.firstTokenMsP50
-  const typicalFirstTokenMs = Math.max(reportedFirstTokenMs ?? 0, network.recentFirstTokenMs ?? network.firstTokenMs)
-  const ownFirstTokenMs = countedFirstTokenMs(stats, shape.streamed === true, typicalFirstTokenMs, now)
+  const ownFirstTokenMs = countedFirstTokenMs(
+    recordedStart(stats, shape.streamed === true),
+    Math.max(reportedFirstTokenMs ?? 0, network.fastestFirstTokenMs ?? network.firstTokenMs),
+    now,
+    halfLifeMs,
+  )
   const fallbackFirstTokenMs = reportedFirstTokenMs !== undefined
     ? Math.max(reportedFirstTokenMs, network.firstTokenMs / MAX_REPORTED_SPEED_FACTOR)
     : network.firstTokenMs
@@ -582,12 +619,10 @@ export function orderAdaptiveRoutes<T>(
     const { peerId, serviceId } = inputs.get(candidate)!
     return [candidate, book.stats(peerId, serviceId, now)]
   }))
-  const streamed = shape.streamed === true
-  const recent = [...stats.values()].filter((entry) => entry !== null && now - firstTokenAt(entry, streamed) < SELLER_STALE_AFTER_MS)
-  const network = { ...networkSpeed([...stats.values()], streamed), recentFirstTokenMs: medianFirstTokenMs(recent, streamed) }
+  const network = networkSpeed([...stats.values()], shape.streamed)
   const scores = new Map(candidates.map((candidate) => [
     candidate,
-    scoreAdaptiveRoute(inputs.get(candidate)!, stats.get(candidate)!, shape, network, now, options.timeValueUsdPerSecond),
+    scoreAdaptiveRoute(inputs.get(candidate)!, stats.get(candidate)!, shape, network, now, options.timeValueUsdPerSecond, book.halfLifeMs),
   ]))
 
   // Priced sellers first, then by expected cost; ties keep the incoming order.
