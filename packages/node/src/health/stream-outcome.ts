@@ -1,15 +1,7 @@
-import { chatResponseFailure, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter';
+import { type ChatFailure, chatResponseFailure, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter';
 
-type ChatFailure = ReturnType<typeof chatResponseFailure>;
-
-/** A provider may stream even a one-token probe. Use the live parser for buffered streams too. */
-export function bufferedChatFailure(body: Uint8Array, choices: 'first' | 'all'): ChatFailure {
-  const parsed = parseJsonObject(body);
-  if (parsed) return chatResponseFailure(parsed, null, choices);
-  const stream = new StreamOutcome(choices);
-  stream.observe(body);
-  stream.finish();
-  return stream.failure;
+function chatFailure(parsed: Record<string, unknown>, choices: 'first' | 'all', eventName: string | null): ChatFailure | null {
+  return chatResponseFailure(parsed, eventName, choices) ?? (isStreamError(parsed) ? {} : null);
 }
 
 /** The most characters of one SSE event kept while joining multiline `data:` payloads (matches buyer tracker). */
@@ -30,7 +22,7 @@ export class StreamOutcome {
   /** The stream reported an error after it started (an upstream error event, or the relay's own when the upstream dropped). */
   get failed(): boolean { return this.failure !== null; }
   /** Raw error fields for credit classification only. Never log these. */
-  failure: ChatFailure = null;
+  private failure: ChatFailure | null = null;
   private readonly _decoder = new TextDecoder();
   private readonly _lineScanner = new SseLineScanner();
   private _partial = '';
@@ -45,16 +37,24 @@ export class StreamOutcome {
   private _firstLineStatus: 'none' | 'parsed' | 'overflowed' | 'other' = 'none';
   private _parsedAnyLine = false;
   private _hasNonJsonLine = false;
-  private _lineFailure: ChatFailure = null;
+  private _lineFailure: ChatFailure | null = null;
   private _lineFirstTokenAt: number | null = null;
 
   constructor(private readonly _chatChoices?: 'first' | 'all') {}
 
-  private _failureOf(event: Record<string, unknown>): ChatFailure {
-    if (this._chatChoices) {
-      const failure = chatResponseFailure(event, this._event, this._chatChoices);
-      if (failure) return failure;
-    }
+  /** A provider may stream even a one-token probe. Use the live parser for buffered streams too. */
+  static bufferedChatFailure(body: Uint8Array, choices: 'first' | 'all'): ChatFailure | null {
+    const text = new TextDecoder().decode(body);
+    const parsed = text.trimStart().startsWith('{') ? parseJsonObject(text) : null;
+    if (parsed) return chatFailure(parsed, choices, null);
+    const stream = new StreamOutcome(choices);
+    stream._feedText(text, Date.now());
+    stream.finish();
+    return stream.failure;
+  }
+
+  private _failureOf(event: Record<string, unknown>): ChatFailure | null {
+    if (this._chatChoices) return chatFailure(event, this._chatChoices, this._event);
     return isStreamError(event) ? {} : null;
   }
 
@@ -134,6 +134,8 @@ export class StreamOutcome {
       return;
     }
     if (line.startsWith('event:')) {
+      // Some upstreams omit the blank line between events. Keep the previous error and its details.
+      if (isStreamErrorType(this._event)) this._dispatch();
       this._event = line.slice(6).trim().slice(0, MAX_EVENT_NAME_CHARS);
       return;
     }
@@ -177,7 +179,7 @@ export class StreamOutcome {
     // so a pretty-printed closing line (`]}`) rules out line-delimited fallback.
     const trackStructure = trackNonJson && this._firstLineStatus === 'overflowed' && !this._hasNonJsonLine;
     if (!forceParse && !trackStructure && this._lineFailure && hasFirstToken) return false;
-    const event = this._parseEvent(trimmed, forceParse || trackStructure ? false : hasFirstToken);
+    const event = this._parseEvent(trimmed, hasFirstToken && !forceParse && !trackStructure);
     if (!event) {
       if (trackNonJson) this._hasNonJsonLine = true;
       return false;
@@ -201,7 +203,7 @@ export class StreamOutcome {
   private _dispatch(): void {
     const namedError = isStreamErrorType(this._event);
     if (this._dataLines > 0) {
-      const event = this._dataOverflowed ? null : this._parseEvent(this._data, !namedError && this.firstTokenAt !== null);
+      const event = this._dataOverflowed ? null : this._parseEvent(this._data, this.firstTokenAt !== null);
       if (event) {
         const failure = this._failureOf(event);
         if (failure) this.failure ??= failure;
@@ -230,7 +232,7 @@ export class StreamOutcome {
     if (payload === '' || payload === '[DONE]' || !payload.startsWith('{')) return null;
     // Once the first token is in, only an error is worth parsing for.
     // A flat chat error has code and message but no error key. Escaped keys need JSON decoding.
-    if (hasFirstToken && !payload.includes('"error"') && !payload.includes('response.failed')
+    if (hasFirstToken && !isStreamErrorType(this._event) && !payload.includes('"error"') && !payload.includes('response.failed')
       && !(this._chatChoices && (payload.includes('"code"') || payload.includes('\\u')))) return null;
     return parseJsonObject(payload);
   }

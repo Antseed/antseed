@@ -94,7 +94,7 @@ import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type Bil
 import { FreeRouteLimiter } from './free-route-limiter.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
-import { bufferedChatFailure, StreamOutcome } from './health/stream-outcome.js';
+import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
 
 type ProviderTokenPricing = import('./interfaces/seller-provider.js').ProviderTokenPricingUsdPerMillion;
@@ -1153,7 +1153,7 @@ export class SellerRequestHandler {
       // First generated token and in-stream failures of a streamed answer, for the performance this seller announces.
       const chat = detectRequestServiceApiProtocol(request) === 'openai-chat-completions';
       const streamOutcome = new StreamOutcome(chat ? 'all' : undefined);
-      let chatFailed = false;
+      let bufferedChatFailed = false;
       let responseForAuth: SerializedHttpResponse | null = null;
       let streamAuthStatusCode = 0;
       let streamAuthHeaders: Record<string, string> | null = null;
@@ -1276,8 +1276,10 @@ export class SellerRequestHandler {
           const billable = videoRoute?.action !== 'retrieve';
           if (streamedResponseStarted) streamOutcome.finish();
           // A failed chat reply must not cancel a concurrent probe. Send no error text.
-          chatFailed = chat && statusCode >= 200 && statusCode < 300
-            && (streamedResponseStarted ? streamOutcome.failed : bufferedChatFailure(upstreamBody, 'all') !== null);
+          const isSuccessfulChat = chat && statusCode >= 200 && statusCode < 300;
+          bufferedChatFailed = isSuccessfulChat && !streamedResponseStarted
+            && StreamOutcome.bufferedChatFailure(upstreamBody, 'all') !== null;
+          const chatFailed = bufferedChatFailed || (isSuccessfulChat && streamedResponseStarted && streamOutcome.failed);
           if (chatFailed) {
             this._deps.emit('provider:failure', { provider, service: requestedModel, billable });
           } else {
@@ -1431,7 +1433,7 @@ export class SellerRequestHandler {
           if (!providerAnswered) streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
-            ok: failureMessage === null && !chatFailed && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
+            ok: failureMessage === null && !bufferedChatFailed && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
             ...(firstTokenAt !== null ? { firstTokenMs: firstTokenAt - startTime, streamMs: finishedAt - firstTokenAt } : {}),
             outputTokens: responseUsage.outputTokens,
           }, finishedAt);

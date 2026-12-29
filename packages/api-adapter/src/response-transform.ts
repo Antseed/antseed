@@ -131,9 +131,9 @@ function saysItFailed(parsed: Record<string, unknown>, from: ServiceApiProtocol)
   return responseError(parsed) !== null;
 }
 
-type ResponseError = { code?: string; type?: string; message?: string };
+export type ChatFailure = { code?: string; type?: string; message?: string };
 
-function responseError(parsed: Record<string, unknown>, eventName: string | null = null): ResponseError | null {
+function responseError(parsed: Record<string, unknown>, eventName: string | null = null): ChatFailure | null {
   // A bare `{"code":...,"message":...}` sent in place of an answer.
   const flat = isNonEmptyString(parsed.code) && isNonEmptyString(parsed.message)
     && !['choices', 'output', 'content'].some((field) => field in parsed);
@@ -158,7 +158,7 @@ export function chatResponseFailure(
   parsed: Record<string, unknown>,
   eventName: string | null = null,
   choices: 'first' | 'all' = 'first',
-): ResponseError | null {
+): ChatFailure | null {
   const error = responseError(parsed, eventName);
   if (error) return error;
 

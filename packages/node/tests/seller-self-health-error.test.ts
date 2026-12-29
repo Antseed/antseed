@@ -60,21 +60,22 @@ async function serveWithFrames(providers: Provider[], emit: (event: string, ...a
 describe('seller self health error', () => {
   const failing = { status: 'failing' as const, reason: 'timeout' as const, consecutiveFailures: 3, failingSince: 1_700_000_000_000 };
 
+  const first = { index: 0, finish_reason: 'stop' };
+  const error = { error: { message: 'private upstream error' } };
   it.each([
-    ['json', true],
-    ['later JSON error', true],
-    ['later stream error', true],
-    ['clean choices', false],
-    ['stream', true],
-    ['finish reason', true],
-    ['flat error', true],
-    ['clean stream', false],
-  ] as const)('only a successful live chat overrides a failing probe (%s)', async (mode, failed) => {
+    ['json', 'json', error, true],
+    ['typed JSON error', 'json', { type: 'error', error: {} }, true],
+    ['later JSON error', 'json', { choices: [first, { index: 1, error: { code: 10042 } }] }, true],
+    ['later stream error', 'stream', { choices: [first, { index: 1, finish_reason: 'error' }] }, true],
+    ['clean choices', 'stream', { choices: [first, { index: 1, finish_reason: 'length' }] }, false],
+    ['stream', 'stream', error, true],
+    ['finish reason', 'stream', { choices: [{ finish_reason: 'error' }] }, true],
+    ['flat error', 'stream', { code: 'busy', message: 'unavailable' }, true],
+    ['clean stream', 'stream', { choices: [first] }, false],
+  ] as const)('only a successful live chat overrides a failing probe (%s)', async (_name, mode, payload, failed) => {
     const provider = makeProvider('p', 200);
-    const error = '{"error":{"message":"private upstream error"}}';
-    const first = { index: 0, finish_reason: 'stop' };
-    if (mode === 'json' || mode === 'later JSON error') {
-      const body = mode === 'json' ? error : JSON.stringify({ choices: [first, { index: 1, error: { code: 10042 } }] });
+    const body = JSON.stringify(payload);
+    if (mode === 'json') {
       provider.handleRequest = async ({ requestId }) => ({
         requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode(body),
       });
@@ -82,14 +83,8 @@ describe('seller self health error', () => {
       provider.handleRequestStream = async ({ requestId }, callbacks) => {
         const start = { requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) };
         callbacks.onResponseStart(start);
-        const reason = failed ? 'error' : 'stop';
-        const choices = mode === 'later stream error' || mode === 'clean choices'
-          ? [first, { index: 1, finish_reason: failed ? 'error' : 'length' }]
-          : [{ finish_reason: reason }];
-        const frame = mode === 'flat error' ? '{"code":"busy","message":"unavailable"}'
-          : mode === 'stream' ? error : JSON.stringify({ choices });
         await callbacks.onResponseChunk({ requestId, data: new TextEncoder().encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: '), done: false });
-        await callbacks.onResponseChunk({ requestId, data: new TextEncoder().encode(frame + '\n\n'), done: true });
+        await callbacks.onResponseChunk({ requestId, data: new TextEncoder().encode(body + '\n\n'), done: true });
         return start;
       };
     }

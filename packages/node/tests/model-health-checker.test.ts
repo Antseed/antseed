@@ -191,6 +191,7 @@ describe('ModelHealthChecker', () => {
     { error: { message: 'model unavailable' } },
     { error: { code: 402 } },
     { error: { code: 10042 } },
+    { type: 'error', error: {} },
     { choices: [{ error: { code: 429 } }] },
     { choices: [{ error: { message: 'generation failed' } }] },
     { choices: [{ finish_reason: 'error' }] },
@@ -253,6 +254,8 @@ describe('ModelHealthChecker', () => {
 
   it.each([
     ['data: {"error":{"type":"insufficient_quota"}}', 'out_of_credit', '\n\n'],
+    ['event: error\ndata: {}\nevent: done', 'upstream_error', '\n'],
+    ['event: error\ndata: {"message":"insufficient_quota"}\nevent: done', 'out_of_credit', '\n'],
     ['data: {"code":"busy","message":"unavailable"}', 'upstream_error', '\n'],
     ['data: {"error":{"type":"insufficient_quota"}}', 'out_of_credit', '\r\r'],
     ['data: {"error":{"message":"unavailable"}}', 'upstream_error', '\r\n\r\n'],

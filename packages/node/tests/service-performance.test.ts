@@ -6,7 +6,7 @@ import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { VerificationMux } from '../src/verification/index.js';
 import { ServicePerformanceTracker } from '../src/health/service-performance.js';
-import { bufferedChatFailure, StreamOutcome } from '../src/health/stream-outcome.js';
+import { StreamOutcome } from '../src/health/stream-outcome.js';
 import { decodeMetadata, encodeMetadata, encodeMetadataForSigning, getMetadataCodec } from '../src/discovery/metadata-codec.js';
 import { validateMetadata } from '../src/discovery/metadata-validator.js';
 import { mergeProviderAnnouncements, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
@@ -118,7 +118,22 @@ describe('StreamOutcome', () => {
     for (const byte of bytes) live.observe(Uint8Array.of(byte));
     live.finish();
     expect(live.failed).toBe(failed);
-    expect(bufferedChatFailure(bytes, 'all') !== null).toBe(failed);
+    expect(StreamOutcome.bufferedChatFailure(bytes, 'all') !== null).toBe(failed);
+  });
+
+  it('recognizes a typed error without details in JSON and SSE', () => {
+    const payload = '{"type":"error","error":{}}';
+    for (const body of [payload, 'data: ' + payload + '\n\n']) {
+      expect(StreamOutcome.bufferedChatFailure(sse(body), 'all')).toEqual({});
+    }
+  });
+
+  it('keeps a named error when the next event arrives without a blank line', () => {
+    const live = new StreamOutcome('all');
+    live.observe(sse('event: error\ndata: {}\n'));
+    live.observe(sse('event: done\ndata: [DONE]\n'));
+    live.finish();
+    expect(live.failed).toBe(true);
   });
 
   it('marks a 200 stream failed when it reports an error, from the upstream or the relay', () => {
@@ -449,8 +464,8 @@ describe('seller request handler', () => {
       { index: 1, finish_reason: 'error' },
       { index: 2, error: { code: 10042 } },
     ] }));
-    expect(bufferedChatFailure(body, 'first')).toBeNull();
-    expect(bufferedChatFailure(body, 'all')).toMatchObject({ code: '10042' });
+    expect(StreamOutcome.bufferedChatFailure(body, 'first')).toBeNull();
+    expect(StreamOutcome.bufferedChatFailure(body, 'all')).toMatchObject({ code: '10042' });
     const tracker = new ServicePerformanceTracker();
     await serve(provider({
       handleRequest: async ({ requestId }) => ({ requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body }),
