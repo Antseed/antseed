@@ -41,7 +41,10 @@ function json(res: http.ServerResponse, status: number, body: object): void {
 /** A gateway that sells `FILE`, in front of a buyer and a facilitator whose answers a test can replace. */
 async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs = 50, listenHost = '127.0.0.1') {
   const { dir, store, cleanup } = tempDataDir()
-  const { key, secret } = store.createKey({ label: 'Sold requests', buyerIdentity: 'team-a', limits: { daily, monthly: null, total: null }, expiresAt: null })
+  const { id: ownerMemberId } = store.createOwner({ label: 'Owner', email: null })
+  const { key, secret: salesSecret } = store.createKey({ label: 'Sold requests', buyerIdentity: 'team-a', ownerMemberId, limits: { daily, monthly: null, total: null }, expiresAt: null })
+  /** Of another key of the same member, which pays from another wallet. */
+  const { secret } = store.createKey({ label: 'Other requests', buyerIdentity: 'team-b', ownerMemberId, limits: { daily: null, monthly: null, total: null }, expiresAt: null })
   const paid = new Set<string>()
   const capabilities = ['free-only-routing']
   const answers: Record<'preview' | 'buyer' | 'supported' | 'verify' | 'settle', Answer> = {
@@ -160,7 +163,7 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
     }
   })
   const triesLeft = (payment: string) => store.database.prepare('SELECT tries_left FROM request_payments WHERE transaction_id = ?').pluck().get(`update-of-${payment}`)
-  return { store, key, secret, paid, capabilities, answers, wallet, logged, served, settled, spendFeed, restart, open, ask, holdBack, triesLeft }
+  return { store, key, salesSecret, secret, paid, capabilities, answers, wallet, logged, served, settled, spendFeed, restart, open, ask, holdBack, triesLeft }
 }
 
 test('a request without an API key is answered once its payment on Canton settles', async (t) => {
@@ -588,7 +591,7 @@ test('nobody else gets the room of a request that is being paid for, so whoever 
     assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).error.code, 'spend_limit_reached')
   }
   // Room for one request.
-  store.updateWorkspace(key.workspaceId, { limits: { daily: 300_000 } })
+  store.updateMember(key.ownerMemberId!, { limits: { daily: 300_000 } })
   const settling = holdBack('settle')
   const first = ask('tx-1')
   const settle = await settling
@@ -609,7 +612,7 @@ test('nobody else gets the room of a request that is being paid for, so whoever 
   assert.equal(settled.length, 1)
 
   // Room for one more. A payment that is refused leaves none of it held.
-  store.updateWorkspace(key.workspaceId, { limits: { daily: 600_000 } })
+  store.updateMember(key.ownerMemberId!, { limits: { daily: 600_000 } })
   const { settle: settleNow } = answers
   answers.settle = (res) => json(res, 200, { success: false, errorReason: 'invalid_exact_canton_insufficient_funds' })
   assert.equal((await ask('tx-2')).status, 402)
@@ -637,14 +640,14 @@ test('nobody pays for a request that may cost more than a limit has left', async
     limit(null)
   }
   // A request with a key can still go over a limit. One that is paid for meanwhile then waits until it has room again.
-  store.updateWorkspace(key.workspaceId, { limits: { daily: 1_100_000 } })
+  store.updateMember(key.ownerMemberId!, { limits: { daily: 1_100_000 } })
   const settling = holdBack('settle')
   const paying = ask('tx-2')
   const settle = await settling
   assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
   settle()
   assert.equal((await paying).status, 503)
-  store.updateWorkspace(key.workspaceId, { limits: { daily: 1_300_000 } })
+  store.updateMember(key.ownerMemberId!, { limits: { daily: 1_300_000 } })
   assert.equal((await ask('tx-2')).status, 200)
   assert.equal(settled.length, 3)
 })
@@ -798,7 +801,7 @@ test('nobody pays while the buyer has too few credits for one of the sellers tha
 })
 
 test('nobody pays while other requests can use the credits that a paid seller needs', async (t) => {
-  const { store, key, answers, wallet, logged, settled, ask } = await sell(t)
+  const { store, key, secret, answers, wallet, logged, settled, ask } = await sell(t)
   const { preview } = answers
   const refused = async () => {
     assert.deepEqual([(await ask('tx-new')).status, settled.length], [503, 0])
@@ -817,10 +820,29 @@ test('nobody pays while other requests can use the credits that a paid seller ne
   pays.run(key.buyerIdentity, key.id)
   assert.equal((await ask('tx-2')).status, 200)
   // Both still count, but not a request that another wallet pays for.
-  const { secret } = store.createKey({ label: 'Its own wallet', buyerIdentity: 'team-b', limits: key.limits, expiresAt: null })
   assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
   wallet.balance = { available: '3.000000' }
   assert.equal((await ask('tx-3')).status, 200)
+})
+
+test('the key of the sales serves nobody else, so a request that arrives while one is paid for takes none of its credits', async (t) => {
+  const { key, salesSecret, wallet, served, ask, holdBack } = await sell(t)
+  // Enough for one channel.
+  wallet.balance = { available: '1.000000' }
+  const settling = holdBack('settle')
+  const paying = ask('tx-1')
+  const settle = await settling
+  const asKey = { 'x-antseed-gateway-key': key.id, [GATEWAY_CONTROL_HEADER]: 'secret' }
+  for (const headers of [{ authorization: `Bearer ${salesSecret}` }, asKey]) {
+    for (const path of ['/v1/chat/completions', '/v1/messages', '/v1/responses']) {
+      const { status, error } = await ask(null, {}, headers, path)
+      assert.deepEqual([status, error.code], [403, 'key_sells_requests'])
+    }
+  }
+  assert.equal(served.length, 0)
+  settle()
+  assert.equal((await paying).status, 200)
+  assert.equal(served.length, 1)
 })
 
 test('no two requests count on the same credits', async (t) => {

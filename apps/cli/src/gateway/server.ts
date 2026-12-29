@@ -475,6 +475,13 @@ export class GatewayServer {
       else sendJson(res, 200, { data: await this._keyInfo(key, fresh) })
       return
     }
+    // Set by `sales.sell`, which sends each request here twice.
+    const saleTag = this._internalCaller(req) ? firstHeader(req.headers[GATEWAY_SALE_HEADER]) : ''
+    const sale = sales && saleTag ? sales.get(saleTag) : null
+    if (route.paid && !sale && key.id === sales?.keyId) {
+      sendError(res, 403, 'permission_error', 'key_sells_requests', 'This API key pays only for the requests that the gateway sells: use another one')
+      return
+    }
     if (ANTSEED_SPENDING_AUTH_HEADER in req.headers) {
       sendError(res, 400, 'invalid_request_error', 'spending_auth_not_allowed', 'Client-supplied spending authorizations are not allowed on the API gateway')
       return
@@ -551,9 +558,6 @@ export class GatewayServer {
     }
     let handedOff = false
     try {
-      // Set by `sales.sell`, which sends each request here twice.
-      const saleTag = this._internalCaller(req) ? firstHeader(req.headers[GATEWAY_SALE_HEADER]) : ''
-      const sale = sales && saleTag ? sales.get(saleTag) : null
       const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
       const needsBudgetAdmission = route.paid && !skipBudgetAdmission
       const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}), ...(sale ? { saleTag } : {}) })

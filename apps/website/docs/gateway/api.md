@@ -365,6 +365,8 @@ antseed gateway key create --label "Paid requests" --new-identity --daily-limit 
 antseed gateway key policy set <keyId> --max-input-price 0.3 --max-output-price 1.2 --allow-peer <peerId>
 ```
 
+The gateway then uses this key for nothing else: a chat or other paid request sent with it gets `403 key_sells_requests`.
+
 Describe the sale in a file, and start the gateway with `--x402-requests <file>`:
 
 ```json

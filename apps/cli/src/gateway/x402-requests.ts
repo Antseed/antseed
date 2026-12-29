@@ -132,6 +132,11 @@ export class X402Requests {
     this._request = soldRequest(_config)
   }
 
+  /** The key that sold requests run under. It serves no others: they could take what its wallet needs for one that is being paid for. */
+  get keyId(): string {
+    return this._config.keyId
+  }
+
   /** Answers a chat completion request of a client without an API key. */
   async sell(req: http.IncomingMessage, res: http.ServerResponse, gateway: Gateway): Promise<void> {
     const { maxInputBytes } = this._config
