@@ -57,28 +57,41 @@ function kindOf({ protocols, capabilities }: AnnouncedService): Kind {
   return outputs.includes('image') ? 'image' : 'other'
 }
 
-/** Model names once each: a seller can offer one model under two providers. */
-const namesOf = (services: ReadonlyArray<{ service: string }>) => [...new Set(services.map((entry) => entry.service))]
+type Offer = { provider: string; service: string }
+
+/**
+ * Model names once each: a seller can offer one model under two providers. When only some of a model's providers
+ * in `all` are concerned, the name says which: "glm-5.3 (upstream-a)".
+ */
+function namesOf(offers: readonly Offer[], all: readonly Offer[] = offers): string[] {
+  const providersOf = (list: readonly Offer[], service: string) => [...new Set(list.filter((entry) => entry.service === service).map((entry) => entry.provider))]
+  return [...new Set(offers.map((entry) => entry.service))].map((service) => {
+    const concerned = providersOf(offers, service)
+    return concerned.length < providersOf(all, service).length ? `${service} (${concerned.join(', ')})` : service
+  })
+}
 /** The model's name when there is one, else "4 models". */
 const subject = (models: readonly string[]) => (models.length === 1 ? models[0]! : `${models.length} models`)
 const listed = (parts: readonly string[]) => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`)
 
-/** What usually fixes an upstream answer with this status. */
-function upstreamHint(status: number | null): string {
-  if (status === 402) return 'Top up your upstream account.'
-  if (status === 401 || status === 403) return 'Check the upstream API key and what it may use.'
-  if (status === 404) return 'Check the upstream model id in your settings.'
-  if (status === 429) return 'Your upstream is rate limiting you: raise its limit or lower your maximum buyers.'
+/** What usually fixes a failed check: by its reason, which account and model checks give without a status, else by the upstream's status. */
+function upstreamHint({ reason, lastStatusCode: status }: SellerModelHealth): string {
+  if (reason === 'out_of_credit' || status === 402) return 'Top up your upstream account.'
+  if (reason === 'auth' || status === 401 || status === 403) return 'Check the upstream API key and what it may use.'
+  if (reason === 'model_unavailable' || status === 404) return 'Check the upstream model id in your settings.'
+  if (reason === 'rate_limited' || status === 429) return 'Your upstream is rate limiting you: raise its limit or lower your maximum buyers.'
   return 'Check that the upstream is up and still offers it.'
 }
 
-function healthCheck(models: readonly SellerModelHealth[]): SellerRecommendation | null {
+function healthCheck(health: readonly SellerModelHealth[], dataDir: string | null): SellerRecommendation | null {
+  // The name in the seller's config, which is also the one services are announced under.
+  const models = health.map((model) => ({ ...model, provider: model.providerId }))
   const failing = models.filter((model) => model.status === 'failing')
   if (failing.length > 0) {
-    const names = namesOf(failing)
+    const names = namesOf(failing, models)
     const one = names.length === 1
     const first = failing[0]!
-    const hints = [...new Set(failing.map((model) => upstreamHint(model.lastStatusCode)))]
+    const hints = [...new Set(failing.map(upstreamHint))]
     // Only buyer requests are in the log, not the seller's own probes.
     const logged = failing.find((model) => model.source === 'traffic')
     return {
@@ -86,10 +99,10 @@ function healthCheck(models: readonly SellerModelHealth[]): SellerRecommendation
       title: one ? `${names[0]} is failing its health check` : `${names.length} models are failing their health checks`,
       summary: one && first.lastDetail ? first.lastDetail : `Buyers skip ${one ? 'it' : 'them'}`,
       detail: `Buyers skip ${one ? 'it' : 'them'} until a check or a request succeeds. ${hints.length === 1 ? hints[0] : 'The Models table shows the last result of each.'}`,
-      snippet: logged ? `antseed seller logs --errors --model ${shellArg(logged.service)}` : null,
+      snippet: logged ? `antseed ${dataDir === null ? '' : `--data-dir ${shellArg(dataDir)} `}seller logs --errors --model ${shellArg(logged.service)}` : null,
     }
   }
-  const healthy = namesOf(models.filter((model) => model.status === 'healthy'))
+  const healthy = namesOf(models.filter((model) => model.status === 'healthy'), models)
   if (healthy.length === 0) return null
   return passed('health', healthy, `${subject(healthy)} ${healthy.length === 1 ? 'passes its' : 'pass their'} health checks`, 'Buyers can use everything that was checked')
 }
@@ -101,7 +114,7 @@ function imageEditCheck(services: readonly AnnouncedService[]): SellerRecommenda
   if (editable.length === 0) return null
   const missing = editable.filter((entry) => !entry.capabilities.supportedParameters?.some((name) => name.trim().toLowerCase() === 'image'))
   if (missing.length === 0) return passed('image-edits', namesOf(editable), `${subject(namesOf(editable))} can get image edits`, 'Image input is listed as a parameter')
-  const names = namesOf(missing)
+  const names = namesOf(missing, editable)
   // One line fits every model only when they list the same parameters.
   const lists = new Set(missing.map((entry) => JSON.stringify(entry.capabilities.supportedParameters ?? [])))
   const parameters = ['image', ...(missing[0]!.capabilities.supportedParameters ?? [])]
@@ -124,7 +137,7 @@ function reasoningCheck(text: readonly AnnouncedService[]): SellerRecommendation
   const reasoning = text.filter(reasons)
   if (reasoning.length === 0) return null
   const unlisted = reasoning.filter((entry) => entry.capabilities.reasoningEfforts === undefined)
-  const missing = namesOf(unlisted)
+  const missing = namesOf(unlisted, text)
   const unstated = unlisted.some((entry) => entry.capabilities.reasoning === undefined)
   if (missing.length === 0) return passed('reasoning-levels', namesOf(reasoning), 'Reasoning levels are listed', 'Buyers see which levels each reasoning model accepts')
   return {
@@ -138,7 +151,7 @@ function reasoningCheck(text: readonly AnnouncedService[]): SellerRecommendation
 
 function jsonCheck(text: readonly AnnouncedService[]): SellerRecommendation | null {
   if (text.length === 0) return null
-  const missing = namesOf(text.filter((entry) => entry.capabilities.structuredOutput === undefined))
+  const missing = namesOf(text.filter((entry) => entry.capabilities.structuredOutput === undefined), text)
   if (missing.length === 0) return passed('json-output', namesOf(text), 'JSON output is stated for every model', 'Buyers know where a JSON schema works')
   return {
     id: 'json-output', group: 'new', models: missing,
@@ -151,7 +164,7 @@ function jsonCheck(text: readonly AnnouncedService[]): SellerRecommendation | nu
 
 /** Only for models known to have open weights: a closed model's precision is not the seller's to know. */
 function precisionCheck(text: readonly AnnouncedService[]): SellerRecommendation | null {
-  const missing = namesOf(text.filter((entry) => entry.capabilities.quantization === undefined && modelTagsFor(entry.service).includes('Open weights')))
+  const missing = namesOf(text.filter((entry) => entry.capabilities.quantization === undefined && modelTagsFor(entry.service).includes('Open weights')), text)
   if (missing.length === 0) return null
   return {
     id: 'precision', group: 'new', models: missing,
@@ -172,7 +185,7 @@ function listingCheck(text: readonly AnnouncedService[]): SellerRecommendation |
   if (text.length === 0) return null
   const absent = LISTING_FIELDS.filter(({ key }) => text.some((entry) => entry.capabilities[key] === undefined))
   if (absent.length === 0) return passed('listing', namesOf(text), 'Model listings are complete', 'Context window, maximum output and tool use are stated')
-  const missing = namesOf(text.filter((entry) => absent.some(({ key }) => entry.capabilities[key] === undefined)))
+  const missing = namesOf(text.filter((entry) => absent.some(({ key }) => entry.capabilities[key] === undefined)), text)
   return {
     id: 'listing', group: 'improve', models: missing,
     title: `Complete the listing of ${subject(missing)}`,
@@ -190,12 +203,13 @@ const groupOrder = (item: SellerRecommendation) => RECOMMENDATION_GROUPS.findInd
  * What a seller could fix, add or improve, and what already works, most urgent
  * first. Reads only what the seller itself reports: its health checks and the
  * services it announces (`announced` null: a seller from before it recorded
- * them, so only health is checked).
+ * them, so only health is checked). `dataDir` is the seller's data directory when the CLI would not
+ * find it by itself, for the commands to copy.
  */
-export function sellerRecommendations(input: { models: readonly SellerModelHealth[]; announced: readonly AnnouncedService[] | null }): SellerRecommendation[] {
+export function sellerRecommendations(input: { models: readonly SellerModelHealth[]; announced: readonly AnnouncedService[] | null; dataDir?: string | null }): SellerRecommendation[] {
   const announced = input.announced ?? []
   const text = announced.filter((entry) => kindOf(entry) === 'text')
-  return [healthCheck(input.models), imageEditCheck(announced), reasoningCheck(text), jsonCheck(text), precisionCheck(text), listingCheck(text)]
+  return [healthCheck(input.models, input.dataDir ?? null), imageEditCheck(announced), reasoningCheck(text), jsonCheck(text), precisionCheck(text), listingCheck(text)]
     .filter((entry): entry is SellerRecommendation => entry !== null)
     .sort((a, b) => groupOrder(a) - groupOrder(b))
 }

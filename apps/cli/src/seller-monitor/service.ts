@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { FileIdentityStore } from '@antseed/node'
 import { ConsoleError } from '../console-error.js'
 import type {
@@ -8,6 +9,7 @@ import type {
 import { rpcUsage } from '../proxy/rpc-sources.js'
 import { SellerAlerts } from '../seller-alerts/alerts.js'
 import { applyAlertOverrides, DEFAULT_TELEGRAM_TOKEN_ENV, findTelegramChats, readAlertsConfig, readSavedAlertSettings } from '../seller-alerts/settings.js'
+import { DEFAULT_DATA_DIR } from '../status/node-status.js'
 import { BackgroundValue } from './background.js'
 import { sellerCardSvg } from './card.js'
 import { readSellerLogDetail, readSellerLogs } from './logs.js'
@@ -101,7 +103,11 @@ export class SellerMonitor {
       status,
       rpc: { process: rpcUsage(), daemon: (state?.rpc as SellerRpcDiagnostics['daemon'] | undefined) ?? null },
       ...(options.recommendations && status.available && status.running
-        ? { recommendations: sellerRecommendations({ models: status.models, announced: parseAnnouncedServices(state?.announcedServices) }) }
+        ? { recommendations: sellerRecommendations({
+            models: status.models,
+            announced: parseAnnouncedServices(state?.announcedServices),
+            dataDir: resolve(status.dataDir) === DEFAULT_DATA_DIR ? null : resolve(status.dataDir),
+          }) }
         : {}),
     }
   }

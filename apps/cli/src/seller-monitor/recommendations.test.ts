@@ -50,6 +50,23 @@ test('image edits: only image models that take images and do not list the parame
   assert.equal(find(run([image('fine', { inputs: ['image'], supportedParameters: ['image'] })]), 'image-edits')!.group, 'ok')
 })
 
+test('a failed account check without a status still gets the right advice, from its reason', () => {
+  const detail = (reason: string) => run(null, [health('model-a', 'failing', { reason, lastStatusCode: null })])[0]!.detail!
+  assert.match(detail('out_of_credit'), /Top up your upstream account/)
+  assert.match(detail('auth'), /API key/)
+  assert.match(detail('model_unavailable'), /model id/)
+  assert.match(detail('unreachable'), /Check that the upstream is up/)
+})
+
+test('a model under two providers names the one concerned, and only then', () => {
+  const down = health('model-a', 'failing', { providerId: 'upstream-a' })
+  const names = (other: SellerModelHealth['status']) => run(null, [down, health('model-a', other, { providerId: 'upstream-b' })])[0]!
+  assert.equal(names('healthy').title, 'model-a (upstream-a) is failing its health check')
+  assert.equal(names('failing').title, 'model-a is failing its health check')
+  const edits = (provider: string, supportedParameters: string[]) => ({ ...image('edits', { inputs: ['image'], supportedParameters }), provider })
+  assert.deepEqual(find(run([edits('upstream-a', ['size']), edits('upstream-b', ['image'])]), 'image-edits')!.models, ['edits (upstream-a)'])
+})
+
 test('image edits: a full parameter list gets no line to copy, since one more would be rejected', () => {
   const parameters = (count: number) => Array.from({ length: count }, (_, index) => `p${index}`)
   const edits = (count: number) => find(run([image('edits', { inputs: ['image'], supportedParameters: parameters(count) })]), 'image-edits')!
@@ -123,4 +140,11 @@ test('a stopped seller gets no recommendations from its last state', async () =>
   assert.equal(status.available && status.running, false)
   assert.equal('recommendations' in extra, false, 'left out, so the console keeps its own failing-model line')
   assert.deepEqual(await monitor.recommendations(), [])
+})
+
+test('the log command reads the seller it was given for', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seller recommendations-'))
+  writeSellerFixture(dir, { state: { updatedAt: Date.now(), modelHealth: [{ ...health('model-a', 'failing', { source: 'traffic' }), healthy: false }] } })
+  const monitor = new SellerMonitor({ dataDir: () => dir, configPath: () => join(dir, 'config.json'), version: '1.0.0', env: {} })
+  assert.equal((await monitor.recommendations())[0]!.snippet, `antseed --data-dir '${dir}' seller logs --errors --model model-a`)
 })

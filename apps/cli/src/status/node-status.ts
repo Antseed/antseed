@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import type { AntseedConfig } from '../config/types.js';
 
-const DEFAULT_DATA_DIR = join(homedir(), '.antseed');
+/** Where the CLI keeps its data without `--data-dir`. */
+export const DEFAULT_DATA_DIR = join(homedir(), '.antseed');
 
 export interface NodeStatus {
   state: 'seeding' | 'connected' | 'idle';
