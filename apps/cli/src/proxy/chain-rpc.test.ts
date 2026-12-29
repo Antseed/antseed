@@ -104,6 +104,28 @@ test('a reverting call inside a batch fails alone, as a CALL_EXCEPTION', async (
   assert.equal(settled[2]!.status, 'fulfilled')
 })
 
+test('a read of an older block is refused only when no endpoint was merely unavailable, and backs none off', async (t) => {
+  let now = 1_000_000
+  let fallback = 429
+  const transport: RpcTransport = async (url, body) => {
+    const { id, params } = JSON.parse(body) as { id: number; params: [unknown, string] }
+    const status = params[1] === 'latest' && fallback !== 429 ? 200 : url.includes('primary') ? 403 : fallback
+    return { status, body: status === 200 ? { jsonrpc: '2.0', id, result: '0x01' } : null }
+  }
+  const provider = new ChainRpcProvider(['https://primary.example.test', 'https://fallback.example.test'], undefined, { transport, now: () => now, random: () => 0, backoffBaseMs: 1_000 })
+  t.after(() => provider.destroy())
+  const read = (block: string) => provider.send('eth_call', [{ to: USDC, data: '0x' }, block]).then(() => 'answered', (error: Error) => error.name)
+  // Rate limited, then backing off, then down: worth asking again. Refused by both: not.
+  assert.equal(await read('finalized'), 'RpcUnavailableError')
+  assert.equal(await read('finalized'), 'RpcUnavailableError')
+  now += 10_000
+  fallback = 503
+  assert.equal(await read('finalized'), 'RpcUnavailableError')
+  fallback = 403
+  assert.equal(await read('finalized'), 'Error')
+  assert.equal(await read('latest'), 'answered')
+})
+
 test('an aggregate refused with HTTP 413 falls back to one call each', async (t) => {
   const word = (value: bigint) => '0x' + value.toString(16).padStart(64, '0')
   let aggregates = 0

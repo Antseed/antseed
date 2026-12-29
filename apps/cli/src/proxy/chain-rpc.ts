@@ -15,7 +15,8 @@
  *   and the call moves to the next endpoint. Any other HTTP error moves the
  *   call on without the back-off, and so does any failure but a rate limit of
  *   a read of another block than the latest: an endpoint without an archive
- *   refuses those and serves the rest. When every endpoint is backing off the
+ *   refuses those and serves the rest. Such a read is refused only when no
+ *   endpoint was merely unavailable. When every endpoint is backing off the
  *   call fails at once with `RpcUnavailableError` without touching the
  *   network, so callers serve cached data instead of hammering.
  * - Requests are paced per endpoint so a burst never exceeds a few per second.
@@ -387,7 +388,10 @@ export class ChainRpcProvider extends JsonRpcProvider {
     let attempted = false
     const otherBlock = readsOtherBlock(payload)
     for (const endpoint of this.endpoints) {
-      if (endpoint.openUntil > this.now()) continue
+      if (endpoint.openUntil > this.now()) {
+        if (otherBlock) unavailable = { message: `${endpoint.label} is backing off`, retryAt: endpoint.openUntil }
+        continue
+      }
       attempted = true
       await this.pace(endpoint)
       // A failed check has already backed the endpoint off, once for all the calls that shared it.
@@ -402,13 +406,9 @@ export class ChainRpcProvider extends JsonRpcProvider {
       try {
         response = await this.transport(endpoint.url, body)
       } catch (error) {
-        const message = `${endpoint.label} did not answer: ${replaceHttpUrls(error instanceof Error ? error.message : String(error), () => endpoint.label)}`
-        if (otherBlock) {
-          refusal = message
-          continue
-        }
-        unavailable = { message, retryAt: null }
-        this.trip(endpoint, null)
+        const message = error instanceof Error ? error.message : String(error)
+        unavailable = { message: `${endpoint.label} did not answer: ${replaceHttpUrls(message, () => endpoint.label)}`, retryAt: null }
+        if (!otherBlock) this.trip(endpoint, null)
         continue
       }
       const { status, body: responseBody, retryAfterMs } = response
@@ -418,6 +418,10 @@ export class ChainRpcProvider extends JsonRpcProvider {
         this.trip(endpoint, retryAfterMs ?? null)
         const detail = rateLimited ? 'is rate limiting requests' : `responded with HTTP ${status}`
         unavailable = { message: `${endpoint.label} ${detail}`, retryAt: endpoint.openUntil }
+        continue
+      }
+      if (otherBlock && (status === 408 || status > 501)) {
+        unavailable = { message: `${endpoint.label} responded with HTTP ${status}`, retryAt: null }
         continue
       }
       if (status < 200 || status >= 300) {
@@ -433,7 +437,7 @@ export class ChainRpcProvider extends JsonRpcProvider {
       throw new RpcUnavailableError(`Every RPC endpoint is backing off after errors or rate limits; retrying in ${Math.max(1, Math.ceil((retryAt - this.now()) / 1000))} s.`, retryAt)
     }
     // Not RpcUnavailableError: a refused Multicall3 aggregate is then sent as one call each.
-    if (refusal) throw new Error(refusal)
+    if (refusal && !(otherBlock && unavailable)) throw new Error(refusal)
     throw new RpcUnavailableError(unavailable?.message ?? 'The RPC endpoints did not answer.', unavailable?.retryAt ?? (this.unavailableUntil || this.now()))
   }
 
