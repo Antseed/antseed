@@ -13,6 +13,13 @@ export function verifierVerdict(name: VerifierVerdictName): VerifierVerdict {
 /** Most service results one model audit submission may carry (`AntseedKbfAuditsV2.MAX_RESULTS_PER_AUDIT`). */
 export const MAX_RESULTS_PER_MODEL_AUDIT = 256;
 
+/**
+ * Most audit results sent in one transaction, far below the contract's 256: Base rejects a transaction with a gas limit
+ * above 16,777,216. Measured on an Anvil fork of Base, the costliest first-time row (a DIFF on a staked seller while one
+ * report is enough) takes 269k gas, so 47 of them fit with the 30% gas buffer.
+ */
+export const RESULTS_PER_AUDIT_TRANSACTION = 40;
+
 /** An audit's rewards start epoch while its rewards are off (`AntseedVerificationRewards.REWARDS_OFF`). */
 export const VERIFICATION_REWARDS_OFF = 2n ** 64n - 1n;
 

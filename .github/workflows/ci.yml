@@ -270,22 +270,25 @@ jobs:
       #   - pnpm exec playwright install ffmpeg
       #   - xvfb-run -a pnpm testbench run desktop-chat --chain local --strict --seed "$SEED"
 
-  # The Solidity tests of the V2 verification contracts. Compiling them takes most of the time, so
-  # each part compiles only its own tests. In a Forge path, `*` also matches subdirectories.
+  # The Solidity tests of the V2 verification contracts. Forge compiles every file under its source,
+  # test and script folders whatever tests it runs, and the whole package needs more memory than a
+  # runner has. So each part names only its own folders; what they import is compiled with them.
   contracts-verification:
     name: Verification contracts (${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - part: core
-            paths: --match-path 'test/verification/*.t.sol' --no-match-path 'test/verification/modules/*'
+            tests: test/verification
+            args: --no-match-path 'test/verification/modules/*'
           - part: modules
-            paths: --match-path 'test/verification/modules/*.t.sol'
+            tests: test/verification/modules
           - part: migrations
-            paths: --match-path 'test/migrations/{M006VerificationModules,M007TeeAttestation,M008BillingAudits}.t.sol'
+            tests: test/migrations
+            args: --match-path 'test/migrations/{M006VerificationModules,M007TeeAttestation,M008BillingAudits}.t.sol' --skip 'test/migrations/M00[1-5]*'
 
     steps:
       - *checkout
@@ -304,7 +307,12 @@ jobs:
           key: contracts-verification-${{ matrix.part }}-${{ hashFiles('packages/contracts/**/*.sol', 'packages/contracts/foundry.toml', 'packages/contracts/foundry.lock', 'pnpm-lock.yaml') }}
 
       - name: Run Solidity tests
-        run: cd packages/contracts && forge test ${{ matrix.paths }}
+        working-directory: packages/contracts
+        env:
+          FOUNDRY_SRC: verification
+          FOUNDRY_TEST: ${{ matrix.tests }}
+          FOUNDRY_SCRIPT: script/none
+        run: forge test ${{ matrix.args }}
 
       # The migration tests compile every contract that has a fixture.
       - name: Check ABI fixtures and test the deployment scripts

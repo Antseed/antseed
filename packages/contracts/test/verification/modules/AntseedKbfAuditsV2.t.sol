@@ -12,6 +12,7 @@ import { VerificationLib } from "../../../verification/lib/VerificationLib.sol";
 import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
+import { OwnAudit } from "./OwnAudit.sol";
 
 contract MockCustomRoleAuditorRegistry {
     address public immutable emissionsGate;
@@ -62,8 +63,8 @@ contract MockNonCreditedModule is AntseedVerificationModuleBase {
         external
         returns (bool skip, bool staked, address reporter)
     {
-        reporter = _requireAuditor(epoch);
-        (skip, staked) = _checkBatchAgent(agentId, epoch, modelHash, reporter);
+        reporter = _requireAuditor(msg.sender, epoch);
+        (skip, staked) = _checkBatchAgent(msg.sender, agentId, epoch, modelHash, reporter);
     }
 }
 
@@ -160,7 +161,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function _submit(address auditor, bytes32 model, AntseedKbfAuditsV2.ServiceResult[] memory list) private {
         uint256 epoch = verificationRegistry.currentEpoch();
         vm.prank(auditor);
-        kbf.submitModelAudit(epoch, model, EVIDENCE, EVIDENCE_URI, list);
+        kbf.submitModelAudits(OwnAudit.model(epoch, model, EVIDENCE, EVIDENCE_URI, list));
     }
 
     function _report(address auditor, AntseedKbfAuditsV2.ModelVerdict verdict) private {
@@ -184,18 +185,18 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_admission_needsKbfRole() public {
         vm.prank(address(0xE0A));
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME)));
 
         address billingOnly = address(0x0904);
         _addAuditor(billingOnly, registry.ROLE_BILLING());
         vm.prank(billingOnly);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME)));
 
         registry.setAuditorRoles(auditorA, 0);
         vm.prank(auditorA);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME)));
     }
 
     /// @dev Matches old KBF: only the current epoch is accepted.
@@ -203,10 +204,14 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         pools.setPower(agentId, EPOCH - 1, 1e18);
         vm.startPrank(auditorA);
         vm.expectRevert(AntseedKbfAuditsV2.EpochChanged.selector);
-        kbf.submitModelAudit(EPOCH - 1, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudits(
+            OwnAudit.model(EPOCH - 1, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME))
+        );
         vm.expectRevert(AntseedKbfAuditsV2.EpochChanged.selector);
-        kbf.submitModelAudit(EPOCH + 1, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudits(
+            OwnAudit.model(EPOCH + 1, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME))
+        );
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME)));
         vm.stopPrank();
         assertEq(uint8(_verdict()), uint8(SAME));
     }
@@ -217,7 +222,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         vm.prank(sellerOwner);
         vm.expectEmit(true, true, false, false, address(kbf));
         emit AntseedVerificationModuleBase.SelfAuditSkipped(agentId, MODEL_A);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME)));
         assertEq(uint8(_verdict()), uint8(NONE));
         assertEq(_credits(sellerOwner), 0);
 
@@ -232,7 +237,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         vm.prank(auditorA);
         vm.expectEmit(true, true, false, false, address(kbf));
         emit AntseedVerificationModuleBase.SelfAuditSkipped(agentId, MODEL_A);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, batch);
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, batch));
         assertEq(uint8(_verdict()), uint8(NONE), "payout-owned agent skipped");
         assertEq(uint8(kbf.liveModelVerdict(honestAgent, SERVICE_A)), uint8(SAME), "honest agent still audited");
         assertEq(_credits(auditorA), 1, "honest staked agent in batch still credited");
@@ -302,32 +307,36 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
     function test_validation() public {
         vm.startPrank(auditorA);
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.submitModelAudit(EPOCH, bytes32(0), EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, bytes32(0), EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME)));
         vm.expectRevert(AntseedVerificationModuleBase.InvalidValue.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, bytes32(0), EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, bytes32(0), EVIDENCE_URI, _one(agentId, SERVICE_A, SAME)));
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, new AntseedKbfAuditsV2.ServiceResult[](0));
+        kbf.submitModelAudits(
+            OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, new AntseedKbfAuditsV2.ServiceResult[](0))
+        );
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, new AntseedKbfAuditsV2.ServiceResult[](257));
+        kbf.submitModelAudits(
+            OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, new AntseedKbfAuditsV2.ServiceResult[](257))
+        );
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, bytes32(0), SAME));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, bytes32(0), SAME)));
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, NONE));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, NONE)));
         vm.expectRevert(VerificationLib.UnknownAgent.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(0, SERVICE_A, SAME));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(0, SERVICE_A, SAME)));
 
         AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](2);
         list[0] = _row(agentId, SERVICE_B, SAME);
         list[1] = _row(agentId, SERVICE_A, SAME);
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         list[1] = _row(agentId, SERVICE_B, SAME);
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         list[0] = _row(agentId2, SERVICE_A, SAME);
         list[1] = _row(agentId, SERVICE_A, SAME);
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         vm.stopPrank();
     }
 
@@ -338,9 +347,9 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         vm.startPrank(auditorA);
         for (uint256 i; i < rejected.length; ++i) {
             vm.expectRevert(VerificationLib.InvalidUri.selector);
-            kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, rejected[i], _one(agentId, SERVICE_A, SAME));
+            kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, rejected[i], _one(agentId, SERVICE_A, SAME)));
         }
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "", _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, "", _one(agentId, SERVICE_A, SAME)));
         vm.stopPrank();
     }
 
@@ -351,15 +360,21 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         vm.startPrank(auditorA);
         for (uint256 i; i < rejected.length; ++i) {
             vm.expectRevert(VerificationLib.InvalidUri.selector);
-            kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, rejected[i], _one(agentId, SERVICE_A, DIFF));
+            kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, rejected[i], _one(agentId, SERVICE_A, DIFF)));
         }
         // Non-DIFF batches keep accepting empty or HTTPS evidence URIs.
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "", _one(agentId, SERVICE_A, SAME));
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "", _one(agentId, SERVICE_B, UNDETERMINED));
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "https://example.com/e", _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, "", _one(agentId, SERVICE_A, SAME)));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, "", _one(agentId, SERVICE_B, UNDETERMINED)));
+        kbf.submitModelAudits(
+            OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, "https://example.com/e", _one(agentId, SERVICE_A, SAME))
+        );
         // DIFF batches require an `ipfs://<cid>` URI (with optional trailing slash).
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "ipfs://bafyvalidcid123", _one(agentId, SERVICE_A, DIFF));
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "ipfs://bafyvalidcid123/", _one(agentId, SERVICE_B, DIFF));
+        kbf.submitModelAudits(
+            OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, "ipfs://bafyvalidcid123", _one(agentId, SERVICE_A, DIFF))
+        );
+        kbf.submitModelAudits(
+            OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, "ipfs://bafyvalidcid123/", _one(agentId, SERVICE_B, DIFF))
+        );
         vm.stopPrank();
         assertEq(uint8(kbf.reportOf(_key(), auditorA)), uint8(DIFF));
     }
@@ -371,7 +386,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         list[1] = _row(agentId, SERVICE_B, DIFF);
         vm.prank(auditorA);
         vm.expectRevert(VerificationLib.InvalidUri.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, "https://example.com/evidence.json", list);
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, "https://example.com/evidence.json", list));
         assertEq(uint8(_verdict()), uint8(NONE), "the SAME before it is not recorded");
         assertEq(_credits(auditorA), 0);
     }
@@ -381,7 +396,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         vm.startPrank(auditorA);
         for (uint256 i; i < rejected.length; ++i) {
             vm.expectRevert(VerificationLib.InvalidUri.selector);
-            kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, rejected[i], _one(agentId, SERVICE_A, SAME));
+            kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, rejected[i], _one(agentId, SERVICE_A, SAME)));
         }
         vm.stopPrank();
     }
@@ -394,7 +409,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         vm.expectEmit(true, true, false, false, address(kbf));
         emit AntseedVerificationModuleBase.UnknownAgentSkipped(999, MODEL_A);
         vm.prank(auditorA);
-        kbf.submitModelAudit(epoch, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        kbf.submitModelAudits(OwnAudit.model(epoch, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         assertEq(uint8(_verdict()), uint8(SAME));
         assertEq(uint8(kbf.liveModelVerdict(999, SERVICE_A)), 0);
     }
@@ -550,7 +565,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(kbf.reportCount(_key(), DIFF), 0, "the revoked key's vote no longer waits");
         vm.prank(auditorA);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, DIFF));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, DIFF)));
 
         _report(auditorC, DIFF);
         assertEq(uint8(_verdict()), uint8(NONE), "one fresh vote");
@@ -912,7 +927,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
         vm.prank(auditorA);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, SAME)));
 
         _report(auditorB, SAME);
         assertEq(uint8(_verdict()), uint8(SAME), "auditor holding the new registry's role bit can submit");
@@ -981,7 +996,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
 
         vm.prank(auditorA);
         vm.expectRevert(AntseedVerificationModuleBase.NotAuditor.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, DIFF));
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, _one(agentId, SERVICE_A, DIFF)));
 
         kbf.setAuditorRegistry(address(registry));
         uint256 back = kbf.reportRound(agentId, SERVICE_A);
@@ -1249,18 +1264,18 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         AntseedKbfAuditsV2.ServiceResult[] memory list = new AntseedKbfAuditsV2.ServiceResult[](1);
         list[0] = _rowChecks(agentId, SERVICE_A, DIFF, 0);
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         list[0] = _rowChecks(agentId, SERVICE_A, DIFF, QUESTIONS | uint16(1 << 2));
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         list[0] = _rowChecks(agentId, SERVICE_A, SAME, QUESTIONS);
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         list[0] = _rowChecks(agentId, SERVICE_A, UNDETERMINED, RANDOMNESS);
         vm.expectRevert(AntseedKbfAuditsV2.InvalidResults.selector);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         list[0] = _rowChecks(agentId, SERVICE_A, DIFF, QUESTIONS);
-        kbf.submitModelAudit(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        kbf.submitModelAudits(OwnAudit.model(EPOCH, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
         vm.stopPrank();
         assertEq(kbf.reportChecksOf(_key(), auditorA), QUESTIONS);
     }
@@ -1331,7 +1346,7 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
             agentId, SERVICE_A, MODEL_A, NONE, DIFF, RANDOMNESS, EPOCH, uint64(EPOCH + 2)
         );
         vm.prank(auditorB);
-        kbf.submitModelAudit(epoch, MODEL_A, EVIDENCE, EVIDENCE_URI, list);
+        kbf.submitModelAudits(OwnAudit.model(epoch, MODEL_A, EVIDENCE, EVIDENCE_URI, list));
     }
 
     // ── rounds and allowlist ─────────────────────────────────────────

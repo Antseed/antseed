@@ -1,4 +1,4 @@
-import { getAddress, type AbstractProvider } from 'ethers'
+import { getAddress } from 'ethers'
 import {
   AUDITOR_ROLE,
   VERIFIER_VERDICT,
@@ -11,7 +11,7 @@ import {
 import { eventCachePath, sharedEventCache, type RawV2EventSource } from './event-cache.js'
 import type { AuditCheckId } from './audit-checks.js'
 import { agentOperators, type AgentOperator } from './own-agents.js'
-import type { ReportEvent } from './pending-confirmations.js'
+import type { ReportEvent, TakenTurn } from './pending-confirmations.js'
 import { billingCheckFlags, modelCheckFlag, raisedBillingFlags } from './publish/projection.js'
 import { asServiceAudited, asServiceBillingAudited, billingReportEvent } from './publish/v2-common.js'
 import type { RecordedStatus } from './submission-delta.js'
@@ -36,7 +36,10 @@ export interface V2ReportSource {
   label: 'KBF V2' | 'billing'
   contractAddress: string
   deploymentBlock: number | undefined
-  provider: AbstractProvider
+  provider: {
+    getBlock(block: number | 'latest'): Promise<{ timestamp: number } | null>
+    getNetwork(): Promise<{ chainId: bigint }>
+  }
   firstBlockAtOrAfter(timestamp: number, floor?: number): Promise<number>
   queryServiceAudits(fromBlock?: number, toBlock?: number | 'latest'): Promise<ReportEvent[]>
   queryModelAudits(filter: { model?: string | null; auditor?: string | null }, fromBlock?: number, toBlock?: number | 'latest'): Promise<ModelAuditedEvent[]>
@@ -67,6 +70,10 @@ export interface V2ReportSource {
   agentOperators(agentIds: readonly bigint[]): Promise<Map<bigint, AgentOperator>>
   /** Those of `auditors` that can no longer act: their reports no longer count. */
   revokedAuditors(auditors: readonly string[]): Promise<Set<string>>
+  /** Every auditor that posted in the auditor channel this epoch to its newest post (`withChannelReports`). */
+  lastPostAt?: ReadonlyMap<string, number>
+  /** The confirmations auditors took on in the auditor channel (`withChannelReports`). */
+  turns?: readonly TakenTurn[]
 }
 
 async function firstBlock(suite: VerificationV2Suite, timestamp: number, floor = 0): Promise<number> {

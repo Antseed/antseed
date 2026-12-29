@@ -20,7 +20,9 @@ import { VerificationLib } from "../lib/VerificationLib.sol";
 ///         payout address in that epoch. A report names the epoch, round and owner it observed and
 ///         reverts when any of them moved on, so a report prepared for one owner never lands on the
 ///         next. Reports are deduplicated by payout address, so several keys of one operator count as one reporter: per (epoch, agent, owner,
-///         round) each reporter makes one attestation and one revocation. An attestation is confirmed
+///         round) each reporter has one attestation and one revocation. Reporting another level or image
+///         replaces the reporter's attestation, so it can correct itself or follow a seller that upgrades
+///         within the epoch; what is already confirmed stays confirmed. An attestation is confirmed
 ///         once `quorum` reporters agree on (level, image); a revocation once `quorum` report NONE. A
 ///         confirmed revocation, an owner clear, a quorum change, any role an auditor loses
 ///         (`revocationNonce`) or a swap of the auditor registry starts a new round, so pending reports of
@@ -57,6 +59,9 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     uint8 public constant MAX_QUORUM = 5;
     /// @notice Maximum TEE bonus in bps (50%), the same for seller and buyer points.
     uint16 public constant MAX_BONUS_BPS = 5_000;
+    bytes32 public constant TEE_AUDIT_TYPEHASH = keccak256(
+        "TeeAudit(address auditor,uint256 epoch,uint256 round,uint256 agentId,address owner,uint8 level,bytes32 imageDigest,bytes32 evidenceHash)"
+    );
 
     enum TeeLevel {
         NONE,
@@ -72,6 +77,20 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         uint40 validUntilEpoch;
     }
 
+    /// @param signature The EIP-712 signature of `auditor` (ERC-1271 for a contract wallet); not read, so `0x`,
+    ///        when `auditor` is the sender.
+    struct TeeAudit {
+        address auditor;
+        uint256 epoch;
+        uint256 round;
+        uint256 agentId;
+        address owner;
+        TeeLevel level;
+        bytes32 imageDigest;
+        bytes32 evidenceHash;
+        bytes signature;
+    }
+
     // One storage slot.
     uint16 public nodeSellerBonusBps = 0;
     uint16 public fullStackSellerBonusBps = 2_500;
@@ -82,14 +101,15 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
 
     /// @notice Bumped by every confirmed revocation and owner clear; reports of older rounds stop counting.
     mapping(uint256 agentId => uint256 round) public revocationRound;
-    /// @notice Distinct reporters per report key; see `reportKey`.
+    /// @notice Distinct reporters whose current report is this key; see `reportKey`. It drops when a reporter
+    ///         replaces its report, also below the quorum of a key that is already `confirmed`.
     mapping(bytes32 reportKey => uint256 reports) public reportCount;
     /// @notice Whether a report key reached its quorum. A quorum that changes nothing (the same or a
     ///         lower level of this epoch and owner) is recorded here too, but emits no
     ///         `TeeAttestationConfirmed`, which marks only applied live-state updates.
     mapping(bytes32 reportKey => bool confirmed) public confirmed;
-    // Per position (epoch, agent, owner, round, revoke): whether a reporter (payout address) has reported.
-    mapping(bytes32 position => mapping(address reporter => bool reported)) private _reportedBy;
+    // Per position (epoch, agent, owner, round, revoke): the report key a reporter (payout address) stands behind.
+    mapping(bytes32 position => mapping(address reporter => bytes32 reportKey)) private _reportOf;
     mapping(uint256 agentId => TeeAttestation attestation) private _latest;
 
     event ParamsSet(uint16 nodeSellerBonusBps, uint16 fullStackSellerBonusBps, uint8 validityEpochs, uint8 quorum);
@@ -165,12 +185,40 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
     //                        REPORTS
     // ═══════════════════════════════════════════════════════════════════
 
-    /// @notice Reports the TEE level `agentId` proves in the current epoch; NONE (with no image)
-    ///         reports that it no longer runs in a TEE. Reverts unless `expectedEpoch`,
-    ///         `expectedRound` and `expectedOwner` match `currentEpoch()`, `currentRound(agentId)`
-    ///         and the target owner (the agent's current owner for attestations, or the unexpired
-    ///         stored attestation's owner for revocations when one exists).
-    function submitTeeAttestation(
+    /// @notice Submits reports: each gives the TEE level `agentId` proves in the current epoch; NONE (with no
+    ///         image) reports that it no longer runs in a TEE. Reverts unless a report's `epoch`, `round` and
+    ///         `owner` match `currentEpoch()`, `currentRound(agentId)` and the target owner (the agent's current
+    ///         owner for attestations, or the unexpired stored attestation's owner for revocations when one
+    ///         exists). Another level or image replaces the reporter's earlier attestation of this round; the same
+    ///         one again reverts.
+    ///         Takes all of them or none. A report whose `auditor` is the sender needs no signature, any other needs
+    ///         its auditor's, and each counts for its auditor. The sender must be an auditor of this module.
+    function submitTeeAttestations(TeeAudit[] calldata audits) external {
+        _checkBatch(audits.length);
+        for (uint256 i; i < audits.length; ++i) {
+            TeeAudit calldata a = audits[i];
+            if (a.auditor != msg.sender) {
+                bytes32 structHash = keccak256(
+                    abi.encode(
+                        TEE_AUDIT_TYPEHASH,
+                        a.auditor,
+                        a.epoch,
+                        a.round,
+                        a.agentId,
+                        a.owner,
+                        a.level,
+                        a.imageDigest,
+                        a.evidenceHash
+                    )
+                );
+                _checkSignature(a.auditor, structHash, a.signature);
+            }
+            _submit(a.auditor, a.epoch, a.round, a.agentId, a.owner, a.level, a.imageDigest, a.evidenceHash);
+        }
+    }
+
+    function _submit(
+        address auditor,
         uint256 expectedEpoch,
         uint256 expectedRound,
         uint256 agentId,
@@ -178,7 +226,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         TeeLevel level,
         bytes32 imageDigest,
         bytes32 evidenceHash
-    ) external {
+    ) private {
         if (agentId == 0) revert VerificationLib.UnknownAgent();
         if (evidenceHash == bytes32(0)) revert InvalidValue();
         bool revoke = level == TeeLevel.NONE;
@@ -186,24 +234,26 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
 
         uint256 epoch = currentEpoch();
         if (expectedEpoch != epoch) revert StaleEpoch();
-        address reporter = _requireAuditor(epoch);
+        address reporter = _requireAuditor(auditor, epoch);
         (bool known, address owner) = VerificationLib.agentOwner(identityRegistry, agentId);
         if (!known) revert VerificationLib.UnknownAgent();
         address targetOwner = revoke ? _revokeTargetOwner(agentId, epoch, owner) : owner;
         if (targetOwner != expectedOwner) revert StaleOwner();
-        if (_isOwnAgent(owner, epoch, reporter)) revert SelfAudit();
-        if (targetOwner != owner && _isOwnAgent(targetOwner, epoch, reporter)) revert SelfAudit();
+        if (_isOwnAgent(auditor, owner, epoch, reporter)) revert SelfAudit();
+        if (targetOwner != owner && _isOwnAgent(auditor, targetOwner, epoch, reporter)) revert SelfAudit();
 
         uint256 round = currentRound(agentId);
         if (expectedRound != round) revert StaleRound();
         bytes32 position = _position(epoch, agentId, targetOwner, round, revoke);
-        if (_reportedBy[position][reporter]) revert AlreadyReported();
-        _reportedBy[position][reporter] = true;
-
         bytes32 key = reportKey(epoch, agentId, targetOwner, level, imageDigest, round);
+        bytes32 replaced = _reportOf[position][reporter];
+        if (replaced == key) revert AlreadyReported();
+        if (replaced != bytes32(0)) reportCount[replaced] -= 1;
+        _reportOf[position][reporter] = key;
+
         uint256 reports = ++reportCount[key];
         emit TeeAttestationSubmitted(
-            epoch, agentId, msg.sender, reporter, round, level, imageDigest, evidenceHash, reports
+            epoch, agentId, auditor, reporter, round, level, imageDigest, evidenceHash, reports
         );
         if (reports < quorum || confirmed[key]) return;
         confirmed[key] = true;
@@ -270,7 +320,7 @@ contract AntseedTeeAttestationAudits is AntseedVerificationModuleBase {
         if (!known) return false;
         uint256 epoch = currentEpoch();
         address targetOwner = revoke ? _revokeTargetOwner(agentId, epoch, owner) : owner;
-        return _reportedBy[_position(epoch, agentId, targetOwner, currentRound(agentId), revoke)][reporter];
+        return _reportOf[_position(epoch, agentId, targetOwner, currentRound(agentId), revoke)][reporter] != bytes32(0);
     }
 
     /// @notice The stored attestation, live or not; see `isTeeVerified`.

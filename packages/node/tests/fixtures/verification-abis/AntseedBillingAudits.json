@@ -34,6 +34,19 @@
     },
     {
       "type": "function",
+      "name": "BILLING_AUDIT_TYPEHASH",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes32",
+          "internalType": "bytes32"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
       "name": "MAX_CHECKS",
       "inputs": [],
       "outputs": [
@@ -278,6 +291,49 @@
           "name": "",
           "type": "uint256",
           "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "eip712Domain",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "fields",
+          "type": "bytes1",
+          "internalType": "bytes1"
+        },
+        {
+          "name": "name",
+          "type": "string",
+          "internalType": "string"
+        },
+        {
+          "name": "version",
+          "type": "string",
+          "internalType": "string"
+        },
+        {
+          "name": "chainId",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "verifyingContract",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "salt",
+          "type": "bytes32",
+          "internalType": "bytes32"
+        },
+        {
+          "name": "extensions",
+          "type": "uint256[]",
+          "internalType": "uint256[]"
         }
       ],
       "stateMutability": "view"
@@ -974,52 +1030,69 @@
     },
     {
       "type": "function",
-      "name": "submitBillingAudit",
+      "name": "submitBillingAudits",
       "inputs": [
         {
-          "name": "expectedEpoch",
-          "type": "uint256",
-          "internalType": "uint256"
-        },
-        {
-          "name": "modelHash",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        },
-        {
-          "name": "evidenceHash",
-          "type": "bytes32",
-          "internalType": "bytes32"
-        },
-        {
-          "name": "evidenceUri",
-          "type": "string",
-          "internalType": "string"
-        },
-        {
-          "name": "serviceResults",
+          "name": "audits",
           "type": "tuple[]",
-          "internalType": "struct AntseedBillingAudits.ServiceBillingResult[]",
+          "internalType": "struct AntseedBillingAudits.BillingAudit[]",
           "components": [
             {
-              "name": "agentId",
+              "name": "auditor",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "epoch",
               "type": "uint256",
               "internalType": "uint256"
             },
             {
-              "name": "serviceHash",
+              "name": "modelHash",
               "type": "bytes32",
               "internalType": "bytes32"
             },
             {
-              "name": "verdict",
-              "type": "uint8",
-              "internalType": "enum AntseedBillingAudits.BillingVerdict"
+              "name": "evidenceHash",
+              "type": "bytes32",
+              "internalType": "bytes32"
             },
             {
-              "name": "faultFlags",
-              "type": "uint16",
-              "internalType": "uint16"
+              "name": "evidenceUri",
+              "type": "string",
+              "internalType": "string"
+            },
+            {
+              "name": "serviceResults",
+              "type": "tuple[]",
+              "internalType": "struct AntseedBillingAudits.ServiceBillingResult[]",
+              "components": [
+                {
+                  "name": "agentId",
+                  "type": "uint256",
+                  "internalType": "uint256"
+                },
+                {
+                  "name": "serviceHash",
+                  "type": "bytes32",
+                  "internalType": "bytes32"
+                },
+                {
+                  "name": "verdict",
+                  "type": "uint8",
+                  "internalType": "enum AntseedBillingAudits.BillingVerdict"
+                },
+                {
+                  "name": "faultFlags",
+                  "type": "uint16",
+                  "internalType": "uint16"
+                }
+              ]
+            },
+            {
+              "name": "signature",
+              "type": "bytes",
+              "internalType": "bytes"
             }
           ]
         }
@@ -1321,6 +1394,12 @@
     },
     {
       "type": "event",
+      "name": "EIP712DomainChanged",
+      "inputs": [],
+      "anonymous": false
+    },
+    {
+      "type": "event",
       "name": "MaxCreditsPerModelPerEpochSet",
       "inputs": [
         {
@@ -1566,6 +1645,16 @@
     },
     {
       "type": "error",
+      "name": "InvalidShortString",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "InvalidSignature",
+      "inputs": []
+    },
+    {
+      "type": "error",
       "name": "InvalidUri",
       "inputs": []
     },
@@ -1605,6 +1694,17 @@
       "type": "error",
       "name": "RewardsDisabled",
       "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "StringTooLong",
+      "inputs": [
+        {
+          "name": "str",
+          "type": "string",
+          "internalType": "string"
+        }
+      ]
     },
     {
       "type": "error",

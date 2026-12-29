@@ -1,6 +1,7 @@
 import { getAddress, type AbstractSigner } from 'ethers';
-import { positionOf, sortServiceResults, type EventPosition, type ModelAuditedEvent } from './common.js';
+import { positionOf, type EventPosition, type ModelAuditedEvent } from './common.js';
 import type { AuditorRegistrySetEvent } from './kbf-audits-v2-client.js';
+import type { BillingAuditMessage } from './signed-audits.js';
 import { VerificationContractClient, big, type VerificationContractClientConfig, type VerificationWriteResult } from './contract-client.js';
 
 /**
@@ -10,8 +11,8 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
  * makes it observe-only (recorded, never penalizing). Any bit, observe-only or not, is confirmed once
  * `requiredFaultReports` distinct reporters flag that same bit in the same round. A confirmed FAULT keeps the
  * highest penalty among its confirmed bits, frozen; an agent's live cut is the sum over its faulted
- * services, capped at 100%, for the seller and the buyer alike. Like KBF, a submission is about the current
- * epoch only: it names it (`expectedEpoch`) and reverts with `EpochChanged` once the epoch has moved on.
+ * services, capped at 100%, for the seller and the buyer alike. Like KBF, an audit is about the current
+ * epoch only: it names it (`epoch`) and reverts with `EpochChanged` once the epoch has moved on.
  *
  * A reporter is an auditor's payout address in the epoch, not its key: reports, quorums and credit caps
  * count payouts, so auditors that share one are one reporter. A result for an agent owned by the auditor, by its payout
@@ -59,7 +60,7 @@ export const BILLING_AUDITS_ABI = [
   'function sellerPools() view returns (address)',
   'function serviceStatus(uint256 agentId, bytes32 serviceHash) view returns ((bytes32 modelHash, uint8 verdict, uint16 penaltyBps, uint16 faultFlags, uint16 observedFlags, uint64 epoch, uint64 validUntilEpoch, uint64 updatedAt))',
   'function setAuditorRegistry(address newRegistry)',
-  'function submitBillingAudit(uint256 expectedEpoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 faultFlags)[] serviceResults)',
+  'function submitBillingAudits((address auditor, uint256 epoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 faultFlags)[] serviceResults, bytes signature)[] audits)',
   'function validityEpochs() view returns (uint8)',
   'event AuditCredited(uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited)',
   'event AuditorRegistrySet(address indexed auditorRegistry)',
@@ -79,6 +80,7 @@ export const BILLING_AUDITS_ABI = [
   'error GateMismatch()',
   'error InvalidAddress()',
   'error InvalidResults()',
+  'error InvalidSignature()',
   'error InvalidUri()',
   'error InvalidValue()',
   'error NotAuditor()',
@@ -136,13 +138,11 @@ export interface BillingServiceResult {
   faultFlags: number;
 }
 
-export interface BillingSubmitInput {
-  /** The current epoch, which the submission is about; it reverts with `EpochChanged` once that has passed. */
-  expectedEpoch: bigint;
-  modelHash: string;
-  evidenceHash: string;
+/** One audit as `submitBillingAudits` takes it, with the link to its evidence, which its sender adds. */
+export interface BillingAuditSubmission extends BillingAuditMessage {
   evidenceUri: string;
-  results: readonly BillingServiceResult[];
+  /** Its auditor's (`signBillingAudit`), or `0x` when the auditor itself sends it. */
+  signature: string;
 }
 
 export interface BillingServiceStatus {
@@ -249,19 +249,16 @@ export class BillingAuditsClient extends VerificationContractClient {
     return this.readOne<bigint>('creditedAudits', big(epoch), reporter, modelHash);
   }
 
-  /** The call arguments, results sorted as the contract requires. */
-  submitArgs(input: BillingSubmitInput): unknown[] {
-    return [
-      input.expectedEpoch, input.modelHash, input.evidenceHash, input.evidenceUri,
-      sortServiceResults(input.results).map((result) => [result.agentId, result.serviceHash, result.verdict, result.faultFlags]),
-    ];
+  /** `eth_call` of `submitBillingAudits` as `from`: throws the revert a send would hit. */
+  async simulateSubmit(from: string, audits: readonly BillingAuditSubmission[]): Promise<void> {
+    await this.simulate(from, 'submitBillingAudits', audits);
   }
-  /** `eth_call` of the submission as `from`: throws the revert a send would hit. */
-  async simulateSubmit(from: string, input: BillingSubmitInput): Promise<void> {
-    await this.simulate(from, 'submitBillingAudit', ...this.submitArgs(input));
-  }
-  submitBillingAudit(signer: AbstractSigner, input: BillingSubmitInput): Promise<VerificationWriteResult> {
-    return this.write(signer, 'submitBillingAudit', ...this.submitArgs(input));
+  /**
+   * Sends audits in one transaction, all or none: the signer's own, and others that their auditors signed. The signer
+   * must be a billing auditor itself. `signedAuditBatches` splits more than one transaction can carry.
+   */
+  submitBillingAudits(signer: AbstractSigner, audits: readonly BillingAuditSubmission[]): Promise<VerificationWriteResult> {
+    return this.write(signer, 'submitBillingAudits', audits);
   }
   /** Owner only: moves the module to another auditor registry on the same emissions gate; open reports stop counting. */
   setAuditorRegistry(signer: AbstractSigner, newRegistry: string): Promise<VerificationWriteResult> {

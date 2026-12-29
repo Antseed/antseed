@@ -16,6 +16,7 @@ import {
   type KbfReferenceV1,
 } from '@antseed/fingerprints'
 import {
+  RESULTS_PER_AUDIT_TRANSACTION,
   modelHash,
   serviceHash,
   sortServiceResults,
@@ -189,7 +190,7 @@ export interface PreparedRowDecisionV1 {
 /** The reason codes a preparation gives a row it does not send, and which of them hold it for a later submit. */
 export const PREPARED_HOLD_CODES: readonly string[] = Object.freeze(['window-open', 'confirmation-reaudit', 'close-call-waiting', 'confirmation-hold', 'confirmation-waiting'])
 
-/** Public evidence for one `submitModelAudit` call: every seller audited as one model in one run. */
+/** Public evidence for one audit of `submitModelAudits`: every seller audited as one model in one run. */
 export interface ModelAuditEvidenceV1 {
   version: 1
   kind: 'antseed-verifier-model-audit-evidence'
@@ -236,6 +237,7 @@ export interface ModelAuditEvidenceV1 {
   /** Every close-call rule a result in this evidence was decided by. */
   extensionRules?: KbfExtensionRule[]
   results: ModelAuditSellerResultV1[]
+  /** Not the confirmations left out: the DIFF they answer may not be on-chain yet. */
   excluded: ExcludedSellerAuditV1[]
   /**
    * A dry run's shortened waits (`verifier.testTiming`) from its run manifest, so a reader tells its timing from the
@@ -394,13 +396,6 @@ async function questionSetRetired(
 }
 
 /**
- * Results per transaction, far below the contract's 256: Base rejects a transaction with a gas limit above 16,777,216.
- * Measured on an Anvil fork of Base, the costliest first-time row (a DIFF on a staked seller while one report is
- * enough) takes 269k gas, so 47 of them fit with the 30% gas buffer.
- */
-const RESULTS_PER_MODEL_AUDIT = 40
-
-/**
  * Builds one submission per audited model from a completed run. Every seller result counts,
  * including UNDETERMINED. Results the contract would reject (unknown agent, the auditor's own
  * agent, duplicate services, evidence that no longer matches its hash) are listed as excluded so
@@ -480,7 +475,7 @@ export async function prepareModelAudits(input: {
   heldBack: string[]
 }> {
   const auditor = getAddress(input.auditor)
-  const maxResults = input.maxResultsPerSubmission ?? RESULTS_PER_MODEL_AUDIT
+  const maxResults = input.maxResultsPerSubmission ?? RESULTS_PER_AUDIT_TRANSACTION
   if (!/^\d+$/.test(input.manifest.epoch)) {
     throw new Error(`run ${input.manifest.runId} has non-numeric epoch ${input.manifest.epoch}; only on-chain epochs can be submitted`)
   }
@@ -529,15 +524,14 @@ export async function prepareModelAudits(input: {
     // A confirmation held to be audited again (`heldForConfirmationRecheck`) is a hold for its report, not a failure.
     for (const entry of summary.failures) decide(model, entry, entry.confirmationHeld ? 'held' : 'excluded', entry.confirmationHeld ? 'confirmation-reaudit' : 'failed')
     for (const entry of summary.skipped) decide(model, entry, 'excluded', 'skipped')
-    for (const entry of [...summary.failures, ...summary.skipped]) {
-      excluded.push({
-        peerId: entry.peerId,
-        agentId: entry.agentId,
-        service: entry.service,
-        auditId: 'auditId' in entry ? entry.auditId : null,
-        reason: entry.reason,
-      })
+    const leaveOut = (entry: { peerId: string; agentId: string | null; service: string; confirming?: readonly string[] }, auditId: string | null, reason: string, confirmation = false): void => {
+      const row = { peerId: entry.peerId, agentId: entry.agentId, service: entry.service, auditId, reason }
+      allExcluded.push({ ...row, model })
+      // The evidence is public, and that another auditor flagged this seller may be known to the auditors alone.
+      if (!confirmation && !entry.confirming?.length) excluded.push(row)
     }
+    for (const entry of summary.failures) leaveOut(entry, null, entry.reason, entry.confirmationHeld)
+    for (const entry of summary.skipped) leaveOut(entry, entry.auditId, entry.reason)
 
     const accepted: Array<{
       agentId: bigint
@@ -560,7 +554,7 @@ export async function prepareModelAudits(input: {
         return part !== null && part.verdict !== verifierVerdict('UNDETERMINED')
       }
       const exclude = (reason: string, code: string): void => {
-        excluded.push({ peerId: result.peerId, agentId: result.agentId, service: result.service, auditId: result.auditId, reason })
+        leaveOut(result, result.auditId, reason, result.confirmsDiff)
         decide(model, result, 'excluded', code)
       }
       const agentId = parseAgentId(result.agentId)
@@ -718,7 +712,6 @@ export async function prepareModelAudits(input: {
       accepted.push({ agentId, result, evidence, extensionEvidence, extension2Evidence, ...(alternate ? { alternate: true as const } : {}) })
     }
 
-    allExcluded.push(...excluded.map((entry) => ({ ...entry, model })))
     if (accepted.length === 0 || referenceModel === null) continue
     // The report a row confirms, as the contract prepared for reads it: none of it when the row confirms only another's.
     const confirmingOf = ({ evidence }: (typeof accepted)[number]): ScopedConfirmation | undefined => (

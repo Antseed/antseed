@@ -61,6 +61,7 @@ export async function closeFinishedWindowsRecovering(input: {
   epoch: string
   state: Pick<EpochState, 'cells' | 'manifests' | 'ordinaryCells'>
   secondsLeftInEpoch: number
+  skipModels?: ReadonlySet<string>
   /** A dry run's `verifier.testTiming`. */
   timing?: TestTimingConfig | null
 }): Promise<AuditWindowV1[]> {

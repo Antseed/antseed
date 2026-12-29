@@ -1,6 +1,7 @@
 import type { Command } from 'commander'
 import { registerVerifierAssignmentCommand } from './assignment.js'
 import { registerVerifierCheckCommand } from './check.js'
+import { registerVerifierExchangeCommand } from './exchange.js'
 import { registerVerifierLogsCommand, startVerifierCommandLog } from './logs.js'
 import { registerVerifierModelsCommand } from './models.js'
 import { registerVerifierOverviewCommand } from './overview.js'
@@ -23,6 +24,7 @@ export function registerVerifierCommands(program: Command): void {
   registerVerifierStatusCommand(verifier)
   registerVerifierOverviewCommand(verifier)
   registerVerifierSubmitCommand(verifier)
+  registerVerifierExchangeCommand(verifier)
   registerVerifierWatchCommand(verifier)
   registerVerifierRewardsCommand(verifier)
   registerVerifierProfileCommand(verifier)

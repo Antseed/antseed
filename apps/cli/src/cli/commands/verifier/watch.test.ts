@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Command } from 'commander'
 import type { AntseedConfig } from '../../../config/types.js'
-import { NEXT_EPOCH_GRACE_SECONDS, configuredWatchSteps, nextWatchTickDelayMs, parseWatchInterval, registerVerifierWatchCommand, resolveWatchAuditor, runWatchLoop, unlockWatchKeystore, watchKeystoreToUnlock, watchStepArgs, watchSteps, type WatchStep } from './watch.js'
+import { NEXT_EPOCH_GRACE_SECONDS, configuredWatchSteps, nextWatchTickDelayMs, parseWatchInterval, registerVerifierWatchCommand, resolveWatchAuditor, runExchangeLoop, runWatchLoop, unlockWatchKeystore, watchKeystoreToUnlock, watchStepArgs, watchSteps, type WatchStep } from './watch.js'
 
 const GLOBALS = { config: '/cfg/config.json', dataDir: '/data', verbose: false }
 
@@ -10,7 +10,7 @@ test('watch runs then submits every tick, keeps going after a failed step, and s
   const controller = new AbortController()
   const steps: string[] = []
   const sleeps: number[] = []
-  const codes: Record<WatchStep, number[]> = { 'epoch record': [], run: [1, 0, 0], submit: [0, 1, 0], tee: [] }
+  const codes: Record<WatchStep, number[]> = { 'epoch record': [], run: [1, 0, 0], exchange: [], submit: [0, 1, 0], tee: [] }
   const logs: string[] = []
   const { ticks } = await runWatchLoop({
     intervalMs: 600_000,
@@ -64,7 +64,7 @@ test('watch --once reports a failed submit, so the command exits non-zero', asyn
 
 test('a continuous watch reports only the last tick\'s failures', async () => {
   const controller = new AbortController()
-  const codes: Record<WatchStep, number[]> = { 'epoch record': [], run: [0, 0], submit: [1, 0], tee: [] }
+  const codes: Record<WatchStep, number[]> = { 'epoch record': [], run: [0, 0], exchange: [], submit: [1, 0], tee: [] }
   const { ticks, failed } = await runWatchLoop({
     intervalMs: 60_000,
     once: false,
@@ -123,8 +123,9 @@ test('each step forwards the global options and only its own flags', () => {
 })
 
 test('with the epoch boundaries configured, a tick that submits records the boundary first, and one that signs nothing never does', () => {
-  assert.deepEqual(watchSteps({}, { boundaries: true }), ['epoch record', 'run', 'submit'])
-  assert.deepEqual(watchSteps({ submit: false }, { boundaries: true }), ['run'])
+  assert.deepEqual(watchSteps({}, { channel: false, boundaries: true }), ['epoch record', 'run', 'submit'])
+  assert.deepEqual(watchSteps({}, { channel: true, boundaries: true }), ['epoch record', 'run', 'exchange', 'submit'])
+  assert.deepEqual(watchSteps({ submit: false }, { channel: true, boundaries: true }), ['run'])
 })
 
 test('watch unlocks the keystore at start: a wrong password or another auditor stops it at once', async () => {
@@ -197,7 +198,7 @@ test('watch --no-submit runs only run, on every tick, and no tick mentions a sub
   const { ticks } = await runWatchLoop({
     intervalMs: 600_000,
     once: false,
-    steps: watchSteps({ submit: false }),
+    steps: watchSteps({ submit: false }, { channel: true, boundaries: true }),
     signal: controller.signal,
     log: (line) => logs.push(line),
     step: async (step) => { steps.push(step); return 0 },
@@ -206,8 +207,8 @@ test('watch --no-submit runs only run, on every tick, and no tick mentions a sub
   assert.equal(ticks, 3)
   assert.deepEqual(steps, ['run', 'run', 'run'])
   assert.ok(!logs.some((line) => /submit/.test(line)), 'no tick line mentions a submit')
-  assert.deepEqual(watchSteps({ submit: true }), ['run', 'submit'])
-  assert.deepEqual(watchSteps({}), ['run', 'submit'], 'without the flag watch submits as before')
+  assert.deepEqual(watchSteps({}, { channel: false, boundaries: false }), ['run', 'submit'], 'without the auditor channel nothing is exchanged')
+  assert.deepEqual(watchSteps({}, { channel: true, boundaries: false }), ['run', 'exchange', 'submit'], 'a DIFF is shared before submit looks at it')
 })
 
 test('watch --once --no-submit runs one run and exits with its result', async () => {
@@ -215,7 +216,7 @@ test('watch --once --no-submit runs one run and exits with its result', async ()
   const { ticks, failed } = await runWatchLoop({
     intervalMs: 60_000,
     once: true,
-    steps: watchSteps({ submit: false }),
+    steps: watchSteps({ submit: false }, { channel: true, boundaries: true }),
     signal: new AbortController().signal,
     log: () => {},
     step: async (step) => { steps.push(step); return 1 },
@@ -285,4 +286,18 @@ test('the TEE step is `tee attest --all` with the signing options and nothing el
     interval: '10', keystore: '~/ks', rpcUrl: 'http://rpc', skipVersionCheck: true, publishIpfs: false, auditor: '0xabc',
   }), ['--data-dir', '/data', '--config', '/cfg/config.json', 'verifier', 'tee', 'attest', '--all', '--keystore', '~/ks', '--rpc-url', 'http://rpc'])
   assert.deepEqual(watchStepArgs('tee', { ...GLOBALS, verbose: true }, { interval: '10' }).slice(-5), ['--verbose', 'verifier', 'tee', 'attest', '--all'])
+})
+
+test('the exchange has its own timer, goes on after a failure and ends with the watch', async () => {
+  const controller = new AbortController()
+  const sleeps: number[] = []
+  let exchanges = 0
+  await runExchangeLoop({
+    delayMs: async () => (sleeps.length === 1 ? 150_000 : 600_000),
+    signal: controller.signal,
+    exchange: async () => { exchanges += 1; return 1 },
+    sleep: async (ms) => { sleeps.push(ms); if (sleeps.length === 3) controller.abort() },
+  })
+  assert.deepEqual(sleeps, [600_000, 150_000, 600_000], 'the wait is worked out anew each time: an epoch may end before')
+  assert.equal(exchanges, 2)
 })

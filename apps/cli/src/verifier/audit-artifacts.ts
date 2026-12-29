@@ -29,6 +29,10 @@ export interface VerifierStatusV1 {
   currentPeerId: string | null
   activeAudits: Array<{ model: string; peerId: string; startedAt: string }>
   queuedAudits: number
+  /** Every model of the run; those it finished are in its manifest. */
+  models?: string[]
+  /** Those of `models` it audits only for the sellers awaiting a confirmation. */
+  confirmationOnly?: string[]
   modelsCompleted: number
   modelsTotal: number
   auditsCompleted: number
@@ -246,7 +250,23 @@ export function verifierRunManifestPath(evidenceDir: string, runId: string): str
 export async function writeVerifierStatus(evidenceDir: string, status: VerifierStatusV1): Promise<string> {
   const path = verifierStatusPath(evidenceDir)
   await writeJsonAtomic(path, status)
+  if (status.auditsCompleted > 0 || status.state === 'completed') await noteProgress(evidenceDir)
   return path
+}
+
+/**
+ * Notes that this auditor's work goes on: an audit finished, or a run found nothing left to do. The other auditors take
+ * over the models of one that notes nothing for long (`SILENT_AFTER_SECONDS`).
+ */
+export async function noteProgress(evidenceDir: string): Promise<void> {
+  await writeJsonAtomic(join(evidenceDir, 'progress.json'), { at: new Date().toISOString() })
+}
+
+/** Seconds since `noteProgress`, or null without one. */
+export async function secondsSinceProgress(evidenceDir: string): Promise<number | null> {
+  const noted = await readJsonIfExists<{ at?: string }>(join(evidenceDir, 'progress.json')).catch(() => null)
+  const at = Date.parse(noted?.at ?? '')
+  return Number.isFinite(at) ? Math.max(0, Math.round((Date.now() - at) / 1_000)) : null
 }
 
 export async function readVerifierStatus(evidenceDir: string): Promise<VerifierStatusV1 | null> {

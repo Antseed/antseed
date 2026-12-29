@@ -1,4 +1,4 @@
-export { VerificationContractClient, revertErrorName } from './contract-client.js';
+export { VerificationContractClient, makeVerificationDomain, revertErrorName } from './contract-client.js';
 export type { VerificationContractClientConfig, VerificationWriteResult } from './contract-client.js';
 export {
   serviceHash,
@@ -7,6 +7,7 @@ export {
   verifierVerdict,
   VERIFIER_VERDICT,
   MAX_RESULTS_PER_MODEL_AUDIT,
+  RESULTS_PER_AUDIT_TRANSACTION,
   MAX_AUDITOR_PROFILE_NAME_BYTES,
   MAX_AUDITOR_PROFILE_URI_BYTES,
   VERIFICATION_REWARDS_OFF,
@@ -27,7 +28,11 @@ export type { AgentMultipliers, ModuleSlot, SettlementMultipliers } from './veri
 export { VerificationRewardsClient, VERIFICATION_REWARDS_ABI } from './verification-rewards-client.js';
 export type { PendingAuditorReward } from './verification-rewards-client.js';
 export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_CHECK, KBF_V2_CHECK_COUNT, kbfV2CheckFlag } from './kbf-audits-v2-client.js';
-export type { AuditorRegistrySetEvent, KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, KbfV2SubmitInput } from './kbf-audits-v2-client.js';
+export type { AuditorRegistrySetEvent, KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, ModelAuditSubmission } from './kbf-audits-v2-client.js';
+export {
+  BILLING_AUDIT_TYPES, MODEL_AUDIT_TYPES, hashBillingAudit, hashModelAudit, signBillingAudit, signModelAudit, signedAuditBatches,
+} from './signed-audits.js';
+export type { BillingAuditMessage, ModelAuditMessage, SignedBillingAudit, SignedModelAudit } from './signed-audits.js';
 export { EpochBoundariesClient, EPOCH_BOUNDARIES_ABI, encodeBlockHeader, fetchBlockHeader, sendRawRpc } from './epoch-boundaries-client.js';
 export type { EpochBoundaryProof, RpcBlockHeader } from './epoch-boundaries-client.js';
 export {
@@ -42,12 +47,12 @@ export {
   billingFlag,
 } from './billing-audits-client.js';
 export type {
+  BillingAuditSubmission,
   BillingCheckBit,
   BillingCheckConfig,
   BillingCheckMode,
   BillingServiceResult,
   BillingServiceStatus,
-  BillingSubmitInput,
   BillingVerdict,
   ServiceBillingAuditedEvent,
 } from './billing-audits-client.js';

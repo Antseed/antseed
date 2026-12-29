@@ -1,7 +1,8 @@
 ### Added
 
 - Verifier (`@antseed/cli`): each first audit of a seller now also runs an input overhead check (one long text, whose signed input total is compared with the model's count) and a billing check (an agent conversation of 23 short calls in the seller's own API, whose signed input, output and cache use are compared with what was sent and delivered). They cost extra seller and reference requests per audit.
-- Verifier (`@antseed/cli`): `verifier submit` sends billing results of the current epoch to `AntseedBillingAudits` for auditors with the billing role, in their own transaction with their own evidence. `verifier run` confirms other auditors' billing `FAULT`s, and `verifier rewards` includes the credits billing audits earn.
+- Verifier (`@antseed/cli`): `verifier submit` sends billing results of the current epoch to `AntseedBillingAudits` for auditors with the billing role, in their own transaction with their own evidence. `verifier run` confirms other auditors' billing `FAULT`s, and `verifier rewards` includes the credits billing audits earn. While a model with a `DIFF` is with the other auditors, its billing results wait too, and `verifier submit` sends them once the model's audit is on-chain.
+- Node (`@antseed/node`): `BillingAuditsClient.submitBillingAudits` sends any number of billing audits in one transaction, the sender's own and ones other auditors signed with `signBillingAudit`.
 - Verifier (`@antseed/cli`): `verifier epoch record` records an epoch's first block when it is your turn, and `verifier epoch show` prints it. `verifier watch` does it on every tick that submits. Set `billingAuditsAddress` and `epochBoundariesAddress` under `payments.crypto` for your own deployment.
 
 ### Changed

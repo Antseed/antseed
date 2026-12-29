@@ -9,7 +9,9 @@ import { getGlobalOptions } from '../types.js'
 import { requireVerificationSuite } from '../../payment-utils.js'
 import { auditEpochReader } from './run.js'
 import { v2ReportSources, v2Rosters } from '../../../verifier/run-chain.js'
-import { auditHandovers, loadEpochModelAudits, type AuditHandover } from '../../../verifier/audit-handover.js'
+import { auditHandovers, heldModelAudits, loadEpochModelAudits, type AuditHandover } from '../../../verifier/audit-handover.js'
+import { withChannelReports } from '../../../verifier/channel/reports.js'
+import { loadChannelView } from '../../../verifier/channel/view.js'
 import { chainNow } from '../../../verifier/chain-clock.js'
 
 interface AssignmentOptions {
@@ -49,11 +51,12 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
       const sources = await v2ReportSources(suite, BigInt(resolved.window.epoch), { dataDir: globalOptions.dataDir })
       const rosters = await v2Rosters(suite, first)
       const noAuditors = rosters.flat().length === 0
+      const channel = await loadChannelView({ suite, config: config.verifier, dataDir: globalOptions.dataDir, epoch: BigInt(resolved.window.epoch) })
       // Stand-ins exist only in the current epoch: they follow this epoch's audits and how far it has come.
       const [now, audits] = await Promise.all([
         chainNow(suite.provider),
         Promise.all(sources.map((source) => loadEpochModelAudits({
-          reader: source,
+          reader: channel ? withChannelReports(source, channel.reports, { epoch: BigInt(resolved.window.epoch), startedAt: resolved.window.startedAt, endsAt: resolved.window.endsAt }) : source,
           epoch: resolved.window.epoch,
           epochStartedAt: resolved.window.startedAt,
           deploymentBlock: source.deploymentBlock,
@@ -69,10 +72,11 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
             auditors,
             epoch: window.epoch,
             availableModels,
-            audits: audits[index] ?? [],
+            audits: [...audits[index] ?? [], ...channel && sources[index]?.label === 'billing' ? heldModelAudits(channel.reports, auditors, now) : []],
             epochStartedAt: window.startedAt,
             epochEndsAt: window.endsAt,
             now,
+            ...(channel ? { progress: channel.progress, lastPostAt: channel.reports.lastPostAt } : {}),
           })).map((entry) => [`${entry.model}:${entry.standIn}`, entry] as const)).values()]
         return {
           epoch: window.epoch,
@@ -106,7 +110,7 @@ export function registerVerifierAssignmentCommand(verifier: Command): void {
         `Round robin: every model is audited every epoch, split across the approved auditors. ${availableModels.length} models, `
         + `model list ${auditModelListHash(availableModels).slice(0, 10)} (auditors on another CLI version may differ). `
         + 'A DIFF needs a second auditor: each model\'s confirmer (the next auditor in the rotation) audits the sellers whose DIFF waits for it. '
-        + 'A model its auditor has not audited by halfway through the epoch goes to the next active auditor in the rotation (stand-in).',
+        + 'A model its auditor has not audited by halfway through the epoch goes to the next active auditor in the rotation (stand-in), sooner when the auditor channel shows that it stopped working.',
       ))
       for (const entry of epochs) {
         console.log(entry.preview

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { EventLog, Interface, Wallet, getAddress, makeError, type AbstractSigner, type TransactionReceipt, type TransactionRequest, type TransactionResponse } from 'ethers';
+import { EventLog, Interface, Wallet, getAddress, makeError, recoverAddress, type AbstractSigner, type TransactionReceipt, type TransactionRequest, type TransactionResponse } from 'ethers';
 import type { VerificationV2Addresses } from '../src/payments/chain-config.js';
 import {
   AUDITOR_ROLE,
@@ -20,6 +20,7 @@ import {
   VERIFICATION_REGISTRY_ABI,
   VERIFICATION_REWARDS_ABI,
   VERIFICATION_REWARDS_OFF,
+  RESULTS_PER_AUDIT_TRANSACTION,
   VerificationContractClient,
   VerificationRegistryClient,
   VerificationV2Suite,
@@ -28,9 +29,14 @@ import {
   billingCheckLabel,
   billingCheckMode,
   billingFlag,
+  hashBillingAudit,
+  hashModelAudit,
   kbfV2CheckFlag,
   modelHash,
   serviceHash,
+  signBillingAudit,
+  signModelAudit,
+  signedAuditBatches,
   sortServiceResults,
   validateAuditorProfile,
 } from '../src/payments/evm/verification/index.js';
@@ -490,21 +496,6 @@ describe('BillingAuditsClient', () => {
     expect(await billing.creditedAudits(6, OTHER, hash('aa'))).toBe(1n);
   });
 
-  it('submits a batch with results in contract order', async () => {
-    const billing = new BillingAuditsClient({ ...RPC, contractAddress: MODULES.billingAudits });
-    const args = billing.submitArgs({
-      expectedEpoch: 7n, modelHash: modelHash('model-a'), evidenceHash: hash('99'), evidenceUri: 'ipfs://bafytest',
-      results: [
-        { agentId: 2n, serviceHash: hash('01'), verdict: BILLING_VERDICT.CLEAN, faultFlags: 0 },
-        { agentId: 1n, serviceHash: hash('02'), verdict: BILLING_VERDICT.FAULT, faultFlags: billingFlag(BILLING_CHECK.TOKENIZER) },
-      ],
-    });
-    const data = billing.iface.encodeFunctionData('submitBillingAudit', args);
-    expect(billing.iface.parseTransaction({ data })!.args.toArray(true)).toEqual([
-      7n, modelHash('model-a'), hash('99'), 'ipfs://bafytest', [[1n, hash('02'), 2n, 16n], [2n, hash('01'), 1n, 0n]],
-    ]);
-  });
-
   it('decodes ServiceBillingAudited with its auditor and its reporter', async () => {
     const billing = new BillingAuditsClient({ ...RPC, contractAddress: MODULES.billingAudits, deploymentBlock: 10 });
     const iface = IFACES.billingAudits;
@@ -681,24 +672,98 @@ describe('V2 client writes', () => {
     expect(writes).toEqual([]);
   });
 
-  it('submits a model audit with results in contract order', async () => {
+  it('submits the sender\'s own model audit without a signature', async () => {
     const kbf = new KbfAuditsV2Client({ ...RPC, contractAddress: ADDRESSES.kbfAuditsV2 });
     const writes = recordWrites(kbf);
     const diff = kbfV2CheckFlag(KBF_V2_CHECK.QUESTIONS) | kbfV2CheckFlag(KBF_V2_CHECK.RANDOMNESS);
-    await kbf.submitModelAudit(signer, {
-      expectedEpoch: 7n,
+    await kbf.submitModelAudits(signer, [{
+      auditor: signer.address,
+      epoch: 7n,
       modelHash: modelHash('model-a'),
       evidenceHash: hash('99'),
       evidenceUri: 'ipfs://bafytest',
-      results: [
-        { agentId: 2n, serviceHash: hash('01'), verdict: VERIFIER_VERDICT.SAME, checks: 0 },
+      serviceResults: [
         { agentId: 1n, serviceHash: hash('02'), verdict: VERIFIER_VERDICT.DIFF, checks: diff },
+        { agentId: 2n, serviceHash: hash('01'), verdict: VERIFIER_VERDICT.SAME, checks: 0 },
+      ],
+      signature: '0x',
+    }]);
+    expect(writes).toEqual([{
+      name: 'submitModelAudits',
+      args: [[[
+        signer.address, 7n, modelHash('model-a'), hash('99'), 'ipfs://bafytest',
+        [[1n, hash('02'), 2n, 3n], [2n, hash('01'), 1n, 0n]], '0x',
+      ]]],
+    }]);
+  });
+
+  it('signs a model audit in contract order, and sends it as signed, read back from JSON too', async () => {
+    const kbf = new KbfAuditsV2Client({ ...RPC, contractAddress: ADDRESSES.kbfAuditsV2 });
+    const auditor = Wallet.createRandom();
+    const domain = await kbf.signingDomain();
+    expect(domain).toEqual({ name: 'AntseedVerification', version: '1', chainId: 31337n, verifyingContract: ADDRESSES.kbfAuditsV2 });
+    const signed = await signModelAudit(auditor, domain, {
+      expectedEpoch: 7n,
+      modelHash: modelHash('model-a'),
+      evidenceHash: hash('99'),
+      results: [
+        { agentId: 10n, serviceHash: hash('01'), verdict: VERIFIER_VERDICT.SAME, checks: 0 },
+        { agentId: 9n, serviceHash: hash('02'), verdict: VERIFIER_VERDICT.DIFF, checks: 1 },
       ],
     });
+    expect(signed.auditor).toBe(auditor.address);
+    expect(signed.serviceResults.map((result) => result.agentId)).toEqual([9n, 10n]);
+    const fromJson = JSON.parse(JSON.stringify(signed, (_key, value: unknown) => (typeof value === 'bigint' ? value.toString() : value))) as typeof signed;
+    for (const audit of [signed, fromJson]) {
+      expect(recoverAddress(hashModelAudit(domain, audit), audit.signature)).toBe(auditor.address);
+      const writes = recordWrites(kbf);
+      await kbf.submitModelAudits(signer, [{ ...audit, evidenceUri: 'ipfs://bafytest' }]);
+      expect(writes).toEqual([{
+        name: 'submitModelAudits',
+        args: [[[
+          auditor.address, 7n, modelHash('model-a'), hash('99'), 'ipfs://bafytest',
+          [[9n, hash('02'), 2n, 1n], [10n, hash('01'), 1n, 0n]], signed.signature,
+        ]]],
+      }]);
+    }
+  });
+
+  it('submits the sender\'s own billing audit without a signature, and another\'s as it was signed', async () => {
+    const billing = new BillingAuditsClient({ ...RPC, contractAddress: MODULES.billingAudits });
+    const auditor = Wallet.createRandom();
+    const domain = await billing.signingDomain();
+    const signed = await signBillingAudit(auditor, domain, {
+      expectedEpoch: 7n,
+      modelHash: modelHash('model-a'),
+      evidenceHash: hash('99'),
+      results: [
+        { agentId: 2n, serviceHash: hash('01'), verdict: BILLING_VERDICT.CLEAN, faultFlags: 0 },
+        { agentId: 1n, serviceHash: hash('02'), verdict: BILLING_VERDICT.FAULT, faultFlags: billingFlag(BILLING_CHECK.TOKENIZER) },
+      ],
+    });
+    expect(recoverAddress(hashBillingAudit(domain, signed), signed.signature)).toBe(auditor.address);
+    const writes = recordWrites(billing);
+    await billing.submitBillingAudits(signer, [
+      { ...signed, evidenceUri: 'ipfs://bafytest' },
+      { ...signed, auditor: signer.address, evidenceUri: '', signature: '0x' },
+    ]);
+    const results = [[1n, hash('02'), 2n, 16n], [2n, hash('01'), 1n, 0n]];
     expect(writes).toEqual([{
-      name: 'submitModelAudit',
-      args: [7n, modelHash('model-a'), hash('99'), 'ipfs://bafytest', [[1n, hash('02'), 2n, 3n], [2n, hash('01'), 1n, 0n]]],
+      name: 'submitBillingAudits',
+      args: [[
+        [auditor.address, 7n, modelHash('model-a'), hash('99'), 'ipfs://bafytest', results, signed.signature],
+        [signer.address, 7n, modelHash('model-a'), hash('99'), '', results, '0x'],
+      ]],
     }]);
+  });
+
+  it('puts whole signed audits into transactions of at most 40 results, in order', () => {
+    const audit = (results: number) => ({ serviceResults: Array.from({ length: results }, () => null) });
+    const sizes = (...results: number[]) => signedAuditBatches(results.map(audit)).map((batch) => batch.map((entry) => entry.serviceResults.length));
+    expect(RESULTS_PER_AUDIT_TRANSACTION).toBe(40);
+    expect(sizes()).toEqual([]);
+    expect(sizes(20, 20, 1)).toEqual([[20, 20], [1]]);
+    expect(sizes(30, 40, 5, 41, 3)).toEqual([[30], [40], [5], [41], [3]]);
   });
 });
 
