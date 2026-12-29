@@ -5,9 +5,10 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
+import { METADATA_VERSION } from '@antseed/node/discovery'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
-import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
+import { BuyerProxy, parsePersistedPeers, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
@@ -1656,6 +1657,46 @@ test('token price caps refuse an image seller whose token prices exceed them, pi
     assert.equal((await draw(h, { ...policy, 'x-antseed-pin-peer': seller.peerId })).status, 200, seller.displayName)
     assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [seller.peerId, seller.peerId])
   }
+})
+
+test('another provider\'s cached price does not count against an image offer, in either order and after a restart', async (t) => {
+  const provider = { services: [] as string[], maxConcurrency: 1, currentLoad: 0 }
+  const other = { ...provider, provider: 'other', services: ['elsewhere'], defaultPricing: { inputUsdPerMillion: 2, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 9 } }
+  // Lists no service by name, so its image model is priced by its own defaults.
+  const images = {
+    ...provider, provider: 'openai', defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+    serviceApiProtocols: { 'img-model': ['openai-images'] },
+    serviceUnitBillingModels: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } },
+  }
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-gateway-policy-node-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const node = new AntseedNode({ role: 'buyer', dataDir })
+  const discover = (...providers: object[]): PeerInfo => (node as any)._lookupResultToPeerInfo({
+    host: '127.0.0.1', port: 6882, metadata: { peerId: 'a'.repeat(40), version: METADATA_VERSION, providers, region: 'test', timestamp: Date.now(), signature: '' },
+  })
+  const paths = async (seller: PeerInfo, policy: Record<string, string>) => {
+    const h = await startHarness(t, [seller])
+    const models = await (await fetch(`${h.url}/v1/models`, { headers: policy })).json() as { data: Array<{ id: string }> }
+    return {
+      automatic: (await draw(h, policy)).status,
+      pinned: (await draw(h, { ...policy, 'x-antseed-pin-peer': seller.peerId })).status,
+      pinnedByModel: (await draw(h, policy, `${seller.peerId}@img-model`)).status,
+      listed: models.data.some((model) => model.id === 'img-model'),
+    }
+  }
+
+  for (const seller of [discover(other, images), discover(images, other)]) {
+    const { proxy } = await startHarness(t, [seller])
+    const [reloaded] = parsePersistedPeers(JSON.parse(JSON.stringify((proxy as any)._peersStatePatch())))
+    for (const peer of [seller, reloaded!]) {
+      for (const caps of [{ maxInputUsdPerMillion: 1 }, { maxCachedInputUsdPerMillion: 0.5 }]) {
+        assert.deepEqual(await paths(peer, withPolicy(caps)), { automatic: 200, pinned: 200, pinnedByModel: 200, listed: true })
+      }
+    }
+  }
+  // Its own cached price still counts.
+  const ownCached = discover(other, { ...images, defaultPricing: { ...images.defaultPricing, cachedInputUsdPerMillion: 4 } })
+  assert.deepEqual(await paths(ownCached, withPolicy({ maxInputUsdPerMillion: 1 })), { automatic: 502, pinned: 403, pinnedByModel: 403, listed: false })
 })
 
 test('under free-only price caps paid sellers are refused on every path and free ones serve', async (t) => {
