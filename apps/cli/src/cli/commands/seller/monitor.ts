@@ -4,13 +4,13 @@ import chalk from 'chalk';
 import Table from 'cli-table3';
 import pkg from '../../../../package.json' with { type: 'json' };
 import { resolveConfigPath } from '../../../config/loader.js';
-import type { FreeTierProgramView, SellerFreeTierProgramPatch, SellerLogDetail, SellerSettingsPatch, SellerSettingsService, SellerUnitComponent } from '../../../gateway/console-api/types.js';
+import type { FreeTierProgramView, SellerFreeTierProgramPatch, SellerLogDetail, SellerRecommendation, SellerSettingsPatch, SellerSettingsService, SellerUnitComponent } from '../../../gateway/console-api/types.js';
 import { SellerMonitor } from '../../../seller-monitor/service.js';
 import { unitPriceText } from '../../../seller-monitor/card.js';
 import { getGlobalOptions } from '../types.js';
 
 /**
- * `antseed seller events|usage|logs|market|reputation|promote|verify|settings`:
+ * `antseed seller events|recommendations|usage|logs|market|reputation|promote|verify|settings`:
  * the seller dashboard's views and edits from the command line, through the
  * same SellerMonitor service the dashboard and the console call.
  */
@@ -57,6 +57,26 @@ const summaryPrice = (unitPrice: { name: string } | null, summary: { inputUsdPer
 const when = (ms: number | null) => (ms ? new Date(ms).toISOString().replace('T', ' ').slice(0, 19) : '—');
 const short = (id: string) => (id.length > 12 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id);
 const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
+const RECOMMENDATION_GROUPS = [['fix', 'Fix now'], ['new', 'New features'], ['improve', 'Improve'], ['ok', 'Working well']] as const;
+
+/** `antseed seller recommendations`: the dashboard's groups, every model named. */
+function printRecommendations(items: readonly SellerRecommendation[]): void {
+  if (items.length === 0) return console.log(chalk.dim('Nothing to recommend yet. Start the seller and let it run its first checks.'));
+  for (const [group, label] of RECOMMENDATION_GROUPS) {
+    const entries = items.filter((item) => item.group === group);
+    if (entries.length === 0) continue;
+    console.log(chalk.bold(`${label} (${entries.length})`));
+    for (const item of entries) {
+      console.log(`${group === 'fix' ? chalk.yellow('●') : chalk.dim('·')} ${item.title}${chalk.dim(` · ${item.summary}`)}`);
+      if (item.detail === null) continue;
+      console.log(`    ${item.detail}`);
+      console.log(chalk.dim(`    Models: ${item.models.join(', ')}`));
+      if (item.snippet) console.log(item.snippet.split('\n').map((line) => `    ${chalk.cyan(line)}`).join('\n'));
+    }
+    console.log('');
+  }
+}
 
 /** `antseed seller logs --id`: one request with its receipt, session and payment channel. */
 function printLogDetail(entry: SellerLogDetail): void {
@@ -217,6 +237,12 @@ export function registerSellerMonitorCommands(sellerCmd: Command): void {
         console.log(`${mark} ${chalk.dim(when(event.at))}  ${event.title}${event.detail ? chalk.dim(`\n    ${event.detail}`) : ''}`);
       }
     }));
+
+  sellerCmd
+    .command('recommendations')
+    .description('What to fix, add or improve on this seller, and what already works')
+    .option('--json', 'output as JSON', false)
+    .action((options: { json: boolean }) => runMonitorCommand(options.json, () => sellerMonitorFor(sellerCmd).recommendations(), printRecommendations));
 
   sellerCmd
     .command('usage')

@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { FileIdentityStore } from '@antseed/node'
 import { ConsoleError } from '../console-error.js'
 import type {
-  SellerAlertSettings, SellerEventView, SellerLogDetail, SellerLogPage, SellerLogQuery, SellerMarket, SellerNetworkMeta, SellerPromote, SellerReputation,
+  SellerAlertSettings, SellerEventView, SellerLogDetail, SellerLogPage, SellerLogQuery, SellerMarket, SellerNetworkMeta, SellerPromote, SellerRecommendation, SellerReputation,
   SellerRestartView, SellerRpcDiagnostics, SellerServicePricing, SellerSettings, SellerStatus, SellerUsage, SellerWorkers, TelegramChat,
 } from '../gateway/console-api/types.js'
 import { rpcUsage } from '../proxy/rpc-sources.js'
@@ -15,6 +15,7 @@ import { marketView, peerKey, trustOfRow, trustRank, trustSteps } from './market
 import { NETWORK_SNAPSHOT_TTL_MS, sellerOnlyNetworkLoader, type NetworkLoad, type PeerRow } from './network.js'
 import { readSellerPromote, readSellerVerifications, updateSellerVerifications, VerificationChecks } from './promote.js'
 import { hasSeller, readDaemonState, readSellerEventViews, readSellerStatus, SellerUsageReader } from './reader.js'
+import { parseAnnouncedServices, sellerRecommendations } from './recommendations.js'
 import { isTargetTeeSeller, readSellerAlertSettings, readSellerSettings, resetSellerConfigOverrides, runningSellerSendsTelegram, updateSellerAlerts, updateSellerSettings } from './settings.js'
 import { readSellerStanding, standingTtlMs, type StandingRead } from './standing.js'
 import { readSellerWorkers } from './workers.js'
@@ -88,12 +89,22 @@ export class SellerMonitor {
     return readSellerStatus(this._options.dataDir(), this._options.version)
   }
 
-  /** The status and RPC diagnostics from one read of daemon.state.json (the seller rewrites it every second). */
-  async statusWithRpc(): Promise<{ status: SellerStatus; rpc: SellerRpcDiagnostics }> {
+  /** The status, RPC diagnostics and recommendations from one read of daemon.state.json (the seller rewrites it every second). */
+  async overview(): Promise<{ status: SellerStatus; rpc: SellerRpcDiagnostics; recommendations: SellerRecommendation[] }> {
     const dataDir = this._options.dataDir()
     const state = dataDir && hasSeller(dataDir) ? await readDaemonState(dataDir) : null
     const status = await readSellerStatus(dataDir, this._options.version, Date.now(), state)
-    return { status, rpc: { process: rpcUsage(), daemon: (state?.rpc as SellerRpcDiagnostics['daemon'] | undefined) ?? null } }
+    return {
+      status,
+      rpc: { process: rpcUsage(), daemon: (state?.rpc as SellerRpcDiagnostics['daemon'] | undefined) ?? null },
+      recommendations: status.available ? sellerRecommendations({ models: status.models, announced: parseAnnouncedServices(state?.announcedServices) }) : [],
+    }
+  }
+
+  /** What to fix, add or improve, and what already works. */
+  async recommendations(): Promise<SellerRecommendation[]> {
+    this.seller()
+    return (await this.overview()).recommendations
   }
 
   events(limit = 100): Promise<SellerEventView[]> {

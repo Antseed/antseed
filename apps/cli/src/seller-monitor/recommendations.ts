@@ -1,0 +1,190 @@
+import { isAudioSpeechProtocol, isNativeVideoProtocol, isRoutingProtocol, type Provider, type ServiceCapabilities } from '@antseed/node'
+import { modelTagsFor } from '@antseed/node/model-metadata'
+import type { SellerModelHealth, SellerRecommendation } from '../gateway/console-api/types.js'
+
+/** The announced capabilities the checks read; voices, video options and the rest stay out of the state file. */
+const CHECKED_CAPABILITIES = [
+  'contextWindow', 'maxOutputTokens', 'quantization', 'inputs', 'outputs', 'reasoning', 'reasoningEfforts', 'toolUse', 'structuredOutput', 'supportedParameters',
+] as const satisfies ReadonlyArray<keyof ServiceCapabilities>
+
+/** One service as the seller announces it to buyers. */
+export interface AnnouncedService {
+  /** The provider's name in the seller's config. */
+  provider: string
+  service: string
+  /** Wire APIs it is announced on; empty when the provider names none. */
+  protocols: string[]
+  capabilities: Pick<ServiceCapabilities, (typeof CHECKED_CAPABILITIES)[number]>
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [])
+
+function checkedCapabilities(value: unknown): AnnouncedService['capabilities'] {
+  const source = isRecord(value) ? value : {}
+  return Object.fromEntries(CHECKED_CAPABILITIES.filter((key) => source[key] !== undefined).map((key) => [key, source[key]]))
+}
+
+/** What the running seller announces per service, for daemon.state.json; `names[i]` is the config name of `providers[i]`. */
+export function announcedServices(providers: ReadonlyArray<Pick<Provider, 'name' | 'services' | 'serviceApiProtocols' | 'serviceCapabilities'>>, names: readonly string[]): AnnouncedService[] {
+  return providers.flatMap((provider, index) => provider.services.map((service) => ({
+    provider: names[index] ?? provider.name,
+    service,
+    protocols: [...(provider.serviceApiProtocols?.[service] ?? [])],
+    capabilities: checkedCapabilities(provider.serviceCapabilities?.[service]),
+  })))
+}
+
+/** `announcedServices` from daemon.state.json; null when a seller from before the field wrote it. */
+export function parseAnnouncedServices(raw: unknown): AnnouncedService[] | null {
+  if (!Array.isArray(raw)) return null
+  return raw.filter(isRecord).map((entry) => ({
+    provider: String(entry['provider'] ?? ''),
+    service: String(entry['service'] ?? ''),
+    protocols: strings(entry['protocols']),
+    capabilities: checkedCapabilities(entry['capabilities']),
+  }))
+}
+
+type Kind = 'text' | 'image' | 'other'
+
+function kindOf({ protocols, capabilities }: AnnouncedService): Kind {
+  if (protocols.includes('openai-images')) return 'image'
+  if (protocols.some((id) => isNativeVideoProtocol(id) || isAudioSpeechProtocol(id) || isRoutingProtocol(id) || id === 'typesafe-systemone')) return 'other'
+  const outputs = capabilities.outputs
+  if (!outputs || outputs.length === 0 || outputs.includes('text')) return 'text'
+  return outputs.includes('image') ? 'image' : 'other'
+}
+
+/** Model names once each: a seller can offer one model under two providers. */
+const namesOf = (services: ReadonlyArray<{ service: string }>) => [...new Set(services.map((entry) => entry.service))]
+/** The model's name when there is one, else "4 models". */
+const subject = (models: readonly string[]) => (models.length === 1 ? models[0]! : `${models.length} models`)
+const listed = (parts: readonly string[]) => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}`)
+
+/** What usually fixes an upstream answer with this status. */
+function upstreamHint(status: number | null): string {
+  if (status === 402) return 'Top up your upstream account.'
+  if (status === 401 || status === 403) return 'Check the upstream API key and what it may use.'
+  if (status === 404) return 'Check the upstream model id in your settings.'
+  if (status === 429) return 'Your upstream is rate limiting you: raise its limit or lower your maximum buyers.'
+  return 'Check that the upstream is up and still offers it.'
+}
+
+function healthCheck(models: readonly SellerModelHealth[]): SellerRecommendation | null {
+  const failing = models.filter((model) => model.status === 'failing')
+  if (failing.length > 0) {
+    const names = namesOf(failing)
+    const one = names.length === 1
+    const first = failing[0]!
+    const hints = [...new Set(failing.map((model) => upstreamHint(model.lastStatusCode)))]
+    // Only buyer requests are in the log, not the seller's own probes.
+    const logged = failing.find((model) => model.source === 'traffic')
+    return {
+      id: 'health', group: 'fix', models: names,
+      title: one ? `${names[0]} is failing its health check` : `${names.length} models are failing their health checks`,
+      summary: one && first.lastDetail ? first.lastDetail : `Buyers skip ${one ? 'it' : 'them'}`,
+      detail: `Buyers skip ${one ? 'it' : 'them'} until a check or a request succeeds. ${hints.length === 1 ? hints[0] : 'The Models table shows the last result of each.'}`,
+      snippet: logged ? `antseed seller logs --errors --model ${logged.service}` : null,
+    }
+  }
+  const healthy = namesOf(models.filter((model) => model.status === 'healthy'))
+  if (healthy.length === 0) return null
+  return passed('health', healthy, `${subject(healthy)} ${healthy.length === 1 ? 'passes its' : 'pass their'} health checks`, 'Buyers can use everything that was checked')
+}
+
+const passed = (id: string, models: string[], title: string, summary: string): SellerRecommendation => ({ id, group: 'ok', models, title, summary, detail: null, snippet: null })
+
+function imageEditCheck(services: readonly AnnouncedService[]): SellerRecommendation | null {
+  const editable = services.filter((entry) => kindOf(entry) === 'image' && entry.capabilities.inputs?.includes('image'))
+  if (editable.length === 0) return null
+  const missing = editable.filter((entry) => !entry.capabilities.supportedParameters?.some((name) => name.trim().toLowerCase() === 'image'))
+  if (missing.length === 0) return passed('image-edits', namesOf(editable), `${subject(namesOf(editable))} can get image edits`, 'Image input is listed as a parameter')
+  const names = namesOf(missing)
+  // One line fits every model only when they list the same parameters.
+  const lists = new Set(missing.map((entry) => JSON.stringify(entry.capabilities.supportedParameters ?? [])))
+  const parameters = ['image', ...(lists.size === 1 ? missing[0]!.capabilities.supportedParameters ?? [] : [])]
+  return {
+    id: 'image-edits', group: 'fix', models: names,
+    title: `Buyers skip ${subject(names)} for image edits`,
+    summary: 'Image input isn’t listed as a parameter',
+    detail: 'Automatic routing only sends edits to sellers that list image as a supported parameter. If edits work, add it to the model’s capabilities in config.json, keep the parameters you already list, then restart. If they don’t, remove image from its inputs.',
+    snippet: `"supportedParameters": [${parameters.map((name) => JSON.stringify(name)).join(', ')}]`,
+  }
+}
+
+function reasoningCheck(text: readonly AnnouncedService[]): SellerRecommendation | null {
+  const reasoning = text.filter((entry) => entry.capabilities.reasoning === true)
+  if (reasoning.length === 0) return null
+  const missing = namesOf(reasoning.filter((entry) => entry.capabilities.reasoningEfforts === undefined))
+  if (missing.length === 0) return passed('reasoning-levels', namesOf(reasoning), 'Reasoning levels are listed', 'Buyers see which levels each reasoning model accepts')
+  return {
+    id: 'reasoning-levels', group: 'new', models: missing,
+    title: `List the reasoning levels of ${subject(missing)}`,
+    summary: `Buyers can’t tell which levels ${missing.length === 1 ? 'it accepts' : 'they accept'}`,
+    detail: 'List only the levels your upstream documents, in the model’s capabilities in config.json, then restart. Use [] for a model that has none.',
+    snippet: '"reasoningEfforts": ["low", "medium", "high"]',
+  }
+}
+
+function jsonCheck(text: readonly AnnouncedService[]): SellerRecommendation | null {
+  if (text.length === 0) return null
+  const missing = namesOf(text.filter((entry) => entry.capabilities.structuredOutput === undefined))
+  if (missing.length === 0) return passed('json-output', namesOf(text), 'JSON output is stated for every model', 'Buyers know where a JSON schema works')
+  return {
+    id: 'json-output', group: 'new', models: missing,
+    title: `Say whether ${subject(missing)} ${missing.length === 1 ? 'supports' : 'support'} JSON output`,
+    summary: 'Some requests lose their JSON format without it',
+    detail: 'When a request is translated for your API, the buyer keeps its JSON format only if you announce support. Add this to each model that really supports JSON schemas, in its capabilities in config.json, then restart. Use false for one that doesn’t.',
+    snippet: '"structuredOutput": true',
+  }
+}
+
+/** Only for models known to have open weights: a closed model's precision is not the seller's to know. */
+function precisionCheck(text: readonly AnnouncedService[]): SellerRecommendation | null {
+  const missing = namesOf(text.filter((entry) => entry.capabilities.quantization === undefined && modelTagsFor(entry.service).includes('Open weights')))
+  if (missing.length === 0) return null
+  return {
+    id: 'precision', group: 'new', models: missing,
+    title: `Say which precision ${subject(missing)} ${missing.length === 1 ? 'runs' : 'run'} at`,
+    summary: 'Optional. Only if you know it',
+    detail: 'Only list a precision if you run the weights or your upstream tells you. Use its own label, such as bf16, fp8, int4 or q4_k_m, in the model’s capabilities in config.json, then restart. If you don’t know it, hide this.',
+    snippet: '"quantization": "fp8"',
+  }
+}
+
+const LISTING_FIELDS = [
+  { key: 'contextWindow', label: 'context window', example: '"contextWindow": 128000' },
+  { key: 'maxOutputTokens', label: 'maximum output', example: '"maxOutputTokens": 8192' },
+  { key: 'toolUse', label: 'tool use', example: '"toolUse": true' },
+] as const
+
+function listingCheck(text: readonly AnnouncedService[]): SellerRecommendation | null {
+  if (text.length === 0) return null
+  const absent = LISTING_FIELDS.filter(({ key }) => text.some((entry) => entry.capabilities[key] === undefined))
+  if (absent.length === 0) return passed('listing', namesOf(text), 'Model listings are complete', 'Context window, maximum output and tool use are stated')
+  const missing = namesOf(text.filter((entry) => absent.some(({ key }) => entry.capabilities[key] === undefined)))
+  return {
+    id: 'listing', group: 'improve', models: missing,
+    title: `Complete the listing of ${subject(missing)}`,
+    summary: `Not stated: ${listed(absent.map(({ label }) => label))}`,
+    detail: 'Buyers treat what you don’t state as unknown. Add your upstream’s own values to each model’s capabilities in config.json, then restart. Leave out what you don’t know.',
+    snippet: absent.map(({ example }) => example).join(',\n'),
+  }
+}
+
+const GROUP_ORDER: Record<SellerRecommendation['group'], number> = { fix: 0, new: 1, improve: 2, ok: 3 }
+
+/**
+ * What a seller could fix, add or improve, and what already works, most urgent
+ * first. Reads only what the seller itself reports: its health checks and the
+ * services it announces (`announced` null: a seller from before it recorded
+ * them, so only health is checked).
+ */
+export function sellerRecommendations(input: { models: readonly SellerModelHealth[]; announced: readonly AnnouncedService[] | null }): SellerRecommendation[] {
+  const announced = input.announced ?? []
+  const text = announced.filter((entry) => kindOf(entry) === 'text')
+  return [healthCheck(input.models), imageEditCheck(announced), reasoningCheck(text), jsonCheck(text), precisionCheck(text), listingCheck(text)]
+    .filter((entry): entry is SellerRecommendation => entry !== null)
+    .sort((a, b) => GROUP_ORDER[a.group] - GROUP_ORDER[b.group])
+}

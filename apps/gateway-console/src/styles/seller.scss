@@ -60,3 +60,31 @@
 .gc-seller-add { display: flex; flex-direction: column; gap: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--as-border); }
 .gc-seller-add h4 { margin: 0; font-size: 0.875rem; }
 .gc-seller-add__id { width: min(20rem, 100%); }
+
+/* Recommendations: rows that open in place. */
+.gc-seller-recs { list-style: none; margin: 0; padding: 0; }
+.as-panel__body > .gc-seller-recs { margin-block: -0.5rem; }
+.gc-seller-recs__line { display: flex; align-items: baseline; gap: 0.625rem; margin: 0; color: var(--as-text-secondary); font-size: 0.8125rem; }
+.gc-seller-recs__group { & + &, .gc-seller-recs__line + & { margin-top: 1.25rem; } h3 { margin: 0 0 0.375rem; font-size: 0.8125rem; font-weight: 600; span { font-weight: 400; } } }
+.gc-seller-rec { border-top: 1px solid var(--as-border); &:first-child { border-top: 0; } }
+.gc-seller-rec__row {
+  display: flex; align-items: center; gap: 0.625rem; width: 100%; min-height: 2.75rem; padding: 0.5rem 0; border: 0;
+  background: none; color: var(--as-text-primary); font: inherit; font-size: 0.8125rem; text-align: left; cursor: pointer;
+  &:hover { background: var(--as-bg-hover); }
+  > svg { flex: 0 0 auto; color: var(--as-text-muted); }
+  &[aria-expanded='true'] > svg { transform: rotate(90deg); }
+}
+.gc-seller-rec__text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.gc-seller-rec__title { font-weight: 500; }
+.gc-seller-rec__summary { display: block; margin-top: 0.125rem; color: var(--as-text-secondary); font-size: 0.75rem; }
+.gc-seller-rec__dot--new { background: var(--as-info); }
+.gc-seller-rec__dot--improve { background: var(--as-text-muted); }
+.gc-seller-rec__detail {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 0.5rem; max-width: 48rem; padding: 0 0 0.875rem 1.0625rem;
+  font-size: 0.8125rem; line-height: 1.55; overflow-wrap: anywhere;
+  p { margin: 0; color: var(--as-text-secondary); }
+}
+.gc-seller-rec__snippet {
+  display: flex; align-items: center; gap: 0.75rem; align-self: stretch; padding: 0.4375rem 0.5rem 0.4375rem 0.75rem; border-radius: 0.5rem; background: var(--as-bg-hover);
+  code { flex: 1; min-width: 0; font-size: 0.75rem; white-space: pre-wrap; }
+}
