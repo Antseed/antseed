@@ -5,6 +5,7 @@
  * contract's rules: `firstSignCap` caps reserve(), and topUp() settles the
  * authorized amount and needs 8500 bps of the old deposit settled first.
  */
+import { ZeroAddress } from 'ethers';
 import { vi } from 'vitest';
 import { computeChannelId } from '@antseed/protocol/signatures';
 import type { ChannelsClient } from '../../src/payments/evm/channels-client.js';
@@ -66,7 +67,8 @@ export function fakeChannelChain(client: ChannelsClient, options: {
   vi.spyOn(client, 'getSession').mockImplementation(async (channelId) => {
     const channel = chain.get(channelId) ?? { deposit: 0n, settled: 0n, status: 0 };
     return {
-      buyer: options.buyerAddress, seller: options.sellerAddress,
+      // The contract has no parties for an id it never opened.
+      buyer: channel.status === 0 ? ZeroAddress : options.buyerAddress, seller: channel.status === 0 ? ZeroAddress : options.sellerAddress,
       deposit: channel.deposit, settled: channel.settled, metadataHash: '0x' + '00'.repeat(32),
       deadline: 0n, settledAt: 0n, closeRequestedAt: 0n, status: channel.status,
     };

@@ -150,7 +150,7 @@ export class ChannelsClient extends BaseEvmClient {
     return this._getReadAddress();
   }
 
-  /** `beforeSend` runs right before the transaction is first sent; when it throws, nothing is. */
+  /** `beforeSend` runs before the chain reads of the transaction, and with `broadcasting` true right before it is first sent; when it throws, nothing is. */
   async reserve(
     signer: AbstractSigner,
     buyer: string,
@@ -158,7 +158,7 @@ export class ChannelsClient extends BaseEvmClient {
     maxAmount: bigint,
     deadline: bigint,
     buyerSig: string,
-    beforeSend?: () => void,
+    beforeSend?: (broadcasting: boolean) => void,
   ): Promise<string> {
     return this._execWriteChecked(
       signer, null, beforeSend, CHANNELS_ABI, 'reserve',

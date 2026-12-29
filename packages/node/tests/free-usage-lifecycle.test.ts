@@ -1520,6 +1520,29 @@ describe('free usage while the seller stops', () => {
     expect(session.pendingRecord).not.toBeNull();
   });
 
+  it('leaves no timer behind when a receipt read that was running ends after the stop', async () => {
+    const { sellerManager, sellerMux } = await stoppingSeller({ signAfterMs: 0, answers: 0, realClient: true });
+    stubWalletRpc(sellerManager.client, () => {});
+    let answer: ((receipt: null) => void) | undefined;
+    vi.mocked((sellerManager.client.provider as any).getTransactionReceipt).mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    sellerManager.reportUsageRequest(buyer.peerId, sellerMux, { inputTokens: 12, outputTokens: 7 });
+    await vi.waitFor(() => expect([...(sellerManager as any)._sessions.values()][0].pendingRecord).not.toBeNull());
+    vi.useFakeTimers();
+    try {
+      const stopping = sellerManager.stop(300);
+      await vi.advanceTimersByTimeAsync(300);
+      await stopping;
+      expect(answer).toBeDefined();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+      answer!(null);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('joins the first stop when it is asked to stop again, without giving it more time', async () => {
     const { sellerManager } = await stoppingWhileRecording();
     const first = sellerManager.stop(50);
@@ -1633,7 +1656,7 @@ describe('free usage while the seller stops', () => {
   it('waits at most 5 s for a buyer that never signs, in the same time as the final paid signatures', async () => {
     const { node, client, recorded } = await stoppingSeller({ signAfterMs: null });
     Object.assign(node, { _sellerPaymentManager: {
-      beginDrain() {}, markConnectionsClosed() {}, waitForRunningTopUps: async () => true, waitForUnusedOneOffCloses: async () => true, stopChannelEndedCalls: async () => {},
+      beginDrain() {}, markConnectionsClosed() {}, waitForRunningTopUps: async () => true, waitForUnusedOneOffCloses: async () => true, stopChannelEndedCalls: async () => {}, stopWaiting() {},
       drainPendingPayments: () => new Promise((resolve) => setTimeout(resolve, 5_000)),
     } });
     vi.useFakeTimers();

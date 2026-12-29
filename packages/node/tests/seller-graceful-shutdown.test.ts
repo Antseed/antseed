@@ -144,7 +144,7 @@ describe('seller graceful shutdown', () => {
         markConnectionsClosed: () => events.push('connections-closed'),
         waitForRunningTopUps: async () => { events.push('top-ups'); return true; },
         waitForUnusedOneOffCloses: async () => { events.push('unused-closes'); return true; },
-        stopChannelEndedCalls: async () => {},
+        stopChannelEndedCalls: async () => {}, stopWaiting: () => {},
       },
       _announcer: { stopPeriodicAnnounce: () => events.push('stop-advertising'), refreshMetadata: async () => {} },
       _sessionTracker: { finalizeAllSessions: async () => { events.push('finalize'); }, clearTimers: () => {} },
@@ -185,7 +185,7 @@ describe('seller graceful shutdown', () => {
     });
     const state = harness({
       beginDrain: () => {}, drainPendingPayments: async () => {}, markConnectionsClosed: () => {},
-      waitForRunningTopUps: async () => true, waitForUnusedOneOffCloses: async () => true, stopChannelEndedCalls: async () => {},
+      waitForRunningTopUps: async () => true, waitForUnusedOneOffCloses: async () => true, stopChannelEndedCalls: async () => {}, stopWaiting: () => {},
     });
     state.send('running');
     await vi.waitFor(() => expect(state.started()).toBe(true));
@@ -231,7 +231,7 @@ describe('seller graceful shutdown', () => {
           _started: true,
           _sellerHandler: { drain: async () => true, clearMetadataRefreshTimer: () => {} },
           _sellerPaymentManager: {
-            beginDrain: () => {}, markConnectionsClosed: () => {}, waitForRunningTopUps, waitForUnusedOneOffCloses, stopChannelEndedCalls: async () => {},
+            beginDrain: () => {}, markConnectionsClosed: () => {}, waitForRunningTopUps, waitForUnusedOneOffCloses, stopChannelEndedCalls: async () => {}, stopWaiting: () => {},
             drainPendingPayments: async () => { vi.setSystemTime(Date.now() + drainMs!); },
           },
         });
@@ -265,7 +265,7 @@ describe('seller graceful shutdown', () => {
       _started: true,
       _sellerHandler: { drain: async () => true, clearMetadataRefreshTimer: () => {} },
       _sellerPaymentManager: {
-        beginDrain: () => {}, markConnectionsClosed: () => {}, waitForRunningTopUps: async () => true, waitForUnusedOneOffCloses: async () => true, stopChannelEndedCalls: async () => {},
+        beginDrain: () => {}, markConnectionsClosed: () => {}, waitForRunningTopUps: async () => true, waitForUnusedOneOffCloses: async () => true, stopChannelEndedCalls: async () => {}, stopWaiting: () => {},
         // As the real one: at most 5 s, and no longer than it takes.
         drainPendingPayments: async (timeoutMs: number) => {
           const until = Date.now() + Math.min(5_000, timeoutMs);
@@ -302,7 +302,7 @@ describe('seller graceful shutdown', () => {
       _sellerHandler: { drain: async () => false, clearMetadataRefreshTimer: () => {} },
       _sellerPaymentManager: {
         beginDrain: () => {}, markConnectionsClosed: () => {},
-        waitForRunningTopUps: waited('top-ups'), waitForUnusedOneOffCloses: waited('unused closes'), stopChannelEndedCalls: waited('ended calls'),
+        waitForRunningTopUps: waited('top-ups'), waitForUnusedOneOffCloses: waited('unused closes'), stopChannelEndedCalls: waited('ended calls'), stopWaiting: () => {},
       },
       _sellerFreeUsageManager: { stop: waited('free usage') },
       _connectionManager: { connections: new Map(), closeAll: () => events.push('close') },

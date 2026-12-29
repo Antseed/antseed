@@ -363,9 +363,14 @@ export class SellerRequestHandler {
     ));
   }
 
-  /** Refuse requests that have not started and wait for the ones being served; false when `timeoutMs` passed first, and those are then cut off. */
+  /**
+   * Refuse requests that have not started and wait for the ones being served; false when `timeoutMs` passed
+   * first, and those are then cut off. With 0 they are cut off by the time this returns its promise.
+   */
   async drain(timeoutMs: number): Promise<boolean> {
     this._draining = true;
+    // Not left to the timer below: a provider can answer before it fires.
+    if (timeoutMs === 0) this._cutOff();
     for (const wake of this._drainWakers) wake();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -373,14 +378,21 @@ export class SellerRequestHandler {
         Promise.allSettled([...this._pendingRequests]).then(() => true),
         new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
       ]);
-      this._aborted = !completed;
-      // From here on no create can be accepted, so what is locked for one goes back: one that never
-      // arrived, and one cut off, whatever its provider still does.
-      this._deps.sellerPaymentManager?.closeUnacceptedOneOffs();
+      if (!completed) this._cutOff();
+      else this._deps.sellerPaymentManager?.closeUnacceptedOneOffs();
       return completed;
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * From here on no answer is sent and no create can be accepted, so what is locked for one goes back: one
+   * that never arrived, and one cut off, whatever its provider still does.
+   */
+  private _cutOff(): void {
+    this._aborted = true;
+    this._deps.sellerPaymentManager?.closeUnacceptedOneOffs();
   }
 
   /** `wait`, for a request that has not started yet: cut short (undefined) once shutdown begins. */
@@ -484,12 +496,16 @@ export class SellerRequestHandler {
 
       const routingRequest = routingRequestOf(request.method, request.path);
       if (routingRequest?.action === 'catalog') {
-        mux.sendProxyResponse(await this._handleRoutingCatalog(request, buyerPeerId, routingRequest.protocol));
+        const catalog = await this._handleRoutingCatalog(request, buyerPeerId, routingRequest.protocol);
+        if (this._aborted) return;
+        mux.sendProxyResponse(catalog);
         return;
       }
 
       if (pathOnly.startsWith(ANTSEED_PROVIDER_CONTROL_PATH + '/')) {
-        mux.sendProxyResponse(await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress));
+        const answer = await this._handleProviderControl(request, buyerPeerId, conn.remoteAddress);
+        if (this._aborted) return;
+        mux.sendProxyResponse(answer);
         return;
       }
 

@@ -375,6 +375,8 @@ function workerTailGrows(latest: string | undefined, next: string): boolean {
 
 export class SellerPaymentManager {
   private _draining = false;
+  /** Set by stopWaiting(). */
+  private _waitingStopped = false;
   private readonly _signer: AbstractSigner;
   private readonly _channelsClient: ChannelsClient;
   private readonly _config: SellerPaymentConfig;
@@ -523,6 +525,8 @@ export class SellerPaymentManager {
    * closed on disconnect, and never supersede the buyer's session channel.
    */
   private readonly _oneOffChannelIds = new Set<string>();
+  /** One-off channels stored while their reserve() is being sent and mined. */
+  private readonly _openingOneOffs = new Set<string>();
 
   /** One-off channel -> buyer, from the reserve until its create is accepted or the channel ends. */
   private readonly _unacceptedOneOffs = new Map<string, string>();
@@ -1763,6 +1767,8 @@ export class SellerPaymentManager {
       debugWarn(`[SellerPayment] Failed to close one-off channel ${channelId.slice(0, 18)}...: ${this._formatError(closeResult.error)}`);
       return false;
     }
+    // A caller that joined this close may have recorded it already.
+    if (!this._oneOffChannelIds.has(channelId)) return true;
     this._recordClosed(channelId, closeResult.amount);
     this._closeRetryCount.delete(channelId);
     this._forgetChannel(channelId, channel.peerId);
@@ -1830,6 +1836,11 @@ export class SellerPaymentManager {
       debugWarn(`[SellerPayment] Rejecting one-off channel ${channelId.slice(0, 18)}...: request ${requestId} already has one`);
       return 'rejected';
     }
+    // The contract opens an id only once, and the row stored below must not replace another channel's.
+    if (this._channelStore.getChannelIgnoringCase(channelId)) {
+      debugWarn(`[SellerPayment] Rejecting one-off channel ${channelId.slice(0, 18)}...: the id is already in use`);
+      return 'rejected';
+    }
 
     const openingReserve = BigInt(payload.reserveMaxAmount);
     const reserveDeadline = payload.reserveDeadline;
@@ -1877,15 +1888,6 @@ export class SellerPaymentManager {
 
     // Counted before the reserve goes out, so a parallel create sees it.
     this._unacceptedOneOffs.set(channelId, buyerPeerId);
-    await this._reserveWithBackpressureRetry(buyerPeerId, channelId, (beforeSend) => this._channelsClient.reserve(
-      this._signer,
-      buyerEvmAddr,
-      payload.reserveSalt!,
-      openingReserve,
-      BigInt(reserveDeadline),
-      payload.spendingAuthSig,
-      beforeSend,
-    ));
     const now = Date.now();
     const { seller: sellerEvmAddr, channels: channelsAddress } = await this._resolvedAddresses;
     // Held before the row is written, so the startup recovery never takes this
@@ -1903,7 +1905,8 @@ export class SellerPaymentManager {
     // Recorded at the opening reserve, with no SpendingAuth: until its create
     // is accepted, the channel can only be closed at 0. A held top-up stores
     // only its ReserveAuth, which moves no money on its own; it marks the
-    // channel so a restart before accept closes it at 0.
+    // channel so a restart before accept closes it at 0. Stored before reserve()
+    // is sent: one mined after this seller is gone is then still found.
     this._channelStore.upsertChannel({
       sessionId: channelId,
       peerId: buyerPeerId,
@@ -1936,6 +1939,36 @@ export class SellerPaymentManager {
       createdAt: now,
       updatedAt: now,
     });
+    this._openingOneOffs.add(channelId);
+    let broadcast = false;
+    try {
+      await this._reserveWithBackpressureRetry(buyerPeerId, channelId, (beforeSend) => {
+        broadcast = false;
+        return this._channelsClient.reserve(
+          this._signer,
+          buyerEvmAddr,
+          payload.reserveSalt!,
+          openingReserve,
+          BigInt(reserveDeadline),
+          payload.spendingAuthSig,
+          (broadcasting) => {
+            beforeSend();
+            broadcast = broadcasting;
+          },
+        );
+      });
+    } catch (err) {
+      if (broadcast && !this._isRefusedTx(err)) {
+        // It can still be mined: the row stays, and the one-off check closes the channel once the chain shows it.
+        this._heldOneOffTopUps.delete(channelId);
+        this._topUpRestoreDeferred.add(channelId);
+      } else {
+        this._dropUnopenedOneOff(channelId);
+      }
+      throw err;
+    } finally {
+      this._openingOneOffs.delete(channelId);
+    }
     this._oneOffChannelIds.add(channelId);
     this._acceptedCumulative.set(channelId, 0n);
     this._reserveMax.set(channelId, openingReserve);
@@ -1953,6 +1986,20 @@ export class SellerPaymentManager {
     }
     debugLog(`[SellerPayment] One-off channel ${channelId.slice(0, 18)}... opened for request ${requestId} (reserve=${openingReserve}${batch ? `, top-up to ${finalReserve} held until the create is accepted` : ''})`);
     return 'reserved';
+  }
+
+  /** Forget a one-off channel whose reserve() can't be mined: it costs nobody anything, so it doesn't count against the buyer. */
+  private _dropUnopenedOneOff(channelId: string): void {
+    this._forgetChannelState(channelId);
+    this._oneOffChannelIds.delete(channelId);
+    this._topUpRestoreDeferred.delete(channelId);
+    this._channelStore.deleteChannel(channelId);
+  }
+
+  /** Whether a one-off channel the chain does not show can still appear: its reserve() was sent and its ReserveAuth has not expired. */
+  private _reserveMayStillLand(channel: StoredChannel): boolean {
+    return channel.createPending === true
+      && Date.now() < Math.min(channel.deadline * 1_000 + RESERVE_VISIBILITY_GRACE_MS, channel.reservedAt + ONE_OFF_CHANNEL_TTL_MS);
   }
 
   /**
@@ -2195,9 +2242,16 @@ export class SellerPaymentManager {
   private async _checkOneOffChannels(): Promise<void> {
     const now = Date.now();
     for (const channel of this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER, CHANNEL_KIND.ONE_OFF)) {
+      // Decided by the reserve() still running for it.
+      if (this._openingOneOffs.has(channel.sessionId)) continue;
       try {
         const state = classifyOnChainChannel(await this._channelsClient.getSession(channel.sessionId));
-        if (!state.exists && this._mayNotBeVisibleYet(channel)) continue;
+        if (!state.exists && (this._mayNotBeVisibleYet(channel) || this._reserveMayStillLand(channel))) continue;
+        if (!state.exists && channel.createPending) {
+          debugLog(`[SellerPayment] One-off channel ${channel.sessionId.slice(0, 18)}... was never opened on-chain`);
+          this._dropUnopenedOneOff(channel.sessionId);
+          continue;
+        }
         if (!state.exists || (state.status !== 'active' && state.status !== 'unknown')) {
           // What the chain settled is what the channel earned, even if its close was never recorded here.
           this._evictStaleChannel(
@@ -2311,7 +2365,8 @@ export class SellerPaymentManager {
         if (err === shuttingDown) throw err;
         const delayMs = RESERVE_BACKPRESSURE_RETRY_DELAYS_MS[attempt];
         if (!this._isRetryableTxSubmissionFailure(err) || delayMs === undefined) {
-          this._config.onReserveFailed?.({ buyerPeerId, channelId, error: this._formatError(err) });
+          // After the stop only the wait for it failed.
+          if (!this._waitingStopped) this._config.onReserveFailed?.({ buyerPeerId, channelId, error: this._formatError(err) });
           throw err;
         }
         debugWarn(
@@ -2542,6 +2597,12 @@ export class SellerPaymentManager {
   private _isCloseAlreadyRequestedRevert(err: unknown): boolean {
     const text = this._flattenErrorText(err);
     return text.includes('CloseAlreadyRequested') || text.includes(CLOSE_ALREADY_REQUESTED_SELECTOR);
+  }
+
+  /** A sent transaction that changed nothing: it reverted, or the node did not take it. */
+  private _isRefusedTx(err: unknown): boolean {
+    const code = (err as { code?: unknown } | null)?.code;
+    return code === 'CALL_EXCEPTION' || code === 'INSUFFICIENT_FUNDS' || this._isRetryableTxSubmissionFailure(err);
   }
 
   private _isRetryableTxSubmissionFailure(errOrText: unknown): boolean {
@@ -4001,6 +4062,16 @@ export class SellerPaymentManager {
       }
       await this._waitForOverCeilingAuths(sessionId, deadline - Date.now());
     }));
+  }
+
+  /**
+   * The last step of a stop, once the channel store is closed: no transaction is waited for or sped up any
+   * more. What is not mined yet stays stored as it was, and the next start reads its outcome from the chain.
+   * Before the store is closed, a top-up whose wait ends here would be recorded as failed.
+   */
+  stopWaiting(): void {
+    this._waitingStopped = true;
+    this._channelsClient.stopWaiting();
   }
 
   /** Shutdown has begun: no new channel is reserved or recovered from here on. */

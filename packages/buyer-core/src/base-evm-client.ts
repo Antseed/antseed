@@ -386,13 +386,14 @@ export abstract class BaseEvmClient {
 
   /**
    * `_execWriteWithin` that calls `beforeSend` right before the first broadcast, once the nonce, gas
-   * and fees are read: when it throws, nothing is sent and the nonce stays free. Speed-ups of a tx
+   * and fees are read: when it throws, nothing is sent and the nonce stays free. It is also called
+   * once the wallet's turn comes, before those reads, with `broadcasting` false. Speed-ups of a tx
    * already sent don't call it.
    */
   protected async _execWriteChecked(
     signer: AbstractSigner,
     maxFeePerGasWei: bigint | null,
-    beforeSend: (() => void) | undefined,
+    beforeSend: ((broadcasting: boolean) => void) | undefined,
     abi: InterfaceAbi,
     method: string,
     ...args: unknown[]
@@ -434,7 +435,7 @@ export abstract class BaseEvmClient {
     signerAddress: string,
     populated: TransactionRequest,
     maxFeePerGasWei: bigint | null = null,
-    beforeSend?: () => void,
+    beforeSend?: (broadcasting: boolean) => void,
   ): Promise<TransactionReceipt> {
     const owner = {};
     const tx = await this._sendBuffered(connected, signerAddress, populated, owner, beforeSend);
@@ -505,6 +506,8 @@ export abstract class BaseEvmClient {
         }
         // Transient RPC failure (timeout, 5xx, rate limit): poll again.
       }
+      // Stopped during the reads above: the pause below would start a timer nothing ends early.
+      if (this._waitingStopped) continue;
       await new Promise<void>((resolve) => {
         const wake = (): void => { clearTimeout(timer); this._pollWakers.delete(wake); resolve(); };
         const timer = setTimeout(wake, RECEIPT_POLL_MS);
@@ -626,7 +629,7 @@ export abstract class BaseEvmClient {
     signerAddress: string,
     populated: TransactionRequest,
     owner?: object,
-    beforeSend?: () => void,
+    beforeSend?: (broadcasting: boolean) => void,
   ): Promise<TransactionResponse> {
     return this._sendWithNonce(signerAddress, async (nonce) => {
       populated.nonce = nonce;
@@ -635,18 +638,18 @@ export abstract class BaseEvmClient {
       if (populated.maxFeePerGas == null && populated.gasPrice == null) Object.assign(populated, await this._feeFields());
       if (!beforeSend) return connected.sendTransaction(populated);
       return this._signAndBroadcast(connected, populated, beforeSend);
-    }, owner, beforeSend);
+    }, owner, beforeSend && (() => beforeSend(false)));
   }
 
   /**
    * The signer's sendTransaction(), with the check between its last read and the broadcast: it would
    * read the chain id, fees or its own nonce again after a check made before calling it.
    */
-  private async _signAndBroadcast(connected: AbstractSigner, tx: TransactionRequest, beforeSend: () => void): Promise<TransactionResponse> {
+  private async _signAndBroadcast(connected: AbstractSigner, tx: TransactionRequest, beforeSend: (broadcasting: boolean) => void): Promise<TransactionResponse> {
     const complete = await connected.populateTransaction(tx);
     if (connected instanceof NonceManager) complete.nonce = await connected.getNonce('pending');
     const signed = await connected.signTransaction(complete);
-    beforeSend();
+    beforeSend(true);
     const sent = await (connected.provider ?? this._provider).broadcastTransaction(signed);
     if (connected instanceof NonceManager) connected.increment();
     return sent;

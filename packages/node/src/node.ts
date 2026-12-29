@@ -1254,6 +1254,8 @@ export class AntseedNode extends EventEmitter {
       }
       this._channelStore = null;
     }
+    // Only now: what is still pending keeps the state it has in the store.
+    this._sellerPaymentManager?.stopWaiting();
 
     this._peerLookup = null;
     this._receiptGenerator = null;
@@ -2555,12 +2557,14 @@ export class AntseedNode extends EventEmitter {
   }
 
   private _settleIdleSession(spm: SellerPaymentManager, info: { buyerPeerId: string; reason: string }): void {
+    // One still being mined when the node stops ends after the channel store is closed.
+    const failed = (err: unknown): void => debugWarn(`[Node] Settling the idle channel of buyer ${info.buyerPeerId.slice(0, 12)}... failed: ${String(err)}`);
     if (info.reason === "idle-settle") {
       debugLog(`[Node] Idle settle for buyer ${info.buyerPeerId.slice(0, 12)}... — settling channel (keeping open)`);
-      void spm.settleSession(info.buyerPeerId, { settleOnly: true });
+      void spm.settleSession(info.buyerPeerId, { settleOnly: true }).catch(failed);
     } else if (info.reason === "idle-timeout") {
       debugLog(`[Node] Idle timeout for buyer ${info.buyerPeerId.slice(0, 12)}... — closing channel`);
-      void spm.settleSession(info.buyerPeerId, { cleanupOnFailure: true, onlyIfIdle: true });
+      void spm.settleSession(info.buyerPeerId, { cleanupOnFailure: true, onlyIfIdle: true }).catch(failed);
     }
   }
 

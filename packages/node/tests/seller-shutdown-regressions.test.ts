@@ -604,6 +604,208 @@ describe('seller graceful shutdown regressions', () => {
     expect(fake.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
   });
 
+  /** A seller with its own store, asked for an $0.80 video channel. `fake` is the chain it and its restarts see. */
+  async function sellerOpeningOneOff(name: string, options: { reserveDeadline?: number } = {}) {
+    const buyer = makeId();
+    const seller = makeId();
+    const dataDir = join(tmpDir, name);
+    const config = { rpcUrl: 'http://127.0.0.1:1', chainId: CHAIN_ID, channelsContractAddress: CHANNELS_ADDR, dataDir };
+    const openStore = () => {
+      const store = new ChannelStore(dataDir);
+      cleanups.push(() => store.close());
+      return store;
+    };
+    const store = openStore();
+    const onReserveFailed = vi.fn();
+    const spm = new SellerPaymentManager(seller, { ...config, onReserveFailed }, store);
+    const real = { reserve: spm.channelsClient.reserve.bind(spm.channelsClient), close: spm.channelsClient.close.bind(spm.channelsClient), topUp: spm.channelsClient.topUp.bind(spm.channelsClient) };
+    const fake = fakeChannelChain(spm.channelsClient, { buyerAddress: buyer.wallet.address, sellerAddress: seller.wallet.address, firstSignCap: FIRST_SIGN_CAP });
+    const salt = '0x' + '63'.repeat(32);
+    const channelId = computeChannelId(buyer.wallet.address, seller.wallet.address, salt);
+    const deadline = options.reserveDeadline ?? Math.floor(Date.now() / 1000) + 3600;
+    const spendingAuthSig = await signReserve(buyer, channelId, 800_000n, deadline);
+    const sendAuthAck = vi.fn();
+    const open = (requestId = 'video') => {
+      spm.registerOneOffPlan(buyer.peerId, requestId, { openingReserveAmount: '800000', requiredCumulativeAmount: '0', requestCost: '800000' });
+      return spm.handleSpendingAuth(buyer.peerId, {
+        channelId, cumulativeAmount: '0', metadataHash: keccak256(encodeMetadata(ZERO_METADATA)), metadata: encodeMetadata(ZERO_METADATA),
+        spendingAuthSig, reserveSalt: salt, reserveMaxAmount: '800000', reserveDeadline: deadline, oneOffRequestId: requestId,
+      }, { sendAuthAck } as any);
+    };
+    /** The seller's next start: its store opened again, the same chain. */
+    const restart = () => {
+      const reopened = openStore();
+      const restarted = new SellerPaymentManager(seller, config, reopened);
+      Object.assign(restarted, { _channelsClient: { ...spm.channelsClient, getSession: spm.channelsClient.getSession, close: (...args: unknown[]) => fake.close(...args), topUp: fake.topUp } });
+      return { spm: restarted, store: reopened };
+    };
+    const node = (shutdownDrainTimeoutMs: number) => Object.assign(new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs }), {
+      _started: true, _sellerPaymentManager: spm, _channelStore: store,
+      _sellerHandler: new SellerRequestHandler({
+        identity: seller, providers: [], sellerPaymentManager: spm, channelsClient: spm.channelsClient, sessionTracker: null, announcer: null, emit: () => false,
+      }),
+    });
+    return { buyer, seller, store, spm, real, fake, channelId, open, restart, node, sendAuthAck, onReserveFailed };
+  }
+
+  it.each([
+    ['before', true], ['after', false],
+  ])('closes at the next start a one-off channel whose reserve is mined while the seller stops, %s that start', async (_when, landsFirst) => {
+    const h = await sellerOpeningOneOff(`reserve-${landsFirst}`);
+    const land = h.fake.reserve.getMockImplementation()!;
+    let mine!: () => void;
+    h.fake.reserve.mockImplementation(async (...args: unknown[]) => {
+      if (landsFirst) await land(...args);
+      await new Promise<void>((resolve) => { mine = resolve; });
+      if (!landsFirst) await land(...args);
+    });
+    const opening = h.open();
+    await vi.waitFor(() => expect(mine).toBeDefined());
+    await h.node(20).stop();
+    if (landsFirst) {
+      mine();
+      expect(await opening).toBe('rejected');
+    }
+
+    const next = h.restart();
+    await next.spm.validateHydratedChannels();
+    if (!landsFirst) {
+      expect(next.store.getChannel(h.channelId)?.status).toBe('active');
+      mine();
+      await opening;
+      await next.spm.checkTimeouts();
+    }
+    expect(h.fake.chain.get(h.channelId)).toMatchObject({ settled: 0n, status: 2 });
+    expect(next.store.getChannel(h.channelId)).toMatchObject({ status: 'settled', settledAmount: '0' });
+  });
+
+  it('forgets a one-off channel whose reserve never lands, once it no longer can', async () => {
+    const h = await sellerOpeningOneOff('reserve-never');
+    h.fake.reserve.mockImplementation(() => new Promise(() => {}));
+    void h.open();
+    await vi.waitFor(() => expect(h.fake.reserve).toHaveBeenCalledOnce());
+    await h.node(20).stop();
+    const next = h.restart();
+    const startedAt = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(startedAt + 3600_000);
+      await next.spm.validateHydratedChannels();
+      expect(next.store.getChannel(h.channelId)?.status).toBe('active');
+      vi.setSystemTime(startedAt + 3600_000 + 6 * 60_000);
+      await next.spm.checkTimeouts();
+      expect(next.store.getChannel(h.channelId)).toBeNull();
+      expect(h.fake.close).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['its gas estimate fails', 'eth_estimateGas', new Error('rpc unavailable'), false],
+    ['the node refuses it', 'eth_sendRawTransaction', new Error('in-flight transaction limit reached for delegated accounts'), false],
+    ['the answer to sending it is lost', 'eth_sendRawTransaction', new Error('timeout'), true],
+  ])('keeps a one-off channel stored after a failed reserve only if it was sent: %s', async (_what, failing, error, kept) => {
+    const h = await sellerOpeningOneOff(`failed-${kept}-${failing}`);
+    h.fake.reserve.mockImplementation(((...args: Parameters<typeof h.real.reserve>) => h.real.reserve(...args)) as any);
+    stubWalletRpc(h.spm.channelsClient, (method) => { if (method === failing) throw error; });
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    const opening = h.open();
+    try {
+      await vi.waitFor(async () => { await vi.advanceTimersByTimeAsync(5_000); expect(h.onReserveFailed).toHaveBeenCalledOnce(); }, { timeout: 4_000 });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await opening).toBe('rejected');
+    expect(h.sendAuthAck).not.toHaveBeenCalled();
+    expect(h.store.getChannel(h.channelId)?.createPending ?? false).toBe(kept);
+    if (!kept) return;
+    // It was mined after all: the seller, still running, gives it back.
+    h.fake.chain.set(h.channelId, { deposit: 800_000n, settled: 0n, status: 1 });
+    await h.spm.checkTimeouts();
+    expect(h.fake.chain.get(h.channelId)).toMatchObject({ settled: 0n, status: 2 });
+  });
+
+  it('leaves the stored channel alone when a one-off channel is asked for under its id', async () => {
+    const h = await sellerOpeningOneOff('same-id');
+    const stored = {
+      sessionId: h.channelId, peerId: h.buyer.peerId, role: CHANNEL_ROLE.SELLER, sellerEvmAddr: h.seller.wallet.address, buyerEvmAddr: h.buyer.wallet.address,
+      nonce: 0, authMax: '500000', previousConsumption: '800000', deadline: 1, previousSessionId: '', tokensDelivered: '500000', requestCount: 3,
+      reservedAt: 1, settledAt: null, settledAmount: null, status: 'active', latestSpendingAuthSig: '0xsigned', createdAt: 1, updatedAt: 1,
+    } as const;
+    h.store.upsertChannel(stored);
+    h.fake.reserve.mockRejectedValue(new Error('execution reverted: ChannelExists'));
+    expect(await h.open()).toBe('rejected');
+    expect(h.store.getChannel(h.channelId)).toMatchObject({ authMax: '500000', latestSpendingAuthSig: '0xsigned', status: 'active' });
+  });
+
+  /** The real client on an RPC that never shows a receipt; `sent` are the transactions it took. */
+  const neverMined = (h: Awaited<ReturnType<typeof sellerOpeningOneOff>>) => {
+    h.fake.close.mockImplementation(((...args: Parameters<typeof h.real.close>) => h.real.close(...args)) as any);
+    h.fake.topUp.mockImplementation(((...args: Parameters<typeof h.real.topUp>) => h.real.topUp(...args)) as any);
+    const sent = stubWalletRpc(h.spm.channelsClient, () => {});
+    const reads = vi.mocked((h.spm.channelsClient.provider as any).getTransactionReceipt).mockResolvedValue(null);
+    return { sent, reads };
+  };
+
+  it('neither reads, sends nor waits any more for the close of an unused video channel once the stop is over, and keeps it for the next start', async () => {
+    const h = await sellerOpeningOneOff('close-pending');
+    expect(await h.open()).toBe('reserved');
+    const land = h.fake.close.getMockImplementation()!;
+    const { sent, reads } = neverMined(h);
+    vi.useFakeTimers();
+    try {
+      const stopping = h.node(20).stop();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await stopping;
+      expect(sent).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(0);
+      const readsAtStop = reads.mock.calls.length;
+      expect(readsAtStop).toBeGreaterThan(0);
+      await vi.advanceTimersByTimeAsync(126_000);
+      expect(sent).toHaveLength(1);
+      expect(reads).toHaveBeenCalledTimes(readsAtStop);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    h.fake.close.mockImplementation(land);
+    const next = h.restart();
+    expect(next.store.getChannel(h.channelId)).toMatchObject({ status: 'active', createPending: true });
+    await next.spm.validateHydratedChannels();
+    expect(h.fake.chain.get(h.channelId)).toMatchObject({ settled: 0n, status: 2 });
+  });
+
+  it('keeps the stored top-up of an accepted video that is not mined when the stop is over', async () => {
+    const h = await sellerOpeningOneOff('top-up-pending');
+    expect(await h.open()).toBe('reserved');
+    // As stored once the provider accepted a create that costs more than the opening reserve.
+    h.store.upsertChannel({
+      ...h.store.getChannel(h.channelId)!, createPending: false, requestCount: 1, authMax: '680000', latestSpendingAuthSig: '0x' + '11'.repeat(64) + '1b',
+      reserveMaxAmount: '4200000', latestReserveAuthSig: '0x' + '22'.repeat(64) + '1b', latestReserveDeadline: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const restarted = new SellerPaymentManager(h.seller, { rpcUrl: 'http://127.0.0.1:1', chainId: CHAIN_ID, channelsContractAddress: CHANNELS_ADDR, dataDir: tmpDir }, h.store);
+    Object.assign(restarted, { _channelsClient: h.spm.channelsClient });
+    const { sent } = neverMined(h);
+    await restarted.validateHydratedChannels();
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    // The store stays open for a while after the wait for transactions: a provider takes its time to stop.
+    const node = Object.assign(h.node(20), {
+      _sellerPaymentManager: restarted,
+      _providers: [{ name: 'slow', stop: () => new Promise<void>((resolve) => { setTimeout(resolve, 1_000); }) }],
+    });
+    vi.useFakeTimers();
+    try {
+      const stopping = node.stop();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await stopping;
+      await vi.advanceTimersByTimeAsync(1_000);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(h.restart().store.getChannel(h.channelId)).toMatchObject({ status: 'active', latestReserveAuthSig: '0x' + '22'.repeat(64) + '1b', reserveMaxAmount: '4200000' });
+  });
+
   it('closes an unaccepted one-off channel on restart even after an unsolicited SpendingAuth', async () => {
     const buyer = makeId();
     const seller = makeId();

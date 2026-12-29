@@ -787,6 +787,30 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     await stopping;
   });
 
+  it.each(['cheap', 'flat'] as const)('accepts no %s video create the provider answers right after a stop without a wait began', async (videoPricing) => {
+    const h = setup({ holdCreates: true, videoPricing });
+    const answers: unknown[] = [];
+    void h.send(h.videoRequest('video-1')).then((answer) => answers.push(answer), () => {});
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    const { channelId } = onlyOneOff(h);
+    const recordJob = vi.spyOn(ResourceOwnershipStore.prototype, 'recordAcceptedCreate');
+    const drain = h.sellerHandler.drain.bind(h.sellerHandler);
+    vi.spyOn(h.sellerHandler, 'drain').mockImplementation((timeoutMs) => {
+      const draining = drain(timeoutMs);
+      queueMicrotask(() => h.releaseCreate());
+      return draining;
+    });
+    const node = new AntseedNode({ role: 'seller', shutdownDrainTimeoutMs: 0 });
+    Object.assign(node, { _started: true, _sellerHandler: h.sellerHandler, _sellerPaymentManager: h.seller });
+    await node.stop();
+    await h.settle();
+
+    expect(answers).toEqual([]);
+    expect(recordJob).not.toHaveBeenCalled();
+    expect(h.topUp).not.toHaveBeenCalled();
+    expect(h.chain.get(channelId)).toMatchObject({ settled: 0n, status: 2 });
+  });
+
   it.each(['cheap', 'flat'] as const)('gives back the reserve of a %s video whose create the provider never answers, before the stop is over', async (videoPricing) => {
     const h = setup({ holdCreates: true, videoPricing });
     void h.send(h.videoRequest('video-1')).catch(() => {});

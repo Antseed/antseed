@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { announcedProviderId } from '../src/discovery/provider-id.js';
 import { SellerRequestHandler } from '../src/seller-request-handler.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
+import { encodeHttpRequest } from '../src/proxy/request-codec.js';
+import { MessageType } from '../src/types/protocol.js';
 
 const enc = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
 
@@ -61,5 +63,33 @@ describe('provider control routes', () => {
 
   it('are refused for a named provider without control routes for the service', async () => {
     expect((await control(assignRequest('openai'))).statusCode).toBe(404);
+  });
+});
+
+describe('free routes at a stop', () => {
+  it.each([
+    ['provider control', assignRequest()],
+    ['routing catalog', { requestId: 'catalog-1', method: 'GET', path: '/v1/routing/models', headers: {}, body: new Uint8Array() }],
+  ])('send no %s answer that comes after the wait for running requests', async (_route, request) => {
+    let answer: (() => void) | undefined;
+    const held = async (req: SerializedHttpRequest) => {
+      await new Promise<void>((resolve) => { answer = resolve; });
+      return { requestId: req.requestId, statusCode: 200, headers: {}, body: enc({}) };
+    };
+    const provider = {
+      ...controlProvider('pool-a'), serviceApiProtocols: { qwen: ['irp-suggest'] }, handleRequest: held, handleControlRequest: held,
+    } as unknown as Provider;
+    const handler = new SellerRequestHandler({
+      identity, providers: [provider], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: null, emit: () => true,
+    } as never);
+    const frames: Uint8Array[] = [];
+    const conn = { send: (frame: Uint8Array) => frames.push(frame), hasRemoteCapability: () => false, remoteAddress: null };
+    const { mux } = handler.handleConnection(conn as never, 'b'.repeat(40), {} as never, {} as never);
+    void mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest(request) });
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    expect(await handler.drain(10)).toBe(false);
+    answer!();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(frames).toHaveLength(0);
   });
 });
