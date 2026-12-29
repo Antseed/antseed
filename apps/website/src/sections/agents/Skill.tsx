@@ -2,7 +2,7 @@ import type {JSX} from 'react';
 import {Section, SectionHead} from '../../components';
 import {Point, PointsRow} from '../../parts/PointsRow';
 import {CommandChip, JOIN_BUYER_SKILL_COMMAND} from '../../parts/CommandChip';
-import {AGENT_PROMPT} from '../home/hero/data';
+import {agentPrompt} from '@site/src/lib/agentPrompt';
 import styles from './Skill.module.css';
 
 /** The four steps in skills/join-buyer/SKILL.md, which /skill.md serves (and the gh command installs). */
@@ -34,7 +34,7 @@ export default function Skill(): JSX.Element {
         ))}
       </PointsRow>
       <div className={styles.command} data-rv="">
-        <CommandChip command={AGENT_PROMPT} shell={false} />
+        <CommandChip command={agentPrompt(null)} shell={false} />
         <p className={styles.alt}>Or install it with the GitHub CLI: <code>{JOIN_BUYER_SKILL_COMMAND}</code></p>
       </div>
     </Section>

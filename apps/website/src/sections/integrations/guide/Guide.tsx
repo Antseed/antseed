@@ -2,7 +2,7 @@ import type {JSX} from 'react';
 import {Section} from '../../../components';
 import {Code, Ticks} from '../../../parts/Ticks';
 import {CodeBlock} from '../../../parts/CodeBlock';
-import {AGENT_PROMPT} from '../../home/hero/data';
+import {agentPrompt} from '@site/src/lib/agentPrompt';
 import type {Integration} from '../../../integrations/integrations';
 import {RunFirst} from './runFirst/RunFirst';
 import {AgentSetup} from './AgentSetup';
@@ -86,7 +86,7 @@ export function Guide({integration: i}: {integration: Integration}): JSX.Element
         {i.agentSummary && (
           <GuideSection id="for-agents" eyebrow="For agents" title="Give your agent the skill">
             <p className={styles.para}><Ticks>{i.agentSummary}</Ticks></p>
-            <CodeBlock code={i.agentSkill ?? AGENT_PROMPT} />
+            <CodeBlock code={i.agentSkill ?? agentPrompt(null)} />
           </GuideSection>
         )}
       </div>

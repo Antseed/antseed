@@ -1,6 +1,6 @@
 import type {JSX} from 'react';
 import {CodeBlock} from '../../../parts/CodeBlock';
-import {AGENT_PROMPT} from '../../home/hero/data';
+import {agentPrompt} from '@site/src/lib/agentPrompt';
 import type {Integration} from '../../../integrations/integrations';
 import styles from './Guide.module.css';
 
@@ -11,7 +11,7 @@ export function AgentSetup({integration: i}: {integration: Integration}): JSX.El
   const hasInstall = i.install.length > 0;
   // tools the skill connects by name get named in the prompt; for the rest the skill sets up the gateway and the
   // guide's own configuration section connects the tool, since the skill's generic recipe may not fit it
-  const prompt = toolSpecific ? `${AGENT_PROMPT} and connect ${i.name}` : AGENT_PROMPT;
+  const prompt = toolSpecific ? `${agentPrompt(null)} and connect ${i.name}` : agentPrompt(null);
   return (
     <div id="fastest-setup" className={styles.agentSetup}>
       <p className={styles.agentSetupTitle}>Fastest: let your agent set it up</p>

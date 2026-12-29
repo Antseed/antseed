@@ -438,7 +438,6 @@ Deposits reserved:           0 USDC → 1 USDC`,
   },
   {
     slug: 'opencode',
-    setupSkillMode: 'tool-specific',
     name: 'OpenCode',
     glyph: 'OC',
     category: 'coding-agent',
