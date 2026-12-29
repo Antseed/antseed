@@ -291,6 +291,55 @@ describe('SellerPaymentManager — pollCloseRequested', () => {
     expect(manager.hasSession(buyerIdentity.peerId)).toBe(false);
   });
 
+  it('closes a channel the buyer named in uppercase hex when the event reports it in lowercase', async () => {
+    // A bytes32 in any hex case signs and reserves the same channel, but the
+    // chain reports the CloseRequested topic in lowercase.
+    const lower = '0x' + 'ab'.repeat(32);
+    const upper = '0x' + 'AB'.repeat(32);
+    await setupActiveChannel(manager, buyerIdentity, mux, upper, 500_000n, 100_000n);
+    expect(store.getChannel(upper)?.status).toBe(CHANNEL_STATUS.ACTIVE);
+
+    vi.spyOn(manager.channelsClient, 'getCloseRequestedEvents').mockResolvedValue([
+      { channelId: lower, buyer: buyerIdentity.wallet.address },
+    ]);
+    vi.spyOn(manager.channelsClient, 'getBlockNumber').mockResolvedValue(42);
+
+    await manager.pollCloseRequested(0);
+
+    expect(manager.channelsClient.close).toHaveBeenCalledOnce();
+    const closeArgs = (manager.channelsClient.close as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(closeArgs[1], 'closes under the spelling the channel is stored with').toBe(upper);
+    expect(closeArgs[2]).toBe(500_000n);
+    expect(store.getChannel(upper)?.status).toBe(CHANNEL_STATUS.SETTLED);
+    expect(manager.hasSession(buyerIdentity.peerId)).toBe(false);
+  });
+
+  it('acts on a lowercase CloseRequested for an uppercase channel restored after a restart', async () => {
+    const lower = '0x' + 'cd'.repeat(32);
+    const upper = '0x' + 'CD'.repeat(32);
+    await setupActiveChannel(manager, buyerIdentity, mux, upper, 500_000n, 100_000n);
+
+    const restarted = new SellerPaymentManager(sellerIdentity, {
+      rpcUrl: 'http://127.0.0.1:8545',
+      channelsContractAddress: CONTRACT_ADDR,
+      chainId: CHAIN_ID,
+      dataDir: tempDir,
+    }, store);
+    vi.spyOn(restarted.channelsClient, 'close').mockResolvedValue('0xclose-hash');
+    vi.spyOn(restarted.channelsClient, 'getCloseRequestedEvents').mockResolvedValue([
+      { channelId: lower, buyer: buyerIdentity.wallet.address },
+    ]);
+    vi.spyOn(restarted.channelsClient, 'getBlockNumber').mockResolvedValue(42);
+
+    await restarted.pollCloseRequested(0);
+
+    expect(restarted.channelsClient.close).toHaveBeenCalledOnce();
+    const closeArgs = (restarted.channelsClient.close as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(closeArgs[1]).toBe(upper);
+    expect(closeArgs[2]).toBe(500_000n);
+    expect(store.getChannel(upper)?.status).toBe(CHANNEL_STATUS.SETTLED);
+  });
+
   it('skips CloseRequested events for untracked channels', async () => {
     const trackedChannelId = makeChannelId(11);
     const untrackedChannelId = makeChannelId(99);
