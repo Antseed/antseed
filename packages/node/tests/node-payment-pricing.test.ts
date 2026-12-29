@@ -3372,6 +3372,7 @@ describe('unpaid requests in flight on a session channel', () => {
         messageId += 1;
         await mux.handleFrame({ type: MessageType.HttpRequestCancel, messageId, payload: encodeHttpResponseChunk({ requestId, data: new Uint8Array(0), done: false }) });
       },
+      connectionState: () => conn.state,
       /** The buyer's connection ends. */
       disconnect: () => {
         conn.state = ConnectionState.Closed;
@@ -3518,6 +3519,44 @@ describe('unpaid requests in flight on a session channel', () => {
       harness.openGate();
       await Promise.all(first);
     }));
+
+    it('shows a streaming caller only the start of the answer it gets, never a 429 it retried', () => onFakeClock(async () => {
+      const { harness, buyer } = slowFirstAnswers();
+      const first = ['a', 'b'].map(id => buyer.sendRequest(peer, harness.chatRequest(id)));
+      const starts: number[] = [];
+      const last = buyer.sendRequest(peer, harness.chatRequest('c'), {
+        onResponseStart: (response) => { starts.push(response.statusCode); },
+        onResponseChunk: () => {},
+      });
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(harness.refusals('c')).toBeGreaterThan(0);
+      harness.openGate();
+      await vi.waitFor(() => expect(harness.spm.recordSpend).toHaveBeenCalledTimes(2));
+      harness.sign();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect((await last).statusCode).toBe(200);
+      expect(starts).toEqual([200]);
+      await Promise.all(first);
+    }));
+
+    it('tells the seller when the caller gives up a request waiting there for room, which then never starts', async () => {
+      const harness = setup({ maxTokens: 40_000, buyerSigns: true });
+      const buyer = harness.buyer({ requestTimeoutMs });
+      const first = ['a', 'b'].map(id => buyer.sendRequest(peer, harness.chatRequest(id)).catch((error: Error) => error));
+      const stop = new AbortController();
+      const last = buyer.sendRequest(peer, harness.chatRequest('c'), undefined, { signal: stop.signal }).catch((error: Error) => error);
+      await vi.waitFor(() => expect(harness.releaseWaiters()).toBe(1));
+      stop.abort();
+      expect(await last).toBeInstanceOf(Error);
+      // An earlier request then ends unbilled and frees a share: nothing waits for it any more.
+      harness.fail('a');
+      await vi.waitFor(() => expect(harness.releaseWaiters()).toBe(0));
+      harness.openGate();
+      await Promise.all(first);
+      expect(harness.handleRequest).toHaveBeenCalledTimes(2);
+      expect(harness.held().reservations).toBe(0);
+      expect(harness.connectionState()).toBe(ConnectionState.Open);
+    });
   });
 
 

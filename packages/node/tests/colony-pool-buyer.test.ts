@@ -857,13 +857,13 @@ describe('buyer requests to colony pools', () => {
     expect(dec(pool.wire[0]!.body)).toContain(PROMPT);
   });
 
-  it('asks the mux to tell the seller when a sealed request is cancelled, never for its assign call or an ordinary provider', async () => {
+  it('asks the mux to tell the seller when a sealed or an ordinary request is cancelled, never for its assign call', async () => {
     const pool = fakePool();
     await pool.handler.sendRequest(mixedPeer, chatRequest('o1', false, 'llama'));
     await pool.handler.sendRequest(mixedPeer, chatRequest('s1'));
     const options = pool.proxyMux.sendProxyRequest.mock.calls.map((call) => [(call[0] as SerializedHttpRequest).path, (call as unknown[])[3]]);
     expect(options).toEqual([
-      ['/v1/chat/completions', undefined],
+      ['/v1/chat/completions', { cancelRemotely: true }],
       [WORKER_ASSIGN_PATH, undefined],
       ['/v1/chat/completions', { cancelRemotely: true }],
     ]);

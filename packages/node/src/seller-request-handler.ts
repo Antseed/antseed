@@ -52,6 +52,7 @@ import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   DEFAULT_FIRST_SIGN_CAP,
+  CHANNEL_RESERVE_IN_FLIGHT_CODE,
   DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS,
   computeOneOffChannelPlan,
   PAYMENT_CODE_CHANNEL_EXHAUSTED,
@@ -638,13 +639,17 @@ export class SellerRequestHandler {
       // none the seller can read (a multipart form), is held at the default output reservation,
       // as the buyer limits hold it, with its input counted by size.
       let inFlightHoldCost: bigint | undefined;
-      const getInFlightHoldCost = (): bigint => (inFlightHoldCost ??= isZeroTokenPricing(requestPricing) || requestCostEstimate?.maxOutputTokens
-        ? estimatedRequestCost
-        : estimatedRequestCost + computeCostUsdc(
-          requestCostEstimate?.inputTokens ? 0 : estimatedPromptTokens(),
-          DEFAULT_OUTPUT_RESERVATION_TOKENS,
-          requestPricing,
-        ));
+      const getInFlightHoldCost = (): bigint => {
+        if (inFlightHoldCost !== undefined) return inFlightHoldCost;
+        // The estimate already counts the output it names.
+        if (isZeroTokenPricing(requestPricing) || requestCostEstimate?.maxOutputTokens) {
+          inFlightHoldCost = estimatedRequestCost;
+          return inFlightHoldCost;
+        }
+        const unpricedInputTokens = requestCostEstimate?.inputTokens ? 0 : estimatedPromptTokens();
+        inFlightHoldCost = estimatedRequestCost + computeCostUsdc(unpricedInputTokens, DEFAULT_OUTPUT_RESERVATION_TOKENS, requestPricing);
+        return inFlightHoldCost;
+      };
       const requestedService = this._extractRequestedService(request);
       // Buyer limits: a request is admitted, with its estimated size held against them until it ends, before any payment step.
       // They count tokens, so requests billed by other units (video, speech, images) are outside them.
@@ -958,7 +963,7 @@ export class SellerRequestHandler {
             if (outcome === 'timed-out') {
               debugLog(`[SellerHandler] Unpaid requests in flight hold the reserve for ${buyerPeerId.slice(0, 12)}... (inFlight=${this._inFlightEstimates.get(session.sessionId)} estimate=${getInFlightHoldCost()} reserveMax=${reserveMax}) — returning 429`);
               this._sendJsonError(
-                mux, request.requestId, 429, 'channel_reserve_in_flight',
+                mux, request.requestId, 429, CHANNEL_RESERVE_IN_FLIGHT_CODE,
                 'Unpaid requests in flight already use this payment channel\'s reserve; retry shortly', { 'retry-after': '1' },
               );
               return;
@@ -1196,6 +1201,13 @@ export class SellerRequestHandler {
           const connectionEnded = conn.state === ConnectionState.Closed || conn.state === ConnectionState.Failed;
           if (spmAuthorized && (connectionEnded || !spm.hasSession(buyerPeerId))) {
             sendSessionExpired('the admission checks');
+            return;
+          }
+          // The buyer cancelled it during the waits above: it never starts. Once
+          // the provider call runs, a cancel changes nothing for an ordinary one.
+          // (A connection that ended is handled just above.)
+          if (mux.requestSignal(request.requestId)?.aborted) {
+            debugLog(`[SellerHandler] Request ${request.requestId.slice(0, 8)} cancelled before it started — not served`);
             return;
           }
         }
@@ -2230,19 +2242,19 @@ export class SellerRequestHandler {
   /**
    * Waits, at most the catch-up wait, for room on a channel the buyer has not paid on.
    * It is judged again each time an estimate held on the channel is released. It ends with
-   * `'moved-on'` once `stillWaiting()` no longer holds (the buyer paid, spend was recorded or
-   * the channel changed), and with `'held'` when `holdIfFits()` took the request's hold: that
-   * check and the hold are one synchronous step, so of several requests woken by one release
-   * only those that still fit take a share, and the others keep waiting. It ends with
-   * `'cancelled'` as soon as `signal` aborts (the buyer cancelled or its connection ended),
-   * and with `'timed-out'` at the deadline. It removes every registration it made.
+   * `'continue'` once `stillWaiting()` no longer holds (the buyer paid, spend was recorded or
+   * the channel changed) or `holdIfFits()` took the request's hold: that check and the hold are
+   * one synchronous step, so of several requests woken by one release only those that still
+   * fit take a share, and the others keep waiting. It ends with `'cancelled'` as soon as
+   * `signal` aborts (the buyer cancelled or its connection ended), and with `'timed-out'` at the
+   * deadline. It removes every registration it made.
    */
   private async _awaitChannelRoom(
     spm: SellerPaymentManager,
     channelId: string,
     signal: AbortSignal | undefined,
     checks: { stillWaiting: () => boolean; holdIfFits: () => boolean },
-  ): Promise<'held' | 'moved-on' | 'cancelled' | 'timed-out'> {
+  ): Promise<'continue' | 'cancelled' | 'timed-out'> {
     let paymentWaitEnded = false;
     const stopPaymentWait = new AbortController();
     // One wait for the first payment, for the whole of this wait.
@@ -2255,8 +2267,8 @@ export class SellerRequestHandler {
     try {
       while (true) {
         if (signal?.aborted) return 'cancelled';
-        if (!checks.stillWaiting()) return 'moved-on';
-        if (checks.holdIfFits()) return 'held';
+        // In this order: a channel that moved on takes no hold.
+        if (!checks.stillWaiting() || checks.holdIfFits()) return 'continue';
         if (paymentWaitEnded) return 'timed-out';
         const released = new Promise<void>((resolve) => { wake = resolve; });
         const onRelease = (): void => wake();
@@ -2328,7 +2340,7 @@ export class SellerRequestHandler {
   private _estimateUsageTokens(
     request: SerializedHttpRequest,
     costEstimate: { inputTokens: number; maxOutputTokens: number } | null,
-    promptTokens: () => number = () => this._estimatedPromptTokens(request),
+    promptTokens: () => number,
   ): number {
     if (costEstimate && costEstimate.inputTokens > 0) {
       return costEstimate.inputTokens + (costEstimate.maxOutputTokens || DEFAULT_OUTPUT_RESERVATION_TOKENS);

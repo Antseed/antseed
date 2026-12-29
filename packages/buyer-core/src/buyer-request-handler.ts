@@ -35,7 +35,8 @@ import {
   extractRequestBodyFields,
   selectTargetProtocolForRequest,
 } from '@antseed/api-adapter';
-import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
+import { CHANNEL_RESERVE_IN_FLIGHT_CODE, CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
+import { tryParseJsonObject } from '@antseed/protocol/json-codec';
 import { buyerFault, peerFault } from './errors.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 import {
@@ -143,12 +144,6 @@ export interface BuyerRequestHandlerConfig {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 5 * 60_000;
-/**
- * A seller's retryable 429: the paid requests still running on a payment channel the buyer has not
- * paid on yet already use its reserve. It lifts once the buyer pays for the first answer, so the
- * request is retried on the same seller.
- */
-export const CHANNEL_RESERVE_IN_FLIGHT_CODE = 'channel_reserve_in_flight';
 /** Most attempts at a request the seller answers with CHANNEL_RESERVE_IN_FLIGHT_CODE. */
 const RESERVE_IN_FLIGHT_MAX_ATTEMPTS = 60;
 /** Attempts still made once the buyer has no other request running on that seller. */
@@ -730,12 +725,15 @@ export class BuyerRequestHandler {
               return;
             }
           }
-          callbacks?.onResponseStart?.(
-            adaptPeerResponse(
-              stripPeerControlledResponseHeaders(stripStreamingHeader(plainResponse)),
-            ),
-            { streaming: false },
-          );
+          // A reserve 429 may be retried: its start is given only if it becomes the answer.
+          if (!isChannelReserveInFlight(plainResponse)) {
+            callbacks?.onResponseStart?.(
+              adaptPeerResponse(
+                stripPeerControlledResponseHeaders(stripStreamingHeader(plainResponse)),
+              ),
+              { streaming: false },
+            );
+          }
           finish(plainResponse, response);
         },
         async (chunk) => {
@@ -826,8 +824,11 @@ export class BuyerRequestHandler {
             active.errorStartBody,
           );
         },
-        // A colony pool is told when its request is cancelled, so its worker stops and frees the slot.
-        session ? { cancelRemotely: true } : undefined,
+        // The seller is told when a request is cancelled: a colony pool's worker stops and frees its
+        // slot, and a request still waiting at the seller for room on the channel never starts. A seller
+        // that does not act on it ignores it (an ordinary provider call already running goes on).
+        // Control-plane calls (a pool's assign call) are not.
+        options?.controlPlane ? undefined : { cancelRemotely: true },
       );
       // Only once the send returned: one that throws (a closed connection) never left.
       attemptSent = true;
@@ -942,16 +943,26 @@ export class BuyerRequestHandler {
     // on every route, after its `retry-after`, with a fresh response deadline for each attempt, while
     // the request's time budget lasts and the caller has not given it up; then the 429 is returned.
     const retryBudgetEndsAt = Date.now() + (this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
-    // Only this buyer's own requests running on the seller can fill that reserve: once none has run
-    // for a couple of attempts, the 429 is returned rather than retried for the whole budget.
+    // A reserve 429's start reaches the caller's callbacks only once it is the answer: one that is
+    // retried is never shown (see the whole-response path in executeRequest).
+    const giveUpReserveRetry = (answer: SerializedHttpResponse): SerializedHttpResponse => {
+      callbacks?.onResponseStart?.(adaptPeerResponse(answer), { streaming: false });
+      return answer;
+    };
     const executeWithReserveRetry = async (): Promise<SerializedHttpResponse> => {
-      let attemptsWithNothingElseRunning = 0;
+      // Only this buyer's own requests running on the seller can fill that reserve: attempts made
+      // while none runs count against this allowance (in total, not in a row); then the 429 is returned.
+      let idleRetriesLeft = RESERVE_IN_FLIGHT_IDLE_ATTEMPTS;
       for (let attempt = 1; ; attempt++) {
         const answer = await executeCountedRequest();
-        if (!isChannelReserveInFlight(answer) || attempt >= RESERVE_IN_FLIGHT_MAX_ATTEMPTS) return answer;
-        if (mux.activeRequestCount() === 0 && ++attemptsWithNothingElseRunning > RESERVE_IN_FLIGHT_IDLE_ATTEMPTS) return answer;
+        if (!isChannelReserveInFlight(answer)) return answer;
+        if (attempt >= RESERVE_IN_FLIGHT_MAX_ATTEMPTS) return giveUpReserveRetry(answer);
+        if (mux.activeRequestCount() === 0) {
+          if (idleRetriesLeft === 0) return giveUpReserveRetry(answer);
+          idleRetriesLeft -= 1;
+        }
         const delayMs = reserveInFlightRetryMs(answer);
-        if (Date.now() + delayMs >= retryBudgetEndsAt) return answer;
+        if (Date.now() + delayMs >= retryBudgetEndsAt) return giveUpReserveRetry(answer);
         debugLog(`[BuyerRequest] ${peer.peerId.slice(0, 12)}... has unpaid requests in flight on its channel; retrying ${req.requestId.slice(0, 8)} in ${delayMs}ms (attempt ${attempt + 1})`);
         if (!await abortableDelay(delayMs, options?.signal)) throw new Error(`Request ${req.requestId} aborted`);
         startTime = Date.now();
@@ -1365,13 +1376,9 @@ function withVideoDelivered(response: SerializedHttpResponse, delivery: VideoDel
 /** True for a seller's 429 that the unpaid requests in flight on the channel use its reserve. */
 function isChannelReserveInFlight(response: SerializedHttpResponse): boolean {
   if (response.statusCode !== 429) return false;
-  try {
-    const parsed = JSON.parse(new TextDecoder().decode(response.body)) as { error?: { code?: unknown } | unknown };
-    const error = parsed?.error;
-    return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === CHANNEL_RESERVE_IN_FLIGHT_CODE;
-  } catch {
-    return false;
-  }
+  const error = tryParseJsonObject(response.body)?.error;
+  return typeof error === 'object' && error !== null
+    && (error as Record<string, unknown>).code === CHANNEL_RESERVE_IN_FLIGHT_CODE;
 }
 
 /** The pause a CHANNEL_RESERVE_IN_FLIGHT_CODE answer asks for, in whole seconds, capped. */

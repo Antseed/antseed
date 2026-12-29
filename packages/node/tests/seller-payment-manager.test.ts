@@ -2170,11 +2170,11 @@ describe('SellerPaymentManager', () => {
       reserveMaxAmount: '1000000',
     });
     await manager.handleSpendingAuth(buyerIdentity.peerId, reservePayload, mux);
-    const waiters = (manager as unknown as { _acceptedWaiters: Map<string, unknown[]> })._acceptedWaiters;
+    const waiters = (manager as unknown as { _acceptedWaiters: Map<string, Set<unknown>> })._acceptedWaiters;
 
     const stop = new AbortController();
     const waitPromise = manager.awaitAcceptedAtLeast(channelId, 500_000n, 60_000, stop.signal);
-    expect(waiters.get(channelId)).toHaveLength(1);
+    expect(waiters.get(channelId)?.size).toBe(1);
     stop.abort();
     await expect(waitPromise).resolves.toBe(false);
     expect(waiters.has(channelId)).toBe(false);
