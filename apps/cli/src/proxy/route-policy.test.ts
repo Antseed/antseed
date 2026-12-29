@@ -85,8 +85,8 @@ test('a cached-input cap judges a seller without a cached price by its input pri
     assert.deepEqual(policyExclusionReasons(caps, offer(1)), [])
     // Without its own cap, cached input adds no second reason to the input cap's.
     assert.deepEqual(policyExclusionReasons({ maxInputUsdPerMillion: 1 }, offer(10)), ['input price $10 over cap $1'])
-    // No token price at all: an image offer bills only its images, any other offer is refused.
-    assert.deepEqual(policyExclusionReasons(caps, offer(null)), imageUsdPerImage === null ? ['cached input price unknown, cap $1'] : [])
+    // No token price at all, as for speech, video and some image offers: no cached tokens are billed.
+    assert.deepEqual(policyExclusionReasons(caps, offer(null)), [])
   }
 })
 

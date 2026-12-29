@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { ANTSEED_REQUIRE_TEE_HEADER, AntseedNode, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
-import { METADATA_VERSION } from '@antseed/node/discovery'
+import { METADATA_VERSION, type ProviderAnnouncement } from '@antseed/node/discovery'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, parsePersistedPeers, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
@@ -1663,7 +1663,7 @@ test('another provider\'s cached price does not count against an image offer, in
   const provider = { services: [] as string[], maxConcurrency: 1, currentLoad: 0 }
   const other = { ...provider, provider: 'other', services: ['elsewhere'], defaultPricing: { inputUsdPerMillion: 2, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 9 } }
   // Lists no service by name, so its image model is priced by its own defaults.
-  const images = {
+  const images: ProviderAnnouncement = {
     ...provider, provider: 'openai', defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
     serviceApiProtocols: { 'img-model': ['openai-images'] },
     serviceUnitBillingModels: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } },
@@ -1671,32 +1671,33 @@ test('another provider\'s cached price does not count against an image offer, in
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-gateway-policy-node-'))
   t.after(() => rm(dataDir, { recursive: true, force: true }))
   const node = new AntseedNode({ role: 'buyer', dataDir })
-  const discover = (...providers: object[]): PeerInfo => (node as any)._lookupResultToPeerInfo({
-    host: '127.0.0.1', port: 6882, metadata: { peerId: 'a'.repeat(40), version: METADATA_VERSION, providers, region: 'test', timestamp: Date.now(), signature: '' },
+  const peerId = 'a'.repeat(40) as PeerInfo['peerId']
+  const discover = (...providers: ProviderAnnouncement[]): PeerInfo => node['_lookupResultToPeerInfo']({
+    host: '127.0.0.1', port: 6882, metadata: { peerId, version: METADATA_VERSION, providers, region: 'test', timestamp: Date.now(), signature: '' },
   })
-  const paths = async (seller: PeerInfo, policy: Record<string, string>) => {
-    const h = await startHarness(t, [seller])
+  const paths = async (h: Harness, policy: Record<string, string>) => {
     const models = await (await fetch(`${h.url}/v1/models`, { headers: policy })).json() as { data: Array<{ id: string }> }
     return {
       automatic: (await draw(h, policy)).status,
-      pinned: (await draw(h, { ...policy, 'x-antseed-pin-peer': seller.peerId })).status,
-      pinnedByModel: (await draw(h, policy, `${seller.peerId}@img-model`)).status,
+      pinned: (await draw(h, { ...policy, 'x-antseed-pin-peer': peerId })).status,
+      pinnedByModel: (await draw(h, policy, `${peerId}@img-model`)).status,
       listed: models.data.some((model) => model.id === 'img-model'),
     }
   }
 
   for (const seller of [discover(other, images), discover(images, other)]) {
-    const { proxy } = await startHarness(t, [seller])
-    const [reloaded] = parsePersistedPeers(JSON.parse(JSON.stringify((proxy as any)._peersStatePatch())))
-    for (const peer of [seller, reloaded!]) {
+    const live = await startHarness(t, [seller])
+    const [reloaded] = parsePersistedPeers(JSON.parse(JSON.stringify(live.proxy['_peersStatePatch']())))
+    assert.ok(reloaded, 'the saved seller is read back')
+    for (const h of [live, await startHarness(t, [reloaded])]) {
       for (const caps of [{ maxInputUsdPerMillion: 1 }, { maxCachedInputUsdPerMillion: 0.5 }]) {
-        assert.deepEqual(await paths(peer, withPolicy(caps)), { automatic: 200, pinned: 200, pinnedByModel: 200, listed: true })
+        assert.deepEqual(await paths(h, withPolicy(caps)), { automatic: 200, pinned: 200, pinnedByModel: 200, listed: true })
       }
     }
   }
   // Its own cached price still counts.
   const ownCached = discover(other, { ...images, defaultPricing: { ...images.defaultPricing, cachedInputUsdPerMillion: 4 } })
-  assert.deepEqual(await paths(ownCached, withPolicy({ maxInputUsdPerMillion: 1 })), { automatic: 502, pinned: 403, pinnedByModel: 403, listed: false })
+  assert.deepEqual(await paths(await startHarness(t, [ownCached]), withPolicy({ maxInputUsdPerMillion: 1 })), { automatic: 502, pinned: 403, pinnedByModel: 403, listed: false })
 })
 
 test('a cached-input cap refuses sellers that bill cached tokens at a higher input price, on every path', async (t) => {
@@ -1707,6 +1708,8 @@ test('a cached-input cap refuses sellers that bill cached tokens at a higher inp
   for (const [seller, send, model, allowed] of [
     [text(10), chat, 'gpt-5', false], [text(1), chat, 'gpt-5', true],
     [image(10), draw, 'img-model', false], [image(1), draw, 'img-model', true], [noTokenPrice, draw, 'img-model', true],
+    // Speech is priced per character: it lists no token price and bills no cached tokens.
+    [makeSpeechPeer('a', 0.00003, 80), speak, 'tts-model', true],
   ] as const) {
     const h = await startHarness(t, [seller])
     assert.equal((await send(h, policy)).status, allowed ? 200 : 502, model)
@@ -2417,11 +2420,11 @@ function makeSpeechPeer(seed: string, perCharacter: number, trust: number): Peer
   }
 }
 
-function speak(h: Harness, headers: Record<string, string> = {}): Promise<Response> {
+function speak(h: Harness, headers: Record<string, string> = {}, model = 'tts-model'): Promise<Response> {
   return fetch(`${h.url}/v1/audio/speech`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
-    body: JSON.stringify({ model: 'tts-model', input: 'Hello there.' }),
+    body: JSON.stringify({ model, input: 'Hello there.' }),
   })
 }
 
