@@ -459,6 +459,26 @@ test('a saved grant for any class never covers a mixed or compound command', asy
   assert.equal(describeBash('git -C sub commit -m x').permissionKey, 'bash:git-write');
 });
 
+test('git commands over an ssh transport stay network commands', () => {
+  for (const command of [
+    'git clone ssh://git@example.com/org/repo.git',
+    'git clone git+ssh://example.com/org/repo.git',
+    'git clone git@example.com:org/repo.git',
+    'git push ssh://git@example.com/org/repo.git main',
+    'git push git@example.com:org/repo.git main',
+    'git fetch user@example.com:repo.git',
+    'git remote add origin git@example.com:org/repo.git',
+    'git -C sub pull ssh://example.com/repo.git',
+  ]) {
+    const approval = describeBash(command);
+    assert.equal(approval.permissionKey, 'bash:network', `expected ${command} to classify as bash:network`);
+    assert.equal(approval.canAlwaysAllow, true);
+  }
+  for (const command of ['git push origin main:main', 'git commit -m "fix: user@host notes"', 'git clone https://example.com/org/repo.git']) {
+    assert.equal(describeBash(command).permissionKey, 'bash:git-write', `expected ${command} to classify as bash:git-write`);
+  }
+});
+
 test('git config reads stay auto-allowed', () => {
   for (const command of [
     'git config --get user.name',

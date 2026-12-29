@@ -599,6 +599,23 @@ function otherShellCommand(scopeId?: string | null): BashPermissionClass {
   };
 }
 
+function networkShellCommand(scopeId?: string | null): BashPermissionClass {
+  return {
+    key: 'bash:network',
+    label: 'network shell commands',
+    title: 'Allow network shell command?',
+    alwaysAllowLabel: `Always allow network commands ${scopeSuffix(scopeId)}`,
+    canAlwaysAllow: hasScope(scopeId),
+  };
+}
+
+// A git remote reached over ssh: an `ssh://` (or `git+ssh://`) URL or the
+// scp-like `user@host:path`, which git also takes as ssh. (Without `user@` it
+// reads the same as a refspec such as `main:main`, so that form is not caught.)
+function isGitSshRemote(word: string): boolean {
+  return /^(?:git\+ssh|ssh\+git|ssh):\/\//i.test(word) || /^[\w.+-]+@[\w.-]+:(?!\/\/)/.test(word);
+}
+
 // The order matters: a class that auto-allows needs every pipe stage proven
 // read-only, and a class the user can save ("always allow") is returned only
 // for one simple command whose program and arguments are all known. Anything
@@ -649,6 +666,9 @@ function classifyBashCommand(command: string, scopeId?: string | null): BashPerm
 
   if (program === 'git') {
     if (!isGitChangeStage(stage)) return otherShellCommand(scopeId);
+    // A git command that runs ssh (an `ssh://` or `user@host:path` remote)
+    // stays a network command, as it was before git changes had their own class.
+    if (isNetworkShellCommand(normalized) || stage.words.some(isGitSshRemote)) return networkShellCommand(scopeId);
     return {
       key: 'bash:git-write',
       label: 'git change commands',
@@ -658,15 +678,7 @@ function classifyBashCommand(command: string, scopeId?: string | null): BashPerm
     };
   }
 
-  if (isNetworkShellCommand(normalized)) {
-    return {
-      key: 'bash:network',
-      label: 'network shell commands',
-      title: 'Allow network shell command?',
-      alwaysAllowLabel: `Always allow network commands ${scopeSuffix(scopeId)}`,
-      canAlwaysAllow,
-    };
-  }
+  if (isNetworkShellCommand(normalized)) return networkShellCommand(scopeId);
 
   if (isFileChangingShellCommand(normalized)) {
     return {
