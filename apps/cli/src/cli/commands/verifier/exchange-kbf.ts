@@ -1,13 +1,13 @@
 import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import chalk from 'chalk'
-import { getAddress, isError } from 'ethers'
-import { AUDITOR_ROLE, VERIFIER_VERDICT, signModelAudit, signedAuditBatches, type SignedModelAuditSubmission } from '@antseed/node/payments'
+import { getAddress, isError, recoverAddress, type TypedDataDomain } from 'ethers'
+import { AUDITOR_ROLE, VERIFIER_VERDICT, hashModelAudit, signModelAudit, signedAuditBatches, type ModelAuditSubmission } from '@antseed/node/payments'
 import { fetchIpfsBytes } from '@antseed/model-verifier'
 import { acquirePidFileLock, LockHeldError, writeBytesAtomic } from '../../../verifier/atomic-files.js'
 import { answersChannel, auditsToSend, mayAuditorSend, overdueAt, type AuditBundle } from '../../../verifier/channel/bundle.js'
 import { EVIDENCE_FILE_NAME, decryptEvidence, encryptEvidence, encryptedPublication, packEvidence, unpackEvidence } from '../../../verifier/channel/evidence.js'
-import { SignedAuditSchema } from '../../../verifier/channel/messages.js'
+import { SignedAuditSchema, type SignedAudit } from '../../../verifier/channel/messages.js'
 import type { HeldAudit } from '../../../verifier/channel/own-state.js'
 import { isOnline, openKbfAudits, withChannelReports, type SignedKbfAudit } from '../../../verifier/channel/reports.js'
 import type { ChannelView } from '../../../verifier/channel/view.js'
@@ -149,7 +149,8 @@ async function holdItems(context: ExchangeContext, runId: string, items: readonl
  */
 async function holdItem(context: ExchangeContext, runId: string, { audit, results }: PreparedItem): Promise<void> {
   const { suite, signer, target, evidenceDir, ownDirectory } = context
-  const earlier = context.unshared.find((held) => held.audit.evidenceHash === normalized(audit.evidenceHash))
+  const domain = await suite.kbf.signingDomain()
+  const earlier = context.unshared.find((held) => held.audit.evidenceHash === normalized(audit.evidenceHash) && isSignedByAuditor(domain, held.audit))
   if (earlier) {
     context.own.audits.push(earlier)
     return context.save()
@@ -164,20 +165,32 @@ async function holdItem(context: ExchangeContext, runId: string, { audit, result
     return { uri: `${uri}/${EVIDENCE_FILE_NAME}`, key, hash }
   })() : null
   await retireQuestions(context, runId, audit)
-  const signed = await signModelAudit(signer, await suite.kbf.signingDomain(), {
+  const signed = await signModelAudit(signer, domain, {
     expectedEpoch: audit.expectedEpoch, modelHash: audit.modelHash, evidenceHash: audit.evidenceHash, results,
   })
+  const signedAudit = SignedAuditSchema.parse({
+    ...signed, kind: 'kbf', epoch: Number(signed.epoch), finishedAt: await context.now(),
+    serviceResults: signed.serviceResults.map((row) => ({ ...row, agentId: String(row.agentId) })),
+    ...(shared ? { evidence: shared } : {}),
+  })
+  if (!isSignedByAuditor(domain, signedAudit)) throw new Error('its signature is not valid, so no other auditor could send it')
   context.own.audits.push({
-    audit: SignedAuditSchema.parse({
-      ...signed, kind: 'kbf', epoch: Number(signed.epoch), finishedAt: await context.now(),
-      serviceResults: signed.serviceResults.map((row) => ({ ...row, agentId: String(row.agentId) })),
-      ...(shared ? { evidence: shared } : {}),
-    }),
-    shared: false, model: audit.model, key: audit.key, runId, evidencePath: audit.evidencePath,
+    audit: signedAudit, shared: false,
+    model: audit.model, key: audit.key, runId, evidencePath: audit.evidencePath,
     ...(audit.auditedAt ? { auditedAt: audit.auditedAt } : {}),
     packagePath,
   })
   await context.save()
+}
+
+/** Checked before an audit is shared: the contract checks it only once another auditor sends the audit. */
+function isSignedByAuditor(domain: TypedDataDomain, audit: SignedAudit): boolean {
+  if (audit.kind !== 'kbf') return false
+  try {
+    return recoverAddress(hashModelAudit(domain, audit), audit.signature) === getAddress(audit.auditor)
+  } catch {
+    return false
+  }
 }
 
 /** Retires the audit's question set, while no run can be asking from it. */
@@ -288,11 +301,16 @@ async function sendBundle(context: ExchangeContext, bundle: AuditBundle): Promis
   const current = await readyBundles(context, await context.view())
   if (!current.some((entry) => hashes(entry) === hashes(bundle))) throw new Error('the audits to send changed meanwhile')
   const sent = bundle.audits.filter(({ evidenceHash }) => links.has(evidenceHash))
-  for (const batch of signedAuditBatches(sent.map((audit): SignedModelAuditSubmission => ({ ...audit, evidenceUri: links.get(audit.evidenceHash)! })))) {
-    await suite.kbf.simulateSubmitSigned(auditor, batch)
-    const { hash } = await suite.kbf.submitSignedModelAudits(context.signer, batch)
-    console.log(chalk.green(`Submitted ${batch.length} signed audit(s) of ${new Set(batch.map((audit) => audit.auditor)).size} auditor(s) (${hash})`))
+  for (const batch of signedAuditBatches(sent.map((audit) => submissionOf(context, audit, links.get(audit.evidenceHash)!)))) {
+    await suite.kbf.simulateSubmit(auditor, batch)
+    const { hash } = await suite.kbf.submitModelAudits(context.signer, batch)
+    console.log(chalk.green(`Submitted ${batch.length} audit(s) of ${new Set(batch.map((audit) => audit.auditor)).size} auditor(s) (${hash})`))
   }
+}
+
+/** The audit as this auditor sends it: its own goes without the signature, which the contract does not read. */
+function submissionOf({ auditor }: ExchangeContext, audit: SignedKbfAudit, evidenceUri: string): ModelAuditSubmission {
+  return { ...audit, evidenceUri, signature: audit.auditor === auditor ? '0x' : audit.signature }
 }
 
 /** Why the contract, or the record, takes this audit no longer; null when it does. Throws when that can't be read. */
@@ -306,7 +324,7 @@ async function refusal(context: ExchangeContext, audit: SignedKbfAudit): Promise
     }
   }
   try {
-    await suite.kbf.simulateSubmitSigned(auditor, [{ ...audit, evidenceUri: PLACEHOLDER_URI }])
+    await suite.kbf.simulateSubmit(auditor, [submissionOf(context, audit, PLACEHOLDER_URI)])
     return null
   } catch (error) {
     if (!isError(error, 'CALL_EXCEPTION') && !suite.kbf.errorName(error)) throw error

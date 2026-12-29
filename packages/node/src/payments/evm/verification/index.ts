@@ -28,7 +28,7 @@ export type { AgentMultipliers, ModuleSlot, SettlementMultipliers } from './veri
 export { VerificationRewardsClient, VERIFICATION_REWARDS_ABI } from './verification-rewards-client.js';
 export type { PendingAuditorReward } from './verification-rewards-client.js';
 export { KbfAuditsV2Client, KBF_AUDITS_V2_ABI, KBF_V2_CHECK, KBF_V2_CHECK_COUNT, kbfV2CheckFlag } from './kbf-audits-v2-client.js';
-export type { AuditorRegistrySetEvent, KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, KbfV2SubmitInput, SignedModelAuditSubmission } from './kbf-audits-v2-client.js';
+export type { AuditorRegistrySetEvent, KbfV2CheckBit, KbfV2ServiceResult, KbfV2ServiceStatus, ModelAuditSubmission } from './kbf-audits-v2-client.js';
 export { MODEL_AUDIT_TYPES, hashModelAudit, signModelAudit, signedAuditBatches } from './signed-audits.js';
 export type { ModelAuditMessage, SignedModelAudit } from './signed-audits.js';
 export { VerificationV2Suite, VerificationV2WiringError } from './suite.js';

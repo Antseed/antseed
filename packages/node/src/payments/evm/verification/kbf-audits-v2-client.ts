@@ -1,13 +1,12 @@
 import { getAddress, type AbstractSigner, type EventLog } from 'ethers';
 import {
-  sortServiceResults,
   type EventPosition,
   type ModelAuditedEvent,
   type ServiceAuditedEvent,
   type ServiceResultInput,
   type VerifierVerdict,
 } from './common.js';
-import type { SignedModelAudit } from './signed-audits.js';
+import type { ModelAuditMessage } from './signed-audits.js';
 import { VerificationContractClient, big, type VerificationContractClientConfig, type VerificationWriteResult } from './contract-client.js';
 
 /**
@@ -54,8 +53,7 @@ export const KBF_AUDITS_V2_ABI = [
   'function sellerPools() view returns (address)',
   'function serviceStatus(uint256 agentId, bytes32 serviceHash) view returns ((bytes32 modelHash, uint8 verdict, uint64 epoch, uint64 validUntilEpoch, uint64 updatedAt, uint16 diffChecks))',
   'function setAuditorRegistry(address newRegistry)',
-  'function submitModelAudit(uint256 expectedEpoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 checks)[] serviceResults)',
-  'function submitSignedModelAudits((address auditor, uint256 epoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 checks)[] serviceResults, bytes signature)[] audits)',
+  'function submitModelAudits((address auditor, uint256 epoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 checks)[] serviceResults, bytes signature)[] audits)',
   'function validityEpochs() view returns (uint8)',
   'event AuditCredited(uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited)',
   'event AuditorRegistrySet(address indexed auditorRegistry)',
@@ -99,17 +97,11 @@ export interface KbfV2ServiceResult extends ServiceResultInput {
   checks: number;
 }
 
-export interface KbfV2SubmitInput {
-  expectedEpoch: bigint;
-  modelHash: string;
-  evidenceHash: string;
+/** One audit as `submitModelAudits` takes it, with the link to its evidence, which its sender adds. */
+export interface ModelAuditSubmission extends ModelAuditMessage {
   evidenceUri: string;
-  results: readonly KbfV2ServiceResult[];
-}
-
-/** A signed audit with the link to its evidence, which its sender adds. */
-export interface SignedModelAuditSubmission extends SignedModelAudit {
-  evidenceUri: string;
+  /** Its auditor's (`signModelAudit`), or `0x` when the auditor itself sends it. */
+  signature: string;
 }
 
 export interface AuditorRegistrySetEvent extends EventPosition {
@@ -194,38 +186,16 @@ export class KbfAuditsV2Client extends VerificationContractClient {
     return this.readOne<bigint>('creditedAudits', big(epoch), reporter, modelHash);
   }
 
-  /** The call arguments, results sorted as the contract requires. */
-  submitArgs(input: KbfV2SubmitInput): unknown[] {
-    return [
-      input.expectedEpoch, input.modelHash, input.evidenceHash, input.evidenceUri,
-      sortServiceResults(input.results).map((result) => [result.agentId, result.serviceHash, result.verdict, result.checks]),
-    ];
-  }
-  /** `eth_call` of the submission as `from`: throws the revert a send would hit. */
-  async simulateSubmit(from: string, input: KbfV2SubmitInput): Promise<void> {
-    await this.simulate(from, 'submitModelAudit', ...this.submitArgs(input));
-  }
-  submitModelAudit(signer: AbstractSigner, input: KbfV2SubmitInput): Promise<VerificationWriteResult> {
-    return this.write(signer, 'submitModelAudit', ...this.submitArgs(input));
-  }
-  /** The call argument of signed audits, each exactly as its auditor signed it. */
-  signedSubmitArg(audits: readonly SignedModelAuditSubmission[]): unknown[] {
-    return audits.map((audit) => [
-      audit.auditor, audit.epoch, audit.modelHash, audit.evidenceHash, audit.evidenceUri,
-      audit.serviceResults.map((result) => [result.agentId, result.serviceHash, result.verdict, result.checks]),
-      audit.signature,
-    ]);
-  }
-  /** `eth_call` of `submitSignedModelAudits` as `from`: throws the revert a send would hit. */
-  async simulateSubmitSigned(from: string, audits: readonly SignedModelAuditSubmission[]): Promise<void> {
-    await this.simulate(from, 'submitSignedModelAudits', this.signedSubmitArg(audits));
+  /** `eth_call` of `submitModelAudits` as `from`: throws the revert a send would hit. */
+  async simulateSubmit(from: string, audits: readonly ModelAuditSubmission[]): Promise<void> {
+    await this.simulate(from, 'submitModelAudits', audits);
   }
   /**
-   * Sends audits their auditors signed in one transaction, all or none. `signer` must be a KBF auditor itself.
-   * `signedAuditBatches` splits more than one transaction can carry.
+   * Sends audits in one transaction, all or none: the signer's own, and others that their auditors signed. The signer
+   * must be a KBF auditor itself. `signedAuditBatches` splits more than one transaction can carry.
    */
-  submitSignedModelAudits(signer: AbstractSigner, audits: readonly SignedModelAuditSubmission[]): Promise<VerificationWriteResult> {
-    return this.write(signer, 'submitSignedModelAudits', this.signedSubmitArg(audits));
+  submitModelAudits(signer: AbstractSigner, audits: readonly ModelAuditSubmission[]): Promise<VerificationWriteResult> {
+    return this.write(signer, 'submitModelAudits', audits);
   }
   /** Owner only: moves the module to another auditor registry on the same emissions gate; open reports stop counting. */
   setAuditorRegistry(signer: AbstractSigner, newRegistry: string): Promise<VerificationWriteResult> {

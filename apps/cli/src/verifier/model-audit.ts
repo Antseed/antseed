@@ -186,7 +186,7 @@ export interface PreparedRowDecisionV1 {
 /** The reason codes a preparation gives a row it does not send, and which of them hold it for a later submit. */
 export const PREPARED_HOLD_CODES: readonly string[] = Object.freeze(['window-open', 'confirmation-reaudit', 'close-call-waiting', 'confirmation-hold', 'confirmation-waiting'])
 
-/** Public evidence for one `submitModelAudit` call: every seller audited as one model in one run. */
+/** Public evidence for one audit of `submitModelAudits`: every seller audited as one model in one run. */
 export interface ModelAuditEvidenceV1 {
   version: 1
   kind: 'antseed-verifier-model-audit-evidence'

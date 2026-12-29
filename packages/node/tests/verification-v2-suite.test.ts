@@ -338,23 +338,28 @@ describe('V2 client writes', () => {
     expect(writes).toEqual([]);
   });
 
-  it('submits a model audit with results in contract order', async () => {
+  it('submits the sender\'s own model audit without a signature', async () => {
     const kbf = new KbfAuditsV2Client({ ...RPC, contractAddress: ADDRESSES.kbfAuditsV2 });
     const writes = recordWrites(kbf);
     const diff = kbfV2CheckFlag(KBF_V2_CHECK.QUESTIONS) | kbfV2CheckFlag(KBF_V2_CHECK.RANDOMNESS);
-    await kbf.submitModelAudit(signer, {
-      expectedEpoch: 7n,
+    await kbf.submitModelAudits(signer, [{
+      auditor: signer.address,
+      epoch: 7n,
       modelHash: modelHash('model-a'),
       evidenceHash: hash('99'),
       evidenceUri: 'ipfs://bafytest',
-      results: [
-        { agentId: 2n, serviceHash: hash('01'), verdict: VERIFIER_VERDICT.SAME, checks: 0 },
+      serviceResults: [
         { agentId: 1n, serviceHash: hash('02'), verdict: VERIFIER_VERDICT.DIFF, checks: diff },
+        { agentId: 2n, serviceHash: hash('01'), verdict: VERIFIER_VERDICT.SAME, checks: 0 },
       ],
-    });
+      signature: '0x',
+    }]);
     expect(writes).toEqual([{
-      name: 'submitModelAudit',
-      args: [7n, modelHash('model-a'), hash('99'), 'ipfs://bafytest', [[1n, hash('02'), 2n, 3n], [2n, hash('01'), 1n, 0n]]],
+      name: 'submitModelAudits',
+      args: [[[
+        signer.address, 7n, modelHash('model-a'), hash('99'), 'ipfs://bafytest',
+        [[1n, hash('02'), 2n, 3n], [2n, hash('01'), 1n, 0n]], '0x',
+      ]]],
     }]);
   });
 
@@ -378,9 +383,9 @@ describe('V2 client writes', () => {
     for (const audit of [signed, fromJson]) {
       expect(recoverAddress(hashModelAudit(domain, audit), audit.signature)).toBe(auditor.address);
       const writes = recordWrites(kbf);
-      await kbf.submitSignedModelAudits(signer, [{ ...audit, evidenceUri: 'ipfs://bafytest' }]);
+      await kbf.submitModelAudits(signer, [{ ...audit, evidenceUri: 'ipfs://bafytest' }]);
       expect(writes).toEqual([{
-        name: 'submitSignedModelAudits',
+        name: 'submitModelAudits',
         args: [[[
           auditor.address, 7n, modelHash('model-a'), hash('99'), 'ipfs://bafytest',
           [[9n, hash('02'), 2n, 1n], [10n, hash('01'), 1n, 0n]], signed.signature,

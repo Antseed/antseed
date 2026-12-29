@@ -1,6 +1,6 @@
 import { TypedDataEncoder, type AbstractSigner, type BigNumberish, type TypedDataDomain } from 'ethers';
 import { RESULTS_PER_AUDIT_TRANSACTION, sortServiceResults } from './common.js';
-import type { KbfV2SubmitInput } from './kbf-audits-v2-client.js';
+import type { KbfV2ServiceResult } from './kbf-audits-v2-client.js';
 
 /**
  * EIP-712 data of the audits one auditor signs and another may send, per module. Kept equal to the contracts by
@@ -24,13 +24,13 @@ export const MODEL_AUDIT_TYPES = {
   ],
 };
 
-/** What a KBF auditor signs. Ids may be decimal strings, as in an audit read from JSON. */
+/** What a KBF auditor reports, and signs for another to send. Ids may be decimal strings, as in an audit read from JSON. */
 export interface ModelAuditMessage {
   auditor: string;
   epoch: BigNumberish;
   modelHash: string;
   evidenceHash: string;
-  /** In contract order. The order is signed, so nobody may change it afterwards. */
+  /** In contract order (`sortServiceResults`). The order is signed, so nobody may change it afterwards. */
   serviceResults: ReadonlyArray<{ agentId: BigNumberish; serviceHash: string; verdict: number; checks: number }>;
 }
 
@@ -47,7 +47,7 @@ export function hashModelAudit(domain: TypedDataDomain, audit: ModelAuditMessage
 export async function signModelAudit(
   signer: AbstractSigner,
   domain: TypedDataDomain,
-  input: Omit<KbfV2SubmitInput, 'evidenceUri'>,
+  input: { expectedEpoch: bigint; modelHash: string; evidenceHash: string; results: readonly KbfV2ServiceResult[] },
 ): Promise<SignedModelAudit> {
   const message = {
     auditor: await signer.getAddress(),

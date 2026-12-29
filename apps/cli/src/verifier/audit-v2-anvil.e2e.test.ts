@@ -10,13 +10,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import test, { type TestContext } from 'node:test'
 import {
   Contract, ContractFactory, Interface, JsonRpcProvider, TypedDataEncoder, Wallet, getAddress, id, keccak256, toUtf8Bytes,
-  type InterfaceAbi, type Log, type TransactionResponse,
+  type AbstractSigner, type InterfaceAbi, type Log, type TransactionResponse,
 } from 'ethers'
 import { toPeerId } from '@antseed/node'
 import { DEFAULT_DHT_CONFIG, DHTNode } from '@antseed/node/discovery'
 import {
   AUDITOR_ROLE, KBF_V2_CHECK, MODEL_AUDIT_TYPES, VERIFIER_VERDICT, VerificationV2Suite, modelHash, serviceHash,
-  signModelAudit, type SignedModelAuditSubmission,
+  signModelAudit, type ModelAuditSubmission,
 } from '@antseed/node/payments'
 import type { ExchangeContext, ExchangeModule } from '../cli/commands/verifier/exchange-context.js'
 import { kbfExchange } from '../cli/commands/verifier/exchange-kbf.js'
@@ -157,6 +157,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await localScenario('evidence out of reach holds the other audits up until the first one is overdue', evidenceGoneScenario)
     await localScenario('a second auditor answers one DIFF after the other, and all its audits go out with the first', oneByOneScenario)
     await localScenario('what is not to be shared or sent stays here', refusedScenario)
+    await localScenario('an audit with a wrong signature is not shared', wrongSignatureScenario)
     await localScenario('an audit whose auditor was removed is never sent', removedScenario)
     await localScenario('a signed SAME never clears a DIFF recorded after it', lateSameScenario)
     await localScenario('audits that others sent meanwhile are not sent again', meanwhileScenario)
@@ -432,9 +433,10 @@ async function sharedPayoutScenario(world: World): Promise<void> {
   assert.equal((await eventsOf(world, MODEL_AUDITED)).length, 1, again.output)
   // Sent past the CLI, the contract counts the sibling's report as the same voter.
   const branch = await snapshot(provider)
-  await send((contracts.kbf.connect(siblingWallet) as Contract).getFunction('submitModelAudit')(
-    epoch, modelHash(MODEL), keccak256(toUtf8Bytes('sibling evidence')), 'ipfs://bafysiblingevidence',
-    [[swapped.agentId, serviceHash(MODEL), VERIFIER_VERDICT.DIFF, 1 << KBF_V2_CHECK.QUESTIONS]]), provider)
+  await send((contracts.kbf.connect(siblingWallet) as Contract).getFunction('submitModelAudits')([[
+    siblingWallet.address, epoch, modelHash(MODEL), keccak256(toUtf8Bytes('sibling evidence')), 'ipfs://bafysiblingevidence',
+    [[swapped.agentId, serviceHash(MODEL), VERIFIER_VERDICT.DIFF, 1 << KBF_V2_CHECK.QUESTIONS]], '0x',
+  ]]), provider)
   assert.ok((await waitingReports(world, swapped)).every(([, reports]) => reports === 1), 'still one vote')
   assert.notEqual(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
   assert.deepEqual(await multipliersOf(world, swapped.agentId), [10_000, 10_000, false])
@@ -458,9 +460,10 @@ async function sharedPayoutScenario(world: World): Promise<void> {
   const skipped = submit(world, sibling)
   assert.match(skipped.output, /owned by this auditor, its payout address or another key with that payout address/)
   assert.equal((await eventsOf(world, MODEL_AUDITED)).length, sent, skipped.output)
-  await send((contracts.kbf.connect(siblingWallet) as Contract).getFunction('submitModelAudit')(
-    epoch, modelHash(MODEL), keccak256(toUtf8Bytes('own seller')), 'ipfs://bafyownseller',
-    [[own.agentId, serviceHash(MODEL), VERIFIER_VERDICT.SAME, 0]]), provider)
+  await send((contracts.kbf.connect(siblingWallet) as Contract).getFunction('submitModelAudits')([[
+    siblingWallet.address, epoch, modelHash(MODEL), keccak256(toUtf8Bytes('own seller')), 'ipfs://bafyownseller',
+    [[own.agentId, serviceHash(MODEL), VERIFIER_VERDICT.SAME, 0]], '0x',
+  ]]), provider)
   assert.equal(await verdictOf(world, own), VERIFIER_VERDICT.NONE, 'the contract records nothing')
   await writeRun(world, other, 'independent', { SAME: [own] }, epoch)
   submit(world, other)
@@ -476,7 +479,7 @@ async function signedAuditsScenario(world: World): Promise<void> {
   const typeHash = await world.contracts.kbf.getFunction('MODEL_AUDIT_TYPEHASH')() as string
   assert.equal(id(TypedDataEncoder.from(MODEL_AUDIT_TYPES).encodeType('ModelAudit')), typeHash)
 
-  const signedBy = async (auditor: Wallet): Promise<SignedModelAuditSubmission> => {
+  const signedBy = async (auditor: Wallet): Promise<ModelAuditSubmission> => {
     const signed = await signModelAudit(auditor, domain, {
       expectedEpoch: EPOCH,
       modelHash: modelHash(MODEL),
@@ -490,14 +493,17 @@ async function signedAuditsScenario(world: World): Promise<void> {
   }
   const audits = [await signedBy(first), await signedBy(second)]
 
-  const refusal = async (from: string, batch: readonly SignedModelAuditSubmission[]): Promise<string | null> => (
-    kbf.simulateSubmitSigned(from, batch).then(() => null, (error: unknown) => kbf.errorName(error))
+  const refusal = async (from: string, batch: readonly ModelAuditSubmission[]): Promise<string | null> => (
+    kbf.simulateSubmit(from, batch).then(() => null, (error: unknown) => kbf.errorName(error))
   )
   assert.equal(await refusal(testWallet().address, audits), 'NotAuditor')
   assert.equal(await refusal(sender.address, [audits[0]!, { ...audits[1]!, evidenceHash: id('other evidence') }]), 'InvalidSignature')
+  const unsigned = [{ ...audits[0]!, signature: '0x' }, audits[1]!]
+  assert.equal(await refusal(sender.address, unsigned), 'InvalidSignature')
+  assert.equal(await refusal(first.address, unsigned), null, 'only the sender\'s own audit goes without a signature')
   assert.equal(await refusal(sender.address, audits), null)
 
-  const sent = await kbf.submitSignedModelAudits(sender, audits)
+  const sent = await kbf.submitModelAudits(sender, audits)
   assert.equal((await provider.getTransaction(sent.hash))!.from, sender.address)
   assert.deepEqual((await kbf.queryModelAudits({}, world.deployBlock)).map((event) => [event.auditor, event.evidenceUri, event.transactionHash]), [
     [first.address, 'ipfs://bafyfirst', sent.hash], [second.address, 'ipfs://bafysecond', sent.hash],
@@ -817,6 +823,25 @@ async function refusedScenario(channel: LocalChannel): Promise<void> {
   await assertSentTogether(world, [first, second])
 }
 
+async function wrongSignatureScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  await writeRun(world, first, 'first', { DIFF: [world.sellers[1]!] })
+  const signer = {
+    getAddress: () => first.wallet.getAddress(),
+    signTypedData: (...data: Parameters<Wallet['signTypedData']>) => second.wallet.signTypedData(...data),
+  } as unknown as AbstractSigner
+  await assert.rejects(step(first, 'hold', { signer }), /its signature is not valid/)
+  assert.deepEqual(own(first).audits, [])
+
+  await step(first, 'hold')
+  const [held] = own(first).audits.splice(0)
+  const otherContract = { ...await world.suite.kbf.signingDomain(), verifyingContract: first.wallet.address }
+  const { signature } = held!.audit
+  const outdated = await first.wallet.signTypedData(otherContract, MODEL_AUDIT_TYPES, held!.audit)
+  await step(first, 'hold', { unshared: [{ ...held!, shared: false, audit: { ...held!.audit, signature: outdated } }] })
+  assert.deepEqual(own(first).audits.map(({ audit }) => audit.signature), [signature], 'one signed for another contract is signed again')
+}
+
 async function removedScenario(channel: LocalChannel): Promise<void> {
   const { world, step, own } = channel
   const [first, second, third] = rotationOf(world)
@@ -826,7 +851,7 @@ async function removedScenario(channel: LocalChannel): Promise<void> {
   await warpBy(world, CONFIRMATION_SECONDS)
   await writeRun(world, second, 'second', { SAME: [swapped] })
   await step(second, 'hold')
-  await world.suite.kbf.submitSignedModelAudits(first.wallet, [{ ...own(first).audits[0]!.audit, evidenceUri: 'ipfs://bafyfirst' } as SignedModelAuditSubmission])
+  await world.suite.kbf.submitModelAudits(first.wallet, [{ ...own(first).audits[0]!.audit, evidenceUri: 'ipfs://bafyfirst' } as ModelAuditSubmission])
   await owned(world, 'auditorRegistry', 'setAuditorRoles', second.wallet.address, 0)
   await warpBy(world, 3 * 3_600)
   await step(third, 'send')
@@ -845,13 +870,13 @@ async function lateSameScenario(channel: LocalChannel): Promise<void> {
   await step(second, 'hold')
   await warpBy(world, 60)
   const domain = await world.suite.kbf.signingDomain()
-  const diffs = await Promise.all([first, third].map(async ({ wallet }): Promise<SignedModelAuditSubmission> => ({
+  const diffs = await Promise.all([first, third].map(async ({ wallet }): Promise<ModelAuditSubmission> => ({
     ...await signModelAudit(wallet, domain, {
       expectedEpoch: EPOCH, modelHash: modelHash(MODEL), evidenceHash: id(`later evidence of ${wallet.address}`),
       results: [{ agentId: swapped.agentId, serviceHash: serviceHash(MODEL), verdict: VERIFIER_VERDICT.DIFF, checks: 1 << KBF_V2_CHECK.QUESTIONS }],
     }), evidenceUri: 'ipfs://bafylater',
   })))
-  await world.suite.kbf.submitSignedModelAudits(third.wallet, diffs)
+  await world.suite.kbf.submitModelAudits(third.wallet, diffs)
   assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.DIFF)
 
   await warpTo(world.provider, at + 24 * 3_600 + 120)
@@ -875,8 +900,8 @@ async function meanwhileScenario(channel: LocalChannel): Promise<void> {
   await assert.rejects(step(second, 'send', { onShare: async () => {
     if (sent) return
     sent = true
-    await world.suite.kbf.submitSignedModelAudits(third.wallet, [first, second].map((auditor) => (
-      { ...own(auditor).audits[0]!.audit, evidenceUri: 'ipfs://bafyother' } as SignedModelAuditSubmission
+    await world.suite.kbf.submitModelAudits(third.wallet, [first, second].map((auditor) => (
+      { ...own(auditor).audits[0]!.audit, evidenceUri: 'ipfs://bafyother' } as ModelAuditSubmission
     )))
   } }), /the audits to send changed meanwhile/)
   await assertSentTogether(world, [first, second])

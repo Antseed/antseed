@@ -7,7 +7,7 @@ import test from 'node:test'
 import { Wallet, getAddress } from 'ethers'
 import {
   ReceiptWaitTimeoutError, VERIFIER_VERDICT, modelHash, serviceHash,
-  type KbfV2ServiceStatus, type ModelAuditedEvent, type ServiceAuditedEvent, type VerificationV2Suite,
+  type KbfV2ServiceStatus, type ModelAuditSubmission, type ModelAuditedEvent, type ServiceAuditedEvent, type VerificationV2Suite,
 } from '@antseed/node/payments'
 import { writeVerifierRunManifest, type VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
 import { FIXTURE_CONFIG, freshReferenceFixture, peerIdOf, referenceFixture, writeSignedAuditRun, type FixtureAudit } from '../../../verifier/model-audit-fixtures.test-support.js'
@@ -66,7 +66,7 @@ function mockV2Suite(input: {
   /** Unix seconds of a block; default the chain's clock, 02:00. */
   blockTime?: (block: number | string) => number
 }) {
-  const calls: Array<{ evidenceHash: string; evidenceUri: string; results: Array<{ agentId: bigint; serviceHash: string; verdict: number; checks: number }> }> = []
+  const calls: ModelAuditSubmission[] = []
   const sellerOwner = getAddress('0x' + '9'.repeat(40))
   const suite = {
     addresses: { kbfAuditsV2: getAddress('0x' + '0a'.repeat(20)) },
@@ -108,8 +108,8 @@ function mockV2Suite(input: {
       queryModelAudits: async () => input.modelEvents ?? [],
       simulateSubmit: async () => {},
       errorName: () => null,
-      submitModelAudit: async (_signer: unknown, payload: (typeof calls)[number]) => {
-        calls.push(payload)
+      submitModelAudits: async (_signer: unknown, audits: readonly ModelAuditSubmission[]) => {
+        calls.push(...audits)
         return input.kbfSubmit ? input.kbfSubmit() : { hash: '0x' + '11'.repeat(32), blockNumber: 20, logs: [] }
       },
     },
@@ -301,7 +301,7 @@ test('a DIFF names its check and goes out with its evidence published; without a
   assert.match((await unsentEpochRuns(fixture.evidenceDir, '7'))!.outstanding!.items[0]!, /DIFF requires IPFS publication/)
   const sent = mockV2Suite({ epoch: 7n })
   await submitFixture(fixture, sent.suite, { target: { kind: 'local-test', directory: join(fixture.evidenceDir, '..', 'published') } })
-  assert.deepEqual(sent.calls[0]!.results.map((row) => [row.verdict, row.checks]), [[VERIFIER_VERDICT.DIFF, 1]])
+  assert.deepEqual(sent.calls[0]!.serviceResults.map((row) => [row.verdict, row.checks]), [[VERIFIER_VERDICT.DIFF, 1]])
   assert.match(sent.calls[0]!.evidenceUri, /^ipfs:\/\//)
 })
 
@@ -329,7 +329,7 @@ test('with the auditor channel working, a model with a DIFF stays unsent and unp
     const { lines } = await captured(async () => submitFixture(fixture, suite, {
       target: { kind: 'local-test', directory }, channel, prefetched: await longEpoch(fixture.evidenceDir),
     }))
-    return { sent: calls.flatMap(({ results }) => results.map((row) => row.verdict)), output: lines.join('\n') }
+    return { sent: calls.flatMap(({ serviceResults }) => serviceResults.map((row) => row.verdict)), output: lines.join('\n') }
   }
   const held = await submit(channelWith(true))
   assert.deepEqual(held.sent, [VERIFIER_VERDICT.SAME])
@@ -355,7 +355,7 @@ test('in the last day of the epoch a DIFF is submitted at once, channel or not',
   const fixture = await prepareFixtureRun(t, '7', { verdict: 'DIFF' })
   const { suite, calls } = mockV2Suite({ epoch: 7n })
   await submitFixture(fixture, suite, { target: { kind: 'local-test', directory: join(fixture.evidenceDir, '..', 'published') }, channel: channelWith(true) })
-  assert.equal(calls[0]!.results[0]!.verdict, VERIFIER_VERDICT.DIFF)
+  assert.equal(calls[0]!.serviceResults[0]!.verdict, VERIFIER_VERDICT.DIFF)
 })
 
 const WAITING_MODEL = Object.keys(auditedModels()).sort()[0]!
@@ -555,7 +555,7 @@ test('without a publication the SAMEs of a model go out and only its DIFF is hel
   assert.equal(seller3Preview?.verdict, 'SAME')
   assert.equal(seller3Preview?.localVerdict, 'DIFF')
   const { tally, dropped } = await submitFixture(fixture, mock.suite)
-  assert.deepEqual(mock.calls.map((call) => call.results.map((entry) => [entry.agentId, entry.verdict])), [[[1n, VERIFIER_VERDICT.SAME], [3n, VERIFIER_VERDICT.SAME]]])
+  assert.deepEqual(mock.calls.map((call) => call.serviceResults.map((entry) => [entry.agentId, entry.verdict])), [[[1n, VERIFIER_VERDICT.SAME], [3n, VERIFIER_VERDICT.SAME]]])
   assert.deepEqual([tally?.submitted, tally?.held, tally?.failed], [1, 0, 0])
   assert.deepEqual(dropped.map((entry) => [entry.agentId, entry.code]), [[2n, 'unpublished-diff']])
 })
@@ -596,7 +596,7 @@ test('a confirmation of a waiting DIFF goes out while another alias of the selle
   const fixture = { evidenceDir, banksDir, auditor, seller, config: { verifier: FIXTURE_CONFIG } as unknown as AntseedConfig }
   await submitFixture(fixture, mock.suite, { runId: 'run-1', testGatewayUrl: first.gatewayUrl, target: { kind: 'local-test', directory: published } })
   assert.deepEqual(
-    mock.calls.map((call) => call.results.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict])),
+    mock.calls.map((call) => call.serviceResults.map((entry) => [entry.agentId, entry.serviceHash, entry.verdict])),
     [[[2n, lowerHash, VERIFIER_VERDICT.SAME], [2n, confirmHash, VERIFIER_VERDICT.SAME]]],
   )
 })
@@ -660,7 +660,7 @@ test('a confirmation offered beside the seller\'s latest result is sent for the 
     return { ...outcome, calls: mock.calls }
   }
   const sent = await submit([first.event])
-  assert.deepEqual(sent.calls.map((call) => call.results.map((row) => [row.agentId, row.verdict, row.checks])), [[[2n, VERIFIER_VERDICT.DIFF, 1]]])
+  assert.deepEqual(sent.calls.map((call) => call.serviceResults.map((row) => [row.agentId, row.verdict, row.checks])), [[[2n, VERIFIER_VERDICT.DIFF, 1]]])
   assert.deepEqual([sent.tally?.submitted, sent.tally?.held, sent.dropped], [1, 0, []])
   // Its evidence names the DIFF it answers, and the last read before the send found the same one.
   const evidence = (await readdir(join(evidenceDir, 'submissions', 'run-1'))).filter((name) => name.endsWith('.evidence.json'))
@@ -668,7 +668,7 @@ test('a confirmation offered beside the seller\'s latest result is sent for the 
   assert.deepEqual(results.map((row) => [row.agentId, row.confirmation?.auditor, row.confirmation?.sameCheck]), [['2', first.auditor.address, 'kbf']])
   // With no report waiting, the seller's latest result is the one sent.
   await rm(join(evidenceDir, 'submissions'), { recursive: true })
-  assert.deepEqual((await submit([])).calls.map((call) => call.results.map((row) => row.verdict)), [[VERIFIER_VERDICT.SAME]])
+  assert.deepEqual((await submit([])).calls.map((call) => call.serviceResults.map((row) => row.verdict)), [[VERIFIER_VERDICT.SAME]])
 })
 
 test('two submits that send different sellers of one model are two audits, each publishing only what it sends', async (t) => {
@@ -713,7 +713,7 @@ test('two submits that send different sellers of one model are two audits, each 
   first.gateway.up = false
   const one = await submit('0x' + 'a1'.repeat(32))
   assert.deepEqual(one.dropped.map((entry) => [entry.agentId, entry.code, entry.held]), [[2n, 'confirmation-hold', true]])
-  assert.deepEqual(one.call!.results.map((entry) => entry.agentId), [1n])
+  assert.deepEqual(one.call!.serviceResults.map((entry) => entry.agentId), [1n])
   assert.deepEqual([one.publishes(peerIdOf(sellerA)), one.publishes(peerIdOf(sellerB))], [true, false])
   assert.deepEqual([one.publishes(references.a.referenceId), one.publishes(references.b.referenceId), one.publishes('set-b-1')], [true, false, false])
   assert.equal(await inUse(), true, 'the questions of the seller left out stay in use')
@@ -723,7 +723,7 @@ test('two submits that send different sellers of one model are two audits, each 
   first.gateway.up = true
   const two = await submit('0x' + 'b2'.repeat(32))
   assert.deepEqual(two.dropped.map((entry) => [entry.agentId, entry.code]), [[1n, 'already-on-chain']])
-  assert.deepEqual(two.call!.results.map((entry) => [entry.agentId, entry.verdict]), [[2n, VERIFIER_VERDICT.DIFF]])
+  assert.deepEqual(two.call!.serviceResults.map((entry) => [entry.agentId, entry.verdict]), [[2n, VERIFIER_VERDICT.DIFF]])
   assert.deepEqual([two.publishes(peerIdOf(sellerA)), two.publishes(peerIdOf(sellerB))], [false, true])
   assert.deepEqual([two.publishes(references.a.referenceId), two.publishes(references.b.referenceId)], [false, true])
   assert.equal(await inUse(), false, 'published now, so retired')
