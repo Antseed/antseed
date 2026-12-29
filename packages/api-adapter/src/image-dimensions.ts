@@ -26,28 +26,36 @@ export function readImageDimensions(bytes: Uint8Array): ImageDimensions | null {
   return dimensions && dimensions.width > 0 && dimensions.height > 0 ? dimensions : null;
 }
 
-/** Characters decoded first. Every format but JPEG has its size in the first 30 bytes. */
+/** Base64 characters decoded first. Every format but JPEG has its size in the first 30 bytes. */
 const FIRST_BASE64_CHARS = 4 * 1024;
-/** A JPEG's size follows its metadata, which can be megabytes: decode up to this much, more than a seller can send in one answer. */
+/** A JPEG's size follows its metadata, which can be megabytes: decode up to this much, more than a seller plugin sends in one answer. */
 const MAX_BASE64_CHARS = 16 * 1024 * 1024;
 
 /** `readImageDimensions` for a base64 image, decoding only as much of it as its size needs. */
 export function readImageDimensionsFromBase64(text: string): ImageDimensions | null {
   for (let limit = FIRST_BASE64_CHARS; ; limit *= 16) {
-    const bytes = base64Prefix(text, limit);
+    const { base64, whole } = base64Prefix(text, limit);
+    const bytes = base64Bytes(base64);
     if (!bytes) return null;
     const dimensions = readImageDimensions(bytes);
     if (dimensions) return dimensions;
     const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8;
-    if (!isJpeg || limit >= text.length || limit >= MAX_BASE64_CHARS) return null;
+    if (!isJpeg || whole || limit >= MAX_BASE64_CHARS) return null;
   }
 }
 
-/** The bytes of a base64 string's first `limit` characters, line breaks included; null when they are not base64. */
-function base64Prefix(text: string, limit: number): Uint8Array | null {
-  if (text.length <= limit) return base64Bytes(text);
-  const compact = text.slice(0, limit).replace(/\s+/g, '');
-  return base64Bytes(compact.slice(0, compact.length - (compact.length % 4)));
+/**
+ * A base64 string's first `limit` characters (a multiple of 4), not counting the whitespace a decoder
+ * skips, and whether that is all of it. The scan stops once it has them, so whitespace, however long,
+ * never hides an image.
+ */
+function base64Prefix(text: string, limit: number): { base64: string; whole: boolean } {
+  let base64 = '';
+  let offset = 0;
+  for (; base64.length <= limit && offset < text.length; offset += limit) {
+    base64 += text.slice(offset, offset + limit).replace(/[\t\n\f\r ]+/g, '');
+  }
+  return base64.length <= limit ? { base64, whole: true } : { base64: base64.slice(0, limit), whole: false };
 }
 
 /** Whether the bytes at `offset` are `text`, one character per byte. */
@@ -61,7 +69,7 @@ function hasText(view: DataView, offset: number, text: string): boolean {
 
 function pngDimensions(view: DataView): ImageDimensions | null {
   // The signature, then the IHDR chunk: its length, its name, the width and the height.
-  if (view.byteLength < 24 || !hasText(view, 0, '\x89PNG\r\n\x1a\n') || !hasText(view, 12, 'IHDR') || view.getUint32(8) < 13) return null;
+  if (view.byteLength < 24 || !hasText(view, 0, '\x89PNG\r\n\x1a\n') || !hasText(view, 12, 'IHDR') || view.getUint32(8) !== 13) return null;
   return { width: view.getUint32(16), height: view.getUint32(20) };
 }
 
@@ -72,19 +80,22 @@ function gifDimensions(view: DataView): ImageDimensions | null {
 
 function webpDimensions(view: DataView): ImageDimensions | null {
   if (!hasText(view, 0, 'RIFF') || !hasText(view, 8, 'WEBP')) return null;
-  // The first chunk's name (12), its size (16) and its payload (20).
-  if (hasText(view, 12, 'VP8 ') && view.byteLength >= 30) {
+  // The first chunk's name (12), its size (16) and its payload (20). The file's size (4) counts from 'WEBP' on.
+  if (view.byteLength < 20) return null;
+  const chunkSize = view.getUint32(16, true);
+  if (view.getUint32(4, true) < 12 + chunkSize) return null;
+  if (hasText(view, 12, 'VP8 ') && chunkSize >= 10 && view.byteLength >= 30) {
     // Lossy: a key frame (the first bit is 0) with its start code; the top two bits of each side are a scale.
     if ((view.getUint8(20) & 1) !== 0 || !hasText(view, 23, '\x9d\x01\x2a')) return null;
     return { width: view.getUint16(26, true) & 0x3fff, height: view.getUint16(28, true) & 0x3fff };
   }
-  if (hasText(view, 12, 'VP8L') && view.byteLength >= 25) {
-    // Lossless: a signature byte, then 14 bits of width - 1 and 14 bits of height - 1.
-    if (view.getUint8(20) !== 0x2f) return null;
+  if (hasText(view, 12, 'VP8L') && chunkSize >= 5 && view.byteLength >= 25) {
+    // Lossless: a signature byte, then 14 bits of width - 1, 14 bits of height - 1, an alpha bit and a 3-bit version of 0.
     const bits = view.getUint32(21, true);
+    if (view.getUint8(20) !== 0x2f || bits >>> 29 !== 0) return null;
     return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
   }
-  if (hasText(view, 12, 'VP8X') && view.byteLength >= 30) {
+  if (hasText(view, 12, 'VP8X') && chunkSize >= 10 && view.byteLength >= 30) {
     // Extended: 24 bits each of the canvas's width - 1 and height - 1.
     const uint24 = (offset: number): number => view.getUint16(offset, true) | (view.getUint8(offset + 2) << 16);
     return { width: uint24(24) + 1, height: uint24(27) + 1 };
@@ -110,7 +121,10 @@ function jpegDimensions(view: DataView): ImageDimensions | null {
     const length = view.getUint16(offset);
     if (length < 2) return null;
     if (isStartOfFrame(marker)) {
-      if (length < 7 || offset + 7 > view.byteLength) return null;
+      // Precision, height, width and the number of components, then three bytes for each.
+      if (offset + 8 > view.byteLength) return null;
+      const components = view.getUint8(offset + 7);
+      if (components === 0 || length < 8 + 3 * components) return null;
       return { width: view.getUint16(offset + 5), height: view.getUint16(offset + 3) };
     }
     offset += length;

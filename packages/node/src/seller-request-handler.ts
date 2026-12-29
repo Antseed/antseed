@@ -1145,6 +1145,8 @@ export class SellerRequestHandler {
       let streamedResponseStarted = false;
       // Kept in the seller's request log when the provider call throws (the status alone says little).
       let failureMessage: string | null = null;
+      // The wrong sizes, when every image the provider made has another size than asked for: nothing is charged for them.
+      let refusedImages: string | null = null;
       const isDownload = videoRoute?.action === 'retrieve' && request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] === VIDEO_DOWNLOAD_STREAM_VERSION;
       let downloadHash: ReturnType<typeof createStreamingResponseHash> | undefined;
       let heldDoneChunkData: Uint8Array | null = null;
@@ -1289,11 +1291,15 @@ export class SellerRequestHandler {
             maskedAs ??= 'self-health';
           }
           // Read after the health events above: the upstream works, it just does not make this size.
-          const sizeMismatch = streamedResponseStarted ? null : answerImageSizeMismatch(request, response);
+          const sizeMismatch = answerImageSizeMismatch(request, response);
           if (sizeMismatch?.everyImage) {
-            debugWarn(`[SellerHandler] Not serving images of the wrong size: provider="${provider.name}" model="${requestedModel}" ${describeImageSizeMismatch(sizeMismatch)}`);
-            response = imageSizeMismatchResponse(request.requestId, sizeMismatch);
-            statusCode = response.statusCode;
+            refusedImages = describeImageSizeMismatch(sizeMismatch);
+            debugWarn(`[SellerHandler] Images of the wrong size: provider="${provider.name}" model="${requestedModel}" ${refusedImages}`);
+            // A stream has reached the buyer already: it is only not charged.
+            if (!streamedResponseStarted) {
+              response = imageSizeMismatchResponse(request.requestId, sizeMismatch);
+              statusCode = response.statusCode;
+            }
           }
           if (maskedAs) {
             // The buyer gets a generic 503; the seller's log keeps what the upstream said.
@@ -1413,8 +1419,9 @@ export class SellerRequestHandler {
           }
 
         // A failed request is never charged: the buyer got an error, not an answer,
-        // even when the error body carries a usage figure or a unit adapter prices it.
-        if (statusCode >= 400) {
+        // even when the error body carries a usage figure or a unit adapter prices it. Nor is a stream
+        // of images of the wrong size, whose status was sent before they were.
+        if (statusCode >= 400 || refusedImages) {
           responseUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
           unitCostUsdc = 0n;
         }
@@ -1427,7 +1434,7 @@ export class SellerRequestHandler {
           streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
-            ok: failureMessage === null && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
+            ok: failureMessage === null && refusedImages === null && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
             ...(firstTokenAt !== null ? { firstTokenMs: firstTokenAt - startTime, streamMs: finishedAt - firstTokenAt } : {}),
             outputTokens: responseUsage.outputTokens,
           }, finishedAt);
@@ -1446,7 +1453,7 @@ export class SellerRequestHandler {
             responseBody,
             providerUsage: responseUsage,
             ...(requestedModel !== 'unknown' ? { service: requestedModel } : {}),
-            ...(failureMessage ? { error: failureMessage } : {}),
+            ...(failureMessage ?? refusedImages ? { error: failureMessage ?? refusedImages ?? undefined } : {}),
           });
         }
 

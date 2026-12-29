@@ -109,7 +109,10 @@ export function falImageInput(fields: Record<string, unknown>, schema: FalImageS
   const dimensions = SIZE.exec(size);
   if (dimensions) {
     if (!takes('image_size')) throw new RequestError(400, 'This model does not take a size; use aspect_ratio or resolution.', 'size');
-    input.image_size = { width: Number(dimensions[1]), height: Number(dimensions[2]) };
+    const [width, height] = [Number(dimensions[1]), Number(dimensions[2])];
+    // Billing reads the size as written: `01536x01024` would make a 1536x1024 image without matching its price or being checked.
+    if (`${width}x${height}` !== size) throw new RequestError(400, `Unsupported size "${size}": send WIDTHxHEIGHT without leading zeros.`, 'size');
+    input.image_size = { width, height };
   } else if (size && size !== 'auto') {
     if (!schema?.sizePresets.includes(size)) throw new RequestError(400, `Unsupported size "${size}".`, 'size');
     input.image_size = size;

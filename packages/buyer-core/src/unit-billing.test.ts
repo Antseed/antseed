@@ -281,6 +281,13 @@ describe('images of another size than the request asked for', () => {
     expect(bill('1536x1024', [{ b64_json: png(1024, 1536) }]).cost).toBe(0n);
   });
 
+  it.each([
+    ['one pixel narrower', 1535, 1024], ['one pixel wider', 1537, 1024], ['one pixel lower', 1536, 1023], ['one pixel higher', 1536, 1025],
+    ['rounded down to a multiple of 32', 1536, 992],
+  ])('does not take an image %s than asked for', (_name, width, height) => {
+    expect(bill('1536x1024', [{ b64_json: png(width, height) }])).toMatchObject({ cost: 0n, images: 0, tokens: 0 });
+  });
+
   it('bills only the images of the requested size in a mixed answer', () => {
     expect(bill('1536x1024', [asked, smaller])).toMatchObject({ cost: 40_000n, images: 1, tokens: 4160, mismatch: { everyImage: false } });
     expect(bill('1536x1024', [{ url: 'https://example.com/a.png' }, smaller])).toMatchObject({ cost: 40_000n, images: 1, mismatch: { everyImage: false } });

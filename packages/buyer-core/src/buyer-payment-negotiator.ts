@@ -51,8 +51,10 @@ import {
   extractUnitResponseUsage,
   type FinalUnitBillingResult,
 } from './unit-billing.js';
-import { describeImageSizeMismatch } from './image-answer.js';
+import { describeImageSizeMismatch, type ImageSizeMismatch } from './image-answer.js';
 import { AntseedRequestError, buyerFault, peerFault } from './errors.js';
+
+const NO_USAGE = { inputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
 
 export interface BuyerNegotiatorConfig {
   /**
@@ -1207,7 +1209,13 @@ export class BuyerPaymentNegotiator {
     service?: string,
     /** The price the request was sent for (see `estimateCostFromResponse`). */
     sentPricing?: ServicePricing | null,
+    /** The images of another size than asked for among those that arrived (see `estimateCostFromResponse`). */
+    imageSizeMismatch?: ImageSizeMismatch | null,
   ): void {
+    if (imageSizeMismatch?.everyImage) {
+      this._bpm.recordDeliveredResponse(peer.peerId, request.requestId, { costUsdc: 0n, cutOff: true, refused: 'all' });
+      return;
+    }
     const billingEntry = this._bpm.getRequestBilling(request.requestId);
     const pricing = sentPricing !== undefined
       ? sentPricing
@@ -1250,6 +1258,11 @@ export class BuyerPaymentNegotiator {
      * Undefined: the price the request's billing entry or the session holds.
      */
     sentPricing?: ServicePricing | null,
+    /**
+     * The answer's images of another size than asked for, as the caller read them from the request itself.
+     * They are refused even when the request's billing entry is gone.
+     */
+    imageSizeMismatch?: ImageSizeMismatch | null,
   ): void {
     // Post-response cost estimation feeds the next SpendingAuth. Token pricing
     // stays on computeCostUsdc; image unit billing is an optional surcharge.
@@ -1298,17 +1311,18 @@ export class BuyerPaymentNegotiator {
         debugWarn(
           `[BuyerNegotiator] Refusing payment authorization for unpriceable response from ${peer.peerId.slice(0, 12)}...: ${err instanceof Error ? err.message : err}`,
         );
-        return;
+        // An answer refused for its size is still recorded, below, as owing nothing.
+        if (!imageSizeMismatch?.everyImage) return;
       }
     }
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
-    const sizeMismatch = unitBilling?.imageSizeMismatch;
+    const sizeMismatch = imageSizeMismatch ?? unitBilling?.imageSizeMismatch;
     if (sizeMismatch) {
       debugWarn(`[BuyerNegotiator] Not paying ${peer.peerId.slice(0, 12)}... for ${sizeMismatch.returned.length} image(s): ${describeImageSizeMismatch(sizeMismatch)}`);
     }
-    const reportedUsage = unitBilling?.tokenUsage
+    const reportedUsage = sizeMismatch?.everyImage ? NO_USAGE : unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const usage = requestBody
       ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, requestedMaxOutputTokens(requestBody))
@@ -1334,7 +1348,7 @@ export class BuyerPaymentNegotiator {
       : 0n;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;
-    if (costUsdc <= 0n && !pricing && !unitBilling) return;
+    if (costUsdc <= 0n && !pricing && !unitBilling && !sizeMismatch) return;
 
     // What the seller may charge for this response, with its NeedAuth or
     // through the buyer's own signing before a close. An error answer is not a
@@ -1342,7 +1356,7 @@ export class BuyerPaymentNegotiator {
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
       service,
-      ...(sizeMismatch?.everyImage ? { refused: true } : {}),
+      ...(sizeMismatch ? { refused: sizeMismatch.everyImage ? 'all' as const : 'some' as const } : {}),
       ...(sentPricing !== undefined ? { sentPricing } : {}),
       usage: {
         inputTokens: BigInt(usage.inputTokens),

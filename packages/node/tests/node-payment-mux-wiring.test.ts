@@ -79,6 +79,8 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       expect.any(Number),
       // The peer announces no price.
       null,
+      // Not an image answer.
+      null,
     );
     expect(
       getOrCreatePaymentMux.mock.invocationCallOrder[0],
@@ -180,7 +182,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       {
         localPeerId: 'a'.repeat(40) as PeerId,
         negotiator: {
-          bpm: { trackRequestService, releaseRequestCoverage: vi.fn(), isWorkerSeller: vi.fn(() => false) },
+          bpm: { trackRequestService, releaseRequestCoverage: vi.fn(), releaseRequestBilling: vi.fn(), isWorkerSeller: vi.fn(() => false) },
           getOrCreatePaymentMux: vi.fn().mockReturnValue({}),
           prepareFreeUsageOpen,
           trackFreeUsageRequestService,
@@ -250,7 +252,7 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       {
         localPeerId: 'a'.repeat(40) as PeerId,
         negotiator: {
-          bpm: { trackRequestService: vi.fn(), releaseRequestCoverage: vi.fn(), isWorkerSeller: vi.fn(() => false) },
+          bpm: { trackRequestService: vi.fn(), releaseRequestCoverage: vi.fn(), releaseRequestBilling: vi.fn(), isWorkerSeller: vi.fn(() => false) },
           getOrCreatePaymentMux: vi.fn().mockReturnValue({}),
           prepareFreeUsageOpen,
           trackFreeUsageRequestService: vi.fn(),
@@ -422,6 +424,8 @@ describe('BuyerRequestHandler payment mux wiring', () => {
       request.body,
       expect.any(Number),
       // The peer announces no price.
+      null,
+      // Not an image answer.
       null,
     );
   });

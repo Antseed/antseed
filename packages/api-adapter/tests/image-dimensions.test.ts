@@ -17,8 +17,10 @@ const SOI = [0xff, 0xd8];
 const segment = (marker: number, payload: number[]): number[] => [0xff, marker, ...be16(payload.length + 2), ...payload];
 const sof = (marker: number, width: number, height: number): number[] => segment(marker, [8, ...be16(height), ...be16(width), 1, 1, 0x11, 0]);
 
-const riff = (chunk: string, payload: number[]): Uint8Array =>
-  bytes(ascii('RIFF'), [0, 0, 0, 0], ascii('WEBP'), ascii(chunk), [payload.length, 0, 0, 0], payload);
+const le32 = (value: number): number[] => be32(value).reverse();
+/** A WebP file of one chunk, padded to an even length, with the lengths it really has unless told otherwise. */
+const riff = (chunk: string, payload: number[], chunkSize = payload.length, fileSize = 12 + payload.length + (payload.length % 2)): Uint8Array =>
+  bytes(ascii('RIFF'), le32(fileSize), ascii('WEBP'), ascii(chunk), le32(chunkSize), payload, payload.length % 2 ? [0] : []);
 const lossy = (width: number, height: number, frameTag = 0): Uint8Array =>
   riff('VP8 ', [frameTag, 0, 0, 0x9d, 0x01, 0x2a, ...le16(width), ...le16(height)]);
 const lossless = (width: number, height: number): Uint8Array => {
@@ -28,7 +30,22 @@ const lossless = (width: number, height: number): Uint8Array => {
 const extended = (width: number, height: number): Uint8Array => riff('VP8X', [0, 0, 0, 0, ...le24(width - 1), ...le24(height - 1)]);
 const gif = (version: string, width: number, height: number): Uint8Array => bytes(ascii(version), le16(width), le16(height), [0, 0, 0]);
 
+/** The first 48 bytes of files written by cwebp, as base64: the size is read from the start of a longer file. */
+const CWEBP = {
+  lossy: 'UklGRiILAABXRUJQVlA4IBYLAADQTQGdASoABgAEP83m8XO/uDOsoAgD8DmJaW7h',
+  lossless: 'UklGRmQAAABXRUJQVlA4TFcAAAAv/8X/AAcQEf0PCASS/dEXKKL/Gf/5z3/+85//',
+  extended: 'UklGRgIHAABXRUJQVlA4WAoAAAAQAAAAAAUAzwIAQUxQSDgAAAABB9C/iAgISJL+',
+};
+
 describe('readImageDimensions', () => {
+  it.each([
+    ['lossy', 1536, 1024],
+    ['lossless', 1536, 1024],
+    ['extended', 1281, 720],
+  ] as const)('reads a %s WebP an encoder wrote', (kind, width, height) => {
+    expect(readImageDimensionsFromBase64(CWEBP[kind])).toEqual({ width, height });
+  });
+
   it.each<[string, Uint8Array, number, number]>([
     ['a PNG', png(1536, 1024), 1536, 1024],
     ['a PNG with chunks after its header', png(1280, 720, be32(4), ascii('gAMA'), [0, 0, 0, 0], [0, 0, 0, 0]), 1280, 720],
@@ -70,6 +87,14 @@ describe('readImageDimensions', () => {
     ['a WebP cut before its size', lossy(1280, 720).subarray(0, 28)],
     ['a lossy WebP that is no key frame', lossy(1280, 720, 1)],
     ['a WebP with an unknown first chunk', riff('ALPH', Array<number>(16).fill(0))],
+    ['a PNG whose header chunk is longer than a header', bytes(PNG_SIGNATURE, be32(14), ascii('IHDR'), be32(1536), be32(1024), Array<number>(10).fill(0))],
+    ['a WebP file shorter than its first chunk', riff('VP8 ', [0, 0, 0, 0x9d, 0x01, 0x2a, ...le16(1280), ...le16(720)], 10, 21)],
+    ['a lossy WebP whose chunk ends before its size', riff('VP8 ', [0, 0, 0, 0x9d, 0x01, 0x2a, ...le16(1280), ...le16(720)], 9)],
+    ['a lossless WebP whose chunk ends before its size', riff('VP8L', [0x2f, 0, 0, 0, 0], 4)],
+    ['a lossless WebP of a version that does not exist', riff('VP8L', [0x2f, 0, 0, 0, 0x20])],
+    ['an extended WebP whose chunk ends before its size', riff('VP8X', Array<number>(10).fill(0), 9)],
+    ['a JPEG frame header with no room for its components', bytes(SOI, [0xff, 0xc0, 0, 10, 8, ...be16(720), ...be16(1280), 1, 1, 0x11, 0])],
+    ['a JPEG frame header without components', bytes(SOI, segment(0xc0, [8, ...be16(720), ...be16(1280), 0]))],
     ['a GIF cut before its height', gif('GIF89a', 320, 200).subarray(0, 8)],
   ])('reads no size from %s', (_name, data) => {
     expect(readImageDimensions(data)).toBeNull();
@@ -101,6 +126,20 @@ describe('readImageDimensionsFromBase64', () => {
     const file = new Uint8Array(20_000);
     file.set(png(1536, 1024));
     expect(readImageDimensionsFromBase64(base64(file).replace(/(.{76})/g, '$1\r\n'))).toEqual({ width: 1536, height: 1024 });
+  });
+
+  const large = new Uint8Array(20_000);
+  large.set(png(1280, 720));
+  it.each<[string, string]>([
+    ['as many spaces as it decodes first', ' '.repeat(4096) + base64(large)],
+    ['far more whitespace than that', '\r\n\t '.repeat(50_000) + base64(large)],
+    ['whitespace that leaves a few characters in the first window', ' '.repeat(4070) + base64(large)],
+    ['whitespace inside the first groups', base64(large).replace(/^(.)(..)(.{5})/, `$1 \n$2${' '.repeat(5000)}$3\t`)],
+    ['whitespace across the edge of the first window', `${base64(large).slice(0, 4094)}\n \n${base64(large).slice(4094)}`],
+    ['whitespace around the padding of a short file', ` ${base64(png(1280, 720).slice(0, 28)).replace(/=/g, ' =\n')} `],
+    ['whitespace before a file with no padding', `\n${base64(png(1280, 720).slice(0, 28)).replace(/=/g, '')}`],
+  ])('reads base64 with %s', (_name, text) => {
+    expect(readImageDimensionsFromBase64(text)).toEqual({ width: 1280, height: 720 });
   });
 
   it.each(['', '!!not base64!!', 'data:image/png;base64,iVBORw0KGgo='])('reads no size from %j', (text) => {

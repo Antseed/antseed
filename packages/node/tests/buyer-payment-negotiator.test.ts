@@ -1463,11 +1463,22 @@ describe('BuyerPaymentNegotiator', () => {
         return (bpm.recordDeliveredResponse as ReturnType<typeof vi.fn>).mock.calls.find((call) => call[1] === size)![2];
       };
 
-      expect(recordCost('1536x1024')).toMatchObject({ costUsdc: 0n, refused: true });
+      expect(recordCost('1536x1024')).toMatchObject({ costUsdc: 0n, refused: 'all' });
       const matching = recordCost('1280x720');
       expect(matching.costUsdc).toBe(40_300n);
       expect(matching.refused).toBeUndefined();
       expect(emitter.emit).not.toHaveBeenCalledWith('seller:flagged', expect.anything());
+
+      // Its caller saw the wrong size itself: nothing is owed even when the request's billing entry is gone.
+      (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue(undefined);
+      negotiator.estimateCostFromResponse(peer, {
+        requestId: 'forgotten', statusCode: 200, headers: { 'content-type': 'application/json' },
+        body: enc.encode(JSON.stringify({ data: [{ b64_json: png.toString('base64') }], usage: { input_tokens: 100, output_tokens: 200 } })),
+      }, 'image', 'forgotten', undefined, undefined, undefined, {
+        requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true,
+      });
+      expect(bpm.recordDeliveredResponse).toHaveBeenLastCalledWith(peer.peerId, 'forgotten', expect.objectContaining({ costUsdc: 0n, refused: 'all' }));
+      expect(bpm.recordAndPersistTokens).toHaveBeenLastCalledWith(peer.peerId, 0, 0);
     });
 
     it('does not throw or authorize when delivered image usage matches no billing tier', () => {

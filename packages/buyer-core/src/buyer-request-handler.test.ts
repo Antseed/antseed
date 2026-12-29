@@ -7,6 +7,8 @@ import { createResponseAuthPayload, hashRequest } from './response-auth.js';
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
+import { BuyerPaymentManager } from './buyer-payment-manager.js';
+import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
 import { BoundedChunkBuffer } from './stream-buffer.js';
 import { faultCodeOf } from './errors.js';
 import type { ProxyMux } from './proxy-mux.js';
@@ -61,6 +63,9 @@ const ACCEPTED = response(200, { queue_id: 'new-job' });
 
 type ProxyAnswer = Parameters<ProxyMux['sendProxyRequest']>[1];
 
+/** A payment manager that only records its calls. */
+const makeBpm = () => ({ clearRequestBilling: vi.fn(), holdRequestBilling: vi.fn(), releaseRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) });
+
 function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHeader?: () => string | null, channelBinding: string | null = null) {
   const queue = [...responses];
   const sendProxyRequest = vi.fn((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
@@ -73,7 +78,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isWorkerSeller: vi.fn(() => false) },
+    bpm: makeBpm(),
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -440,7 +445,7 @@ describe('BuyerRequestHandler response receipts', () => {
     const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() };
     const handler = new BuyerRequestHandler({}, {
       localPeerId: toPeerId('4'.repeat(40)),
-      negotiator: { getOrCreatePaymentMux: vi.fn(() => ({})), trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn() } as never,
+      negotiator: { getOrCreatePaymentMux: vi.fn(() => ({})), trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn(), bpm: makeBpm() } as never,
       verificationStorage: { insertResponseAuth: (record, context) => { inserted.push({ record, context }); } },
       verificationSampler: null,
       getConnection: async () => connection as never,
@@ -1894,5 +1899,159 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       expect(received.statusCode, String(size)).toBe(200);
       expect(received.body).toEqual(answer.body);
     }
+  });
+
+  /** A stream of one image event, sent as an opening frame with `opening` bytes of it, then the rest. */
+  const imageEvents = (width: number, height: number): Uint8Array => Buffer.from(
+    `data: ${JSON.stringify({ type: 'image_generation.completed', b64_json: png(width, height), usage: { input_tokens: 50, output_tokens: 4160 } })}\n\n`,
+  );
+  const answerStream = (onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void, body: Uint8Array, opening = 0, beforeEnd: (keepAlive: () => void) => void = () => {}): void => {
+    onResponse({
+      requestId: 'image-request', statusCode: 200, body: body.slice(0, opening),
+      headers: { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' },
+    }, { streamingStart: true });
+    onChunk({ requestId: 'image-request', data: body.slice(opening), done: false });
+    beforeEnd(() => onChunk({ requestId: 'image-request', data: Buffer.from(': keep-alive\n\n'), done: false }));
+    onChunk({ requestId: 'image-request', data: new Uint8Array(0), done: true });
+  };
+
+  it('replaces a wrong answer until the caller got bytes of it', async () => {
+    const run = async (callbacks: object | undefined, opening = 0): Promise<number> => {
+      const { handler, sendProxyRequest } = makeHandler([]);
+      sendProxyRequest.mockImplementation(((_request: SerializedHttpRequest, onResponse: ProxyAnswer, onChunk: (chunk: SerializedHttpResponseChunk) => void) =>
+        answerStream(onResponse, onChunk, imageEvents(1280, 720), opening)) as never);
+      return (await handler.sendRequest(imagePeer, imageRequest('1536x1024'), callbacks as never)).statusCode;
+    };
+    expect(await run(undefined)).toBe(502);
+    expect(await run({})).toBe(502);
+    expect(await run({ onResponseStart: vi.fn() })).toBe(502);
+    // Opening bytes, or chunks, are with the caller.
+    expect(await run({ onResponseStart: vi.fn() }, 20)).toBe(200);
+    expect(await run({ onResponseStart: vi.fn(), onResponseChunk: vi.fn() })).toBe(200);
+  });
+
+  it('shows the callbacks the error in place of a whole wrong answer, and meters the answer itself', async () => {
+    const { handler, negotiator } = makeHandler([smaller]);
+    const calls: string[] = [];
+    negotiator.estimateCostFromResponse.mockImplementation(() => { calls.push('priced'); });
+    const onResponseStart = vi.fn((start: SerializedHttpResponse) => { calls.push(`start ${start.statusCode}`); });
+    const answer = await handler.sendRequest(imagePeer, imageRequest('1536x1024'), { onResponseStart });
+    expect(answer.statusCode).toBe(502);
+    expect(calls).toEqual(['start 502', 'priced']);
+    expect(onResponseStart.mock.calls[0]![0].body).toEqual(answer.body);
+    expect((negotiator.estimateCostFromResponse.mock.calls[0] as unknown[])[1]).toMatchObject({ statusCode: 200, body: smaller.body });
+  });
+
+  describe('with the real payment code', () => {
+    const tokenPrice = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    const pricedPeer: BuyerPeerView = { ...imagePeer, providerPricing: { openai: { defaults: tokenPrice } } } as BuyerPeerView;
+    const PAST_CACHE_MS = 20 * 60_000;
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    function realPayments() {
+      const wallet = Wallet.createRandom();
+      const identity = { peerId: toPeerId(wallet.address.slice(2).toLowerCase()), wallet };
+      const store = { getActiveChannelByPeerAndBuyer: () => null, getActiveChannelsByBuyer: () => [], getChannel: () => null } as never;
+      const bpm = new BuyerPaymentManager(identity, {
+        rpcUrl: 'http://127.0.0.1:8545', depositsContractAddress: `0x${'dd'.repeat(20)}`, channelsContractAddress: `0x${'cc'.repeat(20)}`,
+        usdcAddress: `0x${'ee'.repeat(20)}`, identityRegistryAddress: `0x${'ff'.repeat(20)}`, chainId: 31337,
+        defaultAuthDurationSecs: 3600, maxPerRequestUsdc: 1_000_000n, maxReserveAmountUsdc: 10_000_000n, dataDir: '/nonexistent',
+      }, store);
+      const negotiator = new BuyerPaymentNegotiator(identity as never, bpm, null, null, null, {} as never, { emit: vi.fn() } as never);
+      const recorded = vi.spyOn(bpm, 'recordDeliveredResponse');
+      const sendProxyRequest = vi.fn<ProxyMux['sendProxyRequest']>();
+      const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() };
+      const handler = new BuyerRequestHandler({}, {
+        localPeerId: identity.peerId, negotiator, verificationStorage: null, verificationSampler: null,
+        getConnection: async () => connection as never,
+        getMux: () => ({ sendProxyRequest, cancelProxyRequest: vi.fn(), activeRequestCount: () => 1 } as never),
+        getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+        registerPaymentMux: vi.fn(),
+      });
+      const flood = (): void => {
+        for (let i = 0; i < 600; i += 1) {
+          bpm.trackRequestBillingContext(`other-${i}`, { sellerPeerId: imagePeer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: {} });
+        }
+      };
+      return { handler, negotiator, bpm, recorded, sendProxyRequest, flood };
+    }
+
+    it.each<[string, (flood: () => void, keepAlive: () => void) => void]>([
+      ['outlives the billing cache', (_flood, keepAlive) => {
+        for (let elapsed = 0; elapsed < PAST_CACHE_MS; elapsed += 30_000) {
+          vi.advanceTimersByTime(30_000);
+          keepAlive();
+        }
+      }],
+      ['runs while 600 others start', (flood) => flood()],
+    ])('refuses a wrong image, and pays a right one in full, when its stream %s', async (_name, meanwhile) => {
+      for (const [width, height, expected] of [
+        [1280, 720, { costUsdc: 0n, refused: 'all' }],
+        [1536, 1024, { costUsdc: 44_210n }],
+      ] as const) {
+        const { handler, recorded, sendProxyRequest, flood } = realPayments();
+        sendProxyRequest.mockImplementation((_request, onResponse, onChunk) =>
+          answerStream(onResponse, onChunk as never, imageEvents(width, height), 0, (keepAlive) => meanwhile(flood, keepAlive)));
+        const answer = await handler.sendRequest(pricedPeer, imageRequest('1536x1024'), { onResponseStart: vi.fn(), onResponseChunk: vi.fn() });
+        expect(answer.statusCode).toBe(200);
+        expect(recorded).toHaveBeenCalledOnce();
+        expect(recorded.mock.calls[0]![2]).toMatchObject(expected);
+        expect(recorded.mock.calls[0]![2].refused).toBe('refused' in expected ? 'all' : undefined);
+      }
+    });
+
+    it('refuses a wrong image after a 402 whose payment outlived the billing cache', async () => {
+      const { handler, negotiator, bpm, recorded, sendProxyRequest } = realPayments();
+      const answers = [response(402, { error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000' }), response(200, {
+        data: [{ b64_json: png(1280, 720) }], usage: { input_tokens: 50, output_tokens: 4160 },
+      })];
+      sendProxyRequest.mockImplementation((_request, onResponse) => onResponse(answers.shift()!, { streamingStart: false }));
+      vi.spyOn(negotiator, 'handle402').mockImplementation(async () => {
+        vi.advanceTimersByTime(PAST_CACHE_MS);
+        return { action: 'retry' } as never;
+      });
+      expect((await handler.sendRequest(pricedPeer, imageRequest('1536x1024'))).statusCode).toBe(502);
+      expect(recorded.mock.calls.at(-1)![2]).toMatchObject({ costUsdc: 0n, refused: 'all' });
+      // The seller's claim comes after the answer: the context is there to judge it, and gone later.
+      expect(bpm.getRequestBilling('image-request')?.unitModel).toEqual(imageModel);
+      vi.advanceTimersByTime(PAST_CACHE_MS);
+      expect(bpm.getRequestBilling('image-request')).toBeUndefined();
+    });
+  });
+
+  it('keeps the receipt of the answer it delivered when the refused seller\'s receipt comes later', async () => {
+    const inserted: Array<ResponseAuthContext | undefined> = [];
+    const right = response(200, { data: [{ b64_json: png(1536, 1024) }] });
+    const [first, second] = ['5', '7'].map((digit) => ({
+      ...imagePeer, peerId: toPeerId(digit.repeat(40)), capabilities: [CONNECTION_CAPABILITY_RESPONSE_AUTH_V1],
+    }) as BuyerPeerView) as [BuyerPeerView, BuyerPeerView];
+    const receipts: Array<(receipt: unknown) => void> = [];
+    const answers = [smaller, right];
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: { getOrCreatePaymentMux: vi.fn(() => ({})), trackRequestBillingContext: vi.fn(), estimateCostFromResponse: vi.fn(), bpm: makeBpm() } as never,
+      verificationStorage: { insertResponseAuth: (_record: StoredResponseAuth, context?: ResponseAuthContext) => { inserted.push(context); } },
+      verificationSampler: null,
+      getConnection: async () => ({ state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() }) as never,
+      getMux: () => ({
+        sendProxyRequest: (_request: SerializedHttpRequest, onResponse: ProxyAnswer) => onResponse(answers.shift()!, { streamingStart: false }),
+        cancelProxyRequest: vi.fn(),
+      } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise((resolve) => { receipts.push(resolve); })) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+    const receiptOf = (peer: BuyerPeerView) => ({
+      version: 1, requestId: 'image-request', buyerPeerId: '4'.repeat(40), sellerPeerId: peer.peerId, advertisedService: 'image', provider: 'openai',
+      statusCode: 200, requestHash: 'e'.repeat(64), responseHash: 'f'.repeat(64), responseStartedAt: 1, responseCompletedAt: 2, signature: '00',
+    });
+
+    expect((await handler.sendRequest(first, imageRequest('1536x1024'))).statusCode).toBe(502);
+    expect((await handler.sendRequest(second, imageRequest('1536x1024'))).statusCode).toBe(200);
+    receipts[1]!(receiptOf(second));
+    await vi.waitFor(() => expect(inserted).toHaveLength(1));
+    receipts[0]!(receiptOf(first));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(inserted.map((context) => context?.sellerPeerId)).toEqual([second.peerId]);
   });
 });

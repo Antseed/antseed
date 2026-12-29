@@ -3,13 +3,17 @@ import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import type { FreeRouteLimiter } from '../src/free-route-limiter.js';
 import { SellerBuyerLimiter } from '../src/payments/seller-buyer-limiter.js';
 import { SellerFreeTierLimiter } from '../src/payments/seller-free-tier-limiter.js';
-import { SellerRequestHandler, assertSingleRoutingService } from '../src/seller-request-handler.js';
+import { SellerRequestHandler, assertSingleRoutingService, type SellerRequestHandlerDeps } from '../src/seller-request-handler.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { MessageType, PAYMENT_CODE_CHANNEL_EXHAUSTED } from '../src/types/protocol.js';
 import { ANTSEED_ATTEST_PATH, type Prover, type SellerRequest } from '../src/interfaces/plugin.js';
+import { ReceiptGenerator } from '../src/metering/receipt-generator.js';
+import { SellerSessionTracker } from '../src/metering/seller-session-tracker.js';
+import type { MeteringStorage } from '../src/metering/storage.js';
+import type { MeteringEvent, UsageReceipt } from '../src/types/metering.js';
 import { ResourceOwnershipStore } from '../src/resources/resource-ownership-store.js';
 import { captureUnitBillingContext, estimateUnitRequestCost } from '../src/billing/unit.js';
 import { mkdtempSync } from 'node:fs';
@@ -26,7 +30,7 @@ describe('completed-request seller payments', () => {
   const body = { request: { messages: [{ role: 'user', content: 'Help with code' }] }, routing: { cost_quality_tradeoff: 5, candidates: [candidate] } };
   const routingHeaders = {};
   const result = { id: 'rank-1', object: 'routing.ranking', created: 1, router: { id: 'alpha', version: '1' }, ranked: [{ candidate_id: candidate.id }] };
-  function setup(overrides: Record<string, unknown> = {}, routing = true) {
+  function setup(overrides: Record<string, unknown> = {}, routing = true, deps: Partial<SellerRequestHandlerDeps> = {}) {
     let spend = 0n;
     const provider = makeProvider(10, 10, { name: 'alpha', services: ['alpha-route', 'image'] });
     provider.serviceApiProtocols = routing ? { 'alpha-route': ['irp-suggest'] } : {};
@@ -40,7 +44,7 @@ describe('completed-request seller payments', () => {
     });
     const frames: Uint8Array[] = [];
     const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() };
-    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
+    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false, ...deps });
     const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), paymentMux as any);
     const send = async (requestId = 'fixed', patch: Partial<SerializedHttpRequest> = {}) => {
       await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
@@ -214,8 +218,8 @@ describe('completed-request seller payments', () => {
   });
   describe('streamed image and speech answers', () => {
     const encoder = new TextEncoder();
-    function unitHarness() {
-      const harness = setup();
+    function unitHarness(deps: Partial<SellerRequestHandlerDeps> = {}) {
+      const harness = setup({}, true, deps);
       harness.provider.services = ['alpha-route', 'image', 'speech'];
       harness.provider.pricing = { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } };
       harness.provider.serviceApiProtocols = { ...harness.provider.serviceApiProtocols, image: ['openai-images'], speech: ['openai-audio-speech'] };
@@ -317,8 +321,19 @@ describe('completed-request seller payments', () => {
         await expectBilled(mixed, generation(2), 1);
       });
 
-      it('charges nothing for a stream it can no longer replace', async () => {
-        const harness = unitHarness();
+      it('charges and meters nothing for a stream it can no longer replace, and counts it as failed', async () => {
+        const events: MeteringEvent[] = [];
+        const receipts: UsageReceipt[] = [];
+        const sessionTracker = new SellerSessionTracker(
+          { peerId: 'seller' } as never,
+          { insertEvent: (event: MeteringEvent) => { events.push(event); }, insertReceipt: (receipt: UsageReceipt) => { receipts.push(receipt); }, upsertSession() {} } as unknown as MeteringStorage,
+          new ReceiptGenerator({ peerId: 'seller', sign: () => 'f'.repeat(128) }),
+          {},
+          { onSessionUpdated() {}, onSessionFinalized() {} },
+        );
+        const servicePerformance = { record: vi.fn() };
+        const harness = unitHarness({ sessionTracker, servicePerformance: servicePerformance as never });
+        harness.provider.pricing = { defaults: { inputUsdPerMillion: 1000, outputUsdPerMillion: 1000 } };
         harness.provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
           const answer = await streamed([{ type: 'image_generation.completed', b64_json: png(1280, 720), usage: { input_tokens: 50, output_tokens: 4160 } }])(request);
           callbacks.onResponseStart({ ...answer, body: new Uint8Array(0) });
@@ -328,7 +343,12 @@ describe('completed-request seller payments', () => {
         });
         const response = await harness.send('streamed-downgrade', { ...generation(), body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }) });
         expect(response.statusCode).toBe(200);
-        expect(vi.mocked(harness.spm.recordSpend).mock.calls.every(([, amount]) => amount === 0n)).toBe(true);
+        expect(vi.mocked(harness.spm.recordSpend).mock.calls).toEqual([['session-1', 0n, undefined]]);
+        expect(harness.paymentMux.sendNeedAuth).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'streamed-downgrade', lastRequestCost: '0' }));
+        expect(events).toEqual([expect.objectContaining({ statusCode: 200, tokens: expect.objectContaining({ totalTokens: 0 }), error: expect.stringContaining('1280x720') })]);
+        expect(receipts).toEqual([expect.objectContaining({ costCents: 0, tokens: expect.objectContaining({ totalTokens: 0 }) })]);
+        expect(servicePerformance.record).toHaveBeenCalledWith('alpha', 'image', expect.objectContaining({ ok: false }), expect.anything());
+        for (const buyer of sessionTracker.getActiveSessions()) await sessionTracker.finalizeSession(buyer.buyerPeerId, 'test over');
       });
     });
 
