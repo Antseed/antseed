@@ -38,11 +38,12 @@ export class AntAgentProvider implements Provider {
 
   /** One stream can name the counts of several of the agent's model calls. */
   pricingProblem(pricing: Provider['pricing']): string | null {
-    for (const [service, { contextTiers }] of Object.entries(pricing.services ?? {})) {
-      const agent = contextTiers !== undefined ? this._resolve({ model: service }) : undefined;
+    for (const [service, price] of Object.entries(pricing.services ?? {})) {
+      const fields = (['cacheWriteUsdPerMillion', 'contextTiers'] as const).filter((field) => price[field] !== undefined);
+      const agent = fields.length > 0 ? this._resolve({ model: service }) : undefined;
       if (agent) {
-        return `The agent "${agent.definition.name}" serves "${service}", which can't have contextTiers: an agent can make several model calls for one request, and their counts together can reach a tier that none of them reached. `
-          + 'Remove contextTiers from the pricing of that service (cacheWriteUsdPerMillion can stay), or serve it without an agent.';
+        return `The agent "${agent.definition.name}" serves "${service}", so remove ${fields.join(' and ')} from the pricing of that service, or serve it without an agent: `
+          + 'an agent can make several model calls for one request, and their token counts can mix in one answer.';
       }
     }
     return this._inner.pricingProblem?.(pricing) ?? null;

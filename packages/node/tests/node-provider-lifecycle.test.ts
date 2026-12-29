@@ -125,12 +125,20 @@ describe('seller providers', () => {
     expect(await announced()).toEqual(['openai', 'colony-pool']);
   });
 
-  it('can\'t have context tiers on a service an agent serves', async () => {
+  it('can\'t have a cache-write price or context tiers on a service an agent serves', async () => {
     const flat = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    const cacheWrite = { cacheWriteUsdPerMillion: 2 };
+    const tiers = { contextTiers: [{ aboveInputTokens: 200_000, ...flat }] };
     const agent = { name: 'advisor', persona: 'You are an advisor.', guardrails: [], knowledge: [] };
-    const assisted = (extra: object) => new AntAgentProvider(provider('p', { services: ['m'], pricing: { defaults: flat, services: { m: { ...flat, ...extra } } } }), agent);
-    await expect(startSeller([assisted({ contextTiers: [{ aboveInputTokens: 200_000, ...flat }] })])).rejects.toThrow('The agent "advisor" serves "m", which can\'t have contextTiers');
-    await startSeller([assisted({ cacheWriteUsdPerMillion: 2 })]);
+    const assisted = (extra: object, agents: ConstructorParameters<typeof AntAgentProvider>[1] = agent) =>
+      new AntAgentProvider(provider('p', { services: ['m'], pricing: { defaults: flat, services: { m: { ...flat, ...extra } } } }), agents);
+    const refusal = (fields: string) => `The agent "advisor" serves "m", so remove ${fields} from the pricing of that service`;
+    await expect(startSeller([assisted(cacheWrite)])).rejects.toThrow(refusal('cacheWriteUsdPerMillion'));
+    await expect(startSeller([assisted(tiers)])).rejects.toThrow(refusal('contextTiers'));
+    await expect(startSeller([assisted({ ...cacheWrite, ...tiers }, { '*': agent })])).rejects.toThrow(refusal('cacheWriteUsdPerMillion and contextTiers'));
+    await expect(startSeller([assisted(cacheWrite, { m: agent })])).rejects.toThrow(refusal('cacheWriteUsdPerMillion'));
+    await startSeller([assisted({ ...cacheWrite, ...tiers }, { other: agent })]);
+    await startSeller([assisted({})]);
   });
 
   it('are stopped when the node stops, and a failing stop does not block the others', async () => {

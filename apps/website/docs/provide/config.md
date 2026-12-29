@@ -150,7 +150,7 @@ A service's own `pricing` can charge for input written to the upstream's prompt 
 - **`contextTiers`** is a list of 1 to 4 tiers with ascending `aboveInputTokens`. A request whose fresh plus cached input is above it (cache writes are already a part of the fresh input) pays the tier's prices for every token, output included. At exactly 200,000 tokens the example still bills the base prices.
 - A tier needs its own input and output price, and they can't both be 0. A cached-input or cache-write price it leaves out is the tier's input price, not the base one. Its cached-input price must be at most its input price.
 
-These prices belong to a service with its own `pricing` that isn't free, never to the provider's `defaults`. A colony pool can't use them, nor can the image, video and routing plugins, which have no token prices per service: `antseed seller start` refuses to run a provider that does, and the dashboard and `antseed config` refuse to save one. A service that an ant agent serves can't have `contextTiers`.
+These prices belong to a service with its own `pricing` that isn't free, never to the provider's `defaults`. A colony pool can't use them, nor can the image, video and routing plugins, which have no token prices per service: `antseed seller start` refuses to run a provider that does, and the dashboard and `antseed config` refuse to save one. A service that an ant agent serves can't have them either: the seller refuses to start with them.
 
 A seller that goes back to an older release ignores both fields and sells the service at its base prices.
 
