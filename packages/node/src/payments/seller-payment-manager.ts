@@ -11,7 +11,7 @@ import type {
 } from '../types/protocol.js';
 import { DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS, VIDEO_JOB_HOLD_CODES } from '../types/protocol.js';
 import { ChannelsClient, type ChannelInfo } from './evm/channels-client.js';
-import { CHAIN_CONFIGS } from './chain-config.js';
+import { isDeployedChannelsContract } from './chain-config.js';
 import {
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
@@ -593,9 +593,7 @@ export class SellerPaymentManager {
     });
     this._channelsClient = channelsClient;
     this._walletAddress = identity.wallet.address;
-    const configured = config.channelsContractAddress.toLowerCase();
-    this._knownChannelsContract = Object.values(CHAIN_CONFIGS).some((chain) =>
-      chain.evmChainId === config.chainId && chain.channelsContractAddress.toLowerCase() === configured);
+    this._knownChannelsContract = isDeployedChannelsContract(config.chainId, config.channelsContractAddress);
     // Probe for a seller facade in the background, so the first payment finds the answer.
     if (!this._knownChannelsContract) void channelsClient.resolveReadAddress();
     this._channelStore = channelStore;
