@@ -24,6 +24,7 @@ import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest, SerializedHttpResponseChunk } from '../src/types/http.js';
 import type { NeedAuthPayload, SpendingAuthPayload } from '../src/types/protocol.js';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 
 
 /**
@@ -149,7 +150,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       available: options.availableBalance ?? 20_000_000n, reserved: 0n, lastActivityAt: 0n,
     });
 
-    const common = { rpcUrl: 'http://127.0.0.1:1', chainId: 31337, channelsContractAddress: '0x' + 'cc'.repeat(20) };
+    const common = { rpcUrl: 'http://127.0.0.1:1', chainId: 31337, channelsContractAddress: CHAIN_CONFIGS['base-local'].channelsContractAddress };
     const buyerConfig = {
       ...common,
       depositsContractAddress: '0x' + 'dd'.repeat(20),

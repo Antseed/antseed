@@ -14,6 +14,7 @@ import { toPeerId } from '../src/types/peer.js';
 import { AbiCoder, Wallet } from 'ethers';
 import { encodeSpendingAuth, decodeSpendingAuth } from '@antseed/protocol';
 import { computeOneOffChannelPlan } from '@antseed/protocol/messages';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 
 const enc = new TextEncoder();
 
@@ -56,7 +57,7 @@ function createMockPaymentMux(): PaymentMux & {
 }
 
 const CHAIN_ID = 31337;
-const SESSIONS_CONTRACT = '0x' + 'cc'.repeat(20);
+const SESSIONS_CONTRACT = CHAIN_CONFIGS['base-local'].channelsContractAddress;
 
 const TEST_PRICING = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
 

@@ -11,6 +11,7 @@ import type {
 } from '../types/protocol.js';
 import { DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS, VIDEO_JOB_HOLD_CODES } from '../types/protocol.js';
 import { ChannelsClient, type ChannelInfo } from './evm/channels-client.js';
+import { CHAIN_CONFIGS } from './chain-config.js';
 import {
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
@@ -365,22 +366,13 @@ export class SellerPaymentManager {
   private readonly _channelsClient: ChannelsClient;
   private readonly _config: SellerPaymentConfig;
   private readonly _channelStore: ChannelStore;
-  /** Lazily resolved: real AntseedChannels address (for EIP-712 domain +
-   *  on-chain seller address detection). If the configured
-   *  `channelsContractAddress` is a seller facade (e.g. DiemStakingProxy),
-   *  this resolves to the underlying channels contract via the facade's
-   *  `channelsAddress()` view. Otherwise equals the configured address. */
-  private readonly _resolvedAddresses: Promise<{
-    /** Underlying AntseedChannels address — used for the EIP-712 domain. */
-    channels: string;
-    /** On-chain seller address: proxy when behind a facade, wallet otherwise. */
-    seller: string;
-    /**
-     * False when the RPC failed during the facade probe: `channels` and
-     * `seller` are then the non-facade guess, and may be wrong.
-     */
-    resolved: boolean;
-  }>;
+  /** This node's wallet: the on-chain seller when not behind a facade. */
+  private readonly _walletAddress: string;
+  /**
+   * The configured channels contract is a deployed AntseedChannels, so it is
+   * no seller facade and needs no probe to say so.
+   */
+  private readonly _knownChannelsContract: boolean;
   /**
    * In-memory cache of buyer peerIds with an active payment session. Hydrated
    * sessions are included for existing hasSession() semantics; `_hydratedChannelIds`
@@ -559,18 +551,12 @@ export class SellerPaymentManager {
       evmChainId: config.chainId,
     });
     this._channelsClient = channelsClient;
-    // Kick off address resolution in the background; every async call site
-    // awaits `_resolvedAddresses` before using the EIP-712 domain or the
-    // on-chain seller address.
-    const identityAddress = identity.wallet.address;
-    this._resolvedAddresses = (async () => {
-      const { address: channels, resolved } = await channelsClient.resolveReadAddress();
-      const configured = channelsClient.contractAddress;
-      const seller = channels.toLowerCase() !== configured.toLowerCase()
-        ? configured      // facade mode: seller on-chain = proxy = configured addr
-        : identityAddress; // no facade: seller = peer wallet
-      return { channels, seller, resolved };
-    })();
+    this._walletAddress = identity.wallet.address;
+    const configured = config.channelsContractAddress.toLowerCase();
+    this._knownChannelsContract = Object.values(CHAIN_CONFIGS).some((chain) =>
+      chain.evmChainId === config.chainId && chain.channelsContractAddress.toLowerCase() === configured);
+    // Probe for a seller facade in the background, so the first payment finds the answer.
+    if (!this._knownChannelsContract) void channelsClient.resolveReadAddress();
     this._channelStore = channelStore;
     const onChannelEnded = config.onChannelEnded;
     this._channelEnded = onChannelEnded
@@ -633,6 +619,33 @@ export class SellerPaymentManager {
   }
 
   /**
+   * The underlying AntseedChannels address (the EIP-712 domain) and the
+   * on-chain seller address: the configured contract behind a seller facade
+   * (e.g. DiemStakingProxy), the wallet otherwise. ChannelsClient keeps a probe
+   * that answered and probes again on the next call after one the RPC failed,
+   * so an unresolved guess lasts only as long as the RPC failure.
+   */
+  private async _addresses(): Promise<{ channels: string; seller: string; resolved: boolean }> {
+    const configured = this._channelsClient.contractAddress;
+    if (this._knownChannelsContract) return { channels: configured, seller: this._walletAddress, resolved: true };
+    const { address: channels, resolved } = await this._channelsClient.resolveReadAddress();
+    const seller = channels.toLowerCase() !== configured.toLowerCase() ? configured : this._walletAddress;
+    return { channels, seller, resolved };
+  }
+
+  /**
+   * The addresses to verify, recover or settle a payment with, or null while
+   * the probe has not answered: the configured contract may then be a seller
+   * facade, and a guess would check signatures against the wrong domain.
+   */
+  private async _paymentAddresses(): Promise<{ channels: string; seller: string } | null> {
+    const addresses = await this._addresses();
+    if (addresses.resolved) return addresses;
+    debugWarn('[SellerPayment] The channels contract could not be probed for a seller facade; deferring the payment until the RPC answers');
+    return null;
+  }
+
+  /**
    * Validate hydrated channels against on-chain state.
    * Evicts channels that no longer exist or are no longer active on-chain.
    * Must be called after construction (async, cannot run in constructor).
@@ -647,7 +660,7 @@ export class SellerPaymentManager {
     const activeChannels = this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER);
     if (activeChannels.length === 0) return;
 
-    const { seller: sellerEvmAddr, resolved } = await this._resolvedAddresses;
+    const { seller: sellerEvmAddr, resolved } = await this._addresses();
     // Unresolved, the seller is either the wallet or, behind a facade, the
     // configured contract. A channel of either stays: ending it as stale would
     // stop the seller from ever settling what its buyer signed.
@@ -776,7 +789,13 @@ export class SellerPaymentManager {
   ): Promise<void | number> {
     const channelId = notice.sessionId;
     // A channel stored before its contract was recorded: the one in use now.
-    const channelsAddress = notice.channelsAddress ?? (await this._resolvedAddresses).channels;
+    let channelsAddress = notice.channelsAddress;
+    if (!channelsAddress) {
+      const addresses = await this._paymentAddresses();
+      // The notice stays stored and is tried again.
+      if (!addresses) throw new Error('the channels contract could not be probed');
+      channelsAddress = addresses.channels;
+    }
     const latestAuth = storedWorkerTailAuth(this._channelStore.getChannel(channelId), this._channelStore.getChannelWorkers(channelId));
     return onChannelEnded(channelId, channelsAddress, latestAuth, notice.poolAddress);
   }
@@ -1085,8 +1104,9 @@ export class SellerPaymentManager {
         return 'rejected';
       }
 
-      const { channels: channelsAddr } = await this._resolvedAddresses;
-      const channelsDomain = makeChannelsDomain(this._config.chainId, channelsAddr);
+      const addresses = await this._paymentAddresses();
+      if (!addresses) return 'rejected';
+      const channelsDomain = makeChannelsDomain(this._config.chainId, addresses.channels);
 
       if (existingCumulative === undefined) {
         // Hex in another case names the same on-chain channel: it must not read
@@ -1161,7 +1181,7 @@ export class SellerPaymentManager {
 
         // Store new session (sessionId field stores channelId for backward compat)
         const now = Date.now();
-        const { seller: sellerEvmAddr, channels: channelsAddress } = await this._resolvedAddresses;
+        const { seller: sellerEvmAddr, channels: channelsAddress } = addresses;
         const session: StoredChannel = {
           sessionId: channelId,
           peerId: buyerPeerId,
@@ -1745,8 +1765,9 @@ export class SellerPaymentManager {
         debugWarn(`[SellerPayment] Rejecting one-off SpendingAuth: signs text tokens channel=${payload.channelId.slice(0, 18)}...`);
         return 'rejected';
       }
-      const { channels: channelsAddr } = await this._resolvedAddresses;
-      const channelsDomain = makeChannelsDomain(this._config.chainId, channelsAddr);
+      const addresses = await this._paymentAddresses();
+      if (!addresses) return 'rejected';
+      const channelsDomain = makeChannelsDomain(this._config.chainId, addresses.channels);
       if (this._oneOffChannelIds.has(payload.channelId)) {
         return await this._acceptOneOffSpendingAuth(buyerPeerId, payload, channelsDomain);
       }
@@ -1845,7 +1866,8 @@ export class SellerPaymentManager {
       payload.spendingAuthSig,
     ));
     const now = Date.now();
-    const { seller: sellerEvmAddr, channels: channelsAddress } = await this._resolvedAddresses;
+    // Probed already: the auth was checked against this domain.
+    const { seller: sellerEvmAddr, channels: channelsAddress } = await this._addresses();
     // Held before the row is written, so the startup recovery never takes this
     // channel for one whose held top-up a restart lost.
     if (batch) {
@@ -2203,9 +2225,9 @@ export class SellerPaymentManager {
     if (!this._canAcknowledgeRetainedChannel(buyerPeerId, channelId, disconnectMarker)) return false;
     try {
       const state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
-      const { seller } = await this._resolvedAddresses;
-      return state.exists && state.status === 'active'
-        && matchesChannelParties(state.channel, peerIdToAddress(buyerPeerId), seller)
+      const addresses = await this._paymentAddresses();
+      return addresses !== null && state.exists && state.status === 'active'
+        && matchesChannelParties(state.channel, peerIdToAddress(buyerPeerId), addresses.seller)
         && (state.channel.closeRequestedAt === 0n || this._serveWhileClosePending)
         && cumulativeAmount >= state.channel.settled
         && cumulativeAmount <= state.channel.deposit
@@ -2841,7 +2863,8 @@ export class SellerPaymentManager {
   ): Promise<boolean> {
     const channelId = payload.channelId;
     const onChainState = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
-    const { seller: sellerEvmAddr, channels: channelsAddress } = await this._resolvedAddresses;
+    // Probed already: the caller built `channelsDomain` from the answer.
+    const { seller: sellerEvmAddr, channels: channelsAddress } = await this._addresses();
 
     if (!onChainState.exists || onChainState.status !== 'active') return false;
     if (!matchesChannelParties(onChainState.channel, buyerEvmAddr, sellerEvmAddr)) return false;
@@ -3002,13 +3025,15 @@ export class SellerPaymentManager {
    * accepted without metadata bytes before the seller filled them in were stored
    * without them; their signature names the zero metadata of the buyer's version
    * (v5 or v4), found as the hash the signature recovers to the buyer with.
+   * Null while the channels contract is unprobed: the domain to check is unknown.
    */
-  private async _storedAuthMetadata(channel: StoredChannel): Promise<string> {
+  private async _storedAuthMetadata(channel: StoredChannel): Promise<string | null> {
     if (channel.latestMetadata) return channel.latestMetadata;
     const sig = channel.latestSpendingAuthSig;
     if (sig) {
-      const { channels: channelsAddr } = await this._resolvedAddresses;
-      const domain = makeChannelsDomain(this._config.chainId, channelsAddr);
+      const addresses = await this._paymentAddresses();
+      if (!addresses) return null;
+      const domain = makeChannelsDomain(this._config.chainId, addresses.channels);
       for (const metadataHash of ZERO_METADATA_HASHES) {
         try {
           const signer = verifyTypedData(domain, SPENDING_AUTH_TYPES, {
@@ -3035,6 +3060,7 @@ export class SellerPaymentManager {
       const auth = this._latestAuth.get(channel.sessionId);
       if (!auth || auth.metadata || !channel.latestSpendingAuthSig) continue;
       const metadata = await this._storedAuthMetadata(channel);
+      if (metadata === null) continue;
       auth.metadata = metadata;
       // Not buyer activity: `updatedAt` stays, so the channel's idle time is unchanged.
       this._channelStore.upsertChannel({ ...channel, latestMetadata: metadata });
@@ -3452,6 +3478,8 @@ export class SellerPaymentManager {
         const carriedSig = useAuth || atSettled ? authSig : null;
         const amount = useAuth ? authAmount : state.channel.settled;
         const metadata = carriedSig ? await this._storedAuthMetadata(channel) : '0x';
+        // Closed on a later pass, once the domain its auth was signed in is known.
+        if (metadata === null) continue;
         const sig = carriedSig ?? '0x';
 
         debugLog(
@@ -4137,11 +4165,9 @@ export class SellerPaymentManager {
       throw new Error('signed token counts exceed what was served');
     }
 
-    const { channels } = await this._resolvedAddresses.catch((err: unknown) => {
-      debugWarn(`[SellerPayment] Could not resolve contract addresses for close authorization: ${this._formatError(err)}`);
-      throw new Error('could not resolve contract addresses');
-    });
-    const channelsDomain = makeChannelsDomain(this._config.chainId, channels);
+    const addresses = await this._paymentAddresses();
+    if (!addresses) throw new Error('could not resolve contract addresses');
+    const channelsDomain = makeChannelsDomain(this._config.chainId, addresses.channels);
     const recovered = verifyTypedData(
       channelsDomain,
       SPENDING_AUTH_TYPES,

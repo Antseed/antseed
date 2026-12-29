@@ -20,9 +20,10 @@ import {
   ZERO_METADATA,
 } from '../src/payments/evm/signatures.js';
 import type { SpendingAuthMessage, ReserveAuthMessage, SpendingAuthMetadata } from '../src/payments/evm/signatures.js';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 
 const CHAIN_ID = 31337;
-const CONTRACT_ADDR = '0x' + 'dd'.repeat(20);
+const CONTRACT_ADDR = CHAIN_CONFIGS['base-local'].channelsContractAddress;
 
 function createTestIdentity(): Identity {
   const privateKey = randomBytes(32);

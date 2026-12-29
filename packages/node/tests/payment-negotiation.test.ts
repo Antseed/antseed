@@ -16,6 +16,7 @@ import type { Identity } from '../src/p2p/identity.js';
 import { bytesToHex } from '../src/utils/hex.js';
 import { toPeerId } from '../src/types/peer.js';
 import { Wallet } from 'ethers';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 
 function mockConnection(): PeerConnection {
   return { send: vi.fn() } as unknown as PeerConnection;
@@ -35,7 +36,7 @@ function fakePeerId(label: string): string {
 }
 
 const CHAIN_ID = 31337;
-const CONTRACT_ADDR = '0x' + 'dd'.repeat(20);
+const CONTRACT_ADDR = CHAIN_CONFIGS['base-local'].channelsContractAddress;
 
 const SAMPLE_PAYMENT_REQUIRED: PaymentRequiredPayload = {
   minBudgetPerRequest: '10000',

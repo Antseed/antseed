@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { DEFAULT_CLOSE_IDLE_MS, SellerPaymentManager, CHANNEL_ENDED_RETRY_BATCH, CHANNEL_ENDED_RETRY_MAX_MS, CHANNEL_ENDED_RETRY_MIN_MS, LANDED_TOP_UP_RECHECK_MS, RESERVE_VISIBILITY_GRACE_MS, TIMED_OUT_CLOSE_RETRY_INTERVAL_MS, type ReserveFailure, type SellerPaymentConfig } from '../src/payments/seller-payment-manager.js';
 import { ChannelsClient } from '../src/payments/evm/channels-client.js';
+import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS } from '../src/payments/channel-store.js';
 import type { PaymentMux } from '../src/p2p/payment-mux.js';
 import type { Identity } from '../src/p2p/identity.js';
@@ -17,7 +18,8 @@ import { signSpendingAuth, signReserveAuth, makeChannelsDomain, computeMetadataH
 import type { SpendingAuthMessage, ReserveAuthMessage, SpendingAuthMetadata } from '../src/payments/evm/signatures.js';
 
 const CHAIN_ID = 31337;
-const CONTRACT_ADDR = '0x' + 'dd'.repeat(20);
+// The local chain's deployed AntseedChannels: no seller facade, so no probe is needed to know the domain.
+const CONTRACT_ADDR = CHAIN_CONFIGS['base-local'].channelsContractAddress;
 
 function createTestIdentity(): Identity {
   const privateKey = randomBytes(32);
@@ -3523,33 +3525,108 @@ describe('SellerPaymentManager', () => {
       expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.SETTLED);
     });
 
-    it('keeps a delegated channel payable when startup address resolution times out', async () => {
-      // Behind a seller facade the channel's on-chain seller is the configured
-      // contract, not this node's wallet. The facade probe times out while the
-      // seller starts, so it cannot tell which of the two it is.
-      const probe = vi.spyOn(AbstractProvider.prototype, 'call')
-        .mockRejectedValue(Object.assign(new Error('request timeout'), { code: 'TIMEOUT' }));
-      try {
-        const channelId = makeChannelId(28);
-        seedChannel(store, channelId, buyerIdentity, sellerIdentity, { sellerEvmAddr: CONTRACT_ADDR });
+    describe('behind a seller facade', () => {
+      // The seller is configured with its facade contract; the facade's
+      // channelsAddress() names the AntseedChannels that sets the domain.
+      const FACADE_ADDR = '0x' + 'fa'.repeat(20);
+      const UNDERLYING_ADDR = '0x' + 'ee'.repeat(20);
+      const probeTimeout = () => Object.assign(new Error('request timeout'), { code: 'TIMEOUT' });
+      const probeAnswer = '0x' + '00'.repeat(12) + UNDERLYING_ADDR.slice(2);
 
-        const mgr = makeFreshManager();
-        const onChain = makeOnChainChannel(buyerIdentity, sellerIdentity, { seller: CONTRACT_ADDR });
-        vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(onChain);
-
+      /** A hydrated facade channel, and the manager after its startup validation. */
+      async function startFacadeSeller(channelId: string) {
+        seedChannel(store, channelId, buyerIdentity, sellerIdentity, { sellerEvmAddr: FACADE_ADDR });
+        const mgr = makeFreshManager({ channelsContractAddress: FACADE_ADDR });
+        vi.spyOn(mgr.channelsClient, 'getSession')
+          .mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { seller: FACADE_ADDR }));
         await mgr.validateHydratedChannels();
-
-        expect(probe).toHaveBeenCalledWith(expect.objectContaining({ to: CONTRACT_ADDR }));
-        expect(mgr.hasSession(buyerIdentity.peerId)).toBe(true);
-        expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
-
-        // The seller still closes the channel with what the buyer signed.
-        const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose-hash');
-        await mgr.settleSession(buyerIdentity.peerId);
-        expect(close).toHaveBeenCalledWith(expect.anything(), channelId, 1_000_000n, expect.anything(), '0xdead');
-      } finally {
-        probe.mockRestore();
+        return mgr;
       }
+
+      async function spendingAuthIn(channelsAddress: string, channelId: string): Promise<SpendingAuthPayload> {
+        const meta: SpendingAuthMetadata = { cumulativeInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 0n };
+        const metadataHash = computeMetadataHash(meta);
+        const spendingAuthSig = await signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, channelsAddress), {
+          channelId, cumulativeAmount: 1_500_000n, metadataHash,
+        });
+        return { channelId, cumulativeAmount: '1500000', metadataHash, metadata: encodeMetadata(meta), spendingAuthSig };
+      }
+
+      it('keeps a delegated channel payable when startup address resolution times out', async () => {
+        // Unresolved, the channel's on-chain seller may be the facade or this
+        // node's wallet: the channel stays rather than end as stale.
+        const probe = vi.spyOn(AbstractProvider.prototype, 'call').mockRejectedValue(probeTimeout());
+        try {
+          const channelId = makeChannelId(28);
+          const mgr = await startFacadeSeller(channelId);
+
+          expect(probe).toHaveBeenCalledWith(expect.objectContaining({ to: FACADE_ADDR }));
+          expect(mgr.hasSession(buyerIdentity.peerId)).toBe(true);
+          expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
+
+          // The seller still closes the channel with what the buyer signed.
+          const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose-hash');
+          await mgr.settleSession(buyerIdentity.peerId);
+          expect(close).toHaveBeenCalledWith(expect.anything(), channelId, 1_000_000n, expect.anything(), '0xdead');
+        } finally {
+          probe.mockRestore();
+        }
+      });
+
+      it('accepts a SpendingAuth in the facade domain once the RPC answers after a failed startup probe', async () => {
+        const probe = vi.spyOn(AbstractProvider.prototype, 'call')
+          .mockRejectedValueOnce(probeTimeout())
+          .mockResolvedValue(probeAnswer);
+        try {
+          const channelId = makeChannelId(26);
+          const mgr = await startFacadeSeller(channelId);
+          const payload = await spendingAuthIn(UNDERLYING_ADDR, channelId);
+
+          await expect(mgr.handleSpendingAuth(buyerIdentity.peerId, payload, mux)).resolves.toBe('accepted');
+          const stored = store.getChannel(channelId)!;
+          expect([stored.authMax, stored.latestSpendingAuthSig]).toEqual(['1500000', payload.spendingAuthSig]);
+        } finally {
+          probe.mockRestore();
+        }
+      });
+
+      it('defers a SpendingAuth while the facade probe still fails, without checking it in a guessed domain', async () => {
+        const probe = vi.spyOn(AbstractProvider.prototype, 'call').mockRejectedValue(probeTimeout());
+        try {
+          const channelId = makeChannelId(27);
+          const mgr = await startFacadeSeller(channelId);
+          const probesAtStart = probe.mock.calls.length;
+          // Signed in the domain a seller that guessed "no facade" would check.
+          const payload = await spendingAuthIn(FACADE_ADDR, channelId);
+
+          await expect(mgr.handleSpendingAuth(buyerIdentity.peerId, payload, mux)).resolves.toBe('rejected');
+          // Probed again for the auth rather than kept the startup guess.
+          expect(probe.mock.calls.length).toBeGreaterThan(probesAtStart);
+          const stored = store.getChannel(channelId)!;
+          expect([stored.status, stored.authMax, stored.latestSpendingAuthSig]).toEqual([CHANNEL_STATUS.ACTIVE, '1000000', '0xdead']);
+          expect(mgr.hasSession(buyerIdentity.peerId)).toBe(true);
+        } finally {
+          probe.mockRestore();
+        }
+      });
+
+      it('accepts a SpendingAuth for a seller on the deployed channels contract while the probe fails', async () => {
+        // The deployed AntseedChannels is no facade: its domain needs no probe.
+        const probe = vi.spyOn(AbstractProvider.prototype, 'call').mockRejectedValue(probeTimeout());
+        try {
+          const channelId = makeChannelId(25);
+          seedChannel(store, channelId, buyerIdentity, sellerIdentity);
+          const mgr = makeFreshManager();
+          vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity));
+          await mgr.validateHydratedChannels();
+          const payload = await spendingAuthIn(CONTRACT_ADDR, channelId);
+
+          await expect(mgr.handleSpendingAuth(buyerIdentity.peerId, payload, mux)).resolves.toBe('accepted');
+          expect(store.getChannel(channelId)!.authMax).toBe('1500000');
+        } finally {
+          probe.mockRestore();
+        }
+      });
     });
 
     it('keeps a just-reserved channel the chain read does not show yet', async () => {
