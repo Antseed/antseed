@@ -38,26 +38,18 @@ describe('ChannelsClient readAddress probe', () => {
     await expect(client.readAddress).resolves.toBe(CONFIGURED_ADDRESS);
   });
 
-  it('marks the configured contract as unresolved after an RPC failure, and probes again', async () => {
+  it.each([
+    ['a request timeout', () => Object.assign(new Error('request timeout'), { code: 'TIMEOUT' })],
+    ['a rate-limit error envelope', () => {
+      const rateLimited = ethCallRpcError({ code: -32005, message: 'rate limit exceeded' });
+      // ethers reports it as a call exception, like a revert.
+      expect((rateLimited as { code?: string }).code).toBe('CALL_EXCEPTION');
+      return rateLimited;
+    }],
+  ])('marks the configured contract as unresolved after %s, and probes again', async (_label, failure) => {
     const client = makeClient();
     const call = vi.spyOn(client.provider, 'call')
-      .mockRejectedValueOnce(Object.assign(new Error('request timeout'), { code: 'TIMEOUT' }))
-      .mockResolvedValue(FACADE_ANSWER);
-
-    await expect(client.resolveReadAddress()).resolves.toEqual({ address: CONFIGURED_ADDRESS, resolved: false });
-    const second = await client.resolveReadAddress();
-    expect({ address: second.address.toLowerCase(), resolved: second.resolved })
-      .toEqual({ address: UNDERLYING_ADDRESS, resolved: true });
-    expect(call).toHaveBeenCalledTimes(2);
-  });
-
-  it('keeps a rate-limit error envelope unresolved rather than take it for a revert, and probes again', async () => {
-    const client = makeClient();
-    const rateLimited = ethCallRpcError({ code: -32005, message: 'rate limit exceeded' });
-    // ethers reports it as a call exception, like a revert.
-    expect((rateLimited as { code?: string }).code).toBe('CALL_EXCEPTION');
-    const call = vi.spyOn(client.provider, 'call')
-      .mockRejectedValueOnce(rateLimited)
+      .mockRejectedValueOnce(failure())
       .mockResolvedValue(FACADE_ANSWER);
 
     await expect(client.resolveReadAddress()).resolves.toEqual({ address: CONFIGURED_ADDRESS, resolved: false });

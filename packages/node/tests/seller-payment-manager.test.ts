@@ -3530,15 +3530,21 @@ describe('SellerPaymentManager', () => {
       beforeEach(() => { probe = mockTimedOutProbe(); });
       afterEach(() => { probe.mockRestore(); });
 
-      async function startSeller(channelId: string, onChain: Record<string, unknown> = {}) {
+      async function startSeller(
+        channelId: string,
+        onChain: Record<string, unknown> = {},
+        stored: Partial<StoredChannel> = {},
+        beforeStart: (mgr: SellerPaymentManager) => void = () => {},
+      ) {
         const zeroV4 = encodeMetadataV4(0n, 0n, 0n);
         const sig = await signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, CUSTOM_ADDR), {
           channelId, cumulativeAmount: 1_000_000n, metadataHash: keccak256(zeroV4),
         });
-        seedChannel(store, channelId, buyerIdentity, sellerIdentity, { latestSpendingAuthSig: sig, latestMetadata: null });
+        seedChannel(store, channelId, buyerIdentity, sellerIdentity, { latestSpendingAuthSig: sig, latestMetadata: null, ...stored });
         const mgr = makeFreshManager({ channelsContractAddress: CUSTOM_ADDR });
         vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { settled: 0n, ...onChain }));
         const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose-hash');
+        beforeStart(mgr);
         await mgr.validateHydratedChannels();
         return { mgr, close, sig, zeroV4 };
       }
@@ -3612,6 +3618,52 @@ describe('SellerPaymentManager', () => {
         const [, closedChannel, amount, metadata, closeSig] = close.mock.calls[0]!;
         expect([closedChannel, amount, metadata, closeSig]).toEqual([channelId, 1_000_000n, zeroV4, sig]);
         expect(mgr.hasSession(buyerIdentity.peerId)).toBe(false);
+      });
+
+      it('retries a close request whose close transaction failed after the RPC answered, on the next periodic pass', async () => {
+        const channelId = makeChannelId(45);
+        const { mgr, close, sig, zeroV4 } = await startSeller(channelId, {
+          closeRequestedAt: BigInt(Math.floor(Date.now() / 1000)),
+        });
+        probe.mockResolvedValue(noFacade);
+        close.mockRejectedValueOnce(new Error('replacement transaction underpriced'));
+
+        // The first pass after recovery submits, and the transaction fails.
+        await mgr.checkTimeouts();
+        expect(close).toHaveBeenCalledTimes(1);
+        expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
+
+        // The chain still shows the close request: the next pass closes it.
+        await mgr.checkTimeouts();
+
+        expect(close).toHaveBeenCalledTimes(2);
+        const [, closedChannel, amount, metadata, closeSig] = close.mock.calls[1]!;
+        expect([closedChannel, amount, metadata, closeSig]).toEqual([channelId, 1_000_000n, zeroV4, sig]);
+        expect(mgr.hasSession(buyerIdentity.peerId)).toBe(false);
+      });
+
+      it('submits a stored top-up deferred during the outage on the next periodic pass, without a buyer message', async () => {
+        const channelId = makeChannelId(46);
+        const deadline = Math.floor(Date.now() / 1000) + 3600;
+        // A top-up to 4.0M stored before the restart; 1.0M signed of a 2.0M deposit clears a 40% threshold.
+        const topUp = vi.fn<Parameters<ChannelsClient['topUp']>, Promise<string>>(async () => '0xtopup');
+        const { mgr, sig, zeroV4 } = await startSeller(channelId, { deposit: 2_000_000n }, {
+          reserveMaxAmount: '4000000', latestReserveAuthSig: '0xreserve', latestReserveDeadline: deadline,
+        }, (started) => {
+          vi.spyOn(started.channelsClient, 'topUp').mockImplementation(topUp);
+          vi.spyOn(started.channelsClient, 'getTopUpSettledThresholdBps').mockResolvedValue(4_000n);
+        });
+        await mgr.waitForTopUp(channelId, 1_000);
+        expect(topUp).not.toHaveBeenCalled();
+
+        probe.mockResolvedValue(noFacade);
+        await mgr.checkTimeouts();
+        await mgr.waitForTopUp(channelId, 1_000);
+
+        expect(topUp).toHaveBeenCalledTimes(1);
+        const [, toppedChannel, settleAmount, metadata, settleSig, newMax] = topUp.mock.calls[0]!;
+        expect([toppedChannel, settleAmount, metadata, settleSig, newMax]).toEqual([channelId, 1_000_000n, zeroV4, sig, 4_000_000n]);
+        expect(mgr.getReserveMax(channelId)).toBe(4_000_000n);
       });
     });
 
