@@ -168,6 +168,52 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     expect(delivered.mock.calls[0]![1]).toBe(false);
   });
 
+  it('delivers a compaction larger than one chunk intact, in chunks, and charges its usage', async () => {
+    const target = provider('p', ['openai-responses']);
+    const answer = JSON.stringify({ id: 'x', object: 'response.compaction', output: [{ type: 'compaction', encrypted_content: 'a'.repeat(300 * 1024) }], usage: { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 } });
+    vi.mocked(target.handleRequest).mockImplementation(async (request) => ({
+      requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(answer),
+    }));
+    const { response, chunks, spent } = await servePaid(target, { path: '/v1/responses/compact', body: MODEL_BODY });
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['x-antseed-streaming']).toBe('1');
+    expect(response.body).toHaveLength(0);
+    expect(chunks.length).toBeGreaterThan(1);
+    // The body the buyer reassembles is the provider's, with only the seller's own cost written in.
+    const delivered = JSON.parse(chunks.join('')) as { output: unknown; usage: Record<string, unknown> };
+    expect(delivered.output).toEqual(JSON.parse(answer).output);
+    expect(delivered.usage).toMatchObject({ input_tokens: 1000, output_tokens: 200 });
+    expect(spent).toBe(1200n);
+  });
+
+  it('refuses a compaction whose answer grows past the bound, stopping the provider and charging nothing', async () => {
+    const target = provider('p', ['openai-responses']);
+    let signal: AbortSignal | undefined;
+    target.handleRequestStream = vi.fn(async (request, callbacks) => {
+      signal = callbacks.signal;
+      const headers = { 'content-type': 'application/json' };
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array(0) });
+      const parts: Uint8Array[] = [];
+      for (let n = 0; n < 4 && !callbacks.signal?.aborted; n++) {
+        const data = encoder.encode('a'.repeat(1024));
+        parts.push(data);
+        await callbacks.onResponseChunk({ requestId: request.requestId, data, done: false });
+      }
+      await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+      return { requestId: request.requestId, statusCode: 200, headers, body: encoder.encode(parts.map((part) => new TextDecoder().decode(part)).join('')) };
+    });
+    const delivered = vi.fn();
+    target.onResponseDelivered = delivered;
+    const { response, code, spent, needAuth } = await servePaid(target, { path: '/v1/responses/compact', body: MODEL_BODY, maxUploadBodyBytes: 2048 });
+    expect(response.statusCode).toBe(502);
+    expect(code).toBe('answer_too_large');
+    expect(signal?.aborted).toBe(true);
+    expect(spent).toBe(0n);
+    expect(needAuth?.lastRequestCost ?? '0').toBe('0');
+    expect(delivered).toHaveBeenCalledTimes(1);
+    expect(delivered.mock.calls[0]![1]).toBe(false);
+  });
+
   // A withheld compaction is no estimate: the operator is told it was withheld, and a later answer billed by estimate is still reported.
   it('reports a withheld compaction apart from an answer billed by estimate', async () => {
     const target = provider('p', ['openai-responses', 'openai-chat-completions']);

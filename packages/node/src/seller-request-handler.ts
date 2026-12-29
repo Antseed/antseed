@@ -200,6 +200,26 @@ function isZeroTokenPricing(pricing: ProviderTokenPricing): boolean {
  * Set a header the seller controls. Header names are case-insensitive, so any
  * buyer-sent copy (in any letter case) is removed first and only ours remains.
  */
+/** A held answer goes out in chunks of this size once it is larger than one. */
+const HELD_ANSWER_CHUNK_BYTES = 64 * 1024;
+
+/** The refusals `_executeRequest` returns in place of a held answer that grew past its bound. */
+const HELD_ANSWER_TOO_LARGE = new WeakSet<SerializedHttpResponse>();
+
+/**
+ * Sends a whole answer as a stream: a start with no body, its body in chunks the connection takes
+ * as it drains, and an end. False when the connection had closed.
+ */
+async function sendInChunks(mux: ProxyMux, response: SerializedHttpResponse): Promise<boolean> {
+  const { requestId, body } = response;
+  if (!mux.sendProxyResponse({ ...response, headers: { ...response.headers, [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' }, body: new Uint8Array(0) })) return false;
+  for (let offset = 0; offset < body.length; offset += HELD_ANSWER_CHUNK_BYTES) {
+    if (!mux.sendProxyChunk({ requestId, data: body.subarray(offset, offset + HELD_ANSWER_CHUNK_BYTES), done: false })) return false;
+    await mux.whenWritable();
+  }
+  return mux.sendProxyChunk({ requestId, data: new Uint8Array(0), done: true });
+}
+
 /** The operator notices about an upstream that sends no usage figure (see `_reportUsageWarning`). */
 type UsageWarningEvent = 'provider:usage-missing' | 'provider:compaction-withheld';
 
@@ -1253,7 +1273,9 @@ export class SellerRequestHandler {
           const isCompaction = isResponsesCompactPath(request.path);
           // A worker's slot is held only while its buyer can still take the answer.
           const signal = isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined;
-          let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? { signal, holdWhole: true } : {
+          // A compaction's answer is held up to the largest request this seller takes: one past that is refused, never buffered on.
+          const maxHeldBytes = this._deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES;
+          let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? { signal, holdWhole: true, maxBytes: maxHeldBytes } : {
             signal,
             onResponseStart: (streamResponseStart) => {
               markFreeAllowance(streamResponseStart.headers, coveredByAllowance);
@@ -1285,6 +1307,11 @@ export class SellerRequestHandler {
             },
           }, isDownload);
           providerAnswered = true;
+          if (isCompaction && HELD_ANSWER_TOO_LARGE.has(response)) {
+            // Its answer was dropped unread, so it never reaches the buyer and nothing is charged for it.
+            debugWarn(`[SellerHandler] Compaction answer from provider="${provider.name}" model="${requestedModel}" is over ${maxHeldBytes} bytes: refusing it`);
+            reportDelivery(false);
+          }
           // Before the answer's end reaches the buyer, which may then credit its worker.
           if (colonyPoolRoute && billedChannelId && response.statusCode < 400) {
             const worker = sealedResponseWorker(response.body);
@@ -1368,7 +1395,10 @@ export class SellerRequestHandler {
           }
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
           if (!streamedResponseStarted) {
-            reportDelivery(mux.sendProxyResponse(response));
+            // A held compaction can be larger than one frame: it goes out in chunks, as a stream does.
+            reportDelivery(isCompaction && response.body.length > HELD_ANSWER_CHUNK_BYTES
+              ? await sendInChunks(mux, response)
+              : mux.sendProxyResponse(response));
           } else if (heldDoneChunkData !== null) {
             // A download's end never overtakes chunks the buyer has not acknowledged yet.
             if (isDownload) await mux.drainDownload(request.requestId);
@@ -2268,7 +2298,7 @@ export class SellerRequestHandler {
     provider: Provider,
     request: SerializedHttpRequest,
     sellerCost?: SellerCost,
-    streamCallbacks?: ProviderStreamCallbacks | { signal: AbortSignal | undefined; holdWhole: true },
+    streamCallbacks?: ProviderStreamCallbacks | { signal: AbortSignal | undefined; holdWhole: true; maxBytes: number },
     isDownload = false,
   ): Promise<SerializedHttpResponse> {
     // Every provider's response goes through here, so no plugin can expose its
@@ -2276,9 +2306,27 @@ export class SellerRequestHandler {
     const withHeaders = (response: SerializedHttpResponse): SerializedHttpResponse =>
       ({ ...response, headers: exposedResponseHeaders(response.headers) });
     if (streamCallbacks && 'holdWhole' in streamCallbacks) {
+      const { maxBytes } = streamCallbacks;
+      // Past `maxBytes` the provider is told to stop (it hears this as the buyer leaving) and its answer is dropped.
+      const tooLarge = new AbortController();
+      let heldBytes = 0;
+      const count = (bytes: number): void => {
+        heldBytes += bytes;
+        if (heldBytes > maxBytes) tooLarge.abort();
+      };
+      const signal = streamCallbacks.signal ? AbortSignal.any([streamCallbacks.signal, tooLarge.signal]) : tooLarge.signal;
       const held = provider.handleRequestStream
-        ? await provider.handleRequestStream(request, { signal: streamCallbacks.signal, onResponseStart: () => {}, onResponseChunk: () => {} })
+        ? await provider.handleRequestStream(request, {
+          signal,
+          onResponseStart: (start) => count(start.body?.length ?? 0),
+          onResponseChunk: (chunk) => count(chunk.data.length),
+        })
         : await provider.handleRequest(request);
+      if (tooLarge.signal.aborted || held.body.length > maxBytes) {
+        const refused = jsonErrorResponse(request.requestId, 502, 'answer_too_large', `The upstream's answer is over ${maxBytes} bytes, more than this seller holds.`);
+        HELD_ANSWER_TOO_LARGE.add(refused);
+        return refused;
+      }
       return withExposedBody(request, withHeaders(withoutStreamingMarker(held)), sellerCost);
     }
     // A video download (a retrieval the router recognized, not just the buyer's header)

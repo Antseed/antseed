@@ -47,12 +47,14 @@ export interface PaidRequest {
   session?: boolean;
   emit?: (event: string, ...args: unknown[]) => boolean;
   times?: number;
+  /** The seller's upload cap, which also bounds a held answer. */
+  maxUploadBodyBytes?: number;
   /** Further requests sent after it, on the same handler and channel. */
   then?: Array<Pick<PaidRequest, 'body' | 'method' | 'path'>>;
 }
 
 /** Serves one request (or `times` of it) on a paid channel and returns the answer, the spend recorded and the NeedAuth sent. */
-export async function servePaid(provider: Provider, { body, method = 'POST', path = '/v1/chat/completions', contentType = 'application/json', session = true, emit = () => false, times = 1, then = [] }: PaidRequest) {
+export async function servePaid(provider: Provider, { body, method = 'POST', path = '/v1/chat/completions', contentType = 'application/json', session = true, emit = () => false, times = 1, then = [], maxUploadBodyBytes }: PaidRequest) {
   const { manager, spent } = paymentManager(session);
   const handler = new SellerRequestHandler({
     identity: identityFromPrivateKeyHex('11'.repeat(32)),
@@ -62,6 +64,7 @@ export async function servePaid(provider: Provider, { body, method = 'POST', pat
     channelsClient: {} as any,
     announcer: null,
     emit,
+    ...(maxUploadBodyBytes !== undefined ? { maxUploadBodyBytes } : {}),
   });
   const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
   const sendNeedAuth = vi.fn();
