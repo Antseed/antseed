@@ -55,7 +55,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         pools.setStakingSource(address(sellers));
         accounting = new AntseedUsageAccounting(address(pools), address(this), address(this));
         policies = new AntseedPointsPolicyRegistry(address(this));
-        policy = new AntseedStakeBackedUsagePolicy(address(accounting), address(this));
+        policy = _newPolicy();
         policies.registerPolicy(address(policy));
         accounting.setPointsPolicy(address(policies));
         policy.setPointsPerAnts(20_000); // $0.02 of usage per staked ANTS per epoch
@@ -65,6 +65,11 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         _stakeMaxLock(makeAddr("stakerA"), agentA, 2_000_000);
         _stakeMaxLock(makeAddr("stakerB"), agentB, 1_000_000);
         _next();
+    }
+
+    /// The policy under test; a later version of the policy runs these scenarios by overriding it.
+    function _newPolicy() internal virtual returns (AntseedStakeBackedUsagePolicy) {
+        return new AntseedStakeBackedUsagePolicy(address(accounting), address(this));
     }
 
     // ─── emissions gate stand-in ─────────────────────────────────────
