@@ -214,7 +214,8 @@ export class LocalRouter implements Router {
       if (!parsed || typeof parsed !== 'object') {
         return null;
       }
-      const service = (parsed as Record<string, unknown>)['model'];
+      const body = parsed as Record<string, unknown>;
+      const service = body['service'] ?? body['model'];
       return typeof service === 'string' && service.trim().length > 0 ? service.trim() : null;
     } catch {
       return null;
