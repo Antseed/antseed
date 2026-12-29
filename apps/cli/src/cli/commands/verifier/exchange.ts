@@ -237,7 +237,8 @@ async function exchange(input: ExchangeInput): Promise<boolean> {
   await attempt('post', share)
   if (input.signal?.aborted) return failed
   if ((await context.view()).usable) {
-    for (const module of modules) await attempt('share finished audits', () => module.hold(context))
+    // Billing first: a KBF audit whose evidence shows a FAULT is shared only after the billing audit with it.
+    for (const module of [...modules].reverse()) await attempt('share finished audits', () => module.hold(context))
     for (const module of modules) await attempt('send the audits that are ready', () => module.send(context))
   } else {
     console.log(chalk.dim(`Auditor channel: no other auditor heard from this one in the last hour${whyOutOfReach(outOfReach)}, so \`verifier submit\` sends every audit that was not shared yet as it is.`))

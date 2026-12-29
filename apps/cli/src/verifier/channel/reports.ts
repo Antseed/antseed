@@ -105,6 +105,7 @@ export function withChannelReports(
     return Promise.all(audit.serviceResults.map(async (row, logIndex) => ({
       agentId: BigInt(row.agentId), serviceHash: row.serviceHash, modelHash: audit.modelHash, auditor: audit.auditor, reporter,
       verdict: row.verdict as VerifierVerdict, checkFlags: flagsOf(row) & ~(observed ?? 0), ...(observed === undefined ? {} : { observedFlags: flagsOf(row) & observed }),
+      ...(row.raised ? { raised: row.raised } : {}),
       round: await source.reportRound(BigInt(row.agentId), row.serviceHash),
       reports: 1, required: row.verdict === VERIFIER_VERDICT.DIFF ? required : 1,
       blockNumber: FIRST_CHANNEL_BLOCK + audit.finishedAt, logIndex, transactionHash: audit.evidenceHash,

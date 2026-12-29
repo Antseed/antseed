@@ -20,7 +20,7 @@ const QUESTIONS = 1
 
 const audit = (auditor: string, finishedAt: number, verdict: number = VERIFIER_VERDICT.DIFF, agentId = '1', checks = verdict === VERIFIER_VERDICT.DIFF ? QUESTIONS : 0): SignedServiceAudit<'kbf'> => ({
   kind: 'kbf', auditor, epoch: EPOCH, modelHash: modelHash(MODEL), evidenceHash: randomHash(), finishedAt, signature: `0x${'11'.repeat(65)}`,
-  serviceResults: [{ agentId, serviceHash: serviceHash(MODEL), verdict, checks }],
+  serviceResults: [{ agentId, serviceHash: serviceHash(MODEL), verdict, checks, ...(checks === QUESTIONS ? { raised: { kbf: checks } } : {}) }],
 })
 
 /** The chain with these audits on it, each in the block of its time: block n is `START + n`. */
@@ -175,9 +175,11 @@ test('audits that lapsed settle nothing and answer nothing', async () => {
 })
 
 const [INPUT, CACHE, TOKENIZER] = [BILLING_CHECK.INPUT_OVERBILL, BILLING_CHECK.IMPOSSIBLE_CACHE, BILLING_CHECK.TOKENIZER].map(billingFlag) as [number, number, number]
-const billingAudit = (auditor: string, finishedAt: number, faultFlags: number, verdict: number = BILLING_VERDICT.FAULT): SignedServiceAudit<'billing'> => {
-  const { serviceResults: [row], ...rest } = audit(auditor, finishedAt)
-  return { ...rest, kind: 'billing', serviceResults: [{ agentId: row!.agentId, serviceHash: row!.serviceHash, verdict, faultFlags }] }
+const billingAudit = (
+  auditor: string, finishedAt: number, faultFlags: number, verdict: number = BILLING_VERDICT.FAULT, raised: Record<string, number> = { billing: faultFlags }, agentId = '1',
+): SignedServiceAudit<'billing'> => {
+  const { serviceResults: [row], ...rest } = audit(auditor, finishedAt, verdict, agentId)
+  return { ...rest, kind: 'billing', serviceResults: [{ agentId, serviceHash: row!.serviceHash, verdict, faultFlags, raised }] }
 }
 /** The billing audits without any report, and the check bits the owner has switched on and made observe-only. */
 const billingChain = (checks = { enabled: INPUT | CACHE | TOKENIZER, observe: INPUT }): V2ReportSource => ({
@@ -197,6 +199,16 @@ test('a billing FAULT in the channel is a report on the billing audits alone, an
 
   const flag = await firstFlagReader(createPublishedFlagReader(withChannel(billingChain(), shared), async () => ''))(events[0]!, 1n, serviceHash(MODEL))
   assert.deepEqual([flag.checks, flag.checkFlags], [['billing'], CACHE])
+
+  // The tests that flagged, not all that could have, and of those the ones behind the bits that wait.
+  const testsNamed = async (raised: Record<string, number>) => {
+    const source = withChannel(billingChain({ enabled: INPUT | CACHE, observe: 0 }), channel({ audits: [billingAudit(A, NOW - 7_200, CACHE | INPUT, BILLING_VERDICT.FAULT, raised)] }))
+    const [event] = (await read(source)).events
+    return (await firstFlagReader(createPublishedFlagReader(source, async () => ''))({ ...event!, checkFlags: INPUT }, 1n, serviceHash(MODEL))).checks
+  }
+  assert.deepEqual(await testsNamed({ billing: CACHE | INPUT }), ['billing'])
+  assert.deepEqual(await testsNamed({ billing: CACHE, 'input-overhead': INPUT }), ['input-overhead'])
+  await assert.rejects(testsNamed({}), /does not say which tests flagged/)
 
   const ready = async (audits: SignedServiceAudit<'billing'>[]) => (
     auditsToSend(audits, { billing: (await read(withChannel(billingChain(), channel({ audits })))).reports }, NOW, END).map((bundle) => bundle.audits)
@@ -219,6 +231,22 @@ test('a model waits for the answers on both contracts, and once it is overdue wh
   assert.deepEqual(await ready([clean]), [])
   assert.deepEqual(await ready([sameDiff, clean]), [[diff, fault, sameDiff, clean]])
   assert.deepEqual(await ready([sameDiff], diff.finishedAt + ANSWER_SECONDS), [[diff, sameDiff]])
+})
+
+test('an audit that waits for nothing itself waits with its auditor\'s audit of the same seller on the other contract', async () => {
+  const older = audit(A, NOW - ANSWER_SECONDS)
+  const ready = async (rest: SignedServiceAudit[], now = NOW) => {
+    const shared = channel({ now, audits: [older, ...rest] })
+    const [kbf, billing] = await Promise.all([chain(), billingChain()].map(async (source) => (await read(withChannel(source, shared), now)).reports))
+    return auditsToSend(shared.audits, { kbf, billing }, now, END).map((bundle) => bundle.audits)
+  }
+  const [same, fault] = [audit(A, NOW - 3_600, VERIFIER_VERDICT.SAME, '2'), billingAudit(A, NOW - 3_600, CACHE, BILLING_VERDICT.FAULT, undefined, '2')]
+  assert.deepEqual(await ready([same, fault]), [[older]], 'the evidence of the SAME shows the FAULT')
+  const [clean, diff] = [billingAudit(A, NOW - 3_600, 0, BILLING_VERDICT.CLEAN, {}, '2'), audit(A, NOW - 3_600, VERIFIER_VERDICT.DIFF, '2')]
+  assert.deepEqual(await ready([clean, diff]), [[older]], 'and that of the CLEAN the DIFF')
+  assert.deepEqual(await ready([same, { ...fault, auditor: B }]), [[older, same]], 'another auditor\'s evidence is its own')
+  assert.deepEqual(await ready([same, billingAudit(A, NOW - 3_600, CACHE)]), [[older, same]], 'another seller')
+  assert.deepEqual(await ready([same, fault], fault.finishedAt + ANSWER_SECONDS), [[older, same, fault]], 'it ends with the FAULT\'s day')
 })
 
 test('a billing audit signed before the owner changed a check it names counts no longer', async () => {

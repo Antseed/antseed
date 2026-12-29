@@ -10,8 +10,8 @@ import {
   validateStoredChecks,
   type AuditCheckId, type ConfirmationOnlyCheckId, type ConfirmationOnlyFinding, type ScopedConfirmation,
 } from './audit-checks.js'
-import { adjudicateQuestions, resultReadingsOf } from './model-audit.js'
-import { describeBits, modelCheckFlag } from './publish/projection.js'
+import { adjudicateQuestions, resultReadingsOf, type ResultReadings } from './model-audit.js'
+import { describeBits, modelCheckFlag, raisedByTest } from './publish/projection.js'
 import { assertQuestionsFromSignedBytes } from './signed-questions.js'
 import { proxyAuditEvidenceHash, type ProxyAuditEvidenceV1 } from './proxy-evidence.js'
 import type { SubmissionCandidate } from './submission-delta.js'
@@ -491,18 +491,16 @@ export function waitingDiffs(
  * names on chain count (`ReportEvent.checkFlags`): no other flag is waiting for a confirmation. Throws when anything does
  * not hold; the caller treats that as unreadable.
  *
- * A report from the auditor channel has no published evidence yet, and auditors trust each other: its signed audit names
- * the check bits, so every test that can stand for one of them counts.
+ * A report from the auditor channel has no published evidence yet, and auditors trust each other: it says itself which
+ * tests raised which bits, so that it asks for the same tests as its evidence will.
  */
 export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEvent, agentId: bigint, serviceHash: string) => Promise<FirstFlag> {
   const modelAuditReads = new Map<string, Promise<ModelAuditedEvent[]>>()
   const audits = new Map<string, Promise<PublishedModelAudit>>()
   const flags = new Map<string, Promise<FirstFlag>>()
-  const flagOf = reader.checkFlags ?? modelCheckFlag
   // The bits the evidence proves, never those its tests could stand for: a claimed bit nobody proved is not confirmed.
-  const raisedOf = (check: AuditCheckId, billingFindings: readonly string[]) => (
-    reader.raisedFlags ? reader.raisedFlags(check, billingFindings) : flagOf(check)
-  )
+  const raisedOf = reader.raisedFlags ?? reader.checkFlags ?? modelCheckFlag
+  const testsBehind = (raised: Readonly<Record<string, number>>, named: number) => AUDIT_CHECK_IDS.filter((check) => ((raised[check] ?? 0) & named) !== 0)
   const readModelAudits = (report: ReportEvent): Promise<ModelAuditedEvent[]> => {
     const key = `${report.blockNumber}:${normalized(report.modelHash)}:${getAddress(report.auditor)}`
     let read = modelAuditReads.get(key)
@@ -515,14 +513,11 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
   return (report, agentId, serviceHash) => {
     const named = report.checkFlags ?? 0
     if (isChannelReport(report)) {
-      return reader.blockTimestamp(report.blockNumber).then((reportedAt) => ({
-        auditor: getAddress(report.auditor),
-        peerId: null,
-        evidenceHash: report.transactionHash,
-        reportedAt,
-        checks: AUDIT_CHECK_IDS.filter((check) => (flagOf(check) & named) !== 0),
-        checkFlags: named,
-      }))
+      return reader.blockTimestamp(report.blockNumber).then((reportedAt) => {
+        const checks = testsBehind(report.raised ?? {}, named)
+        if (checks.length === 0) throw new Error('its auditor does not say which tests flagged')
+        return { auditor: getAddress(report.auditor), peerId: null, evidenceHash: report.transactionHash, reportedAt, checks, checkFlags: named }
+      })
     }
     const flagKey = `${report.transactionHash.toLowerCase()}:${report.logIndex}:${agentId}:${normalized(serviceHash)}:${named}`
     let flag = flags.get(flagKey)
@@ -536,10 +531,11 @@ export function firstFlagReader(reader: PublishedFlagReader): (report: ReportEve
           audits.set(auditKey, audit)
         }
         const published = await audit
-        const { checks: flagged, unpaid, billingFindings, peerId } = await published.checksOf(agentId, serviceHash)
-        const checks = named === 0 ? flagged : flagged.filter((check) => !unpaid.includes(check) && (raisedOf(check, billingFindings) & named) !== 0)
+        const { checks: flagged, readings, peerId } = await published.checksOf(agentId, serviceHash)
+        const raised = raisedByTest(readings, raisedOf)
+        const checks = named === 0 ? flagged : testsBehind(raised, named)
         if (checks.length === 0) throw new Error(`its evidence for agent ${agentId} shows no flag of a check its report names`)
-        const supportedMask = checks.reduce((mask, check) => mask | raisedOf(check, billingFindings), 0)
+        const supportedMask = checks.reduce((mask, check) => mask | (raised[check] ?? 0), 0)
         if (named !== 0 && (supportedMask & named) !== named) {
           throw new Error(`its evidence for agent ${agentId} does not support every check its report names`)
         }
@@ -630,11 +626,8 @@ const CLOCK_SLACK_SECONDS = 60 * 60
 interface PublishedModelAudit {
   evidenceUri: string
   evidenceHash: string
-  /**
-   * The checks that flagged the seller, those of them on replies the buyer paid nothing for (`CheckReading.unpaid`), the
-   * billing test's accusations (`billingPaidFindings`), and the seller address the evidence is about (`target.peerId`).
-   */
-  checksOf(agentId: bigint, serviceHash: string): Promise<{ checks: AuditCheckId[]; unpaid: AuditCheckId[]; billingFindings: readonly string[]; peerId: string }>
+  /** The checks that flagged the seller, its tests' readings, and the seller address the evidence is about (`target.peerId`). */
+  checksOf(agentId: bigint, serviceHash: string): Promise<{ checks: AuditCheckId[]; readings: ResultReadings; peerId: string }>
 }
 
 function matchModelAuditEvent(events: readonly ModelAuditedEvent[], report: ReportEvent): ModelAuditedEvent {
@@ -755,11 +748,7 @@ async function loadPublishedModelAudit(
       })
       const checks = flaggingChecks(first, questions)
       if (checks.length === 0) throw new Error(`its evidence for agent ${agentId} shows no check that flagged`)
-      const { readings, billing } = resultReadingsOf(first, questions ?? 'UNDETERMINED')
-      return {
-        checks, unpaid: checks.filter((check) => readings.some((reading) => reading.check === check && reading.unpaid)),
-        billingFindings: billing?.diffFindings ?? [], peerId: first.target.peerId,
-      }
+      return { checks, readings: resultReadingsOf(first, questions ?? 'UNDETERMINED'), peerId: first.target.peerId }
     },
   }
 }

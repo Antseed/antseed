@@ -2,7 +2,7 @@ import {
   BILLING_CHECK, BILLING_VERDICT, KBF_V2_CHECK, VERIFIER_VERDICT, billingCheckMode, billingFlag, kbfV2CheckFlag,
   type BillingCheckBit, type BillingCheckConfig, type KbfV2CheckBit, type VerifierVerdict,
 } from '@antseed/node/payments'
-import { verdictOf, type AuditCheckId, type AuditVerdict, type CheckReading } from '../audit-checks.js'
+import { checksWith, verdictOf, type AuditCheckId, type AuditVerdict, type CheckReading } from '../audit-checks.js'
 import { IMPOSSIBLE_CACHE_CODES } from '../methods/billing/billing-judge.js'
 import type { ResultReadings } from '../model-audit.js'
 
@@ -85,6 +85,19 @@ export function billingCheckFlags(check: AuditCheckId): number {
  */
 export function raisedBillingFlags(check: AuditCheckId, diffFindings: readonly string[]): number {
   return raisedBillingBits({ readings: [{ check, subject: 'billing', outcome: 'flag' }], billing: { diffFindings: [...diffFindings], findings: [] } })
+}
+
+/**
+ * Each test of one result that flagged on replies the buyer paid for, with the contract's check bits it raised
+ * (`raisedFlags`). A confirmation repeats the tests this names for the bits that wait, whether it reads them from the
+ * published evidence or from the auditor channel.
+ */
+export function raisedByTest(
+  { readings, billing }: Pick<ResultReadings, 'readings' | 'billing'>, raisedFlags: (check: AuditCheckId, billingFindings: readonly string[]) => number,
+): Record<string, number> {
+  return Object.fromEntries(checksWith(readings.filter((reading) => !reading.unpaid), 'flag')
+    .map((check) => [check, raisedFlags(check, billing?.diffFindings ?? [])] as const)
+    .filter(([, flags]) => flags !== 0))
 }
 
 export interface BillingProjection {

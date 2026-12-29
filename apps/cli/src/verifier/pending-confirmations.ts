@@ -26,6 +26,7 @@ import type { TestTimingConfig } from './test-timing.js'
  *   another (`ownLatestReports`), but nobody is asked to confirm them.
  * - `reportedAt`: Unix seconds when the auditor channel showed the report, which was before its block. It counts as
  *   reported from then on.
+ * - `raised`: each test that flagged with the check bits it raised, on a report only the auditor channel has.
  */
 export type ReportEvent = Omit<ServiceAuditedEvent, 'round' | 'reporter' | 'checks'> & {
   round: number
@@ -33,6 +34,7 @@ export type ReportEvent = Omit<ServiceAuditedEvent, 'round' | 'reporter' | 'chec
   checkFlags?: number
   observedFlags?: number
   reportedAt?: number
+  raised?: Readonly<Record<string, number>>
 }
 
 /** Who a report counts for, checksummed: its payout address, or the key that sent it when it names none. */
