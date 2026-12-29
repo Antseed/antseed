@@ -672,7 +672,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     ['a flat price', { inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 1 }, { input_tokens: 2_000_000 }, 10, 24_691_367n],
     ['a flat price at the edge of nothing', { inputUsdPerMillion: 0.0049999999, outputUsdPerMillion: 0 }, { input_tokens: 100 }, 0, 0n],
     ['a bill at the edge of nothing', { ...WRITES, cacheWriteUsdPerMillion: 0.0049999999 }, { input_tokens: 0, cache_creation_input_tokens: 100 }, 0, 1n],
-    ['a context tier', { ...FLAT, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 1 }] }, { input_tokens: 2_000_000 }, 10, 24_691_366n],
+    ['a context tier', { ...FLAT, inputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 1 }] }, { input_tokens: 2_000_000 }, 10, 24_691_366n],
   ];
   for (const [name, configured, input, output, cost] of inexact) {
     it(`bills a price with many digits as buyers read it from the metadata: ${name}`, async () => {
