@@ -13,7 +13,13 @@ import type { GatewayServerOptions } from './server.js'
 import type { GatewayStore } from './store.js'
 import { DEFAULT_MAX_TIMEOUT_SECONDS, PAYMENT_RESPONSE_HEADER, PAYMENT_SIGNATURE_HEADER, X402Facilitator, decodeHeaderJson, encodeHeaderJson, type PaymentPayload, type PaymentRequirements, type SettlementResponse } from './x402.js'
 
-/** Canton tokens have 10 decimals, USD amounts here 6. */
+/**
+ * Sold requests are paid in USDCx, which USDC backs one to one. Its IDs are the ones that Circle publishes:
+ * https://developers.circle.com/xreserve/references/supported-blockchains-and-domains
+ */
+const NETWORK = 'canton:mainnet'
+const USDCX = { id: 'USDCx', admin: 'decentralized-usdc-interchain-rep::12208115f1e168dd7e792320be9c4ca720c751a02a3053c7606e1c1cd3dad9bf60ef' }
+/** Amounts on Canton have 10 decimals, USD amounts here 6. */
 const CANTON_UNITS_PER_USDC_UNIT = 10_000
 /** Requests with a payment at once: clients without an API key must not pile up. */
 const MAX_SALES = 100
@@ -29,15 +35,12 @@ const ALREADY_SETTLED = 'invalid_exact_canton_payment_already_settled'
 /** The refusal of a payment that was sent to be settled for another request, or that has bought another answer. */
 const DUPLICATE = 'duplicate_settlement'
 
-const party = z.string().regex(/^\S+::\S+$/, 'Not a Canton party ID')
 const ConfigSchema = z.strictObject({
   /** The API key sold requests run under: its spend limits and routing policy apply. */
   keyId: z.string(),
   facilitator: z.url(),
-  network: z.string().startsWith('canton:'),
-  payTo: party,
-  /** A US dollar token, taken at one dollar. */
-  token: z.strictObject({ id: z.string().min(1), admin: party }),
+  /** The Canton party that is paid. */
+  payTo: z.string().regex(/^\S+::\S+$/, 'Not a Canton party ID'),
   /** US dollars per request, by model. */
   prices: z.record(z.string().regex(/^[^@\s]+$/), z.string().transform(parseUsdToUsdc).pipe(z.int().positive())),
   maxInputBytes: z.int().positive(),
@@ -79,7 +82,7 @@ type FacilitatorExtra = { feePayer: string; synchronizerId: string }
 
 type CantonExtra = FacilitatorExtra & {
   assetTransferMethod: 'transfer-factory'
-  instrumentId: X402RequestsConfig['token']
+  instrumentId: typeof USDCX
   executeBeforeSeconds: number
 }
 
@@ -167,21 +170,20 @@ export class X402Requests {
 
   /** What has to be paid for a request. */
   private async _requirements({ priceUsdc }: Quote): Promise<PaymentRequirements<CantonExtra>> {
-    const { network, payTo, token } = this._config
-    const { value: extra } = await this._extras.read(network, { ttlMs: 600_000, errorRetryMs: 1_000 }, () => this._lookUpExtra())
+    const { value: extra } = await this._extras.read(NETWORK, { ttlMs: 600_000, errorRetryMs: 1_000 }, () => this._lookUpExtra())
     return {
       scheme: 'exact',
-      network,
+      network: NETWORK,
       amount: String(priceUsdc * CANTON_UNITS_PER_USDC_UNIT),
-      asset: token.id,
-      payTo,
+      asset: USDCX.id,
+      payTo: this._config.payTo,
       maxTimeoutSeconds: DEFAULT_MAX_TIMEOUT_SECONDS,
-      extra: { assetTransferMethod: 'transfer-factory', ...extra, instrumentId: token, executeBeforeSeconds: DEFAULT_MAX_TIMEOUT_SECONDS },
+      extra: { assetTransferMethod: 'transfer-factory', ...extra, instrumentId: USDCX, executeBeforeSeconds: DEFAULT_MAX_TIMEOUT_SECONDS },
     }
   }
 
   private async _lookUpExtra(): Promise<FacilitatorExtra> {
-    const { feePayer, synchronizerId } = await this._facilitator.supportedExtra(this._config.network)
+    const { feePayer, synchronizerId } = await this._facilitator.supportedExtra(NETWORK)
     if (typeof feePayer !== 'string' || typeof synchronizerId !== 'string') throw new Error('Facilitator /supported names no feePayer or synchronizerId')
     return { feePayer, synchronizerId }
   }

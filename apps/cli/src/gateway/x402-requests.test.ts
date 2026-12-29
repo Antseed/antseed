@@ -18,13 +18,12 @@ import { decodeHeaderJson, encodeHeaderJson, type PaymentRequired, type Settleme
 const FILE = {
   keyId: 'key-1',
   facilitator: 'https://facilitator.example.com',
-  network: 'canton:mainnet',
   payTo: 'operator::1220aa',
-  token: { id: 'USDCx', admin: 'usdc-admin::1220bb' },
   prices: { 'deepseek-v4-flash': '0.01', 'glm-5': '0.05' },
   maxInputBytes: 4000,
   maxOutputTokens: 500,
 }
+const USDCX = { id: 'USDCx', admin: 'decentralized-usdc-interchain-rep::12208115f1e168dd7e792320be9c4ca720c751a02a3053c7606e1c1cd3dad9bf60ef' }
 const FEE = { feePayer: 'facilitator::1220cc', synchronizerId: 'global-domain::1220dd' }
 const NO_LIMITS = { daily: null, monthly: null, total: null }
 const LIMITS = { ...NO_LIMITS, daily: 1_000_000_000 }
@@ -164,7 +163,7 @@ test('a request without an API key is answered, and the answer is sent once its 
     asset: 'USDCx',
     payTo: FILE.payTo,
     maxTimeoutSeconds: 300,
-    extra: { assetTransferMethod: 'transfer-factory', ...FEE, instrumentId: FILE.token, executeBeforeSeconds: 300 },
+    extra: { assetTransferMethod: 'transfer-factory', ...FEE, instrumentId: USDCX, executeBeforeSeconds: 300 },
   }])
   assert.equal((await ask(null, {}, { 'payment-signature': 'not a payment' })).required!.error, 'invalid_payload')
   for (const [status, answer, error] of [
@@ -688,7 +687,7 @@ test('a gateway does not start to sell with a wrong file, or on an address where
   try {
     assert.deepEqual(read({}).prices, { 'deepseek-v4-flash': 10_000, 'glm-5': 50_000 })
     for (const [change, reason] of [
-      [{ network: 'eip155:8453' }, /x402-requests\.json.*network/s],
+      [{ token: 'USDC' }, /x402-requests\.json.*token/s],
       [{ facilitator: 'facilitator.example.com' }, /facilitator/],
       [{ payTo: 'operator' }, /party.*payTo/s],
       [{ payto: 'operator::1220aa' }, /payto/],

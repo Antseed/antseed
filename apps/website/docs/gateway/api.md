@@ -377,9 +377,7 @@ Describe the sale in a file, and start the gateway with `--x402-requests <file>`
 {
   "keyId": "<keyId>",
   "facilitator": "<URL of an x402 facilitator for Canton>",
-  "network": "canton:mainnet",
   "payTo": "<your Canton party ID>",
-  "token": { "id": "USDCx", "admin": "<the token's admin party ID>" },
   "prices": { "deepseek-v4-flash": "0.02" },
   "maxInputBytes": 24000,
   "maxOutputTokens": 2000
@@ -388,9 +386,9 @@ Describe the sale in a file, and start the gateway with `--x402-requests <file>`
 
 On an installed server, put the file in `/etc/antseed`, readable by the `antseed` user, and add `ANTSEED_X402_REQUESTS=<file>` to `/etc/antseed/gateway.env`. Restart the gateway after you change the file.
 
-- **Payment:** `token` is taken at one US dollar. `payTo` needs a transfer preapproval for it, and should not be used by another x402 service: a payment doesn't say which service it is for.
+- **Payment:** in [USDCx](https://developers.circle.com/xreserve/references/supported-blockchains-and-domains), which USDC backs one to one. `payTo` needs a transfer preapproval for it, and should not be used by another x402 service: a payment doesn't say which service it is for.
 - **Price:** each model has a fixed price per request. Here, an answer is estimated to cost you up to $0.0096: 24,000 input tokens (one per byte) at $0.30 per million, and 2,000 output tokens at $1.20. It costs more if a seller reports more tokens.
-- **Facilitator:** for example `https://facilitator.ftptech.xyz`. It has to list `exact` for this network in `GET /supported`, with `feePayer` and `synchronizerId` in `extra`, and to name the `payer` when it verifies a payment. It has to answer a payment that it settled before with `invalid_exact_canton_payment_already_settled` and the `transaction`: the gateway asks again when an answer got lost.
+- **Facilitator:** for example `https://facilitator.ftptech.xyz`. It has to list `exact` for `canton:mainnet` in `GET /supported`, with `feePayer` and `synchronizerId` in `extra`, and to name the `payer` when it verifies a payment. It has to answer a payment that it settled before with `invalid_exact_canton_payment_already_settled` and the `transaction`: the gateway asks again when an answer got lost.
 - **Requests:** text only, on `/v1/chat/completions`, with `model`, `messages` and `max_tokens`, and optionally `temperature` and `top_p`. Others are refused, and so are streamed answers. The gateway works on up to 100 paid requests at once.
 - **Address:** `--host` has to be `127.0.0.1` (the default), `::1`, `0.0.0.0` or `::`, because the gateway sends each sold request to itself. It doesn't start with another one.
 - **Your own nginx:** set `large_client_header_buffers 4 32k`. A payment is a header of about 10 KB.
