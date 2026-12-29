@@ -24,6 +24,9 @@ const COSMOS_ADDRESS_PATTERN = /\b[a-z]{2,16}1[0-9a-z]{38,58}\b/gi;
 // required — real base58 addresses with no uppercase letter are valid and must
 // still trigger the safety gate; recall matters more than precision here.
 const SOLANA_ADDRESS_PATTERN = /\b(?=[1-9A-HJ-NP-Za-km-z]{32,44}\b)(?=[1-9A-HJ-NP-Za-km-z]*\d)[1-9A-HJ-NP-Za-km-z]{32,44}\b/g;
+// A git commit or an MD5, SHA-1 or SHA-256 checksum: hex in one case, with the `g` of `git describe`. Every
+// Solana or Bitcoin address of these lengths starts with `111`, so none is shown.
+const HEX_DIGEST_PATTERN = /^(?!111)(?:[a-f\d]{32}|g?[a-f\d]{40}|[a-f\d]{64}|[A-F\d]{32}|[A-F\d]{40}|[A-F\d]{64})$/;
 
 export function stripZeroWidthChars(text: string): string {
   return text.replace(ZERO_WIDTH_CHARS, '');
@@ -39,7 +42,7 @@ function pushRegexMatches(
   pattern.lastIndex = 0;
   for (const match of text.matchAll(pattern)) {
     const value = match[0];
-    if (!value || match.index === undefined) continue;
+    if (!value || match.index === undefined || HEX_DIGEST_PATTERN.test(value)) continue;
     candidates.push({
       start: match.index,
       end: match.index + value.length,
