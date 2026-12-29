@@ -6,6 +6,59 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-28 — CLI 0.1.293, Node 0.2.215
+
+### Packages
+
+- `@antseed/cli@0.1.293`
+- `@antseed/node@0.2.215`
+- `@antseed/ants@0.1.101`
+- `@antseed/antseed-verifier@0.1.17`
+- `@antseed/api-adapter@0.1.82`
+- `@antseed/buyer-core@0.1.76`
+- `@antseed/payments@0.1.142`
+- `@antseed/provider-alibaba-video@0.1.32`
+- `@antseed/provider-fal-image@0.1.28`
+- `@antseed/provider-fal-video@0.1.44`
+- `@antseed/provider-runware-image@0.1.14`
+- `@antseed/provider-runware-video@0.1.13`
+- `@antseed/provider-venice-video@0.1.45`
+- `@antseed/web-sdk@0.1.70`
+
+### Added
+
+- Buyer and TEE verifier (`@antseed/cli`, `@antseed/node`, `@antseed/antseed-verifier`): the buyer proxy now honors `x-antseed-require-tee` on direct loopback requests without an `Origin` header (always stripping the header before forwarding, narrowing any routing policy to require passing seller-node TEE attestation, and failing closed when the header cannot be honored or verification fails). A passing seller-node attestation can now carry a fixed list of fields of the seller's attested config (`sellerConfig`: platform; per provider its plugin, the origin of its configured address (absent when the seller uses the plugin's default) and of its fallback upstreams, and per service the upstream model names, extra protocols and whether it is enabled; and `OPENAI_BODY_INJECT_JSON` when within bounds, with `bodyInjectOmitted: true` when it exceeds 8,192 characters). The buyer proxy returns it only for one seller: from `GET /_antseed/verification?peerId=<peerId>` and from `POST /_antseed/verification/check` for the checked seller, never from a plain `GET /_antseed/verification`. Verification evidence now comes from the last check to start among those that reached a verdict, under any buyer identity, so a newer rejection hides an older config, also while a retry of it cannot finish. When the pass shown for a seller is dropped, because a reconnect forces a new check or a refresh of it cannot finish, no older result takes its place: the seller shows no result until a newer check finishes.
+
+### Changed
+
+- Docs: Install and Quickstart open with the fastest setup, the line to paste into a coding agent, `Set up Antseed for me: https://antseed.com/skill.md`, before the manual steps.
+- Setup skill (`join-buyer`, `antseed.com/skill.md`): the first free request, the first picture and the check of each tool send fixed prompts straight to the gateway, so setup no longer sends details of the user's project to a seller. They use a temporary key with a $0 spend limit, which the gateway sends to free sellers only, so they cost nothing on a wallet with funds. Running setup again keeps the saved API keys and their limits instead of replacing them. Codex gets its own `codex-antseed` command, so plain `codex` and its config stay as they were. API keys stay out of the agent's chat: the agent says where the key is saved, and masks the server installer's `admin` key. Setup asks before it switches Hermes or OpenClaw to Antseed, and sets Cursor up only on a gateway with a public HTTPS address, because Cursor cannot reach `localhost`.
+- Website: the blog post "LLM APIs Without an Account" now describes Antseed as it works today: free models answer with no funds, setup starts from the paste line for a coding agent or the manual steps in the Quickstart, the gateway runs at `localhost:8379` (with the base URL for OpenAI and for Anthropic clients), and card funding is through the Gateway Console or Antseed Desktop. Its closing link goes to the setup skill and the Quickstart instead of /get-started.
+
+### Fixed
+
+- api-adapter and buyer-core: a usage report whose cached input count is larger than its prompt count (OpenAI `prompt_tokens` with `cached_tokens`, `input_tokens_details.cached_tokens` or `prompt_cache_hit_tokens`) now counts at most the prompt as cached, so fresh plus cached input always equals the input. The buyer also never prices more cached or fresh input than the input it counts, whatever usage an answer reports.
+
+## 2026-12-28 — CLI 0.1.292, Node 0.2.214
+
+### Packages
+
+- `@antseed/cli@0.1.292`
+- `@antseed/node@0.2.214`
+- `@antseed/ants@0.1.100`
+- `@antseed/buyer-core@0.1.75`
+- `@antseed/payments@0.1.141`
+- `@antseed/relay@0.1.4`
+- `@antseed/web-sdk@0.1.69`
+
+### Added
+
+- Website: the setup skill is also served at `antseed.com/r/<tag>/skill.md`. A visitor who reaches the homepage from a link with `utm_campaign` (and optionally `utm_content`) copies a prompt with that tag in the skill link, for example `https://antseed.com/r/free-pie/skill.md`, so skill fetches can be counted per campaign. Each fetch of a tagged link is sent to Google Analytics as a `skill_fetch` event with its `skill_tag`, when the site's host has a GA4 measurement id and API secret set, with the tag also as the `ad_tag` user property, so GA4's Realtime report can show fetches per ad. Everyone else still copies `https://antseed.com/skill.md`.
+
+### Changed
+
+- Website: blog posts call the app Antseed Desktop. The August post "What Is an AI VPN?" is removed, and its address redirects to "Anonymous AI vs Private AI".
+
 ### Fixed
 
 - Buyer core (through `@antseed/node`, the CLI and the web SDK): a buyer no longer signs for a stream that opened with a 200, reported usage and then failed, when the seller reports that it bills nothing for it: a provider that fails mid-stream, or an agent whose later tool round ends in a streamed 429. The buyer kept its own cost for the request and signed it when it closed the channel, and the seller refused that close. A failed stream the seller does bill is still paid.
@@ -14,6 +67,7 @@ This project uses selective package publishing. Each release entry lists the pub
 - Buyer core (through `@antseed/node`, the CLI and the web SDK): a request to close a payment channel closes only the channel that was live when buyer-core got the call. If it waited behind another signature for the same seller, it could close the channel opened in its place meanwhile. It now fails and sends nothing, as it already did when the channel was replaced earlier in the wait.
 - Buyer core (through `@antseed/node`, the CLI and the web SDK): while the connection to a seller stays up, parallel calls to close the same channel in the same way send one request and all get its answer. Each sent its own, and all but the last got no answer and failed 60 seconds after sending. A parallel call that differs, for example in whether it attaches an authorization, fails at once with `A channel close request is already in flight`. A close whose connection dropped before it was sent fails, and no longer goes out over the connection that replaced it.
 - Web SDK: after `withdrawTimedOutChannel`, the browser buyer can send that seller requests again. When the channel's opening reserve or a top-up was still unconfirmed, every later request to the seller failed with `Unable to reconcile pending reserve` until the page was reloaded.
+- Verifier: a question set pinned to OpenRouter's `google-vertex` provider builds again. OpenRouter reports that provider as `Google`, which the CLI took for a different provider, so every build failed and the model was not audited. `claude-on-aws`, `mancer` and `sakana`, whose reported names also differ from their tags, are recognised too.
 
 ## 2026-12-27 — CLI 0.1.291, Node 0.2.213, Desktop 0.2.121
 
