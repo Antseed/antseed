@@ -1320,12 +1320,6 @@ export class GatewayStore {
     return (this._stmt(sql).all(...params) as KeyRow[]).map(toKey)
   }
 
-  hasOtherActiveKeyForIdentity(buyerIdentity: string, keyId: string): boolean {
-    return this._stmt(`
-      SELECT 1 FROM api_keys WHERE buyer_identity = ? AND id <> ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?) LIMIT 1
-    `).get(buyerIdentity, keyId, this._now()) !== undefined
-  }
-
   countActiveKeys(): number {
     return this._count("SELECT COUNT(*) AS count FROM api_keys WHERE status = 'active'")
   }
@@ -1468,8 +1462,7 @@ export class GatewayStore {
    * `gateway_restarted`, so the request log stops showing them in flight.
    * Only rows started before `startedBefore` (this process's start) are
    * touched. They never held spend: request holds live in the gateway's
-   * memory and end with its process (but see `resumeHolds`). Returns how many
-   * were finished.
+   * memory and end with its process. Returns how many were finished.
    */
   finishAbandonedRequests(startedBefore: number): number {
     // Through the index of unfinished requests: SQLite would otherwise pick the time index and read every row started before.
@@ -1479,15 +1472,6 @@ export class GatewayStore {
         error_message = 'The gateway stopped before this request finished.'
       WHERE finished_at IS NULL AND started_at < ?
     `).run(this._now(), startedBefore).changes
-  }
-
-  /** The requests of a key that ended since `since`, or did not end before a restart. */
-  requestsEndedSince(keyId: string, since: number): Array<{ tag: string; keyId: string; memberId: string | null; workspaceId: string; buyerIdentity: string }> {
-    // None takes an hour. Without this, SQLite would read every row of the key.
-    return this._stmt(`
-      SELECT tag, key_id AS keyId, member_id AS memberId, workspace_id AS workspaceId, buyer_identity AS buyerIdentity FROM gateway_requests
-      WHERE key_id = ? AND started_at >= ? AND (finished_at IS NULL OR finished_at >= ?)
-    `).all(keyId, since - HOUR_MS, since) as Array<{ tag: string; keyId: string; memberId: string | null; workspaceId: string; buyerIdentity: string }>
   }
 
   /** `error` is kept for failed requests (code ≤ 100, message ≤ 500 characters). */

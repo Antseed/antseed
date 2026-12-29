@@ -10,15 +10,13 @@ import { createHash } from 'node:crypto'
 import { formatAntsExact, resolveAntsChain, type AntsChainConfig } from '@antseed/ants'
 import { Contract } from 'ethers'
 import type { RetailPriceMap } from '@antseed/node/retail-prices'
-import { ChainReadCache, type ReadOptions } from '../proxy/chain-read-cache.js'
+import { ChainReadCache } from '../proxy/chain-read-cache.js'
 import { buyerFetch } from './buyer-control.js'
 import { createRewardsReader, gatewayChainProvider, readChannelStates, REWARDS_TTL_MS } from './console-api/handlers/wallet-chain.js'
 import { baseUnitsToUsdc, mapBalances, record, type ChannelChainState } from './console-api/handlers/wallet-mapping.js'
 import type { KeyRewards, KeyWalletBalance } from './server.js'
 
 const CHANNELS_TTL_MS = 30_000
-/** As fresh as the credits that the buyer tells (`balances?fresh=1`). */
-const CHANNEL_ROOM_TTL_MS = 5_000
 const PRICES_TTL_MS = 10 * 60_000
 const PRICES_RETRY_MS = 60_000
 const OPEN_STATUSES = new Set(['active', 'open', 'pending', 'closing', 'close_requested', 'withdrawable'])
@@ -91,7 +89,7 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
     return response.ok ? response.json() : null
   }
 
-  async function channelStates(body: unknown, read: ReadOptions = { ttlMs: CHANNELS_TTL_MS }): Promise<Map<string, ChannelChainState>> {
+  async function channelStates(body: unknown): Promise<Map<string, ChannelChainState>> {
     const rows = record(body)['channels']
     if (!Array.isArray(rows)) return new Map()
     const open = rows.map(record).filter((row) => OPEN_STATUSES.has(text(row['status'])))
@@ -100,7 +98,7 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
     const sellers = new Map(open.map((row) => [text(row['channelId']), text(row['seller'])] as [string, string]).filter(([, seller]) => seller))
     try {
       const key = `channels:${createHash('sha256').update(ids.join(',')).digest('hex')}`
-      return (await cache.read(key, read, async () => readStates(await resolveChain(), ids, sellers))).value
+      return (await cache.read(key, { ttlMs: CHANNELS_TTL_MS }, async () => readStates(await resolveChain(), ids, sellers))).value
     } catch {
       return new Map()
     }
@@ -136,25 +134,6 @@ export function createKeyWalletReader(options: KeyWalletReaderOptions) {
         operator: balances.operator,
         stale: raw['stale'] === true || pendingStale,
       }
-    },
-
-    /**
-     * What the wallet's open channels can still pay, in USDC base units by the seller's peer ID. A channel that the chain
-     * doesn't show open is left out: its seller would need a new one.
-     */
-    async channelRoom(identity: string): Promise<Map<string, number>> {
-      const body = await buyerJson('/_antseed/channels', identity)
-      const states = await channelStates(body, { ttlMs: CHANNEL_ROOM_TTL_MS, serveStaleOnError: false })
-      const room = new Map<string, number>()
-      const rows = record(body)['channels']
-      for (const row of Array.isArray(rows) ? rows.map(record) : []) {
-        const state = states.get(text(row['channelId']))
-        if (row['live'] !== true || state?.status !== 1 || state.closeRequestedAt > 0n) continue
-        // The buyer signs up to its own ceiling, which can be behind the chain or, after a restart, a guess.
-        const ceiling = baseUnits(row['reserveCeiling'])
-        room.set(text(row['peerId']), Number((ceiling < state.deposit ? ceiling : state.deposit) - baseUnits(row['cumulativeSigned'])))
-      }
-      return room
     },
 
     /** Buyer rewards for an address on the gateway's chain, cached five minutes. */

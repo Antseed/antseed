@@ -1,4 +1,4 @@
-import { isKnownServiceApiProtocol, nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -182,7 +182,6 @@ import {
   resetPeerFailureStreak,
   forgiveOutageFailures,
   isCoolingDown,
-  leftUnanswered,
   parsePersistedPeerHealth,
   prunePeerHealth,
   serializePeerHealth,
@@ -194,11 +193,10 @@ import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
-import { VERIFY_TIMEOUT_MS, runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
-import { mapConcurrently } from '../verifier/audit-concurrency.js'
+import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
-import { isPricedService, parseFreeTierProgram, parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
+import { parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
 import { TeeVerification } from './tee-verification.js'
 import { TeeControl } from './tee-control.js'
 import { ChainReadCache } from './chain-read-cache.js'
@@ -306,8 +304,6 @@ export interface BuyerProxyConfig {
    * buyer.state.json (`settings`), so `verifier run` can check it audits under the same limits.
    */
   maxPricing?: TokenPricingUsdPerMillion
-  /** `payments.maxPerRequestUsdc` (USDC base units), what is signed for a request beyond its estimated cost; only told by the route preview. */
-  maxPerRequestUsdc?: string
   /** `payments.maxReserveAmountUsdc` (USDC base units) each new payment channel reserves; recorded like `maxPricing`. */
   maxReserveAmountUsdc?: string
   /** Chain reads behind `GET /_antseed/balances`; absent when payments are disabled. */
@@ -401,7 +397,7 @@ interface ModelRouteVerdict {
   selection?: RouteSelection
 }
 
-export interface RoutePreviewCandidate {
+interface RoutePreviewCandidate {
   peerId: string
   displayName: string | null
   rank: number | null
@@ -416,28 +412,7 @@ export interface RoutePreviewCandidate {
   /** The score before a DIFF cut; present only when one applies. */
   trustScoreBeforeCut?: number
   selection: RouteSelection | null
-  /** Why an eligible seller would not answer the preview's `identity` now, as far as the buyer knows; null without one. */
-  unavailable: string | null
   health: ServiceHealth | null
-}
-
-/** The answer of `GET /_antseed/route-preview`. */
-export interface RoutePreviewResponse {
-  model: string
-  /** As in the request. An older buyer leaves it out, and has ignored it. */
-  protocol: ServiceApiProtocol | null
-  /** The one seller that gets every request, which the candidates do not show. */
-  pinnedPeerId: string | null
-  /** The most that is signed for a request beyond its estimated cost, as this buyer was started; its config file, or the gateway's, can say something else by now. */
-  maxPerRequestUsdc: string | null
-  /** The most that a new payment channel reserves, likewise. */
-  maxReserveAmountUsdc: string | null
-  candidates: RoutePreviewCandidate[]
-  /**
-   * The top level of the chain (hard limits plus routing preferences), so the
-   * console can show it (max pricing lives in the router plugin's config).
-   */
-  buyer: RoutingPolicy
 }
 
 type RequestPolicyResult =
@@ -1787,7 +1762,6 @@ export class BuyerProxy {
 
   private readonly _minPeerReputation: number | null
   private readonly _maxPricing: TokenPricingUsdPerMillion | null
-  private readonly _maxPerRequestUsdc: string | null
   private readonly _maxReserveAmountUsdc: string | null
   /** Gateway control secret, read lazily (the gateway may create it after the buyer starts). */
   private _controlSecret: string | null = null
@@ -1808,7 +1782,6 @@ export class BuyerProxy {
     this._maxVideoDownloadBytes = config.maxVideoDownloadBytes ?? DEFAULT_BUYER_MAX_VIDEO_DOWNLOAD_BYTES
     this._minPeerReputation = config.minPeerReputation ?? null
     this._maxPricing = config.maxPricing ? { ...config.maxPricing } : null
-    this._maxPerRequestUsdc = config.maxPerRequestUsdc ?? null
     this._maxReserveAmountUsdc = config.maxReserveAmountUsdc ?? null
     this._balanceReader = config.balanceReader ?? null
     this._restartHandler = config.onRestartRequested ?? null
@@ -2395,8 +2368,8 @@ export class BuyerProxy {
     // A seller that asked this buyer to come back later, through this
     // provider, for this service goes after the others until then: it draws
     // no traffic and is not probed, but stays eligible, so it is still tried
-    // when they all fail. Previews and listings show the order without these
-    // marks; a preview names the marked sellers (`unavailable`).
+    // when they all fail. Previews and listings carry no buyer identity of
+    // their own, so they show the order without these marks.
     const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
     const isRateLimited = (candidate: (typeof ranked)[number]): boolean =>
       !input.deterministic
@@ -2647,43 +2620,10 @@ export class BuyerProxy {
     return turn(ready)
   }
 
-  /**
-   * Why a seller that routing would try can't be expected to answer `buyerIdentity` now, or null. Routing tries it all
-   * the same, after the others: too late for a client who pays before the request is sent.
-   */
-  private async _unavailableReason({ peer, offer, serviceId, selection }: ModelRouteVerdict, policy: RoutingPolicy | null, buyerIdentity: string | undefined, signal: AbortSignal): Promise<string | null> {
-    const now = this._now()
-    if (this._isRateLimited(buyerIdentity, peer.peerId, offer.provider, serviceId, now)) return 'asked this wallet to come back later'
-    if (!isPricedService(offer) && parseFreeTierProgram(peer.capabilities, serviceId)?.base.stakersOnly) return 'is free only for its stakers'
-    if (leftUnanswered(this._peerHealth.get(peer.peerId), now)) return 'did not answer the last request'
-    if (selection?.failing || selection?.coolingDown) return 'keeps failing'
-    if (selection?.maxConcurrency && selection.inFlight >= selection.maxConcurrency) return 'has no room for another request'
-    const requireVerified = policy?.requireVerified === true
-    const requireTee = policy?.requireTee === true
-    if (!this._verifier?.require && !requireVerified && !requireTee) return null
-    // The check that a request makes before it goes to a seller. One that follows soon reuses its verdict.
-    const { ok, reason } = await this._verifyPeer(peer, signal, { requireVerified, requireTee, buyerIdentity })
-    return ok ? null : `failed required verification (${reason ?? 'failed'})`
-  }
-
-  /**
-   * `_unavailableReason` of each seller that routing would try, the best first. Only a few are verified at once, because
-   * requests need some of the buyer's checks too. They share the time that a request gives to one seller, and none gets
-   * more than a third of it, so that those that hang don't hide the others.
-   */
-  private async _unavailableReasons(verdicts: ModelRouteVerdict[], policy: RoutingPolicy | null, buyerIdentity: string | undefined): Promise<Map<ModelRouteVerdict, string | null>> {
-    const sellers = verdicts.filter(({ eligible }) => eligible).sort((a, b) => a.rank! - b.rank!)
-    const deadline = AbortSignal.timeout(VERIFY_TIMEOUT_MS)
-    return new Map(await mapConcurrently(sellers, 4, async (verdict) => {
-      const signal = AbortSignal.any([deadline, AbortSignal.timeout(VERIFY_TIMEOUT_MS / 3)])
-      return [verdict, await this._unavailableReason(verdict, policy, buyerIdentity, signal)] as const
-    }))
-  }
-
   /** `GET /_antseed/route-preview`: what routing would do for a model-only request, ineligible sellers included. */
-  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, buyerIdentity?: string | null): Promise<RoutePreviewCandidate[]> {
+  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null): Promise<RoutePreviewCandidate[]> {
     const peers = await this._getPeers()
-    const plan = this._planChatModelRoutes(peers, model, requestPolicy, requestProtocol)
+    const plan = this._planChatModelRoutes(peers, model, requestPolicy)
     const effective = plan.effectivePolicy
     const modelAllowed = policyAllowsModel(effective, model)
     // Routing never considers a service its seller announces as failing, so
@@ -2705,11 +2645,9 @@ export class BuyerProxy {
         cachedInputUsdPerMillion: offer.cachedInputUsdPerMillion ?? null,
         ...(peer ? previewTrust(this._modelTrust(peer, offer.serviceId ?? null)) : { trustScore: null }),
         selection: null,
-        unavailable: null,
         health: offer.health ?? null,
       })
     }
-    const unavailable = modelAllowed && buyerIdentity !== undefined ? await this._unavailableReasons(plan.verdicts, effective, buyerIdentity ?? undefined) : null
     return [...plan.verdicts
       .map((verdict): RoutePreviewCandidate => ({
         peerId: verdict.peer.peerId,
@@ -2722,7 +2660,6 @@ export class BuyerProxy {
         cachedInputUsdPerMillion: verdict.offer.cachedInputUsdPerMillion ?? null,
         ...previewTrust(this._modelTrust(verdict.peer, verdict.serviceId)),
         selection: modelAllowed && verdict.eligible ? verdict.selection ?? null : null,
-        unavailable: unavailable?.get(verdict) ?? null,
         health: verdict.offer.health ?? null,
       })), ...failing]
       .sort((a, b) => (a.rank ?? Number.POSITIVE_INFINITY) - (b.rank ?? Number.POSITIVE_INFINITY)
@@ -2798,16 +2735,11 @@ export class BuyerProxy {
     return true
   }
 
-  /** `GET /_antseed/route-preview?model=<id>`, optionally for requests of one `protocol` or buyer `identity`, and under a policy header. */
+  /** `GET /_antseed/route-preview?model=<id>`, optionally under a policy header. */
   private async _handleRoutePreview(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const model = url.searchParams.get('model')?.trim() ?? ''
     if (!model) {
       sendJson(res, 400, { ok: false, error: 'model is required' })
-      return
-    }
-    const protocol = url.searchParams.get('protocol')
-    if (protocol !== null && !isKnownServiceApiProtocol(protocol)) {
-      sendJson(res, 400, { ok: false, error: 'unknown protocol' })
       return
     }
     const encoded = req.headers[ROUTING_POLICY_HEADER]
@@ -2821,21 +2753,10 @@ export class BuyerProxy {
       }
       if (Object.keys(meaningfulPolicy(policy)).length === 0) policy = null
     }
-    const name = url.searchParams.get('identity') ?? undefined
-    const identity = await this._resolveBuyerIdentity(name)
-    if (identity === undefined) {
-      sendUnknownBuyerIdentity(res)
-      return
-    }
-    sendJson(res, 200, {
-      model,
-      protocol,
-      pinnedPeerId: this._pinnedPeer,
-      maxPerRequestUsdc: this._maxPerRequestUsdc,
-      maxReserveAmountUsdc: this._maxReserveAmountUsdc,
-      candidates: await this._routePreview(model, policy, protocol, name === undefined ? undefined : identity),
-      buyer: this._buyerPolicy(),
-    } satisfies RoutePreviewResponse)
+    // `buyer`: the top level of the chain (hard limits plus routing
+    // preferences), so the console can show it (max pricing lives in the
+    // router plugin's config).
+    sendJson(res, 200, { model, candidates: await this._routePreview(model, policy), buyer: this._buyerPolicy() })
   }
 
   /** `GET /_antseed/balances?identity=<name>`: on-chain balances of a buyer identity. */

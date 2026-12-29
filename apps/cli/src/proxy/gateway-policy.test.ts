@@ -1,6 +1,5 @@
 import { DEFAULT_MODEL_ROUTING_PREFERENCES } from '@antseed/node/model-routing'
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -8,7 +7,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { ANTSEED_REQUIRE_TEE_HEADER, type PeerInfo, type SerializedHttpRequest, type UnitBillingComponentV1 } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
-import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig, type RoutePreviewResponse } from './buyer-proxy.js'
+import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
 import { REQUIRED_PARAMETERS_HEADER, resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
@@ -260,7 +259,7 @@ test('route-preview shares routing logic and explains ineligible sellers', async
   assert.equal(body.model, 'gpt-5')
   const byId = new Map(body.candidates.map((candidate) => [candidate['peerId'], candidate]))
   assert.deepEqual(Object.keys(body.candidates[0]!).sort(), [
-    'cachedInputUsdPerMillion', 'displayName', 'eligible', 'health', 'inputUsdPerMillion', 'outputUsdPerMillion', 'peerId', 'rank', 'reasons', 'selection', 'trustScore', 'unavailable',
+    'cachedInputUsdPerMillion', 'displayName', 'eligible', 'health', 'inputUsdPerMillion', 'outputUsdPerMillion', 'peerId', 'rank', 'reasons', 'selection', 'trustScore',
   ])
   // Each seller's cache-read price, so a seller charging only for those isn't shown as free.
   assert.equal(byId.get(tee.peerId)?.['cachedInputUsdPerMillion'], 0.05)
@@ -281,176 +280,6 @@ test('route-preview shares routing logic and explains ineligible sellers', async
 
   const bad = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: { [GATEWAY_CONTROL_HEADER]: SECRET, [ROUTING_POLICY_HEADER]: '!!' } })
   assert.equal(bad.status, 400)
-})
-
-test('route-preview names the pinned seller, which gets every request, and what a request and a channel can take', async (t) => {
-  const h = await startHarness(t, [cheap, pricey], { pinnedPeerId: pricey.peerId, maxPerRequestUsdc: '600000', maxReserveAmountUsdc: '750000' })
-  const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy({}) })
-  const { pinnedPeerId, maxPerRequestUsdc, maxReserveAmountUsdc } = await preview.json() as RoutePreviewResponse
-  assert.deepEqual([pinnedPeerId, maxPerRequestUsdc, maxReserveAmountUsdc], [pricey.peerId, '600000', '750000'])
-})
-
-test('route-preview for one API judges a seller by the provider that a request of that API uses', async (t) => {
-  const twoProviders = (first: number, second: number, protocol: string): PeerInfo => ({
-    ...makePeer('d', { input: first, output: first, trust: 90 }),
-    providers: ['openai', 'other'],
-    providerPricing: { openai: { defaults: { inputUsdPerMillion: first, outputUsdPerMillion: first } }, other: { defaults: { inputUsdPerMillion: second, outputUsdPerMillion: second } } },
-    providerServiceApiProtocols: { openai: { services: { 'gpt-5': [protocol] } }, other: { services: { 'gpt-5': ['openai-chat-completions'] } } } as PeerInfo['providerServiceApiProtocols'],
-  })
-  for (const [peer, status] of [
-    [twoProviders(9, 1, 'openai-chat-completions'), 200],
-    [twoProviders(1, 9, 'openai-images'), 502],
-  ] as const) {
-    const h = await startHarness(t, [peer])
-    const headers = withPolicy({ maxInputUsdPerMillion: 5 })
-    assert.equal((await chat(h, headers)).status, status)
-    const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5&protocol=openai-chat-completions`, { headers })
-    const { protocol, candidates } = await preview.json() as { protocol: string; candidates: Array<{ eligible: boolean }> }
-    assert.equal(protocol, 'openai-chat-completions')
-    assert.deepEqual(candidates.map(({ eligible }) => eligible), [status === 200])
-    assert.equal((await fetch(`${h.url}/_antseed/route-preview?model=gpt-5&protocol=smtp`, { headers })).status, 400)
-  }
-})
-
-/** Why each seller that fits would not answer a wallet now, by the route preview. */
-async function unavailable(h: Harness, policy: RoutingPolicy = {}, identity = 'default'): Promise<Array<string | null>> {
-  const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5&identity=${identity}`, { headers: withPolicy(policy) })
-  const { candidates } = await preview.json() as RoutePreviewResponse
-  return candidates.filter(({ eligible }) => eligible).map(({ unavailable }) => unavailable)
-}
-
-test('route-preview tells a wallet which sellers asked it to come back later', async (t) => {
-  let now = Date.now()
-  const h = await startHarness(t, [cheap], { now: () => now })
-  ;(h.proxy as any)._buyerIdentities = { ensure: async (name: string) => name === 'team-a' }
-  ;(h.proxy as any)._node.sendRequest = async (_peer: PeerInfo, { requestId }: SerializedHttpRequest) =>
-    ({ requestId, statusCode: 429, headers: { 'content-type': 'application/json', 'retry-after': '900' }, body: Buffer.from('{}') })
-  assert.equal((await chat(h, { ...withPolicy({}), [BUYER_IDENTITY_HEADER]: 'team-a' })).status, 429)
-  assert.deepEqual([await unavailable(h, {}, 'team-a'), await unavailable(h)], [['asked this wallet to come back later'], [null]])
-  assert.equal((await chat(h, withPolicy({}))).status, 429)
-  assert.deepEqual(await unavailable(h), ['asked this wallet to come back later'])
-  now += 900_000
-  assert.deepEqual([await unavailable(h, {}, 'team-a'), await unavailable(h)], [[null], [null]])
-  assert.equal((await fetch(`${h.url}/_antseed/route-preview?model=gpt-5&identity=nobody`, { headers: withPolicy({}) })).status, 404)
-})
-
-test('route-preview tells which sellers fail, for a while after', async (t) => {
-  let now = Date.now()
-  const h = await startHarness(t, [cheap], { now: () => now })
-  const node = (h.proxy as any)._node
-  const { sendRequest } = node
-  const ask = async (status: number) => assert.equal((await chat(h, withPolicy({}))).status, status)
-  // One that can't be reached, for five minutes or until it answers.
-  const unreachable = async () => { throw new Error('connection timed out') }
-  node.sendRequest = unreachable
-  await ask(502)
-  assert.deepEqual(await unavailable(h), ['did not answer the last request'])
-  now += 5 * 60_000
-  assert.deepEqual(await unavailable(h), ['did not answer the last request'])
-  now += 1
-  assert.deepEqual(await unavailable(h), [null])
-  await ask(502)
-  node.sendRequest = sendRequest
-  now += 1
-  await ask(200)
-  assert.deepEqual(await unavailable(h), [null])
-  // One that answers, but mostly with errors.
-  node.sendRequest = async (_peer: PeerInfo, { requestId }: SerializedHttpRequest) => ({ requestId, statusCode: 500, headers: {}, body: Buffer.from('{}') })
-  await ask(500)
-  assert.deepEqual(await unavailable(h), [null])
-  for (let failures = 0; failures < 3; failures += 1) await ask(500)
-  assert.deepEqual(await unavailable(h), ['keeps failing'])
-  now += 3_600_000
-  assert.deepEqual(await unavailable(h), [null])
-  // One that routing leaves alone for a moment.
-  ;(h.proxy as any)._peerHealth.set(cheap.peerId, { failureStreak: 3, cooldownUntil: now + 30_000, lastFailureAt: now, lastReason: 'seller-5xx', windowStartedAt: now, episodeStartedAt: now, lastSuccessAt: now })
-  assert.deepEqual(await unavailable(h), ['keeps failing'])
-  now += 30_000
-  assert.deepEqual(await unavailable(h), [null])
-})
-
-test('route-preview tells which sellers are full, or free only for their stakers', async (t) => {
-  const forStakers = encodeFreeTierCapabilities({ base: { maxRequestsPerAddress: 5, maxRequestsPerIp: null, windowMs: 86_400_000, stakersOnly: true }, stakeTiers: [{ minPower: 1_000_000, multiplier: 1 }] })
-  const forAll = encodeFreeTierCapabilities({ base: { maxRequestsPerAddress: 5, maxRequestsPerIp: null, windowMs: 86_400_000 }, stakeTiers: [] })
-  for (const [price, cached, capabilities, reason] of [
-    [0, undefined, forStakers, 'is free only for its stakers'],
-    [0, undefined, forAll, null],
-    // Others pay its price.
-    [1, undefined, forStakers, null],
-    [0, 0.1, forStakers, null],
-  ] as const) {
-    const seller = { ...makePeer('a', { input: price, output: price, trust: 80, ...(cached ? { cached } : {}), capabilities }), maxConcurrency: 2 }
-    const h = await startHarness(t, [seller])
-    assert.deepEqual(await unavailable(h), [reason])
-    const inFlight = (h.proxy as any)._inFlightBySeller
-    inFlight.set(seller.peerId, 1)
-    assert.deepEqual(await unavailable(h), [reason])
-    inFlight.set(seller.peerId, 2)
-    assert.deepEqual(await unavailable(h), [reason ?? 'has no room for another request'])
-  }
-})
-
-test('route-preview checks a seller as a request does, where a policy or the buyer asks for verified ones', async (t) => {
-  const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
-  const other = makePeer('d', { input: 5, output: 5, trust: 50, capabilities: ['verifier.other-verifier'] })
-  const passes = { ok: true, verified: true }
-  const fails = { ok: false, verified: false, reason: 'wrong model' }
-  const attested = { ...passes, sellerNodeVerified: true, channelBinding: 'c'.repeat(64) }
-  for (const [peer, verifier, policy, outcome, reason] of [
-    // Any trusted verifier will do, unless a policy asks for a TEE.
-    [other, { require: false, prefer: ['other-verifier'] }, { requireVerified: true }, passes, null],
-    [other, { require: false, prefer: ['other-verifier'] }, { requireVerified: true }, fails, 'wrong model'],
-    [other, { require: true, prefer: ['other-verifier'] }, {}, passes, null],
-    [other, { require: true, prefer: ['other-verifier'] }, {}, fails, 'wrong model'],
-    [tee, { require: false }, { requireTee: true }, passes, 'TEE attestation did not pass'],
-    [tee, { require: false }, { requireTee: true }, attested, null],
-    [tee, undefined, { requireTee: true }, attested, 'TEE attestation needs verification, which is disabled on this buyer'],
-  ] as Array<[PeerInfo, BuyerProxyConfig['verifier'], RoutingPolicy, object, string | null]>) {
-    const h = await startHarness(t, [peer], verifier ? { verifier } : {})
-    let checks = 0
-    ;(h.proxy as any)._runVerifier = async () => {
-      checks += 1
-      return outcome
-    }
-    // Only a preview for a wallet asks sellers for a proof.
-    assert.equal((await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy(policy) })).status, 200)
-    assert.equal(checks, 0)
-    assert.deepEqual(await unavailable(h, policy), [reason && `failed required verification (${reason})`])
-    // The request that follows reuses the verdict.
-    assert.equal((await chat(h, withPolicy(policy))).status, reason ? 502 : 200)
-    assert.equal(checks, verifier ? 1 : 0)
-  }
-  // An optional check is left to the request: it goes to the seller all the same.
-  const h = await startHarness(t, [other], { verifier: { require: false, prefer: ['other-verifier'] } })
-  ;(h.proxy as any)._runVerifier = async () => assert.fail('not asked for')
-  assert.deepEqual(await unavailable(h), [null])
-})
-
-test('route-preview verifies the best sellers first, a few at once, and is not held up by those that hang', async (t) => {
-  // The worst first.
-  const sellers = Array.from({ length: 24 }, (_, index) => makePeer(String.fromCharCode(97 + index), { input: 5, output: 5, trust: 50 + index, capabilities: ['verifier.other-verifier'] }))
-  const h = await startHarness(t, sellers, { verifier: { require: true, prefer: ['other-verifier'] } })
-  const timeout = AbortSignal.timeout.bind(AbortSignal)
-  t.mock.method(AbortSignal, 'timeout', (ms: number) => timeout(ms / 100))
-  const checked: string[] = []
-  let running = 0
-  let most = 0
-  ;(h.proxy as any)._runVerifier = async ({ peerId }: PeerInfo, _policy: object, signal: AbortSignal) => {
-    signal.throwIfAborted()
-    checked.push(peerId)
-    if (checked.length === 5) return { ok: true, verified: true }
-    running += 1
-    most = Math.max(most, running)
-    await once(signal, 'abort')
-    running -= 1
-    throw signal.reason
-  }
-  const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5&identity=default`, { headers: withPolicy({}) })
-  const { candidates } = await preview.json() as RoutePreviewResponse
-  assert.deepEqual(candidates.filter(({ unavailable }) => unavailable === null), [candidates[4]])
-  assert.deepEqual(checked, candidates.slice(0, checked.length).map(({ peerId }) => peerId))
-  assert.equal(most, 4)
-  assert.ok(checked.length < sellers.length, 'the preview ends after the time that a request gives to one seller')
 })
 
 test('route-preview carries each seller\'s last announced self health check, failing ones included', async (t) => {

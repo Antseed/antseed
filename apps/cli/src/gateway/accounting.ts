@@ -122,12 +122,9 @@ type Hold = {
   keyId: string
   memberId: string | null
   workspaceId: string
-  buyerIdentity: string
   amountUsdc: number
   finished: boolean
   timer: ReturnType<typeof setTimeout> | null
-  /** What the buyer last signed for an answer. */
-  signed?: AttributedSpendEvent
   /** A video create whose stored reservation has not been resolved yet (see `admit`). */
   reserved?: boolean
   /** A video create still waiting for its price: it holds the whole room it was told about. */
@@ -149,8 +146,6 @@ export interface AdmitOptions {
   videoCreate?: boolean
   /** A video job's own poll or download, admitted without that job's commitment. */
   videoJob?: string
-  /** The tag of a sold request, whose whole hold must fit: before it is paid for, and again after that, into the room it has held since. */
-  saleTag?: string
 }
 
 export type Admission =
@@ -200,11 +195,6 @@ export class GatewayAccounting {
     this._loadVideoCommitments()
   }
 
-  /** What each request holds, as the config said when the gateway started. */
-  get holdUsdc(): number {
-    return this._options.holdUsdc
-  }
-
   /** In-flight holds plus accepted videos not yet charged, optionally leaving one video job out. */
   heldUsdc(keyId: string, excludeVideoJob?: string, withoutVideoCreates = false): number {
     return heldTotal(this.heldBreakdown(keyId, excludeVideoJob, withoutVideoCreates))
@@ -224,21 +214,7 @@ export class GatewayAccounting {
     return heldTotal(this._held((hold) => hold.workspaceId === workspaceId, excludeVideoJob, withoutVideoCreates))
   }
 
-  /**
-   * How many requests a wallet may still have to pay for: those in flight, and those that ended in the last minute.
-   * With `seller`, without those that ended and whose answer from this seller the buyer had signed for before `since`.
-   */
-  openRequests(buyerIdentity: string, seller?: { peerId: string; since: number }): number {
-    let count = 0
-    for (const hold of this._holds.values()) {
-      if (hold.buyerIdentity !== buyerIdentity) continue
-      if (seller && hold.finished && hold.signed?.sellerPeerId === seller.peerId && hold.signed.at < seller.since) continue
-      count += 1
-    }
-    return count
-  }
-
-  private _held(match: (hold: Omit<Hold, 'buyerIdentity' | 'finished' | 'timer'>) => boolean, excludeVideoJob?: string, withoutVideoCreates = false): HeldBreakdown {
+  private _held(match: (hold: Omit<Hold, 'finished' | 'timer'>) => boolean, excludeVideoJob?: string, withoutVideoCreates = false): HeldBreakdown {
     const held: HeldBreakdown = { requestsUsdc: 0, videoUsdc: 0 }
     for (const hold of this._holds.values()) {
       if (!match(hold) || (withoutVideoCreates && hold.videoCreate)) continue
@@ -511,17 +487,15 @@ export class GatewayAccounting {
    * admitted without its own commitment (`videoJob`), which they would
    * otherwise count twice.
    */
-  admit(key: ApiKeyRecord, context: KeyContext = this._context(key), { videoCreate = false, videoJob, saleTag }: AdmitOptions = {}): Admission {
+  admit(key: ApiKeyRecord, context: KeyContext = this._context(key), { videoCreate = false, videoJob }: AdmitOptions = {}): Admission {
     const now = this._now()
-    const needsUsdc = saleTag ? this._options.holdUsdc : 0
-    if (saleTag) this.release(saleTag)
     // A job that still holds its price already covers its delivery's charge, and one that holds nothing (free,
     // or already charged: the buyer charges a job once) has none to come: its own polls and download are
     // admitted even when other spend has filled the caps since, so the job can always finish (or be retired).
     const own = videoJob ? this._videoCommitments.get(videoJob) : undefined
     if (own && own.keyId === key.id && own.expiresAt > now) {
       const tag = newRequestTag()
-      this._holds.set(tag, { keyId: key.id, memberId: key.ownerMemberId, workspaceId: key.workspaceId, buyerIdentity: key.buyerIdentity, amountUsdc: 0, finished: false, timer: null, videoJob })
+      this._holds.set(tag, { keyId: key.id, memberId: key.ownerMemberId, workspaceId: key.workspaceId, amountUsdc: 0, finished: false, timer: null, videoJob })
       return { ok: true, tag, remainingUsdc: null }
     }
     let remainingUsdc: number | null = null
@@ -531,10 +505,10 @@ export class GatewayAccounting {
       const spent = this._store.spendByPeriod(scope, now, periods)
       const parts = held()
       const heldUsdc = heldTotal(parts)
-      const breach = findLimitBreach(limits, spent, heldUsdc, now, needsUsdc)
+      const breach = findLimitBreach(limits, spent, heldUsdc, now)
       if (breach) {
         // Room a create holds while it is priced comes back in seconds: say so, rather than that the cap is reached.
-        if (findLimitBreach(limits, spent, heldTotal(held(true)), now, needsUsdc) === null) return { ok: false, breach: null, reason: 'video_pricing' }
+        if (findLimitBreach(limits, spent, heldTotal(held(true)), now) === null) return { ok: false, breach: null, reason: 'video_pricing' }
         return { ok: false, breach: { ...breach, level, heldRequestsUsdc: parts.requestsUsdc, heldVideoUsdc: parts.videoUsdc } }
       }
       for (const period of periods) {
@@ -546,12 +520,11 @@ export class GatewayAccounting {
     // holds all of that until the buyer reports the price: two creates in flight
     // at once cannot both be told the same room.
     if (videoCreate && remainingUsdc !== null) remainingUsdc = Math.min(remainingUsdc, this._maxVideoRequestUsdc)
-    const tag = saleTag ?? newRequestTag()
+    const tag = newRequestTag()
     const hold: Hold = {
       keyId: key.id,
       memberId: key.ownerMemberId,
       workspaceId: key.workspaceId,
-      buyerIdentity: key.buyerIdentity,
       amountUsdc: videoCreate && remainingUsdc !== null ? remainingUsdc : this._options.holdUsdc,
       finished: false,
       timer: null,
@@ -591,14 +564,6 @@ export class GatewayAccounting {
     hold.timer.unref?.()
   }
 
-  /** Holds room for the last requests of a key before a restart: their cost, and the credits that they took, may not show yet. */
-  resumeHolds(keyId: string): void {
-    for (const { tag, ...request } of this._store.requestsEndedSince(keyId, this._now() - this._settleGraceMs)) {
-      this._holds.set(tag, { ...request, amountUsdc: this._options.holdUsdc, finished: false, timer: null })
-      this.finish(tag)
-    }
-  }
-
   /**
    * Settle spend events reported by the buyer. Unknown tags belong to other
    * clients; an event signed by a different identity than the key's is ignored.
@@ -636,11 +601,7 @@ export class GatewayAccounting {
       // The rest stays until the grace period ends: one request can sign
       // several deltas, and later ones still need to be covered.
       const hold = this._holds.get(event.tag)
-      if (!hold) continue
-      hold.amountUsdc = Math.max(0, hold.amountUsdc - parseBaseUnits(event.amountUsdc))
-      // Only what is signed for an answer names its request and counts tokens; more room for the seller counts none.
-      const tokens = parseBaseUnits(event.inputTokens) + parseBaseUnits(event.outputTokens)
-      if (event.requestId !== null && event.purpose !== 'routing' && tokens > 0) hold.signed = event
+      if (hold) hold.amountUsdc = Math.max(0, hold.amountUsdc - parseBaseUnits(event.amountUsdc))
     }
     return recorded
   }
