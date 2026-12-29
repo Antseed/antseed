@@ -20,11 +20,12 @@ import {
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
 import { parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
 import { TOOL_PREFIX } from './tools.js';
-import { AnswerEnd, hasInternalCall, isAnswer, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
+import { AnswerEnd, hasInternalCall, isAnswer, isStart, LoopUsage, separateEvents, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/** A buyer pays for the output of this many rounds and the answer: `AGENT_OUTPUT_MULTIPLIER` in `packages/buyer-core/src/estimated-usage.ts`. */
 const DEFAULT_MAX_ITERATIONS = 5;
 
 export interface AgentLoopOptions {
@@ -126,7 +127,7 @@ function forwardChunkAsEvents(
     ...(chunk.data.length > 0 ? eventBuffer.push(chunk.data) : []),
     ...(chunk.done ? eventBuffer.flush() : []),
   ];
-  for (const event of events) forwardEvent(event);
+  for (const event of events.flatMap(separateEvents)) forwardEvent(event);
   if (chunk.data.length === 0) {
     // Empty keep-alive or terminal marker — no new payload to frame, but a
     // terminal chunk may still flush a nonempty unterminated tail buffered
@@ -280,20 +281,26 @@ export async function runAgentLoopStream(
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   const usage = new LoopUsage(format);
   const sent: Uint8Array[] = [];
-  let headersSent = false;
   /** The headers of the event stream the buyer receives, once it started. */
   let streamHeaders: Record<string, string> | undefined;
   let messageStartSent = false;
-  const onResponseStart = (res: SerializedHttpResponse): void => {
-    if (headersSent) return;
-    headersSent = true;
-    if (!Object.entries(res.headers).some(([name, value]) => name.toLowerCase() === 'content-type' && value.includes('json'))) streamHeaders = res.headers;
+  const onResponseStart = (res: SerializedHttpResponse, end: AnswerEnd): void => {
+    if (Object.entries(res.headers).some(([name, value]) => name.toLowerCase() === 'content-type' && value.toLowerCase().includes('json'))) end.jsonStart = res;
+    if (end.jsonStart || streamHeaders) return;
+    streamHeaders = res.headers;
     sent.push(res.body);
     callbacks.onResponseStart(res);
   };
   /** End the loop with a call's response. One without events, after a round that was streamed, is delivered as events. */
   const finish = (requestBody: Uint8Array, response: SerializedHttpResponse, end: AnswerEnd, isHidden = false): SerializedHttpResponse => {
-    if (!streamHeaders || end.isUsed || usage.calls === 0) return usage.finish(requestBody, response, end, undefined, isHidden);
+    if (!streamHeaders || end.isUsed || usage.calls === 0) {
+      const result = usage.finish(requestBody, response, end, undefined, isHidden);
+      if (end.jsonStart) {
+        callbacks.onResponseStart({ ...end.jsonStart, body: new Uint8Array(0) });
+        callbacks.onResponseChunk({ requestId: req.requestId, data: result.body, done: true });
+      }
+      return result;
+    }
     return usage.finish(requestBody, { ...response, headers: streamHeaders, body: end.deliver(response) }, end, undefined, !isAnswer(response.body, format));
   };
   /** What of a call's event the buyer may see. */
@@ -331,8 +338,9 @@ export async function runAgentLoopStream(
     };
     try {
       streamResponse = await inner.handleRequestStream!(augReq, {
-        onResponseStart,
+        onResponseStart: (res) => onResponseStart(res, end),
         onResponseChunk: (chunk) => {
+          if (end.jsonStart) return;
           end.isUsed ||= chunk.done || chunk.data.length > 0;
           // Once suppression starts, drop everything of this iteration, including the provider's done chunk.
           if (suppressingChunks) return;
@@ -357,10 +365,7 @@ export async function runAgentLoopStream(
         responseBody = encoder.encode(JSON.stringify(cleaned));
       } catch { /* non-JSON — use as-is */ }
       const cleanedResponse = { ...response, body: responseBody };
-      if (!headersSent) {
-        callbacks.onResponseStart(cleanedResponse);
-        headersSent = true;
-      }
+      if (!streamHeaders) callbacks.onResponseStart(cleanedResponse);
       callbacks.onResponseChunk({ requestId: req.requestId, data: responseBody, done: true });
       return cleanedResponse;
     }
@@ -413,8 +418,9 @@ export async function runAgentLoopStream(
     end.event(visible(event));
   };
   const response = await inner.handleRequestStream!(finalReq, {
-    onResponseStart,
+    onResponseStart: (res) => onResponseStart(res, end),
     onResponseChunk: (chunk) => {
+      if (end.jsonStart) return;
       end.isUsed ||= chunk.done || chunk.data.length > 0;
       forwardChunkAsEvents(chunk, finalEventBuffer, forwardFinalEvent, (c) => { end.marker(c); });
     },

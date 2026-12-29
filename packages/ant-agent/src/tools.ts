@@ -281,22 +281,23 @@ export function appendToolLoop(
 
 // ─── Response stripping ─────────────────────────────────────────
 
+/** Whether an entry of an upstream's list, which can hold anything, names one of the agent's tools. */
+const isInternal = (entry: { name?: unknown } | null | undefined): boolean => typeof entry?.name === 'string' && entry.name.startsWith(TOOL_PREFIX);
+
 /**
- * Strip antseed_* tool-call blocks from a response body.
+ * Strip antseed_* tool-call blocks from a response body. One of another shape stays as it is.
  */
 export function stripInternalToolCalls(
   responseBody: Record<string, unknown>,
   format: RequestFormat,
 ): Record<string, unknown> {
   if (format === 'openai') {
-    const choices = responseBody.choices as { message: Record<string, unknown> }[] | undefined;
-    if (!choices?.length) return responseBody;
+    const choices = responseBody.choices as ({ message?: Record<string, unknown> } | null)[] | undefined;
+    if (!Array.isArray(choices)) return responseBody;
     const cleaned = choices.map(choice => {
-      if (!choice.message?.tool_calls) return choice;
+      if (!Array.isArray(choice?.message?.tool_calls)) return choice;
       const msg = { ...choice.message };
-      msg.tool_calls = (msg.tool_calls as { function: { name: string } }[]).filter(
-        tc => !tc.function.name.startsWith(TOOL_PREFIX),
-      );
+      msg.tool_calls = (msg.tool_calls as ({ function?: { name?: unknown } } | null)[]).filter(tc => !isInternal(tc?.function));
       if ((msg.tool_calls as unknown[]).length === 0) {
         delete msg.tool_calls;
         return { ...choice, message: msg, finish_reason: 'stop' };
@@ -307,13 +308,11 @@ export function stripInternalToolCalls(
   }
 
   if (format === 'openai-responses') {
-    const output = responseBody.output as { type: string; name?: string }[] | undefined;
-    if (!output) return responseBody;
-    const filtered = output.filter(
-      item => !(item.type === 'function_call' && item.name?.startsWith(TOOL_PREFIX)),
-    );
+    const output = responseBody.output as ({ type?: unknown; name?: unknown } | null)[] | undefined;
+    if (!Array.isArray(output)) return responseBody;
+    const filtered = output.filter(item => !(item?.type === 'function_call' && isInternal(item)));
     const wasStripped = filtered.length < output.length;
-    const hasRemainingFunctionCall = filtered.some(i => i.type === 'function_call');
+    const hasRemainingFunctionCall = filtered.some(i => i?.type === 'function_call');
     return {
       ...responseBody,
       output: filtered,
@@ -321,13 +320,11 @@ export function stripInternalToolCalls(
     };
   }
 
-  const content = responseBody.content as { type: string; name?: string }[] | undefined;
-  if (!content) return responseBody;
-  const filtered = content.filter(
-    block => !(block.type === 'tool_use' && block.name?.startsWith(TOOL_PREFIX)),
-  );
+  const content = responseBody.content as ({ type?: unknown; name?: unknown } | null)[] | undefined;
+  if (!Array.isArray(content)) return responseBody;
+  const filtered = content.filter(block => !(block?.type === 'tool_use' && isInternal(block)));
   const wasStripped = filtered.length < content.length;
-  const hasRemainingToolUse = filtered.some(b => b.type === 'tool_use');
+  const hasRemainingToolUse = filtered.some(b => b?.type === 'tool_use');
   return {
     ...responseBody,
     content: filtered,

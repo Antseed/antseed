@@ -34,6 +34,15 @@ const payloadOf = (event: string): Json | undefined => {
   return payload && { type: fields(event, 'event').pop(), ...payload };
 };
 
+/** The events in a text without a blank line: more than one if the upstream left out the blank lines between them, so that each data line is a payload of its own. */
+export function separateEvents(event: string): string[] {
+  const data = fields(event, 'data');
+  if (data.length < 2 || payloadOf(event) || !data.every((line) => line === '[DONE]' || parseObject(line))) return [event];
+  const eol = /\r\n?|\n/.exec(event)![0];
+  const events = event.split(/(?<=^data:[^\r\n]*(?:\r\n?|\n))(?=.)/m);
+  return events.map((each, index) => (index < events.length - 1 ? each + eol : each));
+}
+
 /** `event` with `payload` as its data, in one line. Its other lines stay, and a `[DONE]` next to the data follows in an event of its own: readers take an event's data as one JSON value. */
 function withPayload(event: string, payload: Json): string {
   let line = `data: ${JSON.stringify(payload)}`;
@@ -52,8 +61,9 @@ export function hasInternalCall(event: string): boolean {
   // Data that can't be read is not taken apart: a name in it hides it.
   if (!payload) return event.includes(`"name":"${TOOL_PREFIX}`) || event.includes(`"name": "${TOOL_PREFIX}`);
   const { output } = isObject(payload.response) ? payload.response : payload;
-  return [payload.item, ...(Array.isArray(output) ? output : [])]
-    .some((item) => isObject(item) && item.type === 'function_call' && String(item.name).startsWith(TOOL_PREFIX));
+  // The end of a call's arguments can be the first event that names the tool.
+  return [payload, payload.item, ...(Array.isArray(output) ? output : [])]
+    .some((item) => isObject(item) && /^(function_call|response\.function_call_arguments\.done)$/.test(String(item.type)) && String(item.name).startsWith(TOOL_PREFIX));
 }
 
 /** An event of a Responses stream that repeats the request, with the buyer's own `instructions` and without the agent's tools. Any other stays as it is. */
@@ -113,7 +123,7 @@ function completedCall(statusCode: number, text: string, format: RequestFormat):
   const json = parseObject(text);
   if (statusCode >= 400 || /\r(?!\n)/.test(text)) return undefined;
   if (json) return !saysFailure(json, format) && !hasFailedChoice(json) && reportsTokens(json) ? [json] : undefined;
-  const events = text.split(SSE_EVENT_DELIMITER);
+  const events = text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents);
   const payloads: Json[] = [];
   let isDone = false;
   let isMetered = false;
@@ -193,7 +203,8 @@ export class LoopUsage {
   finish(requestBody: Uint8Array, response: SerializedHttpResponse, end?: AnswerEnd, cleaned?: Json, isHidden = false): SerializedHttpResponse {
     const report = this.calls > 0 && !isHidden && isAnswer(response.body, this._format) ? this.add(requestBody, response) : (this._sum = undefined);
     const json = cleaned ?? parseObject(response.body);
-    end?.release(json ? undefined : this._sum, report);
+    // A stream the provider returned without sending it stays as it is.
+    end?.release(json || !end.isUsed ? undefined : this._sum, report);
     if (!json) return end?.sent.length ? { ...response, body: Buffer.concat(end.sent) } : response;
     const holder = usageHolder(json);
     if (this._sum && holder) holder.usage = usageOf(this._sum, this._format, holder.usage);
@@ -210,6 +221,8 @@ export class AnswerEnd {
   private readonly _held: { chunk: SerializedHttpResponseChunk; payload?: Json; isReadable: boolean }[] = [];
   /** Whether the call streamed anything, forwarded or not. */
   isUsed = false;
+  /** The start of a call that answers in JSON. It waits with its body for the outcome: the body can call the agent's tools, and a stream may have begun. */
+  jsonStart?: SerializedHttpResponse;
 
   constructor(
     private readonly _requestId: string,
@@ -229,6 +242,7 @@ export class AnswerEnd {
   deliver({ statusCode, body }: SerializedHttpResponse): Uint8Array {
     const json = statusCode < 400 ? parseObject(body) : undefined;
     const text = json && !saysFailure(json, this._format) ? answerEvents(stripInternalToolCalls(json, this._format), this._format) : failureEvent(this._format);
+    this.isUsed = true;
     // A blank line first, in case the round before did not end in one.
     for (const event of `\n\n${text}`.split(/(?<=\n\n)/)) this.event(event);
     this.marker({ requestId: this._requestId, data: new Uint8Array(0), done: true });
@@ -260,13 +274,17 @@ export class AnswerEnd {
     else this._send(chunk);
   }
 
-  /** Send what is held, with `total` in its last usage report, else in the event that ends a Responses answer or has the stop reason of a Messages one, else in a chat event of its own, unless held data can't be read. */
+  /** Send what is held, with `total` in its last usage report, else in the event that ends a Responses answer or has the stop reason of a Messages one, else in an event of its own before the end, unless held data can't be read. */
   release(total?: Tokens, report?: Json): void {
     const held = this._held.splice(0);
     const adds = total && report && held.every(({ isReadable }) => isReadable);
     const lastOf = (holds: (payload?: Json) => unknown) => (adds ? held.filter(({ payload }) => holds(payload)).pop() : undefined);
     const last = lastOf(usageHolder) ?? lastOf((payload) => payload?.type === 'message_delta' || (this._format === 'openai-responses' && isEnd(payload, this._format)));
-    if (adds && !last && this._format === 'openai') this._send({ requestId: this._requestId, data: encoder.encode(`data: ${JSON.stringify({ ...report, choices: [], usage: usageOf(total, this._format, report.usage) })}\n\n`), done: false });
+    if (adds && !last) {
+      const usage = usageOf(total, this._format, usageHolder(report)?.usage);
+      const text = this._format === 'openai' ? `data: ${JSON.stringify({ ...report, choices: [], usage })}` : `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: null, stop_sequence: null }, usage })}`;
+      this._send({ requestId: this._requestId, data: encoder.encode(`${text}\n\n`), done: false });
+    }
     for (const each of held) {
       if (total && each === last && each.payload) {
         const holder: Json = usageHolder(each.payload) ?? (each.payload.response as Json | undefined) ?? each.payload;

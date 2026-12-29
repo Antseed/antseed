@@ -336,6 +336,8 @@ export function answerEvents(answer: Item, format: RequestFormat): string {
     const choices = listOf(answer.choices);
     add(null, { ...chunk, choices: choices.map(({ message, ...choice }) => {
       const { tool_calls, ...delta } = isItem(message) ? message : {};
+      // A delta's content is text only, a message's can be a list of parts.
+      if (Array.isArray(delta.content)) delta.content = listOf(delta.content).map(({ text, refusal }) => text ?? refusal).filter((part) => typeof part === 'string').join('');
       const calls = listOf(tool_calls).map((call, index) => ({ ...call, index }));
       return { ...choice, delta: { ...delta, ...(calls.length > 0 ? { tool_calls: calls } : {}) }, finish_reason: null };
     }) });

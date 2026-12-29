@@ -901,7 +901,7 @@ describe('agent loop usage of an irregular loop', () => {
     ['the finish reason is empty', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":""')], 3300],
     ['the stop reason is true', 'anthropic', [messagesCall, messagesAnswer.replace('"stop_reason":"end_turn"', '"stop_reason":true').replace(/event: message_stop[^]*/, '')], 3300],
     ['[DONE] shares its event with other data', 'chat', [chatCall, chatEnd.replace('"finish_reason":"stop"', '"finish_reason":null') + 'data: garbage\ndata: [DONE]\n\n'], 3300],
-    ['the finish reason is in an event that is not valid JSON', 'chat', [chatCall, chatEnd.replace(/\n\n(data: [^\n]*"finish_reason":"stop")/, '\n$1')], 3300],
+    ['the finish reason is in an event that is not valid JSON', 'chat', [chatCall, chatEnd.replace(/\n\n(data: [^\n]*"finish_reason":"stop")/, '\n\ndata: garbage\n$1')], 3300],
   ])('%s: the bytes and the price stay', async (_name, format, bodies, price) => {
     for (const maxIterations of [5, bodies.length - 1]) {
       const { received, text } = await stream(scriptedProvider(bodies), format, maxIterations);

@@ -1,0 +1,418 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Wallet } from 'ethers';
+import { createStreamingAdapter } from '@antseed/api-adapter';
+import { usageForBilling } from '@antseed/buyer-core';
+import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
+import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
+import { SellerPaymentManager } from '../src/payments/seller-payment-manager.js';
+import { ChannelStore } from '../src/payments/channel-store.js';
+import { DepositsClient } from '../src/payments/evm/deposits-client.js';
+import { PaymentMux } from '../src/p2p/payment-mux.js';
+import { ProxyMux } from '../src/proxy/proxy-mux.js';
+import { VerificationMux } from '../src/verification/verification-mux.js';
+import { BuyerRequestHandler } from '../src/buyer-request-handler.js';
+import { SellerRequestHandler } from '../src/seller-request-handler.js';
+import { ExposedSseStream, type SellerCost } from '../src/utils/response-body.js';
+import { parseResponseUsage } from '../src/utils/response-usage.js';
+import { AntAgentProvider } from '../../ant-agent/src/provider.js';
+import type { AntAgentDefinition } from '../../ant-agent/src/loader.js';
+import { connectionPair, wireFrames } from './helpers/framed-connection.js';
+import { fakeChannelChain } from './helpers/fake-channel-chain.js';
+import { toPeerId, type PeerInfo } from '../src/types/peer.js';
+import type { Identity } from '../src/p2p/identity.js';
+import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
+import type { SerializedHttpRequest, SerializedHttpResponse } from '../src/types/http.js';
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+const AGENT: AntAgentDefinition = {
+  name: 'test-agent',
+  persona: 'Answer using knowledge modules.',
+  guardrails: [],
+  knowledge: [{ name: 'facts', description: 'Facts', content: 'The answer is 42.' }],
+};
+
+function makeIdentity(): Identity {
+  const wallet = new Wallet('0x' + randomBytes(32).toString('hex'));
+  return {
+    wallet,
+    peerId: toPeerId(wallet.address.slice(2).toLowerCase()),
+    privateKey: Buffer.from(wallet.privateKey.slice(2), 'hex'),
+  };
+}
+
+function sse(events: [string | null, unknown][]): string {
+  return events
+    .map(([name, data]) => `${name ? `event: ${name}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`)
+    .join('');
+}
+
+describe('agent loop billing and framing regressions', () => {
+  let directory: string;
+  const cleanups: Array<() => void> = [];
+
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), 'antseed-agent-reg-'));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const fn of cleanups.splice(0)) fn();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  function setupStack(opts: {
+    pricing: { inputUsdPerMillion: number; outputUsdPerMillion: number; cachedInputUsdPerMillion?: number };
+    maxPerRequestUsdc: bigint;
+    upstream: (req: SerializedHttpRequest, cb?: ProviderStreamCallbacks) => Promise<SerializedHttpResponse>;
+  }) {
+    const buyerIdentity = makeIdentity();
+    const sellerIdentity = makeIdentity();
+    const buyerStore = new ChannelStore(join(directory, 'buyer'));
+    const sellerStore = new ChannelStore(join(directory, 'seller'));
+    cleanups.push(() => { buyerStore.close(); sellerStore.close(); });
+
+    vi.spyOn(DepositsClient.prototype, 'getBuyerBalance').mockResolvedValue({
+      available: 50_000_000n,
+      reserved: 0n,
+      lastActivityAt: 0n,
+    });
+
+    const common = { rpcUrl: 'http://127.0.0.1:1', chainId: 31337, channelsContractAddress: '0x' + 'cc'.repeat(20) };
+    const buyer = new BuyerPaymentManager(buyerIdentity, {
+      ...common,
+      depositsContractAddress: '0x' + 'dd'.repeat(20),
+      usdcAddress: '0x' + 'ee'.repeat(20),
+      identityRegistryAddress: '0x' + 'ff'.repeat(20),
+      defaultAuthDurationSecs: 3600,
+      maxPerRequestUsdc: opts.maxPerRequestUsdc,
+      maxReserveAmountUsdc: 5_000_000n,
+      dataDir: join(directory, 'buyer'),
+    }, buyerStore);
+    buyer.setSigner(buyerIdentity.wallet);
+
+    const seller = new SellerPaymentManager(sellerIdentity, {
+      ...common,
+      dataDir: join(directory, 'seller'),
+      minBudgetPerRequest: '1000',
+      readBuyerAvailableDeposit: vi.fn(async () => 50_000_000n),
+    }, sellerStore);
+
+    const { chain, reserve } = fakeChannelChain(seller.channelsClient, {
+      buyerAddress: buyerIdentity.wallet.address,
+      sellerAddress: sellerIdentity.wallet.address,
+      firstSignCap: 5_000_000n,
+    });
+
+    const inner: Provider = {
+      name: 'mock',
+      services: ['test-model'],
+      pricing: { defaults: opts.pricing },
+      maxConcurrency: 4,
+      getCapacity: () => ({ current: 0, max: 4 }),
+      handleRequest: (req) => opts.upstream(req),
+      handleRequestStream: (req, cb) => opts.upstream(req, cb),
+    };
+    const agent = new AntAgentProvider(inner, AGENT);
+
+    const { buyerSide, sellerSide } = connectionPair();
+    const sellerPayment = new PaymentMux(sellerSide);
+    const sellerVerification = new VerificationMux(sellerSide);
+    sellerPayment.onSpendingAuth((p) => { void seller.handleSpendingAuth(buyerIdentity.peerId, p, sellerPayment); });
+    sellerPayment.onCloseChannelRequest((p) => {
+      void seller.handleCloseChannelRequest(buyerIdentity.peerId, p, sellerPayment).then((r) => sellerPayment.sendCloseChannelResult(r));
+    });
+
+    const sellerHandler = new SellerRequestHandler({
+      identity: sellerIdentity,
+      providers: [agent],
+      sellerPaymentManager: seller,
+      sessionTracker: null,
+      channelsClient: seller.channelsClient,
+      announcer: null,
+      emit: () => false,
+    });
+    const { mux: sellerProxy } = sellerHandler.handleConnection(sellerSide, buyerIdentity.peerId, sellerPayment, sellerVerification);
+    wireFrames(sellerSide, { proxy: sellerProxy, payment: sellerPayment, verification: sellerVerification });
+
+    const negotiator = new BuyerPaymentNegotiator(
+      buyerIdentity,
+      buyer,
+      new DepositsClient({ rpcUrl: common.rpcUrl, contractAddress: '0x' + 'dd'.repeat(20), usdcAddress: '0x' + 'ee'.repeat(20), evmChainId: 31337 } as any),
+      seller.channelsClient,
+      buyerStore,
+      {},
+      { emit: () => false },
+    );
+    const buyerPayment = negotiator.getOrCreatePaymentMux(sellerIdentity.peerId, buyerSide);
+    const buyerProxy = new ProxyMux(buyerSide);
+    const buyerVerification = new VerificationMux(buyerSide);
+    wireFrames(buyerSide, { proxy: buyerProxy, payment: buyerPayment, verification: buyerVerification });
+
+    const buyerHandler = new BuyerRequestHandler({ requestTimeoutMs: 30_000 }, {
+      localPeerId: buyerIdentity.peerId,
+      negotiator,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => buyerSide as any,
+      getMux: () => buyerProxy,
+      getVerificationMux: () => buyerVerification,
+      registerPaymentMux: () => {},
+    });
+
+    const peer = {
+      peerId: sellerIdentity.peerId,
+      lastSeen: Date.now(),
+      providers: ['mock'],
+      providerServiceApiProtocols: { mock: { services: { 'test-model': ['openai-chat-completions'] } } },
+      providerPricing: { mock: { defaults: opts.pricing } },
+    } as unknown as PeerInfo;
+
+    const settle = async () => {
+      for (let i = 0; i < 4; i++) {
+        await negotiator.drainPendingNeedAuth();
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    };
+
+    return { buyerHandler, negotiator, buyerConn: buyerSide, peer, chain, reserve, settle };
+  }
+
+  it('settles default five-round agent loops without channel churn or shortfall', async () => {
+    let totalCalls = 0;
+    const h = setupStack({
+      pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 100 },
+      maxPerRequestUsdc: 50_000n,
+      upstream: async (req, cb) => {
+        totalCalls += 1;
+        const roundInReq = ((totalCalls - 1) % 6) + 1;
+        const isLast = roundInReq === 6;
+        const delta = isLast
+          ? { content: 'Done.' }
+          : { tool_calls: [{ index: 0, id: `call_${totalCalls}`, type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
+        const text = sse([
+          [null, { id: `c${totalCalls}`, choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: null }] }],
+          [null, { id: `c${totalCalls}`, choices: [{ index: 0, delta: {}, finish_reason: isLast ? 'stop' : 'tool_calls' }] }],
+          [null, { id: `c${totalCalls}`, choices: [], usage: { prompt_tokens: 0, completion_tokens: 500 } }],
+          [null, '[DONE]'],
+        ]);
+        const res: SerializedHttpResponse = {
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' },
+          body: encoder.encode(text),
+        };
+        cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+        cb?.onResponseChunk({ requestId: req.requestId, data: res.body, done: false });
+        cb?.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return res;
+      },
+    });
+
+    for (let i = 1; i <= 4; i++) {
+      const res = await h.buyerHandler.sendRequest(
+        h.peer,
+        {
+          requestId: `req-${i}`,
+          method: 'POST',
+          path: '/v1/chat/completions',
+          headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' },
+          body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, max_tokens: 500, messages: [{ role: 'user', content: 'hi' }] })),
+        },
+        { onResponseStart() {}, onResponseChunk() {} },
+      );
+      expect(res.statusCode).toBe(200);
+      await h.settle();
+    }
+    await h.negotiator.requestChannelClose(h.peer.peerId, h.buyerConn);
+    await h.settle();
+
+    const totalSettledOnChain = [...h.chain.values()].reduce((acc, c) => acc + c.settled, 0n);
+    expect(h.reserve).toHaveBeenCalledTimes(1);
+    expect(totalSettledOnChain).toBe(1_200_000n);
+  }, 20_000);
+
+  it('preserves text for translated clients when a late chat JSON answer uses array content', async () => {
+    const answer = 'The answer is 42.';
+    const round1 = sse([
+      [null, { id: 'c1', object: 'chat.completion.chunk', model: 'test-model', choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] }],
+      [null, { id: 'c1', object: 'chat.completion.chunk', model: 'test-model', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] }, finish_reason: null }] }],
+      [null, { id: 'c1', object: 'chat.completion.chunk', model: 'test-model', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }],
+      [null, { id: 'c1', object: 'chat.completion.chunk', model: 'test-model', choices: [], usage: { prompt_tokens: 1000, completion_tokens: 20 } }],
+      [null, '[DONE]'],
+    ]);
+    const round2Json = JSON.stringify({
+      id: 'c2',
+      object: 'chat.completion',
+      model: 'test-model',
+      choices: [{ index: 0, message: { role: 'assistant', content: [{ type: 'text', text: answer }] }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1000, completion_tokens: 20 },
+    });
+
+    let call = 0;
+    const inner: Provider = {
+      name: 'mock',
+      services: ['test-model'],
+      pricing: { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 } },
+      maxConcurrency: 1,
+      getCapacity: () => ({ current: 0, max: 1 }),
+      handleRequest: async (req) => ({ requestId: req.requestId, statusCode: 200, headers: {}, body: new Uint8Array(0) }),
+      handleRequestStream: async (req, cb) => {
+        if (call++ === 0) {
+          const body = encoder.encode(round1);
+          cb.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+          cb.onResponseChunk({ requestId: req.requestId, data: body, done: false });
+          cb.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+          return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body };
+        }
+        return { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(round2Json) };
+      },
+    };
+
+    const req: SerializedHttpRequest = {
+      requestId: 'req-array-content',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
+    };
+    const chunks: Uint8Array[] = [];
+    await new AntAgentProvider(inner, AGENT).handleRequestStream!(req, {
+      onResponseStart: () => {},
+      onResponseChunk: (c) => { chunks.push(c.data); },
+    });
+    const received = new Uint8Array(Buffer.concat(chunks));
+    const { usage } = usageForBilling(req.body, { statusCode: 200, body: received });
+    expect(usage.freshInputTokens * 3 + usage.outputTokens * 15).toBe(6600);
+
+    const toAnthropic = createStreamingAdapter({ from: 'openai-chat-completions', to: 'anthropic-messages', fallbackModel: 'test-model' })!;
+    toAnthropic.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+    const anthropicOut = [
+      ...toAnthropic.adaptChunk({ requestId: 'r', data: received, done: false }),
+      ...toAnthropic.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+
+    const toResponses = createStreamingAdapter({ from: 'openai-chat-completions', to: 'openai-responses', fallbackModel: 'test-model' })!;
+    toResponses.adaptStart({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+    toResponses.adaptChunk({ requestId: 'r', data: received, done: false });
+    toResponses.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true });
+
+    expect(anthropicOut).toContain(answer);
+    expect(toResponses.outcome()).toBe('completed');
+  });
+
+  it('keeps usage parseable when multi-line JSON at EOF contains a [DONE] line without a trailing newline', () => {
+    const sellerCost: SellerCost = (u) => (u.freshInputTokens * 1 + u.cachedInputTokens * 0.5 + u.outputTokens * 4) / 1_000_000;
+    const input =
+      'data: {"choices":[],"usage":\n' +
+      'data: [DONE]\n' +
+      'data: {"prompt_tokens":600,"completion_tokens":300,"cost":0.01}}';
+    const before = parseResponseUsage(encoder.encode(input));
+    const stream = new ExposedSseStream(sellerCost);
+    const output = decoder.decode(stream.push(encoder.encode(input))) + decoder.decode(stream.flush());
+    const after = parseResponseUsage(encoder.encode(output));
+    expect(before).toEqual({ inputTokens: 600, outputTokens: 300, freshInputTokens: 600, cachedInputTokens: 0 });
+    expect(after).toEqual(before);
+  });
+
+  it('handles mixed-case application/json content-type on round 1 callbacks without corrupting round 2 JSON', async () => {
+    let call = 0;
+    const h = setupStack({
+      pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+      maxPerRequestUsdc: 5_000_000n,
+      upstream: async (req, cb) => {
+        call += 1;
+        if (call === 1) {
+          const bytes = encoder.encode(JSON.stringify({
+            id: 'c1',
+            choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] }, finish_reason: 'tool_calls' }],
+            usage: { prompt_tokens: 1000, completion_tokens: 20 },
+          }));
+          const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'Content-Type': 'Application/JSON', 'x-antseed-streaming': '1' }, body: bytes };
+          cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+          cb?.onResponseChunk({ requestId: req.requestId, data: bytes, done: true });
+          return res;
+        }
+        return {
+          requestId: req.requestId,
+          statusCode: 200,
+          headers: { 'content-type': 'application/json' },
+          body: encoder.encode(JSON.stringify({
+            id: 'c2',
+            choices: [{ index: 0, message: { role: 'assistant', content: '42' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 1000, completion_tokens: 20 },
+          })),
+        };
+      },
+    });
+
+    const res = await h.buyerHandler.sendRequest(
+      h.peer,
+      {
+        requestId: 'req-upper-ct',
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' },
+        body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
+      },
+      { onResponseStart() {}, onResponseChunk() {} },
+    );
+    await h.settle();
+    const text = decoder.decode(res.body);
+    expect(text).not.toContain('antseed_');
+    expect(() => JSON.parse(text)).not.toThrow();
+  });
+
+  it('does not prepend callback-streamed round 1 JSON tool calls ahead of round 2 SSE', async () => {
+    let call = 0;
+    const h = setupStack({
+      pricing: { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+      maxPerRequestUsdc: 5_000_000n,
+      upstream: async (req, cb) => {
+        call += 1;
+        if (call === 1) {
+          const bytes = encoder.encode(JSON.stringify({
+            id: 'c1',
+            choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] }, finish_reason: 'tool_calls' }],
+            usage: { prompt_tokens: 1000, completion_tokens: 20 },
+          }));
+          const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'x-antseed-streaming': '1' }, body: bytes };
+          cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+          cb?.onResponseChunk({ requestId: req.requestId, data: bytes, done: true });
+          return res;
+        }
+        const text = sse([
+          [null, { id: 'c2', choices: [{ index: 0, delta: { role: 'assistant', content: '42' }, finish_reason: null }] }],
+          [null, { id: 'c2', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }],
+          [null, { id: 'c2', choices: [], usage: { prompt_tokens: 1000, completion_tokens: 20 } }],
+          [null, '[DONE]'],
+        ]);
+        const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body: encoder.encode(text) };
+        cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+        cb?.onResponseChunk({ requestId: req.requestId, data: res.body, done: false });
+        cb?.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return res;
+      },
+    });
+
+    const res = await h.buyerHandler.sendRequest(
+      h.peer,
+      {
+        requestId: 'req-json-then-sse',
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' },
+        body: encoder.encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
+      },
+      { onResponseStart() {}, onResponseChunk() {} },
+    );
+    await h.settle();
+    const text = decoder.decode(res.body);
+    expect(text).not.toContain('antseed_');
+  });
+});
