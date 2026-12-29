@@ -94,7 +94,7 @@ function Channels({ workspaceId, canCooperate, onAuthorize }: { workspaceId: str
       actions={<Switch checked={all} onChange={setAll} label="Include closed" />}>
       {ready.count > 0 && (
         <Alert tone="warning" title={`${ready.count} channel${ready.count === 1 ? '' : 's'} ready to withdraw`}
-          action={<Button size="sm" onClick={() => open(rows.find((channel) => channelAction(channel, true) === 'withdraw')!)}>Withdraw</Button>}>
+          action={<Button size="sm" onClick={() => open(ready.first!)}>Withdraw</Button>}>
           Up to {formatUsd(ready.amount)} of unused reserve can return to the balance. The authorized wallet signs the withdrawal.
         </Alert>
       )}

@@ -1,7 +1,7 @@
 import { queryOptions, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type ApiClient, type UsageFilter } from '../api'
 import type { Usdc, Workspace } from '../api/types'
-import { addsUpTo, isDepositPending } from './channels'
+import { isDepositPending, isPendingExact } from './channels'
 
 /**
  * Query keys. One key holds one shape: the first segment groups a resource
@@ -173,15 +173,14 @@ export function useWallet(workspaceId: string, enabled = true) {
 
 /**
  * A workspace's channels, asked for again while the chain has not confirmed all of them or a reserve can still land.
- * With the wallet's `reserved`, always, as the wallet is; not exact while they do not add up to it, because a seller
- * has just settled or a channel is missing.
+ * With the wallet's `reserved`, always, as the wallet is; `exact` says whether figures worked out from both are.
  */
 export function channelsQuery(workspaceId: string, all: boolean, reserved?: Usdc) {
   return queryOptions({
     queryKey: qk.channels(workspaceId, all),
     queryFn: () => api.wallet.channels(workspaceId, all),
     refetchInterval: ({ state: { data } }) => (data?.unconfirmed ? 5_000 : reserved !== undefined || data?.landing ? 30_000 : false),
-    select: (data) => ({ ...data, landing: data.landing || (reserved !== undefined && !addsUpTo(data.channels, reserved)) }),
+    select: (data) => ({ ...data, exact: !data.unconfirmed && !data.landing && reserved !== undefined && isPendingExact(data.channels, reserved) }),
   })
 }
 

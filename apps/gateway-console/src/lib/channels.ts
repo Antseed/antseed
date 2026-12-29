@@ -95,10 +95,10 @@ export function formatReturns(channel: Pick<Channel, 'reserved' | 'spent' | 'set
   return unspent(channel) === 0 ? `up to ${most}` : `${least}–${most}`
 }
 
-/** Channels whose grace period ended, and the most withdrawing them returns. */
-export function withdrawableSummary(channels: Channel[]): { count: number; amount: number } {
+/** Channels whose grace period ended, the first of them, and the most withdrawing them returns. */
+export function withdrawableSummary(channels: Channel[]): { count: number; amount: number; first: Channel | undefined } {
   const ready = channels.filter((channel) => channelAction(channel, true) === 'withdraw')
-  return { count: ready.length, amount: ready.reduce((sum, channel) => sum + heldOnChain(channel), 0) }
+  return { count: ready.length, amount: ready.reduce((sum, channel) => sum + heldOnChain(channel), 0), first: ready[0] }
 }
 
 /** Open and charged from the wallet's deposits, which a contract only its seller names cannot do. */
@@ -118,16 +118,21 @@ export function pendingSpend(channels: Channel[]): number {
   }, 0)
 }
 
-/** Whether these are all the channels behind the wallet's reserve, as of the same moment: the deposits contract reserves what they hold. */
-export function addsUpTo(channels: Channel[], reserved: Usdc): boolean {
+/**
+ * Whether `pendingSpend` is exact beside a wallet with this reserve. The channels must be all of those behind it, as of the
+ * same moment: the deposits contract reserves what they hold. And where a close is requested, a last signature above the
+ * reserve cannot be settled, so the seller can take only what an earlier one allows, which is not known here.
+ */
+export function isPendingExact(channels: Channel[], reserved: Usdc): boolean {
   const open = channels.filter(isInDeposits)
   const held = open.reduce((sum, channel) => sum + heldOnChain(channel), 0)
-  return open.every((channel) => channel.settled !== null) && Math.round(held * 1e6) === Math.round(usdcToNumber(reserved) * 1e6)
+  const known = open.every((channel) => channel.settled !== null && (channel.closeRequestedAt === null || usdcToNumber(channel.spent) <= usdcToNumber(channel.reserved)))
+  return known && Math.round(held * 1e6) === Math.round(usdcToNumber(reserved) * 1e6)
 }
 
-/** An amount worked out from the channel list: "About $1.20" while the chain has not confirmed all of the list, or it can still change. */
-export function formatFromChannels(amount: number, list: { unconfirmed: boolean; landing: boolean } | undefined): string {
-  return `${list && !list.unconfirmed && !list.landing ? '' : 'About '}${formatUsd(amount)}`
+/** An amount worked out from the channel list: "About $1.20" unless the list is `exact`. */
+export function formatFromChannels(amount: number, list: { exact: boolean } | undefined): string {
+  return `${list?.exact ? '' : 'About '}${formatUsd(amount)}`
 }
 
 /** Nothing available and nothing waiting in the wallet, yet funds sit in channels: closing them frees it. */

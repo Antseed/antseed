@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Channel } from '../api/types'
 import {
-  CHANNEL_CLOSE_GRACE_MS, channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, exitCommand, formatCountdown, formatFromChannels, formatReturns, isEntireBalanceLocked, pendingSpend,
+  CHANNEL_CLOSE_GRACE_MS, channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, exitCommand, formatCountdown, formatReturns, isEntireBalanceLocked, pendingSpend,
   walletUsdcMessage, withdrawableSummary,
 } from './channels'
 
@@ -69,12 +69,9 @@ describe('balances', () => {
     expect(pendingSpend([over])).toBeCloseTo(0.054844, 6)
     expect(pendingSpend([{ ...over, status: 'closing', closeRequestedAt: NOW }])).toBeCloseTo(0.05, 6)
   })
-  it('does not show an amount as exact while the channel list is incomplete, not read or a reserve can still land', () => {
-    const list = { unconfirmed: false, landing: false }
-    expect([list, { ...list, unconfirmed: true }, { ...list, landing: true }, undefined].map((state) => formatFromChannels(1.2, state))).toEqual(['$1.20', 'About $1.20', 'About $1.20', 'About $1.20'])
-  })
   it('sums what withdrawable channels return', () => {
-    expect(withdrawableSummary([channel({ status: 'withdrawable' }), channel({})])).toEqual({ count: 1, amount: 1.8 })
+    const ready = channel({ status: 'withdrawable' })
+    expect(withdrawableSummary([channel({}), ready])).toEqual({ count: 1, amount: 1.8, first: ready })
   })
   it('says what a close returns, and that signed spend may still be settled', () => {
     expect(formatReturns(channel({ settled: '0.500000' }))).toBe('$1.50')

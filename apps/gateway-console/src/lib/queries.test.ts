@@ -7,10 +7,10 @@ import { channelsQuery } from './queries'
 const channel = (extra: Partial<Channel>) => ({ status: 'active', reserved: '1.000000', spent: '1.000000', settled: '0.000000', closeRequestedAt: null, contract: '0xc0', ...extra }) as Channel
 
 /** What the balance shows for these channels beside a wallet with this reserve, and when the list is asked for again. */
-function shown(channels: Channel[], reserved?: string): [string, number | false] {
+function shown(channels: Channel[], reserved?: string, list = { unconfirmed: false, landing: false }): [string, number | false] {
   const queryClient = new QueryClient()
   const options = channelsQuery('ws', false, reserved)
-  queryClient.setQueryData(options.queryKey, { channels, unconfirmed: false, landing: false })
+  queryClient.setQueryData(options.queryKey, { channels, ...list })
   const { data } = new QueryObserver(queryClient, { ...options, enabled: false }).getCurrentResult()
   const interval = options.refetchInterval as (query: unknown) => number | false
   return [formatFromChannels(pendingSpend(data!.channels), data), interval(queryClient.getQueryCache().find({ queryKey: options.queryKey }))]
@@ -27,6 +27,17 @@ it('shows spend as exact only while the channels add up to what the wallet has r
   expect(shown([channel({ contract: null })], '0.000000')).toEqual(['$0.00', 30_000])
   // An older gateway that could not read the chain does not say so, but such a channel has no settled amount.
   expect(shown([channel({ settled: null, contract: undefined })], '0.000000')).toEqual(['About $1.00', 30_000])
+  // The chain has not confirmed the whole list, or a reserve can still land.
+  expect(shown([channel({})], '1.000000', { unconfirmed: true, landing: false })).toEqual(['About $1.00', 5_000])
+  expect(shown([channel({})], '1.000000', { unconfirmed: false, landing: true })).toEqual(['About $1.00', 30_000])
   // A closed and an equal new channel leave the same total, so the list is read again beside any wallet. The table compares nothing.
-  expect(shown([channel({})])).toEqual(['$1.00', false])
+  expect(shown([channel({})])[1]).toBe(false)
+  expect(formatFromChannels(1.2, undefined)).toBe('About $1.20')
+})
+
+it('does not show spend as exact when more is signed than the reserve of a closing channel holds', () => {
+  // Signed $0.23, then $0.26: the seller cannot settle the last one, so it can take $0.03 and not the $0.05 left.
+  const closing = { status: 'closing', closeRequestedAt: 1_700_000_000_000, reserved: '0.250000', settled: '0.200000' }
+  expect(shown([channel({ ...closing, spent: '0.260000' })], '0.050000')).toEqual(['About $0.05', 30_000])
+  expect(shown([channel({ ...closing, spent: '0.230000' })], '0.050000')).toEqual(['$0.03', 30_000])
 })
