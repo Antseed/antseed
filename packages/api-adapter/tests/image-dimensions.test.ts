@@ -1,0 +1,119 @@
+import { describe, expect, it } from 'vitest';
+import { parseExplicitImageSize, readImageDimensions, readImageDimensionsFromBase64 } from '../src/index.js';
+
+const ascii = (text: string): number[] => Array.from(text, (char) => char.charCodeAt(0));
+const be16 = (value: number): number[] => [(value >> 8) & 0xff, value & 0xff];
+const be32 = (value: number): number[] => [...be16(value >>> 16), ...be16(value & 0xffff)];
+const le16 = (value: number): number[] => be16(value).reverse();
+const le24 = (value: number): number[] => [value & 0xff, (value >> 8) & 0xff, (value >> 16) & 0xff];
+const bytes = (...parts: number[][]): Uint8Array => Uint8Array.from(parts.flat());
+const base64 = (data: Uint8Array): string => Buffer.from(data).toString('base64');
+
+const PNG_SIGNATURE = [0x89, ...ascii('PNG\r\n'), 0x1a, 0x0a];
+const png = (width: number, height: number, ...rest: number[][]): Uint8Array =>
+  bytes(PNG_SIGNATURE, be32(13), ascii('IHDR'), be32(width), be32(height), [8, 2, 0, 0, 0], [0, 0, 0, 0], ...rest);
+
+const SOI = [0xff, 0xd8];
+const segment = (marker: number, payload: number[]): number[] => [0xff, marker, ...be16(payload.length + 2), ...payload];
+const sof = (marker: number, width: number, height: number): number[] => segment(marker, [8, ...be16(height), ...be16(width), 1, 1, 0x11, 0]);
+
+const riff = (chunk: string, payload: number[]): Uint8Array =>
+  bytes(ascii('RIFF'), [0, 0, 0, 0], ascii('WEBP'), ascii(chunk), [payload.length, 0, 0, 0], payload);
+const lossy = (width: number, height: number, frameTag = 0): Uint8Array =>
+  riff('VP8 ', [frameTag, 0, 0, 0x9d, 0x01, 0x2a, ...le16(width), ...le16(height)]);
+const lossless = (width: number, height: number): Uint8Array => {
+  const bits = ((width - 1) | ((height - 1) << 14)) >>> 0;
+  return riff('VP8L', [0x2f, ...le16(bits & 0xffff), ...le16(bits >>> 16)]);
+};
+const extended = (width: number, height: number): Uint8Array => riff('VP8X', [0, 0, 0, 0, ...le24(width - 1), ...le24(height - 1)]);
+const gif = (version: string, width: number, height: number): Uint8Array => bytes(ascii(version), le16(width), le16(height), [0, 0, 0]);
+
+describe('readImageDimensions', () => {
+  it.each<[string, Uint8Array, number, number]>([
+    ['a PNG', png(1536, 1024), 1536, 1024],
+    ['a PNG with chunks after its header', png(1280, 720, be32(4), ascii('gAMA'), [0, 0, 0, 0], [0, 0, 0, 0]), 1280, 720],
+    ['a baseline JPEG', bytes(SOI, sof(0xc0, 1280, 720)), 1280, 720],
+    ['a progressive JPEG', bytes(SOI, sof(0xc2, 1024, 1536)), 1024, 1536],
+    ['a JPEG with metadata before its frame', bytes(SOI, segment(0xe0, ascii('JFIF\0')), segment(0xe1, [...SOI, ...sof(0xc0, 160, 120)]), sof(0xc0, 1536, 1024)), 1536, 1024],
+    ['a JPEG with fill bytes before a marker', bytes(SOI, [0xff, 0xff, 0xff], sof(0xc0, 640, 480)), 640, 480],
+    ['a JPEG with restart markers before its frame', bytes(SOI, [0xff, 0xd0, 0xff, 0x01], sof(0xc1, 640, 480)), 640, 480],
+    ['a JPEG whose Huffman and arithmetic tables come first', bytes(SOI, sof(0xc4, 1, 2), sof(0xcc, 3, 4), sof(0xc8, 5, 6), sof(0xc0, 640, 480)), 640, 480],
+    ['a lossy WebP', lossy(1280, 720), 1280, 720],
+    ['a lossy WebP with scaling bits', lossy(1280 | 0x4000, 720 | 0x8000), 1280, 720],
+    ['a lossless WebP', lossless(1536, 1024), 1536, 1024],
+    ['the largest lossless WebP', lossless(16384, 16384), 16384, 16384],
+    ['an extended WebP', extended(70_000, 1024), 70_000, 1024],
+    ['a GIF87a', gif('GIF87a', 320, 200), 320, 200],
+    ['a GIF89a', gif('GIF89a', 320, 200), 320, 200],
+  ])('reads %s', (_name, data, width, height) => {
+    expect(readImageDimensions(data)).toEqual({ width, height });
+    expect(readImageDimensionsFromBase64(base64(data))).toEqual({ width, height });
+    // A view into a larger buffer is read from its own start.
+    const shifted = new Uint8Array(data.length + 3);
+    shifted.set(data, 3);
+    expect(readImageDimensions(shifted.subarray(3))).toEqual({ width, height });
+  });
+
+  it.each<[string, Uint8Array]>([
+    ['no bytes', new Uint8Array()],
+    ['text', bytes(ascii('mock-image-bytes'))],
+    ['a PNG cut before its height', png(1536, 1024).subarray(0, 23)],
+    ['a PNG with a broken signature', bytes([0x88], [...png(1536, 1024)].slice(1))],
+    ['a PNG that starts with another chunk', bytes(PNG_SIGNATURE, be32(13), ascii('CgBI'), be32(1), be32(1))],
+    ['a PNG of zero width', png(0, 1024)],
+    ['a JPEG that ends after its start', bytes(SOI)],
+    ['a JPEG cut inside its frame header', bytes(SOI, sof(0xc0, 1280, 720)).subarray(0, 8)],
+    ['a JPEG whose image data starts before any frame', bytes(SOI, segment(0xda, [0]), sof(0xc0, 1, 1))],
+    ['a JPEG segment shorter than its own length', bytes(SOI, [0xff, 0xe0, 0, 1], sof(0xc0, 1, 1))],
+    ['a JPEG with no marker where one belongs', bytes(SOI, [0x00], sof(0xc0, 1, 1))],
+    ['a JPEG of zero height', bytes(SOI, sof(0xc0, 1280, 0))],
+    ['a WebP cut before its size', lossy(1280, 720).subarray(0, 28)],
+    ['a lossy WebP that is no key frame', lossy(1280, 720, 1)],
+    ['a WebP with an unknown first chunk', riff('ALPH', Array<number>(16).fill(0))],
+    ['a GIF cut before its height', gif('GIF89a', 320, 200).subarray(0, 8)],
+  ])('reads no size from %s', (_name, data) => {
+    expect(readImageDimensions(data)).toBeNull();
+    expect(readImageDimensionsFromBase64(base64(data))).toBeNull();
+  });
+
+  it('never throws on damaged files', () => {
+    const files = [png(64, 32), bytes(SOI, segment(0xe1, Array<number>(40).fill(0xff)), sof(0xc0, 64, 32)), lossy(64, 32), lossless(64, 32), extended(64, 32), gif('GIF89a', 64, 32)];
+    let seed = 1;
+    const random = (limit: number): number => { seed = (seed * 48271) % 2147483647; return seed % limit; };
+    for (const file of files) {
+      for (let round = 0; round < 500; round += 1) {
+        const damaged = file.slice(0, 1 + random(file.length));
+        damaged[random(damaged.length)] = random(256);
+        expect(() => readImageDimensions(damaged)).not.toThrow();
+      }
+    }
+  });
+});
+
+describe('readImageDimensionsFromBase64', () => {
+  it('finds the frame of a JPEG behind more metadata than it decodes first', () => {
+    const metadata = Array.from({ length: 4 }, () => segment(0xe2, Array<number>(65_000).fill(0)));
+    const jpeg = bytes(SOI, ...metadata, sof(0xc2, 1536, 1024));
+    expect(readImageDimensionsFromBase64(base64(jpeg))).toEqual({ width: 1536, height: 1024 });
+  });
+
+  it('reads base64 with line breaks', () => {
+    const file = new Uint8Array(20_000);
+    file.set(png(1536, 1024));
+    expect(readImageDimensionsFromBase64(base64(file).replace(/(.{76})/g, '$1\r\n'))).toEqual({ width: 1536, height: 1024 });
+  });
+
+  it.each(['', '!!not base64!!', 'data:image/png;base64,iVBORw0KGgo='])('reads no size from %j', (text) => {
+    expect(readImageDimensionsFromBase64(text)).toBeNull();
+  });
+});
+
+describe('parseExplicitImageSize', () => {
+  it.each([['1536x1024', 1536, 1024], [' 720x1280 ', 720, 1280]])('reads %j', (size, width, height) => {
+    expect(parseExplicitImageSize(size)).toEqual({ width, height });
+  });
+
+  it.each([undefined, '', 'auto', 'square_hd', '1024', '1024X1024', '0x1024', '01024x1024', '1024x1024x3', '1024 x 1024', '-1x5', '99999999999999999999x1'])('reads no size from %j', (size) => {
+    expect(parseExplicitImageSize(size)).toBeNull();
+  });
+});

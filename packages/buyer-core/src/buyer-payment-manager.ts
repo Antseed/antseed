@@ -226,6 +226,11 @@ export interface DeliveredResponse {
    * new delivery under the same request ID replaces the record.
    */
   sellerBilledNothing?: boolean;
+  /**
+   * The answer is not what the request asked for (its images have another size), so nothing is owed
+   * for it. A claim that names it is refused, not signed within the overdraft window like a prompt.
+   */
+  refused?: boolean;
   /** A received response's service and usage, attributed to it if the buyer's signing before a close pays it. */
   service?: string;
   /**
@@ -941,7 +946,7 @@ export class BuyerPaymentManager {
    * attribution.
    */
   private _ledgerRecordPayable(sellerPeerId: string, requestId: string, record: DeliveredResponse): boolean {
-    if (record.cutOff || record.sellerBilledNothing) return false;
+    if (record.cutOff || record.sellerBilledNothing || record.refused) return false;
     if (this._workerDeliveries.isForgotten(sellerPeerId, requestId)) return false;
     const delivery = this._workerDeliveries.get(sellerPeerId, requestId);
     if (!delivery) return true;
@@ -2558,6 +2563,13 @@ export class BuyerPaymentManager {
       debugWarn(
         `[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... claiming a cost for request ` +
         `${payload.requestId ?? '(none)'}: nothing is owed for it`,
+      );
+      return false;
+    }
+    if (record?.refused && hasPositiveCost(payload.lastRequestCost)) {
+      debugWarn(
+        `[BuyerPayment] Refusing NeedAuth from ${sellerPeerId.slice(0, 12)}... for request ${payload.requestId}: ` +
+        'its answer is not what the request asked for',
       );
       return false;
     }

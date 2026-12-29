@@ -1,6 +1,10 @@
 // OpenAI-compatible mock upstream: chat completions, streaming SSE and JSON,
 // random latency, realistic usage, optional fault injection.
 import http from 'node:http';
+import { pngOfSize } from '../testbench/lib/png.mjs';
+
+// 1x1 PNG, for a request that names no size
+const PIXEL_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 
 const WORDS = 'the quick brown fox jumps over lazy dogs while seven agents argue about payment channels'.split(' ');
 
@@ -54,8 +58,7 @@ export function startMockUpstream(opts = {}) {
       const tag = tagMatch ? tagMatch[1] : `img-untagged-${stats.requests}`;
       const n = Math.max(1, Number(parsed.n ?? 1));
       await sleep(rand(o.minLatencyMs, o.maxLatencyMs));
-      // 1x1 PNG
-      const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+      const png = pngOfSize(parsed.size, PIXEL_PNG).toString('base64');
       const promptTokens = Math.max(1, Math.ceil(prompt.length / 4));
       const imgCost = BigInt(Math.round((o.imagePriceUsd ?? 0.04) * 1e6)) * BigInt(n);
       stats.imageRequests = (stats.imageRequests ?? 0) + 1;

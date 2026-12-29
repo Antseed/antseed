@@ -72,6 +72,7 @@ import {
 import { isServiceHealthFailing, preferHealthyUpstream, serviceHealthOf } from '@antseed/protocol/peer-metadata';
 import { hasJsonContentType, tryParseJsonObject } from './utils/json-codec.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUsage, UnitBillingUsageReportV1 } from './types/billing.js';
+import { answerImageSizeMismatch, describeImageSizeMismatch, imageSizeMismatchResponse } from '@antseed/buyer-core/image-answer';
 import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequestCost, isFreeUnitBillingModel, type BillingRequestFacts } from './billing/unit.js';
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
@@ -1286,6 +1287,13 @@ export class SellerRequestHandler {
             response = buildSelfHealthErrorResponse(request.requestId, requestedModel, health, response);
             statusCode = response.statusCode;
             maskedAs ??= 'self-health';
+          }
+          // Read after the health events above: the upstream works, it just does not make this size.
+          const sizeMismatch = streamedResponseStarted ? null : answerImageSizeMismatch(request, response);
+          if (sizeMismatch?.everyImage) {
+            debugWarn(`[SellerHandler] Not serving images of the wrong size: provider="${provider.name}" model="${requestedModel}" ${describeImageSizeMismatch(sizeMismatch)}`);
+            response = imageSizeMismatchResponse(request.requestId, sizeMismatch);
+            statusCode = response.statusCode;
           }
           if (maskedAs) {
             // The buyer gets a generic 503; the seller's log keeps what the upstream said.

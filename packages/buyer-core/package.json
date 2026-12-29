@@ -95,6 +95,10 @@
       "import": "./dist/unit-billing.js",
       "types": "./dist/unit-billing.d.ts"
     },
+    "./image-answer": {
+      "import": "./dist/image-answer.js",
+      "types": "./dist/image-answer.d.ts"
+    },
     "./proxy-mux": {
       "import": "./dist/proxy-mux.js",
       "types": "./dist/proxy-mux.d.ts"

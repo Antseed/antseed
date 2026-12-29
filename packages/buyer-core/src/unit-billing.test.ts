@@ -235,3 +235,65 @@ describe('streamed image answers', () => {
     expect(measured.tokenUsage).toMatchObject({ inputTokens: 50, outputTokens: 4160 });
   });
 });
+
+describe('images of another size than the request asked for', () => {
+  const imageModel: UnitBillingModelV1 = { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] };
+  const usage = { input_tokens: 50, output_tokens: 4160, total_tokens: 4210 };
+  /** The start of a PNG, as far as its size. */
+  const png = (width: number, height: number): string => {
+    const bytes = new Uint8Array(33);
+    bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    new DataView(bytes.buffer).setUint32(16, width);
+    new DataView(bytes.buffer).setUint32(20, height);
+    return btoa(String.fromCharCode(...bytes));
+  };
+  const asked = { b64_json: png(1536, 1024) };
+  const smaller = { b64_json: png(1280, 720) };
+  const bill = (size: string | undefined, images: object[], streamed = false) => {
+    const captured = captureUnitBillingContext({
+      sellerPeerId: 'a'.repeat(40), provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images',
+      request: {
+        requestId: 'r', method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'image', prompt: 'A tree', n: images.length, stream: streamed, ...(size ? { size } : {}) })),
+      },
+    });
+    const text = streamed
+      ? images.map((image) => `event: image_generation.completed\ndata: ${JSON.stringify({ type: 'image_generation.completed', ...image, usage })}\n\n`).join('')
+      : JSON.stringify({ data: images, usage });
+    const billed = computeFinalUnitBilling(imageModel, captured.context, { requestId: 'r', statusCode: 200, headers: {}, body: new TextEncoder().encode(text) }, captured.requestFacts);
+    return { cost: billed.costUsdc, images: billed.usage.units.output_images, tokens: billed.tokenUsage.outputTokens, mismatch: billed.imageSizeMismatch };
+  };
+
+  it.each([['a JSON answer', false], ['a stream', true]])('bills no image and no tokens for %s', (_name, streamed) => {
+    expect(bill('1536x1024', [smaller], streamed)).toEqual({
+      cost: 0n, images: 0, tokens: 0,
+      mismatch: { requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true },
+    });
+  });
+
+  it('bills an image of the requested size in full', () => {
+    for (const streamed of [false, true]) {
+      expect(bill('1536x1024', [asked], streamed)).toEqual({ cost: 40_000n, images: 1, tokens: 4160, mismatch: undefined });
+    }
+  });
+
+  it('does not take a portrait image for the landscape one asked for', () => {
+    expect(bill('1536x1024', [{ b64_json: png(1024, 1536) }]).cost).toBe(0n);
+  });
+
+  it('bills only the images of the requested size in a mixed answer', () => {
+    expect(bill('1536x1024', [asked, smaller])).toMatchObject({ cost: 40_000n, images: 1, tokens: 4160, mismatch: { everyImage: false } });
+    expect(bill('1536x1024', [{ url: 'https://example.com/a.png' }, smaller])).toMatchObject({ cost: 40_000n, images: 1, mismatch: { everyImage: false } });
+  });
+
+  it.each([[undefined], ['auto'], ['square_hd']])('bills any size when the request names no pixels (%s)', (size) => {
+    expect(bill(size, [smaller])).toMatchObject({ cost: 40_000n, images: 1, mismatch: undefined });
+  });
+
+  it.each<[string, object]>([
+    ['a linked image', { url: 'https://example.com/a.png' }],
+    ['a format it does not read', { b64_json: btoa('mock-image-bytes') }],
+  ])('bills %s, whose size it cannot see', (_name, image) => {
+    expect(bill('1536x1024', [image])).toMatchObject({ cost: 40_000n, images: 1, mismatch: undefined });
+  });
+});

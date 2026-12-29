@@ -25,6 +25,7 @@ import {
   adaptPeerFaultErrorResponse,
   buyerFault,
   computeTrustScore,
+  imageSizeMismatchResponse,
   requestBodyService,
   type ModelRoutingPreferences,
   type RouteSelectionContext,
@@ -9101,6 +9102,83 @@ test('a seller far slower than usual is given up on so the next seller can answe
     assert.match(sellerHealthOf(proxy, cheap, clock.now()).lastFailureReason, /no answer within \d+s/)
   } finally {
     ;(globalThis as any).setTimeout = realSetTimeout
+  }
+})
+
+/** A PNG as far as its size, in base64. */
+function pngOfSize(width: number, height: number): string {
+  const bytes = Buffer.alloc(33)
+  Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes)
+  bytes.writeUInt32BE(width, 16)
+  bytes.writeUInt32BE(height, 20)
+  return bytes.toString('base64')
+}
+/** What the node answers with when every image of a seller's answer has the wrong size. */
+const sizeMismatchAnswer = (requestId: string) => imageSizeMismatchResponse(requestId, {
+  requested: { width: 1536, height: 1024 }, returned: [{ width: 1280, height: 720 }], everyImage: true,
+})
+const sizedImageRequest = (extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) => makeProxyRequest({
+  path: '/v1/images/generations', headers, body: { model: 'gpt-5', prompt: 'a landscape', size: '1536x1024', ...extra },
+})
+
+test('an image of the wrong size sends the request to the next seller and counts against the first', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers('openai-images')
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    return peer.peerId === cheap.peerId ? sizeMismatchAnswer(request.requestId) : jsonResponse(request.requestId, 200, { data: [{ b64_json: pngOfSize(1536, 1024) }] })
+  }
+
+  const res = await invokeProxy(proxy, sizedImageRequest())
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  assert.equal(JSON.parse(res.body).data[0].b64_json, pngOfSize(1536, 1024))
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 1)
+  assert.equal(sellerHealthOf(proxy, pricier, clock.now()).successes, 1)
+})
+
+test('when no seller makes the requested image size, the error names both sizes', async () => {
+  const { cheap, pricier } = makeModelSellers('openai-images')
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => sizeMismatchAnswer(request.requestId)
+
+  for (const headers of [{}, { 'x-antseed-pin-peer': cheap.peerId }] as Record<string, string>[]) {
+    const res = await invokeProxy(proxy, sizedImageRequest({}, headers))
+    assert.ok(res.statusCode >= 500, `got ${res.statusCode}`)
+    assert.match(res.body, /returned image size 1280x720, which does not match requested size 1536x1024/)
+  }
+})
+
+test('an answer with some images of the wrong size reaches the client and counts against its seller', async () => {
+  const clock = makeTestClock()
+  const { cheap } = makeModelSellers('openai-images')
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const data = [{ b64_json: pngOfSize(1536, 1024) }, { b64_json: pngOfSize(1280, 720) }]
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => jsonResponse(request.requestId, 200, { data })
+
+  const res = await invokeProxy(proxy, sizedImageRequest({ n: 2 }))
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(JSON.parse(res.body).data, data)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 1)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).successes, 0)
+})
+
+test('a streamed image of the wrong size counts against its seller, and one of the right size for it', async () => {
+  for (const [width, height, failures, successes] of [[1280, 720, 1, 0], [1536, 1024, 0, 1]] as const) {
+    const clock = makeTestClock()
+    const { cheap } = makeModelSellers('openai-images')
+    const results: boolean[] = []
+    const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { results.push(result.success) } }
+    const proxy = makeBuyerProxyWithPeers([cheap], [cheap], router, clock.now, priceAndTrustPreferences)
+    const event = { type: 'image_generation.completed', b64_json: pngOfSize(width, height) }
+    ;(proxy as any)._node.sendRequestStream = streamingSeller([`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`])
+
+    const res = await invokeProxy(proxy, sizedImageRequest({ stream: true }, { accept: 'text/event-stream' }))
+    assert.equal(res.statusCode, 200)
+    const health = sellerHealthOf(proxy, cheap, clock.now())
+    assert.deepEqual({ failures: health.failures, successes: health.successes, results }, { failures, successes, results: [successes === 1] })
   }
 })
 

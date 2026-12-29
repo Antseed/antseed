@@ -2648,6 +2648,24 @@ describe('BuyerPaymentManager', () => {
     expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
   });
 
+  it('handleNeedAuth signs nothing for an answer the buyer refused, however often the seller claims it', async () => {
+    const sellerPeerId = fakePeerId('seller-image-refused');
+    const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);
+    mux.sentSpendingAuths.length = 0;
+    manager.recordDeliveredResponse(sellerPeerId, 'req-image-refused', { costUsdc: 0n, refused: true });
+    // Within the overdraft window (maxPerRequestUsdc), where a prompt would be signed.
+    const claim = {
+      channelId, requestId: 'req-image-refused', requiredCumulativeAmount: '40000', currentAcceptedCumulative: '0', deposit: '1000000',
+      lastRequestCost: '40000', inputTokens: '0', outputTokens: '0', billingUsage: { version: 1 as const, units: { output_images: '1' } },
+    };
+    await manager.handleNeedAuth(sellerPeerId, claim, mux);
+    await manager.handleNeedAuth(sellerPeerId, claim, mux);
+
+    expect(mux.sentSpendingAuths).toEqual([]);
+    expect(manager.getCumulativeAmount(sellerPeerId)).toBe(0n);
+    expect(manager.getVerifiedCost(sellerPeerId)).toBe(0n);
+  });
+
   it('handleNeedAuth keeps a pending request\'s billing context through a catch-up prompt that names it', async () => {
     const sellerPeerId = fakePeerId('seller-catch-up-billing');
     const channelId = await manager.authorizeSpending(sellerPeerId, mux, 10_000n, TEST_PRICING);

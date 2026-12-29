@@ -1444,6 +1444,32 @@ describe('BuyerPaymentNegotiator', () => {
       );
     });
 
+    it('owes nothing, tokens included, for an image of another size than asked for', () => {
+      const png = Buffer.alloc(33);
+      Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(png);
+      png.writeUInt32BE(1280, 16);
+      png.writeUInt32BE(720, 20);
+      (bpm.getSessionPricing as ReturnType<typeof vi.fn>).mockReturnValue({ inputUsdPerMillion: 1, outputUsdPerMillion: 1 });
+      const recordCost = (size: string) => {
+        (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue({
+          context: { sellerPeerId: peer.peerId, provider: 'openai', service: 'image', serviceApiProtocol: 'openai-images', attributes: { model: 'image', size }, unitLimits: { output_images: 1 } },
+          requestFacts: { kind: 'image', image: { model: 'image', size, requestedImages: 1 } },
+          unitModel: { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] },
+        });
+        negotiator.estimateCostFromResponse(peer, {
+          requestId: size, statusCode: 200, headers: { 'content-type': 'application/json' },
+          body: enc.encode(JSON.stringify({ data: [{ b64_json: png.toString('base64') }], usage: { input_tokens: 100, output_tokens: 200 } })),
+        }, 'image', size);
+        return (bpm.recordDeliveredResponse as ReturnType<typeof vi.fn>).mock.calls.find((call) => call[1] === size)![2];
+      };
+
+      expect(recordCost('1536x1024')).toMatchObject({ costUsdc: 0n, refused: true });
+      const matching = recordCost('1280x720');
+      expect(matching.costUsdc).toBe(40_300n);
+      expect(matching.refused).toBeUndefined();
+      expect(emitter.emit).not.toHaveBeenCalledWith('seller:flagged', expect.anything());
+    });
+
     it('does not throw or authorize when delivered image usage matches no billing tier', () => {
       (bpm.getRequestBilling as ReturnType<typeof vi.fn>).mockReturnValue({
         context: {

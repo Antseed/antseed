@@ -82,6 +82,9 @@ import {
   type TokenPricingUsdPerMillion,
   VIDEO_JOB_RETIRED_HEADER,
   FlaggedPeers,
+  answerImageSizeMismatch,
+  describeImageSizeMismatch,
+  type ImageSizeMismatch,
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
@@ -6434,7 +6437,7 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, sizeMismatch, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6442,6 +6445,8 @@ export class BuyerProxy {
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
+        /** Some images of the answer have another size than asked for. When all do, the answer is already an error. */
+        sizeMismatch: ImageSizeMismatch | null
         adaptedNoAnswer?: boolean
         /** A translated 2xx that said it failed: an error for the client. */
         failedAnswer: boolean
@@ -6470,7 +6475,9 @@ export class BuyerProxy {
       })) {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
-      if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
+      if (sizeMismatch) {
+        this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, describeImageSizeMismatch(sizeMismatch))
+      } else if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       // A reply with no body is no answer for the client either; it is
@@ -6838,10 +6845,12 @@ export class BuyerProxy {
         )
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
+        // Unpaid either way (see `extractImageResponseUsage`): a stream is already with the client, so the seller's health is what is left.
+        const sizeMismatch = answerImageSizeMismatch(requestForPeer, { statusCode: response.statusCode, get body() { return fullBody() } })
         const noAnswerFailure = !pinned && (adaptedNoAnswer === true || (adapterOutcome !== null && sellerStream === 'empty'))
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
-            success: !modelNotFound && interruptionReason === null && !noAnswerFailure && !failedAnswer
+            success: !modelNotFound && interruptionReason === null && !noAnswerFailure && !failedAnswer && !sizeMismatch
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
             latencyMs,
             tokens: telemetry.usage.totalTokens,
@@ -6866,6 +6875,8 @@ export class BuyerProxy {
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
             }
+          } else if (sizeMismatch) {
+            this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, describeImageSizeMismatch(sizeMismatch))
           } else if (streamedOk && !requestSignal.aborted) {
             // An answer that could not be timed still gives its speed, from the first frame to the end.
             this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
@@ -6889,7 +6900,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, sizeMismatch, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6944,11 +6955,12 @@ export class BuyerProxy {
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
+        const sizeMismatch = answerImageSizeMismatch(requestForPeer, response)
         const noAnswerFailure = !pinned && adaptedNoAnswer === true
         // Report result to router for learning
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
-            success: !modelNotFound && !noAnswerFailure && !failedAnswer
+            success: !modelNotFound && !noAnswerFailure && !failedAnswer && !sizeMismatch
               && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
             latencyMs,
             tokens: telemetry.usage.totalTokens,
@@ -6962,7 +6974,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer, failedAnswer, untranslatedClientEmpty,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), sizeMismatch, adaptedNoAnswer, failedAnswer, untranslatedClientEmpty,
         })
       }
     } catch (err) {

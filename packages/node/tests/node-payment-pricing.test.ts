@@ -277,6 +277,61 @@ describe('completed-request seller payments', () => {
       await expectBilled(harness, { path: '/v1/images/generations', headers, body: json({ model: 'image', prompt: 'A tree', stream: true }) }, 1);
     });
 
+    describe('images of another size than asked for', () => {
+      const png = (width: number, height: number): string => {
+        const bytes = Buffer.alloc(33);
+        Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes);
+        bytes.writeUInt32BE(width, 16);
+        bytes.writeUInt32BE(height, 20);
+        return bytes.toString('base64');
+      };
+      const answerWith = (harness: ReturnType<typeof unitHarness>, ...images: string[]) =>
+        vi.mocked(harness.provider.handleRequest).mockImplementation(async (request) => ({
+          requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+          body: json({ data: images.map((b64_json) => ({ b64_json })) }),
+        }));
+      const generation = (n = 1) => ({ path: '/v1/images/generations', headers, body: json({ model: 'image', prompt: 'A tree', n, size: '1536x1024' }) });
+
+      it.each([
+        ['a generation', generation()],
+        ['an edit', { path: '/v1/images/edits', ...multipart([['model', 'image'], ['prompt', 'A tree'], ['size', '1536x1024']]) }],
+      ])('answers %s with an error that names both sizes, and charges nothing', async (_name, request) => {
+        const harness = unitHarness();
+        answerWith(harness, png(1280, 720));
+        const response = await harness.send('downgraded', request);
+        expect(response.statusCode).toBe(502);
+        expect(JSON.parse(new TextDecoder().decode(response.body))).toEqual({ error: {
+          message: 'Upstream returned image size 1280x720, which does not match requested size 1536x1024.',
+          type: 'upstream_error', code: 'image_size_mismatch', param: 'size',
+        } });
+        expect(vi.mocked(harness.spm.recordSpend).mock.calls.every(([, amount]) => amount === 0n)).toBe(true);
+        expect(harness.paymentMux.sendNeedAuth.mock.calls.every(([frame]) => BigInt(frame.lastRequestCost ?? 0) === 0n)).toBe(true);
+      });
+
+      it('charges for the images of the requested size only', async () => {
+        const matching = unitHarness();
+        answerWith(matching, png(1536, 1024));
+        await expectBilled(matching, generation(), 1);
+        const mixed = unitHarness();
+        answerWith(mixed, png(1536, 1024), png(1280, 720));
+        await expectBilled(mixed, generation(2), 1);
+      });
+
+      it('charges nothing for a stream it can no longer replace', async () => {
+        const harness = unitHarness();
+        harness.provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+          const answer = await streamed([{ type: 'image_generation.completed', b64_json: png(1280, 720), usage: { input_tokens: 50, output_tokens: 4160 } }])(request);
+          callbacks.onResponseStart({ ...answer, body: new Uint8Array(0) });
+          callbacks.onResponseChunk({ requestId: request.requestId, data: answer.body, done: false });
+          callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+          return answer;
+        });
+        const response = await harness.send('streamed-downgrade', { ...generation(), body: json({ model: 'image', prompt: 'A tree', size: '1536x1024', stream: true }) });
+        expect(response.statusCode).toBe(200);
+        expect(vi.mocked(harness.spm.recordSpend).mock.calls.every(([, amount]) => amount === 0n)).toBe(true);
+      });
+    });
+
     /** An MP3: three 417-byte MPEG-1 layer III frames (128 kbps, 44.1 kHz). */
     const mp3 = new Uint8Array(417 * 3);
     for (let frame = 0; frame < 3; frame++) mp3.set([0xff, 0xfb, 0x90, 0x00], frame * 417);

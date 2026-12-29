@@ -1852,3 +1852,47 @@ describe('requestSentPricing', () => {
     expect(requestSentPricing({ peerId, providers: [] }, chat('openai'))).toBeNull();
   });
 });
+
+describe('BuyerRequestHandler images of another size than asked for', () => {
+  const png = (width: number, height: number): string => {
+    const bytes = Buffer.alloc(33);
+    Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes);
+    bytes.writeUInt32BE(width, 16);
+    bytes.writeUInt32BE(height, 20);
+    return bytes.toString('base64');
+  };
+  const imageModel = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.04 }] };
+  const imagePeer: BuyerPeerView = {
+    peerId: toPeerId('5'.repeat(40)),
+    providers: ['openai'],
+    providerServiceApiProtocols: { openai: { services: { image: ['openai-images'] } } },
+    providerServiceUnitBillingModels: { openai: { services: { image: { 'openai-images': imageModel } } } },
+  };
+  const imageRequest = (size?: string): SerializedHttpRequest => ({
+    requestId: 'image-request', method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ model: 'image', prompt: 'A tree', ...(size ? { size } : {}) })),
+  });
+  const smaller = response(200, { data: [{ b64_json: png(1280, 720) }] });
+
+  it('answers with an error that names both sizes, and still meters what the seller sent', async () => {
+    const { handler, negotiator } = makeHandler([smaller]);
+    const answer = await handler.sendRequest(imagePeer, imageRequest('1536x1024'));
+    expect(answer.statusCode).toBe(502);
+    const { error } = JSON.parse(new TextDecoder().decode(answer.body)) as { error: { code: string; param: string; message: string } };
+    expect(error).toMatchObject({ code: 'image_size_mismatch', param: 'size' });
+    expect(error.message).toContain('Upstream returned image size 1280x720, which does not match requested size 1536x1024.');
+    // The negotiator gets the seller's own answer: it records that nothing is owed for it.
+    expect(negotiator.estimateCostFromResponse).toHaveBeenCalledOnce();
+    expect((negotiator.estimateCostFromResponse.mock.calls[0] as unknown[])[1]).toMatchObject({ statusCode: 200, body: smaller.body });
+  });
+
+  it('passes on an answer that holds an image of the requested size, or one for a request without a size', async () => {
+    const mixed = response(200, { data: [{ b64_json: png(1536, 1024) }, { b64_json: png(1280, 720) }] });
+    for (const [size, answer] of [['1536x1024', mixed], ['1280x720', smaller], ['auto', smaller], [undefined, smaller]] as const) {
+      const { handler } = makeHandler([answer]);
+      const received = await handler.sendRequest(imagePeer, imageRequest(size));
+      expect(received.statusCode, String(size)).toBe(200);
+      expect(received.body).toEqual(answer.body);
+    }
+  });
+});

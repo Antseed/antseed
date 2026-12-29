@@ -29,6 +29,7 @@ import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
+import { answerImageSizeMismatch, imageSizeMismatchResponse } from './image-answer.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
@@ -445,6 +446,8 @@ export class BuyerRequestHandler {
     };
 
     let startTime = Date.now();
+    // The caller already got part of an answer: from then on it can't be replaced.
+    let streamedToCaller = false;
     // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
     let attemptSent = false;
     // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest) and flags unconfirmed opening reserves.
@@ -701,9 +704,10 @@ export class BuyerRequestHandler {
             };
             debugLog(`[BuyerRequest] Stream started for ${req.requestId.slice(0, 8)}; idle-timeout=${streamIdleTimeoutMs}ms`);
             resetTimeout(streamIdleTimeoutMs);
-            if (acceptedStream) {
+            if (acceptedStream && callbacks) {
+              streamedToCaller = true;
               // Its own copy of the bytes: receipts and metering read these when the stream ends.
-              callbacks?.onResponseStart?.({ ...start, body: new Uint8Array(start.body) }, { streaming: true });
+              callbacks.onResponseStart?.({ ...start, body: new Uint8Array(start.body) }, { streaming: true });
             }
             return;
           }
@@ -1001,6 +1005,10 @@ export class BuyerRequestHandler {
       verificationMux,
       options?.captureResponseAuthPreimages === true,
     );
+    // Images of another size than asked for are not the answer, and are not paid for (see
+    // `extractImageResponseUsage`): the caller gets an error, and can ask another seller.
+    const sizeMismatch = options?.controlPlane || streamedToCaller ? null : answerImageSizeMismatch(plainReq, finalResponse);
+    if (sizeMismatch?.everyImage) return adaptPeerResponse(imageSizeMismatchResponse(req.requestId, sizeMismatch));
     return withVideoDelivered(adaptPeerResponse(finalResponse), videoDelivered);
   }
 

@@ -51,6 +51,7 @@ import {
   extractUnitResponseUsage,
   type FinalUnitBillingResult,
 } from './unit-billing.js';
+import { describeImageSizeMismatch } from './image-answer.js';
 import { AntseedRequestError, buyerFault, peerFault } from './errors.js';
 
 export interface BuyerNegotiatorConfig {
@@ -1303,6 +1304,10 @@ export class BuyerPaymentNegotiator {
     if (unitBilling && requestId) {
       this._bpm.recordObservedUnitUsage(requestId, unitBilling.usage);
     }
+    const sizeMismatch = unitBilling?.imageSizeMismatch;
+    if (sizeMismatch) {
+      debugWarn(`[BuyerNegotiator] Not paying ${peer.peerId.slice(0, 12)}... for ${sizeMismatch.returned.length} image(s): ${describeImageSizeMismatch(sizeMismatch)}`);
+    }
     const reportedUsage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response).usage : parseResponseUsage(response.body));
     const usage = requestBody
@@ -1337,6 +1342,7 @@ export class BuyerPaymentNegotiator {
     if (requestId && response.statusCode < 400) this._bpm.recordDeliveredResponse(peer.peerId, requestId, {
       costUsdc,
       service,
+      ...(sizeMismatch?.everyImage ? { refused: true } : {}),
       ...(sentPricing !== undefined ? { sentPricing } : {}),
       usage: {
         inputTokens: BigInt(usage.inputTokens),
