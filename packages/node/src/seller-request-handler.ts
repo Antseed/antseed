@@ -1245,7 +1245,8 @@ export class SellerRequestHandler {
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
           // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
-          let response = await this._executeRequest(provider, request, sellerCost, isResponsesCompactPath(request.path) ? undefined : {
+          const isCompaction = isResponsesCompactPath(request.path);
+          let response = await this._executeRequest(provider, request, sellerCost, isCompaction ? undefined : {
             // A worker's slot is held only while its buyer can still take the answer.
             signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
             onResponseStart: (streamResponseStart) => {
@@ -1339,14 +1340,15 @@ export class SellerRequestHandler {
             billingUsageReport = unitBilling.billingUsage;
             unitCostUsdc = unitBilling.costUsdc;
           } else {
-            // An answer delivered without a usage figure is still paid for: it is billed by
-            // estimate, the same one the buyer makes from the same bytes.
+            // An eligible answer delivered without a usage figure is still paid for: it is billed by
+            // estimate, the same one the buyer makes from the same bytes. A paid compaction has no
+            // estimate, so one without a usage figure is withheld.
             const billed = isServedFree ? { usage: parseResponseUsage(response.body), estimated: false } : usageForBilling(request.body, response);
             responseUsage = billed.usage;
             if (billed.estimated) {
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}": billing an estimate (in=${responseUsage.inputTokens} out=${responseUsage.outputTokens})`);
               this._reportUsageMissing(provider.name, requestedModel);
-            } else if (!isServedFree && statusCode < 400 && isResponsesCompactPath(request.path) && responseUsage.inputTokens + responseUsage.outputTokens === 0) {
+            } else if (!isServedFree && statusCode < 400 && isCompaction && responseUsage.inputTokens + responseUsage.outputTokens === 0) {
               // No estimate reads a compaction's encrypted output: without a usage figure it is withheld, never served free.
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}" for a compaction: refusing it`);
               this._reportUsageMissing(provider.name, requestedModel);
@@ -2087,17 +2089,18 @@ export class SellerRequestHandler {
 
   /**
    * Whether the request's method and path are an endpoint of a protocol the service is offered
-   * through, or of one billing accepts as translatable to it (as `_selectSellerProtocolForService`).
-   * A service that names no protocol is taken as buyers take it: the protocols its provider's
-   * name implies, else any protocol Antseed carries, so still only their endpoints.
+   * through. The seller never translates: the buyer rewrites a request to the seller's protocol
+   * before sending it, so a request on another protocol's endpoint would reach the upstream as
+   * sent. A service that names no protocol is taken as buyers take it: the protocols its
+   * provider's name implies, else any protocol Antseed carries, so still only their endpoints.
    */
   private _isServiceEndpoint(provider: Provider, service: string, request: SerializedHttpRequest): boolean {
     const endpointProtocol = serviceApiEndpointProtocol(request.method, request.path);
     if (!endpointProtocol) return false;
     const declared = provider.serviceApiProtocols?.[service];
+    if (declared?.length) return declared.includes(endpointProtocol);
     const inferred = inferProviderDefaultServiceApiProtocols(provider.name);
-    const protocols = declared?.length ? declared : inferred.length > 0 ? inferred : [...WELL_KNOWN_SERVICE_API_PROTOCOLS];
-    return selectTargetProtocolForRequest(endpointProtocol, protocols) !== null;
+    return (inferred.length ? inferred : WELL_KNOWN_SERVICE_API_PROTOCOLS).includes(endpointProtocol);
   }
 
   private _captureSellerBillingContext(provider: Provider, request: SerializedHttpRequest): SellerBillingContext | null {

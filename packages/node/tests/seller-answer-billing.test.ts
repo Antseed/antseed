@@ -1,17 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
-import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled, estimateTokensFromText } from '../src/payments/pricing.js';
-import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
-import { SellerRequestHandler } from '../src/seller-request-handler.js';
-import { MessageType } from '../src/types/protocol.js';
 import type { Provider, ProviderStreamCallbacks } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
-import { VerificationMux } from '../src/verification/index.js';
+import { servePaid, type PaidRequest } from './helpers/paid-seller.js';
 
 const encoder = new TextEncoder();
-const BUYER = '22'.repeat(20);
-const CHANNEL = '0x' + 'ab'.repeat(32);
 /** $1 per million tokens: N tokens price to exactly N base units. */
 const PRICE = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
 const REQUEST_BODY = encoder.encode(JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'Tell me about seeds.' }], stream: true }));
@@ -55,54 +48,8 @@ function plainProvider(statusCode: number, body: unknown, pricing = PRICE): Prov
   };
 }
 
-/** A buyer with an open channel, or none, and what the seller records and asks for on it. */
-function paymentManager(session: boolean) {
-  let spent = 0n;
-  const manager = {
-    hasSession: () => session,
-    hasClosingChannel: () => false,
-    getChannelByPeer: () => ({ sessionId: CHANNEL, authMax: '0' }),
-    waitForPendingAuths: async () => {},
-    // The buyer signs every charge: a second request is not held for payment.
-    getAcceptedCumulative: () => spent,
-    getCumulativeSpend: () => spent,
-    getEffectiveReserveMax: () => 1_000_000_000n,
-    getReserveMax: () => 1_000_000_000n,
-    isChannelBlocked: () => false,
-    beginBillableRequest: () => {},
-    endBillableRequest: () => {},
-    recordSpend: (_channel: string, amount: bigint) => { spent += amount; },
-  };
-  return { manager, spent: () => spent };
-}
-
-/** Serves one request on a paid channel and returns the answer, the spend recorded and the NeedAuth sent. */
-async function serve(provider: Provider, { path = '/v1/chat/completions', body = REQUEST_BODY, contentType = 'application/json', session = true, emit = () => false, times = 1 }: { path?: string; body?: Uint8Array; contentType?: string; session?: boolean; emit?: (event: string, ...args: unknown[]) => boolean; times?: number } = {}) {
-  const { manager, spent } = paymentManager(session);
-  const handler = new SellerRequestHandler({
-    identity: identityFromPrivateKeyHex('11'.repeat(32)),
-    providers: [provider],
-    sellerPaymentManager: manager as any,
-    sessionTracker: null,
-    channelsClient: {} as any,
-    announcer: null,
-    emit,
-  });
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
-  const sendNeedAuth = vi.fn();
-  const sendPaymentRequired = vi.fn();
-  const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth, sendPaymentRequired } as any, new VerificationMux(conn as any));
-  for (let n = 1; n <= times; n++) {
-    await mux.handleFrame({
-      type: MessageType.HttpRequest,
-      messageId: n,
-      payload: encodeHttpRequest({ requestId: `req-${n}`, method: 'POST', path, headers: { 'content-type': contentType }, body }),
-    });
-  }
-  const frame = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message).find((message) => message.type === MessageType.HttpResponse)!;
-  const chunks = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message).filter((message) => message.type === MessageType.HttpResponseChunk).map((message) => new TextDecoder().decode(decodeHttpResponseChunk(message.payload).data));
-  return { response: decodeHttpResponse(frame.payload), chunks, spent: spent(), needAuth: sendNeedAuth.mock.calls[0]?.[0] as Record<string, string> | undefined, paymentRequired: sendPaymentRequired.mock.calls.length };
-}
+/** Serves one request on a paid channel, the chat request above unless another body is given. */
+const serve = (provider: Provider, request: Partial<PaidRequest> = {}) => servePaid(provider, { body: REQUEST_BODY, ...request });
 
 describe('seller billing of an answer without a usage report', () => {
   it('charges a streamed chat answer an estimate from its prompt and its text, not its framing', async () => {
@@ -379,14 +326,22 @@ describe('seller request paths', () => {
     expect(provider.handleRequest).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ['its own protocol', '/v1/chat/completions', ['openai-chat-completions']],
-    ['a protocol the buyer can translate to it', '/v1/messages', ['openai-chat-completions']],
-  ] as const)('serves a request on %s', async (_shape, path, protocols) => {
-    const provider = { ...plainProvider(200, chatAnswer), serviceApiProtocols: { 'test-model': [...protocols] } };
-    const { response } = await serve(provider, { path });
+  it('serves a request on its own protocol', async () => {
+    const provider = { ...plainProvider(200, chatAnswer), serviceApiProtocols: { 'test-model': ['openai-chat-completions' as const] } };
+    const { response } = await serve(provider, { path: '/v1/chat/completions' });
     expect(response.statusCode).toBe(200);
     expect(provider.handleRequest).toHaveBeenCalledTimes(1);
+  });
+
+  // The buyer translates before sending; the seller forwards as received, so an untranslated request never reaches the upstream.
+  it('refuses a request on a protocol the buyer could translate to it, sent untranslated, before billing or reaching the provider', async () => {
+    const provider = { ...plainProvider(200, chatAnswer), serviceApiProtocols: { 'test-model': ['openai-chat-completions' as const] } };
+    const { response, code, spent, needAuth } = await serve(provider, { path: '/v1/messages' });
+    expect(response.statusCode).toBe(404);
+    expect(code).toBe('endpoint_not_served');
+    expect(provider.handleRequest).not.toHaveBeenCalled();
+    expect(needAuth).toBeUndefined();
+    expect(spent).toBe(0n);
   });
 
   it('refuses a request on a path no protocol claims before billing or reaching the provider', async () => {

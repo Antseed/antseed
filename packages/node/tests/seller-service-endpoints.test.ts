@@ -1,17 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
-import { decodeFrame } from '../src/p2p/message-protocol.js';
-import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
-import { SellerRequestHandler } from '../src/seller-request-handler.js';
-import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import type { SerializedHttpRequest } from '../src/types/http.js';
 import type { ServiceApiProtocol } from '../src/types/service-api.js';
-import { VerificationMux } from '../src/verification/index.js';
+import { transformRequest } from '@antseed/api-adapter';
+import { servePaid } from './helpers/paid-seller.js';
 
 const encoder = new TextEncoder();
-const BUYER = '22'.repeat(20);
-const CHANNEL = '0x' + 'ab'.repeat(32);
 const SERVICE = 'test-model';
 const MODEL_BODY = encoder.encode(JSON.stringify({ model: SERVICE, messages: [{ role: 'user', content: 'hi' }] }));
 
@@ -33,74 +27,49 @@ function provider(name: string, protocols?: ServiceApiProtocol[]): Provider {
   };
 }
 
+/** A speech service prices its request before anything else, so it gets a request it can price. */
+const SPEECH_BODY = encoder.encode(JSON.stringify({ model: SERVICE, input: 'hi', voice: 'alloy' }));
+
 /** Serves one request on a paid channel and returns the answer and what was charged. */
-async function serve(target: Provider, method: string, path: string, body: Uint8Array = MODEL_BODY) {
-  let spent = 0n;
-  const manager = {
-    hasSession: () => true,
-    hasClosingChannel: () => false,
-    getChannelByPeer: () => ({ sessionId: CHANNEL, authMax: '0' }),
-    waitForPendingAuths: async () => {},
-    getAcceptedCumulative: () => spent,
-    getCumulativeSpend: () => spent,
-    getEffectiveReserveMax: () => 1_000_000_000n,
-    getReserveMax: () => 1_000_000_000n,
-    isChannelBlocked: () => false,
-    beginBillableRequest: () => {},
-    endBillableRequest: () => {},
-    recordSpend: (_channel: string, amount: bigint) => { spent += amount; },
-  };
-  const handler = new SellerRequestHandler({
-    identity: identityFromPrivateKeyHex('11'.repeat(32)),
-    providers: [target],
-    sellerPaymentManager: manager as any,
-    sessionTracker: null,
-    channelsClient: {} as any,
-    announcer: null,
-    emit: () => false,
-  });
-  const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
-  const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
-  await mux.handleFrame({
-    type: MessageType.HttpRequest,
-    messageId: 1,
-    payload: encodeHttpRequest({ requestId: 'req-1', method, path, headers: { 'content-type': 'application/json' }, body }),
-  });
-  const frame = conn.send.mock.calls.map(([raw]) => decodeFrame(raw)!.message).find((message) => message.type === MessageType.HttpResponse)!;
-  const response = decodeHttpResponse(frame.payload);
-  const code = response.statusCode >= 400 ? JSON.parse(new TextDecoder().decode(response.body)).error?.code : undefined;
+async function serve(target: Provider, method: string, path: string, body = MODEL_BODY) {
+  const { response, code, spent } = await servePaid(target, { method, path, body });
   return { status: response.statusCode, code, spent };
 }
 
 describe('seller forwards only the endpoints of the service protocol', () => {
-  it.each<[string, ServiceApiProtocol[] | undefined, string, string]>([
-    ['a file upload', ['openai-chat-completions'], 'POST', '/v1/files'],
-    ['a fine-tuning job', ['openai-chat-completions'], 'POST', '/v1/fine_tuning/jobs'],
-    ['a batch', ['openai-chat-completions'], 'POST', '/v1/batches'],
-    ['a file deletion', ['openai-chat-completions'], 'DELETE', '/v1/files/file-1'],
-    ['a list of stored completions', ['openai-chat-completions'], 'GET', '/v1/chat/completions'],
-    ['a stored completion', ['openai-chat-completions'], 'POST', '/v1/chat/completions/chatcmpl-1'],
-    ['an embedding', ['openai-chat-completions'], 'POST', '/v1/embeddings'],
-    ['a message batch', ['anthropic-messages'], 'POST', '/v1/messages/batches'],
-    ['a stored response', ['openai-responses'], 'GET', '/v1/responses/resp_1'],
-    ['a response cancel', ['openai-responses'], 'POST', '/v1/responses/resp_1/cancel'],
-    ['a stored response deletion', ['openai-responses'], 'DELETE', '/v1/responses/resp_1'],
-    ['the input items of a stored response', ['openai-responses'], 'GET', '/v1/responses/resp_1/input_items'],
-    ['a retired legacy text completion', ['anthropic-messages'], 'POST', '/v1/complete'],
-    ['an image variation', ['openai-images'], 'POST', '/v1/images/variations'],
-    ['a transcription', ['openai-audio-speech'], 'POST', '/v1/audio/transcriptions'],
-    ['a file upload to a service that names no protocol', undefined, 'POST', '/v1/files'],
-    ['an image request to an anthropic provider that names no protocol', undefined, 'POST', '/v1/images/generations'],
-  ])('refuses %s without calling the provider or charging', async (_name, protocols, method, path) => {
-    const target = provider(protocols === undefined && path === '/v1/images/generations' ? 'anthropic' : 'p', protocols);
-    // A speech service prices its request before anything else, so it gets a request it can price.
-    const body = protocols?.includes('openai-audio-speech') ? encoder.encode(JSON.stringify({ model: SERVICE, input: 'hi', voice: 'alloy' })) : MODEL_BODY;
-    const { status, code, spent } = await serve(target, method, path, body);
-    expect(status).toBe(404);
-    expect(code).toBe('endpoint_not_served');
-    expect(target.handleRequest).not.toHaveBeenCalled();
-    expect(spent).toBe(0n);
-  });
+  const refused: Array<{ name: string; protocols?: ServiceApiProtocol[]; method: string; path: string; providerName?: string; body?: Uint8Array }> = [
+    { name: 'a file upload', protocols: ['openai-chat-completions'], method: 'POST', path: '/v1/files' },
+    { name: 'a fine-tuning job', protocols: ['openai-chat-completions'], method: 'POST', path: '/v1/fine_tuning/jobs' },
+    { name: 'a batch', protocols: ['openai-chat-completions'], method: 'POST', path: '/v1/batches' },
+    { name: 'a file deletion', protocols: ['openai-chat-completions'], method: 'DELETE', path: '/v1/files/file-1' },
+    { name: 'a list of stored completions', protocols: ['openai-chat-completions'], method: 'GET', path: '/v1/chat/completions' },
+    { name: 'a stored completion', protocols: ['openai-chat-completions'], method: 'POST', path: '/v1/chat/completions/chatcmpl-1' },
+    { name: 'an embedding', protocols: ['openai-chat-completions'], method: 'POST', path: '/v1/embeddings' },
+    { name: 'a message batch', protocols: ['anthropic-messages'], method: 'POST', path: '/v1/messages/batches' },
+    { name: 'a stored response', protocols: ['openai-responses'], method: 'GET', path: '/v1/responses/resp_1' },
+    { name: 'a response cancel', protocols: ['openai-responses'], method: 'POST', path: '/v1/responses/resp_1/cancel' },
+    { name: 'a stored response deletion', protocols: ['openai-responses'], method: 'DELETE', path: '/v1/responses/resp_1' },
+    { name: 'the input items of a stored response', protocols: ['openai-responses'], method: 'GET', path: '/v1/responses/resp_1/input_items' },
+    { name: 'a retired legacy text completion', protocols: ['anthropic-messages'], method: 'POST', path: '/v1/complete' },
+    { name: 'an image variation', protocols: ['openai-images'], method: 'POST', path: '/v1/images/variations' },
+    { name: 'a transcription', protocols: ['openai-audio-speech'], method: 'POST', path: '/v1/audio/transcriptions', body: SPEECH_BODY },
+    { name: 'a message, sent untranslated, to a chat service', protocols: ['openai-chat-completions'], method: 'POST', path: '/v1/messages' },
+    { name: 'a chat completion, sent untranslated, to a messages service', protocols: ['anthropic-messages'], method: 'POST', path: '/v1/chat/completions' },
+    { name: 'a response, sent untranslated, to a chat service', protocols: ['openai-chat-completions'], method: 'POST', path: '/v1/responses' },
+    { name: 'a file upload to a service that names no protocol', protocols: undefined, method: 'POST', path: '/v1/files' },
+    { name: 'a chat completion to an anthropic provider that names no protocol', protocols: undefined, method: 'POST', path: '/v1/chat/completions', providerName: 'anthropic' },
+    { name: 'an image request to an anthropic provider that names no protocol', protocols: undefined, method: 'POST', path: '/v1/images/generations', providerName: 'anthropic' },
+  ];
+  for (const { name, protocols, method, path, providerName, body } of refused) {
+    it(`refuses ${name} without calling the provider or charging`, async () => {
+      const target = provider(providerName ?? 'p', protocols);
+      const { status, code, spent } = await serve(target, method, path, body);
+      expect(status).toBe(404);
+      expect(code).toBe('endpoint_not_served');
+      expect(target.handleRequest).not.toHaveBeenCalled();
+      expect(spent).toBe(0n);
+    });
+  }
 
   it.each<[string, ServiceApiProtocol[] | undefined, string]>([
     ['a chat completion', ['openai-chat-completions'], '/v1/chat/completions'],
@@ -111,7 +80,6 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     ['a completion', ['openai-completions'], '/v1/completions'],
     ['an image generation', ['openai-images'], '/v1/images/generations'],
     ['a chat completion on a service of two protocols', ['openai-images', 'openai-chat-completions'], '/v1/chat/completions'],
-    ['a message the buyer can translate to the service protocol', ['openai-chat-completions'], '/v1/messages'],
     ['a chat completion to a service that names no protocol', undefined, '/v1/chat/completions'],
     ['a message to a service that names no protocol', undefined, '/v1/messages'],
   ])('serves %s', async (_name, protocols, path) => {
@@ -119,6 +87,19 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     const { status } = await serve(target, 'POST', path);
     expect(status).toBe(200);
     expect(target.handleRequest).toHaveBeenCalledTimes(1);
+  });
+
+  // The buyer translates a request to the seller's protocol before sending it: what it sends is native to the service.
+  it.each<[string, ServiceApiProtocol]>([
+    ['a chat service', 'openai-chat-completions'],
+    ['a responses service', 'openai-responses'],
+  ])('serves a message the buyer translated for %s', async (_name, protocol) => {
+    const message = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' }, body: encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] })) };
+    const translated = transformRequest(message, { from: 'anthropic-messages', to: protocol })!.request;
+    const target = provider('p', [protocol]);
+    const { response } = await servePaid(target, { method: translated.method, path: translated.path, body: translated.body });
+    expect(response.statusCode).toBe(200);
+    expect(vi.mocked(target.handleRequest).mock.calls[0]![0].path).toBe(translated.path);
   });
 
   it('charges a response compaction by the usage it reports', async () => {
