@@ -143,9 +143,9 @@ function refusedAsTooLong(session: AgentSession): AssistantMessage | undefined {
 
 const IMAGE_TOKENS = 1_200;
 
-/** pi's estimate, plus the images a person attached: pi counts only a tool's, with this many tokens each. */
-const messageTokens = (message: Parameters<typeof estimateTokens>[0]) => estimateTokens(message)
-  + (message.role === 'user' && Array.isArray(message.content) ? IMAGE_TOKENS * message.content.filter((block) => block.type === 'image').length : 0);
+/** pi's estimate, plus the images a person attached, if `model` gets them: pi counts only a tool's, with this many tokens each. */
+const messageTokens = (model: Pick<Model<string>, 'input'>, message: Parameters<typeof estimateTokens>[0]) => estimateTokens(message)
+  + (model.input.includes('image') && message.role === 'user' && Array.isArray(message.content) ? IMAGE_TOKENS * message.content.filter((block) => block.type === 'image').length : 0);
 
 /** Whether the chat is summarized before `question` is sent. It is pi's own check, except that it counts the question too, and that the length comes from `lastCountedReply`, or without one from the messages. */
 export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2], question: UserMessage): boolean {
@@ -153,7 +153,7 @@ export function needsSummary(session: AgentSession, settings: Parameters<typeof 
   if (!model || !settings.enabled) return false;
   if (refusedAsTooLong(session)) return true;
   const counted = lastCountedReply(session);
-  const since = [...messages.slice(counted ? messages.indexOf(counted) + 1 : 0), question].reduce((sum, message) => sum + messageTokens(message), 0);
+  const since = [...messages.slice(counted ? messages.indexOf(counted) + 1 : 0), question].reduce((sum, message) => sum + messageTokens(model, message), 0);
   return shouldCompact((counted ? calculateContextTokens(counted.usage) : 0) + since, model.contextWindow, settings);
 }
 
@@ -178,15 +178,17 @@ export function planSummary(session: AgentSession, writer: { contextWindow: numb
   const keptFrom = summary?.type === 'compaction' ? entries.findIndex((entry) => entry.id === summary.firstKeptEntryId) : 0;
   const start = keptFrom < 0 ? summarizedAt + 1 : keptFrom;
 
-  const questionTokens = messageTokens(question);
+  const questionTokens = messageTokens(model, question);
   const { systemPrompt, tools } = session.agent.state;
   const summaryTokens = summary?.type === 'compaction' ? Math.ceil(summary.summary.length / 4) : SUMMARY_TOKENS;
   const around = Math.ceil((systemPrompt.length + JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))).length) / 4) + summaryTokens + questionTokens;
-  /** The tokens of the messages from each entry on, by pi's estimate, as `findCutPoint` counts them. */
+  /** The tokens of the messages from each entry on; `text` without the images people attached, as `findCutPoint` and a summary count them. */
   const from = Array<number>(entries.length + 1).fill(0);
+  const text = [...from];
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
-    from[index] = from[index + 1]! + (entry.type === 'message' ? estimateTokens(entry.message) : 0);
+    from[index] = from[index + 1]! + (entry.type === 'message' ? messageTokens(model, entry.message) : 0);
+    text[index] = text[index + 1]! + (entry.type === 'message' ? estimateTokens(entry.message) : 0);
   }
 
   const withReply = model.contextWindow - model.maxTokens;
@@ -200,7 +202,9 @@ export function planSummary(session: AgentSession, writer: { contextWindow: numb
     keep = Math.min(keep, Math.floor(sent / 2));
     limit = withReply;
   }
-  const firstKept = (tokens: number) => findCutPoint(entries, start, entries.length, tokens).firstKeptEntryIndex;
+  /** What pi has to be told to keep, so that it keeps `tokens` with the images. */
+  const asText = (tokens: number) => text[from.filter((sum) => sum >= tokens).length - 1] ?? tokens;
+  const firstKept = (tokens: number) => findCutPoint(entries, start, entries.length, asText(tokens)).firstKeptEntryIndex;
   let first = firstKept(keep);
   while (around + from[first]! > withReply) {
     // From the next question on, so a reply stays with its own; in the last turn, past the first message it keeps.
@@ -208,13 +212,12 @@ export function planSummary(session: AgentSession, writer: { contextWindow: numb
     const next = entries.findIndex((entry, index) => index > kept && entry.type === 'message' && entry.message.role === 'user');
     const less = from[next < 0 ? kept + 1 : next]!;
     const later = firstKept(less);
-    if (later <= first || summaryTokens + from[start]! - from[later]! > writer.contextWindow) break;
+    if (later <= first || summaryTokens + text[start]! - text[later]! > writer.contextWindow) break;
     keep = less;
     first = later;
   }
   if (around + from[first]! > limit) return refused ? 'too long' : 'nothing';
-  const replaced = entries.slice(start, first).reduce((sum, entry) => sum + (entry.type === 'message' ? messageTokens(entry.message) : 0), 0);
-  return replaced > SUMMARY_TOKENS ? keep : 'nothing';
+  return from[start]! - from[first]! > SUMMARY_TOKENS ? asText(keep) : 'nothing';
 }
 
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */

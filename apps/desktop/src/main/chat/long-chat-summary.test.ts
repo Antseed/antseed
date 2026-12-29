@@ -69,6 +69,10 @@ type Seller = {
   summaryFailures?: Array<{ status: number; ms: number }>;
   /** How long each old question is, in characters. */
   sizes?: number[];
+  /** How many images each old question has, of about 1,200 tokens each. */
+  images?: number;
+  /** A model that takes no images. */
+  textOnly?: string;
   /** Characters per token, as the seller counts them. */
   density?: number;
   /** The tools question A is answered with. */
@@ -83,7 +87,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [], anthropic, outputs, strict, uncounted, unnamed, named = SELLER, says = '', replyLength = 0, unanswered = 0, counted = 1_010, broken, summaryFailures = [], sizes, density = 4, tools }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [], anthropic, outputs, strict, uncounted, unnamed, named = SELLER, says = '', replyLength = 0, unanswered = 0, counted = 1_010, broken, summaryFailures = [], sizes, images = 0, textOnly, density = 4, tools }: Seller) {
   const requests: string[] = [];
   /** Each request with its model and whether it asks for Private sellers. */
   const sent: string[] = [];
@@ -100,7 +104,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     if (req.url === '/v1/models' && windows) {
       return json(200, { data: Object.entries(windows).map(([model, window]) => ({
-        id: model, type: window ? 'text' : 'image', context_length: window, architecture: { input_modalities: ['text', 'image'] },
+        id: model, type: window ? 'text' : 'image', context_length: window, architecture: { input_modalities: model === textOnly ? ['text'] : ['text', 'image'] },
         ...(model === anthropic ? { supported_protocols: ['anthropic-messages'] } : {}),
         ...(outputs?.[model] ? { max_output_tokens: outputs[model] } : {}),
       })) });
@@ -191,7 +195,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
   if (!titleMs) manager.appendSessionInfo('Already named');
   const start = Date.now() - 1_000_000;
   for (let i = 0; i < old; i++) {
-    manager.appendMessage({ role: 'user', content: [{ type: 'text', text: `old ${i} `.padEnd(sizes?.[i] ?? 36_000, 'a') }], timestamp: start + i * 2_000 });
+    manager.appendMessage({ role: 'user', content: [{ type: 'text', text: `old ${i} `.padEnd(sizes?.[i] ?? 36_000, 'a') }, ...Array.from({ length: images }, () => ({ type: 'image' as const, data: 'A'.repeat(4_800), mimeType: 'image/png' }))], timestamp: start + i * 2_000 });
     manager.appendMessage({
       role: 'assistant', content: [{ type: 'text', text: `old reply ${i}` }], api: 'openai-completions', provider: 'antseed-gateway', model: 'm', stopReason: 'stop', timestamp: start + i * 2_000 + 1_000,
       usage: { input: 1_000, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: i === old - 1 ? counted : 1_010, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
@@ -622,6 +626,27 @@ test('a long new message, or its images, counts towards the length of the chat b
     const chat = await longChat(t, { old: 12, counted, windows: { m: 200_000 } });
     assert.equal((await send(chat)).ok, true, name);
     assert.deepEqual(chat.requests, requests, name);
+  }
+});
+
+test('images sent earlier count when a summary decides how much of the chat to keep', async (t) => {
+  const short = Array<number>(12).fill(1_000);
+  for (const [name, seller, question, kept] of [
+    // The text alone would keep three questions of 81,000 tokens each.
+    ['images and text', { images: 60 }, 'question A', 11],
+    // The text alone would keep everything.
+    ['mostly images', { images: 20, sizes: short }, 'question A', 11],
+    // No old question fits next to this one. The model reads them all for the summary, which carries no images.
+    ['a long question', { images: 20, sizes: short }, 'question A '.padEnd(720_000, 'a'), 12],
+    // Its requests carry no images.
+    ['a model without images', { images: 60, textOnly: 'm' }, 'question A', 9],
+  ] satisfies Array<[string, Seller, string, number]>) {
+    const chat = await longChat(t, { old: 12, counted: 190_000, windows: { m: 200_000 }, ...seller });
+    assert.equal((await chat.send(question)).ok, true, name);
+    // Two requests write the summary when it ends between a question and its reply.
+    assert.deepEqual([...new Set(chat.requests)], ['summary', 'question A'], name);
+    const questions = Array.from({ length: 12 }, (_, n) => n).filter((n) => chat.carried.at(-1)!.includes(`old ${n} `));
+    assert.deepEqual(questions, Array.from({ length: 12 - kept }, (_, n) => kept + n), name);
   }
 });
 
