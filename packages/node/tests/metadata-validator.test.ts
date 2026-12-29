@@ -15,7 +15,7 @@ import {
   MAX_SERVICE_API_PROTOCOLS_PER_SERVICE,
   MAX_PEER_CAPABILITIES,
 } from '../src/discovery/metadata-validator.js';
-import { METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, type PeerMetadata } from '../src/discovery/peer-metadata.js';
+import { METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
 
 function validMetadata(overrides?: Partial<PeerMetadata>): PeerMetadata {
   return {
@@ -223,15 +223,17 @@ describe('validateMetadata', () => {
   });
 
   describe('provider and service names', () => {
-    const errorsFor = (...listings: { provider: string; services?: string[] }[]) => validateMetadata(validMetadata({
-      providers: listings.map(({ provider, services = ['model-a'] }) => ({
-        provider,
-        services,
+    const listing = (...providers: (Partial<ProviderAnnouncement> & { provider: string })[]): Partial<PeerMetadata> => ({
+      providers: providers.map((provider) => ({
+        services: ['model-a'],
         defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
         maxConcurrency: 10,
         currentLoad: 0,
+        ...provider,
       })),
-    })).map((error) => `${error.field}: ${error.message}`);
+    });
+    const describeErrors = (metadata: Partial<PeerMetadata>) => validateMetadata(validMetadata(metadata)).map((error) => `${error.field}: ${error.message}`);
+    const errorsFor = (...providers: (Partial<ProviderAnnouncement> & { provider: string })[]) => describeErrors(listing(...providers));
     const badName = 'must not be empty, start or end with whitespace, or contain control characters';
 
     it('rejects provider names with outer whitespace, control characters or no text', () => {
@@ -258,6 +260,39 @@ describe('validateMetadata', () => {
 
     it('accepts service names that differ only in letter case, which are separate services', () => {
       expect(errorsFor({ provider: 'openai', services: ['model-a', 'Model-A'] })).toEqual([]);
+    });
+
+    const serviceMaps: Partial<ProviderAnnouncement> = {
+      servicePricing: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+      serviceCategories: { 'model-a': ['chat'] },
+      serviceApiProtocols: { 'model-a': ['openai-chat-completions'] },
+      serviceUnitBillingModels: { 'model-a': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } },
+      serviceCapabilities: { 'model-a': { reasoning: true } },
+      serviceHealth: { 'model-a': { status: 'healthy' } },
+      servicePerformance: { 'model-a': { requests: 1, successRate: 1 } },
+    };
+
+    it.each(Object.entries(serviceMaps))('checks the service names of a provider without a service list in %s', (map, entries) => {
+      const announce = (service: string) => errorsFor({ provider: 'openai', services: [], [map]: { [service]: Object.values(entries)[0] } });
+      expect(announce('model-a')).toEqual([]);
+      for (const service of [' model-a', 'model-a ', 'model\u0000a', ' ', '']) {
+        expect(announce(service)).toEqual([`providers[0].${map}: Service name ${JSON.stringify(service)} ${badName}`]);
+      }
+    });
+
+    it('checks the service names priced by a provider with a service list', () => {
+      const servicePricing = { 'model-a ': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } };
+      expect(errorsFor({ provider: 'openai', servicePricing })).toEqual([`providers[0].servicePricing: Service name "model-a " ${badName}`]);
+    });
+
+    it('applies the same name rules to every metadata version, so an older one is no way around them', () => {
+      for (const version of [10, 12, METADATA_VERSION]) {
+        const errors = (...providers: Parameters<typeof listing>) => describeErrors({ version, ...listing(...providers) });
+        expect(errors({ provider: 'openai' })).toEqual([]);
+        expect(errors({ provider: 'openai ' })).toEqual([`providers[0].provider: Provider name "openai " ${badName}`]);
+        expect(errors({ provider: 'openai', services: [' model-a'] })).toEqual([`providers[0].services[0]: Service name " model-a" ${badName}`]);
+        expect(errors({ provider: 'openai' }, { provider: 'OpenAI' })).toHaveLength(1);
+      }
     });
   });
 

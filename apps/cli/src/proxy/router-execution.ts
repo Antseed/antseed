@@ -89,9 +89,10 @@ export function eligibleRouterCandidates(
   for (const offer of offers) {
     // Keep only available, priced text services compatible with the request and required parameters.
     const peer = peerById.get(offer.peerId)
-    if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider.toLowerCase() !== explicitProvider)) continue
+    const normalizedProvider = offer.provider.toLowerCase()
+    if (!peer || offer.type !== 'text' || (explicitProvider && normalizedProvider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider.toLowerCase(), { preferFreeRoutes, requiredParameters })
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, normalizedProvider, { preferFreeRoutes, requiredParameters })
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
     const selectedRaw = plan.serviceId === offer.serviceId
       ? offer

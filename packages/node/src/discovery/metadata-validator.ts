@@ -1,4 +1,4 @@
-import type { DomainVerificationMethod, PeerMetadata } from "./peer-metadata.js";
+import type { DomainVerificationMethod, PeerMetadata, ProviderAnnouncement } from "./peer-metadata.js";
 import { isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_SUPPORTED_METADATA_VERSION, SERVICE_CAPABILITIES_METADATA_VERSION, SERVICE_HEALTH_METADATA_VERSION, SERVICE_HEALTH_REASONS, SERVICE_HEALTH_SOURCES, SERVICE_HEALTH_STATUSES, SERVICE_PERFORMANCE_METADATA_VERSION, SERVICE_UNIT_BILLING_METADATA_VERSION, WELL_KNOWN_SERVICE_API_PROTOCOLS, validateServiceCapabilityFields, parseServicePerformance, type ServiceHealth } from "./peer-metadata.js";
 import { encodeMetadata, getMetadataCodec, metadataVersionIntroducing, type MetadataVocabulary, type MetadataVocabularyNameKind } from "./metadata-codec.js";
 import { MAX_PUBLIC_ADDRESS_LENGTH, parsePublicAddress } from "./public-address.js";
@@ -100,14 +100,22 @@ function announcedNameProblem(kind: string, name: string): string | null {
     : null;
 }
 
+/** The announced maps keyed by service. Each key is an offer to buyers, also when `services` does not list it. */
+const SERVICE_MAPS = [
+  "servicePricing", "serviceCategories", "serviceApiProtocols", "serviceUnitBillingModels", "serviceCapabilities", "serviceHealth", "servicePerformance",
+] as const;
+
 /**
  * The provider and service names buyers cannot match as they are written. Provider names are
  * matched in any letter case, so each needs one spelling; several upstreams may share one exact name.
  */
-export function announcedNameErrors(providers: readonly { provider: string; services: readonly string[] }[]): ValidationError[] {
+export function announcedNameErrors(
+  providers: readonly Pick<ProviderAnnouncement, "provider" | "services" | typeof SERVICE_MAPS[number]>[],
+): ValidationError[] {
   const errors: ValidationError[] = [];
   const spellings = new Map<string, string>();
-  for (const [i, { provider, services }] of providers.entries()) {
+  for (const [i, announcement] of providers.entries()) {
+    const { provider, services } = announcement;
     const field = `providers[${i}].provider`;
     const problem = announcedNameProblem("Provider", provider);
     if (problem) errors.push({ field, message: problem });
@@ -121,6 +129,12 @@ export function announcedNameErrors(providers: readonly { provider: string; serv
     for (const [j, service] of services.entries()) {
       const serviceProblem = announcedNameProblem("Service", service);
       if (serviceProblem) errors.push({ field: `providers[${i}].services[${j}]`, message: serviceProblem });
+    }
+    for (const map of SERVICE_MAPS) {
+      for (const service of Object.keys(announcement[map] ?? {})) {
+        const serviceProblem = announcedNameProblem("Service", service);
+        if (serviceProblem) errors.push({ field: `providers[${i}].${map}`, message: serviceProblem });
+      }
     }
   }
   return errors;

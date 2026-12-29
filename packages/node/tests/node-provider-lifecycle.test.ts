@@ -145,6 +145,16 @@ describe('seller providers', () => {
       );
     });
 
+    it('refuses to start with a bad service name in what it would announce, and ignores one it would not', async () => {
+      const prices = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+      const priced = { pricing: { defaults: prices, services: { 'model-b ': prices } } };
+      await expect(start([provider('openai', priced)])).rejects.toThrow(/providers\[0\]\.servicePricing: Service name "model-b " must not/);
+      const described = { serviceApiProtocols: { 'model-b ': ['openai-chat-completions' as const] } };
+      await expect(start([provider('openai', { services: [], ...described })])).rejects.toThrow(/providers\[0\]\.serviceApiProtocols: Service name "model-b " must not/);
+      // The announcer drops entries for services a provider with a service list does not offer.
+      expect(await published(await startSeller([provider('openai', described)]))).toEqual(['openai']);
+    });
+
     it('starts when provider IDs replace names that differ only in letter case', async () => {
       const names = await published(await startSeller(named('openai', 'OpenAI'), true));
       expect(names).toHaveLength(2);

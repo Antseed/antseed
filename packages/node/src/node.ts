@@ -2494,7 +2494,19 @@ export class AntseedNode extends EventEmitter {
       announcedProviderName(identity.privateKey, providerName, this._config.announceProviderIds === true);
     // The announcer only logs a listing it cannot sign and retries, as it does when the DHT fails. A name
     // buyers would reject stays wrong until the operator changes it, so it fails the start instead.
-    const nameErrors = announcedNameErrors(this._providers.map((p) => ({ provider: announcedName(p.name), services: p.services })));
+    const nameErrors = announcedNameErrors(this._providers.map((p) => ({
+      provider: announcedName(p.name),
+      services: p.services,
+      servicePricing: p.pricing.services,
+      // The announcer drops entries of these for services missing from a service list.
+      ...(p.services.length === 0 ? {
+        serviceCategories: p.serviceCategories,
+        serviceApiProtocols: p.serviceApiProtocols,
+        serviceUnitBillingModels: p.serviceUnitBillingModels,
+        serviceCapabilities: p.serviceCapabilities,
+        serviceHealth: announcedServiceHealth(p),
+      } : {}),
+    })));
     if (nameErrors.length > 0) {
       throw new Error(`The seller cannot start: buyers would reject its listing. ${nameErrors.map((error) => `${error.field}: ${error.message}`).join("; ")}`);
     }
