@@ -318,10 +318,12 @@ export class BuyerRequestHandler {
         'invalid-request',
       );
     }
-    // The seller would serve it through another provider, at a price this buyer has not checked.
-    // A pool stays as named, since it gains models as workers join, and video has its own check below.
+    // The seller would serve it through another provider. At flat prices the bill is held to the highest of those that
+    // have the model (`sentTokenPricing`); one with a cache-write price or context tiers could bill more, and a pool's
+    // model is asked of the pool. A pool stays as named, since it gains models as workers join, and video has its own check below.
     if (!billingRoute && routedService && !videoRoute && !(explicitProvider && isWorkerE2EProvider(peer, explicitProvider))
-      && peer.providers?.some((provider) => providerOffersService(peer, provider, routedService))) {
+      && peer.providers?.some((provider) => providerOffersService(peer, provider, routedService)
+        && (hasExtendedTokenPricing(peer.providerPricing?.[provider]?.services?.[routedService]) || isWorkerE2EProvider(peer, provider)))) {
       throw buyerFault(
         `Provider "${explicitProvider}" of ${peer.peerId.slice(0, 12)}... does not offer "${routedService}", but another provider of this seller does. `
         + 'Leave out the x-antseed-provider header, or refresh the seller list if the model was only just added',

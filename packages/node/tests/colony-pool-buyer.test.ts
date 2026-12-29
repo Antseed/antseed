@@ -946,9 +946,15 @@ describe('buyer requests to colony pools', () => {
     expect(pool.wire.map((req) => req.path)).toEqual(['/v1/chat/completions']);
     expect(dec(pool.wire[0]!.body)).toContain(PROMPT);
 
-    // The named provider does not offer qwen, so the seller would serve it through another provider: refused, and nothing is sent.
+    // Only the pool offers qwen, which a request asks of the pool: refused, and nothing is sent.
     await expect(pool.handler.sendRequest(mixedPeer, naming('y2', 'openai', 'qwen'))).rejects.toThrow('Provider "openai"');
     expect(pool.wire).toHaveLength(1);
+    // Another ordinary provider offers phi at a flat price: sent, but encrypted, since the seller places it.
+    const services = mixedPeer.providerServiceApiProtocols!;
+    const withPhi = { ...mixedPeer, providers: [...mixedPeer.providers, 'other'], providerServiceApiProtocols: { ...services, other: { services: { phi: ['openai-chat-completions' as const] } } } };
+    const placed = fakePool();
+    await placed.handler.sendRequest(withPhi, naming('y2b', 'openai', 'phi'));
+    expect([placed.wire[0]!.path, placed.wire.some((req) => dec(req.body).includes(PROMPT))]).toEqual([WORKER_ASSIGN_PATH, false]);
     const noHook = fakePool({ noHook: true });
     await expect(noHook.handler.sendRequest(mixedPeer, naming('y3', 'openai', 'qwen'))).rejects.toThrow(/needs worker encryption/);
     // A pin the seller does not announce is replaced by the ordinary provider offering the model, so that route decides.
