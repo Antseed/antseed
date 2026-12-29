@@ -367,10 +367,20 @@ describe('routing with seller-reported performance', () => {
   const base = { peerId: 'a'.repeat(40), serviceId: 'm1', inputUsdPerMillion: 1, outputUsdPerMillion: 2, coolingDown: false };
 
   it('starts from the reported success rate and speed when the buyer has no record', () => {
-    const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.3, firstTokenMsP50: 500, tokensPerSecondP50: 100 } }, null, shape, network, NOW);
+    const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.3, firstTokenMsP50: 2500, tokensPerSecondP50: 80 } }, null, shape, network, NOW);
     expect(score.successProbability).toBeCloseTo(0.3);
     expect(score.unhealthy).toBe(true);
-    expect(score.expectedSeconds).toBeCloseTo(0.5 + 500 / 100);
+    expect(score.expectedSeconds).toBeCloseTo(2.5 + 500 / 80);
+  });
+
+  it('caps a reported speed', () => {
+    const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.9, tokensPerSecondP50: 380 } }, null, shape, network, NOW);
+    expect(score.expectedSeconds).toBeCloseTo(4 + 500 / 100);
+  });
+
+  it('floors a reported first-token time', () => {
+    const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.9, firstTokenMsP50: 125 } }, null, shape, network, NOW);
+    expect(score.expectedSeconds).toBeCloseTo(2 + 500 / 50);
   });
 
   it('caps a reported rate (sellers grade themselves) and ignores one from too few requests', () => {
@@ -381,11 +391,11 @@ describe('routing with seller-reported performance', () => {
 
   it('lets the buyer\'s own record take over', () => {
     const book = new SellerHealthBook();
-    for (let i = 0; i < 20; i += 1) book.recordSuccess(base.peerId, 'm1', NOW, { firstTokenMs: 2_000, streamed: true });
+    for (let i = 0; i < 20; i += 1) book.recordSuccess(base.peerId, 'm1', NOW, { firstTokenMs: 1_000, streamed: true });
     const stats = book.stats(base.peerId, 'm1', NOW);
     const score = scoreAdaptiveRoute({ ...base, reported: { requests: 300, successRate: 0.3, firstTokenMsP50: 100 } }, stats, shape, network, NOW);
     expect(score.successProbability).toBeGreaterThan(0.9);
-    expect(score.expectedSeconds).toBeCloseTo(2 + 500 / 50);
+    expect(score.expectedSeconds).toBeCloseTo(1 + 500 / 50);
   });
 
   it('tries a seller reporting failures after one reporting success, at the same price', () => {
