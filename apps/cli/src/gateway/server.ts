@@ -19,7 +19,7 @@ import { BUDGET_PERIODS, type LimitBreach } from './limits.js'
 import { formatUsdc, optionalUsdcToDecimalString, parseUsdToUsdc, usdcToDecimalString } from './money.js'
 import { OtlpExporter, observabilitySettings } from './observability.js'
 import { isEmptyPolicy, resolvePolicy } from './policy-resolver.js'
-import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, GATEWAY_SALE_HEADER, MAX_BODY_BYTES, MAX_ERROR_BODY_BYTES, firstHeader, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError, sendJson, sendPaymentRequired } from './request-http.js'
+import { CHAT_COMPLETIONS_PATH, GATEWAY_INTERNAL_KEY_HEADER, MAX_BODY_BYTES, MAX_ERROR_BODY_BYTES, firstHeader, jsonObject, parseErrorBody, parseJsonBody, readBody, sendError, sendJson, sendPaymentRequired } from './request-http.js'
 import { END_USER_HEADER, applyPreset, effectiveRequestModel, extractEndUser, presetSlug } from './request-shaping.js'
 import { keySavings, savingsJson } from './key-savings.js'
 import { ResponseUsageReader } from './response-usage.js'
@@ -305,7 +305,6 @@ export class GatewayServer {
       this._server!.listen(this._options.listenPort ?? 0, this._options.listenHost ?? '127.0.0.1', () => resolve())
     })
     this._port = (this._server.address() as AddressInfo).port
-    if (this._options.x402Requests) this._options.accounting.resumeHolds(this._options.x402Requests.keyId)
     this._maintain()
     this._backfillRollups()
     void this.pruneRequestLog()
@@ -437,8 +436,8 @@ export class GatewayServer {
     const sales = this._options.x402Requests
     // A request that names no API key can be bought; one with a wrong key is still refused.
     if (sales && route.prefix === CHAT_COMPLETIONS_PATH && !req.headers.authorization && !req.headers[GATEWAY_INTERNAL_KEY_HEADER]) {
-      const { accounting, controlSecret, listenHost, onLog } = this._options
-      await sales.sell(req, res, { accounting, controlSecret, listenHost, onLog, port: () => this._port })
+      const { controlSecret, listenHost, onLog } = this._options
+      await sales.sell(req, res, { controlSecret, listenHost, onLog, port: () => this._port })
       return
     }
     const authenticated = this._authenticate(req, res, `${method} ${path}`)
@@ -451,13 +450,6 @@ export class GatewayServer {
       else if (route.prefix === KEY_REWARDS_PATH) sendJson(res, 200, { data: await this._keyRewards(key) })
       else if (route.prefix === KEY_SAVINGS_PATH) sendJson(res, 200, { data: await this._keySavings(key) })
       else sendJson(res, 200, { data: await this._keyInfo(key, fresh) })
-      return
-    }
-    // Set by `sales.sell`, which sends each request here twice.
-    const saleTag = this._internalCaller(req) ? firstHeader(req.headers[GATEWAY_SALE_HEADER]) : ''
-    const sale = sales && saleTag ? sales.get(saleTag) : null
-    if (route.paid && !sale && key.id === sales?.keyId) {
-      sendError(res, 403, 'permission_error', 'key_sells_requests', 'This API key pays only for the requests that the gateway sells: use another one')
       return
     }
     if (ANTSEED_SPENDING_AUTH_HEADER in req.headers) {
@@ -498,8 +490,7 @@ export class GatewayServer {
       this._options.accounting.videoCommitmentsReady()
     }
     const committedVideoRetrieve = video?.action === 'retrieve' && videoJob !== undefined && this._options.accounting.hasCommittedVideo(key.id, videoJob)
-    const requested = sale?.phase === 'reserved' ? { allowedPeerIds: sale.sellers } : requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined)
-    const policy = this._routingPolicy(res, route, key, context, preset, model, requested, committedVideoRetrieve)
+    const policy = this._routingPolicy(res, route, key, context, preset, model, requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined), committedVideoRetrieve)
     if (!policy.allowed) return
     // Only the key that created a video job may retrieve it: its delivery is charged to the key that downloads it.
     if (video?.action === 'retrieve' && !this._ownsVideoJob(key, videoJob, video.resourceId)) {
@@ -539,7 +530,7 @@ export class GatewayServer {
     try {
       const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
       const needsBudgetAdmission = route.paid && !skipBudgetAdmission
-      const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}), ...(sale ? { saleTag } : {}) })
+      const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
       if (!admission) return
       if (needsFreeOnlyBuyer && !buyerAgent) {
         // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
@@ -549,10 +540,6 @@ export class GatewayServer {
         return
       }
       const { tag } = admission
-      if (sales && sale?.phase === 'pending') {
-        await sales.reserve(res, sale, key, policy.policy, this._options)
-        return
-      }
 
       const request: ForwardedRequest = {
         tag,
@@ -574,7 +561,6 @@ export class GatewayServer {
         resumeKey,
       }
       try {
-        if (sales && sale) sales.countTry(sale)
         this._options.store.startRequest({
           tag,
           keyId: key.id,
@@ -730,8 +716,8 @@ export class GatewayServer {
   }
 
   /** The request's tag; a request needing budget admission runs preflight and checks its caps first (402 answered here when one is spent). */
-  private async _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, options: AdmitOptions): Promise<{ tag: string; remainingUsdc: number | null } | null> {
-    if (!needsBudgetAdmission) return { tag: options.saleTag ?? newRequestTag(), remainingUsdc: null }
+  private async _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, video: AdmitOptions): Promise<{ tag: string; remainingUsdc: number | null } | null> {
+    if (!needsBudgetAdmission) return { tag: newRequestTag(), remainingUsdc: null }
     const capped = this._options.accounting.hasBudgets(key, context)
     // Caps are only as good as the spend that reaches the ledger, so a key
     // with caps fails closed while its buyer is not reporting spend.
@@ -743,12 +729,12 @@ export class GatewayServer {
         return null
       }
       // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
-      if (options.videoCreate && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
+      if (video.videoCreate && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
         sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
         return null
       }
     }
-    const admission = this._options.accounting.admit(key, context, options)
+    const admission = this._options.accounting.admit(key, context, video)
     if (admission.ok) return { tag: admission.tag, remainingUsdc: admission.remainingUsdc }
     if (admission.breach === null) {
       if (admission.reason === 'video_pricing') {
@@ -1696,7 +1682,6 @@ const STRIPPED_HEADERS = new Set([
   EXCLUDE_VIDEO_MODELS_HEADER,
   GATEWAY_CONTROL_HEADER,
   GATEWAY_INTERNAL_KEY_HEADER,
-  GATEWAY_SALE_HEADER,
   END_USER_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,

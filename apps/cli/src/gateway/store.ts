@@ -25,7 +25,7 @@ import { MIGRATIONS } from './store-migrations.js'
 import { HOUR_MS as ROLLUP_HOUR_MS, USAGE_TOTALS, usageRollupLedgerBackfillSql, usageRollupRequestBackfillSql } from './usage-rollup-sql.js'
 import { parseServedSelection, type ServedSelection } from '../proxy/route-selection.js'
 import { requestVideoJob } from './video-jobs.js'
-import type { SettlementResponse } from './x402.js'
+import type { PaymentRequirements } from './x402.js'
 
 export type ApiKeySource = 'created' | 'tunnel-env'
 export type ApiKeyStatus = 'active' | 'revoked'
@@ -332,14 +332,15 @@ export interface LedgerEntryInput {
   routingFee?: boolean
 }
 
-/** An x402 payment for a sold request. It has no receipt while its outcome is not known, and no tries left once it is used or a day old. */
-export interface RequestPaymentRecord {
+/** An answer sold without an API key, and the x402 payment that was sent to be settled for it. */
+export interface SoldRequestRecord {
   payer: string
-  triesLeft: number
-  receipt: SettlementResponse | null
-  /** The request that it has bought an answer to, and the answer; both null again after a day. */
-  requestHash: string | null
-  answer: Buffer | null
+  requestHash: string
+  /** What the payment has to pay. */
+  requirements: PaymentRequirements
+  /** Null while it is not known whether the payment settled. */
+  transaction: string | null
+  answer: Buffer
 }
 
 export interface VideoCommitmentRecord {
@@ -818,38 +819,56 @@ export class GatewayStore {
     }).immediate()
   }
 
-  // ── Payments for sold requests ──────────────────────────────────────────
+  // ── Requests sold without an API key ────────────────────────────────────
 
-  requestPayment(id: string): RequestPaymentRecord | null {
+  /** The answer that a payment was sent to be settled for within the last day. */
+  getSoldRequest(paymentId: string): SoldRequestRecord | null {
     const row = this._stmt(`
-      SELECT payer, receipt, CASE WHEN created_at >= @since THEN tries_left ELSE 0 END AS triesLeft,
-        CASE WHEN answered_at >= @since THEN request_hash END AS requestHash, CASE WHEN answered_at >= @since THEN answer END AS answer
-      FROM request_payments WHERE id = @id
-    `).get({ id, since: this._now() - SOLD_REQUEST_TTL_MS }) as (Omit<RequestPaymentRecord, 'receipt'> & { receipt: string | null }) | undefined
-    return row ? { ...row, receipt: row.receipt && JSON.parse(row.receipt) } : null
+      SELECT payer, request_hash AS requestHash, requirements, transaction_id AS "transaction", answer
+      FROM answer_payments JOIN sold_answers ON id = answer_id WHERE payment_id = ? AND sent_at >= ?
+    `).get(paymentId, this._now() - SOLD_REQUEST_TTL_MS) as (Omit<SoldRequestRecord, 'requirements'> & { requirements: string }) | undefined
+    return row ? { ...row, requirements: JSON.parse(row.requirements) } : null
   }
 
-  addRequestPayment(id: string, payer: string, triesLeft: number): void {
-    this._stmt('INSERT INTO request_payments (id, payer, created_at, tries_left) VALUES (?, ?, ?, ?)').run(id, payer, this._now(), triesLeft)
+  /** The ID of an answer from the last day that its payer can buy. */
+  findUnpaidAnswer(payer: string, requestHash: string): number | null {
+    const id = this._stmt(`SELECT id FROM sold_answers WHERE payer = ? AND request_hash = ? AND created_at >= ? AND ${CAN_BE_BOUGHT_SQL} LIMIT 1`)
+      .pluck().get(payer, requestHash, this._now() - SOLD_REQUEST_TTL_MS, this._now() - PAYMENT_OPEN_MS) as number | undefined
+    return id ?? null
   }
 
-  /** False when another payment already has this ledger transaction. */
-  settleRequestPayment(id: string, receipt: SettlementResponse): boolean {
-    return this._stmt('UPDATE OR IGNORE request_payments SET transaction_id = ?, receipt = ? WHERE id = ?')
-      .run(receipt.transaction, JSON.stringify(receipt), id).changes > 0
+  /** How many answers of the last day a payer has not paid for, as far as the gateway knows. */
+  countUnpaidAnswers(payer: string): number {
+    return this._count(`
+      SELECT COUNT(*) AS count FROM sold_answers WHERE payer = ? AND created_at >= ?
+        AND NOT EXISTS (SELECT 1 FROM answer_payments WHERE answer_id = sold_answers.id AND transaction_id IS NOT NULL)
+    `, payer, this._now() - SOLD_REQUEST_TTL_MS)
   }
 
-  setRequestPaymentTries(id: string, triesLeft: number): void {
-    this._stmt('UPDATE request_payments SET tries_left = ? WHERE id = ?').run(triesLeft, id)
+  insertUnpaidAnswer(payer: string, requestHash: string, answer: Buffer): number {
+    return Number(this._stmt('INSERT INTO sold_answers (payer, request_hash, created_at, answer) VALUES (?, ?, ?, ?)')
+      .run(payer, requestHash, this._now(), answer).lastInsertRowid)
   }
 
-  /** Uses up a payment for the answer to a request. */
-  answerRequestPayment(id: string, requestHash: string, answer: Buffer): void {
-    this._stmt('UPDATE request_payments SET tries_left = 0, answered_at = ?, request_hash = ?, answer = ? WHERE id = ?').run(this._now(), requestHash, answer, id)
+  /** Keeps an unpaid answer for a payment, before that is sent to be settled. */
+  startAnswerPayment(answerId: number, paymentId: string, requirements: PaymentRequirements): SoldRequestRecord {
+    this._stmt(`
+      INSERT INTO answer_payments (payment_id, answer_id, requirements, sent_at)
+      SELECT ?, id, ?, ? FROM sold_answers WHERE id = ? AND ${CAN_BE_BOUGHT_SQL}
+    `).run(paymentId, JSON.stringify(requirements), this._now(), answerId, this._now() - PAYMENT_OPEN_MS)
+    const sold = this.getSoldRequest(paymentId)
+    if (!sold) throw new Error('another payment buys this answer')
+    return sold
   }
 
-  deleteRequestPayment(id: string): void {
-    this._stmt('DELETE FROM request_payments WHERE id = ?').run(id)
+  /** False when the ledger transaction has paid for another answer. */
+  settleAnswerPayment(paymentId: string, transaction: string): boolean {
+    return this._stmt('UPDATE OR IGNORE answer_payments SET transaction_id = ? WHERE payment_id = ?').run(transaction, paymentId).changes > 0
+  }
+
+  /** Lets another payment buy the answer, after this one was refused. */
+  cancelAnswerPayment(paymentId: string): void {
+    this._stmt('DELETE FROM answer_payments WHERE payment_id = ? AND transaction_id IS NULL').run(paymentId)
   }
 
   // ── Workspaces ──────────────────────────────────────────────────────────
@@ -1684,7 +1703,10 @@ export class GatewayStore {
    * It also drops the answers of sold requests that are older than a day.
    */
   runMaintenance(): void {
-    this._stmt('UPDATE request_payments SET answered_at = NULL, request_hash = NULL, answer = NULL WHERE answered_at < ?').run(this._now() - SOLD_REQUEST_TTL_MS)
+    // An hour more: a payment for one may just be settling.
+    const soldBefore = this._now() - SOLD_REQUEST_TTL_MS - HOUR_MS
+    this._stmt('DELETE FROM answer_payments WHERE sent_at < ?').run(soldBefore)
+    this._stmt('DELETE FROM sold_answers WHERE created_at < ? AND NOT EXISTS (SELECT 1 FROM answer_payments WHERE answer_id = sold_answers.id)').run(soldBefore)
     this._db.pragma(`analysis_limit = ${ANALYSIS_LIMIT}`)
     this._db.exec('ANALYZE usage_hourly')
     const before = Math.floor(this._now() / HOUR_MS) * HOUR_MS
@@ -3063,8 +3085,14 @@ const ROLLUP_COLUMNS: ScopeColumns = {
 }
 
 const HOUR_MS = ROLLUP_HOUR_MS
-/** How long a payment for a sold request can buy an answer, and how long that answer is kept. */
+/** How long the answer to a sold request is kept for a payment, and then to send it again. */
 const SOLD_REQUEST_TTL_MS = 24 * HOUR_MS
+/** A payment that was sent to be settled longer ago has settled or expired: x402 clients sign for five minutes. */
+const PAYMENT_OPEN_MS = 10 * 60 * 1000
+/** No payment for an answer has settled, or was sent since the time given as parameter: that one still could. */
+const CAN_BE_BOUGHT_SQL = `NOT EXISTS (
+  SELECT 1 FROM answer_payments WHERE answer_id = sold_answers.id AND (transaction_id IS NOT NULL OR sent_at >= ?)
+)`
 /** The backfill aims at chunks of this long, so it never holds the event loop for long. */
 const BACKFILL_CHUNK_MS = 50
 const BACKFILL_FIRST_CHUNK = 1_000

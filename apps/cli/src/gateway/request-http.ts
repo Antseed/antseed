@@ -5,13 +5,11 @@ import type { RequestError } from './store.js'
 import { PAYMENT_REQUIRED_HEADER, X402_VERSION, encodeHeaderJson, type PaymentRequired, type PaymentRequirements } from './x402.js'
 
 /**
- * The gateway's own components (the console chat agent) call `/v1` as a key
- * by its id, without its secret: this header plus the control secret, from
- * loopback only. Stripped from everything forwarded to the buyer.
+ * The gateway's own components (the console chat agent, `X402Requests`) call
+ * `/v1` as a key by its id, without its secret: this header plus the control
+ * secret, from loopback only. Stripped from everything forwarded to the buyer.
  */
 export const GATEWAY_INTERNAL_KEY_HEADER = 'x-antseed-gateway-key'
-/** Sent with it by `X402Requests`: the tag of the request that it sells. */
-export const GATEWAY_SALE_HEADER = 'x-antseed-gateway-sale'
 
 /** Headers that make a `/v1` call count as `keyId` (loopback only, with the control secret). */
 export function internalKeyHeaders(keyId: string, controlSecret: string): Record<string, string> {

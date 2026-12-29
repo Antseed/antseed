@@ -553,23 +553,26 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX topup_payments_pending ON topup_payments(checked_at, created_at) WHERE status = 'pending';
   `,
-  // x402 payments for requests sold without an API key. `transaction_id` is unique because one ledger
-  // transaction buys one request, whatever header the payment comes in. One without a receipt was sent to
-  // the facilitator, and its outcome is not known; one with no tries left is used. After a day a payment buys
-  // nothing, and the answer that it bought goes, with a hash of the request. The row stays, even when the
-  // request log is pruned: a used payment must not buy another request.
+  // The answers to requests sold without an API key, and the x402 payments that were sent to be settled for them. Both
+  // are kept for a day, an answer also as long as its payments. `requirements` is what a payment has to pay, and
+  // `transaction_id` the ledger transaction once it has settled: that buys one answer, whatever header it comes in.
+  // The request itself is not kept, only a hash.
   `
-  CREATE TABLE request_payments (
-    id TEXT PRIMARY KEY,
+  CREATE TABLE sold_answers (
+    id INTEGER PRIMARY KEY,
     payer TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    tries_left INTEGER NOT NULL,
-    transaction_id TEXT UNIQUE,
-    receipt TEXT,
-    answered_at INTEGER,
-    request_hash TEXT,
-    answer BLOB
+    answer BLOB NOT NULL
   );
-  CREATE INDEX request_payments_answered ON request_payments(answered_at) WHERE answered_at IS NOT NULL;
+  CREATE INDEX sold_answers_payer ON sold_answers(payer);
+  CREATE TABLE answer_payments (
+    payment_id TEXT PRIMARY KEY,
+    answer_id INTEGER NOT NULL REFERENCES sold_answers(id),
+    requirements TEXT NOT NULL,
+    sent_at INTEGER NOT NULL,
+    transaction_id TEXT UNIQUE
+  );
+  CREATE INDEX answer_payments_answer ON answer_payments(answer_id);
   `,
 ]
