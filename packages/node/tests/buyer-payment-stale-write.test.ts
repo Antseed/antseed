@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { getAddress, hexlify, randomBytes, Wallet, type TypedDataDomain, type TypedDataField } from 'ethers';
+import { AbiCoder, getAddress, hexlify, randomBytes, Wallet, type TypedDataDomain, type TypedDataField } from 'ethers';
 import { BuyerPaymentManager, type BuyerPaymentConfig } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
 import { ChannelStore, CHANNEL_STATUS, type StoredChannel } from '../src/payments/channel-store.js';
@@ -15,7 +15,7 @@ import type { PeerInfo } from '../src/types/peer.js';
 import { toPeerId } from '../src/types/peer.js';
 import type { SerializedHttpResponse, SerializedHttpRequest } from '../src/types/http.js';
 import * as codec from '../src/p2p/payment-codec.js';
-import { decodeWorkerTail, workerTailProblem } from '@antseed/protocol/worker-attribution';
+import { appendWorkerTail, decodeWorkerTail, workerTailProblem } from '@antseed/protocol/worker-attribution';
 import { MessageType } from '../src/types/protocol.js';
 import { decodeSpendingAuthMetadata, encodeMetadata, getServiceMetadataId, ZERO_METADATA, type SpendingAuthMetadata } from '@antseed/protocol/signatures';
 import { computeOneOffChannelPlan, type NeedAuthPayload, type PaymentRequiredPayload, type SpendingAuthPayload } from '@antseed/protocol/messages';
@@ -955,6 +955,10 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         manager.recordAndPersistTokens(SELLER, 11, 100);
       };
 
+      const receiveFree = (unitUsage?: { units: { output_images: number } }) => manager.recordDeliveredResponse(SELLER, 'free', {
+        costUsdc: 0n, service: 'chat', usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n, ...(unitUsage ? { unitUsage } : {}) },
+      });
+
       it.each([['without a replay', 0], ['after a replay', 1], ['after two replays', 2]])('counts an answer still to be billed once in what is signed: %s', async (_name, replays) => {
         const { channelId, apply } = await withSigned1000();
         receiveOwed();
@@ -991,6 +995,10 @@ describe('a payment write that awaited while the seller channel moved on', () =>
           }, pmux);
           expect(manager.getVerifiedCost(SELLER)).toBe(453n);
         }],
+        ...([['signs more', newer], ['counts more at the same amount', { ...newer, cumulativeAmount: '1000' }]] as const).flatMap(([how, proof]) => [
+          [`${how}, with a free image still to be counted`, proof, () => receiveFree({ units: { output_images: 1 } })],
+          [`${how}, with a free answer without tokens still to be counted`, proof, () => receiveFree()],
+        ] as [string, Partial<SpendingAuthPayload>, () => void][]),
       ])('is refused with nothing stored when it %s', async (_name, changed, receive) => {
         const { channelId, apply, sent } = await withSigned1000();
         await receive(channelId);
@@ -1002,6 +1010,78 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         // The one signed last still goes through.
         await apply(channelId);
         expect(sent).toHaveLength(1);
+      });
+
+      it('that signs more is taken beside an answer refused whole and an attempt cut off with nothing known of it', async () => {
+        const { channelId, apply } = await withSigned1000();
+        manager.recordDeliveredResponse(SELLER, 'wrong', { costUsdc: 0n, refused: 'all', usage: { inputTokens: 1n, cachedInputTokens: 0n, outputTokens: 1n } });
+        manager.recordDeliveredResponse(SELLER, 'cut', { costUsdc: 0n, cutOff: true });
+        await apply(channelId, newer);
+        expect(manager.getCumulativeAmount(SELLER)).toBe(2_000n);
+      });
+
+      /** The channel's SpendingAuth stands as it was signed, through a reserve sent again and a restart. */
+      const expectProofKept = async (channelId: string, proof: { cumulativeAmount: string; metadata: string; signature: string }) => {
+        const expected = { channelId, ...proof };
+        expect(manager.latestSpendingAuth(SELLER)).toEqual(expected);
+        await manager.resendReserveAuth(SELLER, mux);
+        expect(manager.latestSpendingAuth(SELLER)).toEqual(expected);
+        restart();
+        await manager.resendReserveAuth(SELLER, mux);
+        expect(manager.latestSpendingAuth(SELLER)).toEqual(expected);
+      };
+
+      it('that adds a service, and no usage in all, is what goes on: in a reserve sent again, over a restart and in the next signing', async () => {
+        const { channelId, apply } = await withSigned1000();
+        const none = { cumulativeInputTokens: 0n, cumulativeOutputTokens: 0n, cumulativeRequestCount: 0n, cumulativeOutputImages: 0n };
+        const serviceId = getServiceMetadataId('chat');
+        const metadata = encodeMetadata({ ...ZERO_METADATA, services: [{ serviceId, cumulativeAmount: 2_000n, cumulativeCachedInputTokens: 0n, ...none }] });
+        const signature = '0x' + '33'.repeat(65);
+        await apply(channelId, { cumulativeAmount: '2000', metadata, spendingAuthSig: signature });
+        await manager.resendCurrentSpendingAuth(SELLER, mux);
+        expect(mux.sent.at(-1)!.metadata).toBe(metadata);
+        await apply(channelId, { cumulativeAmount: '3000', metadata, spendingAuthSig: signature });
+        await expectProofKept(channelId, { cumulativeAmount: '3000', metadata, signature });
+        expect(store.getMetadataServiceTotals(channelId)).toMatchObject([{ serviceId, cumulativeAmount: 2_000n }]);
+      });
+
+      it('metadata of an older version keeps its worker credit over a restart, and its signature through a reserve sent again', async () => {
+        const { channelId } = await withSigned1000();
+        const metadata = appendWorkerTail(
+          AbiCoder.defaultAbiCoder().encode(Array(8).fill('uint256'), [3, 0, 0, 0, 0, 0, 0, 0]), [{ worker: A, cumulativeAmount: 500n }],
+        );
+        expect(() => decodeSpendingAuthMetadata(metadata)).toThrow('version 3');
+        store.upsertChannel({ ...store.getChannel(channelId)!, latestMetadata: metadata });
+        restart();
+        const { signature } = manager.latestSpendingAuth(SELLER)!;
+        await expectProofKept(channelId, { cumulativeAmount: '1000', metadata, signature });
+        // Signed anew in the current version, it still credits the worker.
+        await manager.resendCurrentSpendingAuth(SELLER, mux);
+        expect(decodeSpendingAuthMetadata(mux.sent.at(-1)!.metadata).workers).toEqual([{ worker: getAddress(A), cumulativeAmount: 500n }]);
+      });
+
+      it('sent again keeps the services stored for metadata that lists none, over a restart too', async () => {
+        const { channelId, apply } = await withSigned1000();
+        const stored = decodeSpendingAuthMetadata(newer.metadata).services;
+        store.replaceMetadataServiceTotals(channelId, stored);
+        await apply(channelId);
+        expect(store.getMetadataServiceTotals(channelId)).toMatchObject([{ serviceId: getServiceMetadataId('chat'), cumulativeCachedInputTokens: 7n }]);
+        restart();
+        await manager.resendCurrentSpendingAuth(SELLER, mux);
+        expect(decodeSpendingAuthMetadata(mux.sent.at(-1)!.metadata).services).toEqual(stored);
+      });
+
+      it.each([['still to be billed', false], ['beside usage signed elsewhere', true]])('response counters stand when a SpendingAuth is sent again, over two restarts: an answer %s', async (_name, imported) => {
+        const { channelId, apply } = await withSigned1000();
+        if (imported) await apply(channelId, newer);
+        receiveOwed();
+        for (let i = 0; i < 2; i += 1) {
+          await manager.resendCurrentSpendingAuth(SELLER, mux);
+          expect(store.getChannel(channelId)).toMatchObject({ tokensDelivered: '11', previousConsumption: '100', requestCount: 1 });
+          expect(signedUsage().total).toEqual(imported ? [50, 60, 2] : [0, 0, 0]);
+          restart();
+          expect(manager.getResponseTokenTotals(SELLER)).toEqual({ input: 11, output: 100, requests: 1 });
+        }
       });
 
       it('that signs more is taken once the answer was billed', async () => {
@@ -1075,6 +1155,7 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         manager.recordWorkerAttribution(SELLER, 'b', B);
         manager.recordDeliveredResponse(SELLER, 'b', { costUsdc: 1_533n, usage: answer });
         manager.recordWorkerDelivery(SELLER, 'b', answer);
+        manager.recordAndPersistTokens(SELLER, 11, 100);
         await billB('1533');
         await manager.signPerRequestAuth(SELLER, { ...PROBE, sellerClaimedCost: 1_533n, reportedInputTokens: 11n, requestId: 'b' });
         await manager.buildCloseChannelRequest(SELLER);
@@ -1093,13 +1174,17 @@ describe('a payment write that awaited while the seller channel moved on', () =>
         expect(decodeWorkerTail(proofs.at(-1)!.metadata)).toEqual([
           { worker: getAddress(A), cumulativeAmount: 1_533n }, { worker: getAddress(B), cumulativeAmount: 1_533n },
         ]);
+        // The prompt that paid it brought no answer.
+        expect(store.getChannel(channelId)).toMatchObject({ tokensDelivered: '11', previousConsumption: '100', requestCount: 1 });
         let floor = decodeWorkerTail(credited(1_533n, 0n));
         for (const { metadata, cumulativeAmount } of proofs) {
           expect(workerTailProblem(metadata, BigInt(cumulativeAmount), floor)).toBeNull();
           floor = decodeWorkerTail(metadata);
         }
-        // A close capped below what the workers are credited carries no authorization the seller would refuse.
+        // A close capped below what the workers are credited carries no authorization the seller would refuse, and signs none.
+        const sign = vi.spyOn(signer, 'signTypedData');
         expect(await manager.buildCloseChannelRequest(SELLER, { maxCumulative: 2_000n })).toEqual({ version: 1, channelId });
+        expect(sign).not.toHaveBeenCalled();
       });
 
       it.each([['its own channel', true], ['a new channel', false]])('that counts more goes on from the usage it signs, on %s', async (_name, same) => {

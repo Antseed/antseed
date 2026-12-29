@@ -314,7 +314,7 @@ describe('BuyerPaymentManager', () => {
     expect(spendEvents).toHaveLength(0);
 
     await manager.signPerRequestAuth(sellerPeerId, response);
-    const metadata = store.getChannelMetadata(store.getChannel(channelId)!);
+    const metadata = decodeSpendingAuthMetadata(store.getChannel(channelId)!.latestMetadata!);
     expect(metadata.cumulativeRequestCount).toBe(1n);
     expect(metadata.cumulativeInputTokens).toBe(20n);
     expect(metadata.cumulativeOutputTokens).toBe(10n);
@@ -2028,7 +2028,7 @@ describe('BuyerPaymentManager', () => {
     expect(spendEvents).toHaveLength(0);
 
     await manager.handleNeedAuth(sellerPeerId, needAuth, mux);
-    const metadata = store.getChannelMetadata(store.getChannel(channelId)!);
+    const metadata = decodeSpendingAuthMetadata(store.getChannel(channelId)!.latestMetadata!);
     expect(manager.getCumulativeAmount(sellerPeerId)).toBe(50_000n);
     expect(metadata.cumulativeRequestCount).toBe(1n);
     expect(metadata.cumulativeInputTokens).toBe(12n);
@@ -2993,12 +2993,12 @@ describe('BuyerPaymentManager', () => {
     });
 
     // Fresh input 3, cached 0.3 and output 15 per token: this buyer counted 1000 cached input and 1000 output tokens.
-    const receiveMixed = () => {
+    const receiveMixed = (freshInput = 0n) => {
       receiveImages('mixed', 1n, 'some');
       manager.recordDeliveredResponse(sellerPeerId, 'mixed', {
-        costUsdc: IMAGE + 15_300n, imageCostUsdc: IMAGE, service: 'image', refused: 'some',
+        costUsdc: IMAGE + 15_300n + 3n * freshInput, imageCostUsdc: IMAGE, service: 'image', refused: 'some',
         sentPricing: { inputUsdPerMillion: 3, cachedInputUsdPerMillion: 0.3, outputUsdPerMillion: 15 },
-        usage: { inputTokens: 1_000n, cachedInputTokens: 1_000n, outputTokens: 1_000n, unitUsage: images(1n) },
+        usage: { inputTokens: 1_000n + freshInput, cachedInputTokens: 1_000n, outputTokens: 1_000n, unitUsage: images(1n) },
       });
     };
     const claimMixed = (channelId: string, cost: bigint, tokens: Record<string, string>) => manager.handleNeedAuth(sellerPeerId, {
@@ -3011,7 +3011,7 @@ describe('BuyerPaymentManager', () => {
     };
     const signedMetadata = () => decodeSpendingAuthMetadata(manager.latestSpendingAuth(sellerPeerId)!.metadata);
 
-    it.each<[string, (channelId: string) => Promise<unknown>]>([
+    const nextSignings: [string, () => Promise<unknown>][] = [
       ['for that answer', () => manager.signPerRequestAuth(sellerPeerId, {
         inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'mixed', service: 'image', unitUsage: images(1n),
         reportedInputTokens: 1_000n, reportedCachedInputTokens: 1_000n, reportedOutputTokens: 1_000n,
@@ -3020,18 +3020,33 @@ describe('BuyerPaymentManager', () => {
         manager.recordDeliveredResponse(sellerPeerId, 'free', { costUsdc: 0n });
         await manager.signPerRequestAuth(sellerPeerId, { inputBytes: SAMPLE_INPUT, outputBytes: SAMPLE_OUTPUT, requestId: 'gone', sellerClaimedCost: 0n });
       }],
-    ])('signs only the tokens paid for when what was signed ahead covers a mixed answer, with the next signing %s', async (_name, signNext) => {
+    ];
+    it.each(nextSignings)('signs only the tokens paid for when what was signed ahead covers a mixed answer, with the next signing %s', async (_name, signNext) => {
       const channelId = await openChannel();
       await prompt(channelId, 50_000n);
       expect(signed()).toBe(50_000n);
       receiveMixed();
       await claimMixed(channelId, 43_000n, { inputTokens: '1000', freshInputTokens: '1000' });
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE);
-      await signNext(channelId);
+      await signNext();
       expect(signedMetadata()).toMatchObject(imageOnly);
       expect(signedMetadata().services.reduce((sum, { cumulativeCachedInputTokens }) => sum + cumulativeCachedInputTokens, 0n)).toBe(0n);
       expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE);
       expect(signed()).toBe(50_000n);
+    });
+
+    it.each<[string, (() => Promise<unknown>) | null]>([['at once', null], ...nextSignings])('signs cached input claimed over what a mixed answer had as no fresh input: %s', async (_name, signNext) => {
+      const channelId = await openChannel();
+      if (signNext) await prompt(channelId, 50_000n);
+      receiveMixed(1_000n);
+      // 1400 cached input tokens at 0.3, within the tolerance on the 1000 it had. Its 1000 fresh ones are not billed.
+      await claimMixed(channelId, IMAGE + 420n, { inputTokens: '1400', freshInputTokens: '0', cachedInputTokens: '1400' });
+      await signNext?.();
+      expect(manager.getVerifiedCost(sellerPeerId)).toBe(IMAGE + 420n);
+      expect(signed()).toBe(signNext ? 50_000n : IMAGE + 420n);
+      const { services, ...total } = signedMetadata();
+      expect(total).toMatchObject({ ...imageOnly, cumulativeInputTokens: 1_000n });
+      expect(services.reduce((sum, { cumulativeCachedInputTokens }) => sum + cumulativeCachedInputTokens, 0n)).toBe(1_000n);
     });
 
     it('signs no input a claim for a mixed answer states in total and bills in no part', async () => {

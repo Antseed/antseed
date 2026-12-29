@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { decodeSpendingAuthMetadata } from '@antseed/protocol/signatures';
 import { indexedDB } from 'fake-indexeddb';
 import { Wallet } from 'ethers';
 import {
@@ -217,11 +218,14 @@ describe('IndexedDbChannelStore', () => {
       inputTokens: 10n,
       outputTokens: 4n,
     });
-    expect(restored.getChannel(channelId)).toMatchObject({
-      tokensDelivered: '10',
-      previousConsumption: '4',
-      requestCount: 1,
+    const recovered = restored.getChannel(channelId)!;
+    expect(decodeSpendingAuthMetadata(recovered.latestMetadata!)).toMatchObject({
+      cumulativeInputTokens: 10n,
+      cumulativeOutputTokens: 4n,
+      cumulativeRequestCount: 1n,
     });
+    // The row counts the responses recorded, and this one was not before the crash.
+    expect(recovered).toMatchObject({ tokensDelivered: '0', previousConsumption: '0', requestCount: 0 });
     await restored.close();
   });
 
