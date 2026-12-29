@@ -809,6 +809,19 @@ test('a streamed answer: the cache counts in its first frame are read', async (t
   assert.equal(props['usage_reported'], true)
 })
 
+test('a streamed answer that ends in an error is a failure, even when the reply closes as soon as it ends', async (t) => {
+  const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200)
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub([
+    'data: {"choices":[{"index":0,"delta":{"content":"half"}}]}\n\ndata: {"error":{"message":"upstream failed"}}\n\n',
+    '',
+  ])
+  await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }))
+  await telemetry.close()
+  const props = events.find((event) => event.event === 'buyer_request_finished')!.properties
+  assert.equal(props['outcome'], 'failed')
+  assert.equal(props['failure_reason'], 'seller_dropped_mid_answer')
+})
+
 test('a request with only a prompt cache key is grouped by it', async (t) => {
   const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200)
   await send(proxy, request({ model: 'gpt-5', prompt_cache_key: 'my-cache-key-123', messages: [] }, { 'user-agent': 'curl/8' }))
