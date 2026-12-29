@@ -13,7 +13,8 @@ import { createCachedMulticallReader, type MulticallRequest } from './multicall.
  *
  * Each round is chunked at 80 calls per `eth_call`. Contracts that are not
  * configured (older chains without the recognized-usage stack) are skipped
- * and their signals come back `undefined`.
+ * and their signals come back `undefined`. A seller with a failed read of a
+ * configured contract is left out, so callers never score a partial read.
  */
 
 export interface TrustSignalsAddresses {
@@ -129,10 +130,10 @@ export class TrustSignalsClient {
 
   /**
    * Like `read`, and also reports which sellers the registry confirmed have
-   * no agent id, so a caller can tell them apart from sellers whose agent-id
-   * or wash read failed (e.g. a throttled call), which are in neither. A proven wash
-   * trader without an agent id is in `signals`, so giving up the id does not
-   * clear its verdict.
+   * no agent id, so a caller can tell them apart from sellers with any failed
+   * read (e.g. a throttled call), which are in neither. A proven wash trader
+   * without an agent id is in `signals`, so giving up the id does not clear
+   * its verdict.
    */
   async readWithMisses(sellers: readonly string[]): Promise<{ signals: Map<string, TrustSignals>; unregistered: Set<string> }> {
     const out = new Map<string, TrustSignals>();
@@ -157,15 +158,18 @@ export class TrustSignalsClient {
       const agentId = toSafeNumber(round1.value(call.agentId));
       if (agentId === undefined) continue;
       const flagged = round1.value(call.washFlagged);
+      const share = toSafeNumber(round1.value(call.washShare));
+      // Without its wash verdict the answer is incomplete: leave the seller in neither.
+      if (washTradingRegistry && (typeof flagged !== 'boolean' || share === undefined)) continue;
       if (agentId <= 0 && flagged !== true) {
-        // Without its wash verdict the answer is incomplete: leave the seller in neither.
-        if (flagged === false || !washTradingRegistry) unregistered.add(call.seller);
+        unregistered.add(call.seller);
         continue;
       }
+      // Without the epoch, a registered seller's stake and usage cannot be read.
+      if (agentId > 0 && usageAccounting && epoch === undefined) continue;
       if (agentId > 0) agentIds.set(call.seller, agentId);
       const signals: TrustSignals = { agentId };
       if (typeof flagged === 'boolean') signals.washFlagged = flagged;
-      const share = toSafeNumber(round1.value(call.washShare));
       if (share !== undefined) signals.washShareBps = share;
       out.set(call.seller, signals);
     }
@@ -192,18 +196,24 @@ export class TrustSignalsClient {
     for (const call of round2Calls) {
       const signals = out.get(call.seller)!;
       const stats = round2.values(call.stats);
-      if (stats && stats.length >= 4) {
-        signals.channelCount = toSafeNumber(stats[0]);
-        signals.ghostCount = toSafeNumber(stats[1]);
-        signals.totalVolumeUsdcMicros = toSafeNumber(stats[2]);
-        signals.lastSettledAtSec = toSafeNumber(stats[3]);
-      }
       const power = round2.value(call.power);
-      if (typeof power === 'bigint' && typeof totalPower === 'bigint') signals.poolPowerShareBps = shareBps(power, totalPower);
       const stake = round2.value(call.stake);
-      if (typeof stake === 'bigint') signals.poolStakeAnts = weiToAnts(stake);
       const points = round2.value(call.points);
-      if (typeof points === 'bigint' && typeof totalPoints === 'bigint' && epoch !== undefined) {
+      const poolsRead = typeof power === 'bigint' && typeof stake === 'bigint' && typeof totalPower === 'bigint';
+      const usageRead = typeof points === 'bigint' && typeof totalPoints === 'bigint';
+      if (!stats || (poolsEnabled && !poolsRead) || (usageEnabled && !usageRead)) {
+        out.delete(call.seller);
+        continue;
+      }
+      signals.channelCount = toSafeNumber(stats[0]);
+      signals.ghostCount = toSafeNumber(stats[1]);
+      signals.totalVolumeUsdcMicros = toSafeNumber(stats[2]);
+      signals.lastSettledAtSec = toSafeNumber(stats[3]);
+      if (poolsRead) {
+        signals.poolPowerShareBps = shareBps(power, totalPower);
+        signals.poolStakeAnts = weiToAnts(stake);
+      }
+      if (usageRead && epoch !== undefined) {
         signals.usageEpoch = epoch;
         // Epoch 0 has no previous epoch to score.
         signals.usageLastEpochUsdcMicros = epoch === 0 ? 0 : toSafeNumber(points);

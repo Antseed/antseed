@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { AntseedNode, ON_CHAIN_STATS_MISS_TTL_MS, ON_CHAIN_STATS_TTL_MS, VERIFICATION_STATUS_STALE_MAX_MS, VERIFICATION_STATUS_TTL_MS, type PeerInfo } from '../src/node.js';
 import { GITHUB_VERIFICATION_PROOF_TYPE } from '../src/discovery/github-verification.js';
 import * as publicJson from '../src/reputation/public-json.js';
+import { Interface, type AbstractProvider } from 'ethers';
+import { TrustSignalsClient } from '../src/payments/evm/trust-signals-client.js';
+import { MULTICALL3_AGGREGATE3 } from '../src/payments/evm/multicall.js';
 
 function makePeer(peerId = 'a'.repeat(40)): PeerInfo {
   return {
@@ -300,6 +303,61 @@ describe('AntseedNode incremental discovery enrichment', () => {
     expect(peer.onChainWashFlagged).toBe(true);
     expect(peer.onChainReputationScore).toBe(0);
     expect(peer.trust?.washFlagged).toBe(true);
+  });
+
+  it('clears the staking and usage of a wash-flagged seller that gave up its agent id', async () => {
+    const node = new AntseedNode({ role: 'buyer' }) as any;
+    const peer = makePeer();
+    node._trustSignalsClient = trustClient(async (sellers) => new Map(sellers.map((seller) => [seller, signals({ washFlagged: true, washShareBps: 6_000 })])));
+    await node._enrichPeersWithOnChainStats([peer]);
+    expect(peer.onChainPoolStakeAnts).toBe(10);
+
+    node._onChainStatsCache.clear();
+    peer.onChainStatsFetchedAt = Date.now() - ON_CHAIN_STATS_TTL_MS;
+    node._trustSignalsClient = trustClient(async (sellers) => new Map(sellers.map((seller) => [seller, { agentId: 0, washFlagged: true, washShareBps: 6_000 }])));
+    // Read, then answered from the cache; a rediscovered copy also drops the fields of an older copy it is merged over.
+    const rediscovered = makePeer();
+    await node._enrichPeersWithOnChainStats([peer]);
+    await node._enrichPeersWithOnChainStats([rediscovered]);
+    for (const cleared of [peer, { ...makePeer(), onChainPoolStakeAnts: 10, onChainUsageShareBps: 1_500, onChainPoolPowerShareBps: 1_500, onChainUsageEpoch: 22, onChainAgentId: 123, onChainChannelCount: 25, ...rediscovered }]) {
+      expect(cleared).toMatchObject({ onChainWashFlagged: true, onChainWashShareBps: 6_000, onChainReputationScore: 0 });
+      for (const field of ['onChainAgentId', 'onChainChannelCount', 'onChainUsageEpoch', 'onChainUsageShareBps', 'onChainPoolStakeAnts', 'onChainPoolPowerShareBps'] as const) {
+        expect(cleared[field], field).toBeUndefined();
+      }
+      expect(cleared.trust).toMatchObject({ score: 0, usage: null, power: null });
+    }
+  });
+
+  it('keeps the last good score when one configured trust call fails, and caches nothing', async () => {
+    const node = new AntseedNode({ role: 'buyer' }) as any;
+    const usage = '0x' + '44'.repeat(20);
+    const iface = new Interface(['function getAgentId(address) view returns (uint256)', 'function currentEpoch() view returns (uint256)',
+      'function getAgentStats(uint256) view returns (uint64, uint64, uint256, uint64)', 'function sellerPointsByEpoch(uint256, address) view returns (uint256)',
+      'function totalPoolPointsByEpoch(uint256) view returns (uint256)']);
+    const results: Record<string, bigint[]> = { getAgentId: [7n], currentEpoch: [22n], getAgentStats: [20n, 0n, 9n, 1n], sellerPointsByEpoch: [1n], totalPoolPointsByEpoch: [4n] };
+    let epochFails = false;
+    const multicall = new Interface([MULTICALL3_AGGREGATE3]);
+    const provider = { getCode: async () => '0x6080', call: async ({ data }: { data: string }) => {
+      const [requests] = multicall.decodeFunctionData('aggregate3', data) as unknown as [Array<{ callData: string }>];
+      return multicall.encodeFunctionResult('aggregate3', [requests.map(({ callData }) => {
+        const { name } = iface.parseTransaction({ data: callData })!;
+        return epochFails && name === 'currentEpoch' ? { success: false, returnData: '0x' }
+          : { success: true, returnData: iface.encodeFunctionResult(name, results[name]!) };
+      })]);
+    } } as unknown as AbstractProvider;
+    node._trustSignalsClient = new TrustSignalsClient(provider, { sellerRegistry: usage, channels: usage, usageAccounting: usage });
+    const good = makePeer();
+    await node._enrichPeersWithOnChainStats([good]);
+    expect(good.onChainReputationScore).toBeGreaterThan(20);
+
+    epochFails = true;
+    const cached = node._onChainStatsCache.get(good.peerId);
+    cached.fetchedAt -= ON_CHAIN_STATS_TTL_MS;
+    const rediscovered = makePeer();
+    await node._enrichPeersWithOnChainStats([rediscovered]);
+    expect(rediscovered.onChainReputationScore).toBe(good.onChainReputationScore);
+    expect(rediscovered.onChainUsageShareBps).toBe(2_500);
+    expect(node._onChainStatsCache.get(good.peerId)).toBe(cached);
   });
 
   it('emits external verification results without blocking initial discovery events', async () => {

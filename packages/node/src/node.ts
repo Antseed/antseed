@@ -203,9 +203,30 @@ function sellerContractOf(p: PeerInfo): string | null {
   return p.metadata?.sellerContract?.toLowerCase().replace(/^0x/, '') ?? null;
 }
 
+/**
+ * Drop everything the chain said about a peer that has no agent id now. The fields are set to
+ * `undefined`, not deleted, so a caller that merges this peer over an older copy drops them.
+ * The service verdicts and their read time stay: a live DIFF penalty runs until it expires. The buyer
+ * proxy keeps a live seller-wide penalty the same way, since only it may still know the old status.
+ */
+function clearAgentSignals(p: PeerInfo): void {
+  Object.assign(p, {
+    onChainAgentId: undefined, onChainChannelCount: undefined, onChainGhostCount: undefined,
+    onChainTotalVolumeUsdcMicros: undefined, onChainLastSettledAtSec: undefined,
+    onChainUsageEpoch: undefined, onChainUsageShareBps: undefined, onChainUsageLastEpochUsdcMicros: undefined,
+    onChainPoolStakeAnts: undefined, onChainPoolPowerShareBps: undefined,
+    onChainWashFlagged: undefined, onChainWashShareBps: undefined, onChainStatsFetchedAt: undefined,
+    onChainVerificationStatus: undefined,
+    onChainSybilRisk: undefined, onChainSybilFlags: undefined,
+    onChainReputationScore: undefined, trust: undefined,
+  } satisfies Partial<Record<keyof PeerInfo, undefined>>);
+}
+
 /** Copy one batched trust read onto a peer. */
 function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): void {
-  p.onChainAgentId = read.agentId || undefined;
+  // A proven wash trader that gave up its agent id: only its wash verdict is left.
+  if (read.agentId > 0) p.onChainAgentId = read.agentId;
+  else clearAgentSignals(p);
   if (read.channelCount !== undefined) p.onChainChannelCount = read.channelCount;
   if (read.ghostCount !== undefined) p.onChainGhostCount = read.ghostCount;
   if (read.totalVolumeUsdcMicros !== undefined) p.onChainTotalVolumeUsdcMicros = read.totalVolumeUsdcMicros;
@@ -222,23 +243,9 @@ function applyTrustSignals(p: PeerInfo, read: TrustSignals, fetchedAt: number): 
   p.onChainStatsFetchedAt = fetchedAt;
 }
 
-/**
- * The chain confirmed the peer has no agent id: score it without chain signals. The fields are
- * set to `undefined`, not deleted, so a caller that merges this peer over an older copy drops them.
- * The service verdicts and their read time stay: a live DIFF penalty runs until it expires. The buyer
- * proxy keeps a live seller-wide penalty the same way, since only it may still know the old status.
- */
+/** The chain confirmed the peer has no agent id: score it without chain signals. */
 function applyNoAgentId(p: PeerInfo): void {
-  Object.assign(p, {
-    onChainAgentId: undefined, onChainChannelCount: undefined, onChainGhostCount: undefined,
-    onChainTotalVolumeUsdcMicros: undefined, onChainLastSettledAtSec: undefined,
-    onChainUsageEpoch: undefined, onChainUsageShareBps: undefined, onChainUsageLastEpochUsdcMicros: undefined,
-    onChainPoolStakeAnts: undefined, onChainPoolPowerShareBps: undefined,
-    onChainWashFlagged: undefined, onChainWashShareBps: undefined, onChainStatsFetchedAt: undefined,
-    onChainVerificationStatus: undefined,
-    onChainSybilRisk: undefined, onChainSybilFlags: undefined,
-    onChainReputationScore: undefined, trust: undefined,
-  } satisfies Partial<Record<keyof PeerInfo, undefined>>);
+  clearAgentSignals(p);
   applyTrust(p);
 }
 
@@ -1742,17 +1749,9 @@ export class AntseedNode extends EventEmitter {
     }
     const fetchedAt = Date.now();
     for (const { peer: p, address } of stale) {
-      const read = signals.get(address);
-      // A new read moves to the end of the map: pruning drops the oldest insertions first.
-      if (read || unregistered.has(address)) this._onChainStatsCache.delete(p.peerId);
-      if (read) {
-        this._onChainStatsCache.set(p.peerId, { signals: read, fetchedAt, sellerContract: sellerContractOf(p) });
-        applyTrustSignals(p, read, fetchedAt);
-        peersWithCompleteStats.add(p);
-      } else if (unregistered.has(address)) {
-        this._onChainStatsCache.set(p.peerId, { signals: null, fetchedAt, sellerContract: sellerContractOf(p) });
-        applyNoAgentId(p);
-      } else {
+      // An object is a trust read, null a confirmed "no agent id", undefined a failed read.
+      const read = signals.get(address) ?? (unregistered.has(address) ? null : undefined);
+      if (read === undefined) {
         // The read failed (e.g. a throttled call): nothing is cached, so the
         // next pass retries it, and a previous snapshot is still shown.
         const previous = this._onChainStatsCache.get(p.peerId);
@@ -1760,6 +1759,16 @@ export class AntseedNode extends EventEmitter {
           applyTrustSignals(p, previous.signals, previous.fetchedAt);
           peersWithCompleteStats.add(p);
         }
+        continue;
+      }
+      // A new read moves to the end of the map: pruning drops the oldest insertions first.
+      this._onChainStatsCache.delete(p.peerId);
+      this._onChainStatsCache.set(p.peerId, { signals: read, fetchedAt, sellerContract: sellerContractOf(p) });
+      if (read === null) {
+        applyNoAgentId(p);
+      } else {
+        applyTrustSignals(p, read, fetchedAt);
+        peersWithCompleteStats.add(p);
       }
     }
     // Only now: a failed read above still needs its previous snapshot.

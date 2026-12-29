@@ -54,11 +54,13 @@ function answer(target: string, data: string): string {
   }
 }
 
-function fakeProvider(multicall: boolean) {
+/** `failing` names calls that fail inside a batch that succeeds. */
+function fakeProvider(multicall: boolean, failing: ReadonlySet<string> = new Set()) {
   const calls = vi.fn(async (tx: { to?: string; data?: string }): Promise<string> => {
     if (tx.to?.toLowerCase() === MULTICALL3_ADDRESS.toLowerCase()) {
       const [requests] = MULTICALL_IFACE.decodeFunctionData('aggregate3', tx.data!) as unknown as [Array<{ target: string; callData: string }>];
       const results = requests.map((request) => {
+        if (failing.has(IFACE.parseTransaction({ data: request.callData })!.name)) return { success: false, returnData: '0x' };
         try { return { success: true, returnData: answer(request.target, request.callData) }; }
         catch { return { success: false, returnData: '0x' }; }
       });
@@ -123,6 +125,26 @@ describe('TrustSignalsClient', () => {
     expect(read.signals.size).toBe(0);
     const { washTradingRegistry: _, ...withoutRegistry } = addresses;
     expect([...(await new TrustSignalsClient(provider, withoutRegistry).readWithMisses([SELLER_E])).unregistered]).toEqual([SELLER_E]);
+  });
+
+  it.each([
+    'currentEpoch', 'isProvenWashTrader', 'provenWashShareBps', 'getAgentStats', 'totalPowerWeightAtEpoch',
+    'poolWeightAtEpoch', 'poolActiveStakeAtEpoch', 'totalPoolPointsByEpoch', 'sellerPointsByEpoch',
+  ])('leaves a registered seller out of both results when its %s call fails, and reads it again next time', async (method) => {
+    const failing = new Set([method]);
+    const client = new TrustSignalsClient(fakeProvider(true, failing).provider, addresses);
+    const { signals, unregistered } = await client.readWithMisses([SELLER_A]);
+    expect(signals.size).toBe(0);
+    expect(unregistered.size).toBe(0);
+    failing.clear();
+    expect((await client.readWithMisses([SELLER_A])).signals.get(SELLER_A)).toMatchObject({ usageShareBps: 2_500, poolPowerShareBps: 2_500, channelCount: 120 });
+  });
+
+  it('still answers for sellers without an agent id when the epoch call fails', async () => {
+    const client = new TrustSignalsClient(fakeProvider(true, new Set(['currentEpoch'])).provider, addresses);
+    const { signals, unregistered } = await client.readWithMisses([SELLER_A, SELLER_C, SELLER_D]);
+    expect([...signals.keys()]).toEqual([SELLER_D]);
+    expect([...unregistered]).toEqual([SELLER_C]);
   });
 
   it('falls back to individual calls on chains without Multicall3', async () => {

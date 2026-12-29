@@ -106,11 +106,10 @@ export async function multicallRead(
 
 /**
  * A `multicallRead` bound to `provider` that probes for Multicall3 once
- * instead of on every call (a failed probe is retried on the next read).
- * Without Multicall3 it reads each call on its own, and any failure, revert
- * or RPC error, yields `null` for that call. A failed probe does the same,
- * unless `rejectFailedProbe`: then the read rejects, so a caller that caches
- * whole reads never caches a partial one.
+ * instead of on every call. If Multicall3 is absent, calls run individually
+ * and failed calls return `null`. If the deployment probe fails, the reader
+ * retries the probe on its next read. For the current read it falls back to
+ * individual calls by default, or rejects if `rejectFailedProbe` is set.
  */
 export function createCachedMulticallReader(
   provider: AbstractProvider,
