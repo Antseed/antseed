@@ -520,7 +520,8 @@ export class GatewayServer {
       this._options.accounting.videoCommitmentsReady()
     }
     const committedVideoRetrieve = video?.action === 'retrieve' && videoJob !== undefined && this._options.accounting.hasCommittedVideo(key.id, videoJob)
-    const policy = this._routingPolicy(res, route, key, context, preset, model, requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined), committedVideoRetrieve)
+    const requested = sale?.reserved ? { allowedPeerIds: sale.sellers } : requestedPolicy(firstHeader(req.headers[ANTSEED_REQUIRE_TEE_HEADER]) || undefined)
+    const policy = this._routingPolicy(res, route, key, context, preset, model, requested, committedVideoRetrieve)
     if (!policy.allowed) return
     // Only the key that created a video job may retrieve it: its delivery is charged to the key that downloads it.
     if (video?.action === 'retrieve' && !this._ownsVideoJob(key, videoJob, video.resourceId)) {

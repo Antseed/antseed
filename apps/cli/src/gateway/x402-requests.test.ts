@@ -7,7 +7,7 @@ import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { x402RequestsConfig } from '../cli/commands/gateway/shared.js'
-import { GATEWAY_CONTROL_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
+import { FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { tempDataDir, waitFor } from './console-api/test-support.js'
 import { GatewayServer } from './server.js'
@@ -66,11 +66,12 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
     },
   }
   /** What the buyer says about the wallet that pays for the key: by default, that it has credits for a hundred channels. */
-  const wallet = { loaded: true, balance: { available: '100.000000' } as object | Promise<object>, reads: 0 }
+  const wallet = { loaded: true, balance: { available: '100.000000' } as object | Promise<object>, reads: 0, channelRoom: {} as Record<string, number> }
   const logged: string[] = []
   const served: Array<{ path: string; headers: http.IncomingHttpHeaders; body: string }> = []
   const settled: Array<{ paymentPayload: { payload: { hash: string } }; paymentRequirements: object }> = []
   const spendFeed: { state: SpendFeedState; refresh: () => Promise<void> } = { state: 'reporting', refresh: async () => {} }
+  const probe = { unsupported: false }
   const listen = async (answer: Answer): Promise<http.Server> => {
     const server = http.createServer(async (req, res) => {
       const chunks: Buffer[] = []
@@ -110,10 +111,11 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
       buyerPort: portOf(buyer),
       identityAddress: async () => null,
       controlSecret: 'secret',
+      buyerPolicyUnsupported: () => probe.unsupported,
       buyerHasCapability: (capability) => capabilities.includes(capability),
       spendFeedState: () => spendFeed.state,
       refreshSpendFeed: () => spendFeed.refresh(),
-      x402Requests: new X402Requests(readX402Requests(file), store),
+      x402Requests: new X402Requests(readX402Requests(file), store, async () => new Map(Object.entries(wallet.channelRoom))),
       shutdownDrainMs,
       onLog: (message) => logged.push(message),
     })
@@ -163,7 +165,7 @@ async function sell(t: TestContext, daily: number | null = null, shutdownDrainMs
     }
   })
   const triesLeft = (payment: string) => store.database.prepare('SELECT tries_left FROM request_payments WHERE transaction_id = ?').pluck().get(`update-of-${payment}`)
-  return { store, key, salesSecret, secret, paid, capabilities, answers, wallet, logged, served, settled, spendFeed, restart, open, ask, holdBack, triesLeft }
+  return { store, key, salesSecret, secret, paid, capabilities, answers, wallet, logged, served, settled, spendFeed, probe, restart, open, ask, holdBack, triesLeft }
 }
 
 test('a request without an API key is answered once its payment on Canton settles', async (t) => {
@@ -759,32 +761,37 @@ test('nobody pays while requests cannot be served, and only the operator learns 
   assert.equal(settled.length, 0)
 })
 
-test('nobody pays while the buyer has too few credits for one of the sellers that it could pick', async (t) => {
-  const { answers, wallet, logged, settled, ask } = await sell(t)
+test('a request goes only to sellers that the buyer can pay, and nobody pays while there is none', async (t) => {
+  const { answers, wallet, logged, served, settled, ask } = await sell(t)
   const seller = (peerId: string, price: number | null, cached: number | null = null) =>
     ({ peerId: peerId.repeat(40), eligible: true, inputUsdPerMillion: price, outputUsdPerMillion: price, cachedInputUsdPerMillion: cached })
   const [first, second] = [seller('a', 0.3), seller('b', 0.3)]
   let payments = 0
-  for (const [sold, available, candidates, maxReserveAmountUsdc = '1000000'] of [
+  for (const [sellers, available, candidates, maxReserveAmountUsdc = '1000000'] of [
+    ['ab', '2.000000', [first, second, seller('c', 0.3)]],
     // What a channel takes is up to the running buyer: it can be restarted alone, with another limit.
-    [false, '0.750000', [first, second]],
-    [true, '0.750000', [first, second], '750000'],
-    // The buyer asks a free seller when it can't pay the others.
-    [true, '0.000000', [first, seller('b', 0)]],
-    [false, '0.000000', [first, { ...second, inputUsdPerMillion: 0 }]],
-    [false, '0.000000', [first, { ...second, outputUsdPerMillion: 0 }]],
-    [false, '0.000000', [first, seller('b', 0, 0.1)]],
-    [false, '0.000000', [first, seller('b', null)]],
-    [false, '0.000000', [first, { ...seller('b', 0), eligible: false }]],
-    [false, '0.000000', [first, { ...seller('b', 0), unavailable: 'is free only for its stakers' }]],
-    [true, '0.000000', [{ ...first, unavailable: 'did not answer the last request' }, seller('b', 0)]],
-  ] as Array<[boolean, string, object[], string?]>) {
+    ['', '2.250000', [first, second]],
+    ['a', '2.250000', [first, second], '750000'],
+    // A free seller needs no credits.
+    ['abd', '9.000000', [first, seller('d', 0), second, seller('c', 0.3)]],
+    ['b', '0.000000', [first, seller('b', 0)]],
+    ['', '0.000000', [first, { ...second, inputUsdPerMillion: 0 }]],
+    ['', '0.000000', [first, { ...second, outputUsdPerMillion: 0 }]],
+    ['', '0.000000', [first, seller('b', 0, 0.1)]],
+    ['', '0.000000', [first, seller('b', null)]],
+    ['', '0.000000', [first, { ...seller('b', 0), eligible: false }]],
+    ['', '0.000000', [first, { ...seller('b', 0), unavailable: 'is free only for its stakers' }]],
+    ['b', '9.000000', [{ ...first, unavailable: 'did not answer the last request' }, seller('b', 0)]],
+  ] as Array<[string, string, object[], string?]>) {
     wallet.balance = { available }
     answers.preview = (res) => json(res, 200, { ...PREVIEW, maxReserveAmountUsdc, candidates })
     const { status } = await ask(`tx-${payments}`)
-    if (sold) payments += 1
-    else assert.match(logged.at(-1)!, /the buyer has too few credits$/)
-    assert.deepEqual([status, settled.length], [sold ? 200 : 503, payments])
+    if (sellers) {
+      payments += 1
+      const { allowedPeerIds } = decodePolicyHeader(String(served.at(-1)!.headers['x-antseed-routing-policy']))!
+      assert.deepEqual(allowedPeerIds, [...sellers].map((peerId) => peerId.repeat(40)))
+    } else assert.match(logged.at(-1)!, /the buyer has too few credits$/)
+    assert.deepEqual([status, settled.length], [sellers ? 200 : 503, payments])
   }
   // Nor while it can't tell.
   answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [first] })
@@ -819,10 +826,73 @@ test('nobody pays while other requests can use the credits that a paid seller ne
   answers.preview = preview
   pays.run(key.buyerIdentity, key.id)
   assert.equal((await ask('tx-2')).status, 200)
-  // Both still count, but not a request that another wallet pays for.
+  // Both still count, each for two channels, but not a request that another wallet pays for.
   assert.equal((await ask(null, {}, { authorization: `Bearer ${secret}` })).status, 200)
-  wallet.balance = { available: '3.000000' }
+  wallet.balance = { available: '4.000000' }
+  assert.equal((await ask('tx-3')).status, 503)
+  wallet.balance = { available: '5.000000' }
   assert.equal((await ask('tx-3')).status, 200)
+})
+
+test('a request can be paid from the open channel of its seller, without credits for a new one', async (t) => {
+  const { answers, wallet, logged, served, settled, ask, holdBack } = await sell(t)
+  const [first, second, third, fourth] = ['a', 'b', 'c', 'd'].map((peerId) => peerId.repeat(40)) as [string, string, string, string]
+  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [first, second, third, fourth].map((peerId) => ({ peerId, eligible: true })) })
+  const sellersOf = (request: (typeof served)[number]) => decodePolicyHeader(String(request.headers['x-antseed-routing-policy']))
+  const refused = async () => {
+    const before = settled.length
+    assert.deepEqual([(await ask('tx-refused')).status, settled.length], [503, before])
+    assert.match(logged.at(-1)!, /the buyer has too few credits$/)
+  }
+  // Credits for one channel: the first request takes them, and leaves its channel almost full.
+  wallet.balance = { available: '1.000000' }
+  assert.equal((await ask('tx-1')).status, 200)
+  assert.deepEqual(sellersOf(served.at(-1)!), { allowedPeerIds: [first] })
+  wallet.balance = { available: '0.000000' }
+  await refused()
+  wallet.channelRoom = { [first]: 990_000 }
+  assert.equal((await ask('tx-2')).status, 200)
+  assert.deepEqual(sellersOf(served.at(-1)!), { allowedPeerIds: [first] })
+  // Each request that is answered may cost $0.30. One that has ended is paid.
+  const settling = holdBack('settle')
+  const paying = ask('tx-3')
+  const settle = await settling
+  wallet.channelRoom = { [first]: 599_999 }
+  await refused()
+  wallet.channelRoom = { [first]: 600_000, [third]: 700_000, [fourth]: 800_000 }
+  assert.equal((await ask('tx-4')).status, 200)
+  assert.deepEqual(sellersOf(served.at(-1)!), { allowedPeerIds: [first, third] })
+  settle()
+  assert.equal((await paying).status, 200)
+})
+
+test('an open channel is not used, and maybe topped up, while another request counts on the credits', async (t) => {
+  const { answers, wallet, served, settled, ask, holdBack } = await sell(t)
+  const [first, second] = ['a', 'b'].map((peerId) => peerId.repeat(40)) as [string, string]
+  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [first, second].map((peerId) => ({ peerId, eligible: true })) })
+  wallet.balance = { available: '1.000000' }
+  wallet.channelRoom = { [second]: 990_000 }
+  // It goes to the first seller, which has no channel yet.
+  const settling = holdBack('settle')
+  const paying = ask('tx-1')
+  const settle = await settling
+  assert.equal((await ask('tx-2')).status, 503)
+  settle()
+  assert.equal((await paying).status, 200)
+  assert.deepEqual(decodePolicyHeader(String(served[0]!.headers['x-antseed-routing-policy'])), { allowedPeerIds: [first] })
+  assert.equal((await ask('tx-2')).status, 200)
+  assert.deepEqual(decodePolicyHeader(String(served[1]!.headers['x-antseed-routing-policy'])), { allowedPeerIds: [second] })
+  assert.equal(settled.length, 2)
+})
+
+test('nobody pays while the buyer may ask other sellers than those that it can pay', async (t) => {
+  const { probe, logged, settled, ask } = await sell(t)
+  probe.unsupported = true
+  assert.equal((await ask('tx-1')).status, 503)
+  assert.match(logged.at(-1)!, /applies routing policies$/)
+  assert.equal(settled.length, 0)
+  probe.unsupported = false
+  assert.equal((await ask('tx-1')).status, 200)
 })
 
 test('the key of the sales serves nobody else, so a request that arrives while one is paid for takes none of its credits', async (t) => {
@@ -909,7 +979,10 @@ test('what the operator changes while a payment settles applies to its request, 
   }
   // A key that may not spend any more only gets the answers of free sellers.
   assert.equal((await askWhile(() => store.updateKey(key.id, { limits: { ...limits, daily: 0 } }), 'tx-4')).status, 200)
-  assert.deepEqual(served.map(({ headers }) => headers['x-antseed-routing-policy'] !== undefined), [false, false, false, true])
+  assert.deepEqual(served.map(({ headers }) => decodePolicyHeader(String(headers['x-antseed-routing-policy']))), [
+    ...[1, 2, 3].map(() => ({ allowedPeerIds: ['a'.repeat(40)] })),
+    { allowedPeerIds: ['a'.repeat(40)], ...FREE_ONLY_PRICE_CAPS },
+  ])
   assert.equal((await askWhile(() => store.revokeKey(key.id), 'tx-5')).status, 503)
   assert.equal(served.length, 4)
   assert.equal(settled.length, 5)
@@ -918,14 +991,16 @@ test('what the operator changes while a payment settles applies to its request, 
 test('a key that may not spend sells the answers of free sellers', async (t) => {
   const { store, capabilities, answers, wallet, logged, served, settled, ask } = await sell(t, 0)
   wallet.balance = { available: '0.000000' }
-  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: [FREE_SELLER] })
+  // More than fit into a header.
+  const peerIds = Array.from({ length: 500 }, (_, index) => String(index).padStart(40, '0'))
+  answers.preview = (res) => json(res, 200, { ...PREVIEW, candidates: peerIds.map((peerId) => ({ ...FREE_SELLER, peerId })) })
   // An older buyer would pay other sellers too, so nobody pays for its answers.
   const known = capabilities.splice(0)
   assert.equal((await ask('tx-1')).status, 503)
   assert.equal(settled.length, 0)
   capabilities.push(...known)
   assert.equal((await ask('tx-1')).status, 200)
-  assert.match(String(served[0]!.headers['x-antseed-routing-policy']), /./)
+  assert.deepEqual(decodePolicyHeader(String(served[0]!.headers['x-antseed-routing-policy'])), { allowedPeerIds: peerIds.slice(0, 20), ...FREE_ONLY_PRICE_CAPS })
   const [{ tag }] = store.listRequests({}) as [RequestLogRow]
   assert.ok(logged.includes(`gateway sold a request: tag=${tag} payer=payer-of-tx-1 tx=update-of-tx-1`))
 })

@@ -19,6 +19,53 @@ test('a channel the chain has closed holds nothing pending', () => {
   assert.equal(pendingSpend({}, new Map()), 0n)
 })
 
+test('the room of a channel is what the buyer has not signed of its deposit, while the chain shows it open', async () => {
+  const live = (channelId: string, overrides: Record<string, unknown> = {}) => channel({ channelId, peerId: `peer-of-${channelId}`, live: true, reserveCeiling: '1000000', cumulativeSigned: '100000', ...overrides })
+  const rows = [
+    live('open'),
+    live('smaller', { reserveCeiling: '5000000' }),
+    live('topped-up'),
+    live('unconfirmed', { reserveCeiling: null }),
+    live('replaced', { live: false }),
+    live('closing'),
+    live('closed'),
+    live('unread'),
+  ]
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ channels: rows }))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  let time = 0
+  let readStates = async () => new Map(Object.entries({
+    open: { status: 1, deposit: 1_000_000n },
+    smaller: { status: 1, deposit: 1_000_000n },
+    'topped-up': { status: 1, deposit: 2_000_000n },
+    unconfirmed: { status: 1, deposit: 1_000_000n },
+    replaced: { status: 1, deposit: 1_000_000n },
+    closing: { status: 1, deposit: 1_000_000n, closeRequestedAt: 1n },
+    closed: { status: 2, deposit: 0n },
+  }).map(([id, state]) => [id, { settled: 0n, closeRequestedAt: 0n, ...state }]))
+  const reader = createKeyWalletReader({
+    buyerPort: (server.address() as AddressInfo).port,
+    secret: 's',
+    configPath: '/nonexistent',
+    fetchRetailPrices: async () => null,
+    resolveChain: async () => ({}) as never,
+    readStates: () => readStates(),
+    now: () => time,
+  })
+  const room = async () => [...await reader.channelRoom('team-a')].filter(([, usdc]) => usdc > 0)
+  try {
+    assert.deepEqual(await room(), [['peer-of-open', 900_000], ['peer-of-smaller', 900_000], ['peer-of-topped-up', 900_000]])
+    // A channel may have closed since the last read, so nothing is known without a new one.
+    readStates = async () => { throw new Error('the chain is busy') }
+    time = 5_000
+    assert.deepEqual(await room(), [])
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
 test('a failed channel read keeps the last pending spend, marked stale, instead of zero', async () => {
   let channelsUp = true
   const server = createServer((req, res) => {
