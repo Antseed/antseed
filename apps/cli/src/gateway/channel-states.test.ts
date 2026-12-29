@@ -219,6 +219,42 @@ test('a read that began before a transaction does not answer for after it, thoug
   assert.deepEqual([states.get('c1')?.status, confirmed, answers.length], [2, true, 2])
 })
 
+test('a refresh reads each part again as soon as its older read ends, not when all of them have', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const chain = { status: 1 }
+  const reads: Array<{ ids: number; at: number }> = []
+  let now = 0
+  const settle = async () => { for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setImmediate(resolve)) }
+  const tick = async (ms: number) => {
+    context.mock.timers.tick(ms)
+    now += ms
+    await settle()
+  }
+  // The first eighty wait for a slow seller's contract; the last one, in a part of its own, does not.
+  const reader = new ChannelStateReader((_chain, ids) => {
+    reads.push({ ids: ids.length, at: now })
+    const seen = new Map(ids.map((id) => [id, { ...OPEN, status: chain.status }]))
+    return new Promise((resolve) => { setTimeout(() => resolve(seen), ids.length === 1 ? 400 : 5_000) })
+  }, () => NOW)
+  const rows = body(...Array.from({ length: 81 }, (_, index) => `c${index}`))
+  const before = reader.read(rows, CHAIN)
+  await settle()
+  await tick(80)
+  chain.status = 2
+  reader.expire()
+  const after = reader.read(rows, CHAIN)
+  await settle()
+  await tick(320)
+  await tick(400)
+  await tick(2_280)
+  const { states, confirmed } = await after
+  assert.deepEqual([states.get('c80')?.status, states.get('c0'), confirmed], [2, undefined, false])
+  assert.equal((await before).confirmed, false)
+  // Each request has its answer by now, so the slow part is not read again before somebody asks.
+  await tick(5_000)
+  assert.deepEqual(reads, [{ ids: 80, at: 0 }, { ids: 1, at: 0 }, { ids: 1, at: 400 }])
+})
+
 test('a channel found closed for good counts, though it was asked for anew before that was known', async (context) => {
   context.mock.timers.enable({ apis: ['setTimeout'] })
   let markFinal = (): void => {}

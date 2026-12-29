@@ -59,16 +59,25 @@ export class ChannelStateReader {
       if (!known) return false
       return known.state?.final || isPast(known.state?.missingAt, row) || (known.pass.round === this.round && known.status === row.status && (known.pass.endedAt ?? at) >= at - READ_TTL_MS)
     }
-    const waited = new Promise<false>((resolve) => { setTimeout(() => resolve(false), MAX_WAIT_MS).unref() })
     let inTime = true
-    do {
-      const due = rows.filter((row) => !isRead(row))
+    const waited = new Promise<void>((resolve) => { setTimeout(() => { inTime = false; resolve() }, MAX_WAIT_MS).unref() })
+    const ask = async (due: Row[]): Promise<void> => {
       const unasked = due.filter(({ channelId }) => !this.inFlight.has(channelId))
       if (unasked.length > 0) this.start(unasked, resolveChain, buyer)
-      const done = new Set(due.map(({ channelId }) => this.inFlight.get(channelId)))
-      inTime = await Promise.race([Promise.all(done).then(() => true), waited])
-      // What was already on its way when `expire` was called does not count: a read that began after it asks for those again.
-    } while (inTime && round === this.round && rows.some((row) => !isRead(row) && this.known.get(row.channelId)?.pass.round !== round))
+      const parts = new Map<Promise<void>, Row[]>()
+      for (const row of due) {
+        const ended = this.inFlight.get(row.channelId)!
+        parts.set(ended, [...(parts.get(ended) ?? []), row])
+      }
+      await Promise.all([...parts].map(async ([ended, part]) => {
+        await ended
+        // What was already on its way when `expire` was called does not count: a read that began after it asks for those again,
+        // each part as soon as it can.
+        const old = part.filter((row) => !isRead(row) && this.known.get(row.channelId)?.pass.round !== round)
+        if (inTime && round === this.round && old.length > 0) await ask(old)
+      }))
+    }
+    await Promise.race([ask(rows.filter((row) => !isRead(row))), waited])
     const states: States = new Map()
     let confirmed = true
     let landing = false
