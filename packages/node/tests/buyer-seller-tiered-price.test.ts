@@ -67,7 +67,7 @@ function stackFor(options: Partial<BuyerSellerStackOptions>, usage: object = LON
 /** A request as long as the input its answer reports. */
 const longChat = (stack: BuyerSellerStack, requestId: string): SerializedHttpRequest => ({
   ...stack.chat(requestId),
-  body: Buffer.from(JSON.stringify({ model: 'chat-model', max_tokens: 100, messages: [{ role: 'user', content: 'Hi '.repeat(90_000) }] })),
+  body: Buffer.from(JSON.stringify({ model: 'chat-model', max_tokens: 100, messages: [{ role: 'user', content: 'Hi '.repeat(130_000) }] })),
 });
 
 /** The seller's first answer to `requestId` says its channel is used up, and asks another price. */
@@ -306,10 +306,10 @@ describe('an answer cut off at a tiered price', () => {
   const words = Array.from({ length: 90 }, () => ({ choices: [{ index: 0, delta: { content: 'Seeds store a young plant, its food and a coat. '.repeat(1_000) } }] }));
   const claim = { choices: [], usage: { prompt_tokens: 900_000_000, completion_tokens: 900_000_000 } };
   it.each([
-    // Twice the prompt's 32 estimated tokens as cache writes, and 4 turns of 10 output tokens.
-    ['4 MB of text', words, 160n],
+    // The 70 tokens the prompt can come to as cache writes, and 4 turns of 10 output tokens.
+    ['4 MB of text', words, 168n],
     // Counts a cancelled answer reported don't count.
-    ['4 MB of text and a report of 900,000,000 tokens', [claim, ...words], 160n],
+    ['4 MB of text and a report of 900,000,000 tokens', [claim, ...words], 168n],
   ])('signs at most one window over what the request allows, though %s arrived', async (_name, events, allowed) => {
     const abort = new AbortController();
     const headers = { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' };

@@ -123,6 +123,15 @@ Prices are USD per million tokens as a buyer reads them from the metadata. A sel
 
 An Anthropic Messages stream may name some of its input counts in `message_start` and others in `message_delta`. For a service with a cache-write price or context tiers, the last value named for each count stands, 0 included, unless that leaves no input at all. In an OpenAI stream of such a service the last report with input counts, also when it is lower than an earlier one. A flat-priced service is billed for the input of the one event with the most input, because every released buyer checks it that way. The output billed is the largest count any event reports, whichever event gives the input. Usage marked `estimated: true` counts only when the stream reports nothing else.
 
+For a service with a cache-write price or context tiers, the buyer counts an answer's input by its own request (`requestInputLimit`, `packages/buyer-core/src/estimated-usage.ts`):
+
+- **The most the request comes to** is the larger of twice its estimated tokens, and the estimate plus the characters an upstream may count one by one (digits, marks, unbroken runs such as base64, and scripts other than Latin, Greek, Cyrillic, kana and Chinese). An image counts as 5,160 tokens, however it is sent.
+- **The tier** is the one this much input reaches, or a lower one that the reported input reaches. A cheaper tier the reported input reaches still applies.
+- **The input that counts** is at most the request's bytes without its images, those 5,160 tokens per image, and 32,768 tokens for a prompt the seller adds.
+- **Input the request doesn't carry.** With a non-empty `previous_response_id` or `conversation`, or a file other than an image by id or link, the reported input picks the tier, and as much input counts as at a flat price. With a tool the upstream runs itself (web search, web fetch, file search, code execution, MCP), as much counts as at a flat price, at the tier of the request.
+
+What a cancelled request may still be billed goes by the same most the request comes to.
+
 `NeedAuth.cacheWriteInputTokens` is optional and at most `freshInputTokens`, which still includes it. A buyer that does not know the field prices those tokens as fresh input, which is right for every service it can see: a buyer prices cache writes and context tiers only if it announces the connection capability `payments.token-pricing-ext.v1`, and a seller answers one without it that asks for such a service with HTTP 400 `pricing_upgrade_required`, before any work or payment. It answers every buyer that way while it can't serve metadata version 22, which carries these prices, because they make the document too large. The seller doesn't refuse a request that names no provider when one of its providers has the service at flat prices: that one serves it. The web SDK does not announce it, so browser buyers can't use such a service yet.
 
 ## 2. EIP-712 Signed Messages

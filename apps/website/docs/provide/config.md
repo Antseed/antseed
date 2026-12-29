@@ -147,9 +147,10 @@ A service's own `pricing` can charge for input written to the upstream's prompt 
 ```
 
 - **`cacheWriteUsdPerMillion`** is the price of the input tokens the upstream reports as written to its cache. Leave it out to bill them at the input price. All cache writes bill at this one price, also when the upstream charges more for a longer cache lifetime.
-- **`contextTiers`** is a list of 1 to 4 tiers with ascending `aboveInputTokens`. A request whose fresh plus cached input is above it (cache writes are already a part of the fresh input) pays the tier's prices for every token, output included. At exactly 200,000 tokens the example still bills the base prices.
-- A tier needs its own input and output price, and they can't both be 0. A cached-input or cache-write price it leaves out is the tier's input price, not the base one. Its cached-input price must be at most its input price.
+- **`contextTiers`** is a list of 1 to 4 tiers with ascending `aboveInputTokens`, each 16,000 or more. A request whose fresh plus cached input is above it (cache writes are already a part of the fresh input) pays the tier's prices for every token, output included. At exactly 200,000 tokens the example still bills the base prices.
+- A tier needs its own input and output price, and they can't both be 0. A cached-input or cache-write price it leaves out is the tier's input price, not the base one. Its cached-input price must be at most its input price, and so must the service's own.
 - A tier's input and output prices can be at most 10 times the service's own input and output price, and a cache-write price at most twice the input price beside it.
+- Buyers count the input of an answer by its request. A tier applies when the request itself can come to that much input. On top of the request's own size, up to 32,768 tokens count for a system prompt you add. Input the request only names or asks your upstream to fetch has more room: a stored conversation or a linked file, which can reach any tier, and the results of tools the upstream runs, such as web search, at the tier of the request.
 
 These prices belong to a service with its own `pricing` that isn't free, never to the provider's `defaults`. A colony pool can't use them, nor can the image, video and routing plugins, which have no token prices per service: `antseed seller start` refuses to run a provider that does, and the dashboard and `antseed config` refuse to save one. A service that an ant agent serves can't have them either: the seller refuses to start with them.
 

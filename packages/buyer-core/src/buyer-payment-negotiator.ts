@@ -37,11 +37,11 @@ import { debugLog, debugWarn } from './debug.js';
 import type { SellerAddressResolver } from './seller-address-resolver.js';
 import { SellerAuthorizationError } from './seller-address-resolver.js';
 import { parseResponseUsage, type ResponseUsage } from './response-usage.js';
-import { boundedUsage, chatOutputLimit, estimateRequestPromptTokens, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, chatOutputLimit, estimateRequestPromptTokens, requestInputLimit, usageForBilling } from './estimated-usage.js';
 import { computeMaxCostUsdc, computeUsageCostUsdc, estimateTokensFromBytesSampled, type ServicePricing } from './pricing.js';
 import { formatUsdc } from './usdc-utils.js';
 import { parseJsonObject, tryParseJsonObject } from '@antseed/protocol/json-codec';
-import { selectPricingLevel } from '@antseed/protocol/token-pricing';
+import { hasExtendedTokenPricing, selectPricingLevel } from '@antseed/protocol/token-pricing';
 import { nativeVideoAcceptance, nativeVideoRoute } from '@antseed/api-adapter';
 import type { UnitBillingModelV1, UnitBillingUsage } from '@antseed/protocol/billing';
 import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
@@ -155,15 +155,17 @@ function requestedMaxOutputTokens(parsed: Record<string, unknown> | null): numbe
 }
 
 /**
- * What `usage`, the `reported` usage held to its bound, costs. A cut never raises the cost: input cut back under the
- * threshold of a cheaper tier still counts at that tier's prices.
+ * What `usage`, the `reported` usage held to its bound, costs: at the context tier of what counts, of what was
+ * reported or of the most the request comes to (`largestPrompt`), whichever costs least. So a cut never raises the
+ * cost, and input the request can't have doesn't reach a dearer tier.
  */
-function boundedUsageCostUsdc(usage: ResponseUsage, reported: ResponseUsage, pricing: ServicePricing): bigint {
+function boundedUsageCostUsdc(usage: ResponseUsage, reported: ResponseUsage, pricing: ServicePricing, largestPrompt: number): bigint {
   const cost = computeUsageCostUsdc(usage, pricing);
   if (!pricing.contextTiers) return cost;
-  const reportedLevel = selectPricingLevel(pricing, reported.freshInputTokens + reported.cachedInputTokens);
-  const atReportedLevel = computeUsageCostUsdc(usage, { ...reportedLevel, contextTiers: [] });
-  return atReportedLevel < cost ? atReportedLevel : cost;
+  const reportedInput = reported.freshInputTokens + reported.cachedInputTokens;
+  return [reportedInput, Math.min(reportedInput, largestPrompt)]
+    .map((input) => computeUsageCostUsdc(usage, { ...selectPricingLevel(pricing, input), contextTiers: [] }))
+    .reduce((least, other) => (other < least ? other : least), cost);
 }
 
 function parsePaymentRequiredBody(body: Uint8Array): Record<string, unknown> | null {
@@ -1246,7 +1248,8 @@ export class BuyerPaymentNegotiator {
     }, request.body.length, undefined, outputLimit);
     // At the base prices only: those bytes would reach a context tier the prompt never does.
     const atBase = computeMaxCostUsdc(inputTokens, outputTokens, { ...pricing, contextTiers: undefined });
-    const estimated = computeMaxCostUsdc(Math.min(promptTokens, inputTokens), outputTokens, pricing);
+    const largestPrompt = pricing.contextTiers && requestInputLimit(request.body, parsed).prompt;
+    const estimated = computeMaxCostUsdc(Math.min(promptTokens, inputTokens), outputTokens, pricing, largestPrompt);
     const costUsdc = atBase > estimated ? atBase : estimated;
     debugLog(
       `[BuyerNegotiator] ${peer.peerId.slice(0, 12)}... may bill up to ${costUsdc} for ${request.requestId.slice(0, 8)}, ` +
@@ -1335,8 +1338,10 @@ export class BuyerPaymentNegotiator {
       : billingEntry?.tokenPricing ?? this._bpm.getSessionPricing(peer.peerId, service) ?? this._peerDefaultPricing(peer);
     const reportedUsage = unitBilling?.tokenUsage
       ?? (requestBody ? usageForBilling(requestBody, response, pricing).usage : parseResponseUsage(response.body, pricing));
+    const parsedRequest = requestBody ? tryParseJsonObject(requestBody) : null;
+    const inputLimit = requestBody && hasExtendedTokenPricing(pricing) ? requestInputLimit(requestBody, parsedRequest) : null;
     const usage = requestBody
-      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, requestedMaxOutputTokens(tryParseJsonObject(requestBody)))
+      ? boundedUsage(reportedUsage, requestBody.length, elapsedMs, requestedMaxOutputTokens(parsedRequest), inputLimit?.counted)
       : reportedUsage;
     if (usage !== reportedUsage) {
       debugWarn(
@@ -1352,7 +1357,7 @@ export class BuyerPaymentNegotiator {
       }
     }
     const tokenCostUsdc = pricing
-      ? boundedUsageCostUsdc(usage, reportedUsage, pricing)
+      ? boundedUsageCostUsdc(usage, reportedUsage, pricing, inputLimit && !inputLimit.namesStoredInput ? inputLimit.prompt : Infinity)
       : 0n;
     const unitCostUsdc = unitBilling?.costUsdc ?? 0n;
     const costUsdc = tokenCostUsdc + unitCostUsdc;

@@ -74,14 +74,15 @@ const SAMPLE_BYTES = 8 * 1024;
  * from evenly spaced 8 KiB samples scaled to the full size: tokenx walks every character, and a seller
  * running it over multi-MB request bodies on the event loop spent about half its CPU there and stopped
  * accepting connections. Used for pre-request checks; a chat answer billed by estimate is counted in full.
+ * `count` counts something else the same way.
  */
-export function estimateTokensFromBytesSampled(bytes: Uint8Array): number {
-  if (bytes.length <= FULL_ESTIMATE_MAX_BYTES) return estimateTokensFromBytes(bytes);
+export function estimateTokensFromBytesSampled(bytes: Uint8Array, count = estimateTokensFromBytes): number {
+  if (bytes.length <= FULL_ESTIMATE_MAX_BYTES) return count(bytes);
   const stride = Math.floor((bytes.length - SAMPLE_BYTES) / (SAMPLE_COUNT - 1));
   let sampledTokens = 0;
   for (let i = 0; i < SAMPLE_COUNT; i++) {
     const start = i * stride;
-    sampledTokens += estimateTokensFromBytes(bytes.subarray(start, start + SAMPLE_BYTES));
+    sampledTokens += count(bytes.subarray(start, start + SAMPLE_BYTES));
   }
   return Math.ceil((sampledTokens * bytes.length) / (SAMPLE_COUNT * SAMPLE_BYTES));
 }
@@ -131,17 +132,22 @@ export function computeCostUsdc(
 }
 
 /** An estimated prompt can come out this many times larger once the upstream counts it. */
-const PROMPT_ESTIMATE_TIER_MARGIN = 2;
+export const PROMPT_ESTIMATE_TIER_MARGIN = 2;
 
 /**
  * The most a request can cost when only its prompt estimate and its largest
  * output are known: all input at the dearest of the input, cached and
  * cache-write prices. With context tiers the prompt may come out larger than
  * its estimate, each level it could reach is priced for the most input that
- * falls under it, and the dearest counts.
+ * falls under it, and the dearest counts. `largestPrompt` says how large it may
+ * come out where the caller knows better.
  */
-export function computeMaxCostUsdc(inputTokens: number, outputTokens: number, pricing: ServicePricing): bigint {
-  const largestPrompt = pricing.contextTiers ? inputTokens * PROMPT_ESTIMATE_TIER_MARGIN : inputTokens;
+export function computeMaxCostUsdc(
+  inputTokens: number,
+  outputTokens: number,
+  pricing: ServicePricing,
+  largestPrompt = pricing.contextTiers ? inputTokens * PROMPT_ESTIMATE_TIER_MARGIN : inputTokens,
+): bigint {
   const tiers = pricing.contextTiers?.filter((tier) => largestPrompt > tier.aboveInputTokens) ?? [];
   let most = 0n;
   for (const [i, level] of [pricing, ...tiers].entries()) {

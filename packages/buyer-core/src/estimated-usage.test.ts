@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { boundedUsage, estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
+import { boundedUsage, estimatePromptTokensForChecks, estimateRequestPromptTokens, requestInputLimit, usageForBilling } from './estimated-usage.js';
 import { computeUsageCostUsdc, estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 
 const encoder = new TextEncoder();
@@ -108,6 +108,78 @@ describe('usageForBilling of an answer with no usage figure and encrypted reason
     const limits = { max_completion_tokens: 1, max_tokens: answerTokens, n: 2 };
     const { usage } = usageForBilling(encoder.encode(JSON.stringify({ model: 'test-model', ...limits, messages: [] })), { statusCode: 200, body });
     expect(usage.outputTokens).toBe(estimateTokensFromBytes(encoder.encode(answerText + answerText)));
+  });
+});
+
+describe('requestInputLimit', () => {
+  const bytes = (request: object) => new TextEncoder().encode(JSON.stringify(request));
+  const chat = (content: unknown, extra: object = {}) => bytes({ model: 'm', messages: [{ role: 'user', content }], ...extra });
+  const PNG = `data:image/png;base64,${'iVBORw0KGgo'.repeat(40_000)}`;
+
+  // [content, the most tokens an upstream counts for each token of our estimate]: the highest of three open tokenizers.
+  it.each([
+    ['server log', '2026-01-05T14:03:27.518Z INFO [7f0c1e2a-93b4-4d51-8e6f-0a2b4c6d8e90] GET /api/v1/items/481516 200 42ms\n', 2.21],
+    ['table of numbers', '481.5162,342.0042,815.1623,420.0815,162.3420,81.5162\n', 2.22],
+    ['hex', `${'9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'}\n`, 4.79],
+    ['Hindi', 'विक्रेता प्रत्येक अनुरोध को निकटतम प्रदाता को भेजने से पहले उसकी जाँच करता है। ', 4.05],
+    ['Thai', 'ผู้ขายจะตรวจสอบทุกคำขอก่อนส่งต่อไปยังผู้ให้บริการที่ใกล้ที่สุด ', 2.61],
+  ])('reaches what an upstream counts for text it splits finely: %s', (_name, text, most) => {
+    const body = chat(text.repeat(2_000));
+    expect(requestInputLimit(body).prompt).toBeGreaterThanOrEqual(estimateRequestPromptTokens(body) * most);
+  });
+
+  it.each([
+    ['prose', 'The seller checks every request before it goes to the nearest provider. '],
+    ['code', 'if (level.cachedInputPrice === undefined) return level.inputPrice;\n'],
+    ['Chinese', '卖家在把每个请求转发给最近的供应商之前都会先进行检查。'],
+  ])('reaches twice the estimate, and no more, for %s', (_name, text) => {
+    const body = chat(text.repeat(2_000));
+    expect(requestInputLimit(body).prompt).toBe(estimateRequestPromptTokens(body) * 2);
+  });
+
+  it('counts an image as the largest one an upstream reads, however it is sent, and never by its bytes', () => {
+    const own = requestInputLimit(chat([{ type: 'image_url' }]));
+    for (const url of [PNG, 'https://example.com/seed.png']) {
+      const limit = requestInputLimit(chat([{ type: 'image_url', image_url: { url } }]));
+      expect(limit).toEqual({ prompt: own.prompt + 5_160, namesStoredInput: false, counted: own.counted! + 5_160 });
+    }
+  });
+
+  it('counts the bytes of a request and 32,768 tokens a seller may add, and an unbroken text of megabytes', () => {
+    const body = chat('QUJD'.repeat(2_500_000));
+    expect(requestInputLimit(body)).toMatchObject({ namesStoredInput: false, counted: body.length + 32_768 });
+    expect(requestInputLimit(body).prompt).toBeGreaterThan(10_000_000);
+  });
+
+  it.each([
+    ['a stored response', { previous_response_id: 'resp_1' }],
+    ['a conversation', { conversation: 'conv_1' }],
+    ['a conversation object', { conversation: { id: 'conv_1' } }],
+    ['a Chat file by id', { messages: [{ role: 'user', content: [{ type: 'file', file: { file_id: 'file_1' } }] }] }],
+    ['a Responses file by link', { input: [{ role: 'user', content: [{ type: 'input_file', file_url: 'https://example.com/a.pdf' }] }] }],
+    ['a document by link in a tool result', { messages: [{ role: 'user', content: [{ type: 'tool_result', content: [{ type: 'document', source: { type: 'url', url: 'https://example.com/a.pdf' } }] }] }] }],
+  ])('names stored input: %s', (_name, request) => {
+    expect(requestInputLimit(bytes(request))).toEqual({ prompt: expect.any(Number), namesStoredInput: true });
+  });
+
+  it.each([
+    ['web search', { tools: [{ type: 'web_search_20260318', name: 'web_search' }] }],
+    ['file search', { tools: [{ type: 'file_search', vector_store_ids: ['vs_1'] }] }],
+    ['an MCP server', { mcp_servers: [{ type: 'url', url: 'https://example.com/mcp', name: 'a' }] }],
+    ['Chat web search', { web_search_options: {} }],
+  ])('leaves room for what a tool of the upstream adds: %s', (_name, extra) => {
+    expect(requestInputLimit(chat('Hi', extra))).toEqual({ prompt: expect.any(Number), namesStoredInput: false });
+  });
+
+  it('names nothing and leaves no such room for empty ids, images, inline files and tools the client runs', () => {
+    const tools = [...['bash_20250124', 'text_editor_20250728', 'computer_20251124', 'computer_toolset_20260801', 'memory_20250818', 'custom'].map((type) => ({ type, name: 'web_search' })), { type: 'function', function: { name: 'web_search' } }, { name: 'mcp' }];
+    const content = [{ type: 'input_image', file_id: 'file_1' }, { type: 'image', source: { type: 'file', file_id: 'file_1' } }, { type: 'file', file: { file_data: 'data:application/pdf;base64,QUJD' } }, { type: 'document', source: { type: 'base64', data: 'QUJD' } }];
+    const limit = requestInputLimit(chat(content, { tools, previous_response_id: '', conversation: null, mcp_servers: [] }));
+    expect(limit).toEqual({ prompt: expect.any(Number), namesStoredInput: false, counted: expect.any(Number) });
+  });
+
+  it('goes by the bytes of a body that is no JSON object', () => {
+    expect(requestInputLimit(new TextEncoder().encode('Hi'))).toMatchObject({ namesStoredInput: false, counted: 2 + 32_768 });
   });
 });
 

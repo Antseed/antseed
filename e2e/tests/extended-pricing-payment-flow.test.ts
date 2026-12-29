@@ -14,7 +14,7 @@ type Api = 'messages' | 'chat' | 'responses';
 const PRICING = {
   inputUsdPerMillion: 1, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 0.25, cacheWriteUsdPerMillion: 1.25,
   contextTiers: [
-    { aboveInputTokens: 10_000, inputUsdPerMillion: 2, outputUsdPerMillion: 8, cachedInputUsdPerMillion: 0.5, cacheWriteUsdPerMillion: 2.5 },
+    { aboveInputTokens: 16_000, inputUsdPerMillion: 2, outputUsdPerMillion: 8, cachedInputUsdPerMillion: 0.5, cacheWriteUsdPerMillion: 2.5 },
     // Names no cache prices: cache hits and writes cost this tier's input price.
     { aboveInputTokens: 20_000, inputUsdPerMillion: 3, outputUsdPerMillion: 12 },
   ],
@@ -23,16 +23,16 @@ const CAPABILITIES = { contextWindow: 128_000, maxPromptTokens: 100_000, quantiz
 
 /** Every cost is worked out by hand from PRICING, in millionths of a USDC. */
 const CASES: Record<string, { tokens: Tokens; cost: bigint }> = {
-  // 9,999 × 1 + 100 × 4
-  below: { tokens: { fresh: 9_999, cached: 0, written: 0, output: 100 }, cost: 10_399n },
-  // 10,000 × 1 + 100 × 4: a tier starts above its threshold.
-  exact: { tokens: { fresh: 10_000, cached: 0, written: 0, output: 100 }, cost: 10_400n },
-  // 10,001 × 2 + 100 × 8
-  above: { tokens: { fresh: 10_001, cached: 0, written: 0, output: 100 }, cost: 20_802n },
+  // 15,999 × 1 + 100 × 4
+  below: { tokens: { fresh: 15_999, cached: 0, written: 0, output: 100 }, cost: 16_399n },
+  // 16,000 × 1 + 100 × 4: a tier starts above its threshold.
+  exact: { tokens: { fresh: 16_000, cached: 0, written: 0, output: 100 }, cost: 16_400n },
+  // 16,001 × 2 + 100 × 8
+  above: { tokens: { fresh: 16_001, cached: 0, written: 0, output: 100 }, cost: 32_802n },
   // 2,000 × 1 + 4,000 × 0.25 + 3,000 × 1.25 + 100 × 4
   writes: { tokens: { fresh: 2_000, cached: 4_000, written: 3_000, output: 100 }, cost: 7_150n },
-  // 10,002 in all: 2,000 × 2 + 4,000 × 0.5 + 4,002 × 2.5 + 100 × 8
-  writesAbove: { tokens: { fresh: 2_000, cached: 4_000, written: 4_002, output: 100 }, cost: 16_805n },
+  // 16,002 in all: 4,000 × 2 + 6,000 × 0.5 + 6,002 × 2.5 + 100 × 8
+  writesAbove: { tokens: { fresh: 4_000, cached: 6_000, written: 6_002, output: 100 }, cost: 26_805n },
   // 21,000 in all: (1,000 + 10,000 + 10,000) × 3 + 100 × 12
   secondTier: { tokens: { fresh: 1_000, cached: 10_000, written: 10_000, output: 100 }, cost: 64_200n },
 };
@@ -149,7 +149,8 @@ describe('cache-write prices and context tiers over the real path, from the sell
     }
 
     const ask = async (service: string, api: Api, stream: boolean, name: string) => {
-      const prompt = [{ role: 'user', content: `case:${name}` }];
+      // As long as the most input a case reports: the buyer counts it by the request.
+      const prompt = [{ role: 'user', content: `case:${name} ${'word '.repeat(21_000)}` }];
       const response = await fetch(`http://127.0.0.1:${port}${PATHS[api]}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },

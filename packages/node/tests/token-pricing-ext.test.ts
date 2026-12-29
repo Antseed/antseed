@@ -17,7 +17,7 @@ import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator
 import { ChannelStore } from '../src/payments/channel-store.js';
 import { computeUsageCostUsdc, estimateTokensFromBytesSampled } from '../src/payments/pricing.js';
 import { createStreamingAdapter } from '@antseed/api-adapter';
-import { estimateRequestPromptTokens, parseResponseUsage, requestSentPricing } from '@antseed/buyer-core';
+import { estimateRequestPromptTokens, parseResponseUsage, requestInputLimit, requestSentPricing } from '@antseed/buyer-core';
 import type { PeerInfo } from '../src/types/peer.js';
 import { WORKER_E2E_CAPABILITY } from '../src/colony-pool/worker-crypto.js';
 import { decodeHttpResponse, decodeHttpResponseChunk, encodeHttpRequest } from '../src/proxy/request-codec.js';
@@ -37,6 +37,8 @@ const DEPOSIT = 10_000_000n;
 const RESERVE = 1_000_000n;
 
 /** $1/M input and output, $0.50/M cache hits, $2/M cache writes. */
+/** A request long enough for every answer below: what an answer is billed for goes by its request. */
+const LONG_BODY = encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: 1_000, stream: true, messages: [{ role: 'user', content: 'word '.repeat(1_000_000) }] }));
 const WRITES: ServiceTokenPricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 1, cachedInputUsdPerMillion: 0.5, cacheWriteUsdPerMillion: 2 };
 /** Twice the input price and four times the output price above 200,000 input tokens. */
 const TIERED: ServiceTokenPricing = {
@@ -212,7 +214,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     const withoutBody = lastCost.get(SELLER.peerId)!.costUsdc;
     const deliver = vi.spyOn(buyer, 'recordDeliveredResponse');
     buyer.beginPaidRequest(SELLER.peerId);
-    negotiator.estimateCostFromResponse({ peerId: SELLER.peerId } as never, served.response, SERVICE, 'req-1', REQUEST_BODY);
+    negotiator.estimateCostFromResponse({ peerId: SELLER.peerId } as never, served.response, SERVICE, 'req-1', LONG_BODY);
     expect(lastCost.get(SELLER.peerId)!.costUsdc).toBe(withoutBody);
     buyer.endPaidRequest(SELLER.peerId, 'req-1');
     await buyer.handleNeedAuth(SELLER.peerId, { ...served.needAuth!, channelId, requestId: 'req-1' }, mux);
@@ -250,7 +252,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   describe('an answer cut to what the request and its time allow, at a price with a cheaper tier for long input', () => {
     const cheaper = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
     const CHEAPER_ABOVE = { inputUsdPerMillion: 4, outputUsdPerMillion: 1, contextTiers: [{ aboveInputTokens: 55_000, ...cheaper }] };
-    /** 232 bytes answered in 100 ms: at most 232 + 32,768 + 20,000 = 53,000 input tokens count, which the base price covers. */
+    /** 232 bytes: at most 232 + 32,768 = 33,000 input tokens count, which the base price covers. */
     const BODY = encoder.encode(JSON.stringify({ model: SERVICE, messages: [], max_tokens: 100 }).padEnd(232));
 
     /** The buyer prices an answer with this usage. Returns the negotiator, for the signing before a close. */
@@ -268,13 +270,13 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     };
 
     const cuts: Array<[string, ServiceTokenPricing, Record<string, unknown>, bigint, bigint]> = [
-      ['fresh input', CHEAPER_ABOVE, { prompt_tokens: 60_000, completion_tokens: 10 }, 60_010n, 53_010n],
+      ['fresh input', CHEAPER_ABOVE, { prompt_tokens: 60_000, completion_tokens: 10 }, 60_010n, 33_010n],
       ['cache writes', { ...CHEAPER_ABOVE, cacheWriteUsdPerMillion: 5, contextTiers: [{ ...CHEAPER_ABOVE.contextTiers[0]!, cacheWriteUsdPerMillion: 2 }] },
-        { prompt_tokens: 60_000, completion_tokens: 10, prompt_tokens_details: { cache_write_tokens: 20_000 } }, 80_010n, 73_010n],
+        { prompt_tokens: 60_000, completion_tokens: 10, prompt_tokens_details: { cache_write_tokens: 20_000 } }, 80_010n, 53_010n],
       ['cache hits', { ...CHEAPER_ABOVE, cachedInputUsdPerMillion: 2, contextTiers: [{ ...CHEAPER_ABOVE.contextTiers[0]!, cachedInputUsdPerMillion: 0.5 }] },
-        { prompt_tokens: 60_000, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 40_000 } }, 40_010n, 33_010n],
+        { prompt_tokens: 60_000, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 40_000 } }, 40_010n, 16_510n],
       // 600 output tokens count, for the 100 the request allows.
-      ['output cut too', CHEAPER_ABOVE, { prompt_tokens: 60_000, completion_tokens: 1_000_000 }, 1_060_000n, 53_400n],
+      ['output cut too', CHEAPER_ABOVE, { prompt_tokens: 60_000, completion_tokens: 1_000_000 }, 1_060_000n, 33_400n],
     ];
 
     it.each(cuts)('costs no more than its bill on a close that goes out before the claim: %s', async (_name, pricing, usage, bill, counted) => {
@@ -412,9 +414,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
     return { handler, negotiator };
   }
-  // As long as the input its answers report: the buyer counts no more than a request of its size could have.
-  const longBody = encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: 1_000, stream: true, messages: [{ role: 'user', content: 'Hi '.repeat(80_000) }] }));
-  const messagesRequest = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' }, body: longBody };
+  const messagesRequest = { requestId: 'req-1', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' }, body: LONG_BODY };
 
   /** Sends one paid request, lets the buyer judge the seller's bill for it, and signs what it still owes, as before a close. */
   async function buy(pricing: ServiceTokenPricing, served: Awaited<ReturnType<typeof serve>>, answer: Answer, live?: { onResponseStart: () => void; onResponseChunk: () => void }): Promise<bigint[]> {
@@ -513,7 +513,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   });
 
   // Inline, all its bytes count too, about 67,000 tokens, but only at the base price of $1.
-  for (const [name, url, least, most] of [['as a link', 'https://example.com/seed.png', 9_160n, 20_000n], ['inline', `data:image/png;base64,${'A'.repeat(400_000)}`, 90_000n, 100_000n]] as const) {
+  for (const [name, url, least, most] of [['as a link', 'https://example.com/seed.png', 20_048n, 21_000n], ['inline', `data:image/png;base64,${'A'.repeat(400_000)}`, 90_000n, 100_000n]] as const) {
     it(`counts an image sent ${name} as an image when it bounds what a cancelled request may still be billed`, async () => {
       // Over a thousand tokens, enough for the first tier, however few or many bytes it is sent as.
       const pricing: ServiceTokenPricing = { ...FLAT, contextTiers: [
@@ -529,7 +529,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       negotiator.estimateCostFromPartialResponse({ peerId: SELLER.peerId } as never, request, { requestId: 'req-1', statusCode: 200, headers: {}, body: new Uint8Array(0) }, SERVICE);
       buyer.endPaidRequest(SELLER.peerId, 'req-1');
       await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: '900000', requiredCumulativeAmount: '900000', currentAcceptedCumulative: '0', deposit: String(RESERVE) }, mux);
-      // Twice the 1,290 or more input tokens at $2 and 1,000 output tokens at $4, with the 1.4 a claim may exceed an estimate by.
+      // The 5,160 or more input tokens it can come to at $2 and 1,000 output tokens at $4, with the 1.4 a claim may exceed an estimate by.
       const verified = buyer.getVerifiedCost(SELLER.peerId);
       expect(verified).toBeGreaterThanOrEqual(least);
       expect(verified).toBeLessThan(most);
@@ -551,6 +551,56 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     });
   }
 
+  describe('the input an answer is billed for goes by its request', () => {
+    // $1 below 200,000 tokens, $2 above, and twice that for cache writes.
+    const PRICED: ServiceTokenPricing = { ...FLAT, cacheWriteUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 2, outputUsdPerMillion: 1, cacheWriteUsdPerMillion: 4 }] };
+    const image = { type: 'image_url', image_url: { url: `data:image/png;base64,${'iVBORw0KGgo'.repeat(5_000)}` } };
+    const table = Array.from({ length: 5_000 }, (_, i) => `${i * 7_919 % 10_000}.${i * 104_729 % 10_000}`).join(',').repeat(4);
+    const chat = (content: unknown, extra: object = {}) => ({ model: SERVICE, messages: [{ role: 'user', content }], ...extra });
+    /** What the buyer owes for an answer that reports this much input after a second, all of it cache writes or none. */
+    const owed = (pricing: ServiceTokenPricing, request: object, input: number, written = 0): number => {
+      const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
+      Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map(), _emit: { emit: vi.fn() } });
+      const deliver = vi.spyOn(buyer, 'recordDeliveredResponse');
+      const usage = { prompt_tokens: input, completion_tokens: 0, prompt_tokens_details: { cache_write_tokens: written } };
+      buyer.beginPaidRequest(SELLER.peerId);
+      negotiator.estimateCostFromResponse({ peerId: SELLER.peerId } as never, { requestId: 'req-1', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify({ usage })) },
+        SERVICE, 'req-1', encoder.encode(JSON.stringify(request)), 1_000, pricing);
+      buyer.endPaidRequest(SELLER.peerId, 'req-1', true);
+      return Number(deliver.mock.calls[0]![2].costUsdc);
+    };
+    const sizeOf = (request: object) => encoder.encode(JSON.stringify(request)).length;
+
+    it.each([
+      ['prose at twice the estimate', chat('word '.repeat(110_000)), 210_000],
+      ['a table of numbers', chat(table), 210_000],
+      ['50 large images', chat(Array.from({ length: 50 }, () => image)), 239_200],
+      ['a short request in a stored conversation', chat('Hi', { previous_response_id: 'resp_1' }), 210_000],
+    ])('owes the tier for %s', (_name, request, input) => {
+      expect(owed(PRICED, request, input)).toBe(input * 2);
+    });
+
+    it('owes a prompt of the seller\'s own in full, up to 32,768 tokens', () => {
+      expect(owed(PRICED, chat('Hi'), 32_000)).toBe(32_000);
+    });
+
+    it('owes what a tool of the upstream added in full, at the tier of the request', () => {
+      expect(owed(PRICED, chat('Hi', { tools: [{ type: 'web_search' }] }), 210_000)).toBe(210_000);
+    });
+
+    it('owes no more than the request and a prompt of the seller come to, at the tier of the request', () => {
+      expect(owed(PRICED, chat('Hi'), 900_000_000, 900_000_000)).toBe((sizeOf(chat('Hi')) + 32_768) * 2);
+      expect(owed(PRICED, chat([image]), 900_000_000)).toBe(sizeOf(chat([{ type: 'image_url' }])) + 5_160 + 32_768);
+    });
+
+    it('owes for a cancelled request the tier that its whole answer can reach', async () => {
+      await openChannel(PRICED);
+      const body = encoder.encode(JSON.stringify(chat(table, { max_tokens: 10 })));
+      expect(promptOf(body) * 2).toBeLessThan(200_000);
+      expect(cancelled(body, '')).toBe(BigInt(reachOf(body) * 4 + 10));
+    });
+  });
+
   const cancelled = (body: Uint8Array, partial: string) => {
     const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
     Object.assign(negotiator as object, { _bpm: buyer, _lastResponseCost: new Map() });
@@ -562,6 +612,8 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   };
   const request = (content: unknown, maxTokens?: number) => encoder.encode(JSON.stringify({ model: SERVICE, max_tokens: maxTokens, messages: [{ role: 'user', content }] }));
   const promptOf = (body: Uint8Array) => estimateRequestPromptTokens(body, JSON.parse(new TextDecoder().decode(body)));
+  /** The most the prompt can come to once the upstream counts it. */
+  const reachOf = (body: Uint8Array) => requestInputLimit(body).prompt;
   const arrivedOf = (partial: string) => estimateTokensFromBytesSampled(encoder.encode(partial));
   /** A stream comment of about this many tokens, which shows the client nothing. */
   const padding = (tokens: number) => `: ${'a '.repeat(tokens)}\n\n`;
@@ -571,11 +623,11 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     ['Messages', `${anthropicStream({ input_tokens: input }, 10)[0]!}event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: {}, usage: { output_tokens: output } })}\n\n`],
     ['Chat', `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Hello' } }], usage: { prompt_tokens: input, completion_tokens: output } })}\n\n`],
   ];
-  // [the price, what a token of the estimated prompt counts for]: twice for tiers, whose estimate has that margin.
+  // [the price, what the prompt counts for]: with tiers, the most it can come to.
   const counted: Array<[string, ServiceTokenPricing, (body: Uint8Array) => number]> = [
     ['a flat price', FLAT, (body) => estimateTokensFromBytesSampled(body)],
     ['a cache-write price', { ...FLAT, cacheWriteUsdPerMillion: 2 }, (body) => estimateTokensFromBytesSampled(body) * 2],
-    ['context tiers', TIER, (body) => promptOf(body) * 2],
+    ['context tiers', TIER, reachOf],
   ];
   it.each(reported(500_000, 512_000).flatMap(([format, partial]) => counted.flatMap(([price, pricing, input]) => ([['an output limit', 4_096], ['no output limit', undefined]] as const)
     .map(([limit, maxTokens]) => [format, price, limit, partial, pricing, input, maxTokens] as const))))(
@@ -593,7 +645,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       expect(promptOf(body)).toBeGreaterThan(2_000);
       expect(promptOf(body)).toBeLessThan(4_000);
       // Twice the estimate reaches the tier.
-      expect(cancelled(body, padding(1_000_000))).toBe(BigInt(promptOf(body) * 2 * 8 + limit * 4 * 10));
+      expect(cancelled(body, padding(1_000_000))).toBe(BigInt(reachOf(body) * 8 + limit * 4 * 10));
     });
 
   const long = request('word '.repeat(4_000));
@@ -601,7 +653,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   const cancels: Array<[string, Uint8Array, ServiceTokenPricing, number, [number, number], bigint, (allowed: number) => number]> = [
     // A whole answer has at most 4,000 output tokens: what that allows, then 1.4 times it and the $0.30 window.
     ['at most what a whole answer allows, for output that is mostly stream framing', request('Hi', 1_000),
-      { ...FLAT, contextTiers: [{ aboveInputTokens: 1, inputUsdPerMillion: 1, outputUsdPerMillion: 10 }] }, 50_000, [100, 50_000], 500_100n, (prompt) => (prompt * 2 + 40_000) * 1.4 + 300_000],
+      { ...FLAT, contextTiers: [{ aboveInputTokens: 1, inputUsdPerMillion: 1, outputUsdPerMillion: 10 }] }, 50_000, [100, 50_000], 500_100n, (prompt) => (prompt + 40_000) * 1.4 + 300_000],
     ['the whole bill of a seller that went on after the cancel, without an output limit', long,
       { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 1, outputUsdPerMillion: 8 }] }, 70_000, [5_000, 120_000], 965_000n, () => 965_000],
   ];
@@ -610,7 +662,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     await openChannel(pricing);
     cancelled(body, padding(arrived));
     await buyer.handleNeedAuth(SELLER.peerId, { channelId, requestId: 'req-1', lastRequestCost: String(bill), requiredCumulativeAmount: String(bill), currentAcceptedCumulative: '0', deposit: String(RESERVE), inputTokens: String(billedInput), outputTokens: String(billedOutput) }, mux);
-    expect(Number(sent.at(-1)!.cumulativeAmount)).toBe(Math.ceil(signed(promptOf(body))));
+    expect(Number(sent.at(-1)!.cumulativeAmount)).toBe(Math.ceil(signed(reachOf(body))));
   });
 
   it.each([
@@ -622,7 +674,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     const partial = Array.from({ length: 1_000 }, () => `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'The quick brown fox jumps over the lazy dog. ' } })}\n\n`).join('');
     // About 10,000 tokens of text; the bytes around them count too.
     expect(arrivedOf(partial)).toBeGreaterThan(20_000);
-    expect(cancelled(body, partial)).toBe(BigInt(promptOf(body) * 2 + arrivedOf(partial)));
+    expect(cancelled(body, partial)).toBe(BigInt(reachOf(body) + arrivedOf(partial)));
   });
 
   it('bills half a base unit up, and the buyer prices and signs the same', async () => {
@@ -645,7 +697,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   });
 
   const other = { other: FLAT };
-  const dearTier: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
+  const dearTier: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 9, outputUsdPerMillion: 9 }] };
   // The seller's upstreams in its order, as [name, prices]; the buyer names "a" and sees "b" at the flat price.
   const placements: Array<[string, number, Array<[string, Record<string, ServiceTokenPricing>]>, boolean]> = [
     ['is not sent when the seller would fall back to a dearer tier', 22, [['a', other], ['c', { [SERVICE]: dearTier }], ['b', { [SERVICE]: FLAT }]], false],
@@ -681,7 +733,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
     ['a flat price', { inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 1 }, { input_tokens: 2_000_000 }, 10, 24_691_367n],
     ['a flat price at the edge of nothing', { inputUsdPerMillion: 0.0049999999, outputUsdPerMillion: 0 }, { input_tokens: 100 }, 0, 0n],
     ['a bill at the edge of nothing', { ...WRITES, cacheWriteUsdPerMillion: 0.0049999999 }, { input_tokens: 0, cache_creation_input_tokens: 100 }, 0, 1n],
-    ['a context tier', { ...FLAT, inputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 1_000, inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 1 }] }, { input_tokens: 2_000_000 }, 10, 24_691_366n],
+    ['a context tier', { ...FLAT, inputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 16_000, inputUsdPerMillion: 12.3456784, outputUsdPerMillion: 1 }] }, { input_tokens: 2_000_000 }, 10, 24_691_366n],
   ];
   for (const [name, configured, input, output, cost] of inexact) {
     it(`bills a price with many digits as buyers read it from the metadata: ${name}`, async () => {
