@@ -17,9 +17,8 @@ import { appendWorkerTail } from '@antseed/protocol/worker-attribution';
 import { signSpendingAuth, signReserveAuth, makeChannelsDomain, computeMetadataHash, encodeMetadata, ZERO_METADATA, ZERO_METADATA_HASH } from '../src/payments/evm/signatures.js';
 import type { SpendingAuthMessage, ReserveAuthMessage, SpendingAuthMetadata } from '../src/payments/evm/signatures.js';
 
-const CHAIN_ID = 31337;
 // The local chain's deployed AntseedChannels: no seller facade, so no probe is needed to know the domain.
-const CONTRACT_ADDR = CHAIN_CONFIGS['base-local'].channelsContractAddress;
+const { evmChainId: CHAIN_ID, channelsContractAddress: CONTRACT_ADDR } = CHAIN_CONFIGS['base-local'];
 
 function createTestIdentity(): Identity {
   const privateKey = randomBytes(32);
@@ -3510,6 +3509,92 @@ describe('SellerPaymentManager', () => {
       expect([closedChannel, amount, metadata, closeSig]).toEqual([channelId, 1_000_000n, zeroV4, sig]);
     });
 
+    describe('a stored v4 auth without metadata bytes on a channels contract at a custom address', () => {
+      // A direct AntseedChannels deployment that is in no chain config: whether
+      // it is a seller facade is known only from the probe.
+      const CUSTOM_ADDR = '0x' + 'c5'.repeat(20);
+      const probeTimeout = () => Object.assign(new Error('request timeout'), { code: 'TIMEOUT' });
+      // `0x`: the contract has no channelsAddress(), so it is no facade.
+      const noFacade = '0x';
+
+      async function startSeller(channelId: string) {
+        const zeroV4 = encodeMetadataV4(0n, 0n, 0n);
+        const sig = await signSpendingAuth(buyerIdentity.wallet, makeChannelsDomain(CHAIN_ID, CUSTOM_ADDR), {
+          channelId, cumulativeAmount: 1_000_000n, metadataHash: keccak256(zeroV4),
+        });
+        seedChannel(store, channelId, buyerIdentity, sellerIdentity, { latestSpendingAuthSig: sig, latestMetadata: null });
+        const mgr = makeFreshManager({ channelsContractAddress: CUSTOM_ADDR });
+        vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { settled: 0n }));
+        const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose-hash');
+        await mgr.validateHydratedChannels();
+        return { mgr, close, sig, zeroV4 };
+      }
+
+      it('closes with the v4 bytes once the RPC answers after a startup probe timeout', async () => {
+        const probe = vi.spyOn(AbstractProvider.prototype, 'call')
+          .mockRejectedValueOnce(probeTimeout())
+          .mockResolvedValue(noFacade);
+        try {
+          const channelId = makeChannelId(41);
+          const { mgr, close, sig, zeroV4 } = await startSeller(channelId);
+          // Startup could not tell which bytes the auth was signed over.
+          expect(store.getChannel(channelId)!.latestMetadata).toBeNull();
+
+          await mgr.settleSession(buyerIdentity.peerId);
+
+          expect(close).toHaveBeenCalledTimes(1);
+          const [, closedChannel, amount, metadata, closeSig] = close.mock.calls[0]!;
+          expect([closedChannel, amount, metadata, closeSig]).toEqual([channelId, 1_000_000n, zeroV4, sig]);
+          expect(store.getChannel(channelId)!.latestMetadata).toBe(zeroV4);
+        } finally {
+          probe.mockRestore();
+        }
+      });
+
+      it('defers the close while the probe still fails, without counting a failed attempt', async () => {
+        const probe = vi.spyOn(AbstractProvider.prototype, 'call').mockRejectedValue(probeTimeout());
+        try {
+          const channelId = makeChannelId(42);
+          const { mgr, close, sig, zeroV4 } = await startSeller(channelId);
+
+          // More passes than the close attempts a channel gets (MAX_CLOSE_RETRIES, 3).
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            await mgr.settleSession(buyerIdentity.peerId);
+          }
+          expect(close).not.toHaveBeenCalled();
+          expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
+
+          probe.mockResolvedValue(noFacade);
+          await mgr.settleSession(buyerIdentity.peerId);
+
+          expect(close).toHaveBeenCalledTimes(1);
+          const [, , amount, metadata, closeSig] = close.mock.calls[0]!;
+          expect([amount, metadata, closeSig]).toEqual([1_000_000n, zeroV4, sig]);
+        } finally {
+          probe.mockRestore();
+        }
+      });
+
+      it('settles with the v4 bytes once the RPC answers after a startup probe timeout', async () => {
+        const probe = vi.spyOn(AbstractProvider.prototype, 'call')
+          .mockRejectedValueOnce(probeTimeout())
+          .mockResolvedValue(noFacade);
+        try {
+          const channelId = makeChannelId(43);
+          const { mgr, sig, zeroV4 } = await startSeller(channelId);
+          const settle = vi.spyOn(mgr.channelsClient, 'settle').mockResolvedValue('0xsettle-hash');
+
+          await mgr.settleSession(buyerIdentity.peerId, { settleOnly: true });
+
+          expect(settle).toHaveBeenCalledTimes(1);
+          const [, , amount, metadata, settleSig] = settle.mock.calls[0]!;
+          expect([amount, metadata, settleSig]).toEqual([1_000_000n, zeroV4, sig]);
+        } finally {
+          probe.mockRestore();
+        }
+      });
+    });
+
     it('evicts channel that no longer exists on-chain', async () => {
       const channelId = makeChannelId(30);
       seedChannel(store, channelId, buyerIdentity, sellerIdentity, { reservedAt: Date.now() - RESERVE_VISIBILITY_GRACE_MS - 1 });
@@ -3534,8 +3619,8 @@ describe('SellerPaymentManager', () => {
       const probeAnswer = '0x' + '00'.repeat(12) + UNDERLYING_ADDR.slice(2);
 
       /** A hydrated facade channel, and the manager after its startup validation. */
-      async function startFacadeSeller(channelId: string) {
-        seedChannel(store, channelId, buyerIdentity, sellerIdentity, { sellerEvmAddr: FACADE_ADDR });
+      async function startFacadeSeller(channelId: string, opts: Partial<StoredChannel> = {}) {
+        seedChannel(store, channelId, buyerIdentity, sellerIdentity, { sellerEvmAddr: FACADE_ADDR, ...opts });
         const mgr = makeFreshManager({ channelsContractAddress: FACADE_ADDR });
         vi.spyOn(mgr.channelsClient, 'getSession')
           .mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { seller: FACADE_ADDR }));
@@ -3558,16 +3643,17 @@ describe('SellerPaymentManager', () => {
         const probe = vi.spyOn(AbstractProvider.prototype, 'call').mockRejectedValue(probeTimeout());
         try {
           const channelId = makeChannelId(28);
-          const mgr = await startFacadeSeller(channelId);
+          const metadata = encodeMetadata(ZERO_METADATA);
+          const mgr = await startFacadeSeller(channelId, { latestMetadata: metadata });
 
           expect(probe).toHaveBeenCalledWith(expect.objectContaining({ to: FACADE_ADDR }));
           expect(mgr.hasSession(buyerIdentity.peerId)).toBe(true);
           expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
 
-          // The seller still closes the channel with what the buyer signed.
+          // The seller still closes the channel with what the buyer signed, stored with its bytes.
           const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose-hash');
           await mgr.settleSession(buyerIdentity.peerId);
-          expect(close).toHaveBeenCalledWith(expect.anything(), channelId, 1_000_000n, expect.anything(), '0xdead');
+          expect(close).toHaveBeenCalledWith(expect.anything(), channelId, 1_000_000n, metadata, '0xdead');
         } finally {
           probe.mockRestore();
         }
@@ -3605,6 +3691,24 @@ describe('SellerPaymentManager', () => {
           const stored = store.getChannel(channelId)!;
           expect([stored.status, stored.authMax, stored.latestSpendingAuthSig]).toEqual([CHANNEL_STATUS.ACTIVE, '1000000', '0xdead']);
           expect(mgr.hasSession(buyerIdentity.peerId)).toBe(true);
+        } finally {
+          probe.mockRestore();
+        }
+      });
+
+      it('answers a close request with a retryable close_failed while the probe fails, not invalid_auth', async () => {
+        const probe = vi.spyOn(AbstractProvider.prototype, 'call').mockRejectedValue(probeTimeout());
+        try {
+          const channelId = makeChannelId(24);
+          const mgr = await startFacadeSeller(channelId, { latestMetadata: encodeMetadata(ZERO_METADATA) });
+          const close = vi.spyOn(mgr.channelsClient, 'close').mockResolvedValue('0xclose-hash');
+          // A valid auth: the seller cannot check it yet, so the buyer must keep it.
+          const auth = await spendingAuthIn(UNDERLYING_ADDR, channelId);
+
+          const result = await mgr.handleCloseChannelRequest(buyerIdentity.peerId, { version: 1, ...auth }, mux);
+
+          expect(result).toMatchObject({ status: 'rejected', code: 'close_failed', retryAfterMs: expect.any(Number) });
+          expect(close).not.toHaveBeenCalled();
         } finally {
           probe.mockRestore();
         }

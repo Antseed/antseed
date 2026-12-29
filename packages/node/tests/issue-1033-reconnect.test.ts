@@ -25,6 +25,9 @@ import type { PeerConnection } from '../src/p2p/connection-manager.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 
+// The local chain's deployed AntseedChannels: no seller facade, so the seller needs no probe.
+const LOCAL_CHAIN = CHAIN_CONFIGS['base-local'];
+
 const encoder = new TextEncoder();
 const pricing = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
 const unitModel = { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.025 }] };
@@ -101,8 +104,8 @@ describe('issue #1033 reconnect without increasing earned spend', () => {
       await (await usdc.connect(buyerIdentity.wallet).getFunction('approve')(chain.deposits, 10_000_000n)).wait();
       await (await deposits.getFunction('deposit')(buyerIdentity.wallet.address, 10_000_000n)).wait();
     }
-    const common = { rpcUrl: chain?.rpcUrl ?? 'http://127.0.0.1:1', chainId: 31337,
-      channelsContractAddress: chain?.channels ?? CHAIN_CONFIGS['base-local'].channelsContractAddress };
+    const common = { rpcUrl: chain?.rpcUrl ?? 'http://127.0.0.1:1', chainId: LOCAL_CHAIN.evmChainId,
+      channelsContractAddress: chain?.channels ?? LOCAL_CHAIN.channelsContractAddress };
     const buyer = new BuyerPaymentManager(buyerIdentity, {
       ...common, depositsContractAddress: chain?.deposits ?? '0x' + 'dd'.repeat(20), usdcAddress: chain?.usdc ?? '0x' + 'ee'.repeat(20),
       identityRegistryAddress: chain?.registry ?? '0x' + 'ff'.repeat(20), defaultAuthDurationSecs: 3600,

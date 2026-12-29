@@ -35,8 +35,7 @@ function fakePeerId(label: string): string {
   return hex;
 }
 
-const CHAIN_ID = 31337;
-const CONTRACT_ADDR = CHAIN_CONFIGS['base-local'].channelsContractAddress;
+const { evmChainId: CHAIN_ID, channelsContractAddress: CONTRACT_ADDR } = CHAIN_CONFIGS['base-local'];
 
 const SAMPLE_PAYMENT_REQUIRED: PaymentRequiredPayload = {
   minBudgetPerRequest: '10000',

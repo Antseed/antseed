@@ -26,6 +26,9 @@ import type { SerializedHttpRequest, SerializedHttpResponseChunk } from '../src/
 import type { NeedAuthPayload, SpendingAuthPayload } from '../src/types/protocol.js';
 import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 
+// The local chain's deployed AntseedChannels: no seller facade, so the seller needs no probe.
+const LOCAL_CHAIN = CHAIN_CONFIGS['base-local'];
+
 
 /**
  * End-to-end one-off video channel flow over the real buyer and seller stacks.
@@ -150,7 +153,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       available: options.availableBalance ?? 20_000_000n, reserved: 0n, lastActivityAt: 0n,
     });
 
-    const common = { rpcUrl: 'http://127.0.0.1:1', chainId: 31337, channelsContractAddress: CHAIN_CONFIGS['base-local'].channelsContractAddress };
+    const common = { rpcUrl: 'http://127.0.0.1:1', chainId: LOCAL_CHAIN.evmChainId, channelsContractAddress: LOCAL_CHAIN.channelsContractAddress };
     const buyerConfig = {
       ...common,
       depositsContractAddress: '0x' + 'dd'.repeat(20),

@@ -56,8 +56,7 @@ function createMockPaymentMux(): PaymentMux & {
   };
 }
 
-const CHAIN_ID = 31337;
-const SESSIONS_CONTRACT = CHAIN_CONFIGS['base-local'].channelsContractAddress;
+const { evmChainId: CHAIN_ID, channelsContractAddress: SESSIONS_CONTRACT } = CHAIN_CONFIGS['base-local'];
 
 const TEST_PRICING = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 };
 

@@ -22,8 +22,7 @@ import {
 import type { SpendingAuthMessage, ReserveAuthMessage, SpendingAuthMetadata } from '../src/payments/evm/signatures.js';
 import { CHAIN_CONFIGS } from '../src/payments/chain-config.js';
 
-const CHAIN_ID = 31337;
-const CONTRACT_ADDR = CHAIN_CONFIGS['base-local'].channelsContractAddress;
+const { evmChainId: CHAIN_ID, channelsContractAddress: CONTRACT_ADDR } = CHAIN_CONFIGS['base-local'];
 
 function createTestIdentity(): Identity {
   const privateKey = randomBytes(32);
