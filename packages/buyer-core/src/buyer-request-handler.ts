@@ -1278,7 +1278,8 @@ function selectProtocolForService(
   return billingProtocols[0] ?? "openai-chat-completions";
 }
 
-function selectTokenPricing(
+/** The token price `provider` bills `service` at. */
+export function selectTokenPricing(
   peer: BuyerPeerView,
   provider: string,
   service: string,

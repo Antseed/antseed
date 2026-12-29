@@ -66,6 +66,7 @@ import {
   type RouteRequestShape,
   type PeerInfo,
   requestSentPricing,
+  selectTokenPricing,
   EXTENDED_TOKEN_PRICING_METADATA_VERSION,
   hasExtendedTokenPricing,
   METADATA_VERSION,
@@ -2117,8 +2118,12 @@ export class BuyerProxy {
     const freeBillingRoute = includeFreeOnly
       ? isOfferFreeByPrice(peer, offer, options.targetProtocol)
       : undefined
+    // The catalogue leaves the token prices of a speech or video service out, but its other protocols bill them.
+    const priced = offer && options.targetProtocol && options.targetProtocol !== offer.protocol && !hasTokenPrices(offer)
+      ? selectTokenPricing(peer, offer.provider, offer.serviceId) ?? offer
+      : offer
     // Caps judge the most the offer can charge, whatever the request's length.
-    const highest = offer && hasTokenPrices(offer) ? highestTokenPrices(offer) : offer
+    const highest = priced && hasTokenPrices(priced) ? highestTokenPrices(priced) : priced
     return {
       peerId: peer.peerId,
       trustScore: modelTrust.trust,
@@ -2128,7 +2133,7 @@ export class BuyerProxy {
       outputUsdPerMillion: highest?.outputUsdPerMillion ?? null,
       cachedInputUsdPerMillion: highest?.cachedInputUsdPerMillion ?? null,
       cacheWriteUsdPerMillion: highest?.cacheWriteUsdPerMillion ?? null,
-      extendedTokenPricing: offer !== null && hasTokenPrices(offer) && hasExtendedTokenPricing(offer),
+      extendedTokenPricing: priced !== null && hasTokenPrices(priced) && hasExtendedTokenPricing(priced),
       imageUsdPerImage: imageOfferForRequest ? (offer.maxImageUsdPerImage ?? offer.minImageUsdPerImage ?? null) : null,
       ...(freeBillingRoute !== undefined ? { freeBillingRoute } : {}),
       unverifiedReason: this._unverifiedReason(peer),

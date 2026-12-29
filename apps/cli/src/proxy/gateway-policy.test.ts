@@ -2359,6 +2359,23 @@ const dearSpeech = makeSpeechPeer('a', 0.00003, 95)
 const cheapSpeech = makeSpeechPeer('b', 0.00001, 70)
 const freeSpeech = makeSpeechPeer('e', 0, 60)
 
+test('token caps judge a chat request to a service listed as speech by the prices it is billed at', async (t) => {
+  const prices = { inputUsdPerMillion: 5, outputUsdPerMillion: 5, cachedInputUsdPerMillion: 5 }
+  const both: PeerInfo = {
+    ...makeSpeechPeer('a', 0.00003, 95),
+    providerPricing: { openai: { defaults: prices } },
+    providerServiceApiProtocols: { openai: { services: { 'tts-model': ['openai-audio-speech', 'openai-chat-completions'] } } },
+  }
+  const h = await startHarness(t, [both])
+  const pin = { 'x-antseed-pin-peer': both.peerId }
+  const under = withPolicy({ maxCachedInputUsdPerMillion: 1 })
+  assert.deepEqual([(await chat(h, under, 'tts-model')).status, (await chat(h, { ...under, ...pin }, 'tts-model')).status, h.dispatched.length], [502, 403, 0])
+  const over = withPolicy({ maxInputUsdPerMillion: 5, maxCachedInputUsdPerMillion: 5 })
+  assert.deepEqual([(await chat(h, over, 'tts-model')).status, (await chat(h, { ...over, ...pin }, 'tts-model')).status], [200, 200])
+  // Speech itself is billed by the character.
+  assert.equal((await speak(h, under)).status, 200)
+})
+
 test('a price sort ranks speech sellers by their price per character', async (t) => {
   const h = await startHarness(t, [dearSpeech, cheapSpeech])
   assert.equal((await speak(h, withPolicy({ sort: 'price' }))).status, 200)
