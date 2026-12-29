@@ -3,7 +3,8 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:chil
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:net'
+import { createServer as createHttpServer } from 'node:http'
+import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -15,6 +16,7 @@ import {
 } from 'ethers'
 import { toPeerId } from '@antseed/node'
 import { DEFAULT_DHT_CONFIG, DHTNode } from '@antseed/node/discovery'
+import { teeControlFileName } from '@antseed/node/tee-status'
 import {
   AUDITOR_ROLE, BILLING_CHECK, BILLING_VERDICT, KBF_V2_CHECK, MODEL_AUDIT_TYPES, TEE_AUDIT_TYPES, TEE_LEVEL, VERIFIER_VERDICT, VerificationV2Suite, billingFlag, modelHash, serviceHash,
   signBillingAudit, signModelAudit, signTeeAudit, type ModelAuditSubmission, type VerifierVerdict,
@@ -218,6 +220,17 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await channelScenario('a third auditor that took a confirmation on keeps it when the second one comes back', backOnlineScenario)
     await channelScenario('a model a stand-in audits is left to it', takenOverScenario)
     await channelScenario('a stand-in that comes back leaves the model to the next one that took it over', standInBackScenario)
+    const teeChannelScenario = (name: string, body: (channel: TeeChannel) => Promise<void>, roles?: readonly number[]) => (
+      channelScenario(name, (current) => withTeeChannel(current, body, roles))
+    )
+    await teeChannelScenario('two failed TEE checks revoke an attestation in one transaction, and nothing shows before', noneConfirmedScenario)
+    await teeChannelScenario('a failed TEE check that another auditor\'s pass answers stays off the chain when the seller passes a day later', nonePassedScenario)
+    await teeChannelScenario('a failed TEE check nobody answers goes out alone after a day and the author\'s last check, and is confirmed on-chain', noneAloneScenario)
+    await teeChannelScenario('a seller that goes offline after a failed TEE check does not keep it off the chain', noneOfflineScenario)
+    await teeChannelScenario('after the round moved a failed TEE check is made again', noneRoundScenario)
+    await teeChannelScenario('an auditor with only the TEE role confirms a failed TEE check, and one with only the KBF role is not asked', noneConfirmedScenario, [
+      AUDITOR_ROLE.KBF | AUDITOR_ROLE.TEE_ATTESTATION, AUDITOR_ROLE.TEE_ATTESTATION, AUDITOR_ROLE.KBF,
+    ])
     await channelScenario('alone in the channel every audit is sent as without one', aloneScenario)
     await channelScenario('a run submitted by its id is sent as it is', oneRunScenario)
     await channelScenario('with nobody in reach every audit is sent as without a channel', channelDownScenario)
@@ -722,6 +735,146 @@ async function replacedTeeScenario(world: World): Promise<void> {
   assert.equal(await tee.isTeeVerified(agentId), false, 'one transaction revokes it')
   assert.deepEqual((await teeEvents(world, TEE_SUBMITTED)).slice(4).map((event) => [event.args['auditor'], event.args['level'], event.args['reports']]),
     [[first.wallet.address, 0n, 1n], [second.wallet.address, 0n, 2n]])
+}
+
+/** What an auditor's buyer finds when it checks the seller's TEE. */
+const TEE_CHECKS = {
+  pass: { sellerNodeVerified: true, claims: [
+    { claim: 'antseed-verifier:seller-node-tee-genuine', ok: true, detail: `genuine Intel TDX quote (TCB UpToDate); Antseed TEE seller image 0.0.0-test (sha256:${IMAGE_DIGEST.slice(2)}) on dstack test, bound to this connection; bound to this round (antseed-rd-v1)` },
+    { claim: 'antseed-verifier:seller-bound', ok: true },
+  ] },
+  fail: { sellerNodeVerified: false, claims: [{ claim: 'antseed-verifier:seller-node-tee-genuine', ok: false, detail: 'TCB status not acceptable: OutOfDate' }] },
+  offline: { sellerNodeVerified: false, unavailable: true, reason: 'timed out', claims: [] },
+}
+
+/** A seller that two auditors attested as NODE, and which fails the first one's check now. Every auditor has a running buyer. */
+interface TeeChannel {
+  world: World
+  first: Auditor
+  second: Auditor
+  third: Auditor
+  seller: Seller
+  finds: (auditor: Auditor, finding: keyof typeof TEE_CHECKS) => void
+  /** How often its buyer checked the seller. */
+  checks: (auditor: Auditor) => number
+  attest: (auditor: Auditor) => Promise<string>
+  /** The auditors of the NONEs on-chain, one list per transaction. */
+  sent: () => Promise<string[][]>
+}
+
+async function withTeeChannel(world: World, body: (channel: TeeChannel) => Promise<void>, roles?: readonly number[]): Promise<void> {
+  const [first, second, third] = world.auditors as [Auditor, Auditor, Auditor]
+  const seller = world.sellers[0]!
+  for (const [index, role] of (roles ?? []).entries()) await owned(world, 'auditorRegistry', 'setAuditorRoles', world.auditors[index]!.wallet.address, role)
+  const peerId = toPeerId(seller.wallet.address.slice(2).toLowerCase())
+  const findings = new Map<string, keyof typeof TEE_CHECKS>()
+  const counts = new Map<string, number>()
+  const server = createHttpServer(async (request, response) => {
+    for await (const _ of request);
+    const auditor = request.headers.authorization!.slice('Bearer '.length)
+    counts.set(auditor, (counts.get(auditor) ?? 0) + 1)
+    response.end(JSON.stringify({ evidence: [{
+      peerId, verifierId: 'antseed-verifier', fingerprint: 'x', checkedAt: Date.now(), expiresAt: Date.now() + 60_000, ...TEE_CHECKS[findings.get(auditor) ?? 'fail'],
+    }] }))
+  })
+  server.listen(0, LOCALHOST)
+  await once(server, 'listening')
+  try {
+    const { port } = server.address() as AddressInfo
+    for (const { dataDir, wallet } of world.auditors) {
+      await writeFile(join(dataDir, teeControlFileName(port)), JSON.stringify({ token: wallet.address }))
+      await writeFile(join(dataDir, 'buyer.state.json'), JSON.stringify({
+        state: 'connected', pid: process.pid, port, discoveredPeers: [{ peerId, providers: ['example'], lastSeen: Date.now(), capabilities: ['verifier.antseed-verifier'] }],
+      }))
+    }
+    for (const auditor of [first, second]) await reportTee(world, auditor, seller.agentId, 'node')
+    assert.equal(await world.suite.tee!.isTeeVerified(seller.agentId), true)
+    for (const auditor of [first, second, third, first, second]) await exchange(world, auditor)
+    const channel: TeeChannel = {
+      world, first, second, third, seller,
+      finds: ({ wallet }, finding) => { findings.set(wallet.address, finding) },
+      checks: ({ wallet }) => counts.get(wallet.address) ?? 0,
+      attest: async (auditor) => {
+        const { status, output } = await spawnCli(world, auditor, ['tee', 'attest', '--all'])
+        assert.equal(status, 0, output)
+        return output
+      },
+      sent: async () => {
+        const transactions = new Map<string, string[]>()
+        for (const event of await teeEvents(world, TEE_SUBMITTED)) {
+          if (Number(event.args['level']) !== TEE_LEVEL.NONE) continue
+          transactions.set(event.transactionHash, [...transactions.get(event.transactionHash) ?? [], String(event.args['auditor'])])
+        }
+        return [...transactions.values()]
+      },
+    }
+    // The first check of `--all` on this computer, though the seller is attested: there is no record of an earlier one.
+    assert.match(await channel.attest(first), /goes to the other auditors first/)
+    assert.match(await channel.attest(first), /waits for the other auditors/)
+    assert.equal(channel.checks(first), 1)
+    await exchange(world, first)
+    assert.deepEqual(await channel.sent(), [], 'nothing on-chain')
+    await body(channel)
+  } finally {
+    server.close()
+  }
+}
+
+async function noneConfirmedScenario({ world, first, second, third, seller, checks, sent }: TeeChannel): Promise<void> {
+  await exchange(world, second)
+  assert.deepEqual(await sent(), [[first.wallet.address, second.wallet.address]])
+  assert.equal(await world.suite.tee!.isTeeVerified(seller.agentId), false)
+  for (const auditor of [third, first, second]) assert.match((await exchange(world, auditor)).output, /; 0 of this auditor's audits wait there/)
+  assert.deepEqual([first, second, third].map(checks), [1, 1, 0], 'nobody checks again')
+  assert.equal((await sent()).length, 1)
+}
+
+async function nonePassedScenario({ world, first, second, seller, finds, checks, sent }: TeeChannel): Promise<void> {
+  finds(second, 'pass')
+  for (let round = 0; round < 2; round += 1) await exchange(world, second)
+  assert.equal(checks(second), 1, 'one check is its answer')
+  assert.match((await exchange(world, first)).output, /1 found that the seller passes/)
+  await warpBy(world, 24 * 3_600)
+  finds(first, 'pass')
+  assert.match((await exchange(world, first)).output, /; 0 of this auditor's audits wait there/)
+  assert.equal(checks(first), 2)
+  assert.deepEqual(await sent(), [])
+  assert.equal(await world.suite.tee!.isTeeVerified(seller.agentId), true)
+}
+
+async function noneAloneScenario({ world, first, second, seller, attest, checks, sent }: TeeChannel): Promise<void> {
+  await warpBy(world, 23 * 3_600)
+  await exchange(world, first)
+  assert.deepEqual([await sent(), checks(first)], [[], 1])
+  await warpBy(world, 3_600)
+  await exchange(world, first)
+  assert.deepEqual([await sent(), checks(first)], [[[first.wallet.address]], 2])
+  assert.equal(await world.suite.tee!.isTeeVerified(seller.agentId), true, 'one NONE is below the quorum')
+  // It is public now, so the second one need not wait.
+  assert.match(await attest(second), /reported level 0/)
+  assert.deepEqual(await sent(), [[first.wallet.address], [second.wallet.address]])
+  assert.equal(await world.suite.tee!.isTeeVerified(seller.agentId), false)
+}
+
+async function noneOfflineScenario({ world, first, second, finds, checks, sent }: TeeChannel): Promise<void> {
+  finds(second, 'offline')
+  for (let round = 0; round < 2; round += 1) await exchange(world, second)
+  assert.equal(checks(second), 2, 'no answer yet, so it tries again')
+  await warpBy(world, 24 * 3_600)
+  finds(first, 'offline')
+  await exchange(world, first)
+  assert.deepEqual([await sent(), checks(first)], [[[first.wallet.address]], 2])
+}
+
+async function noneRoundScenario({ world, first, second, third, seller, checks, sent }: TeeChannel): Promise<void> {
+  await owned(world, 'auditorRegistry', 'setAuditorRoles', third.wallet.address, 0)
+  await exchange(world, second)
+  assert.deepEqual([await sent(), checks(second)], [[], 0], 'the NONE of the old round is no request')
+  await exchange(world, first)
+  assert.deepEqual([await sent(), checks(first)], [[], 2])
+  await exchange(world, second)
+  assert.deepEqual(await sent(), [[first.wallet.address, second.wallet.address]])
+  assert.equal(await world.suite.tee!.isTeeVerified(seller.agentId), false)
 }
 
 async function withoutTeeScenario(world: World): Promise<void> {
