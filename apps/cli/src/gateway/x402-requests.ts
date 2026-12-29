@@ -227,13 +227,14 @@ export class X402Requests {
     if (answerId === null) return null
     // Its answer waits for it.
     if (res.destroyed) throw new Error(CLIENT_LEFT)
-    return this._settleAndRespond(sale, this._store.startAnswerPayment(answerId, paymentId, requirements), res, gateway)
+    return this._settleAndRespond(sale, this._store.startAnswerPayment(answerId, paymentId, this._config.facilitator, requirements), res, gateway)
   }
 
   /** Settles the payment of a sale, if it has not settled yet, and sends the answer that is kept for it. Returns what `_deliver` does. */
-  private async _settleAndRespond(sale: Sale, { requirements, transaction, answer }: SoldRequestRecord, res: http.ServerResponse, gateway: Gateway): Promise<string | null> {
+  private async _settleAndRespond(sale: Sale, sold: SoldRequestRecord, res: http.ServerResponse, gateway: Gateway): Promise<string | null> {
+    const { requirements, transaction, answer } = sold
     const settlement: SettlementResponse = {
-      ...(transaction ? { success: true, transaction } : await this._settle(sale, requirements)),
+      ...(transaction ? { success: true, transaction } : await this._settle(sale, sold)),
       network: requirements.network,
       payer: sale.payer,
     }
@@ -275,10 +276,10 @@ export class X402Requests {
   }
 
   /** Settles the payment for an answer. Throws when the outcome is not known: the client may have paid. */
-  private async _settle({ payment, paymentId }: Sale, requirements: PaymentRequirements): Promise<Settlement> {
-    // Then the facilitator's answer got lost, or another gateway on the same data folder still waits for it.
+  private async _settle({ payment, paymentId }: Sale, { facilitator, requirements }: SoldRequestRecord): Promise<Settlement> {
+    // If so, the facilitator's answer got lost, or another gateway on the same data folder still waits for it.
     const sentBefore = this._store.countAnswerPaymentSent(paymentId) > 1
-    const { success, transaction, errorReason } = await this._facilitator.settleOrThrow(payment, requirements)
+    const { success, transaction, errorReason } = await new X402Facilitator({ url: facilitator }).settleOrThrow(payment, requirements)
     const settled = success || (sentBefore && transaction && errorReason === ALREADY_SETTLED)
     if (settled && this._store.settleAnswerPayment(paymentId, transaction)) return { success: true, transaction }
     const refusal = settled ? DUPLICATE : errorReason

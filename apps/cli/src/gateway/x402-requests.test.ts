@@ -77,13 +77,15 @@ async function sell(t: TestContext, { shutdownDrainMs = 50, listenHost = '127.0.
     answers.buyer(res, req, body)
   })
   const facilitator = await listen((res, req, body) => {
-    if (req.url === '/settle') settled.push(JSON.parse(body))
-    answers[req.url!.slice(1) as 'supported' | 'verify' | 'settle'](res, req, body)
+    const step = req.url!.split('/').at(-1) as 'supported' | 'verify' | 'settle'
+    if (step === 'settle') settled.push(JSON.parse(body))
+    answers[step](res, req, body)
   })
+  const facilitatorUrl = `http://127.0.0.1:${portOf(facilitator)}`
   const file = join(dir, 'x402-requests.json')
   let port = 0
   const start = async (change: object) => {
-    writeFileSync(file, JSON.stringify({ ...FILE, keyId: key.id, facilitator: `http://127.0.0.1:${portOf(facilitator)}`, ...change }))
+    writeFileSync(file, JSON.stringify({ ...FILE, keyId: key.id, facilitator: facilitatorUrl, ...change }))
     const store = new GatewayStore(dir)
     const accounting = new GatewayAccounting(store, { holdUsdc: 300_000 })
     const gateway = new GatewayServer({
@@ -153,7 +155,7 @@ async function sell(t: TestContext, { shutdownDrainMs = 50, listenHost = '127.0.
       resolve(() => answer(...args))
     }
   })
-  return { store, key, salesSecret, secret, paid, answers, logged, served, settled, spendFeed, restart, startAnother, open, ask, holdBack }
+  return { store, key, salesSecret, secret, facilitatorUrl, paid, answers, logged, served, settled, spendFeed, restart, startAnother, open, ask, holdBack }
 }
 
 test('a request without an API key is answered, and the answer is sent once its payment on Canton has settled', async (t) => {
@@ -426,7 +428,7 @@ test('an answer that is not paid for is not sent, and waits a day for another pa
 })
 
 test('a payment with an unknown outcome is answered 503, never 402', async (t) => {
-  const { paid, answers, served, restart, ask } = await sell(t)
+  const { facilitatorUrl, paid, answers, served, restart, ask } = await sell(t)
   const { settle } = answers
   const unknown = async (payment: string) => {
     const { status, error } = await ask(payment)
@@ -457,11 +459,11 @@ test('a payment with an unknown outcome is answered 503, never 402', async (t) =
     }
   }
 
-  // By now a payment would not pass a check, and new ones cost more.
+  // By now a payment would not pass a check, and new ones cost more and go to another facilitator.
   answers.verify = (res) => json(res, 200, { isValid: false, invalidReason: 'invalid_exact_canton_expired' })
-  await restart({ prices: { 'deepseek-v4-flash': '0.02' } })
+  await restart({ prices: { 'deepseek-v4-flash': '0.02' }, facilitator: `${facilitatorUrl}/another` })
   answers.settle = (res, req, body) => {
-    assert.equal(JSON.parse(body).paymentRequirements.amount, '100000000')
+    assert.deepEqual([req.url, JSON.parse(body).paymentRequirements.amount], ['/settle', '100000000'])
     settle(res, req, body)
   }
   for (const index of lost.keys()) {
@@ -518,7 +520,7 @@ test('a payment that two gateways send at once buys its answer, also when one of
 })
 
 test('one ledger transaction buys one answer, whatever header it comes in', async (t) => {
-  const { store, paid, answers, served, ask, holdBack } = await sell(t)
+  const { store, facilitatorUrl, paid, answers, served, ask, holdBack } = await sell(t)
   const { settle } = answers
   const askWith = (payment: object) => ask(null, {}, { 'payment-signature': encodeHeaderJson({ payload: { hash: 'alice-1' }, ...payment }) })
   assert.equal((await ask('alice-1')).status, 200)
@@ -543,8 +545,8 @@ test('one ledger transaction buys one answer, whatever header it comes in', asyn
   // Nor do two payments share an answer, whichever gateway process sends them.
   const [requirements] = (await ask(null)).required!.accepts
   const answerId = store.insertUnpaidAnswer('dave', 'request', Buffer.from('{}'))
-  store.startAnswerPayment(answerId, 'dave-1', requirements!)
-  assert.throws(() => store.startAnswerPayment(answerId, 'dave-2', requirements!), /another payment buys this answer/)
+  store.startAnswerPayment(answerId, 'dave-1', facilitatorUrl, requirements!)
+  assert.throws(() => store.startAnswerPayment(answerId, 'dave-2', facilitatorUrl, requirements!), /another payment buys this answer/)
   // A payment that has settled stays, also when the ledger refuses it once more.
   store.settleAnswerPayment('dave-1', 'update-of-dave-1')
   store.cancelAnswerPayment('dave-1')

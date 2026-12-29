@@ -554,9 +554,10 @@ export const MIGRATIONS: readonly string[] = [
   CREATE INDEX topup_payments_pending ON topup_payments(checked_at, created_at) WHERE status = 'pending';
   `,
   // The answers to requests sold without an API key, each to one x402 payment. An answer waits a day for a payment, and
-  // is kept a day after that. `payment_id` is the payment once it was sent to be settled, `requirements` what it has to
-  // pay, `times_sent` how often it was sent, and `transaction_id` the ledger transaction once it has settled: that buys
-  // one answer, whatever header it comes in. The request itself is not kept, only a hash.
+  // is kept a day after that. `payment_id` is the payment once it was sent to be settled, `facilitator` the URL that it
+  // was sent to, `requirements` what it has to pay, `times_sent` how often it was sent, and `transaction_id` the ledger
+  // transaction once it has settled: that buys one answer, whatever header it comes in. The request itself is not kept,
+  // only a hash.
   `
   CREATE TABLE sold_answers (
     id INTEGER PRIMARY KEY,
@@ -565,6 +566,7 @@ export const MIGRATIONS: readonly string[] = [
     created_at INTEGER NOT NULL,
     answer BLOB NOT NULL,
     payment_id TEXT UNIQUE,
+    facilitator TEXT,
     requirements TEXT,
     sent_at INTEGER,
     times_sent INTEGER NOT NULL DEFAULT 0,
