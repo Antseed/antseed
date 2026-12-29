@@ -555,8 +555,8 @@ export const MIGRATIONS: readonly string[] = [
   `,
   // The answers to requests sold without an API key, each to one x402 payment. An answer waits a day for a payment, and
   // is kept a day after that. `payment_id` is the payment once it was sent to be settled, `requirements` what it has to
-  // pay, and `transaction_id` the ledger transaction once it has settled: that buys one answer, whatever header it comes
-  // in. The request itself is not kept, only a hash.
+  // pay, `times_sent` how often it was sent, and `transaction_id` the ledger transaction once it has settled: that buys
+  // one answer, whatever header it comes in. The request itself is not kept, only a hash.
   `
   CREATE TABLE sold_answers (
     id INTEGER PRIMARY KEY,
@@ -567,6 +567,7 @@ export const MIGRATIONS: readonly string[] = [
     payment_id TEXT UNIQUE,
     requirements TEXT,
     sent_at INTEGER,
+    times_sent INTEGER NOT NULL DEFAULT 0,
     transaction_id TEXT UNIQUE
   );
   CREATE INDEX sold_answers_payer ON sold_answers(payer);

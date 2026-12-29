@@ -113,6 +113,15 @@ async function sell(t: TestContext, { shutdownDrainMs = 50, listenHost = '127.0.
     await stop()
     stop = await start(change)
   }
+  /** Starts another gateway on the same data folder, as when one is replaced while it finishes. */
+  const startAnother = async () => {
+    const stopFirst = stop
+    const stopSecond = await start({})
+    stop = async () => {
+      await stopSecond()
+      await stopFirst()
+    }
+  }
   t.after(async () => {
     // While a test has them mocked, the gateway would never stop, and a failing test would hang.
     t.mock.timers.reset()
@@ -144,7 +153,7 @@ async function sell(t: TestContext, { shutdownDrainMs = 50, listenHost = '127.0.
       resolve(() => answer(...args))
     }
   })
-  return { store, key, salesSecret, secret, paid, answers, logged, served, settled, spendFeed, restart, open, ask, holdBack }
+  return { store, key, salesSecret, secret, paid, answers, logged, served, settled, spendFeed, restart, startAnother, open, ask, holdBack }
 }
 
 test('a request without an API key is answered, and the answer is sent once its payment on Canton has settled', async (t) => {
@@ -482,6 +491,30 @@ test('an answer is sold once, also when nobody knows whether its payment settled
   assert.deepEqual([status, answer.id, receipt], [200, 1, receiptOf('alice-1')])
   assert.deepEqual(store.database.prepare('SELECT id, transaction_id FROM sold_answers WHERE transaction_id IS NOT NULL ORDER BY id').raw().all(), [[1, 'update-of-alice-1'], [5, 'update-of-alice-5']])
   assert.equal(served.length, 5)
+})
+
+test('a payment that two gateways send at once buys its answer, also when one of them is refused', async (t) => {
+  const { answers, logged, served, startAnother, open, ask, holdBack } = await sell(t)
+  const { settle } = answers
+  answers.settle = (res) => json(res, 200, { ...receiptOf('alice-1'), success: false, errorReason: 'invalid_exact_canton_payment_already_settled' })
+  const refusing = holdBack('settle')
+  const leaving = open('alice-1').on('error', () => {})
+  const refuse = await refusing
+  // The client loses its connection, and sends the same request to the gateway that replaces this one.
+  leaving.destroy()
+  await startAnother()
+  answers.settle = settle
+  const settling = holdBack('settle')
+  const asking = ask('alice-1')
+  const accept = await settling
+  refuse()
+  await waitFor(() => logged.some((line) => line.endsWith('invalid_exact_canton_payment_already_settled')))
+  accept()
+  const { status, answer, receipt } = await asking
+  assert.deepEqual([status, answer.id, receipt], [200, 1, receiptOf('alice-1')])
+  // Another payment buys another answer.
+  assert.equal((await ask('alice-2')).answer.id, 2)
+  assert.equal(served.length, 2)
 })
 
 test('one ledger transaction buys one answer, whatever header it comes in', async (t) => {

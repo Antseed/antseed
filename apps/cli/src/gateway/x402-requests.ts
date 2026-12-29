@@ -215,7 +215,7 @@ export class X402Requests {
     if (soldBefore) {
       if (soldBefore.requestHash !== requestHash) return DUPLICATE
       sale.payer = soldBefore.payer
-      return this._settleAndRespond(sale, soldBefore, true, res, gateway)
+      return this._settleAndRespond(sale, soldBefore, res, gateway)
     }
     const requirements = await this._requirements(sale)
     const { isValid, invalidReason, payer } = await this._facilitator.verifyOrThrow(payment, requirements)
@@ -227,13 +227,13 @@ export class X402Requests {
     if (answerId === null) return null
     // Its answer waits for it.
     if (res.destroyed) throw new Error(CLIENT_LEFT)
-    return this._settleAndRespond(sale, this._store.startAnswerPayment(answerId, paymentId, requirements), false, res, gateway)
+    return this._settleAndRespond(sale, this._store.startAnswerPayment(answerId, paymentId, requirements), res, gateway)
   }
 
   /** Settles the payment of a sale, if it has not settled yet, and sends the answer that is kept for it. Returns what `_deliver` does. */
-  private async _settleAndRespond(sale: Sale, { requirements, transaction, answer }: SoldRequestRecord, sentBefore: boolean, res: http.ServerResponse, gateway: Gateway): Promise<string | null> {
+  private async _settleAndRespond(sale: Sale, { requirements, transaction, answer }: SoldRequestRecord, res: http.ServerResponse, gateway: Gateway): Promise<string | null> {
     const settlement: SettlementResponse = {
-      ...(transaction ? { success: true, transaction } : await this._settle(sale, requirements, sentBefore)),
+      ...(transaction ? { success: true, transaction } : await this._settle(sale, requirements)),
       network: requirements.network,
       payer: sale.payer,
     }
@@ -275,15 +275,16 @@ export class X402Requests {
   }
 
   /** Settles the payment for an answer. Throws when the outcome is not known: the client may have paid. */
-  private async _settle({ payment, paymentId }: Sale, requirements: PaymentRequirements, sentBefore: boolean): Promise<Settlement> {
+  private async _settle({ payment, paymentId }: Sale, requirements: PaymentRequirements): Promise<Settlement> {
+    // Then the facilitator's answer got lost, or another gateway on the same data folder still waits for it.
+    const sentBefore = this._store.countAnswerPaymentSent(paymentId) > 1
     const { success, transaction, errorReason } = await this._facilitator.settleOrThrow(payment, requirements)
-    // `sentBefore`: the facilitator's answer got lost then.
     const settled = success || (sentBefore && transaction && errorReason === ALREADY_SETTLED)
     if (settled && this._store.settleAnswerPayment(paymentId, transaction)) return { success: true, transaction }
-    // It may have settled then: the ledger refuses a payment that it has executed.
-    if (!settled && sentBefore) throw new Error(`a payment sent before is refused now: ${errorReason}`)
-    this._store.cancelAnswerPayment(paymentId)
-    return { success: false, transaction, errorReason: settled ? DUPLICATE : errorReason }
+    const refusal = settled ? DUPLICATE : errorReason
+    // The ledger refuses a payment that it has executed, so this one may have settled the other time.
+    if (!this._store.cancelAnswerPayment(paymentId)) throw new Error(`a payment that was sent more than once is refused: ${refusal}`)
+    return { success: false, transaction, errorReason: refusal }
   }
 
   /** Sends a sold request to the gateway itself, as the key of the sales. */

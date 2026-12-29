@@ -859,14 +859,21 @@ export class GatewayStore {
     return sold
   }
 
+  /** Counts that a payment is sent to be settled, before it is. Returns how often it was sent by now, by any gateway on this data folder. */
+  countAnswerPaymentSent(paymentId: string): number {
+    const times = this._stmt('UPDATE sold_answers SET times_sent = times_sent + 1 WHERE payment_id = ? RETURNING times_sent').pluck().get(paymentId) as number | undefined
+    if (!times) throw new Error('the payment buys no answer any more')
+    return times
+  }
+
   /** False when the ledger transaction has paid for another answer. */
   settleAnswerPayment(paymentId: string, transaction: string): boolean {
     return this._stmt('UPDATE OR IGNORE sold_answers SET transaction_id = ? WHERE payment_id = ?').run(transaction, paymentId).changes > 0
   }
 
-  /** Lets another payment buy the answer, after this one was refused. */
-  cancelAnswerPayment(paymentId: string): void {
-    this._stmt('UPDATE sold_answers SET payment_id = NULL, requirements = NULL, sent_at = NULL WHERE payment_id = ? AND transaction_id IS NULL').run(paymentId)
+  /** Lets another payment buy the answer, after this one was refused. False if this one was also sent another time: it may have settled then. */
+  cancelAnswerPayment(paymentId: string): boolean {
+    return this._stmt('UPDATE sold_answers SET payment_id = NULL, requirements = NULL, sent_at = NULL, times_sent = 0 WHERE payment_id = ? AND times_sent = 1').run(paymentId).changes > 0
   }
 
   // ── Workspaces ──────────────────────────────────────────────────────────
