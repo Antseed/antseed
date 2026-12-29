@@ -23,6 +23,8 @@ const MAX_SALES = 100
 const MAX_SALES_PER_PAYER = 4
 /** How often one payment can send a request to the buyer: a seller may be paid each time, even if the client gets no answer. */
 const MAX_TRIES = 5
+/** For the preview, in which the buyer may have to verify sellers first: that takes up to 30 seconds. */
+const PREVIEW_TIMEOUT_MS = 35_000
 /** A longer response is no answer to a sold request, whose output is limited. */
 const MAX_ANSWER_BYTES = 4 * 1024 * 1024
 /** Told to a client that gets no answer; the log says why. */
@@ -324,7 +326,7 @@ export class X402Requests {
   private async _payableRequests(model: string, key: ApiKeyRecord, policy: RoutingPolicy, buyer: BuyerClient): Promise<number> {
     const query = new URLSearchParams({ model, protocol: 'openai-chat-completions' })
     // Fails if the buyer can't load the key's wallet: it would refuse the request too.
-    const { protocol, pinnedPeerId, maxReserveAmountUsdc, candidates } = await buyerJson(buyer, withIdentity(`/_antseed/route-preview?${query}`, key.buyerIdentity), { policy }) as Pick<RoutePreviewResponse, 'candidates'> & Partial<RoutePreviewResponse>
+    const { protocol, pinnedPeerId, maxReserveAmountUsdc, candidates } = await buyerJson(buyer, withIdentity(`/_antseed/route-preview?${query}`, key.buyerIdentity), { policy, timeoutMs: PREVIEW_TIMEOUT_MS }) as Pick<RoutePreviewResponse, 'candidates'> & Partial<RoutePreviewResponse>
     const channelUsdc = Number(maxReserveAmountUsdc)
     // An older buyer ignores the protocol: its candidates may only answer requests of other APIs.
     if (protocol !== query.get('protocol') || !channelUsdc) throw new Error('the buyer is too old to say who answers chat completions and what a channel takes: update it')

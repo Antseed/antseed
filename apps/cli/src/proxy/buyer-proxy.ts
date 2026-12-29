@@ -194,7 +194,8 @@ import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readAnswerBody, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
-import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
+import { VERIFY_TIMEOUT_MS, runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
+import { mapConcurrently } from '../verifier/audit-concurrency.js'
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { isPricedService, parseFreeTierProgram, parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
@@ -413,7 +414,7 @@ export interface RoutePreviewCandidate {
   /** The score before a DIFF cut; present only when one applies. */
   trustScoreBeforeCut?: number
   selection: RouteSelection | null
-  /** Why an eligible seller would not answer the preview's buyer identity now, as far as the buyer knows. */
+  /** Why an eligible seller would not answer the preview's `identity` now, as far as the buyer knows; null without one. */
   unavailable: string | null
   health: ServiceHealth | null
 }
@@ -2644,19 +2645,37 @@ export class BuyerProxy {
    * Why a seller that routing would try can't be expected to answer `buyerIdentity` now, or null. Routing tries it all
    * the same, after the others: too late for a client who pays before the request is sent.
    */
-  private _unavailableReason({ peer, offer, serviceId, selection }: ModelRouteVerdict, policy: RoutingPolicy | null, buyerIdentity: string | undefined): string | null {
+  private async _unavailableReason({ peer, offer, serviceId, selection }: ModelRouteVerdict, policy: RoutingPolicy | null, buyerIdentity: string | undefined, signal: AbortSignal): Promise<string | null> {
     const now = this._now()
     if (this._isRateLimited(buyerIdentity, peer.peerId, offer.provider, serviceId, now)) return 'asked this wallet to come back later'
     if (!isPricedService(offer) && parseFreeTierProgram(peer.capabilities, serviceId)?.base.stakersOnly) return 'is free only for its stakers'
-    if ((this._verifier?.require || policy?.requireTee || policy?.requireVerified) && !this._teeVerification.teeProvenScope(peer)) return 'has not passed its TEE attestation'
     if (leftUnanswered(this._peerHealth.get(peer.peerId), now)) return 'did not answer the last request'
     if (selection?.failing || selection?.coolingDown) return 'keeps failing'
     if (selection?.maxConcurrency && selection.inFlight >= selection.maxConcurrency) return 'has no room for another request'
-    return null
+    const requireVerified = policy?.requireVerified === true
+    const requireTee = policy?.requireTee === true
+    if (!this._verifier?.require && !requireVerified && !requireTee) return null
+    // The check that a request makes before it goes to a seller. One that follows soon reuses its verdict.
+    const { ok, reason } = await this._verifyPeer(peer, signal, { requireVerified, requireTee, buyerIdentity })
+    return ok ? null : `failed required verification (${reason ?? 'failed'})`
+  }
+
+  /**
+   * `_unavailableReason` of each seller that routing would try, the best first. Only a few are verified at once, because
+   * requests need some of the buyer's checks too. They share the time that a request gives to one seller, and none gets
+   * more than a third of it, so that those that hang don't hide the others.
+   */
+  private async _unavailableReasons(verdicts: ModelRouteVerdict[], policy: RoutingPolicy | null, buyerIdentity: string | undefined): Promise<Map<ModelRouteVerdict, string | null>> {
+    const sellers = verdicts.filter(({ eligible }) => eligible).sort((a, b) => a.rank! - b.rank!)
+    const deadline = AbortSignal.timeout(VERIFY_TIMEOUT_MS)
+    return new Map(await mapConcurrently(sellers, 4, async (verdict) => {
+      const signal = AbortSignal.any([deadline, AbortSignal.timeout(VERIFY_TIMEOUT_MS / 3)])
+      return [verdict, await this._unavailableReason(verdict, policy, buyerIdentity, signal)] as const
+    }))
   }
 
   /** `GET /_antseed/route-preview`: what routing would do for a model-only request, ineligible sellers included. */
-  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, buyerIdentity?: string): Promise<RoutePreviewCandidate[]> {
+  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, buyerIdentity?: string | null): Promise<RoutePreviewCandidate[]> {
     const peers = await this._getPeers()
     const plan = this._planChatModelRoutes(peers, model, requestPolicy, requestProtocol)
     const effective = plan.effectivePolicy
@@ -2684,6 +2703,7 @@ export class BuyerProxy {
         health: offer.health ?? null,
       })
     }
+    const unavailable = modelAllowed && buyerIdentity !== undefined ? await this._unavailableReasons(plan.verdicts, effective, buyerIdentity ?? undefined) : null
     return [...plan.verdicts
       .map((verdict): RoutePreviewCandidate => ({
         peerId: verdict.peer.peerId,
@@ -2696,7 +2716,7 @@ export class BuyerProxy {
         cachedInputUsdPerMillion: verdict.offer.cachedInputUsdPerMillion ?? null,
         ...previewTrust(this._modelTrust(verdict.peer, verdict.serviceId)),
         selection: modelAllowed && verdict.eligible ? verdict.selection ?? null : null,
-        unavailable: modelAllowed && verdict.eligible ? this._unavailableReason(verdict, effective, buyerIdentity) : null,
+        unavailable: unavailable?.get(verdict) ?? null,
         health: verdict.offer.health ?? null,
       })), ...failing]
       .sort((a, b) => (a.rank ?? Number.POSITIVE_INFINITY) - (b.rank ?? Number.POSITIVE_INFINITY)
@@ -2795,7 +2815,8 @@ export class BuyerProxy {
       }
       if (Object.keys(meaningfulPolicy(policy)).length === 0) policy = null
     }
-    const identity = await this._resolveBuyerIdentity(url.searchParams.get('identity') ?? undefined)
+    const name = url.searchParams.get('identity') ?? undefined
+    const identity = await this._resolveBuyerIdentity(name)
     if (identity === undefined) {
       sendUnknownBuyerIdentity(res)
       return
@@ -2805,7 +2826,7 @@ export class BuyerProxy {
       protocol,
       pinnedPeerId: this._pinnedPeer,
       maxReserveAmountUsdc: this._maxReserveAmountUsdc,
-      candidates: await this._routePreview(model, policy, protocol, identity ?? undefined),
+      candidates: await this._routePreview(model, policy, protocol, name === undefined ? undefined : identity),
       buyer: this._buyerPolicy(),
     } satisfies RoutePreviewResponse)
   }

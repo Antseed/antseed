@@ -1,5 +1,6 @@
 import { DEFAULT_MODEL_ROUTING_PREFERENCES } from '@antseed/node/model-routing'
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -389,20 +390,67 @@ test('route-preview tells which sellers are full, or free only for their stakers
   }
 })
 
-test('route-preview tells which sellers have not passed the attestation that a policy or the buyer asks for', async (t) => {
+test('route-preview checks a seller as a request does, where a policy or the buyer asks for verified ones', async (t) => {
   const tee = makePeer('c', { input: 5, output: 5, trust: 50, capabilities: ['verifier.antseed-verifier'] })
-  const missing = ['has not passed its TEE attestation']
-  // With its verification off, the buyer refuses them all.
-  assert.deepEqual(await unavailable(await startHarness(t, [tee]), { requireTee: true }), missing)
-  const h = await startHarness(t, [tee], { verifier: { require: false } })
+  const other = makePeer('d', { input: 5, output: 5, trust: 50, capabilities: ['verifier.other-verifier'] })
+  const passes = { ok: true, verified: true }
+  const fails = { ok: false, verified: false, reason: 'wrong model' }
+  const attested = { ...passes, sellerNodeVerified: true, channelBinding: 'c'.repeat(64) }
+  for (const [peer, verifier, policy, outcome, reason] of [
+    // Any trusted verifier will do, unless a policy asks for a TEE.
+    [other, { require: false, prefer: ['other-verifier'] }, { requireVerified: true }, passes, null],
+    [other, { require: false, prefer: ['other-verifier'] }, { requireVerified: true }, fails, 'wrong model'],
+    [other, { require: true, prefer: ['other-verifier'] }, {}, passes, null],
+    [other, { require: true, prefer: ['other-verifier'] }, {}, fails, 'wrong model'],
+    [tee, { require: false }, { requireTee: true }, passes, 'TEE attestation did not pass'],
+    [tee, { require: false }, { requireTee: true }, attested, null],
+    [tee, undefined, { requireTee: true }, attested, 'TEE attestation needs verification, which is disabled on this buyer'],
+  ] as Array<[PeerInfo, BuyerProxyConfig['verifier'], RoutingPolicy, object, string | null]>) {
+    const h = await startHarness(t, [peer], verifier ? { verifier } : {})
+    let checks = 0
+    ;(h.proxy as any)._runVerifier = async () => {
+      checks += 1
+      return outcome
+    }
+    // Only a preview for a wallet asks sellers for a proof.
+    assert.equal((await fetch(`${h.url}/_antseed/route-preview?model=gpt-5`, { headers: withPolicy(policy) })).status, 200)
+    assert.equal(checks, 0)
+    assert.deepEqual(await unavailable(h, policy), [reason && `failed required verification (${reason})`])
+    // The request that follows reuses the verdict.
+    assert.equal((await chat(h, withPolicy(policy))).status, reason ? 502 : 200)
+    assert.equal(checks, verifier ? 1 : 0)
+  }
+  // An optional check is left to the request: it goes to the seller all the same.
+  const h = await startHarness(t, [other], { verifier: { require: false, prefer: ['other-verifier'] } })
+  ;(h.proxy as any)._runVerifier = async () => assert.fail('not asked for')
   assert.deepEqual(await unavailable(h), [null])
-  for (const policy of [{ requireTee: true }, { requireVerified: true }]) assert.deepEqual(await unavailable(h, policy), missing)
-  await (h.proxy as any)._teeVerification.verifyForDisplay(tee, async () => ({ ok: true, verified: true, sellerNodeVerified: true }))
-  for (const policy of [{ requireTee: true }, { requireVerified: true }]) assert.deepEqual(await unavailable(h, policy), [null])
-  // One that verifies every seller refuses requests without a policy too.
-  const strict = await startHarness(t, [tee], { verifier: { require: true } })
-  assert.equal((await chat(strict, withPolicy({}))).status, 502)
-  assert.deepEqual(await unavailable(strict), missing)
+})
+
+test('route-preview verifies the best sellers first, a few at once, and is not held up by those that hang', async (t) => {
+  // The worst first.
+  const sellers = Array.from({ length: 24 }, (_, index) => makePeer(String.fromCharCode(97 + index), { input: 5, output: 5, trust: 50 + index, capabilities: ['verifier.other-verifier'] }))
+  const h = await startHarness(t, sellers, { verifier: { require: true, prefer: ['other-verifier'] } })
+  const timeout = AbortSignal.timeout.bind(AbortSignal)
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => timeout(ms / 100))
+  const checked: string[] = []
+  let running = 0
+  let most = 0
+  ;(h.proxy as any)._runVerifier = async ({ peerId }: PeerInfo, _policy: object, signal: AbortSignal) => {
+    signal.throwIfAborted()
+    checked.push(peerId)
+    if (checked.length === 5) return { ok: true, verified: true }
+    running += 1
+    most = Math.max(most, running)
+    await once(signal, 'abort')
+    running -= 1
+    throw signal.reason
+  }
+  const preview = await fetch(`${h.url}/_antseed/route-preview?model=gpt-5&identity=default`, { headers: withPolicy({}) })
+  const { candidates } = await preview.json() as RoutePreviewResponse
+  assert.deepEqual(candidates.filter(({ unavailable }) => unavailable === null), [candidates[4]])
+  assert.deepEqual(checked, candidates.slice(0, checked.length).map(({ peerId }) => peerId))
+  assert.equal(most, 4)
+  assert.ok(checked.length < sellers.length, 'the preview ends after the time that a request gives to one seller')
 })
 
 test('route-preview carries each seller\'s last announced self health check, failing ones included', async (t) => {
