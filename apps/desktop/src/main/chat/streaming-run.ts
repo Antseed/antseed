@@ -18,7 +18,6 @@ import {
   AuthStorage,
   createAgentSession,
   DefaultResourceLoader,
-  estimateTokens,
   ModelRegistry,
   SettingsManager,
 } from '@mariozechner/pi-coding-agent';
@@ -123,9 +122,6 @@ import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
 import type { ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
-
-/** pi's estimate for an image. */
-const IMAGE_TOKENS = 1_200;
 
 /** What a stopped run's tools answer instead of running. */
 const STOPPED = 'Stopped by the user.';
@@ -879,9 +875,9 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       if (signal.aborted) throw Object.assign(new Error('Request aborted'), { name: 'AbortError' });
       const promptText = [trimmedMessage, attachmentPromptText].filter((part) => part.length > 0).join('\n\n');
       const images = effectiveAttachmentImages.length > 0 ? effectiveAttachmentImages : undefined;
-      // The question as saved without being sent, with the privacy mode a stopped reply would name.
+      // The question, counted before it is sent, and saved when it isn't, with the privacy mode a stopped reply would name.
       const question = (): UserMessage => Object.assign({ role: 'user' as const, content: [{ type: 'text' as const, text: promptText || ' ' }, ...(images ?? [])], timestamp: Date.now() }, { meta: routeMeta() });
-      if (needsSummary(session, compaction)) {
+      if (needsSummary(session, compaction, question())) {
         let plan: ReturnType<typeof planSummary> = 'nothing';
         const stop = () => {
           session.abortCompaction();
@@ -920,7 +916,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         signal.addEventListener('abort', stop, { once: true });
         try {
           const model = await summaryModel().catch(() => gatewayModel);
-          if (!signal.aborted) plan = planSummary(session, model, estimateTokens(question()) + IMAGE_TOKENS * (images?.length ?? 0));
+          if (!signal.aborted) plan = planSummary(session, model, question());
           if (typeof plan === 'number') {
             settingsManager.applyOverrides({ compaction: { keepRecentTokens: plan } });
             await summarizeOn(model).catch(async (error) => {

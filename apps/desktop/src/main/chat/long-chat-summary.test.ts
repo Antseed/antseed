@@ -100,7 +100,7 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     const json = (status: number, value: unknown) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
     if (req.url === '/v1/models' && windows) {
       return json(200, { data: Object.entries(windows).map(([model, window]) => ({
-        id: model, type: window ? 'text' : 'image', context_length: window,
+        id: model, type: window ? 'text' : 'image', context_length: window, architecture: { input_modalities: ['text', 'image'] },
         ...(model === anthropic ? { supported_protocols: ['anthropic-messages'] } : {}),
         ...(outputs?.[model] ? { max_output_tokens: outputs[model] } : {}),
       })) });
@@ -241,6 +241,10 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     file: manager.getSessionFile()!,
     /** As the Telegram bridge sends: without the window's privacy options. */
     send: (question: string) => engine.sendMessageStream(id, question),
+    /** As the window sends a message with this many images. */
+    sendImages: (question: string, images: number) => handlers.get('chat:ai-send-stream')!(null, id, question, undefined, Array.from({ length: images }, (_, n) => ({
+      id: `image-${n}`, name: `${n}.png`, mimeType: 'image/png', size: 70, kind: 'image', status: 'ready', image: { type: 'image', data: PIXEL, mimeType: 'image/png' },
+    }))) as Promise<{ ok: boolean }>,
     /** Resolves once the window shows the reply and can send again. */
     sendUntilShown: (question: string) => new Promise<void>((resolve, reject) => {
       replyShown = resolve;
@@ -534,9 +538,9 @@ test('a message after a failed summary still carries the last reply', async (t) 
   assert.deepEqual(chat.requests, ['question A', 'summary', 'question B']);
 });
 
-test('a chat is summarized once its last reply passes the window minus the room for a reply', async (t) => {
-  // The window is 200,000 and a reply may take 16,384; the reply itself counts 50.
-  for (const [used, summaries] of [[200_000 - 16_384 - 50, 0], [200_000 - 16_384 - 49, 1]] as const) {
+test('a chat is summarized once its last reply and the next message pass the window minus the room for a reply', async (t) => {
+  // The window is 200,000 and a reply may take 16,384; the reply itself counts 50, and question B 3.
+  for (const [used, summaries] of [[200_000 - 16_384 - 53, 0], [200_000 - 16_384 - 52, 1]] as const) {
     const chat = await longChat(t, { used });
     await chat.send('question A');
     await chat.send('question B');
@@ -605,6 +609,28 @@ test('the pinned seller is recognized however the gateway writes its id', async 
   await chat.choose(`${SELLER}@small`);
   assert.equal((await chat.send('question C')).ok, true);
   assert.deepEqual(chat.sent.slice(2), [`summary on ${SELLER}@m`, `question C on ${SELLER}@small`]);
+});
+
+test('a long new message, or its images, counts towards the length of the chat before it is sent', async (t) => {
+  // The chat alone leaves room for a reply. With the long message it is too long for the model; an image counts as 1,200 tokens.
+  for (const [name, counted, send, requests] of [
+    ['short message', 112_000, (chat) => chat.send('question A'), ['question A']],
+    ['long message', 112_000, (chat) => chat.send('question A '.padEnd(400_000, 'a')), ['summary', 'question A']],
+    ['one image', 175_000, (chat) => chat.sendImages('question A', 1), ['question A']],
+    ['ten images', 175_000, (chat) => chat.sendImages('question A', 10), ['summary', 'question A']],
+  ] satisfies Array<[string, number, (chat: Awaited<ReturnType<typeof longChat>>) => Promise<{ ok: boolean }>, string[]]>) {
+    const chat = await longChat(t, { old: 12, counted, windows: { m: 200_000 } });
+    assert.equal((await send(chat)).ok, true, name);
+    assert.deepEqual(chat.requests, requests, name);
+  }
+});
+
+test('a long new message after a short chat is sent without a summary, which would save nothing', async (t) => {
+  const chat = await longChat(t, { old: 1, sizes: [100], windows: { m: 200_000 } });
+  await chat.send('question A');
+  // Fits the window, but leaves less than a full reply.
+  assert.equal((await chat.send('question B '.padEnd(740_000, 'b'))).ok, true);
+  assert.deepEqual(chat.requests, ['question A', 'question B']);
 });
 
 test('an image in between, which counts no tokens, does not hide how long the chat is', async (t) => {
