@@ -12,7 +12,7 @@ The local payments portal: a Fastify server (`src/server.ts`, `src/routes.ts`) a
 
 | Rule | Enforced by |
 | --- | --- |
-| Every `/api/*` call except `GET /api/config` carries the session token. | review only (`src/server.ts`); `src/server.rewards.test.ts` covers the claim handoff |
+| Every `/api/*` route except `GET /api/config` needs the session token, decided on the matched route so an encoded path cannot skip it. Only this machine may call the server (loopback Host, local Origin). | `src/server.auth.test.ts`; `src/server.rewards.test.ts` covers the claim handoff |
 | The buyer hot wallet never receives funds. Withdrawals and claims go to the operator or stay in `AntseedDeposits`. | root `AGENTS.md` invariant; `packages/contracts` tests |
 | A card link is signed over exactly the bytes the pay page checks, and an amount it would reject is never signed. | `src/card-link.test.ts` |
 | Emissions reads use the gate's schedule, never the legacy ABI at UsageAccounting. | `src/routes.emissions.test.ts` |

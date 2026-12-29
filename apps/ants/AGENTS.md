@@ -14,7 +14,7 @@ The ANTS staking dashboard and the service layer behind it. Published to npm. Th
 | Rule | Enforced by |
 | --- | --- |
 | The server never signs a write. `browserWallet` defaults to true; off only in local test harnesses. | `src/browser-signer.test.ts`, `src/server.test.ts` |
-| Every `/api/*` call carries the session's bearer token; other origins are refused by CORS. | `src/server.test.ts` |
+| Every `/api/*` route needs the session's bearer token, decided on the matched route so an encoded path cannot skip it. Only this machine may call the server (loopback Host, local Origin); other origins are also refused by CORS. | `src/server.test.ts`, `src/server.auth.test.ts` |
 | Lists and history come from the indexer, never from scanning RPC logs. New on-chain reads batch through Multicall. | review only (`indexer.ts`, `RPC-PERFORMANCE.md`); `packages/node/src/payments/evm/seller-pools-batching.test.ts` |
 | Indexer reward candidates are hints: a position the chain says another wallet owns is skipped, not a reason to fail the claim or restake. | `src/service/rewards.test.ts` (restake) |
 | Yield is shown as simple APR. | `web/src/pool-yield.test.ts` |
