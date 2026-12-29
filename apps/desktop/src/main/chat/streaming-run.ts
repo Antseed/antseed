@@ -73,7 +73,7 @@ import {
   setChatModel,
   type ChatModel,
 } from './gateway-model.js';
-import { joinPinnedModel, modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
+import { joinPinnedModel, modelAcceptsImages, modelReasons, normalizeSellerId, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
@@ -354,6 +354,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
     const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
+      // A Stop before pi's summary can be aborted, which is a moment after it starts.
+      pi.on('session_before_compact', () => (signal.aborted ? { cancel: true } : undefined));
       pi.on('message_end', (event) => {
         if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
       });
@@ -453,6 +455,12 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       })),
       resourceLoader,
     });
+
+    // Again: the chat's model is saved next.
+    if (signal.aborted) {
+      session.dispose();
+      return stoppedBeforeSend(conversationId, options);
+    }
 
     // Activate all tools. Pi defaults to only [read, bash, edit, write] —
     // without this, other tools are missing from the API tool list, causing
@@ -878,14 +886,15 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         };
         // Who writes the summary: the model chosen now, or the one that gave the last reply if its window is larger.
         const summaryModel = async () => {
-          const reply = lastTextReply(session) as (AssistantMessage & { meta?: AiMessageMeta }) | undefined;
+          const last = lastTextReply(session);
+          const reply = last.reply as (AssistantMessage & { meta?: AiMessageMeta }) | undefined;
           if (!reply || reply.model === serviceId) return gatewayModel;
           const pinned = splitPinnedModel(serviceId).peerId;
-          const seller = splitPinnedModel(reply.model).peerId ?? reply.meta?.peerId;
+          const seller = splitPinnedModel(reply.model).peerId ?? (reply.meta?.peerId && normalizeSellerId(reply.meta.peerId));
           // With a pinned seller, another one gets only what it already has: the chat up to its own reply,
           // and no interrupted reply, which a summary includes and a message leaves out.
           const interrupted = session.messages.some((message) => message.role === 'assistant' && ['error', 'aborted'].includes(message.stopReason) && message.content.length > 0);
-          if (pinned && seller !== pinned && !(seller && session.messages.at(-1) === reply && !interrupted)) return gatewayModel;
+          if (pinned && seller !== pinned && !(seller && last.sinceSummary && session.messages.at(-1) === reply && !interrupted)) return gatewayModel;
           const modelId = pinned ? joinPinnedModel(reply.model, seller) : reply.model;
           const { model, preferredPeerId: preferred } = await resolveModel(endpoint, modelId, reply.meta?.peerId ?? null);
           if (!model?.protocol) return gatewayModel;

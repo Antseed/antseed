@@ -6,13 +6,14 @@
  */
 
 import type { ChatModel, ChatServiceProtocol } from '../../shared/chat-gateway-types.js';
-import { isContextOverflow, type Model } from '@mariozechner/pi-ai';
-import { calculateContextTokens, estimateTokens, getLatestCompactionEntry, shouldCompact, type AgentSession } from '@mariozechner/pi-coding-agent';
+import { isContextOverflow, type AssistantMessage, type Model } from '@mariozechner/pi-ai';
+import { calculateContextTokens, estimateTokens, shouldCompact, type AgentSession } from '@mariozechner/pi-coding-agent';
 import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/node/types';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { gatewayRequestHeaders } from '../gateway/request-headers.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { PREFER_PEER_HEADER } from './auto-seller.js';
+import { GENERATED_IMAGE_REPLY } from './message-projection.js';
 import { splitPinnedModel } from '../../shared/pinned-model.js';
 
 /** pi-ai provider id for gateway models; never sent on the wire. */
@@ -110,21 +111,27 @@ export async function setChatModel(session: AgentSession, model: GatewayChatMode
   settings.applyOverrides({ compaction: chatCompaction(model, settings.getCompactionSettings()) });
 }
 
-/** The replies since the last summary: older ones count the chat as it was then. */
-const repliesSinceSummary = ({ messages, sessionManager }: AgentSession) => {
-  const summarizedAt = Date.parse(getLatestCompactionEntry(sessionManager.getBranch())?.timestamp ?? '') || 0;
-  return messages.filter((message) => message.role === 'assistant').filter((reply) => reply.timestamp > summarizedAt);
+/** The replies since the last summary: older ones count the chat as it was then. By their place in the chat: a reply can start in the summary's millisecond. */
+const repliesSinceSummary = ({ sessionManager }: AgentSession): AssistantMessage[] => {
+  const entries = sessionManager.getBranch();
+  return entries.slice(entries.map((entry) => entry.type).lastIndexOf('compaction') + 1)
+    .flatMap((entry) => (entry.type === 'message' && entry.message.role === 'assistant' ? [entry.message] : []));
 };
 
 /** The last reply with a token count: an image, or a reply stopped early, has none. */
 const lastCountedReply = (session: AgentSession) => repliesSinceSummary(session)
   .filter((reply) => reply.stopReason !== 'error' && calculateContextTokens(reply.usage) > 0).at(-1);
 
-/** The last finished text reply, with a token count or not: its seller got the whole chat up to there. */
-export const lastTextReply = (session: AgentSession) => repliesSinceSummary(session)
-  .filter((reply) => !['error', 'aborted'].includes(reply.stopReason) && !JSON.stringify(reply.content).includes('<generated-image ')).at(-1);
+const isImageReply = ({ content: [block, ...more] }: AssistantMessage) => block?.type === 'text' && more.length === 0 && GENERATED_IMAGE_REPLY.test(block.text.trim());
 
-/** Whether the chat is summarized before its next message. It is pi's own check, except that the length comes from `lastCountedReply`. */
+/** The last finished text reply, with a token count or not. `sinceSummary`: its seller got the whole chat up to there, as an older one did not. */
+export const lastTextReply = (session: AgentSession): { reply?: AssistantMessage; sinceSummary: boolean } => {
+  const last = (replies: AssistantMessage[]) => replies.filter((reply) => !['error', 'aborted'].includes(reply.stopReason) && !isImageReply(reply)).at(-1);
+  const reply = last(repliesSinceSummary(session));
+  return { reply: reply ?? last(session.messages.filter((message) => message.role === 'assistant')), sinceSummary: reply !== undefined };
+};
+
+/** Whether the chat is summarized before its next message. It is pi's own check, except that the length comes from `lastCountedReply`, or without one from the messages. */
 export function needsSummary(session: AgentSession, settings: Parameters<typeof shouldCompact>[2]): boolean {
   const { model, messages } = session;
   if (!model || !settings.enabled) return false;
@@ -133,9 +140,8 @@ export function needsSummary(session: AgentSession, settings: Parameters<typeof 
     && (isContextOverflow(reply) || !['error', 'aborted'].includes(reply.stopReason))).at(-1);
   if (last && isContextOverflow(last)) return true;
   const counted = lastCountedReply(session);
-  if (!counted) return false;
-  const since = messages.slice(messages.indexOf(counted) + 1).reduce((sum, message) => sum + estimateTokens(message), 0);
-  return shouldCompact(calculateContextTokens(counted.usage) + since, model.contextWindow, settings);
+  const since = messages.slice(counted ? messages.indexOf(counted) + 1 : 0).reduce((sum, message) => sum + estimateTokens(message), 0);
+  return shouldCompact((counted ? calculateContextTokens(counted.usage) : 0) + since, model.contextWindow, settings);
 }
 
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */

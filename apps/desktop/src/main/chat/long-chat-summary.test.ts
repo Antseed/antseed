@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { after, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { SessionManager } from '@mariozechner/pi-coding-agent';
+import { AgentSession, DefaultResourceLoader, SessionManager } from '@mariozechner/pi-coding-agent';
 
 import './testing/without-electron.js';
 import type { gateway as testGateway } from './testing/gateway-service.js';
@@ -51,6 +51,10 @@ type Seller = {
   uncounted?: string;
   /** The gateway doesn't say who answered. */
   unnamed?: boolean;
+  /** How the gateway writes the id of the seller that answered. */
+  named?: string;
+  /** What each reply says after its first words. */
+  says?: string;
   /** How long a reply is, in characters. */
   replyLength?: number;
   /** How many questions of about 9,000 tokens nobody answered, after the old ones. */
@@ -71,7 +75,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AA
  * plays the seller, driven by the app's own chat engine and pi. Unless the
  * gateway lists models, their window is the default: 200,000 tokens.
  */
-async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [], anthropic, outputs, strict, uncounted, unnamed, replyLength = 0, unanswered = 0, counted = 1_010, broken, tools }: Seller) {
+async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summaryMs = [], titleMs, failSummaries = false, replyMs = 0, windows, old = 20, unserved, previewMs = [], anthropic, outputs, strict, uncounted, unnamed, named = SELLER, says = '', replyLength = 0, unanswered = 0, counted = 1_010, broken, tools }: Seller) {
   const requests: string[] = [];
   /** Each request with its model and whether it asks for Private sellers. */
   const sent: string[] = [];
@@ -135,8 +139,8 @@ async function longChat(t: TestContext, { used = 185_000, limit = Infinity, summ
     }
     const chunk = (value: object) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', model: 'm', ...value })}\n\n`;
     const input = windows ? tokens : long ? used : 21_000;
-    const text = summary ? 'the summary' : `reply to ${question}`.padEnd(replyLength, ' b');
-    const seller = body.model.includes('@') ? body.model.split('@')[0]! : SELLER;
+    const text = summary ? 'the summary' : `reply to ${question}${says}`.padEnd(replyLength, ' b');
+    const seller = body.model.includes('@') ? body.model.split('@')[0]! : named;
     res.writeHead(200, { 'content-type': 'text/event-stream', ...(unnamed ? {} : { 'x-antseed-peer-id': seller }) });
     if (req.url === '/v1/messages') {
       return res.end([
@@ -354,6 +358,51 @@ test('Delete takes an id with spaces around it as that chat, to stop it and to r
   assert.equal(existsSync(chat.file), false);
 });
 
+test('Delete, Stop, quitting and a new message just as the summary starts keep it from being asked for', async (t) => {
+  for (const [how, requests, questions] of [
+    ['Delete', [], null],
+    ['Stop', [], ['question B']],
+    ['quitting', [], ['question B']],
+    ['a new message', ['summary', 'question C'], ['question B', 'question C', 'reply to question C']],
+  ] as const) {
+    const chat = await longChat(t, {});
+    await chat.send('question A');
+    let stopped: Promise<unknown> | undefined;
+    const compact = AgentSession.prototype.compact;
+    const started = t.mock.method(AgentSession.prototype, 'compact', function (this: AgentSession) {
+      const summary = compact.call(this);
+      stopped ??= how === 'Delete' ? chat.remove() : how === 'Stop' ? chat.stop() : how === 'quitting' ? Promise.resolve(chat.engine.stopSummaries()) : chat.send('question C');
+      return summary;
+    });
+    assert.equal((await chat.send('question B')).stopReason?.kind, 'aborted', how);
+    await stopped;
+    await sleep(100);
+    started.mock.restore();
+    assert.deepEqual(chat.requests, ['question A', ...requests], how);
+    assert.equal(existsSync(chat.file), questions !== null, how);
+    if (questions) assert.deepEqual(await chat.reopened(), ['question A', 'reply to question A', ...questions], how);
+  }
+});
+
+test('a run stopped just as its session is made does not write the file of a deleted chat again', async (t) => {
+  const chat = await longChat(t, { used: 100_000 });
+  let deleted = false;
+  const getExtensions = DefaultResourceLoader.prototype.getExtensions;
+  t.mock.method(DefaultResourceLoader.prototype, 'getExtensions', function (this: DefaultResourceLoader) {
+    if (!deleted) {
+      // As Delete does: it stops the run, then removes the file.
+      deleted = true;
+      void chat.stop();
+      rmSync(chat.file);
+    }
+    return getExtensions.call(this);
+  });
+  assert.equal((await chat.send('question A')).stopReason?.kind, 'aborted');
+  assert.ok(deleted);
+  assert.deepEqual(chat.requests, []);
+  assert.equal(existsSync(chat.file), false);
+});
+
 test('quitting during the summary keeps the question in the chat, and lets a reply on its way finish', async (t) => {
   const summarizing = await longChat(t, { summaryMs: [400] });
   await summarizing.send('question A');
@@ -389,6 +438,69 @@ test('a chat is summarized once its last reply passes the window minus the room 
     await chat.send('question B');
     assert.equal(chat.requests.filter((request) => request === 'summary').length, summaries, String(used));
   }
+});
+
+test('a reply in the same millisecond as a summary counts for the next one', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const chat = await longChat(t, { windows: { m: 200_000 } });
+  await chat.send('question A');
+  // Leaves no room for a reply after it, which only the reply's token count tells: an estimate misses the system prompt and tools.
+  assert.equal((await chat.send('question B '.padEnd(612_000, 'b'))).ok, true);
+  const earlier = chat.requests.length;
+  assert.equal((await chat.send('question C')).ok, true);
+  assert.deepEqual([...new Set(chat.requests.slice(earlier))], ['summary', 'question C']);
+});
+
+test('without a reply counted since the last summary, a chat too long for the model chosen next is still summarized first', async (t) => {
+  const small = `${OTHER_SELLER}@small`;
+  for (const [name, seller, stop, next, by] of [
+    ['stopped', {}, true, 'small', 'm'],
+    ['stopped, pinned', {}, true, small, small],
+    ['not counted', { uncounted: 'm' }, false, 'small', 'm'],
+  ] as const) {
+    const chat = await longChat(t, { windows: { m: 200_000, small: 24_000 }, counted: 190_000, replyMs: 50, ...seller });
+    const reply = chat.send('question A');
+    await until(() => chat.requests.includes('question A'));
+    if (stop) await chat.stop();
+    await reply;
+    assert.deepEqual(chat.sent, ['summary on m', 'question A on m'], name);
+    await chat.choose(next);
+    assert.equal((await chat.send('question B')).ok, true, name);
+    assert.deepEqual([...new Set(chat.sent.slice(2))], [`summary on ${by}`, `question B on ${next}`], name);
+  }
+});
+
+test('after a message is refused as too long, also when its summary failed, nothing more goes out', async (t) => {
+  let gone = false;
+  const chat = await longChat(t, { windows: { m: 200_000, small: 64_000 }, unserved: (model) => model === 'm' && gone });
+  await chat.send('question A');
+  gone = true;
+  await chat.choose('small');
+  assert.equal((await chat.send('question B')).ok, false);
+  const requests = ['question A on m', 'summary on m', 'summary on small', 'question B on small'];
+  assert.deepEqual(chat.sent, requests);
+  await sleep(300);
+  assert.deepEqual(chat.sent, requests);
+});
+
+test('a reply that only mentions a generated image is no image', async (t) => {
+  const chat = await longChat(t, { old: 7, windows: { m: 200_000, small: 64_000 }, says: ': write `<generated-image id="1" mime="image/png">`' });
+  await chat.send('question A');
+  await chat.choose(`${OTHER_SELLER}@small`);
+  assert.equal((await chat.send('question B')).ok, true);
+  assert.deepEqual([...new Set(chat.sent)], ['question A on m', `summary on ${SELLER}@m`, `question B on ${OTHER_SELLER}@small`]);
+});
+
+test('the pinned seller is recognized however the gateway writes its id', async (t) => {
+  const chat = await longChat(t, { old: 12, windows: { m: 200_000, small: 64_000 }, named: `0x${SELLER.toUpperCase()}`, replyMs: 50 });
+  await chat.send('question A');
+  const stopped = chat.send('question B');
+  await until(() => chat.requests.includes('question B'));
+  await chat.stop();
+  await stopped;
+  await chat.choose(`${SELLER}@small`);
+  assert.equal((await chat.send('question C')).ok, true);
+  assert.deepEqual(chat.sent.slice(2), [`summary on ${SELLER}@m`, `question C on ${SELLER}@small`]);
 });
 
 test('an image in between, which counts no tokens, does not hide how long the chat is', async (t) => {
