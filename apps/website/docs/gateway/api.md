@@ -365,7 +365,7 @@ antseed gateway key create --label "Paid requests" --new-identity --daily-limit 
 antseed gateway key policy set <keyId> --max-input-price 0.3 --max-output-price 1.2 --allow-peer <peerId>
 ```
 
-Fund the key's own wallet, not the Default workspace: send USDC on Base to the address that the first command prints, or [add funds](/docs/gateway/funding) in the workspace that it names, here `paid-requests`. While the gateway sells requests with this key, it uses it for nothing else: a chat or other paid request sent with it gets `403 key_sells_requests`.
+[Fund](/docs/gateway/funding) the workspace that the first command names, here `paid-requests`, not Default. Select it in the console, open **Wallet & Funding**, and click **Add funds**, **Quick deposit** and **Pay from a connected wallet instead**: this puts USDC on Base straight into its credits. While the gateway sells requests with this key, it uses it for nothing else: a chat or other paid request sent with it gets `403 key_sells_requests`.
 
 Describe the sale in a file, and start the gateway with `--x402-requests <file>`:
 
@@ -414,6 +414,14 @@ Wait until the transfer is 25 hours old: the last request that its payment bough
 
 1. The transfer is in your wallet.
 2. Every try failed. Each has a `gateway sold a request` line in the gateway's log, with the transaction, the payer and the request's tag. It failed if the request log shows a status other than `200` for that tag, or the gateway's log has a `gateway did not answer a sold request` line for it.
+
+If no `gateway sold a request` line names the transaction, the facilitator's answer may have got lost when the payment settled. The missing line alone proves nothing. Refund such a transfer, also after 25 hours, if:
+
+1. The facilitator or the ledger confirms the transaction, with this payer and your price.
+2. The gateway's log has a `gateway did not answer a sold request` line for the payer at the time of the transfer, or shows that the gateway stopped then.
+3. No later try got an answer. The request log names the payer as the end user: each of the payer's requests with status `200` since then has a `gateway sold a request` line with another transaction.
+
+So keep both logs for at least two days.
 
 ## Advanced: buyer identities {#buyer-identities}
 
