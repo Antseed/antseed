@@ -66,6 +66,7 @@ describe('seller self health error', () => {
     ['json', 'json', error, true],
     ['typed JSON error', 'json', { type: 'error', error: {} }, true],
     ['later JSON error', 'json', { choices: [first, { index: 1, error: { code: 10042 } }] }, true],
+    ['empty choice error', 'stream', { choices: [first, { index: 1, error: {} }] }, true],
     ['later stream error', 'stream', { choices: [first, { index: 1, finish_reason: 'error' }] }, true],
     ['clean choices', 'stream', { choices: [first, { index: 1, finish_reason: 'length' }] }, false],
     ['stream', 'stream', error, true],

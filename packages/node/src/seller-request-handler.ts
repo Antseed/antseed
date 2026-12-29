@@ -1153,7 +1153,7 @@ export class SellerRequestHandler {
       // First generated token and in-stream failures of a streamed answer, for the performance this seller announces.
       const chat = detectRequestServiceApiProtocol(request) === 'openai-chat-completions';
       const streamOutcome = new StreamOutcome(chat ? 'all' : undefined);
-      let bufferedChatFailed = false;
+      let chatFailed = false;
       let responseForAuth: SerializedHttpResponse | null = null;
       let streamAuthStatusCode = 0;
       let streamAuthHeaders: Record<string, string> | null = null;
@@ -1277,9 +1277,9 @@ export class SellerRequestHandler {
           if (streamedResponseStarted) streamOutcome.finish();
           // A failed chat reply must not cancel a concurrent probe. Send no error text.
           const isSuccessfulChat = chat && statusCode >= 200 && statusCode < 300;
-          bufferedChatFailed = isSuccessfulChat && !streamedResponseStarted
-            && StreamOutcome.bufferedChatFailure(upstreamBody, 'all') !== null;
-          const chatFailed = bufferedChatFailed || (isSuccessfulChat && streamedResponseStarted && streamOutcome.failed);
+          chatFailed = isSuccessfulChat && (streamedResponseStarted
+            ? streamOutcome.failed
+            : StreamOutcome.bufferedChatFailure(upstreamBody, 'all') !== null);
           if (chatFailed) {
             this._deps.emit('provider:failure', { provider, service: requestedModel, billable });
           } else {
@@ -1433,7 +1433,7 @@ export class SellerRequestHandler {
           if (!providerAnswered) streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
-            ok: failureMessage === null && !bufferedChatFailed && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
+            ok: failureMessage === null && !chatFailed && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
             ...(firstTokenAt !== null ? { firstTokenMs: firstTokenAt - startTime, streamMs: finishedAt - firstTokenAt } : {}),
             outputTokens: responseUsage.outputTokens,
           }, finishedAt);

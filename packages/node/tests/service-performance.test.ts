@@ -121,6 +121,43 @@ describe('StreamOutcome', () => {
     expect(StreamOutcome.bufferedChatFailure(bytes, 'all') !== null).toBe(failed);
   });
 
+  it.each([
+    [{}, true],
+    ['unavailable', true],
+    [{ code: 429 }, true],
+    [{ message: 'unavailable' }, true],
+    [{ type: 'insufficient_quota' }, true],
+    [null, false],
+    ['', false],
+  ] as const)('classifies error %j consistently in JSON and SSE', (error, failed) => {
+    const first = { index: 0, finish_reason: 'stop' };
+    const cases = [
+      { payload: { error }, probeFailed: failed },
+      { payload: { choices: [{ error }] }, probeFailed: failed },
+      { payload: { choices: [first, { index: 1, error }] }, probeFailed: false },
+    ];
+    for (const { payload, probeFailed } of cases) {
+      const json = JSON.stringify(payload);
+      const frame = 'data: ' + json + '\n\n';
+      for (const body of [json, frame]) {
+        expect(StreamOutcome.bufferedChatFailure(sse(body), 'first') !== null, body).toBe(probeFailed);
+        expect(StreamOutcome.bufferedChatFailure(sse(body), 'all') !== null, body).toBe(failed);
+      }
+      const live = new StreamOutcome('all');
+      live.observe(sse('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'));
+      live.observe(sse(frame));
+      live.finish();
+      expect(live.failed, json).toBe(failed);
+    }
+  });
+
+  it('keeps error details from a later choice after an empty error', () => {
+    const json = '{"choices":[{"error":{}},{"error":{"type":"insufficient_quota"}}]}';
+    for (const body of [json, 'data: ' + json + '\n\n']) {
+      expect(StreamOutcome.bufferedChatFailure(sse(body), 'all')).toMatchObject({ type: 'insufficient_quota' });
+    }
+  });
+
   it('recognizes a typed error without details in JSON and SSE', () => {
     const payload = '{"type":"error","error":{}}';
     for (const body of [payload, 'data: ' + payload + '\n\n']) {

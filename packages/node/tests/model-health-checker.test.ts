@@ -192,6 +192,7 @@ describe('ModelHealthChecker', () => {
     { error: { code: 402 } },
     { error: { code: 10042 } },
     { type: 'error', error: {} },
+    { choices: [{ error: {} }] },
     { choices: [{ error: { code: 429 } }] },
     { choices: [{ error: { message: 'generation failed' } }] },
     { choices: [{ finish_reason: 'error' }] },

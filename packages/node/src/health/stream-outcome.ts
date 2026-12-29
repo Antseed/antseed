@@ -1,9 +1,5 @@
 import { type ChatFailure, chatResponseFailure, isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter';
 
-function chatFailure(parsed: Record<string, unknown>, choices: 'first' | 'all', eventName: string | null): ChatFailure | null {
-  return chatResponseFailure(parsed, eventName, choices) ?? (isStreamError(parsed) ? {} : null);
-}
-
 /** The most characters of one SSE event kept while joining multiline `data:` payloads (matches buyer tracker). */
 const MAX_EVENT_CHARS = 4 * 1024 * 1024;
 /** The most characters retained for an `event:` name (matches buyer tracker). */
@@ -46,7 +42,7 @@ export class StreamOutcome {
   static bufferedChatFailure(body: Uint8Array, choices: 'first' | 'all'): ChatFailure | null {
     const text = new TextDecoder().decode(body);
     const parsed = text.trimStart().startsWith('{') ? parseJsonObject(text) : null;
-    if (parsed) return chatFailure(parsed, choices, null);
+    if (parsed) return chatResponseFailure(parsed, null, choices);
     const stream = new StreamOutcome(choices);
     stream._feedText(text, Date.now());
     stream.finish();
@@ -54,7 +50,7 @@ export class StreamOutcome {
   }
 
   private _failureOf(event: Record<string, unknown>): ChatFailure | null {
-    if (this._chatChoices) return chatFailure(event, this._chatChoices, this._event);
+    if (this._chatChoices) return chatResponseFailure(event, this._event, this._chatChoices);
     return isStreamError(event) ? {} : null;
   }
 
