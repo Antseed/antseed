@@ -2081,7 +2081,7 @@ interface LocalChannel {
 function localChannel(world: World): LocalChannel {
   const now = () => chainTime(world.provider)
   const owns = new Map(world.auditors.map(({ wallet }): [string, OwnState] => [
-    wallet.address, { version: 1, auditor: wallet.address, epoch: Number(EPOCH), startedAt: epochStart(EPOCH), audits: [], confirming: [], answers: [], unfetched: {} },
+    wallet.address, { version: 1, auditor: wallet.address, epoch: Number(EPOCH), startedAt: epochStart(EPOCH), audits: [], nones: [], confirming: [], answers: [], unfetched: {} },
   ]))
   const own = ({ wallet }: Auditor) => owns.get(wallet.address)!
   const step: LocalChannel['step'] = async (auditor, name, { onShare, postedAt, offline = [], ...overrides } = {}) => {

@@ -42,6 +42,19 @@ const unsigned = {
   evidence: EvidenceFileSchema.optional(),
 }
 
+export const SignedTeeAuditSchema = z.object({
+  kind: z.literal('tee'),
+  auditor: address,
+  epoch: count,
+  round: count,
+  agentId: uint256,
+  owner: address,
+  level: teeLevel,
+  imageDigest: bytes32,
+  evidenceHash: bytes32,
+  ...unsigned,
+}).strict()
+
 export const SignedAuditSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('kbf'),
@@ -63,18 +76,7 @@ export const SignedAuditSchema = z.discriminatedUnion('kind', [
       .min(1).max(MAX_RESULTS_PER_AUDIT),
     ...unsigned,
   }).strict(),
-  z.object({
-    kind: z.literal('tee'),
-    auditor: address,
-    epoch: count,
-    round: count,
-    agentId: uint256,
-    owner: address,
-    level: teeLevel,
-    imageDigest: bytes32,
-    evidenceHash: bytes32,
-    ...unsigned,
-  }).strict(),
+  SignedTeeAuditSchema,
 ])
 
 const serviceSubject = { kind: z.enum(['kbf', 'billing']), modelHash: bytes32, agentId: uint256, serviceHash: bytes32 }
@@ -105,6 +107,7 @@ export const AuditorStateSchema = z.object({
 
 export type EvidenceFile = z.infer<typeof EvidenceFileSchema>
 export type SignedAudit = z.infer<typeof SignedAuditSchema>
+export type SignedTeeAudit = z.infer<typeof SignedTeeAuditSchema>
 export type ConfirmTurn = z.infer<typeof ConfirmTurnSchema>
 export type ConfirmAnswer = z.infer<typeof ConfirmAnswerSchema>
 export type AuditorState = z.infer<typeof AuditorStateSchema>

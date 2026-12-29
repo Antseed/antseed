@@ -1,5 +1,5 @@
 import { ZeroHash, getAddress, type AbstractSigner } from 'ethers'
-import { AUDITOR_ROLE, TEE_LEVEL, type TeeLevelValue, type VerificationV2Suite } from '@antseed/node/payments'
+import { AUDITOR_ROLE, TEE_LEVEL, type TeeAuditMessage, type TeeLevelValue, type VerificationV2Suite } from '@antseed/node/payments'
 import { isOwnAgent } from '../own-agents.js'
 import { outcome, revertReason, type PublishOutcome } from './outcome.js'
 
@@ -70,6 +70,8 @@ export async function ownAgentRefusal(
  *
  * A NONE is bound to the owner the unexpired attestation was confirmed for, as the contract requires: that owner gets
  * the attestation back with the agent, so moving the agent to another wallet does not protect it from a revocation.
+ *
+ * A NONE that `hold` takes goes to the other auditors first, so that a single one does not warn the seller.
  */
 export async function submitTeeAttestation(input: {
   suite: VerificationV2Suite
@@ -78,6 +80,7 @@ export async function submitTeeAttestation(input: {
   verdict: TeeLevelVerdictLike
   /** Canonical hash of the stored verification record. */
   evidenceHash: string
+  hold?: (none: TeeAuditMessage) => Promise<boolean>
 }): Promise<PublishOutcome & { level: TeeLevelValue }> {
   const { suite, agentId } = input
   const { tee } = suite
@@ -187,6 +190,9 @@ export async function submitTeeAttestation(input: {
   const again = await read()
   if (again.epoch !== state.epoch || again.round !== state.round || again.owner !== state.owner) {
     return { level, ...outcome('refused', 'the epoch, round or owner changed while preparing; run again') }
+  }
+  if (revoke && await input.hold?.(audit)) {
+    return { level, ...outcome('skipped', `agent ${agentId} failed the check (${input.verdict.reason}); the NONE goes to the other auditors first (\`verifier exchange\`)`) }
   }
   const sent = await tee.submitTeeAttestations(input.signer, [audit])
   return { level, ...outcome('sent', `reported level ${level} for agent ${agentId} (round ${state.round})`, sent.hash) }

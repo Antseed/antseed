@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 import { z } from 'zod'
 import { readJsonIfExists, writeTextAtomic } from '../atomic-files.js'
-import { ConfirmAnswerSchema, ConfirmTurnSchema, SignedAuditSchema } from './messages.js'
+import { ConfirmAnswerSchema, ConfirmTurnSchema, SignedAuditSchema, SignedTeeAuditSchema } from './messages.js'
 
 /** One of this auditor's signed audits that is not on-chain yet, with what this machine needs to send and record it. */
 const HeldAuditSchema = z.object({
@@ -19,6 +19,9 @@ const HeldAuditSchema = z.object({
   packagePath: z.string().nullable(),
 })
 
+/** One of this auditor's NONEs that is not on-chain yet; `audit.finishedAt` and `shared` as above. Its check stays on this machine. */
+const HeldNoneSchema = z.object({ audit: SignedTeeAuditSchema, shared: z.boolean() })
+
 const OwnStateSchema = z.object({
   version: z.literal(1),
   auditor: z.string(),
@@ -26,6 +29,7 @@ const OwnStateSchema = z.object({
   /** Unix seconds of this epoch's first exchange. */
   startedAt: z.number(),
   audits: z.array(HeldAuditSchema),
+  nones: z.array(HeldNoneSchema).default([]),
   confirming: z.array(ConfirmTurnSchema),
   answers: z.array(ConfirmAnswerSchema),
   /** Links of other auditors' evidence that could not be fetched, to when. */
@@ -33,6 +37,7 @@ const OwnStateSchema = z.object({
 })
 
 export type HeldAudit = z.infer<typeof HeldAuditSchema>
+export type HeldNone = z.infer<typeof HeldNoneSchema>
 /** What this auditor holds for the channel. Only `verifier exchange` writes it; `run` and `submit` read it. */
 export type OwnState = z.infer<typeof OwnStateSchema>
 

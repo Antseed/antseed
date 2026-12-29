@@ -5,7 +5,7 @@ import { Contract, getAddress, type AbstractSigner } from 'ethers'
 import { canonicalHashBytes32 } from '@antseed/fingerprints'
 import { teeLevelFromVerify } from '@antseed/antseed-verifier/tee-level'
 import type { PeerInfo } from '@antseed/node'
-import { AUDITOR_ROLE, TEE_LEVEL, contractRevert, type VerificationV2Suite } from '@antseed/node/payments'
+import { AUDITOR_ROLE, TEE_LEVEL, contractRevert, type TeeAuditMessage, type VerificationV2Suite } from '@antseed/node/payments'
 import { TEE_VERIFIER_ID, teeControlFileName, type TeeClaim, type TeeEvidence, type TeeSnapshot } from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { TEE_CHECK_LIMIT_MS } from '../../proxy/tee-control.js'
@@ -42,6 +42,16 @@ export interface TeeCheckRecordV1 extends TeeLevelVerdictLike {
 
 /** How often `--all` checks a seller again that this payout attested in the agent's round: its level or image may have changed. */
 export const TEE_RECHECK_MS = 24 * 60 * 60_000
+
+/** This auditor's NONEs that wait for the other auditors (`exchange-tee.ts`). */
+export interface WaitingNones {
+  /** Whether one on this agent and owner still waits: `--all` leaves the seller alone meanwhile. */
+  waits(agentId: bigint, owner: string): Promise<boolean>
+  /** Whether the NONE goes to the others first; false when it is to be sent now. */
+  hold(none: TeeAuditMessage): Promise<boolean>
+  /** The seller passed: whatever waits on it is not sent any more. */
+  drop(agentId: bigint): Promise<void>
+}
 
 /** One local HTTP call to the running buyer: its status and parsed JSON body. */
 export type ProxyPost = (url: string, token: string, body: unknown) => Promise<{ status: number; body: unknown }>
@@ -239,6 +249,8 @@ export async function attestTeeFromProxy(input: {
   agentId?: bigint
   /** Skips the check when this payout attested the agent in its current round and the last check is newer than `TEE_RECHECK_MS`. */
   unlessReportedBy?: string
+  /** Default: every NONE is sent at once. */
+  nones?: WaitingNones
   loadSnapshot?: (dataDir: string) => Promise<BuyerProxySnapshot>
   post?: ProxyPost
   sleep?: (ms: number) => Promise<void>
@@ -280,6 +292,9 @@ export async function attestTeeFromProxy(input: {
   }
   const own = await ownRefusal(resolved.agentId, [resolved.owner])
   if (own) return { ...outcome('skipped', own), agentId: resolved.agentId }
+  if (input.unlessReportedBy !== undefined && await input.nones?.waits(resolved.agentId, resolved.owner)) {
+    return { ...outcome('already', `this auditor's NONE on agent ${resolved.agentId} waits for the other auditors`), agentId: resolved.agentId }
+  }
   if (input.unlessReportedBy !== undefined && await tee.hasReported(resolved.agentId, false, input.unlessReportedBy)) {
     const last = await readJsonIfExists<{ checkedAt: number }>(lastCheckPath(input.evidenceDir, resolved.agentId, await input.signer.getAddress()))
     if (last && Date.now() - last.checkedAt < TEE_RECHECK_MS) {
@@ -302,6 +317,7 @@ async function checkAndReport(input: {
   owner: string
   epoch: bigint
   revokeOnly: boolean
+  nones?: WaitingNones
   post?: ProxyPost
   sleep?: (ms: number) => Promise<void>
 }): Promise<TeeAttestOutcome> {
@@ -321,13 +337,17 @@ async function checkAndReport(input: {
   const recordPath = teeCheckRecordPath(input.evidenceDir, record)
   await mkdir(join(input.evidenceDir, 'tee'), { recursive: true })
   await writeFile(recordPath, `${JSON.stringify(record, null, 2)}\n`)
+  if (!record.inconclusive && record.level !== TEE_LEVEL.NONE) await input.nones?.drop(agentId)
   if (input.revokeOnly && record.level !== TEE_LEVEL.NONE) {
     return {
       ...outcome('skipped', `${peer.peerId} no longer owns agent ${agentId}, so its check can only revoke the attestation it left there, and it passed: ${record.reason}`),
       agentId, record, recordPath,
     }
   }
-  const result = await submitTeeAttestation({ suite: input.suite, signer: input.signer, agentId, verdict: record, evidenceHash: canonicalHashBytes32(record) })
+  const result = await submitTeeAttestation({
+    suite: input.suite, signer: input.signer, agentId, verdict: record, evidenceHash: canonicalHashBytes32(record),
+    ...(input.nones ? { hold: input.nones.hold } : {}),
+  })
   // Not after a report that failed, or a check that judged nothing: `--all` then tries again on its next run.
   if (result.status !== 'refused' && !record.inconclusive) {
     await writeJsonAtomic(lastCheckPath(input.evidenceDir, agentId, await input.signer.getAddress()), { checkedAt: record.check.checkedAt })
@@ -335,10 +355,16 @@ async function checkAndReport(input: {
   return { ...result, agentId, record, recordPath }
 }
 
+/** The buyer proxy checks only sellers that do. */
+export function advertisesTee(peer: Pick<PeerInfo, 'capabilities'>): boolean {
+  return parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)
+}
+
 /**
  * The whole `--all` flow: every seller the running buyer knows that advertises a TEE, one at a time. Asks the buyer for
  * nothing unless this auditor holds the TEE role in the current epoch. A seller this payout already attested in the
  * agent's current round is checked again only once a day (`TEE_RECHECK_MS`), and reported if its level or image changed.
+ * One whose NONE waits for the other auditors (`WaitingNones`) is not checked until that is over.
  * The auditor's own operator's sellers (`ownAgentRefusal`), those with no on-chain agent of their own and those behind a
  * seller contract are skipped; one whose chain reads, check or report fail is refused, and the sellers after it are still
  * checked.
@@ -348,6 +374,7 @@ export async function attestTeeSellers(input: {
   signer: AbstractSigner
   dataDir: string
   evidenceDir: string
+  nones?: WaitingNones
   loadSnapshot?: (dataDir: string) => Promise<BuyerProxySnapshot>
   post?: ProxyPost
   sleep?: (ms: number) => Promise<void>
@@ -363,13 +390,14 @@ export async function attestTeeSellers(input: {
   }
   const payout = await suite.auditorRegistry.payoutOfAt(self, epoch)
   const snapshot = await (input.loadSnapshot ?? loadBuyerProxySnapshot)(dataDir)
-  const peers = snapshot.peers.filter((peer) => parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID))
+  const peers = snapshot.peers.filter(advertisesTee)
   const sellers: Array<TeeAttestOutcome & { peerId: string }> = []
   for (const peer of peers) {
     let result: TeeAttestOutcome
     try {
       result = await attestTeeFromProxy({
         suite, signer, dataDir, evidenceDir, peerId: peer.peerId, unlessReportedBy: payout, loadSnapshot: async () => snapshot,
+        ...(input.nones ? { nones: input.nones } : {}),
         ...(input.post ? { post: input.post } : {}), ...(input.sleep ? { sleep: input.sleep } : {}),
       })
       // Refused before any check: what the seller registered or advertises is wrong, not this auditor's work.

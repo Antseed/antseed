@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { SILENT_AFTER_SECONDS } from '../audit-handover.js'
-import type { AuditorState, SignedAudit } from './messages.js'
+import type { AuditorState, SignedAudit, SignedTeeAudit } from './messages.js'
 import { loadOwnState, saveOwnState, type OwnState } from './own-state.js'
 import { EPOCH, kbfAudit, randomHash, state } from './state.test-support.js'
 import type { ChannelStore } from './store.js'
@@ -13,7 +13,7 @@ import { channelView } from './view.js'
 const [A, B] = ['0x1000000000000000000000000000000000000001', '0x2000000000000000000000000000000000000002'] as const
 const NOW = 100_000
 const own = (audits: SignedAudit[] = []): OwnState => ({
-  version: 1, auditor: A, epoch: EPOCH, startedAt: 1, confirming: [], answers: [], unfetched: {},
+  version: 1, auditor: A, epoch: EPOCH, startedAt: 1, nones: [], confirming: [], answers: [], unfetched: {},
   audits: audits.map((audit) => ({ audit, shared: true, model: 'kimi-k3', key: 'kimi-k3', runId: 'run', evidencePath: '/e.json', packagePath: null })),
 })
 const store = (ownPostAt: number, audits: SignedAudit[]): ChannelStore => ({
@@ -58,6 +58,19 @@ test('a confirmation this auditor took on counts from its own state, the others\
   const posts = { [A]: { id: 'a', createdAt: NOW, state: state({ confirming: [turn(3)] }) }, [B]: { id: 'b', createdAt: NOW, state: state({ confirming: [theirs] }) } }
   const { reports } = channelView({ ...own(), confirming: [mine] }, { ...store(NOW, []), posts }, NOW)
   assert.deepEqual(reports.turns, [{ ...theirs, auditor: B }, { ...mine, auditor: A }])
+})
+
+test('NONEs and what was found on them are apart from the reports on services; an attestation is no request', () => {
+  const none = (auditor: string, level = 0): SignedTeeAudit => {
+    const { evidenceHash, signature } = kbfAudit(auditor, 1)
+    return { kind: 'tee', auditor, epoch: EPOCH, round: 3, agentId: '5', owner: B, level, imageDigest: `0x${'0'.repeat(64)}`, evidenceHash, signature, finishedAt: 1 }
+  }
+  const [mine, theirs] = [none(A), none(B)]
+  const answer = { kind: 'tee' as const, agentId: '5', owner: B, round: 3, to: A, level: 1, answeredAt: 2 }
+  const posts = { [A]: { id: 'a', createdAt: NOW, state: state() }, [B]: { id: 'b', createdAt: NOW, state: state({ audits: [theirs, none(B, 1)], answers: [answer] }) } }
+  const view = channelView({ ...own(), nones: [{ audit: mine, shared: true }] }, { ...store(NOW, []), posts }, NOW)
+  assert.deepEqual(view.tee, { nones: [theirs, mine], answers: [{ ...answer, auditor: B }] })
+  assert.deepEqual([view.reports.audits, view.reports.answers], [[], []])
 })
 
 test('own state is for this user and this epoch only, and a broken file counts as none', async (t) => {

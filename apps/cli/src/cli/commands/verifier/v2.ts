@@ -12,6 +12,7 @@ import { loadConfig } from '../../../config/loader.js'
 import type { AntseedConfig } from '../../../config/types.js'
 import { requireTeeVerificationSuite, requireVerificationSuite } from '../../payment-utils.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
+import { waitingNones } from './exchange-tee.js'
 import { getGlobalOptions } from '../types.js'
 import { describeChecks } from '../../../verifier/publish/billing.js'
 import { recordEpochBoundary } from '../../../verifier/publish/boundaries.js'
@@ -280,14 +281,16 @@ function registerTeeCommands(verifier: Command): void {
     const suite = requireTeeVerificationSuite(config, options.rpcUrl ? { rpcUrl: options.rpcUrl } : {})
     await suite.assertTeeWiring()
     const { wallet } = await resolveAuditorSigner({ config: config.verifier, dataDir: globals.dataDir, ...(options.keystore ? { keystoreFlag: options.keystore } : {}) })
-    return { suite, wallet, dataDir: globals.dataDir, evidenceDir: config.verifier?.evidenceDir ?? join(globals.dataDir, 'verifier', 'evidence') }
+    const { dataDir } = globals
+    const evidenceDir = config.verifier?.evidenceDir ?? join(dataDir, 'verifier', 'evidence')
+    return { suite, wallet, dataDir, evidenceDir, nones: waitingNones({ suite, signer: wallet, config, dataDir, evidenceDir }) }
   }
   const tee = verifier.command('tee').description('Report and show TEE attestations (AntseedTeeAttestationAudits)')
   tee
     .command('attest')
-    .description('Check sellers\' TEEs through the running buyer now and report the level each check supports')
+    .description('Check sellers\' TEEs through the running buyer now and report the level each check supports; a failed check of an attested seller goes to the other auditors first (`verifier exchange`)')
     .option('--peer <peerId>', 'check this seller; the report is for its on-chain agent')
-    .option('--all', 'check every discovered seller that advertises a TEE, those this auditor already attested in the current round once a day; `verifier watch` runs this')
+    .option('--all', 'check every discovered seller that advertises a TEE, those this auditor already attested in the current round once a day, and those whose NONE waits for the other auditors not at all; `verifier watch` runs this')
     .option('--agent <id>', 'with --peer: refuse unless this is the seller\'s on-chain agent, or one it moved to another wallet with a live attestation, which the check can then only revoke')
     .option('--keystore <path>', 'sign with this encrypted JSON keystore')
     .option('--rpc-url <url>', 'Base JSON-RPC URL override')
@@ -295,17 +298,17 @@ function registerTeeCommands(verifier: Command): void {
       if (Boolean(options.peer) === (options.all === true)) throw new Error('pass either --peer <peerId> or --all')
       if (options.all && options.agent) throw new Error('--agent goes with --peer, not with --all')
       const agentId = options.agent === undefined ? undefined : parseAgentId(options.agent)
-      const { suite, wallet, dataDir, evidenceDir } = await context(options, command)
+      const { suite, wallet, dataDir, evidenceDir, nones } = await context(options, command)
       if (options.all) {
         const { standing, sellers } = await attestTeeSellers({
-          suite, signer: wallet, dataDir, evidenceDir, onResult: (peerId, result) => print(`${peerId} TEE`, result),
+          suite, signer: wallet, dataDir, evidenceDir, nones, onResult: (peerId, result) => print(`${peerId} TEE`, result),
         })
         print('TEE attestations', standing)
         if (sellers.some((seller) => seller.status === 'refused')) process.exitCode = 1
         return
       }
       const result = await attestTeeFromProxy({
-        suite, signer: wallet, dataDir, evidenceDir, peerId: options.peer!, ...(agentId !== undefined ? { agentId } : {}),
+        suite, signer: wallet, dataDir, evidenceDir, nones, peerId: options.peer!, ...(agentId !== undefined ? { agentId } : {}),
       })
       if (result.recordPath) console.log(chalk.dim(`evidence: ${result.recordPath}`))
       print(`${result.agentId !== undefined ? `agent ${result.agentId}` : options.peer} TEE`, result)
@@ -322,8 +325,9 @@ function registerTeeCommands(verifier: Command): void {
       const agentId = parseAgentId(options.agent)
       const record = JSON.parse(await readFile(options.result, 'utf8')) as TeeLevelVerdictLike | null
       if (typeof record?.level !== 'number') throw new Error(`${options.result} has no numeric level`)
-      const { suite, wallet } = await context(options, command)
-      const result = await submitTeeAttestation({ suite, signer: wallet, agentId, verdict: record, evidenceHash: canonicalHashBytes32(record) })
+      const { suite, wallet, nones } = await context(options, command)
+      const result = await submitTeeAttestation({ suite, signer: wallet, agentId, verdict: record, evidenceHash: canonicalHashBytes32(record), hold: nones.hold })
+      if (result.level !== TEE_LEVEL.NONE && (result.status === 'sent' || result.status === 'already')) await nones.drop(agentId)
       print(`agent ${agentId} TEE`, result)
       if (result.status === 'refused') process.exitCode = 1
     })
