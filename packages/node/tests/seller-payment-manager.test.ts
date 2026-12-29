@@ -3674,6 +3674,46 @@ describe('SellerPaymentManager', () => {
         expect(mgr.getReserveMax(channelId)).toBe(4_000_000n);
       });
 
+      it('keeps a restarted one-off channel\'s stored top-up until its auth\'s metadata is restored, then submits it with those bytes', async () => {
+        const channelId = makeChannelId(51);
+        const deadline = Math.floor(Date.now() / 1000) + 3600;
+        // As the contract does: it checks the buyer's signature over the metadata bytes sent with it.
+        const topUp = vi.fn<Parameters<ChannelsClient['topUp']>, Promise<string>>(async (_signer, _channel, _amount, metadata) => {
+          if (metadata !== encodeMetadataV4(0n, 0n, 0n)) throw new Error('execution reverted: InvalidSignature()');
+          return '0xtopup';
+        });
+        // A one-off job whose create was accepted at a 1.0M opening reserve, with its top-up to 4.0M stored before the restart.
+        const { mgr, sig, zeroV4 } = await startSeller(channelId, { deposit: 1_000_000n }, {
+          channelKind: CHANNEL_KIND.ONE_OFF, requestCount: 1, tokensDelivered: '0', previousConsumption: '1000000',
+          reserveMaxAmount: '4000000', latestReserveAuthSig: '0xreserve', latestReserveDeadline: deadline,
+        }, (started) => {
+          vi.spyOn(started.channelsClient, 'topUp').mockImplementation(topUp);
+        });
+
+        // The probe is down: which bytes the auth was signed over is unknown, so nothing is submitted and the top-up stays.
+        expect(topUp).not.toHaveBeenCalled();
+        expect(store.getChannel(channelId)).toMatchObject({
+          status: CHANNEL_STATUS.ACTIVE, reserveMaxAmount: '4000000', latestReserveAuthSig: '0xreserve',
+        });
+        await mgr.checkTimeouts();
+        expect(topUp).not.toHaveBeenCalled();
+        expect(store.getChannel(channelId)!.latestReserveAuthSig).toBe('0xreserve');
+
+        // The RPC answers: the next periodic pass submits it with the bytes the buyer signed.
+        probe.mockResolvedValue(noFacade);
+        await mgr.checkTimeouts();
+        await vi.waitFor(() => expect(mgr.getReserveMax(channelId)).toBe(4_000_000n));
+
+        expect(topUp).toHaveBeenCalledTimes(1);
+        const [, toppedChannel, settleAmount, metadata, settleSig, newMax, newDeadline, reserveSig] = topUp.mock.calls[0]!;
+        expect([toppedChannel, settleAmount, metadata, settleSig, newMax, newDeadline, reserveSig])
+          .toEqual([channelId, 1_000_000n, zeroV4, sig, 4_000_000n, BigInt(deadline), '0xreserve']);
+
+        // Only once.
+        await mgr.checkTimeouts();
+        expect(topUp).toHaveBeenCalledTimes(1);
+      });
+
       it('drops a stored top-up that expired during the outage instead of submitting it, and keeps the channel', async () => {
         const channelId = makeChannelId(47);
         const startedAt = Date.now();

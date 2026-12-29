@@ -2140,22 +2140,33 @@ export class SellerPaymentManager {
   /**
    * After a restart, finish the top-up of a one-off channel whose create was
    * accepted before the stop: one the chain already applied is recorded, one
-   * it did not is sent again with the stored signatures.
+   * it did not is sent again with the stored signatures. False, with nothing
+   * sent and the stored top-up kept, while the latest auth's signed metadata
+   * waits for the channels contract probe: the contract would reject the auth
+   * with other bytes, and a failed top-up is forgotten. The caller retries on
+   * its next pass.
    */
-  private _resumeOneOffTopUp(channel: StoredChannel, onChainDeposit: bigint): void {
+  private async _resumeOneOffTopUp(channel: StoredChannel, onChainDeposit: bigint): Promise<boolean> {
     const channelId = channel.sessionId;
     const newMaxAmount = BigInt(channel.reserveMaxAmount ?? '0');
     const deadline = channel.latestReserveDeadline ?? channel.deadline;
     if (onChainDeposit >= newMaxAmount) {
       this._recordOneOffTopUp(channelId, onChainDeposit, deadline, BigInt(channel.authMax || '0'));
-      return;
+      return true;
     }
+    const repair = this._restoreSignedMetadataIfMissing(channelId);
+    if (repair && !(await repair)) {
+      debugLog(`[SellerPayment] Deferring one-off top-up after restart: channel=${channelId.slice(0, 18)}... its auth's signed metadata waits for the channels contract probe`);
+      return false;
+    }
+    // Read after the repair: a newer auth may have arrived meanwhile, with its own metadata.
     const auth = this._latestAuth.get(channelId);
-    if (!auth?.spendingAuthSig || !channel.latestReserveAuthSig) return;
+    if (!auth?.spendingAuthSig || !channel.latestReserveAuthSig) return true;
     debugLog(`[SellerPayment] Resuming one-off top-up after restart: channel=${channelId.slice(0, 18)}... newMax=${newMaxAmount}`);
     this._submitOneOffTopUp(channelId, {
       auth, newMaxAmount, deadline, reserveAuthSig: channel.latestReserveAuthSig, buyerPeerId: channel.peerId, funded: true,
     });
+    return true;
   }
 
   /**
@@ -2244,7 +2255,8 @@ export class SellerPaymentManager {
             await this.closeOneOffChannel(channel.sessionId, 'restarted before the create was accepted');
             continue;
           }
-          this._resumeOneOffTopUp(live, state.channel.deposit);
+          // Marked again while its auth's signed metadata waits for the probe: a later pass resumes it.
+          if (!(await this._resumeOneOffTopUp(live, state.channel.deposit))) this._topUpRestoreDeferred.add(channel.sessionId);
         }
         const age = now - channel.reservedAt;
         const spent = this._spent.get(channel.sessionId) ?? 0n;
