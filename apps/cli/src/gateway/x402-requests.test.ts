@@ -424,6 +424,18 @@ test('a payment whose request failed buys it again at the same price, also after
   await restarted
   assert.equal((await ask('tx-3')).status, 200)
   assert.equal(settled.length, 4)
+
+  // Nor does a client pay that has sent its payment, but not settled it yet.
+  const checking = holdBack('preview')
+  const asked = ask('tx-4')
+  const check = await checking
+  const stopped = restart()
+  check()
+  assert.equal((await asked).status, 503)
+  assert.match(logged.at(-1)!, /the gateway is stopping$/)
+  http.globalAgent.destroy()
+  await stopped
+  assert.equal(settled.length, 4)
 })
 
 test('a payment buys five tries at most, also across restarts', async (t) => {

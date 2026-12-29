@@ -126,8 +126,8 @@ interface Sellers {
   room: ReadonlyMap<string, number>
 }
 
-/** The gateway that sells, and the port that it listens on. */
-type Gateway = Pick<GatewayServerOptions, 'accounting' | 'controlSecret' | 'listenHost' | 'onLog'> & { port: number }
+/** The gateway that sells, and the port that it listens on: 0 once it is stopping. */
+type Gateway = Pick<GatewayServerOptions, 'accounting' | 'controlSecret' | 'listenHost' | 'onLog'> & { port: () => number }
 
 /** The gateway's own answer to a sold request. */
 interface GatewayAnswer { status: number; headers: http.IncomingHttpHeaders; body: Buffer }
@@ -195,6 +195,8 @@ export class X402Requests {
       if (reservation.status !== 204) throw failureOf(reservation)
       // A client that has left does not pay. One that leaves later can come back for its answer.
       if (res.destroyed) return
+      // Nobody pays once the gateway is stopping: it could no longer send itself the request.
+      portOf(gateway)
       const settlement = await this._settle(sale)
       res.setHeader(PAYMENT_RESPONSE_HEADER, encodeHeaderJson(settlement))
       if (!settlement.success) return await askToPay(settlement.errorReason ?? 'unexpected_settle_error')
@@ -356,9 +358,9 @@ export class X402Requests {
   }
 
   /** Sends a sold request to the gateway itself, as the key of the sales. */
-  private async _askGateway({ tag, payer, body }: Sale, { port, listenHost, controlSecret }: Gateway): Promise<GatewayAnswer> {
-    // Without a port, this would go to port 80, with the control secret.
-    if (!port) throw new Error('the gateway is stopping')
+  private async _askGateway({ tag, payer, body }: Sale, gateway: Gateway): Promise<GatewayAnswer> {
+    const { listenHost, controlSecret } = gateway
+    const port = portOf(gateway)
     const headers = {
       'content-type': 'application/json',
       ...internalKeyHeaders(this._config.keyId, controlSecret ?? ''),
@@ -418,6 +420,13 @@ export class X402Requests {
       return found
     }
   }
+}
+
+/** The port of the gateway. Throws once it is stopping: a request would go to port 80 then, with the control secret. */
+function portOf(gateway: Gateway): number {
+  const port = gateway.port()
+  if (!port) throw new Error('the gateway is stopping')
+  return port
 }
 
 function sha256(data: string | Buffer): string {
