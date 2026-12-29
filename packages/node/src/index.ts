@@ -108,6 +108,7 @@ export { isReasoningEffort } from '@antseed/protocol/reasoning';
 
 // Types (re-export everything)
 export * from './types/index.js';
+export { FlaggedPeers, type PeerFlag } from './flagged-peers.js';
 export * from './billing/index.js';
 export { canonicalModelKey, preferredModelDisplayName, sameCanonicalModel } from './model-identity.js';
 export {
@@ -208,6 +209,11 @@ export {
   VIDEO_OPTION_PRICING_METADATA_VERSION,
   REFERENCE_VIDEO_PRICING_METADATA_VERSION,
   INPUT_IMAGE_PRICING_METADATA_VERSION,
+  PROMPT_LIMIT_METADATA_VERSION,
+  QUANTIZATION_METADATA_VERSION,
+  MAX_CAPABILITY_QUANTIZATION_LENGTH,
+  CAPABILITY_QUANTIZATION_PATTERN,
+  isServiceQuantization,
   speechVoiceProblem,
   type PeerMetadata,
   type PeerVerifications,
@@ -298,6 +304,11 @@ export {
   type SweepProfitEstimate,
   type SweepEventConfirmation,
 } from './payments/evm/deposit-relay-client.js';
+export {
+  UsdcAuthorizationClient,
+  type UsdcAuthorizationClientConfig,
+  type TransferAuthorizationParams,
+} from './payments/evm/usdc-authorization-client.js';
 export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult, type SweepRelayFailure } from './payments/deposit-relayer.js';
 export { ChannelsClient, type ChannelsClientConfig, type ChannelInfo, type AgentStats } from './payments/evm/channels-client.js';
 export {
@@ -350,6 +361,13 @@ export {
 export { exposedResponseHeaders, isExposedResponseHeader } from './utils/response-headers.js';
 export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
+export {
+  isBrowserContextHeader,
+  isIpLiteralHost,
+  isLocalOrigin,
+  isLoopbackHost,
+  nonLocalRequestReason,
+} from './utils/local-request-guard.js';
 export {
   signSpendingAuth,
   signReserveAuth,
@@ -455,7 +473,7 @@ export { formatUsdc, parseUsdc } from './payments/usdc-utils.js';
 export { ProxyMux } from './proxy/proxy-mux.js';
 export { encodeHttpRequest, encodeHttpResponse, decodeHttpRequest, decodeHttpResponse } from './proxy/request-codec.js';
 export { SweepMux, type SweepMessageHandler } from './p2p/sweep-mux.js';
-export { encodeSweepRequest, decodeSweepRequest, encodeSweepReceipt, decodeSweepReceipt } from './p2p/sweep-codec.js';
+export { encodeSweepRequest, decodeSweepRequest, encodeSweepReceipt, decodeSweepReceipt, encodeTransferRequest, decodeTransferRequest, MAX_TRANSFER_SIGNATURE_BYTES } from './p2p/sweep-codec.js';
 export {
   VerificationMux,
   VerificationSampler,

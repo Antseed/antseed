@@ -44,6 +44,7 @@ export interface VerifyResult {
   /** Overall pass/fail. The buyer applies its own policy (optional vs required). */
   ok: boolean
   claims: ClaimResult[]
+  readonly metadata?: Record<string, unknown>
 }
 
 /** A request the verifier issues to the seller over the existing buyer<->seller comms. */

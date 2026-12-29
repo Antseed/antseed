@@ -1,0 +1,3 @@
+### Fixed
+
+- Buyers (`@antseed/node`, CLI, desktop, gateway): a seller no longer drops to a low trust score while the chain RPC is failing, for example right after a restart. Its verified identity is scored only once the chain has been read, a failed read keeps the last known score, and a failed Multicall3 check no longer leaves a partial score in place for two minutes. A seller never read before stays at `trust unknown` until then, also across a restart. A seller that gives up its agent id loses the score its stake and usage earned, and a proven wash trader that does so stays at 0. After a newer announcement retires a seller contract, the buyer uses the seller's own address for new channels instead of refusing the seller; existing channels stay on theirs. Fixes #2096.

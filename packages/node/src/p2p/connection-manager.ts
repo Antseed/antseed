@@ -24,6 +24,7 @@ import {
   type ConnectionAuthEnvelope,
   type TcpEncAckMessage,
   type TcpEncOffer,
+  type VerifyConnectionAuthResult,
   NonceReplayGuard,
   buildConnectionAuthEnvelope,
   buildSdpAuthEnvelope,
@@ -35,6 +36,7 @@ import {
   verifyTcpEncOffer,
 } from "./connection-auth.js";
 import {
+  type SessionKeys,
   type TransportCrypto,
   createTransportCrypto,
   deriveSessionKeys,
@@ -977,6 +979,8 @@ export class ConnectionManager extends EventEmitter {
     endpoint: PeerEndpoint,
   ): void {
     const socket = this._connectOutboundSocket(endpoint);
+    // Lets close() and fail() destroy the socket before attachRawSocket takes over.
+    conn.attachSignalingSocket(socket);
 
     // Once offered, the handshake fails closed on timeout — never a plaintext downgrade.
     const useEncryption =
@@ -1047,19 +1051,27 @@ export class ConnectionManager extends EventEmitter {
           return;
         }
 
-        const keys = deriveSessionKeys(
-          ephemeral.privateKey,
-          ack.pub!,
-          {
-            initiatorPeerId: this._localPeerId!,
-            responderPeerId: config.remotePeerId,
-            initiatorNonce: auth.nonce,
-            responderNonce: ack.nonce!,
-            initiatorPubHex: ephemeral.publicKeyHex,
-            responderPubHex: ack.pub!,
-          },
-          true,
-        );
+        let keys: SessionKeys;
+        try {
+          keys = deriveSessionKeys(
+            ephemeral.privateKey,
+            ack.pub!,
+            {
+              initiatorPeerId: this._localPeerId!,
+              responderPeerId: config.remotePeerId,
+              initiatorNonce: auth.nonce,
+              responderNonce: ack.nonce!,
+              initiatorPubHex: ephemeral.publicKeyHex,
+              responderPubHex: ack.pub!,
+            },
+            true,
+          );
+        } catch {
+          // A low-order key (all-zero shared secret) is rejected by the key exchange.
+          conn.fail(new Error(`Encrypted transport handshake with ${config.remotePeerId} failed: invalid enc-ack key`));
+          socket.destroy();
+          return;
+        }
         conn.attachRawSocket(
           socket,
           remaining.length > 0 ? new Uint8Array(remaining) : undefined,
@@ -1153,13 +1165,19 @@ export class ConnectionManager extends EventEmitter {
         return;
       }
 
-      let intro: InitialWireMessage;
+      let parsed: unknown;
       try {
-        intro = JSON.parse(line) as InitialWireMessage;
+        parsed = JSON.parse(line);
       } catch {
         socket.destroy();
         return;
       }
+      // Valid JSON can still be null, a number or an array; only an object can be an intro.
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        socket.destroy();
+        return;
+      }
+      const intro = parsed as InitialWireMessage;
       if (intro.type !== "intro" && intro.type !== "hello") {
         socket.destroy();
         return;
@@ -1168,13 +1186,20 @@ export class ConnectionManager extends EventEmitter {
       const wireEncPub = intro.type === "intro" && typeof intro.enc?.pub === "string"
         ? intro.enc.pub
         : null;
-      const verified = verifyConnectionAuthEnvelope({
-        type: intro.type,
-        auth: intro.auth,
-        wireCapabilities: intro.capabilities,
-        wireEncPub,
-        replayGuard: this._introReplayGuard,
-      });
+      let verified: VerifyConnectionAuthResult;
+      try {
+        verified = verifyConnectionAuthEnvelope({
+          type: intro.type,
+          auth: intro.auth,
+          wireCapabilities: intro.capabilities,
+          wireEncPub,
+          replayGuard: this._introReplayGuard,
+        });
+      } catch {
+        // This runs in a socket callback: a throw here would end the listening process.
+        socket.destroy();
+        return;
+      }
       if (!verified.ok || !verified.peerId) {
         socket.destroy();
         return;
@@ -1352,21 +1377,27 @@ export class ConnectionManager extends EventEmitter {
       ephemeral.publicKeyHex,
       intro.auth.nonce,
     );
+    let keys: SessionKeys;
+    try {
+      keys = deriveSessionKeys(
+        ephemeral.privateKey,
+        intro.enc!.pub,
+        {
+          initiatorPeerId: remotePeerId,
+          responderPeerId: this._localPeerId,
+          initiatorNonce: intro.auth.nonce,
+          responderNonce: ack.nonce,
+          initiatorPubHex: intro.enc!.pub,
+          responderPubHex: ephemeral.publicKeyHex,
+        },
+        false,
+      );
+    } catch {
+      // A low-order key (all-zero shared secret) is rejected by the key exchange; no ack is sent.
+      socket.destroy();
+      return;
+    }
     this._sendLine(socket, ack);
-
-    const keys = deriveSessionKeys(
-      ephemeral.privateKey,
-      intro.enc!.pub,
-      {
-        initiatorPeerId: remotePeerId,
-        responderPeerId: this._localPeerId,
-        initiatorNonce: intro.auth.nonce,
-        responderNonce: ack.nonce,
-        initiatorPubHex: intro.enc!.pub,
-        responderPubHex: ephemeral.publicKeyHex,
-      },
-      false,
-    );
     this._acceptTcpInbound(socket, remotePeerId, remainingData, remoteCapabilities, createTransportCrypto(keys));
   }
 
