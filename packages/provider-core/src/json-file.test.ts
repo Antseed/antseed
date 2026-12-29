@@ -128,6 +128,15 @@ describe('writeJsonFileAtomic', () => {
     expect([...seen]).toEqual(['record.json']);
     expect(readJsonRecordStrict(dir, 'record.json')).toEqual({ i: 4 });
   });
+
+  it('writes a record whose name is close to the file system\'s 255-byte limit', () => {
+    dir = mkdtempSync(join(tmpdir(), 'json-file-'));
+    // The temporary file's name doesn't grow with the record's, so any name the file system takes can be written.
+    const name = `${'r'.repeat(245)}.json`;
+    writeJsonFileAtomic(dir, name, { a: 1 });
+    expect(readJsonRecordStrict(dir, name)).toEqual({ a: 1 });
+    expect(readdirSync(dir)).toEqual([name]);
+  });
 });
 
 describe('readDurableJsonRecord', () => {

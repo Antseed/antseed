@@ -18,8 +18,10 @@
  * A seller also announces how each model served all its buyers in the last
  * hour. Until this buyer has its own record of the seller on a model, those
  * figures stand in for the defaults: the reported success rate replaces the
- * prior (capped, since sellers grade themselves) and the reported speed
- * replaces the network typical. The buyer's own requests outweigh it quickly.
+ * prior (capped, since sellers grade themselves) and the reported speed and
+ * first-token time replace the network typical (bounded to at most
+ * MAX_REPORTED_SPEED_FACTOR times better, for the same reason). The buyer's
+ * own requests outweigh it quickly.
  *
  * Nothing here talks to anyone: it is local state plus public metadata.
  */
@@ -49,6 +51,8 @@ export const UNHEALTHY_SUCCESS_PROBABILITY = 0.5
 export const MIN_REPORTED_REQUESTS = 10
 /** Sellers grade themselves: a reported success rate never makes the prior better than this. */
 export const MAX_REPORTED_SUCCESS_PRIOR = 0.95
+/** Sellers grade themselves: a reported speed never counts as more than this many times the network's typical speed. */
+export const MAX_REPORTED_SPEED_FACTOR = 2
 
 /** Weight of a seller's record on its other models, for a model with no data of its own. */
 const SELLER_WIDE_WEIGHT = 0.5
@@ -441,8 +445,15 @@ export function scoreAdaptiveRoute(
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
   const ownFirstTokenMs = observedFirstTokenMs(stats, shape.streamed)
-  const firstTokenMs = ownFirstTokenMs ?? input.reported?.firstTokenMsP50 ?? network.firstTokenMs
-  const fallbackSpeed = input.reported?.tokensPerSecondP50 ?? network.tokensPerSecond
+  const reportedFirstTokenMs = input.reported?.firstTokenMsP50
+  const fallbackFirstTokenMs = reportedFirstTokenMs !== undefined
+    ? Math.max(reportedFirstTokenMs, network.firstTokenMs / MAX_REPORTED_SPEED_FACTOR)
+    : network.firstTokenMs
+  const firstTokenMs = ownFirstTokenMs ?? fallbackFirstTokenMs
+  const reportedSpeed = input.reported?.tokensPerSecondP50
+  const fallbackSpeed = reportedSpeed !== undefined
+    ? Math.min(reportedSpeed, network.tokensPerSecond * MAX_REPORTED_SPEED_FACTOR)
+    : network.tokensPerSecond
   const ownTokensPerSecond = observedTokensPerSecond(stats, shape.streamed === true, fallbackSpeed)
   const tokensPerSecond = ownTokensPerSecond ?? fallbackSpeed
   const expectedSeconds = firstTokenMs / 1000 + shape.outputTokens / Math.max(1, tokensPerSecond)
