@@ -81,6 +81,8 @@ describe('metadata v22: cache-write prices and context tiers', () => {
     expect(fieldsOf(with_({ defaultPricing: { ...FLAT, cacheWriteUsdPerMillion: 1 } as never }))).toContain('providers[0].defaultPricing');
     expect(fieldsOf(with_({ services: ['flat'], serviceCategories: undefined }))).toContain('providers[0].servicePricing.long');
     expect(fieldsOf(with_({ servicePricing: { long: { ...EXTENDED, contextTiers: [] } } }))).toContain('providers[0].servicePricing.long');
+    // Signed like a service without a cached-input price, which bills cache hits at its input price.
+    expect(fieldsOf(with_({ servicePricing: { long: { ...EXTENDED, cachedInputUsdPerMillion: 1e-46 } } }))).toContain('providers[0].servicePricing.long');
   });
 
   it.each([20, 21])('leaves such a service out of a v%i document, with every entry for it, and drops a provider left with none', (version) => {

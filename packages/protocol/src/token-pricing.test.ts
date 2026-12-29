@@ -74,7 +74,22 @@ describe('extendedTokenPricingProblems', () => {
     const notAPrice = JSON.parse('{"toString":1,"valueOf":1}') as number;
     expect(extendedTokenPricingProblems({ ...BASE, contextTiers: [{ ...TIER, inputUsdPerMillion: notAPrice, cachedInputUsdPerMillion: notAPrice }] }, 'p'))
       .toEqual(['p.contextTiers[0].inputUsdPerMillion', 'p.contextTiers[0].cachedInputUsdPerMillion'].map((field) => `${field} must be a number from 0 to 1000000`));
-    expect(extendedTokenPricingProblems({ ...BASE, inputUsdPerMillion: notAPrice, contextTiers: [TIER] }, 'p')).toEqual([]);
+    expect(extendedTokenPricingProblems({ ...BASE, inputUsdPerMillion: notAPrice, contextTiers: [TIER] }, 'p')).toEqual(['p.inputUsdPerMillion must be a number from 0 to 1000000']);
+  });
+
+  it.each(['inputUsdPerMillion', 'outputUsdPerMillion', 'cachedInputUsdPerMillion'])('holds the %s of the service itself to the same range, and only beside the new prices', (field) => {
+    for (const price of [1e39, 1_000_001, -1, Number.NaN]) {
+      expect(extendedTokenPricingProblems({ ...BASE, cacheWriteUsdPerMillion: 0, [field]: price }, 'p')).toContain(`p.${field} must be a number from 0 to 1000000`);
+      expect(extendedTokenPricingProblems({ ...BASE, [field]: price }, 'p')).toEqual([]);
+    }
+  });
+
+  it('refuses a price above 0 that is signed as 0, in every field', () => {
+    const tiny = 1e-46;
+    const all = { inputUsdPerMillion: tiny, outputUsdPerMillion: tiny, cachedInputUsdPerMillion: tiny, cacheWriteUsdPerMillion: tiny };
+    const problems = extendedTokenPricingProblems({ ...all, contextTiers: [{ aboveInputTokens: 1, ...all }] }, 'p').filter((problem) => problem.endsWith('is signed as 0: set 0 or a higher price'));
+    expect(problems).toEqual(['', 'contextTiers[0].'].flatMap((level) => Object.keys(all).map((field) => `p.${level}${field} (1e-46) is signed as 0: set 0 or a higher price`)).sort((a, b) => problems.indexOf(a) - problems.indexOf(b)));
+    expect(problems).toHaveLength(8);
   });
 
   for (const [name, pricing] of refused) {
