@@ -1,19 +1,19 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { expect, it } from 'vitest'
 import type { Channel } from '../api/types'
-import { formatFromChannels, pendingSpend } from './channels'
+import { formatFromChannels, pendingBaseUnits } from './channels'
 import { channelsQuery } from './queries'
 
 const channel = (extra: Partial<Channel>) => ({ status: 'active', reserved: '1.000000', spent: '1.000000', settled: '0.000000', closeRequestedAt: null, contract: '0xc0', ...extra }) as Channel
 
 /** What the balance shows for these channels beside a wallet with this reserve, and when the list is asked for again. */
-function shown(channels: Channel[], reserved?: string, list: { unconfirmed: boolean; landing: boolean; balance?: string } = { unconfirmed: false, landing: false }, stale = false): [string, number | false] {
+function shown(channels: Channel[], reserved?: string, list: { unconfirmed: boolean; landing: boolean; balance?: string } = { unconfirmed: false, landing: false }, stale = false, lastActivityAt?: number): [string, number | false] {
   const queryClient = new QueryClient()
-  const options = channelsQuery('ws', false, reserved === undefined ? undefined : { available: '9.000000', reserved, stale })
+  const options = channelsQuery('ws', false, reserved === undefined ? undefined : { available: '9.000000', reserved, stale, lastActivityAt })
   queryClient.setQueryData(options.queryKey, { channels, ...list })
   const { data } = new QueryObserver(queryClient, { ...options, enabled: false }).getCurrentResult()
   const interval = options.refetchInterval as (query: unknown) => number | false
-  return [formatFromChannels(pendingSpend(data!.channels), data), interval(queryClient.getQueryCache().find({ queryKey: options.queryKey }))]
+  return [formatFromChannels(pendingBaseUnits(data!.channels), data), interval(queryClient.getQueryCache().find({ queryKey: options.queryKey }))]
 }
 
 it('shows spend as exact only while the channels add up to what the wallet has reserved', () => {
@@ -32,7 +32,7 @@ it('shows spend as exact only while the channels add up to what the wallet has r
   expect(shown([channel({})], '1.000000', { unconfirmed: false, landing: true })).toEqual(['About $1.00', 30_000])
   // A closed and an equal new channel leave the same total, so the list is read again beside any wallet. The table compares nothing.
   expect(shown([channel({})])[1]).toBe(false)
-  expect(formatFromChannels(1.2, undefined)).toBe('About $1.20')
+  expect(formatFromChannels(1_200_000n, undefined)).toBe('About $1.20')
 })
 
 it('does not show spend as exact beside a wallet read at another balance', () => {
@@ -40,6 +40,9 @@ it('does not show spend as exact beside a wallet read at another balance', () =>
   expect(shown([channel({})], '1.000000', { ...list, balance: '9000000 1000000' })[0]).toBe('$1.00')
   // A top-up took $1 from the available balance: as much is reserved as before, but the list does not show that $1 as settled.
   expect(shown([channel({})], '1.000000', { ...list, balance: '10000000 1000000' })[0]).toBe('About $1.00')
+  // The same amounts, but the deposits changed in between.
+  expect(shown([channel({})], '1.000000', { ...list, balance: '9000000 1000000 1700000016' }, false, 1_700_000_016)[0]).toBe('$1.00')
+  expect(shown([channel({})], '1.000000', { ...list, balance: '9000000 1000000 1700000016' }, false, 1_700_000_000)[0]).toBe('About $1.00')
   // The gateway could not tell.
   expect(shown([channel({})], '1.000000', { ...list, balance: 'unknown' })[0]).toBe('About $1.00')
   // The wallet's own figures are old. The list is still asked for again.

@@ -20,7 +20,7 @@ import { useOperator } from '../lib/operator'
 import { useVisiblePolling } from '../lib/chain-polling'
 import { useNow } from '../lib/use-now'
 import {
-  canExitOnChain, channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, formatFromChannels, formatReturns, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingSpend, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
+  canExitOnChain, channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, formatFromChannels, formatReturns, isDepositPending, isEntireBalanceLocked, isOpenChannel, pendingBaseUnits, unspent, walletUsdcMessage, withdrawableAt, withdrawableSummary,
 } from '../lib/channels'
 import { AddFunds } from '../wallet/AddFunds'
 import { DepositConfirmationPage, DepositsPanel } from '../wallet/Deposits'
@@ -214,7 +214,7 @@ function BalancePanel({ wallet, workspaceId, onWithdraw }: { wallet: WalletInfo;
       <div className="gc-grid gc-grid--4 gc-figures">
         <Figure label="Available" value={formatUsd(wallet.available)} strong />
         <Figure label="Reserved in channels" value={formatUsd(wallet.reserved)} />
-        <Figure label="Authorized, not yet charged" value={channels.data ? formatFromChannels(pendingSpend(channels.data.channels), channels.data) : '…'} />
+        <Figure label="Authorized, not yet charged" value={channels.data ? formatFromChannels(pendingBaseUnits(channels.data.channels), channels.data, { nearest: true }) : '…'} />
         <Figure label="Credit limit" value={wallet.creditLimit === null ? 'None' : formatUsd(wallet.creditLimit)} />
       </div>
       {pendingDeposit

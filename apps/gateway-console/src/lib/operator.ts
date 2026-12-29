@@ -316,11 +316,28 @@ export class OperatorPreflightError extends Error {
 }
 
 /**
+ * Whether a contract answered that it has no such getter: it returns nothing, or reverts without a reason. Told by the error's
+ * text and data: viem names an RPC's internal error a revert, and does not name one a node reports as -32000.
+ */
+function hasNoGetter(error: unknown): boolean {
+  const chain: Array<{ name?: string; raw?: unknown; data?: unknown; cause?: unknown }> = []
+  for (let cause = error; cause instanceof Error; cause = cause.cause) chain.push(cause)
+  if (chain.some(({ name }) => name === 'ContractFunctionZeroDataError')) return true
+  const { details, message } = (chain[0] ?? {}) as { details?: string; message?: string }
+  return /^(?:execution )?reverted$/i.test((details ?? message ?? '').trim())
+    && !chain.some(({ raw, data }) => [raw, data].some((value) => typeof value === 'string' && value !== '0x'))
+}
+
+/**
  * The channels contract the deposits contract accepts now: only an exit there returns the reserve. Asked right before
  * signing, whatever the gateway knows. `read` asks a contract for an address.
  */
 export async function acceptedChannels(deposits: `0x${string}` | null, read: (address: `0x${string}`, getter: 'registry' | 'channels' | 'channelsContract') => Promise<`0x${string}`>): Promise<`0x${string}`> {
-  const accepted = deposits && await read(deposits, 'registry').then((registry) => (isSetAddress(registry) ? read(registry, 'channels') : registry), () => read(deposits, 'channelsContract')).catch(() => null)
+  const accepted = deposits && isSetAddress(deposits) && await read(deposits, 'registry').then(
+    (registry) => (isSetAddress(registry) ? read(registry, 'channels') : registry),
+    // The first deposits contracts have no registry and name the channels contract themselves.
+    (error: unknown) => { if (hasNoGetter(error)) return read(deposits, 'channelsContract'); throw error },
+  ).catch(() => null)
   if (!accepted || !isSetAddress(accepted)) throw new OperatorPreflightError('Could not read which contract holds this channel, so nothing was sent. Try again.', false)
   return accepted
 }

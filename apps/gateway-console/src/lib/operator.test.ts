@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { BaseError, ContractFunctionExecutionError, ContractFunctionRevertedError, encodeErrorResult } from 'viem'
+import { BaseError, ContractFunctionExecutionError, ContractFunctionRevertedError, createPublicClient, encodeErrorResult, encodeFunctionData, getAddress, http } from 'viem'
 import type { ChainInfo } from '../api/types'
 import { seed } from '../mock/data'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, UNKNOWN_OPERATOR } from '../mock/operator'
-import { DEPOSITS_OPERATOR_ABI } from '../wallet/operator-abi'
+import { ACCEPTED_CHANNELS_ABI, DEPOSITS_OPERATOR_ABI } from '../wallet/operator-abi'
 import { contractAddress } from './chain'
 import {
   authorizeBlocker, authorizeNeedsSignInWallet, checkAuthorization, acceptedChannels, eligibleWallets, OperatorPreflightError, operatorGate, operatorTxError, operatorView, relationFor, revertErrorName, selfOperatorNotConnected, selfWithdrawSweepNotice, SWEEP_RESTART_GRACE_MS,
@@ -221,6 +221,28 @@ describe('acceptedChannels', () => {
     expect(await acceptedChannels(DEPOSITS, chain({ [`${DEPOSITS} channelsContract`]: A }))).toBe(A)
     for (const [deposits, read] of [[DEPOSITS, chain({ [`${DEPOSITS} registry`]: REGISTRY })], [DEPOSITS, registered(ZERO)], [DEPOSITS, chain({})], [null, registered(A)]] as const) {
       await expect(acceptedChannels(deposits, read)).rejects.toBeInstanceOf(OperatorPreflightError)
+    }
+  })
+
+  it('asks the deposits contract itself only when it answered that it has no registry', async () => {
+    const answers: Array<[object, `0x${string}` | null]> = [
+      // No such getter: no data, or a revert without a reason, as different nodes report it.
+      [{ result: '0x' }, A],
+      [{ error: { code: -32000, message: 'execution reverted' } }, A],
+      [{ error: { code: 3, message: 'execution reverted', data: '0x' } }, A],
+      [{ error: { code: 3, message: 'execution reverted', data: '0x990a094b' } }, null],
+      [{ error: { code: -32000, message: 'execution reverted: out of gas' } }, null],
+      [{ error: { code: -32603, message: 'internal error' } }, null],
+      [{ result: '0x1234' }, null],
+    ]
+    for (const [answer, expected] of answers) {
+      const client = createPublicClient({ transport: http('http://rpc.example.test', { retryCount: 0, fetchFn: async (_url, init) => {
+        const { id, params } = JSON.parse(String(init!.body)) as { id: number; params: [{ data: string }] }
+        const own = params[0].data === encodeFunctionData({ abi: ACCEPTED_CHANNELS_ABI, functionName: 'channelsContract' })
+        return Response.json({ jsonrpc: '2.0', id, ...(own ? { result: `0x${A.slice(2).padStart(64, '0')}` } : answer) })
+      } }) })
+      const read = (address: `0x${string}`, functionName: 'registry' | 'channels' | 'channelsContract') => client.readContract({ address, abi: ACCEPTED_CHANNELS_ABI, functionName })
+      expect(await acceptedChannels(DEPOSITS, read).catch(() => null), JSON.stringify(answer)).toBe(expected && getAddress(expected))
     }
   })
 

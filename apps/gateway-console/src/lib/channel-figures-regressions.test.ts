@@ -5,8 +5,8 @@ import { describe, expect, it } from 'vitest'
 import { ToastProvider } from '@antseed/ui'
 import type { Channel, Wallet } from '../api/types'
 import { AddFunds } from '../wallet/AddFunds'
-import { CHANNEL_CLOSE_GRACE_MS, formatReturns, isPendingExact, pendingSpend, withdrawableSummary } from './channels'
-import { formatUsd, usdcToNumber } from './format'
+import { CHANNEL_CLOSE_GRACE_MS, formatReturns, isPendingExact, pendingBaseUnits, withdrawableSummary } from './channels'
+import { formatUsd, usdcToBaseUnits } from './format'
 import { acceptedChannels, OperatorPreflightError } from './operator'
 import { qk } from './queries'
 
@@ -107,8 +107,7 @@ describe('channel figure precision and contract lookup', () => {
 
   it('keeps decimal arithmetic exact at zero balance, sub-cent thresholds, and large uint128 reserves', () => {
     const fullySigned = channel({ reserved: '0.300000', settled: '0.100000', spent: '0.300000' })
-    const owned = Math.max(0, usdcToNumber('0.000000') + usdcToNumber('0.200000') - pendingSpend([fullySigned]))
-    expect(formatUsd(owned)).toBe('$0.00')
+    expect(formatUsd(usdcToBaseUnits('0.200000') - pendingBaseUnits([fullySigned]))).toBe('$0.00')
 
     const tenthCent = channel({ reserved: '0.300000', settled: '0.299900', spent: '0.299900' })
     expect(formatReturns(tenthCent)).toBe('$0.0001')

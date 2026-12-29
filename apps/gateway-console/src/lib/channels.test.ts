@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Channel } from '../api/types'
 import {
-  CHANNEL_CLOSE_GRACE_MS, channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, exitCommand, formatCountdown, formatFromChannels, formatReturns, isEntireBalanceLocked, isPendingExact, pendingSpend,
+  CHANNEL_CLOSE_GRACE_MS, channelAction, channelStatusLabel, channelStatusTone, cooperativeCloseError, exitCommand, formatCountdown, formatFromChannels, formatReturns, isEntireBalanceLocked, isPendingExact, pendingBaseUnits,
   walletUsdcMessage, withdrawableSummary,
 } from './channels'
 import { channelsQuery } from './queries'
@@ -63,12 +63,12 @@ it('names the workspace\'s wallet in the command for the gateway host', () => {
 
 describe('balances', () => {
   it('sums unsettled spend over open channels only', () => {
-    expect(pendingSpend([channel({}), channel({ status: 'settled', spent: '9.000000', settled: '0.000000' }), channel({ settled: null, spent: '0.100000' })])).toBeCloseTo(0.4)
+    expect(pendingBaseUnits([channel({}), channel({ status: 'settled', spent: '9.000000', settled: '0.000000' }), channel({ settled: null, spent: '0.100000' })])).toBe(400_000n)
   })
   it('counts no more than the reserve once a close is requested, as it cannot be raised then', () => {
     const over = channel({ spent: '0.254844', reserved: '0.250000', settled: '0.200000' })
-    expect(pendingSpend([over])).toBeCloseTo(0.054844, 6)
-    expect(pendingSpend([{ ...over, status: 'closing', closeRequestedAt: NOW }])).toBeCloseTo(0.05, 6)
+    expect(pendingBaseUnits([over])).toBe(54_844n)
+    expect(pendingBaseUnits([{ ...over, status: 'closing', closeRequestedAt: NOW }])).toBe(50_000n)
   })
   it('sums what withdrawable channels return', () => {
     const ready = channel({ status: 'withdrawable' })
@@ -171,8 +171,8 @@ describe('balances', () => {
         }
       }
 
-      const pending = pendingSpend(list)
-      expect(Math.round(pending * 1e6)).toBe(Number(refPending))
+      const pending = pendingBaseUnits(list)
+      expect(pending).toBe(refPending)
 
       const ready = withdrawableSummary(list)
       expect(ready.count).toBe(refWithdrawableCount)

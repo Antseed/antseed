@@ -175,10 +175,10 @@ export function useWallet(workspaceId: string, enabled = true) {
 /**
  * A workspace's channels, asked for again while the chain has not confirmed all of them or a reserve can still land.
  * With the wallet, always, as it is; `exact` says whether figures worked out from both are. The gateway reads the two apart,
- * so they must show the same balance: a top-up settles and reserves again without changing what is reserved.
+ * so they must show the same balance, last changed at the same time: a top-up settles and reserves again without changing what is reserved.
  */
-export function channelsQuery(workspaceId: string, all: boolean, wallet?: Pick<Wallet, 'available' | 'reserved' | 'stale'>) {
-  const balance = wallet && `${usdcToBaseUnits(wallet.available)} ${usdcToBaseUnits(wallet.reserved)}`
+export function channelsQuery(workspaceId: string, all: boolean, wallet?: Pick<Wallet, 'available' | 'reserved' | 'lastActivityAt' | 'stale'>) {
+  const balance = wallet && [usdcToBaseUnits(wallet.available), usdcToBaseUnits(wallet.reserved), wallet.lastActivityAt].filter((part) => part !== undefined).join(' ')
   return queryOptions({
     queryKey: qk.channels(workspaceId, all),
     queryFn: () => api.wallet.channels(workspaceId, all),

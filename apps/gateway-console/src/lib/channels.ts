@@ -8,7 +8,7 @@
  * Both transactions must come from the workspace's authorized wallet.
  */
 import type { Channel, Usdc } from '../api/types'
-import { formatUsd, usdcToBaseUnits, usdcToNumber } from './format'
+import { formatBaseUnits, formatUsd, usdcToBaseUnits, usdcToNumber } from './format'
 
 /** AntseedChannels' grace period between a close request and the withdrawal (mirrors the gateway's CHANNEL_CLOSE_GRACE_MS). */
 export const CHANNEL_CLOSE_GRACE_MS = 15 * 60_000
@@ -126,11 +126,6 @@ export function pendingBaseUnits(channels: Channel[]): bigint {
   }, 0n)
 }
 
-/** `pendingBaseUnits` in dollars, to show. */
-export function pendingSpend(channels: Channel[]): number {
-  return Number(pendingBaseUnits(channels)) / 1e6
-}
-
 /**
  * Whether the pending spend is exact beside a wallet with this reserve. The channels must be all of those behind it: the
  * deposits contract reserves what they hold. And each must have signed no less than is settled, or the row misses signatures,
@@ -143,9 +138,9 @@ export function isPendingExact(channels: Channel[], reserved: Usdc): boolean {
   return known && open.reduce((sum, channel) => sum + heldOnChain(channel), 0n) === usdcToBaseUnits(reserved)
 }
 
-/** An amount worked out from the channel list: "About $1.20" unless the list is `exact`. */
-export function formatFromChannels(amount: number | bigint, list: { exact: boolean } | undefined): string {
-  return `${list?.exact ? '' : 'About '}${formatUsd(amount)}`
+/** An amount (base units) worked out from the channel list: "About $1.20" unless the list is `exact`. */
+export function formatFromChannels(amount: bigint, list: { exact: boolean } | undefined, options?: { nearest?: boolean }): string {
+  return `${list?.exact ? '' : 'About '}${formatBaseUnits(amount, options)}`
 }
 
 /** Nothing available and nothing waiting in the wallet, yet funds sit in channels: closing them frees it. */
