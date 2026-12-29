@@ -8,7 +8,6 @@ describe('serviceApiEndpointProtocol', () => {
 
   it.each([
     ['POST', '/v1/messages?beta=true', 'anthropic-messages'],
-    ['POST', '/v1/complete', 'anthropic-messages'],
     ['POST', '/v1/chat/completions', 'openai-chat-completions'],
     ['POST', '/v1/responses', 'openai-responses'],
     ['POST', '/v1/responses/compact', 'openai-responses'],
@@ -26,6 +25,7 @@ describe('serviceApiEndpointProtocol', () => {
     ['POST', '/v1/batches'],
     ['POST', '/v1/messages/batches'],
     ['POST', '/v1/messages/count_tokens'],
+    ['POST', '/v1/complete'],
     ['GET', '/v1/responses/resp_1'],
     ['DELETE', '/v1/responses/resp_1'],
     ['POST', '/v1/responses/resp_1/cancel'],

@@ -86,6 +86,7 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     ['a response cancel', ['openai-responses'], 'POST', '/v1/responses/resp_1/cancel'],
     ['a stored response deletion', ['openai-responses'], 'DELETE', '/v1/responses/resp_1'],
     ['the input items of a stored response', ['openai-responses'], 'GET', '/v1/responses/resp_1/input_items'],
+    ['a retired legacy text completion', ['anthropic-messages'], 'POST', '/v1/complete'],
     ['an image variation', ['openai-images'], 'POST', '/v1/images/variations'],
     ['a transcription', ['openai-audio-speech'], 'POST', '/v1/audio/transcriptions'],
     ['a file upload to a service that names no protocol', undefined, 'POST', '/v1/files'],
@@ -107,7 +108,6 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     ['a message', ['anthropic-messages'], '/v1/messages?beta=true'],
     ['a response', ['openai-responses'], '/v1/responses'],
     ['a response compaction', ['openai-responses'], '/v1/responses/compact'],
-    ['a legacy text completion', ['anthropic-messages'], '/v1/complete'],
     ['a completion', ['openai-completions'], '/v1/completions'],
     ['an image generation', ['openai-images'], '/v1/images/generations'],
     ['a chat completion on a service of two protocols', ['openai-images', 'openai-chat-completions'], '/v1/chat/completions'],
@@ -132,5 +132,26 @@ describe('seller forwards only the endpoints of the service protocol', () => {
     const { status, spent } = await serve(target, 'POST', '/v1/responses/compact');
     expect(status).toBe(200);
     expect(spent).toBe(1200n);
+  });
+
+  // No estimate reads a compaction (its output is an encrypted item), so one without usage is never served free.
+  it.each([
+    ['as JSON', 'application/json', JSON.stringify({ id: 'x', object: 'response.compaction', output: [{ type: 'compaction', encrypted_content: 'abc' }] })],
+    ['as a stream', 'text/event-stream', 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"x","output":[]}}\n\n'],
+  ])('refuses a response compaction answered %s without usage, delivering nothing and charging nothing', async (_shape, contentType, answer) => {
+    const target = provider('p', ['openai-responses']);
+    const reply = (request: SerializedHttpRequest) => ({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': contentType }, body: encoder.encode(answer) });
+    vi.mocked(target.handleRequest).mockImplementation(async (request) => reply(request));
+    target.handleRequestStream = vi.fn(async (request, callbacks) => {
+      const response = reply(request);
+      callbacks.onResponseStart({ ...response, body: new Uint8Array(0) });
+      await callbacks.onResponseChunk({ requestId: request.requestId, data: response.body, done: false });
+      await callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true });
+      return response;
+    });
+    const { status, code, spent } = await serve(target, 'POST', '/v1/responses/compact');
+    expect(status).toBe(502);
+    expect(code).toBe('usage_missing');
+    expect(spent).toBe(0n);
   });
 });

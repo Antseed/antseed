@@ -11,23 +11,27 @@ export interface ServiceApiEndpoint {
 const post = (path: string): ServiceApiEndpoint => ({ method: 'POST', path });
 
 /**
+ * The Responses compaction Codex sends: inference on the request's own input,
+ * like `/v1/responses`. Its output is an encrypted item no estimate can read,
+ * so a seller bills it only by the usage its answer reports.
+ */
+const RESPONSES_COMPACT_PATH = '/v1/responses/compact';
+
+/**
  * The endpoints each protocol is served through: the requests a buyer sends for
  * it, after any translation. A seller forwards nothing else, so a buyer cannot
  * reach the rest of an upstream account's API (files, batches, fine-tuning,
  * stored objects) with the seller's credentials. A new protocol must list its
  * endpoints here before it typechecks.
  *
- * `/v1/complete` is Anthropic's legacy text completion, which detection takes
- * as `anthropic-messages`. `/v1/responses/compact` is the Responses compaction
- * Codex sends: inference on the request's own input, like `/v1/responses`. The
- * other Responses sub-paths (retrieve, delete, cancel, input items) read or
+ * The other Responses sub-paths (retrieve, delete, cancel, input items) read or
  * change responses stored on the upstream account, so they stay out.
  */
 export const SERVICE_API_ENDPOINTS: Readonly<Record<ServiceApiProtocol, readonly ServiceApiEndpoint[]>> = {
-  'anthropic-messages': [post('/v1/messages'), post('/v1/complete')],
+  'anthropic-messages': [post('/v1/messages')],
   'openai-chat-completions': [post('/v1/chat/completions')],
   'openai-completions': [post('/v1/completions')],
-  'openai-responses': [post('/v1/responses'), post('/v1/responses/compact')],
+  'openai-responses': [post('/v1/responses'), post(RESPONSES_COMPACT_PATH)],
   'openai-images': [post('/v1/images/generations'), post('/v1/images/edits')],
   'typesafe-systemone': [post('/v1/systemone')],
   'venice-video': [post(VENICE_CREATE_PATH), post(VENICE_DOWNLOAD_PATH)],
@@ -47,6 +51,14 @@ const ENDPOINT_PROTOCOLS = new Map<string, ServiceApiProtocol>(
  * any letter case (a plugin may read it in any); the method must be as listed.
  */
 export function serviceApiEndpointProtocol(method: string, path: string): ServiceApiProtocol | null {
-  const pathname = path.split('?', 1)[0]!.toLowerCase();
-  return ENDPOINT_PROTOCOLS.get(`${method} ${pathname}`) ?? null;
+  return ENDPOINT_PROTOCOLS.get(`${method} ${endpointPathname(path)}`) ?? null;
+}
+
+/** Whether `path` is the Responses compaction, matched as `serviceApiEndpointProtocol` matches it. */
+export function isResponsesCompactPath(path: string): boolean {
+  return endpointPathname(path) === RESPONSES_COMPACT_PATH;
+}
+
+function endpointPathname(path: string): string {
+  return path.split('?', 1)[0]!.toLowerCase();
 }

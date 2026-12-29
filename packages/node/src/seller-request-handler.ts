@@ -83,6 +83,7 @@ import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
 import {
   detectRequestServiceApiProtocol,
   inferProviderDefaultServiceApiProtocols,
+  isResponsesCompactPath,
   selectTargetProtocolForRequest,
   serviceApiEndpointProtocol,
 } from '@antseed/api-adapter';
@@ -202,6 +203,21 @@ function isZeroTokenPricing(pricing: ProviderTokenPricing): boolean {
  */
 /** What a buyer is told when the provider throws; the exception itself stays in the seller's log. */
 const PROVIDER_FAILURE_MESSAGE = 'The seller could not complete the request upstream';
+
+function jsonErrorResponse(
+  requestId: string,
+  statusCode: number,
+  code: string,
+  message: string,
+  extraHeaders: Record<string, string> = {},
+): SerializedHttpResponse {
+  return {
+    requestId,
+    statusCode,
+    headers: { 'content-type': 'application/json', ...extraHeaders },
+    body: new TextEncoder().encode(JSON.stringify({ error: { code, message } })),
+  };
+}
 
 /**
  * The service a request is priced and billed as, or why it names none: as read from the body, with
@@ -1228,7 +1244,8 @@ export class SellerRequestHandler {
           // served free (a free service or the free allowance) costs the buyer nothing, and says so.
           const sellerCost: SellerCost | undefined = unitBillingModel ? undefined
             : isServedFree ? () => 0 : (usage) => tokenCostUsd(usage, requestPricing);
-          let response = await this._executeRequest(provider, request, sellerCost, {
+          // A compaction is held whole, never streamed, so one without a usage figure can be refused below.
+          let response = await this._executeRequest(provider, request, sellerCost, isResponsesCompactPath(request.path) ? undefined : {
             // A worker's slot is held only while its buyer can still take the answer.
             signal: isDownload ? mux.downloadSignal(request.requestId) : colonyPoolRoute ? requestSignal(request.requestId) : undefined,
             onResponseStart: (streamResponseStart) => {
@@ -1329,6 +1346,14 @@ export class SellerRequestHandler {
             if (billed.estimated) {
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}": billing an estimate (in=${responseUsage.inputTokens} out=${responseUsage.outputTokens})`);
               this._reportUsageMissing(provider.name, requestedModel);
+            } else if (!isServedFree && statusCode < 400 && isResponsesCompactPath(request.path) && responseUsage.inputTokens + responseUsage.outputTokens === 0) {
+              // No estimate reads a compaction's encrypted output: without a usage figure it is withheld, never served free.
+              debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}" for a compaction: refusing it`);
+              this._reportUsageMissing(provider.name, requestedModel);
+              response = jsonErrorResponse(request.requestId, 502, 'usage_missing', 'The upstream reported no usage for this compaction, so it cannot be billed.');
+              statusCode = response.statusCode;
+              responseBody = response.body;
+              responseForAuth = response;
             }
           }
           debugLog(`[SellerHandler] Raw provider usage: in=${responseUsage.inputTokens} fresh=${responseUsage.freshInputTokens} cached=${responseUsage.cachedInputTokens} out=${responseUsage.outputTokens}`);
@@ -1851,12 +1876,7 @@ export class SellerRequestHandler {
     message: string,
     extraHeaders: Record<string, string> = {},
   ): void {
-    mux.sendProxyResponse({
-      requestId,
-      statusCode,
-      headers: { 'content-type': 'application/json', ...extraHeaders },
-      body: new TextEncoder().encode(JSON.stringify({ error: { code, message } })),
-    });
+    mux.sendProxyResponse(jsonErrorResponse(requestId, statusCode, code, message, extraHeaders));
   }
 
   // -- Local /v1/models handler --

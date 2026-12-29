@@ -22,7 +22,7 @@ export function detectRequestServiceApiProtocol(
   const normalizedPath = request.path.toLowerCase();
   const videoProtocol = detectNativeVideoProtocol(request.path);
   if (videoProtocol) return videoProtocol;
-  if (normalizedPath.startsWith('/v1/messages') || normalizedPath.startsWith('/v1/complete')) {
+  if (normalizedPath.startsWith('/v1/messages')) {
     return 'anthropic-messages';
   }
   if (normalizedPath.startsWith('/v1/chat/completions')) {

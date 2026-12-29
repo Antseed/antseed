@@ -163,6 +163,10 @@ describe('detectRequestServiceApiProtocol', () => {
     expect(detectRequestServiceApiProtocol(makeRequest())).toBe('anthropic-messages');
   });
 
+  it('does not take the retired legacy text completion as anthropic messages', () => {
+    expect(detectRequestServiceApiProtocol(makeRequest({ path: '/v1/complete', headers: {} }))).toBeNull();
+  });
+
   it('detects openai chat completions from path', () => {
     expect(
       detectRequestServiceApiProtocol(makeRequest({ path: '/v1/chat/completions' })),
