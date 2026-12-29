@@ -378,4 +378,72 @@ describe('PeerAnnouncer metadata limits', () => {
     const announcer = new PeerAnnouncer(config);
     await expect(announcer.announce()).rejects.toThrow(/Encoded size \d+ exceeds max 131072/);
   });
+
+  it('drops invalid service names from servicePricing and wildcard service maps instead of failing or downgrading', async () => {
+    const cases: Array<[string, AnnouncerConfig['providers'][number]]> = [
+      ['listed+servicePricing', {
+        provider: 'pool',
+        services: ['good', 'bad '],
+        maxConcurrency: 2,
+        pricing: {
+          defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+          services: { good: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, 'bad ': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
+        },
+      }],
+      ['wildcard+servicePricing', {
+        provider: 'pool',
+        services: [],
+        maxConcurrency: 2,
+        pricing: {
+          defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+          services: { 'bad ': { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } },
+        },
+      }],
+      ['wildcard+serviceCategories', { provider: 'pool', services: [], maxConcurrency: 2, serviceCategories: { 'bad ': ['chat'] } }],
+      ['wildcard+serviceApiProtocols', { provider: 'pool', services: [], maxConcurrency: 2, serviceApiProtocols: { 'bad ': ['openai-chat-completions'] } }],
+      ['wildcard+serviceUnitBillingModels', {
+        provider: 'pool',
+        services: [],
+        maxConcurrency: 2,
+        serviceUnitBillingModels: { 'bad ': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } },
+      }],
+      ['wildcard+serviceCapabilities', { provider: 'pool', services: [], maxConcurrency: 2, serviceCapabilities: { 'bad ': { reasoning: true } } }],
+      ['wildcard+serviceHealth', { provider: 'pool', services: [], maxConcurrency: 2, serviceHealth: () => ({ 'bad ': { status: 'healthy' } }) }],
+      ['wildcard+servicePerformance', { provider: 'pool', services: [], maxConcurrency: 2, servicePerformance: () => ({ 'bad ': { requests: 1, successRate: 1 } }) }],
+    ];
+    for (const [label, poolProvider] of cases) {
+      const dropped = vi.fn();
+      const base = makeBaseConfig();
+      const announcer = new PeerAnnouncer({
+        ...base,
+        providers: [
+          { provider: 'honest', services: ['good-model'], maxConcurrency: 2 },
+          poolProvider,
+        ],
+        pricing: new Map([
+          ['honest', { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } }],
+          ['pool', { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } }],
+        ]),
+        onNamesDropped: dropped,
+      });
+      await announcer.refreshMetadata();
+      const latest = announcer.getLatestMetadata();
+      expect(latest?.version, label).toBe(METADATA_VERSION);
+      expect(latest?.providers.find((p) => p.provider === 'honest')?.services, label).toEqual(['good-model']);
+      expect(JSON.stringify(latest), label).not.toContain('bad ');
+      await announcer.refreshMetadata();
+      expect(dropped, label).toHaveBeenCalledOnce();
+      expect(dropped.mock.calls[0]![0], label).toMatch(/^pool: Service name "bad " must not [^;]*$/);
+    }
+  });
+
+  it('announces only the prices of services a provider with a service list offers', async () => {
+    const price = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+    const announcer = new PeerAnnouncer({ ...makeBaseConfig(), providers: [
+      { provider: 'listed', services: ['model-a'], maxConcurrency: 1, pricing: { defaults: price, services: { 'model-a': price, 'model-b': price } } },
+      { provider: 'any', services: [], maxConcurrency: 1, pricing: { defaults: price, services: { 'model-b': price } } },
+    ] });
+    await announcer.refreshMetadata();
+    expect(announcer.getLatestMetadata()!.providers.map((p) => p.servicePricing)).toEqual([{ 'model-a': price }, { 'model-b': price }]);
+  });
 });

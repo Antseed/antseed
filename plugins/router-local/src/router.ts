@@ -284,24 +284,24 @@ export class LocalRouter implements Router {
   }
 
   private _resolveBuyerMaxPrice(provider: string, service: string | null): TokenPricingUsdPerMillion {
-    // Sellers may announce a provider in another letter case than the buyer's cap names it.
-    const caps = this._maxPricing.providers ?? {};
+    // Sellers may announce a provider in another letter case than the buyer's caps name it, so every spelling counts.
     const key = provider.toLowerCase();
-    const providerPricing = caps[provider] ?? Object.entries(caps).find(([name]) => name.toLowerCase() === key)?.[1];
+    const caps = Object.entries(this._maxPricing.providers ?? {})
+      .filter(([name]) => name.toLowerCase() === key)
+      .map(([, cap]) => cap);
+    const forService = service === null ? [] : caps.map(({ services }) => services && Object.hasOwn(services, service) ? services[service] : undefined);
+    return this._strictestCap(forService) ?? this._strictestCap(caps.map((cap) => cap.defaults)) ?? this._maxPricing.defaults;
+  }
 
-    if (service) {
-      const serviceOverride = providerPricing?.services?.[service];
-      if (serviceOverride && this._isValidBuyerMaxPrice(serviceOverride)) {
-        return serviceOverride;
-      }
-    }
-
-    const providerDefaults = providerPricing?.defaults;
-    if (providerDefaults && this._isValidBuyerMaxPrice(providerDefaults)) {
-      return providerDefaults;
-    }
-
-    return this._maxPricing.defaults;
+  /** The lowest of each price among the valid caps, or null without one. */
+  private _strictestCap(caps: Array<TokenPricingUsdPerMillion | undefined>): TokenPricingUsdPerMillion | null {
+    const valid = caps.filter((cap): cap is TokenPricingUsdPerMillion => cap !== undefined && this._isValidBuyerMaxPrice(cap));
+    if (valid.length === 0) return null;
+    return {
+      inputUsdPerMillion: Math.min(...valid.map((cap) => cap.inputUsdPerMillion)),
+      outputUsdPerMillion: Math.min(...valid.map((cap) => cap.outputUsdPerMillion)),
+      cachedInputUsdPerMillion: Math.min(...valid.map((cap) => cap.cachedInputUsdPerMillion ?? cap.inputUsdPerMillion)),
+    };
   }
 
   private _isFiniteNonNegative(value: number | undefined): value is number {

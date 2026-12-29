@@ -210,5 +210,46 @@ describe('seller providers', () => {
       added.splice(0, added.length, 'pool-model');
       expect(await listed()).toEqual([['honest', ['good-model']], ['pool', ['pool-model']]]);
     });
+
+    it('drops invalid runtime serviceHealth names on wildcard providers without downgrading metadata version', async () => {
+      const honest = provider('honest', {
+        services: ['good-model'],
+        serviceHealth: { 'good-model': { status: 'healthy', checkedAt: Date.now() } },
+      });
+      const wildcard = provider('wildcard', { services: [] });
+      const node = await startSeller([honest, wildcard]);
+      const dropped = vi.fn();
+      node.on('listing:names-dropped', dropped);
+      const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
+      await node.refreshSellerMetadata();
+      const beforeVersion = announcer.getLatestMetadata()!.version;
+      wildcard.serviceHealth = { 'bad-model ': { status: 'healthy', checkedAt: Date.now() } };
+      await node.refreshSellerMetadata();
+      const after = announcer.getLatestMetadata()!;
+      expect(after.version).toBe(beforeVersion);
+      expect(after.providers[0]!.serviceHealth?.['good-model']?.status).toBe('healthy');
+      expect(after.providers[1]!.serviceHealth).toBeUndefined();
+      expect(dropped).toHaveBeenCalledOnce();
+    });
+
+    it('keeps metadata refreshes working when a dynamic provider with a dormant invalid map entry empties its service list', async () => {
+      const dynServices = ['dyn-model'];
+      const node = await startSeller([
+        provider('honest', { services: ['good-model'] }),
+        provider('dyn', {
+          services: dynServices,
+          serviceApiProtocols: { 'dyn-model': ['openai-chat-completions'], 'bad-model ': ['openai-chat-completions'] },
+        }),
+      ]);
+      const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
+      await node.refreshSellerMetadata();
+      const dropped = vi.fn();
+      node.on('listing:names-dropped', dropped);
+      dynServices.splice(0);
+      await expect(node.refreshSellerMetadata()).resolves.toBeUndefined();
+      expect(announcer.getLatestMetadata()!.providers[1]!.serviceApiProtocols).toEqual({ 'dyn-model': ['openai-chat-completions'] });
+      expect(dropped).toHaveBeenCalledOnce();
+      expect(announcer.getLatestMetadata()!.providers.find((p) => p.provider === 'honest')?.services).toEqual(['good-model']);
+    });
   });
 });

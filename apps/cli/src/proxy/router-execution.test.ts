@@ -70,6 +70,33 @@ test('capitalized provider names honor per-provider max pricing caps in router c
   )
 })
 
+test('router candidates honor provider caps across multiple case entries and prototype-named providers', async () => {
+  const mkSeller = (provider: string) => ({
+    ...peer, providers: [provider],
+    providerPricing: { [provider]: { defaults: { inputUsdPerMillion: 50, outputUsdPerMillion: 50 }, services: { 'model-a': { inputUsdPerMillion: 50, outputUsdPerMillion: 50 } } } },
+    providerServiceApiProtocols: { [provider]: peer.providerServiceApiProtocols!['openai'] },
+  } as PeerInfo)
+  const router = await localPlugin.createRouter({
+    ANTSEED_MAX_PRICING_JSON: JSON.stringify({
+      defaults: { inputUsdPerMillion: 100, outputUsdPerMillion: 100 },
+      providers: {
+        OpenAI: { services: { 'other-model': { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } },
+        openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+        Constructor: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+      },
+    }),
+  }) as unknown as { allowsPeerForPolicy: (req: SerializedHttpRequest, peer: PeerInfo) => boolean }
+  const named = (provider: string) => ({ ...request, headers: { ...request.headers, 'x-antseed-provider': provider } })
+  assert.deepEqual(
+    eligibleRouterCandidates(named('openai'), [mkSeller('OPENAI')], [], null, (policyReq, p) => router.allowsPeerForPolicy(policyReq, p)),
+    [],
+  )
+  assert.deepEqual(
+    eligibleRouterCandidates(named('constructor'), [mkSeller('constructor')], [], null, (policyReq, p) => router.allowsPeerForPolicy(policyReq, p)),
+    [],
+  )
+})
+
 test('recommendations and model allowlists match provider names case-insensitively', async () => {
   const capitalized = {
     ...peer, providers: ['OpenAI'],

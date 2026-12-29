@@ -337,20 +337,26 @@ export class PeerAnnouncer {
   private async _buildSignedMetadata(includeOnChainReputation = true): Promise<{ seq: number; signed: Map<number, PeerMetadata> }> {
     const reputation = includeOnChainReputation ? await this._onChainReputation() : null;
     const seq = ++this._snapshotSeq;
-    // A provider can add services while it runs: a bad name costs that service its place, not every provider the refresh.
-    const dropped: string[] = [];
+    // What a provider offers can change while it runs: a bad name costs that service its place, not every provider the refresh.
+    const dropped = new Set<string>();
+    const announceable = (provider: string, service: string): boolean => {
+      const problem = announcedNameProblem("Service", service);
+      if (problem) dropped.add(`${provider}: ${problem}`);
+      return !problem;
+    };
     const providers: ProviderAnnouncement[] = this.config.providers
       .filter((provider) => provider.isAvailable?.() !== false)
       .flatMap((p) => {
-        const services = p.services.filter((service) => {
-          const problem = announcedNameProblem("Service", service);
-          if (problem) dropped.push(`${p.provider}: ${problem}`);
-          return !problem;
-        });
+        const services = p.services.filter((service) => announceable(p.provider, service));
         // An empty list would announce every service.
         return services.length === 0 && p.services.length > 0 ? [] : [{ ...p, services }];
       })
       .map((p) => {
+        const listed = new Set(p.services);
+        /** The entries for services this provider announces: those it lists, or any with a valid name when it has no list. */
+        const announced = <T>(entries: Record<string, T> | undefined): Record<string, T> | undefined => entries && Object.fromEntries(
+          Object.entries(entries).filter(([service]) => listed.size > 0 ? listed.has(service) : announceable(p.provider, service)),
+        );
         const pricing = p.pricing ?? this.config.pricing.get(p.provider) ?? {
           defaults: {
             inputUsdPerMillion: 0,
@@ -364,37 +370,38 @@ export class PeerAnnouncer {
           maxConcurrency: p.maxConcurrency,
           currentLoad: this.loadMap.get(p.provider) ?? 0,
         };
-        if (pricing.services) {
-          providerAnnouncement.servicePricing = pricing.services;
+        const servicePricing = announced(pricing.services);
+        if (servicePricing) {
+          providerAnnouncement.servicePricing = servicePricing;
         }
-        const normalizedServiceCategories = this._normalizeServiceCategories(p.serviceCategories, p.services);
+        const normalizedServiceCategories = this._normalizeServiceCategories(announced(p.serviceCategories), p.services);
         if (normalizedServiceCategories) {
           providerAnnouncement.serviceCategories = normalizedServiceCategories;
         }
-        const normalizedServiceApiProtocols = this._normalizeServiceApiProtocols(p.serviceApiProtocols, p.services);
+        const normalizedServiceApiProtocols = this._normalizeServiceApiProtocols(announced(p.serviceApiProtocols), p.services);
         if (normalizedServiceApiProtocols) {
           providerAnnouncement.serviceApiProtocols = normalizedServiceApiProtocols;
         }
-        const normalizedServiceUnitBillingModels = this._normalizeServiceUnitBillingModels(p.serviceUnitBillingModels, p.services);
+        const normalizedServiceUnitBillingModels = this._normalizeServiceUnitBillingModels(announced(p.serviceUnitBillingModels), p.services);
         if (normalizedServiceUnitBillingModels) {
           providerAnnouncement.serviceUnitBillingModels = normalizedServiceUnitBillingModels;
         }
-        const normalizedServiceCapabilities = this._normalizeServiceCapabilities(p.serviceCapabilities, p.services);
+        const normalizedServiceCapabilities = this._normalizeServiceCapabilities(announced(p.serviceCapabilities), p.services);
         if (normalizedServiceCapabilities) {
           providerAnnouncement.serviceCapabilities = normalizedServiceCapabilities;
         }
-        const normalizedServiceHealth = this._normalizeServiceMeasurements(p.serviceHealth?.(), p.services);
+        const normalizedServiceHealth = this._normalizeServiceMeasurements(announced(p.serviceHealth?.()), p.services);
         if (normalizedServiceHealth) {
           providerAnnouncement.serviceHealth = normalizedServiceHealth;
         }
-        const normalizedServicePerformance = this._normalizeServiceMeasurements(p.servicePerformance?.(), p.services);
+        const normalizedServicePerformance = this._normalizeServiceMeasurements(announced(p.servicePerformance?.()), p.services);
         if (normalizedServicePerformance) {
           providerAnnouncement.servicePerformance = normalizedServicePerformance;
         }
         return providerAnnouncement;
       });
 
-    const droppedNames = dropped.join("; ");
+    const droppedNames = [...dropped].join("; ");
     if (droppedNames && droppedNames !== this._droppedNames) this.config.onNamesDropped?.(droppedNames);
     this._droppedNames = droppedNames;
 

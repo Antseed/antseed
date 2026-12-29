@@ -510,6 +510,64 @@ describe('LocalRouter', () => {
     expect(capped('other').allowsPeerForPolicy(makeRequest('model-a'), seller('OpenAI', 50))).toBe(true);
   });
 
+  it('merges case-differing provider price caps and ignores prototype keys', () => {
+    const at = (usd: number) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } });
+    const seller = (name: string, usd: number) => makePeer({ providers: [name], providerPricing: { [name]: at(usd) } });
+    const named = (provider: string) => ({ ...makeRequest('model-a'), headers: { ...makeRequest().headers, 'x-antseed-provider': provider } });
+
+    const servicesAndDefaults = new LocalRouter({
+      maxPricing: {
+        ...at(100),
+        providers: {
+          OpenAI: { services: { 'other-model': { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } } },
+          openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
+        },
+      },
+    });
+    expect(servicesAndDefaults.allowsPeerForPolicy(named('openai'), seller('OpenAI', 50))).toBe(false);
+    expect(servicesAndDefaults.allowsPeerForPolicy(named('openai'), seller('OPENAI', 50))).toBe(false);
+    expect(servicesAndDefaults.allowsPeerForPolicy(named('openai'), seller('OpenAI', 1))).toBe(true);
+
+    const defaultsAndService = new LocalRouter({
+      maxPricing: {
+        ...at(100),
+        providers: {
+          openai: { defaults: { inputUsdPerMillion: 50, outputUsdPerMillion: 50 } },
+          OpenAI: { services: { 'model-a': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+        },
+      },
+    });
+    expect(defaultsAndService.allowsPeerForPolicy(named('openai'), seller('openai', 25))).toBe(false);
+
+    // The strictest of each price counts; a cached-input cap left out is the entry's input cap.
+    const mixed = new LocalRouter({
+      maxPricing: {
+        ...at(100),
+        providers: {
+          openai: { defaults: { inputUsdPerMillion: 2, outputUsdPerMillion: 50 } },
+          OpenAI: { defaults: { inputUsdPerMillion: 50, outputUsdPerMillion: 3, cachedInputUsdPerMillion: 10 } },
+        },
+      },
+    });
+    const priced = (input: number, output: number) => makePeer({ providers: ['openai'], providerPricing: { openai: { defaults: { inputUsdPerMillion: input, outputUsdPerMillion: output } } } });
+    expect(mixed.explainPolicyRejection(named('openai'), priced(2, 3))).toBeNull();
+    expect(mixed.explainPolicyRejection(named('openai'), priced(3, 3))).toBe('input price $3 over buyer cap $2');
+    expect(mixed.explainPolicyRejection(named('openai'), priced(2, 4))).toBe('output price $4 over buyer cap $3');
+
+    // A model named like an object's built-in property has no cap of its own.
+    const service = { ...makeRequest('constructor'), headers: named('openai').headers };
+    expect(servicesAndDefaults.allowsPeerForPolicy(service, seller('openai', 50))).toBe(false);
+
+    const protoShadow = new LocalRouter({
+      maxPricing: {
+        ...at(100),
+        providers: { Constructor: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+      },
+    });
+    expect(protoShadow.allowsPeerForPolicy(named('constructor'), seller('constructor', 50))).toBe(false);
+    expect(protoShadow.allowsPeerForPolicy(named('constructor'), seller('constructor', 1))).toBe(true);
+  });
+
   it('returns null when no peers are available', () => {
     const router = new LocalRouter();
     expect(router.selectPeer(makeRequest(), [])).toBeNull();
