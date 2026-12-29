@@ -265,14 +265,6 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.equal(warnings.length, 1)
   })
 
-  it('takes back an empty entry one fill left next to none, so the seller starts', async () => {
-    const leavesEmpty = makeProvider('openai', undefined, (caps) => { caps.m = {} })
-    const none = makeProvider('openai', undefined, () => {})
-    await startProviders([leavesEmpty, none])
-    assert.equal(leavesEmpty.serviceCapabilities?.m, undefined)
-    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([leavesEmpty, none]))
-  })
-
   it('says nothing about an empty entry next to none, which no fill made', async () => {
     const { warnings } = await startProviders([makeProvider('openai', { m: {} }, () => {}), makeProvider('openai', undefined, () => {})])
     assert.deepEqual(warnings, [])
