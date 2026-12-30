@@ -18,20 +18,25 @@ export interface StreamError {
   message: string
 }
 
+/** Whether `res`, sent with `status` and `headers`, goes out in chunks: Node refuses a `Trailer` header on any other reply. */
+function sentInChunks(status: number, headers: http.OutgoingHttpHeaders, res: http.ServerResponse): boolean {
+  const hasBody = status >= 200 && status !== 204 && status !== 304 && res.req?.method !== 'HEAD'
+  const hasLength = res.hasHeader('content-length') || Object.keys(headers).some((name) => name.toLowerCase() === 'content-length')
+  return hasBody && !hasLength && res.useChunkedEncodingByDefault
+}
+
 /**
- * `headers` for `res`, which passes on the buyer proxy's `reply`: with the stream error trailer announced
- * when the reply announced it. No other trailer is passed on. A reply sent without chunks (to an HTTP/1.0
- * client, or with a length) has no trailers, and Node refuses the announcement there.
+ * `headers` for `res`, which passes on the buyer proxy's `reply` with `status`: with the stream error trailer
+ * announced when the reply announced it and `res` can carry it. No other trailer is passed on.
  */
 export function withStreamErrorTrailer(
+  status: number,
   headers: http.OutgoingHttpHeaders,
   reply: { headers?: http.IncomingHttpHeaders },
   res: http.ServerResponse,
 ): http.OutgoingHttpHeaders {
   const announced = (reply.headers?.trailer ?? '').toLowerCase().split(',').some((name) => name.trim() === STREAM_ERROR_CODE_TRAILER)
-  return announced && res.useChunkedEncodingByDefault && headers['content-length'] === undefined
-    ? { ...headers, trailer: STREAM_ERROR_TRAILER_HEADER }
-    : headers
+  return announced && sentInChunks(status, headers, res) ? { ...headers, trailer: STREAM_ERROR_TRAILER_HEADER } : headers
 }
 
 /** Adds the stream error trailer to `res`, before its end. Best-effort: only a chunked HTTP/1.1 reply has trailers. */

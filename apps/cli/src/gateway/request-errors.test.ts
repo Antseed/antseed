@@ -16,6 +16,7 @@ import {
   STREAM_ERROR_MESSAGE_TRAILER,
   STREAM_ERROR_TRAILER_HEADER,
   sanitizeStreamErrorTrailerValue,
+  withStreamErrorTrailer,
 } from '../http/stream-interruption.js'
 
 const NO_LIMITS = { daily: null, weekly: null, monthly: null, total: null }
@@ -59,6 +60,44 @@ async function post(port: number, secret: string): Promise<number> {
     req.end('{"model":"open-model"}')
   })
 }
+
+test('the stream error trailer is announced only on a reply sent in chunks', async () => {
+  let reply: { status: number; headers: http.OutgoingHttpHeaders; early: http.OutgoingHttpHeaders } = { status: 200, headers: {}, early: {} }
+  let thrown: unknown = null
+  const server = http.createServer((_req, res) => {
+    const { status, headers, early } = reply
+    for (const [name, value] of Object.entries(early)) res.setHeader(name, value!)
+    try {
+      res.writeHead(status, withStreamErrorTrailer(status, headers, { headers: { trailer: STREAM_ERROR_TRAILER_HEADER } }, res))
+    } catch (error) {
+      thrown = error
+    }
+    res.end(status === 200 ? 'ok' : undefined)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    for (const [label, announced, sent, method = 'GET'] of [
+      ['in chunks', true, { status: 200 }],
+      ['HEAD', false, { status: 200 }, 'HEAD'],
+      ['204', false, { status: 204 }],
+      ['304', false, { status: 304 }],
+      ['content-length', false, { status: 200, headers: { 'content-length': '2' } }],
+      ['Content-Length', false, { status: 200, headers: { 'Content-Length': '2' } }],
+      ['CONTENT-LENGTH', false, { status: 200, headers: { 'CONTENT-LENGTH': '2' } }],
+      ['a length set before', false, { status: 200, early: { 'Content-Length': '2' } }],
+    ] as Array<[string, boolean, Partial<typeof reply>, string?]>) {
+      reply = { status: 200, headers: {}, early: {}, ...sent }
+      thrown = null
+      const outcome = await collectStreamingHttpOutcome((onResponse) => http.request({ hostname: '127.0.0.1', port: (server.address() as net.AddressInfo).port, method }, onResponse))
+      assert.equal(thrown, null, label)
+      assert.equal(outcome.statusCode, reply.status, label)
+      assert.equal(outcome.headers['trailer'], announced ? STREAM_ERROR_TRAILER_HEADER : undefined, label)
+    }
+  } finally {
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
 
 test('failed requests keep the seller\'s error code and message, and buyer outages are recorded as such', async () => {
   const { store, cleanup } = tempDataDir()

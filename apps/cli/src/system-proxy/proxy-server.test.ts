@@ -1460,6 +1460,54 @@ test('Proxy: passes on the trailer that says a stream failed, and no other', { t
   }
 })
 
+test('Proxy: omits the stream error trailer on HEAD, 204 and 304 replies without throwing', { timeout: 15_000 }, async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'antseed-proxy-test-'))
+  let rawReply = ''
+  const buyer = await startFakeBuyerProxy((_req, res) => {
+    res.socket?.end(rawReply)
+    return true
+  })
+  const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
+  const uncaught: Error[] = []
+  const onUncaught = (err: Error) => { uncaught.push(err) }
+  process.on('uncaughtException', onUncaught)
+  try {
+    for (const [label, method, path, expectedStatus, wire] of [
+      ['HEAD 200', 'HEAD', '/v1/chat/completions', 200, `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTrailer: ${STREAM_ERROR_TRAILER_HEADER}\r\nConnection: close\r\n\r\n`],
+      ['GET 204', 'GET', '/v1/chat/completions', 204, `HTTP/1.1 204 No Content\r\nTrailer: ${STREAM_ERROR_TRAILER_HEADER}\r\nConnection: close\r\n\r\n`],
+      ['GET 304', 'GET', '/v1/chat/completions', 304, `HTTP/1.1 304 Not Modified\r\nTrailer: ${STREAM_ERROR_TRAILER_HEADER}\r\nConnection: close\r\n\r\n`],
+    ] as const) {
+      rawReply = wire
+      uncaught.length = 0
+      const result = await new Promise<{ statusCode: number; trailer: string | undefined }>((resolve, reject) => {
+        const req = https.request({
+          hostname: '127.0.0.1',
+          port: proxy.innerTlsPort,
+          servername: 'api-b.example.test',
+          ca: caKeys.certPem,
+          method,
+          path,
+          headers: { host: 'api-b.example.test' },
+        }, (res) => {
+          res.resume()
+          res.once('end', () => resolve({ statusCode: res.statusCode ?? 0, trailer: res.headers['trailer'] }))
+        })
+        req.setTimeout(2_000, () => req.destroy(new Error(`timed out on ${label}`)))
+        req.once('error', reject)
+        req.end()
+      })
+      assert.deepEqual(uncaught, [], label)
+      assert.equal(result.statusCode, expectedStatus, label)
+      assert.equal(result.trailer, undefined, label)
+    }
+  } finally {
+    process.off('uncaughtException', onUncaught)
+    await proxy.stop()
+    await buyer.close()
+    await rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
 test('ConversationSseAdapter: emits error event and suppresses finished_successfully on translated Chat Completions error frames', () => {
   const ctx = {
     conversationId: 'conv-err-1',

@@ -590,7 +590,8 @@ function pipeBuyerResponse(
   headers: http.OutgoingHttpHeaders,
   label: string,
 ): (reason?: string) => void {
-  res.writeHead(proxyRes.statusCode ?? 200, withStreamErrorTrailer(headers, proxyRes, res))
+  const status = proxyRes.statusCode ?? 200
+  res.writeHead(status, withStreamErrorTrailer(status, headers, proxyRes, res))
   // Listens before the pipe does, which ends `res`.
   proxyRes.once('end', () => {
     const streamError = readStreamErrorTrailer(proxyRes)

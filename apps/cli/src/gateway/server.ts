@@ -1181,7 +1181,7 @@ export class GatewayServer {
             })
             return
           }
-          res.writeHead(status, withStreamErrorTrailer(responseHeaders, upstreamRes, res))
+          res.writeHead(status, withStreamErrorTrailer(status, responseHeaders, upstreamRes, res))
           const finishCompleteStream = (): StreamError | null => {
             const streamError = readStreamErrorTrailer(upstreamRes)
             if (streamError) {

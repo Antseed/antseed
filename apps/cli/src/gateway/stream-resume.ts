@@ -299,7 +299,7 @@ export class ResumableStream {
     this._pauseSource()
     res.once('close', () => { if (!res.writableFinished) this.detach(res) })
     res.once('finish', () => this._onDelivered(res))
-    res.writeHead(this._status, withStreamErrorTrailer(this._headers, this._source, res))
+    res.writeHead(this._status, withStreamErrorTrailer(this._status, this._headers, this._source, res))
     // What was recorded up to now; chunks arriving during the replay queue behind it.
     const memoryFrames = [...this._frames]
     const pending = [...this._pending]
