@@ -10,6 +10,7 @@ import type { ApprovedDstackOs, ApprovedNodeBuilds } from '../approved-node-meas
 import { verifyTdxLiteOs } from '../dstack-lite-os.js'
 import { checkAppCompose, type CheckedAppCompose } from '../dstack-app-compose.js'
 import type { JWTPayload } from 'jose'
+import type { VerifiedReport } from '@phala/dcap-qvl'
 import {
   checkConfidentialSpaceClaims,
   confidentialSpaceNonce,
@@ -247,9 +248,15 @@ export const defaultVerifyQuote: VerifyQuoteFn = async (quote, collateral, nowSe
   type Dcap = typeof import('@phala/dcap-qvl')
   const mod = (await import('@phala/dcap-qvl')) as Dcap & { default?: Dcap }
   const dcap = mod.default ?? mod
-  const { verified, collateral: used } = collateral !== undefined
-    ? { verified: dcap.verify(Buffer.from(quote), collateral as never, nowSecs), collateral }
-    : await verifyWithPlatformCollateral(dcap, Buffer.from(quote))
+  let verified: VerifiedReport
+  let used = collateral
+  if (collateral !== undefined) {
+    verified = dcap.verify(Buffer.from(quote), collateral as never, nowSecs)
+  } else {
+    const result = await verifyWithPlatformCollateral(dcap, Buffer.from(quote))
+    verified = result.verified
+    used = result.collateral
+  }
   const td = verified.report.asTd10()
   if (!td) return { status: verified.status, td: null, collateral: used }
   return {

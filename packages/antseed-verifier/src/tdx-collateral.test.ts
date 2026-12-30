@@ -7,24 +7,44 @@ const HOUR = 3600
 const DAY = 24 * HOUR
 const START = Date.UTC(2030, 0, 1) / 1000
 
-interface FakeQuote { fmspc: string; machine: string; encryptedPpid?: boolean }
-interface FakeCollateral { tcb_info: string; qe_identity: string; root_ca_crl: number[]; pck_crl: number[]; pck_certificate_chain: string | null }
+interface FakeQuote { fmspc: string; machine: string; encryptedPpid?: boolean; tcb?: number }
+interface FakeCollateral { tcb_info: string; qe_identity: string; root_ca_crl: number[]; pck_crl: number[] | string; pck_certificate_chain: string | null }
 
 /** The stub collateral service: what it answers with, and how often it was asked. */
 const service = vi.hoisted(() => ({
   fetches: 0,
   down: false,
   /** Seconds from now to each part's next update. */
-  nextUpdate: { tcb: 0, qe: 0, crl: 0 },
-  /** Library 0.5.6 and later reject an expired CRL; 0.5.4 ignores its dates. */
-  checksCrlDates: false,
+  nextUpdate: { tcb: 0, qe: 0, rootCrl: 0, pckCrl: 0 },
+  /** Replaces the PCK CRL. */
+  pckCrl: undefined as number[] | string | undefined,
+  /** The newest TCB the collateral knows: a quote with a newer one is OutOfDate. */
+  tcb: 0,
+  /** Raised, collateral fetched before no longer verifies any quote. */
   minTcb: 0,
 }))
 
 const now = () => Math.floor(Date.now() / 1000)
 const iso = (secs: number) => new Date(secs * 1000).toISOString().replace('.000', '')
 
-// The library with a stub quote format and collateral service. A CRL is its next update as text.
+/** A DER element, with the long length form where it is needed. */
+function der(tag: number, ...parts: number[][]): number[] {
+  const content = parts.flat()
+  return [tag, ...(content.length < 0x80 ? [content.length] : [0x82, content.length >> 8, content.length & 0xff]), ...content]
+}
+const text = (value: string) => [...Buffer.from(value)]
+const utcTime = (secs: number) => der(0x17, text(iso(secs).replace(/[-:T]/g, '').slice(2)))
+const generalizedTime = (secs: number) => der(0x18, text(iso(secs).replace(/[-:T]/g, '')))
+
+/** A CRL laid out as Intel's, with extensions after its dates; without a next update when that is left out. */
+function crl(nextUpdate: number[] = []): number[] {
+  const algorithm = der(0x30, der(0x06, [0x2a]))
+  const extensions = der(0xa0, der(0x30, der(0x30, der(0x06, [0x2a]), der(0x04, new Array<number>(200).fill(0)))))
+  const list = der(0x30, der(0x02, [1]), algorithm, der(0x30), utcTime(START - DAY), nextUpdate, extensions)
+  return der(0x30, list, algorithm, der(0x03, [0]))
+}
+
+// The library with a stub quote format and collateral service. As in 0.5.4, verify ignores a CRL's dates.
 vi.mock('@phala/dcap-qvl', () => {
   const parse = (bytes: Uint8Array) => {
     const quote = JSON.parse(Buffer.from(bytes).toString()) as FakeQuote
@@ -41,36 +61,31 @@ vi.mock('@phala/dcap-qvl', () => {
     service.fetches += 1
     if (service.down) throw new Error('Failed to fetch TCB info: 503')
     const quote = parse(bytes)
-    const { tcb, qe, crl } = service.nextUpdate
+    const { tcb, qe, rootCrl, pckCrl } = service.nextUpdate
     return {
-      tcb_info: JSON.stringify({ fmspc: quote.fmspc, nextUpdate: iso(now() + tcb), minTcb: service.minTcb }),
+      tcb_info: JSON.stringify({ fmspc: quote.fmspc, nextUpdate: iso(now() + tcb), minTcb: service.minTcb, tcb: service.tcb }),
       qe_identity: JSON.stringify({ nextUpdate: iso(now() + qe) }),
-      root_ca_crl: [...Buffer.from(iso(now() + 30 * DAY))],
-      pck_crl: [...Buffer.from(iso(now() + crl))],
+      root_ca_crl: crl(utcTime(now() + rootCrl)),
+      pck_crl: service.pckCrl ?? crl(generalizedTime(now() + pckCrl)),
       pck_certificate_chain: quote.machine,
     }
   }
-  const crlNextUpdateMs = (crl: number[]) => Date.parse(Buffer.from(crl).toString())
   const verify = (bytes: Uint8Array, collateral: FakeCollateral, nowSecs: number) => {
     const quote = parse(bytes)
-    const tcb = JSON.parse(collateral.tcb_info) as { fmspc: string; nextUpdate: string; minTcb: number }
+    const tcb = JSON.parse(collateral.tcb_info) as { fmspc: string; nextUpdate: string; minTcb: number; tcb: number }
     if (nowSecs > Date.parse(tcb.nextUpdate) / 1000) throw new Error('TCBInfo expired')
     if (tcb.fmspc !== quote.fmspc) throw new Error('Fmspc mismatch')
     if (tcb.minTcb < service.minTcb) throw new Error('No matching TCB level found')
-    if (service.checksCrlDates && nowSecs > crlNextUpdateMs(collateral.pck_crl) / 1000) throw new Error('CRL is expired')
     // The real library prefers the collateral's chain, and checks this machine's signature with it.
     if (collateral.pck_certificate_chain !== quote.machine) throw new Error('Signature is invalid for qe_report in quote')
-    return { status: 'UpToDate', report: { asTd10: () => null } }
+    return { status: (quote.tcb ?? 0) > tcb.tcb ? 'OutOfDate' : 'UpToDate', report: { asTd10: () => null } }
   }
   return {
     default: {
-      // As 0.5.6 decodes a CRL's dates; 0.5.4 returns raw bytes.
-      utils: { CertificateList: { decode: (crl: Buffer) => ({ tbsCertList: { nextUpdate: { type: 'utcTime', value: crlNextUpdateMs([...crl]) } } }) } },
       Quote: { parse },
       intel: { getFmspc: (quote: FakeQuote) => Buffer.from(quote.fmspc, 'hex'), getCa: () => 'platform' },
       getCollateral,
       verify,
-      getCollateralAndVerify: async (bytes: Uint8Array) => verify(bytes, await getCollateral('', bytes), now()),
     },
   }
 })
@@ -84,7 +99,7 @@ const check = (bytes = quote()) => verifyQuote(bytes, undefined, now())
 
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: START * 1000 })
-  Object.assign(service, { fetches: 0, down: false, minTcb: 0, checksCrlDates: false, nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY, crl: 30 * DAY } })
+  Object.assign(service, { fetches: 0, down: false, minTcb: 0, tcb: 0, pckCrl: undefined, nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY, rootCrl: 30 * DAY, pckCrl: 30 * DAY } })
   // A fresh module, and so an empty cache, per test.
   vi.resetModules()
   ;({ defaultVerifyQuote: verifyQuote } = await import('./caps/tee-tdx.js'))
@@ -115,7 +130,7 @@ describe('TDX collateral cache', () => {
     expect(service.fetches).toBe(2)
   })
 
-  it.each(['tcb', 'qe'] as const)('fetches again once the %s next update has passed', async (part) => {
+  it.each(['tcb', 'qe', 'rootCrl', 'pckCrl'] as const)('fetches again once the %s next update has passed', async (part) => {
     service.nextUpdate[part] = HOUR
     await check()
     later(HOUR - 1)
@@ -148,22 +163,56 @@ describe('TDX collateral cache', () => {
     service.nextUpdate.tcb = -1
     await expect(check()).rejects.toThrow('TCBInfo expired')
     service.nextUpdate.tcb = 30 * DAY
-    service.nextUpdate.qe = -1
+    service.nextUpdate.pckCrl = -1
     await check()
     await check()
     expect(service.fetches).toBe(3)
   })
 
-  it('caches with a library that decodes and checks CRL dates itself, and fetches again once a CRL has expired', async () => {
-    service.checksCrlDates = true
-    service.nextUpdate.crl = HOUR
+  it('reads the next update of a CRL in hex too', async () => {
+    service.pckCrl = Buffer.from(crl(utcTime(START + HOUR))).toString('hex')
     await check()
-    later(HOUR)
-    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    later(HOUR - 1)
+    await check()
     expect(service.fetches).toBe(1)
     later(1)
-    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    await check()
     expect(service.fetches).toBe(2)
+  })
+
+  it.each([
+    ['has no next update', crl()],
+    ['is empty', []],
+    ['is not DER', text('-----BEGIN X509 CRL-----')],
+    ['is cut off', crl(utcTime(START + DAY)).slice(0, 60)],
+    ['has a next update that is not a date', crl(der(0x17, text('301301000000Z')))],
+    ['has a next update from the last century', crl(der(0x17, text('991231235959Z')))],
+  ])('does not cache collateral whose CRL %s', async (_case, unreadable) => {
+    service.pckCrl = unreadable
+    await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    await check()
+    expect(service.fetches).toBe(2)
+  })
+
+  it('fetches fresh collateral when the cached one gives an unacceptable TCB status', async () => {
+    await check()
+    service.tcb = 1
+    const updated = quote('00', 'machine-b', { tcb: 1 })
+    await expect(check(updated)).resolves.toMatchObject({ status: 'UpToDate' })
+    expect(service.fetches).toBe(2)
+    await check(updated)
+    expect(service.fetches).toBe(2)
+  })
+
+  it('does not cache collateral that gives an unacceptable TCB status, and keeps the entry it has', async () => {
+    const outdated = quote('00', 'machine-b', { tcb: 1 })
+    await expect(check(outdated)).resolves.toMatchObject({ status: 'OutOfDate' })
+    await check()
+    expect(service.fetches).toBe(2)
+    await expect(check(outdated)).resolves.toMatchObject({ status: 'OutOfDate' })
+    expect(service.fetches).toBe(3)
+    await check()
+    expect(service.fetches).toBe(3)
   })
 
   it('fetches fresh collateral when the cached one does not verify the quote, and keeps the fresh one', async () => {
@@ -228,7 +277,7 @@ describe('TDX collateral in the verdict', () => {
     const returned = async () => ((await verdict(evidence)).metadata?.['tdxCollateral'] as Record<string, FakeCollateral>)[NODE_TEE_CAP_ID]!
     const fetched = await returned()
     const original = structuredClone(fetched)
-    fetched.pck_crl.length = 0
+    fetched.root_ca_crl.length = 0
     const cached = await returned()
     expect(cached).toStrictEqual(original)
     cached.root_ca_crl.length = 0

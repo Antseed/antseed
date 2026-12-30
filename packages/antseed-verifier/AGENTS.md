@@ -7,7 +7,7 @@ TEE attestation as one plugin: the default export is the buyer verifier and `pro
 - `src/verifier.ts` (buyer: verify each cap, compute `ok` from the required caps) and `src/prover.ts` (seller: config from env only, collect caps in registry order).
 - `src/caps/index.ts` — the registry; registration order is menu, collect and verify order. A new capability is a module in `src/caps/` registered there.
 - `src/seller-config-rules.ts` + `src/tee-provider-plugins.json` — what a TEE seller may run; `dstack-app-compose.ts` and `confidential-space.ts` apply them per platform.
-- `src/tdx-collateral.ts` — the buyer's cache of Intel collateral, one entry per platform. DCAP `verify` prefers the collateral's certificate chain, so the cache puts in each quote's own. `verify` ignores a CRL's dates before `@phala/dcap-qvl` 0.5.6; there the one-day limit bounds it.
+- `src/tdx-collateral.ts` — the buyer's cache of Intel collateral, one entry per platform, until its earliest next update and at most a day. DCAP `verify` prefers the collateral's certificate chain, so the cache puts in each quote's own. It reads the CRLs' next update itself: `@phala/dcap-qvl` checks that only from 0.5.6 on. Only collateral that gives an acceptable TCB status is stored or reused.
 - `src/approved-node-measurements.ts`, `approved-seller-images.ts`, `image-provenance.ts` — which OS releases and images pass. `src/report-data.ts` — the frozen schemes.
 - `README.md` lists the env vars; `docs/e2e-report-data-schemes.md` is the real-VM run.
 
