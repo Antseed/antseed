@@ -331,7 +331,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
       const { spent } = await serve(provider(WRITES, events), [CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1], undefined, {}, null, {
         sellerBuyerLimiter: { admit: () => ({ admitted: true, reservation: { finish: (tokens: number) => counted.push(tokens) } }) },
         sellerFreeTierLimiter: { appliesTo: () => true, resolveStanding: async () => null, screen: () => ({ served: () => {} }), consume: () => ({ allowed, buyerAddress: 'buyer', limitedBy: 'buyer' }) },
-        sessionTracker: { recordMetering: async ({ providerUsage }: { providerUsage: unknown }) => { metered.push(providerUsage); }, getOrCreateSession: () => ({}) },
+        sessionTracker: { recordMetering: async ({ billedUsage }: { billedUsage: unknown }) => { metered.push(billedUsage); }, getOrCreateSession: () => ({}) },
       });
       expect(spent).toBe(allowed ? 0n : 195n);
     }
