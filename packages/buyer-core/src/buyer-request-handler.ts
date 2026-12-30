@@ -470,7 +470,7 @@ export class BuyerRequestHandler {
     };
 
     let startTime = Date.now();
-    // The caller already got bytes of a stream: from then on its answer can't be replaced.
+    // The caller already got bytes of the latest attempt's stream: from then on its answer can't be replaced.
     let streamedToCaller = false;
     // Images of another size than asked for are not the answer: they are not paid for (see `extractImageResponseUsage`),
     // and when all are, the caller gets an error instead, and can ask another seller. An answer is read once for all that.
@@ -494,6 +494,7 @@ export class BuyerRequestHandler {
     const initialResponseTimeoutMs = callbacks ? Math.max(timeoutMs, 90_000) : timeoutMs;
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       const session = sealed;
+      streamedToCaller = false;
       const configuredMaxBuffer = this._config.maxStreamBufferBytes;
       const maxStreamBufferBytes =
         configuredMaxBuffer !== undefined && Number.isFinite(configuredMaxBuffer)
@@ -503,8 +504,10 @@ export class BuyerRequestHandler {
       const streamIdleTimeoutMs = Math.max(timeoutMs, 60_000);
       let settled = false;
       let stream: ActiveStream | null = null;
-      // Whether onResponseStart got the stream's opening frame.
+      // Whether onResponseStart got the stream's opening frame, or needs none.
       let startShown = false;
+      // Whether the caller was told of the stream, by its opening frame or a chunk.
+      let streamShown = false;
       // The whole answer in plaintext, once it arrived: a callback that is shown it can still end the request.
       let arrived: SerializedHttpResponse | null = null;
       // Whether a frame was turned down unread, so what arrived is not all there.
@@ -705,6 +708,11 @@ export class BuyerRequestHandler {
             fail(new Error('Video download interrupted'));
             return;
           }
+          if (streamShown && !metadata.streamingStart && (response.statusCode === 402 || response.statusCode === 429)) {
+            // Either can send the request again, and the caller would see a second answer start.
+            abandon(peerFault(`Seller answered ${response.statusCode} after it started streaming ${req.requestId}`, 'peer-protocol-violation'));
+            return;
+          }
           if (metadata.streamingStart) {
             if (isDownload) {
               let hash: ReturnType<typeof createStreamingResponseHash>;
@@ -780,6 +788,7 @@ export class BuyerRequestHandler {
             // shown the start only then, with the status it ends with.
             startShown = forward || start.body.length > 0 || requestedImageSize(plainReq) === undefined;
             if (acceptedStream && startShown && callbacks?.onResponseStart) {
+              streamShown = true;
               if (start.body.length > 0) streamedToCaller = true;
               // Its own copy of the bytes: receipts and metering read these when the stream ends.
               callbacks.onResponseStart({ ...start, body: new Uint8Array(start.body) }, { streaming: true });
@@ -884,6 +893,7 @@ export class BuyerRequestHandler {
               const data = endHold.push(chunk.data);
               outgoing = { ...chunk, data: chunk.done ? concatChunks([data, endHold.release()]) : data };
             }
+            streamShown = true;
             if (outgoing.data.length > 0) streamedToCaller = true;
             callbacks?.onResponseChunk?.(outgoing);
           }

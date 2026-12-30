@@ -4,7 +4,7 @@ import { ANTSEED_STREAMING_RESPONSE_HEADER, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { createResponseAuthPayload, hashRequest } from './response-auth.js';
-import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
+import { WORKER_E2E_CAPABILITY, WORKER_REASSIGN_CODE, WORKER_UNAVAILABLE_STATUS, workerE2EProviderCapability, type WorkerE2EClient } from './worker-e2e.js';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
 import { BuyerPaymentManager } from './buyer-payment-manager.js';
@@ -1957,6 +1957,49 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
     expect(await run({ onResponseStart: vi.fn(), onResponseChunk: vi.fn() })).toBe(200);
   });
 
+  it.each<[string, SerializedHttpResponse]>([
+    ['a reserve 429', response(429, { error: { code: CHANNEL_RESERVE_IN_FLIGHT_CODE, message: 'retry shortly' } })],
+    ['another 429', response(429, { error: { message: 'slow down' } })],
+    ['a 402', response(402, { error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000' })],
+  ])('ends a request whose stream the caller was shown when %s follows, and sends it no second time', async (_name, refusal) => {
+    for (const opening of ['', ':\n\n']) {
+      const { handler, handle402, sendProxyRequest } = makeHandler([]);
+      const answers = [() => refusal, () => smaller];
+      sendProxyRequest.mockImplementation(((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
+        if (answers.length === 2) {
+          onResponse({
+            requestId: 'image-request', statusCode: 200, body: Buffer.from(opening),
+            headers: { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' },
+          }, { streamingStart: true });
+        }
+        onResponse(answers.shift()!(), { streamingStart: false });
+      }) as never);
+      const starts: Array<[number, boolean]> = [];
+      const outcome = await handler.sendRequest(imagePeer, imageRequest('1536x1024'), {
+        onResponseStart: (start, { streaming }) => { starts.push([start.statusCode, streaming]); }, onResponseChunk: vi.fn(),
+      }).then(({ statusCode }) => statusCode, faultCodeOf);
+      expect(outcome).toBe('peer-protocol-violation');
+      expect(starts).toEqual([[200, true]]);
+      expect(sendProxyRequest).toHaveBeenCalledOnce();
+      expect(handle402).not.toHaveBeenCalled();
+    }
+  });
+
+  it('still retries a refusal after a stream the caller was not shown', async () => {
+    const { handler, sendProxyRequest } = makeHandler([]);
+    const right = response(200, { data: [{ b64_json: png(1536, 1024) }] });
+    sendProxyRequest.mockImplementationOnce(((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => {
+      onResponse({
+        requestId: 'image-request', statusCode: 200, body: new Uint8Array(0),
+        headers: { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' },
+      }, { streamingStart: true });
+      onResponse(response(402, { error: 'payment_required', minBudgetPerRequest: '10000', suggestedAmount: '1000000' }), { streamingStart: false });
+    }) as never).mockImplementationOnce(((_request: SerializedHttpRequest, onResponse: ProxyAnswer) => onResponse(right, { streamingStart: false })) as never);
+    const onResponseStart = vi.fn();
+    expect((await handler.sendRequest(imagePeer, imageRequest('1536x1024'), { onResponseStart })).statusCode).toBe(200);
+    expect(onResponseStart.mock.calls.map(([start]) => start.statusCode)).toEqual([402, 200]);
+  });
+
   describe('streamed to a caller with one callback', () => {
     const run = async (body: Uint8Array, opening: number, callbacks: object, request = imageRequest('1536x1024')) => {
       const { handler, negotiator, sendProxyRequest } = makeHandler([]);
@@ -2089,6 +2132,37 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
       expect(recorded.mock.calls.at(-1)![2]).toMatchObject(expected);
     });
 
+    it('judges the answer of a retry by itself, not by what the attempt before it streamed', async () => {
+      const worker = `0x${'9'.repeat(40)}`;
+      const { handler, sendProxyRequest } = realPayments({}, {
+        failover: false,
+        reassign: true,
+        forget: vi.fn(),
+        seal: async (_peer, request, _service, _assign, _channelId, options) => ({
+          recipients: options!.chooseRecipients!([worker], 1), recipientKeys: [{ worker, key: '0'.repeat(64) }], worker, request,
+          openBody: (body) => body, pushStream: (data) => data, verified: true, usageConsistent: true,
+          usage: { inputTokens: 0n, cachedInputTokens: 0n, outputTokens: 0n },
+        }),
+      });
+      sendProxyRequest.mockImplementationOnce((_request, onResponse, onChunk) => {
+        onResponse({
+          requestId: 'image-request', statusCode: 200, body: new Uint8Array(0),
+          headers: { 'content-type': 'text/event-stream', [ANTSEED_STREAMING_RESPONSE_HEADER]: '1' },
+        }, { streamingStart: true });
+        (onChunk as (chunk: SerializedHttpResponseChunk) => void)({ requestId: 'image-request', data: Buffer.from(': keep-alive\n\n'), done: false });
+        onResponse(response(WORKER_UNAVAILABLE_STATUS, { error: { code: WORKER_REASSIGN_CODE } }), { streamingStart: false });
+      }).mockImplementationOnce((_request, onResponse) => onResponse(smaller, { streamingStart: false }));
+      const statuses: number[] = [];
+      const answer = await handler.sendRequest(
+        { ...pricedPeer, capabilities: [WORKER_E2E_CAPABILITY, workerE2EProviderCapability('openai')] },
+        imageRequest('1536x1024'),
+        { onResponseStart: (start) => { statuses.push(start.statusCode); }, onResponseChunk: vi.fn() },
+      );
+      expect(sendProxyRequest).toHaveBeenCalledTimes(2);
+      expect(statuses.at(-1)).toBe(502);
+      expect(answer.statusCode).toBe(502);
+    });
+
     it('ends an aborted request, and frees what it held, when its refusal cannot be stored', async () => {
       const { handler, bpm, store, sendProxyRequest } = realPayments();
       sendProxyRequest.mockImplementation((_request, onResponse, onChunk) => {
@@ -2145,6 +2219,8 @@ describe('BuyerRequestHandler images of another size than asked for', () => {
         ['an error', 500, false],
         ['an error, and the caller aborts on it', 500, true],
         ['an empty answer', 200, false],
+        ['a 429', 429, false],
+        ['a 402', 402, false],
       ])('signs nothing for a wrong image whose stream %s replaced', async (_name, status, aborts) => {
         for (const [width, height, signed] of [[1280, 720, 0n], [1536, 1024, 40_000n]] as const) {
           const abort = new AbortController();
