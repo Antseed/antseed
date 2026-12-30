@@ -10,7 +10,7 @@ async function withGateway(fn: (origin: string, seen: Array<{ auth?: string; url
     let body = '';
     req.on('data', (chunk) => { body += chunk; });
     req.on('end', () => {
-      seen.push({ auth: req.headers.authorization, url: req.url, body, ...(req.headers['x-antseed-require-tee'] ? { tee: String(req.headers['x-antseed-require-tee']) } : {}) });
+      seen.push({ auth: req.headers.authorization, url: req.url, body, ...(req.headers['x-antseed-require-tee'] ? { tee: `${String(req.headers['x-antseed-require-tee'])} ${String(req.headers['x-antseed-tee-level'])}` } : {}) });
       res.writeHead(201, { 'x-from': 'gateway' });
       res.write('part one, ');
       res.end('part two');
@@ -108,18 +108,24 @@ test('a gateway that is down answers 502', async () => {
   grant.revoke();
 });
 
-test('a Private run\'s requests always ask for TEE sellers, whatever the shell sends', async () => {
+test('a protected run\'s requests always ask for its TEE level, whatever the shell sends', async () => {
   await withGateway(async (origin, seen) => {
-    const grant = await grantShellGateway({ origin, apiKey: 'real-key', requireTee: true });
+    const grant = await grantShellGateway({ origin, apiKey: 'real-key', requireTee: true, teeLevel: 'private' });
     await fetch(`${grant.url}/v1/images/generations`, { method: 'POST', headers: { authorization: `Bearer ${grant.token}` }, body: 'a' });
-    await fetch(`${grant.url}/v1/images/generations`, { method: 'POST', headers: { authorization: `Bearer ${grant.token}`, 'x-antseed-require-tee': '0' }, body: 'b' });
-    assert.deepEqual(seen.map((request) => request.tee), ['1', '1']);
+    await fetch(`${grant.url}/v1/images/generations`, { method: 'POST', headers: { authorization: `Bearer ${grant.token}`, 'x-antseed-require-tee': '0', 'x-antseed-tee-level': 'sealed' }, body: 'b' });
+    assert.deepEqual(seen.map((request) => request.tee), ['1 private', '1 private']);
     grant.revoke();
+    seen.length = 0;
+
+    const sealed = await grantShellGateway({ origin, apiKey: 'real-key', requireTee: true, teeLevel: 'sealed' });
+    await fetch(`${sealed.url}/v1/videos`, { method: 'POST', headers: { authorization: `Bearer ${sealed.token}` }, body: 'd' });
+    assert.equal(seen[0]?.tee, '1 sealed');
+    sealed.revoke();
 
     // An Anonymous run adds nothing of its own.
     const open = await grantShellGateway({ origin, apiKey: 'real-key' });
     await fetch(`${open.url}/v1/images/generations`, { method: 'POST', headers: { authorization: `Bearer ${open.token}` }, body: 'c' });
-    assert.equal(seen[2]?.tee, undefined);
+    assert.equal(seen[1]?.tee, undefined);
     open.revoke();
   });
 });

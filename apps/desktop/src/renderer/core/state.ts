@@ -5,7 +5,8 @@ import type {
   RuntimeProcessState,
 } from '../types/bridge';
 import type { ChatMessage } from '../ui/components/chat/chat-shared';
-import type { ChatModel, ChatPermissionMode, ToolApprovalRequest } from '../types/bridge';
+import type { ChatModel, ChatPermissionMode, GatewayPrivacyMode, TeePolicyBlock, ToolApprovalRequest } from '../types/bridge';
+import type { ChatPrivacyRecord } from '../modules/chat/private-history';
 
 export type BadgeTone = 'active' | 'idle' | 'warn' | 'bad';
 
@@ -127,13 +128,15 @@ export type RendererUiState = {
   chatConversations: unknown[];
   chatConversationsLoaded: boolean;
   chatMessages: unknown[];
+  /** The chat `chatMessages` was read from: not the open one while that is loading, or when its read failed. */
+  chatMessagesConversationId: string | null;
   chatStreamingMessage: ChatMessage | null;
   chatSending: boolean;
   chatSendingConversationId: string | null;
   /** IDs of all conversations currently running a request, across the whole app. */
   chatSendingConversationIds: string[];
-  /** Chats with a message sent under Private (failed sends too); kept across launches. */
-  chatPrivateConversationIds: string[];
+  /** Chats with a message sent under Sealed or Private (failed sends too), with the strictest of them; kept across launches. */
+  chatPrivacyByConversation: ChatPrivacyRecord;
   chatError: string | null;
   /**
    * The last request failed because the gateway could not pay for it (HTTP
@@ -141,8 +144,12 @@ export type RendererUiState = {
    * `canAddFunds` is false for a key spend limit, which funding won't lift.
    */
   chatFundsNotice: { message: string; canAddFunds: boolean } | null;
+  /** The last request was refused, before anything was sent, because no seller of `model` met the TEE level it asked for. */
+  chatTeeNotice: { model: string; block: TeePolicyBlock } | null;
   /** Gateway models for the chat picker, one row per model id. */
   chatModels: ChatModel[];
+  /** The privacy mode `chatModels`' sellers and prices are for; null when not known. */
+  chatModelsPrivacyMode: GatewayPrivacyMode | null;
   chatModelsLoading: boolean;
   /** Why the last model list failed (gateway unreachable, 401, not configured); null when it loaded. */
   chatModelsError: string | null;
@@ -257,14 +264,17 @@ export function createInitialUiState(): RendererUiState {
     chatConversations: [],
     chatConversationsLoaded: false,
     chatMessages: [],
+    chatMessagesConversationId: null,
     chatStreamingMessage: null,
     chatSending: false,
     chatSendingConversationId: null,
     chatSendingConversationIds: [],
-    chatPrivateConversationIds: [],
+    chatPrivacyByConversation: {},
     chatError: null,
     chatFundsNotice: null,
+    chatTeeNotice: null,
     chatModels: [],
+    chatModelsPrivacyMode: null,
     chatModelsLoading: false,
     chatModelsError: null,
     chatSelectedModelId: '',

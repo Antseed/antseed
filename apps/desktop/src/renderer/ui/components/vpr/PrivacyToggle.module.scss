@@ -32,6 +32,18 @@
   }
 }
 
+/* In the chat header beside a wide preview, three labels fit only without their icons. */
+@container (max-width: 400px) {
+  .segmentSmall .option {
+    padding: 0 7px;
+    font-size: 12.5px;
+  }
+
+  .segmentSmall .icon {
+    display: none;
+  }
+}
+
 .option {
   display: inline-flex;
   align-items: center;
@@ -45,6 +57,7 @@
   font: inherit;
   font-size: 13.5px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease;
 }
@@ -57,6 +70,11 @@
   cursor: default;
 }
 
+/* One the gateway's owner ruled out, beside others that can be chosen. */
+.ruledOut {
+  opacity: 0.5;
+}
+
 .activeAnonymous,
 .activeAnonymous:hover:not(:disabled) {
   background: var(--bg-card);
@@ -64,6 +82,8 @@
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
 }
 
+.activeSealed,
+.activeSealed:hover:not(:disabled),
 .activePrivate,
 .activePrivate:hover:not(:disabled) {
   background: var(--tag-bg);
@@ -98,6 +118,10 @@
   mask: url('../../../assets/v4/icons/mask-anonymous.svg') center / contain no-repeat;
 }
 
+.iconSealed {
+  mask: url('../../../assets/v4/icons/mask-sealed.svg') center / contain no-repeat;
+}
+
 .iconPrivate {
   mask: url('../../../assets/v4/icons/mask-private.svg') center / contain no-repeat;
 }
@@ -128,6 +152,10 @@
 
 .badgeAnonymous {
   background-image: url('../../../assets/v4/icons/badge-anonymous.svg');
+}
+
+.badgeSealed {
+  background-image: url('../../../assets/v4/icons/badge-sealed.svg');
 }
 
 .badgePrivate {
@@ -203,7 +231,7 @@
   }
 }
 
-/* A quiet line between turns where Anonymous / Private changed. */
+/* A quiet line between turns where the privacy mode changed. */
 .divider {
   display: flex;
   align-items: center;

@@ -46,6 +46,31 @@ test('parseRoutePreview lists allowed sellers in Auto order, then the excluded o
   assert.equal(preview.candidates[2]!.eligible, false);
 });
 
+test('parseRoutePreview keeps an attested seller\'s tier and upstreams, and invents none', () => {
+  const [sealed, unknown, unattested] = parseRoutePreview({
+    candidates: [
+      { peerId: A, rank: 1, eligible: true, teeTier: 'sealed', teeUpstreams: ['api.anthropic.com', 7], teeDisclosures: ['upstream_receives_plaintext'], teePlatform: 'dstack' },
+      { peerId: B, rank: 2, eligible: true, teeTier: 'platinum', teeUpstreams: ['api.anthropic.com'] },
+      { peerId: C, rank: 3, eligible: true },
+    ],
+  }).candidates;
+  assert.deepEqual([sealed!.teeTier, sealed!.teeUpstreams, sealed!.teeDisclosures, sealed!.teePlatform], ['sealed', ['api.anthropic.com'], ['upstream_receives_plaintext'], 'dstack']);
+  for (const candidate of [unknown!, unattested!]) assert.ok(!('teeTier' in candidate) && !('teeUpstreams' in candidate));
+});
+
+test('parseRoutePreview says what the seller Auto expects rests on: only TEE in the way, cooling down, a routed model', () => {
+  const [plain, blocked, busy] = parseRoutePreview({
+    candidates: [
+      { peerId: A, rank: 1, eligible: true, teeOnly: 'yes', selection: { coolingDown: false, routeChainPosition: null } },
+      { peerId: B, rank: null, eligible: false, teeTier: 'sealed', teeOnly: true },
+      { peerId: C, rank: 2, eligible: true, selection: { coolingDown: true, routeChainPosition: 1 } },
+    ],
+  }).candidates.sort((a, b) => a.peerId.localeCompare(b.peerId));
+  for (const flag of ['teeOnly', 'coolingDown', 'routeChain']) assert.ok(!(flag in plain!), flag);
+  assert.equal(blocked!.teeOnly, true);
+  assert.deepEqual([busy!.coolingDown, busy!.routeChain], [true, true]);
+});
+
 test('parseRoutePreview reads a disallowed model and tolerates a malformed body', () => {
   assert.equal(parseRoutePreview({ model: 'x', modelAllowed: false, candidates: [] }).modelAllowed, false);
   assert.deepEqual(parseRoutePreview(null), { model: '', modelAllowed: true, sort: null, candidates: [] });

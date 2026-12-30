@@ -13,6 +13,7 @@ import { resolveConnectDataDir } from '../runtime/process-manager.js';
 import { attachedGateway } from '../runtime/attach-only.js';
 import { normalizeGatewayUrl } from './remote-url.js';
 import { readStoredKey } from './rotate-keys.js';
+import { PRIVACY_SETTINGS_VERSION, savedPrivacyMode } from '../../shared/privacy-mode.js';
 import type { GatewayKeyMode, GatewayMode, GatewayPrivacyMode, GatewaySettings, GatewaySettingsPatch } from '../../shared/gateway-types.js';
 
 export type { GatewayKeyMode, GatewayMode, GatewayPrivacyMode, GatewaySettings };
@@ -28,6 +29,8 @@ export type StoredGatewayKey = {
 };
 
 type StoredFile = GatewaySettings & {
+  /** See `savedPrivacyMode`: tells a saved Private from one that meant any TEE seller. */
+  privacyVersion: number;
   /** Local keys by scope (`desktop`, or an app profile name), secrets encrypted. */
   localKeys: Record<string, { id: string | null; label: string; secretEnc: string }>;
   /** Ids of local keys the desktop revoked (apps that stopped using their own key), kept so their history still counts. */
@@ -40,6 +43,7 @@ const DEFAULTS: StoredFile = {
   remoteUrl: null,
   keyMode: 'shared',
   privacy: 'anonymous',
+  privacyVersion: PRIVACY_SETTINGS_VERSION,
   localKeys: {},
   retiredKeyIds: [],
   remoteKeyEnc: null,
@@ -76,7 +80,8 @@ function load(): StoredFile {
       mode: raw.mode === 'remote' ? 'remote' : 'local',
       remoteUrl: typeof raw.remoteUrl === 'string' && raw.remoteUrl ? raw.remoteUrl : null,
       keyMode: raw.keyMode === 'per-app' ? 'per-app' : 'shared',
-      privacy: raw.privacy === 'private' ? 'private' : 'anonymous',
+      privacy: savedPrivacyMode(raw),
+      privacyVersion: PRIVACY_SETTINGS_VERSION,
       localKeys: raw.localKeys && typeof raw.localKeys === 'object' ? raw.localKeys : {},
       retiredKeyIds: Array.isArray(raw.retiredKeyIds) ? raw.retiredKeyIds.filter((id): id is string => typeof id === 'string' && id.length > 0) : [],
       remoteKeyEnc: typeof raw.remoteKeyEnc === 'string' ? raw.remoteKeyEnc : null,

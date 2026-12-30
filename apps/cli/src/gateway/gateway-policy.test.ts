@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { CAPABILITIES_ONLY_PARAM, SpendAttributionFeed, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { BUYER_IDENTITY_HEADER } from '../proxy/request-utils.js'
-import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
+import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, decodePolicyHeader, type RoutingPolicy } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { OBSERVABILITY_SETTING } from './observability.js'
 import { GATEWAY_ROUTING_SETTING } from './policy-resolver.js'
@@ -129,6 +129,7 @@ async function fakeBuyer(options: FakeBuyerOptions = {}) {
 async function setup(options: FakeBuyerOptions & {
   controlSecret?: string | null
   buyerPolicyUnsupported?: () => boolean
+  buyerHasCapability?: (name: string) => boolean
   console?: { handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> }
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'antseed-gw-policy-'))
@@ -143,7 +144,7 @@ async function setup(options: FakeBuyerOptions & {
     identityAddress: async () => null,
     spendFeedState: () => feed.state,
     refreshSpendFeed: () => feed.pollOnce(),
-    buyerHasCapability: (name) => feed.hasCapability(name),
+    buyerHasCapability: options.buyerHasCapability ?? ((name) => feed.hasCapability(name)),
     controlSecret: options.controlSecret === undefined ? 'control-secret' : options.controlSecret,
     ...(options.buyerPolicyUnsupported ? { buyerPolicyUnsupported: options.buyerPolicyUnsupported } : {}),
     console: options.console ?? null,
@@ -209,6 +210,152 @@ test('the effective policy goes to the buyer with the control secret; client cop
     await ctx.send(plain.secret, '/v1/chat/completions', { model: 'm' }, { [ROUTING_POLICY_HEADER]: forged, [GATEWAY_CONTROL_HEADER]: 'guess' })
     assert.equal(ctx.buyer.captured[1]!.headers[ROUTING_POLICY_HEADER], undefined)
     assert.equal(ctx.buyer.captured[1]!.headers[GATEWAY_CONTROL_HEADER], undefined)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('a request\'s TEE level reaches the buyer in the policy, only ever tightening the key\'s', async () => {
+  const ctx = await setup()
+  try {
+    const sent = async (routingPolicy: RoutingPolicy, headers: Record<string, string>) => {
+      const { secret } = ctx.store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null, routingPolicy })
+      const response = await ctx.send(secret, '/v1/chat/completions', { model: 'm' }, headers)
+      assert.equal(response.status, 200, JSON.stringify(response.body))
+      const captured = ctx.buyer.captured.at(-1)!.headers
+      assert.equal(captured['x-antseed-tee-level'], undefined)
+      return decodePolicyHeader(captured[ROUTING_POLICY_HEADER] as string)
+    }
+    assert.deepEqual(await sent({}, { 'x-antseed-tee-level': 'private' }), { requireTee: true, teeLevel: 'private' })
+    assert.deepEqual(await sent({ requireTee: true }, { 'x-antseed-require-tee': '1', 'x-antseed-tee-level': 'sealed' }), { requireTee: true, teeLevel: 'sealed' })
+    assert.deepEqual(await sent({ teeLevel: 'private' }, { 'x-antseed-require-tee': '0', 'x-antseed-tee-level': 'sealed' }), { requireTee: true, teeLevel: 'private' })
+
+    const before = ctx.buyer.captured.length
+    const { secret } = ctx.store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+    for (const level of ['full', '', 'none', 'sealed, private']) {
+      const refused = await ctx.send(secret, '/v1/chat/completions', { model: 'm' }, { 'x-antseed-tee-level': level })
+      assert.equal(refused.status, 400, JSON.stringify(level))
+      assert.match(JSON.stringify(refused.body), /invalid_tee_level/)
+    }
+    assert.equal(ctx.buyer.captured.length, before)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('a TEE requirement is not sent through a buyer that would ignore it, whatever the last poll said', async () => {
+  // The poll still remembers a capable buyer; an older one has replaced it since.
+  const ctx = await setup({ capabilities: [VIDEO_BUDGET_CAPABILITY, 'free-only-routing'], buyerHasCapability: () => true })
+  try {
+    for (const routingPolicy of [{ teeLevel: 'private' }, { teeLevel: 'sealed' }, { requireTee: true }] satisfies RoutingPolicy[]) {
+      for (const limits of [NO_LIMITS, { ...NO_LIMITS, daily: 1_000_000 }]) {
+        const { secret, key } = ctx.store.createKey({ label: 'k', limits, expiresAt: null, routingPolicy })
+        const refused = await ctx.send(secret, '/v1/chat/completions', { model: 'm' })
+        assert.equal(refused.status, 503, JSON.stringify(refused.body))
+        assert.equal(refused.body.error.code, 'buyer_upgrade_required')
+        assert.equal(ctx.accounting.heldUsdc(key.id), 0, 'nothing stays held')
+        const models = await fetch(`http://127.0.0.1:${ctx.port}/v1/models`, { headers: { authorization: `Bearer ${secret}` } })
+        assert.equal(models.status, 503)
+      }
+    }
+    const plain = ctx.store.createKey({ label: 'plain', limits: NO_LIMITS, expiresAt: null })
+    assert.equal((await ctx.send(plain.secret, '/v1/chat/completions', { model: 'm' }, { 'x-antseed-require-tee': '1' })).status, 503)
+    assert.equal(ctx.buyer.captured.length, 0)
+    assert.equal((await ctx.send(plain.secret, '/v1/chat/completions', { model: 'm' })).status, 200)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('a request waiting for a restarting buyer asks the one that comes back whether it enforces TEE levels', async () => {
+  for (const [capabilities, status] of [[['tee-level'], 200], [[], 503]] as const) {
+    const ctx = await setup()
+    const { port } = ctx.buyer
+    let replacement: http.Server | null = null
+    let served = 0
+    try {
+      const { secret, key } = ctx.store.createKey({ label: 'k', limits: { ...NO_LIMITS, daily: 1_000_000 }, expiresAt: null, routingPolicy: { teeLevel: 'private' } })
+      assert.equal((await ctx.send(secret, '/v1/chat/completions', { model: 'm' })).status, 200)
+      await ctx.feed.pollOnce()
+      assert.equal(ctx.feed.hasCapability('tee-level'), true, 'the last poll saw a capable buyer')
+      await ctx.buyer.close()
+
+      const answered = ctx.send(secret, '/v1/chat/completions', { model: 'm' })
+      await new Promise((resolve) => setTimeout(resolve, 700))
+      replacement = http.createServer((req, res) => {
+        res.setHeader('content-type', 'application/json')
+        if (req.url?.startsWith('/_antseed/attributed-spend')) {
+          res.end(JSON.stringify({ ok: true, bootId: 'replacement', oldestSeq: 1, cursor: 0, events: [], capabilities }))
+          return
+        }
+        served += 1
+        req.resume()
+        req.on('end', () => res.end('{"answer":"ok"}'))
+      })
+      await new Promise<void>((resolve) => replacement!.listen(port, '127.0.0.1', resolve))
+      const response = await answered
+      assert.equal(response.status, status, JSON.stringify(response.body))
+      assert.equal(served, status === 200 ? 1 : 0)
+      if (status === 503) {
+        assert.equal(response.body.error.code, 'buyer_upgrade_required')
+        assert.equal(ctx.accounting.heldUsdc(key.id), 0)
+      }
+    } finally {
+      await ctx.server.stop()
+      await new Promise<void>((resolve) => { if (replacement) replacement.close(() => resolve()); else resolve() })
+      ctx.accounting.dispose()
+      ctx.store.close()
+    }
+  }
+})
+
+test('a TEE level never skips the spend limit; only a free-only request does, on a buyer that enforces both', async () => {
+  const ctx = await setup({ costUsdc: 1_000_000 })
+  try {
+    const paid = ctx.store.createKey({ label: 'paid', limits: { ...NO_LIMITS, daily: 1_000_000 }, expiresAt: null, routingPolicy: { teeLevel: 'private' } })
+    assert.equal((await ctx.send(paid.secret, '/v1/chat/completions', { model: 'm' })).status, 200)
+    await ctx.feed.pollOnce()
+    const refused = await ctx.send(paid.secret, '/v1/chat/completions', { model: 'm' })
+    assert.equal(refused.status, 402, JSON.stringify(refused.body))
+    assert.equal(refused.body.error.code, 'spend_limit_reached')
+    assert.equal(ctx.buyer.captured.length, 1)
+
+    const free = ctx.store.createKey({ label: 'free', limits: { ...NO_LIMITS, daily: 0 }, expiresAt: null, routingPolicy: { ...FREE_ONLY_PRICE_CAPS, teeLevel: 'private' } })
+    assert.equal((await ctx.send(free.secret, '/v1/chat/completions', { model: 'm' })).status, 200)
+    const sent = decodePolicyHeader(ctx.buyer.captured.at(-1)!.headers[ROUTING_POLICY_HEADER] as string)
+    assert.deepEqual(sent, { ...EXPECTED_ZERO_CAPS, requireTee: true, teeLevel: 'private' })
+  } finally {
+    await ctx.close()
+  }
+  // The refusal names what the buyer lacks: one with only free-only routing needs the update for TEE levels.
+  for (const [capabilities, named] of [[['free-only-routing'], /Sealed \(TEE\)/], [['tee-level'], /Free-only/], [[], /Free-only/]] as const) {
+    const half = await setup({ capabilities: [...capabilities], buyerHasCapability: () => true })
+    try {
+      const free = half.store.createKey({ label: 'free', limits: NO_LIMITS, expiresAt: null, routingPolicy: { ...FREE_ONLY_PRICE_CAPS, teeLevel: 'private' } })
+      // Free only through a $0 limit: refused after admission instead, with the same words.
+      const zero = half.store.createKey({ label: 'zero', limits: { ...NO_LIMITS, daily: 0 }, expiresAt: null, routingPolicy: { teeLevel: 'private' } })
+      const refused = await half.send(free.secret, '/v1/chat/completions', { model: 'm' })
+      assert.deepEqual([refused.status, refused.body.error.code], [503, 'buyer_upgrade_required'], `a buyer with only ${capabilities.join() || 'nothing'}`)
+      assert.match(refused.body.error.message, named)
+      const models = await fetch(`http://127.0.0.1:${half.port}/v1/models`, { headers: { authorization: `Bearer ${zero.secret}` } })
+      assert.equal(models.status, 503)
+      assert.match(await models.text(), named)
+      assert.equal(half.buyer.captured.length, 0)
+    } finally {
+      await half.close()
+    }
+  }
+})
+
+test('a TEE level sent twice is refused rather than half read', async () => {
+  const ctx = await setup()
+  try {
+    const { secret } = ctx.store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+    for (const levels of [['sealed', 'private'], ['private', 'full']]) {
+      const refused = await ctx.send(secret, '/v1/chat/completions', { model: 'm' }, { 'x-antseed-tee-level': levels })
+      assert.deepEqual([refused.status, refused.body.error.code], [400, 'invalid_tee_level'])
+    }
+    assert.equal(ctx.buyer.captured.length, 0)
   } finally {
     await ctx.close()
   }

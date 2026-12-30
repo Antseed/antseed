@@ -6,7 +6,7 @@
 import type { ChatModel, ChatServiceProtocol } from '../../shared/chat-gateway-types.js';
 import { isFreeOffer } from '../../shared/offer-prices.js';
 import { compareDefaultModels } from '../../shared/chat-model-ranking.js';
-import { TEE_VERIFIER_ID } from '@antseed/node/tee-status';
+import { isValidTeeRequirement, teeTierSatisfies, TEE_VERIFIER_ID, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status';
 import { entryReasons, trustedAppEntries, type GatewayModelEntry } from './models.js';
 import { finiteNumber, record } from './response-fields.js';
 import { findListedModel, normalizeSellerId } from '../../shared/pinned-model.js';
@@ -220,8 +220,34 @@ function sellerTokenLimits(listed: unknown[], peers: Array<Record<string, unknow
   return { ...(lowest !== undefined ? { lowest } : {}), bySeller, unannounced: gatewayLowest === undefined && quiet };
 }
 
+/**
+ * The tier one listed offer's attestation earns, as the buyer classified it.
+ * Undefined while the seller isn't attested, and for a buyer older than tiers:
+ * how far its attestation reaches (`teeScope`) says nothing of the upstream.
+ */
+function offerTeeTier(peer: Record<string, unknown>): TeeTier | undefined {
+  const tier = peer['teeTier'];
+  // Advertising the TEE verifier is only a claim, which a tier without it can't rest on.
+  return isValidTeeRequirement(tier) && strings(peer['advertisedVerifierIds']).includes(TEE_VERIFIER_ID) ? tier : undefined;
+}
+
+/** What the sellers' attestations add up to for the model: the best tier, and where that tier's sellers send prompts. */
+function entryTee(peers: Array<Record<string, unknown>>): Pick<ChatModel, 'tee' | 'teeTier' | 'teeUpstreams' | 'teeHasSealed' | 'teeHasPrivate'> {
+  const tiers = peers.map(offerTeeTier);
+  const best = (['private', 'sealed', 'none'] as const).find((tier) => tiers.includes(tier));
+  if (!best) return { tee: false };
+  const upstreams = [...new Set(peers.filter((_, index) => tiers[index] === best).flatMap((peer) => strings(peer['teeUpstreams'])))];
+  return {
+    tee: best !== 'none',
+    teeTier: best,
+    ...(upstreams.length > 0 ? { teeUpstreams: upstreams } : {}),
+    ...(tiers.includes('sealed') ? { teeHasSealed: true } : {}),
+    ...(tiers.includes('private') ? { teeHasPrivate: true } : {}),
+  };
+}
+
 /** The offer summary the picker shows, worked out like the gateway console's chat. */
-function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>, options: CatalogOptions = {}): Pick<ChatModel, 'sellers' | 'free' | 'minImageUsd' | 'freeSellerId' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'tee' | 'teeEndToEnd' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
+function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>): Pick<ChatModel, 'sellers' | 'free' | 'minImageUsd' | 'freeSellerId' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
   const declared = record(entry['capabilities']);
   // Coverage only counts sellers that reported at all, including those reporting false.
   const anyPeerDeclares = (capability: 'toolUse'): boolean => peers.some((peer) => record(peer['capabilities'])[capability] === true);
@@ -243,13 +269,7 @@ function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string,
   };
   // An image model's token prices are $0 too: it charges per image.
   const chargesPerImage = (peer: Record<string, unknown>): boolean => (finiteNumber(peer['minImageUsdPerImage']) ?? 0) > 0;
-  // Advertising the TEE verifier is only a claim: a buyer that checked the
-  // seller's attestation reports how far it reaches (`teeScope`).
-  const isTee = (peer: Record<string, unknown>): boolean => strings(peer['advertisedVerifierIds']).includes(TEE_VERIFIER_ID)
-    && (peer['teeScope'] === 'end-to-end' || peer['teeScope'] === 'seller-node');
-  // Under TEE-only routing (Private) a free seller outside a TEE never answers,
-  // so it can't make the model free.
-  const freeSeller = peers.find((peer) => zeroPriced(peer) && !stakersOnly(peer) && !chargesPerImage(peer) && (!options.teeOnly || isTee(peer)));
+  const freeSeller = peers.find((peer) => zeroPriced(peer) && !stakersOnly(peer) && !chargesPerImage(peer));
   const stakersOnlyFreeSellerIds = stakersOnlyFree.flatMap((peer) => typeof peer['peerId'] === 'string'
     ? [normalizeSellerId(peer['peerId'])]
     : []);
@@ -260,9 +280,6 @@ function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string,
     freeSellerId: typeof freeSeller?.['peerId'] === 'string' ? freeSeller['peerId'] : null,
     freeForStakers: peers.some(stakersOnly),
     ...(stakersOnlyFreeSellerIds.length > 0 ? { stakersOnlyFreeSellerIds } : {}),
-    tee: peers.some(isTee),
-    // Only the seller's own TEE is checked unless its model provider is attested too.
-    ...(peers.some((peer) => isTee(peer) && peer['teeScope'] === 'end-to-end') ? { teeEndToEnd: true } : {}),
     toolUse: declared['tool_use'] === true || anyPeerDeclares('toolUse'),
     reasoning: entryReasons(entry),
     inputUsdPerMillion: cheapest('inputUsdPerMillion', pricedPeers),
@@ -283,9 +300,13 @@ function entryReferencePrice(entry: GatewayModelEntry, type: string): ChatModel[
   return inputUsdPerMillion === null && outputUsdPerMillion === null ? undefined : { inputUsdPerMillion, outputUsdPerMillion };
 }
 
-/** How the listing will be routed: TEE-only routing (Private) changes what counts as free. */
+/** How the listing will be routed. */
 export type CatalogOptions = {
-  teeOnly?: boolean;
+  /**
+   * The TEE level in effect. A seller below it never answers, so nothing of it
+   * counts: its price, its free offer, or what it can do.
+   */
+  teeLevel?: TeeRequirement;
   /**
    * The seller the chat expects to answer: the one it is pinned to
    * (`peer@model`), or in Auto the one it asks the gateway to prefer. Its own
@@ -296,7 +317,9 @@ export type CatalogOptions = {
 
 export function toChatModel(entry: GatewayModelEntry, options: CatalogOptions = {}): ChatModel {
   // Normalized once; every projection below reads the same peer list.
-  const peers = records(entry['peers']);
+  const listed = records(entry['peers']);
+  const level = options.teeLevel ?? 'none';
+  const peers = level === 'none' ? listed : listed.filter((peer) => teeTierSatisfies(offerTeeTier(peer) ?? 'none', level));
   const protocols = entryProtocols(entry, peers);
   const type = entryType(entry, protocols);
   const name = typeof entry['name'] === 'string' && entry['name'].trim() ? entry['name'].trim() : entry.id;
@@ -324,7 +347,8 @@ export function toChatModel(entry: GatewayModelEntry, options: CatalogOptions = 
     ...(maxOutputTokens && output.unannounced ? { outputLimitUnannounced: true } : {}),
     ...(Object.keys(imagePrices).length > 0 ? { imageUsdBySeller: imagePrices } : {}),
     ...(videoPrice ? { videoPrice } : {}),
-    ...entryOfferSummary(entry, peers, options),
+    ...entryOfferSummary(entry, peers),
+    ...entryTee(listed),
     ...(entryReasonsEverywhere(entry, peers) ? { reasoningEverySeller: true } : {}),
     ...(reasoningSellers.length > 0 ? { reasoningSellerIds: reasoningSellers } : {}),
     ...(referencePrice ? { referencePrice } : {}),

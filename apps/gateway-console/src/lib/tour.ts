@@ -50,7 +50,7 @@ export function tourSteps(viewer: Viewer): TourStep[] {
       : []),
     ...page('routing', {
       title: 'Routing policies',
-      description: 'Choose which sellers may serve: allow or block sellers, minimum trust, price caps, TEE only, fallback chains. Policies go from the buyer settings to the gateway default, workspaces, members, keys and presets, and each level can only narrow the one above. The route preview shows which sellers a request would use.',
+      description: 'Choose which sellers may serve: allow or block sellers, minimum trust, price caps, Sealed or Private TEE sellers only, fallback chains. Policies go from the buyer settings to the gateway default, workspaces, members, keys and presets, and each level can only narrow the one above. The route preview shows which sellers a request would use.',
     }),
     ...page('providers', {
       title: 'Providers',

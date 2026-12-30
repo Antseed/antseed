@@ -3,6 +3,7 @@ import { BrandIcon, Logo, type BrandKey } from '@antseed/ui';
 import { HomeField } from './vpr/HomeField';
 import { canonicalModelKey } from '../../modules/catalog/model-identity';
 import { findChatModel } from '../../modules/chat/models';
+import { useCatalogStale } from '../hooks/usePrivacyMode';
 import { shallowEqual, useUiSelector } from '../hooks/useUiSelector';
 import styles from './SetupScreen.module.scss';
 
@@ -58,6 +59,7 @@ function StatItem({ value, label }: { value: number; label: string }) {
  * the local gateway comes up: the same screen, saying only that.
  */
 export function SetupScreen({ startingGateway = false }: { startingGateway?: boolean } = {}) {
+  const catalogStale = useCatalogStale();
   const snap = useUiSelector((state) => {
     // Live discovery tallies from the dashboard poll — these move while the
     // service catalog is still loading, so the wait shows real progress. A
@@ -93,7 +95,7 @@ export function SetupScreen({ startingGateway = false }: { startingGateway?: boo
       modelCount: models.size,
       freeModelCount: freeModels.size,
       routeModelLabel: findChatModel(state.chatModels, state.chatSelectedModelId)?.label ?? null,
-      routeModelFree: findChatModel(state.chatModels, state.chatSelectedModelId)?.free === true,
+      routeModelFree: !catalogStale && findChatModel(state.chatModels, state.chatSelectedModelId)?.free === true,
     };
   }, shallowEqual);
 

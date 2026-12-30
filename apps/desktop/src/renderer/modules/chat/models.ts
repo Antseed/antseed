@@ -1,7 +1,7 @@
 /**
  * Pure helpers behind the chat's model picker and gateway error notices.
  */
-import type { ChatModel } from '../../types/bridge';
+import type { ChatModel, GatewayPrivacyMode } from '../../types/bridge';
 import { compareDefaultModels, listedModels } from '../../../shared/chat-model-ranking.js';
 import { findListedModel, normalizeSellerId, splitPinnedModel } from '../../../shared/pinned-model.js';
 import { isFreeOffer, type OfferPrices } from '../../../shared/offer-prices.js';
@@ -34,6 +34,24 @@ export function saveLastChatModel(modelId: string): void {
 export function findChatModel(models: ChatModel[], modelId: string | null | undefined): ChatModel | null {
   // A router's id is its `<peerId>@<serviceId>` as a whole, not a pinned model.
   return models.find((model) => model.router && model.id === modelId) ?? findListedModel(models, modelId);
+}
+
+/**
+ * Whether the list was read under another privacy mode than the one on screen: its prices, and which
+ * models are free, may come from sellers this mode leaves out.
+ */
+export function catalogIsStale(catalogMode: GatewayPrivacyMode | null, shownMode: GatewayPrivacyMode | null | undefined): boolean {
+  return Boolean(catalogMode && shownMode && catalogMode !== shownMode);
+}
+
+/** The model without what only its sellers say about cost, for a stale list (see `catalogIsStale`). */
+export function withoutPrices(model: ChatModel): ChatModel {
+  const { videoPrice: _video, referencePrice: _reference, imageUsdBySeller: _images, stakersOnlyFreeSellerIds: _stakers, ...rest } = model;
+  return {
+    ...rest,
+    free: false, freeSellerId: null, freeForStakers: false, minImageUsd: null, inputUsdPerMillion: null, outputUsdPerMillion: null,
+    ...(model.router ? { router: { ...model.router, priceUsdPerRequest: null } } : {}),
+  };
 }
 
 /**
@@ -102,17 +120,17 @@ export function fundsNoticeAction(canAddFunds: boolean, gatewayMode: 'local' | '
 }
 
 /**
- * The model to use once Private has narrowed the list, or null to stay. A
- * model's Free badge can come from a seller Private leaves out, so without
+ * The model to use once Sealed or Private has narrowed the list, or null to
+ * stay. A model's Free badge can come from a seller the mode leaves out, so without
  * funds only a model still free here will answer. With funds the user's model
  * stays while it is listed, and a replacement isn't a free tier with a daily limit.
- * A pin goes too: the seller it names may not be one Private allows.
+ * A pin goes too: the seller it names may not be one the mode allows.
  */
-export function chooseModelForPrivate(privateModels: ChatModel[], selectedId: string, hasFunds: boolean): string | null {
-  // A router the gateway still lists under Private stays: the user chose it, and its pick is priced alone.
-  if (privateModels.some((model) => model.router && model.id === selectedId)) return null;
+export function chooseModelForTeeMode(listed: ChatModel[], selectedId: string, hasFunds: boolean): string | null {
+  // A router the gateway still lists under the mode stays: the user chose it, and its pick is priced alone.
+  if (listed.some((model) => model.router && model.id === selectedId)) return null;
   const { modelId: listedId, peerId } = splitPinnedModel(selectedId);
-  const text = privateModels.filter((model) => model.type === 'text' && !model.router);
+  const text = listed.filter((model) => model.type === 'text' && !model.router);
   const selected = findChatModel(text, listedId) ?? undefined;
   if (selected && (hasFunds || selected.free)) return peerId ? selected.id : null;
   // A stand-in shouldn't cost much: the user didn't choose it.

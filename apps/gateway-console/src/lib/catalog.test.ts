@@ -4,7 +4,7 @@ import { catalogEntries, catalogFacets, EMPTY_CATALOG_FILTER, favoriteEntries, f
 
 const model = (id: string, extra: Partial<NetworkModel> = {}): NetworkModel => ({
   id, name: id, aliases: [], type: 'text', tags: [], contextLength: null, capabilities: [], sellers: 1,
-  inputUsdPerMillion: { min: 1, max: 1 }, outputUsdPerMillion: { min: 2, max: 2 }, free: false, freeForStakers: false, freeAllowance: false, teeSellers: 0, fullTeeSellers: 0, verifiedSellers: 0, offers: [], ...extra,
+  inputUsdPerMillion: { min: 1, max: 1 }, outputUsdPerMillion: { min: 2, max: 2 }, free: false, freeForStakers: false, freeAllowance: false, teeSellers: 0, fullTeeSellers: 0, sealedTeeSellers: 0, privateTeeSellers: 0, verifiedSellers: 0, offers: [], ...extra,
 })
 const router = (serviceId: string, extra: Partial<NetworkRouter> = {}): NetworkRouter => ({
   id: `${'d'.repeat(40)}@${serviceId}`, peerId: 'd'.repeat(40), serviceId, provider: 'fake-routing', name: 'Fake Router', sellerName: 'Fake Seller',
@@ -15,8 +15,9 @@ const familyOf: FamilyOf = ({ label }) => (label.includes('qwen') ? 'Qwen' : lab
 
 const entries = catalogEntries([
   model('qwen3-coder', { tags: ['Coding', 'Open weights'], free: true }),
-  model('qwen3-vl', { tags: ['Vision', 'Open weights'], teeSellers: 1 }),
-  model('llama-image', { type: 'image' }),
+  model('qwen3-vl', { tags: ['Vision', 'Open weights'], teeSellers: 1, sealedTeeSellers: 1 }),
+  // Advertised, or attested in front of an unapproved upstream: no tier, so no TEE.
+  model('llama-image', { type: 'image', teeSellers: 1 }),
 ], [router('fake-route')])
 const keys = (filter: Partial<CatalogFilter>) => filterCatalog(entries, { ...EMPTY_CATALOG_FILTER, ...filter }, familyOf).map((entry) => entry.key)
 

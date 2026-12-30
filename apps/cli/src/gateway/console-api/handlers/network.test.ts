@@ -510,6 +510,32 @@ test('GET peers still answers without peer health', () => {
 
 // ── Models ───────────────────────────────────────────────────────────────
 
+test('the buyer\'s TEE tier reaches sellers, services, offers and preview candidates, and an unknown one is dropped', () => {
+  const sealed = { teeTier: 'sealed', teeUpstreams: ['api.example.com'], teeDisclosures: ['upstream_receives_plaintext'], teePlatform: 'dstack' }
+  const [first, ...others] = PEERS_BODY.peers
+  const provider = Object.keys((first as { providerPricing: object }).providerPricing)[0]!
+  const service = peerServices(first as never).find((entry) => entry.provider === provider)!.service
+  const rowsWithTier = { peers: [{ ...first, ...sealed, teeTier: 'none', providerServiceTee: { [provider]: { services: { [service]: sealed } } } }, ...others.map((row) => ({ ...row, ...sealed }))] }
+  const [seller, plain] = mapPeers({ peers: rowsWithTier, health: null, verification: null, stats: [], now: NOW }) as [Peer, Peer]
+  assert.equal(seller.teeTier, 'none')
+  const { teeTier, teeUpstreams, teeDisclosures, teePlatform } = seller.services.find((entry) => entry.provider === provider && entry.service === service)!
+  assert.deepEqual({ teeTier, teeUpstreams, teeDisclosures, teePlatform }, sealed)
+  assert.equal(plain.teeTier, undefined, 'a seller without the TEE verifier has no tier')
+
+  const [model, ...rest] = MODELS_BODY.data
+  const withOffers = (tiers: unknown[]) => mapNetworkModels({ data: [{ ...model, peers: model!.peers!.map((offer, index) => ({ ...offer, ...sealed, teeTier: tiers[index] })) }, ...rest] }, [])[0]!
+  const mapped = withOffers(['sealed', 'private'])
+  assert.deepEqual([mapped.sealedTeeSellers, mapped.privateTeeSellers], [1, 1])
+  assert.deepEqual(mapped.offers.map((offer) => offer.teeTier), ['sealed', 'private'])
+  assert.deepEqual(withOffers(['full', true]).offers.map((offer) => offer.teeTier), [undefined, undefined])
+
+  const [candidate] = enrichCandidates([{ peerId: PEER_A, ...sealed }], PEERS_BODY)
+  assert.deepEqual([candidate!.teeTier, candidate!.teeUpstreams], ['sealed', ['api.example.com']])
+  assert.ok(!('teeOnly' in candidate!))
+  const only = (teeOnly: unknown) => enrichCandidates([{ peerId: PEER_A, ...sealed, teeOnly }], PEERS_BODY)[0]!.teeOnly
+  assert.deepEqual([only(true), only('yes')], [true, undefined])
+})
+
 test('network models merge the buyer catalog with the peer list', () => {
   const peers = mapPeers({ peers: PEERS_BODY, health: HEALTH_BODY, verification: null, stats: [{ peerId: PEER_A, requests: 1, latencyMsP50: 840 }], now: NOW })
   const [text, image] = mapNetworkModels(MODELS_BODY, peers) as [NetworkModel, NetworkModel]
@@ -530,6 +556,8 @@ test('network models merge the buyer catalog with the peer list', () => {
     freeAllowance: false,
     teeSellers: 1,
     fullTeeSellers: 0,
+    sealedTeeSellers: 0,
+    privateTeeSellers: 0,
     verifiedSellers: 1,
     offers: 2,
   })

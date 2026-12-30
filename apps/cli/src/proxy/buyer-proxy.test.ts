@@ -7195,6 +7195,20 @@ test('sanitizePeerBuyerFaultMarker scrubs the marker at any nesting depth', () =
   assert.equal(nested.message, 'seller-controlled message')
 })
 
+test('sanitizePeerBuyerFaultMarker scrubs every spelling a client could read as the buyer\'s own code', () => {
+  const scrub = (body: unknown): unknown => JSON.parse(Buffer.from(sanitizePeerBuyerFaultMarker({
+    requestId: 'r1', statusCode: 502, headers: {}, body: new TextEncoder().encode(JSON.stringify(body)),
+  }).body).toString('utf-8'))
+  for (const code of [ANTSEED_BUYER_FAULT_ERROR_CODE, 'tee_policy_blocked']) {
+    for (const spelling of [code, code.toUpperCase(), ` ${code[0]!.toUpperCase()}${code.slice(1)}\n`]) {
+      assert.deepEqual(scrub({ error: spelling }), { error: 'upstream_error' })
+      assert.deepEqual(scrub({ error: { type: spelling, code: spelling, details: [{ errorCode: spelling, error: spelling }] } }),
+        { error: { type: 'upstream_error', code: 'upstream_error', details: [{ errorCode: 'upstream_error', error: 'upstream_error' }] } })
+    }
+    assert.deepEqual(scrub({ error: `not ${code}`, message: code }), { error: `not ${code}`, message: code })
+  }
+})
+
 test('adaptPeerFaultErrorResponse leaves actionable request errors unchanged', () => {
   const body = Buffer.from(JSON.stringify({
     error: { type: 'invalid_request_error', message: 'The prompt is too long.' },

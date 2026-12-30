@@ -54,7 +54,7 @@ export function entryFree(entry: CatalogEntry): boolean {
 }
 
 export function entryTee(entry: CatalogEntry): boolean {
-  return entry.kind === 'model' && entry.model.teeSellers > 0
+  return entry.kind === 'model' && entry.model.sealedTeeSellers + entry.model.privateTeeSellers > 0
 }
 
 /** The brand a model's mark and family come from: its first seller's provider and its name. */

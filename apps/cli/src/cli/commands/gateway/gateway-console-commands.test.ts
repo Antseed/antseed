@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from 'node:util'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -76,13 +77,18 @@ function auditActions(action?: string): string[] {
   return withStore((store) => store.listAudit({ ...(action ? { action } : {}), limit: 500 }).entries.map((entry) => entry.action))
 }
 
+/** What the fake buyer adds to Seller A's row and answers for its verification snapshot. */
+let sellerATee: Record<string, unknown> = {}
+let verificationSnapshot: Record<string, unknown> | null = null
+
 before(async () => {
   buyer = await startFakeBuyer({
+    'GET /_antseed/verification': () => (verificationSnapshot ? { body: verificationSnapshot } : { status: 404, body: {} }),
     'GET /_antseed/peers': () => ({
       body: {
         ok: true,
         peers: [
-          { peerId: PEER_A, displayName: 'Seller A', providers: ['p'], capabilities: ['verifier.antseed-verifier'], trust: { score: 72 }, providerPricing: { p: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'open-model-a': {} } } } },
+          { ...sellerATee, peerId: PEER_A, displayName: 'Seller A', providers: ['p'], capabilities: ['verifier.antseed-verifier'], trust: { score: 72 }, providerPricing: { p: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'open-model-a': {} } } } },
           { peerId: PEER_B, displayName: 'Seller B', providers: ['p'], providerPricing: { p: { defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 4 }, services: { 'open-model-b': {} } } } },
         ],
       },
@@ -175,7 +181,11 @@ describe('gateway member (console parity)', () => {
 
     await run('member', 'policy', 'set', carol.id, '--require-tee', '--max-input-price', '2.5')
     withStore((store) => assert.deepEqual(store.getMember(carol.id)!.routingPolicy, { requireTee: true, maxInputUsdPerMillion: 2.5 }))
-    assert.match(await run('member', 'policy', 'show', carol.id), /Require TEE: yes/)
+    assert.match(await run('member', 'policy', 'show', carol.id), /TEE level: sealed/)
+    await run('member', 'policy', 'set', carol.id, '--tee-level', 'private')
+    withStore((store) => assert.deepEqual(store.getMember(carol.id)!.routingPolicy, { requireTee: true, teeLevel: 'private' }))
+    assert.match(await run('member', 'policy', 'show', carol.id), /TEE level: private/)
+    await assert.rejects(run('member', 'policy', 'set', carol.id, '--tee-level', 'full'), /--tee-level must be one of sealed, private/)
     await run('member', 'policy', 'clear', carol.id)
     withStore((store) => assert.equal(store.getMember(carol.id)!.routingPolicy, null))
 
@@ -460,5 +470,32 @@ describe('gateway settings and peers', () => {
     assert.deepEqual(filtered.map((peer) => peer.peerId), [PEER_B])
     assert.match(await run('peers'), /Seller A/)
     await assert.rejects(run('peers', '--buyer-port', '1'), /buyer is not reachable/)
+  })
+
+  test('peers shows the TEE level, or how far the attestation reaches when the buyer is older than levels', async () => {
+    const claim = (name: string, detail?: string) => ({ claim: `antseed-verifier:${name}`, ok: true, ...(detail ? { detail } : {}) })
+    const node = [claim('seller-node-tee-genuine'), claim('seller-bound'), claim('seller-node-upstreams', 'https://api.example.com')]
+    const snapshot = (claims: unknown[]) => ({
+      ok: true, sessionId: 's', verificationEnabled: true,
+      evidence: [{ peerId: PEER_A, verifierId: 'antseed-verifier', fingerprint: '', checkedAt: Date.now(), expiresAt: Date.now() + 60_000, sellerNodeVerified: true, claims }],
+    })
+    const row = async () => stripVTControlCharacters(await run('peers')).split('\n').find((line) => line.includes('Seller A')) ?? ''
+    try {
+      assert.match(await row(), /unverified/)
+      verificationSnapshot = snapshot(node)
+      assert.match(await row(), /│ partial /)
+      assert.match(await run('peers'), /This buyer is older than TEE levels/)
+      verificationSnapshot = snapshot([...node, claim('seller-provider-tee-genuine')])
+      assert.match(await row(), /│ full /)
+
+      sellerATee = { teeTier: 'sealed' }
+      assert.match(await row(), /│ sealed /)
+      assert.doesNotMatch(await run('peers'), /older than TEE levels/)
+      const [seller] = await runJson<Array<{ teeTier?: string; teeUpstreams?: string[] }>>('peers')
+      assert.deepEqual([seller!.teeTier, seller!.teeUpstreams], ['sealed', ['api.example.com']], 'a level without hosts keeps the known ones')
+    } finally {
+      sellerATee = {}
+      verificationSnapshot = null
+    }
   })
 })

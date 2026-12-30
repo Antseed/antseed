@@ -1,9 +1,11 @@
 import type { Peer } from '../api/types'
 import { isFreeService } from './free-tier'
+import { peerTier } from './tee'
 
 export interface PeerFilter {
   search: string
   model: string
+  /** Only providers whose attestation earns Sealed (TEE) or Private (TEE). */
   tee: boolean
   /** Only providers with a verified domain or GitHub. */
   linked: boolean
@@ -47,7 +49,7 @@ export function filterPeers(peers: readonly Peer[], filter: PeerFilter): Peer[] 
     if (needle && !peer.peerId.toLowerCase().includes(needle) && !(peer.displayName ?? '').toLowerCase().includes(needle)
       && !peer.services.some((service) => service.service.toLowerCase().includes(needle))) return false
     if (filter.model && !peer.services.some((service) => service.service === filter.model)) return false
-    if (filter.tee && !peer.tee) return false
+    if (filter.tee && peerTier(peer, filter.model) === 'none') return false
     if (filter.linked && !peer.verificationLinks?.length) return false
     if (filter.free && !isFreePeer(peer, filter.model)) return false
     return true

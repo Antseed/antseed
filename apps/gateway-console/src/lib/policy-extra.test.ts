@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { Peer } from '../api/types'
 import {
-  applyPeerAction, blockEmptiesAllowList, describePolicy, draftToPolicy, emptyDraft, mergeTemplate, policyToDraft, templateConflicts,
-  templateDraft, templatePolicy,
+  applyPeerAction, blockEmptiesAllowList, describePolicy, draftToPolicy, emptyDraft, mergeTemplate, policyChips, policyToDraft, templateConflicts,
+  templateDraft, templatePolicy, withTeeLevel,
 } from './policy'
 import { combinePolicies, hasReputationData, matchingPeers } from './policy-match'
 
@@ -18,21 +18,33 @@ function peer(id: string, overrides: Partial<Peer> = {}): Peer {
   }
 }
 
-describe('requireTee', () => {
-  it('round-trips through the draft and describes as TEE only', () => {
+describe('TEE level', () => {
+  it('reads a policy from before the levels as Sealed, and saves it back as it was', () => {
     const draft = policyToDraft({ requireTee: true })
     expect(draft.requireTee).toBe(true)
     expect(draftToPolicy(draft)).toEqual({ requireTee: true })
-    expect(describePolicy({ requireTee: true })).toBe('TEE only')
+    expect(describePolicy({ requireTee: true })).toBe('Sealed (TEE) only')
+  })
+  it('round-trips each level and describes it', () => {
+    for (const teeLevel of ['sealed', 'private'] as const) {
+      expect(draftToPolicy(policyToDraft({ requireTee: true, teeLevel }))).toEqual({ requireTee: true, teeLevel })
+    }
+    expect(describePolicy({ requireTee: true, teeLevel: 'private' })).toBe('Private (TEE) only')
+    expect(policyChips({ requireTee: true, teeLevel: 'private' })).toEqual(['Private (TEE) only'])
+  })
+  it('sets and clears both fields together', () => {
+    expect(draftToPolicy(withTeeLevel(emptyDraft(), 'private'))).toEqual({ requireTee: true, teeLevel: 'private' })
+    expect(draftToPolicy(withTeeLevel(policyToDraft({ requireTee: true }), 'none'))).toEqual({})
   })
 })
 
 describe('templates merge into the draft', () => {
   it('keeps unrelated settings and only reports real conflicts', () => {
     const draft = { ...emptyDraft(), blockedPeerIds: [A], maxInputUsdPerMillion: '2' }
-    const tee = templateDraft(templatePolicy('tee'))
+    const tee = templateDraft(templatePolicy('sealed'))
     expect(templateConflicts(draft, tee)).toEqual([])
-    expect(draftToPolicy(mergeTemplate(draft, tee))).toEqual({ blockedPeerIds: [A], requireTee: true, maxInputUsdPerMillion: 2 })
+    expect(templateConflicts(withTeeLevel(emptyDraft(), 'private'), tee)).toEqual(['TEE level'])
+    expect(draftToPolicy(mergeTemplate(draft, tee))).toEqual({ blockedPeerIds: [A], requireTee: true, teeLevel: 'sealed', maxInputUsdPerMillion: 2 })
   })
   it('flags fields the template would overwrite', () => {
     const draft = { ...emptyDraft(), sort: 'latency' as const, minTrustScore: '90' }
@@ -51,11 +63,24 @@ describe('blocking the only allowed seller', () => {
 })
 
 describe('policy matching', () => {
-  const peers = [peer(A, { tee: true, reputationScore: 70 }), peer(B)]
+  const peers = [peer(A, { tee: true, teeTier: 'sealed', reputationScore: 70 }), peer(B)]
   it('counts sellers left by the combined policy', () => {
     expect(matchingPeers({ requireTee: true }, peers)).toHaveLength(1)
     expect(matchingPeers(combinePolicies({ requireTee: true }, { blockedPeerIds: [A] }), peers)).toHaveLength(0)
     expect(matchingPeers({ maxInputUsdPerMillion: 0.5 }, peers)).toHaveLength(0)
+    // The strictest level of the chain holds, whichever side set it, and `requireTee` alone never loosens it.
+    expect(combinePolicies({ requireTee: true, teeLevel: 'private' }, { requireTee: true, teeLevel: 'sealed' })).toEqual({ requireTee: true, teeLevel: 'private' })
+    expect(combinePolicies({ requireTee: true }, { requireTee: true, teeLevel: 'private' })).toEqual({ requireTee: true, teeLevel: 'private' })
+    expect(combinePolicies({ requireTee: true, teeLevel: 'private' }, { requireTee: true })).toEqual({ requireTee: true, teeLevel: 'private' })
+    expect(matchingPeers({ requireTee: true, teeLevel: 'private' }, peers)).toHaveLength(0)
+  })
+  it('judges the TEE level per model, and an advertised TEE earns nothing', () => {
+    const service = peer(A, {}).services[0]!
+    const mixed = peer(A, { tee: true, teeTier: 'none', services: [{ ...service, teeTier: 'sealed' }] })
+    const advertised = peer(B, { tee: true })
+    expect(matchingPeers({ requireTee: true }, [mixed, advertised])).toEqual([mixed])
+    // The seller as a whole earns Sealed, this model of its does not.
+    expect(matchingPeers({ requireTee: true }, [peer(A, { tee: true, teeTier: 'sealed', services: [{ ...service, teeTier: 'none' }] })])).toEqual([])
     expect(matchingPeers({ allowedPeerLists: ['own'] }, peers, [{ id: 'own', name: 'Own', description: null, peerIds: [B], createdAt: 0 }])).toEqual([peers[1]])
   })
   it('narrows like the gateway: allow lists intersect, caps take the lower', () => {
@@ -85,7 +110,7 @@ describe('policyChips', () => {
     expect(policyChips({})).toEqual([])
     expect(policyChips({
       allowedPeerIds: ['a', 'b', 'c'], requireTee: true, maxInputUsdPerMillion: 2, sort: 'price', preferFreePeers: true,
-    })).toEqual(['Allow 3 sellers', 'TEE only', '≤ $2/M in', 'Sort: price', 'Free sellers first'])
+    })).toEqual(['Allow 3 sellers', 'Sealed (TEE) only', '≤ $2/M in', 'Sort: price', 'Free sellers first'])
     expect(policyChips({ allowedPeerIds: [], allowedPeerLists: ['l1'] })).toEqual(['Allow 1 list'])
     expect(policyChips({ allowedPeerIds: [] })).toEqual(['No seller allowed'])
     expect(policyChips({ blockedPeerIds: ['x'], blockedPeerLists: ['l1', 'l2'] })).toEqual(['Block 1 seller + 2 lists'])

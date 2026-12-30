@@ -1,8 +1,9 @@
 import { asErrorMessage } from '../../../shared/error-message.js';
 import { getPrivacySwitchState, privacyResource, whenPrivacySwitchSettled } from '../app/vpr-resources';
-import { defaultStorage } from '../app/local-storage-flag';
 import { describeChatError } from './chat-errors';
-import { hasPrivateHistory } from './private-history';
+import { chatHistoryPrivacy, loadChatPrivacy, saveChatPrivacy, openChatLoaded } from './private-history';
+import { sealedOnly } from './tee-guidance';
+import { historyNeeds, PRIVACY_NAMES, privacyCovers, strictestPrivacy } from '../../../shared/privacy-mode.js';
 import { imageModelCanEdit, modelAcceptsImages, splitPinnedModel } from '../../../shared/pinned-model.js';
 import { listedModels } from '../../../shared/chat-model-ranking.js';
 import { selectHasFunds } from '../../core/balance';
@@ -13,8 +14,10 @@ import type {
   ChatPermissionMode,
   ConversationFlags,
   DesktopBridge,
+  GatewayPrivacyMode,
   PreparedChatAttachment,
   RawChatAttachment,
+  TeePolicyBlock,
   ToolApprovalDecision,
   ToolApprovalRequest,
 } from '../../types/bridge';
@@ -30,8 +33,9 @@ import {
 import { recordFirstModelShown } from '../telemetry/actions';
 import {
   buildCumulativeImagePrompt,
+  catalogIsStale,
   chooseDefaultChatModel,
-  chooseModelForPrivate,
+  chooseModelForTeeMode,
   findChatModel,
   fundsNoticeFromStopReason,
   loadLastChatModel,
@@ -74,32 +78,11 @@ type ChatModuleOptions = {
   }) => void;
 };
 
-const PRIVATE_CHATS_KEY = 'antseed:privateChats';
-
-function loadPrivateChats(): string[] {
-  try {
-    const raw = defaultStorage()?.getItem(PRIVATE_CHATS_KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-/** Kept for as long as the chat exists (deleting a chat drops it): a chat sent in Private stays one. */
-function savePrivateChats(ids: string[]): void {
-  try {
-    defaultStorage()?.setItem(PRIVATE_CHATS_KEY, JSON.stringify(ids));
-  } catch {
-    // Storage unavailable: the replies' own privacy tags still mark the chat.
-  }
-}
-
-/** What the user chose when switching Anonymous / Private with a chat open. */
+/** What the user chose when switching the privacy mode with a chat open. */
 export type PrivacySwitchChoice = {
   /** Start a new chat instead of carrying on in the open one. */
   newChat?: boolean;
-  /** Carry the open chat's private history into Anonymous anyway. */
+  /** Carry the open chat's history into the chosen mode anyway, though it is less private. */
   keepPrivateHistory?: boolean;
   /** The chat the user was warned about; consent is recorded for it only, and only while it is still open. */
   conversationId?: string | null;
@@ -108,8 +91,8 @@ export type PrivacySwitchChoice = {
 export type ChatModuleApi = {
   /** Reload the gateway's model list (`force` skips main's one-minute cache). */
   refreshChatModels: (options?: { force?: boolean }) => Promise<void>;
-  privacyModeChosen: (mode: 'anonymous' | 'private', choice?: PrivacySwitchChoice) => void;
-  privacySwitchLanded: (mode: 'anonymous' | 'private') => Promise<void>;
+  privacyModeChosen: (mode: GatewayPrivacyMode, choice?: PrivacySwitchChoice) => void;
+  privacySwitchLanded: (mode: GatewayPrivacyMode) => Promise<void>;
   refreshChatConversations: () => Promise<void>;
   chooseWorkspace: () => Promise<void>;
   startNewChat: () => void;
@@ -122,12 +105,12 @@ export type ChatModuleApi = {
   /** Pin, unpin, archive or unarchive a chat in the sidebar. Null when saved; otherwise why not (the change is undone). */
   setConversationFlags: (convId: string, flags: ConversationFlags) => Promise<string | null>;
   openConversation: (convId: string) => Promise<void>;
-  sendMessage: (text: string, attachments?: RawChatAttachment[], options?: { privateAtSubmit?: boolean }) => void;
-  sendMessageToConversation: (convId: string, text: string, attachments?: RawChatAttachment[], options?: { privateAtSubmit?: boolean }) => void;
-  generateImage: (prompt: string, options?: { privateAtSubmit?: boolean }) => void;
+  sendMessage: (text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
+  sendMessageToConversation: (convId: string, text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
+  generateImage: (prompt: string, options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
   /** Pick a model in the composer dropdown: a text model rebinds the chat, an image model switches Send to image generation. */
   selectChatModel: (modelId: string) => void;
-  /** Resend the last user message if it stopped for lack of funds (e.g. after a deposit). */
+  /** Resend the last user message if it stopped for lack of funds (e.g. after a deposit), or because no seller met its TEE level. */
   retryAfterPayment: () => void;
   dismissFundsNotice: () => void;
   abortChat: () => Promise<void>;
@@ -143,10 +126,21 @@ const MODEL_LIST_MAX_AUTO_RETRIES = 4;
 const FREE_MODEL_WAIT_MS = 45_000;
 const FREE_MODEL_POLL_MS = 2_000;
 const FINDING_FREE_MODEL = 'Finding a free model';
-/** The new chat's key among chats Private moved. */
+/** The new chat's key among chats a TEE mode moved. */
 const DRAFT = '';
-const PRIVATE_NOT_CONFIRMED = 'Private couldn\'t be turned on, so this message wasn\'t sent. Switch to Private again, or send it in Anonymous.';
-const PRIVATE_HISTORY_REFUSAL = 'This chat was sent in Private. Carrying on here in Anonymous would send its history to providers that don\'t run in a TEE. Start a new chat, or switch back to Private.';
+const privacyNotConfirmed = (asked: GatewayPrivacyMode, mode: GatewayPrivacyMode | undefined): string =>
+  `${PRIVACY_NAMES[asked]} couldn't be turned on, so this message wasn't sent. Switch to ${PRIVACY_NAMES[asked]} again, or send it in ${PRIVACY_NAMES[mode ?? 'anonymous']}.`;
+const historyRefusal = (history: GatewayPrivacyMode, mode: GatewayPrivacyMode): string => {
+  const reaches = mode === 'sealed'
+    ? 'to a model provider that isn\'t attested, in plain text'
+    : 'to providers that don\'t run in a TEE';
+  return `This chat was sent in ${PRIVACY_NAMES[history]}. Carrying on here in ${PRIVACY_NAMES[mode]} would send its history ${reaches}. Start a new chat, or switch back to ${PRIVACY_NAMES[history]}.`;
+};
+
+/** Why a chat's last request stopped, when the user can do something about it and send it again. */
+type StopNotice =
+  | { funds: { message: string; canAddFunds: boolean } }
+  | { tee: { model: string; block: TeePolicyBlock } };
 
 type ImageRequest = { prompt: string; model: string; sourceImageAttachmentId?: string };
 
@@ -204,8 +198,8 @@ export function initChatModule({
   const pendingModelUpdates = new Map<string, { modelId: string; done: Promise<void> }>();
   /** Each chat's latest model choice and how many it has had, so a read that began before one can't undo it. */
   const modelChoices = new Map<string, { revision: number; modelId: string }>();
-  /** Conversations whose last send stopped for lack of funds, with the notice to show when reopened. */
-  const fundsNoticeByConversation = new Map<string, { message: string; canAddFunds: boolean }>();
+  /** Conversations whose last send stopped for lack of funds or of a TEE seller, with the notice to show when reopened. */
+  const stopNoticeByConversation = new Map<string, StopNotice>();
 
   // ---------------------------------------------------------------------------
   // Small helpers
@@ -221,7 +215,12 @@ export function initChatModule({
 
   function clearChatNotices(): void {
     uiState.chatError = null;
-    uiState.chatFundsNotice = null;
+    displayStopNotice(undefined);
+  }
+
+  function displayStopNotice(notice: StopNotice | undefined): void {
+    uiState.chatFundsNotice = notice && 'funds' in notice ? notice.funds : null;
+    uiState.chatTeeNotice = notice && 'tee' in notice ? notice.tee : null;
   }
 
   function reportChatError(err: unknown, fallback: string): string {
@@ -231,17 +230,17 @@ export function initChatModule({
     return message;
   }
 
-  function showFundsNotice(convId: string, notice: { message: string; canAddFunds: boolean }): void {
-    fundsNoticeByConversation.set(convId, notice);
+  function showStopNotice(convId: string, notice: StopNotice): void {
+    stopNoticeByConversation.set(convId, notice);
     if (convId === uiState.chatActiveConversation) {
       uiState.chatError = null;
-      uiState.chatFundsNotice = notice;
+      displayStopNotice(notice);
       notifyUiStateChanged();
     }
   }
 
-  function forgetFundsNotice(convId: string): void {
-    fundsNoticeByConversation.delete(convId);
+  function forgetStopNotice(convId: string): void {
+    stopNoticeByConversation.delete(convId);
     imageRetryByConversation.delete(convId);
   }
 
@@ -272,15 +271,21 @@ export function initChatModule({
 
   /** The new-chat default: the last model used (if the gateway still lists it), else the first text model. */
   /**
-   * Models Private put chats on, by chat (DRAFT for the new chat), with the
-   * model each had before: when Private ends, each one still on the model
-   * Private chose goes back, open or not. `privateChoice` is the latest, which
-   * new chats start on while Private is on.
+   * Models a TEE mode (Sealed or Private) put chats on, by chat (DRAFT for the
+   * new chat), with the model each had before: once the mode allows that one
+   * again, each chat still on the model the mode chose goes back, open or not.
+   * `privateChoice` is the latest, which new chats start on meanwhile.
    */
   const privateMoves = new Map<string, { from: string; to: string }>();
   let privateChoice: { from: string; to: string } | null = null;
-  /** Chats the user chose to carry from Private into Anonymous. */
-  const privateHistoryAllowed = new Set<string>();
+  /** The mode the user chose to carry each chat's more private history into. */
+  const historyAllowedIn = new Map<string, GatewayPrivacyMode>();
+  /** A model the user chose that only Sealed sellers serve: under Private it stays, with a note why, rather than being swapped. */
+  let keptSealedOnly: string | null = null;
+  /** Models last listed as sealed-only. Private's own list drops them, and can be read before the switch lands. */
+  const sealedOnlySeen = new Set<string>();
+  /** Picks the default once a mode switch settles, when a list read meanwhile couldn't be used for it. */
+  let defaultAfterSwitch: Promise<void> | null = null;
   /** Stop presses per conversation: a request checks its count is unchanged after every wait. */
   /**
    * Which request owns each conversation's "sending" state. Only the owner may
@@ -317,18 +322,36 @@ export function initChatModule({
    * draft off what the user just picked.
    */
   let draftSelectionRevision = 0;
-  uiState.chatPrivateConversationIds = loadPrivateChats();
+  uiState.chatPrivacyByConversation = loadChatPrivacy();
 
-  /** Remembers that a prompt in this chat went out under Private, whatever came back. */
-  function markPrivateChat(convId: string): void {
-    if (uiState.chatPrivateConversationIds.includes(convId)) return;
-    uiState.chatPrivateConversationIds = [...uiState.chatPrivateConversationIds, convId];
-    savePrivateChats(uiState.chatPrivateConversationIds);
+  /** Remembers the strictest TEE mode a prompt in this chat went out under, whatever came back (see `unmarkRefused` for one that never left). */
+  function markTeeChat(convId: string, mode: 'sealed' | 'private'): void {
+    const record = uiState.chatPrivacyByConversation;
+    if (privacyCovers(record[convId] ?? 'anonymous', mode)) return;
+    uiState.chatPrivacyByConversation = { ...record, [convId]: mode };
+    saveChatPrivacy(uiState.chatPrivacyByConversation);
     notifyUiStateChanged();
+  }
+
+  /** The list was read under another mode than the one on screen: nothing may be chosen by its prices. */
+  function catalogStale(): boolean {
+    return catalogIsStale(uiState.chatModelsPrivacyMode, privacyResource.getSnapshot().data?.mode);
   }
 
   function applyDefaultModel(): void {
     if (activeConversation) return;
+    if (catalogStale()) {
+      // The list for the new mode comes once the switch lands; one that fails goes back to this list's mode.
+      if (getPrivacySwitchState().switching && !defaultAfterSwitch) {
+        defaultAfterSwitch = whenPrivacySwitchSettled().then(() => {
+          defaultAfterSwitch = null;
+          if (catalogStale()) return;
+          applyDefaultModel();
+          notifyUiStateChanged();
+        });
+      }
+      return;
+    }
     const current = uiState.chatSelectedModelId;
     const listed = current ? findChatModel(uiState.chatModels, current) : null;
     const lastModel = loadLastChatModel();
@@ -336,9 +359,10 @@ export function initChatModule({
     // Sellers appear over the first seconds, so a default picked early may be
     // paid only because no free seller had been found yet. Nobody chose it, so
     // it moves to a free one as soon as there is one.
-    // A list that dropped the chosen model (Private lists fewer) moved us off it;
+    if (current && current === keptSealedOnly) return;
+    // A list that dropped the chosen model (a TEE mode lists fewer) moved us off it;
     // once it is listed again, go back to what the user chose.
-    // Private moved it for a reason; going back waits until Private ends.
+    // The mode moved it for a reason; going back waits until the mode ends.
     if (privateMoves.get(DRAFT)?.to === current && listed) return;
     if (draftModel && current === draftModel && listed?.type === 'text') return;
     if (lastModel && current !== lastModel && findChatModel(uiState.chatModels, lastModel)?.type === 'text') {
@@ -355,9 +379,9 @@ export function initChatModule({
     if (keep) return;
     const next = chooseDefaultChatModel(uiState.chatModels, lastModel);
     if (next && next !== current) {
-      // Private's shorter list left the model out: like a move Private makes
-      // itself, it is undone when Private ends.
-      if (current && privacyResource.getSnapshot().data?.mode === 'private') {
+      // A TEE mode's shorter list left the model out: like a move the mode
+      // makes itself, it is undone when the mode ends.
+      if (current && (privacyResource.getSnapshot().data?.mode ?? 'anonymous') !== 'anonymous') {
         privateChoice = { from: privateMoves.get(DRAFT)?.from ?? current, to: next };
         privateMoves.set(DRAFT, privateChoice);
       }
@@ -379,11 +403,17 @@ export function initChatModule({
     }
     uiState.chatModelsLoading = true;
     notifyUiStateChanged();
+    const shownAtStart = getPrivacySwitchState().switching ? null : privacyResource.getSnapshot().data?.mode ?? null;
     modelRefreshInFlight = (async () => {
       try {
         const result = await bridge.chatListModels!(options.force ? { force: true } : undefined);
         if (result.ok) {
           uiState.chatModels = Array.isArray(result.data) ? result.data : [];
+          uiState.chatModelsPrivacyMode = result.privacy ?? shownAtStart;
+          for (const model of uiState.chatModels) {
+            if (sealedOnly(model)) sealedOnlySeen.add(model.id);
+            else sealedOnlySeen.delete(model.id);
+          }
           // The list comes from the peers found so far, so it can be empty just after
           // launch, with a short-lived cache in front of it.
           if (uiState.chatModels.some((model) => model.type === 'text')) modelRetryCount = 0;
@@ -413,8 +443,8 @@ export function initChatModule({
     return modelRefreshInFlight;
   }
 
-  /** Not saved as the last model: nobody chose it, and it shouldn't outlive Private. */
-  function moveModelForPrivate(next: string): void {
+  /** Not saved as the last model: nobody chose it, and it shouldn't outlive the mode. */
+  function moveModelForMode(next: string): void {
     const convId = uiState.chatActiveConversation;
     const key = convId ?? DRAFT;
     const current = uiState.chatSelectedModelId;
@@ -422,7 +452,7 @@ export function initChatModule({
     privateMoves.set(key, privateChoice);
     uiState.chatImageModelId = null;
     uiState.chatSelectedModelId = next;
-    // The open chat carries on with the model Private can use.
+    // The open chat carries on with the model the mode can use.
     if (convId) saveChatModel(convId, next);
     clearChatNotices();
     void refreshPermissionModeForModel(next);
@@ -430,14 +460,14 @@ export function initChatModule({
   }
 
   /**
-   * Private has ended: each chat still on the model Private chose for it goes
-   * back to its own, whether it is open or not. One the user moved since keeps
-   * the user's choice.
+   * The mode that moved chats has ended: each one still on the model it chose
+   * goes back to its own, whether it is open or not. One the user moved since
+   * keeps the user's choice. `allowed` limits it to models the new mode lists.
    */
-  function restorePrivateMoves(): void {
-    const moves = [...privateMoves];
-    privateMoves.clear();
-    privateChoice = null;
+  function restorePrivateMoves(allowed: (modelId: string) => boolean = () => true): void {
+    const moves = [...privateMoves].filter(([, move]) => allowed(move.from));
+    for (const [key] of moves) privateMoves.delete(key);
+    if (privateChoice && allowed(privateChoice.from)) privateChoice = null;
     const active = uiState.chatActiveConversation;
     for (const [key, move] of moves) {
       if (key === DRAFT) {
@@ -462,15 +492,15 @@ export function initChatModule({
    * Applies the user's new-chat or private-history choice when the toggle is
    * chosen. Model changes wait for privacySwitchLanded, after the gateway
    * successfully switches. The open chat stays open unless `newChat`; carrying
-   * a chat with private history into Anonymous needs `keepPrivateHistory`.
+   * a chat into a less private mode than its history needs `keepPrivateHistory`.
    */
-  function privacyModeChosen(_mode: 'anonymous' | 'private', choice: PrivacySwitchChoice = {}): void {
+  function privacyModeChosen(mode: GatewayPrivacyMode, choice: PrivacySwitchChoice = {}): void {
     if (choice.newChat && activeConversation) startNewChat();
     else if (choice.keepPrivateHistory) {
       const convId = choice.conversationId ?? uiState.chatActiveConversation;
       // The warning named the chat on screen; another chat opened since then
-      // (or one still loading over the warned one) gets no consent.
-      if (convId && convId === uiState.chatActiveConversation) privateHistoryAllowed.add(convId);
+      // (or one whose own history isn't loaded yet) gets no consent.
+      if (convId && convId === uiState.chatActiveConversation && openChatLoaded(uiState)) historyAllowedIn.set(convId, mode);
     }
     // Models move only once the gateway has switched (privacySwitchLanded): a
     // switch that fails changes nothing about the chat.
@@ -478,8 +508,9 @@ export function initChatModule({
 
 
   /** Once the gateway has switched: its list now says what each model costs under this mode. */
-  async function privacySwitchLanded(mode: 'anonymous' | 'private'): Promise<void> {
-    if (mode !== 'private') {
+  async function privacySwitchLanded(mode: GatewayPrivacyMode): Promise<void> {
+    keptSealedOnly = null;
+    if (mode === 'anonymous') {
       restorePrivateMoves();
       await refreshChatModels({ force: true });
       return;
@@ -489,15 +520,24 @@ export function initChatModule({
     const chatAtStart = uiState.chatActiveConversation;
     const before = uiState.chatSelectedModelId;
     const revisionAtStart = chatAtStart ? modelChoices.get(chatAtStart)?.revision : draftSelectionRevision;
+    const ownModel = (id: string): boolean => privateMoves.get(chatAtStart ?? DRAFT)?.to !== id
+      && (chatAtStart !== null || modelChosen(id));
+    const listedBefore = findChatModel(uiState.chatModels, before);
+    if (mode === 'private' && ownModel(before) && (listedBefore ? sealedOnly(listedBefore) : sealedOnlySeen.has(splitPinnedModel(before).modelId))) keptSealedOnly = before;
     await refreshChatModels({ force: true });
-    if (uiState.chatActiveConversation !== chatAtStart) return;
-    const revisionNow = chatAtStart ? modelChoices.get(chatAtStart)?.revision : draftSelectionRevision;
-    if (revisionNow !== revisionAtStart) return;
-    // Judged from `before`: the refresh's own default for a model no longer listed prefers free.
-    const next = chooseModelForPrivate(uiState.chatModels, before, selectHasFunds(uiState));
+    const movedOn = uiState.chatActiveConversation !== chatAtStart
+      || (chatAtStart ? modelChoices.get(chatAtStart)?.revision : draftSelectionRevision) !== revisionAtStart;
+    // From Private to Sealed: a chat Private moved goes back if Sealed lists its own model.
+    const moved = privateMoves.get(chatAtStart ?? DRAFT);
+    if (mode === 'sealed') restorePrivateMoves((id) => findChatModel(uiState.chatModels, id) !== null);
+    // A read that failed leaves the old mode's list, whose prices say nothing about this one.
+    if (movedOn || keptSealedOnly || catalogStale()) return;
+    // Judged from the model it had, not the refresh's own default for one no longer listed, which prefers free.
+    const own = moved && !privateMoves.has(chatAtStart ?? DRAFT) ? uiState.chatSelectedModelId : before;
+    const next = chooseModelForTeeMode(uiState.chatModels, own, selectHasFunds(uiState));
     if (next && next !== uiState.chatSelectedModelId) {
-      uiState.chatSelectedModelId = before;
-      moveModelForPrivate(next);
+      uiState.chatSelectedModelId = own;
+      moveModelForMode(next);
     }
   }
 
@@ -521,7 +561,7 @@ export function initChatModule({
       // A stopped image request would otherwise retry on the model just replaced.
       const openConvId = activeConversation?.id ?? null;
       if (openConvId && imageRetryByConversation.has(openConvId)) {
-        forgetFundsNotice(openConvId);
+        forgetStopNotice(openConvId);
         clearChatNotices();
       }
       if (model.type !== 'image') showChatError(`${model.label} cannot be used in the chat.`);
@@ -530,7 +570,8 @@ export function initChatModule({
     }
     uiState.chatImageModelId = null;
     uiState.chatSelectedModelId = id;
-    // The user's own pick replaces whatever Private chose, for this chat and new ones.
+    // The user's own pick replaces whatever the mode chose, for this chat and new ones.
+    keptSealedOnly = null;
     privateMoves.delete(uiState.chatActiveConversation ?? DRAFT);
     privateChoice = null;
     draftModel = null;
@@ -550,7 +591,7 @@ export function initChatModule({
 
   /** Saves `id` as the chat's model (a draft has no chat yet: nothing to save but the selection). */
   function saveChatModel(convId: string | null, id: string): void {
-    if (convId) forgetFundsNotice(convId);
+    if (convId) forgetStopNotice(convId);
     if (convId) modelChoices.set(convId, { revision: (modelChoices.get(convId)?.revision ?? 0) + 1, modelId: id });
     if (convId) {
       if (activeConversation?.id === convId) activeConversation.service = id;
@@ -744,12 +785,12 @@ export function initChatModule({
 
   /**
    * The chat's messages as far as this window knows them. While the chat is
-   * still opening, the screen shows the previous chat's messages, so they
-   * never stand in for its own.
+   * still opening, or when it couldn't be read, the screen shows the previous
+   * chat's messages, so they never stand in for its own.
    */
   function messagesForConversation(convId: string): ChatMessage[] {
     return getLocalConversationMessages(convId)
-      ?? (convId === uiState.chatActiveConversation && uiState.chatOpeningConversationId !== convId
+      ?? (convId === uiState.chatActiveConversation && openChatLoaded(uiState)
         ? (uiState.chatMessages as ChatMessage[]) : []);
   }
 
@@ -1015,7 +1056,7 @@ export function initChatModule({
     uiState.chatActiveConversation = convId;
     uiState.chatOpeningConversationId = convId;
     clearChatNotices();
-    uiState.chatFundsNotice = fundsNoticeByConversation.get(convId) ?? null;
+    displayStopNotice(stopNoticeByConversation.get(convId));
     // Its sending state shows while it loads: a prompt already on its way to
     // it (a new chat's first) keeps the composer busy.
     syncActiveConversationSendingState();
@@ -1042,10 +1083,11 @@ export function initChatModule({
       const conv = { ...(result.data as ChatConversation), ...(chosen ? { service: chosen.modelId } : {}) };
       const serverMessages = normalizeInlineThinkInMessages(Array.isArray(conv.messages) ? conv.messages : []);
       // A prompt waiting on funds may not be in the session yet; Try again needs it on screen.
-      const preferLocal = hasConversationStreamingMessage(convId) || isConversationSending(convId) || fundsNoticeByConversation.has(convId);
+      const preferLocal = hasConversationStreamingMessage(convId) || isConversationSending(convId) || stopNoticeByConversation.has(convId);
       const nextMessages = preferLocal ? (getLocalConversationMessages(convId) ?? serverMessages) : serverMessages;
       activeConversation = { ...conv, messages: nextMessages };
       uiState.chatMessages = nextMessages;
+      uiState.chatMessagesConversationId = convId;
       uiState.chatStreamingMessage = getConversationStreamingMessage(convId);
       syncActiveConversationSendingState();
 
@@ -1092,6 +1134,7 @@ export function initChatModule({
     uiState.chatActiveConversation = null;
     uiState.chatOpeningConversationId = null;
     uiState.chatMessages = [];
+    uiState.chatMessagesConversationId = null;
     setStreamingMessage(null);
     activeConversation = null;
     clearChatNotices();
@@ -1102,7 +1145,7 @@ export function initChatModule({
     if (lastModel && (uiState.chatModels.length === 0 || findChatModel(uiState.chatModels, lastModel)?.type === 'text')) {
       uiState.chatSelectedModelId = lastModel;
     }
-    // A model Private chose stays for new chats while Private is on.
+    // A model a TEE mode chose stays for new chats while the mode is on.
     privateMoves.delete(DRAFT);
     if (privateChoice && findChatModel(uiState.chatModels, privateChoice.to)) {
       uiState.chatSelectedModelId = privateChoice.to;
@@ -1195,11 +1238,12 @@ export function initChatModule({
       // Only now: a chat whose delete fails comes back with its unsaved
       // messages, its funds notice and the request Try again would resend.
       localConversationMessages.delete(convId);
-      fundsNoticeByConversation.delete(convId);
+      stopNoticeByConversation.delete(convId);
       imageRetryByConversation.delete(convId);
-      if (uiState.chatPrivateConversationIds.includes(convId)) {
-        uiState.chatPrivateConversationIds = uiState.chatPrivateConversationIds.filter((id) => id !== convId);
-        savePrivateChats(uiState.chatPrivateConversationIds);
+      if (Object.hasOwn(uiState.chatPrivacyByConversation, convId)) {
+        const { [convId]: _deleted, ...kept } = uiState.chatPrivacyByConversation;
+        uiState.chatPrivacyByConversation = kept;
+        saveChatPrivacy(kept);
       }
       await refreshChatConversations();
       return null;
@@ -1287,13 +1331,13 @@ export function initChatModule({
     return result.data ?? [];
   }
 
-  function sendMessage(text: string, rawAttachments?: RawChatAttachment[], options: { privateAtSubmit?: boolean } = {}): void {
+  function sendMessage(text: string, rawAttachments?: RawChatAttachment[], options: { privacyAtSubmit?: GatewayPrivacyMode } = {}): void {
     if (!bridge) return;
     if (text.trim().length === 0 && !rawAttachments?.length) return;
 
     // What the screen showed when Send was pressed: a message sent in Private
-    // never goes out Anonymous because the switch to Private failed.
-    const privateAtSubmit = options.privateAtSubmit ?? privacyResource.getSnapshot().data?.mode === 'private';
+    // never goes out in a looser mode because the switch to Private failed.
+    const privacyAtSubmit = options.privacyAtSubmit ?? privacyResource.getSnapshot().data?.mode;
     if (!uiState.chatActiveConversation) {
       const draftVersion = newChatDraftVersion;
       const draftToken = ++draftSeq;
@@ -1353,14 +1397,14 @@ export function initChatModule({
           if (!convId || reserved === null) return;
           if (draftVersion === newChatDraftVersion) await openConversation(convId);
           if (!ownsSend(convId, reserved)) return;
-          sendMessageToConversation(convId, text, rawAttachments, { privateAtSubmit, reservedToken: reserved });
+          sendMessageToConversation(convId, text, rawAttachments, { ...(privacyAtSubmit ? { privacyAtSubmit } : {}), reservedToken: reserved });
         } finally {
           releaseWorkspace();
         }
       })();
       return;
     }
-    sendMessageToConversation(uiState.chatActiveConversation, text, rawAttachments, { privateAtSubmit });
+    sendMessageToConversation(uiState.chatActiveConversation, text, rawAttachments, privacyAtSubmit ? { privacyAtSubmit } : {});
   }
 
   /** Whether the user picked this model, rather than it being a default nobody chose. */
@@ -1401,14 +1445,14 @@ export function initChatModule({
     return true;
   }
 
-  /** `privateAtSubmit`: Private was on screen when Send was pressed (read now when not given). */
+  /** `privacyAtSubmit`: the mode on screen when Send was pressed (read now when not given). */
   /**
    * `reservedToken`: the send a new chat's first prompt took before the chat
    * opened (see `sendMessage`); it goes out under that ownership, and not at
    * all if Stop took it meanwhile.
    */
-  function sendMessageToConversation(convId: string, text: string, rawAttachments?: RawChatAttachment[], options: { privateAtSubmit?: boolean; reservedToken?: number } = {}): void {
-    const privateAtSubmit = options.privateAtSubmit ?? privacyResource.getSnapshot().data?.mode === 'private';
+  function sendMessageToConversation(convId: string, text: string, rawAttachments?: RawChatAttachment[], options: { privacyAtSubmit?: GatewayPrivacyMode; reservedToken?: number } = {}): void {
+    const privacyAtSubmit = options.privacyAtSubmit ?? privacyResource.getSnapshot().data?.mode;
     const reserved = options.reservedToken;
     if (reserved !== undefined) {
       if (!ownsSend(convId, reserved)) return;
@@ -1417,14 +1461,15 @@ export function initChatModule({
       return;
     }
     // Refused at once when it plainly can't go; the send itself checks again.
-    if (privacyResource.getSnapshot().data?.mode === 'anonymous' && heldPrivate(convId)) {
-      showChatError(PRIVATE_HISTORY_REFUSAL);
+    const refusal = historyRefusalNow(convId);
+    if (refusal) {
+      showChatError(refusal);
       if (reserved !== undefined) endSend(convId, reserved);
       return;
     }
     const content = text.trim();
     clearChatNotices();
-    fundsNoticeByConversation.delete(convId);
+    stopNoticeByConversation.delete(convId);
     const token = reserved ?? beginSend(convId);
     void (async () => {
       let preparedAttachments: PreparedChatAttachment[];
@@ -1458,14 +1503,26 @@ export function initChatModule({
       const nextMessages = [...localMessages, { role: 'user' as const, content: buildUserMessageContent(content, preparedAttachments), createdAt: Date.now() }];
       projectConversationMessages(convId, nextMessages, Date.now());
       notifyUiStateChanged();
-      void dispatchChatRequest(convId, token, content, preparedAttachments, privateAtSubmit);
+      void dispatchChatRequest(convId, token, content, preparedAttachments, privacyAtSubmit);
     })();
   }
 
-  function handleSendFailure(convId: string, result: { error?: string; stopReason?: { kind: string; message: string; errorCode?: string } }): void {
-    const funds = fundsNoticeFromStopReason(result.stopReason);
-    if (funds) {
-      showFundsNotice(convId, funds);
+  type RequestStop = { kind: string; message: string; errorCode?: string; teeBlock?: TeePolicyBlock };
+
+  /** A stop the user can fix and send again: neither kind is retried on its own. */
+  function stopNoticeFor(stopReason: RequestStop | undefined, model: string): StopNotice | null {
+    if (stopReason?.teeBlock) return { tee: { model, block: stopReason.teeBlock } };
+    const funds = fundsNoticeFromStopReason(stopReason);
+    return funds ? { funds } : null;
+  }
+
+  const modelLabel = (modelId: string): string => findChatModel(uiState.chatModels, modelId)?.label ?? splitPinnedModel(modelId).modelId;
+  const sentModelLabel = (convId: string): string => modelLabel(findConversationSummary(convId)?.service || uiState.chatSelectedModelId);
+
+  function handleSendFailure(convId: string, result: { error?: string; stopReason?: RequestStop }): void {
+    const notice = stopNoticeFor(result.stopReason, sentModelLabel(convId));
+    if (notice) {
+      showStopNotice(convId, notice);
       return;
     }
     if (result.error === 'Request aborted' || result.error === 'Aborted' || result.stopReason?.kind === 'aborted') return;
@@ -1476,8 +1533,13 @@ export function initChatModule({
     }
   }
 
+  /** Whether a failed send was refused for good: its message may say anything, sending it again changes nothing. */
+  function refusedForGood(stopReason: { errorCode?: string; retryable?: boolean; teeBlock?: TeePolicyBlock } | undefined): boolean {
+    return stopReason?.teeBlock !== undefined || stopReason?.errorCode === 'tee_policy_blocked' || stopReason?.retryable === false;
+  }
+
   /** `token`: the request's ownership of the conversation (see `beginSend`); losing it cancels the request. */
-  async function dispatchChatRequest(convId: string, token: number, content: string, attachments?: PreparedChatAttachment[], privateAtSubmit = false, onRefused?: () => void): Promise<void> {
+  async function dispatchChatRequest(convId: string, token: number, content: string, attachments?: PreparedChatAttachment[], privacyAtSubmit?: GatewayPrivacyMode, onRefused?: () => void): Promise<void> {
     if (!bridge?.chatAiSendStream) {
       endSend(convId, token);
       return;
@@ -1486,7 +1548,7 @@ export function initChatModule({
     const modelUpdate = pendingModelUpdates.get(convId);
     if (modelUpdate) await modelUpdate.done;
     if (!ownsSend(convId, token)) return;
-    const privacy = await clearForPrivacy(convId, token, privateAtSubmit);
+    const privacy = await clearForPrivacy(convId, token, privacyAtSubmit);
     if (!privacy) {
       endSend(convId, token);
       onRefused?.();
@@ -1510,19 +1572,20 @@ export function initChatModule({
     // A newer text message supersedes an image request waiting on funds.
     imageRetryByConversation.delete(convId);
     // `sendId` comes back on the run's done and error events (see `isStaleStreamEvent`).
-    const send = () => bridge.chatAiSendStream!(convId, content || ' ', modelId, attachments, permissionMode, { ...privacy, sendId: token });
+    const send = () => bridge.chatAiSendStream!(convId, content || ' ', modelId, attachments, permissionMode, { ...privacy.outgoing, sendId: token });
     try {
       let result = await send();
       // Stopped or replaced meanwhile: its answer is no send's on screen, and
       // a stopped message is never sent again.
       if (!ownsSend(convId, token)) return;
-      if (!result.ok && String(result.error ?? '').toLowerCase().includes('already in progress') && bridge.chatAiAbort) {
+      if (!result.ok && !refusedForGood(result.stopReason) && String(result.error ?? '').toLowerCase().includes('already in progress') && bridge.chatAiAbort) {
         appendSystemLog('Detected stuck in-flight chat request. Aborting and retrying once...');
         await bridge.chatAiAbort(convId).catch(() => undefined);
         if (!ownsSend(convId, token)) return;
         result = await send();
         if (!ownsSend(convId, token)) return;
       }
+      privacy.unmarkRefused(result.stopReason);
       // The stream-error event already reported failures that reached the stream.
       const streamEnded = (streamCompletedAtByConversation.get(convId) ?? 0) >= requestStartedAt
         || (streamFailedAtByConversation.get(convId) ?? 0) >= requestStartedAt;
@@ -1536,57 +1599,75 @@ export function initChatModule({
     }
   }
 
-  /** Its history went out in Private, and the user hasn't chosen to carry it into Anonymous. */
-  function heldPrivate(convId: string): boolean {
-    return !privateHistoryAllowed.has(convId) && conversationHasPrivateHistory(convId);
+  /** The least private mode this chat's history may go out in, as far as the user has agreed. */
+  function historyMode(convId: string): GatewayPrivacyMode {
+    const history = chatHistoryPrivacy(convId, uiState.chatPrivacyByConversation, messagesForConversation(convId));
+    return historyNeeds(history, historyAllowedIn.get(convId));
+  }
+
+  /** Why the chat's history keeps it from going out in the mode on now, or null when it may. */
+  function historyRefusalNow(convId: string): string | null {
+    const mode = privacyResource.getSnapshot().data?.mode;
+    const needed = historyMode(convId);
+    return !mode || privacyCovers(mode, needed) ? null : historyRefusal(needed, mode);
   }
 
   /**
    * The last word before a request leaves: waits out a mode change still
    * reaching the gateway (the send is held, not dropped), then refuses a chat
-   * sent in Private once Private is off. Null when it must not go out (refused,
-   * or stopped while held); otherwise whether the gateway must still be in
-   * Private when it sends, which the main process checks after its own wait.
+   * whose history went out in a stricter mode than the one on now. Null when it
+   * must not go out (refused, or stopped while held); otherwise the least
+   * private mode the gateway may be in when it sends, which the main process
+   * checks after its own wait. The chat is marked before the request leaves, so
+   * a crash can't lose the mark; `unmarkRefused` takes it back once the answer
+   * says the prompt was refused under its TEE level and never went out.
    */
-  async function clearForPrivacy(convId: string, token: number, privateAtSubmit = false): Promise<{ requirePrivate: boolean; allowPrivateHistory: boolean } | null> {
+  async function clearForPrivacy(convId: string, token: number, privacyAtSubmit: GatewayPrivacyMode = 'anonymous'): Promise<{ outgoing: { requirePrivacy: GatewayPrivacyMode; historyAllowedIn?: GatewayPrivacyMode }; unmarkRefused: (stopReason: RequestStop | undefined) => void } | null> {
     await holdForPrivacySwitch();
     if (!ownsSend(convId, token)) return null;
     const mode = privacyResource.getSnapshot().data?.mode;
-    // Sent while the screen showed Private, but the switch didn't take: it waits for the user.
-    if (privateAtSubmit && mode !== 'private') {
-      showChatError(PRIVATE_NOT_CONFIRMED);
+    // Sent while the screen showed a stricter mode, but the switch didn't take: it waits for the user.
+    if (!privacyCovers(mode ?? 'anonymous', privacyAtSubmit)) {
+      showChatError(privacyNotConfirmed(privacyAtSubmit, mode));
       return null;
     }
-    const held = heldPrivate(convId);
-    if (mode === 'anonymous' && held) {
-      showChatError(PRIVATE_HISTORY_REFUSAL);
+    const refusal = historyRefusalNow(convId);
+    if (refusal) {
+      showChatError(refusal);
       return null;
     }
-    if (mode === 'private') {
-      markPrivateChat(convId);
-      // Consent covered the history the user was shown; a new Private turn
-      // needs it asked again before it can leave in Anonymous.
-      privateHistoryAllowed.delete(convId);
-    }
-    return { requirePrivate: mode === 'private' || held, allowPrivateHistory: privateHistoryAllowed.has(convId) };
+    const requirePrivacy = strictestPrivacy(mode ?? 'anonymous', historyMode(convId));
+    const markedBefore = uiState.chatPrivacyByConversation[convId];
+    if (mode === 'sealed' || mode === 'private') markTeeChat(convId, mode);
+    const marked = uiState.chatPrivacyByConversation[convId];
+    // Consent covered the history the user was shown; a new turn in a stricter
+    // mode needs it asked again before it can leave in a looser one.
+    const allowed = historyAllowedIn.get(convId);
+    if (mode && allowed && privacyCovers(mode, allowed)) historyAllowedIn.set(convId, mode);
+    const carried = historyAllowedIn.get(convId);
+    const unmarkRefused = (stopReason: RequestStop | undefined): void => {
+      if (!stopReason?.teeBlock || stopReason.teeBlock.promptSent) return;
+      // Consent given since then is the user's latest word, and stays.
+      if (allowed && historyAllowedIn.get(convId) === carried) historyAllowedIn.set(convId, allowed);
+      const { [convId]: current, ...others } = uiState.chatPrivacyByConversation;
+      if (marked === markedBefore || current !== marked) return;
+      uiState.chatPrivacyByConversation = markedBefore ? { ...others, [convId]: markedBefore } : others;
+      saveChatPrivacy(uiState.chatPrivacyByConversation);
+      notifyUiStateChanged();
+    };
+    return { outgoing: { requirePrivacy, ...(carried ? { historyAllowedIn: carried } : {}) }, unmarkRefused };
   }
 
   /** Waits, showing why, while a mode change is reaching the gateway. True when it waited. */
   async function holdForPrivacySwitch(): Promise<boolean> {
     if (!getPrivacySwitchState().switching) return false;
-    const phase = privacyResource.getSnapshot().data?.mode === 'private' ? 'Switching to Private' : 'Switching to Anonymous';
+    const phase = `Switching to ${PRIVACY_NAMES[privacyResource.getSnapshot().data?.mode ?? 'anonymous']}`;
     uiState.chatThinkingPhase = phase;
     notifyUiStateChanged();
     await whenPrivacySwitchSettled();
     if (uiState.chatThinkingPhase === phase) uiState.chatThinkingPhase = null;
     notifyUiStateChanged();
     return true;
-  }
-
-  /** A reply in this chat went out under Private (a failed one too: its prompt was sent). */
-  function conversationHasPrivateHistory(convId: string): boolean {
-    const messages = messagesForConversation(convId);
-    return hasPrivateHistory(convId, uiState.chatPrivateConversationIds, messages);
   }
 
   function lastUserMessage(convId: string): { content: string; attachments: PreparedChatAttachment[] } | null {
@@ -1611,39 +1692,39 @@ export function initChatModule({
 
   function retryAfterPayment(): void {
     const convId = uiState.chatActiveConversation;
-    const notice = convId ? fundsNoticeByConversation.get(convId) : undefined;
+    const notice = convId ? stopNoticeByConversation.get(convId) : undefined;
     if (!convId || !notice || isConversationSending(convId)) return;
     const imageRequest = imageRetryByConversation.get(convId);
     // Refused by the privacy check (or stopped before it), the request stays
     // one to try again: its notice comes back, next to the refusal.
     const keepRetry = () => {
-      if (fundsNoticeByConversation.has(convId)) return;
+      if (stopNoticeByConversation.has(convId)) return;
       if (imageRequest) imageRetryByConversation.set(convId, imageRequest);
-      fundsNoticeByConversation.set(convId, notice);
+      stopNoticeByConversation.set(convId, notice);
       if (convId === uiState.chatActiveConversation) {
-        uiState.chatFundsNotice = notice;
+        displayStopNotice(notice);
         notifyUiStateChanged();
       }
     };
     if (imageRequest) {
       imageRetryByConversation.delete(convId);
-      fundsNoticeByConversation.delete(convId);
+      stopNoticeByConversation.delete(convId);
       clearChatNotices();
-      void runImageRequest(convId, imageRequest, false, undefined, keepRetry);
+      void runImageRequest(convId, imageRequest, undefined, undefined, keepRetry);
       return;
     }
     const last = lastUserMessage(convId);
     if (!last) return;
-    fundsNoticeByConversation.delete(convId);
+    stopNoticeByConversation.delete(convId);
     clearChatNotices();
     const token = beginSend(convId);
-    void dispatchChatRequest(convId, token, last.content, last.attachments.length > 0 ? last.attachments : undefined, false, keepRetry);
+    void dispatchChatRequest(convId, token, last.content, last.attachments.length > 0 ? last.attachments : undefined, undefined, keepRetry);
   }
 
   function dismissFundsNotice(): void {
     const convId = uiState.chatActiveConversation;
-    if (convId) forgetFundsNotice(convId);
-    uiState.chatFundsNotice = null;
+    if (convId) forgetStopNotice(convId);
+    displayStopNotice(undefined);
     notifyUiStateChanged();
   }
 
@@ -1673,31 +1754,32 @@ export function initChatModule({
   // Image generation (gateway /v1/images, the selected image model)
   // ---------------------------------------------------------------------------
 
-  /** An image request stopped for lack of funds; Try again replays it, not the text model. */
+  /** An image request that stopped with a notice; Try again replays it, not the text model. */
   const imageRetryByConversation = new Map<string, ImageRequest>();
 
   /** The prompt is already in the conversation, from the first attempt. */
-  async function runImageRequest(convId: string, request: ImageRequest, privateAtSubmit = false, reservedToken?: number, onRefused?: () => void): Promise<void> {
+  async function runImageRequest(convId: string, request: ImageRequest, privacyAtSubmit?: GatewayPrivacyMode, reservedToken?: number, onRefused?: () => void): Promise<void> {
     if (!bridge?.chatGenerateImage) return;
     if (reservedToken !== undefined && !ownsSend(convId, reservedToken)) return;
     const token = reservedToken ?? beginSend(convId);
     queueScrollChatToBottom();
     try {
-      const privacy = await clearForPrivacy(convId, token, privateAtSubmit);
+      const privacy = await clearForPrivacy(convId, token, privacyAtSubmit);
       if (!privacy) {
         onRefused?.();
         return;
       }
       uiState.chatThinkingPhase = request.sourceImageAttachmentId ? 'Editing image' : 'Generating image';
       notifyUiStateChanged();
-      const result = await bridge.chatGenerateImage({ conversationId: convId, ...request, ...privacy });
+      const result = await bridge.chatGenerateImage({ conversationId: convId, ...request, ...privacy.outgoing });
       // Stopped or replaced while the image was made: its result (a reply or
-      // a funds retry) belongs to no send on screen now.
+      // a retry) belongs to no send on screen now.
       if (!ownsSend(convId, token)) return;
-      const funds = fundsNoticeFromStopReason(result.stopReason);
-      if (funds) {
+      privacy.unmarkRefused(result.stopReason);
+      const notice = stopNoticeFor(result.stopReason, modelLabel(request.model));
+      if (notice) {
         imageRetryByConversation.set(convId, request);
-        showFundsNotice(convId, funds);
+        showStopNotice(convId, notice);
         return;
       }
       if (!result.ok || !result.user || !result.assistant) {
@@ -1731,7 +1813,7 @@ export function initChatModule({
   async function conversationHistory(convId: string): Promise<ChatMessage[]> {
     const local = getLocalConversationMessages(convId);
     if (local) return local;
-    if (convId === uiState.chatActiveConversation && uiState.chatOpeningConversationId !== convId) {
+    if (convId === uiState.chatActiveConversation && openChatLoaded(uiState)) {
       return uiState.chatMessages as ChatMessage[];
     }
     try {
@@ -1743,8 +1825,8 @@ export function initChatModule({
     }
   }
 
-  function generateImage(prompt: string, options: { privateAtSubmit?: boolean } = {}): void {
-    const privateAtSubmit = options.privateAtSubmit ?? privacyResource.getSnapshot().data?.mode === 'private';
+  function generateImage(prompt: string, options: { privacyAtSubmit?: GatewayPrivacyMode } = {}): void {
+    const privacyAtSubmit = options.privacyAtSubmit ?? privacyResource.getSnapshot().data?.mode;
     const content = prompt.trim();
     if (!content || !bridge?.chatGenerateImage) return;
     const imageModelId = uiState.chatImageModelId;
@@ -1802,16 +1884,17 @@ export function initChatModule({
         // history below loads is refused instead of replacing this one.
         reserved = beginSend(convId);
       }
-      // An earlier image of a chat sent in Private would go out as the one to edit.
-      if (privacyResource.getSnapshot().data?.mode === 'anonymous' && heldPrivate(convId)) {
-        showChatError(PRIVATE_HISTORY_REFUSAL);
+      // An earlier image of a chat sent in a stricter mode would go out as the one to edit.
+      const refusal = historyRefusalNow(convId);
+      if (refusal) {
+        showChatError(refusal);
         if (reserved !== undefined) endSend(convId, reserved);
         return;
       }
 
       clearChatNotices();
       // This prompt supersedes one waiting on funds.
-      fundsNoticeByConversation.delete(convId);
+      stopNoticeByConversation.delete(convId);
       imageRetryByConversation.delete(convId);
       const existingBeforeRequest = await conversationHistory(convId);
       // Stopped while the history loaded: nothing is sent.
@@ -1851,7 +1934,7 @@ export function initChatModule({
         prompt: requestPrompt,
         model: imageModelId,
         ...(editing ? { sourceImageAttachmentId } : {}),
-      }, privateAtSubmit, reserved);
+      }, privacyAtSubmit, reserved);
     })();
   }
 

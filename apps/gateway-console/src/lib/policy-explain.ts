@@ -8,6 +8,7 @@ import { formatPricePerMillion, shortId } from './format'
 import { DIFF_ROUTING_SHARE, hasDiffVerdict } from './model-check'
 import { normalizePeerId } from './peer-id'
 import { expandLists } from './policy-match'
+import { meetsTeeLevel, policyTeeLevel } from './tee'
 
 function names(peerIds: readonly string[], peers: readonly Peer[] | undefined, max = 3): string {
   const named = peerIds.map((id) => peers?.find((peer) => normalizePeerId(peer.peerId) === normalizePeerId(id))?.displayName ?? shortId(id, 8, 4))
@@ -36,7 +37,9 @@ export function policySentences(policy: RoutingPolicy | null | undefined, peers:
     const parts = [p.blockedPeerIds?.length ? names(p.blockedPeerIds, peers) : '', listNames(p.blockedPeerLists, lists)].filter(Boolean)
     out.push(`Never uses ${parts.join(', ')}.`)
   }
-  if (p.requireTee) out.push('Only sellers running in a TEE.')
+  const teeLevel = policyTeeLevel(p)
+  if (teeLevel === 'sealed') out.push('Only Sealed (TEE) or Private (TEE) sellers.')
+  if (teeLevel === 'private') out.push('Only Private (TEE) sellers.')
   if (p.requireVerified) out.push('Only sellers with a verified domain or GitHub account.')
   if (p.minTrustScore !== undefined) out.push(`Only sellers with trust ${p.minTrustScore} or more.`)
   if (p.minReputation !== undefined) out.push(`Only sellers with reputation ${p.minReputation} or more.`)
@@ -68,7 +71,8 @@ function exclusion(policy: RoutingPolicy, candidate: Candidate, peer: Peer | und
   const id = normalizePeerId(candidate.peerId)
   if (policy.blockedPeerIds?.some((entry) => normalizePeerId(entry) === id)) return 'blocks it'
   if (policy.allowedPeerIds && !policy.allowedPeerIds.some((entry) => normalizePeerId(entry) === id)) return 'does not allow it'
-  if (policy.requireTee && peer && !peer.tee) return 'requires a TEE'
+  const teeLevel = policyTeeLevel(policy)
+  if (!meetsTeeLevel(candidate.teeTier, teeLevel)) return teeLevel === 'private' ? 'requires Private (TEE)' : 'requires Sealed (TEE) or stricter'
   if (policy.requireVerified && peer && !peer.verified) return 'requires a verified seller'
   if (policy.minTrustScore !== undefined) {
     // A buyer that cut the score already says so (`trustScoreBeforeCut`): its `trustScore` is the

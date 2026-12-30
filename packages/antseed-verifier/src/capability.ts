@@ -38,10 +38,43 @@ export interface CapabilityVerifyInput {
   round?: VerifyRound
 }
 
+/** What a round proved about the downstream provider, set by the cap that checked each part. */
+export interface ProviderFacts {
+  /** The provider TEE cap passed. */
+  teeVerified: boolean
+  /** The provider's quote declared a report_data scheme and matched it for this round's nonce. */
+  freshnessBound: boolean
+  /** The https origin the passing quote was fetched from, which is the seller node's only upstream. */
+  origin?: string
+  /** measured-image passed, on a quote bound to this round. */
+  measured?: boolean
+  gpuCcStatus?: 'passed' | 'failed'
+}
+
 /** What the caps of one round learn for the caps verified after them. */
 export interface VerifyRound {
+  providerFacts?: Partial<ProviderFacts>
   /** Set by a passing seller node cap: the https origins its measured config sends prompts to, plus optional bounded attested config. */
   sellerNode?: { upstreams: string[]; sellerConfig?: AttestedSellerConfig }
+}
+
+/**
+ * What one round proved, typed: buyers classify a seller by these and the claims, never by a claim's
+ * wording. Mirrors `AttestedTeeFacts` in `@antseed/node/tee-status`.
+ */
+export interface AttestedTeeFacts {
+  schemaVersion: 1
+  nodeVerified: boolean
+  providerTeeVerified: boolean
+  /** True only when the provider's quote matched a declared report_data scheme for this round. */
+  providerFreshnessBound: boolean
+  /** True only when measured-image passed on a quote bound to this round. */
+  providerMeasured: boolean
+  providerGpuCcStatus: 'passed' | 'failed' | 'absent'
+  /** The provider quote's origin, checked to be the seller node's only upstream. */
+  providerOrigin?: string
+  /** The buyer's measured-image policy is set but unusable. */
+  malformedPolicy?: boolean
 }
 
 /** Input to a capability's seller-side evidence collection. */

@@ -42,13 +42,9 @@ beforeEach(() => {
   for (const k of ENV_KEYS) delete process.env[k]
   process.env['ANTSEED_TEE_PEER_ID'] = PEER
   process.env['ANTSEED_VERIFIER_PROVIDER_EVIDENCE_URL'] = 'https://prov.example/att/{nonce}'
-  vi.stubGlobal('fetch', vi.fn(async () => ({
-    ok: true,
-    status: 200,
-    json: async () => ({
-      quote: Buffer.from(randomBytes(64)).toString('base64'),
-      claims_doc: Buffer.from(CLAIMS_DOC).toString('base64'),
-    }),
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    quote: Buffer.from(randomBytes(64)).toString('base64'),
+    claims_doc: Buffer.from(CLAIMS_DOC).toString('base64'),
   })))
 })
 
@@ -101,13 +97,9 @@ describe('prover — in-process provider adapter', () => {
     process.env['CHUTES_CHUTE'] = 'mychute'
     const quoteBytes = randomBytes(64)
     // Chutes serves the pubkey and the quote from two endpoints; the adapter joins them.
-    vi.stubGlobal('fetch', vi.fn(async (u: string) => ({
-      ok: true,
-      status: 200,
-      json: async () => String(u).includes('/e2e/instances/')
-        ? { instances: [{ instance_id: 'i-1', e2e_pubkey: 'cHVia2V5' }] }
-        : { evidence: [{ instance_id: 'i-1', quote: Buffer.from(quoteBytes).toString('base64') }] },
-    })))
+    vi.stubGlobal('fetch', vi.fn(async (u: string) => Response.json(String(u).includes('/e2e/instances/')
+      ? { instances: [{ instance_id: 'i-1', e2e_pubkey: 'cHVia2V5' }] }
+      : { evidence: [{ instance_id: 'i-1', quote: Buffer.from(quoteBytes).toString('base64') }] })))
     const evidence = await attest([PROVIDER_TEE])
     expect(evidence[PROVIDER_TEE]).toBeDefined()
     const { quote, binding } = decodeTeeTdxEvidence(evidence[PROVIDER_TEE]!)
@@ -216,7 +208,7 @@ describe('prover — collection summary log', () => {
     const caps = [PROVIDER_CLAIMS_CAP_ID]
     let size = 5_000_000
     const large = () => {
-      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, headers: new Headers({ 'content-length': `${size++}` }) })))
+      vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { headers: { 'content-length': `${size++}` } })))
     }
     const badUrl = () => {
       vi.unstubAllGlobals()
@@ -230,7 +222,7 @@ describe('prover — collection summary log', () => {
   it('writes one failure for a service that answers with text in place of JSON', async () => {
     const caps = [PROVIDER_TEE]
     const answer = (text: () => string) => () => {
-      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => JSON.parse(text()) })))
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(text())))
     }
     const id = () => randomBytes(8).toString('hex')
     const lines = await linesPerRound([

@@ -9,6 +9,7 @@ import { findChatModel } from '../../../modules/chat/models';
 import { shallowEqual, useUiSelector } from '../../hooks/useUiSelector';
 import { useCachedResource } from '../../../modules/app/cached-resource';
 import { gatewayResource, privacyResource } from '../../../modules/app/vpr-resources';
+import { useTeeMode } from '../../hooks/usePrivacyMode';
 import { openGatewayConsole } from '../../../modules/app/console-launch';
 import { homeProgress } from '../../../modules/app/home-progress';
 import { HomeField } from '../vpr/HomeField';
@@ -188,7 +189,7 @@ export function GatewayPage({ status, modelId, trying, onTry, onBack, onOpenCons
 export function GatewayView(_props: Props) {
   const gateway = useCachedResource(gatewayResource);
   const privacy = useCachedResource(privacyResource);
-  const privateMode = privacy.data?.mode === 'private';
+  const teeMode = useTeeMode();
   const { chatModels, chatSelectedModelId } = useUiSelector((state) => ({
     chatModels: state.chatModels,
     chatSelectedModelId: state.chatSelectedModelId,
@@ -197,10 +198,10 @@ export function GatewayView(_props: Props) {
 
   return (
     <section
-      className={`view view-gateway ${homeStyles.view} ${styles.view}${privateMode ? '' : ` ${homeStyles.day}`}`}
+      className={`view view-gateway ${homeStyles.view} ${styles.view}${teeMode ? '' : ` ${homeStyles.day}`}`}
       role="tabpanel"
     >
-      <HomeField night={privacy.data ? privateMode : undefined} />
+      <HomeField night={privacy.data ? teeMode : undefined} />
       <div className={homeStyles.dragBar} aria-hidden="true" />
       <div className={homeStyles.scroll} data-view-scroll data-glide-fade>
         <GatewayPage

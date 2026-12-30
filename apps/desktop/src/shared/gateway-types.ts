@@ -6,10 +6,12 @@ export type GatewayKeyMode = 'shared' | 'per-app';
 
 /**
  * `anonymous`: any seller the routing policy allows (sellers see a
- * pseudonymous address). `private`: TEE sellers only, through the desktop
- * key's owner routing policy.
+ * pseudonymous address). `sealed`: only sellers whose attested TEE node sends
+ * prompts straight to an approved upstream, which reads them. `private`: only
+ * sellers that keep the prompt in confidential hardware end to end. The last
+ * two are the TEE level of the desktop key's owner routing policy.
  */
-export type GatewayPrivacyMode = 'anonymous' | 'private';
+export type GatewayPrivacyMode = 'anonymous' | 'sealed' | 'private';
 
 export type GatewayStatus = {
   mode: GatewayMode;
@@ -49,8 +51,10 @@ export type GatewayPrivacy = {
   mode: GatewayPrivacyMode;
   /** False with a remote gateway: its routing policy is set in its console. */
   editable: boolean;
-  /** TEE-only routing is required above the key (gateway, workspace or the key's admin layer). */
+  /** A TEE level is required above the key (gateway, workspace or the key's admin layer). */
   requiredAbove: boolean;
+  /** That level, when there is one: the user may choose a stricter mode, never a looser one. */
+  requiredMode?: 'sealed' | 'private';
 };
 
 export type GatewayRewardsSummary = {

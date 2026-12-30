@@ -112,6 +112,17 @@ describe('TDX cap verify (seller-node-tee-genuine)', () => {
     expect(r.detail).toMatch(/Antseed TEE seller image 0\.0\.0-test on dstack test, bound to this connection/)
   })
 
+  it('refuses an evidence envelope with a repeated key, before any quote is checked', async () => {
+    const good = new TextDecoder().decode(dstackEvidence())
+    const verifyQuote = vi.fn(async () => ({ status: 'UpToDate', td: td() }))
+    for (const extra of [',"quote":"AAAA"}', ',"\\u0071uote":"AAAA"}', ',"confidentialSpaceToken":"a","confidentialSpaceToken":"b"}']) {
+      const evidence = new TextEncoder().encode(good.slice(0, -1) + extra)
+      expect(() => decodeTeeTdxEvidence(evidence)).toThrow(/JSON repeats the key/)
+      expect(await run(nodeTeeCapability, verifyQuote, evidence)).toMatchObject({ claim: CLAIM, ok: false, detail: expect.stringMatching(/malformed tee-tdx evidence: JSON repeats the key/) })
+    }
+    expect(verifyQuote).not.toHaveBeenCalled()
+  })
+
   it('reports the upstreams of a passing seller node', async () => {
     const claims = await runAll(nodeTeeCapability, async () => ({ status: 'UpToDate', td: td() }))
     expect(claims).toEqual([
@@ -193,10 +204,12 @@ describe('TDX cap verify (seller-node-tee-genuine)', () => {
     expect(r.detail).toMatch(/not an Intel TDX quote/)
   })
 
-  it('rejects a debug-enabled TD', async () => {
-    const r = await run(nodeTeeCapability, async () => ({ status: 'UpToDate', td: td({ debug: true }) }))
-    expect(r.ok).toBe(false)
-    expect(r.detail).toMatch(/debug mode is enabled/)
+  it.each([[true, /debug mode is enabled/], [null, /debug mode could not be determined/]] as const)('rejects a TD whose debug state is %s, as node and as provider', async (debug, reason) => {
+    for (const cap of [nodeTeeCapability, providerTeeCapability]) {
+      const r = await run(cap, async () => ({ status: 'UpToDate', td: td({ debug }) }))
+      expect(r.ok).toBe(false)
+      expect(r.detail).toMatch(reason)
+    }
   })
 
   it('rejects a genuine quote whose report_data is not bound to this nonce+peerId', async () => {
@@ -373,7 +386,7 @@ describe('seller-provider-tee-genuine collect (http, stubbed fetch)', () => {
     let seenUrl = ''
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       seenUrl = url
-      return { ok: true, json: async () => ({ quote: Buffer.from(quoteBytes).toString('base64') }) }
+      return Response.json({ quote: Buffer.from(quoteBytes).toString('base64') })
     }))
     const config = {
       [tdxConfigKey(PROVIDER_TEE_CAP_ID, 'url')]: 'https://provider.example/evidence/{nonce}',

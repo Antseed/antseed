@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { QueryClient } from '@tanstack/query-core'
-import { TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, TEE_VERIFIER_ID, teeScope, type TeeEvidence, type TeeScope, type TeeSnapshot } from '@antseed/node/tee-status'
+import {
+  classifyTeeEvidence, TEE_BADGE_MAX_AGE_MS, TEE_MAX_AGE_MS, TEE_VERIFIER_ID, teeScope,
+  type TeeClassification, type TeeEvidence, type TeeScope, type TeeServiceRef, type TeeSnapshot,
+} from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type VerifyOutcome } from '../plugins/verifier.js'
 
@@ -27,6 +30,28 @@ function settledEntry(entry: Entry | undefined): Entry | undefined {
   return entry?.outcome?.transient ? entry.rejection : entry
 }
 
+/**
+ * The tier a check's own outcome earns for one service. The caller vouches that the outcome is
+ * current: the request gate passes the one its connection was just checked with.
+ */
+export function classifyTeeOutcome(
+  peerId: string,
+  outcome: Omit<VerifyOutcome, 'ok'>,
+  service: TeeServiceRef,
+  { checkedAt = 0, expiresAt = 0 }: { checkedAt?: number; expiresAt?: number } = {},
+): TeeClassification {
+  return classifyTeeEvidence({
+    peerId, verifierId: TEE_VERIFIER_ID, fingerprint: '', checkedAt, expiresAt,
+    ...(outcome.version ? { verifierVersion: outcome.version } : {}),
+    sellerNodeVerified: outcome.sellerNodeVerified === true,
+    claims: outcome.claims ?? [],
+    ...(outcome.sellerConfig ? { sellerConfig: outcome.sellerConfig } : {}),
+    ...(outcome.teeFacts ? { teeFacts: outcome.teeFacts } : {}),
+    ...(outcome.reason ? { reason: outcome.reason } : {}),
+    unavailable: outcome.transient === true,
+  }, { provider: service.provider, serviceId: service.serviceId, ignoreExpiry: true })
+}
+
 export interface TeeSnapshotOptions {
   /** Return evidence only for this peer, including its bounded `sellerConfig` when verified. */
   peerId?: string
@@ -49,6 +74,8 @@ export class TeeVerification {
   private activeChecks = 0
   private checksStarted = 0
   private readonly records = new Map<string, SellerRecord>()
+  /** A listing asks for hundreds of services of the same verdict; each is worked out once. */
+  private readonly classified = new WeakMap<Entry, Map<string, TeeClassification>>()
 
   constructor(readonly policy: VerifierPolicy | undefined, private readonly now = Date.now, private readonly random = Math.random) {}
 
@@ -216,6 +243,26 @@ export class TeeVerification {
     return teeScope({ claims: verdict.outcome.claims ?? [] }) === 'end-to-end' ? 'end-to-end' : 'seller-node'
   }
 
+  /**
+   * The tier the seller's last settled attestation earns for one of its services, while that verdict
+   * is younger than `maxAgeMs`; null when there is none. For lists and badges, which may show a pass
+   * for a day. A request is never sent on it: that takes the outcome of `verify()`.
+   */
+  teeClassification(peer: Peer, service: TeeServiceRef = {}, maxAgeMs = TEE_BADGE_MAX_AGE_MS): TeeClassification | null {
+    const verdict = this.record(peer)?.verdict
+    if (verdict?.outcome?.sellerNodeVerified !== true || this.cacheExpiry(verdict, maxAgeMs) <= this.now()) return null
+    const known = this.classified.get(verdict) ?? new Map<string, TeeClassification>()
+    this.classified.set(verdict, known)
+    const key = JSON.stringify([service.provider ?? null, service.serviceId ?? null])
+    let classification = known.get(key)
+    if (!classification) {
+      classification = classifyTeeOutcome(peer.peerId, verdict.outcome, service,
+        { checkedAt: verdict.checkedAt, expiresAt: this.cacheExpiry(verdict, TEE_BADGE_MAX_AGE_MS) })
+      known.set(key, classification)
+    }
+    return classification
+  }
+
   /** The seller's record, while it is for the seller's current capabilities. */
   private record(peer: Peer): SellerRecord | undefined {
     const record = this.records.get(peer.peerId)
@@ -263,6 +310,7 @@ export class TeeVerification {
         ...(normalizedPeerId === sellerConfigPeerId && outcome?.sellerNodeVerified === true && outcome.sellerConfig
           ? { sellerConfig: outcome.sellerConfig }
           : {}),
+        ...(outcome?.teeFacts ? { teeFacts: outcome.teeFacts } : {}),
         checking,
         unavailable: outcome?.transient === true,
       })

@@ -21,7 +21,8 @@ import { MASKED_VALUE } from '../lib/headers'
 import { tighterLimits } from '../lib/key-layers'
 import { samePeerId } from '../lib/peer-id'
 import { combinePolicies, expandLists } from '../lib/policy-match'
-import { fakeAddress, mockNetworkModels, mockNetworkRouters, mockRouteSelection, seed } from './data'
+import { meetsTeeLevel, policyTeeLevel } from '../lib/tee'
+import { fakeAddress, mockNetworkModels, mockNetworkRouters, mockRouteSelection, mockTee, seed } from './data'
 // The card renderer is the seller service's own (no copy in the console).
 import { sellerCardSvg } from '../../../cli/src/seller-monitor/card'
 import { mockCheckVerifications, mockResetSellerOverrides, mockRestartSeller, mockSaveVerifications, mockSellerEvents, mockSellerLogDetail, mockSellerLogs, mockSellerMarket, mockSellerPromote, mockSellerReputation, mockSellerSettingsState, mockSellerStatus, mockSellerUsage, mockSellerWorkers, mockTelegramChats, mockTestAlert, mockUpdateSellerAlerts, mockUpdateSellerSettings } from './seller'
@@ -473,7 +474,8 @@ function preview(query: URLSearchParams): RoutePreview {
       reasons.push(lacking.length ? `not in the ${lacking.join(' and ')} allow list` : 'not in the allow list')
     }
     if (policy.minTrustScore !== undefined && (peer.trustScore ?? 0) < policy.minTrustScore) reasons.push(`trust below ${policy.minTrustScore}`)
-    if (policy.requireTee && !peer.tee) reasons.push('no TEE')
+    const teeLevel = policyTeeLevel(policy)
+    if (!meetsTeeLevel(peer.teeTier, teeLevel)) reasons.push(`not ${teeLevel === 'private' ? 'Private' : 'Sealed'} (TEE)`)
     if (policy.requireVerified && !peer.verified) reasons.push('not verified')
     if (policy.maxInputUsdPerMillion !== undefined && (service.inputUsdPerMillion ?? 0) > policy.maxInputUsdPerMillion) reasons.push('over input price cap')
     const cachedCap = policy.maxCachedInputUsdPerMillion ?? policy.maxInputUsdPerMillion
@@ -486,7 +488,7 @@ function preview(query: URLSearchParams): RoutePreview {
       reasons.push(`buyer config: trust ${Math.round(peer.trustScore * 0.1)} (cut to 10% from ${Math.round(peer.trustScore)}: live DIFF verification verdict) below buyer minimum ${buyerMinTrust}`)
     }
     if (service.health?.status === 'failing') reasons.push(`self health check failing${service.health.reason ? ` (${service.health.reason})` : ''}`)
-    return { peerId: peer.peerId, displayName: peer.displayName, rank: null as number | null, eligible: reasons.length === 0, reasons, inputUsdPerMillion: service.inputUsdPerMillion, outputUsdPerMillion: service.outputUsdPerMillion, cachedInputUsdPerMillion: service.cachedInputUsdPerMillion ?? null, trustScore: peer.trustScore, selection: null as RouteSelection | null, ...(service.health ? { health: service.health } : {}) }
+    return { peerId: peer.peerId, displayName: peer.displayName, rank: null as number | null, eligible: reasons.length === 0, reasons, inputUsdPerMillion: service.inputUsdPerMillion, outputUsdPerMillion: service.outputUsdPerMillion, cachedInputUsdPerMillion: service.cachedInputUsdPerMillion ?? null, trustScore: peer.trustScore, ...mockTee(peer), selection: null as RouteSelection | null, ...(service.health ? { health: service.health } : {}) }
   })
   const ready = candidates.filter((c) => c.eligible).sort((a, b) => (a.inputUsdPerMillion ?? 0) - (b.inputUsdPerMillion ?? 0))
   ready.forEach((c, index) => { c.rank = index + 1; c.selection = mockRouteSelection(index + 1, ready.length, index) })

@@ -6,6 +6,7 @@
  * (the gateway refuses a pinned seller the policy excludes anyway).
  */
 import { normalizeSellerId, splitPinnedModel } from '../../shared/pinned-model.js';
+import { isValidTeeRequirement } from '@antseed/node/tee-status';
 import { finiteNumber, record } from './response-fields.js';
 import type { ChatRouteCandidate, ChatRoutePreview } from '../../shared/chat-gateway-types.js';
 import type { GatewayEndpoint } from './service.js';
@@ -51,6 +52,22 @@ async function sessionCookie(endpoint: GatewayEndpoint, renew: boolean): Promise
   return cookie;
 }
 
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
+}
+
+/** The tier the buyer's attestation check gave the offer, and what it rests on; nothing until it is attested. */
+function teeFields(candidate: Record<string, unknown>): Pick<RouteCandidate, 'teeTier' | 'teeUpstreams' | 'teeDisclosures' | 'teePlatform'> {
+  const { teeTier, teePlatform } = candidate;
+  if (!isValidTeeRequirement(teeTier)) return {};
+  return {
+    teeTier,
+    teeUpstreams: strings(candidate['teeUpstreams']),
+    teeDisclosures: strings(candidate['teeDisclosures']),
+    ...(teePlatform === 'dstack' || teePlatform === 'confidential-space' ? { teePlatform } : {}),
+  };
+}
+
 export function parseRoutePreview(body: unknown): RoutePreview {
   const data = record(body);
   const policy = record(data['policy']);
@@ -68,7 +85,7 @@ export function parseRoutePreview(body: unknown): RoutePreview {
         name,
         rank: finiteNumber(candidate['rank']),
         eligible: candidate['eligible'] === true,
-        reasons: Array.isArray(candidate['reasons']) ? candidate['reasons'].filter((reason): reason is string => typeof reason === 'string') : [],
+        reasons: strings(candidate['reasons']),
         inputUsdPerMillion: finiteNumber(candidate['inputUsdPerMillion']),
         outputUsdPerMillion: finiteNumber(candidate['outputUsdPerMillion']),
         cachedInputUsdPerMillion: finiteNumber(candidate['cachedInputUsdPerMillion']),
@@ -77,6 +94,10 @@ export function parseRoutePreview(body: unknown): RoutePreview {
         firstTokenMs: finiteNumber(selection['firstTokenMs']),
         tokensPerSecond: finiteNumber(selection['tokensPerSecond']),
         failing: selection['failing'] === true || health['status'] === 'failing',
+        ...(candidate['teeOnly'] === true ? { teeOnly: true as const } : {}),
+        ...(selection['coolingDown'] === true ? { coolingDown: true as const } : {}),
+        ...(finiteNumber(selection['routeChainPosition']) !== null ? { routeChain: true as const } : {}),
+        ...teeFields(candidate),
       };
     })
     // Eligible sellers in Auto's order, then the excluded ones.

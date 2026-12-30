@@ -22,6 +22,7 @@ import {
   deriveUsage,
 } from './message-projection.js';
 import type { AiConversation, AiConversationSummary } from './conversation-types.js';
+import type { ReplyPrivacy } from '../../shared/privacy-mode.js';
 import { studioProjectIdForFolder } from '../studio/store.js';
 
 export const CHAT_SESSIONS_DIR = path.join(CHAT_DATA_DIR, 'sessions');
@@ -263,7 +264,7 @@ export class PiConversationStore {
     assistantContent: string,
     service: string,
     /** The seller that served it and the privacy mode it went out under, kept with the reply. */
-    meta?: { peerId?: string; peerName?: string; privacy?: 'anonymous' | 'private' } | null,
+    meta?: ({ peerId?: string; peerName?: string } & ReplyPrivacy) | null,
   ): Promise<{ user: UserMessage; assistant: AssistantMessage }> {
     const manager = await this.openSessionManager(id);
     if (!manager) throw new Error('Conversation not found');

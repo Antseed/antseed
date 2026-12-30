@@ -1,6 +1,8 @@
 import type { BuyerLimits, PeerList, RoutingPolicy, RoutingSort } from '../api/types'
 import { formatPricePerMillion } from './format'
 import { samePeerId } from './peer-id'
+import type { TeeRequirement } from '@antseed/node/tee-status'
+import { policyTeeLevel, TEE_LEVEL_LABELS } from './tee'
 
 /**
  * Form state for the routing policy editor. Peer lists are stored by
@@ -17,7 +19,9 @@ export interface PolicyDraft {
   minTrustScore: string
   minReputation: string
   requireVerified: boolean
+  /** Kept beside `teeLevel`, so a policy saved before the levels existed is saved back as it was. */
   requireTee: boolean
+  teeLevel: '' | 'sealed' | 'private'
   maxInputUsdPerMillion: string
   maxOutputUsdPerMillion: string
   maxCachedInputUsdPerMillion: string
@@ -46,7 +50,7 @@ export function emptyDraft(): PolicyDraft {
   return {
     allowMode: 'any', allowedPeerIds: [], allowedListIds: [],
     blockedPeerIds: [], blockedListIds: [],
-    minTrustScore: '', minReputation: '', requireVerified: false, requireTee: false,
+    minTrustScore: '', minReputation: '', requireVerified: false, requireTee: false, teeLevel: '',
     maxInputUsdPerMillion: '', maxOutputUsdPerMillion: '', maxCachedInputUsdPerMillion: '', maxImageUsdPerImage: '',
     preferFreePeers: 'inherit', sort: '',
     modelsMode: 'any', allowedModels: [],
@@ -77,6 +81,7 @@ export function policyToDraft(policy: RoutingPolicy | null | undefined): PolicyD
     minReputation: numberText(policy.minReputation),
     requireVerified: policy.requireVerified === true,
     requireTee: policy.requireTee === true,
+    teeLevel: policy.teeLevel ?? '',
     maxInputUsdPerMillion: numberText(policy.maxInputUsdPerMillion),
     maxOutputUsdPerMillion: numberText(policy.maxOutputUsdPerMillion),
     maxCachedInputUsdPerMillion: numberText(policy.maxCachedInputUsdPerMillion),
@@ -110,6 +115,11 @@ function knownLists(listIds: string[], lists: readonly PeerList[] | null): strin
   return lists ? ids.filter((id) => lists.some((list) => list.id === id)) : ids
 }
 
+/** The draft with its TEE level set; `none` leaves it to the levels above. */
+export function withTeeLevel(draft: PolicyDraft, level: TeeRequirement): PolicyDraft {
+  return { ...draft, requireTee: level !== 'none', teeLevel: level === 'none' ? '' : level }
+}
+
 /**
  * Turns editor state into a policy; throws `DraftError` with a field message
  * when invalid. Pass `lists` to drop references to lists that were deleted.
@@ -133,6 +143,7 @@ export function draftToPolicy(draft: PolicyDraft, lists: readonly PeerList[] | n
   if (minReputation !== undefined) policy.minReputation = minReputation
   if (draft.requireVerified) policy.requireVerified = true
   if (draft.requireTee) policy.requireTee = true
+  if (draft.teeLevel) policy.teeLevel = draft.teeLevel
   const caps = [
     ['maxInputUsdPerMillion', 'Input price cap'],
     ['maxOutputUsdPerMillion', 'Output price cap'],
@@ -184,7 +195,8 @@ export function describePolicy(policy: RoutingPolicy | null | undefined): string
     const lists = p.blockedPeerLists?.length ? ` + ${p.blockedPeerLists.length} list${p.blockedPeerLists.length === 1 ? '' : 's'}` : ''
     parts.push(`${p.blockedPeerIds?.length ?? 0} blocked${lists}`)
   }
-  if (p.requireTee) parts.push('TEE only')
+  const teeLevel = policyTeeLevel(p)
+  if (teeLevel !== 'none') parts.push(TEE_LEVEL_LABELS[teeLevel])
   if (p.requireVerified) parts.push('verified only')
   if (p.minTrustScore !== undefined) parts.push(`trust ≥ ${p.minTrustScore}`)
   if (p.minReputation !== undefined) parts.push(`reputation ≥ ${p.minReputation}`)
@@ -248,7 +260,7 @@ const SORT_CHIPS: Record<RoutingSort, string> = { balanced: 'balanced', price: '
 
 /**
  * The policy as short chips for a one-line summary, e.g.
- * ["Allow 3 sellers", "TEE only", "≤ $2/M in", "Sort: price"]. Empty means it inherits everything.
+ * ["Allow 3 sellers", "Sealed (TEE) only", "≤ $2/M in", "Sort: price"]. Empty means it inherits everything.
  */
 export function policyChips(policy: RoutingPolicy | null | undefined): string[] {
   if (isEmptyPolicy(policy)) return []
@@ -263,7 +275,8 @@ export function policyChips(policy: RoutingPolicy | null | undefined): string[] 
     const ids = p.blockedPeerIds?.length ?? 0
     chips.push(`Block ${ids ? plural(ids, 'seller') + lists(p.blockedPeerLists?.length) : plural(p.blockedPeerLists!.length, 'list')}`)
   }
-  if (p.requireTee) chips.push('TEE only')
+  const teeLevel = policyTeeLevel(p)
+  if (teeLevel !== 'none') chips.push(TEE_LEVEL_LABELS[teeLevel])
   if (p.requireVerified) chips.push('Verified only')
   if (p.minTrustScore !== undefined) chips.push(`Trust ≥ ${p.minTrustScore}`)
   if (p.minReputation !== undefined) chips.push(`Reputation ≥ ${p.minReputation}`)
@@ -283,12 +296,13 @@ export function draftPolicyOrNull(draft: PolicyDraft, lists: readonly PeerList[]
   try { return draftToPolicy(draft, lists) } catch { return null }
 }
 
-export type TemplateId = 'cheapest' | 'trusted' | 'tee' | 'own'
+export type TemplateId = 'cheapest' | 'trusted' | 'sealed' | 'private' | 'own'
 
 export const POLICY_TEMPLATES: Array<{ id: TemplateId; label: string; description: string }> = [
   { id: 'cheapest', label: 'Cheapest', description: 'Lowest price first, free sellers ahead.' },
   { id: 'trusted', label: 'Most trusted', description: 'Trust 70+, ranked by trust.' },
-  { id: 'tee', label: 'TEE only', description: 'Only sellers running in a trusted execution environment.' },
+  { id: 'sealed', label: 'Sealed (TEE) only', description: 'Verified TEE sellers that send prompts straight to an approved provider.' },
+  { id: 'private', label: 'Private (TEE) only', description: 'Verified TEE sellers whose model provider runs in one too.' },
   { id: 'own', label: 'Own peers only', description: 'Only sellers in one of your seller lists.' },
 ]
 
@@ -297,7 +311,8 @@ export function templatePolicy(id: TemplateId, ownPeerIds: string[] = []): Routi
   switch (id) {
     case 'cheapest': return { sort: 'price', preferFreePeers: true }
     case 'trusted': return { sort: 'trust', minTrustScore: 70 }
-    case 'tee': return { requireTee: true }
+    case 'sealed':
+    case 'private': return { requireTee: true, teeLevel: id }
     case 'own': return { allowedPeerIds: unique(ownPeerIds) }
   }
 }
@@ -351,7 +366,7 @@ export function blockEmptiesAllowList(policy: RoutingPolicy | null | undefined, 
 
 const DRAFT_FIELD_LABELS: Partial<Record<keyof PolicyDraft, string>> = {
   allowMode: 'allowed sellers', minTrustScore: 'minimum trust', minReputation: 'minimum reputation', requireVerified: 'verified only',
-  requireTee: 'TEE only', maxInputUsdPerMillion: 'input price cap', maxOutputUsdPerMillion: 'output price cap',
+  requireTee: 'TEE level', teeLevel: 'TEE level', maxInputUsdPerMillion: 'input price cap', maxOutputUsdPerMillion: 'output price cap',
   maxCachedInputUsdPerMillion: 'cached input price cap', maxImageUsdPerImage: 'image price cap', preferFreePeers: 'free sellers first',
   sort: 'sort order', modelsMode: 'allowed models',
 }

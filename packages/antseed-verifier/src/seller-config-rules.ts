@@ -1,3 +1,4 @@
+import { parseStrictJson, StrictJsonError } from './strict-json.js'
 import teeProviderPlugins from './tee-provider-plugins.json' with { type: 'json' }
 
 /**
@@ -115,11 +116,12 @@ export function check(ok: unknown, why: string): asserts ok {
   if (!ok) throw new RuleError(why)
 }
 
+/** Parse measured JSON; a repeated key is refused, since the seller could read another value than this check. */
 export function parseJson(text: string, what: string): unknown {
   try {
-    return JSON.parse(text)
-  } catch {
-    throw new RuleError(`${what} is not JSON`)
+    return parseStrictJson(text)
+  } catch (err) {
+    throw new RuleError(err instanceof StrictJsonError ? `${what} is refused: ${err.message}` : `${what} is not JSON`)
   }
 }
 

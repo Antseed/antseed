@@ -10,14 +10,13 @@ import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
-import { ANTSEED_REQUIRE_TEE_HEADER } from '@antseed/node';
-import { gatewayRequestHeaders } from '../gateway/request-headers.js';
+import { gatewayRequestHeaders, TEE_REQUEST_HEADERS, type TeeRequestLevel } from '../gateway/request-headers.js';
 
 /** `/v1/...` for text and images; `/api/v1/video`, `/fal/...` for the video skill's retrievals. */
 const FORWARDED_PATH = /^\/(?:v1|api\/v1\/video|fal\/v1\/video)(?:\/|\?|$)/;
 
-/** `requireTee`: the run is Private, so every request asks for TEE sellers whatever the shell sends. */
-type Gateway = { origin: string; apiKey: string; requireTee?: boolean };
+/** With a TEE level the run is Sealed or Private, so every request asks for it whatever the shell sends. */
+type Gateway = TeeRequestLevel & { origin: string; apiKey: string };
 export type ShellGatewayGrant = { url: string; token: string; revoke: () => void };
 
 const grants = new Map<string, Gateway>();
@@ -55,8 +54,8 @@ function forward(req: http.IncomingMessage, res: http.ServerResponse): void {
     return;
   }
   const headers: http.OutgoingHttpHeaders = { ...req.headers };
-  // A Private run's requirement can't be dropped or set to "0" by the shell.
-  if (gateway.requireTee) delete headers[ANTSEED_REQUIRE_TEE_HEADER];
+  // A run's TEE level can't be dropped, set to "0" or loosened by the shell.
+  if (gateway.requireTee || gateway.teeLevel) for (const name of TEE_REQUEST_HEADERS) delete headers[name];
   Object.assign(headers, gatewayRequestHeaders(gateway));
   delete headers.host;
   delete headers.connection;

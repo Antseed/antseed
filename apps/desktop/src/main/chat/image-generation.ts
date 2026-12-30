@@ -10,6 +10,9 @@ import { resolveAttachmentPath, saveAttachment } from './attachments/store.js';
 import type { AiChatMessage } from './conversation-types.js';
 import type { PiConversationStore } from './conversation-store.js';
 import { gatewayRequestHeaders } from '../gateway/request-headers.js';
+import { teePolicyBlockFrom, teePolicyStopReason, type ChatStreamStopReason } from './stream-stop.js';
+import { replyPrivacy } from '../../shared/privacy-mode.js';
+import type { GatewayPrivacyMode } from '../../shared/gateway-types.js';
 
 // High-quality image models can legitimately take several minutes. Keep a
 // finite ceiling, but do not abort healthy generations at the two-minute mark.
@@ -65,7 +68,7 @@ export type GenerateChatImageResult = {
   assistant?: AiChatMessage;
   error?: string;
   /** Set when the gateway could not pay, as a text reply's stop reports it. */
-  stopReason?: { kind: 'payment_required'; message: string; errorCode?: string };
+  stopReason?: { kind: 'payment_required'; message: string; errorCode?: string } | ChatStreamStopReason;
 };
 
 type ImageResponse = {
@@ -172,7 +175,7 @@ export type GenerateChatImageDependencies = {
   loadSourceAttachment?: (conversationId: string, attachmentId: string) => Promise<{ bytes: Buffer; fileName: string }>;
   signal?: AbortSignal;
   sellerName?: (peerId: string) => string | null;
-  privacyMode?: () => 'anonymous' | 'private' | null;
+  privacyMode?: () => GatewayPrivacyMode | null;
 };
 
 async function loadSourceAttachment(conversationId: string, attachmentId: string): Promise<{ bytes: Buffer; fileName: string }> {
@@ -230,8 +233,8 @@ export async function generateChatImage(
       });
     }
 
-    // A request that requires TEE sellers went out as Private, whatever the mode reads now.
-    const privacy = endpoint.requireTee ? 'private' : dependencies.privacyMode?.() ?? null;
+    // A request that asks for a TEE level went out in that mode, whatever the mode reads now.
+    const privacy = replyPrivacy(endpoint.teeLevel ?? (endpoint.requireTee ? 'sealed' : dependencies.privacyMode?.() ?? null));
     const response = await fetch(`${endpoint.origin}${apiPath}`, {
       method: 'POST',
       headers,
@@ -249,6 +252,11 @@ export async function generateChatImage(
         const message = upstreamMessage || 'Your gateway balance is too low to generate images. Add funds and try again.';
         const errorCode = typeof payload?.error?.code === 'string' ? payload.error.code : undefined;
         return { ok: false, error: message, stopReason: { kind: 'payment_required', message, ...(errorCode ? { errorCode } : {}) } };
+      }
+      const teeBlock = teePolicyBlockFrom(payload);
+      if (teeBlock) {
+        const stopReason = teePolicyStopReason(teeBlock, response.status);
+        return { ok: false, error: stopReason.message, stopReason };
       }
       throw new Error(upstreamMessage || `Image generation failed (HTTP ${String(response.status)}).`);
     }
@@ -278,7 +286,7 @@ export async function generateChatImage(
       prompt,
       persistedMarker,
       routedService,
-      { ...(peerId ? { peerId } : {}), ...(peerId && peerName ? { peerName } : {}), ...(privacy ? { privacy } : {}) },
+      { ...(peerId ? { peerId } : {}), ...(peerId && peerName ? { peerName } : {}), ...privacy },
     );
     const user: AiChatMessage = { role: 'user', content: prompt, createdAt: persisted.user.timestamp };
     const assistant: AiChatMessage = {
@@ -300,7 +308,7 @@ export async function generateChatImage(
         outputImages: 1,
         ...(peerId ? { peerId } : {}),
         ...(peerName ? { peerName } : {}),
-        ...(privacy ? { privacy } : {}),
+        ...privacy,
       },
     };
     return { ok: true, user, assistant };

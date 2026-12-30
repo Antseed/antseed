@@ -38,7 +38,7 @@ test('the offer summary has the cheapest prices, free and stakers-only offers, T
     id: 'deepseek-v4-flash',
     capabilities: { tool_use: true },
     peers: [
-      { peerId: 'a', inputUsdPerMillion: 0.3, outputUsdPerMillion: 0.9, advertisedVerifierIds: ['antseed-verifier'], teeScope: 'seller-node' },
+      { peerId: 'a', inputUsdPerMillion: 0.3, outputUsdPerMillion: 0.9, advertisedVerifierIds: ['antseed-verifier'], teeTier: 'sealed' },
       { peerId: 'b', inputUsdPerMillion: 0.1, outputUsdPerMillion: 1.2, capabilities: { reasoning: true } },
       { peerId: 'c', inputUsdPerMillion: 0, outputUsdPerMillion: 0, freeTier: { base: { stakersOnly: true } } },
     ],
@@ -199,9 +199,9 @@ test('gateway models use the origin for Anthropic and /v1 for OpenAI, with a bea
   assert.equal(anthropic.api, 'anthropic-messages');
   assert.deepEqual(anthropic.headers, { authorization: 'Bearer antseed_key' });
   assert.deepEqual(anthropic.input, ['text']);
-  // A Private run's every turn asks for TEE sellers itself.
-  const sealed = makeGatewayModel({ modelId: 'm', endpoint: { ...ENDPOINT, requireTee: true }, protocol: 'anthropic-messages', supportsImages: false });
-  assert.deepEqual(sealed.headers, { authorization: 'Bearer antseed_key', 'x-antseed-require-tee': '1' });
+  // A protected run's every turn asks for its TEE level itself.
+  const sealed = makeGatewayModel({ modelId: 'm', endpoint: { ...ENDPOINT, requireTee: true, teeLevel: 'sealed' }, protocol: 'anthropic-messages', supportsImages: false });
+  assert.deepEqual(sealed.headers, { authorization: 'Bearer antseed_key', 'x-antseed-require-tee': '1', 'x-antseed-tee-level': 'sealed' });
 
   const openai = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: true, contextWindow: 1000 });
   assert.equal(openai.baseUrl, 'http://127.0.0.1:8379/v1');
@@ -279,31 +279,63 @@ test('one seller declaring a capability is enough, even if another does not', ()
   assert.equal(model.toolUse, true);
 });
 
-test('in Private only a free seller on sealed hardware makes a model free', async () => {
-  const { TEE_VERIFIER_ID } = await import('@antseed/node/tee-status');
+const teePeer = (peerId: string, teeTier: string, price: number, extra: Record<string, unknown> = {}) => ({
+  peerId, inputUsdPerMillion: price, outputUsdPerMillion: price * 2, advertisedVerifierIds: ['antseed-verifier'], teeTier, ...extra,
+});
+
+test('free offers and prices count only sellers that meet the TEE level in effect', () => {
   const entry = {
     id: 'm',
     peers: [
       { peerId: 'open-free', inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
-      { peerId: 'tee-paid', inputUsdPerMillion: 1, outputUsdPerMillion: 2, advertisedVerifierIds: [TEE_VERIFIER_ID], teeScope: 'seller-node' },
+      teePeer('relay-free', 'none', 0),
+      teePeer('sealed-free', 'sealed', 0),
+      teePeer('private-paid', 'private', 3),
     ],
   };
-  assert.equal(toChatModel(entry).free, true);
-  assert.equal(toChatModel(entry).freeSellerId, 'open-free');
-  const privateModel = toChatModel(entry, { teeOnly: true });
-  assert.equal(privateModel.free, false);
-  assert.equal(privateModel.freeSellerId, null);
-
-  const teeFree = { id: 't', peers: [{ peerId: 'tee-free', inputUsdPerMillion: 0, outputUsdPerMillion: 0, advertisedVerifierIds: [TEE_VERIFIER_ID], teeScope: 'seller-node' }] };
-  assert.equal(toChatModel(teeFree, { teeOnly: true }).freeSellerId, 'tee-free');
+  const read = (teeLevel?: 'none' | 'sealed' | 'private') => {
+    const model = toChatModel(entry, teeLevel ? { teeLevel } : {});
+    return [model.free, model.freeSellerId, model.inputUsdPerMillion, model.outputUsdPerMillion, model.sellers];
+  };
+  assert.deepEqual(read(), [true, 'open-free', 0, 0, 4]);
+  assert.deepEqual(read('none'), [true, 'open-free', 0, 0, 4]);
+  // Behind an unapproved relay, a free seller in a TEE isn't Sealed either.
+  assert.deepEqual(read('sealed'), [true, 'sealed-free', 0, 0, 2]);
+  // In Private the free Sealed seller never answers: the model costs what the Private one asks.
+  assert.deepEqual(read('private'), [false, null, 3, 6, 1]);
+  // With no seller that meets the level there is no price to show.
+  const sealedOnly = toChatModel({ id: 'c', peers: [teePeer('lab', 'sealed', 0)] }, { teeLevel: 'private' });
+  assert.deepEqual([sealedOnly.free, sealedOnly.freeSellerId, sealedOnly.inputUsdPerMillion, sealedOnly.teeHasSealed, sealedOnly.teeHasPrivate], [false, null, null, true, undefined]);
 });
 
-test('a model is TEE end to end only when a seller\'s model provider is attested too', () => {
-  const tee = (teeScope?: string) => ({ peerId: 'a', inputUsdPerMillion: 1, outputUsdPerMillion: 2, advertisedVerifierIds: ['antseed-verifier'], ...(teeScope ? { teeScope } : {}) });
-  assert.equal(toChatModel({ id: 'm', peers: [tee('seller-node')] }).teeEndToEnd, undefined);
-  assert.equal(toChatModel({ id: 'm', peers: [tee('seller-node'), { ...tee('end-to-end'), peerId: 'b' }] }).teeEndToEnd, true);
-  // Without the TEE verifier listed (an unproven seller) the scope says nothing.
-  assert.equal(toChatModel({ id: 'm', peers: [{ peerId: 'c', teeScope: 'end-to-end' }] }).teeEndToEnd, undefined);
+test('image prices and what a model can do count only sellers that meet the level too', () => {
+  const entry = {
+    id: 'img', type: 'image',
+    peers: [
+      { peerId: 'open', minImageUsdPerImage: 0.01, capabilities: { inputs: ['image'] } },
+      teePeer('private', 'private', 0, { minImageUsdPerImage: 0.05 }),
+    ],
+  };
+  const model = toChatModel(entry, { teeLevel: 'private' });
+  assert.equal(model.minImageUsd, 0.05);
+  assert.deepEqual(model.imageUsdBySeller, { private: 0.05 });
+  assert.equal(model.imageInputSellerIds, undefined);
+});
+
+test('a model shows its best tier with that tier\'s upstreams, and none for sellers behind an unapproved relay', () => {
+  const tee = (...peers: unknown[]) => {
+    const { tee: badge, teeTier, teeUpstreams, teeHasSealed, teeHasPrivate } = toChatModel({ id: 'm', peers });
+    return { badge, teeTier, teeUpstreams, teeHasSealed, teeHasPrivate };
+  };
+  const relay = teePeer('relay', 'none', 1, { teeUpstreams: ['openrouter.ai'] });
+  const lab = teePeer('lab', 'sealed', 1, { teeUpstreams: ['api.anthropic.com'] });
+  const sealed = teePeer('end-to-end', 'private', 1, { teeUpstreams: ['inference.example'] });
+  assert.deepEqual(tee(relay), { badge: false, teeTier: 'none', teeUpstreams: ['openrouter.ai'], teeHasSealed: undefined, teeHasPrivate: undefined });
+  assert.deepEqual(tee(relay, lab), { badge: true, teeTier: 'sealed', teeUpstreams: ['api.anthropic.com'], teeHasSealed: true, teeHasPrivate: undefined });
+  assert.deepEqual(tee(lab, sealed), { badge: true, teeTier: 'private', teeUpstreams: ['inference.example'], teeHasSealed: true, teeHasPrivate: true });
+  // A tier on a seller that doesn't list the TEE verifier, or one this app doesn't know, says nothing.
+  assert.equal(tee({ peerId: 'c', teeTier: 'private' }).badge, false);
+  assert.equal(tee(teePeer('d', 'platinum', 1)).badge, false);
 });
 
 test('each desktop chat sends its own session id, so chats that open alike stay apart', () => {
@@ -316,8 +348,10 @@ test('each desktop chat sends its own session id, so chats that open alike stay 
 test('a seller that only advertises the TEE verifier, unchecked, doesn\'t make a model TEE', () => {
   const advertised = { peerId: 'a', inputUsdPerMillion: 1, outputUsdPerMillion: 2, advertisedVerifierIds: ['antseed-verifier'] };
   assert.equal(toChatModel({ id: 'm', peers: [advertised] }).tee, false);
+  // An older buyer says how far the attestation reaches, but not where prompts go: no badge.
+  assert.equal(toChatModel({ id: 'm', peers: [{ ...advertised, teeScope: 'end-to-end' }] }).tee, false);
   // Shared with a proven one, the model is TEE (some of its sellers are).
-  assert.equal(toChatModel({ id: 'm', peers: [advertised, { ...advertised, peerId: 'b', teeScope: 'seller-node' }] }).tee, true);
+  assert.equal(toChatModel({ id: 'm', peers: [advertised, { ...advertised, peerId: 'b', teeTier: 'sealed' }] }).tee, true);
   assert.equal(toChatModel({ id: 'm', peers: [{ peerId: 'c', inputUsdPerMillion: 1, outputUsdPerMillion: 2 }] }).tee, false);
 });
 

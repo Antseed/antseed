@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { Button } from '@antseed/ui'
-import type { NetworkModel, NetworkModelOffer, PeerTeeScope, RoutePreview } from '../api/types'
+import type { NetworkModel, NetworkModelOffer, RoutePreview } from '../api/types'
 import { formatPriceRange, formatTokens, shortId } from '../lib/format'
 import { CAPABILITY_LABELS, MODEL_TYPE_LABELS, priceSummary } from '../lib/models'
 import { modelCheckTitle, offerTrustLabel } from '../lib/model-check'
@@ -8,12 +8,14 @@ import { panelPath } from '../lib/nav'
 import { modelCallFormat, pinnedModelId } from '../lib/snippets'
 import { ApiCall } from './ApiCall'
 import { previewListsSellers } from '../lib/selection'
+import { offerKey, offersOf, onlyOfferOf } from '../lib/serving-offer'
 import { SellerSelection, type SellerRowExtras } from './SellerSelection'
 import { ServiceHealthInfo, ServicePerformanceInfo } from './ServiceHealthInfo'
 import { PanelRow, PanelSection } from './SidePanel'
 import { FreeTierInfo } from './FreeTierInfo'
 import { ModelCheckInfo } from './ModelCheckInfo'
-import { TeeBadge } from './TeeBadge'
+import { modelTee } from '../lib/tee'
+import { TeeBadge, TeeCard } from './TeeBadge'
 import { Badge, CopyButton, DetailList, Mono, PageLink, SelectField } from './ui'
 import { VerificationLinks } from './VerificationLinks'
 
@@ -25,22 +27,12 @@ export function context(value: number | null): string {
   return value === null ? '—' : formatTokens(value)
 }
 
-/** The best TEE any seller of the model has verified. */
-export function modelTeeScope(model: NetworkModel): PeerTeeScope | null {
-  if (model.fullTeeSellers > 0) return 'end-to-end'
-  return model.offers.some((offer) => offer.teeScope === 'seller-node') ? 'seller-node' : null
-}
-
 function offerName(offer: NetworkModelOffer): string {
   return offer.displayName ?? shortId(offer.peerId, 8, 4)
 }
 
-/** `''` routes automatically; otherwise the `<peerId>:<serviceId>` of the pinned offer. */
+/** `''` routes automatically; otherwise the pinned offer's key, or in the chat, which pins a seller, its peer id. */
 type Route = string
-
-function offerKey(offer: NetworkModelOffer): string {
-  return `${offer.peerId}:${offer.serviceId}`
-}
 
 /**
  * One model: what it is, who offers it, how automatic routing picks among
@@ -54,53 +46,65 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
   pin?: { peerId: string | null; onChange: (peerId: string | null) => void }
 }) {
   const [localRoute, setLocalRoute] = useState<Route>('')
-  const pinnedOffer = pin
-    ? model.offers.find((offer) => offer.peerId.toLowerCase() === pin.peerId) ?? null
-    : model.offers.find((offer) => offerKey(offer) === localRoute) ?? null
-  const route = pinnedOffer ? offerKey(pinnedOffer) : ''
-  const setRoute = (next: Route) => {
-    if (!pin) return setLocalRoute(next)
-    const offer = model.offers.find((entry) => offerKey(entry) === next)
-    pin.onChange(offer ? offer.peerId.toLowerCase() : null)
-  }
-  const callModel = pinnedOffer ? pinnedModelId(pinnedOffer.peerId, pinnedOffer.serviceId) : model.id
+  const routeOf = (offer: NetworkModelOffer): Route => (pin ? offer.peerId.toLowerCase() : offerKey(offer))
+  const chosen = pin ? pin.peerId?.toLowerCase() ?? '' : localRoute
+  const pinned = chosen ? model.offers.find((offer) => routeOf(offer) === chosen) ?? null : null
+  // A chat's pin names no service, so a seller with several for the model leaves this null.
+  const pinnedOffer = pin ? onlyOfferOf(model.offers, pinned?.peerId) : pinned
+  const route = pinned ? chosen : ''
+  const setRoute = (next: Route) => (pin ? pin.onChange(next || null) : setLocalRoute(next))
+  const tee = modelTee(model)
+  // The seller a request goes to: the pinned one, else the first in routing order.
+  const autoPeer = preview?.candidates.find((candidate) => candidate.eligible && candidate.rank === 1)?.peerId
+  // A chat pinned to a seller that dropped the model isn't served by Auto's pick.
+  const servingOffer = pinned || pin?.peerId ? pinnedOffer : onlyOfferOf(model.offers, autoPeer)
+  const callModel = pinned ? pinnedModelId(pinned.peerId, pinnedOffer?.serviceId ?? model.id) : model.id
+  const callable = pin ? model.offers.filter((offer, index) => model.offers.findIndex((entry) => routeOf(entry) === routeOf(offer)) === index) : model.offers
   const format = modelCallFormat(model.type, pinnedOffer)
   const perImage = model.offers.some((offer) => offer.usdPerImage !== null)
-  const offersOf = (peerId: string) => model.offers.filter((offer) => offer.peerId.toLowerCase() === peerId.toLowerCase())
-  const latencyOf = (peerId: string) => offersOf(peerId)[0]?.firstTokenMsP50 ?? null
-  /** An offer's price, trust and identity, with copy and Pin, for its seller's row. */
+  const latencyOf = (peerId: string) => offersOf(model.offers, peerId)[0]?.firstTokenMsP50 ?? null
+  /** A seller's offers with each one's own price, checks and TEE badge, and copy and Pin, for its row. */
   const offerExtras = (offers: NetworkModelOffer[]): SellerRowExtras => {
-    const offer = offers[0]
-    if (!offer) return {}
+    const first = offers[0]
+    if (!first) return {}
+    const several = offers.length > 1
+    const tagged = offers.filter((offer) => (offer.teeTier ?? 'none') !== 'none' || offer.free || offer.freeTier)
+    // The chat pins the seller, so its services share one Pin.
+    const pinnable = pin ? [first] : offers
     return {
-      selected: offers.some((entry) => route === offerKey(entry)),
-      meta: <>
+      selected: offers.some((entry) => route === routeOf(entry)),
+      meta: offers.map((offer) => <Fragment key={offerKey(offer)}>
+        {several && <Mono>{offer.serviceId}</Mono>}
         {offer.free && offer.freeTier ? <FreeTierInfo program={offer.freeTier} agentId={offer.agentId} align="center" /> : <span>{priceSummary(offer)}</span>}
         {!offer.free && offer.freeTier && <FreeTierInfo program={offer.freeTier} agentId={offer.agentId} priced align="center" />}
         <span title={offer.modelCheck?.verdict === 'diff' ? modelCheckTitle(offer.modelCheck) : undefined}>{offerTrustLabel(offer.trustScore, offer.modelCheck)}</span>
-        {offers.map((entry) => entry.serviceId !== model.id && <Mono key={entry.serviceId}>{entry.serviceId}</Mono>)}
+        {!several && offer.serviceId !== model.id && <Mono>{offer.serviceId}</Mono>}
         <ModelCheckInfo check={offer.modelCheck} />
         <ServicePerformanceInfo performance={offer.performance} />
-      </>,
-      badges: (offer.verificationLinks?.length || offer.tee || offer.free || offer.freeTier) ? <>
-        <VerificationLinks links={offer.verificationLinks} />
-        <TeeBadge tee={offer.tee} scope={offer.teeScope} />
+      </Fragment>),
+      badges: (first.verificationLinks?.length || tagged.length) ? <>
+        <VerificationLinks links={first.verificationLinks} />
+        {tagged.map((offer) => <Fragment key={offerKey(offer)}>
+        {several && <Mono>{offer.serviceId}</Mono>}
+        <TeeBadge tee={offer} showUpstream />
         {offer.freeTier?.base.stakersOnly
           ? <Badge tone="success">Free for stakers</Badge>
           : (offer.free || offer.freeTier) && <Badge tone="success">{offer.free ? 'Free' : 'Free allowance'}</Badge>}
+        </Fragment>)}
       </> : undefined,
-      actions: <>{offers.map((entry) => {
-        const on = route === offerKey(entry)
-        return <span key={entry.serviceId} className="gc-inline">
-          <CopyButton iconOnly value={pinnedModelId(entry.peerId, entry.serviceId)} label={`Copy ${offerName(entry)}'s model id (peer@model)`} />
+      actions: <>{pinnable.map((entry) => {
+        const on = route === routeOf(entry)
+        return <span key={offerKey(entry)} className="gc-inline">
+          <CopyButton iconOnly value={pinnedModelId(entry.peerId, pin && several ? model.id : entry.serviceId)} label={`Copy ${offerName(entry)}'s model id (peer@model)`} />
           <Button size="sm" variant={on ? 'outline' : 'ghost'} aria-pressed={on}
+            aria-label={several && !pin ? `${on ? 'Pinned' : 'Pin'} ${entry.serviceId}` : undefined}
             title={pin ? 'Send this chat to this provider' : 'Use this provider in the API call below'}
-            onClick={() => setRoute(on ? '' : offerKey(entry))}>{on ? 'Pinned' : 'Pin'}</Button>
+            onClick={() => setRoute(on ? '' : routeOf(entry))}>{on ? 'Pinned' : 'Pin'}</Button>
         </span>
       })}</>,
     }
   }
-  const offerRow = (peerId: string) => offerExtras(offersOf(peerId))
+  const offerRow = (peerId: string) => offerExtras(offersOf(model.offers, peerId))
 
   return (
     <>
@@ -109,7 +113,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
           <span className="gc-peer-id"><Mono title={model.id}>{model.id}</Mono><CopyButton iconOnly value={model.id} label="Copy model id" /></span>
           <Badge>{MODEL_TYPE_LABELS[model.type]}</Badge>
           {model.free && <Badge tone="success">Free</Badge>}
-          <TeeBadge tee={model.teeSellers > 0} scope={modelTeeScope(model)} />
+          <TeeBadge tee={{ teeTier: tee.tier, teeUpstreams: tee.upstreams }} />
         </span>
         <DetailList items={[
           ['Context', context(model.contextLength)],
@@ -123,6 +127,7 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
             ['Output $/M', formatPriceRange(model.outputUsdPerMillion)] as [string, string],
           ]),
         ]} />
+        {servingOffer && <TeeCard tee={servingOffer} seller={servingOffer.peerId} name={offerName(servingOffer)} expected={!pinned} />}
       </div>
 
       {previewListsSellers(preview) || previewLoading
@@ -146,11 +151,11 @@ export function ModelDetails({ model, preview, previewLoading, pin }: {
       <PanelSection title="API call"
         actions={model.offers.length > 0 && (
           <SelectField size="sm" aria-label="Route the call" value={route} onChange={setRoute}
-            options={[{ value: '', label: 'Best provider (automatic)' }, ...model.offers.map((offer) => ({ value: offerKey(offer), label: offerName(offer) }))]} />
+            options={[{ value: '', label: 'Best provider (automatic)' }, ...callable.map((offer) => ({ value: routeOf(offer), label: !pin && offersOf(model.offers, offer.peerId).length > 1 ? `${offerName(offer)} · ${offer.serviceId}` : offerName(offer) }))]} />
         )}>
         <p className="gc-fineprint">
-          {pinnedOffer
-            ? <>Pinned to {offerName(pinnedOffer)} with <code>{shortId(callModel, 10, 12)}</code>.</>
+          {pinned
+            ? <>Pinned to {offerName(pinned)} with <code>{shortId(callModel, 10, 12)}</code>.</>
             : <>The gateway picks the best provider for <code>{model.id}</code> under your routing policy.</>}
         </p>
         <ApiCall id="gc-model-call" model={callModel} format={format} voice={(pinnedOffer ?? model).voices?.[0]}

@@ -290,11 +290,19 @@ function buyerPatchFromOptions(options: SetBuyerOptions, current: BuyerSettings)
   return patch
 }
 
-/** The TEE column: how far a verified attestation reaches, or that it is only advertised so far. */
+/** Attested by a buyer older than TEE tiers, which only reports how far the attestation reaches. */
+function hasOnlyTeeScope(peer: Peer): boolean {
+  return peer.tee && peer.teeScope !== null && peer.teeTier === undefined && peer.services.every((service) => service.teeTier === undefined)
+}
+
+/** The TEE column: the tier a verified attestation earns, or that it is only advertised so far. */
 function teeLabel(peer: Peer): string {
   if (!peer.tee) return '-'
-  if (peer.teeScope === 'end-to-end') return chalk.green('full')
-  if (peer.teeScope === 'seller-node') return chalk.yellow('partial')
+  const tiers = new Set(peer.services.map((service) => service.teeTier ?? peer.teeTier))
+  // A seller can earn different tiers for different models: name each.
+  const label = (['private', 'sealed', 'none'] as const).filter((tier) => tiers.has(tier)).join(', ') || peer.teeTier
+  if (label) return label === 'none' ? chalk.dim(label) : chalk.green(label)
+  if (peer.teeScope) return peer.teeScope === 'end-to-end' ? chalk.green('full') : chalk.yellow('partial')
   return chalk.dim('unverified')
 }
 
@@ -339,7 +347,10 @@ export function registerGatewayPeersCommand(gateway: Command): void {
       }
       console.log(table.toString())
       if (peers.some((peer) => peer.tee)) {
-        console.log(chalk.dim('TEE: full = seller node and its model provider attested; partial = seller node only, its model provider may see requests; unverified = advertised, not attested yet.'))
+        console.log(chalk.dim('TEE: private = seller node and its model provider both run in attested confidential hardware; sealed = attested seller node that sends prompts only to approved upstreams, which read them; none = attested, but neither (for example behind an unapproved relay); unverified = advertised, not attested yet.'))
+      }
+      if (peers.some(hasOnlyTeeScope)) {
+        console.log(chalk.dim('This buyer is older than TEE levels: full = seller node and its model provider attested; partial = seller node only, its model provider may see requests. Update it to see levels.'))
       }
     }))
 }

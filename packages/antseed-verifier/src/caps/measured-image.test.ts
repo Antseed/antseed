@@ -70,6 +70,17 @@ describe('measured-image capability', () => {
     expect(r.ok).toBe(false)
   })
 
+  it('counts no measurement of a quote that does not pass on its own', () => {
+    const policy = { approvedMeasurements: [{ mrtd: hex(MRTD) }] }
+    const over = (extra: Partial<ParsedTdxQuote>) =>
+      measuredImageCapability.verify({ nonce: NONCE, peerId: PEER, parsedQuote: { ...parsed(td()), ...extra }, policy, round: { providerFacts: { teeVerified: true, freshnessBound: true } } }) as { ok: boolean; detail?: string }
+    expect(over({}).ok).toBe(true)
+    expect(over({ error: 'quote verification failed: bad signature' })).toMatchObject({ ok: false, detail: expect.stringMatching(/bad signature/) })
+    for (const status of ['Revoked', 'OutOfDate', '']) expect(over({ status }), status).toMatchObject({ ok: false, detail: expect.stringMatching(/TCB status not acceptable/) })
+    expect(over({ td: td({ debug: true }) })).toMatchObject({ ok: false, detail: expect.stringMatching(/debug mode is enabled/) })
+    expect(over({ td: td({ debug: null }) })).toMatchObject({ ok: false, detail: expect.stringMatching(/debug mode could not be determined/) })
+  })
+
   it('fails when there is no TDX quote to measure', () => {
     const r = verify(null, { approvedMeasurements: [{ mrtd: hex(MRTD) }] })
     expect(r.ok).toBe(false)

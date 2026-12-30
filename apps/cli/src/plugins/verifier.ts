@@ -2,7 +2,7 @@ import { ANTSEED_ATTEST_PATH, type SellerRequest, type SellerResponse } from '@a
 import { loadVerifierPlugin } from './loader.js'
 import { TRUSTED_VERIFIER_PLUGINS } from './registry.js'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
-import { parseAttestedSellerConfig, passedSellerNodeClaims, TEE_VERIFIER_ID, type AttestedSellerConfig, type TeeClaim } from '@antseed/node/tee-status'
+import { parseAttestedSellerConfig, parseAttestedTeeFacts, passedSellerNodeClaims, TEE_VERIFIER_ID, type AttestedSellerConfig, type AttestedTeeFacts, type TeeClaim } from '@antseed/node/tee-status'
 export { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 
 export const ANTSEED_VERIFIER_SDKS_ENV = 'ANTSEED_VERIFIER_SDKS'
@@ -87,6 +87,8 @@ export interface VerifyOutcome {
   channelBinding?: string
   /** Optional sanitized seller TEE config metadata attested by the verifier. */
   sellerConfig?: AttestedSellerConfig
+  /** What the round proved, typed; absent from a verifier older than these facts. */
+  teeFacts?: AttestedTeeFacts
 }
 
 /** Stable fingerprint of a peer's verifier-relevant capabilities. */
@@ -187,12 +189,17 @@ export async function runVerifier(
         sellerConfig = undefined
       }
     }
+    // Not tied to a passing node: a malformed measurement policy is reported whatever the seller proved.
+    const teeFacts = valid && chosen === TEE_VERIFIER_ID ? parseAttestedTeeFacts(result.metadata?.['teeFacts']) : undefined
     const failed = claims.filter((claim) => !claim.ok).map((claim) => `${claim.claim}: ${claim.detail ?? 'failed'}`).join('; ')
     return {
       ok: !policy.require || verified, verified, sellerNodeVerified, sdk: chosen,
       version: sdk.version, claims,
       ...(sellerNodeVerified && channelBinding ? { channelBinding } : {}),
       ...(sellerConfig ? { sellerConfig } : {}),
+      ...(teeFacts ? { teeFacts } : {}),
+      // The verifier got no answer from the seller: that is no verdict on it. A pass is never transient.
+      ...(!verified && result.metadata?.['transient'] === true ? { transient: true } : {}),
       ...(!sellerNodeVerified ? { reason: (failed || 'Required seller-node claims did not pass').slice(0, 2048) } : {}),
     }
   } catch (err) {

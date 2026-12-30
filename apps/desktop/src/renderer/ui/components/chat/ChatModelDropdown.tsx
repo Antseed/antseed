@@ -2,10 +2,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowDown01Icon, Route01Icon, Search01Icon, Tick02Icon } from '@hugeicons/core-free-icons';
 import { Badge, BrandIcon, modelFamilyLabel, resolveBrandKey } from '@antseed/ui';
-import type { ChatModel } from '../../../types/bridge';
-import { filterChatModels, findChatModel, formatPriceRange, formatUsdPerMillion, isFreeOffer, selectionIsFree } from '../../../modules/chat/models';
+import type { ChatModel, GatewayPrivacyMode } from '../../../types/bridge';
+import { PRIVACY_NAMES } from '../../../../shared/privacy-mode.js';
+import { filterChatModels, findChatModel, formatPriceRange, formatUsdPerMillion, isFreeOffer, selectionIsFree, withoutPrices } from '../../../modules/chat/models';
 import { splitPinnedModel } from '../../../../shared/pinned-model.js';
 import { useDropdownDismiss } from '../../hooks/useDropdownDismiss';
+import { TeeTag, teeUpstreamText } from './TeeTag';
+import { SWITCH_TO_SEALED } from './TeeGuidance';
 import styles from './ChatModelDropdown.module.scss';
 
 /** Width of the detail card beside the menu, and the gap between them. */
@@ -14,6 +17,8 @@ const ONE_LINE_MIN_MENU_WIDTH = 520;
 
 type ChatModelDropdownProps = {
   models: ChatModel[];
+  /** The list was read under another privacy mode: prices and Free badges are held back until the new one is in. */
+  pricesStale?: boolean;
   /** Model the composer sends with (text) — or the image model while image mode is on. */
   selectedModelId: string;
   loading: boolean;
@@ -40,6 +45,14 @@ type ChatModelDropdownProps = {
   menuAnchor?: 'trigger' | 'container';
   /** `above`: the menu opens upward, for a picker below the message box. */
   menuPlacement?: 'below' | 'above';
+  /** The mode the list is narrowed to, so an empty one can say why. */
+  privacy?: GatewayPrivacyMode;
+  /** The name of the model in use, when a Sealed seller the policy allows would answer it: an empty Private list says so. */
+  sealedAlternative?: string | null;
+  /** Offered with `sealedAlternative`; left out where Sealed can't be chosen. */
+  onSwitchToSealed?: () => void;
+  /** Bumped by the caller to open the menu ("Browse Private (TEE) models"). */
+  openRequest?: number;
 };
 
 /**
@@ -218,6 +231,7 @@ export function modelSummary(model: ChatModel): string {
   return [
     model.router?.sellerName ? `by ${model.router.sellerName}` : lab,
     modelTags(model).map((tag) => tag.label).join(', ') || null,
+    teeUpstreamText(model),
     modelPrice(model)?.text,
     context ? `${context} context` : null,
     picks ? `picks from ${picks}` : null,
@@ -238,6 +252,7 @@ export function modelInlineDetails(model: ChatModel): string {
     price && price.tag !== 'free' ? price.text : null,
     context ? `${context} context` : null,
     picks ? `picks from ${picks}` : null,
+    teeUpstreamText(model),
     ...tags,
   ].filter(Boolean).join(' · ');
 }
@@ -254,21 +269,17 @@ function ModelMark({ model, size }: { model: ChatModel; size: number }) {
   return <BrandIcon brand={modelLab(model) ? resolveBrandKey(model.id, model.label) : 'generic'} size={size} />;
 }
 
-// As the gateway console words it (TeeBadge): Full when the attestation reaches
-// the model provider, Partial when only the seller node is attested.
-const FULL_TEE = 'Full TEE: the seller node and its model provider both run in verified TEEs.';
-const PARTIAL_TEE = 'Partial TEE: only the seller node runs in a verified TEE. Its model provider is not TEE-attested and may see requests.';
+const PRIVATE_TITLE = 'Some seller and the model provider behind it both run in verified confidential hardware (TEEs).';
+const SEALED_TITLE = 'Some seller runs in verified confidential hardware (a TEE) and sends prompts straight to an approved provider, which receives them in plain text under its own terms.';
 
-/** The model's TEE tag: Full TEE when some seller is sealed end to end, Partial TEE when only seller nodes are. */
-function teeTag(model: ChatModel): { label: string; tone?: 'tee'; title: string } | null {
-  if (!model.tee) return null;
-  return model.teeEndToEnd
-    ? { label: 'Full TEE', tone: 'tee', title: FULL_TEE }
-    : { label: 'Partial TEE', title: PARTIAL_TEE };
+/** The best TEE level some seller offers the model at; null when no attestation earns one. */
+function teeTag(model: ChatModel): { label: string; title: string } | null {
+  if (model.teeTier !== 'private' && model.teeTier !== 'sealed') return null;
+  return { label: PRIVACY_NAMES[model.teeTier], title: model.teeTier === 'private' ? PRIVATE_TITLE : SEALED_TITLE };
 }
 
 /** Tags for the detail card, most telling first. */
-function modelTags(model: ChatModel): Array<{ label: string; tone?: 'free' | 'tee'; title?: string }> {
+function modelTags(model: ChatModel): Array<{ label: string; tone?: 'free'; title?: string }> {
   return [
     model.router ? { label: 'Router', title: 'Picks the model for each message' } : null,
     model.free ? { label: 'Free', tone: 'free' as const } : null,
@@ -280,8 +291,20 @@ function modelTags(model: ChatModel): Array<{ label: string; tone?: 'free' | 'te
   ].filter((tag): tag is NonNullable<typeof tag> => tag !== null);
 }
 
+/** What an empty Private list says about Sealed, or null: only for a model a Sealed seller would answer, never for a search without matches. */
+export function sealedHintFor({ privacy, sealedAlternative, query, listEmpty }: {
+  privacy: GatewayPrivacyMode;
+  sealedAlternative: string | null;
+  query: string;
+  listEmpty: boolean;
+}): string | null {
+  if (privacy !== 'private' || !sealedAlternative || !listEmpty || query.trim()) return null;
+  return `${sealedAlternative} has a verified ${PRIVACY_NAMES.sealed} seller.`;
+}
+
 export function ChatModelDropdown({
-  models,
+  models: listedModels,
+  pricesStale = false,
   selectedModelId,
   loading,
   error,
@@ -294,8 +317,19 @@ export function ChatModelDropdown({
   menuAnchor = 'trigger',
   menuPlacement = 'below',
   onUsePrompt,
+  privacy = 'anonymous',
+  sealedAlternative = null,
+  onSwitchToSealed,
+  openRequest = 0,
 }: ChatModelDropdownProps) {
+  const models = useMemo(() => (pricesStale ? listedModels.map(withoutPrices) : listedModels), [listedModels, pricesStale]);
   const [open, setOpen] = useState(false);
+  const handledOpenRequest = useRef(openRequest);
+  useEffect(() => {
+    if (handledOpenRequest.current === openRequest) return;
+    handledOpenRequest.current = openRequest;
+    setOpen(true);
+  }, [openRequest]);
   useEffect(() => onOpenChange?.(open), [open, onOpenChange]);
   const [query, setQuery] = useState('');
   const ref = useRef<HTMLDivElement>(null);
@@ -305,7 +339,10 @@ export function ChatModelDropdown({
 
   const selected = useMemo(() => findChatModel(models, selectedModelId), [models, selectedModelId]);
   const selectedListedId = splitPinnedModel(selectedModelId).modelId;
-  const [freeOnly, setFreeOnly] = useState(false);
+  const [freeChosen, setFreeOnly] = useState(false);
+  const hasFree = useMemo(() => models.some((model) => model.free), [models]);
+  // Its button is only there while something is free, so the filter doesn't outlast it.
+  const freeOnly = freeChosen && hasFree;
   const [tab, setTab] = useState<PickerTab>('text');
   // A narrow menu: each row gets a second line with its details instead of chips.
   const [oneLine, setOneLine] = useState(true);
@@ -322,7 +359,6 @@ export function ChatModelDropdown({
     return ([['auto', 'Auto'], ['text', 'Text'], ['image', 'Image'], ['video', 'Video'], ['decision', 'Decision']] as const)
       .filter(([key]) => kinds.has(key));
   }, [models]);
-  const hasFree = useMemo(() => models.some((model) => model.free), [models]);
   const shown = lists[tab];
 
   useDropdownDismiss(ref, open, setOpen);
@@ -378,7 +414,7 @@ export function ChatModelDropdown({
     const tags = (
       <>
         {model.free && <span className={`${styles.tag} ${styles.tagFree}`}>Free</span>}
-        {tee && <span title={tee.title} className={`${styles.tag}${tee.tone ? ` ${styles.tagTee}` : ''}`}>{tee.label}</span>}
+        {tee && <TeeTag tier={model.teeTier} title={[tee.title, teeUpstreamText(model)].filter(Boolean).join(' ')} />}
         {model.freeForStakers && !model.free && <span className={styles.tag} title="Some sellers serve it free to their stakers">Free for stakers</span>}
       </>
     );
@@ -449,7 +485,10 @@ export function ChatModelDropdown({
     );
   }
 
+  const teeName = privacy === 'anonymous' ? null : PRIVACY_NAMES[privacy];
+  const sealedHint = sealedHintFor({ privacy, sealedAlternative, query, listEmpty: !loading && !freeOnly && !error && shown.length === 0 && !PROMPT_TABS.has(tab) });
   const emptyText = loading ? 'Loading models…'
+    : teeName && !freeOnly && !PROMPT_TABS.has(tab) ? `No ${teeName} models${query ? ' match' : ' right now'}.`
     : query || freeOnly ? 'No models match.'
       : models.length === 0 ? 'The gateway lists no models yet.' : 'No models here.';
 
@@ -536,7 +575,15 @@ export function ChatModelDropdown({
               {tab === 'video' ? 'Video models' : 'Decision models'} run through your chat model: start a prompt for one, or copy it.
             </div>
           )}
-          {!error && shown.length === 0 && <div className={styles.modelDropdownStatus}>{emptyText}</div>}
+          {!error && shown.length === 0 && (
+            <div className={styles.modelDropdownStatus}>
+              {emptyText}
+              {sealedHint && ` ${sealedHint}`}
+              {sealedHint && onSwitchToSealed && (
+                <button type="button" className={styles.modelDropdownRetry} onClick={() => { setOpen(false); onSwitchToSealed(); }}>{SWITCH_TO_SEALED}</button>
+              )}
+            </div>
+          )}
           {shown.map(PROMPT_TABS.has(tab) ? renderPromptModel : renderModel)}
         </div>
       )}

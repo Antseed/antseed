@@ -21,6 +21,7 @@ import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
+  ANTSEED_TEE_LEVEL_HEADER,
   ANTSEED_SPENDING_AUTH_HEADER,
   ANTSEED_ATTEST_PATH,
   adaptPeerFaultErrorResponse,
@@ -128,6 +129,8 @@ import {
   effectiveModelReputationScore,
   parseModelTypeFilter,
   type NetworkRouterEntry,
+  teeOfferFields,
+  type TeeOfferFields,
 } from './network-models.js'
 import {
   findFailingServiceRoutes,
@@ -147,6 +150,7 @@ import {
   selectCandidatePeersForRouting,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
+  type RoutePlanOptions,
 } from './routing.js'
 import {
   computeResponseTelemetry,
@@ -195,10 +199,17 @@ import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, readA
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
-import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
+import {
+  maxTeeRequirement,
+  TEE_MAX_AGE_MS,
+  TEE_VERIFIER_ID,
+  type TeeClassification,
+  type TeeRequirement,
+  type TeeServiceRef,
+} from '@antseed/node/tee-status'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { parseServiceFreeTierProgram } from '@antseed/node/free-tier-program'
-import { TeeVerification } from './tee-verification.js'
+import { classifyTeeOutcome, TeeVerification } from './tee-verification.js'
 import { TeeControl } from './tee-control.js'
 import { ChainReadCache } from './chain-read-cache.js'
 import { isClientCredentialHeader } from './credential-headers.js'
@@ -214,6 +225,7 @@ import {
   GATEWAY_CONTROL_SECRET_FILE,
   ROUTING_POLICY_HEADER,
   decodePolicyHeader,
+  effectiveTeeLevel,
   findModelRoute,
   isFreeOnlyPolicy,
   meaningfulPolicy,
@@ -228,6 +240,8 @@ import {
   buyerConfigReason,
   buyerHardPolicy,
   buyerPreferencePolicy,
+  nearestTeeBlock,
+  OUTSIDE_STRICT_ROUTE_REASON,
   orderByPolicy,
   pinnedPeerExclusionReasons,
   policyExclusionReasons,
@@ -235,7 +249,9 @@ import {
   rankingPreferences,
   secretsMatch,
   routingServicePolicy,
+  teeBlock,
   type PolicyPeerFacts,
+  type TeeBlock,
 } from './route-policy.js'
 
 // Re-export for backward compatibility (used by tests and other consumers)
@@ -386,6 +402,14 @@ function formatUsdcBaseUnits(amount: bigint): string {
 }
 
 /** One seller considered for a model, with why it is (in)eligible. Shared by routing and route previews. */
+/**
+ * A level asked for by name lists only what is proven to meet it; `requireTee` alone still lists
+ * sellers not checked yet, as it did before there were levels.
+ */
+function unprovenForListing(requestPolicy: RoutingPolicy | null, facts: Pick<PolicyPeerFacts, 'teeTier'>): boolean {
+  return requestPolicy?.teeLevel !== undefined && facts.teeTier === undefined
+}
+
 interface ModelRouteVerdict {
   peer: PeerInfo
   serviceId: string
@@ -394,16 +418,20 @@ interface ModelRouteVerdict {
   /** 1-based dispatch order for eligible sellers. */
   rank: number | null
   reasons: string[]
+  /** Set when the TEE level asked for is the only thing that rules this seller out. */
+  teeBlock?: TeeBlock
   /** Eligible sellers: the numbers automatic routing ranked it by. */
   selection?: RouteSelection
 }
 
-interface RoutePreviewCandidate {
+interface RoutePreviewCandidate extends TeeOfferFields {
   peerId: string
   displayName: string | null
   rank: number | null
   eligible: boolean
   reasons: string[]
+  /** The TEE level asked for is the only thing that rules it out. */
+  teeOnly?: true
   inputUsdPerMillion: number | null
   outputUsdPerMillion: number | null
   /** Cache reads; a seller charging only for these is not free. Null when the seller doesn't price them. */
@@ -422,8 +450,10 @@ type RequestPolicyResult =
   | { kind: 'invalid' }
   /** The control header was sent but does not match: fail closed, never route. */
   | { kind: 'auth_invalid' }
-  /** Per-request x-antseed-require-tee cannot be honored on non-loopback or browser-origin requests. */
-  | { kind: 'require_tee_forbidden' }
+  /** x-antseed-tee-level names no level: refuse rather than drop a protection the caller asked for. */
+  | { kind: 'invalid_tee_level' }
+  /** Per-request x-antseed-require-tee / x-antseed-tee-level cannot be honored on non-loopback or browser-origin requests. */
+  | { kind: 'require_tee_forbidden'; header: string }
 
 /** Image generation, image edits and decision models (SystemOne): model requests outside a chat, reported like any other. */
 function isImageOrDecisionRequest(method: string, request: Pick<SerializedHttpRequest, 'path' | 'headers'>): boolean {
@@ -930,6 +960,8 @@ type PeerDispatchResult =
     timedOut?: boolean
     /** Buyer-local fault raised before headers were sent (recorded as local_error in telemetry). */
     buyerFault?: boolean
+    /** This buyer sent nothing: the seller is below the TEE level asked for. Another one may not be. */
+    teeBlocked?: boolean
     /**
      * A seller's 429 for unpaid requests in flight on its channel, returned only after the
      * buyer already retried it on that seller (`isChannelReserveInFlight`): never retried there again.
@@ -956,11 +988,47 @@ function dispatchFailure(
   }
 }
 
+const TEE_LEVEL_NAMES: Readonly<Record<Exclude<TeeRequirement, 'none'>, string>> = { sealed: 'Sealed (TEE)', private: 'Private (TEE)' }
+/** Error type and code of a request this buyer refused to send because no seller meets its TEE level. */
+export const TEE_POLICY_BLOCKED_CODE = 'tee_policy_blocked'
+
+/** A buyer-authored refusal under a TEE level: no seller got the request, and repeating it changes nothing. */
+function teeBlockedFailure(
+  statusCode: number,
+  level: TeeRequirement,
+  block: TeeBlock,
+  subject: string,
+  /** What was not sent, when that isn't everything: after a routing service ranked the sellers, only the inference request was held back. */
+  unsent?: string,
+): DispatchFailure {
+  const required = level === 'private' ? 'private' : 'sealed'
+  return {
+    ...dispatchFailure(statusCode, {
+      'content-type': 'application/json',
+      [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer',
+    }, JSON.stringify({
+      error: {
+        type: TEE_POLICY_BLOCKED_CODE,
+        code: TEE_POLICY_BLOCKED_CODE,
+        message: `${subject} the required ${TEE_LEVEL_NAMES[required]} level, so ${unsent ?? 'nothing was sent'}: ${block.detail}.`,
+        teeLevel: required,
+        blockedReason: block.blockedReason,
+        availableTier: block.availableTier,
+        upstreams: block.upstreams,
+        // The routing service, itself at this level, did read the prompt.
+        ...(unsent !== undefined ? { promptSent: true } : {}),
+      },
+    })),
+    teeBlocked: true,
+  }
+}
+
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
   if (res.headersSent || res.writableEnded) return
   traceFor(res)?.noteFailure(result)
   // The official SDKs repeat a 5xx, 408, 409 or 429 by themselves, and each repeat could be charged for again.
-  if (result.mayBeCharged) res.setHeader('x-should-retry', 'false')
+  // A TEE refusal stays the same however often it is repeated.
+  if (result.mayBeCharged || result.teeBlocked) res.setHeader('x-should-retry', 'false')
   // A refusal can carry the seller's own headers: never let it name a router.
   res.writeHead(result.statusCode, withoutRouterHeaders(result.responseHeaders))
   res.end(result.responseBody)
@@ -1115,6 +1183,9 @@ function adaptBuyerFaultErrorResponse(
   }
 }
 
+/** Codes only this buyer may put in an error; a seller's own use of them is rewritten. */
+const BUYER_ONLY_ERROR_CODES: ReadonlySet<string> = new Set([ANTSEED_BUYER_FAULT_ERROR_CODE, TEE_POLICY_BLOCKED_CODE])
+
 export function sanitizePeerBuyerFaultMarker(response: SerializedHttpResponse): SerializedHttpResponse {
   if (response.statusCode < 400) return response
 
@@ -1139,8 +1210,9 @@ export function sanitizePeerBuyerFaultMarker(response: SerializedHttpResponse): 
       continue
     }
     const record = value as Record<string, unknown>
-    for (const key of ['code', 'type', 'errorCode']) {
-      if (record[key] === ANTSEED_BUYER_FAULT_ERROR_CODE) {
+    for (const key of ['code', 'type', 'errorCode', 'error']) {
+      const code = record[key]
+      if (typeof code === 'string' && BUYER_ONLY_ERROR_CODES.has(code.trim().toLowerCase())) {
         record[key] = 'upstream_error'
         changed = true
       }
@@ -1412,16 +1484,26 @@ export function parsePersistedPeers(
   return peers
 }
 
+/** The routing facts a classification gives about a seller. */
+function classificationFacts(classification: TeeClassification): Pick<PolicyPeerFacts, 'teeTier' | 'teeUpstreams' | 'teeDisclosures' | 'teeReason'> {
+  return {
+    teeTier: classification.tier,
+    teeUpstreams: classification.upstreamHosts,
+    teeDisclosures: classification.disclosures,
+    ...(classification.reason ? { teeReason: classification.reason } : {}),
+  }
+}
+
 /**
  * The verifier policy for one request: a routing policy's `requireVerified` makes the buyer's
- * verifier mandatory; `requireTee` also makes it the TEE verifier, whose seller-node attestation
+ * verifier mandatory; a TEE level also makes it the TEE verifier, whose seller-node attestation
  * must pass.
  */
 function attestationPolicy(
   configured: VerifierPolicy,
-  { requireVerified, requireTee }: { requireVerified: boolean; requireTee: boolean },
+  { requireVerified, teeLevel }: { requireVerified: boolean; teeLevel: TeeRequirement },
 ): VerifierPolicy {
-  if (requireTee) return { ...configured, prefer: [TEE_VERIFIER_ID], require: true }
+  if (teeLevel !== 'none') return { ...configured, prefer: [TEE_VERIFIER_ID], require: true }
   return requireVerified && !configured.require ? { ...configured, require: true } : configured
 }
 
@@ -1990,23 +2072,25 @@ export class BuyerProxy {
   }
 
   /**
-   * Reads and strips gateway routing-policy headers and `x-antseed-require-tee`.
+   * Reads and strips gateway routing-policy headers, `x-antseed-require-tee` and `x-antseed-tee-level`.
    * A control header that is present but wrong fails closed (the gateway meant
    * to restrict this request); a policy sent with no control header at all is
    * dropped and ignored. An authenticated but malformed policy is an error,
    * never unrestricted routing. Direct loopback requests without an `Origin`
-   * header may tighten the policy with `x-antseed-require-tee`; non-loopback or
-   * browser-origin requests carrying a truthy header fail closed unless an
-   * authenticated gateway policy already enforces TEE.
+   * header may tighten the policy with the two TEE headers; non-loopback or
+   * browser-origin requests carrying one fail closed unless an authenticated
+   * gateway policy already enforces that level. An unknown level is refused.
    */
   private _takeRequestPolicy(headers: Record<string, string>, req: IncomingMessage): RequestPolicyResult {
     const hasAuth = headers[GATEWAY_CONTROL_HEADER] !== undefined
     const encoded = headers[ROUTING_POLICY_HEADER]
     const rawRequireTee = headers[ANTSEED_REQUIRE_TEE_HEADER]
+    const rawTeeLevel = headers[ANTSEED_TEE_LEVEL_HEADER]
     const authenticated = hasAuth && this._isGatewayAuthenticated(headers)
     delete headers[GATEWAY_CONTROL_HEADER]
     delete headers[ROUTING_POLICY_HEADER]
     delete headers[ANTSEED_REQUIRE_TEE_HEADER]
+    delete headers[ANTSEED_TEE_LEVEL_HEADER]
     if (hasAuth && !authenticated) return { kind: 'auth_invalid' }
 
     let gatewayPolicy: RoutingPolicy | null = null
@@ -2028,12 +2112,13 @@ export class BuyerProxy {
 
     const fromGateway = gatewayPolicy !== null
     let policy = gatewayPolicy
-    const requestedTee = requestedPolicy(rawRequireTee)
+    const requestedTee = requestedPolicy(rawRequireTee, rawTeeLevel)
+    if (requestedTee === 'invalid') return { kind: 'invalid_tee_level' }
     if (requestedTee) {
       if (req.headers.origin === undefined && isLoopbackAddress(req.socket?.remoteAddress)) {
         policy = narrowPolicy(gatewayPolicy ?? {}, requestedTee)
-      } else if (gatewayPolicy?.requireTee !== true) {
-        return { kind: 'require_tee_forbidden' }
+      } else if (maxTeeRequirement(effectiveTeeLevel(gatewayPolicy), effectiveTeeLevel(requestedTee)) !== effectiveTeeLevel(gatewayPolicy)) {
+        return { kind: 'require_tee_forbidden', header: rawTeeLevel !== undefined ? ANTSEED_TEE_LEVEL_HEADER : ANTSEED_REQUIRE_TEE_HEADER }
       }
     }
 
@@ -2083,7 +2168,14 @@ export class BuyerProxy {
   private _policyFacts(
     peer: PeerInfo,
     offer: NetworkServiceOffer | null,
-    options: { includeFreeOnlyPricing?: boolean; targetProtocol?: ServiceApiProtocol | null } = {},
+    options: {
+      includeFreeOnlyPricing?: boolean
+      targetProtocol?: ServiceApiProtocol | null
+      /** The service to judge the seller's TEE tier for, when it is not the offer's. */
+      teeService?: TeeServiceRef
+      /** Judge the TEE tier by the last verdict shown for the seller rather than a request's current one. */
+      listing?: boolean
+    } = {},
   ): PolicyPeerFacts {
     const score = normalizedModelReputationScore(peer)
     // Trust is judged per model on every path (automatic, pinned, offer listing): a live DIFF
@@ -2106,7 +2198,7 @@ export class BuyerProxy {
       imageUsdPerImage: imageOfferForRequest ? (offer.maxImageUsdPerImage ?? offer.minImageUsdPerImage ?? null) : null,
       ...(freeBillingRoute !== undefined ? { freeBillingRoute } : {}),
       unverifiedReason: this._unverifiedReason(peer),
-      ...this._teeFacts(peer),
+      ...this._teeFacts(peer, options.teeService ?? (offer ? { provider: offer.provider, serviceId: offer.serviceId } : {}), options.listing),
     }
   }
 
@@ -2135,11 +2227,59 @@ export class BuyerProxy {
     }
   }
 
-  /** Advertising the TEE verifier makes a seller TEE-capable until its attestation fails. */
-  private _teeFacts(peer: PeerInfo): Pick<PolicyPeerFacts, 'teeCapable' | 'teeFailure'> {
+  /**
+   * What the seller's attestation earns over everything it could route to, and for each service it
+   * offers: one seller can be sealed for a lab's model and not for another it relays.
+   */
+  private _peerTeeFields(peer: PeerInfo): TeeOfferFields & { providerServiceTee?: Record<string, { services: Record<string, TeeOfferFields> }> } {
+    const whole = this._teeVerification.teeClassification(peer)
+    if (!whole) return {}
+    const byProvider: Record<string, { services: Record<string, TeeOfferFields> }> = Object.create(null) as Record<string, never>
+    for (const provider of new Set([...peer.providers, ...Object.keys(peer.providerPricing ?? {})])) {
+      const serviceIds = new Set([
+        ...Object.keys(peer.providerPricing?.[provider]?.services ?? {}),
+        ...Object.keys(peer.providerServiceCategories?.[provider]?.services ?? {}),
+      ])
+      byProvider[provider] = {
+        services: Object.fromEntries([...serviceIds].map((serviceId) =>
+          [serviceId, teeOfferFields(this._teeVerification.teeClassification(peer, { provider, serviceId }))])),
+      }
+    }
+    return { ...teeOfferFields(whole), providerServiceTee: byProvider }
+  }
+
+  /**
+   * Advertising the TEE verifier makes a seller TEE-capable until its attestation fails. Its tier is
+   * known only while a verdict young enough to route on is; without one it is checked before sending.
+   */
+  private _teeFacts(
+    peer: PeerInfo,
+    service: TeeServiceRef,
+    listing = false,
+  ): Pick<PolicyPeerFacts, 'teeCapable' | 'teeFailure' | 'teeTier' | 'teeUpstreams' | 'teeDisclosures' | 'teeReason'> {
     if (!parseVerifierCapabilities(peer.capabilities).supported.includes(TEE_VERIFIER_ID)) return { teeCapable: false }
     const failure = this._teeVerification.teeFailure(peer)
-    return failure ? { teeCapable: false, teeFailure: failure } : { teeCapable: true }
+    if (failure) return { teeCapable: false, teeFailure: failure }
+    const classification = this._teeVerification.teeClassification(peer, service, listing ? undefined : TEE_MAX_AGE_MS)
+    return { teeCapable: true, ...(classification ? classificationFacts(classification) : {}) }
+  }
+
+  /**
+   * Which of a seller's offers may meet the TEE level this request asks for, for choosing among its
+   * aliases and providers. An offer without a current verdict may: it is checked before anything is
+   * sent. `checked` holds what a check made for this very request showed.
+   */
+  private _teeOfferEligibility(
+    requestPolicy: RoutingPolicy | null,
+    checked?: ReadonlyMap<string, (service: TeeServiceRef) => TeeBlock | null>,
+  ): RoutePlanOptions['teeEligible'] {
+    const level = effectiveTeeLevel(this._effectivePolicy(requestPolicy))
+    if (level === 'none') return undefined
+    return (peer, offer) => {
+      const service = { provider: offer.provider, serviceId: offer.serviceId }
+      const judge = checked?.get(peer.peerId)
+      return (judge ? judge(service) : teeBlock(level, this._teeFacts(peer, service))) === null
+    }
   }
 
   /**
@@ -2227,6 +2367,8 @@ export class BuyerProxy {
     affinityKey?: string | null
     /** The buyer's open-channel sellers, when the caller plans many models and read them once. */
     openChannels?: () => Set<string> | null
+    /** Per seller, what a check made for this request showed of its services. */
+    teeChecked?: ReadonlyMap<string, (service: TeeServiceRef) => TeeBlock | null>
   }) {
     const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
     const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
@@ -2242,6 +2384,7 @@ export class BuyerProxy {
     // What a speech request costs on a route: its price per character times the characters it reads.
     const speechCharacters = typeof speechBody?.['input'] === 'string' ? [...speechBody['input']].length : null
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
+    const teeEligible = this._teeOfferEligibility(requestPolicy, input.teeChecked)
     // Reuse one body rewrite per distinct alias spelling so multipart uploads are not copied per seller.
     const rewrittenByService = new Map<string, SerializedHttpRequest>()
     const routedRequestFor = (serviceId: string): SerializedHttpRequest => {
@@ -2254,7 +2397,7 @@ export class BuyerProxy {
     }
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters })
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters, teeEligible })
       if (!plan?.serviceId) continue
       const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
       if (!offer) continue
@@ -2291,6 +2434,7 @@ export class BuyerProxy {
       routeCandidates.push({
         offer,
         peer,
+        plan,
         peerId: peer.peerId,
         serviceId: plan.serviceId,
         targetProtocol: plan.selection?.targetProtocol ?? requestProtocol,
@@ -2334,9 +2478,12 @@ export class BuyerProxy {
       // policy exactly when excluded by either level.
       const buyerPreferences = this._buyerPreferencePolicy()
       const includeFreeOnlyPricing = isFreeOnlyPolicy(requestPolicy)
+      const modelRoute = findModelRoute(effectivePolicy, requestedService)
+      const strictSellers = modelRoute?.strict ? new Set(modelRoute.peerIds.map(normalizePolicyPeerId)) : null
       const allowed = ranked.filter((candidate) => {
         const facts = this._policyFacts(candidate.peer, candidate.offer, { includeFreeOnlyPricing, targetProtocol: candidate.targetProtocol })
         const reasons = policyExclusionReasons(requestPolicy, facts)
+        const tee = teeBlock(effectiveTeeLevel(requestPolicy), facts)
         if (includeFreeOnlyPricing && candidate.nativeBillingReason) {
           reasons.push(candidate.nativeBillingReason)
         }
@@ -2344,7 +2491,11 @@ export class BuyerProxy {
           ...facts, trustScore: modelRouteReputationScore(candidate), trustPenalty: trustPenalty(candidate),
         }))
         if (reasons.length === 0) return true
-        verdicts.get(candidate.peerId)?.reasons.push(...reasons)
+        // `orderByPolicy` leaves out the rest of a strict route; a seller it would leave out anyway is no near miss.
+        if (strictSellers && !strictSellers.has(normalizePolicyPeerId(candidate.peerId))) reasons.push(OUTSIDE_STRICT_ROUTE_REASON)
+        const verdict = verdicts.get(candidate.peerId)
+        verdict?.reasons.push(...reasons)
+        if (verdict && tee && reasons.length === 1) verdict.teeBlock = tee
         return false
       })
       candidates = routingPreferences
@@ -2652,6 +2803,7 @@ export class BuyerProxy {
         ...(peer ? previewTrust(this._modelTrust(peer, offer.serviceId ?? null)) : { trustScore: null }),
         selection: null,
         health: offer.health ?? null,
+        ...(peer ? teeOfferFields(this._teeVerification.teeClassification(peer, offer)) : {}),
       })
     }
     return [...plan.verdicts
@@ -2661,12 +2813,14 @@ export class BuyerProxy {
         rank: modelAllowed ? verdict.rank : null,
         eligible: modelAllowed && verdict.eligible,
         reasons: modelAllowed ? verdict.reasons : ['model not allowed', ...verdict.reasons],
+        ...(modelAllowed && verdict.teeBlock ? { teeOnly: true as const } : {}),
         inputUsdPerMillion: verdict.offer.inputUsdPerMillion ?? null,
         outputUsdPerMillion: verdict.offer.outputUsdPerMillion ?? null,
         cachedInputUsdPerMillion: verdict.offer.cachedInputUsdPerMillion ?? null,
         ...previewTrust(this._modelTrust(verdict.peer, verdict.serviceId)),
         selection: modelAllowed && verdict.eligible ? verdict.selection ?? null : null,
         health: verdict.offer.health ?? null,
+        ...teeOfferFields(this._teeVerification.teeClassification(verdict.peer, verdict.offer)),
       })), ...failing]
       .sort((a, b) => (a.rank ?? Number.POSITIVE_INFINITY) - (b.rank ?? Number.POSITIVE_INFINITY)
         || a.peerId.localeCompare(b.peerId))
@@ -3973,6 +4127,7 @@ export class BuyerProxy {
         onChainSybilRisk: p.onChainSybilRisk ?? null,
         verificationResults: p.verificationResults,
         lastSeen: p.lastSeen,
+        ...this._peerTeeFields(p),
       }))
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, peers: payload }))
@@ -4598,9 +4753,10 @@ export class BuyerProxy {
         if (!teeScopes.has(peer.peerId)) teeScopes.set(peer.peerId, this._teeVerification.teeProvenScope(peer))
         return teeScopes.get(peer.peerId) ?? null
       },
+      teeClassification: (peer, offer) => this._teeVerification.teeClassification(peer, offer),
       ...(listPolicy
         ? {
-            offerFilter: (offer: NetworkServiceOffer) => this._policyAllowsOffer(listPolicy, peerById.get(offer.peerId), offer)
+            offerFilter: (offer: NetworkServiceOffer) => this._policyAllowsOffer(listPolicy, peerById.get(offer.peerId), offer, { listing: true })
               // Routing's own answer for chat models, so limits only it applies
               // (the price cap, a trust cut per model) can't list a model that fails.
               && ((offer.type ?? 'text') !== 'text' || routableSellers(offer.serviceId, listPolicy).has(offer.peerId)),
@@ -4684,7 +4840,7 @@ export class BuyerProxy {
       for (const offer of projectedOffers) {
         const peer = peerById.get(offer.peerId)
         if (!peer || (offer.type ?? 'text') !== 'text') continue
-        if (this._policyAllowsOffer(requestPolicy, peer, offer)) {
+        if (this._policyAllowsOffer(requestPolicy, peer, offer, { listing: true })) {
           eligibleDestinations.add(destinationKey(offer.provider, offer.serviceId))
         }
       }
@@ -4693,7 +4849,7 @@ export class BuyerProxy {
     const byId = new Map<string, NetworkRouterEntry>()
     for (const service of services) {
       const peer = peerById.get(service.peerId)
-      if (!peer || this._routerExclusionReasons(peer, service.provider, service.serviceId, requestPolicy).length > 0) continue
+      if (!peer || this._routerExclusionReasons(peer, service.provider, service.serviceId, requestPolicy, { listing: true }).length > 0) continue
       const models = service.catalog
         ? [...new Set(
           service.catalog.models
@@ -4759,7 +4915,9 @@ export class BuyerProxy {
       body: new TextEncoder().encode(JSON.stringify({ model, stream: true })),
     }
     const freeOnly = isFreeOnlyPolicy(requestPolicy)
-    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { preferFreeRoutes: freeOnly })
+    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, {
+      preferFreeRoutes: freeOnly, teeEligible: this._teeOfferEligibility(requestPolicy),
+    })
     return this._planModelRoutes({
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
@@ -4780,10 +4938,11 @@ export class BuyerProxy {
     requestPolicy: RoutingPolicy,
     peer: PeerInfo | undefined,
     offer: NetworkServiceOffer,
-    targetProtocol: ServiceApiProtocol | null = null,
+    { targetProtocol = null, listing = false }: { targetProtocol?: ServiceApiProtocol | null; listing?: boolean } = {},
   ): boolean {
     if (!peer || !policyAllowsModel(this._effectivePolicy(requestPolicy), offer.serviceId)) return false
-    const facts = this._policyFacts(peer, offer, { includeFreeOnlyPricing: isFreeOnlyPolicy(requestPolicy), targetProtocol })
+    const facts = this._policyFacts(peer, offer, { includeFreeOnlyPricing: isFreeOnlyPolicy(requestPolicy), targetProtocol, listing })
+    if (listing && unprovenForListing(requestPolicy, facts)) return false
     return pinnedPeerExclusionReasons(requestPolicy, facts, offer.serviceId).length === 0
       // The whole buyer level, as routing applies it: a seller below the buyer's
       // minimum trust can't be routed to, so listing it offers a model that fails.
@@ -4889,14 +5048,26 @@ export class BuyerProxy {
       })
       return
     }
+    if (requestPolicyResult.kind === 'invalid_tee_level') {
+      sendJson(res, 400, {
+        error: {
+          type: 'invalid_request_error',
+          code: 'invalid_tee_level',
+          message: `${ANTSEED_TEE_LEVEL_HEADER} must be "sealed" or "private".`,
+          param: ANTSEED_TEE_LEVEL_HEADER,
+        },
+      })
+      return
+    }
     if (requestPolicyResult.kind === 'require_tee_forbidden') {
-      log(`Request rejected: ${ANTSEED_REQUIRE_TEE_HEADER} is only allowed on direct loopback requests without an Origin header`)
+      const { header } = requestPolicyResult
+      log(`Request rejected: ${header} is only allowed on direct loopback requests without an Origin header`)
       sendJson(res, 403, {
         error: {
           type: 'permission_error',
           code: 'require_tee_not_allowed',
-          message: `${ANTSEED_REQUIRE_TEE_HEADER} is only allowed on direct loopback requests without an Origin header.`,
-          param: ANTSEED_REQUIRE_TEE_HEADER,
+          message: `${header} is only allowed on direct loopback requests without an Origin header.`,
+          param: header,
         },
       })
       return
@@ -5172,8 +5343,8 @@ export class BuyerProxy {
       routerPeers = await this._getPeers()
       const refusal = this._routerRefusal(activeSelection, requestPolicy, routerPeers)
       if (refusal) {
-        log(`Routing service refused before ranking: ${refusal.error.message}`)
-        sendJson(res, 403, refusal)
+        log(`Routing service refused before ranking: ${refusal.reason}`)
+        writeDispatchFailure(res, refusal.failure)
         return
       }
     }
@@ -5207,13 +5378,20 @@ export class BuyerProxy {
     try {
       const client = this._modelRoutingClient
       if (!selection.service) throw new Error('Select an exact routing-service target')
-      // The router reads the whole conversation, so "TEE sellers only" holds it to a passing TEE check too.
+      // The router reads the whole conversation, so the request's TEE level holds for it too.
       let routerBinding: string | undefined
-      if (this._effectivePolicy(requestPolicy)?.requireTee === true) {
+      const teeLevel = effectiveTeeLevel(this._effectivePolicy(requestPolicy))
+      if (teeLevel !== 'none') {
         const routerPeer = peers.find((peer) => peer.peerId.toLowerCase() === selection.service!.peerId.toLowerCase())
         if (!routerPeer) throw new Error('Selected routing service is not on the network')
         const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
-        const outcome = await this._verifyPeer(routerPeer, signal, { requireTee: true, buyerIdentity })
+        const outcome = await this._verifyPeer(routerPeer, signal, {
+          teeLevel, buyerIdentity, service: { provider: selection.service.provider, serviceId: selection.service.serviceId },
+        })
+        if (outcome.teeBlock) {
+          writeDispatchFailure(res, teeBlockedFailure(502, teeLevel, outcome.teeBlock, 'The routing service does not meet'))
+          return
+        }
         if (!outcome.ok) throw new Error(`Routing service failed its TEE check (${outcome.reason ?? 'failed'})`)
         routerBinding = outcome.boundTo
       }
@@ -5222,7 +5400,7 @@ export class BuyerProxy {
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) }))
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), teeEligible: this._teeOfferEligibility(requestPolicy) }))
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
@@ -5263,10 +5441,11 @@ export class BuyerProxy {
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
-      lastFailure = result
+      // A pick refused before sending says nothing of an earlier one that did get the request and failed.
+      if (!result.teeBlocked || !lastFailure || lastFailure.teeBlocked) lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      if (!result.teeBlocked && (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode))) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
@@ -5300,14 +5479,22 @@ export class BuyerProxy {
    * hard limits, all through `routingServicePolicy`. A ranking is not priced
    * by the token and image caps, but under a free-only policy (every cap $0)
    * only a routing service whose ranking is free may be paid, and a missing
-   * peer fails closed. Empty when allowed.
+   * peer fails closed. Empty when allowed. `listing` holds it to the rule for listed
+   * sellers (see `_policyAllowsOffer`): under a level asked for by name, only one proven to meet it.
    */
-  private _routerExclusionReasons(peer: PeerInfo | undefined, provider: string, serviceId: string, requestPolicy: RoutingPolicy | null): string[] {
+  private _routerExclusionReasons(
+    peer: PeerInfo | undefined,
+    provider: string,
+    serviceId: string,
+    requestPolicy: RoutingPolicy | null,
+    { listing = false }: { listing?: boolean } = {},
+  ): string[] {
     const UNKNOWN_RANKING_PRICE_REASON = 'ranking price unknown, free sellers only'
     const effectivePolicy = this._effectivePolicy(requestPolicy)
     const freeOnly = isFreeOnlyPolicy(effectivePolicy)
     if (!peer) return freeOnly ? [UNKNOWN_RANKING_PRICE_REASON] : []
-    const facts = this._policyFacts(peer, null)
+    const facts = this._policyFacts(peer, null, { teeService: { provider, serviceId }, listing })
+    if (listing && unprovenForListing(requestPolicy, facts)) return ['TEE tier not proven yet']
     const reasons = requestPolicy ? pinnedPeerExclusionReasons(routingServicePolicy(requestPolicy), facts, serviceId) : []
     if (requestPolicy && !policyAllowsModel(effectivePolicy, serviceId)) reasons.unshift('model not allowed')
     if (freeOnly) {
@@ -5320,26 +5507,33 @@ export class BuyerProxy {
   }
 
   /**
-   * A 403 body when the policy forbids paying this router for a ranking; null
+   * A 403 when the policy forbids paying this router for a ranking; null
    * when allowed, or when its peer is unknown unless the policy is free-only.
    */
   private _routerRefusal(
     selection: RouterSelection,
     requestPolicy: RoutingPolicy | null,
     peers: PeerInfo[],
-  ): { error: { type: string; code: string; message: string; param?: string } } | null {
+  ): { reason: string; failure: DispatchFailure } | null {
     const service = selection.service
     if (!service) return null
     const peer = peers.find((candidate) => candidate.peerId.toLowerCase() === service.peerId.toLowerCase())
     const reasons = this._routerExclusionReasons(peer, service.provider, service.serviceId, requestPolicy)
     if (reasons.length === 0) return null
     const label = `${service.peerId.slice(0, 12)}...@${service.serviceId}`
+    const refuse = (error: { code: string; message: string; param?: string }): { reason: string; failure: DispatchFailure } => ({
+      reason: error.message,
+      failure: dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({ error: { type: 'permission_error', ...error } })),
+    })
+    const teeLevel = effectiveTeeLevel(this._effectivePolicy(requestPolicy))
+    const tee = peer && reasons.length === 1
+      ? teeBlock(teeLevel, this._teeFacts(peer, { provider: service.provider, serviceId: service.serviceId }))
+      : null
+    if (tee) return { reason: tee.detail, failure: teeBlockedFailure(403, teeLevel, tee, `Routing service ${label} does not meet`) }
     if (reasons[0] === 'model not allowed') {
-      return { error: { type: 'permission_error', code: 'model_not_allowed', param: 'model',
-        message: `Routing service "${service.serviceId}" is not allowed by the routing policy.` } }
+      return refuse({ code: 'model_not_allowed', param: 'model', message: `Routing service "${service.serviceId}" is not allowed by the routing policy.` })
     }
-    return { error: { type: 'permission_error', code: 'peer_not_allowed',
-      message: `Routing service ${label} is not allowed by the routing policy (${reasons.join('; ')}).` } }
+    return refuse({ code: 'peer_not_allowed', message: `Routing service ${label} is not allowed by the routing policy (${reasons.join('; ')}).` })
   }
 
   private _routerCandidateAllowedByRequestPolicy(
@@ -5354,8 +5548,10 @@ export class BuyerProxy {
     const offer = findExactAdvertisedServiceOffer(peer, provider, serviceId)
     if (!offer) return false
     const requestProtocol = detectRequestServiceApiProtocol(request)
-    const targetProtocol = resolvePeerRoutePlan(peer, requestProtocol, serviceId, provider, { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) })?.selection?.targetProtocol ?? requestProtocol
-    return this._policyAllowsOffer(requestPolicy, peer, offer, targetProtocol)
+    const targetProtocol = resolvePeerRoutePlan(peer, requestProtocol, serviceId, provider, {
+      preferFreeRoutes: isFreeOnlyPolicy(requestPolicy), teeEligible: this._teeOfferEligibility(requestPolicy),
+    })?.selection?.targetProtocol ?? requestProtocol
+    return this._policyAllowsOffer(requestPolicy, peer, offer, { targetProtocol })
   }
 
   /** Track a router-served chat before buying its recommendation, so routing costs are attributed. */
@@ -5510,6 +5706,8 @@ export class BuyerProxy {
     const conversationPinAtRouting = trackedConversationId
       ? this._conversations.get(trackedConversationId)?.pinnedModel ?? null
       : null
+    // Ranking already sent the conversation to the routing service, so a refusal after it claims no more than it should.
+    const unsent = source === 'recommendation' ? 'the inference request was not sent' : undefined
 
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
@@ -5622,11 +5820,14 @@ export class BuyerProxy {
         }
       }
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
+      // What this request's own checks showed of a seller's services, for choosing among them again.
+      const teeChecked = new Map<string, (service: TeeServiceRef) => TeeBlock | null>()
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
         selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
           voice: requestedVoice,
           preferFreeRoutes: freeOnly,
           requiredParameters: routeRequiredParameters,
+          teeEligible: this._teeOfferEligibility(requestPolicy, teeChecked),
         })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
@@ -5658,6 +5859,7 @@ export class BuyerProxy {
         requestPolicy,
         preferredPeerId: preferredConversationPeerId,
         affinityKey,
+        teeChecked,
         ...(deterministic ? { deterministic } : {}),
       })
       let plan = planRoutes(selection)
@@ -5672,10 +5874,20 @@ export class BuyerProxy {
         plan = planRoutes(selection)
       }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
-      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
+      const { candidates, verdicts, effectivePolicy, selections, firstPick } = plan
+      let { explored } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
-      const requireTee = effectivePolicy?.requireTee === true
+      const teeLevel = effectiveTeeLevel(effectivePolicy)
+      const noSellerMeets = source === 'recommendation'
+        ? `The router selected "${requestedService}", and no seller of it this request may use meets`
+        : `No seller of "${requestedService}" this request may use meets`
       if (candidates.length === 0) {
+        // Every seller that could take it otherwise is below the TEE level asked for: say what there is instead.
+        const block = nearestTeeBlock(verdicts.flatMap((verdict) => (verdict.teeBlock ? [verdict.teeBlock] : [])))
+        if (block && !this._initialDiscoveryRunning()) {
+          log(`Request rejected: no seller of ${requestedService} meets the ${teeLevel} TEE level: ${block.detail}`)
+          return teeBlockedFailure(502, teeLevel, block, noSellerMeets, unsent)
+        }
         // Every seller of the model was left out only for not offering the voice asked for.
         const voiceVerdicts = verdicts.filter((verdict) => verdict.reasons.includes(UNSUPPORTED_VOICE_REASON))
         if (voiceVerdicts.length > 0 && voiceVerdicts.length === verdicts.length) {
@@ -5769,6 +5981,9 @@ export class BuyerProxy {
 
       let lastRetry: PeerDispatchResult | null = null
       let lastVerificationError: string | null = null
+      const teeBlocks: TeeBlock[] = []
+      // A check that could not be completed proves nothing against a seller, so it is no policy block.
+      let verificationUnavailable = false
       // Set once a seller refused for lack of deposits: every other paid
       // seller would too, so only free ones are still worth trying.
       let unfunded = false
@@ -5806,7 +6021,8 @@ export class BuyerProxy {
         trace.freeSellersKnown = candidates.filter((candidate) => modelRouteTotalPrice(candidate) === 0).length
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
       }
-      for (const [index, selected] of candidates.entries()) {
+      for (let index = 0; index < candidates.length; index += 1) {
+        const selected = candidates[index]!
         if (unfunded && !servesUnfunded(selected)) {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
           continue
@@ -5814,15 +6030,42 @@ export class BuyerProxy {
         const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
         // A passing TEE check on a required route pins the request to the attested connection.
         let teeBinding: string | null = null
-        if (this._verifier || requireTee) {
-          const outcome = await this._verifyPeer(selected.peer, signal, { requireVerified, requireTee, buyerIdentity })
+        if (this._verifier || teeLevel !== 'none') {
+          const outcome = await this._verifyPeer(selected.peer, signal, {
+            requireVerified, teeLevel, buyerIdentity, service: { provider: selected.offer.provider, serviceId: selected.serviceId },
+          })
           teeBinding = outcome.boundTo ?? null
           if (!outcome.ok) {
+            if (outcome.teeBlock) teeBlocks.push(outcome.teeBlock)
+            else verificationUnavailable = true
+            // The check that ruled this service out says what the seller's others earn. When one of them
+            // meets the level, the sellers not tried yet are planned again with it, in the policy's order.
+            if (outcome.judgeTee && !teeChecked.has(selected.peerId)) {
+              teeChecked.set(selected.peerId, outcome.judgeTee)
+              const remaining = selectModelPeers(candidates.slice(index).map((candidate) => candidate.peer))
+              const other = remaining.routePlanByPeerId.get(selected.peerId)
+                ?? resolvePeerRoutePlan(selected.peer, requestProtocol, requestedService, explicitProvider, {
+                  voice: requestedVoice, preferFreeRoutes: freeOnly, requiredParameters: routeRequiredParameters,
+                  teeEligible: this._teeOfferEligibility(requestPolicy, teeChecked),
+                })
+              if (other?.serviceId && outcome.judgeTee({ provider: other.provider, serviceId: other.serviceId }) === null) {
+                log(`Peer ${selected.peer.peerId.slice(0, 12)}... meets the ${teeLevel} TEE level with ${other.provider}/${other.serviceId}, not ${selected.offer.provider}/${selected.serviceId}; planning again.`)
+                const again = planRoutes(remaining)
+                candidates.splice(index, candidates.length - index, ...again.candidates)
+                for (const [candidate, selection] of again.selections) selections.set(candidate, selection)
+                explored = again.explored
+                index -= 1
+                continue
+              }
+            }
             lastVerificationError = `Peer ${selected.peer.peerId.slice(0, 12)}... failed required verification (${outcome.reason ?? 'failed'}).`
             log(`${lastVerificationError} Trying the next model peer.`)
             continue
           }
         }
+
+        // Send through the very provider and service that were judged and checked.
+        modelPlans.set(selected.peerId, selected.plan)
 
         // Why this seller serves the request, for the gateway's request log. A
         // seller that fails is replaced by the next one's before any header goes out.
@@ -5971,6 +6214,13 @@ export class BuyerProxy {
       }
 
       countFailures(null)
+      const block = nearestTeeBlock([
+        ...teeBlocks,
+        ...verdicts.flatMap((verdict) => (verdict.teeBlock ? [verdict.teeBlock] : [])),
+      ])
+      if (!lastRetry && teeBlocks.length > 0 && !verificationUnavailable && block) {
+        return teeBlockedFailure(502, teeLevel, block, noSellerMeets, unsent)
+      }
       return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
@@ -5981,6 +6231,7 @@ export class BuyerProxy {
     }
 
     const pinnedPeerId = explicitPeerId!
+    const pinnedTeeChecked = new Map<string, (service: TeeServiceRef) => TeeBlock | null>()
 
     // Narrow the candidate set to just the pinned peer (if we already know
     // about it) before running the per-peer protocol/service match. This
@@ -5999,7 +6250,10 @@ export class BuyerProxy {
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
+      {
+        serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters,
+        teeEligible: this._teeOfferEligibility(requestPolicy, pinnedTeeChecked),
+      },
     )
 
     let hasForcedRefresh = false
@@ -6094,77 +6348,107 @@ export class BuyerProxy {
       return dispatchFailure(502, { 'content-type': 'text/plain' }, `Pinned peer ${pinnedPeerId.slice(0, 12)}... is currently unreachable. Try again in a moment.`)
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
-    const selectedPlan = routingPlans.get(selectedPeer.peerId)
+    const planPinned = (): PeerProtocolRoutePlan | null => selectPeers([selectedPeer]).routePlanByPeerId.get(selectedPeer.peerId)
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
         serviceFilterMode: 'lenient',
         voice: requestedVoice,
         preferFreeRoutes: pinnedFreeOnly,
         requiredParameters,
+        teeEligible: this._teeOfferEligibility(requestPolicy, pinnedTeeChecked),
       })
-    const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
-    const missingRequired = selectedPlan
-      ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
-      : requiredParameters
-    if (missingRequired.length > 0) {
-      return dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
-        error: {
-          type: 'required_capability_unavailable',
-          code: 'required_capability_unavailable',
-          message: `Pinned seller does not advertise required parameter(s) for model "${pinnedServiceId ?? requestedService ?? 'unknown'}": ${missingRequired.join(', ')}.`,
-          param: REQUIRED_PARAMETERS_HEADER,
-        },
-      }))
-    }
-    const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
-    // A hard pin cannot escape the gateway's policy: an excluded seller is
-    // refused rather than silently swapped for another. Only the gateway
-    // policy and the buyer's hard limits judge a pin, never the buyer's
-    // routing preferences (they are automatic-routing defaults, as without
-    // a gateway).
-    const pinnedPolicy = this._effectivePolicy(requestPolicy)
-    const pinnedOffer = (requestPolicy || trace) && selectedPlan && pinnedServiceId
-      ? findExactAdvertisedServiceOffer(selectedPeer, selectedPlan.provider, pinnedServiceId, true)
-      : null
-    if (requestPolicy) {
-      const freeOnly = isFreeOnlyPolicy(requestPolicy)
-      const facts = this._policyFacts(selectedPeer, pinnedOffer, {
-        includeFreeOnlyPricing: freeOnly,
-        targetProtocol: selectedPlan?.selection?.targetProtocol ?? requestProtocol,
-      })
-      const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
-      if (freeOnly && selectedPlan) {
-        const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
-        const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
-        if (nativeBillingReason) reasons.push(nativeBillingReason)
-      }
-      addBuyerConfigReasons(reasons, policyExclusionReasons(this._buyerHardPolicy(), facts))
-      if (reasons.length > 0) {
-        log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... refused by routing policy: ${reasons.join('; ')}`)
-        return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
+    const belowLevel = (seller: string): string => (source === 'recommendation' ? 'The router selected a seller that does not meet' : `${seller} does not meet`)
+    /** The request as this plan would send it, or why the pinned seller may not get it that way. */
+    const judgePinned = (selectedPlan: PeerProtocolRoutePlan | null) => {
+      const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
+      const missingRequired = selectedPlan
+        ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
+        : requiredParameters
+      if (missingRequired.length > 0) {
+        return dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
           error: {
-            type: 'permission_error',
-            code: 'peer_not_allowed',
-            message: `Seller ${selectedPeer.peerId.slice(0, 12)}... is not allowed by the routing policy (${reasons.join('; ')}).`,
+            type: 'required_capability_unavailable',
+            code: 'required_capability_unavailable',
+            message: `Pinned seller does not advertise required parameter(s) for model "${pinnedServiceId ?? requestedService ?? 'unknown'}": ${missingRequired.join(', ')}.`,
+            param: REQUIRED_PARAMETERS_HEADER,
           },
         }))
       }
+      const pinnedRequest = pinnedServiceId ? withRoutedModel(serializedReq, pinnedServiceId) : serializedReq
+      // A hard pin cannot escape the gateway's policy: an excluded seller is
+      // refused rather than silently swapped for another. Only the gateway
+      // policy and the buyer's hard limits judge a pin, never the buyer's
+      // routing preferences (they are automatic-routing defaults, as without
+      // a gateway).
+      const pinnedPolicy = this._effectivePolicy(requestPolicy)
+      const pinnedService: TeeServiceRef = { provider: selectedPlan?.provider, serviceId: pinnedServiceId }
+      const pinnedOffer = (requestPolicy || trace) && selectedPlan && pinnedServiceId
+        ? findExactAdvertisedServiceOffer(selectedPeer, selectedPlan.provider, pinnedServiceId, true)
+        : null
+      if (requestPolicy) {
+        const freeOnly = isFreeOnlyPolicy(requestPolicy)
+        const facts = this._policyFacts(selectedPeer, pinnedOffer, {
+          includeFreeOnlyPricing: freeOnly,
+          targetProtocol: selectedPlan?.selection?.targetProtocol ?? requestProtocol,
+          teeService: pinnedService,
+        })
+        const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
+        if (freeOnly && selectedPlan) {
+          const pinnedPolicyRequest = withProviderHeader(pinnedRequest, selectedPlan.provider)
+          const nativeBillingReason = this._nativeBillingExclusion(selectedPeer, pinnedPolicyRequest, selectedPlan.selection?.requiresTransform === true)
+          if (nativeBillingReason) reasons.push(nativeBillingReason)
+        }
+        addBuyerConfigReasons(reasons, policyExclusionReasons(this._buyerHardPolicy(), facts))
+        const teeLevel = effectiveTeeLevel(pinnedPolicy)
+        const tee = teeBlock(teeLevel, facts)
+        if (tee && reasons.length === 1) {
+          log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is below the ${teeLevel} TEE level: ${tee.detail}`)
+          return teeBlockedFailure(403, teeLevel, tee, belowLevel(`Seller ${selectedPeer.peerId.slice(0, 12)}...`), unsent)
+        }
+        if (reasons.length > 0) {
+          log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... refused by routing policy: ${reasons.join('; ')}`)
+          return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
+            error: {
+              type: 'permission_error',
+              code: 'peer_not_allowed',
+              message: `Seller ${selectedPeer.peerId.slice(0, 12)}... is not allowed by the routing policy (${reasons.join('; ')}).`,
+            },
+          }))
+        }
+      }
+      if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
+        log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
+        return dispatchFailure(502, { 'content-type': 'text/plain' },
+          `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
+          + 'Pick a different service in Discover or adjust your buyer pricing/reputation limits.',
+        )
+      }
+      return { selectedPlan, pinnedServiceId, pinnedRequest, pinnedPolicy, pinnedService, pinnedOffer }
     }
-    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
-      log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
-      return dispatchFailure(502, { 'content-type': 'text/plain' },
-        `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
-        + 'Pick a different service in Discover or adjust your buyer pricing/reputation limits.',
-      )
-    }
+    let judged = judgePinned(routingPlans.get(selectedPeer.peerId) ?? planPinned())
+    if ('statusCode' in judged) return judged
 
     let teeBinding: string | null = null
-    if (this._verifier || pinnedPolicy?.requireTee === true) {
-      const buyerIdentity = pinnedRequest.headers[BUYER_IDENTITY_HEADER]
-      const outcome = await this._verifyPeer(selectedPeer, signal, {
-        requireVerified: pinnedPolicy?.requireVerified === true,
-        requireTee: pinnedPolicy?.requireTee === true,
-        buyerIdentity,
-      })
+    const pinnedTeeLevel = effectiveTeeLevel(judged.pinnedPolicy)
+    if (this._verifier || pinnedTeeLevel !== 'none') {
+      const verifyPinned = ({ pinnedRequest, pinnedPolicy, pinnedService }: Exclude<typeof judged, DispatchFailure>) =>
+        this._verifyPeer(selectedPeer, signal, {
+          requireVerified: pinnedPolicy?.requireVerified === true,
+          teeLevel: pinnedTeeLevel,
+          service: pinnedService,
+          buyerIdentity: pinnedRequest.headers[BUYER_IDENTITY_HEADER],
+        })
+      let outcome = await verifyPinned(judged)
+      if (outcome.judgeTee) {
+        // The check that ruled this service out says whether another of the seller's offers of the model meets the level.
+        pinnedTeeChecked.set(selectedPeer.peerId, outcome.judgeTee)
+        const other = planPinned()
+        if (other?.serviceId && outcome.judgeTee({ provider: other.provider, serviceId: other.serviceId }) === null) {
+          log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... meets the ${pinnedTeeLevel} TEE level with ${other.provider}/${other.serviceId}.`)
+          judged = judgePinned(other)
+          if ('statusCode' in judged) return judged
+          outcome = await verifyPinned(judged)
+        }
+      }
       teeBinding = outcome.boundTo ?? null
       const short = selectedPeer.peerId.slice(0, 12)
       if (outcome.verified) {
@@ -6172,6 +6456,7 @@ export class BuyerProxy {
       } else if (outcome.sdk || outcome.reason) {
         log(`Verification ${outcome.sdk ? `(${outcome.sdk}) ` : ''}did not pass for ${short}...: ${outcome.reason ?? 'failed'}${outcome.ok ? ' (optional — routing anyway)' : ''}`)
       }
+      if (outcome.teeBlock) return teeBlockedFailure(502, pinnedTeeLevel, outcome.teeBlock, belowLevel(`Pinned peer ${short}...`), unsent)
       if (!outcome.ok) {
         return dispatchFailure(502, { 'content-type': 'text/plain' },
           `Pinned peer ${short}... failed required verification (${outcome.reason ?? 'failed'}). `
@@ -6179,6 +6464,9 @@ export class BuyerProxy {
         )
       }
     }
+    const { selectedPlan, pinnedServiceId, pinnedRequest, pinnedPolicy, pinnedOffer } = judged
+    // Send through the very provider and service that were judged and checked.
+    if (selectedPlan) routingPlans.set(selectedPeer.peerId, selectedPlan)
 
     log(`Using pinned peer ${selectedPeer.peerId.slice(0, 12)}...`)
     if (trace) {
@@ -6223,26 +6511,36 @@ export class BuyerProxy {
     return result
   }
 
+  /**
+   * The check before anything is sent: `ok` false means the request must not go to this seller. With
+   * a TEE level it also classifies this very outcome for the service the request is for, never an
+   * older verdict; `teeBlock` then says why a completed check falls short, and `judgeTee` judges the
+   * seller's other services by the same outcome.
+   */
   private async _verifyPeer(
     peer: PeerInfo,
     signal: AbortSignal,
     {
       requireVerified = false,
-      requireTee = false,
+      teeLevel = 'none',
+      service = {},
       buyerIdentity,
     }: {
       requireVerified?: boolean
-      requireTee?: boolean
+      teeLevel?: TeeRequirement
+      /** The seller's service the request will name; without one, all it could reach. */
+      service?: TeeServiceRef
       buyerIdentity?: string | undefined
     } = {},
-  ): Promise<VerifyOutcome & { boundTo?: string }> {
+  ): Promise<VerifyOutcome & { boundTo?: string; teeBlock?: TeeBlock; judgeTee?: (service: TeeServiceRef) => TeeBlock | null }> {
+    const block = (blockedReason: TeeBlock['blockedReason'], detail: string): TeeBlock => ({ blockedReason, availableTier: 'none', upstreams: [], detail })
     const configured = this._verifier
     if (!configured) {
-      return requireTee
-        ? { ok: false, verified: false, reason: 'TEE attestation needs verification, which is disabled on this buyer' }
-        : { ok: true, verified: false }
+      if (teeLevel === 'none') return { ok: true, verified: false }
+      const reason = 'TEE attestation needs verification, which is disabled on this buyer'
+      return { ok: false, verified: false, reason, teeBlock: block('verification_disabled', reason) }
     }
-    const policy = attestationPolicy(configured, { requireVerified, requireTee })
+    const policy = attestationPolicy(configured, { requireVerified, teeLevel })
     const fingerprint = verifierSupportFingerprint(peer.capabilities)
     const check = (force: boolean): Promise<VerifyOutcome> => this._teeVerification.verify(peer, policy,
       () => this._runVerifier(peer, policy, signal, buyerIdentity), force, buyerIdentity)
@@ -6255,8 +6553,18 @@ export class BuyerProxy {
       return { ok: !policy.require, verified: false, transient: true, reason: 'Seller capabilities changed; retry verification' }
     }
     if (signal.aborted) return { ok: false, verified: false, transient: true, reason: 'Request aborted' }
-    if (requireTee && !outcome.sellerNodeVerified) {
-      return { ...outcome, ok: false, reason: outcome.reason ?? 'TEE attestation did not pass' }
+    if (teeLevel !== 'none') {
+      if (!outcome.sellerNodeVerified) {
+        const reason = outcome.reason ?? 'TEE attestation did not pass'
+        return {
+          ...outcome, ok: false, reason,
+          ...(outcome.transient ? {} : { teeBlock: block('attestation_failed', `TEE attestation failed: ${reason}`) }),
+        }
+      }
+      const judgeTee = (judged: TeeServiceRef): TeeBlock | null =>
+        teeBlock(teeLevel, { teeCapable: true, ...classificationFacts(classifyTeeOutcome(peer.peerId, outcome, judged)) })
+      const tee = judgeTee(service)
+      if (tee) return { ...outcome, ok: false, reason: tee.detail, teeBlock: tee, judgeTee }
     }
     // Required verification that rests on a TEE attestation sends only on the attested connection.
     if (policy.require && outcome.sellerNodeVerified && outcome.channelBinding) return { ...outcome, boundTo: outcome.channelBinding }

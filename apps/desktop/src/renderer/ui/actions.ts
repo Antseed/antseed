@@ -1,5 +1,5 @@
 import type { ConfigFormData } from '../core/state';
-import type { ChatPermissionMode, ConversationFlags, RawChatAttachment, ToolApprovalDecision } from '../types/bridge';
+import type { ChatPermissionMode, ConversationFlags, GatewayPrivacyMode, RawChatAttachment, ToolApprovalDecision } from '../types/bridge';
 import type { PrivacySwitchChoice } from '../modules/chat/controller';
 
 export type AppActions = {
@@ -12,9 +12,9 @@ export type AppActions = {
   openStudioProject: (projectId: string) => Promise<void>;
   leaveStudioProject: () => void;
   openConversation: (id: string) => Promise<void>;
-  sendMessage: (text: string, attachments?: RawChatAttachment[], options?: { privateAtSubmit?: boolean }) => void;
-  sendMessageToConversation: (convId: string, text: string, attachments?: RawChatAttachment[], options?: { privateAtSubmit?: boolean }) => void;
-  generateImage: (prompt: string, options?: { privateAtSubmit?: boolean }) => void;
+  sendMessage: (text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
+  sendMessageToConversation: (convId: string, text: string, attachments?: RawChatAttachment[], options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
+  generateImage: (prompt: string, options?: { privacyAtSubmit?: GatewayPrivacyMode }) => void;
   abortChat: () => Promise<void>;
   /** Null once deleted; otherwise why not. */
   deleteConversation: (convId?: string) => Promise<string | null>;
@@ -26,12 +26,13 @@ export type AppActions = {
   selectChatModel: (modelId: string) => void;
   /** Reload the gateway's model list; `force` bypasses the one-minute cache. */
   refreshChatModels: (force?: boolean) => Promise<void>;
-  privacyModeChosen: (mode: 'anonymous' | 'private', choice?: PrivacySwitchChoice) => void;
-  privacySwitchLanded: (mode: 'anonymous' | 'private') => Promise<void>;
+  privacyModeChosen: (mode: GatewayPrivacyMode, choice?: PrivacySwitchChoice) => void;
+  privacySwitchLanded: (mode: GatewayPrivacyMode) => Promise<void>;
   setChatPermissionMode: (mode: ChatPermissionMode) => void;
   decideToolApproval: (decision: ToolApprovalDecision, requestId?: string) => void;
-  /** Resend the last message of a chat that stopped for lack of funds. */
+  /** Resend the last message of a chat that stopped for lack of funds, or because no seller met its TEE level. */
   retryAfterPayment: () => void;
+  /** Hides that notice, whichever of the two it is. */
   dismissFundsNotice: () => void;
   refreshCredits: () => Promise<void>;
   chooseWorkspace: () => Promise<void>;

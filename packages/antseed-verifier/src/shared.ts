@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { keccak_256 } from '@noble/hashes/sha3.js'
 import { antseedRdV1 } from './report-data.js'
+import { parseStrictJson } from './strict-json.js'
 
 /**
  * Shared constants and wire codecs used by both halves of the SDK (buyer verifier
@@ -175,7 +176,7 @@ function assertBodySize(body: Uint8Array, limit: number, what: string): void {
 
 export function decodeAttestRequest(body: Uint8Array): { nonce: Uint8Array; caps: string[]; bindChannel: boolean } {
   assertBodySize(body, MAX_ATTEST_REQUEST_BYTES, 'attestation request')
-  const parsed = JSON.parse(new TextDecoder().decode(body)) as Partial<AttestRequestBody>
+  const parsed = parseStrictJson(new TextDecoder().decode(body)) as Partial<AttestRequestBody>
   if (typeof parsed.nonce !== 'string' || parsed.nonce.length === 0) {
     throw new Error('attestation request missing "nonce"')
   }
@@ -200,7 +201,7 @@ export function encodeAttestResponse(evidence: Record<string, Uint8Array>): Uint
 
 export function decodeAttestResponse(body: Uint8Array): Record<string, Uint8Array> {
   assertBodySize(body, MAX_ATTEST_RESPONSE_BYTES, 'attestation response')
-  const parsed = JSON.parse(new TextDecoder().decode(body)) as Partial<AttestResponseBody>
+  const parsed = parseStrictJson(new TextDecoder().decode(body)) as Partial<AttestResponseBody>
   if (parsed.evidence === null || typeof parsed.evidence !== 'object') {
     throw new Error('attestation response missing "evidence" object')
   }

@@ -164,7 +164,7 @@
   color: var(--text-muted);
 }
 
-/* Small labels, as in the gateway console: green Free, blue TEE, outlined otherwise. */
+/* Small labels, as in the gateway console: green Free, outlined otherwise. */
 .tag {
   flex: 0 0 auto;
   padding: 0 5px;
@@ -184,9 +184,63 @@
 }
 
 .tag-tee {
-  border-color: rgba(59, 130, 246, 0.35);
-  background: rgba(59, 130, 246, 0.1);
-  color: #3b82f6;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-primary);
+}
+
+/* What was checked about the seller in use, inside the seller menu. */
+.tee-card {
+  margin: 4px 6px 8px;
+}
+
+/* Why a model doesn't answer under the TEE mode that is on, and the ways on. */
+.tee-guidance {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-align: left;
+
+  p {
+    margin: 0;
+  }
+}
+
+.tee-guidance-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--text-primary);
+}
+
+.tee-guidance-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 4px;
+
+  button {
+    padding: 0;
+    border: none;
+    background: none;
+    color: var(--text-primary);
+    font: inherit;
+    font-weight: 500;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+  }
+
+  &:empty {
+    display: none;
+  }
 }
 
 .tag-brand {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AntseedVerifierPlugin, VerifyResult } from '@antseed/node';
 import { MAX_ATTESTED_BODY_INJECT_LENGTH, MAX_ATTESTED_CONFIG_JSON_LENGTH, TEE_REQUIRED_CLAIMS } from '@antseed/node/tee-status';
+import { TeeVerification } from '../proxy/tee-verification.js';
 import { runVerifier } from './verifier.js';
 
 const claims = TEE_REQUIRED_CLAIMS.map((claim) => ({ claim, ok: true }));
@@ -41,6 +42,62 @@ test('missing/unavailable/wrong verifier never produces positive evidence', asyn
   const unavailable = await runVerifier(policy, 'seller', caps, reach, undefined, async () => { throw new Error('SDK unavailable'); });
   assert.equal(unavailable.ok, false);
   assert.equal(unavailable.transient, true);
+});
+
+test('an outage under the real verifier is transient: no verdict is kept and the next request checks again', async () => {
+  const module = new URL('../../../../packages/antseed-verifier/dist/index.js', import.meta.url).href;
+  const { default: plugin } = await import(module) as { default: AntseedVerifierPlugin };
+  const peer = { peerId: 'a'.repeat(40), capabilities: caps };
+  const check = async (send: () => Promise<{ statusCode: number; headers: Record<string, string>; body: Uint8Array }>) => {
+    let sent = 0;
+    const service = new TeeVerification(policy);
+    const verify = () => service.verify(peer, policy, () =>
+      runVerifier(policy, peer.peerId, caps, () => async () => { sent += 1; return send(); }, undefined, async () => plugin));
+    const outcomes = [await verify(), await verify()];
+    return { outcomes, sent, failure: service.teeFailure(peer) };
+  };
+  const answer = (statusCode: number) => async () => ({ statusCode, headers: {}, body: new Uint8Array() });
+
+  for (const send of [async () => { throw new Error('peer unreachable'); }, answer(503)]) {
+    const { outcomes, sent, failure } = await check(send);
+    for (const outcome of outcomes) {
+      assert.equal(outcome.ok, false);
+      assert.equal(outcome.transient, true);
+      assert.equal(outcome.sellerNodeVerified, false);
+      assert.match(outcome.reason ?? '', /attestation request failed: peer unreachable|HTTP 503/);
+    }
+    assert.equal(sent, 2, 'the seller is asked again');
+    assert.equal(failure, null, 'an outage is not held against the seller');
+  }
+  // The prover's own refusal is a verdict: it is kept, and the seller is not asked again at once.
+  const refused = await check(answer(404));
+  assert.equal(refused.outcomes[1]!.transient, undefined);
+  assert.equal(refused.sent, 1);
+  assert.match(refused.failure ?? '', /HTTP 404/);
+});
+
+test('a verifier cannot make a pass transient', async () => {
+  const passed = await runVerifier(policy, 'seller', caps, reach, undefined, loader({ ok: true, claims, metadata: { transient: true } }));
+  assert.equal(passed.transient, undefined);
+  for (const transient of ['true', 1, false]) {
+    assert.equal((await runVerifier(policy, 'seller', caps, reach, undefined, loader({ ok: false, claims: [], metadata: { transient } }))).transient, undefined);
+  }
+});
+
+test('runVerifier forwards well-formed metadata.teeFacts of the TEE verifier only', async () => {
+  const teeFacts = {
+    schemaVersion: 1 as const, nodeVerified: true, providerTeeVerified: false, providerFreshnessBound: false, providerMeasured: false, providerGpuCcStatus: 'absent' as const,
+  };
+  const run = (metadata: Record<string, unknown>) => runVerifier(policy, 'seller', caps, reach, undefined, loader({ ok: true, claims, metadata }));
+  assert.deepEqual((await run({ teeFacts: { ...teeFacts, note: 'x' } })).teeFacts, teeFacts);
+  for (const bad of [{ ...teeFacts, schemaVersion: 2 }, { ...teeFacts, providerMeasured: 'true' }, 'private', null]) {
+    const outcome = await run({ teeFacts: bad });
+    assert.equal(outcome.teeFacts, undefined);
+    assert.equal(outcome.sellerNodeVerified, true);
+  }
+  // A failed round still says the buyer's own policy is unusable.
+  const malformed = await runVerifier(policy, 'seller', caps, reach, undefined, loader({ ok: false, claims: [], metadata: { teeFacts: { ...teeFacts, nodeVerified: false, malformedPolicy: true } } }));
+  assert.equal(malformed.teeFacts?.malformedPolicy, true);
 });
 
 test('runVerifier forwards sanitized metadata.sellerConfig only on passing seller-node attestations', async () => {

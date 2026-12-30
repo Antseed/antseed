@@ -167,7 +167,11 @@ export function makeGpuNvidiaCap(gpuVerify: GpuVerifyFn = defaultGpuVerify): Cap
       const claim = claimId(GPU_CAP_ID)
       // Fail-closed: no evidence means the GPUs cannot be attested.
       if (!input.evidence) return { claim, ok: false, detail: 'seller returned no GPU CC evidence' }
+      // Failed until it passes, so a check that throws or is unreachable never reads as "no GPU".
+      const facts = input.round ? (input.round.providerFacts ??= {}) : undefined
+      if (facts) facts.gpuCcStatus = 'failed'
       const r = await gpuVerify(input.evidence, nrasNonceFor(input.nonce, input.evidenceBundle))
+      if (facts && r.ok) facts.gpuCcStatus = 'passed'
       // ClaimResult has no transient field; show retryability in the human-readable detail.
       const detail = r.transient ? `[transient] ${r.detail}` : r.detail
       return { claim, ok: r.ok, detail }

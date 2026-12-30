@@ -49,7 +49,7 @@ import type { ChatContext, ChatMessageMetadata, ChatModel, ChatModelPeer, ChatTh
 import { GATEWAY_INTERNAL_KEY_HEADER } from '../server.js'
 import { createKey } from '../services/keys.js'
 import type { ChatThreadOwner, ChatThreadSummary } from '../store.js'
-import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
+import { isValidTeeRequirement, TEE_VERIFIER_ID } from '@antseed/node/tee-status'
 import { normalizeFreeTierProgram } from '@antseed/node/free-tier-program'
 import { chatErrorText } from './free-tier-error.js'
 import { chatTools, SHELL_TOOL } from './tools.js'
@@ -440,6 +440,10 @@ export function mapChatModels(body: unknown): ChatModel[] {
           reasoning: capabilities['reasoning'] === true,
           vision: inputs.includes('image'),
           tee: verifiers.includes(TEE_VERIFIER_ID),
+          ...(isValidTeeRequirement(peer['teeTier']) ? {
+            teeTier: peer['teeTier'],
+            teeUpstreams: Array.isArray(peer['teeUpstreams']) ? peer['teeUpstreams'].filter((host): host is string => typeof host === 'string') : [],
+          } : {}),
           inputUsdPerMillion: number(peer['inputUsdPerMillion']),
           outputUsdPerMillion: number(peer['outputUsdPerMillion']),
           cachedInputUsdPerMillion: number(peer['cachedInputUsdPerMillion']),

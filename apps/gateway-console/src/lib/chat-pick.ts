@@ -1,3 +1,4 @@
+import { maxTeeRequirement, type TeeTier } from '@antseed/node/tee-status'
 import type { ChatModel, ChatModelPeer, RoutePreview, RouteSelection } from '../api/types'
 
 /** Filters and orderings for the chat's model and seller pickers (like the desktop app's model browser). */
@@ -54,12 +55,20 @@ function totalPrice(offer: Priced): number {
   return offer.inputUsdPerMillion + offer.outputUsdPerMillion
 }
 
+/** The best TEE tier any of the model's sellers earns for it, and every host that tier's sellers send prompts to. */
+export function chatModelTee(model: Pick<ChatModel, 'peers'>): { teeTier: TeeTier; teeUpstreams: string[] } {
+  const teeTier = model.peers.reduce<TeeTier>((top, peer) => maxTeeRequirement(top, peer.teeTier ?? 'none'), 'none')
+  if (teeTier === 'none') return { teeTier, teeUpstreams: [] }
+  const earned = model.peers.filter((peer) => peer.teeTier === teeTier)
+  return { teeTier, teeUpstreams: [...new Set(earned.flatMap((peer) => peer.teeUpstreams ?? []))] }
+}
+
 function modelMatches(model: ChatModel, filter: ModelFilter): boolean {
   if (filter === 'free') return model.free
   if (filter === 'tools') return model.toolUse
   if (filter === 'reasoning') return model.reasoning
   if (filter === 'vision') return model.vision
-  return model.tee
+  return chatModelTee(model).teeTier !== 'none'
 }
 
 /** Models passing every chosen filter, in the chosen order. */
@@ -99,7 +108,7 @@ export function autoPick(preview: RoutePreview | undefined): RoutePreview['candi
 function peerMatches(peer: ChatModelPeer, filter: PeerFilter): boolean {
   if (filter === 'free') return isFreeOffer(peer)
   if (filter === 'tools') return peer.toolUse
-  return peer.tee
+  return (peer.teeTier ?? 'none') !== 'none'
 }
 
 /**

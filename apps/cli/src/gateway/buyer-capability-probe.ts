@@ -9,23 +9,28 @@ const MAX_PROBE_BODY_BYTES = 64 * 1024
 export interface BuyerCapabilityProbeOptions {
   port: number
   controlSecret?: string | null
-  capability: string
+  /** Every capability the buyer must advertise. */
+  capabilities: readonly string[]
   signal?: AbortSignal
+  /** Called with the ones a buyer that did answer doesn't advertise. */
+  onMissing?: (missing: string[]) => void
 }
 
 /**
  * Opens one keep-alive TCP connection to the local buyer, checks
  * `GET /_antseed/attributed-spend?capabilitiesOnly=1` on that socket for
- * `capability`, and returns a single-use `http.Agent` locked to that live
+ * every one of `capabilities`, and returns a single-use `http.Agent` locked to that live
  * socket. The returned agent can reuse the probed socket once for forwarding
  * and refuses to open any second connection, so the forwarded request can only
  * reach the exact buyer process that answered. Returns `null` (and destroys
- * the agent) on any timeout, abort, oversize body, error, or missing capability.
+ * the agent) on any timeout, abort, oversize body, error, or missing capability,
+ * and `'refused'` when nothing listens on the port: the buyer is down or restarting.
  */
-export async function probeBuyerCapability(options: BuyerCapabilityProbeOptions): Promise<http.Agent | null> {
-  const { port, controlSecret, capability, signal } = options
+export async function probeBuyerCapabilities(options: BuyerCapabilityProbeOptions): Promise<http.Agent | null | 'refused'> {
+  const { port, controlSecret, capabilities, signal, onMissing } = options
   if (signal?.aborted) return null
   let connected = false
+  let refused = false
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
   const baseCreate = agent.createConnection.bind(agent)
   agent.createConnection = ((connOptions, callback) => {
@@ -89,8 +94,10 @@ export async function probeBuyerCapability(options: BuyerCapabilityProbeOptions)
           if (probeRes.statusCode !== 200) { settle(null); return }
           try {
             const page = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { capabilities?: unknown }
-            const supported = Array.isArray(page.capabilities) && page.capabilities.includes(capability)
-            settle(supported ? responseSocket : null)
+            const advertised: unknown[] = Array.isArray(page.capabilities) ? page.capabilities : []
+            const missing = capabilities.filter((capability) => !advertised.includes(capability))
+            if (missing.length > 0) onMissing?.(missing)
+            settle(missing.length === 0 ? responseSocket : null)
           } catch {
             settle(null)
           }
@@ -98,12 +105,15 @@ export async function probeBuyerCapability(options: BuyerCapabilityProbeOptions)
         probeRes.on('error', () => settle(null))
       })
       probe.on('timeout', () => settle(null))
-      probe.on('error', () => settle(null))
+      probe.on('error', (error) => {
+        refused = (error as NodeJS.ErrnoException).code === 'ECONNREFUSED'
+        settle(null)
+      })
       probe.end()
     })
     if (signal?.aborted || !socket || socket.destroyed || !socket.writable) {
       agent.destroy()
-      return null
+      return refused && !signal?.aborted ? 'refused' : null
     }
     return agent
   } catch {

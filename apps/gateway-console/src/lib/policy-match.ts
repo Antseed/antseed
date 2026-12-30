@@ -1,6 +1,8 @@
 import type { Peer, PeerList, RoutingPolicy } from '../api/types'
 import { normalizePeerId } from './peer-id'
 import { offerTrust } from './model-check'
+import { maxTeeRequirement } from '@antseed/node/tee-status'
+import { meetsTeeLevel, policyTeeLevel, serviceTier } from './tee'
 
 /**
  * Client-side approximation of the gateway's policy combination and seller
@@ -48,13 +50,15 @@ export function combinePolicies(...levels: Array<RoutingPolicy | null | undefine
   let result: RoutingPolicy = {}
   for (const level of levels) {
     if (!level) continue
+    const teeLevel = maxTeeRequirement(result.teeLevel ?? 'none', level.teeLevel ?? 'none')
     const next: RoutingPolicy = {
       allowedPeerIds: intersect(result.allowedPeerIds, level.allowedPeerIds),
       blockedPeerIds: union(result.blockedPeerIds, level.blockedPeerIds),
       minTrustScore: higher(result.minTrustScore, level.minTrustScore),
       minReputation: higher(result.minReputation, level.minReputation),
       requireVerified: result.requireVerified || level.requireVerified ? true : undefined,
-      requireTee: result.requireTee || level.requireTee ? true : undefined,
+      requireTee: result.requireTee || level.requireTee || teeLevel !== 'none' ? true : undefined,
+      teeLevel: teeLevel === 'none' ? undefined : teeLevel,
       maxInputUsdPerMillion: lower(result.maxInputUsdPerMillion, level.maxInputUsdPerMillion),
       maxOutputUsdPerMillion: lower(result.maxOutputUsdPerMillion, level.maxOutputUsdPerMillion),
       // A level without a cached-input cap bounds cached input by its input cap.
@@ -86,15 +90,16 @@ export function matchingPeers(policy: RoutingPolicy, peers: readonly Peer[], lis
   const p = expandLists(policy, lists)
   const allowed = p.allowedPeerIds ? new Set(p.allowedPeerIds.map(normalizePeerId)) : null
   const blocked = new Set((p.blockedPeerIds ?? []).map(normalizePeerId))
+  const teeLevel = policyTeeLevel(p)
   return peers.filter((peer) => {
     const id = normalizePeerId(peer.peerId)
     if (blocked.has(id)) return false
     if (allowed && !allowed.has(id)) return false
     if (p.minReputation !== undefined && (peer.reputationScore ?? 0) < p.minReputation) return false
     if (p.requireVerified && !peer.verified) return false
-    if (p.requireTee && !peer.tee) return false
-    // Trust is judged per model: a live DIFF model check cuts it to 10% for that model only.
+    // TEE and trust are judged per model: a live DIFF model check cuts it to 10% for that model only.
     return peer.services.some((service) => serviceFits(p, service)
+      && meetsTeeLevel(serviceTier(peer, service), teeLevel)
       && (p.minTrustScore === undefined || (offerTrust(peer.trustScore ?? 0, service.modelCheck) ?? 0) >= p.minTrustScore))
   })
 }

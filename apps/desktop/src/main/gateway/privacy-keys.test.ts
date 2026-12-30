@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { applyPrivacyToKeys, publishUnderCurrentPrivacy } from './privacy-keys.js';
+import type { GatewayPrivacyMode } from '../../shared/gateway-types.js';
+import { applyPrivacyToKeys, keyIdForSecret, keyPrivacy, ownerPolicyFor, publishUnderCurrentPrivacy, savedKeyIds } from './privacy-keys.js';
 
 function deferred() {
   let resolve!: () => void;
@@ -10,13 +11,54 @@ function deferred() {
 
 test('Private reaches every app key before the desktop key shows it', async () => {
   const order: string[] = [];
-  await applyPrivacyToKeys('private', 'desktop', () => ['codex', 'desktop', 'goose'], async (id) => { order.push(id); }, () => order.push('commit'));
+  await applyPrivacyToKeys({ from: 'anonymous', to: 'private' }, 'desktop', () => ['codex', 'desktop', 'goose'], async (id) => { order.push(id); }, () => order.push('commit'));
   assert.deepEqual(order, ['codex', 'goose', 'desktop', 'commit']);
+});
+
+test('Sealed goes to the apps first when it tightens Anonymous, and to the desktop first when it loosens Private', async () => {
+  const orderFrom = async (from: GatewayPrivacyMode) => {
+    const order: string[] = [];
+    await applyPrivacyToKeys({ from, to: 'sealed' }, 'desktop', () => ['codex', 'desktop'], async (id) => { order.push(id); }, () => order.push('commit'));
+    return order;
+  };
+  assert.deepEqual(await orderFrom('anonymous'), ['codex', 'desktop', 'commit']);
+  assert.deepEqual(await orderFrom('private'), ['desktop', 'codex', 'commit']);
+});
+
+test('a mode sets both TEE fields on the owner layer, Anonymous removes both, and the rest stays', () => {
+  assert.deepEqual(ownerPolicyFor(null, 'private'), { requireTee: true, teeLevel: 'private' });
+  assert.deepEqual(ownerPolicyFor({ sort: 'price', requireTee: true }, 'sealed'), { sort: 'price', requireTee: true, teeLevel: 'sealed' });
+  assert.deepEqual(ownerPolicyFor({ requireTee: true, teeLevel: 'private' }, 'sealed'), { requireTee: true, teeLevel: 'sealed' });
+  assert.deepEqual(ownerPolicyFor({ sort: 'price', requireTee: true, teeLevel: 'private' }, 'anonymous'), { sort: 'price' });
+  assert.deepEqual(ownerPolicyFor({ requireTee: true }, 'anonymous'), {});
+  // Already so: nothing to write.
+  assert.equal(ownerPolicyFor({ requireTee: true, teeLevel: 'private' }, 'private'), null);
+  assert.equal(ownerPolicyFor({ sort: 'price' }, 'anonymous'), null);
+  assert.equal(ownerPolicyFor(null, 'anonymous'), null);
+});
+
+test('what the layers above a key require is a floor the user can tighten but not loosen', () => {
+  const read = (owner: Record<string, unknown> | null, admin: Record<string, unknown> | null, effective: Record<string, unknown>) => keyPrivacy({
+    ownerRoutingPolicy: owner, effective, sources: [{ level: 'key', policy: admin }, { level: 'key-owner', policy: owner }],
+  });
+  const PRIVATE = { requireTee: true, teeLevel: 'private' };
+  const SEALED = { requireTee: true, teeLevel: 'sealed' };
+  assert.deepEqual(read(null, null, {}), { mode: 'anonymous', owner: 'anonymous', floor: 'anonymous' });
+  assert.deepEqual(read(PRIVATE, null, PRIVATE), { mode: 'private', owner: 'private', floor: 'anonymous' });
+  assert.deepEqual(read(null, SEALED, SEALED), { mode: 'sealed', owner: 'anonymous', floor: 'sealed' });
+  // The admin's Sealed stays the floor under the user's own Private, and equal to the user's own Sealed.
+  assert.deepEqual(read(PRIVATE, SEALED, PRIVATE), { mode: 'private', owner: 'private', floor: 'sealed' });
+  assert.deepEqual(read(SEALED, SEALED, SEALED), { mode: 'sealed', owner: 'sealed', floor: 'sealed' });
+  assert.deepEqual(read(SEALED, PRIVATE, PRIVATE), { mode: 'private', owner: 'sealed', floor: 'private' });
+  // An older policy that only requires a TEE is Sealed.
+  assert.deepEqual(read({ requireTee: true }, null, { requireTee: true }), { mode: 'sealed', owner: 'sealed', floor: 'anonymous' });
+  // A gateway that names no layers: what the owner layer doesn't explain comes from above.
+  assert.deepEqual(keyPrivacy({ ownerRoutingPolicy: null, effective: SEALED, sources: [] }), { mode: 'sealed', owner: 'anonymous', floor: 'sealed' });
 });
 
 test('leaving Private changes the desktop key first, so a failed app key stays private', async () => {
   const order: string[] = [];
-  await assert.rejects(applyPrivacyToKeys('anonymous', 'desktop', () => ['codex', 'goose'], async (id) => {
+  await assert.rejects(applyPrivacyToKeys({ from: 'private', to: 'anonymous' }, 'desktop', () => ['codex', 'goose'], async (id) => {
     if (id === 'codex') throw new Error('policy write failed');
     order.push(id);
   }, () => order.push('commit')), /policy write failed/);
@@ -25,7 +67,7 @@ test('leaving Private changes the desktop key first, so a failed app key stays p
 
 test('a failed app key leaves the desktop key, and the mode shown, unchanged', async () => {
   const order: string[] = [];
-  await assert.rejects(applyPrivacyToKeys('private', 'desktop', () => ['codex'], async (id) => {
+  await assert.rejects(applyPrivacyToKeys({ from: 'anonymous', to: 'private' }, 'desktop', () => ['codex'], async (id) => {
     if (id === 'codex') throw new Error('policy write failed');
     order.push(id);
   }, () => order.push('commit')), /policy write failed/);
@@ -34,14 +76,14 @@ test('a failed app key leaves the desktop key, and the mode shown, unchanged', a
 
 /** A gateway with saved keys and the saved mode, for overlapping a new key with a switch. */
 function fakeGateway() {
-  let mode: 'anonymous' | 'private' = 'anonymous';
+  let mode: GatewayPrivacyMode = 'anonymous';
   const saved: string[] = [];
-  const policy = new Map<string, 'anonymous' | 'private'>();
+  const policy = new Map<string, GatewayPrivacyMode>();
   return {
     saved, policy,
     mode: () => mode,
-    switchTo: (next: 'anonymous' | 'private', between: () => Promise<void> = async () => undefined) => applyPrivacyToKeys(
-      next, 'desktop', () => ['desktop', ...saved],
+    switchTo: (next: GatewayPrivacyMode, between: () => Promise<void> = async () => undefined) => applyPrivacyToKeys(
+      { from: mode, to: next }, 'desktop', () => ['desktop', ...saved],
       async (id) => { await between(); policy.set(id, next); },
       () => { mode = next; },
     ),
@@ -78,7 +120,7 @@ test('an app key saved while the switch is still writing is caught up once the m
 });
 
 test('a key that can\'t be brought to the new mode is discarded, not left unrestricted', async () => {
-  let mode: 'anonymous' | 'private' = 'anonymous';
+  let mode: GatewayPrivacyMode = 'anonymous';
   const discarded: string[] = [];
   await assert.rejects(publishUnderCurrentPrivacy(
     async () => { mode = 'private'; return 'codex'; },
@@ -87,4 +129,33 @@ test('a key that can\'t be brought to the new mode is discarded, not left unrest
     async (key) => { discarded.push(key); },
   ), /policy write failed/);
   assert.deepEqual(discarded, ['codex']);
+});
+
+test('a saved key without an id is found by its secret, or keeps Sealed and Private from being shown', async () => {
+  const keys = [
+    { scope: 'desktop', id: 'key_1', label: 'Desktop' },
+    { scope: 'codex', id: null, label: 'Desktop · Codex' },
+  ];
+  assert.deepEqual(await savedKeyIds(keys, 'private', async (key) => (key.scope === 'codex' ? 'key_2' : null)), ['key_1', 'key_2']);
+
+  for (const lookUp of [async () => null, async () => { throw new Error('gateway down'); }]) {
+    for (const mode of ['sealed', 'private'] as const) {
+      const written: string[] = [];
+      await assert.rejects(applyPrivacyToKeys({ from: 'anonymous', to: mode }, 'key_1', () => savedKeyIds(keys, mode, lookUp),
+        async (id) => { written.push(id); }, () => written.push('commit')), /can't identify the "Desktop · Codex" key\. Use Replace keys in Settings/);
+      assert.deepEqual(written, [], 'refused before any key changes');
+    }
+    // Going back to Anonymous leaves such a key as strict as it is.
+    assert.deepEqual(await savedKeyIds(keys, 'anonymous', lookUp), ['key_1']);
+  }
+});
+
+test('a secret names a key only when exactly one active key has its hint', () => {
+  const secret = 'antseed_abcdefghijklmnopqrstuvwxyz';
+  const key = { id: 'key_2', hint: 'antseed_abcd…wxyz', status: 'active' };
+  assert.equal(keyIdForSecret([{ id: 'key_1', hint: 'antseed_zzzz…wxyz', status: 'active' }, key], secret), 'key_2');
+  assert.equal(keyIdForSecret([{ ...key, status: 'revoked' }], secret), null);
+  assert.equal(keyIdForSecret([key, { ...key, id: 'key_3' }], secret), null);
+  assert.equal(keyIdForSecret({ error: 'no' }, secret), null);
+  assert.equal(keyIdForSecret([{ ...key, hint: 'short…' }], 'short'), null);
 });

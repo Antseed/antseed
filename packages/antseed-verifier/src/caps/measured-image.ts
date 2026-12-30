@@ -1,6 +1,6 @@
 import type { ClaimResult } from '../antseed-node-types.js'
 import type { Capability, CapabilityVerifyInput } from '../capability.js'
-import type { ParsedTdxQuote } from './tee-tdx.js'
+import { isTcbAcceptable, type ParsedTdxQuote } from './tee-tdx.js'
 import { claimId } from '../shared.js'
 
 /**
@@ -25,6 +25,8 @@ export interface ApprovedMeasurement {
 
 export interface MeasuredImagePolicy {
   approvedMeasurements?: ApprovedMeasurement[]
+  /** Why the configured policy cannot be used; the claim then fails whatever the quote says. */
+  malformedPolicy?: string
 }
 
 function hex(b: Uint8Array): string {
@@ -50,9 +52,16 @@ export const measuredImageCapability: Capability = {
 
   verify(input: CapabilityVerifyInput): ClaimResult {
     const claim = claimId(CAP_ID)
-    const p = input.parsedQuote as ParsedTdxQuote | undefined
-    if (!p || !p.td) return { claim, ok: false, detail: 'no TDX measurements available (a verified tee-tdx quote is required)' }
     const policy = input.policy as MeasuredImagePolicy | undefined
+    if (policy?.malformedPolicy) return { claim, ok: false, detail: `malformed measured-image policy: ${policy.malformedPolicy}` }
+    const p = input.parsedQuote as ParsedTdxQuote | undefined
+    if (p?.error) return { claim, ok: false, detail: p.error }
+    if (!p || !p.td) return { claim, ok: false, detail: 'no TDX measurements available (a verified tee-tdx quote is required)' }
+    // Measurements count only from hardware that passes on its own: a revoked platform can report any it likes.
+    if (!isTcbAcceptable(p.status)) return { claim, ok: false, detail: `provider TCB status not acceptable: ${p.status || 'unknown'}` }
+    if (p.td.debug !== false) {
+      return { claim, ok: false, detail: p.td.debug ? 'provider TDX debug mode is enabled' : 'provider TDX debug mode could not be determined' }
+    }
     const approved = policy?.approvedMeasurements
     if (!approved || approved.length === 0) {
       return { claim, ok: false, detail: 'no approved measurement set configured' }
@@ -62,6 +71,8 @@ export const measuredImageCapability: Capability = {
     }
     // A matching measurement alone says nothing about freshness. Without a report_data scheme
     // that binds this quote to the round, it could be a genuine but replayed or borrowed quote.
+    const facts = input.round?.providerFacts
+    if (facts?.teeVerified && facts.freshnessBound) facts.measured = true
     const caveat = p.binding ? '' : ' (freshness/instance binding NOT verified — no report_data scheme declared)'
     return { claim, ok: true, detail: `measurements match an approved image (MRTD ${hex(p.td.mrTd).slice(0, 16)}…)${caveat}` }
   },

@@ -32,6 +32,7 @@ export type {
   Capability,
   CapabilityVerifyInput,
   CapabilityCollectInput,
+  AttestedTeeFacts,
 } from './capability.js'
 export {
   registerCapability,

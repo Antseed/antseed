@@ -1,20 +1,25 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowDown01Icon, ShuffleIcon } from '@hugeicons/core-free-icons';
 import type { ChatRouteCandidate, ChatRoutePreview } from '../../../types/bridge';
-import { findChatModel, offerPriceLabel, retailSavingsPct, sellerImagePriceLabel } from '../../../modules/chat/models';
-import { splitPinnedModel } from '../../../../shared/pinned-model.js';
+import { findChatModel, isFreeOffer, offerPriceLabel, retailSavingsPct, sellerImagePriceLabel } from '../../../modules/chat/models';
+import { normalizeSellerId, splitPinnedModel } from '../../../../shared/pinned-model.js';
 import { useDropdownDismiss } from '../../hooks/useDropdownDismiss';
 import { usePrivacySwitch } from '../../../modules/app/vpr-resources';
 import { selectHasFunds } from '../../../core/balance';
 import { shallowEqual, useUiSelector } from '../../hooks/useUiSelector';
 import styles from './ChatModelDropdown.module.scss';
-import { usePrivateMode } from '../../hooks/usePrivateMode';
+import { usePrivacyMode } from '../../hooks/usePrivacyMode';
+import { teeGapFromPreview, type TeeGap } from '../../../modules/chat/tee-guidance';
+import { TeeCard, TeeTag, teeUpstreamText } from './TeeTag';
+import { TeeGuidance } from './TeeGuidance';
 
 type ChatSellerPickerProps = {
   onOpenChange?: (open: boolean) => void;
   /** The chat's model, `peer@model` when a seller is pinned. */
   modelId: string;
+  /** The seller that answered the open chat last: Auto asks for it again while the policy allows it. */
+  lastSellerId?: string | null;
   disabled: boolean;
   /** Pins a seller, or null for Auto. */
   onChange: (peerId: string | null) => void;
@@ -28,6 +33,10 @@ type ChatSellerPickerProps = {
   menuAnchor?: 'trigger' | 'container';
   /** `above`: the menu opens upward, for a picker below the message box. */
   menuPlacement?: 'below' | 'above';
+  /** Told when no seller of the model meets the TEE mode that is on (null once one does), so the page can say so too. */
+  onTeeGap?: (gap: TeeGap | null) => void;
+  onSwitchToSealed?: () => void;
+  onBrowseTeeModels?: () => void;
 };
 
 function shortId(peerId: string): string {
@@ -53,6 +62,27 @@ function stats(candidate: ChatRouteCandidate): string {
   ].filter(Boolean).join(' · ');
 }
 
+/**
+ * The seller Auto is expected to use, by the rules a send follows: the one that answered the chat last
+ * (`streaming-run.ts` asks for it again, and the buyer grants that to a healthy seller the policy allows,
+ * unless the policy routes the model itself), else the policy's first. Without funds the buyer falls
+ * through to the free sellers, so a paid one is never expected.
+ */
+export function expectedAutoSeller(
+  candidates: readonly ChatRouteCandidate[],
+  { lastSellerId, freeSellerId }: { lastSellerId?: string | null | undefined; freeSellerId: string | null },
+): ChatRouteCandidate | null {
+  const eligible = candidates.filter((candidate) => candidate.eligible);
+  const byId = (id: string | null | undefined) => (id
+    ? eligible.find((candidate) => normalizeSellerId(candidate.peerId) === normalizeSellerId(id))
+    : undefined);
+  const last = byId(lastSellerId);
+  const free = byId(freeSellerId);
+  if (last && !last.failing && !last.coolingDown && !eligible.some((candidate) => candidate.routeChain)
+    && (!free || isFreeOffer(last))) return last;
+  return free ?? eligible[0] ?? null;
+}
+
 const SORT_LABELS: Record<string, string> = {
   'expected-cost': 'lowest expected cost of a good answer',
   price: 'cheapest seller',
@@ -68,7 +98,7 @@ const SORT_LABELS: Record<string, string> = {
  * key's policy allows can be pinned — the route preview says which, and the
  * gateway refuses any other pin.
  */
-export function ChatSellerPicker({ modelId, disabled, onChange, onOpenChange, menuMaxHeight, compact = false, menuAnchor = 'trigger', menuPlacement = 'below' }: ChatSellerPickerProps) {
+export function ChatSellerPicker({ modelId, lastSellerId, disabled, onChange, onOpenChange, menuMaxHeight, compact = false, menuAnchor = 'trigger', menuPlacement = 'below', onTeeGap, onSwitchToSealed, onBrowseTeeModels }: ChatSellerPickerProps) {
   const { modelId: listedId, peerId: pinnedPeerId } = splitPinnedModel(modelId);
   const [open, setOpen] = useState(false);
   useEffect(() => onOpenChange?.(open), [open, onOpenChange]);
@@ -77,8 +107,8 @@ export function ChatSellerPicker({ modelId, disabled, onChange, onOpenChange, me
   const [loading, setLoading] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const requestRef = useRef(0);
-  // Anonymous / Private changes the key's routing policy, so which sellers pass it.
-  const privateMode = usePrivateMode();
+  // The privacy mode changes the key's routing policy, so which sellers pass it.
+  const privacyMode = usePrivacyMode();
   const freeSellerId = useUiSelector((state) => (selectHasFunds(state)
     ? null
     : findChatModel(state.chatModels, listedId)?.freeSellerId ?? null));
@@ -93,6 +123,7 @@ export function ChatSellerPicker({ modelId, disabled, onChange, onOpenChange, me
       referencePrice: model?.referencePrice,
     };
   }, shallowEqual);
+  const modelLabel = useUiSelector((state) => findChatModel(state.chatModels, listedId)?.label ?? listedId);
   const priceTag = (offer: ChatRouteCandidate) => {
     const label = imagePrices
       ? sellerImagePriceLabel(imagePrices, offer.peerId)
@@ -134,14 +165,24 @@ export function ChatSellerPicker({ modelId, disabled, onChange, onOpenChange, me
   }, [load, privacySwitching]);
 
   // The trigger names Auto's current pick, so the preview loads with the model.
-  const firstPrivacy = useRef(privateMode);
+  const firstPrivacy = useRef(privacyMode);
   useEffect(() => {
     setPreview(null);
     setError(null);
-    const changed = firstPrivacy.current !== privateMode;
-    firstPrivacy.current = privateMode;
+    const changed = firstPrivacy.current !== privacyMode;
+    firstPrivacy.current = privacyMode;
     load(changed);
-  }, [load, privateMode]);
+  }, [load, privacyMode]);
+
+  // A preview read mid-switch, or one a refresh failed to replace, says nothing about the mode on now.
+  const teeGap = useMemo(
+    () => (privacySwitching || error ? null : teeGapFromPreview(preview, privacyMode)),
+    [error, preview, privacyMode, privacySwitching],
+  );
+  useEffect(() => {
+    onTeeGap?.(teeGap);
+    return () => onTeeGap?.(null);
+  }, [onTeeGap, teeGap]);
 
   useDropdownDismiss(ref, open, setOpen);
 
@@ -150,10 +191,11 @@ export function ChatSellerPicker({ modelId, disabled, onChange, onOpenChange, me
   const candidates = preview?.candidates ?? [];
   const eligible = candidates.filter((candidate) => candidate.eligible);
   const excluded = candidates.filter((candidate) => !candidate.eligible);
-  // Without funds the buyer falls through to the free sellers, so show one as Auto.
-  const autoPick = eligible.find((candidate) => candidate.peerId === freeSellerId) ?? eligible[0] ?? null;
+  const autoPick = expectedAutoSeller(candidates, { lastSellerId, freeSellerId });
+  const staysWithLast = Boolean(autoPick && lastSellerId && normalizeSellerId(autoPick.peerId) === normalizeSellerId(lastSellerId));
   const pinned = pinnedPeerId ? candidates.find((candidate) => candidate.peerId === pinnedPeerId) ?? null : null;
   const pinnedExcluded = pinned !== null && !pinned.eligible;
+  const inUse = pinnedPeerId ? pinned : autoPick;
   const sortLabel = preview?.sort ? SORT_LABELS[preview.sort] ?? preview.sort : null;
 
   const triggerText = pinnedPeerId
@@ -179,7 +221,7 @@ export function ChatSellerPicker({ modelId, disabled, onChange, onOpenChange, me
         aria-expanded={open}
         title={pinnedPeerId
           ? 'Pinned: every turn goes to this seller'
-          : `Auto: your gateway's routing policy picks the seller${autoPick ? ` (now ${sellerName(autoPick)})` : ''}`}
+          : `Auto: your gateway's routing policy picks the seller${autoPick ? ` (expected: ${sellerName(autoPick)})` : ''}`}
       >
         {pinnedPeerId
           ? <span className={styles.sellerDot} style={{ background: sellerColor(pinnedPeerId) }} aria-hidden="true" />
@@ -227,11 +269,23 @@ export function ChatSellerPicker({ modelId, disabled, onChange, onOpenChange, me
               </span>
               <span className={styles.itemMeta}>
                 {autoPick
-                  ? `Your gateway's routing policy picks${sortLabel ? ` the ${sortLabel}` : ''} — now ${sellerName(autoPick)}`
+                  ? staysWithLast
+                    ? `Stays with ${sellerName(autoPick)}, which answered last, while your routing policy allows it`
+                    : `Your gateway's routing policy picks${sortLabel ? ` the ${sortLabel}` : ''} — now ${sellerName(autoPick)}`
                   : preview ? 'No seller passes your routing policy for this model right now.' : 'Your gateway\'s routing policy picks the seller.'}
               </span>
             </button>
           )}
+
+          {teeGap && (
+            <TeeGuidance
+              gap={teeGap}
+              model={modelLabel}
+              {...(onSwitchToSealed ? { onSwitchToSealed: () => { setOpen(false); onSwitchToSealed(); } } : {})}
+              {...(onBrowseTeeModels ? { onBrowse: () => { setOpen(false); onBrowseTeeModels(); } } : {})}
+            />
+          )}
+          {inUse?.eligible && <TeeCard key={inUse.peerId} seller={inUse} name={sellerName(inUse)} expected={!pinnedPeerId} />}
 
           {eligible.length > 0 && <div className={styles.modelDropdownSection}>Pin a seller · {eligible.length} allowed</div>}
           {eligible.map((candidate) => {
@@ -256,6 +310,7 @@ export function ChatSellerPicker({ modelId, disabled, onChange, onOpenChange, me
                 <span className={styles.itemMeta}>
                   {stats(candidate) || 'No traffic history yet'}
                   {candidate.trustScore !== null && <span>trust {Math.round(candidate.trustScore)}</span>}
+                  {teeUpstreamText(candidate) && <span>{teeUpstreamText(candidate)}</span>}
                 </span>
               </button>
             );
@@ -293,6 +348,7 @@ function SellerHeading({ candidate, price, showFailing = false }: { candidate: C
       <span className={styles.itemNameGroup}>
         <span className={styles.sellerDot} style={{ background: sellerColor(candidate.peerId) }} aria-hidden="true" />
         <span className={styles.itemName}>{sellerName(candidate)}</span>
+        <TeeTag tier={candidate.teeTier} />
         {showFailing && candidate.failing && <span className={styles.tag}>Failing</span>}
       </span>
       <span className={styles.itemPrice}>{price}</span>

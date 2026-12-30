@@ -5,15 +5,22 @@
  * drops a late one from a stopped send, so losing it here undoes that guard.
  */
 import type { OutgoingPrivacy } from '../../shared/chat-gateway-types.js';
+import { isPrivacyMode } from '../../shared/privacy-mode.js';
 import type { PreparedChatAttachment } from './attachments/prepare.js';
 
-export function streamOptionsFrom(options: unknown): OutgoingPrivacy {
-  const given = options && typeof options === 'object'
-    ? options as { requirePrivate?: unknown; allowPrivateHistory?: unknown; sendId?: unknown }
-    : {};
+/** The privacy part of a text or image request. A required mode this version doesn't know is the strictest one. */
+export function outgoingPrivacyFrom(options: unknown): Pick<OutgoingPrivacy, 'requirePrivacy' | 'historyAllowedIn'> {
+  const given = options && typeof options === 'object' ? options as { requirePrivacy?: unknown; historyAllowedIn?: unknown } : {};
   return {
-    requirePrivate: given.requirePrivate === true,
-    allowPrivateHistory: given.allowPrivateHistory === true,
+    ...(given.requirePrivacy !== undefined ? { requirePrivacy: isPrivacyMode(given.requirePrivacy) ? given.requirePrivacy : 'private' } : {}),
+    ...(isPrivacyMode(given.historyAllowedIn) ? { historyAllowedIn: given.historyAllowedIn } : {}),
+  };
+}
+
+export function streamOptionsFrom(options: unknown): OutgoingPrivacy {
+  const given = options && typeof options === 'object' ? options as { sendId?: unknown } : {};
+  return {
+    ...outgoingPrivacyFrom(options),
     ...(Number.isSafeInteger(given.sendId) ? { sendId: given.sendId as number } : {}),
   };
 }

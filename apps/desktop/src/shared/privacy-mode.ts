@@ -1,0 +1,80 @@
+/**
+ * The three privacy modes, least private first, and how each one reads from a
+ * key's routing policy, the saved settings and a saved reply. Anything written
+ * before the modes were split says only "TEE sellers", which is Sealed: it is
+ * never read as Private, since nothing checked the model provider then.
+ */
+import type { TeeRequirement } from '@antseed/node/tee-status';
+import type { GatewayPrivacyMode } from './gateway-types.js';
+
+const STRICTNESS: Record<GatewayPrivacyMode, number> = { anonymous: 0, sealed: 1, private: 2 };
+
+export const PRIVACY_NAMES: Record<GatewayPrivacyMode, string> = {
+  anonymous: 'Anonymous',
+  sealed: 'Sealed (TEE)',
+  private: 'Private (TEE)',
+};
+
+export function isPrivacyMode(value: unknown): value is GatewayPrivacyMode {
+  return typeof value === 'string' && Object.hasOwn(STRICTNESS, value);
+}
+
+/** Whether what needs `needed` may go out under `mode`. */
+export function privacyCovers(mode: GatewayPrivacyMode, needed: GatewayPrivacyMode): boolean {
+  return STRICTNESS[mode] >= STRICTNESS[needed];
+}
+
+export function strictestPrivacy(...modes: GatewayPrivacyMode[]): GatewayPrivacyMode {
+  return modes.reduce((strictest, mode) => (privacyCovers(strictest, mode) ? strictest : mode), 'anonymous');
+}
+
+/** The TEE level a mode asks sellers for. */
+export function teeRequirement(mode: GatewayPrivacyMode | null | undefined): TeeRequirement {
+  return mode === 'private' || mode === 'sealed' ? mode : 'none';
+}
+
+/** The mode a routing policy amounts to. */
+export function privacyFromPolicy(policy: Record<string, unknown> | null | undefined): GatewayPrivacyMode {
+  const level = policy?.['teeLevel'];
+  if (level === 'private' || level === 'sealed') return level;
+  return policy?.['requireTee'] === true ? 'sealed' : 'anonymous';
+}
+
+/** Marks a settings file saved since the modes were split; without it, a saved "private" meant any TEE seller. */
+export const PRIVACY_SETTINGS_VERSION = 2;
+
+export function savedPrivacyMode(raw: { privacy?: unknown; privacyVersion?: unknown }): GatewayPrivacyMode {
+  if (raw.privacy === 'private') return raw.privacyVersion === PRIVACY_SETTINGS_VERSION ? 'private' : 'sealed';
+  return raw.privacy === 'sealed' ? 'sealed' : 'anonymous';
+}
+
+/**
+ * How a reply remembers the mode it went out under. `privacy` keeps its old two
+ * values, so an older desktop still holds the chat back from Anonymous.
+ */
+export type ReplyPrivacy = { privacy?: 'anonymous' | 'private'; teeLevel?: 'sealed' | 'private' };
+
+export function replyPrivacy(mode: GatewayPrivacyMode | null): ReplyPrivacy {
+  if (mode === null) return {};
+  return mode === 'anonymous' ? { privacy: 'anonymous' } : { privacy: 'private', teeLevel: mode };
+}
+
+/** The mode a saved reply went out under; null when it doesn't say (a remote gateway, or an older desktop). */
+export function privacyOfReply(meta: unknown): GatewayPrivacyMode | null {
+  const { privacy, teeLevel } = (meta ?? {}) as { privacy?: unknown; teeLevel?: unknown };
+  if (privacy === 'private') return teeLevel === 'private' ? 'private' : 'sealed';
+  return privacy === 'anonymous' ? 'anonymous' : null;
+}
+
+/** The strictest mode any of a chat's replies went out under: what its history needs. */
+export function historyPrivacy(messages: ReadonlyArray<{ meta?: unknown }>): GatewayPrivacyMode {
+  return strictestPrivacy(...messages.map((message) => privacyOfReply(message.meta) ?? 'anonymous'));
+}
+
+/**
+ * What a chat's history needs once the user has agreed to carry it into
+ * `allowedIn`: that mode, and no less private one.
+ */
+export function historyNeeds(history: GatewayPrivacyMode, allowedIn: GatewayPrivacyMode | null | undefined): GatewayPrivacyMode {
+  return allowedIn && privacyCovers(history, allowedIn) ? allowedIn : history;
+}

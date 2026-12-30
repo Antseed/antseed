@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type { AntseedVerifierPlugin, ClaimResult, VerifyContext, VerifyResult } from './antseed-node-types.js'
 import './caps/index.js' // side-effect: register the capability menu
-import { capabilityIds, getCapability, type VerifyRound } from './capability.js'
+import { capabilityIds, getCapability, type AttestedTeeFacts, type VerifyRound } from './capability.js'
 import type { VerifyConfidentialSpaceTokenFn } from './confidential-space.js'
 import {
   NODE_TEE_CAP_ID,
@@ -13,8 +13,10 @@ import {
 } from './caps/tee-tdx.js'
 import { PROVIDER_CLAIMS_CAP_ID } from './caps/provider-claims.js'
 import { readFileSync } from 'node:fs'
-import type { MeasuredImagePolicy } from './caps/measured-image.js'
+import type { ApprovedMeasurement, MeasuredImagePolicy } from './caps/measured-image.js'
 import { readApprovedNodeBuilds } from './approved-node-measurements.js'
+import { isObj } from './seller-config-rules.js'
+import { parseStrictJson } from './strict-json.js'
 import {
   NONCE_BYTES,
   VERIFIER_ID,
@@ -67,6 +69,9 @@ const PARSE_SOURCE: Record<string, string> = {
   [PROVIDER_CLAIMS_CAP_ID]: PROVIDER_TEE_CAP_ID,
 }
 
+/** Answers that say the seller could not be reached for now. A 500 is its prover's own answer, so it counts. */
+const TRANSIENT_STATUS_CODES: ReadonlySet<number> = new Set([502, 503, 504])
+
 function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
@@ -74,24 +79,47 @@ function msg(err: unknown): string {
 /**
  * Buyer measured-image policy: the approved-measurement allow-list, read from
  * ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY — inline JSON, or "@/path/to/policy.json". Without it,
- * measured-image reports ok:false ("no approved measurement set configured"). A parse failure
- * disables the policy instead of throwing the whole verification round.
+ * measured-image reports ok:false ("no approved measurement set configured"). A policy that is set
+ * but is not exactly a list of approved measurements (an unknown field or a mistyped hash included)
+ * is returned as `malformedPolicy`, which fails measured-image: it never counts as no policy.
  */
 export function readMeasuredImagePolicy(): MeasuredImagePolicy | undefined {
   const raw = process.env['ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY']?.trim()
   if (!raw) return undefined
   try {
     const json = raw.startsWith('@') ? readFileSync(raw.slice(1), 'utf8') : raw
-    return JSON.parse(json) as MeasuredImagePolicy
+    const policy = parseStrictJson(json)
+    if (!isObj(policy)) throw new Error('not a JSON object')
+    const unknown = Object.keys(policy).find((key) => key !== 'approvedMeasurements')
+    if (unknown !== undefined) throw new Error(`unknown field "${unknown}"`)
+    const approved = policy['approvedMeasurements']
+    if (!Array.isArray(approved) || approved.length === 0 || !approved.every(isApprovedMeasurement)) {
+      throw new Error('approvedMeasurements must be a non-empty list of { mrtd, rtmr0?, rtmr1?, rtmr2?, rtmr3? }, each 96 hex characters')
+    }
+    return { approvedMeasurements: approved }
   } catch (err) {
-    process.stderr.write(`[verifier] ignoring ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY: ${msg(err)}\n`)
-    return undefined
+    process.stderr.write(`[verifier] ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY cannot be used: ${msg(err)}\n`)
+    return { malformedPolicy: msg(err) }
   }
 }
 
-/** When no evidence is available, fail every required cap with the same reason. */
-function failAll(detail: string, requiredCaps: string[]): VerifyResult {
-  return { ok: false, claims: requiredCaps.map((id) => ({ claim: claimId(id), ok: false, detail })) }
+const MEASUREMENT_FIELDS: ReadonlySet<string> = new Set(['mrtd', 'rtmr0', 'rtmr1', 'rtmr2', 'rtmr3'])
+
+function isApprovedMeasurement(value: unknown): value is ApprovedMeasurement {
+  return isObj(value) && value['mrtd'] !== undefined && Object.entries(value).every(([key, measurement]) =>
+    MEASUREMENT_FIELDS.has(key) && typeof measurement === 'string' && /^[0-9a-fA-F]{96}$/.test(measurement))
+}
+
+/**
+ * When no evidence is available, fail every required cap with the same reason. `transient` says the
+ * round never got an answer, so the buyer keeps no verdict against the seller.
+ */
+function failAll(detail: string, requiredCaps: string[], transient = false): VerifyResult {
+  return {
+    ok: false,
+    claims: requiredCaps.map((id) => ({ claim: claimId(id), ok: false, detail })),
+    ...(transient ? { metadata: { transient: true } } : {}),
+  }
 }
 
 /** Core orchestration; the DCAP check is injectable for testing. */
@@ -121,11 +149,11 @@ export async function runVerify(
       body: encodeAttestRequest(nonce, requested, true),
     })
   } catch (err) {
-    return failAll(`attestation request failed: ${msg(err)}`, requiredCaps)
+    return failAll(`attestation request failed: ${msg(err)}`, requiredCaps, true)
   }
 
   if (resp.statusCode !== 200) {
-    return failAll(`attestation service returned HTTP ${resp.statusCode}`, requiredCaps)
+    return failAll(`attestation service returned HTTP ${resp.statusCode}`, requiredCaps, TRANSIENT_STATUS_CODES.has(resp.statusCode))
   }
 
   let evidence: Record<string, Uint8Array>
@@ -168,14 +196,28 @@ export async function runVerify(
   const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok))
   const nodeClaimPassed = claims.some((c) => c.claim === claimId(NODE_TEE_CAP_ID) && c.ok)
   const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
-  return sellerConfig ? { ok, claims, metadata: { sellerConfig } } : { ok, claims }
+  const malformedPolicy = measuredImagePolicy?.malformedPolicy !== undefined
+  // Without a verified node the facts describe nothing a buyer may rely on.
+  if (!nodeClaimPassed && !malformedPolicy) return { ok, claims }
+  const provider = round.providerFacts
+  const teeFacts: AttestedTeeFacts = {
+    schemaVersion: 1,
+    nodeVerified: nodeClaimPassed,
+    providerTeeVerified: provider?.teeVerified === true,
+    providerFreshnessBound: provider?.freshnessBound === true,
+    providerMeasured: provider?.measured === true,
+    providerGpuCcStatus: provider?.gpuCcStatus ?? 'absent',
+    ...(provider?.origin ? { providerOrigin: provider.origin } : {}),
+    ...(malformedPolicy ? { malformedPolicy } : {}),
+  }
+  return { ok, claims, metadata: { ...(sellerConfig ? { sellerConfig } : {}), teeFacts } }
 }
 
 const verifierPlugin: AntseedVerifierPlugin = {
   type: 'verifier',
   name: VERIFIER_ID,
   displayName: 'TEE attestation verifier (Intel TDX / DCAP)',
-  version: '0.1.7',
+  version: '0.1.17',
   description:
     'Capability-based seller attestation: one claim per capability. Requires the seller node\'s genuine Intel TDX hardware running an approved seller build on the buyer\'s own connection (seller-node-tee-genuine) and a seller-identity binding over the whole bundle (seller-bound); also reports the provider TEE (seller-provider-tee-genuine), measured-image and gpu-cc when available.',
   verify: (ctx) => runVerify(ctx),

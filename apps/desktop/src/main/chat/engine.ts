@@ -4,7 +4,7 @@
  * the desktop's key, and persists conversations as pi sessions.
  */
 import { PendingRuns } from './pending-runs.js';
-import { sendStreamHandler } from './send-options.js';
+import { outgoingPrivacyFrom, sendStreamHandler } from './send-options.js';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
@@ -52,7 +52,9 @@ import { previewFirstSeller } from './auto-seller.js';
 import { fetchRoutePreview } from '../gateway/route-preview.js';
 import { splitPinnedModel } from '../../shared/pinned-model.js';
 import { currentPrivacyMode, getGatewayEndpoint, whenPrivacySettled, type GatewayEndpoint } from '../gateway/service.js';
-import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
+import { passPrivacyGate, requiredPrivacy, type PrivacyGate } from './privacy-gate.js';
+import { teeRequestLevel } from '../gateway/request-headers.js';
+import { strictestPrivacy, teeRequirement } from '../../shared/privacy-mode.js';
 import { clearGatewayModelCache, fetchGatewayModelEntries, type GatewayModelEntry } from '../gateway/models.js';
 import { fetchGatewayRouters } from '../gateway/routers.js';
 import type {
@@ -279,6 +281,7 @@ export function registerPiChatHandlers({
 
   ipcMain.handle('chat:list-models', async (_event, payload: { force?: unknown } | undefined) => {
     const startedAt = Date.now();
+    const askedUnder = currentPrivacyMode();
     try {
       const endpoint = await getGatewayEndpoint();
       const options = { force: payload?.force === true };
@@ -293,8 +296,10 @@ export function registerPiChatHandlers({
       lastEntries = entries;
       // Every model, those no trusted seller serves marked: the picker lists
       // the apps' set and still finds a chat's model among the rest.
-      const models: ChatModel[] = toTrustedChatModels(entries, { teeOnly: currentPrivacyMode() === 'private' });
-      return { ok: true, data: [...routers, ...models] };
+      const privacy = currentPrivacyMode();
+      const models: ChatModel[] = toTrustedChatModels(entries, { teeLevel: teeRequirement(privacy) });
+      // The mode the sellers and prices are for; the one before a switch that this read spanned.
+      return { ok: true, data: [...routers, ...models], privacy: askedUnder ?? 'anonymous' };
     } catch (error) {
       const message = asErrorMessage(error);
       appendSystemLog(`Chat model list failed: ${message}`);
@@ -494,7 +499,7 @@ export function registerPiChatHandlers({
 
   ipcMain.handle('chat:generate-image', async (_event, payload: unknown) => {
     const request = payload && typeof payload === 'object'
-      ? payload as { conversationId?: unknown; prompt?: unknown; model?: unknown; moderation?: unknown; sourceImageAttachmentId?: unknown; requirePrivate?: unknown; allowPrivateHistory?: unknown }
+      ? payload as { conversationId?: unknown; prompt?: unknown; model?: unknown; moderation?: unknown; sourceImageAttachmentId?: unknown }
       : {};
     const conversationId = typeof request.conversationId === 'string' ? request.conversationId.trim() : '';
     const prompt = typeof request.prompt === 'string' ? request.prompt.trim() : '';
@@ -522,14 +527,11 @@ export function registerPiChatHandlers({
     try {
       // An image goes out under whichever policy the switch settles on, like a text send.
       // An image edit sends an earlier image of the chat, so its history counts too.
-      const mustBePrivate = requiresPrivate(
-        { requirePrivate: request.requirePrivate === true, allowPrivateHistory: request.allowPrivateHistory === true },
-        (await store.get(conversationId))?.messages ?? [],
-      );
-      const refused = await passPrivacyGate(privacyGate, mustBePrivate);
+      const needed = requiredPrivacy(outgoingPrivacyFrom(payload), (await store.get(conversationId))?.messages ?? []);
+      const refused = await passPrivacyGate(privacyGate, needed);
       if (refused) return { ok: false, error: refused };
-      const requireTee = mustBePrivate || currentPrivacyMode() === 'private';
-      const endpoint = { ...await getGatewayEndpoint(), ...(requireTee ? { requireTee } : {}) };
+      const sentUnder = strictestPrivacy(needed, currentPrivacyMode() ?? 'anonymous');
+      const endpoint = { ...await getGatewayEndpoint(), ...teeRequestLevel(sentUnder) };
       return await generateChatImage(store, endpoint, {
         conversationId,
         prompt,
@@ -591,12 +593,12 @@ export function registerPiChatHandlers({
     abort: abortConversations,
     resolveToolApproval,
     listModels: async () => {
-      // Not the minute-long cache: the list narrows the moment Private turns on.
+      // Not the minute-long cache: the list narrows the moment Sealed or Private turns on.
       await whenPrivacySettled();
       const entries = await fetchGatewayModelEntries(await getGatewayEndpoint(), { force: true });
       lastEntries = entries;
       // Free models first, a trusted seller's before a low-trust one; the rest still resolve a saved pick.
-      return recommendAppModels(toTrustedChatModels(entries, { teeOnly: currentPrivacyMode() === 'private' }));
+      return recommendAppModels(toTrustedChatModels(entries, { teeLevel: teeRequirement(currentPrivacyMode()) }));
     },
   };
 }

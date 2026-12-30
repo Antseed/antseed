@@ -150,6 +150,8 @@ describe('parseAttestedSellerConfig', () => {
   it.each<[string, unknown]>([
     ['empty string', ''],
     ['malformed JSON', '{bad'],
+    ['a repeated key', '{"seller":{"providers":{}},"\\u0073eller":{}}'],
+    ['a repeated nested key', '{"seller":{"a":{"baseUrl":"https://a.example","baseUrl":"https://b.example"}}}'],
     ['JSON array', '[]'],
     ['JSON null', 'null'],
     ['JSON number', '42'],

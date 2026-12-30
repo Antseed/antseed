@@ -1,6 +1,6 @@
 /**
- * Anonymous / Private: the gateway's privacy mode and the switch between
- * them, with its optimistic state, gateway epochs, send waiters and
+ * Anonymous / Sealed / Private: the gateway's privacy mode and the switch
+ * between them, with its optimistic state, gateway epochs, send waiters and
  * failed-write recovery.
  */
 import { useSyncExternalStore } from 'react';
@@ -22,7 +22,7 @@ let privacyUnconfirmedError: string | null = null;
 /** How soon to read the mode again when it is unknown; polling alone would hold sends for a minute. */
 const PRIVACY_RECHECK_MS = 5_000;
 
-/** Anonymous or Private, as the desktop key's routing policy has it. */
+/** Anonymous, Sealed or Private, as the desktop key's routing policy has it. */
 export const privacyResource = createCachedResource<GatewayPrivacy>({
   pollMs: 60_000,
   async load(): Promise<GatewayPrivacy> {

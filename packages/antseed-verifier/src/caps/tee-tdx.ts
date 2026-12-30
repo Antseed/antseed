@@ -17,6 +17,7 @@ import {
   type VerifyConfidentialSpaceTokenFn,
 } from '../confidential-space.js'
 import { isTcbAcceptable } from '../tcb-policy.js'
+import { parseStrictJson } from '../strict-json.js'
 import { generateConfidentialSpaceToken } from '../collect/confidential-space.js'
 import { REVOKED_SELLER_IMAGES, type ApprovedSellerImage } from '../approved-seller-images.js'
 import {
@@ -176,7 +177,7 @@ export function encodeTeeTdxEvidence(
 }
 
 export function decodeTeeTdxEvidence(bytes: Uint8Array): Omit<TeeTdxEvidence, 'quote'> & { quote: Uint8Array } {
-  return decodeTeeTdxEnvelope(JSON.parse(new TextDecoder().decode(bytes)))
+  return decodeTeeTdxEnvelope(parseStrictJson(new TextDecoder().decode(bytes)))
 }
 
 /** Validate a parsed tee-tdx evidence envelope. */
@@ -273,7 +274,7 @@ export async function verifyTdxEvidence(
 ): Promise<ParsedTdxQuote> {
   let envelope: unknown
   try {
-    envelope = JSON.parse(new TextDecoder().decode(evidence))
+    envelope = parseStrictJson(new TextDecoder().decode(evidence))
   } catch (err) {
     return { quoteEvidence: evidence, status: '', td: null, error: `malformed tee-tdx evidence: ${msg(err)}` }
   }
@@ -399,7 +400,7 @@ function returnedConfigJson(configJson: string): string | undefined {
     ? Object.fromEntries(Object.entries(map).map(([name, item]) => [name, copy(item)]))
     : undefined)
   try {
-    const { seller } = JSON.parse(configJson) as { seller: Obj }
+    const { seller } = parseStrictJson(configJson) as { seller: Obj }
     const providers = each(seller['providers'], (provider) => (isObj(provider) ? {
       plugin: provider['plugin'],
       baseUrl: origin(provider['baseUrl']),
@@ -518,7 +519,7 @@ export function makeTdxCap(
       }
       if (!isTcbAcceptable(p.status)) return { claim, ok: false, detail: `TCB status not acceptable: ${p.status || 'unknown'}` }
       if (!p.td) return { claim, ok: false, detail: 'quote is not an Intel TDX quote' }
-      if (p.td.debug === true) return { claim, ok: false, detail: 'TDX debug mode is enabled' }
+      if (p.td.debug !== false) return { claim, ok: false, detail: p.td.debug ? 'TDX debug mode is enabled' : 'TDX debug mode could not be determined' }
       // The seller node must also run an approved build and answer on the buyer's own connection:
       // the quote commits to that connection's session hash, so it was minted by the approved
       // build terminating this connection, not relayed from another machine.
@@ -554,8 +555,19 @@ export function makeTdxCap(
         : `MRTD ${hex(p.td.mrTd).slice(0, 16)}…`
       const result: ClaimResult = { claim, ok: true, detail: `genuine Intel TDX quote (TCB ${p.status}); ${scope}; ${freshness}` }
       if (!build) {
-        const notUpstream = opts?.sellerNode ? undefined : unattestedUpstreams(input.round?.sellerNode, p.origin)
-        return notUpstream ? { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${notUpstream}` } : result
+        const notUpstream = unattestedUpstreams(input.round?.sellerNode, p.origin)
+        if (notUpstream) return { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${notUpstream}` }
+        if (input.round) {
+          input.round.providerFacts = {
+            ...input.round.providerFacts,
+            teeVerified: true,
+            // A declared binding that did not match has already failed above.
+            freshnessBound: binding !== undefined,
+            // Without a verified seller node the origin is only the seller's word.
+            ...(input.round.sellerNode && p.origin ? { origin: p.origin } : {}),
+          }
+        }
+        return result
       }
       const origins = recordSellerNode(input, 'dstack', build)
       return [result, { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: origins.join(', ') }]

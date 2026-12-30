@@ -1,4 +1,7 @@
 /** Plain data the chat IPC carries between the main process, preload and renderer. Types only. */
+import type { TeeTier } from '@antseed/node/tee-status';
+import type { GatewayPrivacyMode } from './gateway-types.js';
+
 export type ChatServiceProtocol = 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';
 
 export type ChatModel = {
@@ -41,10 +44,14 @@ export type ChatModel = {
   freeForStakers: boolean;
   /** Sellers (lowercase, no 0x) whose $0 offer is for their stakers only: not free to anyone else. */
   stakersOnlyFreeSellerIds?: string[];
-  /** Some seller runs it in a verified TEE. */
+  /** Some seller's attestation earns a TEE tier for it, Sealed or Private. */
   tee: boolean;
-  /** Some seller runs it sealed end to end: the seller and its model provider are both in a verified TEE. */
-  teeEndToEnd?: boolean;
+  /** The best tier any seller earns for it; `none` when the attested ones earn neither. Absent when none is attested. */
+  teeTier?: TeeTier;
+  /** Hosts the sellers of that best tier send its prompts to, from their attested configs. */
+  teeUpstreams?: string[];
+  teeHasSealed?: boolean;
+  teeHasPrivate?: boolean;
   toolUse: boolean;
   /** Some seller declares reasoning. */
   reasoning: boolean;
@@ -102,6 +109,19 @@ export type ChatRouteCandidate = {
   firstTokenMs: number | null;
   tokensPerSecond: number | null;
   failing: boolean;
+  /** The tier its attestation earns for this model; absent until it is attested (or on an older gateway). */
+  teeTier?: TeeTier;
+  /** Hosts its attested config sends this model's prompts to. */
+  teeUpstreams?: string[];
+  /** Codes for what a buyer should know (`TeeDisclosure` in `@antseed/node/tee-status`). */
+  teeDisclosures?: string[];
+  teePlatform?: 'dstack' | 'confidential-space';
+  /** The TEE mode that is on is the only thing that rules it out (never set by an older gateway). */
+  teeOnly?: true;
+  /** Tried last for now, after recent failures. */
+  coolingDown?: true;
+  /** Placed by the policy's own route for this model, which goes before the seller a chat prefers. */
+  routeChain?: true;
 };
 
 export type ChatRoutePreview = {
@@ -120,19 +140,35 @@ export type ConversationFlags = {
 };
 
 /**
- * What a chat request needs from the privacy mode. `requirePrivate`: it must go
- * out in Private (the renderer's own judgment). `allowPrivateHistory`: the user
- * chose to carry this chat's Private history into Anonymous ("Keep this chat").
+ * What a chat request needs from the privacy mode. `requirePrivacy`: the least
+ * private mode it may go out in (the renderer's own judgment).
+ * `historyAllowedIn`: the mode the user chose to carry this chat's more private
+ * history into ("Keep this chat").
  */
 export type OutgoingPrivacy = {
-  requirePrivate?: boolean;
-  allowPrivateHistory?: boolean;
+  requirePrivacy?: GatewayPrivacyMode;
+  historyAllowedIn?: GatewayPrivacyMode;
   /**
    * The renderer's id for this send. The run's terminal stream events (done,
    * error) carry it back, so a late event from a stopped send can't end a
    * newer one in the same chat.
    */
   sendId?: number;
+};
+
+/** A request the buyer refused before sending anything: no seller meets the TEE level it asked for. */
+export type TeePolicyBlock = {
+  teeLevel: 'sealed' | 'private';
+  /** The buyer's reason code (`TeeBlockedReason` in `apps/cli/src/proxy/route-policy.ts`). */
+  blockedReason: string;
+  /** The best tier the model's sellers do offer. */
+  availableTier: TeeTier;
+  /** Hosts those sellers send prompts to. */
+  upstreams: string[];
+  /** The buyer's own words, safe to show. */
+  message: string;
+  /** Set when the prompt may have gone out before the refusal: to a routing service, or in an earlier request of the same run. */
+  promptSent?: boolean;
 };
 
 /**

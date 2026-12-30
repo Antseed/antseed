@@ -1,6 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { ModelRoutingPreferences } from '@antseed/node'
+import { teeTierSatisfies, type TeeDisclosure, type TeeRequirement, type TeeTier } from '@antseed/node/tee-status'
 import {
+  effectiveTeeLevel,
   findModelRoute,
   isFreeOnlyPolicy,
   normalizePeerId,
@@ -112,6 +114,71 @@ export interface PolicyPeerFacts {
   teeCapable: boolean
   /** Why its TEE attestation failed, when it advertises one that did. */
   teeFailure?: string
+  /**
+   * The tier its current attestation earns for this offer's model. Undefined until one is in date:
+   * such a seller stays a candidate and is checked before anything is sent to it.
+   */
+  teeTier?: TeeTier
+  /** Hosts its attested config sends this model's prompts to. */
+  teeUpstreams?: string[]
+  teeDisclosures?: TeeDisclosure[]
+  /** Why `teeTier` is `none`. */
+  teeReason?: string
+}
+
+/** Why a seller outside a strict model route is not used for the model. */
+export const OUTSIDE_STRICT_ROUTE_REASON = 'not in strict route for this model'
+
+/** Why a seller, or every seller of a model, is below the TEE level a request asks for. */
+export type TeeBlockedReason =
+  | 'private_hardware_required_sealed_available'
+  | 'no_tee_attestation'
+  | 'attestation_failed'
+  | 'verification_disabled'
+  | TeeDisclosure
+
+export interface TeeBlock {
+  blockedReason: TeeBlockedReason
+  /** The best tier available instead. */
+  availableTier: TeeTier
+  upstreams: string[]
+  /** For people; also the exclusion reason shown for the seller. */
+  detail: string
+}
+
+/** Why the seller does not meet `level`, or null when it does or has yet to be checked. */
+export function teeBlock(
+  level: TeeRequirement,
+  facts: Pick<PolicyPeerFacts, 'teeCapable' | 'teeFailure' | 'teeTier' | 'teeUpstreams' | 'teeDisclosures' | 'teeReason'>,
+): TeeBlock | null {
+  if (level === 'none') return null
+  const upstreams = facts.teeUpstreams ?? []
+  if (!facts.teeCapable) {
+    return facts.teeFailure
+      ? { blockedReason: 'attestation_failed', availableTier: 'none', upstreams, detail: `TEE attestation failed: ${facts.teeFailure}` }
+      : { blockedReason: 'no_tee_attestation', availableTier: 'none', upstreams, detail: 'no TEE' }
+  }
+  if (facts.teeTier === undefined || teeTierSatisfies(facts.teeTier, level)) return null
+  if (facts.teeTier === 'sealed') {
+    return {
+      blockedReason: 'private_hardware_required_sealed_available', availableTier: 'sealed', upstreams,
+      detail: `Sealed (TEE) only (${upstreams.join(', ')}); Private (TEE) requires end-to-end confidential inference`,
+    }
+  }
+  return {
+    blockedReason: facts.teeDisclosures?.[0] ?? 'attestation_failed', availableTier: 'none', upstreams,
+    detail: facts.teeReason ?? 'The attestation earns no TEE tier',
+  }
+}
+
+/** The one block that says most about a whole set: the nearest miss, with the upstreams of every seller like it. */
+export function nearestTeeBlock(blocks: readonly TeeBlock[]): TeeBlock | null {
+  const rank = (block: TeeBlock): number =>
+    block.availableTier === 'sealed' ? 3 : block.upstreams.length > 0 ? 2 : block.blockedReason === 'no_tee_attestation' ? 0 : 1
+  const [nearest] = [...blocks].sort((a, b) => rank(b) - rank(a))
+  if (!nearest) return null
+  const alike = blocks.filter((block) => block.blockedReason === nearest.blockedReason)
+  return { ...nearest, upstreams: [...new Set(alike.flatMap((block) => block.upstreams))] }
 }
 
 /** Up to 4 decimals; a sub-cent price keeps two significant digits so it never reads $0. */
@@ -146,7 +213,8 @@ export function policyExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerF
   }
   reasons.push(...pricingExclusionReasons(policy, facts))
   if (policy.requireVerified && facts.unverifiedReason) reasons.push(facts.unverifiedReason)
-  if (policy.requireTee && !facts.teeCapable) reasons.push(facts.teeFailure ? `TEE attestation failed: ${facts.teeFailure}` : 'no TEE')
+  const tee = teeBlock(effectiveTeeLevel(policy), facts)
+  if (tee) reasons.push(tee.detail)
   return reasons
 }
 
@@ -187,7 +255,7 @@ function priceCapReasons(label: string, price: number | null, cap: number | unde
  * The policy as it applies to a routing service, which is paid per ranking
  * and returns no inference: without the token and image price caps, and
  * without `requireVerified` (verification proves which model a seller ran).
- * `requireTee` still applies, since a router reads the whole conversation.
+ * `requireTee` and `teeLevel` still apply, since a router reads the whole conversation.
  */
 export function routingServicePolicy(policy: RoutingPolicy): RoutingPolicy {
   const { requireVerified: _verified, ...rest } = withoutPriceCaps(policy)
@@ -202,7 +270,7 @@ export function routingServicePolicy(policy: RoutingPolicy): RoutingPolicy {
 export function pinnedPeerExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerFacts, model: string | null): string[] {
   const reasons = policyExclusionReasons(policy, facts)
   const route = findModelRoute(policy, model)
-  if (route?.strict && !idIn(route.peerIds, facts.peerId)) reasons.push('not in strict route for this model')
+  if (route?.strict && !idIn(route.peerIds, facts.peerId)) reasons.push(OUTSIDE_STRICT_ROUTE_REASON)
   return reasons
 }
 
@@ -301,7 +369,7 @@ export function orderByPolicy<T>(
       })
     const rest = ordered.filter((candidate) => !chainPosition.has(normalizePeerId(get.peerId(candidate))))
     if (route.strict) {
-      for (const candidate of rest) excluded.set(normalizePeerId(get.peerId(candidate)), 'not in strict route for this model')
+      for (const candidate of rest) excluded.set(normalizePeerId(get.peerId(candidate)), OUTSIDE_STRICT_ROUTE_REASON)
       ordered = inChain
     } else {
       ordered = [...inChain, ...rest]

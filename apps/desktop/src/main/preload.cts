@@ -3,7 +3,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { RuntimeMode, RuntimeProcessState } from './runtime/process-manager.js';
 import type { ConnectedAppsState } from './connected-apps/patching/connection.js';
 import type { TelegramBridgeStatus } from './telegram/bridge.js';
-import type { ChatAiStreamDonePayload, ChatModel, ChatRoutePreview, ConversationFlags, OutgoingPrivacy } from '../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, ChatModel, ChatRoutePreview, ConversationFlags, OutgoingPrivacy, TeePolicyBlock } from '../shared/chat-gateway-types.js';
 import type { StudioProjectDetail, StudioProjectSummary } from '../shared/studio.js';
 import type { StudioEditResult, TrackEdit } from '../shared/studio-track.js';
 import type {
@@ -126,6 +126,8 @@ type ChatAiStreamStopReason = {
     baseLimit: number | null;
     stakersOnly: boolean;
   };
+  /** Set when no seller met the TEE level the request asked for: nothing was sent, and a retry changes nothing. */
+  teeBlock?: TeePolicyBlock;
 };
 
 const api = {
@@ -190,7 +192,7 @@ const api = {
   chatAiCreateConversation(model: string): Promise<{ ok: boolean; data?: unknown; error?: string }> {
     return ipcRenderer.invoke('chat:ai-create-conversation', model);
   },
-  chatListModels(options?: { force?: boolean }): Promise<{ ok: boolean; data: ChatModel[]; error?: string }> {
+  chatListModels(options?: { force?: boolean }): Promise<{ ok: boolean; data: ChatModel[]; privacy?: 'anonymous' | 'sealed' | 'private'; error?: string }> {
     return ipcRenderer.invoke('chat:list-models', options ?? {});
   },
   chatRoutePreview(model: string, options?: { force?: boolean }): Promise<{ ok: boolean; data?: ChatRoutePreview; error?: string }> {
@@ -217,7 +219,7 @@ const api = {
   attachmentDownload(conversationId: string, attachmentId: string, suggestedName: string): Promise<{ ok: boolean; path?: string; error?: string }> {
     return ipcRenderer.invoke('attachment:download', conversationId, attachmentId, suggestedName);
   },
-  chatGenerateImage(payload: { conversationId: string; prompt: string; model: string; moderation?: 'auto' | 'low'; sourceImageAttachmentId?: string } & OutgoingPrivacy): Promise<{ ok: boolean; user?: unknown; assistant?: unknown; error?: string; stopReason?: { kind: string; message: string; errorCode?: string } }> {
+  chatGenerateImage(payload: { conversationId: string; prompt: string; model: string; moderation?: 'auto' | 'low'; sourceImageAttachmentId?: string } & OutgoingPrivacy): Promise<{ ok: boolean; user?: unknown; assistant?: unknown; error?: string; stopReason?: { kind: string; message: string; errorCode?: string; teeBlock?: TeePolicyBlock } }> {
     return ipcRenderer.invoke('chat:generate-image', payload);
   },
   chatAiSendStream(conversationId: string, message: string, model?: string, attachments?: PreparedChatAttachment[], permissionMode?: ChatPermissionMode, options?: OutgoingPrivacy): Promise<{ ok: boolean; error?: string; stopReason?: ChatAiStreamStopReason }> {

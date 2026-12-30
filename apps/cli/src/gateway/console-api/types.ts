@@ -756,6 +756,9 @@ export interface ChatModelPeer {
   vision: boolean
   /** Advertises the TEE verifier (attested hardware). */
   tee: boolean
+  /** The tier its attestation earns for this model; absent until it is attested. */
+  teeTier?: PeerTeeTier
+  teeUpstreams?: string[]
   inputUsdPerMillion: number | null
   outputUsdPerMillion: number | null
   /** Null when the peer advertises no cached-input price (cached tokens then cost the input price). */
@@ -859,6 +862,23 @@ export interface PeerVerificationLink {
 /** Mirrors `TeeScope` in `@antseed/node/tee-status`, which the console cannot import. */
 export type PeerTeeScope = 'end-to-end' | 'seller-node'
 
+/**
+ * Mirrors `TeeTier` in `@antseed/node/tee-status`: `private` is confidential hardware end to end,
+ * `sealed` a verified seller node that sends prompts only to approved upstreams, which read them,
+ * and `none` an attested seller that earns neither, for example one behind an unapproved relay.
+ */
+export type PeerTeeTier = 'private' | 'sealed' | 'none'
+
+/** What a seller's current attestation proves; every field is absent until the buyer has attested it. */
+export interface TeeTierView {
+  teeTier?: PeerTeeTier
+  /** Hosts its attested config sends prompts to. */
+  teeUpstreams?: string[]
+  /** Codes for what a buyer should know (`TeeDisclosure` in `@antseed/node/tee-status`). */
+  teeDisclosures?: string[]
+  teePlatform?: 'dstack' | 'confidential-space'
+}
+
 /** A seller's last announced self health check for one model (signed in its metadata). */
 export interface ServiceHealthView {
   status: 'healthy' | 'failing' | 'unknown'
@@ -919,7 +939,7 @@ export interface Peer {
     usdPerMillionCharacters?: number
     /** The live model-check verdict for this service; absent when there is none. */
     modelCheck?: ModelCheckView
-  }>
+  } & TeeTierView>
   trustScore: number | null
   reputationScore: number | null
   verified: boolean
@@ -932,8 +952,12 @@ export interface Peer {
    * seller is not TEE-capable or the buyer has not verified it yet.
    */
   teeScope: PeerTeeScope | null
+  /** The tier over everything the seller could route to; a single service may earn a higher one (`services[].teeTier`). */
+  teeTier?: PeerTeeTier
   /** Hosts a TEE-verified seller node sends prompts to, from its attested config; absent when unknown. */
   teeUpstreams?: string[]
+  teeDisclosures?: string[]
+  teePlatform?: TeeTierView['teePlatform']
   stakeAnts: string | null
   /** The seller's pool in the seller pools (its ERC-8004 agent id); null when it has none. */
   agentId: number | null
@@ -1059,6 +1083,11 @@ export interface NetworkModelOffer {
   voices?: string[]
   /** The live model-check verdict for this offer; absent when there is none. */
   modelCheck?: ModelCheckView
+  /** The tier the seller's attestation earns for this very model; absent until it is attested. */
+  teeTier?: PeerTeeTier
+  teeUpstreams?: string[]
+  teeDisclosures?: string[]
+  teePlatform?: TeeTierView['teePlatform']
 }
 
 /** A model on the network, merged across the sellers that offer it (aliases included). */
@@ -1085,6 +1114,9 @@ export interface NetworkModel {
   teeSellers: number
   /** Sellers whose TEE attestation reaches end to end, through their model provider. */
   fullTeeSellers: number
+  /** Sellers that are Sealed (TEE) or Private (TEE) for this model. */
+  sealedTeeSellers: number
+  privateTeeSellers: number
   verifiedSellers: number
   /** In the buyer's routing order. */
   offers: NetworkModelOffer[]
@@ -1133,6 +1165,8 @@ export interface RoutePreview {
     eligible: boolean
     /** Why it was excluded or how it scored, e.g. "blocked by workspace", "over input price cap". */
     reasons: string[]
+    /** The TEE level asked for is the only thing that rules it out. Absent from an older buyer. */
+    teeOnly?: true
     inputUsdPerMillion: number | null
     outputUsdPerMillion: number | null
     /** Cache reads; a seller charging only for these is not free. Null when the seller doesn't price them. */
@@ -1145,7 +1179,7 @@ export interface RoutePreview {
     selection: RouteSelection | null
     /** The seller's last announced self health check for the model; a failing one is never routed to. */
     health?: ServiceHealthView
-  }>
+  } & TeeTierView>
 }
 
 export interface PeerList {

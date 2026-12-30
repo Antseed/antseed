@@ -41,6 +41,7 @@ import {
   syncManagedAgentSkills,
 } from '../agent-skills.js';
 import { errorResult } from './results.js';
+import { isPrivacyMode } from '../../shared/privacy-mode.js';
 
 /** Agent skills get their own key in per-app key mode. */
 const AGENT_SKILLS_APP = { name: 'agent-skills', label: 'Agent skills' };
@@ -160,8 +161,9 @@ export function registerGatewayIpc(deps: GatewayIpcDeps): void {
 
   ipcMain.handle('gateway:set-privacy', async (_event, opts: { mode?: string }) => {
     try {
-      const mode = opts?.mode === 'private' ? 'private' : 'anonymous';
-      return { ok: true, privacy: await switchPrivacy(mode, privacyDeps) };
+      // An unknown mode is refused, never taken as Anonymous.
+      if (!isPrivacyMode(opts?.mode)) throw new Error('Unknown privacy mode');
+      return { ok: true, privacy: await switchPrivacy(opts.mode, privacyDeps) };
     } catch (err) {
       return errorResult(err);
     }

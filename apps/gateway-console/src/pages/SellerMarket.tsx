@@ -5,9 +5,11 @@ import { api } from '../api'
 import type { SellerMarketOffer, SellerMarketService, SellerUnitPrice } from '../api/types'
 import { NetworkLine, RefreshFailed, SellerPage } from '../components/SellerPage'
 import { TeeBadge } from '../components/TeeBadge'
+import { peerTee } from '../lib/tee'
+import { samePeerId } from '../lib/peer-id'
 import { Badge, EmptyState, ErrorAlert, LoadingRows, Panel, StatTile } from '../components/ui'
 import { formatNumber, formatPricePerMillion, shortId } from '../lib/format'
-import { qk, useSellerMarket } from '../lib/queries'
+import { qk, usePeers, useSellerMarket } from '../lib/queries'
 import { formatUnitPrice } from '../lib/seller'
 import { navigate } from '../lib/router'
 import '../styles/seller.scss'
@@ -106,6 +108,12 @@ export default function SellerMarket() {
 }
 
 function OffersPanel({ service }: { service: SellerMarketService }) {
+  // A market row only says a seller advertises a TEE; what its attestation earned comes from the network.
+  const peers = usePeers().data
+  const teeOf = (row: SellerMarketOffer) => {
+    const peer = peers?.find((entry) => samePeerId(entry.peerId, row.peerId))
+    return peer ? peerTee(peer, service.service) : {}
+  }
   return (
     <Panel title={`Everyone selling ${service.service}`} description={service.unique ? 'No other seller offers this model.' : `${service.of} comparable sellers, cheapest ${service.unit === null ? 'blended price' : `per ${service.mine.unitPrice?.name ?? 'unit'}`} first. Your row is marked.`}
       actions={<Button size="sm" variant="outline" onClick={() => editPrice(service)}>{service.unit === null ? 'Edit your price' : 'See your price'}</Button>} flush>
@@ -115,7 +123,7 @@ function OffersPanel({ service }: { service: SellerMarketService }) {
           { key: 'price', header: 'Price', render: (row) => offerPrice(row), sortValue: (row) => sortPrice(row) },
           { key: 'cached', header: 'Cached', secondary: true, render: (row) => price(row.cachedInputUsdPerMillion) },
           { key: 'trust', header: 'Trust', align: 'right', render: (row) => (row.trustScore === null ? '—' : Math.round(row.trustScore)), sortValue: (row) => row.trustScore },
-          { key: 'tee', header: 'TEE', secondary: true, render: (row) => (row.tee ? <TeeBadge tee scope={null} /> : null) },
+          { key: 'tee', header: 'TEE', secondary: true, render: (row) => <TeeBadge tee={teeOf(row)} /> },
           { key: 'load', header: 'Load', align: 'right', optional: true, render: (row) => (row.load === null ? '—' : `${Math.round(row.load * 100)}%`), sortValue: (row) => row.load },
         ]} />
     </Panel>

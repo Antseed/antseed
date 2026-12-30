@@ -4,17 +4,18 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useChat } from '@ai-sdk/react'
 import { DefaultChatTransport, lastAssistantMessageIsCompleteWithApprovalResponses, type UIMessage } from 'ai'
 import { CheckCircle2Icon, CheckIcon, ChevronsUpDownIcon, InfoIcon, LockIcon, MessageSquarePlusIcon, MessagesSquareIcon, ShuffleIcon, Trash2Icon } from 'lucide-react'
-import { Drawer } from '@antseed/ui'
+import { Drawer, SealIcon } from '@antseed/ui'
 import { API_BASE, CSRF_HEADER, api } from '../api'
-import type { ChatMessageMetadata, ChatModel, ChatModelPeer, ChatThread, RoutePreview } from '../api/types'
+import type { ChatMessageMetadata, ChatModel, ChatModelPeer, ChatThread, RoutePreview, TeeTierView } from '../api/types'
 import {
-  autoPick, isFreeOffer, isStakerFreeOffer, MODEL_FILTERS, MODEL_SORTS, PEER_FILTERS, PEER_SORTS, pickModels, pickPeers, verdictsFrom,
+  autoPick, chatModelTee, isFreeOffer, isStakerFreeOffer, MODEL_FILTERS, MODEL_SORTS, PEER_FILTERS, PEER_SORTS, pickModels, pickPeers, verdictsFrom,
   type ModelFilter, type ModelSort, type PeerFilter, type PeerSort,
 } from '../lib/chat-pick'
 import { useConsole } from '../app/context'
 import { isOrgAdmin, isWorkspaceAdmin } from '../lib/nav'
 import { qk, useModels, useWallet } from '../lib/queries'
 import { findModel } from '../lib/models'
+import { teeBadgeView } from '../lib/tee'
 import { recordSummary } from '../lib/selection'
 import { FreeTierLimitNotice, parseChatFreeTierError } from '../components/FreeTierLimitNotice'
 import { ModelDetails } from '../components/ModelDetails'
@@ -128,11 +129,10 @@ function peerName(peer: { peerId: string; name: string | null }): string {
   return peer.name ?? shortId(peer.peerId)
 }
 
-/** A small label: green for free, blue for TEE, outlined grey otherwise. */
-function Pill({ tone = 'neutral', children, title }: { tone?: 'free' | 'tee' | 'neutral'; children: ReactNode; title?: string }) {
+/** A small label: green for free, outlined grey otherwise. */
+function Pill({ tone = 'neutral', children, title }: { tone?: 'free' | 'neutral'; children: ReactNode; title?: string }) {
   const tones = {
     free: 'border-success/30 bg-success/10 text-success',
-    tee: 'border-info/30 bg-info/10 text-info',
     neutral: 'border-border text-muted-foreground',
   }
   return <span title={title} className={`inline-flex items-center rounded border px-1.5 py-px font-medium text-[10px] leading-4 ${tones[tone]}`}>{children}</span>
@@ -320,12 +320,13 @@ function FilterBar<F extends string, S extends string>({ filters, active, onTogg
 }
 
 /** Small capability tags after a name. */
-function Tags({ free, stakers, tools, reasoning, vision, tee }: { free?: boolean; stakers?: boolean; tools?: boolean; reasoning?: boolean; vision?: boolean; tee?: boolean }) {
+function Tags({ free, stakers, tools, reasoning, vision, tee }: { free?: boolean; stakers?: boolean; tools?: boolean; reasoning?: boolean; vision?: boolean; tee?: Pick<TeeTierView, 'teeTier' | 'teeUpstreams'> }) {
+  const badge = tee ? teeBadgeView(tee) : null
   return (
     <span className="flex flex-wrap gap-1">
       {free && <Pill tone="free">Free</Pill>}
       {!free && stakers && <Pill tone="free" title="Free for buyers staked on the seller">Free for stakers</Pill>}
-      {tee && <Pill tone="tee">TEE</Pill>}
+      {badge && <Pill title={badge.title}><span className="inline-flex items-center gap-0.5 text-foreground"><SealIcon kind={badge.icon} size={10} />{badge.label}</span></Pill>}
       {tools && <Pill>Tools</Pill>}
       {reasoning && <Pill>Reasoning</Pill>}
       {vision && <Pill>Vision</Pill>}
@@ -382,7 +383,7 @@ function ModelPicker({ models, value, onChange, className }: { models: ChatModel
               <ModelSelectorItem key={model.id} value={`${model.name} ${model.id}`} onSelect={() => { onChange(model.id); setOpen(false) }} className="items-start py-2">
                 <span className="flex min-w-0 flex-col gap-1">
                   <ModelSelectorName>{model.name}</ModelSelectorName>
-                  <Tags free={model.free} stakers={model.freeForStakers} tools={model.toolUse} reasoning={model.reasoning} vision={model.vision} tee={model.tee} />
+                  <Tags free={model.free} stakers={model.freeForStakers} tools={model.toolUse} reasoning={model.reasoning} vision={model.vision} tee={chatModelTee(model)} />
                 </span>
                 <span className="ml-auto shrink-0 text-right text-muted-foreground text-xs">
                   {model.offers} seller{model.offers === 1 ? '' : 's'}
@@ -501,7 +502,7 @@ function PeerPicker({ model, value, onChange, preview, previewLoading, unfunded,
                       <ModelSelectorName>{peerLabel(peer)}</ModelSelectorName>
                       {verdict?.eligible && verdict.rank !== null && <span className="text-muted-foreground text-xs">#{verdict.rank}</span>}
                     </span>
-                    <Tags free={isFreeOffer(peer)} stakers={isStakerFreeOffer(peer)} tools={peer.toolUse} reasoning={peer.reasoning} vision={peer.vision} tee={peer.tee} />
+                    <Tags free={isFreeOffer(peer)} stakers={isStakerFreeOffer(peer)} tools={peer.toolUse} reasoning={peer.reasoning} vision={peer.vision} tee={peer} />
                     {skipped && <span className="text-muted-foreground text-xs">Auto skips it: {verdict.reasons[0] ?? 'not eligible'}. You can still pin it.</span>}
                     {verdict?.selection && (
                       <span className="text-muted-foreground text-xs">

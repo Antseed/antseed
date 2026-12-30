@@ -71,13 +71,14 @@ describe('policy draft round-trip', () => {
 })
 
 describe('templates', () => {
-  it('has the four starting templates', () => {
-    expect(POLICY_TEMPLATES.map((template) => template.id)).toEqual(['cheapest', 'trusted', 'tee', 'own'])
+  it('has the five starting templates', () => {
+    expect(POLICY_TEMPLATES.map((template) => template.id)).toEqual(['cheapest', 'trusted', 'sealed', 'private', 'own'])
   })
   it('builds each policy', () => {
     expect(templatePolicy('cheapest')).toEqual({ sort: 'price', preferFreePeers: true })
     expect(templatePolicy('trusted')).toEqual({ sort: 'trust', minTrustScore: 70 })
-    expect(templatePolicy('tee')).toEqual({ requireTee: true })
+    expect(templatePolicy('sealed')).toEqual({ requireTee: true, teeLevel: 'sealed' })
+    expect(templatePolicy('private')).toEqual({ requireTee: true, teeLevel: 'private' })
     expect(templatePolicy('own', [A, A, B])).toEqual({ allowedPeerIds: [A, B] })
   })
 })

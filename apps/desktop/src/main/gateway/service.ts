@@ -10,7 +10,9 @@ import { parseGatewayKeyInfo, parseKeyRewards, parseKeySavings, parseRetiredUsag
 import { BuyerHistory } from '../payments/buyer-history.js';
 import { readConfig } from '../runtime/config-io.js';
 import type { GatewayKeyInfo, GatewayPrivacy, GatewayRewardsSummary, GatewaySavings, GatewayStatus } from '../../shared/gateway-types.js';
-import { applyPrivacyToKeys, publishUnderCurrentPrivacy } from './privacy-keys.js';
+import { applyPrivacyToKeys, keyPrivacy, keyIdForSecret, ownerPolicyFor, publishUnderCurrentPrivacy, savedKeyIds, type KeyPolicyView, type SavedKey } from './privacy-keys.js';
+import type { TeeRequestLevel } from './request-headers.js';
+import { PRIVACY_NAMES, privacyCovers } from '../../shared/privacy-mode.js';
 import { publishKeyWithPolicy } from './key-with-policy.js';
 import { assertKeyMayBeRecreated, keyIsUsable, rotateKeys, unusedAppKeyScopes, type KeyRecord } from './rotate-keys.js';
 import { createForeignBuyerGuard, foreignBuyerMessage, portInUse, restartForNewIdentity } from './restart-for-identity.js';
@@ -46,13 +48,12 @@ import {
 
 export type { GatewayPrivacy, GatewayStatus };
 
-export type GatewayEndpoint = {
+/** With a TEE level (a Sealed or Private run), every request made with the endpoint asks for it. */
+export type GatewayEndpoint = TeeRequestLevel & {
   mode: GatewayMode;
   /** Origin without `/v1`. */
   origin: string;
   apiKey: string;
-  /** Every request made with this endpoint asks for TEE sellers only (a Private run). */
-  requireTee?: boolean;
 };
 
 type Deps = {
@@ -378,8 +379,8 @@ async function ensureLocalKey(scope: string, appLabel?: string): Promise<StoredG
     if (existing) await assertKeyMayBeRecreated(existing, readKeyRecord);
     if (existing) deps().appendLog('gateway', 'system', `The gateway no longer accepts the "${existing.label}" key; creating a new one`);
     // A new key (first run, an app's own, replaced, or the gateway forgot the
-    // old one) starts with no policy. In Private it can't be used until it has
-    // one, or requests could reach any seller while the app says Private.
+    // old one) starts with no policy. In Sealed or Private it can't be used until
+    // it has one, or requests could reach any seller while the app says otherwise.
     const revoke = async (key: StoredGatewayKey) => { if (key.id) await revokeLocalKey(key.id); };
     const applyKeyPrivacy = async (key: StoredGatewayKey, mode: GatewayPrivacyMode): Promise<void> => {
       if (!key.id) throw new Error('The new key has no id on the gateway');
@@ -388,8 +389,8 @@ async function ensureLocalKey(scope: string, appLabel?: string): Promise<StoredG
     const publish = () => publishUnderCurrentPrivacy(
       (mode) => publishKeyWithPolicy({
         create: () => createLocalKey(scopeLabel(scope, appLabel)),
-        // A new key starts Anonymous: only Private needs a policy written first.
-        applyPolicy: mode === 'private' ? (key) => applyKeyPrivacy(key, 'private') : null,
+        // A new key starts Anonymous: only a TEE level needs a policy written first.
+        applyPolicy: mode === 'anonymous' ? null : (key) => applyKeyPrivacy(key, mode),
         revoke,
         save: (key) => setLocalKey(scope, key),
       }),
@@ -615,28 +616,24 @@ export async function getGatewayKeyInfo(): Promise<GatewayKeyInfo | null> {
   }
 }
 
-type KeyPolicyView = { ownerRoutingPolicy: Record<string, unknown> | null; effective: Record<string, unknown> };
-
 async function readKeyPolicy(id: string): Promise<KeyPolicyView> {
   const parsed = await runGatewayJson<Partial<KeyPolicyView>>(['key', 'policy', 'show', id]);
   const owner = parsed.ownerRoutingPolicy;
   return {
     ownerRoutingPolicy: owner && typeof owner === 'object' ? owner : null,
     effective: parsed.effective && typeof parsed.effective === 'object' ? parsed.effective : {},
+    sources: Array.isArray(parsed.sources) ? parsed.sources.filter((source) => Boolean(source) && typeof source === 'object') : [],
   };
 }
 
 /**
- * Sets or removes `requireTee` on the key's owner layer and keeps the rest of
- * that layer as the user left it in the console. The admin layer, where
- * admins set policy, is never touched.
+ * Sets or removes the TEE level (`requireTee` and `teeLevel`) on the key's
+ * owner layer. The admin layer, where admins set policy, is never touched.
  */
 async function applyPrivacyToKey(id: string, mode: GatewayPrivacyMode): Promise<void> {
   const { ownerRoutingPolicy } = await readKeyPolicy(id);
-  const next: Record<string, unknown> = { ...(ownerRoutingPolicy ?? {}) };
-  if (mode === 'private') next['requireTee'] = true;
-  else delete next['requireTee'];
-  if ((ownerRoutingPolicy?.['requireTee'] === true) === (mode === 'private')) return;
+  const next = ownerPolicyFor(ownerRoutingPolicy, mode);
+  if (!next) return;
   if (Object.keys(next).length === 0) {
     await runGatewayCli(['key', 'policy', 'clear', id, '--layer', 'owner']);
     return;
@@ -645,7 +642,7 @@ async function applyPrivacyToKey(id: string, mode: GatewayPrivacyMode): Promise<
   try {
     const file = path.join(dir, 'policy.json');
     await writeFile(file, JSON.stringify(next), { mode: 0o600 });
-    // --confirm-empty: Private stays on even when no TEE seller is online right now.
+    // --confirm-empty: the mode stays on even when no seller that meets it is online right now.
     await runGatewayCli(['key', 'policy', 'set', id, '--layer', 'owner', '--file', file, '--confirm-empty']);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -662,7 +659,7 @@ export function currentPrivacyMode(): GatewayPrivacyMode | null {
 }
 
 /**
- * Anonymous or Private, as the desktop key's routing policy has it. Read in
+ * The privacy mode, as the desktop key's routing policy has it. Read in
  * turn with switches, so a read never lands in the middle of one. `changed`
  * when this read found the mode changed in the console and moved every key to
  * it; judged in turn too, so a switch that ran just before doesn't count.
@@ -677,17 +674,14 @@ async function readGatewayPrivacy(): Promise<GatewayPrivacy> {
   await ensureLocalGateway();
   const key = await ensureLocalKey(DESKTOP_KEY_SCOPE);
   if (!key.id) return { mode: settings.privacy, editable: false, requiredAbove: false };
-  const { ownerRoutingPolicy, effective } = await readKeyPolicy(key.id);
-  const effectiveTee = effective['requireTee'] === true;
-  const requiredAbove = effectiveTee && ownerRoutingPolicy?.['requireTee'] !== true;
-  const mode: GatewayPrivacyMode = effectiveTee ? 'private' : 'anonymous';
+  const { mode, owner, floor } = keyPrivacy(await readKeyPolicy(key.id));
   // The console may have changed it; the key's policy is what routing follows.
-  // Private covers every app, so their keys follow before it is saved or shown.
-  // A requirement the admins set on the desktop key alone is theirs to lift, so
-  // that key is left as it is, but the apps' keys still follow: the app shows
-  // Private, and Private covers every app.
-  if (mode !== settings.privacy) await applyPrivacyToAllKeys(mode, key.id, { desktopKey: !requiredAbove });
-  return { mode, editable: true, requiredAbove };
+  // A mode covers every app, so their keys follow before it is saved or shown.
+  // A level the admins set on the desktop key alone is theirs to lift, so that
+  // key is left as it is, but the apps' keys still follow: the app shows the
+  // mode, and the mode covers every app.
+  if (mode !== settings.privacy) await applyPrivacyToAllKeys(mode, key.id, { desktopKey: owner === mode });
+  return { mode, editable: true, requiredAbove: floor !== 'anonymous', ...(floor !== 'anonymous' ? { requiredMode: floor } : {}) };
 }
 
 const privacySwitches = createSerialQueue();
@@ -710,16 +704,27 @@ async function applyGatewayPrivacy(mode: GatewayPrivacyMode): Promise<GatewayPri
   await ensureLocalGateway();
   const key = await ensureLocalKey(DESKTOP_KEY_SCOPE);
   if (!key.id) throw new Error('The desktop key has no id on the gateway');
+  // Refused before any key changes: the apps' keys would loosen while this one can't.
+  const { floor } = keyPrivacy(await readKeyPolicy(key.id));
+  if (!privacyCovers(mode, floor)) throw new Error(`Your gateway requires at least ${PRIVACY_NAMES[floor]} for this key`);
   await applyPrivacyToAllKeys(mode, key.id);
   return readGatewayPrivacy();
 }
 
-/** The desktop key and every app's own key: Private is promised for the whole gateway. Then saved. */
+/** The gateway's id for a key saved without one, found by its secret and saved with it. */
+async function lookUpKeyId({ scope }: SavedKey): Promise<string | null> {
+  const key = getLocalKey(scope);
+  const id = key && keyIdForSecret(await runGatewayJson(['key', 'list']), key.secret);
+  if (key && id) setLocalKey(scope, { ...key, id });
+  return id;
+}
+
+/** The desktop key and every app's own key: a mode is promised for the whole gateway. Then saved. */
 function applyPrivacyToAllKeys(mode: GatewayPrivacyMode, desktopKeyId: string, { desktopKey = true }: { desktopKey?: boolean } = {}): Promise<void> {
   return applyPrivacyToKeys(
-    mode,
+    { from: getGatewaySettings().privacy, to: mode },
     desktopKeyId,
-    () => listLocalKeys().flatMap((entry) => (entry.id ? [entry.id] : [])),
+    () => savedKeyIds(listLocalKeys(), mode, lookUpKeyId),
     (id) => (id === desktopKeyId && !desktopKey ? Promise.resolve() : applyPrivacyToKey(id, mode)),
     () => updateGatewaySettings({ privacy: mode }),
   );

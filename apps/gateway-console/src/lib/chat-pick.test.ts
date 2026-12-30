@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatModel, ChatModelPeer, RoutePreview } from '../api/types'
-import { autoPick, isFreeOffer, pickModels, pickPeers, verdictsFrom } from './chat-pick'
+import { teeBadgeView } from './tee'
+import { autoPick, chatModelTee, isFreeOffer, pickModels, pickPeers, verdictsFrom } from './chat-pick'
 
 const peer = (peerId: string, input: number, output: number, reputation: number, extra: Partial<ChatModelPeer> = {}): ChatModelPeer => ({
   peerId, name: peerId, toolUse: true, reasoning: false, vision: false, tee: false, inputUsdPerMillion: input, outputUsdPerMillion: output, cachedInputUsdPerMillion: null, reputation, freeTier: null, ...extra,
@@ -33,6 +34,23 @@ describe('chat pickers', () => {
     expect(pickPeers(peers, new Set(), 'price', verdicts).map((p) => p.peerId)).toEqual(['bb', 'cc', 'aa'])
     expect(autoPick(preview)?.peerId).toBe('cc')
     expect(autoPick({ ...preview, modelAllowed: false })).toBeNull()
+  })
+})
+
+describe('chatModelTee', () => {
+  const seller = (peerId: string, teeTier: 'none' | 'sealed' | 'private', ...teeUpstreams: string[]) => peer(peerId, 1, 1, 50, { teeTier, teeUpstreams })
+
+  it('keeps every host the best tier sends prompts to, once, and no other tier\'s', () => {
+    const tee = chatModelTee({ peers: [seller('aa', 'sealed', 'api.example.com'), seller('bb', 'sealed', 'eu.example.net', 'api.example.com'), seller('cc', 'none', 'relay.example'), peer('dd', 1, 1, 50)] })
+    expect(tee).toEqual({ teeTier: 'sealed', teeUpstreams: ['api.example.com', 'eu.example.net'] })
+    const badge = teeBadgeView(tee)!
+    expect(badge.label).toBe('Sealed (TEE)')
+    for (const host of tee.teeUpstreams) expect(badge.title).toContain(host)
+    expect(chatModelTee({ peers: [seller('aa', 'sealed', 'api.example.com'), seller('bb', 'private', 'tee.example')] })).toEqual({ teeTier: 'private', teeUpstreams: ['tee.example'] })
+  })
+
+  it('names no host when no seller earned a tier', () => {
+    expect(chatModelTee({ peers: [seller('cc', 'none', 'relay.example')] })).toEqual({ teeTier: 'none', teeUpstreams: [] })
   })
 })
 

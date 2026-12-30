@@ -25,7 +25,7 @@ import { VprHeaderActions } from './vpr/VprHeaderActions';
 import { PrivacySwitchDialog } from './vpr/PrivacyToggle';
 import { setPrivateNight } from '../lib/theme';
 import styles from './VprShell.module.scss';
-import { usePrivateMode } from '../hooks/usePrivateMode';
+import { useCatalogStale, useTeeMode } from '../hooks/usePrivacyMode';
 
 /* Views built on VprPage carry Help and API keys inside their pinned header,
    so the shell's floating toolbar would duplicate them. */
@@ -89,26 +89,31 @@ export function VprShell({ activeView, onSelectView, onNavigateBack, children }:
   }), shallowEqual);
   const gateway = useCachedResource(gatewayResource);
   const gatewayStatus = gateway.data?.status;
-  const privateMode = usePrivateMode();
+  const teeMode = useTeeMode();
 
   // The gateway's model list follows the mode, wherever the user has gone by
   // the time a switch lands.
   const { switching: privacySwitching } = usePrivacySwitch();
   const privacy = useCachedResource(privacyResource);
   const landedMode = privacySwitching ? null : privacy.data?.mode ?? null;
-  const lastLandedMode = useRef(landedMode);
+  const catalogStale = useCatalogStale();
+  // Null until a mode has landed, the one already known at launch included.
+  const lastLandedMode = useRef<typeof landedMode>(null);
   useEffect(() => {
     if (!landedMode) return;
     const changed = lastLandedMode.current !== null && lastLandedMode.current !== landedMode;
+    const staleOnFirstRead = lastLandedMode.current === null && catalogStale;
     lastLandedMode.current = landedMode;
     if (changed) void actions.privacySwitchLanded(landedMode);
-  }, [actions, landedMode]);
+    // The first read of the mode can find the list already read under another one.
+    else if (staleOnFirstRead) void actions.refreshChatModels(true);
+  }, [actions, landedMode]); // eslint-disable-line react-hooks/exhaustive-deps -- judged once, as a mode lands
 
-  // Private shows the night palette everywhere while it's on.
+  // Sealed and Private show the night palette everywhere while they're on.
   useEffect(() => {
-    setPrivateNight(privateMode);
+    setPrivateNight(teeMode);
     return () => setPrivateNight(false);
-  }, [privateMode]);
+  }, [teeMode]);
 
   const [appVersion, setAppVersion] = useState<string>(
     typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '',

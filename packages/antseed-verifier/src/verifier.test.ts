@@ -1,8 +1,11 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest'
 import { randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
 import type { SellerRequest, SellerResponse, VerifyContext } from './antseed-node-types.js'
-import { runVerify } from './verifier.js'
+import verifierPlugin, { runVerify } from './verifier.js'
+import prover from './prover.js'
+import { noncePubkeySha256V1 } from './report-data.js'
 import {
   ATTEST_PATH,
   VERIFIER_ID,
@@ -23,6 +26,7 @@ import {
   MAX_ATTESTED_BODY_INJECT_LENGTH as NODE_MAX_ATTESTED_BODY_INJECT_LENGTH,
   MAX_ATTESTED_CONFIG_JSON_LENGTH as NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH,
   parseAttestedSellerConfig,
+  parseAttestedTeeFacts,
 } from '../../node/src/verification/tee-status.js'
 
 // A seller key pair. seller-bound signatures must recover to this peer id.
@@ -126,6 +130,11 @@ function makeCtx(
 
 const findClaim = (r: { claims: { claim: string; ok: boolean; detail?: string }[] }, id: string) =>
   r.claims.find((c) => c.claim === id)
+
+it('both halves report the package version', async () => {
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }
+  expect([verifierPlugin.version, prover.version]).toEqual([version, version])
+})
 
 describe('runVerify — request shape', () => {
   it('POSTs the reserved path with a 32-byte nonce and the full cap menu', async () => {
@@ -254,6 +263,111 @@ describe('runVerify — measured-image policy from env', () => {
   })
 })
 
+describe('runVerify — typed TEE facts', () => {
+  const POLICY = 'ANTSEED_VERIFIER_MEASURED_IMAGE_POLICY'
+  const MEASURED_POLICY = JSON.stringify({ approvedMeasurements: [{ mrtd: '07'.repeat(48) }] })
+  const PUBKEY = 'cHVia2V5'
+  const HASH = '07'.repeat(48)
+  const GPU = 'seller-provider-gpu-cc'
+  afterEach(() => { delete process.env[POLICY]; delete process.env['ANTSEED_VERIFIER_GPU_MODE'] })
+
+  /** A round whose provider quote is bound to it (or not), fetched from `origin`. */
+  async function round({ bound = true, wrongKey = false, origin = 'https://upstream.example', gpu = false }: { bound?: boolean; wrongKey?: boolean; origin?: string; gpu?: boolean } = {}) {
+    const { ctx } = makeCtx(async (nonce) => {
+      const scheme = 'nonce-pubkey-sha256-v1'
+      const bundle = {
+        'seller-node-tee-genuine': nodeQuoteEvidence(nonce),
+        'seller-provider-tee-genuine': encodeTeeTdxEvidence(
+          noncePubkeySha256V1.build(nonce, { e2ePubkey: PUBKEY }), undefined,
+          bound ? { scheme, ingredients: { e2ePubkey: wrongKey ? 'b3RoZXI=' : PUBKEY } } : undefined, { origin }),
+        ...(gpu ? { [GPU]: new TextEncoder().encode('{}') } : {}),
+      }
+      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+    })
+    const result = await runVerify(ctx, okVerify)
+    return { result, facts: result.metadata?.['teeFacts'] }
+  }
+
+  it('reports a measured provider quote bound to this round, with its origin', async () => {
+    process.env[POLICY] = MEASURED_POLICY
+    const { result, facts } = await round()
+    expect(findClaim(result, MEASURED)?.ok).toBe(true)
+    expect(facts).toStrictEqual({
+      schemaVersion: 1, nodeVerified: true, providerTeeVerified: true, providerFreshnessBound: true,
+      providerMeasured: true, providerGpuCcStatus: 'absent', providerOrigin: 'https://upstream.example',
+    })
+    expect(parseAttestedTeeFacts(facts)).toStrictEqual(facts)
+  })
+
+  it('never reports an unbound provider quote as fresh or measured, although both claims pass', async () => {
+    process.env[POLICY] = MEASURED_POLICY
+    const { result, facts } = await round({ bound: false })
+    expect(findClaim(result, PROVIDER)?.ok).toBe(true)
+    expect(findClaim(result, MEASURED)?.ok).toBe(true)
+    expect(facts).toMatchObject({ providerTeeVerified: true, providerFreshnessBound: false, providerMeasured: false })
+  })
+
+  it('reports nothing of a provider quote that fails its binding or comes from another host', async () => {
+    process.env[POLICY] = MEASURED_POLICY
+    for (const options of [{ wrongKey: true }, { origin: 'https://other.example' }]) {
+      const { result, facts } = await round(options)
+      expect(findClaim(result, PROVIDER)?.ok).toBe(false)
+      expect(facts).toStrictEqual({
+        schemaVersion: 1, nodeVerified: true, providerTeeVerified: false, providerFreshnessBound: false,
+        providerMeasured: false, providerGpuCcStatus: 'absent',
+      })
+    }
+  })
+
+  it('is fresh but not measured without a measured-image policy', async () => {
+    expect((await round()).facts).toMatchObject({ providerFreshnessBound: true, providerMeasured: false })
+  })
+
+  it('reports GPU evidence that did not verify as failed, not absent', async () => {
+    process.env['ANTSEED_VERIFIER_GPU_MODE'] = 'local'
+    const { result, facts } = await round({ gpu: true })
+    expect(findClaim(result, claimId(GPU))?.ok).toBe(false)
+    expect(facts).toMatchObject({ providerGpuCcStatus: 'failed' })
+  })
+
+  it.each([
+    ['invalid JSON', '{'],
+    ['a repeated key', `{"approvedMeasurements":[],"approved\\u004deasurements":[{"mrtd":"${'07'.repeat(48)}"}]}`],
+    ['not an object', '[]'],
+    ['a wrong shape', '{"approvedMeasurements":{"mrtd":"07"}}'],
+    ['a wrong entry', '{"approvedMeasurements":[{"mrtd":7}]}'],
+    ['an unreadable file', '@/nonexistent/policy.json'],
+    ['no fields', '{}'],
+    ['an empty list', '{"approvedMeasurements":[]}'],
+    ['a misspelled list', `{"approvedMeasurement":[{"mrtd":"${HASH}"}]}`],
+    ['a field beside the list', `{"approvedMeasurements":[{"mrtd":"${HASH}"}],"approvedImages":[]}`],
+    ['an empty entry', '{"approvedMeasurements":[{}]}'],
+    ['an empty measurement', '{"approvedMeasurements":[{"mrtd":""}]}'],
+    ['a measurement that is not hex', `{"approvedMeasurements":[{"mrtd":"${'zz'.repeat(48)}"}]}`],
+    ['a measurement that is too short', `{"approvedMeasurements":[{"mrtd":"${'07'.repeat(47)}"}]}`],
+    ['a measurement that is too long', `{"approvedMeasurements":[{"mrtd":"${HASH}\\n"}]}`],
+    ['a misspelled register', `{"approvedMeasurements":[{"mrtd":"${HASH}","rtmr":"${HASH}"}]}`],
+    ['one bad entry after a good one', `{"approvedMeasurements":[{"mrtd":"${HASH}"},{"mrtd":"${HASH}","rtmr1":"0x07"}]}`],
+  ])('fails closed on a configured policy with %s', async (_label, policy) => {
+    process.env[POLICY] = policy
+    const { result, facts } = await round()
+    expect(findClaim(result, MEASURED)).toMatchObject({ ok: false, detail: expect.stringMatching(/malformed measured-image policy/) })
+    expect(facts).toMatchObject({ malformedPolicy: true, providerMeasured: false })
+    // Also when there is no provider quote to measure.
+    const { ctx } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))
+    const nodeOnly = await runVerify(ctx, okVerify)
+    expect(findClaim(nodeOnly, MEASURED)?.detail).toMatch(/malformed measured-image policy/)
+    expect(nodeOnly.metadata?.['teeFacts']).toMatchObject({ malformedPolicy: true })
+  })
+
+  it('treats a blank policy as none', async () => {
+    process.env[POLICY] = '  '
+    const { result, facts } = await round()
+    expect(findClaim(result, MEASURED)?.detail).toMatch(/no approved measurement set configured/)
+    expect(facts).not.toHaveProperty('malformedPolicy')
+  })
+})
+
 describe('runVerify — required caps gate ok (all return ok:false, never throw)', () => {
   it('fails overall when the node tee TCB is unacceptable', async () => {
     const outOfDate: VerifyQuoteFn = async () => ({ status: 'OutOfDate', td: td() })
@@ -361,6 +475,17 @@ describe('runVerify — transport failures fail every required cap', () => {
     expect(r.claims.every((c) => !c.ok)).toBe(true)
     expect(r.claims[0]?.detail).toMatch(/HTTP 402/)
     expect(onlyRequired(r)).toEqual([BOUND, NODE].sort())
+    expect(r.metadata).toBeUndefined()
+  })
+
+  it('marks an unreachable seller as transient, but not an answer of its prover', async () => {
+    for (const [statusCode, metadata] of [[502, { transient: true }], [503, { transient: true }], [504, { transient: true }], [500, undefined], [404, undefined]] as const) {
+      const { ctx } = makeCtx(() => ({ statusCode, headers: {}, body: new Uint8Array() }))
+      const r = await runVerify(ctx, okVerify)
+      expect(r.ok).toBe(false)
+      expect(r.claims.every((c) => !c.ok)).toBe(true)
+      expect(r.metadata, String(statusCode)).toEqual(metadata)
+    }
   })
 
   it('fails on a malformed (non-JSON) response body', async () => {
@@ -387,11 +512,17 @@ describe('runVerify — transport failures fail every required cap', () => {
     const r = await runVerify(ctx, okVerify)
     expect(r.ok).toBe(false)
     expect(r.claims[0]?.detail).toMatch(/attestation request failed: peer unreachable/)
-    expect(r.metadata).toBeUndefined()
+    expect(r.metadata).toEqual({ transient: true })
   })
 })
 
 describe('runVerify — attested sellerConfig metadata', () => {
+  /** The facts of a verified node that brought no provider evidence. */
+  const teeFacts = {
+    schemaVersion: 1, nodeVerified: true, providerTeeVerified: false, providerFreshnessBound: false,
+    providerMeasured: false, providerGpuCcStatus: 'absent',
+  }
+
   const sampleConfig = JSON.stringify({
     seller: {
       providers: {
@@ -494,6 +625,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
         configJson: returnedConfig(),
         ...(bodyInject !== undefined ? { bodyInject } : {}),
       },
+      teeFacts,
     })
     expect(parseAttestedSellerConfig(dstackRes.metadata?.['sellerConfig'])).toStrictEqual(dstackRes.metadata?.['sellerConfig'])
 
@@ -505,6 +637,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
         configJson: returnedConfig(),
         ...(bodyInject !== undefined ? { bodyInject } : {}),
       },
+      teeFacts,
     })
     expect(parseAttestedSellerConfig(csRes.metadata?.['sellerConfig'])).toStrictEqual(csRes.metadata?.['sellerConfig'])
   })
@@ -582,16 +715,22 @@ describe('runVerify — attested sellerConfig metadata', () => {
       claude: { plugin: 'anthropic' },
     } } }
 
-    // Also with repeated keys: the last one counts, and the earlier one is not returned either.
+    const res = await run(JSON.stringify(complete, null, 2), '{"custom_flag":true}')
+    expect(findClaim(res, NODE)).toMatchObject({ ok: true })
+    expect(res.ok).toBe(true)
+    const { configJson, ...others } = res.metadata?.['sellerConfig'] as { configJson: string }
+    expect(JSON.parse(configJson)).toStrictEqual(returned)
+    expect(others).toStrictEqual({ platform, bodyInject: '{"custom_flag":true}' })
+    expect(JSON.stringify(res)).not.toMatch(/example-secret|OPENAI_API_KEY|ALERTS_TELEGRAM/)
+
+    // Text that the seller could read another way than this check is refused, and so is absurd nesting.
     const repeated = `{"seller":${JSON.stringify({ alerts, providers: hidden })},${JSON.stringify(complete).slice(1)}`
-    for (const config of [JSON.stringify(complete, null, 2), repeated]) {
-      const res = await run(config, '{"custom_flag":true}')
-      expect(findClaim(res, NODE)).toMatchObject({ ok: true })
-      expect(res.ok).toBe(true)
-      const { configJson, ...others } = res.metadata?.['sellerConfig'] as { configJson: string }
-      expect(JSON.parse(configJson)).toStrictEqual(returned)
-      expect(others).toStrictEqual({ platform, bodyInject: '{"custom_flag":true}' })
-      expect(JSON.stringify(res)).not.toMatch(/example-secret|OPENAI_API_KEY|ALERTS_TELEGRAM/)
+    const nested = `${sampleConfig.slice(0, -1)},"telemetry":{"extra":${'['.repeat(100_000)}${']'.repeat(100_000)}}}`
+    for (const [config, reason] of [[repeated, /repeats the key "seller"/], [nested, /nested more than 64 levels/]] as const) {
+      const ambiguous = await run(config)
+      expect(ambiguous.ok).toBe(false)
+      expect(findClaim(ambiguous, NODE)?.detail).toMatch(reason)
+      expect(ambiguous.metadata).toBeUndefined()
     }
 
     // The settings that are not returned are still checked: a config that breaks a rule there is refused.
@@ -620,6 +759,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
         configJson: returnedConfig(),
         bodyInject: atLimit,
       },
+      teeFacts,
     })
     expect(parseAttestedSellerConfig(atLimitRes.metadata?.['sellerConfig'])).toStrictEqual(atLimitRes.metadata?.['sellerConfig'])
 
@@ -632,6 +772,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
         configJson: returnedConfig(),
         bodyInjectOmitted: true,
       },
+      teeFacts,
     })
     expect(parseAttestedSellerConfig(overLimitRes.metadata?.['sellerConfig'])).toStrictEqual(overLimitRes.metadata?.['sellerConfig'])
   })
@@ -651,6 +792,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
         platform: 'dstack',
         configJson: returnedConfig(JSON.parse(atLimit).seller.providers.primary.services['model-a'].upstreamModel),
       },
+      teeFacts,
     })
     expect(parseAttestedSellerConfig(atLimitRes.metadata?.['sellerConfig'])).toStrictEqual(atLimitRes.metadata?.['sellerConfig'])
 
@@ -659,7 +801,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(overLimitRes.ok).toBe(true)
     expect(findClaim(overLimitRes, NODE)?.ok).toBe(true)
     expect(findClaim(overLimitRes, claimId('seller-node-upstreams'))?.ok).toBe(true)
-    expect(overLimitRes.metadata).toBeUndefined()
+    expect(overLimitRes.metadata).toStrictEqual({ teeFacts })
   })
 
   it('returns the same for a gzipped Confidential Space config as for the plain one', async () => {
@@ -667,7 +809,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     const plain = await runConfidentialSpaceWith(sampleConfig, inject)
     const gzipped = await runConfidentialSpaceWith(sampleConfig, inject, true)
     expect(gzipped.ok).toBe(true)
-    expect(gzipped.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig(), bodyInject: inject } })
+    expect(gzipped.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig(), bodyInject: inject }, teeFacts })
     expect(gzipped.metadata).toStrictEqual(plain.metadata)
   })
 
@@ -681,15 +823,11 @@ describe('runVerify — attested sellerConfig metadata', () => {
       expect(res.ok).toBe(true)
       expect(findClaim(res, NODE)?.ok).toBe(true)
       expect(findClaim(res, claimId('seller-node-upstreams'))?.ok).toBe(true)
-      expect(res.metadata !== undefined).toBe(returned)
+      expect(res.metadata?.['sellerConfig'] !== undefined).toBe(returned)
     }
   })
 
   it('passes the seller whatever happens to the returned copy', async () => {
-    const nested = await runConfidentialSpaceWith(`${sampleConfig.slice(0, -1)},"telemetry":{"extra":${'['.repeat(100_000)}${']'.repeat(100_000)}}}`)
-    expect(nested.ok).toBe(true)
-    expect(nested.metadata).toStrictEqual({ sellerConfig: { platform: 'confidential-space', configJson: returnedConfig() } })
-
     // An address with an international name gets longer as an origin: here the copy grows over the cap.
     const { seller } = JSON.parse(sampleConfig)
     const fallbackUpstreams = Array(9_000).fill({ baseUrl: 'https://\u00fc.io' })
@@ -698,7 +836,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
     const grown = await runConfidentialSpaceWith(config)
     expect(findClaim(grown, claimId('seller-node-upstreams'))).toMatchObject({ ok: true, detail: 'https://api.example.com, https://xn--tda.io' })
     expect(grown.ok).toBe(true)
-    expect(grown.metadata).toBeUndefined()
+    expect(grown.metadata).toStrictEqual({ teeFacts })
   })
 
   it('omits metadata on Confidential Space token failure and unapproved dstack app compose', async () => {

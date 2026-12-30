@@ -22,7 +22,7 @@ export function mockChatModels(): ChatModel[] {
       peers: [
         // Free for Beta's stakers (45M power gets 200 a day); everyone else pays.
         peer(PEER_B, 'Fake Seller Beta', 0.6, 2.5, 81, {
-          vision: true, tee: true,
+          vision: true, tee: true, teeTier: 'sealed', teeUpstreams: ['api.deepseek.com'],
           freeTier: { base: { maxRequestsPerAddress: 200, maxRequestsPerIp: null, windowMs: 86_400_000, stakersOnly: true }, stakeTiers: [{ minPower: 45_000_000, multiplier: 1 }] },
         }),
         peer(PEER_A, 'Fake Seller Alpha', 0.72, 2.8, 74),

@@ -25,14 +25,33 @@ import { freeTierProgramForService, isPricedService, type FreeTierProgram } from
 import type { RoutingProtocol, ServiceHealth, ServicePerformance } from '@antseed/node'
 import type { RouterOptionSpec } from '@antseed/router-core'
 import type { RetailPrice, RetailPriceMap } from '@antseed/node/retail-prices'
-import { TEE_VERIFIER_ID, type TeeScope } from '@antseed/node/tee-status'
+import { TEE_VERIFIER_ID, type TeeClassification, type TeeDisclosure, type TeeScope, type TeeTier } from '@antseed/node/tee-status'
 import { videoOfferPrice } from './video-price.js'
 
 export { effectiveModelReputationScore } from '@antseed/node'
 
 export type NetworkModelType = NetworkServiceOffer['type']
 
-export type NetworkModelPeerOffer = {
+/** What a seller's attestation proves for one of its services; empty while none is known. */
+export interface TeeOfferFields {
+  teeTier?: TeeTier
+  /** Hosts the seller's attested config sends this service's prompts to. */
+  teeUpstreams?: string[]
+  teeDisclosures?: TeeDisclosure[]
+  teePlatform?: NonNullable<TeeClassification['platform']>
+}
+
+export function teeOfferFields(classification: TeeClassification | null | undefined): TeeOfferFields {
+  if (!classification) return {}
+  return {
+    teeTier: classification.tier,
+    teeUpstreams: classification.upstreamHosts,
+    teeDisclosures: classification.disclosures,
+    ...(classification.platform ? { teePlatform: classification.platform } : {}),
+  }
+}
+
+export type NetworkModelPeerOffer = TeeOfferFields & {
   unitBillingModels?: NetworkServiceOffer['unitBillingModels']
   advertisedVerifierIds?: string[]
   /** For a proven TEE seller: whether its model provider is attested too (`end-to-end`) or only the seller (`seller-node`). */
@@ -158,6 +177,8 @@ export type NetworkModelBuildOptions = {
   offerFilter?: (offer: NetworkServiceOffer) => boolean
   /** How far a seller's passed TEE attestation reaches (null when none passed); the others' offers don't list the TEE verifier. */
   teeScope?: (peer: PeerInfo) => TeeScope | null
+  /** The TEE tier a seller's passed attestation earns for this very offer. */
+  teeClassification?: (peer: PeerInfo, offer: NetworkServiceOffer) => TeeClassification | null
   /** `buildNetworkServiceOffers(peers)`, when the caller already built it. */
   offers?: NetworkServiceOffer[]
   /** Retail prices by canonical model key; text models found there list them as `reference_price`. */
@@ -176,12 +197,12 @@ function referencePriceFields(price: RetailPrice): NetworkModelReferencePrice {
 function teeFields(
   offer: NetworkServiceOffer,
   peer: PeerInfo | undefined,
-  scopeOf: NetworkModelBuildOptions['teeScope'],
-): Pick<NetworkModelPeerOffer, 'advertisedVerifierIds' | 'teeScope'> {
+  { teeScope: scopeOf, teeClassification: classify }: Pick<NetworkModelBuildOptions, 'teeScope' | 'teeClassification'>,
+): Pick<NetworkModelPeerOffer, 'advertisedVerifierIds' | 'teeScope' | keyof TeeOfferFields> {
   if (!scopeOf || !offer.advertisedVerifierIds?.includes(TEE_VERIFIER_ID)) return { advertisedVerifierIds: offer.advertisedVerifierIds }
   const scope = peer ? scopeOf(peer) : null
   return scope
-    ? { advertisedVerifierIds: offer.advertisedVerifierIds, teeScope: scope }
+    ? { advertisedVerifierIds: offer.advertisedVerifierIds, teeScope: scope, ...(peer ? teeOfferFields(classify?.(peer, offer)) : {}) }
     : { advertisedVerifierIds: offer.advertisedVerifierIds.filter((id) => id !== TEE_VERIFIER_ID) }
 }
 
@@ -363,7 +384,7 @@ export function buildNetworkModels(
     const freeTier = freeTierProgramForService(peer?.capabilities, offer.serviceId, priced, { video: offer.type === 'video' })
     const video = offer.type === 'video' ? videoOfferPrice(offer) : null
     entry.peers.push({
-      ...teeFields(offer, peer, options.teeScope),
+      ...teeFields(offer, peer, options),
       peerId: offer.peerId,
       ...(offer.displayName ? { displayName: offer.displayName } : {}),
       provider: offer.provider,

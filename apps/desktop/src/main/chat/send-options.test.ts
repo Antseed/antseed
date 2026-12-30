@@ -10,16 +10,18 @@ test('the send-stream handler hands the run the renderer\'s sendId, so its termi
     // What streaming-run tags its done and abort events with.
     return sendTagOf(options);
   });
-  const tag = await handler({}, 'conv-1', 'hi', 'model-a', undefined, 'manual', { requirePrivate: true, sendId: 7 });
-  assert.deepEqual(seen, [{ requirePrivate: true, allowPrivateHistory: false, sendId: 7 }]);
+  const tag = await handler({}, 'conv-1', 'hi', 'model-a', undefined, 'manual', { requirePrivacy: 'private', sendId: 7 });
+  assert.deepEqual(seen, [{ requirePrivacy: 'private', sendId: 7 }]);
   assert.deepEqual(tag, { sendId: 7 });
 });
 
 test('stream options read from IPC keep only well-formed values', () => {
-  assert.deepEqual(streamOptionsFrom(undefined), { requirePrivate: false, allowPrivateHistory: false });
-  assert.deepEqual(streamOptionsFrom({ sendId: '7', requirePrivate: 'yes' }), { requirePrivate: false, allowPrivateHistory: false });
-  assert.deepEqual(streamOptionsFrom({ sendId: 1.5 }), { requirePrivate: false, allowPrivateHistory: false });
-  assert.deepEqual(streamOptionsFrom({ allowPrivateHistory: true, sendId: 3 }), { requirePrivate: false, allowPrivateHistory: true, sendId: 3 });
+  assert.deepEqual(streamOptionsFrom(undefined), {});
+  assert.deepEqual(streamOptionsFrom({ sendId: '7' }), {});
+  assert.deepEqual(streamOptionsFrom({ sendId: 1.5 }), {});
+  assert.deepEqual(streamOptionsFrom({ requirePrivacy: 'sealed', historyAllowedIn: 'sealed', sendId: 3 }), { requirePrivacy: 'sealed', historyAllowedIn: 'sealed', sendId: 3 });
+  // A requirement it can't read is the strictest, and a consent it can't read is none.
+  assert.deepEqual(streamOptionsFrom({ requirePrivacy: 'yes', historyAllowedIn: 'yes' }), { requirePrivacy: 'private' });
   assert.deepEqual(sendTagOf({}), {});
 });
 
