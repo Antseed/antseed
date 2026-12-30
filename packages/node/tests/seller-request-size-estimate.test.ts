@@ -12,6 +12,7 @@ import { VerificationMux } from '../src/verification/index.js';
 
 const encoder = new TextEncoder();
 const BUYER = '22'.repeat(20);
+const OTHER_BUYER = '33'.repeat(20);
 const CHANNEL = '0x' + 'ab'.repeat(32);
 /** $1 per million tokens: N tokens price to exactly N base units. */
 const PRICE = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
@@ -96,7 +97,7 @@ function paymentManager(reserveMax: bigint) {
   };
 }
 
-interface ServeOptions { limiter?: SellerBuyerLimiter; freeTier?: SellerFreeTierLimiter; price?: typeof PRICE; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint }
+interface ServeOptions { buyer?: string; limiter?: SellerBuyerLimiter; freeTier?: SellerFreeTierLimiter; price?: typeof PRICE; reserveMax?: bigint; reserveEstimateOverdraftUsdc?: bigint }
 
 /** Serves one request and returns the status the buyer is answered. */
 const serve = async (body: Uint8Array, options: ServeOptions) => (await serveAndCharge(body, options)).statusCode;
@@ -117,7 +118,7 @@ async function serveAndCharge(body: Uint8Array, options: ServeOptions) {
     ...(options.reserveEstimateOverdraftUsdc !== undefined ? { reserveEstimateOverdraftUsdc: options.reserveEstimateOverdraftUsdc } : {}),
   });
   const conn = { send: vi.fn(), hasRemoteCapability: vi.fn(() => false) };
-  const { mux } = handler.handleConnection(conn as any, BUYER, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
+  const { mux } = handler.handleConnection(conn as any, options.buyer ?? BUYER, { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() } as any, new VerificationMux(conn as any));
   await mux.handleFrame({
     type: MessageType.HttpRequest,
     messageId: 1,
@@ -290,6 +291,34 @@ describe('seller pre-request size estimate', () => {
 
     it.each(TEXT_IN_IMAGE_PARTS)('does not cover %s over its input limit', async (_place, part) => {
       expect(await serveAndCharge(withScreenshot(part), allowance())).toEqual({ statusCode: 200, charged: 1_304n });
+    });
+  });
+
+  describe('a conversation with images moved from another buyer', () => {
+    /** Nine turns with an image each: about 42,000 tokens of tracked messages by their size, 12,000 as attachments. */
+    const history = encoder.encode(JSON.stringify({ model: 'test-model', max_tokens: 1_000, messages: Array.from({ length: 9 }, (_, i) => ({
+      role: 'user',
+      content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${SCREENSHOT.slice(i * 28_000, (i + 1) * 28_000)}` } }],
+    })) }));
+    const program = { maxRequestsPerAddress: 10, movedConversations: 'refuse' } as const;
+
+    it('is refused on a free service', async () => {
+      const freeTier = new SellerFreeTierLimiter(program);
+      expect(await serve(history, { freeTier })).toBe(200);
+      expect(await serve(history, { freeTier })).toBe(200);
+      expect(await serve(history, { freeTier, buyer: OTHER_BUYER })).toBe(403);
+    });
+
+    it('is charged on a priced service with a free allowance', async () => {
+      const options = { price: PRICE, freeTier: new SellerFreeTierLimiter({ services: { 'test-model': program } }) };
+      expect(await serveAndCharge(history, options)).toEqual({ statusCode: 200, charged: 0n });
+      expect(await serveAndCharge(history, { ...options, buyer: OTHER_BUYER })).toEqual({ statusCode: 200, charged: 1_304n });
+    });
+
+    it("counts its images as attachments for a new buyer's input limit", async () => {
+      const freeTier = new SellerFreeTierLimiter({ ...program, newBuyerMaxInputTokens: 20_000 });
+      expect(await serve(history, { freeTier })).toBe(200);
+      expect(await serve(history, { freeTier, buyer: OTHER_BUYER })).toBe(403);
     });
   });
 });

@@ -193,6 +193,7 @@ describe('SellerFreeTierLimiter', () => {
       buyerPeerId,
       service: 'free',
       inputTokens: () => inputTokens,
+      bodyBytes: 252_000,
       body: () => history,
       nowMs,
     });
@@ -251,8 +252,16 @@ describe('SellerFreeTierLimiter', () => {
       expect(logged.wouldRefuse).toMatchObject({ reason: 'moved_conversation' });
 
       const body = vi.fn(() => history);
-      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 1_000), body }).wouldRefuse).toBeNull();
+      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 1_000), bodyBytes: 127_999, body }).wouldRefuse).toBeNull();
       expect(body).not.toHaveBeenCalled();
+    });
+
+    it('finds a moved conversation whatever its estimated input tokens, which it does not ask for', () => {
+      const limiter = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, movedConversations: 'refuse' });
+      const inputTokens = vi.fn(() => 1_000);
+      limiter.screen({ ...screenInput(BUYER, 1_000), inputTokens }).served();
+      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 1_000), inputTokens }).refusal).toMatchObject({ reason: 'moved_conversation' });
+      expect(inputTokens).not.toHaveBeenCalled();
     });
 
     it('describes the screening settings', () => {

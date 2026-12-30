@@ -23,7 +23,7 @@ import {
 } from './free-tier-delegation.js';
 import {
   FreeTierConversationTracker,
-  MOVED_MIN_TOKENS,
+  MOVED_MIN_BODY_BYTES,
   fingerprintConversation,
   type MovedConversation,
 } from './free-tier-conversations.js';
@@ -108,8 +108,10 @@ export interface FreeTierScreenInput {
   service: string;
   standing?: FreeTierStakeStanding | null;
   paid?: boolean;
-  /** Estimated input tokens; called only when a check needs it. */
+  /** Estimated input tokens, for `newBuyerMaxInputTokens`; called only when that is set. */
   inputTokens: () => number;
+  /** Size of the request body, which decides whether it can hold a moved conversation. */
+  bodyBytes: number;
   /** The parsed request body; called only when a check needs it. */
   body: () => unknown;
   nowMs?: number;
@@ -492,9 +494,9 @@ export class SellerFreeTierLimiter {
     const policy = this._policyFor(input.service, input.paid === true);
     if (!policy || (policy.newBuyerMaxInputTokens === null && policy.movedConversations === null)) return SERVE;
     if (input.standing && freeTierStakeTierForPower(policy.stakeTiers, input.standing.power)) return SERVE;
-    const inputTokens = input.inputTokens();
     const nowMs = input.nowMs ?? Date.now();
     const buyerAddress = peerIdToAddress(input.buyerPeerId).toLowerCase();
+    const inputTokens = policy.newBuyerMaxInputTokens === null ? 0 : input.inputTokens();
     if (policy.newBuyerMaxInputTokens !== null && inputTokens > policy.newBuyerMaxInputTokens) {
       const windowStart = nowMs - policy.windowMs;
       const used = this._storage
@@ -512,7 +514,7 @@ export class SellerFreeTierLimiter {
       }
     }
     // Too small to carry a moved conversation's worth of history: nothing to parse.
-    if (policy.movedConversations === null || inputTokens < MOVED_MIN_TOKENS) return SERVE;
+    if (policy.movedConversations === null || input.bodyBytes < MOVED_MIN_BODY_BYTES) return SERVE;
     const fingerprint = fingerprintConversation(input.body());
     if (!fingerprint) return SERVE;
     const served = () => this._conversations.record(buyerAddress, fingerprint, nowMs);

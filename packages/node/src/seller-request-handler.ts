@@ -2021,6 +2021,7 @@ export class SellerRequestHandler {
       standing,
       paid: input.paid,
       inputTokens: input.inputTokens,
+      bodyBytes: input.body.byteLength,
       body: () => tryParseJsonObject(input.body),
     });
     const ip = input.remoteAddress ?? 'unknown';
