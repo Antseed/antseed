@@ -184,6 +184,11 @@
               "name": "penaltyBps",
               "type": "uint16",
               "internalType": "uint16"
+            },
+            {
+              "name": "requiredReports",
+              "type": "uint8",
+              "internalType": "uint8"
             }
           ]
         }
@@ -736,19 +741,6 @@
     },
     {
       "type": "function",
-      "name": "requiredFaultReports",
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "",
-          "type": "uint8",
-          "internalType": "uint8"
-        }
-      ],
-      "stateMutability": "view"
-    },
-    {
-      "type": "function",
       "name": "requiredRole",
       "inputs": [],
       "outputs": [
@@ -901,6 +893,11 @@
               "name": "penaltyBps",
               "type": "uint16",
               "internalType": "uint16"
+            },
+            {
+              "name": "requiredReports",
+              "type": "uint8",
+              "internalType": "uint8"
             }
           ]
         }
@@ -931,6 +928,11 @@
               "name": "penaltyBps",
               "type": "uint16",
               "internalType": "uint16"
+            },
+            {
+              "name": "requiredReports",
+              "type": "uint8",
+              "internalType": "uint8"
             }
           ]
         }
@@ -993,11 +995,6 @@
         },
         {
           "name": "requiredUndeterminedReports_",
-          "type": "uint8",
-          "internalType": "uint8"
-        },
-        {
-          "name": "requiredFaultReports_",
           "type": "uint8",
           "internalType": "uint8"
         },
@@ -1367,6 +1364,11 @@
               "name": "penaltyBps",
               "type": "uint16",
               "internalType": "uint16"
+            },
+            {
+              "name": "requiredReports",
+              "type": "uint8",
+              "internalType": "uint8"
             }
           ]
         },
@@ -1480,12 +1482,6 @@
         },
         {
           "name": "requiredUndeterminedReports",
-          "type": "uint8",
-          "indexed": false,
-          "internalType": "uint8"
-        },
-        {
-          "name": "requiredFaultReports",
           "type": "uint8",
           "indexed": false,
           "internalType": "uint8"
