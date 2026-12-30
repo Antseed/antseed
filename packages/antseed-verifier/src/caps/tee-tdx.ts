@@ -104,12 +104,8 @@ export type VerifyQuoteFn = (
  * seller-bound can hash the same bytes). `td` is present only when DCAP parsing yields
  * a TDX report.
  */
-export interface ParsedTdxQuote {
+export interface ParsedTdxQuote extends RawTdxVerification {
   quoteEvidence: Uint8Array
-  status: string
-  td: TdMeasurements | null
-  /** What the quote was verified with, to replay the check later. */
-  verifiedWith?: TdxVerificationRecord
   /** The provider-declared report_data binding, if the evidence carried one. */
   binding?: ReportDataBinding
   /** dstack RTMR3 event log, if the evidence carried one. */
@@ -319,7 +315,7 @@ export async function verifyTdxEvidence(
   try {
     const raw = await verifyQuote(quote, collateral, nowSecs)
     return {
-      quoteEvidence: evidence, status: raw.status, td: raw.td, ...(raw.verifiedWith ? { verifiedWith: raw.verifiedWith } : {}),
+      ...raw, quoteEvidence: evidence,
       ...(binding ? { binding } : {}), ...(eventLog !== undefined ? { eventLog } : {}), ...(appCompose !== undefined ? { appCompose } : {}),
       ...(rawEventLog !== undefined ? { rawEventLog } : {}), ...(vmConfig !== undefined ? { vmConfig } : {}),
       ...(origin !== undefined ? { origin } : {}), ...(await verifiedImageBuild(imageBuild)),
