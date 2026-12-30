@@ -513,7 +513,8 @@ contract AntseedVerificationModulesIntegrationTest is ActivityTestBase {
         _assertSettles(10_400, "and the new auditor registry's audits count");
 
         _enterEpoch(NOW_EPOCH + 1, 0);
-        assertEq(rewards.claimAuditorRewardFor(NOW_EPOCH, kbfAuditors[0]), 2_000e18, "20% share cap");
+        vm.prank(kbfAuditors[0]);
+        assertEq(rewards.claimAuditorReward(NOW_EPOCH), 2_000e18, "20% share cap");
         vm.prank(newAuditor);
         assertEq(rewards.claimAuditorReward(NOW_EPOCH), 2_000e18);
     }

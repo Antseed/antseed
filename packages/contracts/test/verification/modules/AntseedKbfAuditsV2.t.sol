@@ -1069,7 +1069,8 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         // 1 of 2 credits each of a 10,000 budget, claimable the epoch after.
         vm.prank(auditorA);
         assertEq(rewards.claimAuditorReward(EPOCH), 5_000e18);
-        assertEq(rewards.claimAuditorRewardFor(EPOCH, auditorB), 5_000e18);
+        vm.prank(auditorB);
+        assertEq(rewards.claimAuditorReward(EPOCH), 5_000e18);
     }
 
     // ── module effects ───────────────────────────────────────────────
