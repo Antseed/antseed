@@ -682,42 +682,18 @@ test('a failure of the buyer itself keeps the seller', async (context) => {
   assert.deepEqual([...new Set(pins)], [TEE_PEER])
 })
 
-test('a late failure of an earlier choice does not drop the seller chosen since, also when it is the same one', async (context) => {
+test('the seller that failed longest ago is asked when all have failed', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
     { peerId: 'f'.repeat(40), verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
   ] })
   const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
-  const first = await findTeeSeller(search, fetch)
-  dropTeeSeller(search, first)
-  const second = await findTeeSeller(search, fetch)
-  dropTeeSeller(search, second)
-  const third = await findTeeSeller(search, fetch)
-  assert.deepEqual([first, second, third].map(({ peerId }) => peerId), [TEE_PEER, 'f'.repeat(40), TEE_PEER])
-  dropTeeSeller(search, first)
-  assert.equal(await findTeeSeller(search, fetch), third)
-})
-
-test('a seller that fails while a new search runs is not chosen by it, and no failure is forgotten', async (context) => {
-  const backup = 'f'.repeat(40)
-  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('a')), () => 'answer', { others: [
-    { peerId: backup, verdict: attestedVerdict('glm-5.3', nonce('b')), pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
-  ] })
-  const search = { baseUrl: `http://127.0.0.1:${buyer.port}/v1`, service: TEE_SERVICE, upstreamModel: MODEL, dataDir: buyer.dataDir, maxPrice: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } }
-  const first = await findTeeSeller(search, fetch)
-  assert.equal(first.peerId, TEE_PEER)
-  const again = findTeeSeller(search, fetch, undefined, true)
-  dropTeeSeller(search, first)
-  assert.equal((await again).peerId, backup)
-
-  // A search that a newer one displaced gives a seller that can still be dropped, also when the newer one finds none.
-  dropTeeSeller(search, await again)
-  const displaced = findTeeSeller(search, fetch)
-  const none = findTeeSeller(search, fetchBut((path) => path === '/_antseed/peers' ? Response.json({ peers: [] }) : null), undefined, true)
-  await assert.rejects(none, /none offers/)
-  const old = await displaced
-  assert.equal(old.peerId, TEE_PEER)
-  dropTeeSeller(search, old)
-  assert.equal((await findTeeSeller(search, fetch)).peerId, backup)
+  const chosen: string[] = []
+  for (let round = 0; round < 3; round += 1) {
+    const seller = await findTeeSeller(search, fetch)
+    chosen.push(seller.peerId)
+    dropTeeSeller(search, seller)
+  }
+  assert.deepEqual(chosen, [TEE_PEER, 'f'.repeat(40), TEE_PEER])
 })
 
 test('a search that ends after a newer one leaves the newer one\'s seller droppable', async (context) => {

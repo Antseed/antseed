@@ -365,28 +365,18 @@ function refuse(route: TeeReferenceRoute, gate: Gate, reason: string, retryable 
   throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: ${reason}`, retryable, !retryable)
 }
 
-interface Choice {
-  /** The search that found the seller in use, or still looks for one, shared by its callers. */
-  search: Promise<TeeReferenceRoute> | null
-  /** The seller in use, once found. */
-  seller: TeeReferenceRoute | null
-  /**
-   * When each seller last failed as this reference (`performance.now()`): for a while it is tried only after the others.
-   * Shared by every upstream and price: a new bank, which looks on any upstream, must not start on the seller that just failed.
-   */
-  failed: Map<string, number>
-}
-/** Routes that failed: each search gives a new one, so a late failure of an earlier choice says nothing about a later one. */
-const dropped = new WeakSet<TeeReferenceRoute>()
-const choices = new Map<string, Choice>()
-const failures = new Map<string, Choice['failed']>()
+/** The search that found the seller in use, or still looks for one, shared by its callers. */
+const choices = new Map<string, Promise<TeeReferenceRoute>>()
+/**
+ * When each seller last failed as a model's reference (`performance.now()`): for a while it is tried only after the others.
+ * Shared by every upstream and price: a new bank, which looks on any upstream, must not start on the seller that just failed.
+ */
+const failures = new Map<string, Map<string, number>>()
 
-function choiceOf({ baseUrl, service, upstreamModel, upstream, dataDir, maxPrice }: TeeReferenceSearch): Choice {
-  const model = [baseUrl, service, upstreamModel, dataDir]
-  return entryOf(choices, [...model, upstream ?? null, maxPrice], () => ({
-    search: null, seller: null, failed: entryOf(failures, model, () => new Map()),
-  }))
-}
+const choiceKey = ({ baseUrl, service, upstreamModel, upstream, dataDir, maxPrice }: TeeReferenceSearch): string =>
+  JSON.stringify([baseUrl, service, upstreamModel, dataDir, upstream ?? null, maxPrice])
+const failuresOf = ({ baseUrl, service, upstreamModel, dataDir }: TeeReferenceSearch): Map<string, number> =>
+  entryOf(failures, [baseUrl, service, upstreamModel, dataDir], () => new Map())
 
 /**
  * A seller that qualifies as this reference: which one does not matter, only the upstream it is attested to ask. One
@@ -394,59 +384,45 @@ function choiceOf({ baseUrl, service, upstreamModel, upstream, dataDir, maxPrice
  * `signal` ends only this caller's wait.
  */
 export async function findTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch, signal?: AbortSignal, again = false): Promise<TeeReferenceRoute> {
-  const choice = choiceOf(search)
-  if (!choice.search || again) {
-    choice.seller = null
-    const started = searchTeeSeller(search, choice, fetchFn)
-    choice.search = started
-    started.then(
-      (seller) => { if (choice.search === started) choice.seller = seller },
-      () => { if (choice.search === started) choice.search = null },
-    )
+  const key = choiceKey(search)
+  let choice = again ? undefined : choices.get(key)
+  if (!choice) {
+    const started = searchTeeSeller(search, fetchFn)
+    choices.set(key, started)
+    started.catch(() => { if (choices.get(key) === started) choices.delete(key) })
+    choice = started
   }
-  return untilAborted(choice.search, signal, 'the search for an attested reference seller was cancelled')
+  return untilAborted(choice, signal, 'the search for an attested reference seller was cancelled')
 }
 
-/** The next question looks for another seller than `seller`, as `findTeeSeller` gave it, which could not answer. */
+/** The next question looks for another seller than `seller`, which could not answer. */
 export function dropTeeSeller(search: TeeReferenceSearch, seller: TeeReferenceRoute): void {
-  const choice = choiceOf(search)
-  // Several questions may fail on one seller: only the first drops it, and none drops its successor or its own later choice.
-  if (dropped.has(seller)) return
-  dropped.add(seller)
-  choice.failed.set(seller.peerId, performance.now())
-  if (choice.seller !== seller) return
-  choice.search = null
-  choice.seller = null
+  failuresOf(search).set(seller.peerId, performance.now())
+  choices.delete(choiceKey(search))
 }
 
-async function searchTeeSeller(search: TeeReferenceSearch, choice: Choice, fetchFn: typeof fetch): Promise<TeeReferenceRoute> {
+async function searchTeeSeller(search: TeeReferenceSearch, fetchFn: typeof fetch): Promise<TeeReferenceRoute> {
   const { maxPrice, ...wanted } = search
-  const started = performance.now()
+  /** When the seller failed within the last `FAILED_LAST_MS`, else 0. */
   const failedAt = (peerId: string): number => {
-    const at = choice.failed.get(peerId) ?? -Infinity
-    return started - at < FAILED_LAST_MS ? at : -Infinity
+    const at = failuresOf(search).get(peerId) ?? -Infinity
+    return performance.now() - at < FAILED_LAST_MS ? at : 0
   }
-  const sellers = await teeSellers(search, fetchFn)
+  const sellers = (await teeSellers(search, fetchFn)).map((seller) => ({ ...seller, failedAt: failedAt(seller.peerId) }))
+    .sort((left, right) => left.failedAt - right.failedAt || left.price - right.price || (left.peerId < right.peerId ? -1 : 1))
   const refused: string[] = []
   let retryable = sellers.length === 0
-  let failedMeanwhile: TeeReferenceRoute | null = null
-  while (sellers.length > 0) {
-    // Ordered at each step: a seller may fail while this search runs.
-    sellers.sort((left, right) => Number(failedAt(left.peerId) > failedAt(right.peerId)) - Number(failedAt(left.peerId) < failedAt(right.peerId))
-      || left.price - right.price || (left.peerId < right.peerId ? -1 : 1))
-    const { peerId } = sellers.shift()!
+  for (const { peerId } of sellers) {
     const route = { ...wanted, peerId }
     try {
       await currentAttestedUpstream(route, fetchFn)
-      if (failedAt(peerId) < started) return route
-      failedMeanwhile ??= route
+      return route
     } catch (error) {
       if (!(error instanceof TeeReferenceError)) throw error
       refused.push(error.message)
       retryable ||= error.retryable
     }
   }
-  if (failedMeanwhile) return failedMeanwhile
   throw new TeeReferenceError(`no TEE seller can be the reference for ${search.upstreamModel}: ${refused.join('; ')
     || `none offers ${search.service} for at most $${maxPrice.inputUsdPerMillion}/$${maxPrice.outputUsdPerMillion} per 1M tokens`}`, retryable)
 }
