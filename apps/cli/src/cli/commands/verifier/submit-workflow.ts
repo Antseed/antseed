@@ -4,7 +4,7 @@ import type { Provider } from 'ethers'
 import { ReceiptWaitTimeoutError, verifierVerdict } from '@antseed/node/payments'
 import { acquirePidFileLock, LockHeldError, type FileLock } from '../../../verifier/atomic-files.js'
 import type { VerifierRunManifestV1 } from '../../../verifier/audit-artifacts.js'
-import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
+import { confirmationCell, heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
 import { markUnsentReported, unsentEpochRuns, unsentEpochRunsMessage } from '../../../verifier/epoch-submission-record.js'
 import { prepareAuditPublication, publishVerificationToPinata, type PreparedVerificationPublication } from '../../../verifier/ipfs-publication.js'
 import {
@@ -85,7 +85,7 @@ export async function epochSubmissionManifest(
   ))
   // A DIFF confirmation that ended UNDETERMINED is held for its re-check (`heldForConfirmationRecheck`), not submitted yet.
   const held = [...state.cells.values()]
-    .filter((cell) => heldForConfirmationRecheck(cell))
+    .filter((cell) => heldForConfirmationRecheck(confirmationCell(state, cell)))
     .map((cell) => `${cell.model} ${cell.peerId.slice(0, 12)}: confirmation held for its re-check`)
   return { manifest, runIds: state.manifests.map((run) => run.runId), held }
 }

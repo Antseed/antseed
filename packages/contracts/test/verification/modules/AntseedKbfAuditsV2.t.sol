@@ -691,6 +691,42 @@ contract AntseedKbfAuditsV2Test is ActivityTestBase {
         assertEq(uint8(_verdict()), uint8(SAME), "the earlier UNDETERMINED reports are in an old round");
     }
 
+    /// @dev An UNDETERMINED decides nothing: a DIFF waiting for its second reporter keeps waiting.
+    function test_undetermined_keepsWaitingDiff() public {
+        uint256 round = kbf.reportRound(agentId, SERVICE_A);
+        _report(auditorA, DIFF);
+        _report(auditorB, UNDETERMINED);
+        assertEq(uint8(_verdict()), uint8(UNDETERMINED));
+        assertEq(kbf.reportRound(agentId, SERVICE_A), round, "the DIFF still counts one of two");
+        _report(auditorC, DIFF);
+        assertEq(uint8(_verdict()), uint8(DIFF), "the second DIFF confirms the first");
+    }
+
+    /// @dev Nor when it renews an UNDETERMINED of the epoch before, or replaces one on another model.
+    function test_undetermined_keepsWaitingDiffAfterEarlierUndetermined() public {
+        _report(auditorC, UNDETERMINED);
+        _enterEpoch(EPOCH + 1, 0);
+        uint256 round = kbf.reportRound(agentId, SERVICE_A);
+        _submit(auditorA, MODEL_A, _one(agentId, SERVICE_A, DIFF));
+        _submit(auditorB, MODEL_A, _one(agentId, SERVICE_A, UNDETERMINED));
+        _submit(auditorA, MODEL_B, _one(agentId, SERVICE_A, DIFF));
+        _submit(auditorB, MODEL_B, _one(agentId, SERVICE_A, UNDETERMINED));
+        assertEq(kbf.reportRound(agentId, SERVICE_A), round);
+        _submit(auditorC, MODEL_B, _one(agentId, SERVICE_A, DIFF));
+        assertEq(uint8(_verdict()), uint8(DIFF));
+        assertEq(kbf.reportRound(agentId, SERVICE_A), round + 1, "a recorded DIFF starts over");
+    }
+
+    /// @dev Only the SAME that replaces the UNDETERMINED ends the DIFF's wait.
+    function test_sameAfterUndetermined_cancelsWaitingDiff() public {
+        _report(auditorA, DIFF);
+        _report(auditorB, UNDETERMINED);
+        _report(auditorC, SAME);
+        assertEq(uint8(_verdict()), uint8(SAME));
+        _report(auditorD, DIFF);
+        assertEq(uint8(_verdict()), uint8(SAME), "one of two in the new round");
+    }
+
     // ── credits (old KBF rules) ──────────────────────────────────────
 
     function test_credits_perAuditorPerModelCapAndNoAllowlist() public {

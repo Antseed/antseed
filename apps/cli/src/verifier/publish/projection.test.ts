@@ -170,7 +170,7 @@ test('a tokenizer mismatch needs no second auditor, and counts in an audit made 
   const { CLEAN, FAULT } = BILLING_VERDICT
   assert.deepEqual(of([...PASSED, billed('tokens', 'flag')]), [FAULT, tokenizer, true])
   assert.deepEqual(of([billed('billing', 'flag'), billed('tokens', 'pass')]), [FAULT, input, false])
-  assert.deepEqual(of([billed('billing', 'flag'), billed('tokens', 'flag')]), [FAULT, input | tokenizer, true])
+  assert.deepEqual(of([billed('billing', 'flag'), billed('tokens', 'flag')]), [FAULT, input | tokenizer, false], 'the other check still waits')
   // The repeated billing test passed, or could not be judged; the tokenizer mismatch beside it is sent either way.
   for (const outcome of ['pass', 'inconclusive'] as const) {
     assert.deepEqual(of([billed('billing', outcome), billed('tokens', 'flag')], ['billing']), [FAULT, tokenizer, true])

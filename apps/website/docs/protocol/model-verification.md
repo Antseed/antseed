@@ -180,7 +180,7 @@ this page are the defaults the new contracts are deployed with. See [Contract ad
   later report of any of them replaces the earlier one.
 - **Only a SAME replaces a DIFF.** While a DIFF counts, a SAME report replaces it
   (`diffReplacementReports`, 1 by default, as in the first KBF contract). An UNDETERMINED never
-  clears it, whatever the count. The
+  clears it, whatever the count, and leaves a DIFF that waits for its second auditor waiting. The
   auditors' CLI adds a hold the contract doesn't enforce: a seller isn't audited in the epoch
   after its DIFF was recorded, so the DIFF stands through that epoch. See
   [After a DIFF](/docs/verify/audits#after-a-diff).

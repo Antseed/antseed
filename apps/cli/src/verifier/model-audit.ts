@@ -547,11 +547,12 @@ export async function prepareModelAudits(input: {
     }> = []
     let referenceModel: string | null = null
     for (let result of summary.results) {
-      // Whether a confirmation decided the report of the contract prepared for, whatever it left open for the other one.
+      // Whether a confirmation decided the report of the contract prepared for, whatever it left open for the other one,
+      // or found a mismatch there that needs no second auditor.
       const decidedHere = (of: typeof result, stored: ProxyAuditEvidenceV1): boolean => {
-        if (!input.projectCandidate || !input.checkFlags || !scopeConfirmation(stored.confirming, input.checkFlags)) return false
-        const part = input.projectCandidate(resultReadingsOf(stored, questionsVerdictOf(of)))
-        return part !== null && part.verdict !== verifierVerdict('UNDETERMINED')
+        const part = input.projectCandidate?.(resultReadingsOf(stored, questionsVerdictOf(of)))
+        if (!part || !input.checkFlags) return false
+        return part.provenAlone === true || (scopeConfirmation(stored.confirming, input.checkFlags) !== undefined && part.verdict !== verifierVerdict('UNDETERMINED'))
       }
       const exclude = (reason: string, code: string): void => {
         leaveOut(result, result.auditId, reason, result.confirmsDiff || code === 'confirmation-waiting')

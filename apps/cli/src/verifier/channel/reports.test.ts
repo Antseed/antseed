@@ -6,7 +6,7 @@ import type { ReportEvent } from '../pending-confirmations.js'
 import { billingCheckFlags, modelCheckFlag, raisedBillingFlags } from '../publish/projection.js'
 import type { V2ReportSource } from '../run-chain.js'
 import { firstFlagReader, createPublishedFlagReader } from '../same-check.js'
-import { auditsToSend, isThirdOpinion, mayAuditorSend, needsChannel } from './bundle.js'
+import { auditsToSend, isThirdOpinion, mayAuditorSend, needsChannel, withoutUnsentDiffs } from './bundle.js'
 import { ANSWER_SECONDS, LAPSE_SECONDS, hasLapsed, isChannelReport, openAudits, withChannelReports, type ChannelReports, type SignedServiceAudit } from './reports.js'
 import { randomHash } from './state.test-support.js'
 
@@ -233,6 +233,7 @@ test('nobody is asked to confirm a tokenizer FAULT, and it waits only for what i
   // The other check of a report still waits by itself, against its own number.
   const both = await read(withChannel(billingChain(), channel({ audits: [beside] })))
   assert.deepEqual([both.pending[0]?.waitingChecks, both.pending[0]?.waiting], [CACHE, [{ verdict: 'DIFF', reports: 1, required: 2 }]])
+  assert.deepEqual(auditsToSend([beside], { billing: both }, NOW, END), [], 'so the audit with both waits')
 
   // Two others had settled the seller: a third opinion is dropped, but never a tokenizer FAULT.
   const settled = [billingAudit(A, NOW - 9_000, CACHE), billingAudit(B, NOW - 5_000, CACHE)]
@@ -321,10 +322,12 @@ test('audits of a model go out together once every DIFF is answered, or the over
   const first = audit(A, START + 1_000)
   assert.deepEqual(await ready([first], soon), [])
   assert.deepEqual(await ready([first], soon, [answer(B, soon)]), [], 'an undecided answer decides nothing')
-  for (const verdict of [VERIFIER_VERDICT.DIFF, VERIFIER_VERDICT.SAME]) {
+  for (const verdict of [VERIFIER_VERDICT.DIFF, VERIFIER_VERDICT.SAME, VERIFIER_VERDICT.UNDETERMINED]) {
     const second = audit(B, START + 9_000, verdict)
     assert.deepEqual(await ready([second, first], soon), [[first, second]], 'the first one first')
   }
+  const before = audit(B, START + 500, VERIFIER_VERDICT.UNDETERMINED)
+  assert.deepEqual(await ready([before, first], soon), [], 'an UNDETERMINED from before the DIFF answers nothing')
   const otherCheck = audit(B, START + 9_000, VERIFIER_VERDICT.DIFF, '1', 2)
   assert.deepEqual(await ready([first, otherCheck], soon), [], 'another check confirms nothing')
 
@@ -333,6 +336,34 @@ test('audits of a model go out together once every DIFF is answered, or the over
   assert.deepEqual(await ready([first, later], first.finishedAt + ANSWER_SECONDS), [[first]], 'the later one still has its own day')
   const late = audit(A, END - ANSWER_SECONDS - 600)
   assert.deepEqual(await ready([late], END - ANSWER_SECONDS), [[late]], 'a day before the epoch ends nobody waits')
+})
+
+test('once the second auditor signed an UNDETERMINED, nobody else is asked about the DIFF', async () => {
+  const [first, second] = [audit(A, NOW - 7_200), audit(B, NOW - 60, VERIFIER_VERDICT.UNDETERMINED)]
+  const reports = await read(withChannel(chain(), channel({ audits: [first, second] })))
+  assert.deepEqual(reports.pending.map((entry) => entry.confirmer), [null])
+  const [bundle] = auditsToSend([first, second], { kbf: reports }, NOW, END)
+  assert.deepEqual([bundle!.audits, bundle!.readyAt], [[first, second], second.finishedAt])
+  assert.deepEqual([A, B, C].filter((auditor) => mayAuditorSend(bundle!, auditor, [A, B, C], NOW)), [B], 'the second one sends both')
+})
+
+test('an UNDETERMINED never goes out before the DIFF it answers', async () => {
+  const [t0, later] = [START + 1_000, START + 12_000]
+  const overdue = audit(A, t0)
+  const withTwo = { ...audit(A, later, VERIFIER_VERDICT.DIFF, '2'), serviceResults: ['2', '3'].flatMap((agentId) => audit(A, later, VERIFIER_VERDICT.DIFF, agentId).serviceResults) }
+  const undecided = audit(B, later + 9_000, VERIFIER_VERDICT.UNDETERMINED, '2')
+  const audits = [overdue, withTwo, undecided]
+  const now = t0 + ANSWER_SECONDS
+  const reports = await read(withChannel(chain(), channel({ now, audits })), now)
+  assert.deepEqual(auditsToSend(audits, { kbf: reports }, now, END).map((bundle) => bundle.audits), [[overdue]], 'the DIFF on seller 2 still waits for seller 3')
+  assert.deepEqual(auditsToSend(audits, { kbf: reports }, now + 11_000, END).map((bundle) => bundle.audits), [audits])
+
+  assert.deepEqual(withoutUnsentDiffs([undecided], [withTwo]), [], 'the audit with the DIFF lapsed, or cannot be sent')
+  assert.deepEqual(withoutUnsentDiffs([undecided], [overdue]), [undecided], 'a DIFF on another seller')
+  assert.deepEqual(withoutUnsentDiffs([audit(B, later + 9_000, VERIFIER_VERDICT.SAME, '2')], [withTwo]).length, 1, 'a SAME goes out as before')
+  // B's own DIFF on seller 1 stays behind with its UNDETERMINED on seller 2, and so does what C answered on seller 1.
+  const both = { ...undecided, serviceResults: [...undecided.serviceResults, ...audit(B, later + 9_000).serviceResults] }
+  assert.deepEqual(withoutUnsentDiffs([both, audit(C, later + 20_000, VERIFIER_VERDICT.UNDETERMINED)], [withTwo]), [])
 })
 
 test('a DIFF goes out alone at once when somebody answered without settling it and nobody is left who could', async () => {

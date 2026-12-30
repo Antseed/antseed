@@ -79,16 +79,9 @@ export interface SubmissionDeltaReader {
 const READ_CONCURRENCY = 8
 
 /**
- * The verdicts whose recording again can move the round without changing the verdict (`RecordedStatus.updatedAt`), on KBF
- * V2. On the billing audits only a FAULT does.
- */
-export const KBF_ROUND_MOVERS: readonly VerifierVerdict[] = [VERIFIER_VERDICT.DIFF, VERIFIER_VERDICT.UNDETERMINED]
-export const BILLING_ROUND_MOVERS: readonly VerifierVerdict[] = [VERIFIER_VERDICT.DIFF]
-
-/**
  * Which of a model's results this auditor already has on chain, so `verifier submit` leaves them out: one flag per
  * candidate, in order. A result is the same report when its verdict and check bits are the same. A service's report
- * round moves when its recorded DIFF or UNDETERMINED changes, when the owner clears it, and when any auditor loses a
+ * round moves when its recorded DIFF changes, when a SAME replaces an UNDETERMINED, when the owner clears it, and when any auditor loses a
  * role; reports of an earlier round stop counting. A report is this auditor's when it counts for its payout address
  * (`ReportEvent.reporter`), also when another of the operator's keys sent it. So:
  *
@@ -112,15 +105,12 @@ export function alreadyOnChainFilter(input: {
   auditor: string
   epoch: bigint
   reader: SubmissionDeltaReader
-  /** The contract's round movers; default KBF V2's. */
-  roundMovers?: readonly VerifierVerdict[]
   /** Log positions where a role removal bumped `revocationNonce`, rotating every open round. */
   revocations?: readonly RevocationPoint[]
   /** When the audit behind this auditor's own report finished (seconds), when a ledger knows it (`sentAuditTimes`). */
   reportedAuditTime?: (own: OwnReport, candidate: DeltaCandidate) => Promise<number | null>
 }): (modelHash: string, candidates: readonly DeltaCandidate[]) => Promise<AlreadyOnChain[]> {
   const ownReports = ownLatestReports(input.events, input.auditor)
-  const roundMovers = input.roundMovers ?? KBF_ROUND_MOVERS
   const revocations = input.revocations ?? []
   const revokedAfter = (own: OwnReport): boolean => revocations.some((entry) => (
     entry.blockNumber > own.blockNumber || (entry.blockNumber === own.blockNumber && entry.logIndex > own.logIndex)
@@ -158,10 +148,17 @@ export function alreadyOnChainFilter(input: {
       && status.verdict === VERIFIER_VERDICT.DIFF && (candidate.flags & ~status.flags) !== 0
     // Nothing recorded since the report: the round moved without a verdict, so the report was dropped, not outvoted.
     // A confirmed role revocation after `own` also proves the round moved without a new verdict even if an earlier
-    // same-epoch UNDETERMINED or DIFF still sits in storage.
+    // same-epoch DIFF still sits in storage: recording a DIFF again can move the round without setting `updatedAt`.
+    // An UNDETERMINED recorded after a DIFF leaves that DIFF waiting, so its `updatedAt` says nothing about the report.
+    const outlastsUndetermined = own.verdict === VERIFIER_VERDICT.DIFF && status.verdict === VERIFIER_VERDICT.UNDETERMINED
+      && status.epoch >= input.epoch && normalized(status.modelHash) === normalized(modelHash) && revokedAfter(own)
+      && !input.events.some((event) => (
+        event.verdict === VERIFIER_VERDICT.SAME && reportKey(event.agentId, event.serviceHash, event.modelHash) === reportKey(candidate.agentId, candidate.serviceHash, modelHash)
+        && (event.blockNumber > own.blockNumber || (event.blockNumber === own.blockNumber && event.logIndex > own.logIndex))
+      ))
     const dropped = async (): Promise<boolean> => own.round < round
-      && status.updatedAt < await blockTimestamp(own.blockNumber)
-      && (unrecordedChecks || revokedAfter(own) || !(status.epoch >= input.epoch && roundMovers.includes(status.verdict)))
+      && (outlastsUndetermined || status.updatedAt < await blockTimestamp(own.blockNumber)
+      && (unrecordedChecks || revokedAfter(own) || !(status.epoch >= input.epoch && status.verdict === VERIFIER_VERDICT.DIFF)))
 
     if (own.verdict === candidate.verdict && (own.flags ?? 0) === candidate.flags) {
       const reported = isChannelReport(own) ? 'in-channel' : true

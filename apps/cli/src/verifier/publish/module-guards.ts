@@ -5,7 +5,7 @@ import { resolveOpinionEvents, type ModuleReports } from '../module-reports.js'
 import { dropSettledConfirmations, type PendingConfirmation } from '../pending-confirmations.js'
 import type { V2ReportSource } from '../run-chain.js'
 import { sameCheckFilter, type PublishedFlagReader } from '../same-check.js'
-import { BILLING_ROUND_MOVERS, KBF_ROUND_MOVERS, alreadyOnChainFilter } from '../submission-delta.js'
+import { alreadyOnChainFilter } from '../submission-delta.js'
 import type { TestTimingConfig } from '../test-timing.js'
 import { opinionKey, thirdOpinionFilter } from '../third-opinion.js'
 import type { ModuleGuards } from './v2-common.js'
@@ -65,7 +65,6 @@ export async function moduleGuards(input: {
   return {
     alreadyOnChain: alreadyOnChainFilter({
       events, auditor: voter, epoch, revocations,
-      roundMovers: source.label === 'billing' ? BILLING_ROUND_MOVERS : KBF_ROUND_MOVERS,
       reader: {
         reportRound: (agentId, service) => source.reportRound(agentId, service),
         recordedStatus: (agentId, service) => source.recordedStatus(agentId, service),
