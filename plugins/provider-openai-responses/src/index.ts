@@ -728,8 +728,8 @@ class OpenAIResponsesProvider implements Provider {
         timeoutMs: FETCH_TIMEOUT_MS,
         retryOn401: true,
         retryOn5xx: 3,
+        // A 429 is not retried here: the buyer asks another seller at once, or this one again after its retry-after.
         retryBaseDelayMs: 1000,
-        retryStatusCodes: [429],
         // The login is the Codex CLI's: a Codex buyer's own agent (`codex_cli_rs/...`) goes on as before.
         forwardClientUserAgent: /^codex/i,
       },

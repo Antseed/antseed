@@ -1002,7 +1002,7 @@ describe('provider-openai-responses plugin', () => {
     });
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(new Response('slow down', { status: 429, headers: { 'content-type': 'text/plain' } }))
+      .mockResolvedValueOnce(new Response('try again', { status: 503, headers: { 'content-type': 'text/plain' } }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }));
     globalThis.fetch = fetchMock as unknown as typeof fetch;
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: TimerHandler) => {
@@ -1031,6 +1031,47 @@ describe('provider-openai-responses plugin', () => {
 
     expect(response.statusCode).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    rmSync(dirname(authFile), { recursive: true, force: true });
+  });
+
+  it('returns an upstream 429 at once, so the buyer can ask another seller', async () => {
+    const authFile = writeAuthFile({
+      tokens: {
+        access_token: makeJwt({}),
+        account_id: 'acct-file',
+      },
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('slow down', { status: 429, headers: { 'content-type': 'text/plain' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: TimerHandler) => {
+      if (typeof fn === 'function') fn();
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout);
+
+    const provider = plugin.createProvider({
+      OPENAI_RESPONSES_AUTH_FILE: authFile,
+      ANTSEED_ALLOWED_SERVICES: 'gpt-5-codex',
+    });
+
+    const response = await provider.handleRequest({
+      requestId: 'req-1',
+      method: 'POST',
+      path: '/v1/responses',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: new TextEncoder().encode(JSON.stringify({
+        model: 'gpt-5-codex',
+        input: 'hello',
+        stream: false,
+      })),
+    });
+
+    expect(response.statusCode).toBe(429);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
