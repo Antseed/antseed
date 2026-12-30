@@ -120,7 +120,7 @@ function billingSuite(submissions: Array<ReturnType<typeof billingSubmission>>, 
     billing: {
       deploymentBlock: 3,
       observeChecks: async () => CLAIM,
-      requiredFaultReports: async () => 2,
+      checkConfigs: async () => [1_000, 5_000, 5_000, 0, 5_000].map((penaltyBps, bit) => ({ enabled: true, penaltyBps, requiredReports: bit === 4 ? 1 : 2 })),
       latestBlockNumber: async () => 50n,
       queryServiceBillingAudits: async () => submissions.map((entry) => entry.service),
       queryBillingModelAudits: async (filter: { epoch?: bigint }) => submissions.map((entry) => entry.model)

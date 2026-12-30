@@ -109,6 +109,8 @@ export interface BillingProjection {
   raised: number
   /** The raised bits whose check has a penalty: the ones that make the FAULT. */
   fault: number
+  /** Whether one of those checks needs no second auditor (`provenAlone`): the FAULT is recorded with this report. */
+  provenAlone: boolean
   /** Bits no test here judged (one this CLI does not know too), so a CLEAN never counts against a report or live FAULT that names one. */
   unjudged: number
   /** Raised bits dropped because their check is disabled on chain. */
@@ -135,6 +137,11 @@ export function raisedBillingBits(input: Pick<ResultReadings, 'readings' | 'bill
   return bits
 }
 
+/** Whether `fault` names a check that one auditor confirms: a FAULT then counts at once and waits for nobody. */
+export function provenAlone(fault: number, checks: readonly BillingCheckConfig[]): boolean {
+  return checks.some((config, bit) => (fault & (1 << bit)) !== 0 && config.requiredReports === 1)
+}
+
 /**
  * The billing verdict under the contract's current check configs (`checkConfigs()`, indexed by bit):
  * - a disabled bit is dropped (the contract refuses it);
@@ -147,7 +154,8 @@ export function raisedBillingBits(input: Pick<ResultReadings, 'readings' | 'bill
  *
  * A confirmation of a waiting billing FAULT (`confirming`, in the billing audits' checks alone) is decided by the tests it
  * repeats: FAULT when one raised a bit with a penalty, CLEAN when each passed, else UNDETERMINED. Another billing test's
- * flag neither confirms nor keeps the report it answers; that test is judged by a first look of its own. No verdict when
+ * flag neither confirms nor keeps the report it answers; that test is judged by a first look of its own. Only a flag that
+ * needs no second auditor (`provenAlone`, a tokenizer mismatch) counts in every audit, whatever it was made for. No verdict when
  * this auditor had no reference for any test it repeats: its own failure says nothing about the seller.
  *
  * A flag on replies the buyer paid nothing for counts as undecided everywhere here: nobody was charged for what it shows.
@@ -159,7 +167,10 @@ export function projectBilling(
     reading.subject === 'billing' && reading.inactive === undefined && reading.outcome !== 'not-run'
   )).map((reading) => (reading.unpaid && reading.outcome === 'flag' ? { ...reading, outcome: 'inconclusive' as const } : reading))
   const confirmed = (input.confirming ?? []).filter((check) => billingCheckFlags(check) !== 0)
-  const tests = confirmed.length === 0 ? ran : ran.filter((reading) => confirmed.includes(reading.check))
+  const penalized = input.checks.reduce((mask, config, bit) => (billingCheckMode(config) === 'penalty' ? mask | (1 << bit) : mask), 0)
+  const countsAlone = ({ check, outcome }: CheckReading) => outcome === 'flag'
+    && provenAlone(raisedBillingFlags(check, input.billing?.diffFindings ?? []) & penalized, input.checks)
+  const tests = confirmed.length === 0 ? ran : ran.filter((reading) => confirmed.includes(reading.check) || countsAlone(reading))
   const testsWith = (outcome: CheckReading['outcome']) => tests.filter((reading) => reading.outcome === outcome).map((reading) => reading.check)
   const flaggedBy = testsWith('flag')
   const passedBy = testsWith('pass')
@@ -181,12 +192,12 @@ export function projectBilling(
     | (passed('billing') && !input.billing?.cacheUnjudged ? billingFlag(BILLING_CHECK.IMPOSSIBLE_CACHE) : 0)
     | (passed('tokens') ? billingFlag(BILLING_CHECK.TOKENIZER) : 0)
   const unjudged = 0xffff & ~judged
-  const found = { raised, fault, unjudged, disabled, flaggedBy, passedBy }
+  const found = { raised, fault, provenAlone: provenAlone(fault, input.checks), unjudged, disabled, flaggedBy, passedBy }
   if (ran.length === 0) return { ...found, verdict: null, flags: 0, reason: 'no billing test ran for this seller' }
+  if (fault !== 0) return { ...found, verdict: BILLING_VERDICT.FAULT, flags: fault | observe, reason: `raised ${describeBits(fault)}` }
   if (confirmed.length > 0 && confirmed.every((check) => input.readings.some((reading) => reading.check === check && reading.inactive?.cause === 'run'))) {
     return { ...found, verdict: null, flags: 0, reason: `this auditor had no reference for the confirmed ${confirmed.join(', ')}` }
   }
-  if (fault !== 0) return { ...found, verdict: BILLING_VERDICT.FAULT, flags: fault | observe, reason: `raised ${describeBits(fault)}` }
   const note = `${observe !== 0 ? `, observed ${describeBits(observe)}` : ''}${disabled !== 0 ? `, ${describeBits(disabled)} disabled on chain` : ''}`
   if (confirmed.length > 0) {
     const cleared = confirmed.every((check) => passedBy.includes(check))

@@ -8,8 +8,8 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
  * `AntseedBillingAudits`: billing audits (does the seller bill what it served).
  * One result per (agent, service) with a verdict and a mask of check bits. Each bit has a config
  * (`checkConfig`): whether it is enabled, and the penalty one confirmed fault of it costs; penalty 0
- * makes it observe-only (recorded, never penalizing). Any bit, observe-only or not, is confirmed once
- * `requiredFaultReports` distinct reporters flag that same bit in the same round. A confirmed FAULT keeps the
+ * makes it observe-only (recorded, never penalizing). Any bit, observe-only or not, is confirmed once its own
+ * `requiredReports` distinct reporters flag it in the same round: one for a tokenizer mismatch, two for the others. A confirmed FAULT keeps the
  * highest penalty among its confirmed bits, frozen; an agent's live cut is the sum over its faulted
  * services, capped at 100%, for the seller and the buyer alike. Like KBF, an audit is about the current
  * epoch only: it names it (`epoch`) and reverts with `EpochChanged` once the epoch has moved on.
@@ -25,7 +25,7 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
 export const BILLING_AUDITS_ABI = [
   'function agentBillingStatus(uint256 agentId) view returns (uint32 cleanCount, uint32 faultCount, uint16 penaltyBps)',
   'function auditorRegistry() view returns (address)',
-  'function checkConfig(uint8 checkBit) view returns ((bool enabled, uint16 penaltyBps))',
+  'function checkConfig(uint8 checkBit) view returns ((bool enabled, uint16 penaltyBps, uint8 requiredReports))',
   'function configRound() view returns (uint64)',
   'function creditedAudits(uint256 epoch, address reporter, bytes32 modelHash) view returns (uint256 audits)',
   'function creditsFor(bytes32 modelHash) view returns (uint256)',
@@ -53,7 +53,6 @@ export const BILLING_AUDITS_ABI = [
   'function reportOf(bytes32 key, address reporter) view returns (uint8 verdict, uint16 faultFlags)',
   'function reportRound(uint256 agentId, bytes32 serviceHash) view returns (uint256)',
   'function requiredCleanReports() view returns (uint8)',
-  'function requiredFaultReports() view returns (uint8)',
   'function requiredRole() view returns (uint32)',
   'function requiredUndeterminedReports() view returns (uint8)',
   'function rewards() view returns (address)',
@@ -68,11 +67,11 @@ export const BILLING_AUDITS_ABI = [
   'event BillingModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)',
   'event BillingServiceCleared(uint256 indexed agentId, bytes32 indexed serviceHash, uint256 epoch, uint256 roundNonce)',
   'event BillingServiceStatusChanged(uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint8 verdict, uint8 previous, uint16 penaltyBps, uint16 faultFlags, uint64 validUntilEpoch)',
-  'event CheckConfigSet(uint8 indexed checkBit, (bool enabled, uint16 penaltyBps) config, uint64 configRound)',
+  'event CheckConfigSet(uint8 indexed checkBit, (bool enabled, uint16 penaltyBps, uint8 requiredReports) config, uint64 configRound)',
   'event CreditsPerAuditSet(uint32 credits)',
   'event MaxCreditsPerModelPerEpochSet(uint32 maxCredits)',
   'event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits)',
-  'event ReportParamsSet(uint8 requiredCleanReports, uint8 requiredUndeterminedReports, uint8 requiredFaultReports, uint8 faultReplacementReports, uint8 validityEpochs)',
+  'event ReportParamsSet(uint8 requiredCleanReports, uint8 requiredUndeterminedReports, uint8 faultReplacementReports, uint8 validityEpochs)',
   'event SelfAuditSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event ServiceBillingAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, address reporter, bytes32 modelHash, uint8 verdict, uint16 faultFlags, uint256 round, uint256 reports, uint256 required)',
   'event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
@@ -115,6 +114,8 @@ export interface BillingCheckConfig {
   enabled: boolean;
   /** Cut one confirmed fault of this check costs while live, in basis points (0..10,000). */
   penaltyBps: number;
+  /** Distinct reporters that confirm the check; 0 when it is disabled. */
+  requiredReports: number;
 }
 
 /** What a check does on chain: not submittable, recorded only, or penalizing. */
@@ -193,15 +194,13 @@ export class BillingAuditsClient extends VerificationContractClient {
   async configRound(): Promise<bigint> { return this.readOne<bigint>('configRound'); }
   async checkConfig(bit: BillingCheckBit): Promise<BillingCheckConfig> {
     const [config] = await this.read('checkConfig', bit);
-    return { enabled: Boolean(config[0]), penaltyBps: Number(config[1]) };
+    return { enabled: Boolean(config[0]), penaltyBps: Number(config[1]), requiredReports: Number(config[2]) };
   }
   /** Every check bit's config, in bit order. */
   async checkConfigs(): Promise<BillingCheckConfig[]> {
     return Promise.all(BILLING_CHECK_BITS.map((bit) => this.checkConfig(bit)));
   }
   async requiredCleanReports(): Promise<number> { return Number(await this.readOne('requiredCleanReports')); }
-  /** Distinct reporters needed behind the same check bit, for every check. */
-  async requiredFaultReports(): Promise<number> { return Number(await this.readOne('requiredFaultReports')); }
   async requiredUndeterminedReports(): Promise<number> { return Number(await this.readOne('requiredUndeterminedReports')); }
   async faultReplacementReports(): Promise<number> { return Number(await this.readOne('faultReplacementReports')); }
   async validityEpochs(): Promise<number> { return Number(await this.readOne('validityEpochs')); }

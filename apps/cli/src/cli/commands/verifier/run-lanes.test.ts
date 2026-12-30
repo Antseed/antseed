@@ -256,7 +256,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
       },
       boundaries: { epochStartBlock: async (epoch: bigint) => 100n + epoch },
       billing: !scenario.billingWaits && !scenario.billingDetached && !scenario.billedBefore ? null : {
-        requiredFaultReports: async () => 2,
+        checkConfigs: async () => [],
         deploymentBlock: 0,
         observeChecks: async () => 0,
         latestBlockNumber: async () => 1n,

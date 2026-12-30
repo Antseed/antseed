@@ -191,9 +191,9 @@ test('v2-status shows the billing audits and the epoch boundaries only where the
     kbf: { requiredReports: async () => 1, diffReplacementReports: async () => 2, validityEpochs: async () => 2 },
     boundaries: modules ? { epochStartBlock: async () => 0n } : null,
     billing: !modules ? null : {
-      requiredCleanReports: async () => 1, requiredFaultReports: async () => 2, requiredUndeterminedReports: async () => 1,
+      requiredCleanReports: async () => 1, requiredUndeterminedReports: async () => 1,
       faultReplacementReports: async () => 2, validityEpochs: async () => 2,
-      checkConfigs: async () => [1_000, 5_000, 5_000, 0, 5_000].map((penaltyBps, bit) => ({ enabled: bit !== 4, penaltyBps: bit === 4 ? 0 : penaltyBps })),
+      checkConfigs: async () => [1_000, 5_000, 5_000, 0, 5_000].map((penaltyBps, bit) => ({ enabled: bit !== 4, penaltyBps: bit === 4 ? 0 : penaltyBps, requiredReports: bit === 4 ? 0 : 2 })),
     },
   }) as unknown as VerificationV2Suite
   const core = (await verificationStatus(suiteWith(false), auditor)).join('\n')
@@ -204,9 +204,9 @@ test('v2-status shows the billing audits and the epoch boundaries only where the
   assert.match(text, new RegExp(`Epoch boundaries ${boundaries}: epoch 12's first block is not recorded yet`))
   assert.match(text, new RegExp(`Billing audits ${billing}: this auditor does not hold the billing role; billing stopped`))
   assert.match(text, /billing slot 2: enabled; .*highest bonus seller 0%, buyer 0%; can revoke bonuses/)
-  assert.match(text, /reports needed CLEAN 1, FAULT 2 per check, UNDETERMINED 1, to replace a FAULT 2; a verdict holds 2 epoch\(s\)/)
+  assert.match(text, /reports needed CLEAN 1, UNDETERMINED 1, to replace a FAULT 2, for a FAULT per check as listed; a verdict holds 2 epoch\(s\)/)
   const bits = lines.filter((line) => /^ {2}bit \d/.test(line) && /OVERBILL|CACHE|OVERCHARGE|TOKENIZER/.test(line))
-  assert.deepEqual(bits.map((line) => /^ {2}bit (\d) (\w+): ([^(]+?) \(/.exec(line)?.slice(1)), [
-    ['0', 'INPUT_OVERBILL', '10%'], ['1', 'OUTPUT_OVERBILL', '50%'], ['2', 'IMPOSSIBLE_CACHE', '50%'], ['3', 'CLAIM_OVERCHARGE', 'observe'], ['4', 'TOKENIZER', 'disabled'],
+  assert.deepEqual(bits.map((line) => /^ {2}bit (\d) (\w+): (.+?) \((?!s\))/.exec(line)?.slice(1)), [
+    ['0', 'INPUT_OVERBILL', '10%, 2 auditor(s)'], ['1', 'OUTPUT_OVERBILL', '50%, 2 auditor(s)'], ['2', 'IMPOSSIBLE_CACHE', '50%, 2 auditor(s)'], ['3', 'CLAIM_OVERCHARGE', 'observe, 2 auditor(s)'], ['4', 'TOKENIZER', 'disabled'],
   ])
 })

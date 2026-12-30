@@ -34,7 +34,7 @@ A few rules keep this fair:
 - Each result covers one service: one seller's offer of one model.
 - The evidence is public. The questions, the seller's answers and the statistics go to IPFS, and anyone can run the same check again.
 
-The auditors also check how a seller counts and bills tokens. That gives a separate billing result, **CLEAN**, **FAULT** or **UNDETERMINED**, and never changes the model result. A FAULT also needs two auditors that find the same problem, and it expires the same way. See [Billing audits](/docs/model-verification#billing-audits).
+The auditors also check how a seller counts and bills tokens. That gives a separate billing result, **CLEAN**, **FAULT** or **UNDETERMINED**, and never changes the model result. A FAULT also needs two auditors that find the same problem, except for a tokenizer mismatch, where exact counts are compared and one auditor is enough. It expires the same way. See [Billing audits](/docs/model-verification#billing-audits).
 
 ## What a result changes
 

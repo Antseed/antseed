@@ -314,8 +314,8 @@ function billingChainOf(overrides: Partial<Chain> = {}): { chain: Chain; suite: 
   const { chain, suite } = chainOf(overrides)
   const none = { modelHash: ZeroHash, verdict: 0, epoch: 0n, updatedAt: 0n, faultFlags: 0, observedFlags: 0 }
   const billing = {
-    checkConfigs: async () => [1_000, 5_000, 5_000, 0, 5_000].map((penaltyBps) => ({ enabled: true, penaltyBps })),
-    observeChecks: async () => 1 << 3, requiredFaultReports: async () => 2, latestBlockNumber: async () => 100n,
+    checkConfigs: async () => [1_000, 5_000, 5_000, 0, 5_000].map((penaltyBps, bit) => ({ enabled: true, penaltyBps, requiredReports: bit === 4 ? 1 : 2 })),
+    observeChecks: async () => 1 << 3, latestBlockNumber: async () => 100n,
     reportRound: async () => chain.round, reportKey: async () => ZeroHash, reportOf: async () => ({ verdict: 0, faultFlags: 0 }),
     serviceStatus: async () => ({ ...none, ...chain.status }),
     queryServiceBillingAudits: async () => chain.events.map(({ checks, ...event }) => ({ ...event, faultFlags: checks })),

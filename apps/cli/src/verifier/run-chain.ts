@@ -2,6 +2,7 @@ import { getAddress } from 'ethers'
 import {
   AUDITOR_ROLE,
   VERIFIER_VERDICT,
+  billingCheckMode,
   type AuditorRegistrySetEvent,
   type AuditorRolesSetEvent,
   type ModelAuditedEvent,
@@ -56,10 +57,13 @@ export interface V2ReportSource {
   }>
   /** The whole stored verdict, for what this auditor already has on chain (`submission-delta.ts`). */
   recordedStatus(agentId: bigint, serviceHash: string): Promise<RecordedStatus>
-  /** Reports a DIFF (a billing FAULT) needs, per check. */
+  /** Reports a DIFF needs, per check; for a billing FAULT the most any check with a penalty needs. */
   requiredDiffReports(): Promise<number>
-  /** The check bits the contract takes now, and those of them without a penalty; absent where every check has one. */
-  checkMasks?(): Promise<{ enabled: number; observe: number }>
+  /**
+   * The check bits the contract takes now, those of them without a penalty, and the reports each bit needs; absent where
+   * every check has a penalty and needs `requiredDiffReports`.
+   */
+  checkMasks?(): Promise<{ enabled: number; observe: number; requiredByCheck: readonly number[] }>
   /** The contract's check bits a test's flag can stand for, 0 for a test it has none for (`PublishedFlagReader`). */
   checkFlags(check: AuditCheckId): number
   /** The bits a flagged test of published evidence really raised: `checkFlags` where a test stands for one bit (`PublishedFlagReader`). */
@@ -229,6 +233,7 @@ export function v2BillingSource(suite: VerificationV2Suite, epoch: bigint, optio
     queryServiceAudits: async (fromBlock, toBlock) => (await billing.queryServiceBillingAudits({}, fromBlock, toBlock)).map(asServiceBillingAudited),
     queryModelAudits: (_filter, fromBlock, toBlock) => billing.queryBillingModelAudits({}, fromBlock, toBlock),
   }, options?.dataDir)
+  const requiredByCheck = async () => (await billing.checkConfigs()).map(({ requiredReports }) => requiredReports)
   return {
     label: 'billing',
     ...reads,
@@ -236,10 +241,10 @@ export function v2BillingSource(suite: VerificationV2Suite, epoch: bigint, optio
       // One end for both queries: a submission mined between them would have service logs without their model event.
       const end = toBlock === 'latest' ? Number(await billing.latestBlockNumber()) : toBlock
       if (fromBlock !== undefined && end < fromBlock) return []
-      const [services, models, observeMask] = await Promise.all([
-        cache.serviceAudits(fromBlock, end), cache.modelAudits({}, fromBlock, end), billing.observeChecks(),
+      const [services, models, observeMask, required] = await Promise.all([
+        cache.serviceAudits(fromBlock, end), cache.modelAudits({}, fromBlock, end), billing.observeChecks(), requiredByCheck(),
       ])
-      return filterBillingServiceAuditsByEpoch(services, models, epoch).map((event) => billingReportEvent(event, observeMask))
+      return filterBillingServiceAuditsByEpoch(services, models, epoch).map((event) => billingReportEvent(event, observeMask, required))
     },
     queryModelAudits: async (filter, fromBlock, toBlock) => (
       (await cache.modelAudits(filter, fromBlock, toBlock)).filter((event) => event.epoch === epoch)
@@ -257,10 +262,11 @@ export function v2BillingSource(suite: VerificationV2Suite, epoch: bigint, optio
         flags: status.faultFlags | status.observedFlags | observeMask, updatedAt: Number(status.updatedAt),
       }
     },
-    requiredDiffReports: () => billing.requiredFaultReports(),
+    requiredDiffReports: async () => Math.max(1, ...(await billing.checkConfigs())
+      .filter((check) => billingCheckMode(check) === 'penalty').map(({ requiredReports }) => requiredReports)),
     checkMasks: async () => {
-      const [enabled, observe] = await Promise.all([billing.enabledChecks(), billing.observeChecks()])
-      return { enabled, observe }
+      const [enabled, observe, required] = await Promise.all([billing.enabledChecks(), billing.observeChecks(), requiredByCheck()])
+      return { enabled, observe, requiredByCheck: required }
     },
     checkFlags: billingCheckFlags,
     raisedFlags: raisedBillingFlags,

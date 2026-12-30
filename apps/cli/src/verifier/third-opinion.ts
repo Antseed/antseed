@@ -93,15 +93,15 @@ export function otherOpinions(
  * Why a result must not be sent, or null when it may: no other opinion yet (the first look), or
  * exactly one other opinion that still waits for its second report and this auditor is the one asked for it: a DIFF
  * to confirm (`confirmsDiff`, set by `verifier run` for the sellers the planner gave this auditor), or a SAME that
- * replaces a live DIFF only with a second one.
+ * replaces a live DIFF only with a second one. A DIFF that needs no second auditor (`provenAlone`) is always sent.
  */
 export function thirdOpinionReason(
   opinions: ReadonlyMap<string, OtherOpinion> | undefined,
-  candidate: Pick<SubmissionCandidate, 'confirmsDiff'>,
+  candidate: Pick<SubmissionCandidate, 'confirmsDiff' | 'provenAlone'>,
   /** True when this auditor is the rotation's current confirmer for the seller's waiting report (`pendingConfirmations().mine`). */
   myConfirmation = false,
 ): string | null {
-  if (!opinions || opinions.size === 0) return null
+  if (!opinions || opinions.size === 0 || candidate.provenAlone) return null
   const list = [...opinions.values()]
   const describe = (entry: OtherOpinion) => `${entry.verdict === VERIFIER_VERDICT.DIFF ? 'DIFF' : 'SAME'} by ${entry.auditor.slice(0, 10)}…`
   if (list.length === 1) {

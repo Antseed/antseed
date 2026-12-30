@@ -100,14 +100,18 @@ export function withChannelReports(
   const counted = channel.audits.filter((audit) => isOfKind(audit) && !hasLapsed(audit, channel.now, epoch.endsAt))
   const openReports = async () => openAudits(source, counted, await epochStart())
 
-  const reportsOf = async (audit: SignedServiceAudit, required: number, observed: number | undefined): Promise<ReportEvent[]> => {
+  const reportsOf = async (audit: SignedServiceAudit, required: number, masks: { observe: number; requiredByCheck: readonly number[] } | undefined): Promise<ReportEvent[]> => {
+    const observed = masks?.observe
+    // As the contract tells it: against the check that needs the fewest reports.
+    const requiredOf = (flags: number) => Math.min(...masks!.requiredByCheck.filter((_, bit) => (flags & (1 << bit)) !== 0), required)
     const reporter = await payoutOf(audit.auditor)
     return Promise.all(audit.serviceResults.map(async (row, logIndex) => ({
       agentId: BigInt(row.agentId), serviceHash: row.serviceHash, modelHash: audit.modelHash, auditor: audit.auditor, reporter,
       verdict: row.verdict as VerifierVerdict, checkFlags: flagsOf(row) & ~(observed ?? 0), ...(observed === undefined ? {} : { observedFlags: flagsOf(row) & observed }),
       ...(row.raised ? { raised: row.raised } : {}),
       round: await source.reportRound(BigInt(row.agentId), row.serviceHash),
-      reports: 1, required: row.verdict === VERIFIER_VERDICT.DIFF ? required : 1,
+      ...(masks ? { requiredByCheck: masks.requiredByCheck } : {}),
+      reports: 1, required: row.verdict !== VERIFIER_VERDICT.DIFF ? 1 : masks ? requiredOf(flagsOf(row) & ~masks.observe) : required,
       blockNumber: FIRST_CHANNEL_BLOCK + audit.finishedAt, logIndex, transactionHash: audit.evidenceHash,
     })))
   }
@@ -139,7 +143,7 @@ export function withChannelReports(
       const [models, open, required, masks] = await Promise.all([
         source.queryModelAudits({}, fromBlock), openReports(), source.requiredDiffReports(), source.checkMasks?.(),
       ])
-      const shared = await Promise.all([answerReports(events), ...open.map((audit) => reportsOf(audit, required, masks?.observe))])
+      const shared = await Promise.all([answerReports(events), ...open.map((audit) => reportsOf(audit, required, masks))])
       return [
         ...withSharedTimes(events, models, channel.sharedAt),
         ...shared.flat().sort((left, right) => left.blockNumber - right.blockNumber),

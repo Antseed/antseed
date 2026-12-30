@@ -406,7 +406,7 @@ describe('BillingAuditsClient', () => {
       reportOf: [2, 3],
       reportFlagsOf: [3],
       reportRound: [12],
-      checkConfig: [[true, 5_000]],
+      checkConfig: [[true, 5_000, 2]],
       creditedAudits: [1],
     });
     expect(await billing.serviceStatus(1, hash('01'))).toEqual({
@@ -418,7 +418,7 @@ describe('BillingAuditsClient', () => {
     expect(await billing.reportOf(hash('02'), OTHER)).toEqual({ verdict: BILLING_VERDICT.FAULT, faultFlags: 3 });
     expect(await billing.reportFlagsOf(hash('02'), OTHER)).toBe(3);
     expect(await billing.reportRound(1, hash('01'))).toBe(12n);
-    expect(await billing.checkConfigs()).toEqual(Array.from({ length: 5 }, () => ({ enabled: true, penaltyBps: 5_000 })));
+    expect(await billing.checkConfigs()).toEqual(Array.from({ length: 5 }, () => ({ enabled: true, penaltyBps: 5_000, requiredReports: 2 })));
     expect(await billing.creditedAudits(6, OTHER, hash('aa'))).toBe(1n);
   });
 
@@ -441,7 +441,7 @@ describe('BillingAuditsClient', () => {
   });
 
   it('labels what a check does', () => {
-    expect([undefined, { enabled: false, penaltyBps: 5_000 }, { enabled: true, penaltyBps: 0 }, { enabled: true, penaltyBps: 1_000 }]
+    expect([undefined, { enabled: false, penaltyBps: 5_000, requiredReports: 0 }, { enabled: true, penaltyBps: 0, requiredReports: 2 }, { enabled: true, penaltyBps: 1_000, requiredReports: 2 }]
       .map((config) => [billingCheckMode(config), billingCheckLabel(config)]))
       .toEqual([['disabled', 'disabled'], ['disabled', 'disabled'], ['observe', 'observe'], ['penalty', '10%']]);
   });

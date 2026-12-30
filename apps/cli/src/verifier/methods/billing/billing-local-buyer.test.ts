@@ -399,12 +399,12 @@ test('local buyer: an honest seller whose channel step also pays another request
     readings,
     billing: billingSummary,
     checks: [
-      { enabled: true, penaltyBps: 1_000 },
-      { enabled: true, penaltyBps: 5_000 },
-      { enabled: true, penaltyBps: 5_000 },
-      { enabled: true, penaltyBps: 0 },
-      { enabled: true, penaltyBps: 5_000 },
-      { enabled: true, penaltyBps: 5_000 },
+      { enabled: true, penaltyBps: 1_000, requiredReports: 2 },
+      { enabled: true, penaltyBps: 5_000, requiredReports: 2 },
+      { enabled: true, penaltyBps: 5_000, requiredReports: 2 },
+      { enabled: true, penaltyBps: 0, requiredReports: 2 },
+      { enabled: true, penaltyBps: 5_000, requiredReports: 2 },
+      { enabled: true, penaltyBps: 5_000, requiredReports: 2 },
     ],
   })
   assert.equal(projected.verdict, BILLING_VERDICT.CLEAN)

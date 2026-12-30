@@ -21,10 +21,10 @@ const SELLER_OWNER = getAddress('0x' + '9'.repeat(40))
 const MODEL = 'example-model'
 const SERVICE_HASH = '0x' + 'ab'.repeat(32)
 const INPUT = billingFlag(BILLING_CHECK.INPUT_OVERBILL)
-const OBSERVE: BillingCheckConfig = { enabled: true, penaltyBps: 0 }
-const cut = (penaltyBps: number): BillingCheckConfig => ({ enabled: true, penaltyBps })
-/** The contract's defaults by bit: input 10%, output 50%, cache 50%, claim observe-only, tokenizer 50%. */
-const DEFAULT = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, cut(5_000)]
+const OBSERVE: BillingCheckConfig = { enabled: true, penaltyBps: 0, requiredReports: 2 }
+const cut = (penaltyBps: number, requiredReports = 2): BillingCheckConfig => ({ enabled: true, penaltyBps, requiredReports })
+/** By bit: input 10%, output 50%, cache 50%, claim observe-only, and tokenizer 50% with one report. */
+const DEFAULT = [cut(1_000), cut(5_000), cut(5_000), OBSERVE, cut(5_000, 1)]
 
 interface FakeInput {
   checks?: BillingCheckConfig[]
@@ -218,6 +218,12 @@ test('confirming a tokenizer FAULT, another billing flag neither stands for it n
   assert.deepEqual(sent(look.results), [[7n, BILLING_VERDICT.FAULT, INPUT]])
 })
 
+test('a tokenizer FAULT is marked as needing no second auditor', async () => {
+  const mismatch = (agentId: string, billing: CheckReading['outcome']) => ({ agentId, readings: [billed('billing', billing), billed('input-overhead', 'pass'), billed('tokens', 'flag')] })
+  const prepared = await prepare([fault('7'), mismatch('8', 'pass'), mismatch('9', 'flag')])
+  assert.deepEqual([...prepared.provenAlone], ['8', '9'].map((agentId) => resultTimeKey(BigInt(agentId), SERVICE_HASH)))
+})
+
 test('a repeat of the billing test answers a waiting FAULT only on the bit it names', async () => {
   const REPORTED_AT = 1_000
   const OUTPUT = billingFlag(BILLING_CHECK.OUTPUT_OVERBILL)
@@ -306,7 +312,7 @@ test('the last read before a send stops it once the epoch, the role or the rows 
 })
 
 test('v2-status names what raises each check bit, 0 to 4', async () => {
-  const lines = await describeChecks(fakeSuite({ checks: [{ enabled: false, penaltyBps: 0 }, ...DEFAULT.slice(1)] }).suite)
+  const lines = await describeChecks(fakeSuite({ checks: [{ enabled: false, penaltyBps: 0, requiredReports: 0 }, ...DEFAULT.slice(1)] }).suite)
   assert.deepEqual(lines.map((line) => line.split(':')[0]), [
     'bit 0 INPUT_OVERBILL', 'bit 1 OUTPUT_OVERBILL', 'bit 2 IMPOSSIBLE_CACHE', 'bit 3 CLAIM_OVERCHARGE', 'bit 4 TOKENIZER',
   ])

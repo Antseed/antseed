@@ -826,13 +826,13 @@ report: it clears a SAME and its bonus, but never a DIFF that still counts.
 One SAME report replaces a DIFF that still counts, so the CLI holds a recorded
 DIFF: it sends no SAME or UNDETERMINED for that service in the next epoch.
 Billing works much the same way: a FAULT needs two auditors that flag the same
-check, a CLEAN or an UNDETERMINED one, and replacing a FAULT that still counts
+check, or one for a tokenizer mismatch, a CLEAN or an UNDETERMINED one, and replacing a FAULT that still counts
 takes two CLEAN reports. Billing results, like model verdicts, are submitted only
 for the current epoch.
 
-A model with a DIFF or a billing FAULT goes to the other auditors first, so that
-nobody sees it on-chain before a second auditor has looked. What follows about a
-DIFF and a SAME holds for a FAULT and a CLEAN too:
+A model with a DIFF or a billing FAULT other than a tokenizer mismatch goes to
+the other auditors first, so that nobody sees it on-chain before a second auditor
+has looked. What follows about a DIFF and a SAME holds for a FAULT and a CLEAN too:
 
 ```bash
 antseed verifier exchange

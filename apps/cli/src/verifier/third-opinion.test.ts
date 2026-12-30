@@ -65,6 +65,15 @@ test('another auditor\'s SAME: no second opinion on a verified seller', () => {
   assert.match(thirdOpinionReason(opinions.get(key), { confirmsDiff: true }) ?? '', /already judged/)
 })
 
+test('a DIFF that needs no second auditor is sent whatever the others reported', () => {
+  const [same, diff] = [VERIFIER_VERDICT.SAME, VERIFIER_VERDICT.DIFF].map((verdict) => event({ auditor: A, verdict, reports: 1, required: 1 }))
+  for (const events of [[same!], [diff!], [same!, event({ auditor: B, verdict: VERIFIER_VERDICT.DIFF, reports: 1, required: 2 })]]) {
+    const opinions = otherOpinions(events, ME).get(key)
+    assert.notEqual(thirdOpinionReason(opinions, { confirmsDiff: true }), null)
+    assert.equal(thirdOpinionReason(opinions, { confirmsDiff: true, provenAlone: true }), null)
+  }
+})
+
 test('two opinions, in any rounds: never a third', () => {
   const opinions = otherOpinions([
     event({ auditor: A, verdict: VERIFIER_VERDICT.DIFF, reports: 1, required: 2, round: 0 }),
