@@ -5,6 +5,7 @@ import { ConnectionState } from '@antseed/protocol/connection-state';
 import type { SpendingAuthPayload } from '@antseed/protocol/messages';
 import { BuyerPaymentManager } from './buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from './buyer-payment-negotiator.js';
+import { BuyerRequestHandler } from './buyer-request-handler.js';
 import { CHANNEL_STATUS, type BuyerChannelStore, type StoredChannel } from './channel-store-types.js';
 import type { BuyerConnection } from './interfaces.js';
 import type { PaymentMux } from './payment-mux.js';
@@ -98,15 +99,16 @@ describe('BuyerPaymentManager 402 catch-up', () => {
 });
 
 describe('BuyerPaymentManager top-up hold', () => {
-  it('pays a NeedAuth without a top-up while a request that may lock nothing more runs, and tops up after it', async () => {
+  /** A session on which delivered work is paid: `deliver` answers the NeedAuth of a request that cost `cost`. */
+  const payingSession = async () => {
     const { manager, mux, sent } = await sessionSignedUpTo(1_000n);
     const channelId = manager.getActiveSession(SELLER)!.sessionId;
     let signed = 1_000n;
-    const deliver = (cost: bigint, requestId: string): Promise<void> => {
+    const deliver = async (cost: bigint, requestId: string): Promise<void> => {
       manager.recordDeliveredResponse(SELLER, requestId, { costUsdc: cost });
       const accepted = signed;
       signed += cost;
-      return manager.handleNeedAuth(SELLER, {
+      await manager.handleNeedAuth(SELLER, {
         channelId,
         requiredCumulativeAmount: signed.toString(),
         currentAcceptedCumulative: accepted.toString(),
@@ -114,19 +116,56 @@ describe('BuyerPaymentManager top-up hold', () => {
         requestId,
         lastRequestCost: cost.toString(),
       }, mux);
+      expect(manager.getCumulativeAmount(SELLER)).toBe(signed);
     };
     const topUps = () => sent.filter((auth) => auth.reserveMaxAmount != null).length;
+    return { manager, deliver, topUps };
+  };
+
+  it('tops up for other requests again once a request that may lock nothing more is being answered', async () => {
+    const { manager, deliver, topUps } = await payingSession();
+    type Send = [unknown, (response: unknown, metadata: { streamingStart: boolean }) => void, (chunk: unknown) => Promise<void>];
+    let sent: Send | undefined;
+    const handler = new BuyerRequestHandler({}, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: { bpm: manager, getOrCreatePaymentMux: () => ({}), trackRequestBillingContext: () => {}, estimateCostFromResponse: () => {} } as never,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => ({ state: ConnectionState.Connected, send: () => {}, on: () => {}, off: () => {} }) as never,
+      getMux: () => ({ sendProxyRequest: (...args: Send) => { sent = args; }, cancelProxyRequest: () => {}, activeRequestCount: () => 1 }) as never,
+      getVerificationMux: () => ({ waitForResponseAuth: () => new Promise(() => {}) }) as never,
+      registerPaymentMux: () => {},
+    });
+    const request = { requestId: 'early', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{"model":"k3","stream":true}') };
+    const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };
+    const early = handler.sendRequest(
+      { peerId: SELLER, providers: ['openai'], providerPricing: { openai: { defaults: pricing } } } as never,
+      request, { onResponseStart: () => {}, onResponseChunk: () => {} }, { noNewReserve: true },
+    );
+    while (!sent) await new Promise((resolve) => setTimeout(resolve, 0));
+
+    await deliver(9_500_000n, 'before the answer');
+    expect(topUps()).toBe(0);
+    sent[1]({ requestId: 'early', statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) }, { streamingStart: true });
+    await deliver(1_000n, 'while it streams');
+    expect(topUps()).toBe(1);
+
+    await sent[2]({ requestId: 'early', data: new TextEncoder().encode('data: [DONE]\n\n'), done: true });
+    expect((await early).statusCode).toBe(200);
+  });
+
+  it('pays a NeedAuth without a top-up while a request that may lock nothing more waits, and tops up after it', async () => {
+    const { manager, deliver, topUps } = await payingSession();
 
     const releases = [manager.holdTopUps(SELLER), manager.holdTopUps(SELLER)];
     await deliver(9_500_000n, 'held');
-    expect(manager.getCumulativeAmount(SELLER)).toBe(signed);
+    releases[0]!();
     releases[0]!();
     await deliver(1_000n, 'one still runs');
     // It ends while the NeedAuth is being signed.
     const late = deliver(1_000n, 'ends meanwhile');
     releases[1]!();
     await late;
-    expect(manager.getCumulativeAmount(SELLER)).toBe(signed);
     // It starts while the NeedAuth is being signed.
     const early = deliver(1_000n, 'starts meanwhile');
     const release = manager.holdTopUps(SELLER);

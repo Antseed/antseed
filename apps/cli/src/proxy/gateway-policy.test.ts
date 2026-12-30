@@ -2601,12 +2601,13 @@ test('an early retry that would need a new reserve goes on to the usual seller, 
 
 test('a failed early retry leaves the request its extra seller, and a rate-limited one is not asked again', async (t) => {
   const seller = (seed: string, price: number) => makePeer(seed, { input: price, output: price, trust: 90 })
-  const cases: Array<{ name: string; early: number; retryAfter?: string; usualStatus: number; asked: string[] }> = [
+  const cases: Array<{ name: string; early: number; retryAfter?: string; code?: string; usualStatus: number; asked: string[] }> = [
     { name: 'both refuse the request', early: 400, usualStatus: 400, asked: ['b', 'a', 'c'] },
     { name: 'rate-limited', early: 429, usualStatus: 200, asked: ['b', 'a'] },
     { name: 'rate-limited for 5 seconds', early: 429, retryAfter: '5', usualStatus: 200, asked: ['b', 'a'] },
+    { name: 'held up by unpaid work of the buyer', early: 429, code: 'channel_reserve_in_flight', usualStatus: 200, asked: ['b', 'a'] },
   ]
-  for (const { name, early, retryAfter, usualStatus, asked: expected } of cases) {
+  for (const { name, early, retryAfter, code, usualStatus, asked: expected } of cases) {
     await t.test(name, async (t) => {
       const [usual, down, third] = [seller('a', 1), seller('b', 1), seller('c', 3)]
       const { h, asked } = await startWithRestartedSeller(t, usual, down, { others: [third] })
@@ -2616,12 +2617,15 @@ test('a failed early retry leaves the request its extra seller, and a rate-limit
         const response = await send(peer, request)
         const statusCode = peer.peerId === down.peerId ? early : peer.peerId === usual.peerId ? usualStatus : 200
         return statusCode === 200 ? response : {
-          requestId: request.requestId, statusCode, body: Buffer.from('{"error":{"message":"no"}}'),
+          requestId: request.requestId, statusCode, body: Buffer.from(JSON.stringify({ error: { message: 'no', ...(code ? { code } : {}) } })),
           headers: { 'content-type': 'application/json', ...(retryAfter && statusCode === 429 ? { 'retry-after': retryAfter } : {}) },
         }
       }
+      const failures = (): number => proxy._sellerHealth.stats(down.peerId, proxy._healthServiceKey('gpt-5'), proxy._now()).failures
+      const before = failures()
       asked.length = 0
       assert.equal((await chat(h)).status, 200)
+      assert.equal(failures() > before, !code, 'only the seller\'s own refusal counts against it')
       assert.deepEqual(asked, expected.map((seed) => seed.repeat(40)))
       assert.equal(proxy._rateLimitedUntil.size, retryAfter ? 1 : 0, 'a long wait it asked for is still remembered')
     })

@@ -787,7 +787,7 @@ describe('BuyerRequestHandler seller timing', () => {
       const steps: string[] = [];
       negotiator.bpm.holdTopUps.mockImplementation(((peerId: string) => {
         steps.push(`hold ${peerId}`);
-        return () => { steps.push('release'); };
+        return () => { if (!steps.includes('release')) steps.push('release'); };
       }) as never);
       sendProxyRequest.mockImplementationOnce(after(50, sellerWantsPayment)).mockImplementationOnce(after(50, ok));
       handle402.mockImplementation(async () => {

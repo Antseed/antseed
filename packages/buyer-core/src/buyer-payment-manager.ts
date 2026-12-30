@@ -426,7 +426,7 @@ export class BuyerPaymentManager {
   private readonly _verifiedCost = new Map<string, bigint>();
   /** sellerPeerId -> paid requests dispatched and not yet answered */
   private readonly _inFlightPaidRequests = new Map<string, number>();
-  /** Requests per seller that may lock nothing more (`noNewReserve`), while they run. */
+  /** Requests per seller that may lock nothing more (`noNewReserve`) and wait for its answer. */
   private readonly _topUpHolds = new Map<string, number>();
   /** Per seller: the tail of the queue of reserve top-ups (see topUpReserve). */
   private readonly _topUpLocks = new Map<string, Promise<unknown>>();
@@ -2053,10 +2053,13 @@ export class BuyerPaymentManager {
     return (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) > 0 || (this._topUpsQueued.get(sellerPeerId) ?? 0) > 0;
   }
 
-  /** Answer this seller's NeedAuths without a reserve top-up until the returned function is called. */
+  /** Answer this seller's NeedAuths without a reserve top-up until the returned function is first called. */
   holdTopUps(sellerPeerId: string): () => void {
     this._topUpHolds.set(sellerPeerId, (this._topUpHolds.get(sellerPeerId) ?? 0) + 1);
+    let released = false;
     return () => {
+      if (released) return;
+      released = true;
       const remaining = (this._topUpHolds.get(sellerPeerId) ?? 0) - 1;
       if (remaining > 0) this._topUpHolds.set(sellerPeerId, remaining);
       else this._topUpHolds.delete(sellerPeerId);

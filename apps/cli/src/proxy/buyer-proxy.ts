@@ -6104,7 +6104,9 @@ export class BuyerProxy {
           if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
           else if (failedReply) result.mayBeCharged = true
           lastRetry = result
-          if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
+          // A reserve 429 to an early retry is about the buyer's own unpaid work, and nothing was retried: no failure.
+          const ownWork = selected === probe && result.reserveInFlight
+          if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402 && !ownWork) {
             const failure = classifyFailedAttempt(result)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
             if (!failure.sellerOnly && result.statusCode !== 429) {

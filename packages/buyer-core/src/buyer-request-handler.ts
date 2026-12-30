@@ -127,7 +127,8 @@ export interface RequestExecutionOptions {
    * Pay on the seller's open channel only, with what is locked in it now. When the request can only be paid with a
    * new or larger reserve (there is no channel, or it is exhausted, was never opened on-chain, cannot catch up or can
    * credit no more workers), it is rejected with a buyer fault. No reserve or top-up is signed or sent again, and an
-   * open channel is neither closed nor dropped. While it runs, the seller's NeedAuths get no top-up either. It does not
+   * open channel is neither closed nor dropped. Until the seller's answer starts, its NeedAuths get no
+   * top-up either. It does not
    * outwait the seller: `signal` also ends its payment wait, and a reserve 429 is returned instead of retried.
    */
   noNewReserve?: boolean;
@@ -237,7 +238,7 @@ export class BuyerRequestHandler {
   ): Promise<SerializedHttpResponse> {
     const releaseTopUps = options?.noNewReserve ? this._deps.negotiator?.bpm?.holdTopUps(peer.peerId) : undefined;
     try {
-      return await this._sendRequest(peer, req, callbacks, options);
+      return await this._sendRequest(peer, req, callbacks, options, releaseTopUps);
     } finally {
       releaseTopUps?.();
     }
@@ -248,6 +249,8 @@ export class BuyerRequestHandler {
     req: SerializedHttpRequest,
     callbacks?: RequestStreamCallbacks,
     options?: RequestExecutionOptions,
+    /** Called when a successful answer starts; it can stream for long, and the channel fills meanwhile. */
+    onAnswerStart?: () => void,
   ): Promise<SerializedHttpResponse> {
     if (!req.requestId || typeof req.requestId !== "string") {
       throw buyerFault("requestId must be a non-empty string", 'invalid-request');
@@ -654,6 +657,7 @@ export class BuyerRequestHandler {
         req,
         (response: SerializedHttpResponse, metadata) => {
           if (settled) return;
+          if (response.statusCode < 400) onAnswerStart?.();
           // Mark a covered response as soon as its headers arrive: the seller's
           // NeedAuth travels on another mux and must not beat this.
           if (isCoveredByFreeAllowance(response)) negotiator?.bpm.markRequestCovered(peer.peerId, req.requestId);
