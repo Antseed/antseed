@@ -12,7 +12,7 @@ library BillingCodes {
     uint8 internal constant CHECK_INPUT_OVERBILL = 0;
     uint8 internal constant CHECK_OUTPUT_OVERBILL = 1;
     uint8 internal constant CHECK_IMPOSSIBLE_CACHE = 2;
-    /// @notice Payment above signed usage (e.g. `PAID_ABOVE_USAGE`); starts observe-only (penalty 0).
+    /// @notice Payment above signed usage (e.g. `PAID_ABOVE_USAGE`).
     uint8 internal constant CHECK_CLAIM_OVERCHARGE = 3;
     /// @notice The token-count pre-check: the seller's signed input-token differences disagree with
     ///         the model's tokenizer across corroborated rounds.
@@ -31,8 +31,8 @@ library BillingCodes {
 ///
 ///         Checks: up to 16 billing check bits (`0..15`). The owner sets each one's `CheckConfig`:
 ///         whether it is enabled, and the penalty one confirmed fault of it costs (`penaltyBps`).
-///         Defaults: input overbill 10%, output overbill 50%, impossible cache 50%, claim overcharge
-///         0% and tokenizer mismatch 50%. A check with penalty 0 is observe-only: its confirmed findings
+///         Defaults: tokenizer mismatch 50%, and 0% for input overbill, output overbill, impossible cache
+///         and claim overcharge. A check with penalty 0 is observe-only: its confirmed findings
 ///         are recorded and emitted, but never overwrite a `CLEAN` verdict, never set `FLAG_FAULT` and
 ///         never cut anything. Auditors may attach observe-only bits to `CLEAN`, `UNDETERMINED` or
 ///         `FAULT` results. A new check can start observe-only and get a penalty later, without
@@ -259,9 +259,9 @@ contract AntseedBillingAudits is AntseedVerificationModuleBase {
     ) AntseedVerificationModuleBase(auditorRegistry_, identityRegistry_, rewards_, sellerPools_, initialOwner) {
         if (rewards_ == address(0)) revert InvalidAddress();
 
-        _setCheckBit(BillingCodes.CHECK_INPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 1_000 }));
-        _setCheckBit(BillingCodes.CHECK_OUTPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 5_000 }));
-        _setCheckBit(BillingCodes.CHECK_IMPOSSIBLE_CACHE, CheckConfig({ enabled: true, penaltyBps: 5_000 }));
+        _setCheckBit(BillingCodes.CHECK_INPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0 }));
+        _setCheckBit(BillingCodes.CHECK_OUTPUT_OVERBILL, CheckConfig({ enabled: true, penaltyBps: 0 }));
+        _setCheckBit(BillingCodes.CHECK_IMPOSSIBLE_CACHE, CheckConfig({ enabled: true, penaltyBps: 0 }));
         _setCheckBit(BillingCodes.CHECK_CLAIM_OVERCHARGE, CheckConfig({ enabled: true, penaltyBps: 0 }));
         _setCheckBit(BillingCodes.CHECK_TOKENIZER, CheckConfig({ enabled: true, penaltyBps: 5_000 }));
     }

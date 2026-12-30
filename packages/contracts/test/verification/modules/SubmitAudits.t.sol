@@ -8,6 +8,7 @@ import { AntseedVerificationModuleBase } from "../../../verification/base/Antsee
 import { AntseedBillingAudits, BillingCodes } from "../../../verification/modules/AntseedBillingAudits.sol";
 import { AntseedKbfAuditsV2, ModelCheckCodes } from "../../../verification/modules/AntseedKbfAuditsV2.sol";
 import { AntseedTeeAttestationAudits } from "../../../verification/modules/AntseedTeeAttestationAudits.sol";
+import { BillingPenalties } from "./BillingPenalties.sol";
 import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
 
@@ -70,6 +71,7 @@ contract SubmitAuditsTest is ActivityTestBase {
         billing = new AntseedBillingAudits(
             address(registry), address(rewards), address(pools), address(identity), address(this)
         );
+        BillingPenalties.enable(billing);
         tee = new AntseedTeeAttestationAudits(address(registry), address(identity), address(this));
         rewards.setAudit(address(kbf), true);
         rewards.setAudit(address(billing), true);

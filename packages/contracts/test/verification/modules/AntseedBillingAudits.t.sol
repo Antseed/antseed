@@ -10,6 +10,7 @@ import { VerificationLib } from "../../../verification/lib/VerificationLib.sol";
 import { MockERC8004Registry } from "../../mocks/MockERC8004Registry.sol";
 import { MockVerificationEmissionsGate } from "../../mocks/MockVerificationEmissionsGate.sol";
 import { ActivityTestBase } from "./ActivityTestBase.sol";
+import { BillingPenalties } from "./BillingPenalties.sol";
 import { OwnAudit } from "./OwnAudit.sol";
 
 contract AntseedBillingAuditsTest is ActivityTestBase {
@@ -55,6 +56,7 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         billing = new AntseedBillingAudits(
             address(registry), address(rewards), address(pools), address(identity), address(this)
         );
+        BillingPenalties.enable(billing);
         verificationRegistry.setModule(SLOT, address(billing), _guardrails());
         rewards.setAudit(address(billing), true);
         _startRewards();
@@ -159,6 +161,9 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
             address(registry), address(0), address(pools), address(identity), address(this)
         );
 
+        billing = new AntseedBillingAudits(
+            address(registry), address(rewards), address(pools), address(identity), address(this)
+        );
         assertEq(billing.requiredRole(), roleBilling);
         assertEq(billing.requiredCleanReports(), 1);
         assertEq(billing.requiredUndeterminedReports(), 1);
@@ -167,10 +172,10 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
         assertEq(billing.validityEpochs(), 2);
         assertEq(billing.configRound(), 0);
         assertEq(billing.enabledChecks(), INPUT | OUTPUT | IMPOSSIBLE | CLAIM_OVERCHARGE | TOKENIZER);
-        assertEq(billing.observeChecks(), CLAIM_OVERCHARGE);
-        assertEq(_penalty(BillingCodes.CHECK_INPUT_OVERBILL), 1_000);
-        assertEq(_penalty(BillingCodes.CHECK_OUTPUT_OVERBILL), 5_000);
-        assertEq(_penalty(BillingCodes.CHECK_IMPOSSIBLE_CACHE), 5_000);
+        assertEq(billing.observeChecks(), INPUT | OUTPUT | IMPOSSIBLE | CLAIM_OVERCHARGE);
+        assertEq(_penalty(BillingCodes.CHECK_INPUT_OVERBILL), 0);
+        assertEq(_penalty(BillingCodes.CHECK_OUTPUT_OVERBILL), 0);
+        assertEq(_penalty(BillingCodes.CHECK_IMPOSSIBLE_CACHE), 0);
         assertEq(_penalty(BillingCodes.CHECK_CLAIM_OVERCHARGE), 0);
         assertEq(_penalty(BillingCodes.CHECK_TOKENIZER), 5_000);
         assertTrue(billing.checkConfig(BillingCodes.CHECK_CLAIM_OVERCHARGE).enabled);
@@ -180,6 +185,28 @@ contract AntseedBillingAuditsTest is ActivityTestBase {
             assertFalse(unused.enabled);
             assertEq(unused.penaltyBps, 0);
         }
+    }
+
+    /// @dev As deployed, two auditors that find every overbilling check record it and cut nothing; a tokenizer
+    ///      mismatch still cuts 50%.
+    function test_defaultsCutOnlyForATokenizerMismatch() public {
+        billing = new AntseedBillingAudits(
+            address(registry), address(rewards), address(pools), address(identity), address(this)
+        );
+        uint16 observed = INPUT | OUTPUT | IMPOSSIBLE;
+        _fault(auditorA, SERVICE_A, observed);
+        _fault(auditorB, SERVICE_A, observed);
+        AntseedBillingAudits.BillingServiceStatus memory s = _status(SERVICE_A);
+        assertTrue(s.verdict != FAULT, "no fault");
+        assertEq(s.faultFlags, 0);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 10_000);
+        assertEq(billing.liveEffect(agentId).flags, 0);
+
+        _fault(auditorA, SERVICE_B, TOKENIZER);
+        _fault(auditorB, SERVICE_B, TOKENIZER);
+        assertTrue(_status(SERVICE_B).verdict == FAULT);
+        assertEq(billing.liveEffect(agentId).sellerCapBps, 5_000);
+        assertEq(billing.liveEffect(agentId).buyerCapBps, 5_000);
     }
 
     function test_adminParamsValidation() public {

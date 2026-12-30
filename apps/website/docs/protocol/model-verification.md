@@ -210,9 +210,9 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
 
 | Check | Cut while a fault is live |
 |---|---|
-| Input overbilling: more input tokens than the buyer sent | 10% |
-| Output overbilling: more output tokens than the model wrote | 50% |
-| Impossible cache use: cache reads no cache can produce | 50% |
+| Input overbilling: more input tokens than the buyer sent | none, observed only |
+| Output overbilling: more output tokens than the model wrote | none, observed only |
+| Impossible cache use: cache reads no cache can produce | none, observed only |
 | Charged above the signed usage | none, observed only |
 | Tokenizer mismatch: input counted with another tokenizer | 50% |
 
@@ -225,8 +225,9 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
   of a seller's faulted services add up, to at most 100%, and its buyers take the same cut. Any live
   FAULT also turns off the seller's bonuses, those from model audits included.
 - **Results expire on their own.** They count for the epoch they were given in and the next one.
-- **Observed only.** A check without a penalty is recorded with the result and cuts nothing. The
-  owner can turn a check off or change its penalty.
+- **Observed only.** A check without a penalty is recorded with the result and cuts nothing: it makes
+  no FAULT and turns no bonus off. The overbilling and cache checks start this way. The owner can
+  give a check a penalty, change it or turn the check off.
 
 [How audits run](/docs/verify/audits) describes the tests behind each check. The auditors' CLI
 records payments above the signed usage in its evidence only and never reports that check.
