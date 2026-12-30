@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -164,6 +164,30 @@ test("the desktop's copies on NODE_PATH, away from the CLI bundle, are found", a
   process.env['NODE_PATH'] = join(hostCopy(t, workingBinding), 'node_modules')
   useCliNativeModules(PLUGIN, root, { from: bundle })
   assert.equal((await importPlugin(root)).RTCPeerConnection, 'host')
+})
+
+test('a plugin linked from a checkout outside the plugins dir gets the CLI copy, or the warning', async (t) => {
+  const lines = warnings(t)
+  for (const [range, hooks] of [['^12.6.2', undefined], ['^99.0.0', undefined]] as const) {
+    const checkout = pluginsDir(t, range)
+    const root = mkdtempSync(join(tmpdir(), 'antseed-linked-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    mkdirSync(join(root, 'node_modules', '@antseed'), { recursive: true })
+    symlinkSync(join(checkout, 'node_modules', PLUGIN), join(root, 'node_modules', PLUGIN), 'junction')
+    useCliNativeModules(PLUGIN, root, { registerHooks: hooks })
+    const plugin = await importPlugin(root)
+    if (range === '^12.6.2') plugin.open().close()
+    else assert.ok(lines[0]!.includes(`cd "${realpathSync(join(checkout, 'node_modules', PLUGIN))}" && npm rebuild`))
+  }
+  assert.equal(lines.length, 1)
+})
+
+test('a binding left from another Node still gets the command', (t) => {
+  const lines = warnings(t)
+  const root = pluginsDir(t, '^12.6.2')
+  write(join(root, 'node_modules', 'better-sqlite3'), { 'build/Release/better_sqlite3.node': '\0node_register_module_v1\0' })
+  useCliNativeModules(PLUGIN, root, { registerHooks: null })
+  assert.equal(lines.length, 1)
 })
 
 test('a caret range allows only what npm would', () => {

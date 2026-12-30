@@ -9,7 +9,7 @@
  * copy, or resolution as it was. Nothing from the plugins dir runs to decide.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import * as nodeModule from 'node:module'
 import { delimiter, dirname, join, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -42,7 +42,8 @@ interface Copy {
   version: string
 }
 
-const hookedDirs = new Set<string>()
+/** Per plugins dir, the real paths its plugin code is loaded from. */
+const scopes = new Map<string, Set<string>>()
 const hostCopies = new Map<string, Copy | null>()
 const warned = new Set<string>()
 
@@ -124,17 +125,28 @@ function reusableCopy(name: string, importerDir: string, from: string): Copy | n
   return copy && satisfiesRange(copy.version, range!) ? copy : null
 }
 
-function redirectImports(pluginsDir: string, from: string, registerHooks: RegisterHooks): void {
-  if (hookedDirs.has(pluginsDir)) return
-  hookedDirs.add(pluginsDir)
-  const prefix = realpathSync(pluginsDir) + sep
+/** Whether the binding at `file` names another Node ABI than this one. Node-API bindings name none. */
+function builtForAnotherNode(file: string): boolean {
+  const abi = /node_register_module_v(\d+)/.exec(readFileSync(file, 'latin1'))?.[1]
+  return abi !== undefined && abi !== process.versions.modules
+}
+
+/** Redirects the imports of everything under `root`, one of the places `pluginsDir`'s code is loaded from. */
+function redirectImports(pluginsDir: string, root: string, from: string, registerHooks: RegisterHooks): void {
+  const known = scopes.get(pluginsDir)
+  if (known) {
+    known.add(root + sep)
+    return
+  }
+  const prefixes = new Set([realpathSync(pluginsDir) + sep, root + sep])
+  scopes.set(pluginsDir, prefixes)
   registerHooks({
     resolve(specifier, context, nextResolve) {
       const name = specifier.split('/')[0]! // also a subpath, as `node-datachannel/polyfill`
       const parent = context.parentURL
       if (Object.hasOwn(NATIVE_MODULES, name) && parent?.startsWith('file:')) {
         const file = fileURLToPath(parent)
-        const importerDir = file.startsWith(prefix) ? packageDirOf(file) : null
+        const importerDir = [...prefixes].some((prefix) => file.startsWith(prefix)) ? packageDirOf(file) : null
         const copy = importerDir && reusableCopy(name, importerDir, from)
         if (copy) {
           const manifest = join(copy.dir, 'package.json')
@@ -153,7 +165,7 @@ function redirectImports(pluginsDir: string, from: string, registerHooks: Regist
 /**
  * Call before importing anything from the plugins dir. Where the CLI's copy
  * cannot serve a native module the plugin declares and the plugin's own has no
- * binding, says once what to run.
+ * binding for this Node, says once what to run.
  */
 export function useCliNativeModules(
   pluginName: string,
@@ -164,18 +176,21 @@ export function useCliNativeModules(
   }: { registerHooks?: RegisterHooks | null; from?: string } = {},
 ): void {
   if (!existsSync(pluginsDir)) return
-  if (registerHooks) redirectImports(pluginsDir, from, registerHooks)
+  // The real path, which for a linked plugin is a checkout outside the plugins dir.
   const pluginDir = findPackageDir(pluginName, pluginsDir)
   if (!pluginDir) return
+  if (registerHooks) redirectImports(pluginsDir, pluginDir, from, registerHooks)
+  const linked = !pluginDir.startsWith(realpathSync(pluginsDir) + sep)
   for (const [name, { binding }] of Object.entries(NATIVE_MODULES)) {
     if (declaredRange(pluginDir, name) === undefined) continue
     if (registerHooks && reusableCopy(name, pluginDir, from)) continue
     const own = findPackageDir(name, pluginDir)
-    if ((own && existsSync(join(own, binding))) || warned.has(`${pluginsDir} ${name}`)) continue
+    const built = own !== null && existsSync(join(own, binding)) && !builtForAnotherNode(join(own, binding))
+    if (built || warned.has(`${pluginsDir} ${name}`)) continue
     warned.add(`${pluginsDir} ${name}`)
     console.warn(
       `${pluginName} needs ${name}, which has no build for Node ${process.versions.node}. `
-      + `Run: cd "${pluginsDir}" && npm rebuild ${name}`,
+      + `Run: cd "${linked ? pluginDir : pluginsDir}" && npm rebuild ${name}`,
     )
   }
 }
