@@ -7,7 +7,7 @@ import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificat
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
 import { routingOffers, type RoutingProtocol } from "@antseed/protocol/routing";
 import { METADATA_VERSION } from "./peer-metadata.js";
-import { announcedNameErrors, announcedNameProblem, MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
+import { announcedNameErrors, announcedNameProblem, providerNameProblems, MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
 import { keepServices } from "@antseed/protocol/listing";
 import { describeProvider } from "./provider-announcement.js";
 import {
@@ -64,6 +64,8 @@ export interface AnnouncerConfig {
     maxConcurrency: number;
     /** Runtime availability predicate. Unavailable providers are omitted. */
     isAvailable?: () => boolean;
+    /** Why the seller may not announce this provider now: it is left out, and `onNamesDropped` is told. */
+    problems?: readonly string[];
     /** Whether the seller answers requests for this routing service now. Absent: as its listing says. */
     offersRouting?: (service: string, protocol: RoutingProtocol) => boolean;
     /** Per-instance pricing. Takes precedence over the shared pricing Map. */
@@ -86,7 +88,7 @@ export interface AnnouncerConfig {
   publicSignalingPort?: number;
   /** Extra peer capability strings to advertise (merged with the built-in set). */
   capabilities?: string[];
-  /** Told why service names were left out of the listing, when that changes. */
+  /** Told why providers or services were left out of the listing, when that changes. */
   onNamesDropped?: (message: string) => void;
   /** Optional health monitor — if supplied, announce outcomes are recorded. */
   healthMonitor?: DHTHealthMonitor;
@@ -351,20 +353,13 @@ export class PeerAnnouncer {
     const refused = routingOffers(described.map(({ source, announcement }) => ({ ...announcement, source, announcement })))
       .filter(({ provider: { source }, serviceId, protocol, addressable }) => !addressable || source.offersRouting?.(serviceId, protocol) === false);
     for (const { protocol } of refused) {
-      dropped.add(`${protocol} requests are refused: a seller can offer one such service, which it lists when it starts and keeps at the same price until it restarts`);
+      dropped.add(`${protocol} requests are refused: a seller can offer one such service, the one it started with at the same price; they resume once that is so again, or after a restart`);
     }
-    // Buyers match provider names in any letter case, so of two spellings neither can be announced.
-    const spellings = new Map<string, Set<string>>();
-    for (const { source: { provider } } of described) {
-      const key = provider.trim().toLowerCase();
-      spellings.set(key, (spellings.get(key) ?? new Set()).add(provider));
-    }
-    const named = described.filter(({ source: { provider } }) => {
-      const problem = announcedNameProblem("Provider", provider);
-      const same = [...spellings.get(provider.trim().toLowerCase())!];
-      if (problem) dropped.add(problem);
-      if (same.length > 1) dropped.add(`Provider names ${same.map((name) => JSON.stringify(name)).join(", ")} differ only in letter case or whitespace; use one exact spelling`);
-      return !problem && same.length === 1;
+    const nameProblems = providerNameProblems(described.map(({ source }) => source.provider));
+    const named = described.filter(({ source }, i) => {
+      const problems = [...(source.problems ?? []), ...nameProblems[i]!];
+      for (const problem of problems) dropped.add(problem);
+      return problems.length === 0;
     });
     const providers: ProviderAnnouncement[] = named.flatMap(({ announcement }) => keepServices(announcement, (service) => {
       const problem = announcedNameProblem("Service", service);

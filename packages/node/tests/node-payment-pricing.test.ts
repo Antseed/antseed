@@ -31,7 +31,7 @@ describe('completed-request seller payments', () => {
   const body = { request: { messages: [{ role: 'user', content: 'Help with code' }] }, routing: { cost_quality_tradeoff: 5, candidates: [candidate] } };
   const routingHeaders = {};
   const result = { id: 'rank-1', object: 'routing.ranking', created: 1, router: { id: 'alpha', version: '1' }, ranked: [{ candidate_id: candidate.id }] };
-  function setup(overrides: Record<string, unknown> = {}, routing = true, protocol = 'irp-suggest') {
+  function setup(overrides: Record<string, unknown> = {}, routing = true, protocol = 'irp-suggest', others: Provider[] = []) {
     let spend = 0n;
     const provider = makeProvider(10, 10, { name: 'alpha', services: ['alpha-route', 'image'] });
     provider.serviceApiProtocols = routing ? { 'alpha-route': [protocol as 'irp-suggest'] } : {};
@@ -45,7 +45,7 @@ describe('completed-request seller payments', () => {
     });
     const frames: Uint8Array[] = [];
     const paymentMux = { sendNeedAuth: vi.fn(), sendPaymentRequired: vi.fn() };
-    const handler = makeSellerRequestHandler({ providers: [provider], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
+    const handler = makeSellerRequestHandler({ providers: [provider, ...others], sellerPaymentManager: spm, sessionTracker: null, channelsClient: {} as any, announcer: null, emit: () => false });
     const { mux } = handler.handleConnection(makeConn(frames), 'b'.repeat(40), paymentMux as any);
     const send = async (requestId = 'fixed', patch: Partial<SerializedHttpRequest> = {}) => {
       await mux.handleFrame({ type: MessageType.HttpRequest, messageId: 1, payload: encodeHttpRequest({
@@ -121,6 +121,16 @@ describe('completed-request seller payments', () => {
       expect(vi.mocked(harness.spm.recordSpend).mock.calls.map(([, amount]) => amount)).toEqual([1000n]);
       expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
     }
+  });
+  it('refuses routing requests, unpaid, once buyers could take its provider for another', async () => {
+    const harness = setup({}, true, 'irp-suggest', [makeProvider(1, 1, { name: 'beta', services: ['model-a'] })]);
+    const headers = { 'content-type': 'application/json', 'x-antseed-provider': 'alpha' };
+    expect((await harness.send('before', { headers })).statusCode).toBe(200);
+    (harness.provider as { name: string }).name = 'BETA';
+    expect((await harness.send('after', { headers })).statusCode).toBe(400);
+    expect((await harness.send('models', { method: 'GET', path: '/v1/routing/models', body: new Uint8Array() })).statusCode).toBe(404);
+    expect(vi.mocked(harness.spm.recordSpend).mock.calls.map(([, amount]) => amount)).toEqual([1000n]);
+    expect(harness.provider.handleRequest).toHaveBeenCalledOnce();
   });
   it('serves a routing service in any spelling of its protocol, as it is listed', async () => {
     const harness = setup({}, true, ' IRP-SUGGEST ');

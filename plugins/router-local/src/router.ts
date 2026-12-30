@@ -14,6 +14,7 @@ import {
 import {
   scoreCandidates,
   PeerMetricsTracker,
+  withListedProviderNames,
   type TokenPricingUsdPerMillion,
   type ScoringWeights,
 } from '@antseed/router-core';
@@ -84,7 +85,8 @@ export class LocalRouter implements Router {
       offer: TokenPricingUsdPerMillion;
     }[] = [];
 
-    for (const peer of peers) {
+    for (const listed of peers) {
+      const peer = withListedProviderNames(listed);
       // Reputation filter
       if (this._effectiveReputation(peer) < this._minReputation) {
         continue;
@@ -111,7 +113,7 @@ export class LocalRouter implements Router {
         continue;
       }
 
-      candidates.push({ peer, provider, offer });
+      candidates.push({ peer: listed, provider, offer });
     }
 
     if (candidates.length === 0) return null;
@@ -172,7 +174,8 @@ export class LocalRouter implements Router {
   }
 
   /** Why `allowsPeerForPricing` rejects this peer, or null when it is allowed. */
-  private _pricingRejection(req: SerializedHttpRequest, peer: PeerInfo): string | null {
+  private _pricingRejection(req: SerializedHttpRequest, listed: PeerInfo): string | null {
+    const peer = withListedProviderNames(listed);
     const requestedService = this._extractRequestedService(req);
     // A request naming its provider is priced through that provider.
     const provider = this._namedProvider(req, peer) ?? this._selectProviderForPeer(peer, requestedService);
@@ -361,8 +364,10 @@ export class LocalRouter implements Router {
     if (offer.outputUsdPerMillion > max.outputUsdPerMillion) {
       return `output price ${formatUsd(offer.outputUsdPerMillion)} over buyer cap ${formatUsd(max.outputUsdPerMillion)}`;
     }
-    if (offer.cachedInputUsdPerMillion != null && offer.cachedInputUsdPerMillion > maxCachedInput) {
-      return `cached input price ${formatUsd(offer.cachedInputUsdPerMillion)} over buyer cap ${formatUsd(maxCachedInput)}`;
+    // Without a price of its own, cached input is billed at the input price.
+    const cachedInput = offer.cachedInputUsdPerMillion ?? offer.inputUsdPerMillion;
+    if (cachedInput > maxCachedInput) {
+      return `cached input price ${formatUsd(cachedInput)} over buyer cap ${formatUsd(maxCachedInput)}`;
     }
     return null;
   }

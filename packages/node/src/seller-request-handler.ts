@@ -93,6 +93,7 @@ import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/resp
 import { usageForBilling } from '@antseed/buyer-core';
 import { OUTPUT_IMAGE_TOKEN_EQUIVALENT } from '@antseed/protocol/signatures';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
+import { providerNameProblems } from './discovery/metadata-validator.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
 import { FreeRouteLimiter } from './free-route-limiter.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
@@ -126,13 +127,13 @@ export function assertSingleRoutingService(providers: readonly Provider[]): void
 /**
  * The service each routing protocol's requests mean, where they name none. It is fixed when the
  * seller starts: a buyer prices such a request by a listing it may have read earlier, and nothing in
- * the request says which service or price that was. One that is added, replaced or repriced while the
- * seller runs is neither announced nor served until the next start.
+ * the request says which service or price that was. While it is replaced, repriced, joined by a second
+ * one or its provider cannot be announced, it is neither announced nor served.
  */
 export class SellerRoutingOffers {
   private readonly _started: Map<RoutingProtocol, ReturnType<SellerRoutingOffers['_read']>>;
 
-  constructor(private readonly _providers: readonly Provider[]) {
+  constructor(private readonly _providers: readonly Provider[], private readonly _useIds = false) {
     this._started = new Map(ROUTING_PROTOCOLS.map((protocol) => [protocol, this._read(protocol)]));
   }
 
@@ -152,7 +153,7 @@ export class SellerRoutingOffers {
 
   private _read(protocol: RoutingProtocol): { provider: Provider; service: string; price: string } | undefined {
     const offer = sellerRoutingOffers(this._providers, protocol).find(({ addressable }) => addressable);
-    if (!offer) return undefined;
+    if (!offer || providerProblems(this._providers, this._useIds)[this._providers.indexOf(offer.provider)]!.length > 0) return undefined;
     const { provider, service } = offer;
     const price = canonicalJson([provider.pricing.services?.[service] ?? provider.pricing.defaults, provider.serviceUnitBillingModels?.[service] ?? null]);
     return { provider, service, price };
@@ -173,33 +174,52 @@ export function sameNameServiceKey(providerName: string, service: string): strin
  * accepted it, so its creates and retrieves must reach the same upstream.
  */
 export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): void {
-  const terms = new Map<string, { provider: Provider; terms: string }>();
+  const [conflict] = sameNameConflicts(providers).values();
+  if (conflict) throw new Error(conflict);
+}
+
+/** The providers that offer a service on other terms than another of their name, each with why. */
+function sameNameConflicts(providers: readonly Provider[]): Map<Provider, string> {
+  const offers = new Map<string, Array<{ provider: Provider; service: string; video: boolean; terms: string }>>();
   for (const provider of providers) {
     for (const service of provider.services) {
-      const video = provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
-      const announced = canonicalJson({
+      const key = sameNameServiceKey(provider.name, service);
+      const terms = canonicalJson({
         pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
         protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
         unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
         capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
       });
-      const key = sameNameServiceKey(provider.name, service);
-      const first = terms.get(key);
-      if (!first) {
-        terms.set(key, { provider, terms: announced });
-      } else if (video) {
-        throw new Error(
-          `Providers sharing the name "${provider.name}" both offer the video service "${service}". `
-          + 'A video job stays with the upstream that accepted it, so offer it from one of them only.',
-        );
-      } else if (first.terms !== announced) {
-        throw new Error(
-          `Providers sharing the name "${provider.name}" offer "${service}" with different pricing, API protocols, billing or capabilities. `
-          + 'Buyers see one entry per provider name, so offer it from one of them only, or on the same terms.',
-        );
-      }
+      const video = provider.serviceApiProtocols?.[service]?.some(isNativeVideoProtocol) ?? false;
+      offers.set(key, [...(offers.get(key) ?? []), { provider, service, video, terms }]);
     }
   }
+  const conflicts = new Map<Provider, string>();
+  for (const [first, ...others] of offers.values()) {
+    const other = others.find(({ video, terms }) => video || terms !== first!.terms);
+    if (!other) continue;
+    const { provider: { name }, service, video } = other;
+    const conflict = video
+      ? `Providers sharing the name "${name}" both offer the video service "${service}". `
+        + 'A video job stays with the upstream that accepted it, so offer it from one of them only.'
+      : `Providers sharing the name "${name}" offer "${service}" with different pricing, API protocols, billing or capabilities. `
+        + 'Buyers see one entry per provider name, so offer it from one of them only, or on the same terms.';
+    for (const { provider } of [first!, ...others]) conflicts.set(provider, conflict);
+  }
+  return conflicts;
+}
+
+/**
+ * Why each provider may not be announced now, in their order: the name and same-name rules a seller
+ * starts by, which a provider can break while it runs. The listing leaves such a provider out, and
+ * its routing service gets no requests. `useIds`: buyers see provider IDs (`announceProviderIds`), one
+ * for every spelling of a name.
+ */
+export function providerProblems(providers: readonly Provider[], useIds: boolean): string[][] {
+  const conflicts = sameNameConflicts(providers);
+  const names = providers.map(({ name }) => name);
+  const nameProblems = useIds ? names.map((name) => providerNameProblems([name])[0]!) : providerNameProblems(names);
+  return providers.map((provider, i) => [...nameProblems[i]!, ...(conflicts.has(provider) ? [conflicts.get(provider)!] : [])]);
 }
 
 /**
@@ -442,7 +462,7 @@ export class SellerRequestHandler {
 
   constructor(deps: SellerRequestHandlerDeps) {
     this._deps = deps;
-    this._routingOffers = deps.routingOffers ?? new SellerRoutingOffers(deps.providers);
+    this._routingOffers = deps.routingOffers ?? new SellerRoutingOffers(deps.providers, deps.announceProviderIds === true);
     this._inFlightRequestBytes = new ByteBudget(Math.max(
       deps.maxInFlightRequestBytes ?? DEFAULT_MAX_IN_FLIGHT_REQUEST_BYTES,
       deps.maxUploadBodyBytes ?? DEFAULT_MAX_UPLOAD_BODY_BYTES,

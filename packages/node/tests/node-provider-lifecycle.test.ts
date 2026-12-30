@@ -337,6 +337,56 @@ describe('seller providers', () => {
       expect(await read('route')).toEqual([['openai'], undefined]);
     });
 
+    it('refuses rankings while the listing leaves out the provider of its routing service, and resumes with it', async () => {
+      const router = provider('alpha', { services: ['route'], serviceApiProtocols: { route: ['irp-suggest'] } }) as { name: string } & Provider;
+      const node = await startSeller([router, provider('beta'), provider('good')]);
+      const { _announcer, _sellerHandler } = node as unknown as { _announcer: PeerAnnouncer; _sellerHandler: SellerRequestHandler };
+      const rank = () => ({ requestId: 'r', method: 'POST', path: '/v1/routing/rank', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{}') });
+      const named = async (name: string) => {
+        router.name = name;
+        await node.refreshSellerMetadata();
+        return [_announcer.getLatestMetadata()!.providers.map((p) => p.provider), _sellerHandler.matchProvider(rank())?.name];
+      };
+      expect(await named('BETA')).toEqual([['good'], undefined]);
+      expect(await named('alpha')).toEqual([['alpha', 'beta', 'good'], 'alpha']);
+      // A name of its own is one buyers can tell apart.
+      expect(await named('Gamma')).toEqual([['Gamma', 'beta', 'good'], 'Gamma']);
+    });
+
+    it.each([false, true])('leaves out providers that come to share a name on other terms while it runs, with provider IDs: %s', async (useIds) => {
+      const at = (usd: number) => ({ defaults: { inputUsdPerMillion: usd, outputUsdPerMillion: usd } });
+      const upstream = (name: string, usd: number, services = ['model-a']) => provider(name, { services, pricing: at(usd) }) as { name: string } & Provider;
+      const [first, agreeing, other, apart] = [upstream('alpha', 1), upstream('alpha', 1), upstream('beta', 50), upstream('alpha', 9, ['model-b'])];
+      const node = await startSeller([first, agreeing, other, apart, provider('good')], useIds);
+      const dropped = vi.fn();
+      node.on('listing:names-dropped', dropped);
+      const listed = async (name: string) => {
+        other.name = useIds ? name.toUpperCase() : name;
+        await node.refreshSellerMetadata();
+        await node.refreshSellerMetadata();
+        return (node as unknown as { _announcer: PeerAnnouncer })._announcer.getLatestMetadata()!.providers.map((p) => [p.services[0], p.defaultPricing.inputUsdPerMillion]);
+      };
+      const all = [['model-a', 1], ['model-a', 1], ['model-a', 50], ['model-b', 9], ['good-model', 1]];
+      expect(await listed('beta')).toEqual(all);
+      expect(dropped).not.toHaveBeenCalled();
+      expect(await listed('alpha')).toEqual([['model-b', 9], ['good-model', 1]]);
+      expect(dropped).toHaveBeenCalledOnce();
+      expect(dropped.mock.calls[0]![0].message).toMatch(/^Providers sharing the name "alpha" offer "model-a" with different pricing/i);
+      expect(await listed('beta')).toEqual(all);
+    });
+
+    it('leaves out a provider whose name turns bad while it runs, also behind a provider ID', async () => {
+      const renamed = provider('openai') as { name: string } & Provider;
+      const node = await startSeller([renamed, provider('good')], true);
+      const dropped = vi.fn();
+      node.on('listing:names-dropped', dropped);
+      renamed.name = 'bad,name';
+      await node.refreshSellerMetadata();
+      await node.refreshSellerMetadata();
+      expect((node as unknown as { _announcer: PeerAnnouncer })._announcer.getLatestMetadata()!.providers.map((p) => p.services)).toEqual([['good-model']]);
+      expect(dropped.mock.calls.map(([{ message }]) => message)).toEqual([expect.stringMatching(/^Provider name "bad,name" must not/)]);
+    });
+
     it('signs the price it charges for a service a provider adds while it runs', async () => {
       const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
       const services = ['model-a'];

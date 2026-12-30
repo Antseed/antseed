@@ -36,4 +36,5 @@ export {
   type RoutingClientAdapter,
 } from './routing-adapters/index.js'
 export { CacheObservations } from './cache-observations.js'
+export { withListedProviderNames } from '@antseed/protocol/listing'
 export { routerModelResolver } from './router-model-names.js'

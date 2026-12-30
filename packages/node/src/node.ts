@@ -139,7 +139,7 @@ import { encodeFreeTierDelegationsHeader, type FreeTierDelegation } from "./paym
 import { Contract as EthersContract, type AbstractProvider } from "ethers";
 import { SellerPaymentManager, type EndedChannelAuth, type SellerPaymentConfig } from "./payments/seller-payment-manager.js";
 import { IdentityClient } from "./payments/evm/identity-client.js";
-import { SellerRequestHandler, SellerRoutingOffers, assertSameNameUpstreamsAgree, assertSingleRoutingService } from "./seller-request-handler.js";
+import { SellerRequestHandler, SellerRoutingOffers, assertSameNameUpstreamsAgree, assertSingleRoutingService, providerProblems } from "./seller-request-handler.js";
 import { ServicePerformanceTracker } from "./health/service-performance.js";
 import { announcedProviderName, withDefaultServiceApiProtocols } from "./discovery/provider-id.js";
 import {
@@ -2498,11 +2498,13 @@ export class AntseedNode extends EventEmitter {
     const providers = [...this._providers];
     this._offeredProviders = providers;
     assertSingleRoutingService(providers);
-    const routingOffers = new SellerRoutingOffers(providers);
+    const routingOffers = new SellerRoutingOffers(providers, this._config.announceProviderIds === true);
     assertSameNameUpstreamsAgree(providers);
     const announcedName = (providerName: string): string =>
       announcedProviderName(identity.privateKey, providerName, this._config.announceProviderIds === true);
-    const announcedProviders = (): AnnouncerConfig["providers"] => providers.map((p) => {
+    const announcedProviders = (
+      problems = providerProblems(providers, this._config.announceProviderIds === true),
+    ): AnnouncerConfig["providers"] => providers.map((p, i) => {
       // With provider IDs, buyers get the protocols they used to infer from the provider's name.
       const serviceApiProtocols = this._config.announceProviderIds
         ? withDefaultServiceApiProtocols(p)
@@ -2511,6 +2513,7 @@ export class AntseedNode extends EventEmitter {
       return {
         provider: announcedName(p.name),
         services: p.services,
+        problems: problems[i]!,
         ...(p.serviceCategories ? { serviceCategories: { ...p.serviceCategories } } : {}),
         ...(serviceApiProtocols ? { serviceApiProtocols: { ...serviceApiProtocols } } : {}),
         ...(p.serviceUnitBillingModels ? { serviceUnitBillingModels: { ...p.serviceUnitBillingModels } } : {}),

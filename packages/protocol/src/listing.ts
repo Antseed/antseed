@@ -9,6 +9,41 @@ export const SERVICE_MAPS = [
 
 type ServiceMapName = typeof SERVICE_MAPS[number];
 
+/** Where a peer keeps what its providers announce in each service map. */
+export const PEER_MAPS = {
+  servicePricing: "providerPricing",
+  serviceCategories: "providerServiceCategories",
+  serviceApiProtocols: "providerServiceApiProtocols",
+  serviceUnitBillingModels: "providerServiceUnitBillingModels",
+  serviceCapabilities: "providerServiceCapabilities",
+  serviceHealth: "providerServiceHealth",
+  servicePerformance: "providerServicePerformance",
+} as const satisfies Record<ServiceMapName, string>;
+
+/**
+ * The peer with each map naming a provider as `providers` spells it, so that one lookup finds it in all
+ * of them. Discovery builds them alike; a peer given or saved by other code may spell one differently.
+ * Only a key that can mean one listed provider is renamed. Service names keep their spelling.
+ */
+export function withListedProviderNames<
+  T extends { providers?: readonly string[] } & { [map in typeof PEER_MAPS[ServiceMapName]]?: Record<string, unknown> },
+>(peer: T): T {
+  // A saved list can hold anything.
+  const listed = [...new Set(peer.providers)].filter((name) => typeof name === 'string');
+  let named = peer;
+  for (const map of Object.values(PEER_MAPS)) {
+    const entries = Object.entries(peer[map] ?? {});
+    const rename = (key: string): string => {
+      const same = (name: string): boolean => name.toLowerCase() === key.toLowerCase();
+      const [name, ...others] = listed.filter(same);
+      return name !== undefined && others.length === 0 && entries.filter(([other]) => same(other)).length === 1 ? name : key;
+    };
+    if (entries.every(([key]) => rename(key) === key)) continue;
+    named = { ...named, [map]: Object.assign(Object.create(null), Object.fromEntries(entries.map(([key, entry]) => [rename(key), entry]))) };
+  }
+  return named;
+}
+
 /** The names in an announcement, whatever its maps say about the services: all that the name rules read. */
 export type AnnouncedNames = Pick<ProviderAnnouncement, "provider" | "services"> & { [map in ServiceMapName]?: Record<string, unknown> };
 

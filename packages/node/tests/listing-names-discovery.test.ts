@@ -141,3 +141,12 @@ it('a saved peer keeps the load of its first provider only while that provider i
   expect(load(routableSavedPeer(saved('openai')))).toEqual([['openai', 'other'], 4, 3]);
   expect(load(routableSavedPeer(saved('openai ')))).toEqual([['other'], undefined, undefined]);
 });
+
+it('a saved peer keeps the price of a provider its price list spells in another letter case', () => {
+  const pricing = { defaults: price(5), services: { 'model-a': price(20) } };
+  const saved: PeerInfo = {
+    peerId: toPeerId('ab'.repeat(20)), lastSeen: 1, providers: ['a', 'b'], providerPricing: { A: pricing, b: { defaults: price(1) } },
+    providerServiceApiProtocols: { a: { services: { 'model-a': ['openai-chat-completions'] } } },
+  };
+  expect({ ...routableSavedPeer(saved).providerPricing }).toEqual({ a: pricing, b: { defaults: price(1) } });
+});

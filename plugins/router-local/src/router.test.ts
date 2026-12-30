@@ -635,6 +635,47 @@ describe('LocalRouter', () => {
     expect(rejection({ openai: { defaults: at(50) }, other: { defaults: at(50) } }, 'openai')).toBeNull();
   });
 
+  it('holds cached input without a price of its own to the cached cap, at the input price it is billed at', () => {
+    const at = (usd: number, cached?: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd, ...(cached !== undefined ? { cachedInputUsdPerMillion: cached } : {}) });
+    const request = { ...makeRequest('model-a'), path: '/v1/chat/completions' };
+    const rejection = (peer: PeerInfo, provider: string) => {
+      const router = new LocalRouter({ maxPricing: { defaults: at(10), providers: { [provider]: { services: { 'model-a': at(30, 2) } } } } });
+      const reason = router.explainPolicyRejection(request, peer);
+      expect(router.selectPeer(request, [peer]) === null).toBe(reason !== null);
+      return reason;
+    };
+    const single = (cached?: number) => withEstablishedHistory(makePeer({ providers: ['openai'], providerPricing: { openai: { defaults: at(20, cached) } } }));
+    // `described` only describes the model, so `billed` is billed.
+    const second = (cached?: number) => withEstablishedHistory(makePeer({
+      providers: ['described', 'billed'],
+      providerPricing: { described: { defaults: at(15) }, billed: { defaults: at(20, cached) } },
+      providerServiceCapabilities: { described: { services: { 'model-a': { contextWindow: 1000 } } } },
+      providerServiceApiProtocols: { billed: { services: { 'model-a': ['openai-chat-completions'] } } },
+    }));
+    for (const [peer, provider] of [[single, 'openai'], [second, 'billed']] as const) {
+      expect(rejection(peer(), provider)).toBe('cached input price $20 over buyer cap $2');
+      expect(rejection(peer(20), provider)).toBe('cached input price $20 over buyer cap $2');
+      expect(rejection(peer(1), provider)).toBeNull();
+    }
+  });
+
+  it('finds the price of a provider the price list spells in another letter case', () => {
+    const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
+    const plain = { ...makeRequest('model-a'), path: '/v1/chat/completions' };
+    const request = { ...plain, headers: { ...plain.headers, 'x-antseed-provider': 'a' } };
+    for (const extra of [
+      { defaultInputUsdPerMillion: undefined, defaultOutputUsdPerMillion: undefined },
+      { defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 1, providerServiceApiProtocols: { a: { services: { 'model-a': ['openai-chat-completions' as const] } } } },
+    ]) {
+      const peer = withEstablishedHistory(makePeer({ providers: ['a', 'b'], providerPricing: { A: { defaults: at(5), services: { 'model-a': at(20) } }, b: { defaults: at(1) } }, ...extra }));
+      const router = (cap: number) => new LocalRouter({ maxPricing: { defaults: at(cap) } });
+      expect(router(30).explainPolicyRejection(request, peer)).toBeNull();
+      expect(router(30).selectPeer(request, [peer])).toBe(peer);
+      expect(router(10).explainPolicyRejection(request, peer)).toBe('input price $20 over buyer cap $10');
+      expect(router(10).selectPeer(request, [peer])).toBeNull();
+    }
+  });
+
   it('keeps price caps for names like __proto__ from the JSON config', async () => {
     const router = async (providers: string) => (await plugin.createRouter({
       ANTSEED_MAX_PRICING_JSON: `{"defaults":{"inputUsdPerMillion":100,"outputUsdPerMillion":100},"providers":${providers}}`,

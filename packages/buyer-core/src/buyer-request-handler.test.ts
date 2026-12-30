@@ -1942,6 +1942,19 @@ describe('requestSentPricing', () => {
     expect(requestSentBilling({ peerId }, chat())).toBeNull();
   });
 
+  it('reads a provider under one name, also when the maps spell it in different letter case', () => {
+    const peer: BuyerPeerView = {
+      peerId, providers: ['a', 'b'], defaultInputUsdPerMillion: 1, defaultOutputUsdPerMillion: 1,
+      providerPricing: { A: { defaults: one, services: { 'test-model': five } }, b: { defaults: one } },
+      providerServiceApiProtocols: { a: { services: { 'test-model': ['openai-chat-completions'] } } },
+    };
+    expect(requestSentBilling(peer, chat('a'))).toEqual({ providers: ['a'], service: 'test-model', tokenPricing: five });
+    const free = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+    const freeByDefault = { ...peer, defaultInputUsdPerMillion: 0, defaultOutputUsdPerMillion: 0 };
+    expect(isRequestFreeByPrice(freeByDefault, chat('a'))).toBe(false);
+    expect(isRequestFreeByPrice({ ...peer, providerPricing: { A: { defaults: one, services: { 'test-model': free } } } }, chat('a'))).toBe(true);
+  });
+
   it('holds no price for a peer that announces none', () => {
     expect(requestSentPricing({ peerId }, chat())).toBeNull();
     expect(requestSentPricing({ peerId, providers: [] }, chat('openai'))).toBeNull();

@@ -1,5 +1,5 @@
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
-import { routableProviders, SERVICE_MAPS, type AnnouncedNames } from "@antseed/protocol/listing";
+import { PEER_MAPS, routableProviders, SERVICE_MAPS, withListedProviderNames, type AnnouncedNames } from "@antseed/protocol/listing";
 import { isKnownServiceApiProtocol } from "../types/service-api.js";
 import type { AnnouncerConfig } from "./announcer.js";
 import { serviceMap } from "./metadata/wire.js";
@@ -59,17 +59,6 @@ export function describeProvider(
   };
 }
 
-/** Where a peer keeps what its providers announce in each service map. */
-const PEER_MAPS = {
-  servicePricing: "providerPricing",
-  serviceCategories: "providerServiceCategories",
-  serviceApiProtocols: "providerServiceApiProtocols",
-  serviceUnitBillingModels: "providerServiceUnitBillingModels",
-  serviceCapabilities: "providerServiceCapabilities",
-  serviceHealth: "providerServiceHealth",
-  servicePerformance: "providerServicePerformance",
-} as const satisfies Record<typeof SERVICE_MAPS[number], keyof PeerInfo>;
-
 /** What a saved peer keeps for one provider in one service map. */
 function savedServices(peer: PeerInfo, map: typeof SERVICE_MAPS[number], provider: string): { services?: Record<string, unknown> } | undefined {
   const entries = peer[PEER_MAPS[map]] ?? {};
@@ -85,7 +74,8 @@ function savedNames(peer: PeerInfo, provider: string): AnnouncedNames {
 }
 
 /** A peer read back from a file, held to the rules of `routableProviders`: an older release saved it without them. */
-export function routableSavedPeer(peer: PeerInfo): PeerInfo {
+export function routableSavedPeer(saved: PeerInfo): PeerInfo {
+  const peer = withListedProviderNames(saved);
   const kept = routableProviders([...new Set(peer.providers)].map((provider) => savedNames(peer, provider)));
 
   // Several upstreams can share a name, which the peer then repeats.

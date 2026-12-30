@@ -104,6 +104,18 @@ export function announcedNameProblem(kind: "Provider" | "Service", name: string)
   return `${kind} name ${quoted} must not be empty, ${provider ? "" : `longer than ${MAX_SERVICE_NAME_LENGTH} characters, `}start or end with whitespace, or contain ${provider ? "a comma or " : ""}anything but printable ASCII`;
 }
 
+/** Why each of a seller's provider names may not be announced, in their order: buyers match them in any letter case, so of two spellings neither can be. */
+export function providerNameProblems(names: readonly string[]): string[][] {
+  return names.map((name) => {
+    const problem = announcedNameProblem("Provider", name);
+    const same = [...new Set(names.filter((other) => other.trim().toLowerCase() === name.trim().toLowerCase()))];
+    return [
+      ...(problem ? [problem] : []),
+      ...(same.length > 1 ? [`Provider names ${same.map((spelling) => JSON.stringify(spelling)).join(", ")} differ only in letter case or whitespace; use one exact spelling`] : []),
+    ];
+  });
+}
+
 /**
  * The provider and service names a seller may not announce. Provider names are matched in any
  * letter case, so each needs one spelling; several upstreams may share one exact name. For a

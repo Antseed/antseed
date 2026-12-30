@@ -29,6 +29,7 @@ import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { routingOffers, routingProtocolForPath, routingRequestOf, routingWireProtocol } from '@antseed/protocol/routing';
+import { withListedProviderNames } from '@antseed/protocol/listing';
 import { isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
@@ -227,6 +228,7 @@ export class BuyerRequestHandler {
     callbacks?: RequestStreamCallbacks,
     options?: RequestExecutionOptions,
   ): Promise<SerializedHttpResponse> {
+    peer = withListedProviderNames(peer);
     if (!req.requestId || typeof req.requestId !== "string") {
       throw buyerFault("requestId must be a non-empty string", 'invalid-request');
     }
@@ -1568,6 +1570,7 @@ export function isRouteFreeByPrice(
   service: string,
   protocol: ServiceApiProtocol,
 ): boolean {
+  peer = withListedProviderNames(peer);
   const candidates = [...new Set([
     ...(peer.providers ?? []),
     ...Object.keys(peer.providerPricing ?? {}),
@@ -1648,6 +1651,7 @@ export function requestSentBilling(
   peer: BuyerPeerView,
   request: SerializedHttpRequest,
 ): { providers: string[]; service?: string; tokenPricing: TokenPricing } | null {
+  peer = withListedProviderNames(peer);
   const { routedService: service, billingRoute } = resolveRequestBilling(peer, request);
   const sent = sentTokenPricing(peer, request, service, billingRoute);
   return sent && { ...sent, ...(service ? { service } : {}) };
@@ -1691,7 +1695,7 @@ export function isRequestFreeByPrice(
   if (Object.keys(request.headers).some((name) => name.toLowerCase() === ANTSEED_SPENDING_AUTH_HEADER)) {
     return false;
   }
-  const { billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, request);
+  const { billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(withListedProviderNames(peer), request);
   if (videoRoute && !billingRoute?.unitModel) return false;
   return freeByPrice;
 }

@@ -58,10 +58,11 @@ completed-request unit billing model. IRP paths name no service, so a seller
 offers **at most one** `irp-suggest` service and the request path alone says
 what is being bought: the node refuses to start with two, and buyers send no
 request to a peer whose signed listing has two, or none in a service list. The
-service and its price are fixed when the seller starts. If either changes, or a
-second one is added, while it runs, the seller leaves routing out of its listing
-and refuses these requests until it restarts, since a buyer could still price them
-by the earlier listing. Run a second seller node to offer another IRP router.
+service and its price are fixed when the seller starts. If either changes, a second
+one is added, or the listing has to leave its provider out while it runs, the seller
+leaves routing out of its listing and refuses these requests, since a buyer could
+still price them by the earlier listing. They resume once the original service and
+price are back, or after a restart with the new ones. Run a second seller node to offer another IRP router.
 
 ## Endpoints
 
