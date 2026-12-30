@@ -245,7 +245,9 @@ function kdfa(key: Uint8Array, label: string, context: Uint8Array, bits: number)
 export function makeCredential(identity: PlatformIdentity): PlatformChallenge {
   const { name } = attestationKey(identity.akPublic);
   const ek = endorsementCertificate(identity.ekCertificate).publicKey;
-  if (ek.asymmetricKeyType !== 'rsa') throw new Error('the endorsement key is not RSA');
+  if (ek.asymmetricKeyType !== 'rsa' || ek.asymmetricKeyDetails?.modulusLength !== 2048) {
+    throw new Error('the endorsement key is not RSA-2048');
+  }
   const secret = randomBytes(32);
   const seed = randomBytes(32);
   const wrappedSeed = publicEncrypt(

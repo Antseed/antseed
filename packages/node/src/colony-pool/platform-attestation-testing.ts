@@ -31,6 +31,8 @@ export interface TestPlatformOptions {
   created?: Date;
   /** TPMA_OBJECT of the attestation key. */
   akAttributes?: number;
+  /** Size of the endorsement key; 2048 by default. */
+  ekModulusLength?: number;
 }
 
 export interface TestQuoteOptions {
@@ -102,12 +104,11 @@ const jwkPoint = (key: KeyObject) => {
 export function createTestPlatform(options: TestPlatformOptions = {}) {
   const created = options.created ?? new Date(Date.now() - 3600_000);
   const ec = () => generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
-  const rsa = () => generateKeyPairSync('rsa', { modulusLength: 2048 });
   const constraints = (ca: boolean) =>
     extension('2.5.29.19', seq(...(ca ? [der(0x01, Buffer.from([0xff]))] : [])), true);
   const rootKeys = ec();
   const intermediateKeys = ec();
-  const ek = rsa();
+  const ek = generateKeyPairSync('rsa', { modulusLength: options.ekModulusLength ?? 2048 });
   const ak = ec();
   const root = certificate('Test TPM Root', 'Test TPM Root', rootKeys.publicKey, rootKeys.privateKey, [constraints(true)], created, 1);
   const intermediate = certificate('Test TPM CA', 'Test TPM Root', intermediateKeys.publicKey, rootKeys.privateKey, [constraints(true)], created, 2);

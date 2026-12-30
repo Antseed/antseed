@@ -92,6 +92,11 @@ describe('sealed platform attestation', () => {
     }
   });
 
+  it('issues no challenge for an endorsement key that is not RSA-2048', () => {
+    const { identity } = createTestPlatform({ ekModulusLength: 3072 });
+    expect(() => makeCredential(identity)).toThrow(/not RSA-2048/);
+  });
+
   it('rejects a wrong activation secret', () => {
     rejects(/not inside the certified TPM/, () => ({ secret: Buffer.alloc(32, 1).toString('base64') }));
   });
