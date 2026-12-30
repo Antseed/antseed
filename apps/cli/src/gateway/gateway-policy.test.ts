@@ -54,8 +54,8 @@ interface FakeBuyerOptions {
   closeOnSpendFeed?: boolean
   spendFeedHandler?: (req: http.IncomingMessage, res: http.ServerResponse) => void
   models?: Array<{ id: string; aliases: string[]; type?: string }>
-  /** A stream starts with this SSE comment, and its answer comes 800 ms later. */
-  leadingComment?: string
+  /** A stream starts with these writes, 50 ms apart, and its answer comes 800 ms after the first. */
+  leadingWrites?: string[]
 }
 
 async function fakeBuyer(options: FakeBuyerOptions = {}) {
@@ -106,8 +106,8 @@ async function fakeBuyer(options: FakeBuyerOptions = {}) {
           res.write('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
           setTimeout(() => res.end('data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":40,"total_tokens":50}}\n\ndata: [DONE]\n\n'), 200)
         }
-        if (!options.leadingComment) return answer()
-        res.write(options.leadingComment)
+        if (!options.leadingWrites) return answer()
+        for (const [index, text] of options.leadingWrites.entries()) setTimeout(() => res.write(text), index * 50)
         setTimeout(answer, 800)
         return
       }
@@ -190,19 +190,29 @@ test('a streamed answer logs the buyer\'s time to first token and the output spe
 })
 
 test('the output speed counts from the answer, not from the heartbeat the buyer sends before it', async () => {
-  // A comment of the seller's own is part of its stream, and counts.
-  for (const [leadingComment, skipped] of [[STREAM_HEARTBEAT.toString(), true], [': keep-alive\n\n', false]] as const) {
-    const ctx = await setup({ leadingComment })
+  const heartbeat = STREAM_HEARTBEAT.toString()
+  const cases: Array<[name: string, leadingWrites: string[], skipped: boolean]> = [
+    ['whole', [heartbeat], true],
+    ['split across reads', [heartbeat.slice(0, 9), heartbeat.slice(9)], true],
+    ['two in one read', [heartbeat + heartbeat], true],
+    ['one and a half, then the rest', [heartbeat + heartbeat.slice(0, 9), heartbeat.slice(9)], true],
+    // A comment of the seller's own is part of its stream, and counts.
+    ['a seller comment', [': keep-alive\n\n'], false],
+    ['a seller comment behind a heartbeat', [`${heartbeat}: keep-alive\n\n`], false],
+    ['a seller comment that starts like a heartbeat', [': antseed\n\n'], false],
+  ]
+  await Promise.all(cases.map(async ([name, leadingWrites, skipped]) => {
+    const ctx = await setup({ leadingWrites })
     try {
       const { secret, key } = ctx.store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
       assert.equal((await ctx.send(secret, '/v1/chat/completions', { model: 'm', stream: true })).status, 200)
       const [streamed] = ctx.store.listRequests({ keyId: key.id })
       assert.equal(streamed!.firstTokenMs, 150)
-      assert.equal(streamed!.tokensPerSecond! > 50, skipped, `40 tokens over ~200ms or ~1000ms (${streamed!.tokensPerSecond})`)
+      assert.equal(streamed!.tokensPerSecond! > 50, skipped, `${name}: 40 tokens over ~200ms or ~1000ms (${streamed!.tokensPerSecond})`)
     } finally {
       await ctx.close()
     }
-  }
+  }))
 })
 
 test('the effective policy goes to the buyer with the control secret; client copies are dropped', async () => {

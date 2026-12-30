@@ -1047,10 +1047,17 @@ export class GatewayServer {
           firstTokenMs = status < 400 ? latencyHeader(firstHeader(upstreamRes.headers['x-antseed-first-token-ms'])) : null
           respondedAt = Date.now()
           if (firstTokenMs !== null) {
+            // Byte by byte: one read may hold part of a heartbeat, or several.
+            let heartbeatBytes = 0
             const onData = (chunk: Buffer): void => {
-              if (chunk.equals(STREAM_HEARTBEAT)) return
-              respondedAt = Date.now()
-              upstreamRes.off('data', onData)
+              for (const byte of chunk) {
+                if (byte !== STREAM_HEARTBEAT[heartbeatBytes]) {
+                  respondedAt = Date.now()
+                  upstreamRes.off('data', onData)
+                  return
+                }
+                heartbeatBytes = (heartbeatBytes + 1) % STREAM_HEARTBEAT.length
+              }
             }
             upstreamRes.on('data', onData)
           }

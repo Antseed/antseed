@@ -6526,23 +6526,17 @@ export class BuyerProxy {
           'x-antseed-provider': selectedRoutePlan.provider,
         },
       }
+      const responseOptions = {
+        from: strategy.to,
+        to: strategy.from,
+        fallbackModel: transformed.requestedModel,
+        includeReasoning: transformed.includeReasoning,
+        namespacedTools: transformed.namespacedTools,
+      }
       adaptResponse = (response: SerializedHttpResponse) =>
-        transformResponseWithOutcome(response, {
-          from: strategy.to,
-          to: strategy.from,
-          streamRequested: transformed.streamRequested,
-          fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
-          namespacedTools: transformed.namespacedTools,
-        }) ?? { response }
+        transformResponseWithOutcome(response, { ...responseOptions, streamRequested: transformed.streamRequested }) ?? { response }
       if (transformed.streamRequested) {
-        streamResponseAdapter = createStreamingAdapter({
-          from: strategy.to,
-          to: strategy.from,
-          fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
-          namespacedTools: transformed.namespacedTools,
-        })
+        streamResponseAdapter = createStreamingAdapter(responseOptions)
         if (!streamResponseAdapter) {
           res.writeHead(502, { 'content-type': 'text/plain' })
           res.end(`Failed to create stream adapter for ${transformKey}`)
