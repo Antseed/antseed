@@ -35,20 +35,6 @@ export class AntAgentProvider implements Provider {
   get serviceUnitBillingModels() { return this._inner.serviceUnitBillingModels; }
   get serviceCapabilities() { return this._inner.serviceCapabilities; }
   getCapacity() { return this._inner.getCapacity(); }
-
-  /** One stream can name the counts of several of the agent's model calls. */
-  pricingProblem(pricing: Provider['pricing']): string | null {
-    for (const [service, price] of Object.entries(pricing.services ?? {})) {
-      const fields = (['cacheWriteUsdPerMillion', 'contextTiers'] as const).filter((field) => price[field] !== undefined);
-      const agent = fields.length > 0 ? this._resolve({ model: service }) : undefined;
-      if (agent) {
-        return `The agent "${agent.definition.name}" serves "${service}", so remove ${fields.join(' and ')} from the pricing of that service, or serve it without an agent: `
-          + 'an agent can make several model calls for one request, and their token counts can mix in one answer.';
-      }
-    }
-    return this._inner.pricingProblem?.(pricing) ?? null;
-  }
-
   async init() { return this._inner.init?.(); }
 
   async handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse> {

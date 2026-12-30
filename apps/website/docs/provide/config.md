@@ -153,7 +153,7 @@ A service's own `pricing` can charge for input written to the upstream's prompt 
 - No price of a tier can be below the same price before it, in the tier before or the service's own, so a longer request never costs less.
 - Buyers count the input of an answer by its request: at most its size in bytes, with each image as 5,160 tokens, and 32,768 tokens for a system prompt you add. The tier follows from the input that counts. Input the size of a request doesn't tell has more room: a stored conversation, a file such as a PDF, and the results of tools your upstream runs, such as web search.
 
-These prices belong to a service with its own `pricing` that isn't free, never to the provider's `defaults`. A service billed per unit, such as an image, speech or a video, can't have them, and neither can a colony pool or a routing service: `antseed seller start` refuses to run a provider that does. A service that an ant agent serves can't have them either: the seller refuses to start with them.
+These prices belong to a service with its own `pricing` that isn't free, never to the provider's `defaults`. A service billed per unit, such as an image, speech or a video, can't have them, and neither can a colony pool or a routing service: `antseed seller start` refuses to run a provider that does.
 
 A seller that goes back to an older release ignores both fields and sells the service at its base prices.
 

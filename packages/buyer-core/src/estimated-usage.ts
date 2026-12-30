@@ -189,8 +189,7 @@ export interface RequestInputLimit {
 
 /**
  * How much input an answer to this request can be billed for at a cache-write price or context tiers.
- * The buyer writes the request, so no figure in the answer changes it. An agent that serves a request
- * can't have such prices, so what the seller adds to it is a prompt of its own, not an agent's turns.
+ * The buyer writes the request, so no figure in the answer changes it.
  */
 export function requestInputLimit(body: Uint8Array, request = parseJsonObject(body)): RequestInputLimit {
   const sent = withoutImages(body, request);

@@ -1236,6 +1236,12 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         }
       }
 
+      for (const [index, provider] of registeredProviders.entries()) {
+        // Preserve initial unavailability across optional agent wrappers.
+        if (providers[index]?.healthCheckAvailable === false) provider.healthCheckAvailable = false
+        node.registerProvider(provider)
+      }
+
       for (const prover of loadedProvers) {
         node.registerProver(prover)
         console.log(chalk.dim(`  Verifier prover embedded: ${prover.name}`))
@@ -1250,11 +1256,6 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       })
 
       try {
-        for (const [index, provider] of registeredProviders.entries()) {
-          // Preserve initial unavailability across optional agent wrappers.
-          if (providers[index]?.healthCheckAvailable === false) provider.healthCheckAvailable = false
-          node.registerProvider(provider)
-        }
         await node.start()
         nodeSpinner.succeed(chalk.green('Seeding active'))
         console.log(chalk.dim(`  Peer ID: ${node.peerId ?? 'unknown'}`))

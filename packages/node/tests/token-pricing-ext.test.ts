@@ -468,7 +468,7 @@ describe('cache-write prices and context tiers between a seller and a buyer', ()
   const padding = (tokens: number) => `: ${'a '.repeat(tokens)}\n\n`;
   const TIER: ServiceTokenPricing = { ...FLAT, contextTiers: [{ aboveInputTokens: 4_000, inputUsdPerMillion: 8, outputUsdPerMillion: 10 }] };
 
-  // The 1,000 output tokens the request allows, or 128,000 without a limit, four times over for a seller-side agent.
+  // The 1,000 output tokens the request allows, or 128,000 without a limit, each four times over.
   it.each([['an output limit', 1_000, 1_000], ['no output limit', undefined, 128_000]] as const)(
     'never counts more output for a cancelled answer with %s than a whole answer may have, also at a tier', async (_limit, maxTokens, limit) => {
       await openChannel(TIER);
