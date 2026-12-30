@@ -17,6 +17,7 @@ import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
+import { ROUTE_SELECTION_HEADER, decodeServedSelection } from './route-selection.js'
 import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
@@ -38,8 +39,10 @@ import {
   type SellerSuccessSample,
   type ServiceApiProtocol,
   FlaggedPeers,
+  RATE_LIMIT_HANDLED_BY_BUYER,
+  RATE_LIMIT_HANDLED_BY_HEADER,
 } from '@antseed/node'
-import { HttpRelay } from '@antseed/provider-core'
+import { HttpRelay, RATE_LIMIT_HANDLED_BY_BUYER as RELAY_RATE_LIMIT_BUYER, RATE_LIMIT_HANDLED_BY_HEADER as RELAY_RATE_LIMIT_HEADER } from '@antseed/provider-core'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { WorkerStreamEndHold } from '@antseed/node/worker-e2e/testing'
 
@@ -9939,6 +9942,52 @@ for (const [name, secondServes, expected] of [
     if (secondServes) assert.match(res.body, /served/)
   })
 }
+
+// Two busy sellers wait for their retry when a third one's 400 is held.
+for (const [name, { first, second }, expected] of [
+  ['the second one serves', { first: 'refuses', second: 'serves' }, { status: 200, asked: 5, body: /served/, rank: 2, failures: [1, 0, 1] }],
+  ['the second one refuses too: the client gets that refusal', { first: 'refuses', second: 'refuses' }, { status: 422, asked: 5, body: /pricier refuses/, rank: 2, failures: [0, 0, 0] }],
+  ['the second one is down: the client gets the last refusal', { first: 'refuses', second: 'is down' }, { status: 422, asked: 5, body: /cheap refuses/, rank: null, failures: [0, 1, 0] }],
+  ['the first one failed with no output, the second one serves', { first: 'failed empty', second: 'serves' }, { status: 200, asked: 5, body: /served/, rank: 2, failures: [1, 0, 1] }],
+  ['the first one failed after some output, which may be paid for: the request ends', { first: 'failed partial', second: 'serves' }, { status: 424, asked: 4, body: /could not complete/, rank: 1, failures: null }],
+  ['the first refusal is the buyer\'s own: the request ends', { first: 'refuses as the buyer', second: 'serves' }, { status: 422, asked: 4, body: /cheap refuses/, rank: 1, failures: null }],
+] as const) {
+  test(`a busy seller's refusal on its retry leaves the other busy seller its own: ${name}`, async () => {
+    const clock = makeTestClock()
+    const { cheap, pricier, extra } = makeModelSellers('openai-responses')
+    const peers = [cheap, pricier, extra]
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const asked: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      const seller = peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'extra'
+      asked.push(seller)
+      if (seller === 'extra') return jsonResponse(request.requestId, 400, { error: { message: 'extra refuses' } })
+      if (asked.length <= 2) return tooManyRequests(request.requestId, '0', 'rate_limited')
+      const does = seller === 'cheap' ? first : second
+      if (does === 'is down') return jsonResponse(request.requestId, 503, { error: { message: 'down' } })
+      if (does.startsWith('refuses')) {
+        const refusal = jsonResponse(request.requestId, 422, { error: { message: `${seller} refuses` } })
+        return does === 'refuses' ? refusal : { ...refusal, headers: { ...refusal.headers, 'x-antseed-fault-attribution': 'buyer' } }
+      }
+      const output = does === 'failed empty' ? [] : [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'served' }] }]
+      return jsonResponse(request.requestId, 200, {
+        id: 'resp_1', object: 'response', output,
+        ...(does === 'serves' ? { status: 'completed', error: null } : { status: 'failed', error: { code: 'server_error', message: 'backend failed' } }),
+      })
+    }
+    const res = await invokeProxy(proxy, modelRequest())
+    assert.deepEqual(asked, ['cheap', 'pricier', 'extra', 'cheap', 'pricier'].slice(0, expected.asked))
+    assert.equal(res.statusCode, expected.status)
+    assert.match(res.body, expected.body)
+    // The header names the seller whose answer this is, or nobody when it is a held one.
+    assert.equal(decodeServedSelection(res.headers[ROUTE_SELECTION_HEADER])?.rank ?? null, expected.rank)
+    if (expected.failures) assert.deepEqual(peers.map((peer) => sellerHealthOf(proxy, peer, clock.now())?.failures ?? 0), expected.failures)
+  })
+}
+
+test('the seller\'s relay and the buyer name the rate-limit header alike', () => {
+  assert.deepEqual([RELAY_RATE_LIMIT_HEADER, RELAY_RATE_LIMIT_BUYER], [RATE_LIMIT_HANDLED_BY_HEADER, RATE_LIMIT_HANDLED_BY_BUYER])
+})
 
 for (const [name, { retry, withThird }, expected] of [
   ['serves', { retry: 200, withThird: false }, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] }],

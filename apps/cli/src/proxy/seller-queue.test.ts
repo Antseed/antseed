@@ -27,6 +27,7 @@ test('a seller that can no longer serve is passed over, waiting or not, and repo
   const queue = new SellerQueue(['paid-1', 'paid-2', 'free'], ({ selected }) => !unfunded || selected === 'free')
   queue.retryLater(queue.take(true, () => {})!, 1, 0)
   assert.equal(queue.remaining().length, 3)
+  assert.equal(queue.hasRemaining(), true)
   unfunded = true
   assert.deepEqual(queue.remaining().map(({ selected }) => selected), ['free'])
   assert.equal(queue.nextRetry(), undefined)
@@ -35,4 +36,7 @@ test('a seller that can no longer serve is passed over, waiting or not, and repo
   assert.equal(queue.take(false, (seller) => passedOver.push(seller))?.selected, 'free')
   assert.equal(queue.take(false, (seller) => passedOver.push(seller)), undefined)
   assert.deepEqual(passedOver, ['paid-2'])
+  assert.equal(queue.hasRemaining(), false, 'the busy seller still waits, but can no longer serve')
+  unfunded = false
+  assert.equal(queue.hasRemaining(), true)
 })

@@ -27,6 +27,12 @@ export class SellerQueue<T> {
     return [...this.untried, ...this.waiting].filter((seller) => this.canServe(seller))
   }
 
+  /** Whether any seller may still be asked. */
+  hasRemaining(): boolean {
+    const canServe = (seller: QueuedSeller<T>): boolean => this.canServe(seller)
+    return this.untried.some(canServe) || this.waiting.some(canServe)
+  }
+
   nextUntried(): QueuedSeller<T> | undefined {
     return this.untried.find((seller) => this.canServe(seller))
   }

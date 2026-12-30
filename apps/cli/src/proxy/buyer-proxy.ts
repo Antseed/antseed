@@ -2165,25 +2165,19 @@ export class BuyerProxy {
 
   /**
    * Sellers the paying identity already has an open payment channel with, so
-   * routing can spread traffic without reserving funds on new sellers. Null
-   * when the node cannot say.
+   * routing can spread traffic without reserving funds on new sellers. With
+   * `liveOnly`, only those whose payment session the buyer is using now: not
+   * older channels, nor those opened for one video. Null when the node cannot
+   * say.
    */
-  private _openChannelPeers(buyerIdentity: string | undefined): Set<string> | null {
+  private _openChannelPeers(buyerIdentity: string | undefined, liveOnly = false): Set<string> | null {
     const node = this._node as Partial<Pick<AntseedNode, 'getActiveBuyerChannels'>>
     if (typeof node.getActiveBuyerChannels !== 'function') return null
     try {
-      return new Set(node.getActiveBuyerChannels(buyerIdentity).map((channel) => channel.peerId.toLowerCase()))
+      const channels = node.getActiveBuyerChannels(buyerIdentity)
+      return new Set((liveOnly ? channels.filter((channel) => channel.live) : channels).map((channel) => channel.peerId.toLowerCase()))
     } catch {
       return null
-    }
-  }
-
-  /** Sellers with a payment session the buyer is using now: not older channels, nor those opened for one video. */
-  private _liveSessionPeers(buyerIdentity: string | undefined): Set<string> {
-    try {
-      return new Set(this._node.getActiveBuyerChannels(buyerIdentity).filter((channel) => channel.live).map((channel) => channel.peerId.toLowerCase()))
-    } catch {
-      return new Set()
     }
   }
 
@@ -5897,10 +5891,9 @@ export class BuyerProxy {
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
         dispatchedTo.add(selected.peerId)
         if (queued.tries === 0) heldReply = null
-        const fallbacks = queue.remaining()
         // A busy seller is no alternative to this one, whether it waits for its
         // retry or asked this buyer to come back later.
-        const alternatives = fallbacks.filter((fallback) => fallback.tries === 0 && !isRateLimited(fallback))
+        const alternatives = queue.remaining().filter((fallback) => fallback.tries === 0 && !isRateLimited(fallback))
         for (let peerAttempt = queued.tries; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
           const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
@@ -5930,7 +5923,7 @@ export class BuyerProxy {
               gatewayRouted,
               freeOnly,
               routingConversationKey,
-              extraAttempt: !comparisonUsed && fallbacks.length > 0,
+              extraAttempt: !comparisonUsed && queue.hasRemaining(),
               failedReply,
               holdsReply: heldReply !== null,
               retryWaiting: queue.nextRetry() !== undefined,
@@ -6012,8 +6005,8 @@ export class BuyerProxy {
           if (isBuyerFault(result)) {
             if (result.statusCode === 402) {
               unfunded = true
-              sessionPeers = this._liveSessionPeers(buyerIdentity)
-              if (queue.remaining().length > 0) {
+              sessionPeers = this._openChannelPeers(buyerIdentity, true)
+              if (queue.hasRemaining()) {
                 log(`No deposits to pay peer ${selected.peer.peerId.slice(0, 12)}...; trying only free sellers, free allowances and busy sellers with an open payment session.`)
                 break
               }
@@ -6055,7 +6048,7 @@ export class BuyerProxy {
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; retrying in ${delayMs}ms.`)
           if (!await waitForRetry(delayMs, signal)) return { done: true, outcome: 'cancelled' }
         }
-        if (queue.remaining().length > 0) {
+        if (queue.hasRemaining()) {
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... failed retryably; trying next model peer.`)
         }
       }
@@ -6478,7 +6471,7 @@ export class BuyerProxy {
       failedReply?: DispatchFailure | null
       /** The caller has another seller's reply for the client: a buffered answer that is empty for the client is returned to it, not sent. */
       holdsReply?: boolean
-      /** A busy seller waits for its retry: a buffered answer that is empty for the client is returned to the caller, not sent. */
+      /** A busy seller waits for its retry: a buffered client error, or an answer that is empty for the client, is returned to the caller, not sent. */
       retryWaiting?: boolean
       /** Tell the seller to return an upstream 429 at once: the buyer then asks another one. */
       handlesRateLimit?: boolean
@@ -6574,13 +6567,15 @@ export class BuyerProxy {
       )
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
-      const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
-      // The seller may have charged for a 2xx that said it failed: only an empty one is asked of another seller, once.
+      // A busy seller waiting for its retry is asked whether or not the one comparison seller was.
+      const anotherSeller = extraAttempt || retryWaiting
+      const retryEmptyAnswer = anotherSeller && emptyAutoRoutedAnswer
+      // The seller may have charged for a 2xx that said it failed: only after an empty one is another seller asked.
       if (retryEmptyAnswer || !failedAnswer && shouldTryNextPeer(response.statusCode, {
         modelNotFound,
         pinned,
         gatewayAutoRoute,
-        extraAttempt: extraAttempt && responseFault !== 'buyer',
+        extraAttempt: anotherSeller && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
       })) {
         return {
