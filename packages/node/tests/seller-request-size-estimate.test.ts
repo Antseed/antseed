@@ -294,6 +294,31 @@ describe('seller pre-request size estimate', () => {
     });
   });
 
+  describe('a conversation another buyer sent in several smaller requests', () => {
+    const turn = (content: string, i: number) => ({ role: i % 2 ? 'assistant' : 'user', content });
+    const opening = ['Hi.', 'Hello.', 'Tell me about spring.'].map(turn);
+    const turns = Array.from({ length: 16 }, (_, i) => turn('春'.repeat(8_100) + i, i + 1));
+    const request = (messages: unknown[]) => encoder.encode(JSON.stringify({ model: 'test-model', max_tokens: 1_000, messages: [...opening, ...messages] }));
+    /** About 97 KB each. */
+    const parts = [0, 4, 8, 12].map((i) => request(turns.slice(i, i + 4)));
+    const combined = request(turns);
+    const program = { maxRequestsPerAddress: 10, movedConversations: 'refuse' } as const;
+
+    it('is refused on a free service, and its first sender still served', async () => {
+      const freeTier = new SellerFreeTierLimiter(program);
+      for (const part of parts) expect(await serve(part, { freeTier })).toBe(200);
+      expect(await serve(combined, { freeTier, buyer: OTHER_BUYER })).toBe(403);
+      expect(await serve(combined, { freeTier })).toBe(200);
+    });
+
+    it('is charged on a priced service with a free allowance, and its first sender still covered', async () => {
+      const options = { price: PRICE, freeTier: new SellerFreeTierLimiter({ services: { 'test-model': program } }) };
+      for (const part of parts) expect(await serveAndCharge(part, options)).toEqual({ statusCode: 200, charged: 0n });
+      expect(await serveAndCharge(combined, { ...options, buyer: OTHER_BUYER })).toEqual({ statusCode: 200, charged: 1_304n });
+      expect(await serveAndCharge(combined, options)).toEqual({ statusCode: 200, charged: 0n });
+    });
+  });
+
   describe('a conversation with images moved from another buyer', () => {
     /** Nine turns with an image each: about 42,000 tokens of tracked messages by their size, 12,000 as attachments. */
     const history = encoder.encode(JSON.stringify({ model: 'test-model', max_tokens: 1_000, messages: Array.from({ length: 9 }, (_, i) => ({

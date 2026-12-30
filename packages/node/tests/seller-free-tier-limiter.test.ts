@@ -193,7 +193,6 @@ describe('SellerFreeTierLimiter', () => {
       buyerPeerId,
       service: 'free',
       inputTokens: () => inputTokens,
-      bodyBytes: 252_000,
       body: () => history,
       nowMs,
     });
@@ -252,16 +251,46 @@ describe('SellerFreeTierLimiter', () => {
       expect(logged.wouldRefuse).toMatchObject({ reason: 'moved_conversation' });
 
       const body = vi.fn(() => history);
-      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 1_000), bodyBytes: 127_999, body }).wouldRefuse).toBeNull();
+      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 1_000), body }).wouldRefuse).toBeNull();
       expect(body).not.toHaveBeenCalled();
     });
 
-    it('finds a moved conversation whatever its estimated input tokens, which it does not ask for', () => {
+    it('looks for a moved conversation by the body size when told it, not by the estimated input tokens', () => {
       const limiter = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, movedConversations: 'refuse' });
       const inputTokens = vi.fn(() => 1_000);
-      limiter.screen({ ...screenInput(BUYER, 1_000), inputTokens }).served();
-      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 1_000), inputTokens }).refusal).toMatchObject({ reason: 'moved_conversation' });
+      const input = { inputTokens, bodyBytes: 252_000 };
+      limiter.screen({ ...screenInput(BUYER, 1_000), ...input }).served();
+      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 1_000), ...input }).refusal).toMatchObject({ reason: 'moved_conversation' });
       expect(inputTokens).not.toHaveBeenCalled();
+    });
+
+    it('records a request too small to hold a moved conversation, and parses it only once it is served', () => {
+      const limiter = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, movedConversations: 'refuse' });
+      const [opening, turns] = [history.messages.slice(0, 3), history.messages.slice(3)];
+      const parts = [turns.slice(0, 3), turns.slice(3)].map((part) => vi.fn(() => ({ messages: [...opening, ...part] })));
+      for (const body of parts) {
+        const screen = limiter.screen({ ...screenInput(BUYER, 1_000), bodyBytes: 127_999, body });
+        expect(screen.refusal).toBeNull();
+        expect(body).not.toHaveBeenCalled();
+        screen.served();
+        expect(body).toHaveBeenCalledTimes(1);
+      }
+      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 42_000), bodyBytes: 252_000 }).refusal)
+        .toMatchObject({ reason: 'moved_conversation', owner: peerIdToAddress(BUYER).toLowerCase(), messages: 6 });
+
+      // Shorter than any message that is tracked: nothing to parse.
+      const body = vi.fn(() => history);
+      limiter.screen({ ...screenInput(BUYER, 1_000), bodyBytes: 1_023, body }).served();
+      expect(body).not.toHaveBeenCalled();
+    });
+
+    it('goes by the estimated input tokens when not told the body size', () => {
+      const limiter = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, movedConversations: 'refuse' });
+      const body = vi.fn(() => history);
+      limiter.screen({ ...screenInput(BUYER, 31_999), body }).served();
+      expect(body).not.toHaveBeenCalled();
+      limiter.screen({ ...screenInput(BUYER, 32_000), body }).served();
+      expect(limiter.screen({ ...screenInput(OTHER_BUYER, 32_000), body }).refusal).toMatchObject({ reason: 'moved_conversation' });
     });
 
     it('describes the screening settings', () => {
