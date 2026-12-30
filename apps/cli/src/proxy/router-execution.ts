@@ -121,12 +121,14 @@ export function eligibleRouterCandidates(
   }
   // Check peer policy against the model/provider we would actually send, not the automatic alias.
   // A rewrite parses and encodes the whole prompt, so each model gets one, and only one is held at a time.
+  // A frozen request tells the policy that its body is new and never changes, so it may read the model once.
   const allowed = new Set<ExecutionCandidate>()
   for (const serviceId of new Set(eligible.map(candidate => candidate.serviceId))) {
-    const { body, headers } = overrideRoutedModelInBody(request.body, request.headers, serviceId)
+    const { body, headers, overridden } = overrideRoutedModelInBody(request.body, request.headers, serviceId)
     for (const candidate of eligible) {
       if (candidate.serviceId !== serviceId) continue
-      if (allowsPeer(withProviderHeader({ ...request, body, headers }, candidate.provider), candidate.peer)) allowed.add(candidate)
+      const policyRequest = withProviderHeader({ ...request, body, headers }, candidate.provider)
+      if (allowsPeer(overridden ? Object.freeze(policyRequest) : policyRequest, candidate.peer)) allowed.add(candidate)
     }
   }
   for (const candidate of eligible) {

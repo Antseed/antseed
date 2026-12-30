@@ -3,7 +3,7 @@ import type { PeerId, PeerInfo } from "./types/peer.js";
 import type { SerializedHttpRequest, SerializedHttpResponse } from "./types/http.js";
 import { ConnectionState } from "./types/connection.js";
 import { ConnectionManager, type PeerConnection } from "./p2p/connection-manager.js";
-import { getOrOpenOutboundConnection } from "./p2p/outbound-connection.js";
+import { getOrOpenOutboundConnection, hasPeerSession } from "./p2p/outbound-connection.js";
 import {
   bindPeerMux,
   muxMatchesConnection,
@@ -220,6 +220,11 @@ export class BuyerIdentityContext {
   /** Session hash of this identity's encrypted TCP connection to a seller, else null. */
   getChannelBinding(peerId: PeerId): string | null {
     return this._connectionManager.getConnection(peerId)?.channelBinding ?? null;
+  }
+
+  /** Whether this identity has a connection to a seller that is open, connecting or being dialed. */
+  hasPeerSession(peerId: PeerId): boolean {
+    return hasPeerSession(this._connectionManager, peerId);
   }
 
   /** The live connection to a seller, if this identity has one. */

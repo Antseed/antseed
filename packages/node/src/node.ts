@@ -88,7 +88,7 @@ import type {
 import type { Router } from "./interfaces/buyer-router.js";
 import type { Prover } from "./interfaces/plugin.js";
 import { NatTraversal } from "./p2p/nat-traversal.js";
-import { getOrOpenOutboundConnection } from "./p2p/outbound-connection.js";
+import { getOrOpenOutboundConnection, hasPeerSession } from "./p2p/outbound-connection.js";
 import {
   bindPeerMux,
   muxMatchesConnection,
@@ -930,6 +930,16 @@ export class AntseedNode extends EventEmitter {
   /** Current connection state for a peer if a connection exists, otherwise null. */
   getPeerConnectionState(peerId: PeerId): ConnectionState | null {
     return this._connectionManager?.getConnection(peerId)?.state ?? null;
+  }
+
+  /**
+   * Whether a buyer identity has a connection to a peer that is open, connecting or being dialed.
+   * `connectToPeer` replaces one whose peer moved, which fails the requests on it, so check this
+   * before connecting without a request to send. False for an unknown identity.
+   */
+  hasPeerSession(peerId: PeerId, buyerIdentity: string = DEFAULT_BUYER_IDENTITY): boolean {
+    if (buyerIdentity !== DEFAULT_BUYER_IDENTITY) return this._buyerIdentities.get(buyerIdentity)?.hasPeerSession(peerId) ?? false;
+    return this._connectionManager !== null && hasPeerSession(this._connectionManager, peerId);
   }
 
   /**

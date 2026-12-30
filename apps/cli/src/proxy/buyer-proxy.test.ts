@@ -2278,75 +2278,173 @@ test('the complete startup sweep is written when it ends, not after the batch in
   assert.deepEqual((await onDisk()).sort(), [first.peerId, later.peerId].sort())
 })
 
-test('the default router is dialed in the background while the proxy serves, and a failed dial is harmless', async (t) => {
+/** A default router peer, and a node that records its dials and holds the sessions they open. */
+function dialAheadFixture() {
+  const router = makePeer('d', ['alpha'])
+  router.publicAddress = 'router.example.com:4000'
+  router.providerServiceApiProtocols = { alpha: { services: { 'alpha-route': ['irp-suggest'] } } }
+  router.metadata = { providers: [{ provider: 'alpha', services: ['alpha-route'], serviceApiProtocols: { 'alpha-route': ['irp-suggest'] } }] } as unknown as PeerInfo['metadata']
+  const dials: string[] = []
+  const sessions = new Set<string>()
+  const discovered = new EventEmitter()
+  const session = (peerId: string, identity = '') => `${identity}:${peerId}`
+  const node = {
+    router: null, on: discovered.on.bind(discovered), startBackgroundPeerDiscoverySweep: () => {},
+    hasPeerSession: (peerId: string, identity?: string) => sessions.has(session(peerId, identity)),
+    connectToPeer: async (peer: PeerInfo, identity?: string) => {
+      dials.push(session(peer.peerId, identity))
+      sessions.add(session(peer.peerId, identity))
+    },
+  }
+  return { router, dials, sessions, session, node, discover: (...peers: PeerInfo[]) => { discovered.emit('peers:discovered', peers) } }
+}
+
+/** A serving proxy with `fixture`'s router as its default, a clock the test moves, and no discovery of its own. */
+async function startDialAheadProxy(t: TestContext, fixture: ReturnType<typeof dialAheadFixture>, savedPeers: unknown[] = []) {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-proxy-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, 'buyer.state.json'), JSON.stringify({ defaultRouter: { service: chatRouterSelection('d', 5).service }, discoveredPeers: savedPeers }))
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: dir, backgroundRefreshIntervalMs: 60 * 60_000, node: fixture.node as any })
+  const clock = { now: Date.now() }
+  ;(proxy as any)._now = () => clock.now
+  ;(proxy as any)._refreshPeersNow = async () => []
+  let stopped = false
+  const stop = async () => { if (!stopped) { stopped = true; await proxy.stop() } }
+  t.after(stop)
+  return { proxy, clock, stop }
+}
+
+const settled = () => new Promise((resolve) => setImmediate(resolve))
+const numberedPeers = (count: number, from = 0) => Array.from({ length: count }, (_, index) => ({ ...makePeer('e', ['openai']), peerId: (from + index).toString(16).padStart(40, '0') as PeerInfo['peerId'] }))
+
+test('the default router is dialed in the background only while the proxy serves, and a failed dial is harmless', async (t) => {
   const unhandled: unknown[] = []
   const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
   process.on('unhandledRejection', onUnhandled)
   t.after(() => process.off('unhandledRejection', onUnhandled))
-  const { service } = chatRouterSelection('d', 5)
-  await writeFile(join(dir, 'buyer.state.json'), JSON.stringify({ defaultRouter: { service } }))
-  const router = makePeer('d', ['alpha'])
-  router.metadata = { providers: [{ provider: 'alpha', services: ['alpha-route'], serviceApiProtocols: { 'alpha-route': ['irp-suggest'] } }] } as unknown as PeerInfo['metadata']
-  const dials: Array<{ peerId: string; fail: (error: Error) => void }> = []
-  const discovered = new EventEmitter()
-  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: dir, backgroundRefreshIntervalMs: 60 * 60_000,
-    node: {
-      router: null, on: discovered.on.bind(discovered), startBackgroundPeerDiscoverySweep: () => {},
-      connectToPeer: (peer: PeerInfo) => new Promise<void>((_resolve, reject) => { dials.push({ peerId: peer.peerId, fail: reject }) }),
-    } as any })
-  ;(proxy as any)._refreshPeersNow = async () => []
-  const settle = () => new Promise((resolve) => setImmediate(resolve))
-  discovered.emit('peers:discovered', [router])
-  await settle()
-  assert.equal(dials.length, 0, 'nothing is dialed before the proxy owns its port')
+  const fixture = dialAheadFixture()
+  fixture.node.connectToPeer = async (peer) => { fixture.dials.push(peer.peerId); throw new Error('unreachable') }
+  const { proxy, clock, stop } = await startDialAheadProxy(t, fixture)
+  fixture.discover(fixture.router)
+  await settled()
+  assert.deepEqual(fixture.dials, [], 'nothing is dialed before the proxy owns its port')
 
   await proxy.start()
-  let stopped = false
-  t.after(() => stopped ? undefined : proxy.stop())
-  discovered.emit('peers:discovered', [makePeer('e', ['openai']), router])
-  await settle()
-  assert.deepEqual(dials.map(dial => dial.peerId), [router.peerId], 'one dial at a time, to the router only')
-  dials[0]!.fail(new Error('unreachable'))
-  await settle()
+  fixture.discover(makePeer('e', ['openai']), fixture.router)
+  await settled()
+  assert.deepEqual(fixture.dials, [fixture.router.peerId], 'the router only')
   assert.equal((proxy as any)._peerHealth.size, 0)
-  discovered.emit('peers:discovered', [router])
-  await settle()
-  assert.equal(dials.length, 2, 'the next peer refresh tries again')
 
-  await proxy.stop()
-  stopped = true
-  dials[1]!.fail(new Error('node stopped'))
-  await settle()
-  discovered.emit('peers:discovered', [router])
-  await settle()
-  assert.equal(dials.length, 2, 'nothing is dialed after stop')
-  assert.equal((proxy as any)._dialsAhead.size, 0)
+  await stop()
+  clock.now += 60 * 60_000
+  fixture.discover(fixture.router)
+  await settled()
+  assert.equal(fixture.dials.length, 1, 'nothing is dialed after stop')
   assert.deepEqual(unhandled, [])
 })
 
-test('a routed request dials its likely sellers without waiting for them, within the limit', async () => {
+test('a peer refresh never dials a peer that has a session, even when the peer moved', async (t) => {
+  const fixture = dialAheadFixture()
+  const { proxy } = await startDialAheadProxy(t, fixture)
+  await proxy.start()
+  // Opened by a request: dialing the new address would close this connection under it.
+  fixture.sessions.add(fixture.session(fixture.router.peerId))
+  fixture.discover({ ...fixture.router, publicAddress: 'router.example.com:4001', lastSeen: fixture.router.lastSeen + 1_000 })
+  await settled()
+  assert.deepEqual(fixture.dials, [])
+  // Sessions belong to one buyer identity.
+  ;(proxy as any)._dialAhead([fixture.router], 'team')
+  ;(proxy as any)._dialAhead([fixture.router], 'team')
+  await settled()
+  assert.deepEqual(fixture.dials, [fixture.session(fixture.router.peerId, 'team')])
+})
+
+test('a restart dials the default router from the saved peer list, before discovery', async (t) => {
+  const fixture = dialAheadFixture()
+  const before = makeBuyerProxyWithPeers([])
+  ;(before as any)._cachedPeers = [fixture.router]
+  const saved = JSON.parse(JSON.stringify((before as any)._peersStatePatch())).discoveredPeers
+  assert.equal(saved.length, 1)
+  const { proxy } = await startDialAheadProxy(t, fixture, saved)
+  await proxy.start()
+  await settled()
+  assert.deepEqual(fixture.dials, [fixture.session(fixture.router.peerId)])
+})
+
+test('a saved peer list with a malformed protocol list starts without a dial', async (t) => {
+  const fixture = dialAheadFixture()
+  const { proxy } = await startDialAheadProxy(t, fixture, [{ ...fixture.router, providerServiceApiProtocols: { alpha: { services: { 'alpha-route': 'irp-suggest' } } } }])
+  await proxy.start()
+  await settled()
+  assert.deepEqual(fixture.dials, [])
+})
+
+test('no background dial starts once the proxy stops, not even one asked for just before', async (t) => {
+  const fixture = dialAheadFixture()
+  const { proxy, stop } = await startDialAheadProxy(t, fixture)
+  await proxy.start()
+  const servingWhenDialed: boolean[] = []
+  fixture.node.connectToPeer = async () => { servingWhenDialed.push((proxy as any)._dialsAheadOpen) }
+  ;(proxy as any)._dialAhead([fixture.router])
+  await stop()
+  assert.deepEqual(servingWhenDialed, [true])
+})
+
+test('peer refreshes do not redial a router that keeps failing or closing until a minute has passed', async (t) => {
+  for (const outcome of ['fails', 'closes'] as const) {
+    const fixture = dialAheadFixture()
+    fixture.node.connectToPeer = async (peer) => { fixture.dials.push(peer.peerId); if (outcome === 'fails') throw new Error('unreachable') }
+    const { proxy, clock, stop } = await startDialAheadProxy(t, fixture)
+    await proxy.start()
+    fixture.discover(fixture.router)
+    for (const other of numberedPeers(20)) { fixture.discover(other); await settled() }
+    assert.equal(fixture.dials.length, 1, outcome)
+    clock.now += 60_000
+    for (const other of numberedPeers(5)) { fixture.discover(other); await settled() }
+    assert.equal(fixture.dials.length, 2, outcome)
+    await stop()
+  }
+})
+
+test('background connections no request has used are limited, and a used or closed one makes room', async () => {
+  const fixture = dialAheadFixture()
+  const { proxy } = makeRankedRoutingFixture()
+  Object.assign((proxy as any)._node, { hasPeerSession: fixture.node.hasPeerSession, connectToPeer: fixture.node.connectToPeer })
+  ;(proxy as any)._dialsAheadOpen = true
+  for (let batch = 0; batch < 10; batch++) {
+    ;(proxy as any)._dialAhead(numberedPeers(3, batch * 3))
+    await settled()
+  }
+  assert.equal(fixture.sessions.size, 8)
+  const [used, closed] = numberedPeers(2)
+  ;(proxy as any)._noteDialUsed(used!.peerId)
+  fixture.sessions.delete(fixture.session(closed!.peerId))
+  ;(proxy as any)._dialAhead(numberedPeers(5, 100))
+  assert.equal(fixture.dials.length, 10)
+  assert.ok(fixture.sessions.has(fixture.session(used!.peerId)), 'a connection in use is never closed')
+})
+
+test('a routed request dials its likely sellers without waiting for them, and frees the ones it uses', async () => {
   const { proxy, peers, calls, client } = makeRankedRoutingFixture([200, 200, 200])
   const router = peers[0]!
   client.selectRoute = async (request, _peers, context) => {
     await context.sendRequest(router, { ...request, requestId: `rank-${calls.requests.length}` }, { signal: context.signal })
-    return [{ serviceId: 'model-a', peerId: router.peerId }]
+    return [{ serviceId: 'model-a', peerId: peers[2]!.peerId }]
   }
   const dials: Array<[string, string | undefined]> = []
   // Dials that never finish, and one that throws at once: neither holds up or fails the request.
+  ;(proxy as any)._node.hasPeerSession = (peerId: string) => peerId !== peers[1]!.peerId && dials.some(([dialed]) => dialed === peerId)
   ;(proxy as any)._node.connectToPeer = (peer: PeerInfo, identity?: string) => {
     dials.push([peer.peerId, identity])
     if (peer === peers[1]) throw new Error('no address')
     return new Promise<void>(() => {})
   }
   ;(proxy as any)._dialsAheadOpen = true
-  const send = () => invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
-  assert.equal((await send()).statusCode, 200)
+  const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
+  assert.equal(res.statusCode, 200)
   assert.deepEqual(dials, peers.map(peer => [peer.peerId, undefined]))
-  ;(proxy as any)._dialAhead(Array.from({ length: 20 }, (_, index) => ({ ...router, peerId: index.toString(16).padStart(40, '0') })))
-  await new Promise((resolve) => setImmediate(resolve))
-  assert.equal((proxy as any)._dialsAhead.size, 8)
+  assert.equal((proxy as any)._dialsAhead.get(`:${peers[2]!.peerId}`).used, true)
+  assert.equal((proxy as any)._dialsAhead.get(`:${peers[1]!.peerId}`).used, false)
 })
 
 test('BuyerProxy starts incremental discovery on startup', async (t) => {

@@ -399,9 +399,33 @@ test('likely sellers are dialed only when a ranking is bought: the last seller f
 
 test('the model a body names is read once, however many offers are checked against it', (context) => {
   const parse = context.mock.method(JSON, 'parse')
-  const long = { ...request, body: Buffer.from(request.body) }
-  for (let index = 0; index < 50; index++) assert.equal(extractRequestedService({ ...long, headers: { ...long.headers } }), 'antseed')
+  const long = Object.freeze({ ...request, body: Buffer.from(request.body) })
+  for (let index = 0; index < 50; index++) assert.equal(extractRequestedService(Object.freeze({ ...long, headers: { ...long.headers } })), 'antseed')
   assert.equal(extractRequestedService({ ...long, headers: { 'content-type': 'text/plain' } }), null)
   assert.equal(parse.mock.callCount(), 1)
-  assert.equal(extractRequestedService({ ...long, body: Buffer.from('{"model":"other"}') }), 'other')
+  assert.equal(extractRequestedService(Object.freeze({ ...long, body: Buffer.from('{"model":"other"}') })), 'other')
+})
+
+test('a body that may change is read every time, and so is a multipart one', () => {
+  const changing = { ...request, body: Buffer.from('{"model":"cheap"}') }
+  assert.equal(extractRequestedService(changing), 'cheap')
+  changing.body.write('price', changing.body.indexOf('cheap'))
+  assert.equal(extractRequestedService(changing), 'price')
+
+  const body = Buffer.from('--one\r\nContent-Disposition: form-data; name="model"\r\n\r\npicture-model\r\n--one--\r\n')
+  const form = (boundary: string) => Object.freeze({ ...request, body, headers: { 'content-type': `multipart/form-data; boundary=${boundary}` } })
+  assert.equal(extractRequestedService(form('one')), 'picture-model')
+  assert.equal(extractRequestedService(form('two')), null)
+})
+
+test('the policy gets a frozen request only when its body was made for this pass', () => {
+  const seen: Array<[boolean, boolean]> = []
+  const build = (model: string) => {
+    const sent = { ...request, body: Buffer.from(JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello' }] })) }
+    eligibleRouterCandidates(sent, [peer], [], null, (policyRequest) => { seen.push([Object.isFrozen(policyRequest), policyRequest.body === sent.body]); return true })
+  }
+  build('antseed')
+  assert.ok(seen.length > 0 && seen.every(([frozen, shared]) => frozen && !shared))
+  build('model-a')
+  assert.ok(seen.some(([, shared]) => shared) && seen.every(([frozen, shared]) => frozen !== shared))
 })

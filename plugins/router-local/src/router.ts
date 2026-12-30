@@ -196,7 +196,9 @@ export class LocalRouter implements Router {
     }
 
     // The buyer checks many offers against one body; parsing a long prompt for each adds up.
-    const known = this._serviceByBody.get(req.body);
+    // It freezes the request when that body never changes.
+    const reusable = Object.isFrozen(req);
+    const known = reusable ? this._serviceByBody.get(req.body) : undefined;
     if (known !== undefined) return known;
     let service: string | null = null;
     try {
@@ -205,7 +207,7 @@ export class LocalRouter implements Router {
     } catch {
       // Not JSON: it names no model.
     }
-    this._serviceByBody.set(req.body, service);
+    if (reusable) this._serviceByBody.set(req.body, service);
     return service;
   }
 

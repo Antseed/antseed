@@ -14,7 +14,7 @@ Two parts. `ModelRoutingClient` is the live path: it buys rankings from routing 
 | Every peer is scored by the same factors. | `src/peer-scorer.test.ts` |
 | An answer outside the sent candidates is dropped. Unknown router options are rejected before buying. | `src/model-routing-client.test.ts` |
 | Nothing is paid until the request has user text, candidates exist, options validate and the peer advertises exactly one service of a one-service-per-seller protocol. | `src/model-routing-client.test.ts` |
-| A same-turn follow-up reuses the saved ranking while one pick is still usable. New user text or new options buy a new one. `<system-reminder>` and `<environment_context>` blocks are not user text: tools change them between the steps of one turn. | `src/model-routing-client.test.ts` |
+| A same-turn follow-up reuses the saved ranking while one pick is still usable. New user text or new options buy a new one. A text block holding only complete `<system-reminder>` or `<environment_context>` wrappers is not user text: tools change such blocks between the steps of one turn. The same tags inside other text count. | `src/model-routing-client.test.ts` |
 | The rank request is plain IRP: no `x-antseed-*` headers, no `model` or `stream`; other bodies are converted to Chat Completions. A candidate with no cached-input price is sent at the input price. | `src/model-routing-client.test.ts` |
 | Cache reuse is credited only to the exact peer, provider and service, expires, and is capped by the current prompt. | `src/cache-observations.test.ts` |
 | OpenAI-style env vars get `<proxy>/v1`; `ANTHROPIC_BASE_URL` gets the proxy root. | `src/tool-hints.test.ts` |

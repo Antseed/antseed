@@ -66,6 +66,7 @@ import {
   type RouteRequestShape,
   type PeerInfo,
   buildNetworkServiceOffers,
+  routingProtocolOf,
   withServiceCatalogMemo,
   type NetworkServiceOffer,
   type PeerMetadata,
@@ -361,8 +362,10 @@ export const BUYER_RESTART_EXIT_CODE = 75
 const CHAT_REQUEST_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses', 'anthropic-messages']
 
 const MIN_RESTART_INTERVAL_MS = 30_000
-/** Background dials running at once (`_dialAhead`). */
-const MAX_DIALS_AHEAD = 8
+/** Connections opened in the background (`_dialAhead`) that no request has used yet, dialing ones included. */
+const MAX_UNUSED_DIALS_AHEAD = 8
+/** How long after a background dial the same peer may be dialed again, whether it failed or its connection closed. */
+const DIAL_AHEAD_RETRY_MS = 60_000
 const BALANCE_CACHE_TTL_MS = 15_000
 /** A balance up to this much past its TTL is answered at once while it refreshes. */
 const BALANCE_REVALIDATE_MS = 45_000
@@ -694,6 +697,10 @@ async function waitForRetry(delayMs: number, signal: AbortSignal): Promise<boole
 function isValidRoutedModelTarget(value: string): boolean {
   if (value === ROUTED_MODEL_ALIAS) return false
   return !value.includes('@') || parsePeerPinnedService(value) !== null
+}
+
+function dialAheadKey(peerId: string, buyerIdentity?: string): string {
+  return `${buyerIdentity ?? ''}:${peerId}`
 }
 
 function sameRoutingServiceTarget(a: RoutingServiceTarget | undefined, b: RoutingServiceTarget | undefined): boolean {
@@ -1647,8 +1654,8 @@ export class BuyerProxy {
   private _defaultRouter: DefaultRouterSelection | null = null
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
-  /** Background dials still running (`_dialAhead`), and whether new ones may start: only while this proxy serves. */
-  private readonly _dialsAhead = new Set<string>()
+  /** Recent background dials (`_dialAhead`) and those still connected, and whether new ones may start: only while this proxy serves. */
+  private readonly _dialsAhead = new Map<string, { peerId: PeerInfo['peerId']; buyerIdentity?: string; at: number; used: boolean }>()
   private _dialsAheadOpen = false
   private readonly _conversations = new ConversationStore()
   /**
@@ -3073,6 +3080,7 @@ export class BuyerProxy {
 
   async stop(): Promise<void> {
     this._dialsAheadOpen = false
+    this._dialsAhead.clear()
     this._teeVerification.close()
     await this._teeControl.close()
     if (this._stateWatchDebounce) {
@@ -3413,22 +3421,40 @@ export class BuyerProxy {
   private _dialDefaultRouter(): void {
     const service = this._defaultRouter?.service
     const router = service && this._cachedPeers.find((peer) => peer.peerId === service.peerId)
-    if (router && routingProtocolOfTarget([router], service)) this._dialAhead([router])
+    // Read from the matrix, which the saved peer list keeps, so a restart dials before discovery. Buying a ranking needs live metadata.
+    const protocols = router?.providerServiceApiProtocols?.[service!.provider]?.services?.[service!.serviceId]
+    if (router && Array.isArray(protocols) && routingProtocolOf(protocols)) this._dialAhead([router])
   }
 
   /**
    * Connect to peers a request will likely need, in the background. Sends no request and pays
    * nothing; a failure only means that the request dials itself, and never counts against the peer.
+   * A peer with a session is left alone: dialing one that moved would close it under its requests.
    */
   private _dialAhead(peers: PeerInfo[], buyerIdentity?: string): void {
-    for (const peer of peers) {
-      const key = `${buyerIdentity ?? ''}:${peer.peerId}`
-      if (!this._dialsAheadOpen || this._dialsAhead.has(key) || this._dialsAhead.size >= MAX_DIALS_AHEAD) continue
-      this._dialsAhead.add(key)
-      void Promise.resolve().then(() => this._node.connectToPeer(peer, buyerIdentity))
-        .catch((error: unknown) => log(`Dialing ${peer.peerId.slice(0, 12)}... ahead failed: ${error instanceof Error ? error.message : String(error)}`))
-        .finally(() => this._dialsAhead.delete(key))
+    const now = this._now()
+    let unused = 0
+    for (const [key, dial] of this._dialsAhead) {
+      const connected = this._node.hasPeerSession(dial.peerId, dial.buyerIdentity)
+      if (connected && !dial.used) unused += 1
+      if (!connected && now - dial.at >= DIAL_AHEAD_RETRY_MS) this._dialsAhead.delete(key)
     }
+    for (const peer of peers) {
+      const key = dialAheadKey(peer.peerId, buyerIdentity)
+      if (!this._dialsAheadOpen || unused >= MAX_UNUSED_DIALS_AHEAD) return
+      if (this._dialsAhead.has(key) || this._node.hasPeerSession(peer.peerId, buyerIdentity)) continue
+      this._dialsAhead.set(key, { peerId: peer.peerId, buyerIdentity, at: now, used: false })
+      unused += 1
+      // Dialed at once, not queued: neither stop() nor a request's own dial can come between the checks and this.
+      void (async () => this._node.connectToPeer(peer, buyerIdentity))()
+        .catch((error: unknown) => log(`Dialing ${peer.peerId.slice(0, 12)}... ahead failed: ${error instanceof Error ? error.message : String(error)}`))
+    }
+  }
+
+  /** A request uses this connection now, so it no longer counts as an unused background one. */
+  private _noteDialUsed(peerId: string, buyerIdentity?: string): void {
+    const dial = this._dialsAhead.get(dialAheadKey(peerId, buyerIdentity))
+    if (dial) dial.used = true
   }
 
   private _peersStatePatch(): Record<string, unknown> {
@@ -5258,6 +5284,7 @@ export class BuyerProxy {
         ...(routerBinding ? { channelBinding: routerBinding } : {}),
         signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
         onRoutingRequest: requestId => {
+          this._noteDialUsed(selection.service!.peerId, request.headers[BUYER_IDENTITY_HEADER])
           if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag, 'routing')
           if (conversationId) this._trackRequestConversation(requestId, conversationId, context.trackedRequestIds, { purpose: 'routing' })
         },
@@ -6601,6 +6628,7 @@ export class BuyerProxy {
       log(`Outbound request shape: ${summarizeRequestShape(requestForPeer)}`)
     }
     log(`Routing to peer ${selectedPeer.peerId.slice(0, 12)}...`)
+    this._noteDialUsed(selectedPeer.peerId, buyerIdentity)
     this._markModelActivity()
 
     // Forward through P2P

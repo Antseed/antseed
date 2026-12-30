@@ -30,29 +30,36 @@ function contentText(content: unknown): string {
   return content.map(block => typeof block?.text === 'string' ? block.text : '').join('\n')
 }
 
-/** Context blocks coding tools put around or beside the user's prompt, and change between the steps of one turn. */
-const CONTEXT_TAG = /<(system-reminder|environment_context)(?:\s[^<>]*)?>/g
+const CONTEXT_TAG = /\s*<(system-reminder|environment_context)(?:\s[^<>]*)?>/y
 
-/** `content`'s text without complete context blocks; the text around them is kept. */
-function promptText(content: unknown): string {
-  const text = contentText(content)
-  let prompt = ''
+/**
+ * Whether a text block holds nothing but complete context wrappers. Coding tools add such blocks beside the user's
+ * prompt and change them between the steps of one turn. Tags inside other text can be what the user is asking about.
+ */
+function isMachineContext(text: string): boolean {
   let end = 0
-  for (const tag of text.matchAll(CONTEXT_TAG)) {
-    if (tag.index < end) continue
-    const closing = `</${tag[1]}>`
-    const close = text.indexOf(closing, tag.index)
-    if (close < 0) break
-    prompt += text.slice(end, tag.index)
+  while (text.slice(end).trim()) {
+    CONTEXT_TAG.lastIndex = end
+    const tag = CONTEXT_TAG.exec(text)
+    const closing = `</${tag?.[1]}>`
+    const close = tag ? text.indexOf(closing, CONTEXT_TAG.lastIndex) : -1
+    if (close < 0) return false
     end = close + closing.length
   }
-  return (prompt + text.slice(end)).trim()
+  return end > 0
+}
+
+/** `content`'s text without its machine context blocks; every other block stays exactly as written. */
+function promptText(content: unknown): string {
+  if (Array.isArray(content)) return contentText(content.filter(block => typeof block?.text !== 'string' || !isMachineContext(block.text)))
+  const text = contentText(content)
+  return isMachineContext(text) ? '' : text
 }
 
 /**
  * The latest user-written text in a Chat Completions, Messages or Responses body. User messages
  * without text (e.g. Anthropic `tool_result`-only turns) or with only machine context
- * (`CONTEXT_TAG`) are skipped, so a tool loop keeps resolving to the prompt that started it.
+ * (`isMachineContext`) are skipped, so a tool loop keeps resolving to the prompt that started it.
  * When all of it is machine context, that context counts as the text.
  */
 function latestUserText(body: Record<string, unknown>): string {
