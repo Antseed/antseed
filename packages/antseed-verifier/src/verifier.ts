@@ -168,7 +168,13 @@ export async function runVerify(
   const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok))
   const nodeClaimPassed = claims.some((c) => c.claim === claimId(NODE_TEE_CAP_ID) && c.ok)
   const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
-  return sellerConfig ? { ok, claims, metadata: { sellerConfig } } : { ok, claims }
+  // The collateral behind each verified TDX quote, by cap id: with the evidence, enough to verify it again later.
+  const collateral = [...parsedByCap].flatMap(([id, parsed]) => (parsed.collateral !== undefined ? [[id, parsed.collateral]] : []))
+  const metadata = {
+    ...(sellerConfig ? { sellerConfig } : {}),
+    ...(collateral.length > 0 ? { tdxCollateral: Object.fromEntries(collateral) } : {}),
+  }
+  return Object.keys(metadata).length > 0 ? { ok, claims, metadata } : { ok, claims }
 }
 
 const verifierPlugin: AntseedVerifierPlugin = {
