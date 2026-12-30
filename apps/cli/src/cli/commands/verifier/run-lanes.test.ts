@@ -254,7 +254,6 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
         },
         payoutOfAt: async (auditor: string) => scenario.payouts.get(auditor) ?? auditor,
       },
-      boundaries: { epochStartBlock: async (epoch: bigint) => 100n + epoch },
       billing: !scenario.billingWaits && !scenario.billingDetached && !scenario.billedBefore ? null : {
         checkConfigs: async () => [],
         deploymentBlock: 0,
@@ -284,7 +283,7 @@ async function withScenario(body: (scenario: Scenario) => Promise<void>): Promis
     resolveAuditorAddress: () => ({ address: AUDITOR, source: 'flag' }),
     loadEpochAuditEvents: async ({ reader, epochStartedAt }: { reader: V2ReportSource; epochStartedAt: number }) => {
       // Only the read that goes back to the last epoch.
-      if (epochStartedAt >= scenario.window.startedAt || await reader.firstBlockAtOrAfter(epochStartedAt) >= 100 + Number(EPOCH)) return []
+      if (epochStartedAt >= scenario.window.startedAt) return []
       const before = reader.label === 'billing' ? scenario.billedBefore ?? [] : scenario.auditedBefore
       if (before instanceof Error) throw before
       return before.map(([agentId, verdict]) => ({ agentId: BigInt(agentId), modelHash: modelHash('model-a'), verdict }))

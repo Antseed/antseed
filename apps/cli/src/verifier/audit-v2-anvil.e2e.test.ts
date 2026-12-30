@@ -10,7 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test, { type TestContext } from 'node:test'
 import {
-  Contract, ContractFactory, Interface, JsonRpcProvider, TypedDataEncoder, Wallet, ZeroAddress, getAddress, id, keccak256, toUtf8Bytes,
+  Contract, ContractFactory, Interface, JsonRpcProvider, TypedDataEncoder, Wallet, getAddress, id, keccak256, toUtf8Bytes,
   type AbstractSigner, type InterfaceAbi, type Log, type TransactionResponse,
 } from 'ethers'
 import { toPeerId } from '@antseed/node'
@@ -40,14 +40,13 @@ import { modelAuditLedgerPath, readModelAuditLedger } from './model-audit.js'
 import { configuredVerifierModels } from './model-config.js'
 import { readModuleReports } from './module-reports.js'
 import { epochQuestionSetPath } from './probe-bank.js'
-import { dutyOrder } from './publish/duty.js'
 import { v2BillingSource, v2ReportSource } from './run-chain.js'
 
 /**
  * The four V2 verification contracts (auditor registry, verification registry, rewards and KBF V2) end to end on a local
  * Anvil: deployed from the Foundry artifacts over a mock emissions gate, seller pools and identity registry, with the
  * guardrails the migration gives them. Auditors run the real CLI (`antseed verifier ...`) on fixture runs; every scenario
- * starts from the same snapshot. The last scenarios add the epoch boundaries and the billing audits (`withModules`); the
+ * starts from the same snapshot. The last scenarios add the billing audits (`withModules`); the
  * ones before run without them, as on a chain that has only the core. Opt-in: ANTSEED_RUN_VERIFIER_ANVIL_E2E=1, with anvil on the PATH and the contracts built
  * (`forge build` in packages/contracts).
  */
@@ -125,12 +124,12 @@ interface World {
   tag: string
 }
 
-/** A world whose chain also has the epoch boundaries and the billing audits. */
+/** A world whose chain also has the billing audits. */
 interface ModulesWorld extends World {
-  contracts: World['contracts'] & Record<'boundaries' | 'billing', Contract>
+  contracts: World['contracts'] & Record<'billing', Contract>
 }
 
-test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per payout address, rewards, epoch boundaries and billing audits', {
+test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per payout address, rewards and billing audits', {
   skip: !RUN_ANVIL_E2E,
   timeout: 1_800_000,
 }, async (t) => {
@@ -221,7 +220,6 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await channelScenario('another auditor reaches a running watch on its port, and the watch stops cleanly', watchScenario)
     await scenario('rewards are claimed to the payout address once the claim delay is over', rewardsScenario)
     const modules = (body: (world: ModulesWorld) => Promise<void>) => async (core: World) => body(await withModules(core))
-    await scenario('verifier epoch record proves and stores the epoch\'s first block from its real headers', modules(boundaryScenario))
     await scenario('a billing FAULT from two auditors cuts seller and buyer and cancels the KBF bonus', modules(billingFaultScenario))
     await scenario('as deployed, overbilling that two auditors find is recorded and cuts nothing', async (world) => (
       overbillingObservedScenario(await withModules(world, { penalties: false }))
@@ -347,29 +345,28 @@ async function deployContract(provider: JsonRpcProvider, name: string, args: unk
 }
 
 /**
- * Adds the epoch boundaries and the billing audits to the chain as the migration does: billing in slot 2, where it can
+ * Adds the billing audits to the chain as the migration does: billing in slot 2, where it can
  * cut both sides to 0 and cancel every bonus but gives none, and credits the same rewards pool as KBF V2.
  * The overbilling and cache checks, which start without a penalty, get one, so that they make a FAULT; not with
  * `penalties` false.
- * Every auditor gets the billing role, and fresh data dirs whose config names the two contracts.
+ * Every auditor gets the billing role, and fresh data dirs whose config names the contract.
  */
 async function withModules(core: World, { penalties: withPenalties = true } = {}): Promise<ModulesWorld> {
-  const { provider, contracts: { gate, pools, identity, auditorRegistry, rewards } } = core
+  const { provider, contracts: { pools, identity, auditorRegistry, rewards } } = core
   const owner = new Wallet(DEPLOYER_KEY).address
-  const boundaries = await deployContract(provider, 'AntseedEpochBoundaries', [gate.target, ZeroAddress])
   const billing = await deployContract(provider, 'AntseedBillingAudits', [auditorRegistry.target, rewards.target, pools.target, identity.target, owner])
   await owned(core, 'rewards', 'setAudit', billing.target, true)
   await owned(core, 'registry', 'setModule', BILLING_SLOT, billing.target, await guardrails({ enabled: true, canRevokeBonuses: true }))
   for (const wallet of core.auditorWallets) await owned(core, 'auditorRegistry', 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF | AUDITOR_ROLE.BILLING)
   const penalties = [[BILLING_CHECK.INPUT_OVERBILL, 1_000], [BILLING_CHECK.OUTPUT_OVERBILL, 5_000], [BILLING_CHECK.IMPOSSIBLE_CACHE, 5_000]] as const
   if (withPenalties) await send(billing.getFunction('setChecks')(penalties.map(([bit]) => bit), penalties.map(([, penaltyBps]) => ({ enabled: true, penaltyBps, requiredReports: 2 }))), provider)
-  const modules = { epochBoundaries: String(boundaries.target), billingAudits: String(billing.target) }
+  const modules = { billingAudits: String(billing.target) }
   const suite = new VerificationV2Suite({
     rpcUrl: core.rpcUrl, evmChainId: 31337, addresses: { ...core.suite.addresses, ...modules }, deploymentBlock: core.deployBlock,
   })
   await suite.assertWiring()
   const world: ModulesWorld = {
-    ...core, suite, contracts: { ...core.contracts, boundaries, billing },
+    ...core, suite, contracts: { ...core.contracts, billing },
     crypto: { ...core.crypto, ...Object.fromEntries(Object.entries(modules).map(([key, address]) => [`${key}Address`, address])) },
   }
   world.auditors = await Promise.all(core.auditorWallets.map((wallet, index) => makeAuditor(world, `auditor-${index + 1}`, wallet)))
@@ -2067,47 +2064,6 @@ async function rewardsScenario(world: World): Promise<void> {
   // Without a payout address the auditor is paid itself, through `claimAuditorReward`.
   assert.match(claim(second), new RegExp(`claimed epoch ${epoch} for ${second.wallet.address}`))
   assert.equal(await minted(second.wallet.address), reward)
-}
-
-/**
- * The primary records the new epoch's first block: not while it is the chain head, whose hash no transaction can prove,
- * then once, from the two headers the chain really has. A chain without the contract says what to configure.
- */
-async function boundaryScenario(world: ModulesWorld): Promise<void> {
-  const { suite, auditors, provider } = world
-  const epoch = EPOCH + 1n
-  await enterEpoch(world, epoch, 30)
-  const first = await provider.getBlockNumber()
-  const [primary, next] = dutyOrder(epoch, auditors.map((auditor) => auditor.wallet.address))
-    .map((address) => auditors.find((auditor) => auditor.wallet.address === address)!) as [Auditor, Auditor]
-  const record = (auditor: Auditor) => {
-    const result = runCli(world, auditor, ['epoch', 'record'])
-    assert.equal(result.status, 0, result.output)
-    return result.output
-  }
-  assert.match(record(primary), /is the chain head; it is provable once the next block is mined/)
-  assert.equal(await suite.boundaries!.epochStartBlock(epoch), 0n)
-
-  await provider.send('evm_mine', [])
-  assert.match(record(next), new RegExp(`${primary.wallet.address} is primary`), 'the next auditor waits for its turn')
-  assert.equal(await suite.boundaries!.epochStartBlock(epoch), 0n)
-  assert.match(record(primary), new RegExp(`epoch boundary: recorded block ${first} as epoch ${epoch}'s first`))
-  const [block, parent] = await Promise.all([provider.getBlock(first), provider.getBlock(first - 1)])
-  assert.ok(block!.timestamp >= epochStart(epoch) && parent!.timestamp < epochStart(epoch), 'the first block at or after the epoch\'s start')
-  assert.deepEqual([await suite.boundaries!.epochStartBlock(epoch), await suite.boundaries!.epochStartBlockHash(epoch)], [BigInt(first), block!.hash])
-  assert.match(record(primary), /already recorded/)
-
-  const show = runCli(world, next, ['epoch', 'show', '--epoch', String(epoch)])
-  assert.equal(show.status, 0, show.output)
-  assert.ok(show.output.includes(`First block: ${first} (${block!.hash})`), show.output)
-  const other = runCli(world, next, ['epoch', 'show', '--epoch', String(EPOCH)])
-  assert.match(other.output, /First block: not recorded/)
-
-  const { epochBoundariesAddress: _none, ...crypto } = world.crypto
-  const unconfigured = await makeAuditor({ ...world, crypto, tag: `${world.tag}-unconfigured` }, 'auditor-1', auditors[0]!.wallet)
-  const refused = runCli(world, unconfigured, ['epoch', 'record'])
-  assert.notEqual(refused.status, 0)
-  assert.match(refused.output, /The epoch boundaries contract is not configured .*Set epochBoundariesAddress/)
 }
 
 /**

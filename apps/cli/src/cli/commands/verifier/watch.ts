@@ -1,4 +1,3 @@
-import { createVerificationSuite } from '../../payment-utils.js'
 import type { Command } from 'commander'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
@@ -35,19 +34,18 @@ interface WatchOptions extends Pick<RunOptions,
 
 export const DEFAULT_WATCH_INTERVAL_MINUTES = 10
 
-export type WatchStep = 'epoch record' | 'run' | 'exchange' | 'submit'
+export type WatchStep = 'run' | 'exchange' | 'submit'
 
 /** Longest time between two exchanges with the other auditors, whatever the ticks do. */
 const EXCHANGE_INTERVAL_MS = 10 * 60_000
 
 /**
  * The steps of every tick: `run`, `exchange` (with the auditor channel on), then `submit`, or only `run` with
- * `--no-submit`. With the epoch boundaries contract configured, a submitting tick starts with `epoch record`: a boundary is
- * provable for only minutes.
+ * `--no-submit`.
  */
-export function watchSteps(options: Pick<WatchOptions, 'submit'>, on: { channel: boolean; boundaries: boolean }): readonly WatchStep[] {
+export function watchSteps(options: Pick<WatchOptions, 'submit'>, on: { channel: boolean }): readonly WatchStep[] {
   if (options.submit === false) return ['run']
-  return [...(on.boundaries ? ['epoch record'] as const : []), 'run', ...(on.channel ? ['exchange'] as const : []), 'submit']
+  return ['run', ...(on.channel ? ['exchange'] as const : []), 'submit']
 }
 
 /** Runs `exchange` after every `delayMs` until `signal` aborts. A failed one says so itself, and the next one tries again. */
@@ -70,12 +68,7 @@ export async function runExchangeLoop(input: {
  * produced that is not on-chain yet. `exchange` runs in this process, which the other auditors reach (`Exchanger`).
  */
 export function watchStepArgs(step: Exclude<WatchStep, 'exchange'>, globals: Pick<GlobalOptions, 'config' | 'dataDir' | 'verbose'>, options: WatchOptions): string[] {
-  const args = ['--data-dir', globals.dataDir, '--config', globals.config, ...(globals.verbose ? ['--verbose'] : []), 'verifier', ...step.split(' ')]
-  if (step === 'epoch record') {
-    if (options.keystore) args.push('--keystore', options.keystore)
-    if (options.rpcUrl) args.push('--rpc-url', options.rpcUrl)
-    return args
-  }
+  const args = ['--data-dir', globals.dataDir, '--config', globals.config, ...(globals.verbose ? ['--verbose'] : []), 'verifier', step]
   if (options.skipVersionCheck) args.push('--skip-version-check')
   if (options.ipfsGateway) args.push('--ipfs-gateway', options.ipfsGateway)
   if (step === 'run') {
@@ -339,7 +332,7 @@ export function registerVerifierWatchCommand(verifier: Command): void {
         const { failed } = await runWatchLoop({
           intervalMs,
           once: options.once === true,
-          steps: watchSteps(options, { channel, boundaries: boundariesConfigured(config, options.rpcUrl) }),
+          steps: watchSteps(options, { channel }),
           signal: controller.signal,
           log: (line) => console.log(line),
           sleep: abortableSleep,
@@ -373,14 +366,4 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
     }
     signal.addEventListener('abort', done, { once: true })
   })
-}
-
-/** Whether this chain has the epoch boundaries contract; a partial configuration is reported, not fatal. */
-function boundariesConfigured(config: Parameters<typeof createVerificationSuite>[0], rpcUrl?: string): boolean {
-  try {
-    return Boolean(config.payments?.crypto && createVerificationSuite(config, rpcUrl ? { rpcUrl } : {})?.boundaries)
-  } catch (error) {
-    console.warn(chalk.yellow(`recording epoch boundaries is off: ${(error as Error).message}`))
-    return false
-  }
 }

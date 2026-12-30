@@ -144,7 +144,7 @@ interface ModelOutcome {
 /**
  * Shared preflight for both the `verifier submit` command (which prepares before unlocking a
  * keystore) and direct `submitV2` calls: reads the current epoch, warns once about unsent runs from
- * the previous epoch when `runId` is omitted, reads the epoch boundaries, and loads the submission source.
+ * the previous epoch when `runId` is omitted, reads the epoch's start and end, and loads the submission source.
  */
 export async function prepareV2Submission(input: {
   suite: VerificationV2Suite

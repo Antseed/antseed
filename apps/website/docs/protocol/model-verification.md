@@ -145,7 +145,7 @@ seller audit ──► evidence on IPFS ──► AntseedKbfAuditsV2   ◄──
       buyers, points ◄── AntseedVerificationRegistry  AntseedVerificationRewards ──► auditors
 ```
 
-Six contracts share the work. The first four are the core, and the last two are optional modules
+Five contracts share the work. The first four are the core, and the last is an optional module
 of the same deployment:
 
 | Contract | What it does |
@@ -155,7 +155,6 @@ of the same deployment:
 | `AntseedVerificationRewards` | Pays auditors from the verification share of ANTS emissions |
 | `AntseedKbfAuditsV2` | Takes the KBF audits, counts the reports and holds the verdicts |
 | `AntseedBillingAudits` | Takes the billing audits: whether a service bills what was sent and delivered |
-| `AntseedEpochBoundaries` | Records each epoch's first block, proven from the block headers |
 
 A verification method is a *module*: its own contract, which holds its own verdicts. KBF is the
 first and billing the second. The registry has 16 slots for modules, so a later method takes a
@@ -227,15 +226,6 @@ The owner can clear a wrong result. Reports made before the clear stop counting.
 
 [How audits run](/docs/verify/audits) describes the tests behind each check. The auditors' CLI
 records payments above the signed usage in its evidence only and never reports that check.
-
-### Epoch boundaries
-
-`AntseedEpochBoundaries` records the first block of each epoch, so anything that reads an epoch's
-blocks can read the same range. It has no owner. Anyone can record a boundary by sending the headers
-of the epoch's first block and of the block before it. The contract checks both against the chain's
-own block hashes, so a wrong block is refused. Those hashes are available for about 27 minutes on
-Base, so the auditors take turns recording each boundary right after the epoch starts
-(`antseed verifier epoch record`). Nothing on-chain reads the boundaries yet.
 
 ### Epochs
 

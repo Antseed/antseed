@@ -88,15 +88,6 @@ async function firstBlock(suite: VerificationV2Suite, timestamp: number, floor =
   return first === null ? Number(await suite.registry.latestBlockNumber()) + 1 : Number(first)
 }
 
-/**
- * The first block of `epoch` as the boundaries contract recorded it, else as `search` finds it. A boundary that cannot be
- * read is searched like one that was never recorded.
- */
-async function epochFirstBlock(suite: VerificationV2Suite, epoch: bigint, search: () => Promise<number>): Promise<number> {
-  const recorded = suite.boundaries ? await suite.boundaries.epochStartBlock(epoch).catch(() => 0n) : 0n
-  return recorded > 0n ? Number(recorded) : search()
-}
-
 /** Each auditor's payout address at `epoch`, by checksummed auditor address. */
 export async function v2Payouts(suite: Pick<VerificationV2Suite, 'auditorRegistry'>, epoch: bigint, auditors: readonly string[]): Promise<Map<string, string>> {
   return new Map(await Promise.all(auditors.map(async (auditor) => [getAddress(auditor), await suite.auditorRegistry.payoutOfAt(auditor, epoch)] as const)))
@@ -140,7 +131,7 @@ function cachedReports(
       contractAddress,
       deploymentBlock,
       provider: suite.provider,
-      firstBlockAtOrAfter: (timestamp: number, floor?: number) => epochFirstBlock(suite, epoch, () => cache.firstBlockAtOrAfter(timestamp, floor)),
+      firstBlockAtOrAfter: (timestamp: number, floor?: number) => cache.firstBlockAtOrAfter(timestamp, floor),
       ...(hasRolesQuery
         ? { queryAuditorRolesSet: (fromBlock?: number, toBlock?: number | 'latest') => cache.auditorRolesSet(fromBlock, toBlock) }
         : {}),

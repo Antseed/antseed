@@ -74,9 +74,6 @@ test('KBF V2\'s is the one report source without the billing audits, and its eve
 test('with no block since the epoch began, the scan starts past the head', async () => {
   assert.equal(await v2ReportSource(fakeSuite(), 9n).firstBlockAtOrAfter(0), 5)
   assert.equal(await v2ReportSource(fakeSuite({ firstBlock: null }), 9n).firstBlockAtOrAfter(0), 21)
-  // A boundaries contract that cannot be read costs a search, not the run.
-  const unread = { ...fakeSuite(), boundaries: { epochStartBlock: async () => { throw new Error('rpc down') } } } as unknown as VerificationV2Suite
-  assert.equal(await v2ReportSource(unread, 9n).firstBlockAtOrAfter(0), 5)
 })
 
 test('a waiting DIFF is confirmed by the next operator, never the reporter\'s other key', async () => {
@@ -104,14 +101,13 @@ function billingSubmission(auditor: string, epoch: bigint, transaction: number, 
   }
 }
 
-/** `fakeSuite` with the billing audits: A and C hold their role. `boundaries` knows the epoch's first block. */
+/** `fakeSuite` with the billing audits: A and C hold their role. */
 function billingSuite(submissions: Array<ReturnType<typeof billingSubmission>>, payouts?: Map<string, string>) {
   const base = fakeSuite(payouts ? { payouts } : {}) as unknown as Record<string, object>
   const roles = new Map<number, string[]>([[AUDITOR_ROLE.KBF, [A, B]], [AUDITOR_ROLE.BILLING, [A, C]]])
   return {
     ...base,
     addresses: { kbfAuditsV2: '0x' + '0a'.repeat(20), billingAudits: '0x' + '0b'.repeat(20) },
-    boundaries: { epochStartBlock: async (epoch: bigint) => (epoch === 9n ? 6n : 0n) },
     auditorRegistry: {
       ...base.auditorRegistry,
       auditorsAt: async (_epoch: bigint, role: number) => roles.get(role) ?? [],
@@ -141,13 +137,6 @@ test('the billing source reads the audited epoch\'s reports alone', async () => 
   assert.deepEqual((await v2BillingSource(suite, 8n)!.queryServiceAudits(0, 'latest')).map((event) => event.auditor), [C])
   assert.deepEqual([await billing.reportRound(7n, serviceHash(MODEL)), await billing.requiredDiffReports()], [2, 2])
   assert.equal((await billing.recordedStatus(7n, serviceHash(MODEL))).flags, INPUT | CLAIM, 'an observe-only bit counts as recorded')
-})
-
-test('an epoch\'s first block is the one the boundaries contract recorded, and searched for only until it is', async () => {
-  const suite = billingSuite([])
-  for (const source of await v2ReportSources(suite, 9n)) assert.equal(await source.firstBlockAtOrAfter(0), 6, source.label)
-  // Epoch 8 is not recorded: the search answers (block 5).
-  for (const source of await v2ReportSources(suite, 8n)) assert.equal(await source.firstBlockAtOrAfter(0), 5, source.label)
 })
 
 test('a waiting billing FAULT asks a holder of the billing role with another payout address', async () => {

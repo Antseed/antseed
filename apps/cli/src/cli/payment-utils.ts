@@ -258,7 +258,6 @@ export function requireCryptoConfig(
     verificationRegistryAddress: resolved.verificationRegistryAddress,
     verificationRewardsAddress: resolved.verificationRewardsAddress,
     kbfAuditsV2Address: resolved.kbfAuditsV2Address,
-    epochBoundariesAddress: resolved.epochBoundariesAddress,
     billingAuditsAddress: resolved.billingAuditsAddress,
     verificationV2DeployBlock: resolved.verificationV2DeployBlock,
     identityRegistryAddress: crypto.identityRegistryAddress || resolved.identityRegistryAddress,
@@ -441,8 +440,8 @@ export const VERIFIER_LOG_QUERY_CHUNK_BLOCKS = 1_000
 
 /**
  * The V2 verification contracts as one suite, or null when this chain has none configured (built in or in
- * `payments.crypto`). Throws when only some of the four core addresses are set. Its `boundaries` and `billing` are
- * null unless those optional modules are configured too.
+ * `payments.crypto`). Throws when only some of the four core addresses are set. Its `billing` is
+ * null unless that optional module is configured too.
  */
 export function createVerificationSuite(config: AntseedConfig, overrides?: CryptoConfigOverrides): VerificationV2Suite | null {
   const crypto = requireCryptoConfig(config, overrides);
