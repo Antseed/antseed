@@ -183,8 +183,8 @@ export const VERIFICATION_STATUS_TTL_MS = 120_000;
  */
 export { VERIFICATION_STATUS_STALE_MAX_MS };
 
-/** Every service name the peer advertises, as verification keys. */
-function advertisedVerificationKeys(p: PeerInfo): string[] {
+/** Every service name the peer advertises, as verification keys: the services a verdict read of it covers. */
+export function advertisedVerificationKeys(p: PeerInfo): string[] {
   const keys = new Set<string>();
   const add = (service: string): void => {
     const key = verificationServiceKey(service);

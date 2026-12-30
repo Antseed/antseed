@@ -6860,7 +6860,8 @@ test('a seller that withdraws one of two identities while the chain does not ans
   assert.deepEqual([seller().verificationResults?.github, seller().verificationResults?.domains, seller().verificationResults?.verified], [[], both.domains, true])
 })
 
-test('an identity check that ends after the seller withdrew its claims brings neither its evidence nor its score back', () => {
+test('an identity check that ends after the seller withdrew its claims brings neither its evidence nor its score back', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
   const { discovered, seller } = discoveringProxy()
   const claiming = announcedSeller(1_000, { verifications: portfolioClaim })
   discovered(chainScored(claiming))
@@ -7288,6 +7289,176 @@ test('an expired SAME verdict does not count again because a penalty of an earli
   assert.equal(hasLiveDiffVerdict(seller(), 'model-a'), true)
   assert.equal(hasLiveSameVerdict(seller(), 'gpt-4o'), false)
 })
+
+test('a live DIFF verdict on a service stays active after an intermediate announcement omits that service and the agent id changes', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const contractA = { sellerContract: 'a'.repeat(40) }
+  const contractB = { sellerContract: 'b'.repeat(40) }
+  const listing = (services: string[]) => ({
+    providers: [{ provider: 'openai', services, defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, maxConcurrency: 10, currentLoad: 0 }],
+  })
+
+  // Case 1: penalty multiplier (9600 bps) with a DIFF service omitted on the next announcement before switching agent id.
+  const first = discoveringProxy()
+  first.discovered(chainScored(announcedSeller(1_000, { ...contractA, ...listing(['gpt-4o', 'model-b']) }), {
+    onChainAgentId: 7,
+    onChainDiffServices: ['gpt-4o'],
+    onChainSameServices: ['model-b'],
+    onChainVerificationStatus: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 9_600 },
+    onChainVerificationFetchedAt: NOW,
+  }))
+  t.mock.timers.setTime(NOW + 1_000)
+  first.discovered(chainScored(announcedSeller(2_000, { ...contractA, ...listing(['model-b']) }), {
+    onChainAgentId: 7,
+    onChainDiffServices: [],
+    onChainSameServices: ['model-b'],
+    onChainVerificationStatus: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 9_600 },
+    onChainVerificationFetchedAt: NOW,
+  }))
+  t.mock.timers.setTime(NOW + 2_000)
+  first.discovered(chainScored(announcedSeller(3_000, { ...contractB, ...listing(['gpt-4o']) }), {
+    onChainAgentId: 8,
+    onChainDiffServices: [],
+    onChainSameServices: [],
+    onChainVerificationStatus: { sameCount: 0, diffCount: 0, pointsMultiplierBps: 10_000 },
+    onChainVerificationFetchedAt: NOW + 2_000,
+  }))
+  assert.equal(hasLiveDiffVerdict(first.seller(), 'gpt-4o'), true)
+
+  // Case 2: neutral multiplier (10000 bps) with a DIFF service omitted before switching to a bonused agent id.
+  t.mock.timers.setTime(NOW)
+  const second = discoveringProxy()
+  second.discovered(chainScored(announcedSeller(1_000, { ...contractA, ...listing(['gpt-4o', 'model-b']) }), {
+    onChainAgentId: 7,
+    onChainDiffServices: ['gpt-4o'],
+    onChainSameServices: ['model-b'],
+    onChainVerificationStatus: { sameCount: 2, diffCount: 1, pointsMultiplierBps: 10_000 },
+    onChainVerificationFetchedAt: NOW,
+  }))
+  t.mock.timers.setTime(NOW + 1_000)
+  second.discovered(chainScored(announcedSeller(2_000, { ...contractA, ...listing(['model-b']) }), {
+    onChainAgentId: 7,
+    onChainDiffServices: [],
+    onChainSameServices: ['model-b'],
+    onChainVerificationStatus: { sameCount: 2, diffCount: 1, pointsMultiplierBps: 10_000 },
+    onChainVerificationFetchedAt: NOW,
+  }))
+  t.mock.timers.setTime(NOW + 2_000)
+  second.discovered(chainScored(announcedSeller(3_000, { ...contractB, ...listing(['gpt-4o']) }), {
+    onChainAgentId: 8,
+    onChainDiffServices: [],
+    onChainSameServices: ['gpt-4o'],
+    onChainVerificationStatus: { sameCount: 25, diffCount: 0, pointsMultiplierBps: 15_000 },
+    onChainVerificationFetchedAt: NOW + 2_000,
+  }))
+  assert.equal(hasLiveDiffVerdict(second.seller(), 'gpt-4o'), true)
+  assert.equal(hasLiveSameVerdict(second.seller(), 'gpt-4o'), false)
+  assert.notEqual(second.seller().onChainVerificationStatus?.pointsMultiplierBps, 15_000)
+})
+
+test('an outdated announcement with a fresh clean verification read does not revive an expired DIFF verdict', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const listing = { providers: [{ provider: 'openai', services: ['gpt-4o'], defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, maxConcurrency: 10, currentLoad: 0 }] }
+  const { discovered, seller } = discoveringProxy()
+  discovered(chainScored(announcedSeller(2_000, listing), {
+    onChainAgentId: 7,
+    onChainDiffServices: ['gpt-4o'],
+    onChainSameServices: [],
+    onChainVerificationStatus: { sameCount: 0, diffCount: 1, pointsMultiplierBps: 9_600 },
+    onChainVerificationFetchedAt: NOW,
+  }))
+  const later = NOW + VERIFICATION_STATUS_STALE_MAX_MS + 5 * 60_000
+  t.mock.timers.setTime(later)
+  discovered(chainScored(announcedSeller(1_000, listing), {
+    onChainAgentId: 7,
+    onChainDiffServices: [],
+    onChainSameServices: ['gpt-4o'],
+    onChainVerificationStatus: { sameCount: 1, diffCount: 0, pointsMultiplierBps: 10_200 },
+    onChainVerificationFetchedAt: later,
+  }))
+  assert.equal(hasLiveDiffVerdict(seller(), 'gpt-4o'), false)
+})
+
+/** What a seller announces when it offers `services`. */
+const offers = (...services: string[]): Partial<NonNullable<PeerInfo['metadata']>> => ({
+  providers: [{ provider: 'openai', services, defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, maxConcurrency: 10, currentLoad: 0 }],
+})
+
+test('a DIFF verdict on a service the seller stopped offering keeps the time of its own read, also after a restart', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const { discovered, seller } = discoveringProxy()
+  discovered(chainScored(announcedSeller(1_000, offers('gpt-4o', 'model-b')), verdicts(10_000, NOW, ['gpt-4o'])))
+  // Later reads cover only the other service, and find it fine; also one with an older announcement.
+  for (const [minute, timestamp] of [[5, 2_000], [10, 1_500], [14, 3_000]] as const) {
+    t.mock.timers.setTime(NOW + minute * 60_000)
+    discovered(chainScored(announcedSeller(timestamp, offers('model-b')), verdicts(10_200, Date.now())))
+    assert.equal(hasLiveDiffVerdict(seller(), 'gpt-4o'), true)
+  }
+  const row = persisted(seller())
+  for (const [age, live] of [[VERIFICATION_STATUS_STALE_MAX_MS - 1, true], [VERIFICATION_STATUS_STALE_MAX_MS, false]] as const) {
+    t.mock.timers.setTime(NOW + age)
+    discovered(chainScored(announcedSeller(4_000, offers('model-b')), verdicts(10_200, NOW + 14 * 60_000)))
+    const [restored] = parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [{ ...row, lastSeen: Date.now() }] })))
+    for (const peer of [seller(), restored!]) {
+      assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o'), live)
+      assert.equal(peer.onChainVerificationStatus?.pointsMultiplierBps, 10_200)
+    }
+  }
+})
+
+test('a read that covers a service again clears its DIFF verdict', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const { discovered, seller } = discoveringProxy()
+  discovered(chainScored(announcedSeller(1_000, offers('gpt-4o', 'model-b')), verdicts(10_000, NOW, ['gpt-4o'])))
+  t.mock.timers.setTime(NOW + 60_000)
+  discovered(chainScored(announcedSeller(2_000, offers('model-b')), verdicts(10_000, Date.now())))
+  t.mock.timers.setTime(NOW + 120_000)
+  discovered(chainScored(announcedSeller(3_000, offers(' GPT-4o ', 'model-b')), verdicts(12_000, Date.now())))
+  assert.equal(hasLiveDiffVerdict(seller(), 'gpt-4o'), false)
+  assert.equal(hasLiveSameVerdict(seller(), 'gpt-4o'), true)
+  assert.equal(seller().onChainVerificationStatus?.pointsMultiplierBps, 12_000)
+})
+
+test('an earlier agent id with a DIFF verdict on a service it did not list suspends the bonus of the next one through every report', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const { discovered, seller } = discoveringProxy()
+  discovered(chainScored(announcedSeller(1_000, offers('model-b')), { onChainAgentId: 7, ...verdicts(11_000, NOW),
+    onChainVerificationStatus: { sameCount: 6, diffCount: 1, pointsMultiplierBps: 11_000 } }))
+  assert.equal(seller().onChainVerificationStatus?.pointsMultiplierBps, 11_000)
+  for (const [age, multiplier] of [[1_000, 10_000], [2_000, 10_000], [VERIFICATION_STATUS_STALE_MAX_MS - 1, 10_000], [VERIFICATION_STATUS_STALE_MAX_MS, 15_000]] as const) {
+    t.mock.timers.setTime(NOW + age)
+    discovered(chainScored(announcedSeller(2_000 + age, offers('gpt-4o')), { onChainAgentId: 8, ...verdicts(15_000, Date.now()) }))
+    assert.equal(seller().onChainVerificationStatus?.pointsMultiplierBps, multiplier)
+  }
+})
+
+for (const [change, before, after] of [
+  ['stays on its agent id', [7, 8], 8],
+  ['changes its agent id', [7], 8],
+  ['gives up its agent id', [7], undefined],
+] as const) {
+  test(`a DIFF verdict survives a small step back of the clock when the seller ${change}`, (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
+    const { discovered, seller, trust } = discoveringProxy()
+    for (const [index, agentId] of before.entries()) {
+      const strictest = index === before.length - 1
+      discovered(chainScored(announcedSeller(1_000 + index, offers('gpt-4o', 'model-b')), { onChainAgentId: agentId, ...verdicts(strictest ? 0 : 9_600, strictest ? NOW : NOW - 60_000, [strictest ? 'gpt-4o' : 'model-b']) }))
+    }
+    t.mock.timers.setTime(NOW - 50)
+    const next = announcedSeller(2_000, offers('gpt-4o', 'model-b'))
+    if (after === undefined) discovered({ ...next, onChainStatsFetchedAt: Date.now(), onChainAgentId: undefined, onChainDiffServices: ['gpt-4o'], onChainVerificationFetchedAt: NOW })
+    else if (before.length > 1) discovered(next)
+    else discovered(chainScored(next, { onChainAgentId: after, ...verdicts(12_000, Date.now()) }))
+    assert.equal(seller().onChainAgentId, after)
+    assert.equal(hasLiveDiffVerdict(seller(), 'gpt-4o'), true)
+    assert.equal(hasLiveSameVerdict(seller(), 'gpt-4o'), false)
+    if (after !== undefined) assert.equal(trust(), 0)
+    // A read from far ahead is a clock error, not a penalty to keep.
+    t.mock.timers.setTime(NOW - 10 * 60_000)
+    discovered(chainScored(announcedSeller(3_000, offers('gpt-4o', 'model-b')), { onChainAgentId: 9, ...verdicts(12_000, Date.now()) }))
+    assert.equal(hasLiveDiffVerdict(seller(), 'gpt-4o'), false)
+  })
+}
 
 test('an earlier proof check reported with a new set of claims does not undo a later failed one', () => {
   const now = Date.now()
