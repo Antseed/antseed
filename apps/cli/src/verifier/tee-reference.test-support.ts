@@ -13,6 +13,7 @@ import type { TeeVerification } from '../proxy/tee-verification.js'
 
 export const TEE_PEER = 'ab'.repeat(20)
 export const TEE_SERVICE = 'reference-service'
+/** The session hash of the buyer's first connection to the seller. */
 const CONNECTION = 'c'.repeat(64)
 
 /** The verdict of an attested seller that serves `TEE_SERVICE` as `model` from Venice; `change` edits it. */
@@ -55,6 +56,8 @@ export interface TeeBuyer {
   reattest(verdict: VerifyResult): Promise<void>
   /** The verdict from the next attestation on. */
   next(verdict: VerifyResult): void
+  /** The seller restarts with this verdict: the buyer has a new connection to it, not attested yet. */
+  restart(verdict: VerifyResult): void
 }
 
 /** The buyer proxy itself: only its peer list, the seller and the seller's verifier plugin are stand-ins. `answer` is the seller's reply to a chat request. */
@@ -67,8 +70,10 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
   }
   const asked: TeeBuyer['asked'] = []
   let current = verdict
+  let connection = CONNECTION
+  let restarts = 0
   const node = {
-    getChannelBinding: () => CONNECTION,
+    getChannelBinding: () => connection,
     router: { allowsPeerForPolicy: () => true, onResult: () => {} },
     buyerIdentities: () => [],
     sendRequest: async (_peer: PeerInfo, request: SerializedHttpRequest) => {
@@ -83,12 +88,12 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
     },
   }
   const run = (_peer: PeerInfo, policy: VerifierPolicy) => runVerifier(policy, peer.peerId, peer.capabilities,
-    () => async () => ({ statusCode: 200, headers: {}, body: new Uint8Array(), channelBinding: CONNECTION }), undefined,
+    () => async () => ({ statusCode: 200, headers: {}, body: new Uint8Array(), channelBinding: connection }), undefined,
     async () => ({
       name: 'antseed-verifier', type: 'verifier', version: '0.0.0', displayName: 'Test', description: 'Test',
       verify: async ({ fetchFromSeller, attestPath }) => {
         await fetchFromSeller({ method: 'GET', path: attestPath })
-        return current
+        return current.attestation ? { ...current, attestation: { ...current.attestation, channelBinding: connection } } : current
       },
     }))
   const proxy = new BuyerProxy({
@@ -117,6 +122,10 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
   return {
     port, dataDir, asked,
     next: (verdict) => { current = verdict },
+    restart: (verdict) => {
+      current = verdict
+      connection = String(restarts += 1).padStart(64, 'd')
+    },
     reattest: async (next) => {
       current = next
       const policy = { require: true, prefer: ['antseed-verifier'] }

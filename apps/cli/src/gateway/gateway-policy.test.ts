@@ -232,6 +232,19 @@ test('a request can require TEE sellers on top of its key\'s policy, never loose
   }
 })
 
+test('a client cannot send an audit\'s attested-reference requirement through the gateway', async () => {
+  const ctx = await setup()
+  try {
+    const { secret } = ctx.store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+    const response = await ctx.send(secret, '/v1/chat/completions', { model: 'm' }, { 'x-antseed-tee-reference': '{"upstreamModel":"m"}' })
+    assert.equal(response.status, 200)
+    assert.equal(ctx.buyer.captured.length, 1)
+    assert.equal('x-antseed-tee-reference' in ctx.buyer.captured[0]!.headers, false)
+  } finally {
+    await ctx.close()
+  }
+})
+
 test('a seller-restricting policy without a control secret is refused, not routed unrestricted', async () => {
   const ctx = await setup({ controlSecret: null })
   try {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, truncate, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -19,7 +19,7 @@ import type { OutputCapReferenceV1 } from './methods/output-cap/output-cap.js'
 import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
 import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
 import { measureTokenizerReference } from './methods/tokens/tokenizer-precheck.js'
-import { judgeTeeReference, pruneAttestations, teeAttestationPath, type AttestedUpstream } from './tee-reference.js'
+import { TEE_ATTESTATIONS_MAX_BYTES, judgeTeeReference, pruneAttestations, teeAttestationPath, type AttestedUpstream } from './tee-reference.js'
 import { TEE_PEER, TEE_SERVICE, attestedVerdict, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
 const MODEL = 'z-ai/glm-5.3'
@@ -125,6 +125,22 @@ test('a seller attested again on another upstream is sent no further question, a
   assert.equal(kept.attestation?.nonce, nonce('6'))
 })
 
+test('a refused seller is asked again as soon as it is fixed and restarted, on a new attestation', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1'), { bodyInject: null }), () => 'answer')
+  const oracle = oracleOn(buyer)
+  const ask = async () => { const [result] = await countTokens(oracle); return [result!.inputTokens, result!.attestation ?? null, result!.failure] as const }
+  assert.match((await ask())[2]!, /adds its own system prompt/)
+
+  buyer.restart(attestedVerdict('glm-5.3', nonce('2')))
+  assert.deepEqual(await ask(), [7, nonce('2'), null])
+
+  buyer.restart(attestedVerdict('glm-5.3', nonce('3'), { provider: { baseUrl: 'https://upstream.example' } }))
+  assert.match((await ask())[2]!, /not a trusted reference upstream/)
+  buyer.restart(attestedVerdict('glm-5.3', nonce('4')))
+  assert.deepEqual(await ask(), [7, nonce('4'), null])
+  assert.equal(buyer.asked.length, 2)
+})
+
 test('a bank enrolled on the same seller without attestation is not asked as an attested one', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('7')), () => 'answer')
   const limiter = createReferenceRequestLimiter(config)
@@ -134,8 +150,8 @@ test('a bank enrolled on the same seller without attestation is not asked as an 
 
 test('a bank is asked and calibrated only on the attested upstream that answered its enrollment, also when another is trusted', async (context) => {
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('c')), () => 'answer')
-  const calibrate = (run: string) => calibrateReferenceSets({
-    model: 'model-a', references: [bank], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
+  const calibrate = (run: string, on = bank) => calibrateReferenceSets({
+    model: 'model-a', references: [on], passes: 1, config, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir,
     checkpointPath: join(buyer.dataDir, `${run}.json`), exchangesPath: join(buyer.dataDir, `${run}.exchanges.json`), maxNewRequests: 100, maxRequests: 100,
   })
   assert.equal((await countTokens(oracleOn(buyer)))[0]!.inputTokens, 7)
@@ -153,8 +169,13 @@ test('a bank is asked and calibrated only on the attested upstream that answered
     assert.equal((await countTokens(oracleOn(buyer), bankOn(origin, model)))[0]!.inputTokens, 7, 'a bank of its own is asked')
     buyer.asked.length = asked
   }
-  // A bank that does not say which attested upstream answered it is none of them.
-  await assert.rejects(countTokens(oracleOn(buyer), enrolledOn(`trusted:antseed-tee:${TEE_PEER}:${TEE_SERVICE}`)), /but this bank was enrolled on/)
+  // A bank that does not say which attested upstream answered it is none of them, whatever its source id says.
+  for (const end of [':unknown:unknown', '', `:${VENICE}:z-ai/glm-5.3`]) {
+    const unnamed = enrolledOn(`trusted:antseed-tee:${TEE_PEER}:${TEE_SERVICE}${end}`)
+    await assert.rejects(countTokens(oracleOn(buyer), unnamed), /records no attested upstream/)
+    await assert.rejects(calibrate('unnamed', unnamed), /records no attested upstream/)
+  }
+  assert.equal(buyer.asked.length, asked)
 })
 
 /** `fetch`, except that the control calls `held` picks answer only once `release` is called. */
@@ -246,6 +267,7 @@ test('only the audited model\'s exact id is the reference: no other path, alias 
     ['gpt-4o-2024-05-13', 'openai/gpt-4o'],
     ['tunedModels/gemini-2-5-flash', 'google/gemini-2.5-flash'],
     ['qwen3-max-2025-09-23', 'qwen/qwen3-max'],
+    ['\u212Aimi-k3', 'moonshotai/kimi-k3'],
   ] as const) {
     assert.equal(problemOf(attested, audited), `it serves ${TEE_SERVICE} as ${attested}, not ${audited}`)
   }
@@ -331,4 +353,16 @@ test('the saved rounds stay within their size, the oldest removed first', async 
   assert.equal((await readdir(directory)).length, 3)
   await pruneAttestations(directory, 250)
   assert.deepEqual((await readdir(directory)).sort(), ['middle.json', 'new.json'])
+})
+
+test('a new round removes the oldest saved ones once they are over the size limit', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer')
+  const old = teeAttestationPath(buyer.dataDir, nonce('0'))
+  await mkdir(dirname(old), { recursive: true })
+  await writeFile(old, '')
+  // Sparse: it takes no space on the disk.
+  await truncate(old, TEE_ATTESTATIONS_MAX_BYTES)
+  await utimes(old, 1, 1)
+  assert.equal((await countTokens(oracleOn(buyer)))[0]!.inputTokens, 7)
+  assert.deepEqual(await readdir(dirname(old)), [`${nonce('1')}.json`])
 })

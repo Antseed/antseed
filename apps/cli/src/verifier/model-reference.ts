@@ -1007,6 +1007,9 @@ function teeRouteOf(route: ReferenceRequestRoute): TeeReferenceRoute | null {
 /** A bank's reference is asked only where the bank was enrolled: its answers are the reference's own only there. */
 function assertEnrolledRoute(asker: string, settings: KbfReferenceV1, endpoint: VerifierReferenceEndpointConfig, route: ReferenceRequestRoute): void {
   const enrolledOn = settings.provenance?.sourceId
+  if (route.tee && !route.tee.upstream) {
+    throw new Error(`${asker} would ask an attested seller, but this bank was enrolled on ${String(enrolledOn)} and records no attested upstream`)
+  }
   if ((settings.provenance || route.tee) && enrolledOn !== referenceSourceId(endpoint, route)) {
     throw new Error(`${asker} would ask ${referenceSourceId(endpoint, route)}, but this bank was enrolled on ${String(enrolledOn)}`)
   }
@@ -3529,7 +3532,8 @@ function referenceReasoningStrategy(route: ReferenceRequestRoute): ReferenceEndp
 /** Builds from different upstreams get different source ids, so their probes never share a bank. */
 function referenceSourceId(endpoint: VerifierReferenceEndpointConfig, route: ReferenceRequestRoute): string {
   if (route.tee) {
-    const { origin, model } = route.tee.upstream ?? { origin: 'unknown', model: 'unknown' }
+    if (!route.tee.upstream) throw new Error('An attested reference route names no upstream')
+    const { origin, model } = route.tee.upstream
     return `${endpoint.sourceId}:antseed-tee:${route.peerId}:${route.model}:${origin}:${model}`
   }
   if (route.type === 'antseed') return `${endpoint.sourceId}:antseed:${route.peerId}:${route.model}`

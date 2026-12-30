@@ -458,6 +458,28 @@ test('a round stays readable as it was judged after later checks replace the ver
   service.close();
 });
 
+test('a per-seller read tells a pass only for the buyer\'s own live connection', async () => {
+  const service = new TeeVerification(strict);
+  const passOn = (digit: string) => async () => ({
+    ...pass, channelBinding: digit.repeat(64), attestation: { nonce: digit.repeat(64), channelBinding: digit.repeat(64), evidence: { cap: 'YQ==' }, localOverrides: [] },
+  });
+  const read = (live: string | null) => service.snapshot([peer], { peerId: peer.peerId, connectionOf: () => live }).evidence[0]!;
+  service.noteAudit(peer.peerId);
+  await service.verifyForDisplay(peer, passOn('1'));
+  assert.equal(read('1'.repeat(64)).attestation?.nonce, '1'.repeat(64));
+  // Another identity attests the seller later, on a connection of its own.
+  await service.verify(peer, strict, passOn('2'), false, 'identity-a');
+  assert.equal(read('1'.repeat(64)).attestation?.nonce, '1'.repeat(64));
+
+  for (const live of ['3'.repeat(64), null]) {
+    const stale = read(live);
+    assert.deepEqual([stale.sellerNodeVerified, stale.unavailable, stale.attestation], [false, true, undefined]);
+    assert.match(stale.reason!, /not for the current connection/);
+  }
+  assert.equal(service.snapshot([peer]).evidence[0]!.sellerNodeVerified, true, 'the list of every seller is as before');
+  service.close();
+});
+
 test('snapshot omits sellerConfig on bulk reads, returns it on per-peer/checked reads, and hides it on refresh or failure', async () => {
   const peerB = { peerId: 'b'.repeat(40), capabilities: ['verifier.antseed-verifier'] };
   const sellerConfig: AttestedSellerConfig = {

@@ -119,10 +119,10 @@ export function judgeTeeReference(
 
 /**
  * Whether the upstream is asked for exactly the audited model. A path, `latest` or a date may name another snapshot or
- * a customer's own model, so only case, a version's `.` written as `-`, and the maker's own prefix may differ.
+ * a customer's own model, so only the case of A to Z, a version's `.` written as `-`, and the maker's own prefix may differ.
  */
 function isExactModel(attested: string, audited: string): boolean {
-  const plain = (id: string): string => id.toLowerCase().replaceAll('.', '-')
+  const plain = (id: string): string => id.replace(/[A-Z]/g, (letter) => letter.toLowerCase()).replaceAll('.', '-')
   const [, maker, model] = /^(?:([^/]+)\/)?(.+)$/.exec(plain(audited))!
   const makers = maker ? [maker, ...(MAKER_NAMES[maker] ?? [])] : []
   return [model, ...makers.flatMap((name) => [`${name}/${model}`, `${name}-${model}`])].includes(plain(attested))

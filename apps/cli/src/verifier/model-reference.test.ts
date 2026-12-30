@@ -995,15 +995,16 @@ test('a bank takes no more questions, and a build does not go on, once its attes
   const settingsReference = await loadBankEnrollmentReference(join(directory, 'banks'), MODEL, '7')
   await assert.rejects(build('unfinished', { maxNewRequests: 5 }), /request budget exhausted for this run/)
 
-  await buyer.reattest(attestedVerdict('upstream-test', '2'.repeat(64), { provider: { baseUrl: 'https://api.openai.com' } }))
+  buyer.restart(attestedVerdict('upstream-test', '2'.repeat(64), { provider: { baseUrl: 'https://api.z.ai' } }))
+  logs.length = 0
+  // The first build after the restart is on the new upstream, not on the one attested before.
+  const moved = await build('unfinished')
+  assert.equal(logs.some((line) => /continu\w+ from (the|its) checkpoint/.test(line)), false, 'the answers of the other upstream are not used')
+  assert.equal(moved.reference.provenance?.sourceId, `test-source:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:https://api.z.ai:upstream-test`)
+
   const [asked, contrasts] = [buyer.asked.length, contrastsAsked]
   await assert.rejects(build('more', { settingsReference }), /but this question bank was enrolled on https:\/\/api\.venice\.ai as upstream-test; it needs a new bank/)
   assert.deepEqual([buyer.asked.length, contrastsAsked], [asked, contrasts], 'no model was asked')
-
-  logs.length = 0
-  const moved = await build('unfinished')
-  assert.equal(logs.some((line) => /continu\w+ from (the|its) checkpoint/.test(line)), false, 'the answers of the other upstream are not used')
-  assert.equal(moved.reference.provenance?.sourceId, `test-source:antseed-tee:${TEE_PEER}:${TEE_SERVICE}:https://api.openai.com:upstream-test`)
   await assert.rejects(appendModelReferenceToBank({ banksDir: join(directory, 'banks'), model: MODEL, epoch: '7', reference: moved.reference, cost: moved.cost }), /incompatible/)
 })
 

@@ -3882,7 +3882,7 @@ export class BuyerProxy {
   ): Promise<void> {
     if (path.startsWith('/_antseed/verification')) {
       await this._teeControl.handle(req, res, method, path,
-        (options) => this._teeVerification.snapshot(this._cachedPeers, options),
+        (options) => this._teeVerification.snapshot(this._cachedPeers, { ...options, connectionOf: (peerId) => this._node.getChannelBinding(peerId as PeerInfo['peerId']) }),
         async (peerId) => {
           const wanted = normalizePolicyPeerId(peerId)
           const peer = this._cachedPeers.find((candidate) => normalizePolicyPeerId(candidate.peerId) === wanted)
@@ -3891,8 +3891,11 @@ export class BuyerProxy {
           }
           if (!this._verifier) throw new Error('Verification is disabled by the buyer CLI')
           const signal = AbortSignal.timeout(31_000)
-          const outcome = await this._teeVerification.verifyForDisplay(peer,
-            () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, signal))
+          const check = (force: boolean): Promise<VerifyOutcome> => this._teeVerification.verifyForDisplay(peer,
+            () => this._runVerifier(peer, { require: false, prefer: [TEE_VERIFIER_ID] }, signal), force)
+          let outcome = await check(false)
+          // As for a request (`_verifyPeer`): a pass covers only the connection it was bound to.
+          if (outcome.sellerNodeVerified && outcome.channelBinding !== this._node.getChannelBinding(peer.peerId)) outcome = await check(true)
           if (outcome.code === 'busy') throw new Error(outcome.reason)
         }, this._isGatewayAuthenticated(req.headers))
       return

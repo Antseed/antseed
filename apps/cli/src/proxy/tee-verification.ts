@@ -35,6 +35,8 @@ export interface TeeSnapshotOptions {
   peerId?: string
   /** With `peerId`: the held round with this nonce, whatever the seller's latest verdict is, or none. */
   attestation?: string
+  /** With `peerId`: the session hash of the buyer's connection to a seller. A pass for another connection is not told as one. */
+  connectionOf?: (peerId: string) => string | null
   /** Return all TEE peers while attaching `sellerConfig` only for this peer (used by `/_antseed/verification/check`). */
   includeSellerConfigForPeerId?: string
 }
@@ -75,9 +77,9 @@ export class TeeVerification {
     return this.verifyCached(peer, policy, run, { maxAgeMs: TEE_MAX_AGE_MS, force, ...(buyerIdentity ? { buyerIdentity } : {}) })
   }
 
-  async verifyForDisplay(peer: Peer, run: () => Promise<VerifyOutcome>): Promise<VerifyOutcome> {
+  async verifyForDisplay(peer: Peer, run: () => Promise<VerifyOutcome>, force = false): Promise<VerifyOutcome> {
     return this.verifyCached(peer,
-      { require: true, prefer: [TEE_VERIFIER_ID] }, run, { maxAgeMs: TEE_BADGE_MAX_AGE_MS, requireSellerNode: true })
+      { require: true, prefer: [TEE_VERIFIER_ID] }, run, { maxAgeMs: TEE_BADGE_MAX_AGE_MS, requireSellerNode: true, force })
   }
 
   /** A local audit uses this seller: its new raw rounds are held for a while (`AUDITED_FOR_MS`). */
@@ -326,8 +328,20 @@ export class TeeVerification {
         ? { checkedAt: Number(query.meta?.checkedAt), seq: 0 }
         : own?.outcome?.transient ? own : undefined
       const retrying = verdict?.outcome?.sellerNodeVerified !== true && verdict === settledEntry(own)
-      const latest = verdict && !(waiting && retrying) ? verdict : waiting
+      let latest = verdict && !(waiting && retrying) ? verdict : waiting
       if (!latest) continue
+      if (filterPeerId !== undefined && options?.connectionOf && latest.outcome?.sellerNodeVerified) {
+        const live = options.connectionOf(peer.peerId)
+        // The newest pass may be another identity's, for a connection of its own.
+        if (own?.outcome?.sellerNodeVerified && own.outcome.channelBinding === live) latest = own
+        if (latest.outcome?.channelBinding !== live) {
+          evidence.push({
+            ...this.evidenceOf(peer, fingerprint, latest),
+            sellerNodeVerified: false, unavailable: true, reason: 'its attestation is not for the current connection',
+          })
+          continue
+        }
+      }
       const { outcome } = latest
       const nonce = filterPeerId === undefined ? undefined : outcome?.attestation?.nonce
       const attestation = nonce === undefined ? undefined : this.round(peer.peerId, nonce)?.attestation
