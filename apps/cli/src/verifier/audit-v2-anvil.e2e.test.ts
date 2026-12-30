@@ -170,6 +170,7 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     await localScenario('what is not to be shared or sent stays here', refusedScenario)
     await localScenario('an audit with a wrong signature is not shared', wrongSignatureScenario)
     await localScenario('an audit whose auditor was removed is never sent', removedScenario)
+    await localScenario('an UNDETERMINED is not sent while the DIFF it answers is not, nor once that DIFF is gone', undecidedAloneScenario)
     await localScenario('a signed SAME never clears a DIFF recorded after it', lateSameScenario)
     await localScenario('a SAME overtaken by a confirmed DIFF during its upload is not shared', overtakenScenario)
     await localScenario('audits that others sent meanwhile are not sent again', meanwhileScenario)
@@ -609,6 +610,7 @@ async function undecidedScenario(world: World): Promise<void> {
   await exchange(world, second)
   await assertSentTogether(world, [first, second])
   assert.equal(await verdictOf(world, swapped), VERIFIER_VERDICT.UNDETERMINED)
+  await exchange(world, third)
   // The DIFF still has one of its two reports, so only the third auditor is asked. Neither audit goes out a second time.
   assert.deepEqual(await askedToConfirm(world, second), [])
   assert.equal((await askedToConfirm(world, third)).length, 1)
@@ -1295,6 +1297,31 @@ async function removedScenario(channel: LocalChannel): Promise<void> {
   await warpBy(world, 3 * 3_600)
   await step(third, 'send')
   await assertSentTogether(world, [first])
+}
+
+async function undecidedAloneScenario({ world, step, own }: LocalChannel): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const swapped = world.sellers[1]!
+  await writeRun(world, first, 'first', { DIFF: [swapped] })
+  await step(first, 'hold')
+  const { finishedAt: sharedAt, evidenceHash } = own(first).audits[0]!.audit
+  await warpBy(world, CONFIRMATION_SECONDS)
+  for (const attempt of [1, 2]) {
+    await writeRun(world, second, `second-${attempt}`, { UNDETERMINED: [swapped] }, EPOCH, { checks: ['kbf'], reportedAt: sharedAt })
+    await warpBy(world, 2 * 3_600)
+  }
+  await step(second, 'hold')
+  assert.deepEqual(own(second).audits.map(({ audit }) => 'undecidedOn' in audit && audit.undecidedOn), [[evidenceHash]])
+
+  for (const { cid } of await uploadsOf(world)) await rm(join(world.directory, 'ipfs-store', cid, 'evidence.bin'))
+  await warpTo(world.provider, sharedAt + 24 * 3_600 + 60)
+  await assert.rejects(step(second, 'send'), /not sent: .*evidence\.bin.*the DIFF it answers is not sent/s)
+  assert.equal(own(second).audits.length, 1, 'the first auditor can still send both')
+  // As when its auditor was removed, or dropped the lapsed audit: it is in no post any more.
+  own(first).audits.length = 0
+  await step(second, 'send')
+  assert.deepEqual(own(second).audits, [])
+  assert.deepEqual(await world.suite.kbf.queryModelAudits({}, world.deployBlock), [])
 }
 
 async function lateSameScenario(channel: LocalChannel): Promise<void> {

@@ -235,19 +235,19 @@ test('an UNDETERMINED never goes out before the DIFF it answers', async () => {
   const [t0, later] = [START + 1_000, START + 12_000]
   const overdue = audit(A, t0)
   const withTwo = { ...audit(A, later, VERIFIER_VERDICT.DIFF, '2'), serviceResults: ['2', '3'].flatMap((agentId) => audit(A, later, VERIFIER_VERDICT.DIFF, agentId).serviceResults) }
-  const undecided = audit(B, later + 9_000, VERIFIER_VERDICT.UNDETERMINED, '2')
+  const undecided = { ...audit(B, later + 9_000, VERIFIER_VERDICT.UNDETERMINED, '2'), undecidedOn: [withTwo.evidenceHash] }
   const audits = [overdue, withTwo, undecided]
   const now = t0 + ANSWER_SECONDS
   const reports = await read(withChannel(chain(), channel({ now, audits })), now)
   assert.deepEqual(auditsToSend(audits, reports, now, END).map((bundle) => bundle.audits), [[overdue]], 'the DIFF on seller 2 still waits for seller 3')
   assert.deepEqual(auditsToSend(audits, reports, now + 11_000, END).map((bundle) => bundle.audits), [audits])
 
-  assert.deepEqual(withoutUnsentDiffs([undecided], [withTwo]), [], 'the audit with the DIFF lapsed, or cannot be sent')
-  assert.deepEqual(withoutUnsentDiffs([undecided], [overdue]), [undecided], 'a DIFF on another seller')
-  assert.deepEqual(withoutUnsentDiffs([audit(B, later + 9_000, VERIFIER_VERDICT.SAME, '2')], [withTwo]).length, 1, 'a SAME goes out as before')
-  // B's own DIFF on seller 1 stays behind with its UNDETERMINED on seller 2, and so does what C answered on seller 1.
-  const both = { ...undecided, serviceResults: [...undecided.serviceResults, ...audit(B, later + 9_000).serviceResults] }
-  assert.deepEqual(withoutUnsentDiffs([both, audit(C, later + 20_000, VERIFIER_VERDICT.UNDETERMINED)], [withTwo]), [])
+  assert.deepEqual(withoutUnsentDiffs([undecided], () => false), [], 'its audit lapsed, lost its role, or is in no post any more')
+  assert.deepEqual(withoutUnsentDiffs([undecided], (hash) => hash === withTwo.evidenceHash), [undecided], 'it is on-chain')
+  const unrelated = audit(B, later + 9_000, VERIFIER_VERDICT.UNDETERMINED, '2')
+  assert.deepEqual(withoutUnsentDiffs([unrelated], () => false), [unrelated], 'one that answers nobody waits for nobody')
+  const chained = { ...audit(C, later + 20_000, VERIFIER_VERDICT.UNDETERMINED), undecidedOn: [undecided.evidenceHash] }
+  assert.deepEqual(withoutUnsentDiffs([undecided, chained], () => false), [], 'what answers one left out stays too')
 })
 
 test('a DIFF goes out alone at once when somebody answered without settling it and nobody is left who could', async () => {

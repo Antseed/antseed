@@ -42,6 +42,12 @@ const unsigned = {
   evidence: EvidenceFileSchema.optional(),
 }
 
+/**
+ * Evidence hashes of the audits that only the channel had and whose DIFF this one answers with an UNDETERMINED. Its evidence
+ * names them, so it never goes out without them.
+ */
+const undecidedOn = z.array(bytes32).max(MAX_RESULTS_PER_AUDIT).optional()
+
 export const SignedAuditSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('kbf'),
@@ -52,6 +58,7 @@ export const SignedAuditSchema = z.discriminatedUnion('kind', [
     serviceResults: z.array(z.object({ agentId: uint256, serviceHash: bytes32, verdict, checks: uint16 }).strict())
       .min(1).max(MAX_RESULTS_PER_AUDIT),
     ...unsigned,
+    undecidedOn,
   }).strict(),
   z.object({
     kind: z.literal('billing'),
@@ -62,6 +69,7 @@ export const SignedAuditSchema = z.discriminatedUnion('kind', [
     serviceResults: z.array(z.object({ agentId: uint256, serviceHash: bytes32, verdict, faultFlags: uint16 }).strict())
       .min(1).max(MAX_RESULTS_PER_AUDIT),
     ...unsigned,
+    undecidedOn,
   }).strict(),
   z.object({
     kind: z.literal('tee'),

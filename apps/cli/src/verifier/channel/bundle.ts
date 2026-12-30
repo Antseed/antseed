@@ -47,19 +47,14 @@ export function isThirdOpinion(
 }
 
 /**
- * `audits` without those that answer a DIFF of one of `unsent` with an UNDETERMINED: their evidence names that DIFF, so
- * they never go out without it.
+ * `audits` without those that answer a DIFF with an UNDETERMINED (`undecidedOn`) while that DIFF's audit is neither among
+ * them nor, by `isSent`, on-chain.
  */
-export function withoutUnsentDiffs(audits: readonly SignedKbfAudit[], unsent: readonly SignedKbfAudit[]): SignedKbfAudit[] {
-  const isUnsentDiff = (answer: SignedKbfAudit, agentId: string, service: string) => unsent.some((audit) => (
-    audit.auditor !== answer.auditor && audit.finishedAt <= answer.finishedAt && normalized(audit.modelHash) === normalized(answer.modelHash)
-    && audit.serviceResults.some((row) => row.verdict === VERIFIER_VERDICT.DIFF && row.agentId === agentId && normalized(row.serviceHash) === normalized(service))
-  ))
-  const kept = audits.filter((audit) => !audit.serviceResults.some((row) => (
-    row.verdict === VERIFIER_VERDICT.UNDETERMINED && isUnsentDiff(audit, row.agentId, row.serviceHash)
-  )))
+export function withoutUnsentDiffs(audits: readonly SignedKbfAudit[], isSent: (evidenceHash: string) => boolean): SignedKbfAudit[] {
+  const hashes = new Set(audits.map((audit) => audit.evidenceHash))
+  const kept = audits.filter((audit) => (audit.undecidedOn ?? []).every((hash) => hashes.has(hash) || isSent(hash)))
   // One left out may hold a DIFF that another one answers.
-  return kept.length === audits.length ? kept : withoutUnsentDiffs(kept, [...unsent, ...audits.filter((audit) => !kept.includes(audit))])
+  return kept.length === audits.length ? kept : withoutUnsentDiffs(kept, isSent)
 }
 
 /** Signed audits of one model that go out together, oldest first, and since when they are ready. */
@@ -69,7 +64,7 @@ export interface AuditBundle {
 }
 
 /**
- * The signed audits to send now, one bundle per model: all of a model's once each of their DIFFs is answered by the
+ * The signed audits to send now (`audits`: those that may go out, `withoutUnsentDiffs`), one bundle per model: all of a model's once each of their DIFFs is answered by the
  * reports (the chain's and the channel's together) or has nobody left who could answer it; otherwise, once one is overdue,
  * that one with every audit that waits for nothing. An UNDETERMINED never goes out before the DIFF it answers.
  */
@@ -97,8 +92,8 @@ export function auditsToSend(
     }
     const overdue = (audit: SignedKbfAudit) => now >= overdueAt(audit, epochEndsAt)
     if (!model.some(overdue)) return []
-    const isDue = (audit: SignedKbfAudit) => overdue(audit) || isAnswered(audit)
-    return [{ audits: withoutUnsentDiffs(model.filter(isDue), model.filter((audit) => !isDue(audit))), readyAt: overdueAt(model[0]!, epochEndsAt) }]
+    const due = model.filter((audit) => overdue(audit) || isAnswered(audit))
+    return [{ audits: withoutUnsentDiffs(due, (hash) => !model.some((audit) => audit.evidenceHash === hash)), readyAt: overdueAt(model[0]!, epochEndsAt) }]
   })
 }
 
