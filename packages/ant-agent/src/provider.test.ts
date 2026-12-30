@@ -468,6 +468,9 @@ describe('AntAgentProvider — agent loop (Anthropic)', () => {
 
     // 2 iterations + 1 final request = 3 calls
     expect(inner.callCount()).toBe(3);
+    // The final request keeps the tools that its tool results refer to, but rules out calls
+    expect(inner.requestBodies().map(body => body.tool_choice)).toEqual([undefined, undefined, { type: 'none' }]);
+    expect(inner.requestBodies()[2]!.tools).toEqual(inner.requestBodies()[0]!.tools);
 
     // Response should have internal tool calls stripped
     const result = parseBody(res.body);
