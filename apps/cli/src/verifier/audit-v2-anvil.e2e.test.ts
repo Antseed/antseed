@@ -223,6 +223,9 @@ test('V2 verification end to end: KBF V2 verdicts and multipliers, one vote per 
     const modules = (body: (world: ModulesWorld) => Promise<void>) => async (core: World) => body(await withModules(core))
     await scenario('verifier epoch record proves and stores the epoch\'s first block from its real headers', modules(boundaryScenario))
     await scenario('a billing FAULT from two auditors cuts seller and buyer and cancels the KBF bonus', modules(billingFaultScenario))
+    await scenario('as deployed, overbilling that two auditors find is recorded and cuts nothing', async (world) => (
+      overbillingObservedScenario(await withModules(world, { penalties: false }))
+    ))
     await scenario('after a billing FAULT, the next epoch\'s two CLEANs from assigned auditors make the seller neutral again', modules(billingReplacementScenario))
     await scenario('two keys with one payout address are one billing vote', modules(billingSharedPayoutScenario))
     await scenario('the billing rewards are claimed with the KBF ones, to the payout address', modules(billingRewardsScenario))
@@ -343,9 +346,11 @@ async function deployContract(provider: JsonRpcProvider, name: string, args: unk
 /**
  * Adds the epoch boundaries and the billing audits to the chain as the migration does: billing in slot 2, where it can
  * cut both sides to 0 and cancel every bonus but gives none, and credits the same rewards pool as KBF V2.
+ * The overbilling and cache checks, which start without a penalty, get one, so that they make a FAULT; not with
+ * `penalties` false.
  * Every auditor gets the billing role, and fresh data dirs whose config names the two contracts.
  */
-async function withModules(core: World): Promise<ModulesWorld> {
+async function withModules(core: World, { penalties: withPenalties = true } = {}): Promise<ModulesWorld> {
   const { provider, contracts: { gate, pools, identity, auditorRegistry, rewards } } = core
   const owner = new Wallet(DEPLOYER_KEY).address
   const boundaries = await deployContract(provider, 'AntseedEpochBoundaries', [gate.target, ZeroAddress])
@@ -353,6 +358,8 @@ async function withModules(core: World): Promise<ModulesWorld> {
   await owned(core, 'rewards', 'setAudit', billing.target, true)
   await owned(core, 'registry', 'setModule', BILLING_SLOT, billing.target, await guardrails({ enabled: true, canRevokeBonuses: true }))
   for (const wallet of core.auditorWallets) await owned(core, 'auditorRegistry', 'setAuditorRoles', wallet.address, AUDITOR_ROLE.KBF | AUDITOR_ROLE.BILLING)
+  const penalties = [[BILLING_CHECK.INPUT_OVERBILL, 1_000], [BILLING_CHECK.OUTPUT_OVERBILL, 5_000], [BILLING_CHECK.IMPOSSIBLE_CACHE, 5_000]] as const
+  if (withPenalties) await send(billing.getFunction('setChecks')(penalties.map(([bit]) => bit), penalties.map(([, penaltyBps]) => ({ enabled: true, penaltyBps }))), provider)
   const modules = { epochBoundaries: String(boundaries.target), billingAudits: String(billing.target) }
   const suite = new VerificationV2Suite({
     rpcUrl: core.rpcUrl, evmChainId: 31337, addresses: { ...core.suite.addresses, ...modules }, deploymentBlock: core.deployBlock,
@@ -1730,6 +1737,21 @@ async function checkChangedScenario({ step, own }: LocalChannel, world: ModulesW
   await step(second, 'send')
   await assertSentTogether(world, [first, second], 'billing')
   assert.equal(await billingVerdictOf(world, seller), BILLING_VERDICT.FAULT)
+}
+
+async function overbillingObservedScenario(world: ModulesWorld): Promise<void> {
+  const [first, second] = rotationOf(world)
+  const seller = world.sellers[1]!
+  const flag = 1 << BILLING_CHECK.INPUT_OVERBILL
+  for (const [auditor, run] of [[first, 'first'], [second, 'second']] as const) {
+    await writeAudits(world, auditor, run, [await billedAudit(auditor, seller, true)])
+    assert.doesNotMatch(submit(world, auditor).output, /FAULT 1\/2|goes to the other auditors first/)
+    await warpBy(world, CONFIRMATION_SECONDS)
+  }
+  const { verdict, faultFlags, observedFlags, penaltyBps } = await world.suite.billing!.serviceStatus(seller.agentId, serviceHash(MODEL))
+  assert.deepEqual([Number(verdict), Number(faultFlags), Number(penaltyBps)], [BILLING_VERDICT.UNDETERMINED, 0, 0])
+  assert.equal(Number(observedFlags) & flag, flag, 'the finding is on-chain')
+  assert.deepEqual(await multipliersOf(world, seller.agentId), [10_200, 10_200, false], 'only the SAME counts')
 }
 
 async function faultConfirmedScenario(world: ModulesWorld): Promise<void> {

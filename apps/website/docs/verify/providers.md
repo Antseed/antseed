@@ -34,7 +34,7 @@ A service is not audited when it costs more than the model does upstream, meanin
 
 The DIFF cut applies to your points after the SAME bonus, so a live SAME on 6 distinct models and 1 DIFF service give you 96% of 112%, about 107.5% of your usual points. Your buyers' points and your pool's staker rewards move by the same amount, so a DIFF also costs the buyers and stakers who chose you.
 
-**A billing FAULT** cuts your points by 10% for billing too much input, and by 50% for billing too much output, impossible cache use or counting input with another tokenizer. A service with several faults counts the highest, and the cuts of your services add up. While a FAULT is live you get no bonus at all. It never counts as a DIFF, so the service keeps its own reputation, but your overall trust score drops with your points.
+**A billing FAULT** cuts your points by 50% for counting input with another tokenizer. Billing too much input or output and impossible cache use are recorded with your result, but cost nothing until the contract owner gives them a penalty. A service with several faults counts the highest, and the cuts of your services add up. While a FAULT is live you get no bonus at all. It never counts as a DIFF, so the service keeps its own reputation, but your overall trust score drops with your points.
 
 **UNDETERMINED** costs no points. It replaces that service's SAME, so you lose the 2% for it, and it never lifts a DIFF. It usually means your service returned errors, timed out or sent empty answers during the audit. If your answers to the questions match, the model result is SAME, whatever the billing checks found ([how a verdict is formed](/docs/verify/audits#one-audit)).
 
