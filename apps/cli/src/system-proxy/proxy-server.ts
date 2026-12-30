@@ -15,7 +15,8 @@ import type {
 } from './types.js'
 import { CLIENT_CREDENTIAL_HEADERS } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
-import { addStreamErrorTrailer, observeResponseInterruption, readStreamErrorTrailer, streamErrorEvent, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
+import { StreamEndHold } from '../proxy/response-quality.js'
+import { addStreamErrorTrailer, observeResponseInterruption, readStreamErrorTrailer, withStreamErrorTrailer, type StreamError } from '../http/stream-interruption.js'
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
@@ -984,15 +985,10 @@ export class ConversationSseAdapter {
 }
 
 export class ResponsesSseNormalizer {
-  private readonly scanner = new SseBlockScanner()
-  private readonly decoder = new TextDecoder()
+  /** The buyer's trailer can still say the reply failed after its last event. */
+  private readonly hold = new StreamEndHold('openai-responses', (block) => this.normalizeBlock(block))
   private responseId: string | null = null
   private messageItemId: string | null = null
-  /** An error was passed on in a form clients can read. */
-  private failed = false
-  /** Its last event came: that and all after it is held until the buyer's reply has ended, which can still say it failed. */
-  private ended = false
-  private held: Buffer[] = []
 
   constructor(
     private readonly options: Extract<SystemProxyResponseTransform, { kind: 'responses-sse' }>,
@@ -1000,35 +996,19 @@ export class ResponsesSseNormalizer {
 
   /** `failure`: how the buyer says the reply failed once it is `done`; the client gets it unless an event already told it. */
   feed(chunk: Buffer, done: boolean, failure: StreamError | null = null): Buffer[] {
-    const text = this.decoder.decode(chunk, { stream: !done })
-    const out = this.scanner.push(text).flatMap((block) => this.pass(block))
-    if (!done) return out
-
-    const trailing = this.scanner.flush()
-    if (trailing && trailing.trim().length > 0) out.push(...this.pass(trailing))
-    if (failure && !this.failed) out.push(...this.pass(streamErrorEvent('openai-responses', failure).trimEnd()))
-    return [...out, ...this.held]
-  }
-
-  /** What passes on now that `block` came: a failure takes the place of what is held. */
-  private pass(block: string): Buffer[] {
-    const event = Buffer.from(this.normalizeBlock(block), 'utf8')
-    if (this.failed) {
-      this.held = []
-      return [event]
+    let out = this.hold.push(chunk)
+    if (done) {
+      // A last event with no blank line after it is passed on too.
+      out += this.hold.push(Buffer.from('\n\n'))
+      out += failure ? this.hold.fail(failure) : this.hold.release()
     }
-    if (!this.ended) return [event]
-    this.held.push(event)
-    return []
+    return out.length > 0 ? [Buffer.from(out, 'utf8')] : []
   }
 
   private normalizeBlock(block: string): string {
     const frame = parseSseBlock(block)
     const event = frame?.event?.trim()
     const parsed = frame ? parseJsonObject(frame.data) : null
-    const type = parsed && (event || parsed['type'])
-    if (type === 'error' || type === 'response.failed') this.failed = true
-    if (type === 'response.completed' || type === 'response.incomplete') this.ended = true
     if (!frame || !event) {
       return `${block}\n\n`
     }

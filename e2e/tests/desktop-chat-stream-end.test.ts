@@ -3,37 +3,46 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { streamSimple } from '@mariozechner/pi-ai';
-import { AuthStorage, ModelRegistry } from '@mariozechner/pi-coding-agent';
+import type { AssistantMessage } from '@mariozechner/pi-ai';
+import { AuthStorage, createAgentSession, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
 import { AntseedRequestError, type PeerInfo, type RequestStreamCallbacks, type SerializedHttpRequest } from '@antseed/node';
 import { afterEach, describe, expect, it } from 'vitest';
 import { GatewayAccounting } from '../../apps/cli/src/gateway/accounting.js';
 import { GatewayServer } from '../../apps/cli/src/gateway/server.js';
 import { GatewayStore } from '../../apps/cli/src/gateway/store.js';
+import { StreamResumeStore } from '../../apps/cli/src/gateway/stream-resume.js';
 import { BuyerProxy } from '../../apps/cli/src/proxy/buyer-proxy.js';
-import { makeGatewayModel } from '../../apps/desktop/src/main/chat/gateway-model.js';
+import { GATEWAY_PROVIDER_ID, makeGatewayModel } from '../../apps/desktop/src/main/chat/gateway-model.js';
 import { registerGatewayProvider } from '../../apps/desktop/src/main/chat/gateway-provider.js';
 import { trackChatRun } from '../../apps/desktop/src/main/chat/served-peer.js';
 
 const event = (type: string, value: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...value })}\n\n`;
 const chunk = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'open-model', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
 
-/** One whole answer in each protocol the desktop chat speaks. */
+/** One answer in each protocol the desktop chat speaks: its text, and its end. */
 const ANSWERS = {
-  'openai-chat-completions': chunk({ role: 'assistant', content: 'whole answer' }) + chunk({}, 'stop') + 'data: [DONE]\n\n',
-  'openai-responses': event('response.created', { response: { id: 'r1', status: 'in_progress', output: [] } })
-    + event('response.output_item.added', { output_index: 0, item: { type: 'message', id: 'm1', role: 'assistant', status: 'in_progress', content: [] } })
-    + event('response.content_part.added', { output_index: 0, item_id: 'm1', content_index: 0, part: { type: 'output_text', text: '', annotations: [] } })
-    + event('response.output_text.delta', { output_index: 0, item_id: 'm1', content_index: 0, delta: 'whole answer' })
-    + event('response.output_item.done', { output_index: 0, item: { type: 'message', id: 'm1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'whole answer', annotations: [] }] } })
-    + event('response.completed', { response: { id: 'r1', status: 'completed', output: [] } }),
-  'anthropic-messages': event('message_start', { message: { id: 'm1', type: 'message', role: 'assistant', model: 'open-model', content: [], usage: { input_tokens: 5, output_tokens: 1 } } })
-    + event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
-    + event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'whole answer' } })
-    + event('content_block_stop', { index: 0 })
-    + event('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } })
-    + event('message_stop', {}),
+  'openai-chat-completions': {
+    text: chunk({ role: 'assistant', content: 'an answer' }),
+    end: chunk({}, 'stop') + 'data: {"id":"c1","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}\n\ndata: [DONE]\n\n',
+  },
+  'openai-responses': {
+    text: event('response.created', { response: { id: 'r1', status: 'in_progress', output: [] } })
+      + event('response.output_item.added', { output_index: 0, item: { type: 'message', id: 'm1', role: 'assistant', status: 'in_progress', content: [] } })
+      + event('response.content_part.added', { output_index: 0, item_id: 'm1', content_index: 0, part: { type: 'output_text', text: '', annotations: [] } })
+      + event('response.output_text.delta', { output_index: 0, item_id: 'm1', content_index: 0, delta: 'an answer' }),
+    end: event('response.output_item.done', { output_index: 0, item: { type: 'message', id: 'm1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'an answer', annotations: [] }] } })
+      + event('response.completed', { response: { id: 'r1', status: 'completed', output: [], usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } }),
+  },
+  'anthropic-messages': {
+    text: event('message_start', { message: { id: 'm1', type: 'message', role: 'assistant', model: 'open-model', content: [], usage: { input_tokens: 5, output_tokens: 1 } } })
+      + event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
+      + event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'an answer' } }),
+    end: event('content_block_stop', { index: 0 })
+      + event('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } })
+      + event('message_stop', {}),
+  },
 } as const;
+type Protocol = keyof typeof ANSWERS;
 
 /** From the seller's stream, through the buyer proxy and the gateway, to what the desktop chat makes of it. */
 describe('Desktop chat: how a streamed answer ended', () => {
@@ -42,7 +51,9 @@ describe('Desktop chat: how a streamed answer ended', () => {
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   });
 
-  async function chat(protocol: keyof typeof ANSWERS, heldOpen: boolean) {
+  /** One message in a desktop chat whose seller sends `frames` first, then closes, or `fails` as the buyer sees it. Any later request gets a whole answer. */
+  async function chat(protocol: Protocol, frames: string, fails?: () => Error) {
+    let sellerCalls = 0;
     const dir = mkdtempSync(join(tmpdir(), 'antseed-desktop-chat-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const peer = {
@@ -56,11 +67,11 @@ describe('Desktop chat: how a streamed answer ended', () => {
         router: { allowsPeerForPolicy: () => true, onResult: () => {} },
         sendRequestStream: async (_peer: PeerInfo, sent: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
           const head = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() };
-          const body = Buffer.from(ANSWERS[protocol]);
+          sellerCalls += 1;
+          const body = Buffer.from(sellerCalls === 1 ? frames : ANSWERS[protocol].text + ANSWERS[protocol].end);
           callbacks.onResponseStart?.(head, { streaming: true });
           callbacks.onResponseChunk?.({ requestId: sent.requestId, data: body, done: false });
-          // What the buyer reports once its idle timeout is over.
-          if (heldOpen) throw new AntseedRequestError('Request timed out', 'request-timeout', 'unknown');
+          if (sellerCalls === 1 && fails) throw fails();
           callbacks.onResponseChunk?.({ requestId: sent.requestId, data: new Uint8Array(), done: true });
           return { ...head, body };
         },
@@ -76,6 +87,8 @@ describe('Desktop chat: how a streamed answer ended', () => {
     cleanups.push(() => store.close());
     const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 });
     cleanups.push(() => accounting.dispose());
+    const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000 });
+    streamResume.prepare();
     const gateway = new GatewayServer({
       store,
       accounting,
@@ -83,6 +96,7 @@ describe('Desktop chat: how a streamed answer ended', () => {
       identityAddress: async () => null,
       spendFeedState: () => 'reporting' as const,
       refreshSpendFeed: async () => {},
+      streamResume,
     });
     const port = await gateway.start();
     cleanups.push(() => gateway.stop());
@@ -92,29 +106,62 @@ describe('Desktop chat: how a streamed answer ended', () => {
     });
 
     const model = makeGatewayModel({ modelId: 'open-model', endpoint: { mode: 'local', origin: `http://127.0.0.1:${port}`, apiKey: secret } as never, protocol, supportsImages: false });
-    registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
-    const run = trackChatRun(() => {}, () => streamSimple(model, { messages: [{ role: 'user', content: 'hello', timestamp: 0 }] }, { apiKey: secret }).result());
-    const reply = await run.result;
-    return { reply, reachedEnd: await run.lastStreamEnded() };
+    // As the chat builds its session, which repeats a request by itself on some errors.
+    const authStorage = AuthStorage.inMemory();
+    authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, secret);
+    const modelRegistry = ModelRegistry.inMemory(authStorage);
+    registerGatewayProvider(modelRegistry, model.api);
+    const { session } = await createAgentSession({
+      cwd: dir, agentDir: dir, sessionManager: SessionManager.inMemory(), settingsManager: SettingsManager.inMemory(), authStorage, modelRegistry, model,
+    });
+    cleanups.push(() => session.dispose());
+    const run = trackChatRun(() => {}, () => session.prompt('hello'));
+    await run.result;
+    const reply = session.messages.filter((message) => message.role === 'assistant').at(-1) as AssistantMessage;
+    return { reply, sellerCalls, reachedEnd: await run.lastStreamEnded() };
   }
 
-  for (const protocol of Object.keys(ANSWERS) as Array<keyof typeof ANSWERS>) {
+  /** What the buyer reports once its idle timeout is over. */
+  const timedOut = () => new AntseedRequestError('Request timed out', 'request-timeout', 'unknown');
+  const lost = () => new Error('Connection to seller closed during request');
+
+  for (const protocol of Object.keys(ANSWERS) as Protocol[]) {
+    const { text, end } = ANSWERS[protocol];
     it(`${protocol}: a whole answer finished`, async () => {
-      const { reply, reachedEnd } = await chat(protocol, false);
+      const { reply, sellerCalls, reachedEnd } = await chat(protocol, text + end);
       expect(reply.errorMessage).toBeUndefined();
       expect(reply.stopReason).toBe('stop');
-      expect(JSON.stringify(reply.content)).toContain('whole answer');
+      expect(JSON.stringify(reply.content)).toContain('an answer');
+      expect(sellerCalls).toBe(1);
       expect(reachedEnd).toBe(true);
     });
 
-    it(`${protocol}: an answer whose stream was held open until the idle timeout did not`, async () => {
-      const { reply, reachedEnd } = await chat(protocol, true);
-      expect(reply.stopReason).toBe('error');
-      expect(reply.errorMessage).toContain('The seller did not finish the answer');
-      // pi repeats a request by itself on an error that names a timeout; this answer may be charged for already.
-      expect(reply.errorMessage).not.toMatch(/timed? out|timeout/i);
-      expect(JSON.stringify(reply.content)).toContain('whole answer');
-      expect(reachedEnd).toBe(false);
-    });
+    const failures: Array<[label: string, frames: string, fails?: () => Error]> = [
+      ['whole, held open until the idle timeout', text + end, timedOut],
+      ['whole with CR line breaks, held open until the idle timeout', (text + end).replaceAll('\n', '\r'), timedOut],
+      ['half, then a normal close', text],
+      ['half, then the idle timeout', text, timedOut],
+      ['half, then a lost connection', text, lost],
+      ['half, then [DONE] and an error', `${text}data: [DONE]\n\n${event('error', { error: { type: 'api_error', message: 'The seller did not finish the answer' } })}`],
+    ];
+    for (const [label, frames, fails] of failures) {
+      it(`${protocol}: ${label}: one request, and an error`, async () => {
+        const { reply, sellerCalls, reachedEnd } = await chat(protocol, frames, fails);
+        expect(sellerCalls).toBe(1);
+        expect(reply.stopReason).toBe('error');
+        expect(reply.errorMessage).toContain('The seller did not finish the answer');
+        expect(JSON.stringify(reply.content)).toContain('an answer');
+        expect(reachedEnd).toBe(false);
+      });
+    }
   }
+
+  it('openai-responses: output, [DONE] and response.failed: one request, and an error', async () => {
+    const { reply, sellerCalls, reachedEnd } = await chat('openai-responses', `${ANSWERS['openai-responses'].text}data: [DONE]\n\n`
+      + event('response.failed', { response: { id: 'r1', status: 'failed', error: { code: 'invalid_prompt', message: 'upstream refused' } } }));
+    expect(sellerCalls).toBe(1);
+    expect(reply.stopReason).toBe('error');
+    expect(reply.errorMessage).toContain('upstream refused');
+    expect(reachedEnd).toBe(false);
+  });
 });

@@ -33,6 +33,8 @@ describe('WorkerStreamEndHold', () => {
     const { passed, held } = hold(['data: {"choices":[{"delta":{"content":"a"}}]}\r\rdata: [DONE]\r\r']);
     expect(passed).toBe('data: {"choices":[{"delta":{"content":"a"}}]}\n\n');
     expect(held).toBe('data: [DONE]\n\n');
+    // A CRLF split across chunks is one line break.
+    expect(hold(['event: message_stop\r', '\ndata: {}\r', '\n\r', '\n'])).toEqual({ passed: '', held: 'event: message_stop\ndata: {}\n\n' });
   });
 
   it('builds an error event every stream parser reads as a failure', () => {

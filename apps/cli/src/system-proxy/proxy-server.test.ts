@@ -1376,6 +1376,11 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       ['the answer completed first, with [DONE]', partial + last('completed') + 'data: [DONE]\n\n', true, 1, 0],
       ['the answer stopped at its limit first', partial + last('incomplete'), true, 1, 0],
       ['the answer completed first, and the stream then said it failed', partial + last('completed') + failed, true, 0, 1],
+      ['[DONE], and the stream then said it failed', partial + 'data: [DONE]\n\n' + failed, true, 0, 1],
+      ['the stream said it failed, then completed', partial + failed + last('completed'), true, 0, 1],
+      ['the stream said it failed twice', partial + failed + failed, true, 0, 1],
+      ['CR line breaks, the answer completed first', (partial + last('completed')).replaceAll('\n', '\r'), true, 1, 0],
+      ['no trailer, CR line breaks', (partial + last('completed')).replaceAll('\n', '\r'), false, 0, 0, 1],
       ['no trailer, the answer completed', partial + last('completed'), false, 0, 0, 1],
       ['no trailer, the answer stopped at its limit', partial + last('incomplete'), false, 0, 0, 1],
       ['the stream already said it', partial + failed, true, 0, 1],
@@ -1399,6 +1404,7 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       assert.equal(outcome.body.split('event: response.failed\n').length - 1, failures, label)
       assert.equal(outcome.body.includes('The seller did not finish'), errors === 1, label)
       assert.equal(outcome.body.split(/"status":"(?:completed|incomplete)"/).length - 1, ends, label)
+      if (withTrailer) assert.doesNotMatch(outcome.body, /\[DONE\]/, label)
     }
   } finally {
     await proxy.stop()
@@ -1414,6 +1420,22 @@ test('ResponsesSseNormalizer: passes text on at once, and the last event once th
   assert.equal(normalizer.feed(Buffer.from(delta), false).join(''), delta)
   assert.equal(normalizer.feed(Buffer.from(completed), false).join(''), '')
   assert.equal(normalizer.feed(Buffer.alloc(0), true).join(''), completed)
+})
+
+test('ResponsesSseNormalizer: keeps a bounded part of what comes after the last event', () => {
+  const completed = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1"}}\n\n'
+  const kib64 = 'x'.repeat(64 * 1024)
+  for (const [label, more, end] of [
+    ['comments are left out', `: ${kib64}\n\n`, completed],
+    ['events beyond the limit end in one error', `data: {"note":"${kib64}"}\n\n`, /^event: error\ndata: \{"type":"error","code":"buyer_stream_limit",[^\n]*\n\n$/],
+  ] as const) {
+    const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse' })
+    let out = normalizer.feed(Buffer.from(completed), false).join('')
+    for (let i = 0; i < 512; i += 1) out += normalizer.feed(Buffer.from(more), false).join('')
+    out += normalizer.feed(Buffer.alloc(0), true, null).join('')
+    if (typeof end === 'string') assert.equal(out, end, label)
+    else assert.match(out, end, label)
+  }
 })
 
 test('Proxy: tells a conversation client its answer failed when the buyer says so after the last chunk', { timeout: 15_000 }, async () => {

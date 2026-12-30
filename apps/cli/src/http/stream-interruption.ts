@@ -19,6 +19,9 @@ export interface StreamError {
   message: string
 }
 
+/** A seller's stream that ended without its end. Apps repeat a request by themselves on some words, such as `timeout`: none of them is here, as the answer may be charged for already. */
+export const SELLER_DID_NOT_FINISH: StreamError = { code: 'upstream_stream_interrupted', message: 'The seller did not finish the answer' }
+
 /** The error event that tells a client of `protocol` its stream failed. */
 export function streamErrorEvent(protocol: ServiceApiProtocol | null, { code, message }: StreamError): string {
   if (protocol === 'openai-responses') return `event: error\ndata: ${JSON.stringify({ type: 'error', code, message, param: null })}\n\n`

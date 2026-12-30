@@ -11253,7 +11253,19 @@ test('a client that asks for it gets the end of a stream only once it is known h
     ['Responses, held open until the timeout', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + responsesEnd('completed'), end: 'timeout' }, /event: error\ndata: \{"type":"error","code":"upstream_stream_interrupted","message":"The seller did not finish the answer"/],
     ['Responses incomplete, held open until the timeout', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + responsesEnd('incomplete'), end: 'timeout' }, /event: error\ndata: \{"type":"error"/],
     ['translated, held open until the timeout', { path: '/v1/messages', frames: CHAT_HALF + CHAT_STOP + DONE, end: 'timeout' }, /event: error\ndata: \{"type":"error"/],
-    ['an error event after [DONE], which clients no longer read', { frames: CHAT_HALF + CHAT_STOP + DONE + ERROR_EVENT }, /\ndata: \{"error":\{/],
+    ['an error event after [DONE], which clients no longer read', { frames: CHAT_HALF + CHAT_STOP + DONE + ERROR_EVENT }, /upstream failed/],
+    ['an error event, then [DONE]', { frames: CHAT_HALF + ERROR_EVENT + DONE }, /upstream failed/],
+    ['Responses: [DONE], then response.failed', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + DONE + namedEvent('response.failed', { response: { status: 'failed', error: { message: 'upstream failed' } } }) }, /event: response\.failed\ndata: .*upstream failed/],
+    ['Responses: [DONE] alone', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + DONE }, /event: error\ndata: \{"type":"error"/],
+    ['two choices, held open until the timeout', { frames: CHAT_HALF + CHAT_HALF.replace('"finish_reason":null}', '"finish_reason":null},{"index":1,"delta":{},"finish_reason":"stop"}') + chatEvent({ content: 'half' }) + CHAT_STOP + DONE, end: 'timeout' }, /\ndata: \{"error":\{/],
+    ['CR line breaks, held open until the timeout', { frames: (CHAT_HALF + CHAT_STOP + CHAT_USAGE + DONE).replaceAll('\n', '\r'), end: 'timeout' }, /\ndata: \{"error":\{/],
+    ['Messages with CR line breaks, held open until the timeout', { ...NATIVE_MESSAGES, frames: messagesWhole.replaceAll('\n', '\r'), end: 'timeout' }, /event: error\ndata: \{"type":"error"/],
+    ['Responses with CR line breaks, held open until the timeout', { ...NATIVE_RESPONSES, frames: (RESPONSES_HALF + responsesEnd('completed')).replaceAll('\n', '\r'), end: 'timeout' }, /event: error\ndata: \{"type":"error"/],
+    ['half, closes', { frames: CHAT_HALF }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
+    ['half, and a chunk cut, connection lost', { frames: CHAT_HALF + CHAT_HALF.slice(0, -10), end: LOST }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
+    ['half, timeout', { frames: CHAT_HALF, end: 'timeout' }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
+    ['Messages: half, closes', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF }, /event: error\ndata: \{"type":"error"/],
+    ['Responses: half, closes', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF }, /event: error\ndata: \{"type":"error"/],
     ['more text after the finish reason', { frames: CHAT_HALF + CHAT_STOP + CHAT_HALF }, /\ndata: \{"error":\{/],
   ]
   for (const [label, options, error] of failures) {
@@ -11263,7 +11275,8 @@ test('a client that asks for it gets the end of a stream only once it is known h
       assert.match(run.outcome.body, /half/)
       assert.match(run.outcome.body, error)
       assert.doesNotMatch(run.outcome.body, stops, 'never both an error and an end')
-      assert.equal(run.outcome.body.split(/data: \{(?:"type":"error"|"error")/).length - 1, 1, 'one error')
+      assert.equal(run.outcome.body.split(/data: \{(?:"type":"(?:error|response\.failed)"|"error")/).length - 1, 1, 'one error')
+      assert.doesNotMatch(run.outcome.body, /timed? ?out|terminated/i, 'nothing that makes an app repeat the request')
       assert.equal(run.telemetry, 'failed')
       assert.ok(!run.routerResults.includes(true), 'no success for the seller')
       assert.equal(run.sentHeaders['x-antseed-hold-stream-end'], undefined, 'the seller does not get the header')
@@ -11289,12 +11302,17 @@ test('a client that asks for it gets the end of a stream only once it is known h
     }
   }
 
-  await t.test('half, connection lost: broken off as without it, with all the seller sent', async () => {
-    const frames = CHAT_HALF + CHAT_HALF.slice(0, -10)
-    const run = await streamOverHttp({ frames, end: LOST, clientHeaders })
-    assert.equal(run.ended, 'broken off')
-    assert.equal(run.outcome.body, frames)
-  })
+  for (const end of ['closes', LOST] as const) {
+    await t.test(`more after the end than the buyer keeps, ${end}`, async () => {
+      const event = `data: {"choices":[],"note":"${'x'.repeat(1024 * 1024)}"}\n\n`
+      const run = await streamOverHttp({ frames: CHAT_HALF + CHAT_STOP + DONE, then: [...Array<string>(20).fill(event), ''], end, clientHeaders })
+      assert.equal(run.ended, 'told')
+      assert.equal(run.outcome.trailers[STREAM_ERROR_CODE_TRAILER], 'buyer_stream_limit')
+      assert.equal(run.outcome.body, `${CHAT_HALF}data: {"error":{"message":"Response exceeded local stream buffer limit","type":"buyer_stream_limit"}}\n\n`)
+      assert.equal(run.telemetry, 'failed')
+      assert.equal(run.peerFailed, false, 'the buyer\'s own limit')
+    })
+  }
 })
 
 test('an HTTP/1.0 client sees a stream that did not finish as a failed transfer', async (t) => {

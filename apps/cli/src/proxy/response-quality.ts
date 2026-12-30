@@ -9,7 +9,8 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isStreamError, isStreamErrorType, parseJsonObject, SseBlockScanner, SseLineScanner } from '@antseed/api-adapter'
+import { isStreamError, isStreamErrorType, parseJsonObject, parseSseBlock, SseBlockScanner, SseLineScanner, type ParsedSseEvent, type ServiceApiProtocol } from '@antseed/api-adapter'
+import { SELLER_DID_NOT_FINISH, streamErrorEvent, type StreamError } from '../http/stream-interruption.js'
 import type { FinishReason } from '../telemetry/buyer.js'
 
 type Json = Record<string, unknown>
@@ -560,11 +561,6 @@ export class SseStreamTracker {
     return this.endedOnce && (this.continued || this.lostAnswer)
   }
 
-  /** Whether an event that is complete came to the stream's end; once true, it stays true. */
-  get reachedEnd(): boolean {
-    return this.endedOnce
-  }
-
   /** Clients cannot read all of the answer. One sent wholly in lines read on their own is for clients that read those. */
   private get lostAnswer(): boolean {
     return this.lostEvent || (this.protocol === null ? this.linesOpen : this.loose.output)
@@ -960,37 +956,95 @@ export class SseStreamTracker {
   }
 }
 
+/** The most characters kept of an event that is not complete and of what is held back: what the buyer buffers of a stream it does not pass on. */
+const MAX_HELD_CHARS = 16 * 1024 * 1024
+export const HELD_STREAM_LIMIT: StreamError = { code: 'buyer_stream_limit', message: 'Response exceeded local stream buffer limit' }
+
 /**
- * Holds back a stream's end, and all that comes after it, until its reader knows how the stream went on: the rest
- * passes on as each event is complete. Line breaks come out as LF.
+ * What a complete event is to a client that reads the stream, whatever its protocol: its end (`[DONE]`, any
+ * choice's finish reason, or a last event by its name or its data), or a failure. It says nothing of whether the
+ * seller's stream ended as its protocol says: that is `SseStreamTracker`.
+ */
+function endingForClient({ event: eventName, data }: ParsedSseEvent): 'end' | 'failure' | null {
+  const name = eventName?.trim()
+  if (data.trimStart().startsWith('[DONE]')) return 'end'
+  const whole = parseJsonObject(data)
+  if (isStreamErrorType(name) || (whole && tellsError(whole))) return 'failure'
+  // Some clients read each data line on its own, or go by the name alone.
+  const lines = whole ? [] : data.split('\n').map((line) => line.trim())
+  if (lines.includes('[DONE]')) return 'end'
+  const events: Json[] = [{ ...whole, type: name }, ...(whole ? [whole] : lines.flatMap<Json>((line) => parseJsonObject(line) ?? []))]
+  const ends = events.some((event) => endsStream(event, null)
+    || (Array.isArray(event['choices']) && event['choices'].some((choice) => isStopReason(asObject(choice)?.['finish_reason']))))
+  return ends ? 'end' : null
+}
+
+/**
+ * Passes a stream on to a client of `protocol` event by event, and holds back its end, with all that comes after,
+ * until its reader knows how the stream went on. The client is told of one failure at most, and nothing after it.
+ * Line breaks come out as LF; `rewrite` gives each event as the client gets it.
  */
 export class StreamEndHold {
-  private readonly tracker = new SseStreamTracker('text/event-stream')
-  private readonly scanner = new SseBlockScanner()
+  /** The client was told that the stream failed. */
+  failed = false
+  /** It failed because more had to be kept than `MAX_HELD_CHARS`. */
+  overflowed = false
+  private scanner = new SseBlockScanner()
   private readonly decoder = new TextDecoder()
+  private holding = false
   private held = ''
+
+  constructor(
+    private readonly protocol: ServiceApiProtocol,
+    private readonly rewrite: (block: string) => string = (block) => `${block}\n\n`,
+  ) {}
 
   /** What of the stream passes on now. */
   push(chunk: Uint8Array): string {
+    if (this.failed) return ''
     let out = ''
     for (const block of this.scanner.push(this.decoder.decode(chunk, { stream: true }))) {
-      const event = `${block}\n\n`
-      this.tracker.feed(Buffer.from(event))
-      if (this.tracker.reachedEnd) this.held += event
-      else out += event
+      const event = parseSseBlock(block)
+      const ending = event && endingForClient(event)
+      if (event && ending === 'failure') return out + this.passFailure(block, event)
+      if (ending === 'end') this.holding = this.scanner.dropComments = true
+      if (!this.holding) out += this.rewrite(block)
+      else if (event) this.held += this.rewrite(block)
     }
-    return out
+    if (this.held.length + this.scanner.pendingLength <= MAX_HELD_CHARS) return out
+    this.overflowed = true
+    return out + this.fail(HELD_STREAM_LIMIT)
   }
 
-  get holding(): boolean {
-    return this.held !== ''
-  }
-
-  /** The stream has ended: what was held back, and a last event that was not complete. */
+  /** The stream ended well: what was held back, and a last event that was not complete. */
   release(): string {
-    const rest = this.held + (this.scanner.flush() ?? '')
+    if (this.failed) return ''
+    const rest = this.held + (this.scanner.flush() ?? '') + this.decoder.decode()
     this.held = ''
     return rest
+  }
+
+  /** The stream failed: an error event in place of what was held back, unless the client was told already. */
+  fail(error: StreamError): string {
+    if (this.failed) return ''
+    this.noteFailure()
+    return this.rewrite(streamErrorEvent(this.protocol, error).trimEnd())
+  }
+
+  private passFailure(block: string, { event: name, data }: ParsedSseEvent): string {
+    const event = parseJsonObject(data)
+    // The SDKs go by the event's name over Messages, and by its `error` over Chat Completions.
+    const readable = this.protocol === 'anthropic-messages' ? name?.trim() === 'error'
+      : this.protocol === 'openai-responses' || event === null || Boolean(event['error'])
+    if (!readable) return this.fail(SELLER_DID_NOT_FINISH)
+    this.noteFailure()
+    return this.rewrite(block)
+  }
+
+  private noteFailure(): void {
+    this.failed = true
+    this.held = ''
+    this.scanner = new SseBlockScanner()
   }
 }
 

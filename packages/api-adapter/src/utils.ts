@@ -868,47 +868,55 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
 
 /**
  * Splits decoded SSE text pushed chunk by chunk into complete blocks (LF line
- * ends), supporting LF (`\n`) and CRLF (`\r\n`) line endings including CRLF
- * split across chunk boundaries.
+ * ends), supporting LF, CR and CRLF line endings, also split across chunks
+ * (`SseLineScanner`).
  */
 export class SseBlockScanner {
+  /** Leaves comment lines out from now on, also of the block being read. */
+  dropComments = false;
+  private readonly _lines = new SseLineScanner();
   private _partial = '';
+  /** The line being read is a comment. */
+  private _inComment = false;
   private _block: string[] = [];
+  private _blockLength = 0;
+
+  /** Characters kept of the block that is not complete yet. */
+  get pendingLength(): number {
+    return this._blockLength + this._partial.length;
+  }
 
   push(text: string): string[] {
     const blocks: string[] = [];
-    let start = 0;
-    for (;;) {
-      const nl = text.indexOf('\n', start);
-      if (nl === -1) break;
-      const raw = this._partial.length > 0 ? this._partial + text.slice(start, nl) : text.slice(start, nl);
-      this._partial = '';
-      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-      if (line.length === 0) {
-        if (this._block.length > 0) {
-          blocks.push(this._block.join('\n'));
-          this._block = [];
-        }
-      } else {
-        this._block.push(line);
-      }
-      start = nl + 1;
-    }
-    if (start < text.length) {
-      this._partial += text.slice(start);
-    }
+    this._lines.push(text, (start, end, endsLine) => {
+      if (this._partial.length === 0) this._inComment = text.charCodeAt(start) === 0x3a /* : */;
+      // Of a comment that is left out, what is there so far is enough to know the line is not blank.
+      if (this._partial.length === 0 || !this.dropComments || !this._inComment) this._partial += text.slice(start, end);
+      if (!endsLine) return;
+      if (this._partial.length > 0) this._endLine();
+      else if (this._block.length > 0) blocks.push(this._takeBlock());
+    });
     return blocks;
   }
 
   /** Returns any unfinished block at EOF (LF-joined, with no trailing line break), or null if empty. */
   flush(): string | null {
-    if (this._partial.length > 0) {
+    if (this._partial.length > 0) this._endLine();
+    return this._block.length > 0 ? this._takeBlock() : null;
+  }
+
+  private _endLine(): void {
+    if (!this.dropComments || !this._inComment) {
       this._block.push(this._partial);
-      this._partial = '';
+      this._blockLength += this._partial.length + 1;
     }
-    if (this._block.length === 0) return null;
+    this._partial = '';
+  }
+
+  private _takeBlock(): string {
     const block = this._block.join('\n');
     this._block = [];
+    this._blockLength = 0;
     return block;
   }
 }
