@@ -150,11 +150,13 @@ describe('seller providers', () => {
     it('refuses to start with a bad service name in what it would announce, and ignores one it would not', async () => {
       const prices = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
       const priced = { pricing: { defaults: prices, services: { 'model-b ': prices } } };
-      await expect(start([provider('openai', priced)])).rejects.toThrow(/providers\[0\]\.servicePricing: Service name "model-b " must not/);
+      await expect(start([provider('openai', { services: [], ...priced })])).rejects.toThrow(/providers\[0\]\.servicePricing: Service name "model-b " must not/);
       const described = { serviceApiProtocols: { 'model-b ': ['openai-chat-completions' as const] } };
       await expect(start([provider('openai', { services: [], ...described })])).rejects.toThrow(/providers\[0\]\.serviceApiProtocols: Service name "model-b " must not/);
       // The announcer drops entries for services a provider with a service list does not offer.
-      expect(await published(await startSeller([provider('openai', described)]))).toEqual(['openai']);
+      for (const unlisted of [priced, described]) {
+        expect(await published(await startSeller([provider('openai', unlisted)]))).toEqual(['openai']);
+      }
     });
 
     it('checks the measured performance it would announce too, before it opens storage or a port', async () => {
@@ -250,6 +252,19 @@ describe('seller providers', () => {
       expect(announcer.getLatestMetadata()!.providers[1]!.serviceApiProtocols).toEqual({ 'dyn-model': ['openai-chat-completions'] });
       expect(dropped).toHaveBeenCalledOnce();
       expect(announcer.getLatestMetadata()!.providers.find((p) => p.provider === 'honest')?.services).toEqual(['good-model']);
+    });
+
+    it('starts when a listed provider has an unannounced service pricing key that the announcer drops', async () => {
+      const prices = { inputUsdPerMillion: 1, outputUsdPerMillion: 1 };
+      const node = await startSeller([
+        provider('openai', {
+          services: ['good-model'],
+          pricing: { defaults: prices, services: { 'good-model': prices, 'model-b ': prices } },
+        }),
+      ]);
+      const announcer = (node as unknown as { _announcer: PeerAnnouncer })._announcer;
+      await node.refreshSellerMetadata();
+      expect(Object.keys(announcer.getLatestMetadata()!.providers[0]!.servicePricing ?? {})).toEqual(['good-model']);
     });
   });
 });

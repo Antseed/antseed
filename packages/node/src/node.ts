@@ -2497,9 +2497,9 @@ export class AntseedNode extends EventEmitter {
     const nameErrors = announcedNameErrors(this._providers.map((p) => ({
       provider: announcedName(p.name),
       services: p.services,
-      servicePricing: p.pricing.services,
       // The announcer drops entries of these for services missing from a service list.
       ...(p.services.length === 0 ? {
+        servicePricing: p.pricing.services,
         serviceCategories: p.serviceCategories,
         serviceApiProtocols: p.serviceApiProtocols,
         serviceUnitBillingModels: p.serviceUnitBillingModels,
