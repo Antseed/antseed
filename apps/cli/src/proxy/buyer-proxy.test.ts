@@ -879,7 +879,7 @@ test('gateway routing policy limits which sellers and models the router may reco
     body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] })) }
   const dispatch = (requestPolicy: unknown) => (proxy as any)._dispatchViaModelRouter(makeProxyResponse(), {
     request, requiredParameters: [], requestPolicy, signal: new AbortController().signal,
-    conversationIdentity: null, storedConversation: null, routingConversationKey: null,
+    conversationIdentity: null, storedConversation: null, routingConversationKey: null, storedField: null, storedOwners: [],
   }, chatRouterSelection('a', 5), peers)
   await dispatch(null)
   await dispatch({ allowedPeerIds: [peers[1]!.peerId], allowedModels: ['model-b'] })
@@ -2084,7 +2084,7 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxVideoDownloadBytes' | 'telemetry'> = {},
+  options: Pick<BuyerProxyConfig, 'adaptiveRouting' | 'referencePrices' | 'maxVideoDownloadBytes' | 'telemetry'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
@@ -9511,11 +9511,7 @@ test('a routed conversation with no session id gets a derived session but gives 
 function makeSpreadingProxy(adaptiveRouting: { random: () => number; explorationRate: number }, sellers?: PeerInfo[]) {
   const clock = makeTestClock()
   const { cheap, pricier, extra } = makeModelSellers()
-  const proxy = new BuyerProxy({
-    adaptiveRouting, port: 0, dataDir: '/tmp/antseed-test', node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
-  })
-  ;(proxy as any)._getPeers = async () => sellers ?? [cheap, pricier]
-  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  const proxy = makeBuyerProxyWithPeers(sellers ?? [cheap, pricier], undefined, permissiveRouter(), clock.now, priceAndTrustPreferences, undefined, { adaptiveRouting })
   /** Whose answers the sellers give (see `laterTurn`). */
   const conversation = { name: '' }
   const forwarded = captureForwardedHeaders(proxy, conversation)
@@ -9828,7 +9824,9 @@ test('a stored response no allowed model can continue is refused alike, whicheve
 })
 
 test('a router ranks only the seller that stored the response a request names, and nothing when that one is gone', async () => {
-  const cases: Array<[string, (peers: PeerInfo[], node: { findPeer?: () => Promise<PeerInfo | undefined> }) => void, number]> = [
+  type Send = (body: Record<string, unknown>, headers?: Record<string, string>) => Promise<unknown>
+  const cases: Array<[string, (peers: PeerInfo[], node: { findPeer?: () => Promise<PeerInfo | undefined> }, send: Send) => unknown, number]> = [
+    ['one of two that gave that id', (peers, _node, send) => send({ model: 'model-a', input: 'Hi' }, { 'x-antseed-pin-peer': peers[1]!.peerId }), 400],
     ['there', () => {}, 200],
     ['offline', peers => { peers.splice(0, 1) }, 400],
     ['missed by the peer list', (peers, node) => { const [seller] = peers.splice(0, 1); node.findPeer = async () => seller }, 200],
@@ -9857,14 +9855,15 @@ test('a router ranks only the seller that stored the response a request names, a
     const send = (body: Record<string, unknown>, headers: Record<string, string> = {}) =>
       invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', headers: { ...SDK_HEADERS, ...headers }, body }))
     assert.equal((await send({ model: 'model-a', input: 'Hi' }, { 'x-antseed-pin-peer': owner.peerId })).statusCode, 200)
-    change(peers, (proxy as any)._node)
+    await change(peers, (proxy as any)._node, send)
+    const before = calls.requests.length
     const response = await send({ model: 'antseed', input: 'Go on.', previous_response_id: 'resp_1' })
     assert.equal(response.statusCode, status, `${name}: ${response.body}`)
     if (status === 200) {
       assert.deepEqual([ranked, calls.requests.map(call => call.peer.peerId)], [[[owner.peerId]], [owner.peerId, owner.peerId]])
     } else {
       assert.equal(JSON.parse(response.body).error.code, 'previous_response_not_found')
-      assert.deepEqual([calls.routing, calls.requests.length], [0, 1], name)
+      assert.deepEqual([calls.routing, calls.requests.length], [0, before], name)
     }
   }
 })

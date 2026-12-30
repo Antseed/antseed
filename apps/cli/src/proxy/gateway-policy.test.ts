@@ -1722,6 +1722,8 @@ test('a pinned seller is held to the buyer\'s price cap on the provider that is 
   }
 })
 
+const MODEL_NOT_FOUND = '{"error":{"type":"invalid_request_error","code":"model_not_found","message":"The model gpt-5 does not exist"}}'
+
 /** Seller a's `openai` answered; the next turn is then refused there with `refuse`, while a's cheaper `other` and the sellers `more` can take it. */
 async function refusedByHolder(t: TestContext, refuse: () => { statusCode: number; headers?: Record<string, string>; body?: string }, { headers, more = [], stored = false, otherFails = false }: {
   headers?: Record<string, string>; more?: PeerInfo[]; stored?: boolean; otherFails?: boolean
@@ -1748,9 +1750,10 @@ async function refusedByHolder(t: TestContext, refuse: () => { statusCode: numbe
 
 test('when the provider that answered before refuses a turn, its seller\'s usual provider takes it', async (t) => {
   const rateLimited = { statusCode: 429, headers: { 'retry-after': '120' } }
+  const noModel = { statusCode: 404, body: MODEL_NOT_FOUND }
   for (const headers of [{}, { 'x-antseed-pin-peer': 'a'.repeat(40) }] as Array<Record<string, string>>) {
     const name = JSON.stringify(headers)
-    for (const refusal of [{ statusCode: 503 }, { statusCode: 401 }, rateLimited]) {
+    for (const refusal of [{ statusCode: 503 }, { statusCode: 401 }, rateLimited, noModel]) {
       const { h, send, response, asked, requestIds, failures } = await refusedByHolder(t, () => refusal, { headers })
       assert.deepEqual([response.status, asked], [200, ['a/openai', 'a/other']], `${refusal.statusCode}, ${name}`)
       assert.equal(new Set(requestIds).size, 2, 'each provider is asked under its own request id')
@@ -1763,6 +1766,8 @@ test('when the provider that answered before refuses a turn, its seller\'s usual
     const both = await refusedByHolder(t, () => ({ statusCode: 503 }), { headers, otherFails: true })
     assert.deepEqual([both.response.status, both.asked], [503, ['a/openai', 'a/other']], name)
     assert.equal(both.failures > 1, true, `${both.failures} failures, ${name}`)
+    const neither = await refusedByHolder(t, () => noModel, { headers, otherFails: true })
+    assert.deepEqual([neither.response.status, neither.asked], [404, ['a/openai', 'a/other']], name)
   }
   // The seller's usual provider keeps its place in the usual order.
   const dearer = sellerOf('b', { openai: { 'gpt-5': { usd: 9 } } })
@@ -1783,11 +1788,55 @@ test('a seller\'s other provider is not asked after a failure that may have cost
       const { asked } = await refusedByHolder(t, refuse, { headers, more: [other] })
       assert.deepEqual(asked, pinned ? ['a/openai'] : ['a/openai', 'b/openai'], `${name}, another seller, ${JSON.stringify(headers)}`)
     }
-    for (const statusCode of [503, 401]) {
-      const { response, asked } = await refusedByHolder(t, () => ({ statusCode }), { headers, more: [other], stored: true })
+    for (const statusCode of [503, 401, 404]) {
+      const { response, asked } = await refusedByHolder(t, () => ({ statusCode, ...(statusCode === 404 ? { body: MODEL_NOT_FOUND } : {}) }), { headers, more: [other], stored: true })
       assert.deepEqual([response.status, asked], [statusCode, ['a/openai']], `stored, ${statusCode}, ${JSON.stringify(headers)}`)
     }
   }
+})
+
+test('a stored response id that several providers gave goes to the one the request names, and to none when it names no single one', async (t) => {
+  const both = { openai: { 'gpt-5': { usd: 5 } }, other: { 'gpt-5': { usd: 1 } } }
+  const h = await startHarness(t, [sellerOf('a', both), sellerOf('b', both)], { routingPreferences: prefs60 })
+  const node = (h.proxy as any)._node
+  const dispatch = node.sendRequest
+  // Every upstream numbers its own responses.
+  node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: unknown) => {
+    const { previous_response_id: named } = JSON.parse(Buffer.from(request.body).toString()) as { previous_response_id?: string }
+    return { ...await dispatch(peer, request, options), body: Buffer.from(JSON.stringify({
+      id: named ? 'resp_2' : 'resp_1', object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }],
+    })) }
+  }
+  const on = (seed: string | null, provider?: string): Record<string, string> => ({ ...(seed ? { 'x-antseed-pin-peer': seed.repeat(40) } : {}), ...(provider ? { 'x-antseed-provider': provider } : {}) })
+  const send = (body: Record<string, unknown>, headers: Record<string, string>) => fetch(`${h.url}/v1/responses`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ model: 'gpt-5', ...body }),
+  })
+  const goOn = async (headers: Record<string, string>) => {
+    const sent = h.dispatched.length
+    const response = await send({ input: 'Go on.', previous_response_id: 'resp_1' }, headers)
+    if (response.status === 200) return servedBy(h).slice(sent)
+    const { error } = await response.json() as { error: { code: string; message: string } }
+    assert.equal(h.dispatched.length, sent, 'nobody is asked')
+    return `${response.status} ${error.code}: ${/^Several providers/.test(error.message) ? 'several' : /pinned to another seller|names another provider/.exec(error.message)?.[0]}`
+  }
+  const several = '400 previous_response_not_found: several'
+
+  await send({ input: 'Refactor the payment service.' }, on('a', 'openai'))
+  await send({ input: 'Write the release notes.' }, on('b', 'openai'))
+  assert.deepEqual(await goOn(on('a')), ['a/openai'])
+  assert.deepEqual(await goOn(on('b')), ['b/openai'])
+  assert.equal(await goOn({}), several)
+  assert.equal(await goOn(on(null, 'openai')), several)
+  assert.equal(await goOn(on('c')), '400 previous_response_not_found: pinned to another seller')
+  assert.equal(await goOn(on('a', 'other')), '400 previous_response_not_found: names another provider')
+
+  // Two providers of one seller: its pin alone doesn't tell them apart.
+  await send({ input: 'Fix the tests.' }, on('a', 'other'))
+  assert.equal(await goOn(on('a')), several)
+  assert.deepEqual(await goOn(on('a', 'openai')), ['a/openai'])
+  assert.deepEqual(await goOn(on('a', 'other')), ['a/other'])
+  assert.deepEqual(await goOn(on(null, 'other')), ['a/other'])
+  assert.deepEqual(await goOn(on('b')), ['b/openai'])
 })
 
 test('the seller of a known stored response is looked up by its id when the peer list misses it', async (t) => {

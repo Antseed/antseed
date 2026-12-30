@@ -222,14 +222,31 @@ function syntheticSessionKeyFromBody(body: Record<string, unknown> | null): stri
   return ''
 }
 
+/** The client tool a request's headers tell of, and the session in the tool's own header when it sent one. */
+function resolveClientTool(headers: Record<string, string>): { tool: string; namesClient: boolean; sessionKey: string | undefined } {
+  const named = toolSessionHeader(headers)
+  const source = systemProxySource(headers)
+  const detectedTool = named?.tool || detectTool(headers)
+  // Older tunnel gateways stamped every request as `public-tunnel`. Cursor's
+  // User-Agent is the only client identity it sends, so let that refine the
+  // generic tunnel source while preserving named System Proxy profiles.
+  const isCursor = detectedTool === 'cursor'
+  const namedSource = source !== UNNAMED_CLIENT_SOURCE && source.length > 0
+  return {
+    tool: isCursor && !namedSource ? 'cursor' : source || detectedTool,
+    // That source says a gateway forwarded the call, not which client made it: a
+    // plain SDK call through a gateway is no chat, as when it comes directly.
+    namesClient: namedSource || isCursor || slugifyTool(getHeader(headers, 'originator')).length > 0,
+    sessionKey: named?.sessionKey,
+  }
+}
+
 /**
  * The client tool's slug, from the same headers conversation identity reads,
  * even when the request carries no session to key on.
  */
 export function requestClientTool(headers: Record<string, string>): string {
-  const source = systemProxySource(headers)
-  const detectedTool = toolSessionHeader(headers)?.tool || detectTool(headers)
-  return source === UNNAMED_CLIENT_SOURCE && detectedTool === 'cursor' ? 'cursor' : source || detectedTool
+  return resolveClientTool(headers).tool
 }
 
 /**
@@ -241,26 +258,15 @@ export function extractConversationIdentity(
   headers: Record<string, string>,
   parsedBody: Record<string, unknown> | null,
 ): ConversationIdentity | null {
-  const named = toolSessionHeader(headers)
-  const source = systemProxySource(headers)
-  const originator = slugifyTool(getHeader(headers, 'originator'))
-  const detectedTool = named?.tool || detectTool(headers)
-  // Older tunnel gateways stamped every request as `public-tunnel`. Cursor's
-  // User-Agent is the only client identity it sends, so let that refine the
-  // generic tunnel source while preserving named System Proxy profiles.
-  const tool = source === UNNAMED_CLIENT_SOURCE && detectedTool === 'cursor'
-    ? 'cursor'
-    : source || detectedTool
-  // That source says a gateway forwarded the call, not which client made it: a
-  // plain SDK call through a gateway is no chat, as when it comes directly.
-  const namesClient = (source && source !== UNNAMED_CLIENT_SOURCE) || originator || detectedTool === 'cursor'
-  const sessionKey = named?.sessionKey
+  const { tool, namesClient, sessionKey: toolSessionKey } = resolveClientTool(headers)
+  const sessionKey = toolSessionKey
     || getHeader(headers, 'thread-id')
     || getHeader(headers, 'session-id')
     || getHeader(headers, 'x-session-id')
     || getHeader(headers, 'x-session-affinity')
     || sessionKeyFromBody(parsedBody)
-    || (namesClient ? syntheticSessionKeyFromBody(parsedBody) : getHeader(headers, UPSTREAM_SESSION_HEADER))
+    || getHeader(headers, UPSTREAM_SESSION_HEADER).trim()
+    || (namesClient ? syntheticSessionKeyFromBody(parsedBody) : '')
   const trimmed = sessionKey.trim()
   if (!trimmed) return null
   const parent = getHeader(headers, 'x-parent-session-id').trim()
@@ -334,10 +340,14 @@ export function isModelItem(item: unknown): boolean {
   return typeof type === 'string' && type !== 'message' && type !== 'mcp_approval_response' && !type.endsWith('_output')
 }
 
-/** The field by which a Responses request continues what its seller stored, holding only the new turn itself; null for any other request. */
-export function storedContinuation(body: Record<string, unknown> | null): 'previous_response_id' | 'conversation' | null {
-  if (typeof body?.['previous_response_id'] === 'string' && body['previous_response_id']) return 'previous_response_id'
-  return body?.['conversation'] ? 'conversation' : null
+/** By which field a Responses request continues what its seller stored, and the response it names, if it names one. */
+export type StoredContinuation = { field: 'previous_response_id'; responseId: string } | { field: 'conversation'; responseId: null }
+
+/** Set for a Responses request that holds only the new turn itself; null for any other request. */
+export function storedContinuation(body: Record<string, unknown> | null): StoredContinuation | null {
+  const responseId = body?.['previous_response_id']
+  if (typeof responseId === 'string' && responseId) return { field: 'previous_response_id', responseId }
+  return body?.['conversation'] ? { field: 'conversation', responseId: null } : null
 }
 
 /**

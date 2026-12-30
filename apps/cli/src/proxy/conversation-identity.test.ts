@@ -236,7 +236,9 @@ test('a literal session_id header names the session when nothing else does', () 
   for (const client of [{ 'user-agent': 'Cursor/1.0' }, { originator: 'hermes' }] as Array<Record<string, string>>) {
     const { session_id: _, ...unnamed }: Record<string, string> = { ...gateway, ...client }
     assert.match(key(unnamed) ?? '', /^synthetic-/)
-    assert.equal(key({ ...gateway, ...client }), key(unnamed))
+    assert.equal(key({ ...unnamed, session_id: ' ' }), key(unnamed))
+    // Two chats of a named client that open alike are told apart by it.
+    assert.deepEqual([key({ ...gateway, ...client }), key({ ...gateway, ...client, session_id: 'chat-2' })], ['chat-1', 'chat-2'])
   }
 })
 

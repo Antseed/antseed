@@ -3,15 +3,15 @@ import { createHash } from 'node:crypto'
 import { deriveSession, isModelItem, type DerivedSession, type SessionHashScope } from './conversation-identity.js'
 import { Answer, asList, asText, ReadLimit } from './model-answer.js'
 import { asObject, isSseContentType, MAX_INSPECTED_ANSWER_BYTES, SseStreamTracker } from './response-quality.js'
-import type { SellerRoute } from './seller-route.js'
+import { isSameProvider, type SellerRoute } from './seller-route.js'
 
 /**
  * Which seller answered the requests of clients that name no session (plain
  * SDK calls). A request that sends back an answer prefers the seller that gave
  * it (`routeFor`), and one that names a stored response can only be served by
- * the seller that stored it (`ownerOf`). In memory only: after a restart those
- * requests are routed freely, and a stored response may then be named to a
- * seller that doesn't hold it.
+ * the seller that stored it (`ownersOf`). In memory only, and the oldest are
+ * dropped past a limit: a request whose seller is forgotten is routed freely,
+ * and a stored response may then be named to a seller that doesn't hold it.
  */
 
 type Json = Record<string, unknown>
@@ -21,6 +21,8 @@ const MAX_SESSIONS = 10_000
 /** Answers remembered per derived session: conversations can share one opening. */
 const MAX_ANSWERS_PER_SESSION = 8
 const MAX_STORED_RESPONSES = 10_000
+/** Providers remembered per response id: each upstream makes its own ids, so two can make the same one. */
+const MAX_OWNERS_PER_RESPONSE = 8
 /** How much of a buffered stream is decoded at a time. */
 const STREAM_SLICE_BYTES = 64 * 1024
 
@@ -58,7 +60,7 @@ export class DerivedAffinity {
   /** By derived session id, the oldest answer first. */
   private readonly sessions = new Map<string, Answered[]>()
   /** By wallet and response id (`responseKey`). */
-  private readonly responses = new Map<string, SellerRoute>()
+  private readonly responses = new Map<string, SellerRoute[]>()
   /** What `continued` found when a turn was routed, for when its reply is recorded. */
   private readonly continuedBy = new WeakMap<DerivedSession, { answered: Answered | undefined }>()
 
@@ -67,14 +69,18 @@ export class DerivedAffinity {
     return (session && this.continued(session)?.route) ?? null
   }
 
-  /** The only route that can continue the stored response `responseId` of this wallet; null when this buyer doesn't know it. */
-  ownerOf(buyerIdentity: string | null, responseId: string): SellerRoute | null {
-    return this.responses.get(responseKey(buyerIdentity, responseId)) ?? null
+  /** The only routes that can continue a stored response `responseId` of this wallet, each its own one; none when this buyer doesn't know it. */
+  ownersOf(buyerIdentity: string | null, responseId: string): readonly SellerRoute[] {
+    return this.responses.get(responseKey(buyerIdentity, responseId)) ?? []
   }
 
   record(turn: AnonymousTurn, reply: ReplyReader, route: SellerRoute): void {
-    // The provider's upstream holds a stored response, whichever model continues it.
-    if (turn.stored && reply.responseId) setNewest(this.responses, responseKey(turn.buyerIdentity, reply.responseId), { ...route, serviceId: null }, MAX_STORED_RESPONSES)
+    if (turn.stored && reply.responseId) {
+      // The provider's upstream holds a stored response, whichever model continues it.
+      const owner = { ...route, serviceId: null }
+      const others = this.ownersOf(turn.buyerIdentity, reply.responseId).filter((known) => !isSameProvider(known, owner))
+      setNewest(this.responses, responseKey(turn.buyerIdentity, reply.responseId), [...others, owner].slice(-MAX_OWNERS_PER_RESPONSE), MAX_STORED_RESPONSES)
+    }
     const answers = reply.answerDigests()
     if (!turn.session || answers.length === 0) return
     const { id, history } = turn.session
