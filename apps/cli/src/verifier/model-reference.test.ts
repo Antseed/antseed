@@ -1194,7 +1194,7 @@ test('a new question set whose attested seller never answers is asked at referen
 test('repeated short runs of a build whose attested seller never answers stop at the build\'s request limit', async (context) => {
   const h = await contrastBuild(context, {
     answer: (_prompt, model) => model === TEE_SERVICE ? { statusCode: 402 } : undefined,
-    config: { referenceMaxRequestsPerBuild: 60 },
+    config: { referenceMaxRequestsPerBuild: 60, referenceBatchRetryCount: 0 },
   })
   for (let run = 0; run < 5; run += 1) await assert.rejects(h.build({ maxNewRequests: 22 }), /request budget exhausted/)
   assert.ok(h.buyer.asked.length + h.endpointAsked.length <= 60)
