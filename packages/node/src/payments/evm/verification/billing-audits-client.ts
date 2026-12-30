@@ -16,14 +16,13 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
  *
  * A reporter is an auditor's payout address in the epoch, not its key: reports, quorums and credit caps
  * count payouts, so auditors that share one are one reporter. A result for an agent owned by the auditor, by its payout
- * or by another address with the same payout is skipped (`SelfAuditSkipped`) without reverting the batch.
+ * or by another address with the same payout is skipped without reverting the batch.
  *
  * Rules a batch must meet or it reverts whole (`InvalidResults`): a FAULT carries a non-zero mask of
  * enabled bits; a CLEAN or UNDETERMINED carries only observe-only bits; results strictly
  * ascending by (agentId, serviceHash), 1 to 256 of them.
  */
 export const BILLING_AUDITS_ABI = [
-  'function agentBillingStatus(uint256 agentId) view returns (uint32 cleanCount, uint32 faultCount, uint16 penaltyBps)',
   'function auditorRegistry() view returns (address)',
   'function checkConfig(uint8 checkBit) view returns ((bool enabled, uint16 penaltyBps, uint8 requiredReports))',
   'function configRound() view returns (uint64)',
@@ -33,11 +32,8 @@ export const BILLING_AUDITS_ABI = [
   'function currentEpoch() view returns (uint256)',
   'function emissionsGate() view returns (address)',
   'function enabledChecks() view returns (uint16)',
-  'function faultFlagCount(bytes32 key, uint8 checkBit) view returns (uint256)',
   'function faultReplacementReports() view returns (uint8)',
   'function identityRegistry() view returns (address)',
-  'function isBillingClean(uint256 agentId) view returns (bool)',
-  'function liveBillingVerdict(uint256 agentId, bytes32 serviceHash) view returns (uint8)',
   'function liveEffect(uint256 agentId) view returns ((uint16 sellerCapBps, uint16 buyerCapBps, uint16 sellerBonusBps, uint16 buyerBonusBps, uint8 flags))',
   'function MAX_CHECKS() view returns (uint8)',
   'function MAX_EVIDENCE_URI_BYTES() view returns (uint256)',
@@ -47,8 +43,6 @@ export const BILLING_AUDITS_ABI = [
   'function maxCreditsPerModelPerEpoch() view returns (uint32)',
   'function modelCreditsPerAudit(bytes32 modelHash) view returns (uint32 credits)',
   'function observeChecks() view returns (uint16)',
-  'function reportCount(bytes32 key, uint8 verdict) view returns (uint256)',
-  'function reportFlagsOf(bytes32 key, address reporter) view returns (uint16)',
   'function reportKey(uint256 epoch, uint256 agentId, bytes32 serviceHash, bytes32 modelHash, uint256 round) pure returns (bytes32)',
   'function reportOf(bytes32 key, address reporter) view returns (uint8 verdict, uint16 faultFlags)',
   'function reportRound(uint256 agentId, bytes32 serviceHash) view returns (uint256)',
@@ -61,7 +55,6 @@ export const BILLING_AUDITS_ABI = [
   'function setAuditorRegistry(address newRegistry)',
   'function submitBillingAudits((address auditor, uint256 epoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 faultFlags)[] serviceResults, bytes signature)[] audits)',
   'function validityEpochs() view returns (uint8)',
-  'event AuditCredited(uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited)',
   'event AuditorRegistrySet(address indexed auditorRegistry)',
   'event BillingCheckObserved(uint256 indexed epoch, uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint16 observedFlags)',
   'event BillingModelAudited(bytes32 indexed modelHash, address indexed auditor, uint256 indexed epoch, bytes32 evidenceHash, string evidenceUri, uint256 resultCount)',
@@ -72,9 +65,7 @@ export const BILLING_AUDITS_ABI = [
   'event MaxCreditsPerModelPerEpochSet(uint32 maxCredits)',
   'event ModelCreditsPerAuditSet(bytes32 indexed modelHash, uint32 credits)',
   'event ReportParamsSet(uint8 requiredCleanReports, uint8 requiredUndeterminedReports, uint8 faultReplacementReports, uint8 validityEpochs)',
-  'event SelfAuditSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event ServiceBillingAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, address reporter, bytes32 modelHash, uint8 verdict, uint16 faultFlags, uint256 round, uint256 reports, uint256 required)',
-  'event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'error EpochChanged()',
   'error GateMismatch()',
   'error InvalidAddress()',
@@ -213,12 +204,6 @@ export class BillingAuditsClient extends VerificationContractClient {
     const [verdict, flags] = await this.read('reportOf', key, reporter);
     return { verdict: Number(verdict) as BillingVerdict, faultFlags: Number(flags) };
   }
-  /** The check bits the report of `reporter` under `key` flags; 0 without a report. */
-  async reportFlagsOf(key: string, reporter: string): Promise<number> { return Number(await this.readOne('reportFlagsOf', key, reporter)); }
-  /** Distinct reporters of `verdict` under `key`. */
-  async reportCount(key: string, verdict: BillingVerdict): Promise<number> { return Number(await this.readOne('reportCount', key, verdict)); }
-  /** Distinct reporters flagging check `bit` under `key`. */
-  async faultFlagCount(key: string, bit: BillingCheckBit): Promise<number> { return Number(await this.readOne('faultFlagCount', key, bit)); }
   async serviceStatus(agentId: number | bigint, serviceHash: string): Promise<BillingServiceStatus> {
     const [status] = await this.read('serviceStatus', big(agentId), serviceHash);
     return {
@@ -232,15 +217,6 @@ export class BillingAuditsClient extends VerificationContractClient {
       updatedAt: BigInt(status[7]),
     };
   }
-  async liveBillingVerdict(agentId: number | bigint, serviceHash: string): Promise<BillingVerdict> {
-    return Number(await this.readOne('liveBillingVerdict', big(agentId), serviceHash)) as BillingVerdict;
-  }
-  /** Live CLEAN and FAULT services, and the live cut: the sum of the faults' frozen penalties, capped at 10,000. */
-  async agentBillingStatus(agentId: number | bigint): Promise<{ cleanCount: number; faultCount: number; penaltyBps: number }> {
-    const [clean, faults, penalty] = await this.read('agentBillingStatus', big(agentId));
-    return { cleanCount: Number(clean), faultCount: Number(faults), penaltyBps: Number(penalty) };
-  }
-  async isBillingClean(agentId: number | bigint): Promise<boolean> { return Boolean(await this.readOne('isBillingClean', big(agentId))); }
   async creditsFor(modelHash: string): Promise<bigint> { return this.readOne<bigint>('creditsFor', modelHash); }
   async maxCreditsPerModelPerEpoch(): Promise<number> { return Number(await this.readOne('maxCreditsPerModelPerEpoch')); }
   /** Audits of `modelHash` already credited in `epoch` to `reporter` (an auditor's payout address). */

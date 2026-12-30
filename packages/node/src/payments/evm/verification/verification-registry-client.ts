@@ -14,7 +14,6 @@ export const VERIFICATION_REGISTRY_ABI = [
   'function BPS() view returns (uint256)',
   'function currentEpoch() view returns (uint256)',
   'function emissionsGate() view returns (address)',
-  'function enabledSlotsMask() view returns (uint16)',
   'function epochDuration() view returns (uint256)',
   'function epochStartTime(uint256 epoch) view returns (uint256)',
   'function genesis() view returns (uint256)',
@@ -27,7 +26,6 @@ export const VERIFICATION_REGISTRY_ABI = [
   'function policyActive() view returns (bool)',
   'function sellerPools() view returns (address)',
   'function setPolicyActive(bool active)',
-  'function settlementMultipliers(uint256 agentId) view returns (uint16, uint16)',
   'function usageAccounting() view returns (address)',
   'event MaxTotalBonusBpsSet(uint16 maxTotalBonusBps)',
   'event ModuleConfigured(uint8 indexed slotIdx, address indexed module, (address module, bool enabled, uint16 minSellerCapBps, uint16 minBuyerCapBps, uint16 maxSellerBonusBps, uint16 maxBuyerBonusBps, bool canRevokeBonuses) slot)',
@@ -57,14 +55,11 @@ export interface ModuleSlot {
   canRevokeBonuses: boolean;
 }
 
-export interface SettlementMultipliers {
+export interface AgentMultipliers {
   /** Seller points multiplier, basis points (10,000 = unchanged). */
   sellerBps: number;
   /** Buyer points multiplier on this seller's settlements, basis points. */
   buyerBps: number;
-}
-
-export interface AgentMultipliers extends SettlementMultipliers {
   /** Whether a module with `canRevokeBonuses` holds a live fault on the agent. */
   anyFault: boolean;
 }
@@ -89,19 +84,12 @@ export class VerificationRegistryClient extends VerificationContractClient {
     const [s, b] = await this.read('points', ZeroHash, ZeroAddress, seller, sellerPoints, buyerPoints);
     return { sellerPoints: BigInt(s), buyerPoints: BigInt(b) };
   }
-  /** The multipliers a settlement applies to the agent while the policy is active. */
-  async settlementMultipliers(agentId: number | bigint): Promise<SettlementMultipliers> {
-    const [seller, buyer] = await this.read('settlementMultipliers', big(agentId));
-    return { sellerBps: Number(seller), buyerBps: Number(buyer) };
-  }
   /** The agent's live multipliers, whether or not the policy applies them. */
   async agentMultipliers(agentId: number | bigint): Promise<AgentMultipliers> {
     const [sellerBps, buyerBps, anyFault] = await this.read('agentMultipliers', big(agentId));
     return { sellerBps: Number(sellerBps), buyerBps: Number(buyerBps), anyFault: Boolean(anyFault) };
   }
 
-  /** Bit `i` is set while slot `i` holds an enabled module. */
-  async enabledSlotsMask(): Promise<number> { return Number(await this.readOne('enabledSlotsMask')); }
   /** The slot's module and guardrails; an empty slot has the zero address. */
   async moduleSlot(slotIdx: number): Promise<ModuleSlot> {
     const [slot] = await this.read('moduleSlot', slotIdx);

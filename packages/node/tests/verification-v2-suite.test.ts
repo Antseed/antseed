@@ -458,10 +458,7 @@ describe('BillingAuditsClient', () => {
   it('decodes statuses, reports and check configs', async () => {
     const billing = reads({
       serviceStatus: [[hash('aa'), 2, 5_000, 2, 8, 7, 9, 1_000]],
-      agentBillingStatus: [3, 1, 5_000],
-      liveBillingVerdict: [2],
       reportOf: [2, 3],
-      reportFlagsOf: [3],
       reportRound: [12],
       checkConfig: [[true, 5_000, 2]],
       creditedAudits: [1],
@@ -470,10 +467,7 @@ describe('BillingAuditsClient', () => {
       modelHash: hash('aa'), verdict: BILLING_VERDICT.FAULT, penaltyBps: 5_000, faultFlags: 2, observedFlags: 8,
       epoch: 7n, validUntilEpoch: 9n, updatedAt: 1_000n,
     });
-    expect(await billing.agentBillingStatus(1)).toEqual({ cleanCount: 3, faultCount: 1, penaltyBps: 5_000 });
-    expect(await billing.liveBillingVerdict(1, hash('01'))).toBe(BILLING_VERDICT.FAULT);
     expect(await billing.reportOf(hash('02'), OTHER)).toEqual({ verdict: BILLING_VERDICT.FAULT, faultFlags: 3 });
-    expect(await billing.reportFlagsOf(hash('02'), OTHER)).toBe(3);
     expect(await billing.reportRound(1, hash('01'))).toBe(12n);
     expect(await billing.checkConfigs()).toEqual(Array.from({ length: 5 }, () => ({ enabled: true, penaltyBps: 5_000, requiredReports: 2 })));
     expect(await billing.creditedAudits(6, OTHER, hash('aa'))).toBe(1n);
@@ -510,9 +504,7 @@ describe('V2 client reads', () => {
     Object.assign(answers.verificationRegistry, {
       policyActive: [true],
       currentEpoch: [9],
-      enabledSlotsMask: [1],
       agentMultipliers: [9_600, 9_500, true],
-      settlementMultipliers: [9_600, 9_500],
       moduleSlot: [[ADDRESSES.kbfAuditsV2, true, 1, 2, 3, 4, false]],
     });
     Object.assign(answers.verificationRewards, {
@@ -530,9 +522,7 @@ describe('V2 client reads', () => {
     const { suite } = stubbedSuite(answers);
     expect(await suite.registry.policyActive()).toBe(true);
     expect(await suite.registry.currentEpoch()).toBe(9n);
-    expect(await suite.registry.enabledSlotsMask()).toBe(1);
     expect(await suite.registry.agentMultipliers(1)).toEqual({ sellerBps: 9_600, buyerBps: 9_500, anyFault: true });
-    expect(await suite.registry.settlementMultipliers(1)).toEqual({ sellerBps: 9_600, buyerBps: 9_500 });
     expect(await suite.registry.moduleSlot(0)).toEqual({
       module: ADDRESSES.kbfAuditsV2, enabled: true, minSellerCapBps: 1, minBuyerCapBps: 2, maxSellerBonusBps: 3, maxBuyerBonusBps: 4, canRevokeBonuses: false,
     });

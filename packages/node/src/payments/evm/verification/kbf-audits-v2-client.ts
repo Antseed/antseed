@@ -18,13 +18,12 @@ import { VerificationContractClient, big, type VerificationContractClientConfig,
  *
  * A reporter is an auditor's payout address in the epoch, not its key: reports, quorums and credit caps count
  * payouts, so auditors that share one are one reporter. A result for an agent owned by the auditor, by its payout
- * or by another address with the same payout is skipped (`SelfAuditSkipped`) without reverting the batch.
+ * or by another address with the same payout is skipped without reverting the batch.
  */
 export const KBF_AUDITS_V2_ABI = [
   'function auditorRegistry() view returns (address)',
   'function bonusBpsPerSame() view returns (uint16)',
   'function CHECK_COUNT() view returns (uint8)',
-  'function checkReports(bytes32 key, uint8 checkBit) view returns (uint256)',
   'function creditedAudits(uint256 epoch, address reporter, bytes32 modelHash) view returns (uint256 audits)',
   'function creditsFor(bytes32 modelHash) view returns (uint256)',
   'function creditsPerAudit() view returns (uint32)',
@@ -32,7 +31,6 @@ export const KBF_AUDITS_V2_ABI = [
   'function diffReplacementReports() view returns (uint8)',
   'function emissionsGate() view returns (address)',
   'function identityRegistry() view returns (address)',
-  'function isModelVerified(uint256 agentId) view returns (bool)',
   'function liveEffect(uint256 agentId) view returns ((uint16 sellerCapBps, uint16 buyerCapBps, uint16 sellerBonusBps, uint16 buyerBonusBps, uint8 flags))',
   'function liveModelVerdict(uint256 agentId, bytes32 serviceHash) view returns (uint8)',
   'function MAX_EVIDENCE_URI_BYTES() view returns (uint256)',
@@ -44,7 +42,6 @@ export const KBF_AUDITS_V2_ABI = [
   'function modelStatus(uint256 agentId) view returns (uint32 sameCount, uint32 diffCount)',
   'function penaltyBpsPerDiffSq() view returns (uint16)',
   'function reportChecksOf(bytes32 key, address reporter) view returns (uint16)',
-  'function reportCount(bytes32 key, uint8 verdict) view returns (uint256)',
   'function reportKey(uint256 epoch, uint256 agentId, bytes32 serviceHash, bytes32 modelHash, uint256 round) pure returns (bytes32)',
   'function reportOf(bytes32 key, address reporter) view returns (uint8)',
   'function reportRound(uint256 agentId, bytes32 serviceHash) view returns (uint256)',
@@ -56,7 +53,6 @@ export const KBF_AUDITS_V2_ABI = [
   'function setAuditorRegistry(address newRegistry)',
   'function submitModelAudits((address auditor, uint256 epoch, bytes32 modelHash, bytes32 evidenceHash, string evidenceUri, (uint256 agentId, bytes32 serviceHash, uint8 verdict, uint16 checks)[] serviceResults, bytes signature)[] audits)',
   'function validityEpochs() view returns (uint8)',
-  'event AuditCredited(uint256 indexed epoch, address indexed recipient, bytes32 indexed modelHash, uint256 requested, uint256 credited)',
   'event AuditorRegistrySet(address indexed auditorRegistry)',
   'event CreditsPerAuditSet(uint32 credits)',
   'event DiffReplacementReportsSet(uint8 reports)',
@@ -68,9 +64,7 @@ export const KBF_AUDITS_V2_ABI = [
   'event ModelServiceStatusChanged(uint256 indexed agentId, bytes32 indexed serviceHash, bytes32 modelHash, uint8 previous, uint8 current, uint16 diffChecks, uint256 epoch, uint64 validUntilEpoch)',
   'event ModelStatusChanged(uint256 indexed agentId, uint32 sameCount, uint32 diffCount)',
   'event RequiredReportsSet(uint8 indexed verdict, uint8 reports)',
-  'event SelfAuditSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event ServiceAudited(uint256 indexed agentId, bytes32 indexed serviceHash, address indexed auditor, address reporter, bytes32 modelHash, uint8 verdict, uint16 checks, uint256 round, uint256 reports, uint256 required)',
-  'event UnknownAgentSkipped(uint256 indexed agentId, bytes32 indexed modelHash)',
   'event ValidityEpochsSet(uint8 validityEpochs)',
   'error EpochChanged()',
   'error GateMismatch()',
@@ -148,10 +142,6 @@ export class KbfAuditsV2Client extends VerificationContractClient {
   async reportOf(key: string, reporter: string): Promise<VerifierVerdict> { return Number(await this.readOne('reportOf', key, reporter)) as VerifierVerdict; }
   /** The checks the DIFF of `reporter` (an auditor's payout address) under `key` names; 0 for any other report. */
   async reportChecksOf(key: string, reporter: string): Promise<number> { return Number(await this.readOne('reportChecksOf', key, reporter)); }
-  /** Distinct reporters of `verdict` under `key`. */
-  async reportCount(key: string, verdict: VerifierVerdict): Promise<number> { return Number(await this.readOne('reportCount', key, verdict)); }
-  /** Distinct reporters flagging check `bit` under `key`. */
-  async checkReports(key: string, bit: KbfV2CheckBit): Promise<number> { return Number(await this.readOne('checkReports', key, bit)); }
 
   /** The last recorded verdict, live or expired. */
   async serviceStatus(agentId: number | bigint, serviceHash: string): Promise<KbfV2ServiceStatus> {
@@ -173,7 +163,6 @@ export class KbfAuditsV2Client extends VerificationContractClient {
     const [same, diff] = await this.read('modelStatus', big(agentId));
     return { sameCount: Number(same), diffCount: Number(diff) };
   }
-  async isModelVerified(agentId: number | bigint): Promise<boolean> { return Boolean(await this.readOne('isModelVerified', big(agentId))); }
 
   /** Credits an audit of `modelHash` earns. */
   async creditsFor(modelHash: string): Promise<bigint> { return this.readOne<bigint>('creditsFor', modelHash); }
