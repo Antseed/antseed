@@ -115,8 +115,8 @@ describe('how often a seller reads and counts a request', () => {
     const freeTier = new SellerFreeTierLimiter({ maxRequestsPerAddress: 10, newBuyerMaxInputTokens: 50_000 });
     const { statusCode, largeDecodes } = await serveAndCountLargeDecodes(body, { freeTier });
     expect(statusCode).toBe(403);
-    // Without redundant decodes in billedJson and _screenAndConsumeFreeTier, at most the two JSON parses decode the full body.
-    expect(largeDecodes).toBeLessThanOrEqual(2);
+    // The two JSON parses, and the count, which reads the written bytes again instead of holding the parsed body.
+    expect(largeDecodes).toBeLessThanOrEqual(3);
     expect(counts()).toBe(1);
   });
 

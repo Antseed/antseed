@@ -54,7 +54,7 @@ export type BilledRequestBody =
     maxOutputTokens?: number;
     /**
      * For a JSON body: counts its estimated prompt tokens, each image as a flat allowance
-     * (`estimatePromptTokensForChecks`), on the first call only. Until then it holds the parsed body.
+     * (`estimatePromptTokensForChecks`), on the first call only.
      */
     promptTokens?: () => number;
   }
@@ -156,16 +156,21 @@ function billedJson(bytes: Uint8Array): BilledRequestBody {
   const billed = written(service, 'application/json', new TextEncoder().encode(text), bytes.length);
   return billed.service === null
     ? billed
-    : { ...billed, maxOutputTokens: requestedMaxOutputTokens(body), promptTokens: promptTokensOnce(body, text) };
+    : { ...billed, maxOutputTokens: requestedMaxOutputTokens(body), promptTokens: promptTokensOnce(billed.body) };
 }
 
-/** Counts the prompt when first asked, so a request refused before any check needs it is never counted. */
-function promptTokensOnce(body: Record<string, unknown>, text: string): () => number {
-  let uncounted: { body: Record<string, unknown>; text: string } | null = { body, text };
-  let tokens = 0;
+/**
+ * Counts the prompt when first asked, so a request refused before any check needs it is never counted.
+ * A request can wait on chain reads before that, so this keeps only the written bytes, which the limit
+ * on requests in flight measures, and reads them again to count: parsed, a body can take over 20 times its size.
+ */
+function promptTokensOnce(bytes: Uint8Array): () => number {
+  let tokens: number | undefined;
   return () => {
-    if (uncounted) tokens = estimatePromptTokensForChecks(uncounted.body, uncounted.text);
-    uncounted = null;
+    if (tokens === undefined) {
+      const text = new TextDecoder().decode(bytes);
+      tokens = estimatePromptTokensForChecks(JSON.parse(text) as Record<string, unknown>, text);
+    }
     return tokens;
   };
 }

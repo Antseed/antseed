@@ -205,7 +205,7 @@ const PROVIDER_FAILURE_MESSAGE = 'The seller could not complete the request upst
  * The service a request is priced and billed as, or why it names none: as read from the body, with
  * the body the seller wrote for its provider, or named by the path, with the buyer's body passed on.
  */
-type RequestedService = BilledRequestBody | { service: string; contentType?: undefined; body?: undefined; promptTokens?: undefined };
+type RequestedService = BilledRequestBody | { service: string; contentType?: undefined; body?: undefined };
 
 
 function setTrustedHeader(headers: Record<string, string>, name: string, value: string): void {
@@ -1122,9 +1122,6 @@ export class SellerRequestHandler {
           }
         }
       }
-
-      // Every check is done: an uncounted prompt must not keep the parsed body while the request is served.
-      if (billed.service !== null) delete billed.promptTokens;
 
       const buyerSupportsResponseAuth = conn.hasRemoteCapability(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1);
       // When the provider is handed a body the seller wrote, the buyer's is only needed for the hash
