@@ -6203,10 +6203,7 @@ export class BuyerProxy {
       }
     }
     const pinnedCapRejection = this._maxPricingRejection(pinnedPolicyRequest, selectedPeer)
-    // The router may judge the pin by another provider, one that older buyers don't see because of its cache-write or long-context prices: then ask again for the one it is sent through.
-    const askAgain = pinnedServiceId && Object.values(selectedPeer.providerPricing ?? {}).some(({ services }) => Object.values(services ?? {}).some(hasExtendedTokenPricing))
-    const allowed = peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer) || (askAgain && peerAllowedByPolicy(policyRouter, pinnedPolicyRequest, selectedPeer))
-    if (pinnedCapRejection || !allowed) {
+    if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer) || pinnedCapRejection) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy${pinnedCapRejection ? ` (${pinnedCapRejection})` : ''}`)
       return dispatchFailure(502, { 'content-type': 'text/plain' },
         `Pinned peer ${selectedPeer.peerId.slice(0, 12)}... is outside your buyer routing policy. `
