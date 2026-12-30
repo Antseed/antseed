@@ -9,7 +9,7 @@ Published to npm. Portable: buyers, sellers, the browser SDK and the desktop run
 One module per concern; each is a subpath export in `package.json` and a line in `src/index.ts`, and a new module needs both.
 
 - A message type: a free code in its range in `MessageType` (`src/messages.ts`), its payload interface and codec, and a `CONNECTION_CAPABILITY_*` string when peers on the previous release can't handle it.
-- A service API protocol: append it in `src/service-api.ts`, copy it into `packages/api-adapter/src/types.ts`, detect it in `packages/api-adapter/src/detect.ts`, and give it a new metadata version so older documents leave it out.
+- A service API protocol: append it in `src/service-api.ts`, copy it into `packages/api-adapter/src/types.ts`, detect it in `packages/api-adapter/src/detect.ts`, list its endpoints in `packages/api-adapter/src/endpoints.ts` (a seller forwards no others), and give it a new metadata version so older documents leave it out.
 - A metadata version: the constant in `src/peer-metadata.ts`, any new match key or unit in `src/billing.ts`, then `versions/vNN.ts` and `metadata/index.ts` in node, and `docs/protocol/spec/01-discovery.md`.
 - Signed structs, domains, channel ids and SpendingAuth metadata are in `src/signatures.ts`; unit billing both sides run on the same bytes is in `src/billing.ts`.
 
