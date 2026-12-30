@@ -6,16 +6,17 @@ type PeerProvider = NonNullable<PeerInfo['metadata']>['providers'][number]
 
 /**
  * The routing services a peer advertises, of any routing protocol. A protocol whose requests
- * name no service is skipped when the peer advertises more than one service of it (buyers
- * cannot address them).
+ * name no service is skipped when the seller signed more than one service of it, also one the
+ * buyer cannot match: the seller could answer with any of them.
  */
 export function routingServicesOf(peer: PeerInfo): Array<{ provider: PeerProvider; serviceId: string; protocol: RoutingProtocol }> {
-  const all = (peer.announcements ?? peer.metadata?.providers ?? []).flatMap(provider => provider.services.flatMap(serviceId => {
+  const routingIn = (providers: PeerProvider[]) => providers.flatMap(provider => (Array.isArray(provider.services) ? provider.services : []).flatMap(serviceId => {
     const protocol = routingProtocolOf(provider.serviceApiProtocols?.[serviceId])
     return protocol ? [{ provider, serviceId, protocol }] : []
   }))
-  return all.filter(entry => !routingWireProtocol(entry.protocol).oneServicePerSeller
-    || all.filter(other => other.protocol === entry.protocol).length === 1)
+  const signed = routingIn(peer.metadata?.providers ?? peer.announcements ?? [])
+  return routingIn(peer.announcements ?? peer.metadata?.providers ?? []).filter(entry => !routingWireProtocol(entry.protocol).oneServicePerSeller
+    || signed.filter(other => other.protocol === entry.protocol).length === 1)
 }
 
 /** Canonical comparison key for a routing service id (exact, case-insensitive, without collapsing model aliases). */

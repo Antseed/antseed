@@ -202,12 +202,29 @@ describe('ModelRoutingClient', () => {
   it('reads what discovery kept of a listing, not every name the seller signed', async () => {
     const state = setup()
     const [alpha] = peer.metadata!.providers
-    const filtered: PeerInfo = { ...peer, announcements: [alpha!], metadata: { ...peer.metadata!, providers: [alpha!, { ...alpha!, provider: 'beta ' }] } }
+    const filtered: PeerInfo = { ...peer, announcements: [alpha!], metadata: { ...peer.metadata!, providers: [alpha!, { ...alpha!, provider: 'beta ', serviceApiProtocols: {} }] } }
     await expect(state.client.selectRoute(request(), [filtered], state.context)).resolves.toBeTruthy()
     const leftOut = { ...target, provider: 'beta ' }
     await expect(state.client.selectRoute(request(), [filtered], { ...state.context, routingService: leftOut })).rejects.toThrow('not advertised')
     expect(routingProtocolOfTarget([filtered], target)).toBe('irp-suggest')
     expect(routingProtocolOfTarget([filtered], leftOut)).toBeNull()
+  })
+
+  it('buys nothing when the seller signed a second routing service, also one discovery has left out', async () => {
+    const [alpha] = peer.metadata!.providers
+    const kept = { ...alpha!, services: ['route'] }
+    const signed = { ...alpha!, services: ['route ', 'route'], serviceApiProtocols: { 'route ': ['irp-suggest' as const], route: ['irp-suggest' as const] } }
+    for (const providers of [[signed], [{ ...signed, provider: 'beta ', services: ['route '] }, kept]]) {
+      const state = setup()
+      const filtered: PeerInfo = { ...peer, announcements: [kept], metadata: { ...peer.metadata!, providers } }
+      await expect(state.client.selectRoute(request(), [filtered], state.context)).rejects.toThrow('more than one irp-suggest routing service')
+      await expect(state.client.listModels(target, [filtered], state.context)).rejects.toThrow('more than one irp-suggest routing service')
+      expect(state.sendRequest).not.toHaveBeenCalled()
+    }
+    // An entry without a list of services says nothing about how many there are.
+    const malformed = setup()
+    const oddEntry: PeerInfo = { ...peer, announcements: [kept], metadata: { ...peer.metadata!, providers: [kept, { ...kept, services: 'route' as never }] } }
+    await expect(malformed.client.selectRoute(request(), [oddEntry], malformed.context)).resolves.toBeTruthy()
   })
 
   it('routes an Anthropic tool loop on the user prompt and reuses it for tool-result follow-ups', async () => {

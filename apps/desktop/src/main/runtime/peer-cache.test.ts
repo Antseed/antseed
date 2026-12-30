@@ -72,3 +72,16 @@ test('a peer row that says it offers nothing clears what was offered before', ()
   // A row without these fields says nothing about them.
   assert.deepEqual(read({ peerId }), { providers: ['openai'], services: ['model-a'], freeServices: ['model-a'] });
 });
+
+test('a default price of 0 replaces an earlier price, and a missing one keeps it', () => {
+  const peerId = 'a'.repeat(40);
+  const earlier = parsePeerFromRaw({ peerId, defaultInputUsdPerMillion: 3, defaultOutputUsdPerMillion: 15 })!;
+  const read = (row: Record<string, unknown>) => {
+    const peer = parsePeerFromRaw({ peerId, ...row })!;
+    carryForwardCatalog(peer, row, earlier);
+    return [peer.inputUsdPerMillion, peer.outputUsdPerMillion];
+  };
+  assert.deepEqual(read({ defaultInputUsdPerMillion: 0, defaultOutputUsdPerMillion: 0 }), [0, 0]);
+  assert.deepEqual(read({ defaultInputUsdPerMillion: 0 }), [0, 15]);
+  assert.deepEqual(read({}), [3, 15]);
+});

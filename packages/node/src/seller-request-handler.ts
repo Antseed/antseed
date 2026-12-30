@@ -98,28 +98,18 @@ import { FreeRouteLimiter } from './free-route-limiter.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
-import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
+import { routingProtocolForPath, routingRequestOf, routingWireProtocol, type RoutingProtocol } from '@antseed/protocol/routing';
+import { ambiguousRoutingServices, routingServices } from './discovery/provider-announcement.js';
 
 type ProviderTokenPricing = import('./interfaces/seller-provider.js').ProviderTokenPricingUsdPerMillion;
-
-/** A seller's services of one routing protocol. */
-function routingServices(providers: readonly Provider[], protocol: RoutingProtocol): Array<{ provider: Provider; service: string }> {
-  return providers.flatMap(provider => provider.services
-    .filter(service => routingProtocolOf(provider.serviceApiProtocols?.[service]) === protocol)
-    .map(service => ({ provider, service })));
-}
 
 /**
  * Routing protocols whose requests do not name a service (`oneServicePerSeller`) let a seller
  * offer at most one service of that protocol; the request path then addresses it.
  */
 export function assertSingleRoutingService(providers: readonly Provider[]): void {
-  for (const protocol of ROUTING_PROTOCOLS) {
-    if (!routingWireProtocol(protocol).oneServicePerSeller) continue;
-    const found = routingServices(providers, protocol);
-    if (found.length > 1) {
-      throw new Error(`A seller can offer at most one ${protocol} routing service; found ${found.map(entry => `${entry.provider.name}/${entry.service}`).join(', ')}`);
-    }
+  for (const [protocol, found] of ambiguousRoutingServices(providers)) {
+    throw new Error(`A seller can offer at most one ${protocol} routing service; found ${found.map(entry => `${entry.provider.name}/${entry.service}`).join(', ')}`);
   }
 }
 
@@ -2052,7 +2042,7 @@ export class SellerRequestHandler {
       const { contentType, body } = wire.errorResponse(statusCode, reason, detail);
       return { requestId: request.requestId, statusCode, headers: { 'content-type': contentType }, body };
     };
-    const provider = routingServices(this._deps.providers, protocol)[0]?.provider;
+    const provider = this._onlyRoutingService(protocol)?.provider;
     if (!provider) return failure(404, 'no-router', `This seller offers no ${protocol} routing service.`);
     setTrustedHeader(request.headers, 'x-antseed-buyer-peer-id', buyerPeerId);
     try {
@@ -2224,7 +2214,7 @@ export class SellerRequestHandler {
     // Routing protocols whose paths name no service address this seller's single service of that protocol.
     const routingProtocol = routingProtocolForPath(request.path);
     if (routingProtocol && routingWireProtocol(routingProtocol).oneServicePerSeller) {
-      return named(routingServices(this._deps.providers, routingProtocol)[0]?.service);
+      return named(this._onlyRoutingService(routingProtocol)?.service);
     }
     const videoRoute = nativeVideoRoute(request);
     if (videoRoute?.action === 'retrieve') return named(requestService(request));
@@ -2233,6 +2223,12 @@ export class SellerRequestHandler {
     return videoRoute && requested.service !== null && requested.service !== requestService(request)
       ? { service: null, refusal: { code: 'model_required', message: 'A video request must name its service in a "model" field.' } }
       : requested;
+  }
+
+  /** This seller's service of a routing protocol. A service added while it runs can make two: then a request could mean either, and neither is announced. */
+  private _onlyRoutingService(protocol: RoutingProtocol): { provider: Provider; service: string } | undefined {
+    const found = routingServices(this._deps.providers, protocol);
+    return found.length === 1 ? found[0] : undefined;
   }
 
   private _extractRequestedProvider(request: SerializedHttpRequest): string | null {

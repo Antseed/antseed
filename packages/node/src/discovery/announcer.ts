@@ -7,7 +7,7 @@ import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificat
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
 import { METADATA_VERSION } from "./peer-metadata.js";
 import { announcedNameErrors, announcedNameProblem, MAX_PEER_CAPABILITIES } from "./metadata-validator.js";
-import { describeProvider, keepServices } from "./provider-announcement.js";
+import { ambiguousRoutingServices, describeProvider, keepServices } from "./provider-announcement.js";
 import {
   MAX_DOMAIN_LENGTH,
   MAX_DOMAIN_VERIFICATION_CLAIMS,
@@ -338,17 +338,20 @@ export class PeerAnnouncer {
     const seq = ++this._snapshotSeq;
     // What a provider offers can change while it runs: a bad name costs that service its place, not every provider the refresh.
     const dropped = new Set<string>();
-    const announceable = (provider: string, service: string): boolean => {
-      const problem = announcedNameProblem("Service", service);
-      if (problem) dropped.add(`${provider}: ${problem}`);
-      return !problem;
-    };
-    const providers: ProviderAnnouncement[] = this.config.providers
+    const described = this.config.providers
       .filter((provider) => provider.isAvailable?.() !== false)
-      .flatMap((p) => keepServices(
-        describeProvider(p, p.pricing ?? this.config.pricing.get(p.provider), this.loadMap.get(p.provider) ?? 0),
-        (service) => announceable(p.provider, service),
-      ) ?? []);
+      .map((p) => describeProvider(p, p.pricing ?? this.config.pricing.get(p.provider), this.loadMap.get(p.provider) ?? 0));
+    // Requests for these are refused too (`SellerRequestHandler`), until one is left.
+    const ambiguous = ambiguousRoutingServices(described);
+    for (const [protocol, found] of ambiguous) {
+      dropped.add(`A seller can offer at most one ${protocol} routing service, and this one has ${found.length}`);
+    }
+    const unaddressable = [...ambiguous.values()].flat();
+    const providers: ProviderAnnouncement[] = described.flatMap((announcement) => keepServices(announcement, (service) => {
+      const problem = announcedNameProblem("Service", service);
+      if (problem) dropped.add(`${announcement.provider}: ${problem}`);
+      return !problem && !unaddressable.some((entry) => entry.provider === announcement && entry.service === service);
+    }) ?? []);
 
     const droppedNames = [...dropped].join("; ");
     const changed = droppedNames !== this._droppedNames;

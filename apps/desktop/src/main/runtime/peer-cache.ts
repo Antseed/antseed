@@ -214,8 +214,6 @@ export async function refreshPeerCache(): Promise<void> {
       if (existing) {
         peer.displayName = peer.displayName ?? existing.displayName;
         carryForwardCatalog(peer, p as Record<string, unknown>, existing);
-        peer.inputUsdPerMillion = peer.inputUsdPerMillion || existing.inputUsdPerMillion;
-        peer.outputUsdPerMillion = peer.outputUsdPerMillion || existing.outputUsdPerMillion;
         peer.capacityMsgPerHour = peer.capacityMsgPerHour || existing.capacityMsgPerHour;
         peer.onChainReputationScore = peer.onChainReputationScore ?? existing.onChainReputationScore;
         peer.lastSeen = Math.max(peer.lastSeen, existing.lastSeen);

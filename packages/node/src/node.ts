@@ -809,7 +809,9 @@ export class AntseedNode extends EventEmitter {
     return this._identity;
   }
 
+  /** Add a provider to what this seller offers. Call before `start()`: one added later is neither checked, announced nor served until the next start. */
   registerProvider(provider: Provider): void {
+    if (this._sellerHandler) debugWarn(`[Node] Provider ${JSON.stringify(provider.name)} was registered while the seller runs; it is offered from the next start`);
     this._providers.push(provider);
   }
 
@@ -2489,11 +2491,13 @@ export class AntseedNode extends EventEmitter {
     const dhtPort = this._config.dhtPort ?? 6881;
     const signalingPort = this._config.signalingPort ?? 6882;
     debugLog(`[Node] Starting seller — DHT port=${dhtPort}, signaling port=${signalingPort}`);
-    assertSingleRoutingService(this._providers);
-    assertSameNameUpstreamsAgree(this._providers);
+    // One set for the checks, the listing and the requests. What these providers offer is read live.
+    const providers = [...this._providers];
+    assertSingleRoutingService(providers);
+    assertSameNameUpstreamsAgree(providers);
     const announcedName = (providerName: string): string =>
       announcedProviderName(identity.privateKey, providerName, this._config.announceProviderIds === true);
-    const announcedProviders = (): AnnouncerConfig["providers"] => this._providers.map((p) => {
+    const announcedProviders = (): AnnouncerConfig["providers"] => providers.map((p) => {
       // With provider IDs, buyers get the protocols they used to infer from the provider's name.
       const serviceApiProtocols = this._config.announceProviderIds
         ? withDefaultServiceApiProtocols(p)
@@ -2528,7 +2532,7 @@ export class AntseedNode extends EventEmitter {
       p.isAvailable?.() === false ? { provider: p.provider, services: p.services } : describeProvider(p)));
     // A provider ID hides the configured name from the check above.
     if (this._config.announceProviderIds) {
-      this._providers.forEach((p, i) => {
+      providers.forEach((p, i) => {
         const message = announcedNameProblem("Provider", p.name);
         if (message) nameErrors.push({ field: `providers[${i}].provider`, message });
       });
@@ -2646,14 +2650,14 @@ export class AntseedNode extends EventEmitter {
     }
 
     // Set up announcer for providers
-    if (this._providers.length > 0) {
+    if (providers.length > 0) {
       // One set: providers (two colony pools, say) can contribute the same
       // capability, and metadata with a duplicate fails validation.
       const builtin = builtinPeerCapabilities(this._depositRelayer !== null);
       const baseCapabilities = uniqueCapabilities([
         ...(this._connectionManager.supportsWebRtc ? [CONNECTION_CAPABILITY_WEBRTC_V1] : []),
         ...(this._config.capabilities ?? []),
-        ...this._providers.flatMap((provider) => providerPeerCapabilities(provider, announcedName(provider.name))),
+        ...providers.flatMap((provider) => providerPeerCapabilities(provider, announcedName(provider.name))),
       ], builtin);
       const usedCapabilities = builtin.length + baseCapabilities.length;
       const extraCapabilities = uniqueCapabilities([...baseCapabilities, ...this._freeTierCapabilities(usedCapabilities)], builtin);
@@ -2669,7 +2673,7 @@ export class AntseedNode extends EventEmitter {
         onNamesDropped: (message) => this.emit("listing:names-dropped", { message }),
         region: "unknown",
         pricing: new Map(
-          this._providers.map((p) => [
+          providers.map((p) => [
             announcedName(p.name),
             {
               defaults: { ...p.pricing.defaults },
@@ -2688,7 +2692,7 @@ export class AntseedNode extends EventEmitter {
       };
       this._announcer = new PeerAnnouncer(announcerConfig);
       this._announcer.startPeriodicAnnounce();
-      for (const provider of this._providers) {
+      for (const provider of providers) {
         provider.setServicesChangedListener?.(() => {
           void this.refreshSellerMetadata().catch((err) => debugWarn(`[Node] Metadata refresh after ${provider.name} services changed failed: ${err instanceof Error ? err.message : err}`));
         });
@@ -2715,7 +2719,7 @@ export class AntseedNode extends EventEmitter {
     // Create seller request handler
     this._sellerHandler = new SellerRequestHandler({
       identity,
-      providers: this._providers,
+      providers,
       provers: this._provers,
       sellerPaymentManager: this._sellerPaymentManager,
       sellerFreeUsageManager: this._sellerFreeUsageManager,
@@ -2741,7 +2745,7 @@ export class AntseedNode extends EventEmitter {
       this._handleIncomingConnection(conn);
     });
 
-    debugLog(`[Node] Seller ready — announcing ${this._providers.length} provider(s)`);
+    debugLog(`[Node] Seller ready — announcing ${providers.length} provider(s)`);
   }
 
   private async _startBuyer(bootstrapNodes: Array<{ host: string; port: number }>): Promise<void> {

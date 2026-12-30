@@ -1823,6 +1823,28 @@ describe('BuyerRequestHandler HTTP errors sent as an event stream', () => {
   });
 });
 
+describe('BuyerRequestHandler ranking requests', () => {
+  const rank: SerializedHttpRequest = { requestId: 'rank', method: 'POST', path: '/v1/routing/rank', headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') };
+  const model = { version: 1 as const, components: [{ unit: 'completed_requests' as const, priceUsd: 0.001 }] };
+  const router = (...services: string[]): BuyerPeerView => ({
+    peerId: toPeerId('5'.repeat(40)),
+    providers: ['router'],
+    providerServiceApiProtocols: { router: { services: Object.fromEntries(services.map((service) => [service, ['irp-suggest']])) } },
+    providerServiceUnitBillingModels: { router: { services: Object.fromEntries(services.map((service) => [service, { 'irp-suggest': model }])) } },
+  });
+
+  it('are sent only to a seller with one service they can mean, since they name none', async () => {
+    for (const peer of [router(), router('route', 'other')]) {
+      const { handler, sendProxyRequest } = makeHandler([response(200, {})]);
+      await expect(handler.sendRequest(peer, rank)).rejects.toThrow('exactly one service');
+      expect(sendProxyRequest).not.toHaveBeenCalled();
+    }
+    const { handler, negotiator } = makeHandler([response(200, {})]);
+    await handler.sendRequest(router('route'), rank);
+    expect(negotiator.trackRequestBillingContext).toHaveBeenCalledWith(expect.anything(), 'route', expect.objectContaining({ provider: 'router', service: 'route' }), undefined);
+  });
+});
+
 describe('requestSentPricing', () => {
   const peerId = toPeerId('ab'.repeat(20));
   const one = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 };

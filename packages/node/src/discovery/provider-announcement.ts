@@ -1,4 +1,5 @@
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
+import { routingProtocolOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from "@antseed/protocol/routing";
 import { isKnownServiceApiProtocol } from "../types/service-api.js";
 import type { AnnouncerConfig } from "./announcer.js";
 import { SERVICE_MAPS } from "./metadata-validator.js";
@@ -84,6 +85,30 @@ export function keepServices<T extends AnnouncedNames>(announcement: T, keep: (s
   return namesServices(announcement) && !namesServices(kept) ? null : kept;
 }
 
+type OfferedProtocols = { services: readonly string[]; serviceApiProtocols?: Record<string, unknown> };
+
+/** A seller's services of one routing protocol. */
+export function routingServices<T extends OfferedProtocols>(providers: readonly T[], protocol: RoutingProtocol): Array<{ provider: T; service: string }> {
+  return providers.flatMap((provider) => provider.services
+    .filter((service) => {
+      const protocols = provider.serviceApiProtocols?.[service];
+      return Array.isArray(protocols) && routingProtocolOf(protocols) === protocol;
+    })
+    .map((service) => ({ provider, service })));
+}
+
+/**
+ * The routing services a request cannot address, by protocol. Where requests name no service
+ * (`oneServicePerSeller`), a seller that has several could answer with any of them, at its price.
+ * Counted before any name is left out, since the seller still has those services.
+ */
+export function ambiguousRoutingServices<T extends OfferedProtocols>(providers: readonly T[]): Map<RoutingProtocol, Array<{ provider: T; service: string }>> {
+  return new Map(ROUTING_PROTOCOLS
+    .filter((protocol) => routingWireProtocol(protocol).oneServicePerSeller)
+    .map((protocol) => [protocol, routingServices(providers, protocol)] as const)
+    .filter(([, found]) => found.length > 1));
+}
+
 /** Visible Latin-1 without outer spaces: one way to read it, and Node accepts it in a header. New listings are held to ASCII. */
 function isRoutableName(name: unknown): name is string {
   return typeof name === "string" && /^[\x20-\x7e\xa1-\xac\xae-\xff]+$/.test(name) && name === name.trim();
@@ -93,7 +118,8 @@ function isRoutableName(name: unknown): name is string {
  * The announcements a buyer can route to. Sellers on older releases sign names no seller can start
  * with today, so a buyer leaves out what it cannot match and keeps the rest of the listing. This
  * holds for every metadata version: announcing an older one is no way around it. Of provider names
- * that differ only in letter case none is kept, since a request could be billed at either's price.
+ * that differ only in letter case none is kept, since a request could be billed at either's price,
+ * and neither are routing services a request cannot address (`ambiguousRoutingServices`).
  * A listing arrives as JSON, so what should be a list or a name can be anything.
  */
 export function routableProviders<T extends AnnouncedNames>(providers: readonly T[]): T[] {
@@ -105,8 +131,10 @@ export function routableProviders<T extends AnnouncedNames>(providers: readonly 
     const key = provider.toLowerCase();
     spellings.set(key, (spellings.get(key) ?? new Set()).add(provider));
   }
+  const ambiguous = [...ambiguousRoutingServices(providers.filter((entry) => Array.isArray(entry?.services))).values()].flat();
   return named.flatMap((announcement) =>
-    spellings.get(announcement.provider.toLowerCase())!.size > 1 ? [] : keepServices(announcement, isRoutableName) ?? []);
+    spellings.get(announcement.provider.toLowerCase())!.size > 1 ? [] : keepServices(announcement, (service) =>
+      isRoutableName(service) && !ambiguous.some((entry) => entry.provider === announcement && entry.service === service)) ?? []);
 }
 
 /** Where a peer keeps what its providers announce in each service map. */

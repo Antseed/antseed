@@ -28,7 +28,7 @@ import { BoundedChunkBuffer } from './stream-buffer.js';
 import { encodeHttpRequest, encodeHttpResponse } from '@antseed/protocol/request-codec';
 import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
-import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
+import { findRoutingService, routingProtocolForPath, routingRequestOf, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
@@ -339,6 +339,10 @@ export class BuyerRequestHandler {
     // Decide free vs paid from the resolved route (provider + protocol), mirroring
     // the seller's per-request gate so both sides classify the request the same way.
     if (videoRoute && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
+    // The seller would pick the service, and its price.
+    if (!requestedService && routingRequestOf(req.method, req.path)?.action === 'rank') {
+      throw new Error('A ranking request requires a seller that offers exactly one service of its routing protocol');
+    }
     // Free by its announced price. A video retrieve is also free to send, but its job is paid.
     const isFreeByPrice = freeByPrice;
     const isFreeService = videoRoute?.action === 'retrieve' || isFreeByPrice;

@@ -72,10 +72,13 @@ export function parsePeerFromRaw(pr: Record<string, unknown>): DashboardNetworkP
 
 /**
  * Fill in the catalog fields a row of the buyer's peer list leaves out with what was read before. An
- * empty list, or no prices, says the buyer can use nothing of this peer now, so it is taken as it is.
+ * empty list, or no prices, says the buyer can use nothing of this peer now, so it is taken as it is,
+ * and so is a default price of 0.
  */
 export function carryForwardCatalog(peer: DashboardNetworkPeer, raw: Record<string, unknown>, existing: DashboardNetworkPeer): void {
   if (raw.providers === undefined) peer.providers = existing.providers;
   if (raw.services === undefined) peer.services = existing.services;
   if (raw.providerPricing === undefined) peer.freeServices = existing.freeServices;
+  if (raw.defaultInputUsdPerMillion === undefined) peer.inputUsdPerMillion = existing.inputUsdPerMillion;
+  if (raw.defaultOutputUsdPerMillion === undefined) peer.outputUsdPerMillion = existing.outputUsdPerMillion;
 }

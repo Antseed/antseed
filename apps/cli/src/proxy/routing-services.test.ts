@@ -52,8 +52,11 @@ test('routing services come from what discovery kept of a listing, not from ever
   const filtered = peer();
   const [router] = filtered.metadata!.providers;
   filtered.announcements = [router!];
-  filtered.metadata!.providers.push({ ...router!, provider: 'other ' });
+  filtered.metadata!.providers.push({ ...router!, provider: 'other ', services: ['image'] });
   assert.deepEqual((await buildRoutingServices([filtered], client, node)).map((service) => [service.provider, service.serviceId]), [['router', 'routing']]);
+  // The seller could also answer with a routing service that was left out, so neither is offered.
+  filtered.metadata!.providers.push({ ...router!, provider: 'other ' });
+  assert.deepEqual(await buildRoutingServices([filtered], client, node), []);
 });
 
 test('discovery caches listModels, surfaces failures and recovers without stale data', async (context) => {

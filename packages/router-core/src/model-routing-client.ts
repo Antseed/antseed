@@ -59,16 +59,18 @@ export function routingProtocolOfTarget(peers: PeerInfo[], target: RoutingServic
 /** The selected router peer, checked to advertise this exact routing service, and its protocol. */
 function findRouterPeer(peers: PeerInfo[], target: RoutingServiceTarget): { peer: PeerInfo; protocol: RoutingProtocol } {
   const peer = peers.find(entry => entry.peerId === target.peerId)
-  if (peer && !Array.isArray(announcementsOf(peer))) {
+  const announcements = announcementsOf(peer)
+  if (peer && !Array.isArray(announcements)) {
     throw new Error('Selected router metadata is not available yet. Wait for discovery or restart the router.')
   }
-  const provider = announcementsOf(peer)?.find(entry => entry.provider === target.provider && entry.services.includes(target.serviceId))
-  if (!peer || !provider) throw new Error('Selected routing service is not advertised by the selected peer')
+  const provider = announcements?.find(entry => entry.provider === target.provider && entry.services.includes(target.serviceId))
+  if (!peer || !announcements || !provider) throw new Error('Selected routing service is not advertised by the selected peer')
   const protocol = routingProtocolOf(provider.serviceApiProtocols?.[target.serviceId])
   if (!protocol) throw new Error('Selected service does not advertise a routing protocol')
   // Protocols whose paths name no service need the router peer to offer exactly one service of that protocol.
+  // Counted in what the seller signed: it can also answer with a service discovery has left out.
   if (routingWireProtocol(protocol).oneServicePerSeller) {
-    const sameProtocol = announcementsOf(peer)!.flatMap(entry => entry.services
+    const sameProtocol = (peer.metadata?.providers ?? announcements).flatMap(entry => (Array.isArray(entry.services) ? entry.services : [])
       .filter(service => routingProtocolOf(entry.serviceApiProtocols?.[service]) === protocol))
     if (sameProtocol.length !== 1) throw new Error(`Selected peer advertises more than one ${protocol} routing service`)
   }

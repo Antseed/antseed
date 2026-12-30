@@ -269,6 +269,45 @@ describe('seller providers', () => {
       expect(announcer.getLatestMetadata()!.providers.find((p) => p.provider === 'honest')?.services).toEqual(['good-model']);
     });
 
+    it('offers only the providers registered before the start, so a later one cannot stop a refresh', async () => {
+      const services = ['good-model'];
+      const node = await startSeller([provider('honest', { services })]);
+      expect(await published(node)).toEqual(['honest']);
+      node.registerProvider(provider('two,names', { services: ['late-model'] }));
+      node.registerProvider(provider('Honest', { services: ['good-model'] }));
+      services.push('new-model');
+      await node.refreshSellerMetadata();
+      const { _announcer, _sellerHandler } = node as unknown as { _announcer: PeerAnnouncer; _sellerHandler: SellerRequestHandler };
+      expect(_announcer.getLatestMetadata()!.providers.map((p) => [p.provider, p.services])).toEqual([['honest', ['good-model', 'new-model']]]);
+      const ask = (model: string) => _sellerHandler.matchProvider({
+        requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model })),
+      })?.name;
+      expect([ask('new-model'), ask('late-model')]).toEqual(['honest', undefined]);
+    });
+
+    it('neither announces nor serves a routing protocol while it has two services of it, and keeps the rest', async () => {
+      const services = ['route'];
+      const router = provider('router', { services, serviceApiProtocols: { route: ['irp-suggest'], 'route ': ['irp-suggest'], other: ['irp-suggest'] } });
+      const node = await startSeller([router, provider('openai', { services: ['model-a'] })]);
+      const dropped = vi.fn();
+      node.on('listing:names-dropped', dropped);
+      const { _announcer, _sellerHandler } = node as unknown as { _announcer: PeerAnnouncer; _sellerHandler: SellerRequestHandler };
+      const rank = () => ({ requestId: 'r', method: 'POST', path: '/v1/routing/rank', headers: { 'content-type': 'application/json' }, body: new TextEncoder().encode('{}') });
+      const read = async (...now: string[]) => {
+        services.splice(0, services.length, ...now);
+        await node.refreshSellerMetadata();
+        return [_announcer.getLatestMetadata()!.providers.map((p) => p.provider), _sellerHandler.matchProvider(rank())?.name];
+      };
+      expect(await read('route')).toEqual([['router', 'openai'], 'router']);
+      expect(dropped).not.toHaveBeenCalled();
+      // The bad name comes first, where a request would have found it.
+      expect(await read('route ', 'route')).toEqual([['openai'], undefined]);
+      expect(await read('route', 'other')).toEqual([['openai'], undefined]);
+      expect(dropped.mock.calls[0]![0].message).toMatch(/A seller can offer at most one irp-suggest routing service, and this one has 2/);
+      expect(await read('other')).toEqual([['router', 'openai'], 'router']);
+    });
+
     it('signs the price it charges for a service a provider adds while it runs', async () => {
       const at = (usd: number) => ({ inputUsdPerMillion: usd, outputUsdPerMillion: usd });
       const services = ['model-a'];

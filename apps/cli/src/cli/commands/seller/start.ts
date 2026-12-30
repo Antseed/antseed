@@ -1229,7 +1229,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         console.warn(chalk.yellow(`Metering retention: ${message.replace(/\s+/g, ' ').slice(0, 300)}`))
       })
       node.on('listing:names-dropped', ({ message }: { message: string }) => {
-        console.warn(chalk.yellow(`Services left out of the listing, because buyers could not match their names: ${message.slice(0, 1000)}`))
+        console.warn(chalk.yellow(`Services left out of the listing, because buyers could not address them: ${message.slice(0, 1000)}`))
       })
       node.on('buyer:flagged', ({ buyerPeerId, reason }: { buyerPeerId: string; reason: string }) => {
         console.warn(chalk.yellow(`Flagged buyer ${buyerPeerId}: ${reason}. Its requests are refused from now on; remove it from flagged-buyers.json in the data directory to lift this.`))

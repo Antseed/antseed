@@ -90,6 +90,16 @@ describe('completed-request seller payments', () => {
     expect(JSON.parse(new TextDecoder().decode(response.body))).toMatchObject({ type: 'urn:irp:problem:invalid-request', status: 404 });
     expect(harness.provider.handleRequest).not.toHaveBeenCalled();
   });
+  it('refuses routing requests, unpaid, while a provider has two services of the protocol', async () => {
+    const harness = setup();
+    harness.provider.services.unshift('added ');
+    harness.provider.serviceApiProtocols!['added '] = ['irp-suggest'];
+    expect((await harness.send('rank')).statusCode).toBe(400);
+    expect((await harness.send('models', { method: 'GET', path: '/v1/routing/models', body: new Uint8Array() })).statusCode).toBe(404);
+    expect(harness.provider.handleRequest).not.toHaveBeenCalled();
+    expect(harness.spm.recordSpend).not.toHaveBeenCalled();
+    expect(harness.paymentMux.sendPaymentRequired).not.toHaveBeenCalled();
+  });
   it('allows at most one routing service per seller', () => {
     const routing = (name: string, service: string) => Object.assign(makeProvider(0, 0, { name, services: [service] }), { serviceApiProtocols: { [service]: ['irp-suggest'] } }) as Provider;
     expect(() => assertSingleRoutingService([routing('alpha', 'route')])).not.toThrow();

@@ -7,6 +7,7 @@ import { decodeMetadata, encodeMetadata, encodeMetadataForSigning } from '../src
 import { DEFAULT_LOOKUP_CONFIG, PeerLookup, type LookupResult } from '../src/discovery/peer-lookup.js';
 import { METADATA_VERSION, type PeerMetadata, type ProviderAnnouncement } from '../src/discovery/peer-metadata.js';
 import { buildNetworkServiceOffers } from '../src/discovery/service-catalog.js';
+import { findRoutingService } from '@antseed/protocol/routing';
 import { signData } from '../src/p2p/identity.js';
 import { toPeerId, type PeerInfo } from '../src/types/peer.js';
 import { bytesToHex } from '../src/utils/hex.js';
@@ -84,6 +85,21 @@ describe.each([10, 12, METADATA_VERSION])('a buyer reading a v%i listing signed 
     ]);
     expect(offered(found!.peer)).toEqual(['Anthropic/model-b', 'Anthropic/model-c']);
     expect(found!.peer.defaultInputUsdPerMillion).toBe(3);
+  });
+
+  it('leaves out routing services a request cannot address, also when only one of them has a name it can match', async () => {
+    const irp = (...services: string[]) => ({ serviceApiProtocols: Object.fromEntries(services.map((service) => [service, ['irp-suggest' as const]])) });
+    for (const providers of [
+      [upstream('router', ['route ', 'route'], irp('route ', 'route')), upstream('openai', ['model-a'])],
+      [upstream('router ', ['other'], irp('other')), upstream('router', ['route'], irp('route')), upstream('openai', ['model-a'])],
+    ]) {
+      const { peer } = (await discover(version, providers))!;
+      expect(peer.metadata!.providers).toHaveLength(providers.length);
+      expect(peer.providers).toEqual(['openai']);
+      expect(findRoutingService(peer.providerServiceApiProtocols, 'irp-suggest')).toBeNull();
+    }
+    const { peer } = (await discover(version, [upstream('router', ['route', 'model-b'], irp('route')), upstream('openai', ['model-a'])]))!;
+    expect(findRoutingService(peer.providerServiceApiProtocols, 'irp-suggest')).toEqual({ provider: 'router', serviceId: 'route' });
   });
 
   it('offers nothing from a provider without a service list when every service it describes is left out', async () => {
