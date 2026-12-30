@@ -11287,6 +11287,9 @@ test('a client that asks for it gets the end of a stream only once it is known h
       [`${type}, Messages: whole, held open until the timeout`, { ...NATIVE_MESSAGES, frames: messagesWhole, sellerHeaders: { 'content-type': type }, end: 'timeout' }, /event: error\ndata: \{"type":"error"/],
       [`${type}, Responses: half, connection lost`, { ...NATIVE_RESPONSES, frames: RESPONSES_HALF, sellerHeaders: { 'content-type': type }, end: LOST }, /event: error\ndata: \{"type":"error"/],
     ]),
+    // SDKs read an `error` in a Responses event's data whatever its type: the client gets the seller's own text.
+    ['Responses: an error object with no type', { ...NATIVE_RESPONSES, frames: `${RESPONSES_HALF}data: {"error":{"message":"upstream refused"}}\n\n` }, /\ndata: \{"error":\{"message":"upstream refused"\}\}\n\n$/],
+    ['Responses: an error object with no type, named', { ...NATIVE_RESPONSES, frames: `${RESPONSES_HALF}event: error\ndata: {"error":{"code":"context_length_exceeded","message":"too long"}}\n\n` }, /\nevent: error\ndata: \{"error":\{"code":"context_length_exceeded","message":"too long"\}\}\n\n$/],
     // SDKs skip a Responses failure whose data does not say that it is one.
     ['Responses: response.failed with empty data', { ...NATIVE_RESPONSES, frames: `${RESPONSES_HALF}event: response.failed\ndata: {}\n\n` }, /event: error\ndata: \{"type":"error"/],
     ['Responses: an error whose data has no type', { ...NATIVE_RESPONSES, frames: `${RESPONSES_HALF}event: error\ndata: {"message":"x"}\n\n` }, /event: error\ndata: \{"type":"error"/],

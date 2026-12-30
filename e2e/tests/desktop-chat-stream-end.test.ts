@@ -126,8 +126,8 @@ describe('Desktop chat: how a streamed answer ended', () => {
     cleanups.push(() => session.dispose());
     const run = trackChatRun(() => {}, () => session.prompt('hello'));
     await run.result;
-    const reply = session.messages.filter((message) => message.role === 'assistant').at(-1) as AssistantMessage;
-    return { reply, sellerCalls, reachedEnd: await run.lastStreamEnded() };
+    const lastReply = () => session.messages.filter((message) => message.role === 'assistant').at(-1) as AssistantMessage | undefined;
+    return { reply: lastReply()!, sellerCalls, reachedEnd: await run.lastStreamEnded(), later: () => ({ reply: lastReply(), sellerCalls }) };
   }
 
   /** What the buyer reports once its idle timeout is over. */
@@ -219,6 +219,23 @@ describe('Desktop chat: how a streamed answer ended', () => {
       expect(sellerCalls).toBe(1);
       expect(reply.stopReason).toBe('error');
       expect(reply.errorMessage).toContain('The seller did not finish the answer');
+    });
+  }
+
+  for (const name of ['', 'event: error\n']) {
+    const sent = (error: object) => `${ANSWERS['openai-responses'].text}${name}data: ${JSON.stringify({ error })}\n\n`;
+    const label = `openai-responses: half, then an error object with no type${name && ', named'}`;
+    it(`${label}: one request, and the seller's own text`, async () => {
+      const { reply, sellerCalls } = await chat('openai-responses', sent({ message: 'upstream refused' }));
+      expect(sellerCalls).toBe(1);
+      expect(reply.stopReason).toBe('error');
+      expect(reply.errorMessage).toContain('upstream refused');
+    });
+
+    it(`${label}, that the context is full: the chat compacts and finishes`, async () => {
+      const { later } = await chat('openai-responses', sent({ code: 'context_length_exceeded', message: "This model's maximum context length is 8000 tokens" }));
+      // The refused request, the summary, and the request again; the chat goes on after the prompt has returned.
+      await vi.waitFor(() => expect(later()).toMatchObject({ sellerCalls: 3, reply: { stopReason: 'stop' } }), { timeout: 5_000 });
     });
   }
 

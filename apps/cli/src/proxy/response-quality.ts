@@ -1037,9 +1037,9 @@ export class StreamEndHold {
   /** The seller's own failure event, or one of the buyer's for one that clients would skip. */
   private passFailure(block: string, { event: name, data }: ParsedSseEvent): string {
     const event = parseJsonObject(data)
-    // The SDKs go by the event's name over Messages, by its `type` over Responses, and by its `error` over Chat Completions.
+    // The SDKs go by the event's name over Messages, by its `type` or `error` over Responses, and by its `error` over Chat Completions.
     const readable = this.protocol === 'anthropic-messages' ? name?.trim() === 'error'
-      : this.protocol === 'openai-responses' ? isStreamErrorType(event?.['type'])
+      : this.protocol === 'openai-responses' ? isStreamErrorType(event?.['type']) || Boolean(event?.['error'])
         : event === null || Boolean(event['error'])
     if (!readable) return this.fail(SELLER_DID_NOT_FINISH)
     this.noteFailure()

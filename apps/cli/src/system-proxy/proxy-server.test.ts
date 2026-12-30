@@ -1370,7 +1370,7 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
   })
   const { proxy, caKeys } = await makeProxy(tmpDir, buyer.port)
   try {
-    for (const [label, body, withTrailer, errors, failures, ends = 0] of [
+    for (const [label, body, withTrailer, errors, failures, ends = 0, sellerText = false] of [
       ['the stream itself says nothing', partial, true, 1, 0],
       ['the answer completed first', partial + last('completed'), true, 1, 0],
       ['the answer completed first, with [DONE]', partial + last('completed') + 'data: [DONE]\n\n', true, 1, 0],
@@ -1384,6 +1384,8 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       ['no trailer, the answer completed', partial + last('completed'), false, 0, 0, 1],
       ['no trailer, the answer stopped at its limit', partial + last('incomplete'), false, 0, 0, 1],
       ['the stream already said it', partial + failed, true, 0, 1],
+      ['an error object with no type', partial + 'data: {"error":{"message":"upstream refused"}}\n\n', true, 0, 0, 0, true],
+      ['an error object with no type, named', partial + 'event: error\ndata: {"error":{"message":"upstream refused"}}\n\n', true, 1, 0, 0, true],
       ['an error event whose data loses its name', partial + 'event: error\ndata: [DONE]\n\n', true, 1, 0],
       ['a failure event with empty data', partial + 'event: response.failed\ndata: {}\n\n', true, 1, 0],
       ['a failure event whose data loses its name', partial + 'event: response.failed\ndata: [DONE]\n\n', true, 1, 0],
@@ -1403,7 +1405,8 @@ test('Proxy: tells a Responses client once that its stream failed when the buyer
       assert.match(outcome.body, /partial/, label)
       assert.equal(outcome.body.split('event: error\n').length - 1, errors, label)
       assert.equal(outcome.body.split('event: response.failed\n').length - 1, failures, label)
-      assert.equal(outcome.body.includes('The seller did not finish'), errors === 1, label)
+      assert.equal(outcome.body.includes('The seller did not finish'), errors === 1 && !sellerText, label)
+      assert.equal(outcome.body.includes('upstream refused'), sellerText, label)
       assert.equal(outcome.body.split(/"status":"(?:completed|incomplete)"/).length - 1, ends, label)
       if (withTrailer) assert.doesNotMatch(outcome.body, /\[DONE\]/, label)
     }
