@@ -1,5 +1,7 @@
 import type { SerializedHttpRequest, SerializedHttpResponse, ServiceApiProtocol } from './types.js';
+import { detectRequestServiceApiProtocol } from './detect.js';
 import {
+  missingForcedFunction,
   normalizeAnthropicMessagesRequestBody,
   normalizeOpenAIChatRequestBody,
   normalizeOpenAIResponsesRequestBody,
@@ -179,6 +181,17 @@ export function transformRequest(
     ...(forcedToolName ? { forcedToolName } : {}),
     ...(toolChoice?.type === 'missing_function' ? { rejection: missingFunctionResponse(request.requestId, toolChoice.name) } : {}),
   };
+}
+
+/**
+ * The `rejection` that `transformRequest` gives a Responses request which forces a function it does not have, or
+ * null. It is the same for every seller, so a caller can ask before it pays to find one.
+ */
+export function missingForcedFunctionRejection(request: SerializedHttpRequest): SerializedHttpResponse | null {
+  if (detectRequestServiceApiProtocol(request) !== 'openai-responses') return null;
+  const body = parseJsonObject(request.body);
+  const name = body ? missingForcedFunction(body) : undefined;
+  return name === undefined ? null : missingFunctionResponse(request.requestId, name);
 }
 
 /** What OpenAI answers a request that forces a function it does not have. Only a Responses request is refused here. */

@@ -91,6 +91,7 @@ import {
   detectRequestServiceApiProtocol,
   errorEventStreamAsJson,
   extractRequestBodyFields,
+  missingForcedFunctionRejection,
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
   type StreamingResponseOutcome,
@@ -957,6 +958,11 @@ function dispatchFailure(
     ...(extras?.timedOut !== undefined ? { timedOut: extras.timedOut } : {}),
     ...(extras?.buyerFault !== undefined ? { buyerFault: extras.buyerFault } : {}),
   }
+}
+
+/** An answer the adapter gives in a seller's place. It is the client's own mistake: no other seller is tried, and none is blamed. */
+function adapterRejection({ statusCode, headers, body }: SerializedHttpResponse): DispatchFailure {
+  return dispatchFailure(statusCode, { ...headers, [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' }, body, { buyerFault: true })
 }
 
 function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
@@ -5177,6 +5183,12 @@ export class BuyerProxy {
         sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message: invalidRouting, param: 'routing' } })
         return
       }
+      // Before a ranking is paid for: no seller the router could name has the function either.
+      const rejection = missingForcedFunctionRejection(serializedReq)
+      if (rejection) {
+        writeDispatchFailure(res, adapterRejection(rejection))
+        return
+      }
       routerPeers = await this._getPeers()
       const refusal = this._routerRefusal(activeSelection, requestPolicy, routerPeers)
       if (refusal) {
@@ -6535,11 +6547,7 @@ export class BuyerProxy {
         res.end(`Failed to transform request for ${transformKey}`)
         return { done: true, outcome: 'completed' }
       }
-      if (transformed.rejection) {
-        // The client's own mistake: no other seller is tried, and none is blamed.
-        const { statusCode, headers, body } = transformed.rejection
-        return dispatchFailure(statusCode, { ...headers, [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' }, body, { buyerFault: true })
-      }
+      if (transformed.rejection) return adapterRejection(transformed.rejection)
       requestForPeer = {
         ...transformed.request,
         headers: {

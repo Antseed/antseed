@@ -1132,6 +1132,7 @@ function createStreamedToolName({ toolNames, forcedToolName }: SellerToolNames):
   /** Whether the client can be told the name: it is one of `toolNames`, and more of it can't make it another. */
   isReady(): boolean;
 } {
+  const knownNames = [...toolNames ?? []];
   let readings = new Set(['']);
   // Readings of what came after a whole name of `toolNames`, as a name of its own.
   let switched = new Set<string>();
@@ -1153,15 +1154,14 @@ function createStreamedToolName({ toolNames, forcedToolName }: SellerToolNames):
       if (!toolNames) return unknown.length > 0;
       const name = read();
       if (name === null || !isKnown(name)) return false;
-      return ![...toolNames].some((other) => other !== name && canBe(other));
+      return !knownNames.some((other) => other !== name && canBe(other));
     },
     add(part) {
       unknown = part.startsWith(unknown) ? part : unknown + part;
       if (!toolNames) return;
-      const names = [...toolNames];
       const extend = (from: Iterable<string>): Set<string> => new Set([...from]
         .flatMap((name) => (part.startsWith(name) ? [part, name + part] : [name + part]))
-        .filter((name) => names.some((known) => known.startsWith(name))));
+        .filter((name) => knownNames.some((known) => known.startsWith(name))));
       switched = extend([...readings].some(isKnown) ? [...switched, ''] : switched);
       readings = extend(readings);
     },
@@ -1213,16 +1213,18 @@ export function createChatStreamParser(
     callbacks.onError('The upstream streamed a tool name that can be read as more than one tool');
   };
   const release = (atEnd: boolean) => {
-    for (let next = waiting[0]; next !== undefined; waiting.shift(), next = waiting[0]) {
+    while (waiting.length > 0) {
+      const next = waiting[0]!;
       if (typeof next === 'function') {
         next();
-        continue;
+      } else {
+        if (!atEnd && (next.arguments.length === 0 || !next.streamedName.isReady())) return;
+        next.name = next.streamedName.read();
+        if (next.name === null) return failAmbiguous();
+        callbacks.onToolCallStart(next.index, next.id, next.name);
+        if (next.arguments.length > 0) callbacks.onToolCallDelta(next.index, next.id, next.arguments);
       }
-      if (!atEnd && (next.arguments.length === 0 || !next.streamedName.isReady())) return;
-      next.name = next.streamedName.read();
-      if (next.name === null) return failAmbiguous();
-      callbacks.onToolCallStart(next.index, next.id, next.name);
-      if (next.arguments.length > 0) callbacks.onToolCallDelta(next.index, next.id, next.arguments);
+      waiting.shift();
     }
   };
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams

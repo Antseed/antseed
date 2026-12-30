@@ -1915,14 +1915,16 @@ function normalizeResponsesFunctionTool(raw: unknown): CanonicalFunctionTool | u
  * (`web_search`) have no counterpart and are left out.
  */
 function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
+  const functionsOf = (members: unknown[], namespace: string) => members.flatMap((member) => {
+    const tool = normalizeResponsesFunctionTool(member);
+    return tool ? [{ tool, namespace }] : [];
+  });
   const functions = tools.flatMap((raw) => {
     const group = raw as Record<string, unknown> | null;
-    const namespace = group?.type === 'namespace' && typeof group.name === 'string' && Array.isArray(group.tools) ? group.name : '';
-    const members = namespace ? group!.tools as unknown[] : [raw];
-    return members.flatMap((member) => {
-      const tool = normalizeResponsesFunctionTool(member);
-      return tool ? [{ tool, namespace }] : [];
-    });
+    if (group?.type === 'namespace' && typeof group.name === 'string' && group.name && Array.isArray(group.tools)) {
+      return functionsOf(group.tools, group.name);
+    }
+    return functionsOf([raw], '');
   });
   const taken = new Set(functions.flatMap(({ tool, namespace }) => (namespace ? [] : [tool.name])));
   const out: CanonicalFunctionTool[] = [];
@@ -2025,6 +2027,13 @@ function normalizeResponsesToolChoice(toolChoice: unknown, tools: CanonicalFunct
     return { type: 'function', name: choice.name };
   }
   return undefined;
+}
+
+/** The function a Responses request forces but does not have, as `normalizeResponsesToolChoice` finds it. */
+export function missingForcedFunction(body: Record<string, unknown>): string | undefined {
+  const tools = Array.isArray(body.tools) ? normalizeResponsesTools(body.tools) : undefined;
+  const choice = normalizeResponsesToolChoice(body.tool_choice, tools);
+  return typeof choice === 'object' && choice.type === 'missing_function' ? choice.name : undefined;
 }
 
 function renderCanonicalToolChoiceToAnthropic(toolChoice: CanonicalToolChoice | undefined, parallelToolCalls?: false): unknown {

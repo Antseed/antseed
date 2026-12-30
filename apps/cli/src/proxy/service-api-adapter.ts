@@ -5,6 +5,7 @@ export {
   extractRequestBodyFields,
   inferProviderDefaultServiceApiProtocols,
   isNativeVideoProtocol,
+  missingForcedFunctionRejection,
   selectTargetProtocolForRequest,
   transformRequest,
   transformResponse,

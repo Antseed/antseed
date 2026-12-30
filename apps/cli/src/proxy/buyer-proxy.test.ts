@@ -5403,6 +5403,58 @@ test('a request that forces a function it does not have gets a 400, and no selle
   }
 })
 
+test('a request that forces a function it does not have gets the 400 before a routing service is paid to rank it', async () => {
+  const inferencePeer = makeRankedRoutingFixture().peers[0]!
+  const routingPeer = makeRoutingPeer('d')
+  const peers = [inferencePeer, routingPeer]
+  const tools = [{ type: 'namespace', name: 'mail', tools: [{ type: 'function', name: 'search', parameters: { type: 'object', properties: {} } }] }]
+  const run = async (model: string, choice: Record<string, string>) => {
+    const { events, telemetry } = makeTelemetry()
+    // The real routing client with nothing cached: a request it ranks asks for the models, then for the ranking.
+    const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), undefined, undefined, undefined, { telemetry })
+    setRouter(proxy, { kind: 'router', service: { peerId: routingPeer.peerId, provider: 'alpha', serviceId: 'alpha-route' } })
+    const sent: string[] = []
+    const failed: string[] = []
+    ;(proxy as any)._recordSellerFailure = (peerId: string) => { failed.push(peerId) }
+    ;(proxy as any)._node.sendRequest = (proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      const path = request.path.split('?')[0]!
+      sent.push(path)
+      const body = path === '/v1/routing/models' ? { object: 'list', data: [{ id: 'model-a', object: 'model' }] }
+        : path === '/v1/routing/rank' ? { id: 'rank-1', object: 'routing.ranking', created: 1, router: { id: 'alpha', version: '1' }, ranked: [{ candidate_id: `openai:model-a@${inferencePeer.peerId}` }] }
+          : { id: 'chatcmpl-1', model: 'model-a', choices: [{ index: 0, message: { role: 'assistant', content: 'Hi' }, finish_reason: 'stop' }] }
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body)) }
+    }
+    const server = createServer((req, res) => { void (proxy as any)._handleRequest(req, res) })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/responses`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model, input: 'hi', tools, tool_choice: { type: 'function', ...choice } }),
+      })
+      return { status: res.status, routerNamed: res.headers.has('x-antseed-router-peer-id'), error: (await res.json() as { error?: unknown }).error, sent, failed, events }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      await telemetry.close()
+    }
+  }
+
+  // The saved router, and one pinned as the model.
+  for (const model of ['antseed', `${routingPeer.peerId}@alpha-route`]) {
+    for (const [choice, asked] of [[{ namespace: 'docs', name: 'search' }, 'docs.search'], [{ name: 'search' }, 'search']] as const) {
+      const refused = await run(model, choice)
+      assert.deepEqual([refused.sent, refused.failed, refused.status, refused.routerNamed], [[], [], 400, false])
+      assert.deepEqual(refused.error, {
+        message: `Tool choice '${asked}' not found in 'tools' parameter.`, type: 'invalid_request_error', param: 'tool_choice', code: null,
+      })
+      const requests = refused.events.filter((event) => /request_finished|seller_attempt/.test(event.event))
+      assert.deepEqual(requests.map(({ event, properties }) => [event, properties['outcome'], properties['failure_reason'], properties['sellers_tried']]),
+        [['buyer_request_finished', 'failed', 'local_error', '0']])
+    }
+    const served = await run(model, { namespace: 'mail', name: 'search' })
+    assert.deepEqual([served.sent, served.status, served.routerNamed], [['/v1/routing/models', '/v1/routing/rank', '/v1/chat/completions'], 200, true])
+  }
+})
+
 test('a Responses request to a Responses seller loses only the reasoning items the adapter made', async () => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }

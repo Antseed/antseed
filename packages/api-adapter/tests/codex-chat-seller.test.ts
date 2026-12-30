@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { transformRequest } from '../src/request-transform.js';
+import { missingForcedFunctionRejection, transformRequest } from '../src/request-transform.js';
 import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter, type ServiceApiStreamTransformOptions } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
@@ -629,6 +629,22 @@ describe('the functions of a Responses namespace tool, for a seller of another p
         expect(send(tools, 'hi', to, choice as Json).rejection).toBeUndefined();
       }
     }
+  });
+
+  it('can be checked for a missing forced function before a seller is known, with the answer a translation gives', () => {
+    const tools = [namespace('mail', [fn('search')]), fn('run')];
+    const early = (toolChoice: unknown, path = '/v1/responses', body = JSON.stringify({ model: 'm', input: 'hi', tools, tool_choice: toolChoice })) =>
+      missingForcedFunctionRejection({ requestId: 'r', method: 'POST', path, headers: {}, body: encoder.encode(body) });
+    for (const choice of [{ namespace: 'docs', name: 'search' }, { name: 'search' }]) {
+      const { rejection } = send(tools, 'hi', CHAT, { type: 'function', ...choice });
+      expect(rejection).toBeDefined();
+      expect(early({ type: 'function', ...choice })).toEqual(rejection);
+      expect(early({ type: 'function', ...choice }, '/v1/chat/completions')).toBeNull();
+    }
+    for (const choice of [undefined, 'required', { type: 'function', namespace: 'mail', name: 'search' }, { type: 'function', name: 'run' }, { type: 'function', name: 'gone' }]) {
+      expect(early(choice)).toBeNull();
+    }
+    expect(early(undefined, '/v1/responses', 'not json')).toBeNull();
   });
 
   it('leave a call to a plain function without a namespace', () => {
