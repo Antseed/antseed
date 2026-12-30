@@ -18,7 +18,7 @@ That competition is what makes Antseed the open intelligence network: open acces
 
 <AgentSetup />
 
-## Prefer to choose by hand?
+## Prefer to choose by hand? {#choose-your-path}
 
 ### Gateway Console
 
