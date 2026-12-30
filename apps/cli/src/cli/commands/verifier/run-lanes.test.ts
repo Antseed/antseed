@@ -468,7 +468,7 @@ async function ipfsReads(scenario: Scenario, flags: string[]): Promise<{ reader:
   fakeHolder.laneFakes['prepareV2Submission'] = async () => ({ window: { epoch: BigInt(EPOCH) }, submission: {} })
   fakeHolder.laneFakes['submitV2'] = async (input: { ipfsGateway?: string }) => {
     submits.push(input)
-    return { tally: null, dropped: [] }
+    return { tally: null, billing: [], dropped: [] }
   }
   const globals = ['--data-dir', scenario.dir, '--config', join(scenario.dir, 'config.json')]
   const invoke = async (args: string[]) => {
