@@ -126,6 +126,44 @@ test('a read of an older block is refused only when no endpoint was merely unava
   assert.equal(await read('latest'), 'answered')
 })
 
+test('a block an endpoint no longer has is read from the next one, and the endpoint still serves the latest', async (t) => {
+  let error: Record<string, unknown> = {}
+  let fallback: 'answers' | 'refuses' | 'busy' = 'answers'
+  const asked: string[] = []
+  const transport: RpcTransport = async (url, body) => {
+    const { id, method, params } = JSON.parse(body) as { id: number; method: string; params: [unknown, string] }
+    if (method === 'eth_chainId') return { status: 200, body: { jsonrpc: '2.0', id, result: '0x2105' } }
+    const primary = url.includes('primary')
+    asked.push(primary ? 'primary' : 'fallback')
+    if (!primary && fallback === 'busy') return { status: 429, body: null }
+    const refused = params[1] !== 'latest' && (primary || fallback === 'refuses')
+    return { status: 200, body: { jsonrpc: '2.0', id, ...(refused ? { error } : { result: primary ? '0x01' : '0x02' }) } }
+  }
+  const provider = new ChainRpcProvider(['https://primary.example.test', 'https://fallback.example.test'], undefined, { transport, requestsPerSecond: 1_000 })
+  t.after(() => provider.destroy())
+  const read = async (block: string) => {
+    asked.length = 0
+    const answer = await provider.send('eth_call', [{ to: USDC, data: '0x' }, block]).catch((reason: Error & { info?: { error?: { code?: number } } }) => reason.info?.error?.code ?? reason.name) as unknown
+    return [answer, ...asked]
+  }
+  for (const message of ['missing trie node 1f3a (path ) state 0x1f3a is not available', 'historical state 1f3a is not available', 'state has been pruned at this block', 'header not found', 'finalized block not found']) {
+    error = { code: -32000, message }
+    assert.deepEqual(await read('finalized'), ['0x02', 'primary', 'fallback'], message)
+    assert.deepEqual(await read('latest'), ['0x01', 'primary'], message)
+  }
+  // Refused by both: what the endpoint said. Not when the other was merely busy.
+  fallback = 'refuses'
+  assert.deepEqual(await read('finalized'), [-32000, 'primary', 'fallback'])
+  // A contract's own revert is the answer, whatever its reason says.
+  for (const revert of [{ code: 3, message: 'execution reverted: state pruned', data: '0x08c379a0' }, { code: -32000, message: 'execution reverted: header not found' }]) {
+    error = revert
+    assert.deepEqual(await read('finalized'), [revert.code, 'primary'])
+  }
+  error = { code: -32000, message: 'missing trie node' }
+  fallback = 'busy'
+  assert.deepEqual(await read('finalized'), ['RpcUnavailableError', 'primary', 'fallback'])
+})
+
 test('an aggregate refused with HTTP 413 falls back to one call each', async (t) => {
   const word = (value: bigint) => '0x' + value.toString(16).padStart(64, '0')
   let aggregates = 0
