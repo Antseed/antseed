@@ -756,3 +756,25 @@ test('how a stream ended for its client', () => {
   assert.equal(classifySellerStream(summarize(': keepalive\n\n'), false), 'unfinished')
   assert.equal(classifySellerStream(summarize(': keepalive\n\n'), true), 'other', 'the client left first')
 })
+
+test('an unclosed trailing event after an empty stream does not mark streamState answered', () => {
+  const emptyMessages = namedFrame({ type: 'message_start', message: { id: 'm1', type: 'message', content: [] } })
+    + namedFrame({ type: 'message_delta', delta: { stop_reason: 'end_turn' } })
+    + namedFrame({ type: 'message_stop' })
+  const emptyResponses = namedFrame({ type: 'response.created', response: { id: 'r1', status: 'in_progress', output: [] } })
+    + namedFrame({ type: 'response.completed', response: { id: 'r1', status: 'completed', output: [] } })
+  const emptyChat = `${chatFrame({ content: '' }, 'stop')}data: [DONE]\n\n`
+  const unclosedCompleted = 'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"tail"}]}]}}'
+  const unclosedRefusal = 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"refusal"}}'
+  const unclosedMaxTokens = 'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}'
+
+  for (const [label, body, state] of [
+    ['empty Messages + unclosed refusal delta', emptyMessages + unclosedRefusal, 'empty'],
+    ['empty Messages + unclosed max_tokens delta', emptyMessages + unclosedMaxTokens, 'empty'],
+    ['empty Responses + unclosed response.completed with text', emptyResponses + unclosedCompleted, 'empty'],
+    // The end of another protocol ends nothing here, so the text in it is lost.
+    ['empty Chat + unclosed response.completed with text', emptyChat + unclosedCompleted, 'unfinished'],
+  ] as const) {
+    assert.equal(summarize(body).streamState, state, label)
+  }
+})

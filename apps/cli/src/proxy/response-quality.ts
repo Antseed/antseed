@@ -482,8 +482,10 @@ export class SseStreamTracker {
   private readonly choices = new ChatChoices()
   /** What the complete events contained. */
   private readonly content = new AnswerContent(this.choices)
-  /** What arrived outside a complete event: in lines read on their own, and in a last event with no blank line after it. */
+  /** What arrived in lines read on their own. */
   private readonly loose = new AnswerContent()
+  /** What a last event with no blank line after it carried: clients drop it, so it says nothing of what they got. */
+  private readonly trailing = new AnswerContent()
   private summary: SseStreamSummary | null = null
   private restRead = false
   private sawEvent = false
@@ -558,6 +560,7 @@ export class SseStreamTracker {
     const all = new AnswerContent()
     all.merge(this.content)
     all.merge(this.loose)
+    all.merge(this.trailing)
     const streamState = this.streamState()
     return (this.summary = {
       hasError: this.hasError,
@@ -774,8 +777,8 @@ export class SseStreamTracker {
         const part = new AnswerContent()
         part.feed(event, protocol)
         // After a stream's end, a last event with only its usage, or one that ends it again, is no loss.
-        if (part.output && !endsStream(event, protocol)) this.lostEvent = true
-        this.content.merge(part)
+        if (part.output && !(protocol === this.protocol && endsStream(event, protocol))) this.lostEvent = true
+        this.trailing.merge(part)
         this.finishReason = finishReasonOfEvent(event, protocol) ?? this.finishReason
       }
       return
@@ -799,7 +802,7 @@ export class SseStreamTracker {
     }
     if (pending?.kind === 'overflow') {
       if (closed) this.dispatchOverflow(name)
-      else this.lostEvent = this.loose.output = true
+      else this.lostEvent = this.trailing.output = true
     }
   }
 
