@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { encodeHttpRequest, encodeHttpResponse, hashRequest, hashResponse, type StoredResponseAuth } from '@antseed/node'
+import { encodeHttpRequest, encodeHttpResponse, hashRequest, hashResponse, type PeerInfo, type StoredResponseAuth } from '@antseed/node'
+import { resolvePeerRoutePlan } from '../proxy/routing.js'
+import { AUDITED_MODELS, auditedServiceNames } from './audited-models.js'
 import { createResponseAuthReader, validateStoredResponseAuth } from './response-auth-reader.js'
 
 function responseAuth(overrides: Partial<StoredResponseAuth> = {}): StoredResponseAuth {
@@ -34,24 +36,26 @@ function responseAuth(overrides: Partial<StoredResponseAuth> = {}): StoredRespon
   }
 }
 
-test('ResponseAuth accepts only explicitly enrolled aliases of the requested service', () => {
+test('ResponseAuth accepts only another spelling or an enrolled alias of the requested service', () => {
   const expected = {
     requestId: 'request-1', sellerPeerId: '22'.repeat(20), advertisedService: 'CLAUDE-OPUS-5.5',
     serviceAliases: ['claude-opus-5.5', 'claude-opus-5-5'],
   }
   const record = responseAuth({ advertisedService: 'claude-opus-5-5' })
   assert.equal(validateStoredResponseAuth(record, expected).status, 'verified')
-  for (const overrides of [
-    { serviceAliases: [] },
-    { serviceAliases: ['other-model', 'claude-opus-5-5'] },
-    { advertisedService: 'other-model' },
-  ]) {
-    assert.equal(validateStoredResponseAuth(record, { ...expected, ...overrides }).status, 'invalid')
+  // Another spelling of the model needs no list; a name of its own (`opus-fast`) does.
+  assert.equal(validateStoredResponseAuth(record, { ...expected, serviceAliases: [] }).status, 'verified')
+  assert.equal(validateStoredResponseAuth({ ...record, advertisedService: 'provider/claude-opus-5-5' }, expected).status, 'verified')
+  const renamed = { ...record, advertisedService: 'opus-fast' }
+  assert.equal(validateStoredResponseAuth(renamed, { ...expected, serviceAliases: ['claude-opus-5.5', 'opus-fast'] }).status, 'verified')
+  for (const serviceAliases of [[], ['other-model', 'opus-fast']]) {
+    assert.equal(validateStoredResponseAuth(renamed, { ...expected, serviceAliases }).status, 'invalid')
   }
+  assert.equal(validateStoredResponseAuth(record, { ...expected, advertisedService: 'other-model' }).status, 'invalid')
   for (const overrides of [
-    { advertisedService: 'provider/claude-opus-5-5' },
     { advertisedService: 'claude-opus-5-5-code' },
     { advertisedService: 'claude-opus-4-5' },
+    { advertisedService: 'claude-sonnet-5-5' },
     { requestId: 'other-request' },
     { sellerPeerId: '33'.repeat(20) },
     { verified: false, verificationError: 'bad signature' },
@@ -59,6 +63,26 @@ test('ResponseAuth accepts only explicitly enrolled aliases of the requested ser
     { responsePreimage: Buffer.from('tampered') },
   ]) {
     assert.equal(validateStoredResponseAuth({ ...record, ...overrides }, expected).status, 'invalid')
+  }
+})
+
+test('ResponseAuth accepts the spelling the buyer proxy picks when a seller lists an audited model under two', () => {
+  const respelled = Object.keys(AUDITED_MODELS).filter((model) => model.includes('.'))
+  assert.ok(respelled.includes('gpt-6.2-sol') && respelled.includes('gpt-6.2-astra'))
+  for (const model of respelled) {
+    const dashed = model.replaceAll('.', '-')
+    const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+    const seller = {
+      peerId: '22'.repeat(20), lastSeen: 1, providers: ['test'],
+      providerPricing: { test: { defaults: pricing, services: { [model]: pricing, [dashed]: pricing } } },
+      providerServiceApiProtocols: { test: { services: { [model]: ['openai-chat-completions'], [dashed]: ['openai-chat-completions'] } } },
+    } as unknown as PeerInfo
+    const routed = resolvePeerRoutePlan(seller, 'openai-chat-completions', model, null, { serviceFilterMode: 'lenient' })?.serviceId
+    assert.equal(routed, dashed, 'at one price the proxy sends the dashed name, and the seller signs what it was sent')
+    const result = validateStoredResponseAuth(responseAuth({ advertisedService: routed }), {
+      requestId: 'request-1', sellerPeerId: '22'.repeat(20), advertisedService: model, serviceAliases: auditedServiceNames(model),
+    })
+    assert.equal(result.status, 'verified', result.failureReason ?? model)
   }
 })
 
