@@ -2,9 +2,12 @@ import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import {
   asJsonObject,
   fetchUpstreamJson,
+  fillQuantizationCapability,
   fillReasoningCapabilities,
   namesReasoningLevel,
+  normalizeQuantizationLabel,
   OPENAI_LISTING_PROTOCOLS,
+  servicesAwaitingQuantization,
   servicesAwaitingReasoning,
   type UpstreamReasoning,
   warnUnreadListing,
@@ -33,6 +36,18 @@ export function modelEntryReasoning(entry: unknown): UpstreamReasoning | null {
     return { efforts: spec.reasoningEffortOptions, reasons: spec.supportsReasoning === true };
   }
   return null;
+}
+
+/**
+ * Quantization label of one model entry from an OpenAI-compatible `/models`
+ * listing: top-level `quantization` or Venice's `model_spec.capabilities.quantization`.
+ * Null when absent, a placeholder like `"unknown"` / `"not-available"`, or invalid.
+ */
+export function modelEntryQuantization(entry: unknown): string | null {
+  const model = asJsonObject(entry);
+  if (!model) return null;
+  return normalizeQuantizationLabel(model.quantization)
+    ?? normalizeQuantizationLabel(asJsonObject(asJsonObject(model.model_spec)?.capabilities)?.quantization);
 }
 
 /**
@@ -108,39 +123,63 @@ export function describedProtocols(pathRewrite: Record<string, string> | undefin
     : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesVeniceThinking));
 }
 
+/** Each text format's request path. */
+const TEXT_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
+  'openai-chat-completions': '/v1/chat/completions',
+  'openai-responses': '/v1/responses',
+  'anthropic-messages': '/v1/messages',
+};
+
+/**
+ * Whether the listing describes the weights that answer every `protocol` request: it is `/v1/models`,
+ * and no rewrite takes the format's path elsewhere, also not with a query or a path under it
+ * (`/v1/responses/compact`). The relay sends a query that no rewrite names to `/v1`, so a listing
+ * under another prefix never covers all requests.
+ */
+export function listingDescribesWeights(protocol: ServiceApiProtocol, pathRewrite: Record<string, string> | undefined): boolean {
+  const path = TEXT_PATHS[protocol];
+  return path !== undefined
+    && modelsListingPath(pathRewrite) === '/v1/models'
+    && Object.entries(pathRewrite ?? {}).every(([from, to]) => !from.startsWith(path) || to === path || to === from);
+}
+
 /** The fixed label the log names for the listing, whatever path it was read from. */
 const LISTING_LABEL = 'the model listing';
 
 /**
- * Announce the reasoning efforts of chat services that the seller did not list
- * itself, from the upstream's own model listing, read once at start with the
- * relay's base URL, key and extra headers. Leaves capabilities unchanged when
- * the listing can't be read (and logs one line) or names no reasoning levels,
- * and makes no request when the listing's path would leave the base URL's origin.
+ * Announce the reasoning efforts and quantization of chat services that the
+ * seller did not set itself, from the upstream's own model listing, read once
+ * at start with the relay's base URL, key and extra headers. Leaves capabilities
+ * unchanged when the listing can't be read (and logs one line) or names no
+ * values, and makes no request when the listing's path would leave the base
+ * URL's origin.
  */
 export async function announceUpstreamReasoning(
   baseUrl: string,
   pathRewrite: Record<string, string> | undefined,
   headers: Record<string, string>,
-  services: string[],
+  reasoningServices: string[],
+  quantizationServices: string[],
   serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined,
   serviceCapabilities: Record<string, ServiceCapabilities>,
   upstreamModelOf: (service: string) => string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
-  const pending = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
-  if (pending.length === 0) return;
+  const pendingReasoning = servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
+  const pendingQuantization = servicesAwaitingQuantization(quantizationServices, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
+  if (pendingReasoning.length === 0 && pendingQuantization.length === 0) return;
+  const warnSubject = pendingReasoning.length > 0 ? 'reasoning efforts' : 'quantization';
   // Without a listing `describedProtocols` describes nothing, so the plugin sets no fill.
   const path = modelsListingPath(pathRewrite);
   if (path === null) return;
   const url = modelsListingUrl(baseUrl, path);
   if (url === null) {
-    warnUnreadListing(baseUrl, `${LISTING_LABEL} (its path rewrite is not a path on the base URL)`);
+    warnUnreadListing(baseUrl, `${LISTING_LABEL} (its path rewrite is not a path on the base URL)`, warnSubject);
     return;
   }
   const listing = await fetchUpstreamJson(url, { headers }, fetchImpl);
   if (listing === undefined) {
-    warnUnreadListing(baseUrl, LISTING_LABEL);
+    warnUnreadListing(baseUrl, LISTING_LABEL, warnSubject);
     return;
   }
   const entries = asJsonObject(listing)?.data;
@@ -151,7 +190,10 @@ export async function announceUpstreamReasoning(
     const id = asJsonObject(entry)?.id;
     if (typeof id === 'string' && !byId.has(id)) byId.set(id, entry);
   }
-  for (const service of pending) {
+  for (const service of pendingReasoning) {
     fillReasoningCapabilities(serviceCapabilities, service, modelEntryReasoning(byId.get(upstreamModelOf(service))));
+  }
+  for (const service of pendingQuantization) {
+    fillQuantizationCapability(serviceCapabilities, service, modelEntryQuantization(byId.get(upstreamModelOf(service))));
   }
 }

@@ -30,6 +30,8 @@ export {
   anthropicReasoningEffortFields,
 } from './canonical.js';
 
+export { isResponsesCompactPath, serviceApiEndpointProtocol } from './endpoints.js';
+
 export {
   detectRequestServiceApiProtocol,
   inferProviderDefaultServiceApiProtocols,
@@ -41,6 +43,7 @@ export {
   extractImageRequestFacts,
   extractProviderResponseFacts,
   extractUsage,
+  extractUsageBeforeDetailsSubset,
   type ImageRequestFacts,
   type ProviderResponseFacts,
   type TokenUsage,

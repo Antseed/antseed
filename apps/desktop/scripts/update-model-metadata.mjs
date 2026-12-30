@@ -35,6 +35,21 @@ function explicitlyOpenWeights(description) {
     && /(?<!\bbased on )\b(open[- ]source(?:d)?|open[- ]weights?|open[- ]weight(?:ed)?)\b/i.test(description);
 }
 
+/** Hugging Face repositories a catalog names that are not public, so nobody can download the weights there. */
+const CLOSED_REPOSITORIES = new Set([
+  'dphnAI/24B-3.2-RP-K2-final',
+  'inference-net/schematron-v2-granite-4.0-h-micro',
+  'inference-net/schematron-v2-llama-3.2-3b',
+  'Qwen/Qwen3-Coder-480B-A35B-Instruct-Turbo',
+  'Qwen/Qwen3-TTS',
+]);
+
+/** Whether a catalog names a public Hugging Face repository, given as `owner/name` or as its URL. */
+function hasPublicWeights(repository) {
+  const id = /^(?:https:\/\/huggingface\.co\/)?([^/:]+\/[^/:]+?)\/?$/.exec(repository ?? '')?.[1];
+  return id !== undefined && !CLOSED_REPOSITORIES.has(id);
+}
+
 function tagsFromOpenRouter(model) {
   const tags = new Set();
   const name = model.name ?? model.id;
@@ -47,7 +62,7 @@ function tagsFromOpenRouter(model) {
   if (/\b(codex|coder|codestral|code[- ]?audit)\b/i.test(name)) tags.add('Coding');
   if (/\brole[- ]?play\b/i.test(name)) tags.add('Roleplay');
   if (/\b(fast|flash|turbo|lightning|spark|highspeed)\b/i.test(name)) tags.add('Fast');
-  if (explicitlyOpenWeights(model.description)) tags.add('Open weights');
+  if (hasPublicWeights(model.hugging_face_id) || explicitlyOpenWeights(model.description)) tags.add('Open weights');
   return tags;
 }
 
@@ -69,7 +84,7 @@ function tagsFromVenice(model) {
   if (spec.traits?.includes('fastest') || /\b(fast|flash|turbo|lightning|spark|highspeed)\b/i.test(name)) {
     tags.add('Fast');
   }
-  if (explicitlyOpenWeights(spec.description)) tags.add('Open weights');
+  if (hasPublicWeights(spec.modelSource) || explicitlyOpenWeights(spec.description)) tags.add('Open weights');
   return tags;
 }
 
@@ -177,7 +192,7 @@ async function main() {
       Roleplay: 'The official model name identifies a roleplay specialization.',
       Anime: 'The official model name identifies an anime image specialization.',
       Fast: 'The official model name or maintained upstream trait identifies a speed-optimized variant.',
-      'Open weights': 'A maintained upstream description explicitly identifies the model as open-source or open-weight.',
+      'Open weights': 'A maintained upstream catalog names the public repository of the model weights, or its description explicitly identifies the model as open-source or open-weight.',
     },
     models,
   };

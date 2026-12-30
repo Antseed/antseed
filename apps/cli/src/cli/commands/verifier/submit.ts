@@ -47,6 +47,7 @@ import { asError, normalized } from '../../../verifier/utils.js'
 import { DIFF_HOLD_EPOCHS, diffHolds } from '../../../verifier/diff-hold.js'
 import { createVerifierClient, requireCryptoConfig, useVerifierEventCache } from '../../payment-utils.js'
 import { resolveAuditorAddress, resolveAuditorSigner } from './auditor-identity.js'
+import { parseIpfsGateway } from './ipfs-gateway.js'
 import { writeEpochOverview } from '../../../verifier/epoch-overview.js'
 import { heldForConfirmationRecheck, loadEpochState, writeEpochSubmissionManifest } from '../../../verifier/epoch-plan.js'
 import { getGlobalOptions } from '../types.js'
@@ -69,6 +70,7 @@ import {
 interface SubmitOptions {
   runId?: string
   publishIpfs?: boolean
+  ipfsGateway?: string
   dryRun?: boolean
   publishOnly?: boolean
   auditor?: string
@@ -136,6 +138,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
     .description('Submit one audit per model for the current epoch, merging every run of the epoch (approved auditors only)')
     .option('--run-id <run-id>', 'submit only this completed run instead of the whole epoch')
     .option('--no-publish-ipfs', 'do not publish the audit evidence to IPFS (by default each model audit\'s public evidence is pinned to Pinata and its ipfs:// URI recorded; needs PINATA_JWT)')
+    .option('--ipfs-gateway <url>', 'read other auditors\' evidence only through this HTTP(S) IPFS gateway (default: try ipfs.io, then other public gateways)', parseIpfsGateway)
     .option('--dry-run', 'preview the audits without publishing or broadcasting')
     .option('--publish-only', 'write and publish each model audit\'s evidence and record it in the ledger, without sending transactions')
     .option('--auditor <address>', 'with --publish-only or --dry-run: auditor address the evidence is written or previewed for, so no signer is needed')
@@ -328,7 +331,7 @@ export function registerVerifierSubmitCommand(verifierCmd: Command): void {
       // Which check flagged in another auditor's waiting DIFF, read from its published evidence (same-check.ts).
       const flagReader = createPublishedFlagReader(
         verifierClient,
-        (cidPath) => fetchIpfsText(cidPath, testPublication ? { ipfsGateway: testPublication.gatewayUrl } : {}),
+        (cidPath) => fetchIpfsText(cidPath, { ipfsGateway: testPublication?.gatewayUrl ?? options.ipfsGateway }),
       )
       // What this auditor already reported, on the events given: the preparation and the last read before a send use it.
       // The finish times of what this auditor sent from any run here, read once when an older vote needs them.
