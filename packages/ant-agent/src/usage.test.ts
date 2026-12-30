@@ -601,6 +601,38 @@ describe('agent loop usage of a complete answer', () => {
     expect(ends).toBe(1);
   });
 
+  // An event may spread its JSON over several data lines, which its reader joins.
+  const multiline = (text: string) => text.replace(/^data: (\{.*)$/gm, (_line, json: string) => JSON.stringify(JSON.parse(json), null, 1).split('\n').map((line) => `data: ${line}`).join('\n'));
+  const callOf = (format: Format, last: boolean) => (format === 'chat' ? chatSse(last, CHAT) : format === 'responses' ? responsesSse(last, USAGE) : anthropicSse(last, { input_tokens: 1000, output_tokens: 1 }, { output_tokens: 20 }));
+
+  it.each(['completed', 'incomplete'])('a call of the agent\'s tool that only a multi-line response.%s lists adds no earlier call\'s usage at the round limit', async (status) => {
+    const { received, ends } = await stream(scriptedProvider([responsesSse(false, USAGE), multiline(endOnly(status))]), 'responses', 1);
+    expect(cost(received, 'responses')).toBe(CHAT_COST / 2);
+    expect(ends).toBe(1);
+  });
+
+  it.each(['chat', 'responses', 'anthropic'] as const)('events with multi-line data are read as one payload each (%s)', async (format) => {
+    const call = multiline(callOf(format, false));
+    const atLimit = await stream(scriptedProvider([call, call]), format, 1);
+    expect(cost(atLimit.received, format), 'at the round limit').toBe(CHAT_COST / 2);
+    const { received, text } = await stream(scriptedProvider([call, multiline(callOf(format, true))]), format);
+    expectPaid(received, format, CHAT_COST);
+    expect(text).not.toContain('antseed_');
+  });
+
+  it.each(['chat', 'responses', 'anthropic'] as const)('a loop returns the headers its stream began with (%s)', async (format) => {
+    const inner = scriptedProvider([callOf(format, false), callOf(format, true)]);
+    const streamed = inner.handleRequestStream!;
+    let calls = 0;
+    inner.handleRequestStream = async (req, callbacks) => {
+      const headers = { 'content-type': calls++ === 0 ? 'text/event-stream' : 'text/event-stream; charset=utf-8' };
+      return { ...await streamed(req, { ...callbacks, onResponseStart: (res) => callbacks.onResponseStart({ ...res, headers }) }), headers };
+    };
+    const { received, headers } = await stream(inner, format);
+    expectPaid(received, format, CHAT_COST);
+    expect(headers).toEqual({ 'content-type': 'text/event-stream' });
+  });
+
   const REASONING = { chat: ['completion_tokens_details', 'reasoning_tokens'], responses: ['output_tokens_details', 'reasoning_tokens'], anthropic: ['output_tokens_details', 'thinking_tokens'] } as const;
   const reasoningCalls = (format: Format, counts: (number | undefined)[]) => counts.map((count, i) => {
     const [details, field] = REASONING[format];

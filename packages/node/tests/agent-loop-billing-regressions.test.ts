@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Wallet } from 'ethers';
 import { createStreamingAdapter } from '@antseed/api-adapter';
-import { usageForBilling } from '@antseed/buyer-core';
+import { boundedUsage, computeCostUsdc, usageForBilling } from '@antseed/buyer-core';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol';
 import { BuyerPaymentManager } from '../src/payments/buyer-payment-manager.js';
 import { BuyerPaymentNegotiator } from '../src/payments/buyer-payment-negotiator.js';
@@ -253,6 +253,50 @@ describe('agent loop billing and framing regressions', () => {
     const totalSettledOnChain = [...h.chain.values()].reduce((acc, c) => acc + c.settled, 0n);
     expect(h.reserve).toHaveBeenCalledTimes(1);
     expect(totalSettledOnChain).toBe(BigInt(paidOutput * 100 * loops));
+  }, 20_000);
+
+  it('charges a short request whose agent calls report large inputs only what the buyer counts', async () => {
+    let calls = 0;
+    const h = setupStack({
+      pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0.1 },
+      maxPerRequestUsdc: 5_000_000n,
+      upstream: async (req, cb) => {
+        calls += 1;
+        const isLast = calls % 6 === 0;
+        const delta = isLast ? { content: '42' } : { tool_calls: [{ index: 0, id: `call_${calls}`, type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] };
+        const body = encoder.encode(sse([
+          [null, { id: 'c1', choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: isLast ? 'stop' : 'tool_calls' }] }],
+          [null, { id: 'c1', choices: [], usage: { prompt_tokens: 750_000, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 1_000 } } }],
+          [null, '[DONE]'],
+        ]));
+        const res: SerializedHttpResponse = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream', 'x-antseed-streaming': '1' }, body };
+        cb?.onResponseStart({ ...res, body: new Uint8Array(0) });
+        cb?.onResponseChunk({ requestId: req.requestId, data: body, done: false });
+        cb?.onResponseChunk({ requestId: req.requestId, data: new Uint8Array(0), done: true });
+        return res;
+      },
+    });
+    const body = encoder.encode(JSON.stringify({ model: 'test-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }));
+    let charged = 0n;
+    for (let i = 1; i <= 4; i++) {
+      const startedAt = Date.now();
+      const res = await h.buyerHandler.sendRequest(
+        h.peer,
+        { requestId: `req-${i}`, method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json', 'x-antseed-service': 'test-model', 'x-antseed-provider': 'mock' }, body },
+        { onResponseStart() {}, onResponseChunk() {} },
+      );
+      const elapsedMs = Date.now() - startedAt;
+      expect(res.statusCode, `request ${i}`).toBe(200);
+      const usage = parseResponseUsage(res.body);
+      // What the buyer counts is what it was told: its own bound cuts nothing.
+      expect(boundedUsage(usage, body.length, elapsedMs), `request ${i}`).toEqual(usage);
+      expect(usage.cachedInputTokens).toBe(6_000);
+      await h.settle();
+      charged += computeCostUsdc(usage.freshInputTokens, usage.outputTokens, { inputUsdPerMillion: 1, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0.1 }, usage.cachedInputTokens);
+      expect(h.seller.getCumulativeSpend(h.channelId()), `request ${i}`).toBe(charged);
+      expect(h.buyer.getCumulativeAmount(h.peer.peerId), `request ${i}`).toBe(charged);
+    }
+    expect(h.reserve).toHaveBeenCalledTimes(1);
   }, 20_000);
 
   it('preserves text for translated clients when a late chat JSON answer uses array content', async () => {

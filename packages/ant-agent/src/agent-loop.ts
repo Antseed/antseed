@@ -18,9 +18,9 @@ import {
   appendToolLoop,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
-import { TOOL_PREFIX } from './tools.js';
-import { AnswerEnd, hasInternalCall, isAnswer, isStart, LoopUsage, separateEvents, withoutAgentRequest } from './usage.js';
+import { parseSSEResponse, payloadOf, separateEvents, SSE_EVENT_DELIMITER } from './sse-parser.js';
+import { isInternal, TOOL_PREFIX } from './tools.js';
+import { AnswerEnd, hasInternalCall, isAnswer, isStart, LoopUsage, withoutAgentRequest } from './usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -147,22 +147,14 @@ function forwardChunkAsEvents(
  */
 function eventHasInternalToolCall(event: string, format: RequestFormat): boolean {
   if (format === 'openai-responses') return hasInternalCall(event);
+  const payload = payloadOf(event);
   if (format === 'openai') {
-    // OpenAI: look for "name":"antseed_" in tool_calls deltas
-    for (const line of event.split(/\r\n|\r|\n/)) {
-      if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-      try {
-        const chunk = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-        const choices = chunk.choices as { delta?: { tool_calls?: { function?: { name?: string } }[] } }[] | undefined;
-        const toolCalls = choices?.[0]?.delta?.tool_calls;
-        if (toolCalls?.some(tc => tc.function?.name?.startsWith(TOOL_PREFIX))) return true;
-      } catch { /* ignore */ }
-    }
-  } else {
-    // Anthropic: look for antseed_ name in content blocks
-    if (event.includes(`"name":"${TOOL_PREFIX}`) || event.includes(`"name": "${TOOL_PREFIX}`)) return true;
+    const choices = payload?.choices as ({ delta?: { tool_calls?: ({ function?: { name?: unknown } } | null)[] } } | null)[] | undefined;
+    const toolCalls = choices?.[0]?.delta?.tool_calls;
+    return Array.isArray(toolCalls) && toolCalls.some(tc => isInternal(tc?.function));
   }
-  return false;
+  // Anthropic: the name of a content block, or anywhere in an event that can't be read
+  return isInternal(payload?.content_block as { name?: unknown } | undefined) || event.includes(`"name":"${TOOL_PREFIX}`) || event.includes(`"name": "${TOOL_PREFIX}`);
 }
 
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
@@ -286,7 +278,8 @@ export async function runAgentLoopStream(
   /** End the loop with a call's response. One without events, after the stream began, is delivered as events. */
   const finish = (requestBody: Uint8Array, response: SerializedHttpResponse, end: AnswerEnd, isHidden = false, isRetry = false): SerializedHttpResponse => {
     if (!streamHeaders || end.isUsed || (usage.calls === 0 && !isRetry)) {
-      const result = usage.finish(requestBody, response, end, isHidden);
+      // The buyer checks the seller's signature against the headers its stream began with.
+      const result = usage.finish(requestBody, streamHeaders ? { ...response, headers: streamHeaders } : response, end, isHidden);
       if (end.jsonStart) {
         callbacks.onResponseStart({ ...end.jsonStart, body: new Uint8Array(0) });
         callbacks.onResponseChunk({ requestId: req.requestId, data: result.body, done: true });

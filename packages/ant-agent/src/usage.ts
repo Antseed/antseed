@@ -1,6 +1,6 @@
-import { extractUsage, parseJsonObject, saysItFailed, type ServiceApiProtocol } from '@antseed/api-adapter';
-import { usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
-import { answerEvents, failureEvent, parseSSEResponse, SSE_EVENT_DELIMITER } from './sse-parser.js';
+import { extractUsage, saysItFailed, type ServiceApiProtocol } from '@antseed/api-adapter';
+import { boundedUsage, requestedMaxOutputTokens, usageForBilling, type ProviderStreamCallbacks, type SerializedHttpResponse, type SerializedHttpResponseChunk } from '@antseed/node';
+import { answerEvents, failureEvent, fields, parseObject, parseSSEResponse, payloadOf, separateEvents, SSE_EVENT_DELIMITER } from './sse-parser.js';
 import { inspectResponse, isInternal, stripInternalToolCalls, TOOL_PREFIX, type RequestFormat } from './tools.js';
 
 type Json = Record<string, unknown>;
@@ -21,27 +21,6 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const parseObject = (body: Uint8Array | string): Json | undefined => parseJsonObject(body) ?? undefined;
-
-/** The values of an SSE event's `data:` or `event:` lines. */
-const fields = (event: string, name: 'data' | 'event'): string[] =>
-  [...event.matchAll(/^(data|event):([^\r\n]*)/gm)].filter((line) => line[1] === name).map((line) => line[2]!.trim());
-
-/** An SSE event's payload, without a `[DONE]` next to it. One that names no type has the type its event is named. */
-const payloadOf = (event: string): Json | undefined => {
-  const payload = parseObject(fields(event, 'data').filter((line) => line !== '[DONE]').join('\n'));
-  return payload && { ...payload, type: typeof payload.type === 'string' ? payload.type : fields(event, 'event').pop() };
-};
-
-/** The events in a text without a blank line: more than one if the upstream left out the blank lines between them, so that each data line is a payload of its own. A payload after a `[DONE]` stays with it: the stream would end before it. */
-export function separateEvents(event: string): string[] {
-  const data = fields(event, 'data');
-  if (data.length < 2 || (payloadOf(event) && data.at(-1) !== '[DONE]') || !data.every((line) => line === '[DONE]' || parseObject(line))) return [event];
-  const eol = /\r\n?|\n/.exec(event)![0];
-  const events = event.split(/(?<=^data:[^\r\n]*(?:\r\n?|\n))(?=.)/m);
-  return events.map((each, index) => (index < events.length - 1 ? each + eol : each));
-}
 
 /** `event` with `payload` as its data, in one line. Its other lines stay, and a `[DONE]` next to the data follows in an event of its own: readers take an event's data as one JSON value. */
 function withPayload(event: string, payload: Json): string {
@@ -163,16 +142,6 @@ export function isAnswer(body: Uint8Array, format: RequestFormat): boolean {
   }
 }
 
-/** The output of one request that every released buyer pays for: `boundedUsage` in `packages/buyer-core/src/estimated-usage.ts` counts four times the request's limit, or this default. A total above it would leave the seller unpaid and its next requests refused. */
-const PAID_OUTPUT_LIMITS = 4;
-const DEFAULT_OUTPUT_LIMIT = 128_000;
-function paidOutput(requestBody: Uint8Array): number {
-  const request = parseObject(requestBody);
-  const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.floor(value) : 0);
-  const chatLimit = Math.max(count(request?.max_completion_tokens), count(request?.max_tokens)) * Math.max(1, count(request?.n));
-  return (count(request?.max_output_tokens) || chatLimit || DEFAULT_OUTPUT_LIMIT) * PAID_OUTPUT_LIMITS;
-}
-
 /** `total` as the format's own usage. What else `reported` said stays, except token counts at any depth, which cover one call only. */
 function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: RequestFormat, reported?: unknown): Json {
   const kept = JSON.parse(JSON.stringify({ ...(reported as Json | undefined), estimated: undefined }, (key, value: unknown) => (/_tokens$|^cache_creation$/.test(key) ? undefined : value))) as Record<string, Json | undefined>;
@@ -191,16 +160,15 @@ function usageOf({ fresh, written, cached, output, reasoning }: Tokens, format: 
  * Token usage of a whole agent loop. A request is priced from its answer alone, so the answer reports the sum of
  * the calls, each read with the function buyer and seller bill by. One call that did not complete or reported no
  * usage switches the sum off, and so does an answer the loop hides: the bytes then stay as the upstream sent them.
- * The sum has no more output than a buyer pays for on one request.
+ * The sum is no more than the buyer counts for one request: a larger one would leave the seller unpaid and the next requests refused.
  */
 export class LoopUsage {
   private _sum: Tokens | undefined = { fresh: 0, written: 0, cached: 0, output: 0, reasoning: 0 };
   calls = 0;
-  private readonly _maxOutput: number;
+  /** The buyer's clock starts earlier and stops later, so its bound is never the lower one. */
+  private readonly _startedAt = Date.now();
 
-  constructor(private readonly _format: RequestFormat, buyerRequestBody: Uint8Array) {
-    this._maxOutput = paidOutput(buyerRequestBody);
-  }
+  constructor(private readonly _format: RequestFormat, private readonly _buyerRequestBody: Uint8Array) {}
 
   /** Count a call. Returns the payload with its last usage report. */
   add(requestBody: Uint8Array, response: SerializedHttpResponse): Json | undefined {
@@ -218,22 +186,30 @@ export class LoopUsage {
     const [details, count] = REASONING[this._format];
     const reasoning = Math.floor(reportsOf('outputTokens').map((each) => (each[details] as Json | undefined)?.[count])
       .filter((each): each is number => typeof each === 'number' && each >= 0).pop() ?? NaN);
-    const output = Math.min(this._maxOutput, sum.output + usage.outputTokens);
-    this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output, reasoning: Math.min(output, sum.reasoning + reasoning) };
+    this._sum = { fresh: sum.fresh + usage.freshInputTokens, written: sum.written + written, cached: sum.cached + usage.cachedInputTokens, output: sum.output + usage.outputTokens, reasoning: sum.reasoning + reasoning };
     return payloads.filter(usageHolder).pop();
+  }
+
+  /** The sum, cut by the buyer's own bound. */
+  private _total(): Tokens | undefined {
+    if (!this._sum) return undefined;
+    const { fresh, written, cached, output, reasoning } = this._sum;
+    const counted = boundedUsage({ inputTokens: fresh + cached, freshInputTokens: fresh, cachedInputTokens: cached, outputTokens: output }, this._buyerRequestBody.length, Date.now() - this._startedAt, requestedMaxOutputTokens(this._buyerRequestBody));
+    return { fresh: counted.freshInputTokens, written: Math.min(written, counted.freshInputTokens), cached: counted.cachedInputTokens, output: counted.outputTokens, reasoning: Math.min(reasoning, counted.outputTokens) };
   }
 
   /** Count the call that ends a loop, and put the sum in the end of its stream or in the JSON answer, which loses its calls of the agent's tools. There is no sum if the answer `isHidden` or only calls those. A stream returns what was forwarded. */
   finish(requestBody: Uint8Array, response: SerializedHttpResponse, end?: AnswerEnd, isHidden = false): SerializedHttpResponse {
     const report = this.calls > 0 && !isHidden && isAnswer(response.body, this._format) ? this.add(requestBody, response) : (this._sum = undefined);
+    const total = this._total();
     const answer = parseObject(response.body);
     const json = answer && stripInternalToolCalls(answer, this._format);
     // A stream the provider returned without sending it stays as it is.
-    end?.release(json || !end.isUsed ? undefined : this._sum, report);
+    end?.release(json || !end.isUsed ? undefined : total, report);
     if (end?.isUsed && end.sent.length > 0) return { ...response, body: Buffer.concat(end.sent) };
     if (!json) return response;
     const holder = usageHolder(json);
-    if (this._sum && holder) holder.usage = usageOf(this._sum, this._format, holder.usage);
+    if (total && holder) holder.usage = usageOf(total, this._format, holder.usage);
     else if (json === answer) return response;
     return { ...response, body: encoder.encode(JSON.stringify(json)) };
   }

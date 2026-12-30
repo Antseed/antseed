@@ -297,7 +297,7 @@ export function stripInternalToolCalls(
     const cleaned = choices.map(choice => {
       const calls = choice?.message?.tool_calls as ({ function?: { name?: unknown } } | null)[] | undefined;
       if (!Array.isArray(calls) || !calls.some(tc => isInternal(tc?.function))) return choice;
-      const msg: Record<string, unknown> = { ...choice!.message };
+      const msg: Record<string, unknown> = { ...choice?.message };
       msg.tool_calls = calls.filter(tc => !isInternal(tc?.function));
       if ((msg.tool_calls as unknown[]).length === 0) {
         delete msg.tool_calls;

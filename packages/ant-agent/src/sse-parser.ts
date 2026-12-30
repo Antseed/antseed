@@ -3,9 +3,17 @@
  * object matching the non-streaming format. Handles both OpenAI and Anthropic SSE.
  */
 
+import { parseJsonObject } from '@antseed/api-adapter';
 import type { RequestFormat } from './tools.js';
 
+type Item = Record<string, unknown>;
+
 const decoder = new TextDecoder();
+
+const isItem = (value: unknown): value is Item => typeof value === 'object' && value !== null && !Array.isArray(value);
+const listOf = (value: unknown): Item[] => (Array.isArray(value) ? value.filter(isItem) : []);
+
+export const parseObject = (body: Uint8Array | string): Item | undefined => parseJsonObject(body) ?? undefined;
 
 /**
  * A blank line ends an SSE event. Lines end in CRLF, LF or CR (SSE spec), so
@@ -13,6 +21,31 @@ const decoder = new TextDecoder();
  * CRLF ending, never two.
  */
 export const SSE_EVENT_DELIMITER = /(?:\r\n|\n|\r(?!\n))(?:\r\n|\n|\r(?!\n))/;
+
+/** The values of an SSE event's `data:` or `event:` lines. */
+export const fields = (event: string, name: 'data' | 'event'): string[] =>
+  [...event.matchAll(/^(data|event):([^\r\n]*)/gm)].filter((line) => line[1] === name).map((line) => line[2]!.trim());
+
+/** An SSE event's payload, without a `[DONE]` next to it. One that names no type has the type its event is named. */
+export const payloadOf = (event: string, data = fields(event, 'data').filter((line) => line !== '[DONE]').join('\n')): Item | undefined => {
+  const payload = parseObject(data);
+  return payload && { ...payload, type: typeof payload.type === 'string' ? payload.type : fields(event, 'event').pop() };
+};
+
+/** The events in a text without a blank line: more than one if the upstream left out the blank lines between them, so that each data line is a payload of its own. A payload after a `[DONE]` stays with it: the stream would end before it. */
+export function separateEvents(event: string): string[] {
+  const data = fields(event, 'data');
+  if (data.length < 2 || (payloadOf(event) && data.at(-1) !== '[DONE]') || !data.every((line) => line === '[DONE]' || parseObject(line))) return [event];
+  const eol = /\r\n?|\n/.exec(event)![0];
+  const events = event.split(/(?<=^data:[^\r\n]*(?:\r\n?|\n))(?=.)/m);
+  return events.map((each, index) => (index < events.length - 1 ? each + eol : each));
+}
+
+/** The payloads of a stream, read as the metering reads them: the data lines of an event are one payload, or one each if they only parse alone. */
+const payloadsOf = (text: string): Item[] => text.split(SSE_EVENT_DELIMITER).flatMap(separateEvents).flatMap((event) => {
+  const payload = payloadOf(event);
+  return payload ? [payload] : fields(event, 'data').map((line) => payloadOf(event, line)).filter(isItem);
+});
 
 /**
  * Parse OpenAI SSE format into a non-streaming response object.
@@ -32,15 +65,7 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
     function: { name: string; arguments: string };
   }[] = [];
 
-  for (const line of sseText.split('\n')) {
-    if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-    let chunk: Record<string, unknown>;
-    try {
-      chunk = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
+  for (const chunk of payloadsOf(sseText)) {
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
 
@@ -110,25 +135,8 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
   // Track in-progress blocks by index
   const blockBuilders: Map<number, Record<string, unknown>> = new Map();
 
-  const lines = sseText.split('\n');
-  let currentEvent = '';
-
-  for (const line of lines) {
-    if (line.startsWith('event: ')) {
-      currentEvent = line.slice(7).trim();
-      continue;
-    }
-    if (!line.startsWith('data: ')) continue;
-
-    let data: Record<string, unknown>;
-    const event = currentEvent;
-    currentEvent = '';
-    try {
-      data = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
+  for (const data of payloadsOf(sseText)) {
+    const event = data.type;
     if (event === 'message_start') {
       const msg = data.message as Record<string, unknown> | undefined;
       if (msg) {
@@ -201,34 +209,16 @@ function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
   // Track in-progress output items by index
   const builders: Map<number, Record<string, unknown>> = new Map();
 
-  const lines = sseText.split('\n');
-  let currentEvent = '';
-
-  for (const line of lines) {
-    if (line.startsWith('event: ')) {
-      currentEvent = line.slice(7).trim();
-      continue;
-    }
-    if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-
-    let data: Record<string, unknown>;
-    const event = currentEvent;
-    currentEvent = '';
-    try {
-      data = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
+  for (const data of payloadsOf(sseText)) {
+    const event = data.type;
     if (event === 'response.created' || event === 'response.completed' || event === 'response.incomplete') {
       const response = isItem(data.response) ? data.response : data;
       if (response.id) id = response.id as string;
       if (response.model) model = response.model as string;
       if (response.status) status = response.status as string;
       // The output of the event that ends the answer is the whole output. Without one, the item events tell it.
-      if (event !== 'response.created' && listOf(response.output).length > 0) {
-        return { ...response, output: listOf(response.output) };
-      }
+      const output = listOf(response.output);
+      if (event !== 'response.created' && output.length > 0) return { ...response, output };
     } else if (event === 'response.output_item.added') {
       const idx = data.output_index as number;
       const item = data.item as Record<string, unknown>;
@@ -308,11 +298,6 @@ export function parseSSEResponse(
   if (format === 'openai-responses') return parseOpenAIResponsesSSE(text);
   return format === 'openai' ? parseOpenAISSE(text) : parseAnthropicSSE(text);
 }
-
-type Item = Record<string, unknown>;
-
-const isItem = (value: unknown): value is Item => typeof value === 'object' && value !== null && !Array.isArray(value);
-const listOf = (value: unknown): Item[] => (Array.isArray(value) ? value.filter(isItem) : []);
 
 const eventText = (type: string | null, data: Item): string => `${type ? `event: ${type}\n` : ''}data: ${JSON.stringify(type ? { type, ...data } : data)}\n\n`;
 

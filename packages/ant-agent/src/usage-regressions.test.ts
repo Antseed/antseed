@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { usageForBilling, type Provider, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node';
 import { AntAgentProvider } from './provider.js';
 import type { AntAgentDefinition } from './loader.js';
@@ -52,6 +52,14 @@ function scripted(specs: Array<{ body: string; stream?: boolean }>): Provider {
     },
   };
 }
+
+/** Every look at the clock finds it a minute later, so no answer is too fast for its usage. */
+function passMinutes(): void {
+  let now = 0;
+  vi.spyOn(Date, 'now').mockImplementation(() => (now += 60_000));
+}
+
+afterEach(() => { vi.restoreAllMocks(); });
 
 function makeReq(path: string): SerializedHttpRequest {
   const isResponses = path.includes('/responses');
@@ -478,6 +486,7 @@ describe('ant-agent usage and framing regressions', () => {
       : { status: 'completed', output: [isLast ? { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '42' }] } : item], usage: { input_tokens: 10, output_tokens: each, output_tokens_details: { reasoning_tokens: each } } });
     const req = makeReq(path);
     req.body = encoder.encode(JSON.stringify({ ...JSON.parse(decoder.decode(req.body)), ...limits }));
+    passMinutes();
     for (const rounds of [2, 5, 8]) {
       const inner = scripted([...Array(rounds).fill(false), true].map((isLast: boolean) => ({ body: JSON.stringify(answerOf(isLast)), stream: false })));
       const { body } = await new AntAgentProvider(inner, agent, { maxIterations: rounds }).handleRequest(req);
@@ -485,6 +494,29 @@ describe('ant-agent usage and framing regressions', () => {
       expect(usageForBilling(req.body, { statusCode: 200, body }).usage).toMatchObject({ inputTokens: 10 * (rounds + 1), outputTokens: output });
       expect(JSON.stringify(JSON.parse(decoder.decode(body)).usage)).toContain(`"reasoning_tokens":${output}`);
     }
+  });
+
+  it.each([
+    ['chat, fresh input', PATHS.chat, { prompt_tokens: 750_000 }, 0],
+    ['chat, cached input', PATHS.chat, { prompt_tokens: 750_000, prompt_tokens_details: { cached_tokens: 250_000 } }, 1_500_000],
+    ['messages, written and cached input', PATHS.messages, { input_tokens: 10_000, cache_creation_input_tokens: 490_000, cache_read_input_tokens: 250_000 }, 1_500_000],
+  ])('a loop reports no more input than a buyer counts: %s', async (_name, path, input, cached) => {
+    const isChat = path === PATHS.chat;
+    const answerOf = (isLast: boolean) => (isChat
+      ? { choices: [{ index: 0, message: isLast ? { role: 'assistant', content: '42' } : { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"facts"}' } }] }, finish_reason: isLast ? 'stop' : 'tool_calls' }], usage: { ...input, completion_tokens: 10 } }
+      : { type: 'message', role: 'assistant', content: [isLast ? { type: 'text', text: '42' } : { type: 'tool_use', id: 'toolu_1', name: 'antseed_load_knowledge', input: { name: 'facts' } }], stop_reason: isLast ? 'end_turn' : 'tool_use', usage: { ...input, output_tokens: 10 } });
+    const req = makeReq(path);
+    const run = async () => {
+      const inner = scripted([false, false, false, false, false, true].map((isLast) => ({ body: JSON.stringify(answerOf(isLast)), stream: false })));
+      const { body } = await new AntAgentProvider(inner, agent).handleRequest(req);
+      return usageForBilling(req.body, { statusCode: 200, body }).usage;
+    };
+    // Six calls in no time: a buyer counts only what a seller could add to its request that fast.
+    vi.spyOn(Date, 'now').mockReturnValue(1);
+    expect((await run()).inputTokens).toBe(req.body.length + 32_768);
+    passMinutes();
+    const inputTokens = req.body.length + 2_000_000;
+    expect(await run()).toEqual({ inputTokens, freshInputTokens: inputTokens - cached, cachedInputTokens: cached, outputTokens: 60 });
   });
 
   /** What call N sends before its stream breaks. The JSON answers go to the calls without a stream. */
