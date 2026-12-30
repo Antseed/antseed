@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer, request as httpRequest } from 'node:http'
+import { createServer, request as httpRequest, validateHeaderValue } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10948,6 +10948,8 @@ const EMPTY_ANSWER = { choices: [{ index: 0, message: { role: 'assistant', conte
 const RELAY_ERROR = 'event: error\ndata: upstream failed\n\n'
 /** An Anthropic stream's first frame. */
 const messageStart = (message: object): string => `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'first', type: 'message', role: 'assistant', model: 'gpt-5', content: [], stop_reason: null, stop_sequence: null, ...message } })}\n\n`
+/** Usage that counts no tokens today; releases before that read its cache hits on top of the input. */
+const OLDER_CACHED_USAGE = '{"usage":{"input_tokens":0,"prompt_tokens_details":{"cached_tokens":50000}}}'
 const PING = 'event: ping\ndata: {"type": "ping"}\n\n'
 const OVERLOADED = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n'
 const streamReset = (): never => { throw new Error('connection reset by peer') }
@@ -11199,12 +11201,20 @@ test('a stream stays with its seller once anything but a known opening frame cam
     ['an error with an unknown nested code', [OPENING_FRAME, 'event: error\ndata: {"type":"error","error":{"type":"server_error","code":"error"}}\n\n']],
     ['a chunk that names no role', ['data: {"choices":[{"index":0,"delta":{}}]}\n\n', RELAY_ERROR]],
     ['usage only billing reads', [OPENING_FRAME, ' data: {"usage":{"prompt_tokens":1000}}\n\n', RELAY_ERROR]],
+    // A seller on an older release may charge for these.
+    ['cached tokens only an older seller bills', [OPENING_FRAME, ` data: ${OLDER_CACHED_USAGE}\n\n`, RELAY_ERROR]],
+    ['the same, cut by the seller', [OPENING_FRAME, ` data: ${OLDER_CACHED_USAGE}\n\n`, 'event: error\ndata: The seller could not complete the request upstream\n\n']],
+    // A colony-pool worker is paid by its own reading, which joins data across blank lines and ends lines only at a line feed.
+    ['usage split over plain-text errors', [OPENING_FRAME, `event: error\ndata:  ${OLDER_CACHED_USAGE.slice(0, -1)}\n\nevent: error\ndata:  }\n\n`]],
+    ['usage behind a carriage return', [`data: {\r${OLDER_CACHED_USAGE.slice(1, -1)},\n data: x\ndata: ${OPENING_FRAME.slice('data: {'.length)}`, RELAY_ERROR]],
     ...([
       ['input tokens', { usage: { input_tokens: 5, output_tokens: 0 } }],
       ['output tokens', { usage: { input_tokens: 0, output_tokens: 1 } }],
       ['cache reads', { usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 9 } }],
       ['cache writes', { usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 9 } }],
       ['cached tokens only', { usage: { input_tokens_details: { cached_tokens: 9 } } }],
+      ['cached tokens only an older seller bills', { usage: { input_tokens: 0, prompt_tokens_details: { cached_tokens: 9 } } }],
+      ['the same, as a string', { usage: { input_tokens: 0, prompt_tokens_details: { cached_tokens: '9' } } }],
       ['usage in an unknown shape', { usage: [9] }],
       ['a content block', { content: [{ type: 'text', text: '' }] }],
       ['content in an unknown shape', { content: null }],
@@ -11220,6 +11230,42 @@ test('a stream stays with its seller once anything but a known opening frame cam
     assert.deepEqual(sent.map((attempt) => attempt.peerId), [cheap.peerId])
     assert.equal(res.statusCode, 200)
     assert.equal(res.body, (options?.startBody ?? '') + chunks.join(''))
+  })
+})
+
+test('a held stream whose head cannot be written fails as its seller\'s', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const badType = { 'content-type': 'text/event-stream\x01' }
+  for (const [name, headers, { path, waitMs = 0, refusals = 0 }] of [
+    ['a native stream that dropped', badType, {}],
+    // Translation sets its own content type, and the proxy passes on few other headers.
+    ['a translated stream that dropped', { 'content-type': 'text/event-stream', 'content-language': '\x01' }, { path: '/v1/responses' }],
+    ['a stream held for its full time', badType, { waitMs: 5_000 }],
+    ['a head refused for another reason', { 'content-type': 'text/event-stream' }, { refusals: 1 }],
+  ] as Array<[string, Record<string, string>, { path?: string; waitMs?: number; refusals?: number }]>) await t.test(name, async () => {
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+    const asked: string[] = []
+    ;(proxy as any)._node.sendRequestStream = (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+      asked.push(peer.peerId)
+      return streamingSellerStub([OPENING_FRAME], headers, { failAfterChunks: () => {
+        t.mock.timers.tick(waitMs)
+        return streamReset()
+      } })(peer, request, callbacks)
+    }
+    const failures: string[] = []
+    ;(proxy as any)._recordPeerFailure = (peerId: string) => { failures.push(peerId) }
+    const res = makeProxyResponse()
+    const writeHead = res.writeHead
+    let refusalsLeft = refusals
+    res.writeHead = function (statusCode: number, head: Record<string, string>) {
+      // As Node's own response does.
+      for (const [header, value] of Object.entries(head)) validateHeaderValue(header, value)
+      if (refusalsLeft-- > 0) throw new Error('head refused')
+      return writeHead.call(this, statusCode, head)
+    }
+    await (proxy as any)._handleRequest(makeProxyRequest({ ...(path ? { path } : {}), body: { model: 'gpt-5', messages: [], input: 'hi', stream: true } }), res)
+    assert.deepEqual([res.statusCode, res.destroyed, asked, failures], [502, false, [cheap.peerId], [cheap.peerId]])
   })
 })
 

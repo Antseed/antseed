@@ -76,8 +76,9 @@ const SELLER_ERROR_IDS = new Set<unknown>([
 const isBlank = (value: unknown): boolean => value === undefined || value === null || value === ''
 
 /** Whether a usage object holds any count above zero, also one billing no longer reads: a seller on an older release may charge for it. */
-const hasCount = (value: unknown): boolean => typeof value === 'number' ? value > 0
-  : typeof value === 'object' && value !== null && Object.values(value).some(hasCount)
+const hasCount = (value: unknown): boolean => typeof value === 'object' && value !== null
+  ? Object.values(value).some(hasCount)
+  : Number(value) > 0 // Billing reads a count sent as a string too.
 
 /** An Anthropic `message_start` that only names the message: no content, no stop reason, and no usage. */
 function isBareMessageStart(event: Json): boolean {

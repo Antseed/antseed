@@ -2,7 +2,7 @@ import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
-import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer, validateHeaderValue, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import {
   STREAM_ERROR_CODE_TRAILER,
   STREAM_ERROR_MESSAGE_TRAILER,
@@ -6829,6 +6829,8 @@ export class BuyerProxy {
             }
             pendingStreamHead = { statusCode: adaptedStartResponse.statusCode, headers: streamingHeaders, at }
             if (hold) {
+              // A head Node refuses to write fails here, as it does when nothing is held, and not once the hold ends.
+              for (const [name, value] of Object.entries(streamingHeaders)) validateHeaderValue(name, value)
               held = []
               holdTimer = setTimeout(() => {
                 // A head Node refuses to write must not throw out of a timer.
@@ -7071,7 +7073,11 @@ export class BuyerProxy {
       }
     } catch (err) {
       // Never retried: a seller whose connection dropped finishes the answer and charges for it.
-      releaseHeld()
+      try {
+        releaseHeld()
+      } catch {
+        // The head could not be written: the failure is answered below, as if nothing was held.
+      }
       pendingStreamHead = null
       const latencyMs = Date.now() - startTime
       const timedOut = sellerClock.deadlineSignal.aborted && !requestSignal.aborted

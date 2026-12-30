@@ -1,4 +1,4 @@
-import { extractUsage, isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
+import { extractUsage, extractUsageBeforeDetailsSubset, isEncryptedReasoning, isStreamError, parseJsonObject } from '@antseed/api-adapter';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 import { readStreamEvents, UsageTally, type ResponseUsage, type StreamEvent, type UsageReader } from './response-usage.js';
 
@@ -235,10 +235,10 @@ export function boundedUsage(
   };
 }
 
-/** An answer's usage figure, and whether it is a stream that reported it failed, read in one pass. */
-function readAnswer(body: Uint8Array, read: UsageReader = extractUsage): { usage: ResponseUsage; failed: boolean } {
+/** The usage an answer reports, whether it is a stream that reported it failed, and whether its seller cut it, read in one pass. */
+function readAnswer(body: Uint8Array, read: UsageReader = extractUsage): { usage: ResponseUsage; failed: boolean; cutBySeller: boolean } {
   const whole = parseJsonObject(body);
-  if (whole) return { usage: read(whole), failed: false };
+  if (whole) return { usage: read(whole), failed: false, cutBySeller: false };
   const tally = new UsageTally(read);
   let failed = false;
   let last: StreamEvent | undefined;
@@ -247,17 +247,26 @@ function readAnswer(body: Uint8Array, read: UsageReader = extractUsage): { usage
     failed ||= reportsFailure(event);
     last = event;
   }
-  // The seller bills nothing for a stream its provider threw in, whatever usage came before.
   const cutBySeller = last !== undefined && last.names.includes('error') && last.data === PROVIDER_FAILURE_MESSAGE;
-  return { usage: cutBySeller ? new UsageTally(read).usage : tally.usage, failed };
+  return { usage: tally.usage, failed, cutBySeller };
 }
 
 const reportsTokens = (usage: ResponseUsage): boolean => usage.inputTokens + usage.outputTokens > 0;
 
-/** Whether `body`, all the seller sent, is a failed stream `usageForBilling` bills nothing for. */
+/** A carriage return with no line feed after it: a line end to some stream readers and not to others. */
+const LONE_CARRIAGE_RETURN = /\r(?!\n)/;
+
+/**
+ * Whether `body`, all the seller sent, is a failed stream no seller can charge for, so asking another
+ * seller cannot pay twice. Stricter than `usageForBilling`: usage counts also as an older seller reads it,
+ * and before the seller cut the stream (a colony-pool worker is paid by its own usage), and a stream whose
+ * lines two readers may split differently is never one.
+ */
 export function failedStreamOwesNothing(body: Uint8Array): boolean {
   const { usage, failed } = readAnswer(body);
-  return failed && !reportsTokens(usage);
+  return failed && !reportsTokens(usage)
+    && !reportsTokens(readAnswer(body, extractUsageBeforeDetailsSubset).usage)
+    && !LONE_CARRIAGE_RETURN.test(decoder.decode(body));
 }
 
 /**
@@ -275,7 +284,9 @@ export function usageForBilling(
   /** How the answer's usage figure is read; only the buyer's check of an older seller's charge passes another. */
   read?: UsageReader,
 ): { usage: ResponseUsage; estimated: boolean; owesNothing: boolean } {
-  const { usage, failed } = readAnswer(response.body, read);
+  const { usage: reported, failed, cutBySeller } = readAnswer(response.body, read);
+  // The seller bills nothing for a stream its provider threw in, whatever usage came before.
+  const usage = cutBySeller ? new UsageTally(read).usage : reported;
   const owesNothing = failed && !reportsTokens(usage);
   const estimate = requestBody && response.statusCode < 400 && !failed && !reportsTokens(usage)
     ? estimateChatAnswerUsage(requestBody, response.body)

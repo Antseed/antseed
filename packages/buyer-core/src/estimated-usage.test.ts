@@ -127,7 +127,17 @@ describe('usageForBilling of a stream that failed', () => {
     const body = encoder.encode(stream);
     const billed = usageForBilling(requestBody, { statusCode: 200, body });
     expect(billed).toMatchObject({ usage: { inputTokens, outputTokens: 0 }, estimated: false, owesNothing });
-    expect(failedStreamOwesNothing(body)).toBe(owesNothing);
+    // Usage before a seller's cut is billed at nothing, but no reason to pay another seller too.
+    expect(failedStreamOwesNothing(body)).toBe(owesNothing && !stream.includes('"input_tokens":1000'));
+  });
+
+  it('counts a failed stream as payable when an older seller reading reports cached tokens', () => {
+    const cachedOnly = 'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"test-model","content":[],"usage":{"input_tokens":0,"prompt_tokens_details":{"cached_tokens":"1000"}}}}\n\n';
+    const leadingSpace = ' data: {"usage":{"input_tokens":0,"prompt_tokens_details":{"cached_tokens":1000}}}\n\n';
+    // A worker's sealed answer is charged by its own usage, so the seller's cut does not clear it either.
+    for (const stream of [cachedOnly + overloaded, leadingSpace + overloaded, leadingSpace + cut]) {
+      expect(failedStreamOwesNothing(encoder.encode(stream)), stream).toBe(false);
+    }
   });
 });
 
