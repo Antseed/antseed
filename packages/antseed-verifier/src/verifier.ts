@@ -168,11 +168,12 @@ export async function runVerify(
   const ok = requiredCaps.every((id) => claims.some((c) => c.claim === claimId(id) && c.ok))
   const nodeClaimPassed = claims.some((c) => c.claim === claimId(NODE_TEE_CAP_ID) && c.ok)
   const sellerConfig = nodeClaimPassed ? round.sellerNode?.sellerConfig : undefined
-  // The collateral behind each verified TDX quote, by cap id: with the evidence, enough to verify it again later.
-  const collateral = [...parsedByCap].flatMap(([id, parsed]) => (parsed.collateral !== undefined ? [[id, parsed.collateral]] : []))
+  // What each TDX quote was verified with, by cap id: with the evidence, enough to replay the check
+  // as of then (TdxVerificationRecord). It says nothing about the quote's validity today.
+  const tdxCollateral = Object.fromEntries([...parsedByCap].flatMap(([id, parsed]) => (parsed.verifiedWith ? [[id, parsed.verifiedWith]] : [])))
   const metadata = {
     ...(sellerConfig ? { sellerConfig } : {}),
-    ...(collateral.length > 0 ? { tdxCollateral: Object.fromEntries(collateral) } : {}),
+    ...(Object.keys(tdxCollateral).length > 0 ? { tdxCollateral } : {}),
   }
   return Object.keys(metadata).length > 0 ? { ok, claims, metadata } : { ok, claims }
 }

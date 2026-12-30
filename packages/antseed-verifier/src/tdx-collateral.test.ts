@@ -7,7 +7,7 @@ const HOUR = 3600
 const DAY = 24 * HOUR
 const START = Date.UTC(2030, 0, 1) / 1000
 
-interface FakeQuote { fmspc: string; machine: string; encryptedPpid?: boolean; tcb?: number }
+interface FakeQuote { fmspc: string; machine: string; encryptedPpid?: boolean; forged?: boolean; level?: number }
 interface FakeCollateral { tcb_info: string; qe_identity: string; root_ca_crl: number[]; pck_crl: number[] | string; pck_certificate_chain: string | null }
 
 /** The stub collateral service: what it answers with, and how often it was asked. */
@@ -18,13 +18,15 @@ const service = vi.hoisted(() => ({
   nextUpdate: { tcb: 0, qe: 0, rootCrl: 0, pckCrl: 0 },
   /** Replaces the PCK CRL. */
   pckCrl: undefined as number[] | string | undefined,
-  /** The newest TCB the collateral knows: a quote with a newer one is OutOfDate. */
-  tcb: 0,
-  /** Raised, collateral fetched before no longer verifies any quote. */
-  minTcb: 0,
+  /** Intel's policy: the status of each TCB level of the platform, and when it was issued. */
+  levels: {} as Record<number, string>,
+  issued: 0,
+  /** How long a fetch takes. */
+  fetchSecs: 0,
 }))
 
 const now = () => Math.floor(Date.now() / 1000)
+const later = (secs: number) => vi.setSystemTime(Date.now() + secs * 1000)
 const iso = (secs: number) => new Date(secs * 1000).toISOString().replace('.000', '')
 
 /** A DER element, with the long length form where it is needed. */
@@ -60,10 +62,11 @@ vi.mock('@phala/dcap-qvl', () => {
   const getCollateral = async (_url: string, bytes: Uint8Array): Promise<FakeCollateral> => {
     service.fetches += 1
     if (service.down) throw new Error('Failed to fetch TCB info: 503')
+    later(service.fetchSecs)
     const quote = parse(bytes)
     const { tcb, qe, rootCrl, pckCrl } = service.nextUpdate
     return {
-      tcb_info: JSON.stringify({ fmspc: quote.fmspc, nextUpdate: iso(now() + tcb), minTcb: service.minTcb, tcb: service.tcb }),
+      tcb_info: JSON.stringify({ fmspc: quote.fmspc, issueDate: iso(service.issued), nextUpdate: iso(now() + tcb), levels: service.levels }),
       qe_identity: JSON.stringify({ nextUpdate: iso(now() + qe) }),
       root_ca_crl: crl(utcTime(now() + rootCrl)),
       pck_crl: service.pckCrl ?? crl(generalizedTime(now() + pckCrl)),
@@ -72,13 +75,17 @@ vi.mock('@phala/dcap-qvl', () => {
   }
   const verify = (bytes: Uint8Array, collateral: FakeCollateral, nowSecs: number) => {
     const quote = parse(bytes)
-    const tcb = JSON.parse(collateral.tcb_info) as { fmspc: string; nextUpdate: string; minTcb: number; tcb: number }
+    const tcb = JSON.parse(collateral.tcb_info) as { fmspc: string; nextUpdate: string; levels: Record<number, string> }
     if (nowSecs > Date.parse(tcb.nextUpdate) / 1000) throw new Error('TCBInfo expired')
     if (tcb.fmspc !== quote.fmspc) throw new Error('Fmspc mismatch')
-    if (tcb.minTcb < service.minTcb) throw new Error('No matching TCB level found')
     // The real library prefers the collateral's chain, and checks this machine's signature with it.
     if (collateral.pck_certificate_chain !== quote.machine) throw new Error('Signature is invalid for qe_report in quote')
-    return { status: (quote.tcb ?? 0) > tcb.tcb ? 'OutOfDate' : 'UpToDate', report: { asTd10: () => null } }
+    if (quote.forged) throw new Error('ISV enclave report signature is invalid')
+    // Like the library, it judges the TCB last, and throws for some of its verdicts.
+    const status = tcb.levels[quote.level ?? 0]
+    if (status === undefined) throw new Error('No matching TCB level found')
+    if (status === 'Revoked') throw new Error('TCB status is invalid: Revoked')
+    return { status, report: { asTd10: () => null } }
   }
   return {
     default: {
@@ -99,15 +106,13 @@ const check = (bytes = quote()) => verifyQuote(bytes, undefined, now())
 
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date'], now: START * 1000 })
-  Object.assign(service, { fetches: 0, down: false, minTcb: 0, tcb: 0, pckCrl: undefined, nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY, rootCrl: 30 * DAY, pckCrl: 30 * DAY } })
+  Object.assign(service, { fetches: 0, down: false, levels: { 0: 'UpToDate' }, issued: START, fetchSecs: 0, pckCrl: undefined, nextUpdate: { tcb: 30 * DAY, qe: 30 * DAY, rootCrl: 30 * DAY, pckCrl: 30 * DAY } })
   // A fresh module, and so an empty cache, per test.
   vi.resetModules()
   ;({ defaultVerifyQuote: verifyQuote } = await import('./caps/tee-tdx.js'))
   ;({ runVerify } = await import('./verifier.js'))
 })
 afterEach(() => { vi.useRealTimers() })
-
-const later = (secs: number) => vi.setSystemTime(Date.now() + secs * 1000)
 
 describe('TDX collateral cache', () => {
   it('fetches collateral once for repeated checks of the same platform', async () => {
@@ -120,7 +125,7 @@ describe('TDX collateral cache', () => {
 
   it('shares collateral between machines of one platform, each with its own certificate chain', async () => {
     await check(quote('00', 'machine-a'))
-    await expect(check(quote('00', 'machine-b'))).resolves.toMatchObject({ collateral: { pck_certificate_chain: 'machine-b' } })
+    await expect(check(quote('00', 'machine-b'))).resolves.toMatchObject({ verifiedWith: { collateral: { pck_certificate_chain: 'machine-b' } } })
     expect(service.fetches).toBe(1)
   })
 
@@ -194,43 +199,66 @@ describe('TDX collateral cache', () => {
     expect(service.fetches).toBe(2)
   })
 
-  it('fetches fresh collateral when the cached one gives an unacceptable TCB status', async () => {
+  /** A second TCB level of the same platform. */
+  const otherLevel = quote('00', 'machine-b', { level: 1 })
+
+  it.each([{ 0: 'UpToDate' }, { 0: 'UpToDate', 1: 'Revoked' }, { 0: 'UpToDate', 1: 'OutOfDate' }] as Record<number, string>[])(
+    'lets fresh collateral decide when the cached one does not pass the quote (%j), and keeps the fresh one', async (levels) => {
+      service.levels = levels
+      await check()
+      service.levels = { 0: 'UpToDate', 1: 'UpToDate' }
+      await expect(check(otherLevel)).resolves.toMatchObject({ status: 'UpToDate' })
+      expect(service.fetches).toBe(2)
+      await check(otherLevel)
+      await check()
+      expect(service.fetches).toBe(2)
+    })
+
+  it.each([{ 0: 'OutOfDate', 1: 'OutOfDate' }, { 0: 'OutOfDate', 1: 'Revoked' }, { 0: 'OutOfDate' }] as Record<number, string>[])(
+    'drops the superseded policy when a refresh does not pass the quote that asked for it (%j)', async (levels) => {
+      service.levels = { 0: 'UpToDate', 1: 'OutOfDate' }
+      await check()
+      Object.assign(service, { levels, issued: START + 1 })
+      await check(otherLevel).catch(() => {})
+      expect(service.fetches).toBe(2)
+      await expect(check()).resolves.toMatchObject({ status: 'OutOfDate' })
+    })
+
+  it('drops the superseded policy when the newer one cannot be cached', async () => {
+    service.levels = { 0: 'UpToDate', 1: 'OutOfDate' }
     await check()
-    service.tcb = 1
-    const updated = quote('00', 'machine-b', { tcb: 1 })
-    await expect(check(updated)).resolves.toMatchObject({ status: 'UpToDate' })
-    expect(service.fetches).toBe(2)
-    await check(updated)
-    expect(service.fetches).toBe(2)
+    Object.assign(service, { levels: { 0: 'OutOfDate', 1: 'OutOfDate' }, issued: START + 1, pckCrl: [] })
+    await check(otherLevel)
+    await expect(check()).resolves.toMatchObject({ status: 'OutOfDate' })
   })
 
-  it('does not cache collateral that gives an unacceptable TCB status, and keeps the entry it has', async () => {
-    const outdated = quote('00', 'machine-b', { tcb: 1 })
-    await expect(check(outdated)).resolves.toMatchObject({ status: 'OutOfDate' })
+  it('does not replace a newer policy with an older one', async () => {
+    Object.assign(service, { levels: { 0: 'UpToDate', 1: 'OutOfDate' }, issued: START + 1 })
     await check()
-    expect(service.fetches).toBe(2)
-    await expect(check(outdated)).resolves.toMatchObject({ status: 'OutOfDate' })
-    expect(service.fetches).toBe(3)
-    await check()
-    expect(service.fetches).toBe(3)
-  })
-
-  it('fetches fresh collateral when the cached one does not verify the quote, and keeps the fresh one', async () => {
-    await check()
-    service.minTcb = 1
+    Object.assign(service, { levels: { 0: 'OutOfDate', 1: 'OutOfDate' }, issued: START })
+    await check(otherLevel)
     await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
     expect(service.fetches).toBe(2)
+  })
+
+  it('asks again for every quote with an unacceptable TCB status, and reuses the collateral for others', async () => {
+    service.levels = { 0: 'UpToDate', 1: 'OutOfDate' }
+    await expect(check(otherLevel)).resolves.toMatchObject({ status: 'OutOfDate' })
+    await check()
+    expect(service.fetches).toBe(1)
+    await expect(check(otherLevel)).resolves.toMatchObject({ status: 'OutOfDate' })
     await check()
     expect(service.fetches).toBe(2)
   })
 
-  it('keeps the cached collateral when a quote fails with fresh collateral too', async () => {
+  it('keeps the cached collateral when a refresh fails or its quote is forged', async () => {
     await check()
     service.down = true
-    service.minTcb = 1
-    await expect(check()).rejects.toThrow('Failed to fetch TCB info: 503')
-    service.minTcb = 0
+    await expect(check(otherLevel)).rejects.toThrow('Failed to fetch TCB info: 503')
+    service.down = false
+    await expect(check(quote('00', 'machine-b', { forged: true }))).rejects.toThrow('ISV enclave report signature is invalid')
     await expect(check()).resolves.toMatchObject({ status: 'UpToDate' })
+    expect(service.fetches).toBe(3)
   })
 
   it('keeps a bounded number of platforms and drops the oldest', async () => {
@@ -246,7 +274,7 @@ describe('TDX collateral cache', () => {
 
   it('verifies a quote that names no platform without the cache', async () => {
     await check(quote('00', 'machine-a', { encryptedPpid: true }))
-    await expect(check(quote('00', 'machine-a', { encryptedPpid: true }))).resolves.toMatchObject({ collateral: { pck_certificate_chain: 'machine-a' } })
+    await expect(check(quote('00', 'machine-a', { encryptedPpid: true }))).resolves.toMatchObject({ verifiedWith: { collateral: { pck_certificate_chain: 'machine-a' } } })
     expect(service.fetches).toBe(2)
   })
 })
@@ -259,22 +287,29 @@ describe('TDX collateral in the verdict', () => {
     fetchFromSeller: async () => ({ statusCode: 200, headers: {}, body: encodeAttestResponse(evidence) }),
   })
 
-  it('returns the collateral each quote was verified with, fetched or cached, enough to verify it again', async () => {
+  it('returns what each quote was verified with, enough to verify it again after the collateral expired', async () => {
+    service.fetchSecs = 2
     const evidence = { [NODE_TEE_CAP_ID]: encodeTeeTdxEvidence(quote()) }
-    const fetched = await verdict(evidence)
-    const cached = await verdict(evidence)
+    const record = async () => ((await verdict(evidence)).metadata?.['tdxCollateral'] as Record<string, { collateral: FakeCollateral; verifiedAt: number }>)[NODE_TEE_CAP_ID]!
+    const fetched = await record()
+    // The time after the fetch, not the start of the round.
+    expect(fetched.verifiedAt).toBe(START + 2)
+    later(300)
+    const cached = await record()
+    expect(cached).toStrictEqual({ collateral: fetched.collateral, verifiedAt: START + 302 })
     expect(service.fetches).toBe(1)
-    expect(cached.metadata).toStrictEqual(fetched.metadata)
-    const { [NODE_TEE_CAP_ID]: collateral } = cached.metadata?.['tdxCollateral'] as Record<string, unknown>
-    // Stored as JSON and verified again without the service.
+
+    // Stored as JSON and verified again a month later, without the service.
+    const stored = JSON.parse(JSON.stringify(cached)) as typeof cached
     service.down = true
-    await expect(verifyQuote(quote(), JSON.parse(JSON.stringify(collateral)), now())).resolves.toMatchObject({ status: 'UpToDate', collateral })
-    expect(service.fetches).toBe(1)
+    later(31 * DAY)
+    await expect(verifyQuote(quote(), stored.collateral, now())).rejects.toThrow('TCBInfo expired')
+    await expect(verifyQuote(quote(), stored.collateral, stored.verifiedAt)).resolves.toMatchObject({ status: 'UpToDate', verifiedWith: stored })
   })
 
   it('keeps the cached collateral intact when a caller changes the returned one', async () => {
     const evidence = { [NODE_TEE_CAP_ID]: encodeTeeTdxEvidence(quote()) }
-    const returned = async () => ((await verdict(evidence)).metadata?.['tdxCollateral'] as Record<string, FakeCollateral>)[NODE_TEE_CAP_ID]!
+    const returned = async () => ((await verdict(evidence)).metadata?.['tdxCollateral'] as Record<string, { collateral: FakeCollateral }>)[NODE_TEE_CAP_ID]!.collateral
     const fetched = await returned()
     const original = structuredClone(fetched)
     fetched.root_ca_crl.length = 0
