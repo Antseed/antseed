@@ -18,7 +18,7 @@ import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, CS_SELLER
 import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
 import { PROVIDER_CLAIMS_CAP_ID, claimsReportData } from './caps/provider-claims.js'
 import { MAX_ATTESTED_BODY_INJECT_LENGTH, MAX_ATTESTED_CONFIG_JSON_LENGTH } from './index.js'
-import { TEST_IMAGE, appCompose, bootEvents, referenceCompose, testBuilds, withSellerConfigContent } from './dstack-build.fixture.js'
+import { ALLOWED_BODY_INJECT, REFUSED_BODY_INJECTS, TEST_IMAGE, appCompose, bootEvents, referenceCompose, testBuilds, withSellerConfigContent } from './dstack-build.fixture.js'
 import {
   MAX_ATTESTED_BODY_INJECT_LENGTH as NODE_MAX_ATTESTED_BODY_INJECT_LENGTH,
   MAX_ATTESTED_CONFIG_JSON_LENGTH as NODE_MAX_ATTESTED_CONFIG_JSON_LENGTH,
@@ -405,9 +405,9 @@ describe('runVerify — attested sellerConfig metadata', () => {
     },
   })
 
-  /** What is returned for sampleConfig: the fixed list of fields, and addresses as their origin only. */
+  /** What is returned for sampleConfig: the fixed list of fields. */
   const returnedConfig = (upstreamModel = 'vendor/model-a') => JSON.stringify({
-    seller: { providers: { primary: { plugin: 'openai', baseUrl: 'https://api.example.com', services: { 'model-a': { upstreamModel } } } } },
+    seller: { providers: { primary: { plugin: 'openai', baseUrl: 'https://api.example.com/v1', services: { 'model-a': { upstreamModel } } } } },
   })
 
   /** Every copy handed out must be one the buyer's parser accepts unchanged. */
@@ -484,7 +484,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
 
   it.each([
     { label: 'unset', bodyInject: undefined },
-    { label: 'set', bodyInject: '{"custom_flag":true}' },
+    { label: 'set', bodyInject: ALLOWED_BODY_INJECT },
   ])('emits metadata.sellerConfig for passing dstack and Confidential Space nodes (bodyInject $label) and round-trips through parseAttestedSellerConfig', async ({ bodyInject }) => {
     const dstackRes = await runDstackWith(sampleConfig, bodyInject)
     expect(dstackRes.ok).toBe(true)
@@ -530,15 +530,15 @@ describe('runVerify — attested sellerConfig metadata', () => {
         providers: {
           primary: {
             plugin: '@antseed/provider-openai',
-            baseUrl: 'https://api.example.com/example-secret/v1?key=example-secret#example-secret',
+            baseUrl: 'https://api.example.com/gateway/v1/?key=example-secret#example-secret',
             apiKeyEnv: 'OPENAI_API_KEY',
-            pathRewrite: { '/v1/chat/completions': '/example-secret' },
+            pathRewrite: { '/v1/chat/completions': '/route-a/chat/completions', '/v1/responses': '/route-b?key=example-secret', '/v1/models': '/route-c#example-secret' },
             defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, ...hidden },
             fallbackUpstreams: [
               {
-                baseUrl: 'https://fallback.example.com:8443/example-secret?key=example-secret',
+                baseUrl: 'https://fallback.example.com:8443/backup/',
                 apiKeyEnv: 'OPENAI_API_KEY',
-                pathRewrite: { '/v1/chat/completions': '/example-secret' },
+                pathRewrite: { '/v1/chat/completions': '/route-d' },
                 services: { 'model-a': { upstreamModel: 'fallback/model-a', ...hidden }, 'model-b': {}, 'model-d': null, 'model-e': 'example-secret' },
               },
               { baseUrl: 'https://all.example.com' },
@@ -564,9 +564,10 @@ describe('runVerify — attested sellerConfig metadata', () => {
     const returned = { seller: { providers: {
       primary: {
         plugin: '@antseed/provider-openai',
-        baseUrl: 'https://api.example.com',
+        baseUrl: 'https://api.example.com/gateway/v1/?…',
+        pathRewrite: { '/v1/chat/completions': '/route-a/chat/completions', '/v1/responses': '/route-b?…', '/v1/models': '/route-c#…' },
         fallbackUpstreams: [
-          { baseUrl: 'https://fallback.example.com:8443', services: { 'model-a': { upstreamModel: 'fallback/model-a' }, 'model-b': {}, 'model-d': {}, 'model-e': {} } },
+          { baseUrl: 'https://fallback.example.com:8443/backup', pathRewrite: { '/v1/chat/completions': '/route-d' }, services: { 'model-a': { upstreamModel: 'fallback/model-a' }, 'model-b': {}, 'model-d': {}, 'model-e': {} } },
           { baseUrl: 'https://all.example.com' },
         ],
         services: {
@@ -585,12 +586,12 @@ describe('runVerify — attested sellerConfig metadata', () => {
     // Also with repeated keys: the last one counts, and the earlier one is not returned either.
     const repeated = `{"seller":${JSON.stringify({ alerts, providers: hidden })},${JSON.stringify(complete).slice(1)}`
     for (const config of [JSON.stringify(complete, null, 2), repeated]) {
-      const res = await run(config, '{"custom_flag":true}')
+      const res = await run(config, ALLOWED_BODY_INJECT)
       expect(findClaim(res, NODE)).toMatchObject({ ok: true })
       expect(res.ok).toBe(true)
       const { configJson, ...others } = res.metadata?.['sellerConfig'] as { configJson: string }
       expect(JSON.parse(configJson)).toStrictEqual(returned)
-      expect(others).toStrictEqual({ platform, bodyInject: '{"custom_flag":true}' })
+      expect(others).toStrictEqual({ platform, bodyInject: ALLOWED_BODY_INJECT })
       expect(JSON.stringify(res)).not.toMatch(/example-secret|OPENAI_API_KEY|ALERTS_TELEGRAM/)
     }
 
@@ -602,11 +603,43 @@ describe('runVerify — attested sellerConfig metadata', () => {
     expect(refused.metadata).toBeUndefined()
   })
 
+  it.each([
+    { platform: 'dstack', run: runDstackWith },
+    { platform: 'confidential-space', run: runConfidentialSpaceWith },
+  ])('fails a $platform seller node that sets OPENAI_BODY_INJECT_JSON to anything but the allowed setting', async ({ run }) => {
+    for (const inject of REFUSED_BODY_INJECTS) {
+      const res = await run(sampleConfig, inject)
+      expect(res.ok, inject).toBe(false)
+      expect(findClaim(res, NODE), inject).toMatchObject({ ok: false, detail: expect.stringMatching(/environment OPENAI_BODY_INJECT_JSON /) })
+      expect(res.metadata, inject).toBeUndefined()
+    }
+  })
+
+  it.each([
+    { platform: 'dstack', run: runDstackWith },
+    { platform: 'confidential-space', run: runConfidentialSpaceWith },
+  ])('returns the paths and path rewrites of the $platform config beside its model names', async ({ run }) => {
+    const services = { 'model-a': { upstreamModel: 'vendor/model-b' } }
+    const primary = {
+      plugin: 'openai',
+      baseUrl: 'https://api.example.com/route/v1',
+      pathRewrite: { '/v1/chat/completions': '/chat' },
+      fallbackUpstreams: [{ baseUrl: 'https://backup.example.com/backup', pathRewrite: { '/v1/chat/completions': '/other' }, services }],
+      services,
+    }
+    const res = await run(JSON.stringify({ seller: { providers: { primary: { ...primary, apiKeyEnv: 'OPENAI_API_KEY' } } } }))
+    // A model served under another name is shown, not refused.
+    expect(res.ok).toBe(true)
+    const { configJson } = res.metadata?.['sellerConfig'] as { configJson: string }
+    expect(JSON.parse(configJson)).toStrictEqual({ seller: { providers: { primary } } })
+    // The upstream hosts are still reported as origins.
+    expect(findClaim(res, claimId('seller-node-upstreams'))?.detail).toBe('https://api.example.com, https://backup.example.com')
+  })
+
   it('enforces exact 8,192 / 8,193 bodyInject boundaries (setting bodyInjectOmitted: true above cap while preserving configJson)', async () => {
     const makeInjectOfLength = (totalLength: number): string => {
-      const prefix = '{"pad":"'
-      const suffix = '"}'
-      const out = `${prefix}${'x'.repeat(totalLength - prefix.length - suffix.length)}${suffix}`
+      // Only the allowed setting passes; spaces around it don't change it.
+      const out = ALLOWED_BODY_INJECT.padEnd(totalLength)
       expect(out.length).toBe(totalLength)
       return out
     }
@@ -663,7 +696,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
   })
 
   it('returns the same for a gzipped Confidential Space config as for the plain one', async () => {
-    const inject = '{"custom_flag":true}'
+    const inject = ALLOWED_BODY_INJECT
     const plain = await runConfidentialSpaceWith(sampleConfig, inject)
     const gzipped = await runConfidentialSpaceWith(sampleConfig, inject, true)
     expect(gzipped.ok).toBe(true)
@@ -677,7 +710,7 @@ describe('runVerify — attested sellerConfig metadata', () => {
       [MAX_ATTESTED_CONFIG_JSON_LENGTH + 1, false],
       [MAX_SELLER_CONFIG_BYTES, false],
     ] as const) {
-      const res = await runConfidentialSpaceWith(sampleConfig.padEnd(length), '{"custom_flag":true}', true)
+      const res = await runConfidentialSpaceWith(sampleConfig.padEnd(length), ALLOWED_BODY_INJECT, true)
       expect(res.ok).toBe(true)
       expect(findClaim(res, NODE)?.ok).toBe(true)
       expect(findClaim(res, claimId('seller-node-upstreams'))?.ok).toBe(true)

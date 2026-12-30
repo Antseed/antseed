@@ -23,6 +23,8 @@ export interface SellerUpstream {
 
 /** Literal environment variable holding extra JSON fields merged into OpenAI request bodies. */
 export const BODY_INJECT_ENV = 'OPENAI_BODY_INJECT_JSON'
+/** The only fields a TEE seller may add to a request: they turn off the system prompt Venice adds by default. */
+const ALLOWED_BODY_INJECT = JSON.stringify({ venice_parameters: { include_venice_system_prompt: false } })
 /** Defensive character-length caps matching `parseAttestedSellerConfig` in `@antseed/node/tee-status`. */
 export const MAX_ATTESTED_CONFIG_JSON_LENGTH = 262_144
 export const MAX_ATTESTED_BODY_INJECT_LENGTH = 8_192
@@ -32,8 +34,10 @@ export interface AttestedSellerConfig {
   platform: 'dstack' | 'confidential-space'
   /**
    * A fixed list of fields of the attested seller config, as JSON: per provider in `seller.providers`
-   * its `plugin`, `baseUrl` (origin only, absent when not configured), `fallbackUpstreams` (`baseUrl` as origin, `upstreamModel`
-   * per service) and `services` (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`).
+   * its `plugin`, `baseUrl` (origin and path, absent when not configured), `pathRewrite`, `fallbackUpstreams` (`baseUrl`,
+   * `pathRewrite` and `upstreamModel` per service; one without `pathRewrite` uses the provider's) and `services`
+   * (`upstreamModel`, `imageEditModel`, `extraProtocols`, `enabled`). A query or fragment is cut to `?…` or `#…`, since it may hold a key.
+   * It shows what the seller node asks its upstreams for, not which model they answer with.
    */
   configJson: string
   bodyInject?: string
@@ -61,7 +65,7 @@ const RPC_ENVS = ['ANTSEED_BASE_RPC_URL', 'ANTSEED_BASE_FALLBACK_RPC_URLS']
 /**
  * Settings an operator may set in the open (the buyer reads them): the peer id, provider
  * attestation settings, the request-body fields the openai plugin adds (OPENAI_BODY_INJECT_JSON,
- * which cannot change where a request goes) and the Base RPC URLs (they never see a request;
+ * whose value checkBodyInject limits) and the Base RPC URLs (they never see a request;
  * URLs holding API keys belong in secrets, since buyers read open settings).
  */
 const LITERAL_ENV_NAMES = new Set(['ANTSEED_TEE_PEER_ID', ...RPC_ENVS, BODY_INJECT_ENV])
@@ -121,6 +125,12 @@ export function parseJson(text: string, what: string): unknown {
   } catch {
     throw new RuleError(`${what} is not JSON`)
   }
+}
+
+/** A non-empty OPENAI_BODY_INJECT_JSON may only be the allowed setting; returns it as written. */
+export function checkBodyInject(value: string): string {
+  check(JSON.stringify(parseJson(value, `environment ${BODY_INJECT_ENV}`)) === ALLOWED_BODY_INJECT, `environment ${BODY_INJECT_ENV} may only be ${ALLOWED_BODY_INJECT}`)
+  return value
 }
 
 /** A configured upstream URL, which must be https without credentials. */

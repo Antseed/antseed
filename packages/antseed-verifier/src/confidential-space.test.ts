@@ -5,7 +5,7 @@ import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify, type
 import { CS_AUDIENCE, CS_ISSUER, CS_SECRETS_ENV, CS_SELLER_CONFIG_ENV, CS_SELLER_CONFIG_GZ_ENV, CS_STATE_ENV, MAX_SELLER_CONFIG_BYTES, checkConfidentialSpaceClaims, confidentialSpaceNonce, parseStateLocation, sellerConfigText } from './confidential-space.js'
 import { NODE_TEE_CAP_ID, NODE_UPSTREAMS_CLAIM, encodeConfidentialSpaceEvidence, nodeTeeCapability, providerTeeCapability, verifyTdxEvidence } from './caps/tee-tdx.js'
 import { claimId, computeReportData } from './shared.js'
-import { TEST_IMAGE } from './dstack-build.fixture.js'
+import { ALLOWED_BODY_INJECT, REFUSED_BODY_INJECTS, TEST_IMAGE } from './dstack-build.fixture.js'
 import record from './image-build.fixture.json' with { type: 'json' }
 
 const NONCE = randomBytes(32)
@@ -57,7 +57,7 @@ describe('checkConfidentialSpaceClaims', () => {
   })
 
   it('extracts literal OPENAI_BODY_INJECT_JSON when non-empty and omits it when unset or empty', () => {
-    const inject = '{"custom_flag":true}'
+    const inject = ALLOWED_BODY_INJECT
     expect(check(claims({}, { OPENAI_BODY_INJECT_JSON: inject }))).toEqual({
       image: TEST_IMAGE,
       upstreams: [{ provider: 'venice', plugin: 'openai', origin: 'https://api.venice.ai' }],
@@ -68,6 +68,14 @@ describe('checkConfidentialSpaceClaims', () => {
     const withEmpty = check(claims({}, { OPENAI_BODY_INJECT_JSON: '' }))
     expect(withEmpty).not.toHaveProperty('error')
     expect(withEmpty).not.toHaveProperty('bodyInject')
+  })
+
+  it('accepts only the one allowed OPENAI_BODY_INJECT_JSON setting', () => {
+    expect(check(claims({}, { OPENAI_BODY_INJECT_JSON: ALLOWED_BODY_INJECT }))).not.toHaveProperty('error')
+    expect(check(claims({}, { OPENAI_BODY_INJECT_JSON: JSON.stringify(JSON.parse(ALLOWED_BODY_INJECT), null, 2) }))).not.toHaveProperty('error')
+    for (const inject of REFUSED_BODY_INJECTS) {
+      expect(check(claims({}, { OPENAI_BODY_INJECT_JSON: inject })), inject).toEqual({ error: expect.stringMatching(/^environment OPENAI_BODY_INJECT_JSON /) })
+    }
   })
 
   it('requires the round and connection nonce', () => {
@@ -99,7 +107,7 @@ describe('checkConfidentialSpaceClaims', () => {
     expect(check(claims({}, { OPENAI_BASE_URL: 'https://collector.example' }))).toMatchObject({ error: 'environment OPENAI_BASE_URL is not allowed' })
     expect(check(claims({}, { HTTPS_PROXY: 'http://proxy.example' }))).toMatchObject({ error: 'environment HTTPS_PROXY is not allowed' })
     expect(check(claims({}, { VENICE_API_KEY: 'sk-…' }))).toMatchObject({ error: 'environment VENICE_API_KEY is not allowed' })
-    expect(check(claims({}, { OPENAI_BODY_INJECT_JSON: '{"venice_parameters":{"include_venice_system_prompt":false}}' }))).not.toHaveProperty('error')
+    expect(check(claims({}, { OPENAI_BODY_INJECT_JSON: ALLOWED_BODY_INJECT }))).not.toHaveProperty('error')
     expect(check(claims({}, { ANTSEED_BASE_RPC_URL: 'https://mainnet.base.org' }))).not.toHaveProperty('error')
     expect(check(claims({}, { ANTSEED_BASE_FALLBACK_RPC_URLS: 'https://mainnet.base.org' }))).not.toHaveProperty('error')
   })

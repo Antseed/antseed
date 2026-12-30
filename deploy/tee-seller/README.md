@@ -21,7 +21,9 @@ seller's Intel TDX quote:
   A CVM that ran init scripts outside the compose file does not pass.
 
 The seller sends its `app-compose.json` with the quote, so the buyer reads the seller config
-itself and reports the upstreams it sends prompts to (`seller-node-upstreams`).
+itself and reports the upstreams it sends prompts to (`seller-node-upstreams`). It can also read each
+upstream's path and path rewrites, and the upstream model name of each service (`sellerConfig`). A pass
+does not prove which model answers behind those upstreams.
 
 On Google Confidential Space the seller sends Google's signed attestation token instead of a
 quote. It passes only when the token ([`confidential-space.ts`](../../packages/antseed-verifier/src/confidential-space.ts)):
@@ -91,7 +93,8 @@ take effect from the verifier release that includes them.
 1. Write your seller config (`config.json`). Each provider sets `apiKeyEnv` to a variable name
    ending in `_API_KEY` (not starting with `ANTSEED_`, `POSTHOG_` or `CDP_`), and every
    `baseUrl` is HTTPS. Settings that load code or configure another role (`seller.agentDir`,
-   `plugins`, `buyer`, `verifier`, `relayer`) are rejected. Don't put a key in a URL: buyers read the
+   `plugins`, `buyer`, `verifier`, `relayer`) are rejected. `OPENAI_BODY_INJECT_JSON` may only be
+   `{"venice_parameters":{"include_venice_system_prompt":false}}`. Don't put a key in a URL: buyers read the
    whole config. Allowed plugins: `openai`, `anthropic`, `typesafe`, `venice-video`,
    `alibaba-video`.
 2. Generate the compose file (JSON, which is valid compose YAML and what buyers parse):

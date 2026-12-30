@@ -92,3 +92,37 @@ export function bootEvents(app: string): { eventLog: DstackEvent[]; rtmr3: Uint8
   const rtmr3 = eventLog.reduce((mr, e) => createHash('sha384').update(Buffer.concat([mr, Buffer.from(e.digest, 'hex')])).digest(), Buffer.alloc(48))
   return { eventLog, rtmr3: new Uint8Array(rtmr3) }
 }
+
+/** The one OPENAI_BODY_INJECT_JSON value a TEE seller may set. */
+export const ALLOWED_BODY_INJECT = '{"venice_parameters":{"include_venice_system_prompt":false}}'
+
+/** Values that add anything else to a request, or are not that setting. */
+export const REFUSED_BODY_INJECTS = [
+  '{"model":"example/other"}',
+  '{"models":["example/other"]}',
+  '{"messages":[]}',
+  '{"system":"example"}',
+  '{"input":"example"}',
+  '{"instructions":"example"}',
+  '{"tools":[]}',
+  '{"tool_choice":"none"}',
+  '{"provider":{"only":["example"]}}',
+  '{"temperature":0}',
+  '{"max_tokens":1}',
+  '{"custom_flag":true}',
+  '{"venice_parameters":{"include_venice_system_prompt":false},"model":"example/other"}',
+  '{"venice_parameters":{"include_venice_system_prompt":false,"character_slug":"example"}}',
+  '{"venice_parameters":{"include_venice_system_prompt":true}}',
+  '{"venice_parameters":{"include_venice_system_prompt":"false"}}',
+  '{"venice_parameters":{"include_venice_system_prompt":false},"venice_parameters":{"enable_web_search":"on"}}',
+  '{"venice_parameters":{"include_venice_system_prompt":false},"__proto__":{"model":"example/other"}}',
+  '{"venice_parameters":{}}',
+  '{"venice_parameters":false}',
+  '{}',
+  '[]',
+  '[{"venice_parameters":{"include_venice_system_prompt":false}}]',
+  'null',
+  'false',
+  ' ',
+  'not json',
+]

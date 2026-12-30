@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { checkAppCompose } from './dstack-app-compose.js'
-import { TEST_IMAGE, appCompose, composeHash, referenceCompose, sellerConfig, withSellerConfig, withSellerConfigContent } from './dstack-build.fixture.js'
+import { ALLOWED_BODY_INJECT, REFUSED_BODY_INJECTS, TEST_IMAGE, appCompose, composeHash, referenceCompose, sellerConfig, withSellerConfig, withSellerConfigContent } from './dstack-build.fixture.js'
 
 type Obj = Record<string, any>
 
@@ -213,7 +213,7 @@ describe('checkAppCompose', () => {
   })
 
   it('extracts literal OPENAI_BODY_INJECT_JSON when non-empty and omits it when unset or empty without exposing secrets', () => {
-    const inject = '{"custom_flag":true,"nested":{"k":"v"}}'
+    const inject = ALLOWED_BODY_INJECT
     const withInject = checkCompose(withService((s) => {
       s['environment']['OPENAI_BODY_INJECT_JSON'] = inject
     }))
@@ -226,5 +226,16 @@ describe('checkAppCompose', () => {
     }))
     expect(withEmpty).not.toHaveProperty('error')
     expect(withEmpty).not.toHaveProperty('bodyInject')
+  })
+
+  it('accepts only the one allowed OPENAI_BODY_INJECT_JSON setting', () => {
+    const withInject = (inject: string) => checkCompose(withService((s) => {
+      s['environment']['OPENAI_BODY_INJECT_JSON'] = inject
+    }))
+    expect(withInject(ALLOWED_BODY_INJECT)).not.toHaveProperty('error')
+    expect(withInject(JSON.stringify(JSON.parse(ALLOWED_BODY_INJECT), null, 2))).not.toHaveProperty('error')
+    for (const inject of REFUSED_BODY_INJECTS) {
+      expect(withInject(inject), inject).toEqual({ error: expect.stringMatching(/^environment OPENAI_BODY_INJECT_JSON /) })
+    }
   })
 })

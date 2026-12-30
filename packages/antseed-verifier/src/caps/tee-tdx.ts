@@ -387,24 +387,29 @@ function approvedBuild(
 /**
  * The copy of a checked seller config that is returned: only the fields listed here, which say
  * where prompts go and as which model. Everything else is left out at every level, and so is a
- * listed field of another type. Addresses are cut to their origin. Undefined when the config or
- * its copy is over the size cap; that never changes whether the seller passes.
+ * listed field of another type. Addresses and path rewrites lose their query and fragment, which
+ * may hold a key. Undefined when the config or its copy is over the size cap; that never changes
+ * whether the seller passes.
  */
 function returnedConfigJson(configJson: string): string | undefined {
   if (configJson.length > MAX_ATTESTED_CONFIG_JSON_LENGTH) return undefined
   // An undefined field or map item is not written.
   const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : undefined)
-  const origin = (url: unknown) => (typeof url === 'string' ? new URL(url).origin : undefined)
-  const each = (map: unknown, copy: (item: unknown) => Obj | undefined) => (isObj(map)
+  // The relay appends the request path to the address, so what a cut part hides is marked, not dropped.
+  const path = (value: unknown) => (typeof value === 'string' ? value.replace(/([?#]).*$/s, '$1…') : undefined)
+  const address = (url: unknown) => (typeof url === 'string' ? path(new URL(url).href.replace(/\/+$/, '')) : undefined)
+  const each = (map: unknown, copy: (item: unknown) => unknown) => (isObj(map)
     ? Object.fromEntries(Object.entries(map).map(([name, item]) => [name, copy(item)]))
     : undefined)
   try {
     const { seller } = JSON.parse(configJson) as { seller: Obj }
     const providers = each(seller['providers'], (provider) => (isObj(provider) ? {
       plugin: provider['plugin'],
-      baseUrl: origin(provider['baseUrl']),
+      baseUrl: address(provider['baseUrl']),
+      pathRewrite: each(provider['pathRewrite'], path),
       fallbackUpstreams: (provider['fallbackUpstreams'] as Obj[] | undefined)?.map((fallback) => ({
-        baseUrl: origin(fallback['baseUrl']),
+        baseUrl: address(fallback['baseUrl']),
+        pathRewrite: each(fallback['pathRewrite'], path),
         // The seller serves every service named here, whatever its value.
         services: each(fallback['services'], (service) => ({ upstreamModel: isObj(service) ? text(service['upstreamModel']) : undefined })),
       })),

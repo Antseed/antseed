@@ -32,6 +32,12 @@ no provider-specific hosts or schemas, and it is self-contained (no peer depende
 The two required capabilities together prove one thing: *a genuine Intel TDX seller node,
 minted fresh this round and cryptographically tied to the seller's marketplace identity.*
 
+They do not prove which model answers. A service may map to another upstream model name, and an
+upstream may be a relay to other hosts. Neither fails the check. The buyer can inspect what the
+config shows in `metadata.sellerConfig`: each upstream's address with its path, its `pathRewrite`,
+and each service's `upstreamModel`. `OPENAI_BODY_INJECT_JSON` is enforced: a seller node passes only
+with it unset or exactly `{"venice_parameters":{"include_venice_system_prompt":false}}`.
+
 ## Params
 
 The **prover** (seller) reads its config from the environment, never from buyer-supplied values:
