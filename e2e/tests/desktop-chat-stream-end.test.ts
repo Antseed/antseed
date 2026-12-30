@@ -234,6 +234,7 @@ describe('Desktop chat: how a streamed answer ended', () => {
       ['half, an event cut in a name, and a lost upstream', `${text}data: {"cut`, { relayFails: 'terminated' }],
       ['half, and an upstream that timed out', text, { relayFails: 'Upstream request timed out after 120000ms' }],
       ['half, and an error with nothing in it', `${text}${protocol === 'anthropic-messages' ? 'event: error\n' : ''}data: {"error":{}}\n\n`, {}],
+      ['half, and an error of 0', `${text}event: error\ndata: {"error":0}\n\n`, {}],
       ['half, and an error that only has its type', `${text}event: error\ndata: {"type":"error"}\n\n`, {}],
     ] as Array<[string, string, Parameters<typeof chat>[3]]>) {
       it(`${protocol}: ${label}: one request, and an error`, async () => {
@@ -272,6 +273,17 @@ describe('Desktop chat: how a streamed answer ended', () => {
         expect(reachedEnd).toBe(false);
       });
     }
+  }
+
+  const USAGE = 'data: {"id":"c1","object":"chat.completion.chunk","model":"example-model","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n';
+  for (const [label, first] of [['[DONE]', ''], ['a usage chunk and [DONE]', USAGE]] as const) {
+    it(`openai-chat-completions: ${label} before the answer: one request, and an error`, async () => {
+      const { text, end } = ANSWERS['openai-chat-completions'];
+      const { reply, sellerCalls } = await chat('openai-chat-completions', `${first}data: [DONE]\n\n${text}${end}`);
+      expect(sellerCalls).toBe(1);
+      expect(reply.stopReason).toBe('error');
+      expect(reply.errorMessage).toContain('The seller did not finish the answer');
+    });
   }
 
   it('anthropic-messages: an error whose name has a space after it: one request, and an error', async () => {

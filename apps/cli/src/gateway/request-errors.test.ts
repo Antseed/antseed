@@ -888,6 +888,99 @@ test('an HTTP/1.0 stream with more after its end than the gateway holds back is 
   }
 })
 
+test('an HTTP/1.0 client that leaves once it is told of more than the gateway holds back is recorded as failed', { timeout: 60_000 }, async (t) => {
+  const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+  const large = `data: {"choices":[],"note":"${'x'.repeat(1024 * 1024)}"}\n\n`.repeat(17)
+  const body = '{"model":"open-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
+  for (const { label, resumable, retried, answered } of [
+    { label: 'passed on', resumable: false, retried: false, answered: false },
+    { label: 'kept for a retry', resumable: true, retried: false, answered: false },
+    { label: 'taken up again', resumable: true, retried: true, answered: false },
+    { label: 'taken up again, already recorded as answered', resumable: true, retried: true, answered: true },
+  ]) {
+    await t.test(label, async () => {
+      const { store, dir, cleanup } = tempDataDir()
+      let calls = 0
+      let release!: () => void
+      const goingOn = new Promise<void>((resolve) => { release = resolve })
+      const buyer = await fakeBuyer((res) => {
+        calls += 1
+        res.on('error', () => {})
+        res.writeHead(200, { 'content-type': 'text/event-stream', trailer: STREAM_ERROR_TRAILER_HEADER })
+        res.write(partial)
+        // The retry takes the answer up before the rest of it, unless the answer is over by then.
+        void (retried && !answered ? goingOn : Promise.resolve()).then(() => {
+          res.write('data: [DONE]\n\n' + large)
+          if (answered) res.end()
+        })
+      })
+      const accounting = new GatewayAccounting(store, { holdUsdc: 1_000, settleGraceMs: 10 })
+      const logs: string[] = []
+      const onLog = (line: string): void => { logs.push(line) }
+      const streamResume = new StreamResumeStore({ dir: join(dir, 'stream-resume'), graceMs: 10_000, onLog })
+      streamResume.prepare()
+      const gateway = new GatewayServer({
+        store,
+        accounting,
+        buyerPort: buyer.port,
+        identityAddress: async () => null,
+        spendFeedState: () => 'reporting' as const,
+        refreshSpendFeed: async () => {},
+        onLog,
+        ...(resumable ? { streamResume } : {}),
+      })
+      try {
+        const { secret } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+        const port = await gateway.start()
+        if (retried) {
+          await new Promise<void>((resolve) => {
+            const first = http.request({ hostname: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', accept: 'text/event-stream' } }, (res) => {
+              res.once('data', () => {
+                first.destroy()
+                resolve()
+              })
+            })
+            first.on('error', () => {})
+            first.end(body)
+          })
+          for (let i = 0; i < 200 && !logs.some((line) => line.includes('kept for its retry')); i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
+          if (answered) assert.equal((await waitForFinishedRequest(store)).status, 200)
+        }
+        // Reads until it is told, then hangs up.
+        const reply = await new Promise<string>((resolve, reject) => {
+          let text = ''
+          const socket = net.connect(port, '127.0.0.1', () => {
+            socket.write(`POST /v1/chat/completions HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${secret}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
+          })
+          socket.setEncoding('utf8')
+          socket.setTimeout(10_000, () => socket.destroy(new Error('not told in time')))
+          socket.on('data', (chunk) => {
+            text += chunk
+            if (text.includes('partial')) release()
+            if (text.includes('buyer_stream_limit')) socket.destroy()
+          })
+          socket.once('error', reject)
+          socket.once('close', () => resolve(text))
+        })
+        assert.equal(reply.split('"error"').length - 1, 1, 'told once')
+        const recorded = await waitForFinishedRequest(store)
+        assert.equal(recorded.status, answered ? 200 : 502)
+        assert.equal(recorded.errorCode, answered ? null : 'buyer_stream_limit')
+        for (let i = 0; i < 200 && streamResume.size > 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
+        assert.equal(streamResume.size, 0, 'a retry does not get the failed answer again')
+        assert.equal(logs.filter((line) => line.includes('Response exceeded local stream buffer limit')).length, 1, 'logged once')
+        assert.equal(calls, 1, 'one generation')
+      } finally {
+        release()
+        await gateway.stop()
+        await buyer.close()
+        accounting.dispose()
+        cleanup()
+      }
+    })
+  }
+})
+
 test('a stream that breaks off is a failed transfer for an HTTP/1.0 client too', { timeout: 30_000 }, async (t) => {
   const partial = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
   for (const resumable of [false, true]) {

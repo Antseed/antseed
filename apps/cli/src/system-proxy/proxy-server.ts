@@ -597,12 +597,9 @@ function pipeBuyerResponse(
 ): (reason?: string) => void {
   const status = proxyRes.statusCode ?? 200
   res.writeHead(status, withStreamErrorTrailer(status, headers, proxyRes, res))
-  const report = new StreamFailureReport(res, headers, detectRequestServiceApiProtocol({ path, headers: {} }))
+  const report = new StreamFailureReport(res, headers, detectRequestServiceApiProtocol({ path, headers: {} }), ({ message }) => log(`${label}: ${message}`))
   const abort = observeUpstreamResponse(proxyRes, res, label)
-  report.pipe(proxyRes, (overflow) => {
-    if (overflow) log(`${label}: ${overflow.message}`)
-    return overflow ?? readStreamErrorTrailer(proxyRes)
-  }, () => res.destroy())
+  report.pipe(proxyRes, () => readStreamErrorTrailer(proxyRes), () => res.destroy())
   return abort
 }
 

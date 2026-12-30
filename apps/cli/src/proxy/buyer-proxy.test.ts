@@ -11056,6 +11056,8 @@ const ERROR_EVENT = namedEvent('error', { error: { type: 'api_error', message: '
 const NATIVE_MESSAGES = { seller: 'anthropic-messages', path: '/v1/messages' } as const
 const NATIVE_RESPONSES = { seller: 'openai-responses', path: '/v1/responses' } as const
 const LOST = 'connection lost' as const
+/** More characters than the buyer reads of one event. */
+const TOO_LARGE = 4 * 1024 * 1024 + 1
 
 test('a native stream that did not finish never ends like a whole answer', async (t) => {
   const manyChoices = Array.from({ length: 65 }, (_, index) => `data: ${JSON.stringify({ choices: [{ index, delta: { content: 'x' }, finish_reason: null }] })}\n\n`).join('')
@@ -11114,6 +11116,18 @@ test('a native stream that did not finish never ends like a whole answer', async
     ] as Array<[string, Parameters<typeof streamOverHttp>[0]]>).map(([label, options]) => [`${label}: more text after the end, and an end again, ${end}`, { ...options, ...(end === LOST ? { end } : {}) }, 'broken off'])),
     ['Chat: no bytes at all, and no content type', { frames: '', sellerHeaders: {} }, 'broken off'],
     ['Messages: no bytes at all, and no content type', { ...NATIVE_MESSAGES, frames: '', sellerHeaders: {} }, 'broken off'],
+    ...(['closes', LOST] as const).flatMap((end): typeof cases => ([
+      ['Chat: [DONE] before the answer', { frames: DONE + CHAT_HALF + CHAT_STOP + DONE }],
+      ['Chat: a usage chunk and [DONE] before the answer', { frames: CHAT_USAGE + DONE + CHAT_HALF + CHAT_STOP + DONE }],
+      ['Chat: an error after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + 'data: {"error":{"message":"upstream failed"}}\n\n' }],
+      ['Chat: an error event after [DONE]', { frames: CHAT_HALF + CHAT_STOP + DONE + ERROR_EVENT }],
+      ['Responses: an error after [DONE]', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF + DONE + ERROR_EVENT }],
+    ] as Array<[string, Parameters<typeof streamOverHttp>[0]]>).map(([label, options]) => [`${label}, ${end}`, { ...options, ...(end === LOST ? { end } : {}) }, 'broken off'])),
+    // What an error says cannot be told when it is no text, or too large to read.
+    ...([['Chat', { frames: CHAT_HALF }], ['Messages', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF }], ['Responses', { ...NATIVE_RESPONSES, frames: RESPONSES_HALF }]] as Array<[string, Parameters<typeof streamOverHttp>[0]]>)
+      .flatMap(([label, options]): typeof cases => ([
+        ['of 0', '{"error":0}'], ['in plain text, too large to read', 'x'.repeat(TOO_LARGE)], ['of null, too large to read', `{"error":null,"note":"${'x'.repeat(TOO_LARGE)}"}`],
+      ]).map(([kind, data]) => [`${label}: an error event ${kind}`, { ...options, frames: `${options.frames}event: error\ndata: ${data}\n\n` }, 'broken off'])),
     ['an error event', { frames: CHAT_HALF + ERROR_EVENT }, 'told'],
     ['an error event after the finish reason', { frames: CHAT_HALF + CHAT_STOP + ERROR_EVENT }, 'told'],
     ['an error event after the stop reason', { ...NATIVE_MESSAGES, frames: MESSAGES_HALF + messagesStop('end_turn') + ERROR_EVENT }, 'told'],
@@ -11340,7 +11354,16 @@ test('a client that asks for it gets the end of a stream only once it is known h
       [`${label}: an event cut, then a normal close`, { ...options, then: ['data: {"cut\n\n', ''] }, error],
       [`${label}: an event cut, then a lost connection`, { ...options, then: ['data: {"cut\n\n'], end: LOST }, error],
       [`${label}: an error with nothing in it`, { ...options, then: ['data: {"error":{}}\n\n', ''] }, error],
+      [`${label}: an error of 0`, { ...options, then: ['event: error\ndata: {"error":0}\n\n', ''] }, error],
+      // Too large for the seller's record: what the hold reads of it counts.
+      ...(['closes', LOST] as const).map((end): [string, Parameters<typeof streamOverHttp>[0], RegExp] => [
+        `${label}: an error too large for one event, ${end}`,
+        { ...options, then: [`data: {"error":{"message":"${'x'.repeat(TOO_LARGE)}"}}\n\n`, ...(end === LOST ? [] : [''])], ...(end === LOST ? { end } : {}) },
+        label === 'Messages' ? error : /\ndata: \{"error":\{"message":"x{100}/,
+      ]),
     ]),
+    ['[DONE] before the answer', { frames: DONE + CHAT_HALF + CHAT_STOP + DONE }, /^data: \{"error":\{"message":"The seller did not finish the answer"/],
+    ['a usage chunk and [DONE] before the answer', { frames: CHAT_USAGE + DONE + CHAT_HALF + CHAT_STOP + DONE }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
     ['more text after the end, and an end again', { frames: CHAT_HALF + CHAT_STOP + DONE + CHAT_HALF + DONE }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
     ['an event cut, then a whole end', { frames: CHAT_HALF, then: ['data: {"cut\n\n' + CHAT_STOP + DONE, ''] }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
     ['an event cut after a whole answer, then a lost connection', { frames: CHAT_HALF, then: [CHAT_STOP + 'data: {"cut\n\n' + DONE], end: LOST }, /\ndata: \{"error":\{"message":"The seller did not finish the answer"/],
@@ -11376,7 +11399,7 @@ test('a client that asks for it gets the end of a stream only once it is known h
     await t.test(label, async () => {
       const run = await streamOverHttp({ ...options, clientHeaders })
       assert.equal(run.ended, 'told')
-      assert.match(run.outcome.body, /half/)
+      assert.equal(/half/.test(run.outcome.body), !label.includes('[DONE] before the answer'), 'what came before the failure')
       assert.match(run.outcome.body, error)
       assert.doesNotMatch(run.outcome.body, stops, 'never both an error and an end')
       assert.doesNotMatch(run.outcome.body, /\{"cut/, 'no event the SDKs throw on')

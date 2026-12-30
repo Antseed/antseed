@@ -272,6 +272,8 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     expect(unexplained([...source.text, RELAY_ERROR_FRAME])).toBe(true);
     expect(unexplained([...source.text, 'event: error\ndata: 404\n\n'])).toBe(true);
     expect(unexplained([...source.text, 'event: error\ndata: \n\n'])).toBe(true);
+    expect(unexplained([...source.text, 'event: error\ndata: {"error":0}\n\n'])).toBe(true);
+    expect(unexplained([...source.text, 'event: error\ndata: {"error":{"code":0}}\n\n'])).toBe(false);
     for (const error of [null, {}, [], '', { message: '' }]) expect(unexplained([...source.text, frame({ error })])).toBe(true);
     expect(unexplained(source.text)).toBe(true);
   });

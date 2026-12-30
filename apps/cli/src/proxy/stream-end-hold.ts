@@ -48,6 +48,8 @@ export class StreamEndHold {
   overflowed = false
   /** It failed because an event could not be read. */
   broken = false
+  /** An event of the stream itself said that it failed. */
+  sawFailure = false
   /** It had an event, so it is one whatever its content type says. */
   sawEvent = false
   private scanner = new SseBlockScanner()
@@ -70,7 +72,10 @@ export class StreamEndHold {
       const whole = event && parseJsonObject(event.data)
       const ending = event && endingForClient(event, whole)
       if (event) this.sawEvent = true
-      if (event && ending === 'failure') return out + (toldAs ? this.fail(toldAs) : this.passFailure(block, event, whole))
+      if (event && ending === 'failure') {
+        this.sawFailure = true
+        return out + (toldAs ? this.fail(toldAs) : this.passFailure(block, event, whole))
+      }
       if (this.failsOnBroken && event && !whole && isBroken(event.data)) {
         this.broken = true
         return out + this.fail(SELLER_DID_NOT_FINISH)

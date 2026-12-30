@@ -125,11 +125,12 @@ export class StreamResumeStore {
    * Starts keeping a streamed answer. `abandon` cancels the generation; it is
    * called when the client stays away past the grace period. Null when the
    * same request is already streaming (two identical requests at once are
-   * delivered as before, each to its own client). `protocol`: the API the client asked over.
+   * delivered as before, each to its own client). `protocol`: the API the client asked over. `onOverflow`: see
+   * `StreamFailureReport`, for whichever client is being served.
    */
-  start(fingerprint: string, tag: string, status: number, headers: http.OutgoingHttpHeaders, source: StreamSource, abandon: () => void, protocol: ServiceApiProtocol | null = null): ResumableStream | null {
+  start(fingerprint: string, tag: string, status: number, headers: http.OutgoingHttpHeaders, source: StreamSource, abandon: () => void, protocol: ServiceApiProtocol | null = null, onOverflow: (error: StreamError) => void = () => {}): ResumableStream | null {
     if (this._closing || this._streams.has(fingerprint)) return null
-    const stream = new ResumableStream(this, fingerprint, tag, status, headers, source, abandon, protocol)
+    const stream = new ResumableStream(this, fingerprint, tag, status, headers, source, abandon, protocol, onOverflow)
     this._streams.set(fingerprint, stream)
     return stream
   }
@@ -205,6 +206,8 @@ export class ResumableStream {
   /** How the answer failed, when it ended with an error trailer. */
   private _error: StreamError | null = null
   private _recording = true
+  /** The client being served was told that the answer failed: a retry must not get this one again. */
+  private _overflowed = false
   private _disposed = false
   private _graceTimer: ReturnType<typeof setTimeout> | null = null
   // Compressed frames still in memory, and raw bytes not yet compressed.
@@ -225,16 +228,12 @@ export class ResumableStream {
     private readonly _source: StreamSource,
     private readonly _abandon: () => void,
     private readonly _protocol: ServiceApiProtocol | null,
+    private readonly _onOverflow: (error: StreamError) => void,
   ) {}
 
   /** A dropped stream that is still recorded in full. */
   get claimable(): boolean {
     return !this._disposed && this._recording && this._target === null
-  }
-
-  /** The answer failed for the client being served, which has to get it held back (`StreamFailureReport`). */
-  get overflow(): StreamError | null {
-    return this._target ? this._report?.overflow ?? null : null
   }
 
   /** Delivers the answer to the client that asked for it; its headers are already sent. */
@@ -273,8 +272,8 @@ export class ResumableStream {
   /**
    * The client `res` went away. True when the answer is kept for a retry: its
    * generation keeps going, or it is complete and waits to be fetched. False
-   * when it cannot be kept (it outgrew the limits, storing it failed, or the
-   * gateway is stopping): the copy is dropped and a generation still running
+   * when it cannot be kept (it outgrew the limits, storing it failed, the
+   * client was told that it failed, or the gateway is stopping): the copy is dropped and a generation still running
    * is cancelled, whichever client (the first or a retry) went away.
    */
   detach(res: http.ServerResponse): boolean {
@@ -284,7 +283,7 @@ export class ResumableStream {
     this._target = null
     this._replaying = false
     this._liveQueue = []
-    if (!this._recording || this._store.closing) {
+    if (!this._recording || this._overflowed || this._store.closing) {
       this.dispose({ abandon: true })
       return false
     }
@@ -385,13 +384,14 @@ export class ResumableStream {
   }
 
   private _endReply(res: http.ServerResponse): void {
-    // The request was recorded as answered before the replay came this far.
-    if (!this._error && this._report?.overflow) this._store.log(`gateway could not replay stream ${this.tag}: ${this._report.overflow.message}`)
     if (!this._report?.end(this._error)) abortReply(res)
   }
 
   private _reportTo(res: http.ServerResponse): StreamFailureReport {
-    return new StreamFailureReport(res, this._headers, this._protocol)
+    return new StreamFailureReport(res, this._headers, this._protocol, (error) => {
+      this._overflowed = true
+      this._onOverflow(error)
+    })
   }
 
   private _onDelivered(res: http.ServerResponse): void {

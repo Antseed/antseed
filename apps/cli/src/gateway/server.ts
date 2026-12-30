@@ -949,6 +949,8 @@ export class GatewayServer {
       let finished = false
       // The answer, when it is kept for a retry of this request (see stream-resume.ts).
       let resumable: ResumableStream | null = null
+      // Set once the client was told that its answer failed here, although the buyer's reply did not: records that.
+      let finishOverflowed: (() => StreamError) | null = null
       finish = (status: number, buyerRequestId: string | null, acceptanceStatus: number = status): void => {
         if (finished) return
         finished = true
@@ -1075,6 +1077,14 @@ export class GatewayServer {
           // The request log is keyed by this tag. The buyer's x-antseed-request-id is a different id.
           responseHeaders['x-antseed-gateway-tag'] = tag
           const protocol = detectRequestServiceApiProtocol({ path: request.requestPath, headers: {} })
+          const onOverflow = (error: StreamError): void => {
+            this._log(`gateway could not pass on a stream: key=${key.id} tag=${tag} (${error.message})`)
+            finishOverflowed = () => {
+              gatewayError = error
+              finish!(502, buyerRequestId, status)
+              return error
+            }
+          }
           // A streamed answer is kept while it streams, so a client that drops can take it up again with a retry.
           if (request.resumeKey !== null && status === 200 && contentType.startsWith('text/event-stream') && !request.modelListPolicy) {
             resumable = this._options.streamResume?.start(request.resumeKey, tag, status, responseHeaders, upstreamRes, () => {
@@ -1082,7 +1092,7 @@ export class GatewayServer {
               clientClosed = true
               closedByClient()
               upstream.destroy()
-            }, protocol) ?? null
+            }, protocol, onOverflow) ?? null
           }
           const abortUpstreamStream = (detail?: string): void => {
             if (finished || upstreamInterrupted || clientClosed || upstreamRes.complete) return
@@ -1091,6 +1101,7 @@ export class GatewayServer {
               ? `Upstream response stream interrupted: ${detail}`
               : 'Upstream response stream ended before completing'
             this._log(`gateway upstream stream interrupted: key=${key.id} tag=${tag} (${message})`)
+            if (finishOverflowed) finishOverflowed()
             if (!gatewayError) {
               gatewayError = { code: 'upstream_stream_interrupted', message }
             }
@@ -1110,7 +1121,11 @@ export class GatewayServer {
           onUpstreamResponseError = abortUpstreamStream
           observeResponseInterruption(upstreamRes, abortUpstreamStream)
           // A client that dropped while its answer is kept is not finished yet: the answer is still being generated.
-          res.once('close', () => { if (!resumable?.waitingForRetry) finish!(status, buyerRequestId) })
+          res.once('close', () => {
+            if (resumable?.waitingForRetry) return
+            if (finishOverflowed) finishOverflowed()
+            else finish!(status, buyerRequestId)
+          })
           const modelListPolicy = request.modelListPolicy
           if ((modelListPolicy || request.hideVideoModels) && status === 200) {
             const chunks: Buffer[] = []
@@ -1184,9 +1199,9 @@ export class GatewayServer {
             return
           }
           res.writeHead(status, withStreamErrorTrailer(status, responseHeaders, upstreamRes, res))
-          // `overflow`: the client was told that its answer failed here, although the buyer's reply did not.
-          const finishCompleteStream = (overflow: StreamError | null): StreamError | null => {
-            const streamError = overflow ?? readStreamErrorTrailer(upstreamRes)
+          const finishCompleteStream = (): StreamError | null => {
+            if (finishOverflowed) return finishOverflowed()
+            const streamError = readStreamErrorTrailer(upstreamRes)
             if (streamError) {
               gatewayError = streamError
               finish!(status >= 400 ? status : 502, buyerRequestId, status)
@@ -1203,12 +1218,12 @@ export class GatewayServer {
             upstreamRes.on('data', (chunk: Buffer) => kept.append(chunk))
             upstreamRes.once('end', () => {
               if (upstreamInterrupted) return
-              kept.end(finishCompleteStream(kept.overflow))
+              kept.end(finishCompleteStream())
             })
             return
           }
-          const report = new StreamFailureReport(res, responseHeaders, protocol)
-          report.pipe(upstreamRes, (overflow) => (upstreamInterrupted ? null : finishCompleteStream(overflow)), () => abortReply(res))
+          const report = new StreamFailureReport(res, responseHeaders, protocol, onOverflow)
+          report.pipe(upstreamRes, () => (upstreamInterrupted ? null : finishCompleteStream()), () => abortReply(res))
         })
 
         upstream.on('error', (error) => {
@@ -1249,6 +1264,10 @@ export class GatewayServer {
         upstream.end(body)
       }
       const closedByClient = (): void => {
+        if (finishOverflowed) {
+          finishOverflowed()
+          return
+        }
         // stop() closes what is left after its drain; that is not the client's cancel.
         if (this._server === null) {
           this._log(`gateway stopped before the buyer answered: key=${key.id}`)

@@ -359,7 +359,7 @@ export type StreamAnswerState = 'answered' | 'empty' | 'no_events' | 'unfinished
  * - `finished`: its protocol's last frame came (`[DONE]`, `message_stop`, `response.completed` or
  *   `response.incomplete`), and no more of the answer after it.
  * - `stopped`: every part of the answer has its stop reason, but the last frame is missing.
- * - `failed`: it carried an error in a complete event its client can read (`clientReadsFailure`), so the client was told.
+ * - `failed`: it carried an error in a complete event its client can read (`clientReadsFailure`), not after a `[DONE]` at which it stopped, so the client was told.
  * - `cut_off`: none of these, or some of the answer came in an event clients cannot read. An error in an event with no blank line after it, or on one of several
  *   lines of an event, in plain text, or with nothing in it (`{"error":null}`), counts here: clients drop it or cannot read it.
  * - `unknown`: nothing this can judge: no SSE, another format, or parts too large or too many to read.
@@ -505,6 +505,10 @@ export class SseStreamTracker {
   private sawLastFrame = false
   /** More of the answer came after its protocol's last frame: clients stopped reading there, whatever ends the stream later. */
   private outputAfterLastFrame = false
+  /** It had a `[DONE]`, also one before its protocol was known: the OpenAI SDKs read nothing after it. */
+  private sawDone = false
+  /** Its `[DONE]` came before anything told its protocol. */
+  private doneFirst = false
   /** A complete event was too large to read, and its name does not say what it was. */
   private unread = false
   /** It had a blank line, a comment or a field that brings no data (`event`, `id`, `retry`, an empty `data`). */
@@ -569,6 +573,14 @@ export class SseStreamTracker {
     return this.lostEvent || (this.protocol === null ? this.linesOpen : this.loose.output)
   }
 
+  /** All of a chat answer came after the `[DONE]` at which its client stopped. */
+  private get answerAfterFirstDone(): boolean {
+    if (!this.doneFirst) return false
+    // A stream too large to read, or sent in lines, does not say that it is one.
+    return this.protocol === 'chat'
+      || (this.protocol === null && this.client === 'openai-chat-completions' && (this.content.output || this.loose.output))
+  }
+
   /** Ends the stream and says what it amounted to; later calls return the same summary. */
   finish(): SseStreamSummary {
     if (this.summary) return this.summary
@@ -607,7 +619,7 @@ export class SseStreamTracker {
   }
 
   private streamState(): StreamAnswerState {
-    if (this.lostAnswer || this.outputAfterLastFrame) return 'unfinished'
+    if (this.lostAnswer || this.outputAfterLastFrame || this.answerAfterFirstDone) return 'unfinished'
     if (!this.sawEvent && this.protocol === null) return this.sawMetadata && !this.sawOther ? 'unfinished' : 'no_events'
     if (this.protocol === null) return 'answered'
     if (!this.ended && !(this.protocol === 'chat' && this.choices.ended) && !this.unread) return 'unfinished'
@@ -796,7 +808,8 @@ export class SseStreamTracker {
         this.feedEvent(pending.event, name)
         // An error event of another protocol, or with nothing to read in it, tells its client nothing.
         const client = this.client ?? (this.protocol && CLIENT_PROTOCOLS[this.protocol])
-        if (this.hasError && clientReadsFailure(client, this.paddedName ? ` ${this.eventName}` : this.eventName, pending.event)) this.errorDelivered = true
+        const reads = !this.sawDone || client === 'anthropic-messages'
+        if (this.hasError && reads && clientReadsFailure(client, this.paddedName ? ` ${this.eventName}` : this.eventName, pending.event)) this.errorDelivered = true
       } else {
         const { protocol, content, ends, finishReason } = readEvent(typedEvent(pending.event, name))
         this.protocol ??= protocol
@@ -808,8 +821,11 @@ export class SseStreamTracker {
       return
     }
     if (pending?.kind === 'done') {
+      if (!closed) return
+      this.sawDone = true
       // Only a chat stream ends with it.
-      if (closed && this.protocol === 'chat') this.noteEnd(true)
+      if (this.protocol === 'chat') this.noteEnd(true)
+      else if (this.protocol === null) this.doneFirst = true
       return
     }
     if (this.linesStandAlone(pending, name)) {
@@ -928,9 +944,8 @@ export class SseStreamTracker {
     const protocol = protocolOf({ type })
     this.protocol ??= protocol
     if (isStreamErrorType(eventName)) {
+      // Too large to tell whether its client can read it as one.
       this.hasError = true
-      // Too large to tell what it says.
-      this.errorDelivered = true
       this.sawEvent = true
       if (eventName === 'response.failed') {
         this.content.recognised = true

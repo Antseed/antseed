@@ -129,6 +129,10 @@ test('a held stream replaces a failure its client cannot read, and keeps one it 
     for (const data of ['{"type":"error"}', '{"type":"error","message":""}', '{"type":"response.failed"}', '{"type":"response.failed","response":{}}']) {
       assert.match(new StreamEndHold(protocol).push(Buffer.from(`data: ${data}\n\n`)), own[protocol], `${protocol}: ${data}`)
     }
+    // Clients take a 0 for no error.
+    assert.match(new StreamEndHold(protocol).push(Buffer.from('event: error\ndata: {"error":0}\n\n')), own[protocol], protocol)
+    const code = 'event: error\ndata: {"error":{"code":0}}\n\n'
+    assert.equal(new StreamEndHold(protocol).push(Buffer.from(code)), code, 'a number inside an error says something')
     // A seller may wrap its upstream's error.
     const nested = `event: error\ndata: {"type":"error","error":{"error":{"message":"upstream refused"}}}\n\n`
     assert.equal(new StreamEndHold(protocol).push(Buffer.from(nested)), nested)

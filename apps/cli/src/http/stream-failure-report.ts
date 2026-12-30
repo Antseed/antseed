@@ -12,10 +12,15 @@ import { addStreamErrorTrailer, isSseContentType, type StreamError } from './str
 export class StreamFailureReport {
   private readonly hold: StreamEndHold | null
 
+  /**
+   * `onOverflow` is called when the reply fails here, whatever the buyer says of it: more had to be held back than
+   * fits. The client is told so at once.
+   */
   constructor(
     private readonly res: http.ServerResponse,
     headers: http.OutgoingHttpHeaders,
     protocol: ServiceApiProtocol | null,
+    private readonly onOverflow: (error: StreamError) => void,
   ) {
     const answers = res.statusCode >= 200 && res.statusCode < 300
     // The client did not ask for the hold: events that no SDK reads stay as they are.
@@ -27,7 +32,11 @@ export class StreamFailureReport {
 
   /** What of `chunk` goes to the client now. */
   pass(chunk: Buffer): Buffer {
-    return this.hold ? Buffer.from(this.hold.push(chunk)) : chunk
+    if (!this.hold) return chunk
+    if (this.hold.failed) return Buffer.alloc(0)
+    const now = Buffer.from(this.hold.push(chunk))
+    if (this.hold.overflowed) this.onOverflow(HELD_STREAM_LIMIT)
+    return now
   }
 
   /** Ends `res`, of a reply that failed with `error`. False when nothing can tell the client: the caller then has to break the reply off. */
@@ -38,21 +47,13 @@ export class StreamFailureReport {
     return true
   }
 
-  /** The reply failed here, whatever the buyer says of it: more had to be held back than fits. The client was told so. */
-  get overflow(): StreamError | null {
-    return this.hold?.overflowed ? HELD_STREAM_LIMIT : null
-  }
-
-  /**
-   * Passes all of `reply` on. `failure`, asked once it has ended, says how it failed, given its `overflow`; `breakOff`
-   * is called when nothing can tell the client.
-   */
-  pipe(reply: http.IncomingMessage, failure: (overflow: StreamError | null) => StreamError | null, breakOff: () => void): void {
+  /** Passes all of `reply` on. `failure`, asked once it has ended, says how it failed; `breakOff` is called when nothing can tell the client. */
+  pipe(reply: http.IncomingMessage, failure: () => StreamError | null, breakOff: () => void): void {
     const { hold, res } = this
     if (!hold) {
       // Listens before the pipe does, which ends `res`.
       reply.once('end', () => {
-        const error = failure(null)
+        const error = failure()
         if (error && !addStreamErrorTrailer(res, error)) breakOff()
       })
       reply.pipe(res)
@@ -66,7 +67,7 @@ export class StreamFailureReport {
       res.once('drain', () => reply.resume())
     })
     reply.once('end', () => {
-      const error = failure(this.overflow)
+      const error = failure()
       if (!res.destroyed) this.end(error)
     })
   }

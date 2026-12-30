@@ -6888,7 +6888,10 @@ export class BuyerProxy {
           && isCompletionRequestPath(requestForPeer.path) && isSseContentType(pendingStreamHead.headers['content-type'])
         const trackedSummary: SseStreamSummary | null = streamSummary && (sentNothing || endHold?.broken)
           ? { ...streamSummary, streamState: 'unfinished', ending: 'cut_off' }
-          : streamSummary
+          // The hold reads events that are too large for the tracker.
+          : streamSummary && !streamResponseAdapter && endHold?.sawFailure
+            ? { ...streamSummary, hasError: true }
+            : streamSummary
         const fullBodyByteLength = (started?.body.length ?? 0) + response.body.length
         const sellerSummary = trackedSummary && summarizeStreamedReply(
           response.headers['content-type'],

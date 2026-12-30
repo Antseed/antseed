@@ -165,11 +165,18 @@ function hasErrorField(event: Record<string, unknown>): boolean {
   return Object.values(event).every((value) => value === null || value === '');
 }
 
-/** Whether a failure's `error`, `message` or `code` says anything: some text or a number, itself or up to three levels down. */
-export function hasErrorDetail(value: unknown, levels = 3): boolean {
+/**
+ * Whether a failure's `error`, `message` or `code` says anything: some text or a number, itself or up to three levels
+ * down. A `0` on its own does not: SDKs take a falsy `error` for none.
+ */
+export function hasErrorDetail(value: unknown): boolean {
+  return Boolean(value) && hasTextOrNumber(value, 3);
+}
+
+function hasTextOrNumber(value: unknown, levels: number): boolean {
   if (typeof value === 'string') return value.trim().length > 0;
   if (value === null || typeof value !== 'object') return typeof value === 'number';
-  return levels > 0 && Object.values(value).some((part) => hasErrorDetail(part, levels - 1));
+  return levels > 0 && Object.values(value).some((part) => hasTextOrNumber(part, levels - 1));
 }
 
 /**

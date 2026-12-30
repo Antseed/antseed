@@ -1,7 +1,7 @@
 ### Fixed
 
 - CLI: an app, the gateway and the desktop can tell a streamed answer that broke off from a whole one.
-  - An answer that stops halfway, or whose connection is lost, is broken off instead of ending like a finished one. So is a streamed completion that ends with nothing in it but blank lines or comments, one whose seller only reports a failure in plain text, which no app reads as an error, and one with more of the answer after its last event.
+  - An answer that stops halfway, or whose connection is lost, is broken off instead of ending like a finished one. So is a streamed completion that ends with nothing in it but blank lines or comments, one whose seller only reports a failure in plain text, which no app reads as an error, and one with more of the answer, or an error, after the event at which apps stop reading.
   - The gateway and the system proxy pass on the `x-antseed-stream-error` and `x-antseed-stream-error-message` trailers of a streamed answer that failed, announced in the `Trailer` header. Before, only a direct client of the buyer proxy got them.
   - A stream that ends in an error is recorded by the gateway as failed, and a retry asks again instead of getting the same broken answer back.
   - An error with nothing in it, such as `{"error":null}` on its own, counts as an error everywhere. A normal event that says `"error":null` stays a normal event.
