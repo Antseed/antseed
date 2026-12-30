@@ -420,7 +420,10 @@ function returnedConfigJson(configJson: string): string | undefined {
         enabled: typeof service['enabled'] === 'boolean' ? service['enabled'] : undefined,
       } : undefined)),
     } : undefined)) } })
-    return [true, false].map(copied).find((copy) => copy.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH)
+    const full = copied(true)
+    if (full.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH) return full
+    const smaller = copied(false)
+    return smaller.length <= MAX_ATTESTED_CONFIG_JSON_LENGTH ? smaller : undefined
   } catch {
     return undefined
   }

@@ -1,5 +1,6 @@
 import { readFile, readdir, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import type { AttestationRound } from '@antseed/node'
 import { sameCanonicalModel } from '@antseed/node/model-identity'
 import {
   isAttestationNonce,
@@ -98,16 +99,19 @@ export function parseTeeReferenceRequirement(header: string): TeeReferenceRequir
   }
 }
 
-/** The upstream `evidence` proves to answer the service as the model, or, as text, why it proves no trusted reference. */
+/**
+ * The upstream `evidence` proves to answer the service as the model, or, as text, why it proves no trusted reference.
+ * `round` is the evidence's raw attestation, validated by the caller (`parseAttestationRound`).
+ */
 export function judgeTeeReference(
   evidence: TeeEvidence | undefined,
+  round: AttestationRound | undefined,
   wanted: TeeReferenceRequirement & { service: string },
 ): AttestedUpstream | string {
   // The claims themselves, not only the verdict: which claims make a verdict pass is a local setting.
   if (!evidence?.sellerNodeVerified || !passedSellerNodeClaims(evidence.claims)) {
     return evidence?.reason ?? 'its TEE attestation did not pass'
   }
-  const round = parseAttestationRound(evidence.attestation)
   if (!round?.channelBinding || !round.evidence[NODE_EVIDENCE]) return 'the installed TEE verifier returned no raw attestation; update it'
   if (round.localOverrides.length > 0) return `local verifier settings weaken the check (${round.localOverrides.join(', ')}); unset them on the buyer`
   if (!evidence.sellerConfig) return 'its attestation returned no seller config'
@@ -257,19 +261,19 @@ export function teeAttestationPath(dataDir: string, nonce: string): string {
 }
 
 async function accept(route: TeeReferenceRoute, gate: Gate, evidence: TeeEvidence | undefined): Promise<AttestedUpstream> {
-  const nonce = parseAttestationRound(evidence?.attestation)?.nonce
+  const round = parseAttestationRound(evidence?.attestation)
   // Kept before it is judged: a refused round is evidence too.
-  if (nonce) {
-    const path = teeAttestationPath(route.dataDir, nonce)
+  if (round) {
+    const path = teeAttestationPath(route.dataDir, round.nonce)
     await writeJsonAtomic(path, evidence)
     await pruneAttestations(dirname(path))
   }
-  const judged = judgeTeeReference(evidence, route)
-  if (typeof judged === 'string' || !nonce) {
+  const judged = judgeTeeReference(evidence, round, route)
+  if (typeof judged === 'string' || !round) {
     gate.ready = null
     throw new TeeReferenceError(`Antseed peer ${route.peerId} cannot be the reference: ${String(judged)}`, evidence?.unavailable === true || evidence?.checking === true)
   }
-  gate.accepted.add(nonce)
+  gate.accepted.add(round.nonce)
   return judged
 }
 

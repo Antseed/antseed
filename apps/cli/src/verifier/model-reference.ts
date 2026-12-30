@@ -1101,11 +1101,13 @@ export async function askReferenceInputTokens(input: {
 
 /**
  * Whether a reference route serves one provider: a pinned peer, a provider pin of one, or an endpoint that is not a
- * router. A router that may serve several and names none in its answers leaves a measurement's host unknown.
+ * router. A router that may serve several and names none in its answers leaves a measurement's host unknown. So does an
+ * attested seller: its attestation proves which API it asks, not that one deployment answers there.
  */
 function routeServesOneProvider(route: ReferenceRequestRoute): boolean {
+  if (route.type === 'antseed') return !route.tee
   const router = route.upstream?.type === 'openrouter' || /openrouter\.ai/i.test(route.baseUrl)
-  return route.type === 'antseed' || (route.providerRouting?.order.length ?? 0) === 1 || !router
+  return (route.providerRouting?.order.length ?? 0) === 1 || !router
 }
 
 /**
@@ -1216,10 +1218,10 @@ export async function askReferenceReplies(input: {
   signal?: AbortSignal
 }): Promise<{
   upstream: ReferenceUpstreamProvenanceV1
-  /** The route serves one provider: a pinned peer, a provider pin of one, or an endpoint that is not a router. */
+  /** The route serves one provider: a pinned peer that is not asked as an attested one, a provider pin of one, or an endpoint that is not a router. */
   oneProvider: boolean
   /**
-   * The route is proven to serve one provider: a pinned Antseed peer, or OpenRouter pinned to one provider. Any other
+   * The route is proven to serve one provider: a pinned Antseed peer (not an attested one), or OpenRouter pinned to one provider. Any other
    * endpoint may be a router, so its unnamed answers are no one provider's (FLIPS).
    */
   provenOneProvider: boolean

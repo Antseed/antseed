@@ -18,7 +18,7 @@ import { OUTPUT_CAP_CHECK } from './methods/output-cap/method.js'
 import type { OutputCapReferenceV1 } from './methods/output-cap/output-cap.js'
 import { OUTPUT_ECHO_CHECK } from './methods/output-echo/method.js'
 import { outputEchoPrompt, type OutputEchoReferenceV1 } from './methods/output-echo/output-echo.js'
-import { measureTokenizerReference } from './methods/tokens/tokenizer-precheck.js'
+import { REFERENCE_ROUTE_AMBIGUOUS, measureTokenizerReference, runTokenizerPrecheck } from './methods/tokens/tokenizer-precheck.js'
 import { TEE_ATTESTATIONS_MAX_BYTES, judgeTeeReference, pruneAttestations, teeAttestationPath, type AttestedUpstream } from './tee-reference.js'
 import { TEE_PEER, TEE_SERVICE, attestedVerdict, chatEndpoint, startTeeBuyer, type TeeBuyer } from './tee-reference.test-support.js'
 
@@ -67,8 +67,8 @@ test('an attested seller on a trusted upstream answers an audit\'s token counts 
   const replied = await oracle.replies(bank, { contents: ['three'], maxTokens: 16 }, { limiter })
   assert.equal(replied.results[0]!.attestation, nonce('1'))
   assert.match(new TextDecoder().decode(replied.results[0]!.response!.body), /echo three/)
-  // One upstream, but Venice may hand the request on: not proven to be one host.
-  assert.deepEqual([replied.oneProvider, replied.provenOneProvider], [true, false])
+  // One upstream, but Venice may hand the request on: its unnamed answers are no one host's.
+  assert.deepEqual([counted.oneProvider, replied.oneProvider, replied.provenOneProvider], [false, false, false])
 
   assert.equal(buyer.asked.length, 3)
   assert.ok(buyer.asked.every(({ headers }) => !Object.keys(headers).some((name) => name.startsWith('x-antseed-tee') || name === 'x-antseed-require-tee')), 'the seller is not told')
@@ -253,8 +253,8 @@ function problemOf(upstreamModel: string, audited: string, configJson?: string):
   const { claims, metadata, attestation } = attestedVerdict(upstreamModel, nonce('8'))
   const sellerConfig = { ...metadata!['sellerConfig'] as NonNullable<TeeEvidence['sellerConfig']>, ...(configJson === undefined ? {} : { configJson }) }
   const judged = judgeTeeReference({
-    peerId: TEE_PEER, verifierId: 'antseed-verifier', fingerprint: '', checkedAt: 0, expiresAt: 0, sellerNodeVerified: true, claims, sellerConfig, attestation: attestation!,
-  }, { service: TEE_SERVICE, upstreamModel: audited })
+    peerId: TEE_PEER, verifierId: 'antseed-verifier', fingerprint: '', checkedAt: 0, expiresAt: 0, sellerNodeVerified: true, claims, sellerConfig,
+  }, attestation, { service: TEE_SERVICE, upstreamModel: audited })
   if (typeof judged === 'string') return judged
   assert.deepEqual(judged, attestedOn(VENICE, upstreamModel))
   return null
@@ -294,34 +294,40 @@ test('an attested config of an unexpected shape is a refusal, not an error', () 
   }
 })
 
-test('the stored token, echo, cap and randomness measurements name the attestation round of every reference answer', async (context) => {
+/** The token, echo and cap measurements of an attested seller that echoes and keeps each limit; `provider` is the host its answers name. */
+async function measureOn(context: TestContext, provider?: string) {
   const words = (text: string): number => text.trim().split(/\s+/).length
   const [echoAsk] = outputEchoPrompt('\u0000').split('\u0000')
   const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('9')), (prompt, maxTokens) => {
     const echoed = prompt.startsWith(echoAsk!)
     const content = echoed ? prompt.slice(echoAsk!.length) : Array.from({ length: maxTokens }, () => 'one').join(' ')
-    return { content, prompt_tokens: words(prompt), completion_tokens: echoed ? Math.ceil(content.length / 3) : words(content) }
+    return { content, prompt_tokens: words(prompt), completion_tokens: echoed ? Math.ceil(content.length / 3) : words(content), ...(provider ? { provider } : {}) }
   })
   const reference = oracleOn(buyer)
   const limiter = createReferenceRequestLimiter(config)
 
   const tokens = await measureTokenizerReference({ ask: (contents, signal) => reference.inputTokens(bank, contents, { maxTokens: 16, signal, limiter }) })
-  assert.ok(tokens.rounds.length > 0)
-  for (const round of tokens.rounds) {
-    assert.equal(round.failure, null)
-    assert.ok(round.asks.length > 0 && round.asks.every((ask) => ask.attestations?.every((round) => round === nonce('9'))))
-  }
-
   const env: MethodEnv = {
     model: 'model-a', sellers: [], reference, limiters: { reference: limiter },
     seller: { proxyBaseUrl: 'http://127.0.0.1:1', responseAuthReader: undefined as never, limiter: new ConcurrencyLimiter(1), requestTimeoutMs: 1_000 },
     report: { reference: () => undefined, file: async () => undefined, warn: () => undefined, note: () => undefined },
   }
   const echo = await (await OUTPUT_ECHO_CHECK.forRun(undefined as never))(env)!.ready(bank) as OutputEchoReferenceV1
+  const cap = await (await OUTPUT_CAP_CHECK.forRun(undefined as never))(env)!.ready(bank) as OutputCapReferenceV1
+  return { reference, limiter, tokens, echo, cap }
+}
+
+test('the stored token, echo, cap and randomness measurements name the attestation round of every reference answer', async (context) => {
+  const { reference, limiter, tokens, echo, cap } = await measureOn(context, 'Host-A')
+  assert.ok(tokens.rounds.length > 0)
+  for (const round of tokens.rounds) {
+    assert.equal(round.failure, null)
+    assert.ok(round.asks.length > 0 && round.asks.every((ask) => ask.attestations?.every((round) => round === nonce('9'))))
+  }
+
   assert.ok(echo.applies, echo.reason)
   assert.ok(echo.rounds.flatMap((round) => [...round.short.asks, ...round.long.asks]).every((ask) => ask.attestation === nonce('9')))
 
-  const cap = await (await OUTPUT_CAP_CHECK.forRun(undefined as never))(env)!.ready(bank) as OutputCapReferenceV1
   assert.ok(cap.applies, cap.reason)
   assert.deepEqual(cap.attestations, cap.requests.map(() => nonce('9')))
   assert.ok(cap.measurement!.reference.asks.every((ask) => ask.attestations?.every((round) => round === nonce('9'))))
@@ -337,6 +343,33 @@ test('the stored token, echo, cap and randomness measurements name the attestati
   const replies = flips.pairs.flatMap((pair) => pair.replies)
   assert.equal(replies.length, FLIPS_RULE.pairsPerCheck * FLIPS_RULE.referenceRepliesPerPair)
   assert.ok(replies.every((reply) => reply.attestation === nonce('9')))
+})
+
+test('answers of an attested upstream that name no host decide no token, echo or cap check', async (context) => {
+  const { tokens, echo, cap } = await measureOn(context)
+  assert.deepEqual(tokens.rounds.map((round) => [round.ambiguous, round.delta, round.failure]), tokens.rounds.map(() => [true, null, REFERENCE_ROUTE_AMBIGUOUS]))
+  assert.ok(tokens.rounds.length > 0)
+  // The seller is asked nothing: its port is closed.
+  const precheck = await runTokenizerPrecheck({
+    reference: tokens, proxyBaseUrl: 'http://127.0.0.1:1', responseAuthReader: undefined as never, peerId: TEE_PEER, service: TEE_SERVICE,
+    limiter: new ConcurrencyLimiter(1), requestTimeoutMs: 1_000,
+  })
+  assert.equal(precheck.outcome, 'inconclusive')
+  assert.match(precheck.reason!, /may serve several providers and names none/)
+  assert.deepEqual([echo.applies, cap.applies], [false, false])
+  assert.match(echo.reason, /may serve several providers and names none/)
+  assert.match(cap.reason, /may serve several providers and names none/)
+})
+
+test('a pinned seller asked without attestation stays one provider', async (context) => {
+  const buyer = await startTeeBuyer(context, attestedVerdict('glm-5.3', nonce('1')), () => 'answer')
+  const pinned: VerifierCLIConfig = { ...config, upstreams: { attested: { type: 'antseed', peerId: TEE_PEER } } }
+  const oracle = bankRouteOracle({ model: 'model-a', config: pinned, catalog: async () => null, buyerProxyPort: buyer.port, buyerDataDir: buyer.dataDir })
+  const bank = enrolledOn(`trusted:antseed:${TEE_PEER}:${TEE_SERVICE}`)
+  const limiter = createReferenceRequestLimiter(pinned)
+  const counted = await oracle.inputTokens(bank, ['one'], { maxTokens: 16, limiter })
+  const replied = await oracle.replies(bank, { contents: ['two'], maxTokens: 16 }, { limiter })
+  assert.deepEqual([counted.results[0]!.inputTokens, counted.oneProvider, replied.oneProvider, replied.provenOneProvider], [7, true, true, true])
 })
 
 test('a seller the buyer attested before the audit is attested again, so that its raw round can be kept', async (context) => {

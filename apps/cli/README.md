@@ -709,6 +709,10 @@ capability). Every raw attestation is kept in `verifier/tee-attestations/` in th
 directory, which must be the running buyer's, up to 512 MB (the oldest go first), and the
 audit's records name the attestation of each reference answer. Contrast models still come from `referenceEndpoint`.
 
+An attestation proves which API the seller asks, not that one deployment answers there. So when
+the reference's answers name no provider, the tokenizer pre-check and the cap, echo and randomness
+checks of that model decide nothing. The question sets are not affected.
+
 The buyer proxy checks this on the connection it is about to use, so a seller that no
 longer qualifies is sent no question. A question bank belongs to the one attested API
 endpoint and model id that answered its enrollment: when the seller moves to another one (also

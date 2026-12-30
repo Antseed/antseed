@@ -25,7 +25,8 @@ import type { VerifierModelCatalog } from './openrouter-catalog.js'
  *   the implementation's own tries, is a result with its `failure` and no answer. An ask rejects only when the
  *   reference cannot be asked at all (it is not configured, or the rule above).
  * - **`oneProvider`**: the route serves one host of the model, as far as its settings say (it is pinned to one, or it
- *   is not a router), so answers that name no provider can be read as one host's. False when it may serve several.
+ *   is not a router), so answers that name no provider can be read as one host's. False when it may serve several, as
+ *   the upstream of an attested seller may.
  * - **`provenOneProvider`**: that is known, not only set: the route is one that cannot hand the request to another host
  *   (`bankRouteOracle` says which routes are). False for an endpoint that may itself be a router. A test that vouches
  *   for answers that name no provider reads this one.

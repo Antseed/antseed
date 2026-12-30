@@ -6209,13 +6209,11 @@ export class BuyerProxy {
         res.setHeader(ANTSEED_TEE_ATTESTATION_HEADER, outcome.attestation.nonce)
       }
       if (teeReference) {
-        const round = outcome.attestation && this._teeVerification.round(selectedPeer.peerId, outcome.attestation.nonce)
-        const judged = !round ? 'the installed TEE verifier returned no raw attestation; update it'
-          : round.attestation?.channelBinding !== outcome.boundTo ? 'its attestation is not for this connection'
-            : judgeTeeReference(round, { ...teeReference, service: pinnedServiceId ?? requestedService ?? '' })
-        const targetProtocol = selectedPlan?.selection?.targetProtocol ?? requestProtocol
-        const problem = typeof judged === 'string' ? judged
-          : judged.protocol !== targetProtocol ? `it is attested for ${judged.protocol}, but would be asked in ${targetProtocol ?? 'an unknown protocol'}` : null
+        const problem = this._teeReferenceProblem(selectedPeer, outcome, {
+          ...teeReference,
+          service: pinnedServiceId ?? requestedService ?? '',
+          targetProtocol: selectedPlan?.selection?.targetProtocol ?? requestProtocol,
+        })
         if (problem) {
           log(`Pinned peer ${short}... is not the reference asked for: ${problem}`)
           return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
@@ -6266,6 +6264,27 @@ export class BuyerProxy {
       if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight)
     }
     return result
+  }
+
+  /** Why the connection `outcome` attests may not be asked a local audit's reference question; null when it may. */
+  private _teeReferenceProblem(
+    peer: PeerInfo,
+    outcome: VerifyOutcome & { boundTo?: string },
+    { targetProtocol, ...wanted }: TeeReferenceRequirement & { service: string; targetProtocol: ServiceApiProtocol | null },
+  ): string | null {
+    const evidence = outcome.attestation && this._teeVerification.round(peer.peerId, outcome.attestation.nonce)
+    const round = evidence?.attestation
+    if (!round) return 'the installed TEE verifier returned no raw attestation; update it'
+
+    if (round.channelBinding !== outcome.boundTo) return 'its attestation is not for this connection'
+
+    const judged = judgeTeeReference(evidence, round, wanted)
+    if (typeof judged === 'string') return judged
+
+    if (judged.protocol !== targetProtocol) {
+      return `it is attested for ${judged.protocol}, but would be asked in ${targetProtocol ?? 'an unknown protocol'}`
+    }
+    return null
   }
 
   private async _verifyPeer(

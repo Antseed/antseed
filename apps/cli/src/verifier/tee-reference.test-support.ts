@@ -65,7 +65,7 @@ export interface TeeBuyer {
 }
 
 /** The buyer proxy itself: only its peer list, the seller and the seller's verifier plugin are stand-ins. `answer` is the seller's reply to a chat request. */
-export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number) => string | { content: string; prompt_tokens: number; completion_tokens: number }, options: { namesAttestation?: boolean } = {}): Promise<TeeBuyer> {
+export async function startTeeBuyer(context: TestContext, verdict: VerifyResult, answer: (prompt: string, maxTokens: number) => string | { content: string; prompt_tokens: number; completion_tokens: number; provider?: string }, options: { namesAttestation?: boolean } = {}): Promise<TeeBuyer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-tee-reference-'))
   const peer: PeerInfo = {
     peerId: TEE_PEER as PeerInfo['peerId'], lastSeen: Date.now(), providers: ['openai'], capabilities: ['verifier.antseed-verifier'],
@@ -84,10 +84,10 @@ export async function startTeeBuyer(context: TestContext, verdict: VerifyResult,
       const body = JSON.parse(Buffer.from(request.body).toString('utf8')) as TeeBuyer['asked'][number]['body']
       asked.push({ headers: request.headers, body })
       const reply = answer(body.messages.at(-1)!.content, body.max_tokens ?? 0)
-      const { content, ...usage } = typeof reply === 'string' ? { content: reply, prompt_tokens: 7, completion_tokens: 2 } : reply
+      const { content, provider, ...usage } = typeof reply === 'string' ? { content: reply, prompt_tokens: 7, completion_tokens: 2, provider: undefined } : reply
       return {
         requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
-        body: Buffer.from(JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }], usage })),
+        body: Buffer.from(JSON.stringify({ provider, choices: [{ message: { content }, finish_reason: 'stop' }], usage })),
       }
     },
   }
