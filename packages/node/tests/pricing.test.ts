@@ -1,9 +1,10 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   computeCostUsdc,
   estimateCostFromBytes,
   estimateTokensFromBytes,
   estimateTokensFromBytesFast,
+  estimateTokensFromBytesSampled,
   estimateTokensFromText,
   isFreeUnitBillingModel,
   validateUnitBillingModelV1,
@@ -89,6 +90,45 @@ describe('pricing utilities', () => {
       expect(count(' \u00a0'.repeat(16_000))).toBe(4_500);
       expect(count(`${' '.repeat(31)}\u00a0\u00a0\u00a0`.repeat(3_200))).toBe(5_500);
     });
+  });
+
+  // ── estimateTokensFromBytesSampled ──
+
+  it('estimateTokensFromBytesSampled is exact for bodies up to 64 KiB', () => {
+    const body = new TextEncoder().encode(JSON.stringify({ input: 'Explain the code below. '.repeat(2000) }));
+    expect(body.length).toBeLessThanOrEqual(64 * 1024);
+    expect(estimateTokensFromBytesSampled(body)).toBe(estimateTokensFromBytes(body));
+  });
+
+  it('estimateTokensFromBytesSampled stays close to the full estimate for large bodies', () => {
+    const turns = Array.from({ length: 400 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      content: i % 3
+        ? `function handler${i}(req, res) {\n  const body = JSON.parse(req.body);\n  return res.status(200).json({ ok: true, id: ${i} });\n}\n`.repeat(8)
+        : `Turn ${i}: please review the change and point out anything that could break in production. `.repeat(12),
+    }));
+    const body = new TextEncoder().encode(JSON.stringify({ model: 'm', input: turns }));
+    expect(body.length).toBeGreaterThan(256 * 1024);
+    const exact = estimateTokensFromBytes(body);
+    const sampled = estimateTokensFromBytesSampled(body);
+    expect(Math.abs(sampled - exact) / exact).toBeLessThan(0.1);
+  });
+
+  it('estimateTokensFromBytesSampled reads at most 64 KiB of a multi-MB body, estimateTokensFromBytesFast all of it', () => {
+    const body = new TextEncoder().encode('seed '.repeat(1_000_000));
+    const exact = estimateTokensFromBytes(body);
+    const decode = vi.spyOn(TextDecoder.prototype, 'decode');
+    const bytesRead = (estimate: (bytes: Uint8Array) => number) => {
+      decode.mockClear();
+      const tokens = estimate(body);
+      return { tokens, read: decode.mock.calls.reduce((sum, [input]) => sum + (input?.byteLength ?? 0), 0) };
+    };
+    try {
+      expect(bytesRead(estimateTokensFromBytesFast)).toEqual({ tokens: exact, read: body.length });
+      expect(bytesRead(estimateTokensFromBytesSampled).read).toBeLessThanOrEqual(64 * 1024);
+    } finally {
+      decode.mockRestore();
+    }
   });
 
   // ── estimateTokensFromText ──

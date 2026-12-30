@@ -64,8 +64,26 @@ export function estimateTokensFromBytesFast(bytes: Uint8Array): number {
   return countTokensFast(textDecoder.decode(bytes));
 }
 
-/** @deprecated Use `estimateTokensFromBytesFast`. */
-export const estimateTokensFromBytesSampled = estimateTokensFromBytesFast;
+/** Bodies up to this size are estimated in full; larger ones from evenly spaced samples. */
+const FULL_ESTIMATE_MAX_BYTES = 64 * 1024;
+const SAMPLE_COUNT = 8;
+const SAMPLE_BYTES = 8 * 1024;
+
+/**
+ * Estimate token count of a possibly large body with bounded CPU: a body over 64 KiB is estimated from
+ * evenly spaced 8 KiB samples scaled to the full size. They can miss most of an uneven body, so the
+ * checks on a request use `estimateTokensFromBytesFast`.
+ */
+export function estimateTokensFromBytesSampled(bytes: Uint8Array): number {
+  if (bytes.length <= FULL_ESTIMATE_MAX_BYTES) return estimateTokensFromBytes(bytes);
+  const stride = Math.floor((bytes.length - SAMPLE_BYTES) / (SAMPLE_COUNT - 1));
+  let sampledTokens = 0;
+  for (let i = 0; i < SAMPLE_COUNT; i++) {
+    const start = i * stride;
+    sampledTokens += estimateTokensFromBytes(bytes.subarray(start, start + SAMPLE_BYTES));
+  }
+  return Math.ceil((sampledTokens * bytes.length) / (SAMPLE_COUNT * SAMPLE_BYTES));
+}
 
 /** Estimate token count from a string using tokenx. */
 export function estimateTokensFromText(text: string): number {
