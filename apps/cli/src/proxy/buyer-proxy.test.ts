@@ -1332,6 +1332,33 @@ test('sellers that discovery missed are tried in the order of the recommendation
   assert.deepEqual(await request(), { statusCode: 200, sentTo: [third.peerId, first.peerId, second.peerId], lookups: [] })
 })
 
+for (const failure of ['transport failure', 'timeout'] as const) test(`a recommended seller that discovery missed is not tried after a ${failure} that later refusals followed`, async () => {
+  const { proxy, peers: [missed], request } = rankedRoutingWithOfflineSeller([{ serviceId: 'model-a', peerId: 'a'.repeat(40) }, { serviceId: 'model-b' }])
+  const sent: SerializedHttpRequest[] = []
+  proxy._node.sendRequest = async (_peer: PeerInfo, sentRequest: SerializedHttpRequest) => {
+    sent.push(sentRequest)
+    if (sent.length === 1 && failure === 'transport failure') throw new Error('Connection closed after dispatch')
+    return { requestId: sentRequest.requestId, statusCode: sent.length === 1 ? 504 : 503, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"unavailable"}}') }
+  }
+  const { statusCode, lookups } = await request()
+  assert.equal(statusCode, 503)
+  assert.deepEqual(lookups, [missed.peerId])
+  assert.deepEqual(sent.map((entry) => JSON.parse(Buffer.from(entry.body).toString()).model), ['model-b', 'model-b', 'model-b'])
+  assert.equal(new Set(sent.map((entry) => entry.requestId)).size, 1)
+})
+
+test('a recommended seller that discovery missed is not asked again for a model that an entry without a seller already asked it for', async () => {
+  for (const [next, expected] of [['model-a', ['a', 'b', 'c']], ['model-b', ['a', 'a', 'b', 'c']]] as const) {
+    const { peers, state, request } = rankedRoutingWithOfflineSeller([{ serviceId: 'model-a', peerId: 'a'.repeat(40) }, { serviceId: next }])
+    state.offline.clear()
+    state.refusing = new Set(peers.map((peer) => peer.peerId))
+    const { statusCode, sentTo } = await request()
+    assert.equal(statusCode, 503)
+    assert.deepEqual(sentTo.map((peerId) => peerId[0]).sort(), expected)
+    if (next === 'model-b') assert.equal(sentTo.at(-1), peers[0].peerId)
+  }
+})
+
 test('skipping a seller missed earlier leaves the next recommended seller its own lookup', async (t) => {
   for (const second of ['moved', 'offline'] as const) {
     await t.test(`the next one is ${second}`, async () => {
@@ -7336,7 +7363,7 @@ for (const [penalties, readings] of [
   // Readers of the saved state see the same.
   const [row] = proxy._peersStatePatch().discoveredPeers
   assert.equal(row.onChainReputationScore, fullScore)
-  assert.deepEqual(row.onChainDiffServices, readings.length === 1 ? [] : ['model-b'])
+  assert.deepEqual(row.onChainDiffServices ?? [], readings.length === 1 ? [] : ['model-b'])
 })
 
 test('the peers endpoint names the agent id behind each verdict of a seller that changed its agent id', async (t) => {
@@ -7474,13 +7501,13 @@ test('a DIFF verdict on a service the seller stopped offering keeps the time of 
   // Later reads cover only the other service, and find it fine; also one with an older announcement.
   for (const [minute, timestamp] of [[5, 2_000], [10, 1_500], [14, 3_000]] as const) {
     t.mock.timers.setTime(NOW + minute * 60_000)
-    discovered(chainScored(announcedSeller(timestamp, offers('model-b')), verdicts(10_200, Date.now())))
+    discovered(chainScored(announcedSeller(timestamp, offers('model-b')), { ...verdicts(10_200, Date.now()), onChainSameServices: ['model-b'] }))
     assert.equal(hasLiveDiffVerdict(seller(), 'gpt-4o'), true)
   }
   const row = persisted(seller())
   for (const [age, live] of [[VERIFICATION_STATUS_STALE_MAX_MS - 1, true], [VERIFICATION_STATUS_STALE_MAX_MS, false]] as const) {
     t.mock.timers.setTime(NOW + age)
-    discovered(chainScored(announcedSeller(4_000, offers('model-b')), verdicts(10_200, NOW + 14 * 60_000)))
+    discovered(chainScored(announcedSeller(4_000, offers('model-b')), { ...verdicts(10_200, NOW + 14 * 60_000), onChainSameServices: ['model-b'] }))
     const [restored] = parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [{ ...row, lastSeen: Date.now() }] })))
     for (const peer of [seller(), restored!]) {
       assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o'), live)
@@ -7548,7 +7575,8 @@ for (const [change, before, after] of [
  * the node reports them; while `rpc.fails` it cannot read verdicts.
  */
 function verifyingNode() {
-  const rpc = { fails: false }
+  /** `gates`: what the next verdict reads wait for before they end. */
+  const rpc = { fails: false, started: 0, gates: [] as Array<Promise<void> | undefined> }
   const node = new AntseedNode({ role: 'buyer' }) as any
   node._sellerAddressResolver = { resolveSellerAddress: async (_peerId: string, metadata?: PeerInfo['metadata']) => metadata!.sellerContract }
   node._trustSignalsClient = {
@@ -7560,6 +7588,8 @@ function verifyingNode() {
   node._verificationSignalsClient = {
     readServiceVerdicts: async (queries: Array<{ agentId: number; services: string[] }>) => {
       if (rpc.fails) throw new Error('RPC unavailable')
+      rpc.started += 1
+      await rpc.gates.shift()
       return new Map(queries.map(({ agentId, services }) => {
         const found = services.filter((service) => service === 'gpt-4o')
         return [agentId, agentId === 7
@@ -7575,6 +7605,99 @@ function verifyingNode() {
   return { rpc, enrich }
 }
 const agentContract = (agentId: number) => ({ sellerContract: String(agentId).repeat(40) })
+
+test('a DIFF verdict of a read that ends after a later one of other services still counts until its own read expires, also after a restart', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const { rpc, enrich } = verifyingNode()
+  const listing = (timestamp: number, ...services: string[]) => announcedSeller(timestamp, { ...agentContract(7), ...offers(...services) })
+  const { discovered, seller } = discoveringProxy()
+  const checkBoth = (diff: boolean) => {
+    const [restored] = parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [{ ...persisted(seller()), lastSeen: Date.now() }] })))
+    for (const peer of [seller(), restored!]) assert.equal(hasLiveDiffVerdict(peer, 'gpt-4o'), diff)
+  }
+  let release = (): void => {}
+  rpc.gates = [new Promise<void>((resolve) => { release = resolve })]
+  const older = enrich(listing(1_000, 'gpt-4o', 'model-b'))
+  while (rpc.started === 0) await new Promise((resolve) => setImmediate(resolve))
+  t.mock.timers.setTime(NOW + 1_000)
+  discovered((await enrich(listing(2_000, 'model-b', 'model-c')))[0]!)
+  checkBoth(false)
+  release()
+  discovered((await older)[0]!)
+  checkBoth(true)
+
+  // Another seller of the agent, new to this buyer, does not lose it either while the RPC fails.
+  t.mock.timers.setTime(NOW + 2_000)
+  rpc.fails = true
+  const [again, unknown] = await enrich(listing(3_000, 'gpt-4o', 'model-b'), { ...listing(1_000, 'gpt-4o'), peerId: 'b'.repeat(40) as PeerInfo['peerId'] })
+  assert.equal(hasLiveDiffVerdict(unknown!, 'gpt-4o'), true)
+  discovered(again!)
+  checkBoth(true)
+  t.mock.timers.setTime(NOW + VERIFICATION_STATUS_STALE_MAX_MS)
+  discovered(listing(3_000, 'gpt-4o', 'model-b'))
+  checkBoth(false)
+})
+
+test('an earlier read of a service does not undo a later one, however many reads of other services came in between', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW + 10_000 })
+  const read = (at: number, services: string[], diff: string[]) => chainScored(announcedSeller(1_000, offers('model-a', 'model-b')), { ...verdicts(10_000, NOW + at, diff), onChainVerificationServices: services })
+  const reports = [read(1_000, ['model-a'], ['model-a']), read(2_000, ['model-a', 'model-b'], []), read(3_000, ['model-b'], ['model-b'])]
+  for (const order of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+    const { discovered, seller } = discoveringProxy()
+    for (const index of order) discovered(reports[index]!)
+    assert.deepEqual(seller().onChainDiffServices, ['model-b'], `order ${order.join()}`)
+  }
+})
+
+test('a wash flag read by the later of two reads started in the same millisecond stays, whichever ends or arrives last', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const node = new AntseedNode({ role: 'buyer' }) as any
+  let release = (): void => {}
+  const gates = [new Promise<void>((resolve) => { release = resolve }), undefined]
+  let started = 0
+  node._trustSignalsClient = { readWithMisses: async (addresses: string[]) => {
+    const washFlagged = (started += 1) > 1
+    await gates.shift()
+    return { signals: new Map(addresses.map((address) => [address, { ...goodSignals, agentId: 7, washFlagged }])), unregistered: new Set<string>() }
+  } }
+  const enriched = async () => { const peer = announcedSeller(1_000, {}); await node._enrichPeersWithTrustSignals([peer]); return peer }
+  const cleanRead = enriched()
+  while (started === 0) await new Promise((resolve) => setImmediate(resolve))
+  const flagged = await enriched()
+  // The clean result as an identity check or another discovery path can hold it.
+  const clean = { ...chainScored(announcedSeller(1_000, {})), onChainStatsFetchedAt: NOW }
+  release()
+  const late = await cleanRead
+  const { discovered, seller, trust } = discoveringProxy()
+  for (const peer of [flagged, clean, late, await enriched()]) {
+    discovered(peer)
+    assert.equal(trust(), 0)
+  }
+  const restarted = discoveringProxy(parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [persisted(seller())] }))))
+  restarted.discovered(clean)
+  assert.equal(restarted.trust(), 0)
+  assert.equal(started, 2)
+})
+
+test('a verification bonus read before the clock was set back does not count, also after a restart', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const { discovered, seller } = discoveringProxy()
+  const plain = chainScored(announcedSeller(1_000, {})).onChainReputationScore
+  discovered(chainScored(announcedSeller(1_000, {}), verdicts(15_000, NOW)))
+  const row = persisted(seller())
+  assert.ok(row.onChainReputationScore > plain!)
+  for (const [ahead, counts] of [[4 * 60_000, true], [44 * 60_000, false]] as const) {
+    t.mock.timers.setTime(NOW - ahead)
+    // The cached seller, and one loaded from the state saved before, also by a buyer that kept no times per service.
+    for (const saved of [row, { ...row, onChainAgentVerdicts: null }]) {
+      const [restored] = parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [saved] })))
+      for (const peer of [persisted(seller()), restored!]) {
+        assert.equal(peer.onChainReputationScore === plain, !counts)
+        assert.equal(hasLiveSameVerdict(peer, 'gpt-4o'), counts)
+      }
+    }
+  }
+})
 
 for (const scenario of ['the seller itself', 'the seller itself, after a restart', 'another seller of the same agent id'] as const) {
   test(`a failed verdict read keeps a live DIFF verdict when the last read was of other services, of ${scenario}`, async (t) => {
@@ -7721,7 +7844,8 @@ test('a live DIFF verdict outlives a read of its agent id that expires first', (
   t.mock.timers.enable({ apis: ['Date'], now: NOW })
   const row = { ...persisted(chainScored(announcedSeller(1_000, offers('gpt-4o')))), lastSeen: NOW,
     // The clock stepped back between the two reads.
-    onChainAgentVerdicts: [{ agentId: 7, fetchedAt: NOW - VERIFICATION_STATUS_STALE_MAX_MS, diffs: [{ service: 'gpt-4o', fetchedAt: NOW - 60_000 }], sameServices: ['model-b'],
+    onChainAgentVerdicts: [{ agentId: 7, fetchedAt: NOW - VERIFICATION_STATUS_STALE_MAX_MS,
+      services: [{ service: 'gpt-4o', fetchedAt: NOW - 60_000, verdict: 'diff' }, { service: 'model-b', fetchedAt: NOW - VERIFICATION_STATUS_STALE_MAX_MS, verdict: 'same' }],
       status: { sameCount: 5, diffCount: 0, pointsMultiplierBps: 12_000 } }] }
   const { discovered, seller } = discoveringProxy(parsePersistedPeers(JSON.parse(JSON.stringify({ discoveredPeers: [row] }))))
   const check = (multiplier: number | undefined) => {

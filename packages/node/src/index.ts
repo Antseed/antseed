@@ -1,7 +1,6 @@
 // Main facade
 export {
   AntseedNode,
-  advertisedVerificationKeys,
   type NodeConfig,
   type NodePaymentsConfig,
   type NodeRelayerConfig,
@@ -562,6 +561,7 @@ export {
 export { TrustSignalsClient, type TrustSignals, type TrustSignalsAddresses } from './payments/evm/trust-signals-client.js';
 export {
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
+  MAX_CLOCK_AHEAD_MS,
   MISSING_CACHED_INPUT_PRICE_REPUTATION_MULTIPLIER,
   VERIFICATION_STATUS_STALE_MAX_MS,
   compareEffectiveModelReputation,
@@ -569,12 +569,14 @@ export {
   effectiveModelReputationScore,
   hasLiveDiffVerdict,
   hasLiveSameVerdict,
+  isLiveVerificationRead,
   liveVerificationVerdict,
   normalizedModelReputationScore,
   verificationServiceKey,
   type ModelReputationSource,
   type VerificationDiffSource,
 } from './reputation/model-reputation.js';
+export { advertisedVerificationKeys, liveVerdicts, mergeVerdictReads, verdictReadsOf, type AgentVerdicts } from './reputation/agent-verdicts.js';
 export { verificationServiceUrl } from './reputation/model-verification-links.js';
 export {
   VERIFICATION_POINTS_BPS,

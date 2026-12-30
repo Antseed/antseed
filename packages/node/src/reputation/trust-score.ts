@@ -1,6 +1,6 @@
 import type { PeerInfo } from '../types/peer.js';
 import { VERIFICATION_POINTS_BPS } from './verification-points.js';
-import { VERIFICATION_STATUS_STALE_MAX_MS } from './model-reputation.js';
+import { isLiveVerificationRead } from './model-reputation.js';
 import { IDENTITY_GITHUB_MAX_POINTS as IDENTITY_MAX_POINTS, scoreIdentityHistory } from './identity-history.js';
 
 /**
@@ -194,9 +194,8 @@ export function computeTrustScore(peer: PeerInfo, nowMs = Date.now()): TrustBrea
  */
 function verificationMultiplierBps(peer: PeerInfo, nowMs: number): number | null {
   const multiplier = peer.onChainVerificationStatus?.pointsMultiplierBps;
-  const fetchedAt = peer.onChainVerificationFetchedAt;
   if (typeof multiplier !== 'number' || !Number.isFinite(multiplier)) return null;
-  if (typeof fetchedAt !== 'number' || nowMs - fetchedAt >= VERIFICATION_STATUS_STALE_MAX_MS) return null;
+  if (!isLiveVerificationRead(peer.onChainVerificationFetchedAt, nowMs)) return null;
   return Math.max(0, multiplier);
 }
 

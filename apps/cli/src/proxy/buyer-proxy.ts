@@ -32,7 +32,7 @@ import {
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
   VERIFICATION_POINTS_BPS,
-  VERIFICATION_STATUS_STALE_MAX_MS,
+  MAX_CLOCK_AHEAD_MS,
   computeTrustScore,
   decodeSweepRequest,
   decodeTransferRequest,
@@ -45,7 +45,11 @@ import {
   normalizedModelReputationScore,
   hasLiveDiffVerdict,
   verificationServiceKey,
-  advertisedVerificationKeys,
+  isLiveVerificationRead,
+  liveVerdicts,
+  mergeVerdictReads,
+  verdictReadsOf,
+  type AgentVerdicts,
   DIFF_VERIFICATION_REPUTATION_MULTIPLIER,
   peerSupportsCooperativeClose,
   isRoutingSelection,
@@ -768,14 +772,13 @@ function parseVerdictServices(value: unknown): string[] | undefined {
     .filter((service) => service.length > 0))]
 }
 
-function parseAgentVerdicts(value: unknown): NonNullable<PeerInfo['onChainAgentVerdicts']> {
+function parseAgentVerdicts(value: unknown): AgentVerdicts[] {
   if (!Array.isArray(value)) return []
   return value.flatMap((entry: unknown) => {
-    const { agentId, fetchedAt, diffs, sameServices, status } = (entry ?? {}) as Record<string, unknown>
-    if (!Number.isSafeInteger(agentId) || !Number.isFinite(fetchedAt)) return []
-    return [{ agentId: agentId as number, fetchedAt: fetchedAt as number,
-      diffs: Array.isArray(diffs) ? diffs.filter((diff) => typeof diff?.service === 'string' && Number.isFinite(diff.fetchedAt)) : undefined,
-      sameServices: parseVerdictServices(sameServices), status: parseVerificationStatus(status) ?? undefined }]
+    const { agentId, fetchedAt, services, status } = (entry ?? {}) as Record<string, unknown>
+    if (!Number.isSafeInteger(agentId) || !Number.isFinite(fetchedAt) || !Array.isArray(services)) return []
+    return [{ agentId: agentId as number, fetchedAt: fetchedAt as number, status: parseVerificationStatus(status) ?? undefined,
+      services: services.filter((check) => typeof check?.service === 'string' && Number.isFinite(check.fetchedAt)) as AgentVerdicts['services'] }]
   })
 }
 
@@ -831,8 +834,6 @@ export function isModelNotFoundResponse(response: SerializedHttpResponse): boole
  * liveness (`lastReachedAt`) even if the DHT record is older.
  */
 const CARRY_FORWARD_TTL_MS = 2 * 60 * 60_000
-/** How far ahead of this buyer's clock a time still counts: as far as discovery accepts an announcement (`maxClientServerClockSkewMs` in `peer-lookup.ts`). */
-const MAX_CLOCK_AHEAD_MS = 5 * 60_000
 /**
  * Seller-announced catalog fields. Explicit tracking ensures stale catalog
  * (for example after health checks hide all models) is cleared on the next
@@ -943,70 +944,42 @@ function mergeResults(known: VerificationResults | undefined, reported: Verifica
 
 const multiplierOf = (status: PeerInfo['onChainVerificationStatus']): number => status?.pointsMultiplierBps ?? VERIFICATION_POINTS_BPS
 
-type AgentVerdicts = NonNullable<PeerInfo['onChainAgentVerdicts']>[number]
-
-/** Whether a verdict read at `fetchedAt` still counts. The clock can have stepped back since; a time far ahead is a clock error. */
-const isLiveRead = ({ fetchedAt }: { fetchedAt: number }, now: number): boolean =>
-  fetchedAt <= now + MAX_CLOCK_AHEAD_MS && now - fetchedAt < VERIFICATION_STATUS_STALE_MAX_MS
 /** The status can count a DIFF verdict on a service the seller did not list. */
 const isPenaltyStatus = (status: AgentVerdicts['status']): boolean => multiplierOf(status) < VERIFICATION_POINTS_BPS || (status?.diffCount ?? 0) > 0
 
-/** What `peer` carries of each agent id. */
-function verdictReadsOf(peer: PeerInfo): AgentVerdicts[] {
-  if (peer.onChainAgentVerdicts) return peer.onChainAgentVerdicts
-  const fetchedAt = peer.onChainVerificationFetchedAt
-  if (fetchedAt === undefined) return []
-  return [{ agentId: peer.onChainAgentId ?? 0, fetchedAt, diffs: peer.onChainDiffServices?.map((service) => ({ service, fetchedAt })),
-    sameServices: peer.onChainSameServices, status: peer.onChainVerificationStatus }]
-}
-
-/** What still counts of `read`: its live DIFF verdicts, and everything else while the read itself is live. */
-function livePart(read: AgentVerdicts, now: number): AgentVerdicts | null {
-  const diffs = read.diffs?.filter((diff) => isLiveRead(diff, now))
-  if (isLiveRead(read, now)) return { ...read, diffs }
-  return diffs?.length ? { agentId: read.agentId, fetchedAt: read.fetchedAt, diffs } : null
-}
-
 /** What still counts of `read` once the seller uses another agent id: DIFF penalties, never SAME verdicts or a bonus. */
 function penaltiesOf(read: AgentVerdicts, now: number): AgentVerdicts | null {
-  const live = livePart(read, now)
-  if (!live || (!live.diffs?.length && !isPenaltyStatus(live.status))) return null
-  const { agentId, fetchedAt, diffs, status } = live
-  return { agentId, fetchedAt, diffs, ...(status ? { status: { ...status, pointsMultiplierBps: Math.min(multiplierOf(status), VERIFICATION_POINTS_BPS) } } : {}) }
+  const live = liveVerdicts(read, now)
+  if (!live || (!live.services.some((check) => check.verdict === 'diff') && !isPenaltyStatus(live.status))) return null
+  const { agentId, fetchedAt, status } = live
+  return { agentId, fetchedAt, services: live.services.map((check) => check.verdict === 'same' ? { service: check.service, fetchedAt: check.fetchedAt } : check),
+    ...(status ? { status: { ...status, pointsMultiplierBps: Math.min(multiplierOf(status), VERIFICATION_POINTS_BPS) } } : {}) }
 }
 
 /**
  * Set the verification fields of `peer` from what is known of each agent id. Verdicts belong to an agent id, and a
- * seller can change its agent id and the services it lists at will: the last read of its current agent counts whole,
- * and a DIFF penalty of an earlier agent, or on a service that read did not cover, until its own read expires.
+ * seller can change its agent id and the services it lists at will: everything known of its current agent counts, and
+ * the DIFF penalties of an earlier one, each until its own read expires.
  */
 function applyVerdictReads(peer: PeerInfo, reads: readonly AgentVerdicts[], now: number): void {
   for (const field of VERDICT_FIELDS) delete peer[field]
   const agentId = peer.onChainAgentId ?? 0
-  const latest = reads.find((read) => read.agentId === agentId)
-  const own = latest && { ...latest, diffs: latest.diffs?.filter((diff) => diff.fetchedAt === latest.fetchedAt || isLiveRead(diff, now)) }
-  const ownLive = own ? livePart(own, now) : null
+  const current = reads.find((read) => read.agentId === agentId)
+  const own = current ? liveVerdicts(current, now) : null
   const earlier = reads.flatMap((read) => (read.agentId === agentId ? null : penaltiesOf(read, now)) ?? [])
-  const live = [...(ownLive ? [ownLive] : []), ...earlier]
-
-  let effective: Omit<AgentVerdicts, 'agentId' | 'diffs'> & { diffServices?: string[] } | undefined = own && { ...own, diffServices: own.diffs?.map((diff) => diff.service) }
-  if (earlier.length > 0 || ownLive?.diffs?.some((diff) => diff.fetchedAt !== ownLive.fetchedAt)) {
-    // All of them apply: every DIFF verdict and the strictest multiplier, as long as the latest penalty is live.
-    const diffs = live.flatMap((read) => read.diffs ?? [])
-    const diffServices = [...new Set(diffs.map((diff) => diff.service))]
-    effective = {
-      fetchedAt: Math.max(...[...diffs, ...live.filter((read) => isPenaltyStatus(read.status))].map((penalty) => penalty.fetchedAt)),
-      diffServices,
-      sameServices: ownLive?.sameServices?.filter((service) => !diffServices.includes(service)),
-      status: live.map((read) => read.status).reduce((strictest, status) => multiplierOf(status) < multiplierOf(strictest) ? status : strictest),
-    }
-    peer.onChainAgentVerdicts = own ? [own, ...earlier] : earlier
-  }
-  if (!effective) return
-  peer.onChainVerificationFetchedAt = effective.fetchedAt
-  if (effective.diffServices) peer.onChainDiffServices = effective.diffServices
-  if (effective.sameServices) peer.onChainSameServices = effective.sameServices
-  if (effective.status) peer.onChainVerificationStatus = effective.status
+  const live = [...(own ? [own] : []), ...earlier]
+  if (live.length === 0) return
+  // All of them apply: every DIFF verdict and the strictest multiplier.
+  const diffs = live.flatMap((read) => read.services.filter((check) => check.verdict === 'diff'))
+  const diffServices = [...new Set(diffs.map((check) => check.service))]
+  const penalties = [...diffs, ...live.filter((read) => isPenaltyStatus(read.status))].map((penalty) => penalty.fetchedAt)
+  const status = live.map((read) => read.status).reduce((strictest, next) => multiplierOf(next) < multiplierOf(strictest) ? next : strictest)
+  peer.onChainAgentVerdicts = live
+  // A reader that knows only this one time must not end a penalty early.
+  peer.onChainVerificationFetchedAt = penalties.length > 0 ? Math.max(...penalties) : live[0]!.fetchedAt
+  peer.onChainDiffServices = diffServices
+  peer.onChainSameServices = own?.services.flatMap((check) => check.verdict === 'same' && !diffServices.includes(check.service) ? [check.service] : []) ?? []
+  if (status) peer.onChainVerificationStatus = status
 }
 
 /** Bring the verdicts of `merged` up to date: those known for `prev`, with `report` when it is about the agent id `merged` has now. */
@@ -1017,13 +990,7 @@ function mergeVerdicts(merged: PeerInfo, prev: PeerInfo, report: PeerInfo | null
   const read = report ? verdictReadsOf(report).find((entry) => entry.agentId === agentId) : undefined
   // Verdicts on a report without an agent id are left over from the agent it had before: they count only when that read is not known.
   const leftover = agentId === 0 && reads.some((entry) => entry.fetchedAt <= now + MAX_CLOCK_AHEAD_MS && entry.fetchedAt >= (read?.fetchedAt ?? 0))
-  if (report && read && !leftover && replacesKnown(read.fetchedAt, known?.fetchedAt, now)) {
-    // The read says nothing about a service it did not cover: a live DIFF verdict on it stays, with its own time.
-    const covered = new Set([...(report.onChainVerificationServices ?? advertisedVerificationKeys(report)), ...(read.diffs ?? []).map((diff) => diff.service)])
-    const uncovered = known?.diffs?.filter((diff) => !covered.has(diff.service) && isLiveRead(diff, now)) ?? []
-    const latest = { ...read, status: read.status ?? (known && isLiveRead(known, now) ? known.status : undefined), diffs: uncovered.length > 0 ? [...(read.diffs ?? []), ...uncovered] : read.diffs }
-    reads = [latest, ...reads.filter((entry) => entry !== known)]
-  }
+  if (read && !leftover) reads = [mergeVerdictReads(known, read, now) ?? read, ...reads.filter((entry) => entry !== known)]
   applyVerdictReads(merged, reads, now)
 }
 
@@ -1041,10 +1008,10 @@ function rescored(peer: PeerInfo, now: number): PeerInfo {
  * of them, and its score still holds the multiplier of the time it was computed.
  */
 function withLiveVerdicts(peer: PeerInfo, now: number): PeerInfo {
-  const scoreExpired = !!peer.trust?.verification && now - (peer.onChainVerificationFetchedAt ?? 0) >= VERIFICATION_STATUS_STALE_MAX_MS
-  if (!peer.onChainAgentVerdicts && !scoreExpired) return peer
+  const times = peer.onChainAgentVerdicts?.flatMap((read) => [read, ...read.services]) ?? [{ fetchedAt: peer.onChainVerificationFetchedAt }]
+  if (times.every(({ fetchedAt }) => fetchedAt === undefined || isLiveVerificationRead(fetchedAt, now))) return peer
   const current = { ...peer }
-  if (peer.onChainAgentVerdicts) applyVerdictReads(current, peer.onChainAgentVerdicts, now)
+  applyVerdictReads(current, verdictReadsOf(peer), now)
   return rescored(current, now)
 }
 
@@ -1053,15 +1020,13 @@ function withLiveVerdicts(peer: PeerInfo, now: number): PeerInfo {
  * before. A verdict whose agent id is not known is left out.
  */
 function verdictAgentIds(peer: PeerInfo, now: number): Record<string, number> {
-  // The read of the current agent comes first.
-  const reads = verdictReadsOf(peer).flatMap((read) => livePart(read, now) ?? [])
-  const agentOf = (services: readonly string[] | undefined, holds: (read: AgentVerdicts, service: string) => boolean | undefined) =>
-    (services ?? []).map((service) => [service, reads.find((read) => holds(read, service))?.agentId ?? 0] as const)
+  const reads = verdictReadsOf(peer).flatMap((read) => liveVerdicts(read, now) ?? [])
+  // The current agent comes first.
+  reads.sort((a, b) => Number(b.agentId === peer.onChainAgentId) - Number(a.agentId === peer.onChainAgentId))
+  const agentsOf = (services: readonly string[] | undefined, verdict: 'same' | 'diff') => (services ?? []).map((service) =>
+    [service, reads.find((read) => read.services.some((check) => check.service === service && check.verdict === verdict))?.agentId ?? 0] as const)
   // A service on both lists counts as DIFF.
-  return Object.fromEntries([
-    ...agentOf(peer.onChainSameServices, (read, service) => read.sameServices?.includes(service)),
-    ...agentOf(peer.onChainDiffServices, (read, service) => read.diffs?.some((diff) => diff.service === service)),
-  ].filter(([, agentId]) => agentId > 0))
+  return Object.fromEntries([...agentsOf(peer.onChainSameServices, 'same'), ...agentsOf(peer.onChainDiffServices, 'diff')].filter(([, agentId]) => agentId > 0))
 }
 
 /** `prev` with what `peer`, a newer or an unsigned report of the same seller, announces. The buyer's own evidence stays that of `prev`. */
@@ -1247,6 +1212,32 @@ type PeerDispatchResult =
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
+
+/** What the attempts at one request's ranked recommendations tell each other. The dispatch sets all but `hasNext`. */
+type RankedAttempt = {
+  /** Another recommendation follows this one. */
+  hasNext: boolean
+  /** A lookup made for this request failed. */
+  passedOver: boolean
+  /** Nothing was sent, because discovery does not find this seller now. */
+  deferred: boolean
+  /** A seller failed in a way that leaves open whether it did the work. */
+  mayBeCharged: boolean
+  /** The destinations an entry without a seller was sent to (`destinationKey`). */
+  tried: Set<string>
+}
+
+const newRankedAttempt = (): RankedAttempt => ({ hasNext: false, passedOver: false, deferred: false, mayBeCharged: false, tried: new Set() })
+
+function destinationKey(peerId: string, provider: string | undefined, serviceId: string): string {
+  return JSON.stringify([peerId.toLowerCase(), provider ?? null, serviceId])
+}
+
+/** Whether a seller may have done the work of a failed attempt: a transport failure, a timeout or an empty answer, not a clear refusal. */
+function mayHaveServed(result: DispatchFailure): boolean {
+  return result.errorMessage !== null || result.mayBeCharged === true || result.emptyAnswer === true || result.statusCode === 408
+    || (result.statusCode >= 500 && !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode))
+}
 
 function dispatchFailure(
   statusCode: number,
@@ -1688,7 +1679,7 @@ export function parsePersistedPeers(
     }
     // Some of these reads can have expired since: what is left of them gives the fields above.
     const verdictReads = parseAgentVerdicts(entry.onChainAgentVerdicts)
-    if (verdictReads.length > 0) applyVerdictReads(peer, verdictReads, nowMs)
+    applyVerdictReads(peer, verdictReads.length > 0 ? verdictReads : verdictReadsOf(peer), nowMs)
     // Carry sellerContract through the persistence layer so the buyer's
     // SellerAddressResolver can return the facade address for facade-fronted
     // peers (e.g. DiemStakingProxy). Without this, the resolver falls back to
@@ -5579,11 +5570,13 @@ export class BuyerProxy {
     }
 
     let lastFailure: DispatchFailure | null = null
-    const ranked = { hasNext: true, passedOver: false, deferred: false }
-    const queue = recommendations.map((recommendation, index) => ({ recommendation, rank: index + 1, hasNext: index + 1 < recommendations.length }))
+    const ranked = newRankedAttempt()
+    const queue = recommendations.map((recommendation, index) => ({ recommendation, rank: index + 1, hasNext: index + 1 < recommendations.length, deferred: false }))
     // The loop also reaches what is added to the queue on the way.
     for (const entry of queue) {
       const { recommendation, rank } = entry
+      // An entry for the model without a seller can have tried a seller that was put off meanwhile.
+      if (entry.deferred && recommendation.peerId && ranked.tried.has(destinationKey(recommendation.peerId, recommendation.provider, recommendation.serviceId))) continue
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
       res.setHeader(ROUTER_RANK_HEADER, String(rank))
@@ -5598,13 +5591,13 @@ export class BuyerProxy {
       if (ranked.deferred) {
         // Discovery can fail while the seller is up: once the others refused, it is tried where it was last known.
         log(`Recommendation ${recommendation.peerId?.slice(0, 12)}...@${recommendation.serviceId} not found by discovery; trying it after the others.`)
-        queue.push({ ...entry, hasNext: false })
+        queue.push({ ...entry, hasNext: false, deferred: true })
         continue
       }
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      if (ranked.mayBeCharged || result.errorMessage !== null || result.mayBeCharged || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
@@ -5843,11 +5836,7 @@ export class BuyerProxy {
     trackedConversationId: string | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
-    /**
-     * For a recommendation: whether another one follows. The dispatch sets `passedOver` once a lookup made for this
-     * request failed, and `deferred` when it sent nothing because discovery does not find this seller now.
-     */
-    ranked: { hasNext: boolean; passedOver: boolean; deferred: boolean } = { hasNext: false, passedOver: false, deferred: false },
+    ranked: RankedAttempt = newRankedAttempt(),
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -6199,6 +6188,7 @@ export class BuyerProxy {
             trace.candidates = candidates.length
             trace.rank = index + 1
           }
+          ranked.tried.add(destinationKey(selected.peer.peerId, selected.offer.provider, selected.serviceId))
           const result = await this._dispatchToPeer(
             res,
             serializedReq,
@@ -6266,6 +6256,8 @@ export class BuyerProxy {
           }
           if (result.emptyAnswer && result.statusCode >= 400) failedReply = result
           else if (failedReply) result.mayBeCharged = true
+          // The answer of a later seller must not hide that this one may have done the work.
+          if (mayHaveServed(result)) ranked.mayBeCharged = true
           lastRetry = result
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)

@@ -1,5 +1,5 @@
 /** Pure mapping from the buyer's peer, health and verification views to the console's `Peer`. */
-import { VERIFICATION_STATUS_STALE_MAX_MS, isAudioSpeechProtocol, isNativeVideoProtocol, parseServiceHealth, parseServicePerformance, verificationServiceKey, verificationServiceUrl } from '@antseed/node'
+import { isAudioSpeechProtocol, isLiveVerificationRead, isNativeVideoProtocol, parseServiceHealth, parseServicePerformance, verificationServiceKey, verificationServiceUrl } from '@antseed/node'
 import { collectPeerVerificationLinks } from '@antseed/node/discovery'
 import { parseVerifierCapabilities } from '@antseed/node/verifier-capabilities'
 import { freeTierProgramForService, isPricedService, normalizeFreeTierProgram, parseFreeTierProgram } from '@antseed/node/free-tier-program'
@@ -219,8 +219,7 @@ export function mapPeers(input: {
     const agentId = num(row['onChainAgentId'])
     const coolingDown = healthRow?.['coolingDown'] === true
     // Verdict lists from a read older than the buyer's fail-open window no longer count.
-    const verdictReadAt = num(row['onChainVerificationFetchedAt'])
-    const verdictsLive = verdictReadAt !== null && input.now - verdictReadAt < VERIFICATION_STATUS_STALE_MAX_MS
+    const verdictsLive = isLiveVerificationRead(num(row['onChainVerificationFetchedAt']), input.now)
     const diffServices = verdictsLive ? strings(row['onChainDiffServices']) : []
     const sameServices = verdictsLive ? strings(row['onChainSameServices']).filter((service) => !diffServices.includes(service)) : []
     // A DIFF verdict can outlast the agent id it was given to. An older buyer names no agent per verdict: it lists only those of the current one.

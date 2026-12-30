@@ -149,21 +149,21 @@ export interface PeerInfo {
    */
   onChainVerificationServices?: string[];
   /**
-   * Set by the buyer proxy while a live DIFF penalty counts that is not in the last verification read
-   * of the current agent: one of an agent id the seller used before, or one on a service the seller did
-   * not list at that read. Holds what is known of each agent (0: none), with the read time of each DIFF
-   * verdict. The verification fields above are then what these give together.
+   * What is known of the verdicts of each agent id (0: none): every service with the time of its own last
+   * check, and the agent's status from the read at `fetchedAt`. The buyer proxy keeps it for every seller
+   * it has merged, with the DIFF penalties of agent ids the seller used before; the node sets it when
+   * reads of different times answer for a peer. The verification fields above are what these give together.
    */
   onChainAgentVerdicts?: Array<{
     agentId: number;
     fetchedAt: number;
-    diffs?: Array<{ service: string; fetchedAt: number }>;
-    sameServices?: string[];
+    services: Array<{ service: string; fetchedAt: number; verdict?: 'diff' | 'same' }>;
     status?: PeerInfo['onChainVerificationStatus'];
   }>;
   /**
    * Unix ms of the chain read behind this peer's on-chain stats, also when it confirmed that
-   * the peer has no agent id. Orders reads, and throttles repeats across discovery cycles.
+   * the peer has no agent id. Orders reads, and throttles repeats across discovery cycles. Reads
+   * started in the same ms differ by a fraction, here and in the verification read times.
    */
   onChainStatsFetchedAt?: number;
   /** Full peer metadata, if available (set after metadata resolution). */
