@@ -125,10 +125,30 @@ function reusableCopy(name: string, importerDir: string, from: string): Copy | n
   return copy && satisfiesRange(copy.version, range!) ? copy : null
 }
 
-/** Whether the binding at `file` names another Node ABI than this one. Node-API bindings name none. */
-function builtForAnotherNode(file: string): boolean {
-  const abi = /node_register_module_v(\d+)/.exec(readFileSync(file, 'latin1'))?.[1]
-  return abi !== undefined && abi !== process.versions.modules
+/** Whether there is a binding at `file` for this Node. Node-API bindings name no ABI. */
+function hasBuild(file: string): boolean {
+  let abi: string | undefined
+  try {
+    abi = /node_register_module_v(\d+)/.exec(readFileSync(file, 'latin1'))?.[1]
+  } catch {
+    return false // missing or unreadable: nothing shows it works
+  }
+  return abi === undefined || abi === process.versions.modules
+}
+
+/** `specifier` as the CLI's copy exports it, or null for a subpath it does not have. */
+function resolveInCopy(copy: Copy, specifier: string, context: ResolveContext, nextResolve: NextResolve): Resolution | null {
+  const manifest = join(copy.dir, 'package.json')
+  try {
+    // `require` ignores a changed parentURL, so it gets the file itself.
+    const resolved = context.conditions?.includes('require')
+      ? { url: pathToFileURL(nodeModule.createRequire(manifest).resolve(specifier)).href, shortCircuit: true }
+      : nextResolve(specifier, { ...context, parentURL: pathToFileURL(manifest).href })
+    // Without `exports`, a missing file is looked for further up, in some other copy.
+    return fileURLToPath(resolved.url).startsWith(copy.dir + sep) ? resolved : null
+  } catch {
+    return null
+  }
 }
 
 /** Redirects the imports of everything under `root`, one of the places `pluginsDir`'s code is loaded from. */
@@ -148,16 +168,11 @@ function redirectImports(pluginsDir: string, root: string, from: string, registe
         const file = fileURLToPath(parent)
         const importerDir = [...prefixes].some((prefix) => file.startsWith(prefix)) ? packageDirOf(file) : null
         const copy = importerDir && reusableCopy(name, importerDir, from)
-        if (copy) {
-          const manifest = join(copy.dir, 'package.json')
-          // `require` ignores a changed parentURL, so it gets the file itself.
-          if (context.conditions?.includes('require')) {
-            return { url: pathToFileURL(nodeModule.createRequire(manifest).resolve(specifier)).href, shortCircuit: true }
-          }
-          return nextResolve(specifier, { ...context, parentURL: pathToFileURL(manifest).href })
-        }
+        const redirected = copy && resolveInCopy(copy, specifier, context, nextResolve)
+        if (redirected) return redirected
       }
-      return nextResolve(specifier, context)
+      // Node keeps the parentURL of an earlier `nextResolve` call, so it is given back.
+      return nextResolve(specifier, { ...context, parentURL: parent })
     },
   })
 }
@@ -185,7 +200,7 @@ export function useCliNativeModules(
     if (declaredRange(pluginDir, name) === undefined) continue
     if (registerHooks && reusableCopy(name, pluginDir, from)) continue
     const own = findPackageDir(name, pluginDir)
-    const built = own !== null && existsSync(join(own, binding)) && !builtForAnotherNode(join(own, binding))
+    const built = own !== null && hasBuild(join(own, binding))
     if (built || warned.has(`${pluginsDir} ${name}`)) continue
     warned.add(`${pluginsDir} ${name}`)
     console.warn(

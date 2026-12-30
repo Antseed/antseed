@@ -190,6 +190,30 @@ test('a binding left from another Node still gets the command', (t) => {
   assert.equal(lines.length, 1)
 })
 
+test("a subpath the CLI's copy does not export stays with the plugin's own copy", async (t) => {
+  const root = webRtcPluginsDir(t)
+  write(join(root, 'node_modules', 'node-datachannel'), {
+    'package.json': JSON.stringify({ name: 'node-datachannel', version: '0.7.0', exports: { './extra': './extra.cjs' } }),
+    'extra.cjs': "module.exports = 'own'\n",
+  })
+  write(join(root, 'node_modules', PLUGIN), {
+    'index.js': [
+      "import { createRequire } from 'node:module'",
+      "export const loaded = async () => [(await import('node-datachannel/extra')).default, createRequire(import.meta.url)('node-datachannel/extra')]",
+    ].join('\n'),
+  })
+  useCliNativeModules(PLUGIN, root)
+  assert.deepEqual(await (await importPlugin(root)).loaded(), ['own', 'own'])
+})
+
+test('a binding that cannot be read warns without stopping the plugin', (t) => {
+  const lines = warnings(t)
+  const root = pluginsDir(t, '^12.6.2')
+  mkdirSync(join(root, 'node_modules', 'better-sqlite3', 'build', 'Release', 'better_sqlite3.node'), { recursive: true })
+  useCliNativeModules(PLUGIN, root, { registerHooks: null })
+  assert.equal(lines.length, 1)
+})
+
 test('a caret range allows only what npm would', () => {
   assert.ok(satisfiesRange('12.9.0', '^12.6.2'))
   assert.ok(satisfiesRange('0.7.4', '^0.7.0'))
